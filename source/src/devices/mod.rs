@@ -6,6 +6,7 @@
 //! no device node, so detection never talks to hardware. Open the node in `controls` or `set`.
 //!
 //! To add a driver, add a line with its module name to the `drivers!` list below.
+//! On a merge conflict in that list, keep both lines.
 
 use crate::model::Device;
 use std::io;
