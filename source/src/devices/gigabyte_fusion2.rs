@@ -1626,7 +1626,7 @@ mod tests {
 
     /// Visual session with the user: writes to the board, one step per run.
     /// `FUSION2_SET='led_c1.mode=i:2;led_c1.color=c:ff0000' cargo test --lib fusion2_session -- --ignored --nocapture`
-    /// Raw steps: `raw_slot=<s>:on|off`, `raw_white=<zone key>:<0..255>`, `cal_dled2=<ORDER>`.
+    /// Raw steps: `raw_slot=<s>:on|off`, `raw_static=<zone key>:<rrggbb>:<0..255>`, `cal_dled2=<ORDER>`.
     #[test]
     #[ignore]
     fn fusion2_session() {
@@ -1653,11 +1653,14 @@ mod tests {
                     p[14..17].copy_from_slice(&[255, 255, 255]);
                 }
                 send(&d, &[p, apply(1 << slot)]);
-            } else if id == "raw_white" {
-                // `<zone key>:<brightness byte>`: static white past the 100 clamp, for the brightness-scale check.
-                let (key, b) = v.split_once(':').unwrap();
+            } else if id == "raw_static" {
+                // `<zone key>:<rrggbb>:<brightness byte>`: static colour past the 100 clamp, for the
+                // brightness-scale check and restoring OpenRGB's 255.
+                let mut it = v.split(':');
+                let (key, rgb, b) = (it.next().unwrap(), it.next().unwrap(), it.next().unwrap());
                 let zone = Zone::ALL[ZONE_KEYS.iter().position(|k| *k == key).unwrap()];
-                let mut p = encode_effect(zone, &Effect { brightness: 100, ..Default::default() });
+                let Value::Color(color) = parse_value(&format!("c:{rgb}")) else { unreachable!() };
+                let mut p = encode_effect(zone, &Effect { color, brightness: 100, ..Default::default() });
                 p[12] = b.parse().unwrap();
                 send(&d, &[p, apply(zone.mask())]);
             } else if id == "cal_dled2" {
