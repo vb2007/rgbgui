@@ -17,9 +17,9 @@ export component ControlRow inherits VerticalLayout {
     // Widgets below mirror their control value in `current`: a user edit replaces the widget's
     // own binding, so a `changed` handler puts the device's value back.
 
-    // Same snapping as model.rs, so a snapped value never falls below min.
+    // Same snapping as model.rs, so a snapped value stays within min and max.
     pure function snap(v: float) -> float {
-        control.step > 0 ? control.min + round((v - control.min) / control.step) * control.step : v
+        control.step > 0 ? min(control.max, control.min + round((v - control.min) / control.step) * control.step) : v
     }
     pure function fixed(v: float) -> string {
         snap(v).to-fixed(control.step >= 1 || control.step <= 0 ? 0 : control.step >= 0.1 ? 1 : 2)
@@ -84,7 +84,9 @@ export component ControlRow inherits VerticalLayout {
                 accessible-value: combo.current-index < 0 ? "unknown" : combo.current-value;
                 accessible-enabled: root.enabled;
                 accessible-action-set-value(v) => {
-                    Backend.set-text(device, control.id, -1, v);
+                    if root.enabled {
+                        Backend.set-text(device, control.id, -1, v);
+                    }
                 }
 
                 combo := ComboBox {
@@ -119,6 +121,7 @@ export component ControlRow inherits VerticalLayout {
 
             slider := Slider {
                 accessible-id: root.aid;
+                accessible-label: control.label;
                 accessible-value: control.unknown && !touched ? "unknown" : root.fixed(self.value);
                 changed => {
                     touched = true;
@@ -128,10 +131,13 @@ export component ControlRow inherits VerticalLayout {
                 maximum: control.max;
                 step: control.step;
                 value: control.value;
-                // Snap to the step; send on release so a drag is one device write.
+                // Snap to the step; send on release so a drag is one device write. A press and
+                // release that didn't move an unknown slider must not write its minimum.
                 released(v) => {
-                    self.value = root.snap(v);
-                    Backend.set-value(device, control.id, self.value);
+                    if !control.unknown || touched {
+                        self.value = root.snap(v);
+                        Backend.set-value(device, control.id, self.value);
+                    }
                 }
             }
 
@@ -145,18 +151,42 @@ export component ControlRow inherits VerticalLayout {
         if control.kind == ControlKind.toggle: HorizontalLayout {
             alignment: start;
             spacing: Theme.gap;
-            property <bool> current: control.on;
-            changed current => {
-                switch.checked = current;
-            }
 
-            switch := Switch {
+            // A known toggle is a plain Switch. An unknown one has no on/off state to report,
+            // so its accessible node is a button with the value "unknown" that turns it on.
+            if !control.unknown: Switch {
+                // A toggle replaces the Switch's own binding; follow the device's value again.
+                property <bool> current: control.on;
+                changed current => {
+                    self.checked = current;
+                }
                 accessible-id: root.aid;
-                accessible-value: control.unknown ? "unknown" : "";
+                accessible-label: control.label;
                 enabled: root.enabled;
                 checked: control.on;
                 toggled => {
                     Backend.set-toggle(device, control.id, self.checked);
+                }
+            }
+            if control.unknown: Rectangle {
+                width: unknown-switch.preferred-width;
+                accessible-role: button;
+                accessible-id: root.aid;
+                accessible-label: control.label;
+                accessible-value: "unknown";
+                accessible-enabled: root.enabled;
+                accessible-action-default => {
+                    if root.enabled {
+                        Backend.set-toggle(device, control.id, true);
+                    }
+                }
+
+                unknown-switch := Switch {
+                    accessible-role: none;
+                    enabled: root.enabled;
+                    toggled => {
+                        Backend.set-toggle(device, control.id, self.checked);
+                    }
                 }
             }
 

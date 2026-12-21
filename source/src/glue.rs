@@ -140,7 +140,9 @@ pub fn connect(ui: &AppWindow) -> Connection {
         }
     });
     backend.on_set_text(move |d, c, i, text| {
-        if let Some(value) = found(&d, &c).and_then(|c| from_text(&c, index(i), &text)) {
+        // A control the driver disabled takes no writes, from assistive tech either.
+        let value = found(&d, &c).filter(|c| !c.disabled);
+        if let Some(value) = value.and_then(|c| from_text(&c, index(i), &text)) {
             send(d, c, value);
         }
     });
@@ -219,7 +221,8 @@ fn neighbour(keys: &[Key], i: i32, dx: i32, dy: i32) -> i32 {
 
 fn parse_hex(text: &str) -> Option<Rgb> {
     let hex = text.trim().strip_prefix('#')?;
-    if hex.len() != 6 {
+    // from_str_radix would accept a leading '+'
+    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     let n = u32::from_str_radix(hex, 16).ok()?;
@@ -774,5 +777,11 @@ mod tests {
         assert_eq!(neighbour(&keys, 0, -1, 0), 0, "nothing left of Tab");
         assert_eq!(neighbour(&keys, 1, 0, 1), 4, "Q down is A");
         assert_eq!(neighbour(&keys, 4, 0, -1), 1, "A up is Q");
+    }
+
+    #[test]
+    fn hex_refuses_a_sign() {
+        assert_eq!(parse_hex("#+12345"), None);
+        assert_eq!(parse_hex("#0a0b0c"), Some([10, 11, 12]));
     }
 }
