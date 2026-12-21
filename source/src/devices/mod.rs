@@ -32,6 +32,7 @@ macro_rules! drivers {
 
 drivers! {
     g733,
+    hyperx_dram,
     mock,
 }
 
