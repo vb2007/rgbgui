@@ -39,7 +39,8 @@ pub mod func {
 pub const ZONE_LOGO: u8 = 0;
 pub const ZONE_PRIMARY: u8 = 1;
 
-/// A lighting effect. The device addresses effects by their zone-local index, not their ID.
+/// A lighting effect. setZoneEffect addresses it by its effect ID (live check, #38), and
+/// the app lists it by its zone-local index; the two differ only for Breathing (2 vs 0x0A).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Effect {
     Off,
@@ -76,12 +77,14 @@ impl Effect {
     }
 }
 
-/// `setZoneEffect` parameters: zone, effect index, 10 effect bytes, then the persistence byte.
+/// `setZoneEffect` parameters: zone, effect ID, 10 effect bytes, then the persistence byte.
+/// The headset accepted Breathing as 0x0A and read 0x0A back (live, #38), as libratbag writes it;
+/// HeadsetControl's 0x02 is an index the firmware may not take.
 /// `persist` sets p12 to 1 (RAM and flash, as libratbag does); false sends 0 (as OpenRGB does).
 pub fn set_zone_effect(zone: u8, effect: &Effect, persist: bool) -> [u8; 13] {
     let mut p = [0u8; 13];
     p[0] = zone;
-    p[1] = effect.index();
+    p[1] = Effect::id_of_index(effect.index()).unwrap_or(0) as u8;
     let e = &mut p[2..12];
     match *effect {
         Effect::Off => {}
@@ -128,8 +131,8 @@ pub fn parse_effect_info(p: &[u8]) -> (u8, u8, u16) {
 }
 
 /// `getZoneEffect`: the active effect's index for `zone`, or None if the reply is for another
-/// zone or an unknown effect. Solaar reads byte 1 as the index, libratbag as the ID; on this
-/// effect table they differ only for Breathing (index 2, ID 0x0A), so both are accepted.
+/// zone or an unknown effect. Byte 1 is the effect ID (live, #38: 0x0A after a Breathing write);
+/// index 2 is accepted too, since 2 is no other effect's ID on this table.
 pub fn parse_zone_effect(zone: u8, p: &[u8]) -> Option<u8> {
     match (p[0] == zone).then_some(p[1])? {
         i @ 0..=3 => Some(i),
@@ -230,9 +233,11 @@ const DEFAULT_RGB: Rgb = [0xFF, 0xFF, 0xFF];
 const DEFAULT_PERIOD_MS: u16 = 5000;
 const DEFAULT_INTENSITY: u8 = 100;
 const EFFECTS: [&str; 4] = ["Off", "Static", "Breathing", "Colour cycle"];
+/// (zone, control id, label). The firmware calls zone 0 "Logo" and zone 1 "Primary", but
+/// on the headset they are the bottom and top LED of each ear cup's 2-LED strip (live, #38).
 const ZONES: [(u8, &str, &str); 2] = [
-    (ZONE_LOGO, "logo", "Logo"),
-    (ZONE_PRIMARY, "primary", "Primary"),
+    (ZONE_LOGO, "logo", "Bottom LEDs"),
+    (ZONE_PRIMARY, "primary", "Top LEDs"),
 ];
 /// Auto power-off choices in minutes; 0 is never. A value the headset reports outside this
 /// list is added to it.
@@ -747,7 +752,8 @@ mod tests {
 
     #[test]
     fn breathing_matches_reference_packet() {
-        // The params of `11 ff 04 3c 01 02 00 b6 ff 0f a0 00 64 00 ...` (zone 1, breathing, 4 s, 100%).
+        // HeadsetControl's `11 ff 04 3c 01 02 00 b6 ff 0f a0 00 64 00 ...` (zone 1, breathing,
+        // 4 s, 100%), but with the effect ID 0x0A the headset accepted live (#38) for its 0x02.
         let e = Effect::Breathing {
             rgb: [0x00, 0xB6, 0xFF],
             period_ms: 4000,
@@ -756,7 +762,7 @@ mod tests {
         assert_eq!(
             set_zone_effect(ZONE_PRIMARY, &e, false),
             [
-                0x01, 0x02, 0x00, 0xB6, 0xFF, 0x0F, 0xA0, 0x00, 0x64, 0x00, 0x00, 0x00, 0x00
+                0x01, 0x0A, 0x00, 0xB6, 0xFF, 0x0F, 0xA0, 0x00, 0x64, 0x00, 0x00, 0x00, 0x00
             ]
         );
     }
@@ -1152,9 +1158,9 @@ mod driver_tests {
         d.set("primary.period", &Value::Number(4.0)).unwrap();
         let writes = sim.lock().unwrap().writes();
         assert_eq!(writes.len(), 3);
-        // breathing, colour 00B6FF, 4000 ms, 100%: HeadsetControl's packet, with p12 = 0
+        // breathing (ID 0x0A), colour 00B6FF, 4000 ms, 100%, p12 = 0
         let mut last = vec![
-            0x01, 0x02, 0x00, 0xB6, 0xFF, 0x0F, 0xA0, 0x00, 0x64, 0, 0, 0, 0,
+            0x01, 0x0A, 0x00, 0xB6, 0xFF, 0x0F, 0xA0, 0x00, 0x64, 0, 0, 0, 0,
         ];
         last.resize(16, 0);
         assert_eq!(writes[2], (4, 3, last));
