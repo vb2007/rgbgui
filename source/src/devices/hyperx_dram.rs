@@ -1,0 +1,1370 @@
+//! Kingston HyperX Fury / Predator and FURY Beast DDR4 RGB (legacy 0x27 protocol) driver (#8).
+//!
+//! All DIMMs share one controller address, 0x27, on the chipset SMBus. Every access is an
+//! SMBus write-byte-data `(0x27, register, value)`, wrapped in a frame:
+//! `E1←01` (start), payload, `E1←02` (end), `E1←03` (apply).
+//! Register numbers here are command bytes sent to 0x27, never bus addresses.
+//!
+//! Safety: `encode` only emits registers on the allowlist (`writable`), and the driver refuses
+//! to send anything else. Readback isn't known to work, so the state lives on the host.
+
+use crate::model::{Control, Device, DeviceKind, Kind, Value, apply};
+use crate::transport::i2c::{self, Adapter, I2c};
+use std::{fs, io};
+
+/// The controller's SMBus address.
+pub const ADDR: u8 = 0x27;
+/// Colour blocks; the SPD slot index (`spd_addr - 0x50`) selects one.
+pub const BLOCKS: u8 = 4;
+pub const LEDS_PER_BLOCK: u8 = 5;
+/// Brightness registers take 0–100.
+pub const MAX_BRIGHTNESS: u8 = 100;
+
+const REG_APPLY: u8 = 0xE1;
+const REG_MODE1: u8 = 0xE3;
+const REG_MODE2: u8 = 0xE4;
+const REG_MODE3: u8 = 0xE5;
+const REG_TIMER: u8 = 0xD1;
+const REG_ON: u8 = 0xD3;
+const REG_CHANGE: u8 = 0xD5;
+const REG_FADE_IN: u8 = 0xD7;
+const REG_FADE_OUT: u8 = 0xD9;
+const REG_OFF: u8 = 0xDB;
+const REG_EFFECT_BRIGHTNESS: u8 = 0xDD;
+const REG_DELAY: u8 = 0xEA;
+const REG_EFFECT_RGB: u8 = 0xEC;
+
+/// One SMBus write-byte-data to [`ADDR`]: `(register, value)`.
+pub type Write = (u8, u8);
+pub type Rgb = [u8; 3];
+
+/// A colour and its 0–100 brightness.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Led {
+    pub color: Rgb,
+    pub brightness: u8,
+}
+
+/// Global effects. Times are in the controller's 16-bit units, probably milliseconds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Effect {
+    /// Wiki only (E3←01); no implementation has sent it yet.
+    Off,
+    Static {
+        color: Rgb,
+        brightness: u8,
+    },
+    Bounce {
+        color: Rgb,
+        brightness: u8,
+        timer: u16,
+    },
+    Breathing {
+        color: Rgb,
+        brightness: u8,
+        fade_in: u16,
+        fade_out: u16,
+        off: u16,
+    },
+    Blink {
+        color: Rgb,
+        brightness: u8,
+        on: u16,
+        off: u16,
+    },
+    Heartbeat {
+        color: Rgb,
+        brightness: u8,
+        on: u16,
+        off: u16,
+        delay: u16,
+    },
+    Comet {
+        color: Rgb,
+        brightness: u8,
+        timer: u16,
+    },
+    Cycle {
+        brightness: u8,
+        on: u16,
+        change: u16,
+    },
+    Rainbow {
+        brightness: u8,
+        timer: u16,
+    },
+}
+
+impl Effect {
+    /// Slow and fast ends of each effect's time range, from the OpenRGB wiki: `(slow, fast)`.
+    pub const BOUNCE_TIMER: (u16, u16) = (2000, 100);
+    pub const BREATHING_FADE: (u16, u16) = (2000, 500);
+    pub const BLINK_OFF: (u16, u16) = (2000, 500);
+    pub const BLINK_ON: u16 = 2000;
+    pub const HEARTBEAT_ON_OFF: (u16, u16) = (2000, 500);
+    pub const HEARTBEAT_DELAY: u16 = 1000;
+    pub const COMET_TIMER: (u16, u16) = (2000, 100);
+    pub const CYCLE_ON_CHANGE: (u16, u16) = (1500, 250);
+    pub const RAINBOW_TIMER: (u16, u16) = (2000, 100);
+}
+
+/// Per-LED modes, written to Mode Control 3 (E5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Independent {
+    Static = 0x21,
+    ChaseLeft = 0x22,
+    ChaseRight = 0x23,
+    Breathing = 0x24,
+    Blink = 0x25,
+    Heartbeat = 0x26,
+}
+
+/// Whether the driver may write `reg`: the documented registers only.
+/// E2 (Mode Control 0) is left out until its values are known.
+pub const fn writable(reg: u8) -> bool {
+    let colour = matches!(reg, 0x11..=0x1F | 0x41..=0x4F | 0x71..=0x7F | 0xA1..=0xAF);
+    // brightness: 0x21 + 0x30·block + 3·led
+    let brightness = matches!(reg, 0x21..=0x2D | 0x51..=0x5D | 0x81..=0x8D | 0xB1..=0xBD)
+        && (reg & 0x0F) % 3 == 1; // 0x?1, 0x?4, 0x?7, 0x?A, 0x?D
+    let global = matches!(reg, 0xD1..=0xDD | 0xE1 | 0xE3..=0xE5 | 0xEA..=0xEE);
+    colour || brightness || global
+}
+
+/// The colour (R, G, B) and brightness registers of one LED.
+/// `None` when the block or LED is out of range.
+pub fn led_regs(block: u8, led: u8) -> Option<[u8; 4]> {
+    if block >= BLOCKS || led >= LEDS_PER_BLOCK {
+        return None;
+    }
+    let r = 0x11 + 0x30 * block + 3 * led;
+    Some([r, r + 1, r + 2, 0x21 + 0x30 * block + 3 * led])
+}
+
+fn frame(payload: Vec<Write>) -> Vec<Write> {
+    let mut w = vec![(REG_APPLY, 0x01)];
+    w.extend(payload);
+    w.extend([(REG_APPLY, 0x02), (REG_APPLY, 0x03)]);
+    debug_assert!(w.iter().all(|&(r, _)| writable(r)));
+    w
+}
+
+fn time(reg: u8, t: u16) -> [Write; 2] {
+    let [msb, lsb] = t.to_be_bytes();
+    [(reg, msb), (reg + 1, lsb)]
+}
+
+fn colour(c: Rgb, brightness: u8) -> [Write; 4] {
+    [
+        (REG_EFFECT_RGB, c[0]),
+        (REG_EFFECT_RGB + 1, c[1]),
+        (REG_EFFECT_RGB + 2, c[2]),
+        (REG_EFFECT_BRIGHTNESS, brightness.min(MAX_BRIGHTNESS)),
+    ]
+}
+
+/// The framed writes that switch every DIMM to `effect`. Like OpenRGB and enaix, two frames:
+/// the mode and its timers, then the colour and brightness.
+// shortcut: a single combined frame is untested on hardware; merge the frames once checked by eye.
+pub fn encode(effect: Effect) -> Vec<Write> {
+    use Effect::*;
+    let (mut m, mut c) = (Vec::new(), Vec::new());
+    match effect {
+        Off => m.push((REG_MODE1, 0x01)),
+        Static { color, brightness } => {
+            m.push((REG_MODE2, 0x09));
+            c.extend(colour(color, brightness));
+        }
+        Bounce {
+            color,
+            brightness,
+            timer,
+        } => {
+            m.push((REG_MODE2, 0x02));
+            m.extend(time(REG_TIMER, timer));
+            c.extend(colour(color, brightness));
+        }
+        Breathing {
+            color,
+            brightness,
+            fade_in,
+            fade_out,
+            off,
+        } => {
+            m.push((REG_MODE2, 0x03));
+            m.extend(time(REG_FADE_IN, fade_in));
+            m.extend(time(REG_FADE_OUT, fade_out));
+            m.extend(time(REG_OFF, off));
+            c.extend(colour(color, brightness));
+        }
+        Blink {
+            color,
+            brightness,
+            on,
+            off,
+        } => {
+            m.push((REG_MODE2, 0x06));
+            m.extend(time(REG_OFF, off));
+            m.extend(time(REG_ON, on));
+            c.extend(colour(color, brightness));
+        }
+        Heartbeat {
+            color,
+            brightness,
+            on,
+            off,
+            delay,
+        } => {
+            m.push((REG_MODE2, 0x07));
+            m.extend(time(REG_OFF, off));
+            m.extend(time(REG_ON, on));
+            m.extend(time(REG_DELAY, delay));
+            c.extend(colour(color, brightness));
+        }
+        Comet {
+            color,
+            brightness,
+            timer,
+        } => {
+            m.push((REG_MODE2, 0x08));
+            m.extend(time(REG_TIMER, timer));
+            c.extend(colour(color, brightness));
+        }
+        // DD on the E3 modes is in the wiki ("speed, brightness") but no implementation sends it.
+        Cycle {
+            brightness,
+            on,
+            change,
+        } => {
+            m.push((REG_MODE1, 0x04));
+            m.extend(time(REG_ON, on));
+            m.extend(time(REG_CHANGE, change));
+            c.push((REG_EFFECT_BRIGHTNESS, brightness.min(MAX_BRIGHTNESS)));
+        }
+        Rainbow { brightness, timer } => {
+            m.push((REG_MODE1, 0x05));
+            m.extend(time(REG_TIMER, timer));
+            c.push((REG_EFFECT_BRIGHTNESS, brightness.min(MAX_BRIGHTNESS)));
+        }
+    }
+    let mut w = frame(m);
+    if !c.is_empty() {
+        w.extend(frame(c));
+    }
+    w
+}
+
+/// The factory default: Rainbow at its documented timer, then full brightness. DD carries over
+/// between modes, so without the brightness frame a reset after brightness 0 stays dark (seen
+/// on the DIMMs, #8). "Reset to factory" and the restore baseline.
+pub fn encode_factory() -> Vec<Write> {
+    let mut w = frame(
+        [
+            &[(REG_MODE1, 0x05)][..],
+            &time(REG_TIMER, Effect::RAINBOW_TIMER.0),
+        ]
+        .concat(),
+    );
+    w.extend(frame(vec![(REG_EFFECT_BRIGHTNESS, MAX_BRIGHTNESS)]));
+    w
+}
+
+/// The framed writes for a per-LED mode (FURY CTRL's "Five Color"): the E5 mode frame, then
+/// the LED frame. `blocks` pairs a block (SPD slot index 0–3) with its five LEDs; out-of-range
+/// blocks are skipped. Modes other than `Static` are documented in the wiki only, untested.
+// shortcut: E5 0x22–0x26 take the per-LED colours only; which timers drive them is unknown, add them once measured on the DIMMs.
+pub fn encode_independent(mode: Independent, blocks: &[(u8, [Led; 5])]) -> Vec<Write> {
+    let mut p = Vec::new();
+    for &(block, leds) in blocks {
+        for (n, led) in (0..).zip(leds) {
+            let Some([r, g, b, bri]) = led_regs(block, n) else {
+                break;
+            };
+            p.extend([
+                (r, led.color[0]),
+                (g, led.color[1]),
+                (b, led.color[2]),
+                (bri, led.brightness.min(MAX_BRIGHTNESS)),
+            ]);
+        }
+    }
+    let mut w = frame(vec![(REG_MODE3, mode as u8)]);
+    w.extend(frame(p));
+    w
+}
+
+/// `writes` without the registers `drop` picks, and without frames left empty by that. Leaves
+/// values the host doesn't know unwritten instead of inventing them.
+pub fn without(writes: &[Write], drop: impl Fn(u8) -> bool) -> Vec<Write> {
+    let kept: Vec<Write> = writes
+        .iter()
+        .copied()
+        .filter(|&(r, _)| r == REG_APPLY || !drop(r))
+        .collect();
+    let mut out = Vec::new();
+    for f in kept.split_inclusive(|&w| w == (REG_APPLY, 0x03)) {
+        if f.iter().any(|&(r, _)| r != REG_APPLY) {
+            out.extend_from_slice(f);
+        }
+    }
+    out
+}
+
+/// The chipset SMBus adapters the DIMMs sit on, by name and PCI id.
+// shortcut: Intel 700-series (8086:7a23) only, the board this was verified on; add other chipsets' SMBus ids as they are tested.
+pub fn adapters() -> Vec<Adapter> {
+    i2c::adapters()
+        .into_iter()
+        .filter(|a| {
+            a.name.starts_with("SMBus I801 adapter")
+                && a.pci
+                    .is_some_and(|p| (p.vendor, p.device) == (0x8086, 0x7a23))
+        })
+        .collect()
+}
+
+/// The adapter's bus number N, from `/dev/i2c-N`.
+pub fn bus_number(adapter: &Adapter) -> Option<u32> {
+    adapter
+        .dev
+        .file_name()?
+        .to_str()?
+        .strip_prefix("i2c-")?
+        .parse()
+        .ok()
+}
+
+/// The SPD of the DIMM at `spd_addr`, from the kernel's ee1004 sysfs file. Never touches the bus
+/// directly: the kernel driver owns the SPD and its page select.
+pub fn read_spd(bus: u32, spd_addr: u8) -> io::Result<Vec<u8>> {
+    fs::read(format!("/sys/bus/i2c/devices/{bus}-{spd_addr:04x}/eeprom"))
+}
+
+/// Whether `reg` takes a 0–100 brightness.
+fn is_brightness(reg: u8) -> bool {
+    reg == REG_EFFECT_BRIGHTNESS
+        || (writable(reg) && reg < 0xC0 && (reg & 0x0F) % 3 == 1 && (reg >> 4) % 3 == 2)
+}
+
+/// Checks a whole write list before any of it goes out: every register on the allowlist and
+/// every brightness within 0–100.
+pub fn check(writes: &[Write]) -> io::Result<()> {
+    match writes
+        .iter()
+        .find(|&&(r, v)| !writable(r) || (is_brightness(r) && v > MAX_BRIGHTNESS))
+    {
+        Some(&(r, v)) => Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("refusing write {r:#04x}={v:#04x}"),
+        )),
+        None => Ok(()),
+    }
+}
+
+/// Sends `writes` to [`ADDR`] in order, after `check`. Stops at the first error, no retry.
+pub fn send(bus: &I2c, writes: &[Write]) -> io::Result<()> {
+    check(writes)?;
+    for &(r, v) in writes {
+        bus.write_byte_data(r, v)?;
+    }
+    Ok(())
+}
+
+/// The controller answers a register read with the register's own number (dossier §8). A
+/// read-only fingerprint, checked on a data register before any write.
+pub fn echoes(bus: &I2c) -> io::Result<bool> {
+    Ok(bus.read_byte_data(REG_EFFECT_RGB)? == REG_EFFECT_RGB)
+}
+
+/// What the SPD (read from the kernel's ee1004 `eeprom` file, never from the bus) says.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Dimm {
+    pub part: String,
+    /// OpenRGB's flag: manufacturer-specific byte 6 (SPD byte 359) is 1 on Fury, else Predator.
+    pub fury: bool,
+}
+
+/// A Kingston DDR4 module with a HyperX/FURY part number, or `None`.
+pub fn identify(spd: &[u8]) -> Option<Dimm> {
+    if spd.len() < 384 || spd[2] != 0x0C || spd[320..322] != [0x01, 0x98] {
+        return None;
+    }
+    let part = String::from_utf8_lossy(&spd[329..349]).trim().to_string();
+    ["KF", "KHX", "HX"]
+        .iter()
+        .any(|p| part.starts_with(p))
+        .then(|| Dimm {
+            part,
+            fury: spd[359] == 0x01,
+        })
+}
+
+// ---- Device: one per adapter, covering every HyperX DIMM on it (they share 0x27). ----
+
+// Breathing is left out: on these DIMMs it showed nothing. The colour effects light only the
+// DIMM in slot 2, so their labels say so (#8 live check, #44).
+const MODES: [&str; 9] = [
+    "Static",
+    "Blink (one DIMM only, #44)",
+    "Heartbeat (one DIMM only, #44)",
+    "Comet (one DIMM only, #44)",
+    "Bounce (one DIMM only, #44)",
+    "Cycle",
+    "Rainbow",
+    "Per-LED",
+    "Off",
+];
+const STATIC: usize = 0;
+const BLINK: usize = 1;
+const HEARTBEAT: usize = 2;
+const COMET: usize = 3;
+const BOUNCE: usize = 4;
+const CYCLE: usize = 5;
+const RAINBOW: usize = 6;
+const PER_LED: usize = 7;
+
+/// Finds HyperX DIMMs through sysfs only: the adapter by name and PCI id, the DIMMs by their SPD
+/// files. Opens nothing.
+pub fn probe() -> io::Result<Vec<Box<dyn Device>>> {
+    let mut found: Vec<Box<dyn Device>> = Vec::new();
+    for adapter in adapters() {
+        let Some(bus) = bus_number(&adapter) else {
+            continue;
+        };
+        let blocks: Vec<u8> = (0..BLOCKS)
+            .filter(|i| read_spd(bus, 0x50 + i).is_ok_and(|s| identify(&s).is_some()))
+            .collect();
+        if blocks.is_empty() {
+            continue;
+        }
+        if fs::exists(format!("/sys/bus/i2c/devices/{bus}-{ADDR:04x}"))? {
+            eprintln!("hyperx_dram: a kernel driver owns {bus}-{ADDR:04x}, skipping");
+            continue;
+        }
+        found.push(Box::new(HyperxDram::new(adapter, &blocks)));
+    }
+    Ok(found)
+}
+
+pub struct HyperxDram {
+    adapter: Adapter,
+    /// Colour blocks of the detected DIMMs: their SPD slot index.
+    blocks: Vec<u8>,
+    state: Vec<Control>,
+    bus: Option<I2c>,
+    /// The 0xEC echo was seen on this handle, so writes may go out.
+    verified: bool,
+}
+
+impl HyperxDram {
+    fn new(adapter: Adapter, blocks: &[u8]) -> Self {
+        let ms = |id: &str, label: &str| {
+            let kind = Kind::Slider {
+                value: f32::NAN,
+                min: 0.0,
+                max: 5000.0,
+                step: 50.0,
+                unit: "ms".into(),
+            };
+            Control::new(id, label, kind).group("Timing")
+        };
+        let mut state = vec![
+            Control::new(
+                "mode",
+                "Effect",
+                Kind::Choice {
+                    options: strings(&MODES),
+                    index: None,
+                },
+            )
+            .group("Lighting"),
+            Control::new("color", "Colour", Kind::Color(None)).group("Lighting"),
+            Control::new(
+                "brightness",
+                "Brightness",
+                Kind::Slider {
+                    value: f32::NAN,
+                    min: 0.0,
+                    max: 100.0,
+                    step: 1.0,
+                    unit: "%".into(),
+                },
+            )
+            .group("Lighting"),
+            ms("timer", "Speed timer"),
+            ms("fade_in", "Fade in"),
+            ms("fade_out", "Fade out"),
+            ms("on_time", "On time"),
+            ms("off_time", "Off time"),
+            ms("delay", "Delay"),
+            ms("change", "Change time"),
+        ];
+        for &b in blocks {
+            let kind = Kind::Strip {
+                led_count: 5,
+                max_leds: 5,
+                colors: vec![None; 5],
+            };
+            // Checked by eye on this board: block = SPD index (SPD 0x51, slot 2 near the CPU, lit
+            // block 0x41; SPD 0x53, slot 4, lit 0xA1), and LED 0 is the top end of the DIMM.
+            state.push(
+                Control::new(
+                    &format!("slot{b}"),
+                    &format!(
+                        "DIMM slot {} (SPD {:#04x}), LED 1 at the top",
+                        b + 1,
+                        0x50 + b
+                    ),
+                    kind,
+                )
+                .group("Per-LED"),
+            );
+        }
+        state.push(Control::new(
+            "reset",
+            "Reset to factory (rainbow)",
+            Kind::Action,
+        ));
+        Self {
+            adapter,
+            blocks: blocks.to_vec(),
+            state,
+            bus: None,
+            verified: false,
+        }
+    }
+
+    fn open(&mut self) -> io::Result<&I2c> {
+        if self.bus.is_none() {
+            self.bus = Some(I2c::open(&self.adapter, ADDR)?);
+        }
+        Ok(self.bus.as_ref().unwrap())
+    }
+}
+
+fn strings(s: &[&str]) -> Vec<String> {
+    s.iter().map(|s| s.to_string()).collect()
+}
+
+fn index(state: &[Control], id: &str) -> Option<usize> {
+    state.iter().find_map(|c| match (&*c.id == id, &c.kind) {
+        (true, Kind::Choice { index, .. }) => *index,
+        _ => None,
+    })
+}
+
+fn number(state: &[Control], id: &str) -> f32 {
+    state
+        .iter()
+        .find_map(|c| match (&*c.id == id, &c.kind) {
+            (true, Kind::Slider { value, .. }) => Some(*value),
+            _ => None,
+        })
+        .unwrap_or(f32::NAN)
+}
+
+/// The controls each mode uses, besides "mode" and "reset".
+fn params(mode: usize) -> &'static [&'static str] {
+    match mode {
+        STATIC => &["color", "brightness"],
+        BLINK => &["color", "brightness", "on_time", "off_time"],
+        HEARTBEAT => &["color", "brightness", "on_time", "off_time", "delay"],
+        COMET | BOUNCE => &["color", "brightness", "timer"],
+        CYCLE => &["brightness", "on_time", "change"],
+        RAINBOW => &["brightness", "timer"],
+        PER_LED => &["brightness"],
+        _ => &[],
+    }
+}
+
+/// The slow-end documented value of a timing control in `mode`, used when it is still unknown.
+fn default_ms(mode: usize, id: &str) -> f32 {
+    let ms = match (mode, id) {
+        (BLINK, "on_time") => Effect::BLINK_ON,
+        (BLINK, "off_time") => Effect::BLINK_OFF.0,
+        (HEARTBEAT, "on_time" | "off_time") => Effect::HEARTBEAT_ON_OFF.0,
+        (HEARTBEAT, "delay") => Effect::HEARTBEAT_DELAY,
+        (COMET, "timer") => Effect::COMET_TIMER.0,
+        (BOUNCE, "timer") => Effect::BOUNCE_TIMER.0,
+        (CYCLE, "on_time" | "change") => Effect::CYCLE_ON_CHANGE.0,
+        (RAINBOW, "timer") => Effect::RAINBOW_TIMER.0,
+        _ => return f32::NAN,
+    };
+    ms as f32
+}
+
+/// Fills the unknown timers of the current mode with documented defaults: a mode's timers are
+/// written with it, so they can't stay unknown. Colours and brightness are never filled in.
+fn fill_defaults(state: &mut [Control]) {
+    let Some(mode) = index(state, "mode") else {
+        return;
+    };
+    for c in state.iter_mut() {
+        if let Kind::Slider { value, .. } = &mut c.kind
+            && c.group.as_deref() == Some("Timing")
+            && params(mode).contains(&&*c.id)
+            && value.is_nan()
+        {
+            *value = default_ms(mode, &c.id);
+        }
+    }
+}
+
+/// Forgets every timer, so one mode's timing never leaks into the next (they share controls).
+fn forget_timers(state: &mut [Control]) {
+    for c in state
+        .iter_mut()
+        .filter(|c| c.group.as_deref() == Some("Timing"))
+    {
+        if let Kind::Slider { value, .. } = &mut c.kind {
+            *value = f32::NAN;
+        }
+    }
+}
+
+/// The writes that put the current state on the DIMMs, or `None` while no mode is known.
+/// Unknown colours and brightness stay unwritten.
+fn plan(state: &[Control], blocks: &[u8]) -> Option<Vec<Write>> {
+    let mode = index(state, "mode")?;
+    let color = state.iter().find_map(|c| match (&*c.id, &c.kind) {
+        ("color", Kind::Color(v)) => *v,
+        _ => None,
+    });
+    let n = |id| number(state, id);
+    let t = |id| n(id) as u16;
+    let known_brightness = !n("brightness").is_nan();
+    let brightness = n("brightness") as u8;
+    let unknown = |r: u8| {
+        (!known_brightness && is_brightness(r))
+            || (color.is_none() && (REG_EFFECT_RGB..REG_EFFECT_RGB + 3).contains(&r))
+    };
+    let c = color.unwrap_or_default();
+    let effect = match mode {
+        STATIC => Effect::Static {
+            color: c,
+            brightness,
+        },
+        BLINK => Effect::Blink {
+            color: c,
+            brightness,
+            on: t("on_time"),
+            off: t("off_time"),
+        },
+        HEARTBEAT => Effect::Heartbeat {
+            color: c,
+            brightness,
+            on: t("on_time"),
+            off: t("off_time"),
+            delay: t("delay"),
+        },
+        COMET => Effect::Comet {
+            color: c,
+            brightness,
+            timer: t("timer"),
+        },
+        BOUNCE => Effect::Bounce {
+            color: c,
+            brightness,
+            timer: t("timer"),
+        },
+        CYCLE => Effect::Cycle {
+            brightness,
+            on: t("on_time"),
+            change: t("change"),
+        },
+        RAINBOW => Effect::Rainbow {
+            brightness,
+            timer: t("timer"),
+        },
+        PER_LED => {
+            // shortcut: per-LED Static only; E5 0x22–0x26 stay hidden until checked by eye.
+            let mut unknown_leds = Vec::new();
+            let leds: Vec<(u8, [Led; 5])> = blocks
+                .iter()
+                .filter_map(|&b| {
+                    let colors = state.iter().find_map(|c| match &c.kind {
+                        Kind::Strip { colors, .. } if c.id == format!("slot{b}") => Some(colors),
+                        _ => None,
+                    })?;
+                    let leds = std::array::from_fn(|i| {
+                        let color = colors.get(i).copied().flatten();
+                        if color.is_none() {
+                            let [r, g, b_, _] = led_regs(b, i as u8).unwrap();
+                            unknown_leds.extend([r, g, b_]);
+                        }
+                        Led {
+                            color: color.unwrap_or_default(),
+                            brightness,
+                        }
+                    });
+                    Some((b, leds))
+                })
+                .collect();
+            let w = encode_independent(Independent::Static, &leds);
+            return Some(without(&w, |r| unknown(r) || unknown_leds.contains(&r)));
+        }
+        _ => Effect::Off,
+    };
+    Some(without(&encode(effect), unknown))
+}
+
+/// The state after one change, and the writes that put it on the DIMMs.
+fn update(
+    state: &[Control],
+    blocks: &[u8],
+    control: &str,
+    value: &Value,
+) -> io::Result<(Vec<Control>, Option<Vec<Write>>)> {
+    if matches!(value, Value::LedCount(_)) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "each DIMM has exactly 5 LEDs",
+        ));
+    }
+    let mut next = state.to_vec();
+    apply(&mut next, control, value)?;
+    if control == "reset" {
+        apply(&mut next, "mode", &Value::Index(RAINBOW))?;
+        forget_timers(&mut next);
+        apply(
+            &mut next,
+            "timer",
+            &Value::Number(Effect::RAINBOW_TIMER.0 as f32),
+        )?;
+        apply(
+            &mut next,
+            "brightness",
+            &Value::Number(MAX_BRIGHTNESS as f32),
+        )?;
+        return Ok((next, Some(encode_factory())));
+    }
+    if index(&next, "mode") != index(state, "mode") {
+        forget_timers(&mut next);
+    }
+    fill_defaults(&mut next);
+    let writes = plan(&next, blocks);
+    Ok((next, writes))
+}
+
+impl Device for HyperxDram {
+    fn id(&self) -> String {
+        format!("hyperx_dram:{}", self.adapter.name)
+    }
+    fn name(&self) -> String {
+        "HyperX / Kingston FURY DDR4 RGB".into()
+    }
+    fn kind(&self) -> DeviceKind {
+        DeviceKind::Ram
+    }
+
+    /// The state the app last wrote: the controller can't be read back (dossier §8).
+    fn controls(&mut self) -> io::Result<Vec<Control>> {
+        self.open()?;
+        let mode = index(&self.state, "mode");
+        Ok(self
+            .state
+            .iter()
+            .filter(|c| match (mode, &*c.id) {
+                (_, "mode" | "reset") => true,
+                (Some(PER_LED), id) if id.starts_with("slot") => true,
+                (Some(m), id) => params(m).contains(&id),
+                (None, _) => false,
+            })
+            .cloned()
+            .collect())
+    }
+
+    fn set(&mut self, control: &str, value: &Value) -> io::Result<()> {
+        let (next, writes) = update(&self.state, &self.blocks, control, value)?;
+        if let Some(writes) = writes {
+            check(&writes)?;
+            let verified = self.verified;
+            let bus = self.open()?;
+            if !verified && !echoes(bus)? {
+                return Err(io::Error::other(
+                    "no HyperX controller echo at 0x27, refusing to write",
+                ));
+            }
+            self.verified = true;
+            send(self.bus.as_ref().unwrap(), &writes)?;
+        }
+        self.state = next;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const START: Write = (0xE1, 0x01);
+    const END: [Write; 2] = [(0xE1, 0x02), (0xE1, 0x03)];
+    const RED: Rgb = [0xFF, 0x00, 0x10];
+
+    fn framed(p: &[Write]) -> Vec<Write> {
+        [&[START][..], p, &END].concat()
+    }
+
+    /// The mode frame, then the colour frame.
+    fn two(mode: &[Write], colour: &[Write]) -> Vec<Write> {
+        [framed(mode), framed(colour)].concat()
+    }
+
+    #[test]
+    fn writable_is_exactly_the_documented_registers() {
+        let mut expected = vec![];
+        for b in 0..4u8 {
+            expected.extend((0..15).map(|i| 0x11 + 0x30 * b + i));
+            expected.extend((0..5).map(|n| 0x21 + 0x30 * b + 3 * n));
+        }
+        expected.extend(
+            (0xD1..=0xDD)
+                .chain([0xE1, 0xE3, 0xE4, 0xE5])
+                .chain(0xEA..=0xEE),
+        );
+        for reg in 0..=u8::MAX {
+            assert_eq!(writable(reg), expected.contains(&reg), "{reg:#04x}");
+        }
+        for reg in [
+            0x00, 0x10, 0x20, 0x22, 0x23, 0x2E, 0x30, 0x50, 0x80, 0xB0, 0xE2, 0xFF,
+        ] {
+            assert!(!writable(reg), "{reg:#04x}");
+        }
+    }
+
+    #[test]
+    fn led_registers() {
+        assert_eq!(led_regs(0, 0), Some([0x11, 0x12, 0x13, 0x21]));
+        assert_eq!(led_regs(0, 4), Some([0x1D, 0x1E, 0x1F, 0x2D]));
+        assert_eq!(led_regs(1, 0), Some([0x41, 0x42, 0x43, 0x51]));
+        assert_eq!(led_regs(2, 2), Some([0x77, 0x78, 0x79, 0x87]));
+        assert_eq!(led_regs(3, 4), Some([0xAD, 0xAE, 0xAF, 0xBD]));
+        assert_eq!(led_regs(4, 0), None);
+        assert_eq!(led_regs(0, 5), None);
+    }
+
+    #[test]
+    fn off_is_one_frame() {
+        assert_eq!(encode(Effect::Off), framed(&[(0xE3, 0x01)]));
+    }
+
+    #[test]
+    fn static_clamps_brightness() {
+        let e = Effect::Static {
+            color: RED,
+            brightness: 200,
+        };
+        let colour = [(0xEC, 0xFF), (0xED, 0x00), (0xEE, 0x10), (0xDD, 0x64)];
+        assert_eq!(encode(e), two(&[(0xE4, 0x09)], &colour));
+    }
+
+    #[test]
+    fn bounce_and_comet() {
+        let c = [(0xEC, 0xFF), (0xED, 0x00), (0xEE, 0x10), (0xDD, 0x32)];
+        let e = Effect::Bounce {
+            color: RED,
+            brightness: 50,
+            timer: 0x07D0,
+        };
+        assert_eq!(
+            encode(e),
+            two(&[(0xE4, 0x02), (0xD1, 0x07), (0xD2, 0xD0)], &c)
+        );
+        let e = Effect::Comet {
+            color: RED,
+            brightness: 50,
+            timer: 0x0064,
+        };
+        assert_eq!(
+            encode(e),
+            two(&[(0xE4, 0x08), (0xD1, 0x00), (0xD2, 0x64)], &c)
+        );
+    }
+
+    #[test]
+    fn breathing() {
+        let e = Effect::Breathing {
+            color: [1, 2, 3],
+            brightness: 100,
+            fade_in: 0x07D0,
+            fade_out: 0x01F4,
+            off: 0,
+        };
+        let mode = [
+            (0xE4, 0x03),
+            (0xD7, 0x07),
+            (0xD8, 0xD0),
+            (0xD9, 0x01),
+            (0xDA, 0xF4),
+            (0xDB, 0x00),
+            (0xDC, 0x00),
+        ];
+        assert_eq!(
+            encode(e),
+            two(&mode, &[(0xEC, 1), (0xED, 2), (0xEE, 3), (0xDD, 0x64)])
+        );
+    }
+
+    #[test]
+    fn blink_and_heartbeat() {
+        let c = [(0xEC, 1), (0xED, 2), (0xEE, 3), (0xDD, 0x0A)];
+        let e = Effect::Blink {
+            color: [1, 2, 3],
+            brightness: 10,
+            on: 0x07D0,
+            off: 0x01F4,
+        };
+        assert_eq!(
+            encode(e),
+            two(
+                &[
+                    (0xE4, 0x06),
+                    (0xDB, 0x01),
+                    (0xDC, 0xF4),
+                    (0xD3, 0x07),
+                    (0xD4, 0xD0)
+                ],
+                &c
+            )
+        );
+        let e = Effect::Heartbeat {
+            color: [1, 2, 3],
+            brightness: 10,
+            on: 0x0102,
+            off: 0x0304,
+            delay: 0x03E8,
+        };
+        let mode = [
+            (0xE4, 0x07),
+            (0xDB, 0x03),
+            (0xDC, 0x04),
+            (0xD3, 0x01),
+            (0xD4, 0x02),
+            (0xEA, 0x03),
+            (0xEB, 0xE8),
+        ];
+        assert_eq!(encode(e), two(&mode, &c));
+    }
+
+    #[test]
+    fn cycle_and_rainbow() {
+        let e = Effect::Cycle {
+            brightness: 100,
+            on: 0x05DC,
+            change: 0x00FA,
+        };
+        let mode = [
+            (0xE3, 0x04),
+            (0xD3, 0x05),
+            (0xD4, 0xDC),
+            (0xD5, 0x00),
+            (0xD6, 0xFA),
+        ];
+        assert_eq!(encode(e), two(&mode, &[(0xDD, 0x64)]));
+        let e = Effect::Rainbow {
+            brightness: 0,
+            timer: 0x07D0,
+        };
+        assert_eq!(
+            encode(e),
+            two(&[(0xE3, 0x05), (0xD1, 0x07), (0xD2, 0xD0)], &[(0xDD, 0x00)])
+        );
+    }
+
+    #[test]
+    fn factory_reset_is_rainbow_then_full_brightness() {
+        let rainbow = [(0xE3, 0x05), (0xD1, 0x07), (0xD2, 0xD0)];
+        assert_eq!(encode_factory(), two(&rainbow, &[(0xDD, 0x64)]));
+    }
+
+    #[test]
+    fn independent_writes_each_led_of_each_block() {
+        let led = |v| Led {
+            color: [v, v + 1, v + 2],
+            brightness: 101,
+        };
+        let leds = [led(0), led(10), led(20), led(30), led(40)];
+        let w = encode_independent(Independent::Static, &[(1, leds), (3, leds), (7, leds)]);
+        let mut p = vec![];
+        for base in [0x41u8, 0xA1] {
+            for n in 0..5u8 {
+                let v = 10 * n;
+                let r = base + 3 * n;
+                p.extend([
+                    (r, v),
+                    (r + 1, v + 1),
+                    (r + 2, v + 2),
+                    (base + 0x10 + 3 * n, 0x64),
+                ]);
+            }
+        }
+        assert_eq!(w, two(&[(0xE5, 0x21)], &p)); // block 7 is skipped, brightness clamped to 100
+        assert_eq!(
+            encode_independent(Independent::Heartbeat, &[])[1],
+            (0xE5, 0x26)
+        );
+    }
+
+    #[test]
+    fn every_encoding_stays_on_the_allowlist() {
+        let c = [9, 9, 9];
+        let all = [
+            Effect::Off,
+            Effect::Static {
+                color: c,
+                brightness: 1,
+            },
+            Effect::Bounce {
+                color: c,
+                brightness: 1,
+                timer: 1,
+            },
+            Effect::Breathing {
+                color: c,
+                brightness: 1,
+                fade_in: 1,
+                fade_out: 1,
+                off: 1,
+            },
+            Effect::Blink {
+                color: c,
+                brightness: 1,
+                on: 1,
+                off: 1,
+            },
+            Effect::Heartbeat {
+                color: c,
+                brightness: 1,
+                on: 1,
+                off: 1,
+                delay: 1,
+            },
+            Effect::Comet {
+                color: c,
+                brightness: 1,
+                timer: 1,
+            },
+            Effect::Cycle {
+                brightness: 1,
+                on: 1,
+                change: 1,
+            },
+            Effect::Rainbow {
+                brightness: 1,
+                timer: 1,
+            },
+        ];
+        let leds = [Led {
+            color: c,
+            brightness: 1,
+        }; 5];
+        let blocks: Vec<_> = (0..4).map(|b| (b, leds)).collect();
+        for w in all.into_iter().map(encode).chain([
+            encode_independent(Independent::ChaseLeft, &blocks),
+            encode_factory(),
+        ]) {
+            assert!(w.iter().all(|&(r, _)| writable(r)), "{w:x?}");
+            assert_eq!(w[0], START);
+            assert_eq!(w[w.len() - 2..], END);
+        }
+    }
+
+    fn state() -> Vec<Control> {
+        let adapter = Adapter {
+            dev: "/dev/null".into(),
+            name: "test".into(),
+            pci: None,
+        };
+        HyperxDram::new(adapter, &[1, 3]).state
+    }
+
+    /// Applies `changes` in order like `set` does, returning the last change's writes.
+    fn after(state: &mut Vec<Control>, changes: &[(&str, Value)]) -> Option<Vec<Write>> {
+        let mut last = None;
+        for (id, v) in changes {
+            let (next, w) = update(state, &[1, 3], id, v).unwrap();
+            *state = next;
+            last = w;
+        }
+        last
+    }
+
+    #[test]
+    fn without_drops_registers_and_empty_frames() {
+        let w = encode(Effect::Static {
+            color: RED,
+            brightness: 50,
+        });
+        assert_eq!(
+            without(&w, |r| (0xEC..=0xEE).contains(&r)),
+            two(&[(0xE4, 0x09)], &[(0xDD, 0x32)])
+        );
+        assert_eq!(
+            without(&w, |r| r >= 0xDD && r != 0xE4),
+            framed(&[(0xE4, 0x09)])
+        );
+    }
+
+    #[test]
+    fn nothing_is_written_until_a_mode_is_chosen() {
+        let mut s = state();
+        assert_eq!(after(&mut s, &[("color", Value::Color(RED))]), None);
+        assert_eq!(index(&s, "mode"), None);
+    }
+
+    #[test]
+    fn unknown_colour_and_brightness_stay_unwritten() {
+        let mut s = state();
+        // Static with nothing known: only the mode frame
+        assert_eq!(
+            after(&mut s, &[("mode", Value::Index(STATIC))]),
+            Some(framed(&[(0xE4, 0x09)]))
+        );
+        // brightness known, colour not: a DD-only second frame
+        let w = after(&mut s, &[("brightness", Value::Number(40.0))]);
+        assert_eq!(w, Some(two(&[(0xE4, 0x09)], &[(0xDD, 0x28)])));
+        let w = after(&mut s, &[("color", Value::Color(RED))]);
+        assert_eq!(
+            w,
+            Some(encode(Effect::Static {
+                color: RED,
+                brightness: 40
+            }))
+        );
+    }
+
+    #[test]
+    fn choosing_a_mode_fills_only_timers_with_documented_defaults() {
+        let mut s = state();
+        let known = [
+            ("color", Value::Color(RED)),
+            ("brightness", Value::Number(100.0)),
+        ];
+        after(&mut s, &known);
+        let w = after(&mut s, &[("mode", Value::Index(HEARTBEAT))]);
+        let e = Effect::Heartbeat {
+            color: RED,
+            brightness: 100,
+            on: 2000,
+            off: 2000,
+            delay: 1000,
+        };
+        assert_eq!(w, Some(encode(e)));
+        let w = after(&mut s, &[("mode", Value::Index(CYCLE))]);
+        assert_eq!(
+            w,
+            Some(encode(Effect::Cycle {
+                brightness: 100,
+                on: 1500,
+                change: 1500
+            }))
+        );
+    }
+
+    #[test]
+    fn timers_do_not_leak_between_modes() {
+        let mut s = state();
+        let known = [
+            ("color", Value::Color(RED)),
+            ("brightness", Value::Number(100.0)),
+        ];
+        after(&mut s, &known);
+        after(
+            &mut s,
+            &[
+                ("mode", Value::Index(HEARTBEAT)),
+                ("off_time", Value::Number(300.0)),
+            ],
+        );
+        // Blink after Heartbeat gets its own off time 0x07D0, not Heartbeat's 300
+        let w = after(&mut s, &[("mode", Value::Index(BLINK))]).unwrap();
+        assert_eq!(
+            w,
+            encode(Effect::Blink {
+                color: RED,
+                brightness: 100,
+                on: 2000,
+                off: 2000
+            })
+        );
+        assert!(w.windows(2).any(|p| p == [(0xDB, 0x07), (0xDC, 0xD0)]));
+    }
+
+    #[test]
+    fn every_mode_has_a_default_for_each_timer_it_uses() {
+        for (mode, name) in MODES.iter().enumerate() {
+            for id in params(mode)
+                .iter()
+                .filter(|id| !matches!(**id, "color" | "brightness"))
+            {
+                assert!(default_ms(mode, id).is_finite(), "{name} {id}");
+            }
+        }
+    }
+
+    #[test]
+    fn per_led_writes_only_known_leds_of_detected_blocks() {
+        let mut s = state();
+        let w = after(
+            &mut s,
+            &[
+                ("mode", Value::Index(PER_LED)),
+                ("slot1", Value::LedColor(0, RED)),
+            ],
+        );
+        let [r, g, b, _] = led_regs(1, 0).unwrap();
+        assert_eq!(
+            w,
+            Some(two(&[(0xE5, 0x21)], &[(r, 0xFF), (g, 0x00), (b, 0x10)]))
+        );
+        let w = after(&mut s, &[("brightness", Value::Number(40.0))]).unwrap();
+        let bri: Vec<Write> = [1u8, 3]
+            .iter()
+            .flat_map(|&b| (0..5).map(move |n| (led_regs(b, n).unwrap()[3], 0x28)))
+            .collect();
+        assert!(bri.iter().all(|x| w.contains(x)) && w.contains(&(r, 0xFF)));
+        assert!(!w.contains(&(led_regs(1, 1).unwrap()[0], 0))); // unknown LED colours unwritten
+    }
+
+    #[test]
+    fn plan_survives_a_short_strip() {
+        let mut s = state();
+        after(
+            &mut s,
+            &[
+                ("mode", Value::Index(PER_LED)),
+                ("slot1", Value::LedColor(0, RED)),
+            ],
+        );
+        for c in s.iter_mut() {
+            if let Kind::Strip { colors, .. } = &mut c.kind {
+                colors.truncate(2);
+            }
+        }
+        let w = plan(&s, &[1, 3]).unwrap();
+        assert!(w.contains(&(0x41, 0xFF)) && check(&w).is_ok());
+    }
+
+    #[test]
+    fn resending_the_same_mode_keeps_its_timers() {
+        let mut s = state();
+        after(
+            &mut s,
+            &[
+                ("mode", Value::Index(COMET)),
+                ("timer", Value::Number(300.0)),
+            ],
+        );
+        after(&mut s, &[("mode", Value::Index(COMET))]);
+        assert_eq!(number(&s, "timer"), 300.0);
+    }
+
+    #[test]
+    fn led_count_is_refused_on_the_fixed_strips() {
+        let mut s = state();
+        after(&mut s, &[("mode", Value::Index(PER_LED))]);
+        for n in [0, 4, 5] {
+            assert_eq!(
+                update(&s, &[1, 3], "slot1", &Value::LedCount(n))
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
+    }
+
+    #[test]
+    fn reset_writes_factory_rainbow_at_full_brightness_and_forgets_timers() {
+        let mut s = state();
+        after(
+            &mut s,
+            &[
+                ("mode", Value::Index(BLINK)),
+                ("brightness", Value::Number(0.0)),
+            ],
+        );
+        let w = after(&mut s, &[("reset", Value::Trigger)]);
+        assert_eq!(w, Some(encode_factory()));
+        assert_eq!(index(&s, "mode"), Some(RAINBOW));
+        assert_eq!(number(&s, "brightness"), 100.0);
+        assert!(number(&s, "on_time").is_nan());
+        assert_eq!(number(&s, "timer"), 2000.0);
+    }
+
+    #[test]
+    fn every_mode_plans_onto_the_allowlist() {
+        for (mode, name) in MODES.iter().enumerate() {
+            let mut s = state();
+            let changes = [
+                ("color", Value::Color(RED)),
+                ("brightness", Value::Number(1.0)),
+                ("mode", Value::Index(mode)),
+            ];
+            let w = after(&mut s, &changes).unwrap();
+            assert!(check(&w).is_ok(), "{name}");
+        }
+        assert_eq!(
+            after(&mut state(), &[("mode", Value::Index(MODES.len() - 1))]),
+            Some(encode(Effect::Off))
+        );
+    }
+
+    /// SPD bytes as read on this PC from /sys/bus/i2c/devices/21-0051/eeprom.
+    fn spd() -> Vec<u8> {
+        let mut s = vec![0; 512];
+        s[2] = 0x0C;
+        s[320..322].copy_from_slice(&[0x01, 0x98]);
+        s[329..349].copy_from_slice(b"KF3600C18D4/16GX    ");
+        s[359] = 0x01;
+        s
+    }
+
+    #[test]
+    fn brightness_registers_are_exactly_dd_and_the_per_led_ones() {
+        let mut expected = vec![0xDD];
+        for b in 0..4 {
+            for n in 0..5 {
+                expected.push(led_regs(b, n).unwrap()[3]);
+            }
+        }
+        for reg in 0..=u8::MAX {
+            assert_eq!(is_brightness(reg), expected.contains(&reg), "{reg:#04x}");
+        }
+    }
+
+    #[test]
+    fn check_refuses_the_whole_list_on_one_bad_write() {
+        assert!(check(&encode(Effect::Off)).is_ok());
+        assert!(check(&[(0xE1, 0x01), (0xE2, 0x00)]).is_err());
+        assert!(check(&[(0x21, 0x65)]).is_err());
+        assert!(check(&[(0xDD, 0x65)]).is_err());
+        assert!(check(&[(0x11, 0xFF), (0x21, 0x64)]).is_ok());
+    }
+
+    #[test]
+    fn identifies_kingston_fury_ddr4() {
+        assert_eq!(
+            identify(&spd()),
+            Some(Dimm {
+                part: "KF3600C18D4/16GX".into(),
+                fury: true
+            })
+        );
+        let mut predator = spd();
+        predator[359] = 0;
+        assert!(!identify(&predator).unwrap().fury);
+    }
+
+    #[test]
+    fn rejects_other_modules() {
+        let mut ddr5 = spd();
+        ddr5[2] = 0x12;
+        let mut other_vendor = spd();
+        other_vendor[321] = 0x2C;
+        let mut other_part = spd();
+        other_part[329..331].copy_from_slice(b"CM");
+        for s in [ddr5, other_vendor, other_part, vec![0; 100]] {
+            assert_eq!(identify(&s), None);
+        }
+    }
+}
