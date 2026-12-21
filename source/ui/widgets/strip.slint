@@ -23,7 +23,7 @@ export component StripEditor inherits VerticalLayout {
     private property <int> cursor; // the LED the keyboard cursor is on
 
     function paint(i: int) {
-        if root.enabled {
+        if root.enabled && i >= 0 && i < root.count {
             root.colors[i] = root.brush;
             root.led-edited(i, root.brush);
         }
@@ -34,6 +34,8 @@ export component StripEditor inherits VerticalLayout {
     // digits of "45" nor mouse-wheel steps may reach it one by one.
     changed count => {
         count-edit.text = count;
+        // keep the keyboard cursor on an LED that still exists
+        root.cursor = clamp(root.cursor, 0, max(0, root.count - 1));
     }
     // The typed value if it is a number, else the device's count.
     private property <int> pending: count-edit.text.is-float() ? count-edit.text.to-float().round() : count;
