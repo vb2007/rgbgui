@@ -32,6 +32,14 @@ pub mod func {
 pub const ZONE_LOGO: u8 = 0;
 pub const ZONE_PRIMARY: u8 = 1;
 
+/// The user's baseline on both zones: the factory colour cycle. Live tests restore this.
+/// shortcut: the factory period and intensity can't be read back (8070 ext caps bit 1); 5 s at 100%
+/// is Solaar's cycle default, so the user checks the speed by eye until a power-cycle test shows the real values.
+pub const BASELINE: Effect = Effect::Cycle {
+    period_ms: 5000,
+    intensity: 100,
+};
+
 /// A lighting effect. The device addresses effects by their zone-local index, not their ID.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Effect {
