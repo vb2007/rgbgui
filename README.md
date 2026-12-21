@@ -101,4 +101,8 @@ Each driver's research, protocol notes and live test results are in its device i
 
 ## License
 
-[MIT](LICENSE)
+RGB GUI's own code is under the MIT licence ([LICENSE](LICENSE)).
+
+Its interface uses [Slint](https://slint.dev), which is licensed separately: under GPLv3, the Slint Royalty-free Desktop, Mobile and Web Applications License 2.0, or a commercial licence. Anyone who distributes compiled binaries must meet the terms of the Slint licence they choose. For the royalty-free licence, that means showing the `AboutSlint` widget in an About screen, or the Slint badge on the download page, plus the dependencies' licence notices.
+
+No binaries are published yet.
