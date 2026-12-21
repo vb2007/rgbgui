@@ -1,0 +1,1504 @@
+//! Logitech G733 LIGHTSPEED headset (046d:0afe), HID++ 2.0 at device index 0xFF.
+//!
+//! The encoders and decoders build and parse the parameter bytes of one HID++ request or reply
+//! (the HID++ core adds the report header); the driver below turns them into controls.
+//! Layouts and evidence are in issue #10's research dossier.
+
+use crate::hidpp::{self, Hidpp};
+use crate::model::{Control, Device, DeviceKind, Kind, Rgb, Value};
+use crate::transport::hidraw;
+use std::io::{self, Read, Write};
+
+/// The HID++ features this driver uses.
+pub mod feature {
+    pub const COLOR_LED_EFFECTS: u16 = 0x8070;
+    pub const EQUALIZER: u16 = 0x8310;
+    pub const SIDETONE: u16 = 0x8300;
+    pub const ADC_MEASUREMENT: u16 = 0x1F20;
+    pub const DEVICE_FW_VERSION: u16 = 0x0003;
+}
+
+/// Function numbers per feature. Only these are ever sent to the device.
+pub mod func {
+    pub const LED_GET_INFO: u8 = 0;
+    pub const LED_GET_ZONE_INFO: u8 = 1;
+    pub const LED_GET_EFFECT_INFO: u8 = 2;
+    pub const LED_SET_ZONE_EFFECT: u8 = 3;
+    pub const LED_GET_ZONE_EFFECT: u8 = 0xE;
+    pub const EQ_GET_INFO: u8 = 0;
+    pub const EQ_GET_FREQUENCIES: u8 = 1;
+    pub const EQ_GET: u8 = 2;
+    pub const SIDETONE_GET: u8 = 0;
+    pub const SIDETONE_SET: u8 = 1;
+    pub const ADC_GET: u8 = 0;
+    pub const AUTO_OFF_GET: u8 = 1;
+    pub const AUTO_OFF_SET: u8 = 2;
+    pub const FW_GET_INFO: u8 = 1;
+}
+
+pub const ZONE_LOGO: u8 = 0;
+pub const ZONE_PRIMARY: u8 = 1;
+
+/// A lighting effect. setZoneEffect addresses it by its effect ID (live check, #38), and
+/// the app lists it by its zone-local index; the two differ only for Breathing (2 vs 0x0A).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Effect {
+    Off,
+    Static {
+        rgb: [u8; 3],
+    },
+    Breathing {
+        rgb: [u8; 3],
+        period_ms: u16,
+        intensity: u8,
+    },
+    Cycle {
+        period_ms: u16,
+        intensity: u8,
+    },
+}
+
+impl Effect {
+    /// Zone-local effect index, the same on both zones (dossier 5.1).
+    pub fn index(&self) -> u8 {
+        match self {
+            Effect::Off => 0,
+            Effect::Static { .. } => 1,
+            Effect::Breathing { .. } => 2,
+            Effect::Cycle { .. } => 3,
+        }
+    }
+
+    /// Effect ID as `getZoneEffectInfo` reports it for `index`.
+    pub fn id_of_index(index: u8) -> Option<u16> {
+        [0x0000, 0x0001, 0x000A, 0x0003]
+            .get(index as usize)
+            .copied()
+    }
+}
+
+/// `setZoneEffect` parameters: zone, effect ID, 10 effect bytes, then the persistence byte.
+/// The headset accepted Breathing as 0x0A and read 0x0A back (live, #38), as libratbag writes it;
+/// HeadsetControl's 0x02 is an index the firmware may not take.
+/// `persist` sets p12 to 1 (RAM and flash, as libratbag does); false sends 0 (as OpenRGB does).
+pub fn set_zone_effect(zone: u8, effect: &Effect, persist: bool) -> [u8; 13] {
+    let mut p = [0u8; 13];
+    p[0] = zone;
+    p[1] = Effect::id_of_index(effect.index()).unwrap_or(0) as u8;
+    let e = &mut p[2..12];
+    match *effect {
+        Effect::Off => {}
+        Effect::Static { rgb } => e[..3].copy_from_slice(&rgb),
+        Effect::Breathing {
+            rgb,
+            period_ms,
+            intensity,
+        } => {
+            e[..3].copy_from_slice(&rgb);
+            e[3..5].copy_from_slice(&period(period_ms));
+            e[6] = intensity.clamp(1, 100);
+        }
+        Effect::Cycle {
+            period_ms,
+            intensity,
+        } => {
+            e[5..7].copy_from_slice(&period(period_ms));
+            e[7] = intensity.clamp(1, 100);
+        }
+    }
+    p[12] = persist as u8;
+    p
+}
+
+/// Effect period, clamped to the 1000–20000 ms the firmware accepts.
+fn period(ms: u16) -> [u8; 2] {
+    ms.clamp(1000, 20_000).to_be_bytes()
+}
+
+/// `getInfo`: (zone count, extended capabilities). Ext bit 1 means effect settings can't be read back.
+pub fn parse_led_info(p: &[u8]) -> (u8, u16) {
+    (p[0], u16::from_be_bytes([p[3], p[4]]))
+}
+
+/// `getZoneInfo`: (zone, location, effect count). Location 1 is Primary, 2 is Logo.
+pub fn parse_zone_info(p: &[u8]) -> (u8, u16, u8) {
+    (p[0], u16::from_be_bytes([p[1], p[2]]), p[3])
+}
+
+/// `getZoneEffectInfo`: (zone, effect index, effect ID).
+pub fn parse_effect_info(p: &[u8]) -> (u8, u8, u16) {
+    (p[0], p[1], u16::from_be_bytes([p[2], p[3]]))
+}
+
+/// `getZoneEffect`: the active effect's index for `zone`, or None if the reply is for another
+/// zone or an unknown effect. Byte 1 is the effect ID (live, #38: 0x0A after a Breathing write);
+/// index 2 is accepted too, since 2 is no other effect's ID on this table.
+pub fn parse_zone_effect(zone: u8, p: &[u8]) -> Option<u8> {
+    match (p[0] == zone).then_some(p[1])? {
+        i @ 0..=3 => Some(i),
+        0x0A => Some(2),
+        _ => None,
+    }
+}
+
+/// EQ `getInfo`: (band count, min dB, max dB). Min and max 0 mean ±range.
+pub fn parse_eq_info(p: &[u8]) -> (u8, i8, i8) {
+    let range = p[1].min(127) as i8;
+    let min = if p[3] == 0 { -range } else { p[3] as i8 };
+    let max = if p[4] == 0 { range } else { p[4] as i8 };
+    (p[0], min, max)
+}
+
+/// EQ `getFrequencies(offset)`: the band frequencies in Hz this reply carries, at most 7.
+/// Counts from the requested `offset`, not the echoed byte 0, so a bad echo can't add bands.
+pub fn parse_eq_frequencies(p: &[u8], offset: u8, band_count: u8) -> Vec<u16> {
+    let left = band_count.saturating_sub(offset).min(7) as usize;
+    (0..left)
+        .map(|i| u16::from_be_bytes([p[1 + 2 * i], p[2 + 2 * i]]))
+        .collect()
+}
+
+/// EQ `get(0)` reply: the stored signed dB per band, starting at byte 0 (Solaar; confirmed by the #10 verifier).
+pub fn parse_eq(p: &[u8]) -> [i8; 10] {
+    std::array::from_fn(|i| p[i] as i8)
+}
+
+/// Sidetone level, 0–100, for both `get` replies and `set` parameters.
+pub fn set_sidetone(level: u8) -> [u8; 1] {
+    [level.min(100)]
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Battery {
+    /// Flags bit 0: the headset is on and linked. Clear means off or out of range.
+    pub on: bool,
+    pub millivolts: u16,
+    pub charging: bool,
+    /// Host-side estimate: the device reports only voltage.
+    pub percent: u8,
+}
+
+/// ADC `get`: voltage in mV (big-endian), then flags. Bit 0 means on, bit 1 charging.
+pub fn parse_battery(p: &[u8]) -> Battery {
+    let millivolts = u16::from_be_bytes([p[0], p[1]]);
+    Battery {
+        on: p[2] & 0x01 != 0,
+        millivolts,
+        charging: p[2] & 0x02 != 0,
+        percent: estimate_percent(millivolts),
+    }
+}
+
+/// Rough single-cell Li-ion discharge curve, interpolated linearly between points.
+fn estimate_percent(mv: u16) -> u8 {
+    const CURVE: [(u16, u8); 9] = [
+        (3400, 0),
+        (3500, 3),
+        (3600, 10),
+        (3700, 25),
+        (3800, 45),
+        (3900, 63),
+        (4000, 77),
+        (4100, 90),
+        (4200, 100),
+    ];
+    let i = CURVE.partition_point(|&(v, _)| v <= mv);
+    match i {
+        0 => 0,
+        9 => 100,
+        _ => {
+            let ((v0, p0), (v1, p1)) = (CURVE[i - 1], CURVE[i]);
+            (p0 as u32 + (mv - v0) as u32 * (p1 - p0) as u32 / (v1 - v0) as u32) as u8
+        }
+    }
+}
+
+/// Auto power-off in minutes; 0 means never. Same byte for `get` replies and `set` parameters.
+pub fn set_auto_off(minutes: u8) -> [u8; 1] {
+    [minutes]
+}
+
+// ---------------------------------------------------------------------------------------------
+// Driver
+// ---------------------------------------------------------------------------------------------
+
+const VID: u16 = 0x046D;
+const PID: u16 = 0x0AFE;
+/// HID++ 2.0 "not allowed": the headset is off or out of range while the dongle still answers.
+/// Some 0afe units also return it for 8070 getInfo while on, so liveness comes from 1F20 first.
+const ERR_NOT_ALLOWED: u8 = 0x05;
+
+/// Lighting values used for a field the headset can't report and the app hasn't written yet.
+const DEFAULT_RGB: Rgb = [0xFF, 0xFF, 0xFF];
+const DEFAULT_PERIOD_MS: u16 = 5000;
+const DEFAULT_INTENSITY: u8 = 100;
+const EFFECTS: [&str; 4] = ["Off", "Static", "Breathing", "Colour cycle"];
+/// (zone, control id, label). The firmware calls zone 0 "Logo" and zone 1 "Primary", but
+/// on the headset they are the bottom and top LED of each ear cup's 2-LED strip (live, #38).
+const ZONES: [(u8, &str, &str); 2] = [
+    (ZONE_LOGO, "logo", "Bottom LEDs"),
+    (ZONE_PRIMARY, "primary", "Top LEDs"),
+];
+/// Auto power-off choices in minutes; 0 is never. A value the headset reports outside this
+/// list is added to it.
+const AUTO_OFF_MINUTES: [u8; 6] = [0, 5, 10, 15, 30, 60];
+
+/// Finds the G733's HID++ node (vendor page 0xFF43) without opening it.
+pub fn probe() -> io::Result<Vec<Box<dyn Device>>> {
+    Ok(hidraw::find(VID, PID)
+        .into_iter()
+        .filter(|n| {
+            n.report_descriptor()
+                .is_ok_and(|d| d.windows(3).any(|w| w == [0x06, 0x43, 0xFF]))
+        })
+        .map(|node| {
+            let open = move || {
+                let file = hidpp::open_hidraw(&node.dev)?;
+                hidraw::verify(&file, &node)?;
+                Ok(file)
+            };
+            Box::new(G733::new(open)) as Box<dyn Device>
+        })
+        .collect())
+}
+
+/// What the app last wrote to one lighting zone: the headset reports only the effect.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Light {
+    /// The effect index last written, for when the headset can't report it.
+    effect: Option<u8>,
+    rgb: Option<Rgb>,
+    period_ms: Option<u16>,
+    intensity: Option<u8>,
+}
+
+impl Light {
+    fn effect(&self, index: u8) -> Effect {
+        let rgb = self.rgb.unwrap_or(DEFAULT_RGB);
+        let period_ms = self.period_ms.unwrap_or(DEFAULT_PERIOD_MS);
+        let intensity = self.intensity.unwrap_or(DEFAULT_INTENSITY);
+        match index {
+            1 => Effect::Static { rgb },
+            2 => Effect::Breathing {
+                rgb,
+                period_ms,
+                intensity,
+            },
+            3 => Effect::Cycle {
+                period_ms,
+                intensity,
+            },
+            _ => Effect::Off,
+        }
+    }
+
+    /// Records the values `effect` sends, so the controls show what the headset now does.
+    fn remember(&mut self, effect: &Effect) {
+        self.effect = Some(effect.index());
+        match *effect {
+            Effect::Off => {}
+            Effect::Static { rgb } => self.rgb = Some(rgb),
+            Effect::Breathing {
+                rgb,
+                period_ms,
+                intensity,
+            } => {
+                self.rgb = Some(rgb);
+                self.period_ms = Some(period_ms.clamp(1000, 20_000));
+                self.intensity = Some(intensity.clamp(1, 100));
+            }
+            Effect::Cycle {
+                period_ms,
+                intensity,
+            } => {
+                self.period_ms = Some(period_ms.clamp(1000, 20_000));
+                self.intensity = Some(intensity.clamp(1, 100));
+            }
+        }
+    }
+}
+
+/// An open connection plus what is read once, the first time the headset is on.
+struct Session<T: Read + Write> {
+    hidpp: Hidpp<T>,
+    info: Option<Info>,
+}
+
+#[derive(Clone)]
+struct Info {
+    firmware: String,
+    /// Band frequencies in Hz.
+    eq_bands: Vec<u16>,
+    eq_range: i8,
+    /// False when the effect table differs from the known one: lighting is then left alone.
+    lighting: bool,
+    /// The active effect can be read with fnE (ext caps bit 0, or unknown when getInfo fails).
+    read_effect: bool,
+}
+
+pub struct G733<T: Read + Write> {
+    open: Box<dyn FnMut() -> io::Result<T> + Send>,
+    session: Option<Session<T>>,
+    lights: [Light; 2],
+}
+
+impl<T: Read + Write> G733<T> {
+    pub fn new(open: impl FnMut() -> io::Result<T> + Send + 'static) -> Self {
+        Self {
+            open: Box::new(open),
+            session: None,
+            lights: [Light::default(); 2],
+        }
+    }
+
+    /// Runs `f` on an open session. An I/O error or timeout drops the session, so the next
+    /// call reopens the node (after an unplug the node can belong to another device).
+    fn with<R>(&mut self, f: impl FnOnce(&mut Self) -> hidpp::Result<R>) -> io::Result<R> {
+        if self.session.is_none() {
+            let io = (self.open)()?;
+            self.session = Some(Session {
+                hidpp: Hidpp::new(io, hidpp::DEVICE_INDEX_WIRED),
+                info: None,
+            });
+        }
+        let result = f(self);
+        if matches!(result, Err(hidpp::Error::Io(_) | hidpp::Error::Timeout)) {
+            self.session = None;
+            self.lights = Default::default();
+        }
+        result.map_err(to_io)
+    }
+
+    fn read_controls(&mut self) -> hidpp::Result<Vec<Control>> {
+        let s = self.session.as_mut().expect("open session");
+        let battery = match s.hidpp.call(feature::ADC_MEASUREMENT, func::ADC_GET, &[]) {
+            Ok(p) => Some(parse_battery(&p)),
+            Err(hidpp::Error::Hidpp20(ERR_NOT_ALLOWED)) => None,
+            Err(e) => return Err(e),
+        };
+        let Some(battery) = battery.filter(|b| b.on) else {
+            // a power cycle may have reset the lighting: don't show stale parameters later
+            self.lights = Default::default();
+            return Ok(vec![Control::new(
+                "status",
+                "Status",
+                Kind::Readout("Headset off or out of range".into()),
+            )]);
+        };
+        let info = s.info()?;
+        let mut out = vec![Control::new(
+            "battery",
+            "Battery",
+            Kind::Readout(format!(
+                "{}% (estimate, {} mV){}",
+                battery.percent,
+                battery.millivolts,
+                if battery.charging { ", charging" } else { "" }
+            )),
+        )];
+        if info.lighting {
+            for (i, &(zone, id, label)) in ZONES.iter().enumerate() {
+                let effect = zone_effect(&mut s.hidpp, &info, zone)?.or(self.lights[i].effect);
+                out.extend(light_controls(id, label, effect, &self.lights[i]));
+            }
+        }
+        let sidetone = s.hidpp.call(feature::SIDETONE, func::SIDETONE_GET, &[])?[0];
+        out.push(
+            slider(
+                "sidetone",
+                "Sidetone",
+                sidetone as f32,
+                0.0,
+                100.0,
+                1.0,
+                "%",
+            )
+            .group("Audio"),
+        );
+        // shortcut: read-only; fw U2 00.06 rejects every known setEQ layout (dossier §9),
+        // enable writes once a G HUB capture shows the v1 format.
+        let gains = parse_eq(&s.hidpp.call(feature::EQUALIZER, func::EQ_GET, &[0x00])?);
+        let range = info.eq_range as f32;
+        for (b, hz) in info.eq_bands.iter().enumerate() {
+            let label = if *hz >= 1000 {
+                format!("{} kHz", hz / 1000)
+            } else {
+                format!("{hz} Hz")
+            };
+            let mut band = slider(
+                &format!("eq.{b}"),
+                &label,
+                gains[b] as f32,
+                -range,
+                range,
+                1.0,
+                "dB",
+            )
+            .group("Equalizer");
+            band.enabled = false;
+            out.push(band);
+        }
+        let minutes = s
+            .hidpp
+            .call(feature::ADC_MEASUREMENT, func::AUTO_OFF_GET, &[])?[0];
+        let choices = auto_off_choices(minutes);
+        out.push(
+            Control::new(
+                "auto_off",
+                "Auto power-off",
+                Kind::Choice {
+                    options: choices.iter().map(|&m| auto_off_label(m)).collect(),
+                    index: choices.iter().position(|&m| m == minutes),
+                },
+            )
+            .group("Power"),
+        );
+        out.push(Control::new(
+            "firmware",
+            "Firmware",
+            Kind::Readout(info.firmware),
+        ));
+        Ok(out)
+    }
+
+    fn write(&mut self, control: &str, value: &Value) -> hidpp::Result<()> {
+        let s = self.session.as_mut().expect("open session");
+        let info = s.info()?;
+        if let Some((zone, field)) = control
+            .split_once('.')
+            .and_then(|(z, f)| ZONES.iter().position(|&(_, id, _)| id == z).map(|i| (i, f)))
+        {
+            if !info.lighting {
+                return Err(hidpp::Error::BadParams);
+            }
+            // Changes go into a copy, kept only once the headset accepted them.
+            let mut next = self.lights[zone];
+            let index = match (field, value) {
+                ("effect", Value::Index(i)) if *i < EFFECTS.len() => *i as u8,
+                (_, _) => {
+                    match (field, value) {
+                        ("color", Value::Color(c)) => next.rgb = Some(*c),
+                        ("period", Value::Number(v)) => {
+                            next.period_ms = Some((v * 1000.0).round() as u16)
+                        }
+                        ("intensity", Value::Number(v)) => next.intensity = Some(v.round() as u8),
+                        _ => return Err(hidpp::Error::BadParams),
+                    }
+                    // a parameter needs the active effect; refuse rather than guess one
+                    zone_effect(&mut s.hidpp, &info, ZONES[zone].0)?
+                        .or(next.effect)
+                        .ok_or(hidpp::Error::BadParams)?
+                }
+            };
+            let effect = next.effect(index);
+            // shortcut: always RAM-intent (p12 = 0); persistence is unverified (dossier Q1), add a
+            // "save to headset" action once the power-cycle test shows what p12 does.
+            s.hidpp.call(
+                feature::COLOR_LED_EFFECTS,
+                func::LED_SET_ZONE_EFFECT,
+                &set_zone_effect(ZONES[zone].0, &effect, false),
+            )?;
+            next.remember(&effect);
+            self.lights[zone] = next;
+            return Ok(());
+        }
+        match (control, value) {
+            ("sidetone", Value::Number(v)) => {
+                s.hidpp.call(
+                    feature::SIDETONE,
+                    func::SIDETONE_SET,
+                    &set_sidetone(v.round() as u8),
+                )?;
+            }
+            ("auto_off", Value::Index(i)) => {
+                let current = s
+                    .hidpp
+                    .call(feature::ADC_MEASUREMENT, func::AUTO_OFF_GET, &[])?[0];
+                let minutes = *auto_off_choices(current)
+                    .get(*i)
+                    .ok_or(hidpp::Error::BadParams)?;
+                s.hidpp.call(
+                    feature::ADC_MEASUREMENT,
+                    func::AUTO_OFF_SET,
+                    &set_auto_off(minutes),
+                )?;
+            }
+            _ => return Err(hidpp::Error::BadParams),
+        }
+        Ok(())
+    }
+}
+
+impl<T: Read + Write> Session<T> {
+    /// What doesn't change while the node stays open: firmware, EQ bands, effect table.
+    /// Read on first use, since a headset that is off answers these with an error.
+    fn info(&mut self) -> hidpp::Result<Info> {
+        if let Some(info) = &self.info {
+            return Ok(info.clone());
+        }
+        let hidpp = &mut self.hidpp;
+        let fw = hidpp.call(feature::DEVICE_FW_VERSION, func::FW_GET_INFO, &[0])?;
+        let firmware = format!(
+            "{}{:02x}.{:02x}",
+            String::from_utf8_lossy(&fw[1..4]),
+            fw[4],
+            fw[5]
+        );
+        let (count, _min, max) =
+            parse_eq_info(&hidpp.call(feature::EQUALIZER, func::EQ_GET_INFO, &[])?);
+        let count = count.min(10);
+        let mut eq_bands = Vec::new();
+        while eq_bands.len() < count as usize {
+            let p = hidpp.call(
+                feature::EQUALIZER,
+                func::EQ_GET_FREQUENCIES,
+                &[eq_bands.len() as u8],
+            )?;
+            let got = parse_eq_frequencies(&p, eq_bands.len() as u8, count);
+            if got.is_empty() {
+                return Err(hidpp::Error::BadParams);
+            }
+            eq_bands.extend(got);
+        }
+        let table = Self::known_effect_table(hidpp)?;
+        let info = Info {
+            firmware,
+            eq_bands,
+            eq_range: max,
+            lighting: table.is_some(),
+            read_effect: table.unwrap_or(false),
+        };
+        self.info = Some(info.clone());
+        Ok(info)
+    }
+
+    /// `Some(read_effect)` when both zones carry exactly the effect table the encoders assume,
+    /// `None` otherwise. getInfo fails with 0x05 on some 0afe units (libratbag #1823): then
+    /// assume 2 zones and try fnE anyway, as libratbag does.
+    fn known_effect_table(hidpp: &mut Hidpp<T>) -> hidpp::Result<Option<bool>> {
+        let read_effect = match hidpp.call(feature::COLOR_LED_EFFECTS, func::LED_GET_INFO, &[]) {
+            Ok(p) if parse_led_info(&p).0 != 2 => return Ok(None),
+            Ok(p) => parse_led_info(&p).1 & 0x01 != 0,
+            Err(hidpp::Error::Hidpp20(ERR_NOT_ALLOWED)) => true,
+            Err(hidpp::Error::FeatureMissing(_)) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        for (zone, _, _) in ZONES {
+            let (_, _, count) = parse_zone_info(&hidpp.call(
+                feature::COLOR_LED_EFFECTS,
+                func::LED_GET_ZONE_INFO,
+                &[zone, 0xFF, 0],
+            )?);
+            if count != 4 {
+                return Ok(None);
+            }
+            for e in 0..4 {
+                let p = hidpp.call(
+                    feature::COLOR_LED_EFFECTS,
+                    func::LED_GET_EFFECT_INFO,
+                    &[zone, e, 0],
+                )?;
+                if parse_effect_info(&p) != (zone, e, Effect::id_of_index(e).unwrap_or(u16::MAX)) {
+                    return Ok(None);
+                }
+            }
+        }
+        Ok(Some(read_effect))
+    }
+}
+
+impl<T: Read + Write + Send> Device for G733<T> {
+    fn id(&self) -> String {
+        "g733:046d:0afe".into()
+    }
+    fn name(&self) -> String {
+        "Logitech G733".into()
+    }
+    fn kind(&self) -> DeviceKind {
+        DeviceKind::Headset
+    }
+    fn controls(&mut self) -> io::Result<Vec<Control>> {
+        self.with(Self::read_controls)
+    }
+    fn set(&mut self, control: &str, value: &Value) -> io::Result<()> {
+        self.with(|d| d.write(control, value))
+    }
+}
+
+/// Effect choice plus the parameters the effect uses, for one zone.
+fn light_controls(id: &str, label: &str, effect: Option<u8>, light: &Light) -> Vec<Control> {
+    let group = format!("Lighting: {label}");
+    let mut out = vec![
+        Control::new(
+            &format!("{id}.effect"),
+            "Effect",
+            Kind::Choice {
+                options: EFFECTS.iter().map(|s| s.to_string()).collect(),
+                index: effect.map(usize::from),
+            },
+        )
+        .group(&group),
+    ];
+    let unknown = |v: Option<f32>| v.unwrap_or(f32::NAN);
+    if matches!(effect, Some(1 | 2)) {
+        out.push(
+            Control::new(&format!("{id}.color"), "Colour", Kind::Color(light.rgb)).group(&group),
+        );
+    }
+    if matches!(effect, Some(2 | 3)) {
+        let period = unknown(light.period_ms.map(|ms| ms as f32 / 1000.0));
+        out.push(
+            slider(
+                &format!("{id}.period"),
+                "Period",
+                period,
+                1.0,
+                20.0,
+                0.5,
+                "s",
+            )
+            .group(&group),
+        );
+        let intensity = unknown(light.intensity.map(f32::from));
+        out.push(
+            slider(
+                &format!("{id}.intensity"),
+                "Brightness",
+                intensity,
+                1.0,
+                100.0,
+                1.0,
+                "%",
+            )
+            .group(&group),
+        );
+    }
+    out
+}
+
+/// The active effect index of `zone`, or None when the headset can't or won't report it.
+/// A HID++ error here means unknown, not failure; I/O errors and timeouts still propagate.
+fn zone_effect<T: Read + Write>(
+    hidpp: &mut Hidpp<T>,
+    info: &Info,
+    zone: u8,
+) -> hidpp::Result<Option<u8>> {
+    if !info.read_effect {
+        return Ok(None);
+    }
+    match hidpp.call(
+        feature::COLOR_LED_EFFECTS,
+        func::LED_GET_ZONE_EFFECT,
+        &[zone],
+    ) {
+        Ok(p) => Ok(parse_zone_effect(zone, &p)),
+        Err(hidpp::Error::Hidpp20(_)) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn slider(id: &str, label: &str, value: f32, min: f32, max: f32, step: f32, unit: &str) -> Control {
+    let kind = Kind::Slider {
+        value,
+        min,
+        max,
+        step,
+        unit: unit.into(),
+    };
+    Control::new(id, label, kind)
+}
+
+fn auto_off_choices(current: u8) -> Vec<u8> {
+    let mut v = AUTO_OFF_MINUTES.to_vec();
+    if !v.contains(&current) {
+        v.push(current);
+        v.sort_unstable();
+    }
+    v
+}
+
+fn auto_off_label(minutes: u8) -> String {
+    if minutes == 0 {
+        "Never (drains the battery)".into()
+    } else {
+        format!("{minutes} min")
+    }
+}
+
+fn to_io(e: hidpp::Error) -> io::Error {
+    match e {
+        hidpp::Error::Io(e) => e,
+        hidpp::Error::Timeout => io::Error::new(io::ErrorKind::TimedOut, "G733 did not answer"),
+        hidpp::Error::Hidpp20(ERR_NOT_ALLOWED) => {
+            io::Error::other("the headset is off or out of range")
+        }
+        hidpp::Error::BadParams => {
+            io::Error::new(io::ErrorKind::InvalidInput, "invalid G733 control value")
+        }
+        e => io::Error::other(e.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Pads a reply's parameter bytes to the 16 the HID++ core returns.
+    fn reply(bytes: &[u8]) -> [u8; 16] {
+        let mut p = [0u8; 16];
+        p[..bytes.len()].copy_from_slice(bytes);
+        p
+    }
+
+    #[test]
+    fn breathing_matches_reference_packet() {
+        // HeadsetControl's `11 ff 04 3c 01 02 00 b6 ff 0f a0 00 64 00 ...` (zone 1, breathing,
+        // 4 s, 100%), but with the effect ID 0x0A the headset accepted live (#38) for its 0x02.
+        let e = Effect::Breathing {
+            rgb: [0x00, 0xB6, 0xFF],
+            period_ms: 4000,
+            intensity: 100,
+        };
+        assert_eq!(
+            set_zone_effect(ZONE_PRIMARY, &e, false),
+            [
+                0x01, 0x0A, 0x00, 0xB6, 0xFF, 0x0F, 0xA0, 0x00, 0x64, 0x00, 0x00, 0x00, 0x00
+            ]
+        );
+    }
+
+    #[test]
+    fn effect_encoders() {
+        assert_eq!(set_zone_effect(ZONE_LOGO, &Effect::Off, false), [0; 13]);
+        assert_eq!(
+            set_zone_effect(
+                ZONE_LOGO,
+                &Effect::Static {
+                    rgb: [0xFF, 0x10, 0x20]
+                },
+                true
+            ),
+            [0x00, 0x01, 0xFF, 0x10, 0x20, 0, 0, 0, 0, 0, 0, 0, 0x01]
+        );
+        assert_eq!(
+            set_zone_effect(
+                ZONE_PRIMARY,
+                &Effect::Cycle {
+                    period_ms: 10_000,
+                    intensity: 150
+                },
+                false
+            ),
+            [0x01, 0x03, 0, 0, 0, 0, 0, 0x27, 0x10, 0x64, 0, 0, 0]
+        );
+    }
+
+    #[test]
+    fn effect_values_are_clamped() {
+        // Period outside 1000–20000 ms, and intensity 0 (which the firmware reads as 100%).
+        let slow = Effect::Cycle {
+            period_ms: 60_000,
+            intensity: 0,
+        };
+        assert_eq!(
+            set_zone_effect(ZONE_LOGO, &slow, false)[7..10],
+            [0x4E, 0x20, 0x01]
+        );
+        let fast = Effect::Breathing {
+            rgb: [1, 2, 3],
+            period_ms: 10,
+            intensity: 0,
+        };
+        assert_eq!(
+            set_zone_effect(ZONE_LOGO, &fast, false)[5..9],
+            [0x03, 0xE8, 0x00, 0x01]
+        );
+    }
+
+    #[test]
+    fn effect_indices_match_device_table() {
+        // getZoneEffectInfo replies read from the headset (fw U2 00.06), zone 0.
+        let live = [
+            reply(&[0x00, 0x00, 0x00, 0x00]),
+            reply(&[0x00, 0x01, 0x00, 0x01]),
+            reply(&[0x00, 0x02, 0x00, 0x0A, 0xC1, 0x15, 0x00, 0x04]),
+            reply(&[0x00, 0x03, 0x00, 0x03, 0xC0, 0x05, 0x00, 0x06]),
+        ];
+        for (i, r) in live.iter().enumerate() {
+            let (zone, index, id) = parse_effect_info(r);
+            assert_eq!((zone, index as usize), (0, i));
+            assert_eq!(Effect::id_of_index(index), Some(id));
+        }
+        assert_eq!(Effect::id_of_index(4), None);
+    }
+
+    #[test]
+    fn led_info_and_zones() {
+        assert_eq!(
+            parse_led_info(&reply(&[0x02, 0x00, 0x01, 0x00, 0x03])),
+            (2, 0x0003)
+        );
+        assert_eq!(
+            parse_zone_info(&reply(&[0x00, 0x00, 0x02, 0x04])),
+            (0, 2, 4)
+        );
+        assert_eq!(
+            parse_zone_info(&reply(&[0x01, 0x00, 0x01, 0x04])),
+            (1, 1, 4)
+        );
+        assert_eq!(parse_zone_effect(0, &reply(&[0x00, 0x03])), Some(3));
+        assert_eq!(parse_zone_effect(1, &reply(&[0x00, 0x03])), None);
+        assert_eq!(parse_zone_effect(1, &reply(&[0x01, 0x0A])), Some(2));
+        assert_eq!(parse_zone_effect(1, &reply(&[0x01, 0x04])), None);
+    }
+
+    #[test]
+    fn equalizer() {
+        assert_eq!(
+            parse_eq_info(&reply(&[0x0A, 0x0C, 0x01, 0x00, 0x00])),
+            (10, -12, 12)
+        );
+        // a range byte past i8::MAX clamps instead of overflowing on negation
+        for range in [0x80, 0xFF] {
+            assert_eq!(
+                parse_eq_info(&reply(&[0x0A, range, 0x01, 0x00, 0x00])),
+                (10, -127, 127)
+            );
+        }
+        let f0 = reply(&[
+            0x00, 0x00, 0x20, 0x00, 0x40, 0x00, 0x7D, 0x00, 0xFA, 0x01, 0xF4, 0x03, 0xE8, 0x07,
+            0xD0,
+        ]);
+        assert_eq!(
+            parse_eq_frequencies(&f0, 0, 10),
+            [32, 64, 125, 250, 500, 1000, 2000]
+        );
+        let f7 = reply(&[0x07, 0x0F, 0xA0, 0x1F, 0x40, 0x3E, 0x80]);
+        assert_eq!(parse_eq_frequencies(&f7, 7, 10), [4000, 8000, 16000]);
+        // a reply that echoes offset 0 for offset 7 still yields only the 3 bands left
+        assert_eq!(parse_eq_frequencies(&f0, 7, 10).len(), 3);
+        assert_eq!(parse_eq(&reply(&[])), [0; 10]);
+        assert_eq!(
+            parse_eq(&reply(&[0xF4, 0x0C, 0x03])),
+            [-12, 12, 3, 0, 0, 0, 0, 0, 0, 0]
+        );
+    }
+
+    #[test]
+    fn sidetone_and_auto_off() {
+        assert_eq!(set_sidetone(42), [42]);
+        assert_eq!(set_sidetone(200), [100]);
+        assert_eq!(set_auto_off(30), [0x1E]);
+    }
+
+    #[test]
+    fn battery() {
+        // Read from the headset: 3769 mV, discharging.
+        let b = parse_battery(&reply(&[0x0E, 0xB9, 0x01]));
+        assert_eq!(
+            b,
+            Battery {
+                on: true,
+                millivolts: 3769,
+                charging: false,
+                percent: 38
+            }
+        );
+        assert!(parse_battery(&reply(&[0x10, 0x04, 0x03])).charging);
+        assert_eq!(estimate_percent(3000), 0);
+        assert_eq!(estimate_percent(3400), 0);
+        assert_eq!(estimate_percent(4200), 100);
+        assert_eq!(estimate_percent(4300), 100);
+    }
+}
+
+#[cfg(test)]
+mod driver_tests {
+    use super::*;
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex};
+
+    /// A simulated G733 answering HID++ requests from the replies read off the real headset.
+    #[derive(Default)]
+    struct Sim {
+        off: bool,
+        info_fails: bool,
+        effects: [u8; 2],
+        sidetone: u8,
+        eq: [i8; 10],
+        auto_off: u8,
+        /// Error code for every 8070 getZoneEffect (fnE) call.
+        fne_error: Option<u8>,
+        /// Error code for every 8070 setZoneEffect (fn3) call.
+        set_effect_error: Option<u8>,
+        /// getFrequencies echoes offset 0 whatever was asked.
+        bad_eq_echo: bool,
+        /// 8070 getInfo extended capabilities (the real headset: 0x0003).
+        ext_caps: u16,
+        /// Every write to the node fails with an I/O error, like an unplugged dongle.
+        io_error: bool,
+        /// Every request received: (feature index, function, params).
+        log: Vec<(u8, u8, Vec<u8>)>,
+    }
+
+    /// Feature indices as the real headset reports them.
+    const TABLE: [u16; 9] = [
+        0x0000, 0x0001, 0x0003, 0x0005, 0x8070, 0x8010, 0x8310, 0x8300, 0x1F20,
+    ];
+
+    impl Sim {
+        fn answer(&mut self, idx: u8, func: u8, p: &[u8]) -> Result<Vec<u8>, u8> {
+            self.log.push((idx, func, p.to_vec()));
+            let feature = TABLE[idx as usize];
+            Ok(match (feature, func) {
+                (0x0000, 0) => {
+                    let id = u16::from_be_bytes([p[0], p[1]]);
+                    vec![TABLE.iter().position(|&f| f == id).unwrap_or(0) as u8]
+                }
+                (0x1F20, 0) if self.off => return Err(0x05),
+                (0x1F20, 0) => vec![0x0E, 0xB9, 0x01],
+                (0x1F20, 1) => vec![self.auto_off],
+                (0x1F20, 2) => {
+                    self.auto_off = p[0];
+                    vec![]
+                }
+                _ if self.off => return Err(0x05),
+                (0x0003, 1) => vec![
+                    0x00, b'U', b'2', b' ', 0x00, 0x06, 0x00, 0x00, 0x01, 0x0A, 0xFE,
+                ],
+                (0x8070, 0) if self.info_fails => return Err(0x05),
+                (0x8070, 0) => [&[0x02, 0x00, 0x01][..], &self.ext_caps.to_be_bytes()].concat(),
+                (0x8070, 1) => vec![p[0], 0x00, 2 - p[0], 0x04],
+                (0x8070, 2) => {
+                    let id = Effect::id_of_index(p[1]).unwrap().to_be_bytes();
+                    vec![p[0], p[1], id[0], id[1]]
+                }
+                (0x8070, 3) if self.set_effect_error.is_some() => {
+                    return Err(self.set_effect_error.unwrap());
+                }
+                (0x8070, 0xE) if self.fne_error.is_some() => return Err(self.fne_error.unwrap()),
+                (0x8070, 3) => {
+                    self.effects[p[0] as usize] = p[1];
+                    vec![]
+                }
+                (0x8070, 0xE) => vec![p[0], self.effects[p[0] as usize]],
+                (0x8310, 0) => vec![0x0A, 0x0C, 0x01, 0x00, 0x00],
+                (0x8310, 1) if p[0] == 0 || self.bad_eq_echo => vec![
+                    0x00, 0x00, 0x20, 0x00, 0x40, 0x00, 0x7D, 0x00, 0xFA, 0x01, 0xF4, 0x03, 0xE8,
+                    0x07, 0xD0,
+                ],
+                (0x8310, 1) => vec![0x07, 0x0F, 0xA0, 0x1F, 0x40, 0x3E, 0x80],
+                (0x8310, 2) => self.eq.map(|g| g as u8).to_vec(),
+                (0x8300, 0) => vec![self.sidetone],
+                (0x8300, 1) => {
+                    self.sidetone = p[0];
+                    vec![]
+                }
+                _ => return Err(0x07),
+            })
+        }
+
+        /// Requests that set something: (feature index, function, params).
+        /// Every request that isn't a known getter, so an unexpected write shows up too.
+        fn writes(&self) -> Vec<(u8, u8, Vec<u8>)> {
+            let get = |f: u16, func: u8| match f {
+                0x0000 | 0x0003 => true,
+                0x8070 => matches!(func, 0 | 1 | 2 | 0xE),
+                0x8310 => func <= 2,
+                0x8300 | 0x1F20 => func == 0 || (f == 0x1F20 && func == 1),
+                _ => false,
+            };
+            self.log
+                .iter()
+                .filter(|(f, func, _)| !get(TABLE[*f as usize], *func))
+                .cloned()
+                .collect()
+        }
+    }
+
+    struct Link {
+        sim: Arc<Mutex<Sim>>,
+        queue: VecDeque<Vec<u8>>,
+    }
+
+    impl Write for Link {
+        fn write(&mut self, r: &[u8]) -> io::Result<usize> {
+            if self.sim.lock().unwrap().io_error {
+                return Err(io::Error::from_raw_os_error(libc::ENODEV));
+            }
+            assert_eq!(
+                (r[0], r[1], r.len()),
+                (0x11, 0xFF, 20),
+                "long reports to index 0xFF only"
+            );
+            let reply = match self.sim.lock().unwrap().answer(r[2], r[3] >> 4, &r[4..]) {
+                Ok(mut p) => {
+                    p.resize(16, 0);
+                    [&r[..4], &p].concat()
+                }
+                Err(code) => [&[0x11, 0xFF, 0xFF, r[2], r[3], code][..], &[0; 14]].concat(),
+            };
+            // a volume-wheel report and a foreign reply first, which the core must skip
+            self.queue.push_back(vec![0x02, 0x01]);
+            self.queue.push_back(vec![
+                0x11, 0xFF, r[2], 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            ]);
+            self.queue.push_back(reply);
+            Ok(r.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Read for Link {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let r = self.queue.pop_front().ok_or(io::ErrorKind::WouldBlock)?;
+            buf[..r.len()].copy_from_slice(&r);
+            Ok(r.len())
+        }
+    }
+
+    fn g733(sim: Sim) -> (G733<Link>, Arc<Mutex<Sim>>) {
+        let sim = Arc::new(Mutex::new(sim));
+        let shared = sim.clone();
+        let open = move || {
+            Ok(Link {
+                sim: shared.clone(),
+                queue: VecDeque::new(),
+            })
+        };
+        (G733::new(open), sim)
+    }
+
+    fn find<'a>(controls: &'a [Control], id: &str) -> &'a Kind {
+        &controls
+            .iter()
+            .find(|c| c.id == id)
+            .unwrap_or_else(|| panic!("no {id}"))
+            .kind
+    }
+
+    fn baseline() -> Sim {
+        Sim {
+            effects: [3, 3],
+            auto_off: 30,
+            ext_caps: 0x0003,
+            ..Sim::default()
+        }
+    }
+
+    #[test]
+    fn reads_the_headset_state() {
+        let (mut d, _) = g733(baseline());
+        let c = d.controls().unwrap();
+        assert_eq!(
+            find(&c, "battery"),
+            &Kind::Readout("38% (estimate, 3769 mV)".into())
+        );
+        assert_eq!(find(&c, "firmware"), &Kind::Readout("U2 00.06".into()));
+        let Kind::Choice { index, .. } = find(&c, "logo.effect") else {
+            panic!()
+        };
+        assert_eq!(*index, Some(3));
+        // colour cycle: the period and brightness can't be read back
+        let Kind::Slider { value, .. } = find(&c, "primary.period") else {
+            panic!()
+        };
+        assert!(value.is_nan());
+        assert!(!c.iter().any(|c| c.id == "primary.color"));
+        let labels: Vec<_> = c
+            .iter()
+            .filter(|c| c.id.starts_with("eq."))
+            .map(|c| c.label.as_str())
+            .collect();
+        assert_eq!(
+            labels,
+            [
+                "32 Hz", "64 Hz", "125 Hz", "250 Hz", "500 Hz", "1 kHz", "2 kHz", "4 kHz", "8 kHz",
+                "16 kHz"
+            ]
+        );
+        let Kind::Choice { options, index } = find(&c, "auto_off") else {
+            panic!()
+        };
+        assert_eq!(options[index.unwrap()], "30 min");
+    }
+
+    #[test]
+    fn headset_off_shows_a_status_not_an_error() {
+        let (mut d, _) = g733(Sim {
+            off: true,
+            ..baseline()
+        });
+        let c = d.controls().unwrap();
+        assert_eq!(c.len(), 1);
+        assert_eq!(
+            find(&c, "status"),
+            &Kind::Readout("Headset off or out of range".into())
+        );
+    }
+
+    #[test]
+    fn lighting_survives_a_failing_get_info() {
+        let (mut d, _) = g733(Sim {
+            info_fails: true,
+            ..baseline()
+        });
+        assert!(d.controls().unwrap().iter().any(|c| c.id == "logo.effect"));
+    }
+
+    #[test]
+    fn lighting_writes_full_effects_and_remembers_them() {
+        let (mut d, sim) = g733(baseline());
+        d.controls().unwrap();
+        d.set("primary.effect", &Value::Index(2)).unwrap();
+        d.set("primary.color", &Value::Color([0x00, 0xB6, 0xFF]))
+            .unwrap();
+        d.set("primary.period", &Value::Number(4.0)).unwrap();
+        let writes = sim.lock().unwrap().writes();
+        assert_eq!(writes.len(), 3);
+        // breathing (ID 0x0A), colour 00B6FF, 4000 ms, 100%, p12 = 0
+        let mut last = vec![
+            0x01, 0x0A, 0x00, 0xB6, 0xFF, 0x0F, 0xA0, 0x00, 0x64, 0, 0, 0, 0,
+        ];
+        last.resize(16, 0);
+        assert_eq!(writes[2], (4, 3, last));
+        let c = d.controls().unwrap();
+        assert_eq!(
+            find(&c, "primary.color"),
+            &Kind::Color(Some([0x00, 0xB6, 0xFF]))
+        );
+        let Kind::Slider { value, .. } = find(&c, "primary.period") else {
+            panic!()
+        };
+        assert_eq!(*value, 4.0);
+        // the other zone is untouched
+        let Kind::Choice { index, .. } = find(&c, "logo.effect") else {
+            panic!()
+        };
+        assert_eq!(*index, Some(3));
+    }
+
+    #[test]
+    fn eq_is_read_only() {
+        let (mut d, sim) = g733(Sim {
+            eq: [3, 0, 0, 0, 0, 0, 0, 0, 0, -2],
+            ..baseline()
+        });
+        let c = d.controls().unwrap();
+        let band0 = c.iter().find(|c| c.id == "eq.0").unwrap();
+        assert!(!band0.enabled);
+        assert!(matches!(band0.kind, Kind::Slider { value, .. } if value == 3.0));
+        assert!(d.set("eq.0", &Value::Number(6.0)).is_err());
+        let s = sim.lock().unwrap();
+        assert!(s.writes().is_empty());
+        assert!(
+            !s.log.iter().any(|(f, func, _)| *f == 6 && *func >= 3),
+            "no EQ write"
+        );
+    }
+
+    #[test]
+    fn a_bad_eq_echo_cant_add_bands() {
+        let (mut d, _) = g733(Sim {
+            bad_eq_echo: true,
+            ..baseline()
+        });
+        let c = d.controls().unwrap();
+        assert_eq!(c.iter().filter(|c| c.id.starts_with("eq.")).count(), 10);
+    }
+
+    #[test]
+    fn a_rejected_lighting_write_keeps_the_old_state() {
+        let (mut d, sim) = g733(baseline());
+        d.controls().unwrap();
+        d.set("primary.effect", &Value::Index(1)).unwrap();
+        sim.lock().unwrap().set_effect_error = Some(0x02);
+        assert!(d.set("primary.color", &Value::Color([9, 9, 9])).is_err());
+        sim.lock().unwrap().set_effect_error = None;
+        let c = d.controls().unwrap();
+        assert_eq!(find(&c, "primary.color"), &Kind::Color(Some(DEFAULT_RGB)));
+    }
+
+    #[test]
+    fn unreadable_effect_shows_unknown_and_refuses_parameters() {
+        let (mut d, sim) = g733(Sim {
+            fne_error: Some(0x05),
+            ..baseline()
+        });
+        let c = d.controls().unwrap();
+        let Kind::Choice { index, .. } = find(&c, "logo.effect") else {
+            panic!()
+        };
+        assert_eq!(*index, None);
+        assert!(!c.iter().any(|c| c.id == "logo.period"));
+        assert!(d.set("logo.period", &Value::Number(3.0)).is_err());
+        assert!(
+            sim.lock().unwrap().writes().is_empty(),
+            "no guessed effect written"
+        );
+        // picking an effect works, and is then remembered
+        d.set("logo.effect", &Value::Index(3)).unwrap();
+        d.set("logo.period", &Value::Number(3.0)).unwrap();
+        let c = d.controls().unwrap();
+        let Kind::Slider { value, .. } = find(&c, "logo.period") else {
+            panic!()
+        };
+        assert_eq!(*value, 3.0);
+    }
+
+    #[test]
+    fn a_dropped_node_forgets_lighting_parameters() {
+        let (mut d, sim) = g733(baseline());
+        d.controls().unwrap();
+        d.set("primary.effect", &Value::Index(1)).unwrap();
+        sim.lock().unwrap().io_error = true;
+        let e = d.controls().unwrap_err();
+        assert_eq!(e.raw_os_error(), Some(libc::ENODEV));
+        sim.lock().unwrap().io_error = false;
+        // reopened: the colour the app wrote may no longer be what the headset shows
+        let c = d.controls().unwrap();
+        assert_eq!(find(&c, "primary.color"), &Kind::Color(None));
+    }
+
+    #[test]
+    fn no_zone_effect_reads_without_ext_caps_bit_0() {
+        let (mut d, sim) = g733(Sim {
+            ext_caps: 0x0002,
+            ..baseline()
+        });
+        let c = d.controls().unwrap();
+        let Kind::Choice { index, .. } = find(&c, "primary.effect") else {
+            panic!()
+        };
+        assert_eq!(*index, None);
+        assert!(d.set("primary.period", &Value::Number(2.0)).is_err());
+        d.set("primary.effect", &Value::Index(3)).unwrap();
+        d.set("primary.period", &Value::Number(2.0)).unwrap();
+        let s = sim.lock().unwrap();
+        assert!(
+            !s.log.iter().any(|(f, func, _)| *f == 4 && *func == 0xE),
+            "no fnE sent"
+        );
+        assert_eq!(s.writes().len(), 2);
+    }
+
+    #[test]
+    fn headset_off_forgets_lighting_parameters() {
+        let (mut d, sim) = g733(baseline());
+        d.controls().unwrap();
+        d.set("primary.effect", &Value::Index(1)).unwrap();
+        sim.lock().unwrap().off = true;
+        d.controls().unwrap();
+        sim.lock().unwrap().off = false;
+        let c = d.controls().unwrap();
+        assert_eq!(find(&c, "primary.color"), &Kind::Color(None));
+    }
+
+    #[test]
+    fn sidetone_and_auto_off_write_one_request_each() {
+        let (mut d, sim) = g733(baseline());
+        d.controls().unwrap();
+        d.set("sidetone", &Value::Number(42.0)).unwrap();
+        // choices are Never, 5, 10, 15, 30, 60
+        d.set("auto_off", &Value::Index(3)).unwrap();
+        let s = sim.lock().unwrap();
+        assert_eq!((s.sidetone, s.auto_off), (42, 15));
+        assert_eq!(s.writes().len(), 2);
+    }
+
+    #[test]
+    fn bad_values_are_refused_without_writing() {
+        let (mut d, sim) = g733(baseline());
+        d.controls().unwrap();
+        assert!(d.set("logo.effect", &Value::Index(4)).is_err());
+        assert!(d.set("eq.10", &Value::Number(1.0)).is_err());
+        assert!(d.set("firmware", &Value::Trigger).is_err());
+        assert!(sim.lock().unwrap().writes().is_empty());
+    }
+
+    #[test]
+    fn only_allowed_functions_are_sent() {
+        let (mut d, sim) = g733(baseline());
+        d.controls().unwrap();
+        d.set("logo.effect", &Value::Index(1)).unwrap();
+        d.set("sidetone", &Value::Number(1.0)).unwrap();
+        d.set("auto_off", &Value::Index(1)).unwrap();
+        d.controls().unwrap();
+        let allowed = |f: u16, func: u8| match f {
+            0x0000 => func == 0,
+            0x0003 => func == 1,
+            0x8070 => matches!(func, 0 | 1 | 2 | 3 | 0xE),
+            0x8310 => func <= 2,
+            0x8300 => func <= 1,
+            0x1F20 => func <= 2,
+            _ => false,
+        };
+        for (idx, func, _) in &sim.lock().unwrap().log {
+            assert!(
+                allowed(TABLE[*idx as usize], *func),
+                "sent {:04X} fn{func}",
+                TABLE[*idx as usize]
+            );
+        }
+    }
+}
+
+/// Hardware tests on the real headset: `cargo test --lib g733::live -- --ignored --nocapture --test-threads=1`.
+/// `read_controls` only reads; the round trip writes only with
+/// `RGBGUI_LIVE_WRITE=devices::g733::live::sidetone_and_auto_off_round_trip`.
+/// Check first that no other tool talks to it (`pgrep -a openrgb`).
+#[cfg(test)]
+mod live {
+    use super::*;
+
+    fn raw() -> Hidpp<std::fs::File> {
+        let node = hidraw::find(VID, PID)
+            .into_iter()
+            .find(|n| {
+                n.report_descriptor()
+                    .is_ok_and(|d| d.windows(3).any(|w| w == [0x06, 0x43, 0xFF]))
+            })
+            .expect("G733 connected");
+        let file = hidpp::open_hidraw(&node.dev).unwrap();
+        hidraw::verify(&file, &node).unwrap();
+        Hidpp::new(file, hidpp::DEVICE_INDEX_WIRED)
+    }
+
+    /// Read-only: prints every control the driver reports.
+    #[test]
+    #[ignore]
+    fn read_controls() {
+        let mut devices = probe().unwrap();
+        assert_eq!(devices.len(), 1);
+        for c in devices[0].controls().unwrap() {
+            println!("{:<18} {:?}", c.id, c.kind);
+        }
+    }
+
+    /// Writes sidetone and auto-off, reads them back, and restores what was there.
+    /// Writes only when `RGBGUI_LIVE_WRITE` names this test, so a bare `--ignored` run stays read-only.
+    #[test]
+    #[ignore]
+    fn sidetone_and_auto_off_round_trip() {
+        if !crate::devices::live_write_opt_in(
+            "devices::g733::live::sidetone_and_auto_off_round_trip",
+        ) {
+            return;
+        }
+        let mut h = raw();
+        for (feature, get, set, test) in [
+            (
+                feature::SIDETONE,
+                func::SIDETONE_GET,
+                func::SIDETONE_SET,
+                20,
+            ),
+            (
+                feature::ADC_MEASUREMENT,
+                func::AUTO_OFF_GET,
+                func::AUTO_OFF_SET,
+                15,
+            ),
+        ] {
+            let before = h.call(feature, get, &[]).unwrap()[0];
+            // every step runs before any assert, so the restore happens even if one fails
+            let wrote = h.call(feature, set, &[test]).map(drop);
+            let back = h.call(feature, get, &[]).map(|p| p[0]);
+            let restore = h.call(feature, set, &[before]).map(drop);
+            let restored = h.call(feature, get, &[]).map(|p| p[0]);
+            println!(
+                "{feature:04X}: {before} -> write {test} {wrote:?}, read {back:?}, restore {restore:?}, now {restored:?}"
+            );
+            assert!(wrote.is_ok() && restore.is_ok());
+            assert_eq!((back.ok(), restored.ok()), (Some(test), Some(before)));
+        }
+    }
+
+    /// One step of the #38 visual check, chosen with `G733_LIGHT_STEP` = red, blue, off or restore.
+    /// Writes with p12 = 0 and reads each zone's effect back with fnE.
+    /// `q2` settles dossier Q2 unasked: the logo gets breathing addressed by its ID (0x0A).
+    /// INVALID_ARGUMENT means the byte is the effect index; acceptance means the ID, and the
+    /// logo is restored to the colour cycle at once.
+    #[test]
+    #[ignore]
+    fn lighting_step() {
+        if !crate::devices::live_write_opt_in("devices::g733::live::lighting_step") {
+            return;
+        }
+        let red = Effect::Static { rgb: [0xFF, 0, 0] };
+        let blue = Effect::Static { rgb: [0, 0, 0xFF] };
+        // shortcut: 5 s at 100% stands in for the factory cycle, which can't be read back (#38)
+        let cycle = Effect::Cycle {
+            period_ms: 5000,
+            intensity: 100,
+        };
+        let step = std::env::var("G733_LIGHT_STEP").unwrap_or_default();
+        if step == "q2" {
+            let mut h = raw();
+            let breathing = Effect::Breathing {
+                rgb: [0, 0, 0xFF],
+                period_ms: 4000,
+                intensity: 100,
+            };
+            let mut p = set_zone_effect(ZONE_LOGO, &breathing, false);
+            p[1] = 0x0A;
+            let r = h.call(feature::COLOR_LED_EFFECTS, func::LED_SET_ZONE_EFFECT, &p);
+            println!("q2: setZoneEffect {p:02x?} -> {r:?}");
+            if r.is_ok() {
+                let e = h.call(
+                    feature::COLOR_LED_EFFECTS,
+                    func::LED_GET_ZONE_EFFECT,
+                    &[ZONE_LOGO],
+                );
+                println!("q2: accepted (ID semantics); getZoneEffect {e:02x?}; restoring");
+                let back = set_zone_effect(ZONE_LOGO, &cycle, false);
+                h.call(feature::COLOR_LED_EFFECTS, func::LED_SET_ZONE_EFFECT, &back)
+                    .unwrap();
+            }
+            let now = h
+                .call(
+                    feature::COLOR_LED_EFFECTS,
+                    func::LED_GET_ZONE_EFFECT,
+                    &[ZONE_LOGO],
+                )
+                .unwrap();
+            println!("q2: logo now {:02x?}", &now[..2]);
+            assert_eq!(
+                parse_zone_effect(ZONE_LOGO, &now),
+                Some(3),
+                "logo back on the cycle"
+            );
+            return;
+        }
+        let writes: &[(u8, Effect)] = match step.as_str() {
+            "red" => &[(ZONE_LOGO, red)],
+            "blue" => &[(ZONE_PRIMARY, blue)],
+            "off" => &[(ZONE_LOGO, Effect::Off), (ZONE_PRIMARY, Effect::Off)],
+            "restore" => &[(ZONE_LOGO, cycle), (ZONE_PRIMARY, cycle)],
+            _ => panic!("set G733_LIGHT_STEP to red, blue, off, restore or q2"),
+        };
+        let mut h = raw();
+        for (zone, effect) in writes {
+            let p = set_zone_effect(*zone, effect, false);
+            let r = h.call(feature::COLOR_LED_EFFECTS, func::LED_SET_ZONE_EFFECT, &p);
+            println!("zone {zone}: setZoneEffect {p:02x?} -> {r:?}");
+            r.unwrap();
+        }
+        for zone in [ZONE_LOGO, ZONE_PRIMARY] {
+            let p = h
+                .call(
+                    feature::COLOR_LED_EFFECTS,
+                    func::LED_GET_ZONE_EFFECT,
+                    &[zone],
+                )
+                .unwrap();
+            println!(
+                "zone {zone}: getZoneEffect {:02x?} -> effect {:?}",
+                &p[..2],
+                parse_zone_effect(zone, &p)
+            );
+        }
+    }
+}
