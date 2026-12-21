@@ -3010,4 +3010,31 @@ mod tests {
             _ => panic!("set RGBGUI_G502_LED_STEP=save or restore"),
         }
     }
+
+    /// The UI's own calls, by eye: `set("led1_effect" = Fixed)` and `set("led1_color" =
+    /// red)` must turn the logo solid red at once (preview, RAM only), and
+    /// `set("discard")` must bring the saved colour cycle back. Nothing is written to flash.
+    #[test]
+    #[ignore = "changes G502 lighting; needs RGBGUI_LIVE_WRITE=<this test>"]
+    fn live_preview_and_discard() {
+        let Some(mut s) = live_session("devices::g502::tests::live_preview_and_discard") else {
+            return;
+        };
+        assert_eq!(
+            s.call(F_ONBOARD_PROFILES, 2, &[]).unwrap()[0],
+            1,
+            "onboard mode"
+        );
+        assert!(s.read_only.is_none(), "{:?}", s.read_only);
+        let wait = |secs| std::thread::sleep(std::time::Duration::from_secs(secs));
+        println!("\n>>> STEP 1 (8 s): the LOGO should turn SOLID RED right now");
+        s.set("led1_effect", &Value::Index(1)).unwrap();
+        s.set("led1_color", &Value::Color([0xFF, 0, 0])).unwrap();
+        assert!(s.dirty());
+        wait(8);
+        println!(">>> STEP 2: Discard: the LOGO should go back to CYCLING COLOURS right now");
+        s.set("discard", &Value::Trigger).unwrap();
+        assert!(!s.dirty());
+        assert_eq!(&s.read_sector(1).unwrap()[..], P1, "flash untouched");
+    }
 }
