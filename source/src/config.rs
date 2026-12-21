@@ -114,8 +114,12 @@ fn write_section(path: &Path, device_id: &str, settings: &Settings) -> io::Resul
     });
     if written.is_err() {
         let _ = fs::remove_file(&tmp);
+        return written;
     }
-    written
+    // Make the renames (this one and any move to .bad) durable. The error is ignored: the
+    // file is already replaced, and a failed directory fsync can't be undone here.
+    let _ = fs::File::open(dir).and_then(|d| d.sync_all());
+    Ok(())
 }
 
 /// The whole file: empty when it doesn't exist, InvalidData when it isn't ours to parse.
