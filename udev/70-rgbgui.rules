@@ -1,0 +1,22 @@
+# RGB GUI: give the logged-in user (systemd-logind "uaccess") read/write access
+# to exactly the devices the app drives, and nothing else.
+# The 70- prefix runs these before 73-seat-late.rules, which applies uaccess.
+#
+# Install (as root), together with rgbgui-i2c.conf:
+#   install -m 644 udev/70-rgbgui.rules /etc/udev/rules.d/
+#   install -m 644 udev/rgbgui-i2c.conf /etc/modules-load.d/
+#   modprobe i2c-dev
+#   udevadm control --reload
+#   udevadm trigger --subsystem-match=hidraw --subsystem-match=i2c-dev
+# Then re-plug the USB devices or log out and back in if access is still missing.
+# Check with: getfacl /dev/hidrawN /dev/i2c-N   (your user should be listed)
+
+# USB HID devices, hidraw nodes only, by VID:PID
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="048d", ATTRS{idProduct}=="5702", TAG+="uaccess"
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="046d", ATTRS{idProduct}=="c08d", TAG+="uaccess"
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="046d", ATTRS{idProduct}=="0afe", TAG+="uaccess"
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="3151", ATTRS{idProduct}=="4015", TAG+="uaccess"
+
+# I2C adapters, by the i2c-dev node's adapter name (bus numbers change between boots)
+SUBSYSTEM=="i2c-dev", ATTR{name}=="SMBus I801 adapter at *", TAG+="uaccess"
+SUBSYSTEM=="i2c-dev", ATTR{name}=="NVIDIA i2c adapter 1 at *", TAG+="uaccess"
