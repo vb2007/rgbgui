@@ -63,7 +63,11 @@ fn write_section(path: &Path, device_id: &str, settings: &Settings) -> io::Resul
         Ok(sections) => sections,
         // Corrupt: keep it for the user as .bad instead of overwriting it, then start fresh.
         Err(e) if e.kind() == io::ErrorKind::InvalidData => {
-            let bad = path.with_extension("conf.bad");
+            // a fresh name each time, so an earlier .bad file is never overwritten
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default();
+            let bad = path.with_extension(format!("conf.bad.{}", now.as_nanos()));
             fs::rename(path, &bad)?;
             eprintln!("{}: {e}; moved to {}", path.display(), bad.display());
             Sections::new()
@@ -203,14 +207,24 @@ mod tests {
         assert_eq!(load_from(&path, "z790"), Settings::new());
 
         save_to(&path, "gpu", &settings(&[("order", "RGB")])).unwrap();
-        assert_eq!(
-            fs::read_to_string(d.join("calibration.conf.bad")).unwrap(),
-            corrupt
-        );
+        let bad_files = || {
+            let mut names: Vec<_> = fs::read_dir(&d)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .filter(|p| p.to_string_lossy().contains("calibration.conf.bad."))
+                .collect();
+            names.sort();
+            names
+        };
+        assert_eq!(fs::read_to_string(&bad_files()[0]).unwrap(), corrupt);
         assert_eq!(load_from(&path, "gpu"), settings(&[("order", "RGB")]));
 
         fs::write(&path, [b'[', b'z', b']', b'\n', 0xff, 0xfe]).unwrap(); // not UTF-8
         assert_eq!(load_from(&path, "z"), Settings::new());
+        // a second corrupt file gets its own .bad: the first one is kept
+        save_to(&path, "gpu", &settings(&[("order", "GRB")])).unwrap();
+        assert_eq!(bad_files().len(), 2);
+        assert_eq!(fs::read_to_string(&bad_files()[0]).unwrap(), corrupt);
         fs::remove_dir_all(&d).unwrap();
     }
 
@@ -259,6 +273,7 @@ mod tests {
             assert_eq!(err.kind(), io::ErrorKind::Other, "{id:?} {key:?} {value:?}");
         }
         assert!(!path.exists());
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
     #[test]
