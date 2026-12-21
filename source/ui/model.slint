@@ -92,6 +92,12 @@ export global Backend {
     // Keyboard navigation on a key layout: the key nearest to key `index` in direction
     // (dx, dy), or `index` itself if there is none.
     pure callback neighbour([Key], int, int, int) -> int;
+    // Black or white, whichever contrasts more with a colour (WCAG relative luminance, in the
+    // glue). The body here is only a fallback for previews without the Rust side.
+    pure callback ink(color) -> color;
+        ink(c) => {
+            c.to-oklch().lightness > 0.56 ? black : white
+        }
 
         // Filled in by the glue from the I/O worker. Preview with the mock backend:
         // SLINT_LIVE_PREVIEW=1 RGBGUI_MOCK=1 cargo run --features slint/live-preview

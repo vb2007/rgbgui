@@ -102,6 +102,7 @@ pub fn connect(ui: &AppWindow) -> Connection {
     let s = send.clone();
     backend.on_set_binding(move |d, c, b, a| s(d, c, Value::Binding(index(b), index(a))));
     backend.on_color_hex(|c| hex(c).into());
+    backend.on_ink(|c| ink(rgb(c)));
     backend.on_neighbour(|keys, i, dx, dy| neighbour(&keys.iter().collect::<Vec<_>>(), i, dx, dy));
 
     // The callbacks below act on what the UI currently shows, so they look the control up.
@@ -183,6 +184,29 @@ fn from_text(c: &Control, i: usize, text: &str) -> Option<Value> {
         ControlKind::ButtonMap => Value::Binding(i, option(&c.options)?),
         _ => return None,
     })
+}
+
+/// WCAG relative luminance of an sRGB colour, 0 (black) to 1 (white).
+fn luminance(c: Rgb) -> f32 {
+    let lin = |v: u8| {
+        let v = v as f32 / 255.0;
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * lin(c[0]) + 0.7152 * lin(c[1]) + 0.0722 * lin(c[2])
+}
+
+/// Black or white text, whichever contrasts more with `c`. They are equal at a luminance of
+/// about 0.179, and the better one always reaches at least 4.58:1.
+fn ink(c: Rgb) -> Color {
+    if luminance(c) > 0.179 {
+        Color::from_rgb_u8(0, 0, 0)
+    } else {
+        Color::from_rgb_u8(255, 255, 255)
+    }
 }
 
 /// Accessible text for a colour; transparent is how the UI marks a colour the device can't report.
@@ -772,5 +796,27 @@ mod tests {
     fn hex_refuses_a_sign() {
         assert_eq!(parse_hex("#+12345"), None);
         assert_eq!(parse_hex("#0a0b0c"), Some([10, 11, 12]));
+    }
+
+    #[test]
+    fn key_labels_reach_wcag_aa_on_every_colour() {
+        let contrast = |a: f32, b: f32| (a.max(b) + 0.05) / (a.min(b) + 0.05);
+        let mut worst = f32::MAX;
+        for r in (0..=255).step_by(5) {
+            for g in (0..=255).step_by(5) {
+                for b in (0..=255).step_by(5) {
+                    let c = [r as u8, g as u8, b as u8];
+                    let text = if ink(c) == Color::from_rgb_u8(0, 0, 0) {
+                        0.0
+                    } else {
+                        1.0
+                    };
+                    worst = worst.min(contrast(luminance(c), text));
+                }
+            }
+        }
+        assert!(worst >= 4.5, "worst label contrast {worst}");
+        // the review's example: black gave 3.81:1 here
+        assert_eq!(ink([0x9a, 0x00, 0xfe]), Color::from_rgb_u8(255, 255, 255));
     }
 }
