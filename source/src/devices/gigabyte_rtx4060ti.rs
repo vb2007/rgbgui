@@ -59,9 +59,7 @@ pub enum Error {
 }
 
 pub fn parse_identify(reply: [u8; 4]) -> Result<Identity, Error> {
-    // A DDC-style bus can echo the command byte for every read: all-0xAB is a mirror, not a controller.
-    let mirror = reply == [0xAB; 4];
-    if reply[0] != 0xAB || mirror || !matches!(reply[1], 0x10 | 0x11 | 0x12 | 0x14) {
+    if reply[0] != 0xAB || !matches!(reply[1], 0x10 | 0x11 | 0x12 | 0x14) {
         return Err(Error::BadIdentify(reply));
     }
     Ok(Identity([reply[1], reply[2], reply[3]]))
@@ -81,8 +79,8 @@ pub fn color_cmd(r: u8, g: u8, b: u8) -> [u8; 4] {
     [0x40, r, g, b]
 }
 
-/// The write sequence GCC sends for one change. Cycle modes skip the colour
-/// write, which stops a hardware cycle.
+/// The frames for one change: prepare, mode, then colour. Per the #7 verifier's read of
+/// GCC, a colour frame stops a hardware cycle, so Cycle gets none.
 pub fn apply(mode: Mode, speed: u8, brightness: u8, rgb: [u8; 3]) -> Result<Vec<[u8; 4]>, Error> {
     let mut cmds = vec![PREPARE, mode_cmd(mode, speed, brightness)?];
     if mode.uses_color() {
@@ -126,17 +124,20 @@ const MODE_VALUES: [Mode; 5] = [
 
 /// Finds the card's adapter through sysfs only; opens nothing.
 pub fn probe() -> io::Result<Vec<Box<dyn Device>>> {
+    Ok(find_adapter()?
+        .map(|adapter| Box::new(Gpu::new(adapter, open_i2c)) as Box<dyn Device>)
+        .into_iter()
+        .collect())
+}
+
+fn find_adapter() -> io::Result<Option<Adapter>> {
     let mut found: Vec<_> = i2c::adapters().into_iter().filter(is_our_adapter).collect();
     if found.len() > 1 {
         return Err(io::Error::other(
             "more than one matching adapter, refusing to guess",
         ));
     }
-    Ok(found
-        .pop()
-        .map(|adapter| Box::new(Gpu::new(adapter)) as Box<dyn Device>)
-        .into_iter()
-        .collect())
+    Ok(found.pop())
 }
 
 fn is_our_adapter(a: &Adapter) -> bool {
@@ -147,8 +148,35 @@ fn is_our_adapter(a: &Adapter) -> bool {
         })
 }
 
+/// Plain I2C read and write: the only two operations this controller gets.
+pub trait Bus: Send {
+    fn write(&self, data: &[u8]) -> io::Result<()>;
+    fn read(&self, buf: &mut [u8]) -> io::Result<()>;
+}
+
+impl Bus for I2c {
+    fn write(&self, data: &[u8]) -> io::Result<()> {
+        I2c::write(self, data)
+    }
+    fn read(&self, buf: &mut [u8]) -> io::Result<()> {
+        I2c::read(self, buf)
+    }
+}
+
+type Open = fn(&Adapter) -> io::Result<Box<dyn Bus>>;
+
+/// Re-checks the adapter in sysfs right before opening: bus numbers move between boots.
+fn open_i2c(adapter: &Adapter) -> io::Result<Box<dyn Bus>> {
+    match find_adapter()? {
+        Some(now) if now.dev == adapter.dev => Ok(Box::new(I2c::open(&now, ADDRESS)?)),
+        _ => Err(io::Error::other(
+            "the GPU's adapter changed since detection",
+        )),
+    }
+}
+
 /// Sends the identify command and checks the reply against the reference card.
-pub fn identify(bus: &I2c) -> io::Result<Identity> {
+pub fn identify(bus: &dyn Bus) -> io::Result<Identity> {
     bus.write(&IDENTIFY)?;
     let mut reply = [0; 4];
     bus.read(&mut reply)?;
@@ -165,69 +193,106 @@ pub fn identify(bus: &I2c) -> io::Result<Identity> {
 
 struct Gpu {
     adapter: Adapter,
-    bus: Option<I2c>,
+    open: Open,
+    bus: Option<Box<dyn Bus>>,
     firmware: Option<Identity>,
+    /// A failed identify, kept so it isn't re-sent on every change.
+    refused: Option<String>,
     /// What we last wrote; the device can't report it.
     state: Vec<Control>,
 }
 
+/// Values used for fields still unknown when a write needs them; they become known.
+/// Colour has none: while it is unknown the colour write is skipped and the card keeps its own.
+/// Speed 6 is what GCC sends with Static.
+const DEFAULTS: [(&str, Value); 3] = [
+    ("mode", Value::Index(0)),
+    ("speed", Value::Number(6.0)),
+    ("brightness", Value::Number(BRIGHTNESS_MAX as f32)),
+];
+
+/// The controls whose values live on the card.
+const DEVICE_STATE: [&str; 4] = ["mode", "color", "speed", "brightness"];
+
+fn initial_state() -> Vec<Control> {
+    let slider = |max: f32| Kind::Slider {
+        value: f32::NAN,
+        min: 0.0,
+        max,
+        step: 1.0,
+        unit: String::new(),
+    };
+    vec![
+        Control::new(
+            "mode",
+            "Effect",
+            Kind::Choice {
+                options: MODES.iter().map(|m| m.to_string()).collect(),
+                index: None,
+            },
+        ),
+        Control::new("color", "Colour", Kind::Color(None)),
+        Control::new("speed", "Speed", slider(SPEED_MAX as f32)),
+        Control::new("brightness", "Brightness", slider(BRIGHTNESS_MAX as f32)),
+        Control::new(
+            "raw_color",
+            "Raw colour (skip GCC's LED scaling)",
+            Kind::Toggle(Some(false)),
+        ),
+        Control::new("save", "Save to card", Kind::Action),
+    ]
+}
+
 impl Gpu {
-    fn new(adapter: Adapter) -> Self {
-        let slider = |max: f32, unit: &str| Kind::Slider {
-            value: f32::NAN,
-            min: 0.0,
-            max,
-            step: 1.0,
-            unit: unit.into(),
-        };
-        let state = vec![
-            Control::new(
-                "mode",
-                "Effect",
-                Kind::Choice {
-                    options: MODES.iter().map(|m| m.to_string()).collect(),
-                    index: None,
-                },
-            ),
-            Control::new("color", "Colour", Kind::Color(None)),
-            Control::new("speed", "Speed", slider(SPEED_MAX as f32, "")),
-            Control::new(
-                "brightness",
-                "Brightness",
-                slider(BRIGHTNESS_MAX as f32, ""),
-            ),
-            Control::new(
-                "raw_color",
-                "Raw colour (skip GCC's LED scaling)",
-                Kind::Toggle(Some(false)),
-            ),
-            Control::new("save", "Save to card", Kind::Action),
-        ];
+    fn new(adapter: Adapter, open: Open) -> Self {
         Self {
             adapter,
+            open,
             bus: None,
             firmware: None,
-            state,
+            refused: None,
+            state: initial_state(),
         }
     }
 
-    fn bus(&mut self) -> io::Result<&I2c> {
+    fn bus(&mut self) -> io::Result<&dyn Bus> {
+        if let Some(why) = &self.refused {
+            return Err(io::Error::other(why.clone()));
+        }
         if self.bus.is_none() {
-            let bus = I2c::open(&self.adapter, ADDRESS)?;
-            self.firmware = Some(identify(&bus)?);
+            let bus = (self.open)(&self.adapter)?;
+            match identify(bus.as_ref()) {
+                Ok(id) => self.firmware = Some(id),
+                Err(e) => {
+                    self.refused = Some(format!("identify failed, not writing: {e}"));
+                    return Err(e);
+                }
+            }
             self.bus = Some(bus);
         }
-        Ok(self.bus.as_ref().expect("just opened"))
+        Ok(self.bus.as_deref().expect("just opened"))
+    }
+
+    fn write_all(&mut self, frames: &[[u8; 4]]) -> io::Result<()> {
+        let bus = self.bus()?;
+        let result = frames.iter().try_for_each(|f| bus.write(f));
+        if result.is_err() {
+            // A partial sequence leaves the card in an unknown state.
+            self.bus = None;
+            self.state = initial_state_keeping_host(&self.state);
+        }
+        result
     }
 }
 
-/// Values used for fields still unknown when the first write needs them; they become known.
-/// Colour has none: while it is unknown the colour write is skipped and the card keeps its own.
-const DEFAULTS: [(&str, Value); 3] = [
-    ("mode", Value::Index(0)),
-    ("speed", Value::Number(5.0)),
-    ("brightness", Value::Number(BRIGHTNESS_MAX as f32)),
-];
+/// A fresh state that keeps host-only settings.
+fn initial_state_keeping_host(old: &[Control]) -> Vec<Control> {
+    let mut s = initial_state();
+    for c in s.iter_mut().filter(|c| !DEVICE_STATE.contains(&&*c.id)) {
+        c.kind = kind(old, &c.id).clone();
+    }
+    s
+}
 
 fn kind<'a>(state: &'a [Control], id: &str) -> &'a Kind {
     &state
@@ -310,7 +375,7 @@ fn fill_defaults(state: &mut [Control]) {
 
 impl Device for Gpu {
     fn id(&self) -> String {
-        format!("gigabyte_rtx4060ti:{}", self.adapter.dev.display())
+        format!("gigabyte_rtx4060ti:{}", self.adapter.name)
     }
     fn name(&self) -> String {
         "Gigabyte RTX 4060 Ti Gaming OC 16G".into()
@@ -340,20 +405,23 @@ impl Device for Gpu {
     }
 
     fn set(&mut self, control: &str, value: &Value) -> io::Result<()> {
-        if control == "save" {
-            let bus = self.bus()?;
-            return bus.write(&SAVE);
-        }
         let mut next = self.state.clone();
-        apply_value(&mut next, control, value)?;
-        let cmds = commands(&next)?;
-        let bus = self.bus()?;
-        for cmd in cmds {
-            bus.write(&cmd)?;
+        apply_value(&mut next, control, value)?; // validates, including Trigger for save
+        if control == "save" {
+            return self.write_all(&[SAVE]);
         }
-        // Off writes Static + black without touching the stored colour, speed or brightness.
-        if mode_of(&next) != Some(OFF) {
-            fill_defaults(&mut next);
+        // Raw colour is host-only: resend only when it changes what the card shows.
+        let resend = control != "raw_color"
+            || (mode_of(&next).is_some() && !is_unknown(kind(&next, "color")));
+        if resend {
+            let frames = commands(&next)?;
+            self.write_all(&frames)?;
+            if mode_of(&next) == Some(OFF) {
+                // Off is Static + black: that is now the card's colour.
+                apply_value(&mut next, "color", &Value::Color([0, 0, 0]))?;
+            } else {
+                fill_defaults(&mut next);
+            }
         }
         self.state = next;
         Ok(())
@@ -379,8 +447,132 @@ mod tests {
         }
     }
 
+    use std::cell::RefCell;
+
+    #[derive(Default)]
+    struct Fake {
+        log: Vec<Vec<u8>>,
+        reply: [u8; 4],
+        /// Fail the write with this index (0-based, counting every write).
+        fail_at: Option<usize>,
+        opens: usize,
+    }
+
+    thread_local! {
+        static FAKE: RefCell<Fake> = RefCell::new(Fake { reply: [0xAB, 0x10, 0x52, 0x03], ..Default::default() });
+    }
+
+    struct FakeBus;
+
+    impl Bus for FakeBus {
+        fn write(&self, data: &[u8]) -> io::Result<()> {
+            FAKE.with_borrow_mut(|f| {
+                if f.fail_at == Some(f.log.len()) {
+                    f.fail_at = None;
+                    return Err(io::Error::other("EIO"));
+                }
+                f.log.push(data.to_vec());
+                Ok(())
+            })
+        }
+        fn read(&self, buf: &mut [u8]) -> io::Result<()> {
+            FAKE.with_borrow(|f| buf.copy_from_slice(&f.reply));
+            Ok(())
+        }
+    }
+
+    fn fake_open(_: &Adapter) -> io::Result<Box<dyn Bus>> {
+        FAKE.with_borrow_mut(|f| f.opens += 1);
+        Ok(Box::new(FakeBus))
+    }
+
+    fn take_log() -> Vec<Vec<u8>> {
+        FAKE.with_borrow_mut(|f| std::mem::take(&mut f.log))
+    }
+
     fn gpu() -> Gpu {
-        Gpu::new(adapter(ADAPTER_NAME, SUBSYSTEM))
+        Gpu::new(adapter(ADAPTER_NAME, SUBSYSTEM), fake_open)
+    }
+
+    #[test]
+    fn set_identifies_once_before_the_first_write() {
+        let mut g = gpu();
+        g.set("color", &Value::Color([0xFF, 0, 0])).unwrap();
+        g.set("brightness", &Value::Number(50.0)).unwrap();
+        assert_eq!(
+            take_log(),
+            vec![
+                IDENTIFY.to_vec(),
+                vec![0xAC, 0x01, 0x00, 0x00],
+                vec![0x88, 0x01, 0x06, 0x63],
+                vec![0x40, 0x99, 0x00, 0x00],
+                vec![0xAC, 0x01, 0x00, 0x00],
+                vec![0x88, 0x01, 0x06, 0x32],
+                vec![0x40, 0x99, 0x00, 0x00],
+            ]
+        );
+        assert_eq!(FAKE.with_borrow(|f| f.opens), 1);
+        assert_eq!(
+            g.controls().unwrap().pop().unwrap().kind,
+            Kind::Readout("1.0".into())
+        );
+    }
+
+    #[test]
+    fn wrong_identify_writes_nothing_and_is_not_resent() {
+        FAKE.with_borrow_mut(|f| f.reply = [0xAB, 0x10, 0x52, 0x07]);
+        let mut g = gpu();
+        assert!(g.set("color", &Value::Color([1, 2, 3])).is_err());
+        assert!(g.set("color", &Value::Color([1, 2, 3])).is_err());
+        assert_eq!(take_log(), vec![IDENTIFY.to_vec()]);
+        assert!(is_unknown(kind(&g.state, "color")));
+    }
+
+    #[test]
+    fn partial_write_failure_forgets_device_state_and_reopens() {
+        let mut g = gpu();
+        g.set("raw_color", &Value::Bool(true)).unwrap();
+        g.set("color", &Value::Color([9, 9, 9])).unwrap();
+        take_log();
+        FAKE.with_borrow_mut(|f| f.fail_at = Some(1)); // the 88 frame
+        assert!(g.set("brightness", &Value::Number(10.0)).is_err());
+        assert!(DEVICE_STATE.iter().all(|id| is_unknown(kind(&g.state, id))));
+        assert_eq!(kind(&g.state, "raw_color"), &Kind::Toggle(Some(true)));
+        assert!(g.bus.is_none());
+        g.set("mode", &Value::Index(4)).unwrap();
+        assert_eq!(
+            take_log()[1],
+            IDENTIFY.to_vec(),
+            "re-identified after reopening"
+        );
+    }
+
+    #[test]
+    fn raw_colour_writes_nothing_until_mode_and_colour_are_known() {
+        let mut g = gpu();
+        g.set("raw_color", &Value::Bool(true)).unwrap();
+        assert!(take_log().is_empty());
+        assert_eq!(FAKE.with_borrow(|f| f.opens), 0);
+        g.set("color", &Value::Color([0xFF, 0, 0])).unwrap();
+        g.set("raw_color", &Value::Bool(false)).unwrap();
+        assert_eq!(take_log().last().unwrap(), &vec![0x40, 0x99, 0x00, 0x00]);
+    }
+
+    #[test]
+    fn save_needs_a_trigger_and_sends_aa_only_then() {
+        let mut g = gpu();
+        assert!(g.set("save", &Value::Bool(true)).is_err());
+        assert!(take_log().is_empty());
+        g.set("save", &Value::Trigger).unwrap();
+        assert_eq!(take_log(), vec![IDENTIFY.to_vec(), SAVE.to_vec()]);
+    }
+
+    #[test]
+    fn id_uses_adapter_name_not_bus_number() {
+        assert_eq!(
+            gpu().id(),
+            "gigabyte_rtx4060ti:NVIDIA i2c adapter 1 at 1:00.0"
+        );
     }
 
     #[test]
@@ -421,7 +613,7 @@ mod tests {
         set(&mut s, "brightness", &Value::Number(50.0)).unwrap();
         assert_eq!(
             commands(&s).unwrap(),
-            vec![[0xAC, 0x01, 0x00, 0x00], [0x88, 0x01, 0x05, 0x32]]
+            vec![[0xAC, 0x01, 0x00, 0x00], [0x88, 0x01, 0x06, 0x32]]
         );
         fill_defaults(&mut s);
         assert!(is_unknown(kind(&s, "color")));
@@ -435,7 +627,7 @@ mod tests {
             commands(&s).unwrap(),
             vec![
                 [0xAC, 0x01, 0x00, 0x00],
-                [0x88, 0x01, 0x05, 0x63],
+                [0x88, 0x01, 0x06, 0x63],
                 [0x40, 0x00, 0x96, 0x99]
             ]
         );
@@ -463,13 +655,16 @@ mod tests {
     }
 
     #[test]
-    fn off_mode_sends_black_and_keeps_stored_values_unknown() {
+    fn off_sends_black_and_a_later_colour_mode_stays_black_until_set() {
         let mut g = gpu();
-        set(&mut g.state, "mode", &Value::Index(OFF)).unwrap();
-        assert_eq!(commands(&g.state).unwrap(), off());
+        g.set("color", &Value::Color([0xFF, 0, 0])).unwrap();
+        g.set("mode", &Value::Index(OFF)).unwrap();
         let shown: Vec<_> = g.controls().unwrap().into_iter().map(|c| c.id).collect();
         assert_eq!(shown, ["mode", "save", "firmware"]);
-        assert!(is_unknown(kind(&g.state, "color")));
+        assert_eq!(kind(&g.state, "color"), &Kind::Color(Some([0, 0, 0])));
+        take_log();
+        g.set("mode", &Value::Index(0)).unwrap();
+        assert_eq!(take_log().last().unwrap(), &vec![0x40, 0x00, 0x00, 0x00]);
     }
 
     #[test]
@@ -536,7 +731,11 @@ mod tests {
     }
 
     /// Live gates, then identify. Exits on the first error; nothing is retried.
-    fn live_bus() -> I2c {
+    /// `RGBGUI_GPU_LIVE` must name the test, so a blanket `--ignored` run touches nothing.
+    // shortcut: own variable until #35's shared RGBGUI_LIVE_WRITE helper lands.
+    fn live_bus(test: &str) -> I2c {
+        let opted_in = std::env::var("RGBGUI_GPU_LIVE").is_ok_and(|v| v == test);
+        assert!(opted_in, "set RGBGUI_GPU_LIVE={test} to run this live test");
         let openrgb = std::process::Command::new("pgrep")
             .args(["-afi", "openrgb"])
             .output();
@@ -562,36 +761,42 @@ mod tests {
         bus
     }
 
-    fn send_live(frames: [[u8; 4]; 3]) {
-        let bus = live_bus();
+    fn send_live(test: &str, frames: [[u8; 4]; 3]) {
+        let bus = live_bus(test);
         for f in frames {
             println!("write {f:02X?}");
-            bus.write(&f).unwrap();
+            Bus::write(&bus, &f).unwrap();
         }
     }
 
     // Live tests. Each needs the orchestrator's approval and a cold boot, and is run on its own:
-    // `cargo test devices::gigabyte_rtx4060ti::tests::<name> -- --exact --ignored --nocapture`
+    // `RGBGUI_GPU_LIVE=<name> cargo test devices::gigabyte_rtx4060ti::tests::<name> -- --exact --ignored --nocapture`
 
     /// Sends only the identify command.
     #[test]
     #[ignore]
     fn identify_live() {
-        live_bus();
+        live_bus("identify_live");
     }
 
     /// Approved step a: GCC-scaled static red. The user should see the logo turn red.
     #[test]
     #[ignore]
     fn red_live() {
-        send_live([PREPARE, [0x88, 0x01, 0x06, 0x63], [0x40, 0x99, 0x00, 0x00]]);
+        send_live(
+            "red_live",
+            [PREPARE, [0x88, 0x01, 0x06, 0x63], [0x40, 0x99, 0x00, 0x00]],
+        );
     }
 
     /// Approved step b: restore OpenRGB's cyan bytes. No save.
     #[test]
     #[ignore]
     fn restore_cyan_live() {
-        send_live([PREPARE, [0x88, 0x01, 0x06, 0x63], [0x40, 0x00, 0xFB, 0xFF]]);
+        send_live(
+            "restore_cyan_live",
+            [PREPARE, [0x88, 0x01, 0x06, 0x63], [0x40, 0x00, 0xFB, 0xFF]],
+        );
     }
 
     #[test]
