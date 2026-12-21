@@ -719,6 +719,18 @@ fn speed_from_wire(wire: u8) -> f32 {
     }
 }
 
+/// The direction options of an effect (flags high nibble), from the vendor app's effect table.
+pub fn direction_options(mode: u8) -> &'static [&'static str] {
+    match mode {
+        4 => &["Right", "Left", "Down", "Up"],
+        7 => &["Zig-zag", "Return"],
+        11 => &["Outwards", "Inwards"],
+        12 => &["Right", "Left"],
+        15 => &["Anticlockwise", "Clockwise"],
+        _ => &[],
+    }
+}
+
 /// Effects without a speed, and without a colour choice.
 const NO_SPEED: &[u8] = &[1, 13];
 const NO_COLOUR: &[u8] = &[3, 13, 21];
@@ -869,6 +881,26 @@ pub fn controls_for(revision: &str, state: &State, host: &Host) -> Vec<Control> 
             ..Control::new("colour", "Custom colour", Kind::Color(Some(led.rgb)))
         }
         .group("Lighting"),
+        {
+            let options = direction_options(led.mode);
+            let index = usize::from(led.flags >> 4);
+            Control {
+                enabled: !options.is_empty(),
+                ..Control::new(
+                    "direction",
+                    "Direction",
+                    if options.is_empty() {
+                        choice(["—"], None)
+                    } else {
+                        choice(
+                            options.iter().copied(),
+                            (index < options.len()).then_some(index),
+                        )
+                    },
+                )
+            }
+            .group("Lighting")
+        },
         Control::new(
             "keys",
             "Key colours",
@@ -1035,6 +1067,9 @@ pub fn encode_change(
         ("brightness", Value::Number(v)) if (0.0..=4.0).contains(v) => led.brightness = *v as u8,
         // shortcut: wire 0 (speed 4) stays unsent until the speed range is settled on this board
         ("speed", Value::Number(v)) if (0.0..=3.0).contains(v) => led.speed = 4 - *v as u8,
+        ("direction", Value::Index(i)) if *i < direction_options(led.mode).len() => {
+            led.flags = ((*i as u8) << 4) | (led.flags & 0x0F)
+        }
         ("colour_mode", Value::Index(i)) if *i < COLOUR_MODES.len() => {
             led.flags = (led.flags & 0xF0) | *i as u8
         }
@@ -1810,6 +1845,42 @@ mod tests {
                 && !enabled("colour_mode")
                 && enabled("brightness")
         );
+    }
+
+    #[test]
+    fn direction_writes_the_option_nibble() {
+        let state = captured_state();
+        let wave = State {
+            led: LedParam {
+                mode: 4,
+                flags: 0x08,
+                ..state.led
+            },
+            ..state.clone()
+        };
+        // wave, leftwards: option 1 over rainbow (8); Bit8 checksum
+        let r = encode_change(&wave, &[], "direction", &Value::Index(1)).unwrap();
+        assert_eq!(&r[..9], &[7, 4, 2, 4, 0x18, 0xb4, 0xb4, 0xb4, 0xBA]);
+        assert!(encode_change(&wave, &[], "direction", &Value::Index(4)).is_err());
+        assert!(
+            encode_change(&state, &[], "direction", &Value::Index(0)).is_err(),
+            "static has none"
+        );
+        let up = State {
+            led: LedParam {
+                flags: 0x38,
+                ..wave.led
+            },
+            ..wave.clone()
+        };
+        let c = controls_for("1.13", &up, &Host::default());
+        let d = c.iter().find(|c| c.id == "direction").unwrap();
+        assert!(
+            d.enabled
+                && matches!(&d.kind, Kind::Choice { options, index: Some(3) } if options.len() == 4)
+        );
+        let c = controls_for("1.13", &state, &Host::default());
+        assert!(!c.iter().find(|c| c.id == "direction").unwrap().enabled);
     }
 
     #[test]
