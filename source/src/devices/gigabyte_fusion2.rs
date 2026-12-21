@@ -1289,4 +1289,56 @@ mod tests {
             println!("{} = {:?}", c.id, c.kind);
         }
     }
+
+    fn parse_value(v: &str) -> Value {
+        let rgb = |h: &str| {
+            let n = u32::from_str_radix(h, 16).unwrap();
+            [(n >> 16) as u8, (n >> 8) as u8, n as u8]
+        };
+        let (kind, arg) = v.split_once(':').unwrap();
+        match kind {
+            "i" => Value::Index(arg.parse().unwrap()),
+            "n" => Value::Number(arg.parse().unwrap()),
+            "b" => Value::Bool(arg == "1"),
+            "c" => Value::Color(rgb(arg)),
+            "count" => Value::LedCount(arg.parse().unwrap()),
+            "led" => {
+                let (i, c) = arg.split_once(':').unwrap();
+                Value::LedColor(i.parse().unwrap(), rgb(c))
+            }
+            _ => panic!("unknown value {v}"),
+        }
+    }
+
+    /// Visual session with the user: writes to the board, one step per run.
+    /// `FUSION2_SET='led_c1.mode=i:2;led_c1.color=c:ff0000' cargo test --lib fusion2_session -- --ignored --nocapture`
+    /// `raw_slot=s:on|off` lights or clears the unmapped slots 0, 3 and 7 only.
+    #[test]
+    #[ignore]
+    fn fusion2_session() {
+        let node = hidraw::find(VENDOR_ID, PRODUCT_ID).into_iter().next().expect("no 048d:5702");
+        let mut d = Fusion2::new(node.dev);
+        d.open().unwrap();
+        for step in std::env::var("FUSION2_SET").unwrap_or_default().split(';').filter(|s| !s.is_empty()) {
+            let (id, v) = step.split_once('=').unwrap();
+            if id == "raw_slot" {
+                let (slot, on) = v.split_once(':').unwrap();
+                let slot: u8 = slot.parse().unwrap();
+                assert!([0, 3, 7].contains(&slot), "raw_slot is only for the unmapped slots");
+                let mut p = packet(CMD_EFFECT_BASE + slot);
+                if on == "on" {
+                    put_u32(&mut p, 2, 1 << slot);
+                    p[11] = 1;
+                    p[12] = MAX_BRIGHTNESS;
+                    p[14..17].copy_from_slice(&[255, 255, 255]);
+                }
+                for p in [p, apply(1 << slot)] {
+                    d.dev.as_ref().unwrap().send_feature(&p).unwrap();
+                }
+            } else {
+                d.set(id, &parse_value(v)).unwrap();
+            }
+            println!("sent {step}");
+        }
+    }
 }
