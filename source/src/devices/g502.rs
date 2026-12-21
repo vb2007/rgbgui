@@ -2626,6 +2626,23 @@ mod tests {
     }
 
     #[test]
+    fn save_with_nothing_staged_in_fresh_host_mode_leaves_the_lighting_alone() {
+        let (mut s, st, _tmp) = session("host-save-first");
+        st.borrow_mut().onboard_mode = 2; // nothing else happened since open
+        s.set("save", &Value::Trigger).unwrap();
+        assert_eq!(led_frames(&st), 0);
+        assert!(no_writes(&st));
+    }
+
+    #[test]
+    fn select_checks_the_crc_of_the_fresh_directory() {
+        let (mut s, st, _tmp) = session("select-fresh-crc");
+        st.borrow_mut().sectors.get_mut(&0).unwrap()[40] ^= 1; // after open
+        assert!(s.select_profile(1).unwrap_err().to_string().contains("CRC"));
+        assert!(no_writes(&st), "no fn3 and no flash frames");
+    }
+
+    #[test]
     fn select_skips_the_write_when_the_directory_is_already_right() {
         let (mut s, st, _tmp) = session("select-noop");
         // Another tool enables profile 2 while our backup runs.
