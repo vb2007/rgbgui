@@ -9,4 +9,6 @@ body:
     attributes:
       label: Description
       description: A brief explanation of the documentation in question.
-      placeholder: ex. The GitHub wiki page should dynamically display the endpoints...
+      placeholder: ex. The README should list the supported devices and the udev rules needed to access them...
+    validations:
+      required: true

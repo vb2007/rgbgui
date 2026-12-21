@@ -1,7 +1,7 @@
 name: Feature
 description: A feature request for anything new regarding the project.
 title: "[Feature] "
-labels: ["feature"]
+labels: ["enhancement"]
 assignees:
   - vb2007
 body:
@@ -9,4 +9,6 @@ body:
     attributes:
       label: Description
       description: A brief explanation of the feature.
-      placeholder: ex. The API should support file uploads, reachable from the following endpoints...
+      placeholder: ex. It would be nice to sync the same effect across all detected devices...
+    validations:
+      required: true
