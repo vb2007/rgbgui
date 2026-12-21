@@ -1,0 +1,2843 @@
+//! AJAZZ AK820 MAX (AJAZZ × NACODEX, magnetic switches, screen), ROYUAN yc500 firmware on
+//! USB 3151:4015, board id 1694.
+//!
+//! The protocol is 64-byte feature reports, report ID 0, on the vendor interface (usage page
+//! 0xFFFF, usage 2, USB interface 2). See the research dossier on issue #11.
+//! All traffic goes through `Link`: an opcode allowlist with payload checks, and pacing (2 s of
+//! silence after every SET) after a SET stalled the endpoint once. Every write class here was
+//! verified on the board; per-key Hall values are write-only on firmware 1.13.
+
+pub const VID: u16 = 0x3151;
+pub const PID: u16 = 0x4015;
+/// Reply to identify (0x8F) that names this board; 3151:4015 alone is shared by 90+ boards.
+pub const DEVICE_ID: u32 = 1694;
+pub const REPORT_LEN: usize = 64;
+
+pub type Report = [u8; REPORT_LEN];
+
+pub mod op {
+    pub const SET_KBOPTION: u8 = 0x06;
+    pub const SET_LEDPARAM: u8 = 0x07;
+    pub const SET_USERPIC: u8 = 0x0C;
+    pub const SET_KEY_SLOT: u8 = 0x13;
+    pub const SET_MACRO: u8 = 0x16;
+    pub const SET_HALL_KEY: u8 = 0x1A;
+    pub const SET_HALL_PRESET: u8 = 0x1D;
+    pub const GET_MACRO: u8 = 0x8B;
+    pub const GET_USERPIC: u8 = 0x8C;
+    pub const GET_REV: u8 = 0x80;
+    pub const GET_PROFILE: u8 = 0x85;
+    pub const GET_KBOPTION: u8 = 0x86;
+    pub const GET_LEDPARAM: u8 = 0x87;
+    pub const GET_KEYMATRIX: u8 = 0x89;
+    pub const GET_FN: u8 = 0x90;
+    pub const GET_DEBOUNCE: u8 = 0x91;
+    pub const GET_SLEEP: u8 = 0x92;
+    pub const GET_AUTO_OS: u8 = 0x97;
+    pub const GET_HALL_PRESET: u8 = 0x9D;
+    pub const GET_REPORT_RATE: u8 = 0x84;
+    pub const IDENTIFY: u8 = 0x8F;
+}
+
+fn ck(bytes: &[u8]) -> u8 {
+    0xFF - bytes.iter().fold(0u8, |s, b| s.wrapping_add(*b))
+}
+
+/// Command with params at 1.., checksum over bytes 0..=6 at byte 7 ("Bit7").
+pub fn packet(opcode: u8, params: &[u8]) -> Report {
+    assert!(params.len() <= 6, "Bit7 packets carry at most 6 params");
+    let mut r = [0u8; REPORT_LEN];
+    r[0] = opcode;
+    r[1..1 + params.len()].copy_from_slice(params);
+    r[7] = ck(&r[..7]);
+    r
+}
+
+/// Firmware replies echo the opcode; an unsupported opcode returns the previous reply instead.
+pub fn check_echo(reply: &Report, opcode: u8) -> Option<&Report> {
+    (reply[0] == opcode).then_some(reply)
+}
+
+pub fn decode_identify(reply: &Report) -> Option<u32> {
+    check_echo(reply, op::IDENTIFY).map(|r| u32::from_le_bytes([r[1], r[2], r[3], r[4]]))
+}
+
+/// Firmware revision as BCD digits, e.g. reply `80 13 01` is "1.13".
+pub fn decode_revision(reply: &Report) -> Option<String> {
+    check_echo(reply, op::GET_REV).map(|r| format!("{:x}.{:02x}", r[2], r[1]))
+}
+
+/// Backlight state. `speed` is the wire value (4 − the shown speed on this board).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LedParam {
+    pub mode: u8,
+    pub speed: u8,
+    pub brightness: u8,
+    /// High nibble: direction/pattern option. Low nibble: 7/8 fixed colour vs rainbow (order is
+    /// per board), 0..=6 a preset colour index.
+    pub flags: u8,
+    pub rgb: [u8; 3],
+}
+
+/// Highest wire mode we ever send; some yc500 images have no range guard.
+pub const MAX_MODE: u8 = 19;
+
+/// `None` for a field the board does not take, so a restore never sends something else.
+pub fn encode_ledparam(p: &LedParam) -> Option<Report> {
+    // speed up to 5 covers every scale reported for this family, so the board's own value
+    // passes through; the speed control itself only sends 1..=4
+    if p.mode > MAX_MODE || p.speed > 5 || p.brightness > 4 {
+        return None;
+    }
+    let mut r = [0u8; REPORT_LEN];
+    r[..8].copy_from_slice(&[
+        op::SET_LEDPARAM,
+        p.mode,
+        p.speed,
+        p.brightness,
+        p.flags,
+        p.rgb[0],
+        p.rgb[1],
+        p.rgb[2],
+    ]);
+    r[8] = ck(&r[..8]); // LEDPARAM is "Bit8": checksum over 0..=7 at byte 8
+    Some(r)
+}
+
+pub fn decode_ledparam(reply: &Report) -> Option<LedParam> {
+    check_echo(reply, op::GET_LEDPARAM).map(|r| LedParam {
+        mode: r[1],
+        speed: r[2],
+        brightness: r[3],
+        flags: r[4],
+        rgb: [r[5], r[6], r[7]],
+    })
+}
+
+/// 128 slots × 4 bytes, read as 8 raw pages: `packet(op::GET_KEYMATRIX, &[layer, page])`,
+/// or `op::GET_FN` with `[0, page]`.
+pub const KEYMAP_PAGES: u8 = 8;
+pub type Keymap = [[u8; 4]; 128];
+
+pub fn decode_keymap(pages: &[Report]) -> Option<Keymap> {
+    if pages.len() != KEYMAP_PAGES as usize {
+        return None;
+    }
+    let mut map = [[0u8; 4]; 128];
+    for (i, slot) in pages
+        .iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .chunks(4)
+        .enumerate()
+    {
+        map[i] = [*slot[0], *slot[1], *slot[2], *slot[3]];
+    }
+    Some(map)
+}
+
+/// One keymap slot: `13 layer slot … CK` with the 4-byte action at bytes 8..12. Flash write.
+pub fn encode_key_slot(layer: u8, slot: u8, action: [u8; 4]) -> Option<Report> {
+    if layer > 7 || slot > 127 {
+        return None;
+    }
+    let mut r = packet(op::SET_KEY_SLOT, &[layer, slot]);
+    r[8..12].copy_from_slice(&action);
+    Some(r)
+}
+
+/// Macro slots: 50, each a 256-byte blob read as 4 raw pages with `op::GET_MACRO [slot, page]`.
+pub const MACRO_SLOTS: u8 = 50;
+pub const MACRO_BYTES: usize = 256;
+
+/// A macro blob as `16 slot page 38 last … CK` pages with 56 bytes from byte 8, from page 0
+/// up to the last page holding data (at least one, so an all-zero blob clears the slot).
+pub fn encode_macro(slot: u8, blob: &[u8]) -> Option<Vec<Report>> {
+    if slot >= MACRO_SLOTS || blob.len() > MACRO_BYTES {
+        return None;
+    }
+    let used = blob.iter().rposition(|b| *b != 0).map_or(1, |i| i / 56 + 1);
+    Some(
+        (0..used)
+            .map(|page| {
+                let last = u8::from(page + 1 == used);
+                let mut r = packet(op::SET_MACRO, &[slot, page as u8, 56, last]);
+                let data = blob
+                    .get(page * 56..blob.len().min(page * 56 + 56))
+                    .unwrap_or(&[]);
+                r[8..8 + data.len()].copy_from_slice(data);
+                r
+            })
+            .collect(),
+    )
+}
+
+/// One key's Hall-effect settings as raw wire values (write-only on firmware 1.13).
+/// Actuation and release: tenths of a mm − 1 (0..=39). Rapid-trigger steps: tenths (2..=25).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HallKey {
+    /// Low 7 bits: 0 normal, 2 DKS, 3 mod-tap, 4/5 toggle; bit 7 rapid trigger.
+    pub mode: u8,
+    pub actuation: u8,
+    pub release: u8,
+    pub rt_press: u8,
+    pub rt_release: u8,
+    /// Mod-tap hold time in 10 ms units.
+    pub mod_tap: u8,
+    /// Bottom dead zone, tenths of a mm − 1; never 0.
+    pub dead_zone: u8,
+}
+
+/// The firmware defaults for a key with no saved settings (the vendor app's fill values).
+pub const HALL_DEFAULT: HallKey = HallKey {
+    mode: 0,
+    actuation: 18,
+    release: 28,
+    rt_press: 2,
+    rt_release: 2,
+    mod_tap: 20,
+    dead_zone: 36,
+};
+
+/// `1A layer 01 mode actuation 00 slot CK release rt rt …`, dead zone at byte 25.
+pub fn encode_hall_key(layer: u8, slot: u8, k: &HallKey) -> Option<Report> {
+    let ok = layer <= 7
+        && slot <= 127
+        && k.actuation <= 39
+        && k.release <= 39
+        && (2..=25).contains(&k.rt_press)
+        && (2..=25).contains(&k.rt_release)
+        && (1..=39).contains(&k.dead_zone);
+    if !ok {
+        return None;
+    }
+    let mut r = packet(op::SET_HALL_KEY, &[layer, 1, k.mode, k.actuation, 0, slot]);
+    r[8] = k.release;
+    r[9] = k.rt_press;
+    r[10] = k.rt_release;
+    r[16] = k.mod_tap;
+    r[25] = k.dead_zone;
+    Some(r)
+}
+
+/// `1D preset 00 00`: 0 comfort, 1 sensitive, 2 gaming, 3 custom; keyboardDisable and
+/// gamepadEnable always off.
+pub fn encode_hall_preset(preset: u8) -> Option<Report> {
+    (preset <= 3).then(|| packet(op::SET_HALL_PRESET, &[preset, 0, 0]))
+}
+
+pub const USERPIC_BYTES: usize = 128 * 3;
+const USERPIC_PAGE: usize = 56;
+
+/// Per-key colours (RGB per slot, slot = LED index) as 7 SET_USERPIC pages; mode 13 shows them.
+/// shortcut: writes flash and stalls the endpoint if repeated fast; rate-limit in the driver.
+pub fn encode_userpic(colors: &[[u8; 3]; 128]) -> Vec<Report> {
+    let blob: Vec<u8> = colors.iter().flatten().copied().collect();
+    let len = (USERPIC_BYTES as u16).to_le_bytes();
+    blob.chunks(USERPIC_PAGE)
+        .enumerate()
+        .map(|(page, data)| {
+            let mut r = packet(op::SET_USERPIC, &[0, len[0], len[1], page as u8, 0, 0]);
+            r[8..8 + data.len()].copy_from_slice(data);
+            r
+        })
+        .collect()
+}
+
+/// One key cap for the per-key widget. x/y/w/h in key units (1.0 = one key), x/y top-left.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KeyCap {
+    pub label: &'static str,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    /// Matrix slot `column * 6 + row`: the USERPIC colour index and the keymap slot.
+    pub led_index: u8,
+}
+
+const fn k(label: &'static str, x: f32, y: f32, w: f32, led_index: u8) -> KeyCap {
+    KeyCap {
+        label,
+        x,
+        y,
+        w,
+        h: 1.0,
+        led_index,
+    }
+}
+
+/// 75% ANSI, 81 keys; slots read from this board's keymap, LED index = slot (seen by the user).
+/// Positions follow the vendor app's drawing of this board (its key rectangles at 35 px per key):
+/// a 0.25 gap under the F row, the nav column at 15.375 and the arrow cluster 0.125 right and
+/// 0.25 down. The knob (press = slot 53, turns = slots 90/91, top right) has no LED and is not
+/// listed.
+pub const KEYS: &[KeyCap] = &[
+    k("Esc", 0.0, 0.0, 1.0, 0),
+    k("F1", 1.25, 0.0, 1.0, 6),
+    k("F2", 2.25, 0.0, 1.0, 12),
+    k("F3", 3.25, 0.0, 1.0, 18),
+    k("F4", 4.25, 0.0, 1.0, 24),
+    k("F5", 5.5, 0.0, 1.0, 30),
+    k("F6", 6.5, 0.0, 1.0, 36),
+    k("F7", 7.5, 0.0, 1.0, 42),
+    k("F8", 8.5, 0.0, 1.0, 48),
+    k("F9", 9.75, 0.0, 1.0, 54),
+    k("F10", 10.75, 0.0, 1.0, 60),
+    k("F11", 11.75, 0.0, 1.0, 66),
+    k("F12", 12.75, 0.0, 1.0, 72),
+    k("`", 0.0, 1.25, 1.0, 1),
+    k("1", 1.0, 1.25, 1.0, 7),
+    k("2", 2.0, 1.25, 1.0, 13),
+    k("3", 3.0, 1.25, 1.0, 19),
+    k("4", 4.0, 1.25, 1.0, 25),
+    k("5", 5.0, 1.25, 1.0, 31),
+    k("6", 6.0, 1.25, 1.0, 37),
+    k("7", 7.0, 1.25, 1.0, 43),
+    k("8", 8.0, 1.25, 1.0, 49),
+    k("9", 9.0, 1.25, 1.0, 55),
+    k("0", 10.0, 1.25, 1.0, 61),
+    k("-", 11.0, 1.25, 1.0, 67),
+    k("=", 12.0, 1.25, 1.0, 73),
+    k("Backspace", 13.0, 1.25, 2.0, 79),
+    k("Del", 15.375, 1.25, 1.0, 85),
+    k("Tab", 0.0, 2.25, 1.5, 2),
+    k("Q", 1.5, 2.25, 1.0, 8),
+    k("W", 2.5, 2.25, 1.0, 14),
+    k("E", 3.5, 2.25, 1.0, 20),
+    k("R", 4.5, 2.25, 1.0, 26),
+    k("T", 5.5, 2.25, 1.0, 32),
+    k("Y", 6.5, 2.25, 1.0, 38),
+    k("U", 7.5, 2.25, 1.0, 44),
+    k("I", 8.5, 2.25, 1.0, 50),
+    k("O", 9.5, 2.25, 1.0, 56),
+    k("P", 10.5, 2.25, 1.0, 62),
+    k("[", 11.5, 2.25, 1.0, 68),
+    k("]", 12.5, 2.25, 1.0, 74),
+    k("\\", 13.5, 2.25, 1.5, 80),
+    k("PgUp", 15.375, 2.25, 1.0, 86),
+    k("Caps", 0.0, 3.25, 1.75, 3),
+    k("A", 1.75, 3.25, 1.0, 9),
+    k("S", 2.75, 3.25, 1.0, 15),
+    k("D", 3.75, 3.25, 1.0, 21),
+    k("F", 4.75, 3.25, 1.0, 27),
+    k("G", 5.75, 3.25, 1.0, 33),
+    k("H", 6.75, 3.25, 1.0, 39),
+    k("J", 7.75, 3.25, 1.0, 45),
+    k("K", 8.75, 3.25, 1.0, 51),
+    k("L", 9.75, 3.25, 1.0, 57),
+    k(";", 10.75, 3.25, 1.0, 63),
+    k("'", 11.75, 3.25, 1.0, 69),
+    k("Enter", 12.75, 3.25, 2.25, 81),
+    k("PgDn", 15.375, 3.25, 1.0, 87),
+    k("Shift", 0.0, 4.25, 2.25, 4),
+    k("Z", 2.25, 4.25, 1.0, 16),
+    k("X", 3.25, 4.25, 1.0, 22),
+    k("C", 4.25, 4.25, 1.0, 28),
+    k("V", 5.25, 4.25, 1.0, 34),
+    k("B", 6.25, 4.25, 1.0, 40),
+    k("N", 7.25, 4.25, 1.0, 46),
+    k("M", 8.25, 4.25, 1.0, 52),
+    k(",", 9.25, 4.25, 1.0, 58),
+    k(".", 10.25, 4.25, 1.0, 64),
+    k("/", 11.25, 4.25, 1.0, 70),
+    k("Shift", 12.25, 4.25, 1.75, 76),
+    k("Up", 14.125, 4.5, 1.0, 82),
+    k("End", 15.375, 4.25, 1.0, 88),
+    k("Ctrl", 0.0, 5.25, 1.25, 5),
+    k("Win", 1.25, 5.25, 1.25, 17),
+    k("Alt", 2.5, 5.25, 1.25, 23),
+    k("Space", 3.75, 5.25, 6.25, 41),
+    k("Alt", 10.0, 5.25, 1.0, 59),
+    k("Fn", 11.0, 5.25, 1.0, 65),
+    k("Ctrl", 12.0, 5.25, 1.0, 71),
+    k("Left", 13.125, 5.5, 1.0, 77),
+    k("Down", 14.125, 5.5, 1.0, 83),
+    k("Right", 15.125, 5.5, 1.0, 89),
+];
+
+// ---- Driver ----------------------------------------------------------------------------
+
+use crate::model::{Control, Device, DeviceKind, Key, Kind, Rgb, Value};
+use crate::transport::hidraw::{self, Hidraw, HidrawNode};
+use std::io;
+use std::time::{Duration, Instant};
+
+/// The reply is ready about 100 ms after the request.
+const REPLY_DELAY: Duration = Duration::from_millis(100);
+const GAP: Duration = Duration::from_millis(20);
+/// Quiet before a SET (OpenRGB's Akko pacing, and the vendor's 500 ms before 0x07).
+const PRE_SET: Duration = Duration::from_millis(500);
+/// Total silence after a SET, reads included. A read 0.5 s after a 0x07 worked but the next
+/// transfer stalled the endpoint until a replug (2026-12-21, #11), so the board gets 2 s.
+const POST_SET: Duration = Duration::from_secs(2);
+/// Multi-page uploads (per-key picture): pages 100 ms apart, at most one upload per 10 s.
+/// Faster cadences stalled the endpoint on other boards of this family.
+const PAGE_GAP: Duration = Duration::from_millis(100);
+const UPLOAD_INTERVAL: Duration = Duration::from_secs(10);
+
+/// Opcodes the driver may send. Everything else is refused before it reaches the wire:
+/// unknown opcodes can be live writes on this firmware family (boot, erase, calibration).
+const READS: &[u8] = &[
+    0x8F, 0x80, 0x84, 0x85, 0x86, 0x87, 0x89, 0x90, 0x8B, 0x8C, 0x91, 0x92, 0x97, 0x9D,
+];
+/// Writes this driver may send: lighting (read back by 0x87), options (0x86), single keymap
+/// slots (0x89), macros (0x8B), and the Hall key record and preset (0x9D; values write-only).
+/// `payload_ok` refuses the dangerous variants of each.
+const WRITES: &[u8] = &[
+    op::SET_LEDPARAM,
+    op::SET_KBOPTION,
+    op::SET_KEY_SLOT,
+    op::SET_MACRO,
+    op::SET_HALL_KEY,
+    op::SET_HALL_PRESET,
+];
+/// Multi-page uploads, sent only through `Link::write_pages` (per-key picture, flash).
+const UPLOADS: &[u8] = &[op::SET_USERPIC];
+
+/// Effect type per wire number (from the vendor app's effect types), in the Effect choice's
+/// order. 13 shows the stored per-key picture. 20–22 need a host stream and are not offered.
+const EFFECTS: &[(u8, &str)] = &[
+    (1, "Static"),
+    (2, "Breathing"),
+    (3, "Spectrum cycle"),
+    (4, "Wave"),
+    (5, "Ripple"),
+    (6, "Raindrops"),
+    (7, "Snake"),
+    (8, "Reactive"),
+    (9, "Converge"),
+    (10, "Sine wave"),
+    (11, "Kaleidoscope"),
+    (12, "Line wave"),
+    (13, "Per-key picture"),
+    (14, "Laser"),
+    (15, "Circle wave"),
+    (16, "Random colours"),
+    (17, "Rain down"),
+    (18, "Meteor"),
+    (19, "Reactive off"),
+];
+
+/// The flags low nibble, confirmed on this board with the Fn+→ cycle: 0..=6 presets,
+/// 7 the packet's RGB, 8 rainbow.
+const COLOUR_MODES: &[&str] = &[
+    "Red", "Orange", "Yellow", "Green", "Cyan", "Blue", "Magenta", "Custom", "Rainbow",
+];
+const CUSTOM: usize = 7;
+const RAINBOW: usize = 8;
+
+/// Options bitfield (GET 0x86 byte 2), confirmed live with Fn+Win and Fn+X.
+const OPT_WIN_LOCK: u8 = 0x01;
+const OPT_BACKLIGHT_OFF: u8 = 0x10;
+/// Locks the whole keyboard; never sent.
+const OPT_KEYBOARD_LOCK: u8 = 0x80;
+
+/// Raw feature-report access to the vendor interface.
+pub trait Transport {
+    fn set(&mut self, report: &Report) -> io::Result<()>;
+    fn get(&mut self) -> io::Result<Report>;
+}
+
+impl Transport for Hidraw {
+    fn set(&mut self, report: &Report) -> io::Result<()> {
+        let mut buf = [0u8; REPORT_LEN + 1]; // report id 0, then the 64 bytes
+        buf[1..].copy_from_slice(report);
+        self.send_feature(&buf)
+    }
+    fn get(&mut self) -> io::Result<Report> {
+        let mut buf = [0u8; REPORT_LEN + 1];
+        let n = self.get_feature(&mut buf)?;
+        if n != buf.len() {
+            return Err(io::Error::other(format!("short feature report: {n} bytes")));
+        }
+        Ok(buf[1..].try_into().expect("64 bytes"))
+    }
+}
+
+pub trait Clock {
+    fn now(&self) -> Duration;
+    fn sleep(&mut self, d: Duration);
+}
+
+pub struct SystemClock(Instant);
+
+impl Clock for SystemClock {
+    fn now(&self) -> Duration {
+        self.0.elapsed()
+    }
+    fn sleep(&mut self, d: Duration) {
+        std::thread::sleep(d)
+    }
+}
+
+/// Pacing state, in the clock's time. It outlives a link: a reopen after an error resumes it,
+/// so the silence after a SET and the upload cooldown still hold.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Pacing {
+    /// No transfer may start before this.
+    pub quiet_until: Duration,
+    pub last_transfer: Duration,
+    /// When the last multi-page upload started (`None` before the first).
+    pub last_upload: Option<Duration>,
+}
+
+/// The only path to the wire: checks every opcode and enforces the pacing above.
+pub struct Link<T, C> {
+    transport: T,
+    clock: C,
+    pacing: Pacing,
+}
+
+impl<T: Transport, C: Clock> Link<T, C> {
+    pub fn new(transport: T, clock: C) -> Self {
+        Self::resume(transport, clock, Pacing::default())
+    }
+
+    /// A link that continues an earlier link's pacing (same clock epoch).
+    pub fn resume(transport: T, clock: C, pacing: Pacing) -> Self {
+        Self {
+            transport,
+            clock,
+            pacing,
+        }
+    }
+
+    pub fn pacing(&self) -> Pacing {
+        self.pacing
+    }
+
+    fn wait_until(&mut self, t: Duration) {
+        let now = self.clock.now();
+        if now < t {
+            self.clock.sleep(t - now);
+        }
+    }
+
+    /// A GET: request, then the reply, which must echo the opcode.
+    pub fn query(&mut self, request: &Report) -> io::Result<Report> {
+        allowed(request, READS)?;
+        self.wait_until(self.pacing.quiet_until);
+        self.transport.set(request)?;
+        self.clock.sleep(REPLY_DELAY);
+        let reply = self.transport.get()?;
+        self.pacing.last_transfer = self.clock.now();
+        self.clock.sleep(GAP);
+        Ok(reply)
+    }
+
+    /// A SET, followed by `POST_SET` of silence.
+    pub fn write(&mut self, report: &Report) -> io::Result<()> {
+        allowed(report, WRITES)?;
+        self.wait_until(
+            self.pacing
+                .quiet_until
+                .max(self.pacing.last_transfer + PRE_SET),
+        );
+        let sent = self.transport.set(report);
+        self.pacing.last_transfer = self.clock.now();
+        self.pacing.quiet_until = self.pacing.last_transfer + POST_SET;
+        sent
+    }
+}
+
+impl<T: Transport, C: Clock> Link<T, C> {
+    /// A multi-page SET (all pages one opcode): `PAGE_GAP` between pages, `POST_SET` of
+    /// silence after the last, and at most one upload per `UPLOAD_INTERVAL`.
+    pub fn write_pages(&mut self, pages: &[Report]) -> io::Result<()> {
+        self.write_pages_from(pages, UPLOADS)
+    }
+
+    fn write_pages_from(&mut self, pages: &[Report], list: &[u8]) -> io::Result<()> {
+        let opcode = pages.first().map(|p| p[0]);
+        if pages.is_empty() || pages.iter().any(|p| Some(p[0]) != opcode) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "pages of one opcode",
+            ));
+        }
+        for p in pages {
+            allowed(p, list)?;
+        }
+        let p = self.pacing;
+        let earliest = p
+            .last_upload
+            .map_or(Duration::ZERO, |t| t + UPLOAD_INTERVAL);
+        self.wait_until(p.quiet_until.max(p.last_transfer + PRE_SET).max(earliest));
+        // the cooldown starts before the first page, so a failed upload still counts
+        self.pacing.last_upload = Some(self.clock.now());
+        for (i, p) in pages.iter().enumerate() {
+            if i > 0 {
+                self.clock.sleep(PAGE_GAP);
+            }
+            let sent = self.transport.set(p);
+            self.pacing.last_transfer = self.clock.now();
+            self.pacing.quiet_until = self.pacing.last_transfer + POST_SET;
+            sent?;
+        }
+        Ok(())
+    }
+}
+
+fn allowed(report: &Report, list: &[u8]) -> io::Result<()> {
+    if list.contains(&report[0]) && payload_ok(report) {
+        return Ok(());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        format!("opcode {:#04x} is not allowed on this keyboard", report[0]),
+    ))
+}
+
+/// Variants that are never sent even for an allowed opcode.
+fn payload_ok(r: &Report) -> bool {
+    match r[0] {
+        // some yc500 images have no mode range guard
+        op::SET_LEDPARAM => r[1] <= 31,
+        op::SET_KBOPTION => r[2] & OPT_KEYBOARD_LOCK == 0,
+        // keyboardDisable and gamepadEnable may stop typing
+        op::SET_HALL_PRESET => r[1] <= 3 && r[2] == 0 && r[3] == 0,
+        // a bottom dead zone of 0 may read every key as bottomed out
+        op::SET_HALL_KEY => r[25] != 0,
+        // shortcut: Esc and Fn keep their actions until #41 brings a remap editor with a
+        // recovery path; losing Fn loses the Fn layer
+        op::SET_KEY_SLOT => match r[2] {
+            0 => r[8..12] == [0x00, 0x00, 0x29, 0x00],
+            65 => r[8..12] == [0x0A, 0x01, 0x00, 0x00],
+            _ => true,
+        },
+        _ => true,
+    }
+}
+
+fn get<T: Transport, C: Clock>(link: &mut Link<T, C>, opcode: u8) -> io::Result<Report> {
+    let reply = link.query(&packet(opcode, &[]))?;
+    check_echo(&reply, opcode).copied().ok_or_else(|| {
+        io::Error::other(format!(
+            "no reply to {opcode:#04x} (stale {:#04x})",
+            reply[0]
+        ))
+    })
+}
+
+/// A raw page (keymap, Fn layer, macro): no opcode echo, so it is read twice after a 0x80
+/// sentinel and refused if it equals the sentinel, its own request, or the other read.
+pub fn read_page<T: Transport, C: Clock>(
+    link: &mut Link<T, C>,
+    opcode: u8,
+    a: u8,
+    b: u8,
+) -> io::Result<Report> {
+    let sentinel = link.query(&packet(op::GET_REV, &[]))?;
+    let request = packet(opcode, &[a, b]);
+    let first = link.query(&request)?;
+    let second = link.query(&request)?;
+    if first != second || first == sentinel || first == request {
+        return Err(io::Error::other(format!(
+            "no reliable reply to {opcode:#04x} {a} {b}"
+        )));
+    }
+    Ok(first)
+}
+
+/// Checks that the board is the AK820 MAX and reads its firmware revision.
+pub fn identify<T: Transport, C: Clock>(link: &mut Link<T, C>) -> io::Result<String> {
+    let id = decode_identify(&get(link, op::IDENTIFY)?).unwrap_or_default();
+    if id != DEVICE_ID {
+        // Other boards share this USB id and opcodes mean other registers there.
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!("ROYUAN board id {id} is not the AK820 MAX ({DEVICE_ID})"),
+        ));
+    }
+    Ok(decode_revision(&get(link, op::GET_REV)?).unwrap_or_default())
+}
+
+/// Everything the board reports, read in one pass.
+#[derive(Debug, Clone, PartialEq)]
+pub struct State {
+    pub led: LedParam,
+    /// GET 0x86 bytes 2..=4: option bits, Fn-matrix flag, power save.
+    pub options: [u8; 3],
+    pub debounce: u8,
+    /// Seconds (0 = never): light sleep BT, light sleep 2.4G, deep sleep BT, deep sleep 2.4G.
+    pub sleep: [u16; 4],
+    pub auto_os: bool,
+    /// Hall-effect preset (0x9D): 0 comfort, 1 sensitive, 2 gaming, 3 custom.
+    pub hall_preset: u8,
+    /// Report-rate code (0x84): 1 = 1000 Hz, 2 = 500, 4 = 250, 8 = 125.
+    pub report_rate: u8,
+    /// Active keymap layer (0x85): 0 = UI layer 1, 4 = UI layer 2.
+    pub profile: u8,
+}
+
+pub fn read_state<T: Transport, C: Clock>(link: &mut Link<T, C>) -> io::Result<State> {
+    let led = decode_ledparam(&get(link, op::GET_LEDPARAM)?).expect("echo checked");
+    let o = get(link, op::GET_KBOPTION)?;
+    let debounce = get(link, op::GET_DEBOUNCE)?[2];
+    let s = get(link, op::GET_SLEEP)?;
+    let sleep = [0, 1, 2, 3].map(|i| u16::from_le_bytes([s[1 + 2 * i], s[2 + 2 * i]]));
+    let auto_os = get(link, op::GET_AUTO_OS)?[1] == 1;
+    let hall_preset = get(link, op::GET_HALL_PRESET)?[1];
+    let report_rate = get(link, op::GET_REPORT_RATE)?[2];
+    let profile = get(link, op::GET_PROFILE)?[1];
+    Ok(State {
+        led,
+        options: [o[2], o[3], o[4]],
+        debounce,
+        sleep,
+        auto_os,
+        hall_preset,
+        report_rate,
+        profile,
+    })
+}
+
+/// The colour choice for `led`, or `None` where the mode has no colour or the value is unknown.
+fn colour_index(led: &LedParam) -> Option<usize> {
+    let nibble = usize::from(led.flags & 0x0F);
+    match led.mode {
+        3 | 13 | 21 => None,
+        // the music modes invert the nibble: 0 rainbow, 4 fixed colour
+        20 | 22 => match nibble {
+            0 => Some(RAINBOW),
+            4 => Some(CUSTOM),
+            _ => None,
+        },
+        _ => (nibble < COLOUR_MODES.len()).then_some(nibble),
+    }
+}
+
+/// Speed shown 0 (slow) ..= 3 (fast) for wire 4 ..= 1 (the vendor app writes wire = 4 − speed).
+/// shortcut: wire 0 and 5 show as unknown and are never sent until a read-back settles the
+/// range; the board's own value still passes through unchanged.
+fn speed_from_wire(wire: u8) -> f32 {
+    if (1..=4).contains(&wire) {
+        f32::from(4 - wire)
+    } else {
+        f32::NAN
+    }
+}
+
+/// The direction options of an effect (flags high nibble), from the vendor app's effect table.
+pub fn direction_options(mode: u8) -> &'static [&'static str] {
+    match mode {
+        4 => &["Right", "Left", "Down", "Up"],
+        7 => &["Zig-zag", "Return"],
+        11 => &["Outwards", "Inwards"],
+        12 => &["Right", "Left"],
+        15 => &["Anticlockwise", "Clockwise"],
+        _ => &[],
+    }
+}
+
+/// Effects without a speed, and without a colour choice.
+const NO_SPEED: &[u8] = &[1, 13];
+const NO_COLOUR: &[u8] = &[3, 13, 21];
+
+fn keys() -> Vec<Key> {
+    KEYS.iter()
+        .map(|k| Key {
+            label: k.label.into(),
+            x: k.x,
+            y: k.y,
+            w: k.w,
+            h: k.h,
+            led_index: k.led_index.into(),
+        })
+        .collect()
+}
+
+fn slider(value: f32, max: f32) -> Kind {
+    Kind::Slider {
+        value,
+        min: 0.0,
+        max,
+        step: 1.0,
+        unit: String::new(),
+    }
+}
+
+fn choice(options: impl IntoIterator<Item = impl Into<String>>, index: Option<usize>) -> Kind {
+    Kind::Choice {
+        options: options.into_iter().map(Into::into).collect(),
+        index,
+    }
+}
+
+fn duration(s: u16) -> String {
+    match s {
+        0 => "Never".into(),
+        s if s % 60 == 0 => format!("{} min", s / 60),
+        s => format!("{} min {} s", s / 60, s % 60),
+    }
+}
+
+/// What the host keeps for state the board can't report back.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Host {
+    /// The per-key picture being edited, by slot (`None` = not known yet; filled from the
+    /// stored picture before an upload, never sent as black).
+    pub picture: Vec<Option<Rgb>>,
+    /// The picture changed since the last upload.
+    pub unsaved: bool,
+    /// False within `UPLOAD_INTERVAL` of the last upload.
+    pub upload_ready: bool,
+    /// Hall settings written per slot this session (write-only on firmware 1.13).
+    pub hall: Vec<Option<HallKey>>,
+    /// The last state read for each effect, by mode number (the board keeps one per effect).
+    pub modes: Vec<Option<LedParam>>,
+    /// Which stored picture `picture` belongs to (picture mode's flags high nibble).
+    pub picture_number: Option<u8>,
+}
+
+impl Default for Host {
+    fn default() -> Self {
+        Self {
+            picture: vec![None; 128],
+            unsaved: false,
+            upload_ready: true,
+            hall: vec![None; 128],
+            modes: vec![None; 32],
+            picture_number: None,
+        }
+    }
+}
+
+fn per_key_value(
+    host: &Host,
+    value: impl Fn(&HallKey) -> f32,
+    (min, max): (f32, f32),
+    options: &[&str],
+) -> Kind {
+    Kind::PerKeyValue {
+        keys: keys(),
+        values: host
+            .hall
+            .iter()
+            .map(|k| k.as_ref().map_or(f32::NAN, &value))
+            .collect(),
+        min,
+        max,
+        step: 0.1,
+        unit: if options.is_empty() {
+            "mm".into()
+        } else {
+            String::new()
+        },
+        options: options.iter().map(|o| o.to_string()).collect(),
+    }
+}
+
+/// The controls for `state`, plus what the host keeps in `host`.
+pub fn controls_for(revision: &str, state: &State, host: &Host) -> Vec<Control> {
+    let led = &state.led;
+    let effect = EFFECTS.iter().position(|(n, _)| *n == led.mode);
+    let flags = state.options[0];
+    let [ls_bt, ls_rf, ds_bt, ds_rf] = state.sleep.map(duration);
+    let preset = (state.hall_preset <= 3).then_some(usize::from(state.hall_preset));
+    let rate = match state.report_rate {
+        1 => "1000 Hz".into(),
+        2 => "500 Hz".into(),
+        4 => "250 Hz".into(),
+        8 => "125 Hz".into(),
+        n => format!("unknown ({n})"),
+    };
+    let readout =
+        |id, label, text: String, group| Control::new(id, label, Kind::Readout(text)).group(group);
+    vec![
+        readout("firmware", "Firmware", revision.into(), "Device"),
+        Control::new(
+            "backlight",
+            "Backlight on",
+            Kind::Toggle(Some(flags & OPT_BACKLIGHT_OFF == 0)),
+        )
+        .group("Lighting"),
+        Control::new(
+            "effect",
+            "Effect",
+            choice(EFFECTS.iter().map(|(_, n)| *n), effect),
+        )
+        .group("Lighting"),
+        Control::new(
+            "brightness",
+            "Brightness",
+            slider(f32::from(led.brightness), 4.0),
+        )
+        .group("Lighting"),
+        Control {
+            enabled: !NO_SPEED.contains(&led.mode),
+            ..Control::new("speed", "Speed", slider(speed_from_wire(led.speed), 3.0))
+        }
+        .group("Lighting"),
+        Control {
+            enabled: !NO_COLOUR.contains(&led.mode),
+            ..Control::new(
+                "colour_mode",
+                "Colour",
+                choice(COLOUR_MODES.iter().copied(), colour_index(led)),
+            )
+        }
+        .group("Lighting"),
+        Control {
+            enabled: !NO_COLOUR.contains(&led.mode),
+            ..Control::new("colour", "Custom colour", Kind::Color(Some(led.rgb)))
+        }
+        .group("Lighting"),
+        {
+            let options = direction_options(led.mode);
+            let index = usize::from(led.flags >> 4);
+            Control {
+                enabled: !options.is_empty(),
+                ..Control::new(
+                    "direction",
+                    "Direction",
+                    if options.is_empty() {
+                        choice(["—"], None)
+                    } else {
+                        choice(
+                            options.iter().copied(),
+                            (index < options.len()).then_some(index),
+                        )
+                    },
+                )
+            }
+            .group("Lighting")
+        },
+        Control::new(
+            "keys",
+            "Key colours",
+            Kind::PerKey {
+                keys: keys(),
+                colors: host.picture.clone(),
+            },
+        )
+        .group("Per-key colour"),
+        Control {
+            enabled: host.upload_ready,
+            ..Control::new("keys_apply", "Apply key colours", Kind::Action)
+        }
+        .group("Per-key colour"),
+        readout(
+            "keys_state",
+            "Key colours",
+            if host.unsaved {
+                "Unsaved changes"
+            } else {
+                "Saved"
+            }
+            .into(),
+            "Per-key colour",
+        ),
+        Control::new(
+            "win_lock",
+            "Win key lock",
+            Kind::Toggle(Some(flags & OPT_WIN_LOCK != 0)),
+        )
+        .group("Keys"),
+        Control::new(
+            "hall_preset",
+            "Switch preset",
+            choice(["Comfort", "Sensitive", "Gaming", "Custom"], preset),
+        )
+        .group("Switches"),
+        Control::new(
+            "hall_mode",
+            "Key mode",
+            per_key_value(
+                host,
+                |k| f32::from(u8::from(k.mode & 0x80 != 0)),
+                (0.0, 1.0),
+                &HALL_MODES,
+            ),
+        )
+        .group("Switches"),
+        Control::new(
+            "hall_actuation",
+            "Actuation point",
+            per_key_value(host, |k| f32::from(k.actuation + 1) / 10.0, TRAVEL, &[]),
+        )
+        .group("Switches"),
+        Control::new(
+            "hall_release",
+            "Release point",
+            per_key_value(host, |k| f32::from(k.release + 1) / 10.0, TRAVEL, &[]),
+        )
+        .group("Switches"),
+        Control::new(
+            "hall_rt_press",
+            "Rapid trigger, press",
+            per_key_value(host, |k| f32::from(k.rt_press) / 10.0, RT_STEP, &[]),
+        )
+        .group("Switches"),
+        Control::new(
+            "hall_rt_release",
+            "Rapid trigger, release",
+            per_key_value(host, |k| f32::from(k.rt_release) / 10.0, RT_STEP, &[]),
+        )
+        .group("Switches"),
+        readout("debounce", "Debounce", state.debounce.to_string(), "System"),
+        readout("sleep_bt", "Light sleep (Bluetooth)", ls_bt, "System"),
+        readout("sleep_rf", "Light sleep (2.4 GHz)", ls_rf, "System"),
+        readout("deep_bt", "Deep sleep (Bluetooth)", ds_bt, "System"),
+        readout("deep_rf", "Deep sleep (2.4 GHz)", ds_rf, "System"),
+        readout("report_rate", "Report rate", rate, "System"),
+        readout(
+            "layer",
+            "Active key layer",
+            match state.profile {
+                0 => "Layer 1".into(),
+                4 => "Layer 2".into(),
+                n => format!("unknown ({n})"),
+            },
+            "Keys",
+        ),
+        readout(
+            "auto_os",
+            "Automatic OS detection",
+            if state.auto_os { "On" } else { "Off" }.into(),
+            "System",
+        ),
+    ]
+}
+
+/// One SET for a control change, from the last state read. `modes` holds the last state read
+/// for each effect (the board keeps one per effect), indexed by mode number.
+pub fn encode_change(
+    state: &State,
+    modes: &[Option<LedParam>],
+    control: &str,
+    value: &Value,
+) -> io::Result<Report> {
+    let bad = || {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{control}: {value:?} not valid"),
+        )
+    };
+    let mut led = state.led;
+    let mut options = state.options;
+    match (control, value) {
+        ("effect", Value::Index(i)) => {
+            let mode = EFFECTS.get(*i).ok_or_else(bad)?.0;
+            let own = modes.get(usize::from(mode)).copied().flatten();
+            led = match own {
+                // the target effect's own settings, as last read
+                Some(own) => own,
+                // never read: keep brightness and speed, carry the colour only from an effect
+                // that has one, and start with no direction option
+                None => LedParam {
+                    mode,
+                    speed: if (1..=4).contains(&led.speed) {
+                        led.speed
+                    } else {
+                        2
+                    },
+                    brightness: led.brightness,
+                    flags: colour_index(&led).unwrap_or(RAINBOW) as u8,
+                    rgb: if led.mode == 13 {
+                        [0xFA, 0xFF, 0xFA]
+                    } else {
+                        led.rgb
+                    },
+                },
+            };
+            led.mode = mode;
+            match mode {
+                // the picture number (high nibble) from its own settings, else picture 1; the
+                // vendor's fixed cyan, which the firmware ignores
+                13 => {
+                    let picture = if own.is_some() {
+                        led.flags & 0xF0
+                    } else {
+                        0x00
+                    };
+                    (led.flags, led.rgb) = (picture, [0x00, 0xC8, 0xC8]);
+                }
+                3 => led.flags = (led.flags & 0xF0) | 7,
+                _ => {}
+            }
+        }
+        ("speed" | "colour" | "colour_mode", _)
+            if NO_SPEED.contains(&led.mode) && control == "speed"
+                || NO_COLOUR.contains(&led.mode) && control != "speed" =>
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{control} does not apply to effect {}", led.mode),
+            ));
+        }
+        ("brightness", Value::Number(v)) if (0.0..=4.0).contains(v) => led.brightness = *v as u8,
+        // shortcut: wire 0 (speed 4) stays unsent until the speed range is settled on this board
+        ("speed", Value::Number(v)) if (0.0..=3.0).contains(v) => led.speed = 4 - *v as u8,
+        ("direction", Value::Index(i)) if *i < direction_options(led.mode).len() => {
+            led.flags = ((*i as u8) << 4) | (led.flags & 0x0F)
+        }
+        ("colour_mode", Value::Index(i)) if *i < COLOUR_MODES.len() => {
+            led.flags = (led.flags & 0xF0) | *i as u8
+        }
+        ("colour", Value::Color(rgb)) => {
+            led.rgb = if *rgb == [0xFF; 3] {
+                [0xFA, 0xFF, 0xFA]
+            } else {
+                *rgb
+            }; // as the vendor sends white
+            led.flags = (led.flags & 0xF0) | CUSTOM as u8;
+        }
+        ("backlight", Value::Bool(on)) => set_bit(&mut options[0], OPT_BACKLIGHT_OFF, !on),
+        ("win_lock", Value::Bool(on)) => set_bit(&mut options[0], OPT_WIN_LOCK, *on),
+        _ => return Err(bad()),
+    }
+    if options != state.options {
+        // shortcut: options and Hall records are written for layer 0; the vendor addresses them
+        // by the active layer, so refuse on layer 4 until a layer control exists
+        if state.profile != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!(
+                    "options are written for layer 0 only; the keyboard is on layer {}",
+                    state.profile
+                ),
+            ));
+        }
+        if options[0] & OPT_KEYBOARD_LOCK != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "keyboard-lock bit is set; not writing options",
+            ));
+        }
+        // read-modify-write of all three bytes keeps the bits this driver does not model
+        return Ok(packet(
+            op::SET_KBOPTION,
+            &[0, options[0], options[1], options[2]],
+        ));
+    }
+    encode_ledparam(&led).ok_or_else(bad)
+}
+
+/// True for a toggle set to the value it already has: nothing to send.
+pub fn unchanged_toggle(state: &State, control: &str, value: &Value) -> bool {
+    match (control, value) {
+        ("backlight", Value::Bool(on)) => (state.options[0] & OPT_BACKLIGHT_OFF == 0) == *on,
+        ("win_lock", Value::Bool(on)) => (state.options[0] & OPT_WIN_LOCK != 0) == *on,
+        _ => false,
+    }
+}
+
+fn set_bit(byte: &mut u8, bit: u8, on: bool) {
+    if on { *byte |= bit } else { *byte &= !bit }
+}
+
+/// Actuation and release travel in mm: the vendor's 0.1..4.0, capped at the default 3.7 mm
+/// bottom dead zone as the vendor app caps it.
+const TRAVEL: (f32, f32) = (0.1, 3.7);
+/// Rapid-trigger steps in mm.
+const RT_STEP: (f32, f32) = (0.2, 2.5);
+/// shortcut: DKS, mod-tap and toggle need their own editor (they bind actions in layers 1..3).
+const HALL_MODES: [&str; 2] = ["Normal", "Rapid trigger"];
+
+/// One key's Hall settings after a per-key control change, or `None` if the value is out of range.
+pub fn hall_change(key: HallKey, control: &str, v: f32) -> Option<HallKey> {
+    let tenths = (v * 10.0).round();
+    let in_range = |(min, max): (f32, f32)| v >= min - 1e-4 && v <= max + 1e-4;
+    let mut k = key;
+    match control {
+        "hall_mode" if v == 0.0 || v == 1.0 => k.mode = if v == 1.0 { 0x80 } else { 0 },
+        "hall_actuation" if in_range(TRAVEL) => k.actuation = tenths as u8 - 1,
+        "hall_release" if in_range(TRAVEL) => k.release = tenths as u8 - 1,
+        "hall_rt_press" if in_range(RT_STEP) => k.rt_press = tenths as u8,
+        "hall_rt_release" if in_range(RT_STEP) => k.rt_release = tenths as u8,
+        _ => return None,
+    }
+    Some(k)
+}
+
+/// The picture as the upload sends it, or `None` while any slot is unknown: unknown keys are
+/// filled from the stored picture first, never sent as black.
+pub fn picture_colors(picture: &[Option<Rgb>]) -> Option<[[u8; 3]; 128]> {
+    let mut colors = [[0u8; 3]; 128];
+    for (c, p) in colors.iter_mut().zip(picture) {
+        *c = (*p)?;
+    }
+    (picture.len() == 128).then_some(colors)
+}
+
+/// Fills only the unknown slots of `picture` from the stored picture.
+pub fn fill_unknown(picture: &mut [Option<Rgb>], stored: &[Rgb]) {
+    for (p, s) in picture.iter_mut().zip(stored) {
+        p.get_or_insert(*s);
+    }
+}
+
+/// The stored picture (`0x8C`, 6 raw pages, 128 × RGB). Faithful on this board only while
+/// picture mode (13) is selected.
+pub fn read_picture<T: Transport, C: Clock>(link: &mut Link<T, C>) -> io::Result<Vec<Rgb>> {
+    let mut bytes = Vec::with_capacity(6 * REPORT_LEN);
+    for page in 0..6 {
+        bytes.extend_from_slice(&read_page(link, op::GET_USERPIC, 0, page)?);
+    }
+    Ok(bytes
+        .chunks(3)
+        .take(128)
+        .map(|c| [c[0], c[1], c[2]])
+        .collect())
+}
+
+/// The vendor interface: `0xFFFF:2`, no report id, 64-byte feature report. Interfaces 0 and 1
+/// carry the keystrokes and are never opened.
+fn is_vendor_node(interface: Option<u8>, descriptor: &[u8]) -> bool {
+    interface == Some(2) && descriptor.starts_with(&[0x06, 0xFF, 0xFF, 0x09, 0x02])
+}
+
+pub fn probe() -> io::Result<Vec<Box<dyn Device>>> {
+    Ok(hidraw::find(VID, PID)
+        .into_iter()
+        .filter(|n| {
+            n.report_descriptor()
+                .is_ok_and(|d| is_vendor_node(n.interface, &d))
+        })
+        .map(|node| {
+            Box::new(Ak820Max {
+                name: "ROYUAN keyboard".into(),
+                node,
+                link: None,
+                state: None,
+                host: Host::default(),
+                epoch: Instant::now(),
+                pacing: Pacing::default(),
+                picture_read: false,
+            }) as Box<dyn Device>
+        })
+        .collect())
+}
+
+struct Ak820Max {
+    name: String,
+    node: HidrawNode,
+    /// The open link and the firmware revision it identified.
+    link: Option<(Link<Hidraw, SystemClock>, String)>,
+    state: Option<State>,
+    host: Host,
+    /// The clock epoch every link of this device shares, so `pacing` stays comparable.
+    epoch: Instant,
+    /// Pacing kept across links (see `Pacing`).
+    pacing: Pacing,
+    /// The picture was read back (or tried) on this link.
+    picture_read: bool,
+}
+
+impl Ak820Max {
+    fn link(&mut self) -> io::Result<&mut (Link<Hidraw, SystemClock>, String)> {
+        if self.link.is_none() {
+            let mut link = Link::resume(
+                Hidraw::open(&self.node)?,
+                SystemClock(self.epoch),
+                self.pacing,
+            );
+            let revision = identify(&mut link)?;
+            self.name = "AJAZZ AK820 MAX".into();
+            self.link = Some((link, revision));
+            self.picture_read = false;
+        }
+        Ok(self.link.as_mut().expect("just opened"))
+    }
+
+    /// Closes the link after an error, keeping its pacing for the next one.
+    fn drop_link(&mut self) {
+        if let Some((link, _)) = self.link.take() {
+            self.pacing = link.pacing();
+        }
+    }
+
+    fn upload_ready(&self) -> bool {
+        let pacing = self.link.as_ref().map_or(self.pacing, |(l, _)| l.pacing());
+        let now = self.epoch.elapsed();
+        pacing
+            .last_upload
+            .is_none_or(|t| now >= t + UPLOAD_INTERVAL)
+    }
+}
+
+impl Device for Ak820Max {
+    fn id(&self) -> String {
+        format!("ajazz_ak820_max:{VID:04x}:{PID:04x}:{}", self.node.phys)
+    }
+    fn name(&self) -> String {
+        self.name.clone()
+    }
+    fn kind(&self) -> DeviceKind {
+        DeviceKind::Keyboard
+    }
+
+    fn controls(&mut self) -> io::Result<Vec<Control>> {
+        let (link, revision) = self.link()?;
+        let revision = revision.clone();
+        let state = read_state(link).inspect_err(|_| self.drop_link())?;
+        if let Some(m) = self.host.modes.get_mut(usize::from(state.led.mode)) {
+            *m = Some(state.led);
+        }
+        // another stored picture became active: the cached colours belong to the old one
+        if state.led.mode == 13 {
+            let number = state.led.flags >> 4;
+            if self.host.picture_number.is_some_and(|n| n != number) {
+                self.host.picture = vec![None; 128];
+                self.host.unsaved = false;
+                self.picture_read = false;
+            }
+            self.host.picture_number = Some(number);
+        }
+        // in picture mode 0x8C reads the stored picture back (seen on this board); once per
+        // link, and only into slots the user hasn't set, so unsaved edits survive
+        if state.led.mode == 13 && !self.picture_read {
+            self.picture_read = true;
+            let (link, _) = self.link()?;
+            if let Ok(stored) = read_picture(link) {
+                fill_unknown(&mut self.host.picture, &stored);
+            }
+        }
+        self.host.upload_ready = self.upload_ready();
+        let controls = controls_for(&revision, &state, &self.host);
+        self.state = Some(state);
+        Ok(controls)
+    }
+
+    fn set(&mut self, control: &str, value: &Value) -> io::Result<()> {
+        let state = self
+            .state
+            .clone()
+            .ok_or_else(|| io::Error::other("state not read yet"))?;
+        let invalid = || {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{control}: {value:?} not valid"),
+            )
+        };
+        match (control, value) {
+            ("keys", Value::LedColor(i, c)) if *i < self.host.picture.len() => {
+                self.host.picture[*i] = Some(*c);
+                self.host.unsaved = true;
+                Ok(()) // uploaded by "keys_apply", never per change (flash)
+            }
+            ("keys_apply", Value::Trigger) => {
+                if !self.upload_ready() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "one upload per 10 s",
+                    ));
+                }
+                let select = (state.led.mode != 13)
+                    .then(|| encode_change(&state, &self.host.modes, "effect", &Value::Index(12)))
+                    .transpose()?;
+                let (link, _) = self.link()?;
+                if let Some(select) = select {
+                    link.write(&select).inspect_err(|_| self.drop_link())?;
+                }
+                if self.host.picture.iter().any(Option::is_none) {
+                    // keys the user didn't set keep their stored colour; refuse if unreadable
+                    let (link, _) = self.link()?;
+                    let stored = read_picture(link).inspect_err(|_| self.drop_link())?;
+                    fill_unknown(&mut self.host.picture, &stored);
+                }
+                let colors = picture_colors(&self.host.picture)
+                    .ok_or_else(|| io::Error::other("per-key picture still has unknown keys"))?;
+                let (link, _) = self.link()?;
+                link.write_pages(&encode_userpic(&colors))
+                    .inspect_err(|_| self.drop_link())?;
+                self.host.unsaved = false;
+                Ok(())
+            }
+            ("hall_preset", Value::Index(i)) => {
+                let report = encode_hall_preset(u8::try_from(*i).map_err(|_| invalid())?)
+                    .ok_or_else(invalid)?;
+                let (link, _) = self.link()?;
+                link.write(&report).inspect_err(|_| self.drop_link())
+            }
+            (c, Value::KeyValue(slot, v)) if c.starts_with("hall_") => {
+                if state.profile != 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        format!(
+                            "switch settings are written for layer 0 only; the keyboard is on layer {}",
+                            state.profile
+                        ),
+                    ));
+                }
+                // only real keys; the knob slots have no switch
+                let slot = KEYS
+                    .iter()
+                    .find(|k| usize::from(k.led_index) == *slot)
+                    .ok_or_else(invalid)?
+                    .led_index;
+                let key = self.host.hall[usize::from(slot)].unwrap_or(HALL_DEFAULT);
+                let key = hall_change(key, c, *v).ok_or_else(invalid)?;
+                // shortcut: writes layer 0 (UI layer 1, the active one); layer 4 needs a layer control
+                let report = encode_hall_key(0, slot, &key).ok_or_else(invalid)?;
+                // unknown until the write is known to have landed; a failed write may have
+                // landed partly, so the key goes back to unknown
+                self.host.hall[usize::from(slot)] = None;
+                let (link, _) = self.link()?;
+                link.write(&report).inspect_err(|_| self.drop_link())?;
+                self.host.hall[usize::from(slot)] = Some(key); // the board switches to custom (3)
+                Ok(())
+            }
+            _ if unchanged_toggle(&state, control, value) => Ok(()),
+            _ => {
+                let report = encode_change(&state, &self.host.modes, control, value)?;
+                let (link, _) = self.link()?;
+                link.write(&report).inspect_err(|_| self.drop_link())
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hex(s: &str) -> Report {
+        let mut r = [0u8; REPORT_LEN];
+        for (i, b) in (0..s.len()).step_by(2).enumerate() {
+            r[i] = u8::from_str_radix(&s[b..b + 2], 16).unwrap();
+        }
+        r
+    }
+
+    #[test]
+    fn get_packets_match_the_bytes_sent_to_the_board() {
+        assert_eq!(
+            &packet(op::GET_LEDPARAM, &[])[..9],
+            &[0x87, 0, 0, 0, 0, 0, 0, 0x78, 0]
+        );
+        assert_eq!(
+            &packet(op::IDENTIFY, &[])[..8],
+            &[0x8F, 0, 0, 0, 0, 0, 0, 0x70]
+        );
+        // keymap page 3 of profile 0
+        assert_eq!(
+            &packet(op::GET_KEYMATRIX, &[0, 3])[..8],
+            &[0x89, 0, 3, 0, 0, 0, 0, 0x73]
+        );
+    }
+
+    // Replies captured from the board on 2026-12-21.
+    #[test]
+    fn decodes_identify_and_revision() {
+        assert_eq!(decode_identify(&hex("8f9e060000000070")), Some(DEVICE_ID));
+        assert_eq!(
+            decode_revision(&hex("801301000000007f")).as_deref(),
+            Some("1.13")
+        );
+        assert_eq!(
+            decode_identify(&hex("8701020402b4b4b4")),
+            None,
+            "stale reply"
+        );
+    }
+
+    #[test]
+    fn ledparam_round_trip() {
+        let p = decode_ledparam(&hex("8701020402b4b4b4")).unwrap();
+        assert_eq!(
+            p,
+            LedParam {
+                mode: 1,
+                speed: 2,
+                brightness: 4,
+                flags: 2,
+                rgb: [0xb4; 3]
+            }
+        );
+        let r = encode_ledparam(&p).unwrap();
+        assert_eq!(&r[..10], &[0x07, 1, 2, 4, 2, 0xb4, 0xb4, 0xb4, 0xD3, 0]);
+        assert!(r[10..].iter().all(|b| *b == 0));
+    }
+
+    #[test]
+    fn ledparam_refuses_out_of_range_fields() {
+        let ok = LedParam {
+            mode: 1,
+            speed: 1,
+            brightness: 4,
+            flags: 7,
+            rgb: [0; 3],
+        };
+        assert!(encode_ledparam(&ok).is_some());
+        for bad in [
+            LedParam {
+                mode: MAX_MODE + 1,
+                ..ok
+            },
+            LedParam { speed: 6, ..ok },
+            LedParam {
+                brightness: 5,
+                ..ok
+            },
+        ] {
+            assert_eq!(encode_ledparam(&bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn userpic_pages() {
+        let mut colors = [[0u8; 3]; 128];
+        colors[0] = [1, 2, 3];
+        colors[127] = [4, 5, 6];
+        let pages = encode_userpic(&colors);
+        assert_eq!(pages.len(), 7);
+        assert_eq!(
+            &pages[0][..11],
+            &[0x0C, 0, 0x80, 0x01, 0, 0, 0, 0x72, 1, 2, 3]
+        );
+        // last page: 384 - 6 * 56 = 48 bytes, slot 127 ends the data
+        assert_eq!(&pages[6][..8], &[0x0C, 0, 0x80, 0x01, 6, 0, 0, 0x6C]);
+        assert_eq!(&pages[6][8 + 45..8 + 48], &[4, 5, 6]);
+        assert!(pages[6][8 + 48..].iter().all(|b| *b == 0));
+    }
+
+    #[test]
+    fn keymap_decodes_column_major_slots() {
+        // First page of profile 0's base layer, as read from the board.
+        let mut pages = vec![hex(concat!(
+            "000029000000350000002b00000039000000e1000000e00000003a0000001e00",
+            "0000140000000400000000000000000000003b0000001f0000001a0000001600"
+        ))];
+        pages.resize(8, [0; REPORT_LEN]);
+        let map = decode_keymap(&pages).unwrap();
+        assert_eq!(map[0], [0, 0, 0x29, 0]); // Esc, column 0 row 0
+        assert_eq!(map[5], [0, 0, 0xE0, 0]); // LCtrl, column 0 row 5
+        assert_eq!(map[6], [0, 0, 0x3A, 0]); // F1, column 1 row 0
+        assert!(decode_keymap(&pages[..7]).is_none());
+    }
+
+    #[test]
+    fn key_table_is_81_keys_on_distinct_slots() {
+        assert_eq!(KEYS.len(), 81);
+        let mut slots: Vec<u8> = KEYS.iter().map(|k| k.led_index).collect();
+        slots.sort();
+        slots.dedup();
+        assert_eq!(slots.len(), 81);
+        assert!(
+            slots
+                .iter()
+                .all(|s| (*s as usize) < 128 && ![53, 90, 91].contains(s))
+        );
+    }
+
+    /// Replays captured replies; records every transfer with the fake clock's time.
+    struct Fake {
+        replies: Vec<Report>,
+        log: Vec<(Duration, char, u8)>,
+        now: std::rc::Rc<std::cell::Cell<Duration>>,
+    }
+
+    impl Transport for Fake {
+        fn set(&mut self, report: &Report) -> io::Result<()> {
+            self.log.push((self.now.get(), 'S', report[0]));
+            Ok(())
+        }
+        fn get(&mut self) -> io::Result<Report> {
+            self.log.push((self.now.get(), 'G', 0));
+            Ok(self.replies.remove(0))
+        }
+    }
+
+    struct FakeClock(std::rc::Rc<std::cell::Cell<Duration>>);
+
+    impl Clock for FakeClock {
+        fn now(&self) -> Duration {
+            self.0.get()
+        }
+        fn sleep(&mut self, d: Duration) {
+            self.0.set(self.0.get() + d)
+        }
+    }
+
+    fn link(replies: &[&str]) -> Link<Fake, FakeClock> {
+        let now = std::rc::Rc::new(std::cell::Cell::new(Duration::ZERO));
+        let fake = Fake {
+            replies: replies.iter().map(|r| hex(r)).collect(),
+            log: vec![],
+            now: now.clone(),
+        };
+        Link::new(fake, FakeClock(now))
+    }
+
+    fn sent(link: &Link<Fake, FakeClock>) -> Vec<u8> {
+        link.transport
+            .log
+            .iter()
+            .filter(|e| e.1 == 'S')
+            .map(|e| e.2)
+            .collect()
+    }
+
+    // Replies captured from the board on 2026-12-21.
+    const IDENTIFY: [&str; 2] = ["8f9e060000000070", "801301000000007f"];
+    const PASS: [&str; 8] = [
+        "8701020402b4b4b4",
+        "8600000000000079",
+        "910001000000006e",
+        "927800780090069006",
+        "9701000000000068",
+        "9d00000000000000",
+        "840001000000007b",
+        "850000000000007a",
+    ];
+
+    fn captured_state() -> State {
+        read_state(&mut link(&PASS)).unwrap()
+    }
+
+    #[test]
+    fn identify_and_read_pass_decode_the_capture() {
+        let mut l = link(&[&IDENTIFY[..], &PASS[..]].concat());
+        assert_eq!(identify(&mut l).unwrap(), "1.13");
+        assert_eq!(
+            read_state(&mut l).unwrap(),
+            State {
+                led: LedParam {
+                    mode: 1,
+                    speed: 2,
+                    brightness: 4,
+                    flags: 2,
+                    rgb: [0xb4; 3]
+                },
+                options: [0, 0, 0],
+                debounce: 1,
+                sleep: [120, 120, 1680, 1680],
+                auto_os: true,
+                hall_preset: 0,
+                report_rate: 1,
+                profile: 0,
+            }
+        );
+        assert_eq!(
+            sent(&l),
+            [0x8F, 0x80, 0x87, 0x86, 0x91, 0x92, 0x97, 0x9D, 0x84, 0x85],
+            "reads only"
+        );
+    }
+
+    #[test]
+    fn other_boards_and_stale_replies_are_refused() {
+        let mut l = link(&["8f9f060000000070"]); // id 1695
+        assert_eq!(
+            identify(&mut l).unwrap_err().kind(),
+            io::ErrorKind::Unsupported
+        );
+        assert_eq!(sent(&l), [0x8F], "nothing after a foreign identify");
+
+        let mut replies = PASS.to_vec();
+        replies[1] = PASS[0]; // 0x86 answered with the previous reply
+        assert!(read_state(&mut link(&replies)).is_err());
+    }
+
+    #[test]
+    fn controls_decode_distinct_fields() {
+        let mut state = captured_state();
+        state.led = LedParam {
+            mode: 4,
+            speed: 0,
+            brightness: 3,
+            flags: 0x35,
+            rgb: [1, 2, 3],
+        };
+        state.options = [OPT_BACKLIGHT_OFF, 0, 0];
+        state.sleep = [0, 90, 1680, 60];
+        let c = controls_for("1.13", &state, &Host::default());
+        let kind = |id: &str| c.iter().find(|c| c.id == id).unwrap().kind.clone();
+        assert_eq!(kind("backlight"), Kind::Toggle(Some(false)));
+        assert_eq!(kind("win_lock"), Kind::Toggle(Some(false)));
+        assert!(matches!(
+            kind("effect"),
+            Kind::Choice { index: Some(3), .. }
+        )); // wave
+        assert!(matches!(
+            kind("colour_mode"),
+            Kind::Choice { index: Some(5), .. }
+        )); // low nibble only
+        assert!(matches!(kind("speed"), Kind::Slider { value, .. } if value.is_nan())); // wire 0 unsettled
+        assert!(matches!(kind("brightness"), Kind::Slider { value, .. } if value == 3.0));
+        assert_eq!(kind("colour"), Kind::Color(Some([1, 2, 3])));
+        assert_eq!(kind("sleep_bt"), Kind::Readout("Never".into()));
+        assert_eq!(kind("sleep_rf"), Kind::Readout("1 min 30 s".into()));
+        assert_eq!(kind("deep_rf"), Kind::Readout("1 min".into()));
+        assert!(matches!(
+            kind("hall_preset"),
+            Kind::Choice { index: Some(0), .. }
+        ));
+        assert_eq!(kind("report_rate"), Kind::Readout("1000 Hz".into()));
+
+        state.options = [OPT_WIN_LOCK, 0, 0];
+        let c = controls_for("1.13", &state, &Host::default());
+        let kind = |id: &str| c.iter().find(|c| c.id == id).unwrap().kind.clone();
+        assert_eq!(kind("backlight"), Kind::Toggle(Some(true)));
+        assert_eq!(kind("win_lock"), Kind::Toggle(Some(true)));
+        let Kind::PerKey { keys, colors } = kind("keys") else {
+            panic!()
+        };
+        assert_eq!((keys.len(), colors.len()), (81, 128));
+        assert!(
+            colors.iter().all(Option::is_none),
+            "the picture starts unknown"
+        );
+    }
+
+    #[test]
+    fn colour_and_speed_follow_the_mode() {
+        let led = |mode, flags| LedParam {
+            mode,
+            speed: 2,
+            brightness: 4,
+            flags,
+            rgb: [0; 3],
+        };
+        assert_eq!(
+            colour_index(&led(13, 0x10)),
+            None,
+            "picture mode: the nibble is the picture"
+        );
+        assert_eq!(
+            colour_index(&led(3, 0x07)),
+            None,
+            "spectrum cycle has no colour"
+        );
+        assert_eq!(colour_index(&led(20, 0x00)), Some(RAINBOW));
+        assert_eq!(colour_index(&led(22, 0x04)), Some(CUSTOM));
+        assert_eq!(colour_index(&led(22, 0x07)), None);
+        assert_eq!(colour_index(&led(1, 0x0B)), None);
+        assert!(speed_from_wire(5).is_nan());
+        assert_eq!(speed_from_wire(2), 2.0);
+    }
+
+    #[test]
+    fn changes_encode_to_exact_bytes() {
+        let state = captured_state();
+        let enc = |c, v| encode_change(&state, &[], c, &v);
+        // brightness 3, everything else as read: 07 01 02 03 02 b4 b4 b4, Bit8 checksum
+        assert_eq!(
+            &enc("brightness", Value::Number(3.0)).unwrap()[..10],
+            &[7, 1, 2, 3, 2, 0xb4, 0xb4, 0xb4, 0xD4, 0]
+        );
+        assert!(
+            enc("speed", Value::Number(3.0)).is_err(),
+            "static has no speed"
+        );
+        let breathing = State {
+            led: LedParam {
+                mode: 2,
+                ..state.led
+            },
+            ..state.clone()
+        };
+        let speed = |v| encode_change(&breathing, &[], "speed", &Value::Number(v));
+        assert_eq!(&speed(3.0).unwrap()[..3], &[7, 2, 1]);
+        assert!(speed(4.0).is_err(), "wire 0 unsent until settled");
+        // the board's own unsettled speed passes through other changes unchanged
+        let fast = State {
+            led: LedParam {
+                speed: 0,
+                ..state.led
+            },
+            ..state.clone()
+        };
+        assert_eq!(
+            &encode_change(&fast, &[], "brightness", &Value::Number(3.0)).unwrap()[..4],
+            &[7, 1, 0, 3]
+        );
+        assert_eq!(
+            &enc("colour", Value::Color([0xFF; 3])).unwrap()[..8],
+            &[7, 1, 2, 4, 7, 0xFA, 0xFF, 0xFA]
+        );
+        assert_eq!(
+            &enc("colour_mode", Value::Index(RAINBOW)).unwrap()[..5],
+            &[7, 1, 2, 4, 8]
+        );
+        assert_eq!(
+            &enc("effect", Value::Index(12)).unwrap()[..8],
+            &[7, 13, 2, 4, 0, 0, 0xC8, 0xC8]
+        );
+        assert!(enc("effect", Value::Index(EFFECTS.len())).is_err());
+        // options: read-modify-write of bytes 2..=4, Bit7
+        assert_eq!(
+            &enc("backlight", Value::Bool(false)).unwrap()[..8],
+            &[6, 0, 0x10, 0, 0, 0, 0, 0xE9]
+        );
+        assert_eq!(
+            &enc("win_lock", Value::Bool(true)).unwrap()[..8],
+            &[6, 0, 0x01, 0, 0, 0, 0, 0xF8]
+        );
+        assert!(unchanged_toggle(&state, "backlight", &Value::Bool(true)));
+        assert!(unchanged_toggle(&state, "win_lock", &Value::Bool(false)));
+        assert!(!unchanged_toggle(&state, "win_lock", &Value::Bool(true)));
+        assert!(!unchanged_toggle(&state, "brightness", &Value::Number(4.0)));
+        let layer2 = State {
+            profile: 4,
+            ..state.clone()
+        };
+        assert_eq!(
+            encode_change(&layer2, &[], "win_lock", &Value::Bool(true))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::Unsupported
+        );
+        assert!(
+            encode_change(&layer2, &[], "brightness", &Value::Number(3.0)).is_ok(),
+            "lighting has no layer"
+        );
+        let locked = State {
+            options: [OPT_KEYBOARD_LOCK, 0, 0],
+            ..state.clone()
+        };
+        assert!(encode_change(&locked, &[], "win_lock", &Value::Bool(true)).is_err());
+        assert!(
+            enc("debounce", Value::Number(2.0)).is_err(),
+            "not a writable control yet"
+        );
+    }
+
+    #[test]
+    fn leaving_picture_mode_does_not_carry_its_flags() {
+        let state = captured_state();
+        let picture = State {
+            led: LedParam {
+                mode: 13,
+                speed: 2,
+                brightness: 4,
+                flags: 0x00,
+                rgb: [0, 0xC8, 0xC8],
+            },
+            ..state.clone()
+        };
+        // Static never read: rainbow, not flags 0 (red), and no picture cyan
+        let r = encode_change(&picture, &[], "effect", &Value::Index(0)).unwrap();
+        assert_eq!(&r[..8], &[7, 1, 2, 4, RAINBOW as u8, 0xFA, 0xFF, 0xFA]);
+        // Static read before: its own settings come back exactly
+        let mut modes = vec![None; 32];
+        modes[1] = Some(state.led);
+        let r = encode_change(&picture, &modes, "effect", &Value::Index(0)).unwrap();
+        assert_eq!(&r[..9], &[7, 1, 2, 4, 2, 0xb4, 0xb4, 0xb4, 0xD3]);
+        // picture mode read before on picture 2: it stays picture 2
+        let mut pics = vec![None; 32];
+        pics[13] = Some(LedParam {
+            mode: 13,
+            speed: 2,
+            brightness: 4,
+            flags: 0x10,
+            rgb: [0, 0xC8, 0xC8],
+        });
+        let r = encode_change(&state, &pics, "effect", &Value::Index(12)).unwrap();
+        assert_eq!(&r[..8], &[7, 13, 2, 4, 0x10, 0, 0xC8, 0xC8]);
+        // a wave's direction option doesn't leak into a fresh effect
+        let wave = State {
+            led: LedParam {
+                mode: 4,
+                flags: 0x35,
+                ..state.led
+            },
+            ..state.clone()
+        };
+        let r = encode_change(&wave, &[], "effect", &Value::Index(1)).unwrap();
+        assert_eq!(r[4], 0x05);
+        for c in ["colour", "colour_mode"] {
+            let v = if c == "colour" {
+                Value::Color([1, 2, 3])
+            } else {
+                Value::Index(1)
+            };
+            assert!(
+                encode_change(&picture, &[], c, &v).is_err(),
+                "{c} in picture mode"
+            );
+        }
+        let c = controls_for("1.13", &picture, &Host::default());
+        let enabled = |id: &str| c.iter().find(|c| c.id == id).unwrap().enabled;
+        assert!(
+            !enabled("speed")
+                && !enabled("colour")
+                && !enabled("colour_mode")
+                && enabled("brightness")
+        );
+    }
+
+    #[test]
+    fn direction_writes_the_option_nibble() {
+        let state = captured_state();
+        let wave = State {
+            led: LedParam {
+                mode: 4,
+                flags: 0x08,
+                ..state.led
+            },
+            ..state.clone()
+        };
+        // wave, leftwards: option 1 over rainbow (8); Bit8 checksum
+        let r = encode_change(&wave, &[], "direction", &Value::Index(1)).unwrap();
+        assert_eq!(&r[..9], &[7, 4, 2, 4, 0x18, 0xb4, 0xb4, 0xb4, 0xBA]);
+        assert!(encode_change(&wave, &[], "direction", &Value::Index(4)).is_err());
+        assert!(
+            encode_change(&state, &[], "direction", &Value::Index(0)).is_err(),
+            "static has none"
+        );
+        let up = State {
+            led: LedParam {
+                flags: 0x38,
+                ..wave.led
+            },
+            ..wave.clone()
+        };
+        let c = controls_for("1.13", &up, &Host::default());
+        let d = c.iter().find(|c| c.id == "direction").unwrap();
+        assert!(
+            d.enabled
+                && matches!(&d.kind, Kind::Choice { options, index: Some(3) } if options.len() == 4)
+        );
+        let c = controls_for("1.13", &state, &Host::default());
+        assert!(!c.iter().find(|c| c.id == "direction").unwrap().enabled);
+    }
+
+    #[test]
+    fn writes_get_two_seconds_of_silence() {
+        let mut l = link(&[PASS[0], PASS[0], PASS[0]]);
+        l.query(&packet(op::GET_LEDPARAM, &[])).unwrap();
+        let report =
+            encode_change(&captured_state(), &[], "brightness", &Value::Number(3.0)).unwrap();
+        l.write(&report).unwrap();
+        l.query(&packet(op::GET_LEDPARAM, &[])).unwrap();
+        l.write(&report).unwrap();
+        l.write(&report).unwrap(); // back to back, as when the user drags a slider
+        l.query(&packet(op::GET_LEDPARAM, &[])).unwrap();
+        let log = &l.transport.log;
+        let sets: Vec<_> = log
+            .iter()
+            .filter(|e| e.1 == 'S' && e.2 == op::SET_LEDPARAM)
+            .map(|e| e.0)
+            .collect();
+        assert_eq!(sets.len(), 3);
+        assert!(
+            sets.windows(2).all(|w| w[1] - w[0] >= POST_SET),
+            "SETs 2 s apart: {sets:?}"
+        );
+        for (i, e) in log
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.2 == op::SET_LEDPARAM)
+        {
+            let previous = log[i - 1].0;
+            let next = log[i + 1].0;
+            assert!(e.0 - previous >= PRE_SET, "quiet before a SET: {log:?}");
+            assert!(next - e.0 >= POST_SET, "silence after a SET: {log:?}");
+        }
+    }
+
+    #[test]
+    fn opcodes_outside_the_allowlist_never_reach_the_wire() {
+        // spec section 5: boot, erase, test, calibration, live travel, reset, key enable, RF boot
+        // and the 2.4 GHz receiver opcodes, the other family's reset (01) and report rate (03)
+        const NEVER: &[u8] = &[
+            0x7F, 0x30, 0x31, 0x40, 0x41, 0xBA, 0xB0, 0xB1, 0xB2, 0x32, 0xC0, 0xC1, 0xAC, 0x2C,
+            0x7A, 0x7B, 0x7C, 0x7D, 0x7E, 0x0A, 0x02, 0x1B, 0x1C, 0x1E, 0xF8, 0xAA, 0x0C, 0x09,
+            0x10, 0x15, 0x04, 0x05, 0x11, 0x12, 0x0D, 0x0E, 0x14, 0x18, 0x19, 0x25, 0xA5, 0x28,
+            0x27, 0x65, 0xE5, 0xF1, 0xF6, 0xF7, 0xFB, 0xFC, 0xFD, 0xFE, 0x01, 0x03,
+        ];
+        let mut l = link(&[]);
+        for &op in NEVER {
+            let mut r = [0u8; REPORT_LEN];
+            r[0] = op;
+            assert_eq!(
+                l.query(&r).unwrap_err().kind(),
+                io::ErrorKind::PermissionDenied,
+                "{op:#04x}"
+            );
+            assert_eq!(
+                l.write(&r).unwrap_err().kind(),
+                io::ErrorKind::PermissionDenied,
+                "{op:#04x}"
+            );
+        }
+        let read = packet(op::GET_LEDPARAM, &[]);
+        assert!(l.write(&read).is_err(), "a read opcode is not a write");
+        assert!(l.transport.log.is_empty());
+    }
+
+    #[test]
+    fn only_the_vendor_interface_matches() {
+        // Report descriptors read from this board's three interfaces.
+        let vendor = [0x06, 0xff, 0xff, 0x09, 0x02, 0xa1, 0x01];
+        let keyboard = [0x05, 0x01, 0x09, 0x06, 0xa1, 0x01];
+        let multi = [0x05, 0x0c, 0x09, 0x01, 0xa1, 0x01];
+        assert!(is_vendor_node(Some(2), &vendor));
+        assert!(!is_vendor_node(Some(0), &keyboard));
+        assert!(!is_vendor_node(Some(1), &multi));
+        assert!(!is_vendor_node(Some(1), &vendor), "interface must be 2 too");
+    }
+
+    #[test]
+    fn key_slot_write_and_page_reads() {
+        // F10 on layer 0 written back as itself: 13 00 3c … b0, action 00 00 43 00
+        let r = encode_key_slot(0, 60, [0, 0, 0x43, 0]).unwrap();
+        assert_eq!(&r[..13], &[0x13, 0, 60, 0, 0, 0, 0, 0xB0, 0, 0, 0x43, 0, 0]);
+        assert!(
+            encode_key_slot(8, 0, [0; 4]).is_none() && encode_key_slot(0, 128, [0; 4]).is_none()
+        );
+        let mut l = link(&[]);
+        for (slot, action) in [(65, [0, 0, 0x29, 0]), (0, [0, 0, 0x04, 0]), (0, [0; 4])] {
+            let r = encode_key_slot(0, slot, action).unwrap();
+            assert_eq!(
+                l.write(&r).unwrap_err().kind(),
+                io::ErrorKind::PermissionDenied,
+                "slot {slot}"
+            );
+        }
+        assert!(l.transport.log.is_empty());
+        assert!(
+            l.write(&encode_key_slot(0, 65, [0x0A, 1, 0, 0]).unwrap())
+                .is_ok(),
+            "Fn back to Fn"
+        );
+
+        let rev = "801301000000007f";
+        let ok = link(&[rev, PAGE3, PAGE3]);
+        let mut ok = ok;
+        assert_eq!(
+            &read_page(&mut ok, op::GET_KEYMATRIX, 0, 3).unwrap()[..],
+            &hex(PAGE3)[..]
+        );
+        assert_eq!(sent(&ok), [0x80, 0x89, 0x89]);
+        assert!(
+            read_page(&mut link(&[rev, rev, rev]), op::GET_KEYMATRIX, 0, 3).is_err(),
+            "sentinel"
+        );
+        assert!(
+            read_page(&mut link(&[rev, PAGE3, rev]), op::GET_KEYMATRIX, 0, 3).is_err(),
+            "unstable"
+        );
+    }
+
+    /// Layer 0, page 3 (slots 48..63) as read from the board and kept in the backup.
+    const PAGE3: &str = concat!(
+        "000041000000250000000c0000000e00000010000300e20000004200000026000000",
+        "120000000f00000036000000e60000004300000027000000130000003300"
+    );
+
+    #[test]
+    fn macro_pages_and_dangerous_variants() {
+        // slot 49: repeat 1, A down 50 ms, A up 50 ms, end
+        let blob = [0x01, 0x00, 0x04, 0xB2, 0x04, 0x32, 0, 0, 0, 0];
+        let pages = encode_macro(49, &blob).unwrap();
+        assert_eq!(pages.len(), 1);
+        assert_eq!(
+            &pages[0][..18],
+            &hex("163100380100007f010004b204320000000000")[..18]
+        );
+        let clear = encode_macro(49, &[0; MACRO_BYTES]).unwrap();
+        assert_eq!(clear.len(), 1, "an empty blob clears with page 0");
+        assert_eq!(&clear[0][..8], &hex("163100380100007f")[..8]);
+        assert!(clear[0][8..].iter().all(|b| *b == 0));
+        let long = encode_macro(0, &[1; 120]).unwrap();
+        assert_eq!(
+            long.iter().map(|p| (p[2], p[4])).collect::<Vec<_>>(),
+            [(0, 0), (1, 0), (2, 1)]
+        );
+        assert!(encode_macro(MACRO_SLOTS, &blob).is_none());
+
+        let mut l = link(&[]);
+        let preset = |m, kd, ge| packet(op::SET_HALL_PRESET, &[m, kd, ge]);
+        for bad in [preset(0, 1, 0), preset(0, 0, 1), preset(4, 0, 0)] {
+            assert_eq!(
+                l.write(&bad).unwrap_err().kind(),
+                io::ErrorKind::PermissionDenied,
+                "{:02x?}",
+                &bad[..4]
+            );
+        }
+        let mut hall = packet(op::SET_HALL_KEY, &[0, 1, 0, 14, 0, 60]);
+        assert!(l.write(&hall).is_err(), "dead zone 0");
+        let mut mode = packet(op::SET_LEDPARAM, &[66]);
+        mode[8] = 0;
+        assert!(l.write(&mode).is_err(), "mode 66");
+        assert!(
+            l.write(&packet(op::SET_KBOPTION, &[0, 0x80])).is_err(),
+            "keyboard lock"
+        );
+        assert!(l.transport.log.is_empty());
+        hall[25] = 36;
+        assert_eq!(l.write(&preset(0, 0, 0)).map_err(|e| e.kind()), Ok(()));
+        assert_eq!(l.write(&hall).map_err(|e| e.kind()), Ok(()));
+    }
+
+    #[test]
+    fn hall_records_match_the_reviewed_bytes() {
+        let f10 = HallKey {
+            actuation: 14,
+            release: 14,
+            rt_press: 3,
+            rt_release: 3,
+            ..HALL_DEFAULT
+        };
+        let want = hex("1a000100 0e003c9a 0e030300 00000000 14000000 00000000 0024"
+            .replace(' ', "")
+            .as_str());
+        assert_eq!(&encode_hall_key(0, 60, &f10).unwrap()[..], &want[..]);
+        let want = hex("1a000100 12003c96 1c020200 00000000 14000000 00000000 0024"
+            .replace(' ', "")
+            .as_str());
+        assert_eq!(
+            &encode_hall_key(0, 60, &HALL_DEFAULT).unwrap()[..],
+            &want[..]
+        );
+        assert_eq!(
+            &encode_hall_preset(0).unwrap()[..8],
+            &hex("1d000000000000e2")[..8]
+        );
+        assert!(encode_hall_preset(4).is_none());
+        assert!(
+            encode_hall_key(
+                0,
+                60,
+                &HallKey {
+                    dead_zone: 0,
+                    ..HALL_DEFAULT
+                }
+            )
+            .is_none()
+        );
+        assert!(
+            encode_hall_key(
+                0,
+                60,
+                &HallKey {
+                    actuation: 40,
+                    ..HALL_DEFAULT
+                }
+            )
+            .is_none()
+        );
+        assert!(
+            encode_hall_key(
+                0,
+                60,
+                &HallKey {
+                    rt_press: 1,
+                    ..HALL_DEFAULT
+                }
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn host_state_drives_per_key_and_hall_controls() {
+        let state = captured_state();
+        let mut host = Host {
+            upload_ready: false,
+            unsaved: true,
+            ..Host::default()
+        };
+        host.picture[0] = Some([1, 2, 3]);
+        host.hall[60] = Some(HallKey {
+            mode: 0x80,
+            actuation: 14,
+            rt_press: 3,
+            ..HALL_DEFAULT
+        });
+        let c = controls_for("1.13", &state, &host);
+        let find = |id: &str| c.iter().find(|c| c.id == id).unwrap().clone();
+        assert!(
+            find("keys").enabled && !find("keys_apply").enabled,
+            "Apply greyed during the cooldown"
+        );
+        assert_eq!(
+            find("keys_state").kind,
+            Kind::Readout("Unsaved changes".into())
+        );
+        let Kind::PerKey { colors, .. } = find("keys").kind else {
+            panic!()
+        };
+        assert_eq!((colors[0], colors[1]), (Some([1, 2, 3]), None));
+        let value = |id: &str, slot: usize| match find(id).kind {
+            Kind::PerKeyValue { values, .. } => values[slot],
+            _ => panic!(),
+        };
+        assert!((value("hall_actuation", 60) - 1.5).abs() < 1e-6);
+        assert!((value("hall_release", 60) - 2.9).abs() < 1e-6);
+        assert!((value("hall_rt_press", 60) - 0.3).abs() < 1e-6);
+        assert_eq!(value("hall_mode", 60), 1.0);
+        assert!(
+            value("hall_actuation", 0).is_nan(),
+            "never written: unknown"
+        );
+    }
+
+    #[test]
+    fn hall_changes_convert_millimetres() {
+        let d = HALL_DEFAULT;
+        assert_eq!(hall_change(d, "hall_actuation", 1.5).unwrap().actuation, 14);
+        assert_eq!(hall_change(d, "hall_actuation", 0.1).unwrap().actuation, 0);
+        assert_eq!(hall_change(d, "hall_release", 3.7).unwrap().release, 36);
+        assert_eq!(hall_change(d, "hall_rt_press", 0.2).unwrap().rt_press, 2);
+        assert_eq!(
+            hall_change(d, "hall_rt_release", 2.5).unwrap().rt_release,
+            25
+        );
+        assert_eq!(hall_change(d, "hall_mode", 1.0).unwrap().mode, 0x80);
+        assert_eq!(
+            hall_change(HallKey { mode: 0x80, ..d }, "hall_mode", 0.0)
+                .unwrap()
+                .mode,
+            0
+        );
+        for (c, v) in [
+            ("hall_actuation", 3.8),
+            ("hall_actuation", 0.0),
+            ("hall_rt_press", 0.1),
+            ("hall_mode", 2.0),
+            ("hall_dks", 1.0),
+        ] {
+            assert_eq!(hall_change(d, c, v), None, "{c} {v}");
+        }
+        let mut picture = vec![None; 128];
+        picture[89] = Some([9, 8, 7]);
+        assert_eq!(
+            picture_colors(&picture),
+            None,
+            "unknown keys are never sent as black"
+        );
+        fill_unknown(&mut picture, &[[1, 1, 1]; 128]);
+        let colors = picture_colors(&picture).unwrap();
+        assert_eq!(
+            (colors[89], colors[0]),
+            ([9, 8, 7], [1, 1, 1]),
+            "set keys keep their colour"
+        );
+    }
+
+    #[test]
+    fn a_resumed_link_keeps_the_pacing() {
+        let now = std::rc::Rc::new(std::cell::Cell::new(Duration::ZERO));
+        let fake = |replies: Vec<Report>| Fake {
+            replies,
+            log: vec![],
+            now: now.clone(),
+        };
+        let mut first = Link::new(fake(vec![]), FakeClock(now.clone()));
+        let report =
+            encode_change(&captured_state(), &[], "brightness", &Value::Number(3.0)).unwrap();
+        first.write(&report).unwrap();
+        let written = now.get();
+        first
+            .write_pages_from(&encode_userpic(&[[0; 3]; 128]), &[op::SET_USERPIC])
+            .unwrap();
+        let uploaded = first.pacing().last_upload.unwrap();
+        // the link drops (an error); the next one resumes its pacing on the same clock
+        let mut second = Link::resume(
+            fake(vec![hex(PASS[0])]),
+            FakeClock(now.clone()),
+            first.pacing(),
+        );
+        second.query(&packet(op::GET_LEDPARAM, &[])).unwrap();
+        assert!(second.transport.log[0].0 - written >= POST_SET);
+        second
+            .write_pages_from(&encode_userpic(&[[0; 3]; 128]), &[op::SET_USERPIC])
+            .unwrap();
+        let next_upload = second
+            .transport
+            .log
+            .iter()
+            .find(|e| e.2 == op::SET_USERPIC)
+            .unwrap()
+            .0;
+        assert!(
+            next_upload - uploaded >= UPLOAD_INTERVAL,
+            "cooldown across links"
+        );
+    }
+
+    #[test]
+    fn uploads_are_paced() {
+        let mut l = link(&[PASS[0]]);
+        let pages = encode_userpic(&[[0; 3]; 128]);
+        let up = [op::SET_USERPIC];
+        l.write_pages_from(&pages, &up).unwrap();
+        l.query(&packet(op::GET_LEDPARAM, &[])).unwrap();
+        l.write_pages_from(&pages, &up).unwrap();
+        let log = &l.transport.log;
+        let page_times: Vec<_> = log
+            .iter()
+            .filter(|e| e.2 == op::SET_USERPIC)
+            .map(|e| e.0)
+            .collect();
+        assert_eq!(page_times.len(), 14);
+        for burst in page_times.chunks(7) {
+            assert!(
+                burst.windows(2).all(|w| w[1] - w[0] >= PAGE_GAP),
+                "{burst:?}"
+            );
+        }
+        assert!(
+            page_times[7] - page_times[0] >= UPLOAD_INTERVAL,
+            "one upload per 10 s"
+        );
+        let read = log.iter().position(|e| e.2 == op::GET_LEDPARAM).unwrap();
+        assert!(
+            log[read].0 - page_times[6] >= POST_SET,
+            "silence after the last page"
+        );
+    }
+
+    #[test]
+    fn uploads_outside_their_allowlist_or_mixed_are_refused() {
+        let mut l = link(&[]);
+        let pages = encode_userpic(&[[0; 3]; 128]);
+        let keymap: Vec<Report> = (0..9).map(|p| packet(0x09, &[0, 0xF8, 1, p])).collect();
+        assert_eq!(
+            l.write_pages(&keymap).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        let mut mixed = pages.clone();
+        mixed[3][0] = op::SET_LEDPARAM;
+        assert!(l.write_pages(&mixed).is_err());
+        assert!(l.write_pages(&[]).is_err());
+        assert!(l.transport.log.is_empty());
+    }
+
+    /// Live, read-only: `cargo test -- --ignored ak820_live_read` with the keyboard plugged in.
+    #[test]
+    #[ignore = "needs the keyboard"]
+    fn ak820_live_read() {
+        let mut devices = probe().unwrap();
+        assert_eq!(devices.len(), 1, "exactly one vendor interface");
+        let controls = devices[0].controls().unwrap();
+        assert_eq!(devices[0].name(), "AJAZZ AK820 MAX");
+        for c in &controls {
+            eprintln!("{:<12} {:?}", c.id, c.kind);
+        }
+    }
+
+    /// Live write, a no-op: writes back the brightness just read and checks that the board
+    /// reads back the same state. Runs only when `RGBGUI_LIVE_WRITE` names this test
+    /// (`devices::live_write_opt_in`).
+    #[test]
+    #[ignore = "writes to the keyboard"]
+    fn ak820_live_noop_write() {
+        if !crate::devices::live_write_opt_in(
+            "devices::ajazz_ak820_max::tests::ak820_live_noop_write",
+        ) {
+            return;
+        }
+        let mut devices = probe().unwrap();
+        assert_eq!(devices.len(), 1, "exactly one vendor interface");
+        let dev = &mut devices[0];
+        let before = dev.controls().unwrap();
+        let Some(Kind::Slider { value, .. }) = before
+            .iter()
+            .find(|c| c.id == "brightness")
+            .map(|c| &c.kind)
+        else {
+            panic!("no brightness")
+        };
+        dev.set("brightness", &Value::Number(*value)).unwrap();
+        // NaN (unknown per-key values) never equals itself, so compare the printed lists
+        let after = dev.controls().unwrap();
+        assert_eq!(
+            format!("{after:?}"),
+            format!("{before:?}"),
+            "a no-op write changed the state"
+        );
+    }
+
+    /// Live lighting and options writes, one SET per step, each read back; ends restored to the
+    /// state it started from. Runs only when `RGBGUI_LIVE_WRITE` names this test. A failed transfer
+    /// stops everything (the endpoint may have stalled); a wrong read-back stops the steps and
+    /// restores.
+    #[test]
+    #[ignore = "writes to the keyboard"]
+    fn ak820_live_lighting_writes() {
+        if !crate::devices::live_write_opt_in(
+            "devices::ajazz_ak820_max::tests::ak820_live_lighting_writes",
+        ) {
+            return;
+        }
+        let nodes: Vec<_> = hidraw::find(VID, PID)
+            .into_iter()
+            .filter(|n| {
+                n.report_descriptor()
+                    .is_ok_and(|d| is_vendor_node(n.interface, &d))
+            })
+            .collect();
+        assert_eq!(nodes.len(), 1, "exactly one vendor interface");
+        let mut link = Link::new(
+            Hidraw::open(&nodes[0]).unwrap(),
+            SystemClock(Instant::now()),
+        );
+        identify(&mut link).unwrap();
+        let baseline = read_state(&mut link).unwrap();
+        let start = LedParam {
+            mode: 1,
+            speed: 2,
+            brightness: 4,
+            flags: 2,
+            rgb: [0xb4; 3],
+        };
+        assert_eq!(
+            (baseline.led, baseline.options[0]),
+            (start, 0),
+            "not at the expected baseline"
+        );
+
+        let led = |mode, speed, brightness, flags, rgb| LedParam {
+            mode,
+            speed,
+            brightness,
+            flags,
+            rgb,
+        };
+        let b4 = [0xb4; 3];
+        let blue = [0x20, 0x60, 0xC0];
+        // (control, value, expected LEDPARAM, expected option bits) after the step
+        let steps: &[(&str, Value, LedParam, u8)] = &[
+            ("brightness", Value::Number(3.0), led(1, 2, 3, 2, b4), 0),
+            ("brightness", Value::Number(4.0), led(1, 2, 4, 2, b4), 0),
+            ("colour_mode", Value::Index(3), led(1, 2, 4, 3, b4), 0),
+            ("colour", Value::Color(blue), led(1, 2, 4, 7, blue), 0),
+            ("colour", Value::Color(b4), led(1, 2, 4, 7, b4), 0),
+            ("colour_mode", Value::Index(2), led(1, 2, 4, 2, b4), 0),
+            // breathing keeps its own store; the Fn session read it as 02 04 08 b4b4b4
+            ("effect", Value::Index(1), led(2, 2, 4, 2, b4), 0),
+            ("speed", Value::Number(3.0), led(2, 1, 4, 2, b4), 0),
+            ("speed", Value::Number(2.0), led(2, 2, 4, 2, b4), 0),
+            ("colour_mode", Value::Index(RAINBOW), led(2, 2, 4, 8, b4), 0),
+            ("effect", Value::Index(0), led(1, 2, 4, 8, b4), 0),
+            ("colour_mode", Value::Index(2), led(1, 2, 4, 2, b4), 0),
+            (
+                "backlight",
+                Value::Bool(false),
+                led(1, 2, 4, 2, b4),
+                OPT_BACKLIGHT_OFF,
+            ),
+            ("backlight", Value::Bool(true), led(1, 2, 4, 2, b4), 0),
+            (
+                "win_lock",
+                Value::Bool(true),
+                led(1, 2, 4, 2, b4),
+                OPT_WIN_LOCK,
+            ),
+            ("win_lock", Value::Bool(false), led(1, 2, 4, 2, b4), 0),
+        ];
+        let mut state = baseline.clone();
+        let mut mismatch = None;
+        for (control, value, want_led, want_opt) in steps {
+            let report = encode_change(&state, &[], control, value).unwrap();
+            eprintln!("SET {control} {value:?}: {:02x?}", &report[..9]);
+            link.write(&report)
+                .expect("SET failed: stop, the endpoint may have stalled");
+            state = read_state(&mut link)
+                .expect("read-back failed: stop, the endpoint may have stalled");
+            eprintln!("    read {:02x?} options {:02x?}", state.led, state.options);
+            if state.led != *want_led || state.options[0] != *want_opt {
+                mismatch = Some(format!(
+                    "{control} {value:?}: wanted {want_led:?}/{want_opt:#04x}, read {:?}/{:#04x}",
+                    state.led, state.options[0]
+                ));
+                break;
+            }
+        }
+        if mismatch.is_some() {
+            // restore the start: lighting exactly as read, then options if they moved
+            link.write(&encode_ledparam(&start).unwrap()).unwrap();
+            state = read_state(&mut link).unwrap();
+            if state.options != baseline.options {
+                let o = baseline.options;
+                link.write(&packet(op::SET_KBOPTION, &[0, o[0], o[1], o[2]]))
+                    .unwrap();
+                state = read_state(&mut link).unwrap();
+            }
+        }
+        assert_eq!(state, baseline, "not back at the start");
+        assert!(mismatch.is_none(), "{}", mismatch.unwrap());
+    }
+
+    /// Live keymap write, a no-op: F10 (layer 0, slot 60) written back as itself, its page read
+    /// before and after. Runs only when `RGBGUI_LIVE_WRITE` names this test.
+    #[test]
+    #[ignore = "writes to the keyboard"]
+    fn ak820_live_keymap_noop() {
+        if !crate::devices::live_write_opt_in(
+            "devices::ajazz_ak820_max::tests::ak820_live_keymap_noop",
+        ) {
+            return;
+        }
+        let nodes: Vec<_> = hidraw::find(VID, PID)
+            .into_iter()
+            .filter(|n| {
+                n.report_descriptor()
+                    .is_ok_and(|d| is_vendor_node(n.interface, &d))
+            })
+            .collect();
+        assert_eq!(nodes.len(), 1, "exactly one vendor interface");
+        let mut link = Link::new(
+            Hidraw::open(&nodes[0]).unwrap(),
+            SystemClock(Instant::now()),
+        );
+        identify(&mut link).unwrap();
+        let before = read_page(&mut link, op::GET_KEYMATRIX, 0, 3).unwrap();
+        assert_eq!(
+            &before[..],
+            &hex(PAGE3)[..],
+            "live page differs from the backup: not writing"
+        );
+        let f10: [u8; 4] = before[48..52].try_into().unwrap();
+        assert_eq!(f10, [0, 0, 0x43, 0]);
+        let report = encode_key_slot(0, 60, f10).unwrap();
+        eprintln!("SET {:02x?}", &report[..12]);
+        link.write(&report)
+            .expect("SET failed: stop, the endpoint may have stalled");
+        let after = read_page(&mut link, op::GET_KEYMATRIX, 0, 3).expect("read-back failed: stop");
+        assert_eq!(
+            &after[..],
+            &before[..],
+            "a no-op key write changed the page"
+        );
+        assert!(read_state(&mut link).is_ok(), "endpoint healthy afterwards");
+    }
+
+    /// Live macro write: slot 49 (unbound) written, read back, cleared, read back empty.
+    /// Runs only when `RGBGUI_LIVE_WRITE` names this test.
+    #[test]
+    #[ignore = "writes to the keyboard"]
+    fn ak820_live_macro_write_clear() {
+        if !crate::devices::live_write_opt_in(
+            "devices::ajazz_ak820_max::tests::ak820_live_macro_write_clear",
+        ) {
+            return;
+        }
+        let nodes: Vec<_> = hidraw::find(VID, PID)
+            .into_iter()
+            .filter(|n| {
+                n.report_descriptor()
+                    .is_ok_and(|d| is_vendor_node(n.interface, &d))
+            })
+            .collect();
+        assert_eq!(nodes.len(), 1, "exactly one vendor interface");
+        let mut link = Link::new(
+            Hidraw::open(&nodes[0]).unwrap(),
+            SystemClock(Instant::now()),
+        );
+        identify(&mut link).unwrap();
+        let read = |link: &mut Link<Hidraw, SystemClock>| -> Vec<u8> {
+            (0..4)
+                .flat_map(|p| {
+                    read_page(link, op::GET_MACRO, 49, p).expect("macro read failed: stop")
+                })
+                .collect()
+        };
+        assert!(
+            read(&mut link).iter().all(|b| *b == 0),
+            "slot 49 is not empty: not writing"
+        );
+        let blob = [0x01, 0x00, 0x04, 0xB2, 0x04, 0x32, 0, 0, 0, 0];
+        for page in encode_macro(49, &blob).unwrap() {
+            eprintln!("SET {:02x?}", &page[..18]);
+            link.write(&page)
+                .expect("SET failed: stop, the endpoint may have stalled");
+        }
+        let written = read(&mut link);
+        eprintln!("read {:02x?}", &written[..12]);
+        let mut want = vec![0u8; MACRO_BYTES];
+        want[..blob.len()].copy_from_slice(&blob);
+        let ok = written == want;
+        for page in encode_macro(49, &[0; MACRO_BYTES]).unwrap() {
+            eprintln!("SET {:02x?}", &page[..9]);
+            link.write(&page)
+                .expect("SET failed: stop, the endpoint may have stalled");
+        }
+        assert!(
+            read(&mut link).iter().all(|b| *b == 0),
+            "slot 49 not empty after the clear"
+        );
+        assert!(ok, "written macro read back as {written:02x?}");
+        assert!(read_state(&mut link).is_ok(), "endpoint healthy afterwards");
+    }
+
+    /// Live Hall test: F10 to 1.5 mm, back to the defaults, preset back to comfort, the preset
+    /// read after each step. Only while nobody types (it changes how keys actuate), and only
+    /// when `RGBGUI_LIVE_WRITE` names this test.
+    #[test]
+    #[ignore = "writes to the keyboard"]
+    fn ak820_live_hall_key() {
+        if !crate::devices::live_write_opt_in(
+            "devices::ajazz_ak820_max::tests::ak820_live_hall_key",
+        ) {
+            return;
+        }
+        let nodes: Vec<_> = hidraw::find(VID, PID)
+            .into_iter()
+            .filter(|n| {
+                n.report_descriptor()
+                    .is_ok_and(|d| is_vendor_node(n.interface, &d))
+            })
+            .collect();
+        assert_eq!(nodes.len(), 1, "exactly one vendor interface");
+        let mut link = Link::new(
+            Hidraw::open(&nodes[0]).unwrap(),
+            SystemClock(Instant::now()),
+        );
+        identify(&mut link).unwrap();
+        let preset = |link: &mut Link<Hidraw, SystemClock>| {
+            get(link, op::GET_HALL_PRESET).expect("0x9D failed: stop")[1]
+        };
+        assert_eq!(preset(&mut link), 0, "not in comfort: not writing");
+        let f10 = HallKey {
+            actuation: 14,
+            release: 14,
+            rt_press: 3,
+            rt_release: 3,
+            ..HALL_DEFAULT
+        };
+        let steps = [
+            encode_hall_key(0, 60, &f10).unwrap(),
+            encode_hall_key(0, 60, &HALL_DEFAULT).unwrap(),
+            encode_hall_preset(0).unwrap(),
+        ];
+        for report in &steps {
+            eprintln!("SET {:02x?}", &report[..26]);
+            link.write(report)
+                .expect("SET failed: stop, the endpoint may have stalled");
+            eprintln!("    preset {}", preset(&mut link));
+        }
+        assert_eq!(preset(&mut link), 0, "preset not back to comfort");
+        assert!(read_state(&mut link).is_ok(), "endpoint healthy afterwards");
+    }
+
+    /// The corner-key picture for the per-key test: Esc, LCtrl, F12, Right in white.
+    fn corner_picture() -> [[u8; 3]; 128] {
+        let mut colors = [[0u8; 3]; 128];
+        for slot in [0, 5, 72, 89] {
+            colors[slot] = [0xFF; 3];
+        }
+        colors
+    }
+
+    fn live_link() -> Link<Hidraw, SystemClock> {
+        let nodes: Vec<_> = hidraw::find(VID, PID)
+            .into_iter()
+            .filter(|n| {
+                n.report_descriptor()
+                    .is_ok_and(|d| is_vendor_node(n.interface, &d))
+            })
+            .collect();
+        assert_eq!(nodes.len(), 1, "exactly one vendor interface");
+        let mut link = Link::new(
+            Hidraw::open(&nodes[0]).unwrap(),
+            SystemClock(Instant::now()),
+        );
+        identify(&mut link).unwrap();
+        link
+    }
+
+    #[test]
+    fn corner_picture_matches_the_reviewed_pages() {
+        let pages = encode_userpic(&corner_picture());
+        let p0 = hex("0c00800100000072ffffff000000000000000000000000ffffff");
+        assert_eq!(&pages[0][..26], &p0[..26]);
+        assert_eq!(&pages[3][56..59], &[0xFF; 3]);
+        assert_eq!(&pages[4][51..54], &[0xFF; 3]);
+        let lit: usize = pages
+            .iter()
+            .map(|p| p[8..].iter().filter(|b| **b != 0).count())
+            .sum();
+        assert_eq!(lit, 12, "four keys × RGB");
+    }
+
+    /// Live per-key, part 1: picture mode, then the corner-key upload; the board is left
+    /// showing it for the user to check. Runs only when `RGBGUI_LIVE_WRITE` names this test.
+    #[test]
+    #[ignore = "writes to the keyboard"]
+    fn ak820_live_perkey_show() {
+        if !crate::devices::live_write_opt_in(
+            "devices::ajazz_ak820_max::tests::ak820_live_perkey_show",
+        ) {
+            return;
+        }
+        let mut link = live_link();
+        let start = read_state(&mut link).unwrap();
+        let baseline = LedParam {
+            mode: 1,
+            speed: 2,
+            brightness: 4,
+            flags: 2,
+            rgb: [0xb4; 3],
+        };
+        assert_eq!(
+            (start.led, start.options[0]),
+            (baseline, 0),
+            "not at the expected baseline"
+        );
+        let select = encode_change(&start, &[], "effect", &Value::Index(12)).unwrap();
+        eprintln!("SET {:02x?}", &select[..9]);
+        link.write(&select)
+            .expect("SET failed: stop, the endpoint may have stalled");
+        let led = read_state(&mut link).expect("read-back failed: stop").led;
+        assert_eq!(led.mode, 13, "picture mode not selected: {led:02x?}");
+        let pages = encode_userpic(&corner_picture());
+        for p in &pages {
+            eprintln!("PAGE {:02x?}", &p[..8]);
+        }
+        link.write_pages(&pages)
+            .expect("upload failed: stop, the endpoint may have stalled");
+        let after = read_state(&mut link).expect("read after the upload failed: stop");
+        eprintln!("read {:02x?}", after.led);
+    }
+
+    /// Live per-key, part 2: one 0x8C read of the picture (stale or faithful?), then back to the
+    /// baseline. Runs only when `RGBGUI_LIVE_WRITE` names this test.
+    #[test]
+    #[ignore = "writes to the keyboard"]
+    fn ak820_live_perkey_readback_restore() {
+        if !crate::devices::live_write_opt_in(
+            "devices::ajazz_ak820_max::tests::ak820_live_perkey_readback_restore",
+        ) {
+            return;
+        }
+        let mut link = live_link();
+        let before = read_state(&mut link).unwrap();
+        assert_eq!(before.led.mode, 13, "not in picture mode");
+        let picture: Vec<u8> = (0..6)
+            .flat_map(|p| {
+                read_page(&mut link, op::GET_USERPIC, 0, p).expect("0x8C read failed: stop")
+            })
+            .collect();
+        let want: Vec<u8> = corner_picture().iter().flatten().copied().collect();
+        eprintln!("0x8C faithful: {}", picture == want);
+        eprintln!("0x8C first bytes {:02x?}", &picture[..24]);
+        let baseline = LedParam {
+            mode: 1,
+            speed: 2,
+            brightness: 4,
+            flags: 2,
+            rgb: [0xb4; 3],
+        };
+        link.write(&encode_ledparam(&baseline).unwrap())
+            .expect("restore SET failed: stop");
+        let after = read_state(&mut link).expect("read-back failed: stop");
+        assert_eq!(after.led, baseline, "not back at the baseline");
+    }
+
+    /// F10 records for the switch-feel check: only the actuation point differs from the
+    /// defaults (0.1 mm, then 3.5 mm, a margin below the 3.7 mm dead zone).
+    fn f10_feel(actuation: u8) -> Report {
+        encode_hall_key(
+            0,
+            60,
+            &HallKey {
+                actuation,
+                ..HALL_DEFAULT
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn feel_frames_match_the_sent_bytes() {
+        let shallow = hex("1a00010000003ca81c0202000000000014000000000000000024");
+        let deep = hex("1a00010022003c861c0202000000000014000000000000000024");
+        assert_eq!(&f10_feel(0)[..], &shallow[..]);
+        assert_eq!(&f10_feel(34)[..], &deep[..]);
+        assert!(
+            f10_feel(34)[4] < f10_feel(34)[25],
+            "actuation within the dead zone"
+        );
+    }
+
+    /// Live switch-feel check, one step per run, chosen by `RGBGUI_AK820_STEP`:
+    /// `shallow` (F10 at 0.1 mm), `deep` (F10 at 3.5 mm), `restore` (F10 defaults, then
+    /// Comfort). The user presses F10 between steps. Runs only when `RGBGUI_LIVE_WRITE` names it.
+    #[test]
+    #[ignore = "writes to the keyboard"]
+    fn ak820_live_feel_step() {
+        if !crate::devices::live_write_opt_in(
+            "devices::ajazz_ak820_max::tests::ak820_live_feel_step",
+        ) {
+            return;
+        }
+        let step = std::env::var("RGBGUI_AK820_STEP").expect("set RGBGUI_AK820_STEP");
+        let reports = match step.as_str() {
+            "shallow" => vec![f10_feel(0)],
+            "deep" => vec![f10_feel(34)],
+            "restore" => vec![
+                encode_hall_key(0, 60, &HALL_DEFAULT).unwrap(),
+                encode_hall_preset(0).unwrap(),
+            ],
+            other => panic!("unknown step {other}"),
+        };
+        let mut link = live_link();
+        assert_eq!(
+            read_state(&mut link).unwrap().profile,
+            0,
+            "not on layer 0: not writing"
+        );
+        let mut preset = 0xFF;
+        for report in &reports {
+            eprintln!("SET {:02x?}", &report[..26]);
+            link.write(report)
+                .expect("SET failed: stop, the endpoint may have stalled");
+            preset = get(&mut link, op::GET_HALL_PRESET).expect("0x9D failed: stop")[1];
+            eprintln!("    preset {preset}");
+        }
+        if step == "restore" {
+            assert_eq!(preset, 0, "preset not back to comfort");
+        }
+    }
+
+    /// Live look check, one lighting SET per run, chosen by `RGBGUI_AK820_STEP`: `red`, `blue`,
+    /// `rainbow`, `breathing`, `spectrum`, `wave`, `ripple`, `restore` (static yellow).
+    /// Each is read back. Runs only when `RGBGUI_LIVE_WRITE` names it.
+    #[test]
+    #[ignore = "writes to the keyboard"]
+    fn ak820_live_look_step() {
+        if !crate::devices::live_write_opt_in(
+            "devices::ajazz_ak820_max::tests::ak820_live_look_step",
+        ) {
+            return;
+        }
+        let step = std::env::var("RGBGUI_AK820_STEP").expect("set RGBGUI_AK820_STEP");
+        let mut link = live_link();
+        let state = read_state(&mut link).unwrap();
+        let baseline = LedParam {
+            mode: 1,
+            speed: 2,
+            brightness: 4,
+            flags: 2,
+            rgb: [0xb4; 3],
+        };
+        let report = match step.as_str() {
+            "red" => encode_change(&state, &[], "colour", &Value::Color([0xFF, 0, 0])),
+            "blue" => encode_change(&state, &[], "colour", &Value::Color([0, 0, 0xFF])),
+            "rainbow" => encode_change(&state, &[], "colour_mode", &Value::Index(RAINBOW)),
+            "breathing" => encode_change(&state, &[], "effect", &Value::Index(1)),
+            "spectrum" => encode_change(&state, &[], "effect", &Value::Index(2)),
+            "wave" => encode_change(&state, &[], "effect", &Value::Index(3)),
+            "ripple" => encode_change(&state, &[], "effect", &Value::Index(4)),
+            "restore" => Ok(encode_ledparam(&baseline).unwrap()),
+            other => panic!("unknown step {other}"),
+        }
+        .unwrap();
+        eprintln!("SET {:02x?}", &report[..9]);
+        link.write(&report)
+            .expect("SET failed: stop, the endpoint may have stalled");
+        let after = read_state(&mut link).expect("read-back failed: stop").led;
+        eprintln!("read {after:02x?}");
+        assert_eq!(
+            &report[1..8],
+            &[
+                after.mode,
+                after.speed,
+                after.brightness,
+                after.flags,
+                after.rgb[0],
+                after.rgb[1],
+                after.rgb[2]
+            ]
+        );
+    }
+}

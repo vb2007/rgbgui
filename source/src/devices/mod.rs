@@ -18,6 +18,7 @@
 use crate::model::Device;
 use std::io;
 
+pub mod ajazz_ak820_max;
 pub mod g733;
 pub mod hyperx_dram;
 pub mod mock;
@@ -31,6 +32,7 @@ macro_rules! drivers {
 }
 
 drivers! {
+    ajazz_ak820_max,
     g733,
     hyperx_dram,
     mock,
