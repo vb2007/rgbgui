@@ -127,7 +127,14 @@ fn coalesce(first: Command, rest: impl Iterator<Item = Command>) -> Vec<Command>
     queued
         .into_iter()
         .enumerate()
-        .filter(|(i, _)| keys[*i].is_none() || !keys[i + 1..].contains(&keys[*i]))
+        // a press is a barrier: it must act on the state queued before it
+        .filter(|(i, _)| {
+            keys[*i].is_none()
+                || !keys[i + 1..]
+                    .iter()
+                    .take_while(|k| k.is_some())
+                    .any(|k| *k == keys[*i])
+        })
         .map(|(_, c)| c)
         .collect()
 }
@@ -196,6 +203,19 @@ mod tests {
                 set("save", Value::Trigger),
                 set("save", Value::Trigger),
             ]
+        );
+    }
+
+    #[test]
+    fn coalesce_does_not_merge_across_a_press() {
+        let queued = vec![
+            set("color", Value::Color([1, 0, 0])),
+            set("save", Value::Trigger),
+            set("color", Value::Color([2, 0, 0])),
+        ];
+        assert_eq!(
+            coalesce(queued[0].clone(), queued[1..].iter().cloned()),
+            queued
         );
     }
 
