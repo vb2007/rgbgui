@@ -1,19 +1,71 @@
 import { Theme } from "theme.slint";
 import { Backend } from "model.slint";
 
-// Saturation/value square, hue bar and presets. Emits picked() while dragging.
+// A focusable area that acts as a slider for keyboard and assistive tech: arrows move it,
+// Escape asks to close the picker.
+component PickerArea inherits FocusScope {
+    in property <string> label;
+    in property <string> value-text;
+    callback step(float, float); // (dx, dy) in arrow-key steps; up is +dy
+    callback close();
+    accessible-role: slider;
+    accessible-label: label;
+    accessible-value: value-text;
+    accessible-action-increment => {
+        root.step(0, 1);
+    }
+    accessible-action-decrement => {
+        root.step(0, -1);
+    }
+    key-pressed(e) => {
+        if e.text == Key.LeftArrow {
+            root.step(-1, 0);
+        } else if e.text == Key.RightArrow {
+            root.step(1, 0);
+        } else if e.text == Key.UpArrow {
+            root.step(0, 1);
+        } else if e.text == Key.DownArrow {
+            root.step(0, -1);
+        } else if e.text == Key.Escape {
+            root.close();
+        } else {
+            return reject;
+        }
+        accept
+    }
+}
+
+// Saturation/brightness square, hue bar and presets. Emits picked() while dragging.
 component ColorPanel inherits Rectangle {
     in property <color> value;
     callback picked(color);
-    private property <float> h: value.to-hsv().hue;
-    private property <float> s: value.to-hsv().saturation;
-    private property <float> v: value.to-hsv().value;
+    callback close();
+    // The panel's own state, seeded once when the picker opens. Re-deriving it from `value`
+    // would lose the hue at the grey and black edges, where every hue gives the same colour.
+    private property <float> h;
+    private property <float> s;
+    private property <float> v;
+    // The popup forwards its initial focus here, so the picker works from the keyboard at once.
+    forward-focus: sv;
     width: 240px;
     height: layout.preferred-height;
     background: Theme.page;
     border-radius: Theme.radius;
     border-width: 1px;
     border-color: Theme.border;
+
+    init => {
+        if value == transparent {
+            // unknown colour: start from full red
+            h = 0;
+            s = 1;
+            v = 1;
+        } else {
+            h = value.to-hsv().hue;
+            s = value.to-hsv().saturation;
+            v = value.to-hsv().value;
+        }
+    }
 
     function emit() {
         root.picked(hsv(h, s, v));
@@ -26,6 +78,8 @@ component ColorPanel inherits Rectangle {
         Rectangle {
             height: 150px;
             border-radius: 4px;
+            border-width: sv.has-focus ? 2px : 0;
+            border-color: Theme.focus;
             background: @linear-gradient(90deg, #ffffff 0%, hsv(h, 1, 1) 100%);
 
             Rectangle {
@@ -43,22 +97,34 @@ component ColorPanel inherits Rectangle {
                 border-color: white;
             }
 
-            sv := TouchArea {
-                accessible-role: slider;
-                accessible-label: "Saturation and brightness";
-                function apply() {
-                    s = clamp(self.mouse-x / self.width, 0, 1);
-                    v = 1 - clamp(self.mouse-y / self.height, 0, 1);
+            sv := PickerArea {
+                label: "Saturation and brightness";
+                value-text: "saturation " + round(s * 100) + " %, brightness " + round(v * 100) + " %";
+                step(dx, dy) => {
+                    s = clamp(s + dx * 0.05, 0, 1);
+                    v = clamp(v + dy * 0.05, 0, 1);
                     emit();
                 }
-                pointer-event(e) => {
-                    if e.kind == PointerEventKind.down {
-                        apply();
-                    }
+                close => {
+                    root.close();
                 }
-                moved => {
-                    if self.pressed {
-                        apply();
+
+                TouchArea {
+                    function apply() {
+                        s = clamp(self.mouse-x / self.width, 0, 1);
+                        v = 1 - clamp(self.mouse-y / self.height, 0, 1);
+                        emit();
+                    }
+                    pointer-event(e) => {
+                        if e.kind == PointerEventKind.down {
+                            sv.focus();
+                            apply();
+                        }
+                    }
+                    moved => {
+                        if self.pressed {
+                            apply();
+                        }
                     }
                 }
             }
@@ -67,6 +133,8 @@ component ColorPanel inherits Rectangle {
         Rectangle {
             height: 14px;
             border-radius: 7px;
+            border-width: hue.has-focus ? 2px : 0;
+            border-color: Theme.focus;
             background: @linear-gradient(90deg, #ff0000 0%, #ffff00 16.67%, #00ff00 33.33%, #00ffff 50%, #0000ff 66.67%, #ff00ff 83.33%, #ff0000 100%);
 
             Rectangle {
@@ -78,21 +146,32 @@ component ColorPanel inherits Rectangle {
                 border-color: white;
             }
 
-            TouchArea {
-                accessible-role: slider;
-                accessible-label: "Hue";
-                function apply() {
-                    h = clamp(self.mouse-x / self.width, 0, 1) * 359.9;
+            hue := PickerArea {
+                label: "Hue";
+                value-text: round(h) + "°";
+                step(dx, dy) => {
+                    h = mod(h + (dx + dy) * 5 + 360, 360);
                     emit();
                 }
-                pointer-event(e) => {
-                    if e.kind == PointerEventKind.down {
-                        apply();
-                    }
+                close => {
+                    root.close();
                 }
-                moved => {
-                    if self.pressed {
-                        apply();
+
+                TouchArea {
+                    function apply() {
+                        h = clamp(self.mouse-x / self.width, 0, 1) * 359.9;
+                        emit();
+                    }
+                    pointer-event(e) => {
+                        if e.kind == PointerEventKind.down {
+                            hue.focus();
+                            apply();
+                        }
+                    }
+                    moved => {
+                        if self.pressed {
+                            apply();
+                        }
                     }
                 }
             }
@@ -100,21 +179,43 @@ component ColorPanel inherits Rectangle {
 
         HorizontalLayout {
             spacing: 6px;
-            for preset in [#ff0000, #ff8000, #ffff00, #00ff00, #00ffff, #0000ff, #ff00ff, #ffffff]: Rectangle {
+            for preset in [#ff0000, #ff8000, #ffff00, #00ff00, #00ffff, #0000ff, #ff00ff, #ffffff]: cell := Rectangle {
                 height: 22px;
                 border-radius: 4px;
                 background: preset;
-                border-width: 1px;
-                border-color: Theme.border;
-                accessible-role: button;
-                accessible-label: "Preset " + Backend.color-hex(preset);
+                border-width: fs.has-focus ? 2px : 1px;
+                border-color: fs.has-focus ? Theme.focus : Theme.border;
 
-                TouchArea {
-                    clicked => {
-                        h = preset.to-hsv().hue;
-                        s = preset.to-hsv().saturation;
-                        v = preset.to-hsv().value;
-                        emit();
+                function pick() {
+                    h = preset.to-hsv().hue;
+                    s = preset.to-hsv().saturation;
+                    v = preset.to-hsv().value;
+                    emit();
+                }
+
+                fs := FocusScope {
+                    accessible-role: button;
+                    accessible-label: "Preset " + Backend.color-hex(preset);
+                    accessible-action-default => {
+                        cell.pick();
+                    }
+                    key-pressed(e) => {
+                        if e.text == " " || e.text == "\n" {
+                            cell.pick();
+                            return accept;
+                        }
+                        if e.text == Key.Escape {
+                            root.close();
+                            return accept;
+                        }
+                        reject
+                    }
+
+                    TouchArea {
+                        clicked => {
+                            fs.focus();
+                            cell.pick();
+                        }
                     }
                 }
             }
@@ -122,26 +223,27 @@ component ColorPanel inherits Rectangle {
     }
 }
 
-// A colour swatch that opens the picker when clicked.
+// A colour swatch that opens the picker on click, Space or Enter.
 export component ColorSwatch inherits Rectangle {
     // Set locally on pick so the swatch follows the drag; the next device update rebinds it.
     in-out property <color> value;
     in property <bool> enabled: true;
     in property <string> label: "Colour";
+    in property <string> aid; // accessible-id
     callback picked(color);
     callback text-edited(string);
     width: 56px;
     height: 28px;
     border-radius: 6px;
-    border-width: 1px;
-    border-color: Theme.border;
+    border-width: fs.has-focus ? 2px : 1px;
+    border-color: fs.has-focus ? Theme.focus : Theme.border;
     background: value;
     opacity: enabled ? 1 : 0.4;
-    accessible-role: button;
-    accessible-label: label;
-    accessible-value: Backend.color-hex(value);
-    accessible-action-set-value(v) => {
-        root.text-edited(v);
+
+    function open() {
+        if root.enabled {
+            popup.show();
+        }
     }
 
     if value == transparent: Text {
@@ -149,11 +251,36 @@ export component ColorSwatch inherits Rectangle {
         color: Theme.muted;
     }
 
-    TouchArea {
+    fs := FocusScope {
         enabled: root.enabled;
-        mouse-cursor: pointer;
-        clicked => {
-            popup.show();
+        accessible-role: button;
+        accessible-id: root.aid;
+        accessible-label: root.label;
+        accessible-value: Backend.color-hex(root.value);
+        accessible-enabled: root.enabled;
+        accessible-action-default => {
+            root.open();
+        }
+        accessible-action-set-value(v) => {
+            if root.enabled {
+                root.text-edited(v);
+            }
+        }
+        key-pressed(e) => {
+            if e.text == " " || e.text == "\n" {
+                root.open();
+                return accept;
+            }
+            reject
+        }
+
+        TouchArea {
+            enabled: root.enabled;
+            mouse-cursor: pointer;
+            clicked => {
+                fs.focus();
+                root.open();
+            }
         }
     }
 
@@ -165,12 +292,17 @@ export component ColorSwatch inherits Rectangle {
         width: panel.width;
         height: panel.height;
         close-policy: close-on-click-outside;
+        forward-focus: panel;
 
         panel := ColorPanel {
             value: root.value;
             picked(c) => {
                 root.value = c;
                 root.picked(c);
+            }
+            close => {
+                popup.close();
+                fs.focus();
             }
         }
     }
