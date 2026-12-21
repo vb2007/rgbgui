@@ -469,26 +469,40 @@ impl Clock for SystemClock {
     }
 }
 
+/// Pacing state, in the clock's time. It outlives a link: a reopen after an error resumes it,
+/// so the silence after a SET and the upload cooldown still hold.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Pacing {
+    /// No transfer may start before this.
+    pub quiet_until: Duration,
+    pub last_transfer: Duration,
+    /// When the last multi-page upload started (`None` before the first).
+    pub last_upload: Option<Duration>,
+}
+
 /// The only path to the wire: checks every opcode and enforces the pacing above.
 pub struct Link<T, C> {
     transport: T,
     clock: C,
-    /// No transfer may start before this.
-    quiet_until: Duration,
-    last_transfer: Duration,
-    /// When the last multi-page upload started (`None` before the first).
-    last_upload: Option<Duration>,
+    pacing: Pacing,
 }
 
 impl<T: Transport, C: Clock> Link<T, C> {
     pub fn new(transport: T, clock: C) -> Self {
+        Self::resume(transport, clock, Pacing::default())
+    }
+
+    /// A link that continues an earlier link's pacing (same clock epoch).
+    pub fn resume(transport: T, clock: C, pacing: Pacing) -> Self {
         Self {
             transport,
             clock,
-            quiet_until: Duration::ZERO,
-            last_transfer: Duration::ZERO,
-            last_upload: None,
+            pacing,
         }
+    }
+
+    pub fn pacing(&self) -> Pacing {
+        self.pacing
     }
 
     fn wait_until(&mut self, t: Duration) {
@@ -501,11 +515,11 @@ impl<T: Transport, C: Clock> Link<T, C> {
     /// A GET: request, then the reply, which must echo the opcode.
     pub fn query(&mut self, request: &Report) -> io::Result<Report> {
         allowed(request, READS)?;
-        self.wait_until(self.quiet_until);
+        self.wait_until(self.pacing.quiet_until);
         self.transport.set(request)?;
         self.clock.sleep(REPLY_DELAY);
         let reply = self.transport.get()?;
-        self.last_transfer = self.clock.now();
+        self.pacing.last_transfer = self.clock.now();
         self.clock.sleep(GAP);
         Ok(reply)
     }
@@ -513,10 +527,14 @@ impl<T: Transport, C: Clock> Link<T, C> {
     /// A SET, followed by `POST_SET` of silence.
     pub fn write(&mut self, report: &Report) -> io::Result<()> {
         allowed(report, WRITES)?;
-        self.wait_until(self.quiet_until.max(self.last_transfer + PRE_SET));
+        self.wait_until(
+            self.pacing
+                .quiet_until
+                .max(self.pacing.last_transfer + PRE_SET),
+        );
         let sent = self.transport.set(report);
-        self.last_transfer = self.clock.now();
-        self.quiet_until = self.last_transfer + POST_SET;
+        self.pacing.last_transfer = self.clock.now();
+        self.pacing.quiet_until = self.pacing.last_transfer + POST_SET;
         sent
     }
 }
@@ -539,22 +557,20 @@ impl<T: Transport, C: Clock> Link<T, C> {
         for p in pages {
             allowed(p, list)?;
         }
-        let earliest = self
+        let p = self.pacing;
+        let earliest = p
             .last_upload
             .map_or(Duration::ZERO, |t| t + UPLOAD_INTERVAL);
-        self.wait_until(
-            self.quiet_until
-                .max(self.last_transfer + PRE_SET)
-                .max(earliest),
-        );
-        self.last_upload = Some(self.clock.now());
+        self.wait_until(p.quiet_until.max(p.last_transfer + PRE_SET).max(earliest));
+        // the cooldown starts before the first page, so a failed upload still counts
+        self.pacing.last_upload = Some(self.clock.now());
         for (i, p) in pages.iter().enumerate() {
             if i > 0 {
                 self.clock.sleep(PAGE_GAP);
             }
             let sent = self.transport.set(p);
-            self.last_transfer = self.clock.now();
-            self.quiet_until = self.last_transfer + POST_SET;
+            self.pacing.last_transfer = self.clock.now();
+            self.pacing.quiet_until = self.pacing.last_transfer + POST_SET;
             sent?;
         }
         Ok(())
@@ -1074,7 +1090,8 @@ pub fn probe() -> io::Result<Vec<Box<dyn Device>>> {
                 link: None,
                 state: None,
                 host: Host::default(),
-                last_upload: None,
+                epoch: Instant::now(),
+                pacing: Pacing::default(),
                 picture_read: false,
             }) as Box<dyn Device>
         })
@@ -1088,7 +1105,10 @@ struct Ak820Max {
     link: Option<(Link<Hidraw, SystemClock>, String)>,
     state: Option<State>,
     host: Host,
-    last_upload: Option<Instant>,
+    /// The clock epoch every link of this device shares, so `pacing` stays comparable.
+    epoch: Instant,
+    /// Pacing kept across links (see `Pacing`).
+    pacing: Pacing,
     /// The picture was read back (or tried) on this link.
     picture_read: bool,
 }
@@ -1096,13 +1116,32 @@ struct Ak820Max {
 impl Ak820Max {
     fn link(&mut self) -> io::Result<&mut (Link<Hidraw, SystemClock>, String)> {
         if self.link.is_none() {
-            let mut link = Link::new(Hidraw::open(&self.node)?, SystemClock(Instant::now()));
+            let mut link = Link::resume(
+                Hidraw::open(&self.node)?,
+                SystemClock(self.epoch),
+                self.pacing,
+            );
             let revision = identify(&mut link)?;
             self.name = "AJAZZ AK820 MAX".into();
             self.link = Some((link, revision));
             self.picture_read = false;
         }
         Ok(self.link.as_mut().expect("just opened"))
+    }
+
+    /// Closes the link after an error, keeping its pacing for the next one.
+    fn drop_link(&mut self) {
+        if let Some((link, _)) = self.link.take() {
+            self.pacing = link.pacing();
+        }
+    }
+
+    fn upload_ready(&self) -> bool {
+        let pacing = self.link.as_ref().map_or(self.pacing, |(l, _)| l.pacing());
+        let now = self.epoch.elapsed();
+        pacing
+            .last_upload
+            .is_none_or(|t| now >= t + UPLOAD_INTERVAL)
     }
 }
 
@@ -1120,7 +1159,7 @@ impl Device for Ak820Max {
     fn controls(&mut self) -> io::Result<Vec<Control>> {
         let (link, revision) = self.link()?;
         let revision = revision.clone();
-        let state = read_state(link).inspect_err(|_| self.link = None)?;
+        let state = read_state(link).inspect_err(|_| self.drop_link())?;
         if let Some(m) = self.host.modes.get_mut(usize::from(state.led.mode)) {
             *m = Some(state.led);
         }
@@ -1138,9 +1177,7 @@ impl Device for Ak820Max {
                 }
             }
         }
-        self.host.upload_ready = self
-            .last_upload
-            .is_none_or(|t| t.elapsed() >= UPLOAD_INTERVAL);
+        self.host.upload_ready = self.upload_ready();
         let controls = controls_for(&revision, &state, &self.host);
         self.state = Some(state);
         Ok(controls)
@@ -1164,10 +1201,7 @@ impl Device for Ak820Max {
                 Ok(()) // uploaded by "keys_apply", never per change (flash)
             }
             ("keys_apply", Value::Trigger) => {
-                if self
-                    .last_upload
-                    .is_some_and(|t| t.elapsed() < UPLOAD_INTERVAL)
-                {
+                if !self.upload_ready() {
                     return Err(io::Error::new(
                         io::ErrorKind::WouldBlock,
                         "one upload per 10 s",
@@ -1179,11 +1213,10 @@ impl Device for Ak820Max {
                     .transpose()?;
                 let (link, _) = self.link()?;
                 if let Some(select) = select {
-                    link.write(&select).inspect_err(|_| self.link = None)?;
+                    link.write(&select).inspect_err(|_| self.drop_link())?;
                 }
                 let (link, _) = self.link()?;
-                link.write_pages(&pages).inspect_err(|_| self.link = None)?;
-                self.last_upload = Some(Instant::now());
+                link.write_pages(&pages).inspect_err(|_| self.drop_link())?;
                 self.host.unsaved = false;
                 Ok(())
             }
@@ -1191,7 +1224,7 @@ impl Device for Ak820Max {
                 let report = encode_hall_preset(u8::try_from(*i).map_err(|_| invalid())?)
                     .ok_or_else(invalid)?;
                 let (link, _) = self.link()?;
-                link.write(&report).inspect_err(|_| self.link = None)
+                link.write(&report).inspect_err(|_| self.drop_link())
             }
             (c, Value::KeyValue(slot, v)) if c.starts_with("hall_") => {
                 // only real keys; the knob slots have no switch
@@ -1205,14 +1238,14 @@ impl Device for Ak820Max {
                 // shortcut: writes layer 0 (UI layer 1, the active one); layer 4 needs a layer control
                 let report = encode_hall_key(0, slot, &key).ok_or_else(invalid)?;
                 let (link, _) = self.link()?;
-                link.write(&report).inspect_err(|_| self.link = None)?;
+                link.write(&report).inspect_err(|_| self.drop_link())?;
                 self.host.hall[usize::from(slot)] = Some(key); // the board switches to custom (3)
                 Ok(())
             }
             _ => {
                 let report = encode_change(&state, &self.host.modes, control, value)?;
                 let (link, _) = self.link()?;
-                link.write(&report).inspect_err(|_| self.link = None)
+                link.write(&report).inspect_err(|_| self.drop_link())
             }
         }
     }
@@ -1945,6 +1978,47 @@ mod tests {
         picture[89] = Some([9, 8, 7]);
         let colors = picture_colors(&picture);
         assert_eq!((colors[89], colors[0]), ([9, 8, 7], [0, 0, 0]));
+    }
+
+    #[test]
+    fn a_resumed_link_keeps_the_pacing() {
+        let now = std::rc::Rc::new(std::cell::Cell::new(Duration::ZERO));
+        let fake = |replies: Vec<Report>| Fake {
+            replies,
+            log: vec![],
+            now: now.clone(),
+        };
+        let mut first = Link::new(fake(vec![]), FakeClock(now.clone()));
+        let report =
+            encode_change(&captured_state(), &[], "brightness", &Value::Number(3.0)).unwrap();
+        first.write(&report).unwrap();
+        let written = now.get();
+        first
+            .write_pages_from(&encode_userpic(&[[0; 3]; 128]), &[op::SET_USERPIC])
+            .unwrap();
+        let uploaded = first.pacing().last_upload.unwrap();
+        // the link drops (an error); the next one resumes its pacing on the same clock
+        let mut second = Link::resume(
+            fake(vec![hex(PASS[0])]),
+            FakeClock(now.clone()),
+            first.pacing(),
+        );
+        second.query(&packet(op::GET_LEDPARAM, &[])).unwrap();
+        assert!(second.transport.log[0].0 - written >= POST_SET);
+        second
+            .write_pages_from(&encode_userpic(&[[0; 3]; 128]), &[op::SET_USERPIC])
+            .unwrap();
+        let next_upload = second
+            .transport
+            .log
+            .iter()
+            .find(|e| e.2 == op::SET_USERPIC)
+            .unwrap()
+            .0;
+        assert!(
+            next_upload - uploaded >= UPLOAD_INTERVAL,
+            "cooldown across links"
+        );
     }
 
     #[test]
