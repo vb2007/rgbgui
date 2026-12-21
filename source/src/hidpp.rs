@@ -12,7 +12,8 @@ use std::time::{Duration, Instant};
 pub const REPORT_SHORT: u8 = 0x10;
 pub const REPORT_LONG: u8 = 0x11;
 pub const REPORT_VERY_LONG: u8 = 0x12;
-/// Device index of a device on its own cable, not behind a receiver.
+/// Device index of a device addressed directly: on its own cable, or behind a
+/// single-device dongle such as the G733's (`046d:0afe`). Not for multi-device receivers.
 pub const DEVICE_INDEX_WIRED: u8 = 0xFF;
 
 pub const FEATURE_ROOT: u16 = 0x0000;
@@ -31,7 +32,8 @@ pub enum Error {
     /// HID++ 2.0 error code (reply feature index 0xFF).
     Hidpp20(u8),
     FeatureMissing(u16),
-    /// More than 16 parameter bytes for a long report.
+    /// A request that can't be encoded: function above 0xF (pass `n`, not the
+    /// pre-shifted `n << 4`), software ID outside 1..=0xF, or more than 16 parameter bytes.
     BadParams,
 }
 
@@ -43,7 +45,10 @@ impl fmt::Display for Error {
             Error::Hidpp10(c) => write!(f, "HID++ 1.0 error 0x{c:02X}"),
             Error::Hidpp20(c) => write!(f, "HID++ 2.0 error 0x{c:02X}"),
             Error::FeatureMissing(id) => write!(f, "HID++ feature 0x{id:04X} not present"),
-            Error::BadParams => write!(f, "HID++ request has more than 16 parameter bytes"),
+            Error::BadParams => write!(
+                f,
+                "bad HID++ request: function above 0xF, software ID outside 1..=0xF, or more than 16 parameter bytes"
+            ),
         }
     }
 }
@@ -75,14 +80,14 @@ pub fn encode_request(
     sw_id: u8,
     params: &[u8],
 ) -> Result<[u8; LONG_LEN]> {
-    if params.len() > 16 {
+    if params.len() > 16 || function > 0x0F || sw_id == 0 || sw_id > 0x0F {
         return Err(Error::BadParams);
     }
     let mut r = [0u8; LONG_LEN];
     r[0] = REPORT_LONG;
     r[1] = device_index;
     r[2] = feature_index;
-    r[3] = (function << 4) | (sw_id & 0x0F);
+    r[3] = (function << 4) | sw_id;
     r[4..4 + params.len()].copy_from_slice(params);
     Ok(r)
 }
@@ -134,13 +139,19 @@ pub fn decode_reply(report: &[u8], device_index: u8, feature_index: u8, fn_sw: u
     Reply::Other
 }
 
-/// A start in 0x2..=0xF that differs between processes, so two sessions on one node
+/// Our software IDs. Others on the same node hold the rest: 0x1 the kernel's
+/// hid_logitech_hidpp, 0x7 OpenRGB, 0x8 libratbag, 0xA LGSTrayEx, 0xB Solaar, 0xD G HUB,
+/// 0xF wired firmware; 0x0 marks notifications.
+const SW_ID_FIRST: u8 = 0x2;
+const SW_ID_LAST: u8 = 0x6;
+
+/// A start in our range that differs between processes, so two sessions on one node
 /// (two app instances, parallel hardware tests) rarely share software IDs.
 fn first_sw_id() -> u8 {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.subsec_nanos());
-    2 + ((std::process::id() ^ nanos) % 14) as u8
+    SW_ID_FIRST + ((std::process::id() ^ nanos) % (SW_ID_LAST - SW_ID_FIRST + 1) as u32) as u8
 }
 
 pub struct Hidpp<T: Read + Write> {
@@ -169,24 +180,24 @@ impl<T: Read + Write> Hidpp<T> {
         self
     }
 
-    pub fn into_inner(self) -> T {
-        self.io
-    }
-
     /// Sends one request by feature index and waits for its reply's 16 parameter bytes.
     pub fn request(&mut self, feature_index: u8, function: u8, params: &[u8]) -> Result<[u8; 16]> {
-        // Rotate over 0x2..=0xF: 0x1 is the kernel's, and a late reply to a timed-out
-        // request must not match the next one.
+        // Rotate within our range, so a late reply to a timed-out request can't match
+        // the next one.
         let sw_id = self.sw_id;
-        self.sw_id = if sw_id >= 0xF { 0x2 } else { sw_id + 1 };
+        self.sw_id = if sw_id >= SW_ID_LAST {
+            SW_ID_FIRST
+        } else {
+            sw_id + 1
+        };
         let req = encode_request(self.device_index, feature_index, function, sw_id, params)?;
         self.io.write_all(&req)?;
         let fn_sw = req[3];
-        let deadline = Instant::now() + self.timeout;
+        let deadline = Instant::now().checked_add(self.timeout);
         let mut buf = [0u8; 64];
         loop {
             // Checked before every read, so a stream of foreign reports can't stall us.
-            if Instant::now() >= deadline {
+            if deadline.is_some_and(|d| Instant::now() >= d) {
                 return Err(Error::Timeout);
             }
             match self.io.read(&mut buf) {
@@ -337,10 +348,21 @@ mod tests {
         let r = encode_request(0x01, 0x0B, 0x3, 0xF, &[0xAA; 16]).unwrap();
         assert_eq!(&r[..4], &[0x11, 0x01, 0x0B, 0x3F]);
         assert_eq!(&r[4..], &[0xAA; 16]);
-        assert!(matches!(
-            encode_request(0xFF, 0, 0, 2, &[0; 17]),
-            Err(Error::BadParams)
-        ));
+        for (function, sw_id, n) in [
+            (0, 2, 17),
+            (0x10, 2, 0),
+            (0x1A, 2, 0),
+            (0, 0, 0),
+            (0, 0x10, 0),
+        ] {
+            assert!(
+                matches!(
+                    encode_request(0xFF, 0, function, sw_id, &vec![0; n]),
+                    Err(Error::BadParams)
+                ),
+                "fn {function:#X} sw {sw_id:#X} params {n}"
+            );
+        }
     }
 
     #[test]
@@ -405,10 +427,28 @@ mod tests {
         for w in &h.io.written {
             sw_ids.push(w[3] & 0x0F);
         }
-        assert!(sw_ids.iter().all(|&s| (2..=0xF).contains(&s)));
-        let next = |s: u8| if s == 0xF { 2 } else { s + 1 };
+        assert!(sw_ids.iter().all(|&s| (2..=6).contains(&s)));
+        let next = |s: u8| if s == 6 { 2 } else { s + 1 };
         assert!(sw_ids.windows(2).all(|w| w[1] == next(w[0])), "{sw_ids:?}");
-        assert_eq!(sw_ids[14], sw_ids[0], "cycles through all 14 IDs");
+        assert_eq!(sw_ids[5], sw_ids[0], "cycles through all 5 IDs");
+    }
+
+    #[test]
+    fn never_matches_other_tools_software_ids() {
+        // Replies carrying the request's function but OpenRGB's, libratbag's, LGSTrayEx's,
+        // Solaar's, 0xC or G HUB's software ID, and a firmware-wired 0xF.
+        for foreign in [0x7, 0x8, 0xA, 0xB, 0xC, 0xD, 0xF] {
+            let fake = Fake::new(move |req: &[u8]| {
+                vec![long(&[0x11, 0xFF, req[2], (req[3] & 0xF0) | foreign, 0x42])]
+            });
+            let mut h = Hidpp::new(fake, 0xFF).with_timeout(Duration::from_millis(5));
+            for _ in 0..5 {
+                assert!(
+                    matches!(h.request(3, 1, &[]), Err(Error::Timeout)),
+                    "sw {foreign:#X}"
+                );
+            }
+        }
     }
 
     #[test]
