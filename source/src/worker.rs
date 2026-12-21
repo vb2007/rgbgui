@@ -7,7 +7,7 @@ use std::io;
 use std::mem::discriminant;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::thread;
+use std::thread::{self, JoinHandle};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
@@ -49,17 +49,17 @@ pub enum Update {
 /// Detects devices on a new thread and serves commands there. `apply` runs on the Slint
 /// event loop, so it can build models and touch the window. Call it after the window exists:
 /// an update that arrives before the event loop runs is dropped.
-pub fn spawn(apply: impl Fn(Update) + Send + Clone + 'static) -> Sender<Command> {
+/// The thread ends once every Sender is dropped and the queued commands are done.
+pub fn spawn(apply: impl Fn(Update) + Send + Clone + 'static) -> (Sender<Command>, JoinHandle<()>) {
     let (tx, rx) = mpsc::channel();
-    thread::spawn(move || {
+    let worker = thread::spawn(move || {
         run(devices::detect(), rx, |update| {
             let apply = apply.clone();
-            if let Err(e) = slint::invoke_from_event_loop(move || apply(update)) {
-                eprintln!("worker: event loop gone: {e}");
-            }
+            // Fails only once the window has closed, while queued writes drain: nothing to show.
+            let _ = slint::invoke_from_event_loop(move || apply(update));
         })
     });
-    tx
+    (tx, worker)
 }
 
 /// The worker loop, separate from Slint so tests can drive it.

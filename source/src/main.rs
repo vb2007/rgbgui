@@ -2,6 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::error::Error;
+use std::time::Duration;
 
 mod glue;
 
@@ -9,7 +10,8 @@ slint::include_modules!();
 
 fn main() -> Result<(), Box<dyn Error>> {
     let ui = AppWindow::new()?;
-    glue::connect(&ui);
+    let connection = glue::connect(&ui);
     ui.run()?;
+    connection.finish(Duration::from_secs(15));
     Ok(())
 }

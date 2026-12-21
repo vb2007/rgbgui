@@ -7,17 +7,46 @@ use crate::{
 use rgbgui::model::{self, Kind, Rgb, Value};
 use rgbgui::worker::{self, Command, Status, Update};
 use slint::{Color, ComponentHandle, Model, ModelRc, SharedString, Timer, TimerMode, VecModel};
+use std::cell::RefCell;
 use std::rc::Rc;
-use std::time::Duration;
+use std::sync::mpsc::Sender;
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
-pub fn connect(ui: &AppWindow) {
+/// The link to the I/O worker. Call `finish` after the event loop ends, so that writes still
+/// queued (the rest of a Fill all, a Save) reach the devices before the process exits.
+pub struct Connection {
+    // The only Sender: callbacks borrow it, so `finish` can close the channel even while the
+    // window, and its callbacks, still exist.
+    tx: Rc<RefCell<Option<Sender<Command>>>>,
+    _refresh: Timer,
+    worker: JoinHandle<()>,
+}
+
+impl Connection {
+    /// Closes the command channel, lets the worker drain it, and waits for it at most `limit`.
+    pub fn finish(self, limit: Duration) {
+        drop(self._refresh);
+        self.tx.borrow_mut().take();
+        let deadline = Instant::now() + limit;
+        while !self.worker.is_finished() {
+            if Instant::now() >= deadline {
+                eprintln!("rgbgui: device writes still running after {limit:?}; exiting anyway");
+                return;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+pub fn connect(ui: &AppWindow) -> Connection {
     let backend = ui.global::<Backend>();
     // Replace the placeholder devices from model.slint; the worker fills this in.
     let devices = Rc::new(VecModel::<Device>::default());
     backend.set_devices(devices.clone().into());
 
     let weak = ui.as_weak();
-    let tx = worker::spawn(move |update| {
+    let (tx, worker) = worker::spawn(move |update| {
         let Some(ui) = weak.upgrade() else { return };
         let model = ui.global::<Backend>().get_devices();
         let Some(devices) = model.as_any().downcast_ref::<VecModel<Device>>() else {
@@ -34,20 +63,29 @@ pub fn connect(ui: &AppWindow) {
         }
     });
 
+    let tx = Rc::new(RefCell::new(Some(tx)));
+    let command = {
+        let tx = tx.clone();
+        move |c: Command| {
+            if let Some(tx) = tx.borrow().as_ref() {
+                let _ = tx.send(c);
+            }
+        }
+    };
+
     // Read-only values (battery and so on) aren't pushed by the worker.
-    let timer = Timer::default();
-    let refresh = tx.clone();
-    timer.start(TimerMode::Repeated, Duration::from_secs(30), move || {
-        let _ = refresh.send(Command::Refresh);
+    let refresh = Timer::default();
+    let c = command.clone();
+    refresh.start(TimerMode::Repeated, Duration::from_secs(30), move || {
+        c(Command::Refresh)
     });
-    std::mem::forget(timer); // lives as long as the app
 
     let send = move |device: SharedString, control: SharedString, value: Value| {
-        let _ = tx.send(Command::Set {
+        command(Command::Set {
             device: device.into(),
             control: control.into(),
             value,
-        });
+        })
     };
     let s = send.clone();
     backend.on_set_color(move |d, c, v| s(d, c, Value::Color(rgb(v))));
@@ -105,6 +143,11 @@ pub fn connect(ui: &AppWindow) {
             send(d, c, value);
         }
     });
+    Connection {
+        tx,
+        _refresh: refresh,
+        worker,
+    }
 }
 
 fn find(devices: &ModelRc<Device>, device: &str, control: &str) -> Option<Control> {
@@ -614,5 +657,44 @@ mod tests {
         let after = devices.row_data(0).unwrap().controls.row_data(0).unwrap();
         assert!(before == after.options, "options model was replaced");
         assert_eq!(after.index, 1);
+    }
+
+    #[test]
+    fn finish_drains_the_queue_and_returns_without_waiting_for_the_deadline() {
+        let (tx, rx) = std::sync::mpsc::channel::<Command>();
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = done.clone();
+        let worker = thread::spawn(move || {
+            for _ in rx {
+                thread::sleep(Duration::from_millis(5));
+                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+        let slot = Rc::new(RefCell::new(Some(tx)));
+        for _ in 0..20 {
+            slot.borrow()
+                .as_ref()
+                .unwrap()
+                .send(Command::Refresh)
+                .unwrap();
+        }
+        // A callback still holding the slot must not keep the channel open.
+        let _callback = slot.clone();
+        let started = Instant::now();
+        Connection {
+            tx: slot,
+            _refresh: Timer::default(),
+            worker,
+        }
+        .finish(Duration::from_secs(10));
+        assert_eq!(
+            done.load(std::sync::atomic::Ordering::SeqCst),
+            20,
+            "queue not drained"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "waited for the deadline"
+        );
     }
 }
