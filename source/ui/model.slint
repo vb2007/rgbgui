@@ -93,6 +93,9 @@ export global Backend {
     // The int is the LED or button index, or -1 for the control itself.
     callback set-text(string, string, int, string);
         pure callback color-hex(color) -> string;
+    // Keyboard navigation on a key layout: the key nearest to key `index` in direction
+    // (dx, dy), or `index` itself if there is none.
+    pure callback neighbour([Key], int, int, int) -> int;
 
         in-out property <[Device]> devices: [
             {

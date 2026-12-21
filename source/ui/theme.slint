@@ -20,6 +20,10 @@ export global Theme {
     out property <color> warn: #d29922;
     out property <color> idle: #8b949e;
 
+    public pure function state-text(s: DeviceState) -> string {
+        s == DeviceState.ok ? "Ready" : s == DeviceState.error ? "Device error" : s == DeviceState.permission ? "No permission" : "Disconnected"
+    }
+
     public pure function state-color(s: DeviceState) -> color {
         s == DeviceState.ok ? ok : s == DeviceState.error ? danger : s == DeviceState.permission ? warn : idle
     }

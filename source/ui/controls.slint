@@ -219,6 +219,7 @@ export component ControlRow inherits VerticalLayout {
     }
     if control.kind == ControlKind.strip: StripEditor {
         aid: root.aid;
+        label: control.label;
         enabled: root.enabled;
         colors: control.colors;
         count: control.value;

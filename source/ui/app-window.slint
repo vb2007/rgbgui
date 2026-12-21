@@ -7,12 +7,17 @@ export { Backend }
 component DeviceItem inherits Rectangle {
     in property <Device> device;
     in property <bool> selected;
+    in property <bool> focused; // the device list has keyboard focus and this item is selected
     callback clicked();
     height: 58px;
     border-radius: Theme.radius;
     background: selected ? Theme.selected : touch.has-hover ? Theme.selected.with-alpha(0.1) : transparent;
+    border-width: focused ? 2px : 0;
+    border-color: Theme.focus;
     accessible-role: list-item;
     accessible-label: device.name;
+    // The dot shows the state only in colour; say it in words too.
+    accessible-description: Theme.state-text(device.state);
     accessible-item-selected: selected;
     accessible-id: "device:" + device.id;
     accessible-action-default => {
@@ -62,9 +67,10 @@ component DeviceItem inherits Rectangle {
 component StateBanner inherits Rectangle {
     in property <Device> device;
     private property <color> tint: Theme.state-color(device.state);
+    private property <string> title: Theme.state-text(device.state);
     accessible-role: text;
     accessible-id: "status:" + device.id;
-    accessible-label: device.message;
+    accessible-label: device.message == "" ? title : title + ": " + device.message;
     border-radius: Theme.radius;
     background: tint.with-alpha(0.15);
     border-width: 1px;
@@ -75,8 +81,9 @@ component StateBanner inherits Rectangle {
         spacing: 4px;
 
         Text {
-            text: device.state == DeviceState.error ? "Device error" : device.state == DeviceState.permission ? "No permission" : "Disconnected";
-            color: tint;
+            text: root.title;
+            // The tint marks the banner; the title stays in text colour for contrast.
+            color: Theme.text;
             font-weight: 700;
         }
 
@@ -167,15 +174,33 @@ export component AppWindow inherits Window {
                     color: Theme.muted;
                 }
 
-                ScrollView {
-                    VerticalLayout {
-                        alignment: start;
-                        spacing: 4px;
-                        for d[i] in Backend.devices: DeviceItem {
-                            device: d;
-                            selected: i == Backend.selected;
-                            clicked => {
-                                Backend.selected = i;
+                // One tab stop: Up and Down move the selection, as in a list box.
+                device-list := FocusScope {
+                    accessible-role: list;
+                    accessible-label: "Devices";
+                    key-pressed(e) => {
+                        if e.text == Key.UpArrow {
+                            Backend.selected = max(0, Backend.selected - 1);
+                        } else if e.text == Key.DownArrow {
+                            Backend.selected = min(Backend.devices.length - 1, Backend.selected + 1);
+                        } else {
+                            return reject;
+                        }
+                        accept
+                    }
+
+                    ScrollView {
+                        VerticalLayout {
+                            alignment: start;
+                            spacing: 4px;
+                            for d[i] in Backend.devices: DeviceItem {
+                                device: d;
+                                selected: i == Backend.selected;
+                                focused: device-list.has-focus && i == Backend.selected;
+                                clicked => {
+                                    device-list.focus();
+                                    Backend.selected = i;
+                                }
                             }
                         }
                     }

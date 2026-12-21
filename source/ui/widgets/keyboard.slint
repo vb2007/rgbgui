@@ -7,7 +7,8 @@ import { ColorSwatch } from "../color-picker.slint";
 // colours: click a key to paint it with the brush;
 // values (actuation, key mode…): click keys to select them, then set the selection at once.
 export component KeyboardEditor inherits VerticalLayout {
-    in property <[Key]> keys;
+    // in-out so a paint or selection shows at once: index writes go into the shared model.
+    in-out property <[Key]> keys;
     in property <bool> enabled: true;
     in property <string> aid; // accessible-id prefix: <device>/<control>
     in property <string> label; // the control's label, for accessible names
@@ -27,9 +28,22 @@ export component KeyboardEditor inherits VerticalLayout {
     callback select-all(bool);
     private property <color> brush: #00c8ff;
     private property <length> unit-size: 44px;
+    private property <int> cursor; // the key the keyboard cursor is on (index into keys)
     // The staged value: an option index, or a number in the range.
     private property <float> pending: options.length > 0 ? 0 : (min + max) / 2;
     spacing: Theme.gap;
+
+    function activate(i: int) {
+        if !root.enabled {
+            return;
+        }
+        if root.value-mode {
+            root.keys[i].selected = !root.keys[i].selected;
+        } else {
+            root.keys[i].color = root.brush;
+            root.key-edited(root.keys[i].led, root.brush);
+        }
+    }
 
     pure function snap(v: float) -> float {
         step > 0 ? min + round((v - min) / step) * step : v
@@ -135,26 +149,53 @@ export component KeyboardEditor inherits VerticalLayout {
         }
     }
 
-    Rectangle {
+    // One tab stop for the whole layout: arrows move a cursor between keys, Space or Enter
+    // paints the key (colours) or toggles its selection (values).
+    grid := FocusScope {
         width: root.cols * root.unit-size;
         height: root.rows * root.unit-size;
-        for k in root.keys: Rectangle {
+        accessible-role: list;
+        accessible-label: root.label;
+        key-pressed(e) => {
+            if e.text == Key.LeftArrow {
+                root.cursor = Backend.neighbour(root.keys, root.cursor, -1, 0);
+            } else if e.text == Key.RightArrow {
+                root.cursor = Backend.neighbour(root.keys, root.cursor, 1, 0);
+            } else if e.text == Key.UpArrow {
+                root.cursor = Backend.neighbour(root.keys, root.cursor, 0, -1);
+            } else if e.text == Key.DownArrow {
+                root.cursor = Backend.neighbour(root.keys, root.cursor, 0, 1);
+            } else if e.text == " " || e.text == "\n" {
+                root.activate(root.cursor);
+            } else {
+                return reject;
+            }
+            accept
+        }
+
+        for k[i] in root.keys: Rectangle {
             x: k.x * root.unit-size + 2px;
             y: k.y * root.unit-size + 2px;
             width: k.w * root.unit-size - 4px;
             height: k.h * root.unit-size - 4px;
             border-radius: 5px;
             // Value mode, and keys whose colour is unknown, use the neutral look.
-            background: root.value-mode ? (k.selected ? Theme.selected : Theme.sidebar) : k.color == transparent ? Theme.sidebar : k.color.darker(0.55);
-            border-width: 2px;
-            border-color: root.value-mode ? (k.selected ? Palette.accent-background : Theme.border) : k.color == transparent ? Theme.border : k.color;
+            background: root.value-mode ? (k.selected ? Theme.selected : Theme.sidebar) : k.color == transparent ? Theme.sidebar : k.color;
+            border-width: grid.has-focus && i == root.cursor ? 3px : root.value-mode && k.selected ? 2px : 1px;
+            border-color: grid.has-focus && i == root.cursor ? Theme.focus : root.value-mode && k.selected ? Palette.accent-background : Theme.border;
             accessible-role: button;
             accessible-label: "Key " + k.label;
             accessible-id: root.aid + "/" + k.led;
             accessible-value: root.value-mode ? (k.known ? root.show(k) : "unknown") : Backend.color-hex(k.color);
             accessible-item-selected: k.selected;
+            accessible-enabled: root.enabled;
+            accessible-action-default => {
+                root.activate(i);
+            }
             accessible-action-set-value(v) => {
-                root.key-text(k.led, v);
+                if root.enabled {
+                    root.key-text(k.led, v);
+                }
             }
 
             VerticalLayout {
@@ -166,7 +207,8 @@ export component KeyboardEditor inherits VerticalLayout {
                     text: k.label;
                     font-size: 11px;
                     horizontal-alignment: center;
-                    color: root.value-mode || k.color == transparent ? Theme.text : white;
+                    // black or white, whichever reads on the key's own colour
+                    color: root.value-mode || k.color == transparent ? Theme.text : k.color.to-oklch().lightness > 0.65 ? black : white;
                 }
 
                 if root.value-mode: Text {
@@ -182,12 +224,9 @@ export component KeyboardEditor inherits VerticalLayout {
                 enabled: root.enabled;
                 mouse-cursor: pointer;
                 clicked => {
-                    if root.value-mode {
-                        k.selected = !k.selected;
-                    } else {
-                        k.color = root.brush;
-                        root.key-edited(k.led, root.brush);
-                    }
+                    grid.focus();
+                    root.cursor = i;
+                    root.activate(i);
                 }
             }
         }

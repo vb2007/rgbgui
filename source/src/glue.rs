@@ -104,6 +104,7 @@ pub fn connect(ui: &AppWindow) -> Connection {
     let s = send.clone();
     backend.on_set_binding(move |d, c, b, a| s(d, c, Value::Binding(index(b), index(a))));
     backend.on_color_hex(|c| hex(c).into());
+    backend.on_neighbour(|keys, i, dx, dy| neighbour(&keys.iter().collect::<Vec<_>>(), i, dx, dy));
 
     // The callbacks below act on what the UI currently shows, so they look the control up.
     let found = {
@@ -190,6 +191,30 @@ fn hex(c: Color) -> String {
         return "unknown".into();
     }
     format!("#{:02x}{:02x}{:02x}", c.red(), c.green(), c.blue())
+}
+
+/// The key nearest to `keys[i]` in direction (dx, dy), by key centres: distance along the
+/// direction counts most, so Down goes to the next row before it goes sideways.
+fn neighbour(keys: &[Key], i: i32, dx: i32, dy: i32) -> i32 {
+    let Some(from) = usize::try_from(i).ok().and_then(|i| keys.get(i)) else {
+        return 0;
+    };
+    let centre = |k: &Key| (k.x + k.w / 2.0, k.y + k.h / 2.0);
+    let (fx, fy) = centre(from);
+    keys.iter()
+        .enumerate()
+        .filter_map(|(j, k)| {
+            let (x, y) = centre(k);
+            let (along, across) = if dx != 0 {
+                ((x - fx) * dx as f32, (y - fy).abs())
+            } else {
+                ((y - fy) * dy as f32, (x - fx).abs())
+            };
+            // ahead, and not a key half a row to the side when moving along a row
+            (along > 0.1 && (dx == 0 || across < 0.5)).then_some((j, along * 4.0 + across))
+        })
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map_or(i, |(j, _)| j as i32)
 }
 
 fn parse_hex(text: &str) -> Option<Rgb> {
@@ -725,5 +750,29 @@ mod tests {
             started.elapsed() < Duration::from_secs(5),
             "waited for the deadline"
         );
+    }
+
+    #[test]
+    fn arrows_move_to_the_nearest_key_in_that_direction() {
+        let k = |x: f32, y: f32, w: f32| Key {
+            x,
+            y,
+            w,
+            h: 1.0,
+            ..Default::default()
+        };
+        // Tab (1.5 wide), Q, W on row 1; Caps (1.75), A on row 2
+        let keys = [
+            k(0.0, 1.0, 1.5),
+            k(1.5, 1.0, 1.0),
+            k(2.5, 1.0, 1.0),
+            k(0.0, 2.0, 1.75),
+            k(1.75, 2.0, 1.0),
+        ];
+        assert_eq!(neighbour(&keys, 1, 1, 0), 2, "Q right is W");
+        assert_eq!(neighbour(&keys, 1, -1, 0), 0, "Q left is Tab");
+        assert_eq!(neighbour(&keys, 0, -1, 0), 0, "nothing left of Tab");
+        assert_eq!(neighbour(&keys, 1, 0, 1), 4, "Q down is A");
+        assert_eq!(neighbour(&keys, 4, 0, -1), 1, "A up is Q");
     }
 }
