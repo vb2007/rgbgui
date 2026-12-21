@@ -7,8 +7,9 @@ use rgbgui::worker::{self, Command, Status, Update};
 use slint::{Color, ComponentHandle, Model, ModelRc, SharedString, Timer, TimerMode, VecModel};
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::Sender;
-use std::thread::{self, JoinHandle};
+use std::thread;
 use std::time::{Duration, Instant};
 
 /// The link to the I/O worker. Call `finish` after the event loop ends, so that writes still
@@ -18,22 +19,27 @@ pub struct Connection {
     // window, and its callbacks, still exist.
     tx: Rc<RefCell<Option<Sender<Command>>>>,
     _refresh: Timer,
-    worker: JoinHandle<()>,
+    worker: worker::Worker,
 }
 
 impl Connection {
-    /// Closes the command channel, lets the worker drain it, and waits for it at most `limit`.
+    /// Closes the command channel and lets the worker drain it. After `limit`, the worker
+    /// drops what is still queued but finishes the command in flight, so no device is left
+    /// with half a write; then this returns.
     pub fn finish(self, limit: Duration) {
         drop(self._refresh);
         self.tx.borrow_mut().take();
         let deadline = Instant::now() + limit;
-        while !self.worker.is_finished() {
-            if Instant::now() >= deadline {
-                eprintln!("rgbgui: device writes still running after {limit:?}; exiting anyway");
-                return;
-            }
+        while !self.worker.handle.is_finished() && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(20));
         }
+        if !self.worker.handle.is_finished() {
+            eprintln!(
+                "rgbgui: device writes still queued after {limit:?}; finishing the current one"
+            );
+            self.worker.stop.store(true, Ordering::Release);
+        }
+        let _ = self.worker.handle.join();
     }
 }
 
@@ -729,43 +735,72 @@ mod tests {
         assert_eq!(after.index, 1);
     }
 
-    #[test]
-    fn finish_drains_the_queue_and_returns_without_waiting_for_the_deadline() {
+    /// A stand-in worker taking `ms` per command and honouring `stop` between commands, like
+    /// worker::run_until. Returns the Connection and (commands started, commands finished).
+    type Counts = std::sync::Arc<(
+        std::sync::atomic::AtomicUsize,
+        std::sync::atomic::AtomicUsize,
+    )>;
+
+    fn stand_in(
+        ms: u64,
+        queued: usize,
+    ) -> (Connection, Rc<RefCell<Option<Sender<Command>>>>, Counts) {
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
         let (tx, rx) = std::sync::mpsc::channel::<Command>();
-        let done = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let seen = done.clone();
-        let worker = thread::spawn(move || {
+        let counts = std::sync::Arc::new((AtomicUsize::new(0), AtomicUsize::new(0)));
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let (c, flag) = (counts.clone(), stop.clone());
+        let handle = thread::spawn(move || {
             for _ in rx {
-                thread::sleep(Duration::from_millis(5));
-                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if flag.load(Ordering::Acquire) {
+                    return;
+                }
+                c.0.fetch_add(1, Ordering::SeqCst);
+                thread::sleep(Duration::from_millis(ms));
+                c.1.fetch_add(1, Ordering::SeqCst);
             }
         });
         let slot = Rc::new(RefCell::new(Some(tx)));
-        for _ in 0..20 {
+        for _ in 0..queued {
             slot.borrow()
                 .as_ref()
                 .unwrap()
                 .send(Command::Refresh)
                 .unwrap();
         }
-        // A callback still holding the slot must not keep the channel open.
-        let _callback = slot.clone();
-        let started = Instant::now();
-        Connection {
-            tx: slot,
+        let connection = Connection {
+            tx: slot.clone(),
             _refresh: Timer::default(),
-            worker,
-        }
-        .finish(Duration::from_secs(10));
-        assert_eq!(
-            done.load(std::sync::atomic::Ordering::SeqCst),
-            20,
-            "queue not drained"
-        );
+            worker: worker::Worker { handle, stop },
+        };
+        (connection, slot, counts)
+    }
+
+    #[test]
+    fn finish_drains_the_queue_and_returns_without_waiting_for_the_deadline() {
+        let (connection, slot, counts) = stand_in(5, 20);
+        // A callback still holding the slot must not keep the channel open.
+        let _callback = slot;
+        let started = Instant::now();
+        connection.finish(Duration::from_secs(10));
+        assert_eq!(counts.1.load(Ordering::SeqCst), 20, "queue not drained");
         assert!(
             started.elapsed() < Duration::from_secs(5),
             "waited for the deadline"
         );
+    }
+
+    #[test]
+    fn finish_at_the_deadline_completes_the_command_in_flight_and_drops_the_rest() {
+        let (connection, _slot, counts) = stand_in(150, 20);
+        connection.finish(Duration::from_millis(400));
+        let (started, finished) = (
+            counts.0.load(Ordering::SeqCst),
+            counts.1.load(Ordering::SeqCst),
+        );
+        assert_eq!(started, finished, "a command was cut off");
+        assert!((2..20).contains(&finished), "{finished} of 20 ran");
     }
 
     #[test]
