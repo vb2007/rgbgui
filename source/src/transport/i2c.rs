@@ -6,12 +6,12 @@
 //!   so an address that a kernel driver owns fails with EBUSY.
 //! - No transaction of any kind reaches 0x18–0x1F (DIMM thermal sensors), 0x30–0x37 (DDR4 SPD
 //!   commands) or 0x50–0x57 (SPD EEPROMs). An SMBus read sends its command byte as a write first, so reads are refused too.
-//! - The fd stays private, and only byte, byte-data and I2C-block transfers exist: no quick,
-//!   no process call, no `I2C_RDWR`.
+//! - The fd stays private, and only byte, byte-data, I2C-block and plain-read transfers exist:
+//!   no quick, no process call, no `I2C_RDWR`.
 
 use super::ioctl;
 use std::fs::{self, File, OpenOptions};
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 const I2C_SLAVE: u32 = 0x0703;
@@ -173,7 +173,26 @@ impl I2c {
         )
     }
 
-    /// The only path to the bus.
+    /// A plain read with no command byte: `S addr+R d0..dn P`, 1 to 32 bytes.
+    pub fn read(&self, buf: &mut [u8]) -> io::Result<()> {
+        refuse(self.addr)?;
+        if buf.is_empty() || buf.len() > BLOCK_MAX {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("read length {} not in 1..=32", buf.len()),
+            ));
+        }
+        let n = (&self.file).read(buf)?;
+        if n != buf.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!("short i2c read: {n} of {}", buf.len()),
+            ));
+        }
+        Ok(())
+    }
+
+    /// The only path to the bus besides `read`.
     fn smbus(
         &self,
         read_write: u8,
@@ -257,6 +276,7 @@ mod tests {
             assert!(denied(bus.write_byte_data(0, 0)));
             assert!(denied(bus.read_i2c_block_data(0, 4).map(drop)));
             assert!(denied(bus.write_i2c_block_data(0, &[1, 2])));
+            assert!(denied(bus.read(&mut [0; 4])));
         }
         let bus = I2c {
             file: File::open("/dev/null").unwrap(),
