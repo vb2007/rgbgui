@@ -290,6 +290,23 @@ pub fn encode_independent(mode: Independent, blocks: &[(u8, [Led; 5])]) -> Vec<W
     w
 }
 
+/// `writes` without the registers `drop` picks, and without frames left empty by that. Leaves
+/// values the host doesn't know unwritten instead of inventing them.
+pub fn without(writes: &[Write], drop: impl Fn(u8) -> bool) -> Vec<Write> {
+    let kept: Vec<Write> = writes
+        .iter()
+        .copied()
+        .filter(|&(r, _)| r == REG_APPLY || !drop(r))
+        .collect();
+    let mut out = Vec::new();
+    for f in kept.split_inclusive(|&w| w == (REG_APPLY, 0x03)) {
+        if f.iter().any(|&(r, _)| r != REG_APPLY) {
+            out.extend_from_slice(f);
+        }
+    }
+    out
+}
+
 /// The chipset SMBus adapters the DIMMs sit on, by name and PCI id.
 // shortcut: Intel 700-series (8086:7a23) only, the board this was verified on; add other chipsets' SMBus ids as they are tested.
 pub fn adapters() -> Vec<Adapter> {
@@ -393,14 +410,6 @@ const MODES: [&str; 10] = [
     "Per-LED",
     "Off",
 ];
-const LED_EFFECTS: [&str; 6] = [
-    "Static",
-    "Chase left",
-    "Chase right",
-    "Breathing",
-    "Blink",
-    "Heartbeat",
-];
 const PER_LED: usize = 8;
 
 /// Finds HyperX DIMMs through sysfs only: the adapter by name and PCI id, the DIMMs by their SPD
@@ -468,15 +477,6 @@ impl HyperxDram {
                     max: 100.0,
                     step: 1.0,
                     unit: "%".into(),
-                },
-            )
-            .group("Lighting"),
-            Control::new(
-                "led_effect",
-                "Per-LED effect",
-                Kind::Choice {
-                    options: strings(&LED_EFFECTS),
-                    index: None,
                 },
             )
             .group("Lighting"),
@@ -557,51 +557,60 @@ fn params(mode: usize) -> &'static [&'static str] {
         4 | 5 => &["color", "brightness", "timer"],
         6 => &["brightness", "on_time", "change"],
         7 => &["brightness", "timer"],
-        PER_LED => &["led_effect", "brightness"],
+        PER_LED => &["brightness"],
         _ => &[],
     }
 }
 
 /// The slow-end documented value of a timing control in `mode`, used when it is still unknown.
 fn default_ms(mode: usize, id: &str) -> f32 {
-    match (mode, id) {
-        (1, "off_time") => 0.0,
-        (3, "delay") => Effect::HEARTBEAT_DELAY as f32,
-        (6, _) => Effect::CYCLE_ON_CHANGE.0 as f32,
-        _ => 2000.0,
-    }
+    let ms = match (mode, id) {
+        (1, "fade_in" | "fade_out") => Effect::BREATHING_FADE.0,
+        (1, "off_time") => 0,
+        (2, "on_time") => Effect::BLINK_ON,
+        (2, "off_time") => Effect::BLINK_OFF.0,
+        (3, "on_time" | "off_time") => Effect::HEARTBEAT_ON_OFF.0,
+        (3, "delay") => Effect::HEARTBEAT_DELAY,
+        (4, "timer") => Effect::COMET_TIMER.0,
+        (5, "timer") => Effect::BOUNCE_TIMER.0,
+        (6, "on_time" | "change") => Effect::CYCLE_ON_CHANGE.0,
+        (7, "timer") => Effect::RAINBOW_TIMER.0,
+        _ => return f32::NAN,
+    };
+    ms as f32
 }
 
-/// Fills the unknown parameters of the current mode with documented defaults, since a mode can
-/// only be written whole. They become known because they are about to be written.
+/// Fills the unknown timers of the current mode with documented defaults: a mode's timers are
+/// written with it, so they can't stay unknown. Colours and brightness are never filled in.
 fn fill_defaults(state: &mut [Control]) {
     let Some(mode) = index(state, "mode") else {
         return;
     };
     for c in state.iter_mut() {
-        let used = params(mode).contains(&&*c.id) || (mode == PER_LED && c.id.starts_with("slot"));
-        match &mut c.kind {
-            Kind::Color(v @ None) if used => *v = Some([0xFF, 0xFF, 0xFF]),
-            Kind::Slider { value, .. } if used && value.is_nan() => {
-                *value = if c.id == "brightness" {
-                    100.0
-                } else {
-                    default_ms(mode, &c.id)
-                }
-            }
-            Kind::Choice {
-                index: i @ None, ..
-            } if used => *i = Some(0),
-            Kind::Strip { colors, .. } if used => colors
-                .iter_mut()
-                .filter(|x| x.is_none())
-                .for_each(|x| *x = Some([0, 0, 0])),
-            _ => {}
+        if let Kind::Slider { value, .. } = &mut c.kind
+            && c.group.as_deref() == Some("Timing")
+            && params(mode).contains(&&*c.id)
+            && value.is_nan()
+        {
+            *value = default_ms(mode, &c.id);
         }
     }
 }
 
-/// The writes that put the whole current state on the DIMMs, or `None` while no mode is known.
+/// Forgets every timer, so one mode's timing never leaks into the next (they share controls).
+fn forget_timers(state: &mut [Control]) {
+    for c in state
+        .iter_mut()
+        .filter(|c| c.group.as_deref() == Some("Timing"))
+    {
+        if let Kind::Slider { value, .. } = &mut c.kind {
+            *value = f32::NAN;
+        }
+    }
+}
+
+/// The writes that put the current state on the DIMMs, or `None` while no mode is known.
+/// Unknown colours and brightness stay unwritten.
 fn plan(state: &[Control], blocks: &[u8]) -> Option<Vec<Write>> {
     let mode = index(state, "mode")?;
     let color = state.iter().find_map(|c| match (&*c.id, &c.kind) {
@@ -610,37 +619,45 @@ fn plan(state: &[Control], blocks: &[u8]) -> Option<Vec<Write>> {
     });
     let n = |id| number(state, id);
     let t = |id| n(id) as u16;
+    let known_brightness = !n("brightness").is_nan();
     let brightness = n("brightness") as u8;
-    let color = color.unwrap_or_default();
+    let unknown = |r: u8| {
+        (!known_brightness && is_brightness(r))
+            || (color.is_none() && (REG_EFFECT_RGB..REG_EFFECT_RGB + 3).contains(&r))
+    };
+    let c = color.unwrap_or_default();
     let effect = match mode {
-        0 => Effect::Static { color, brightness },
+        0 => Effect::Static {
+            color: c,
+            brightness,
+        },
         1 => Effect::Breathing {
-            color,
+            color: c,
             brightness,
             fade_in: t("fade_in"),
             fade_out: t("fade_out"),
             off: t("off_time"),
         },
         2 => Effect::Blink {
-            color,
+            color: c,
             brightness,
             on: t("on_time"),
             off: t("off_time"),
         },
         3 => Effect::Heartbeat {
-            color,
+            color: c,
             brightness,
             on: t("on_time"),
             off: t("off_time"),
             delay: t("delay"),
         },
         4 => Effect::Comet {
-            color,
+            color: c,
             brightness,
             timer: t("timer"),
         },
         5 => Effect::Bounce {
-            color,
+            color: c,
             brightness,
             timer: t("timer"),
         },
@@ -654,14 +671,8 @@ fn plan(state: &[Control], blocks: &[u8]) -> Option<Vec<Write>> {
             timer: t("timer"),
         },
         PER_LED => {
-            let led_mode = [
-                Independent::Static,
-                Independent::ChaseLeft,
-                Independent::ChaseRight,
-                Independent::Breathing,
-                Independent::Blink,
-                Independent::Heartbeat,
-            ][index(state, "led_effect").unwrap_or(0)];
+            // shortcut: per-LED Static only; E5 0x22–0x26 stay hidden until checked by eye.
+            let mut unknown_leds = Vec::new();
             let leds: Vec<(u8, [Led; 5])> = blocks
                 .iter()
                 .filter_map(|&b| {
@@ -669,18 +680,65 @@ fn plan(state: &[Control], blocks: &[u8]) -> Option<Vec<Write>> {
                         Kind::Strip { colors, .. } if c.id == format!("slot{b}") => Some(colors),
                         _ => None,
                     })?;
-                    let led = |i: usize| Led {
-                        color: colors[i].unwrap_or_default(),
-                        brightness,
-                    };
-                    Some((b, std::array::from_fn(led)))
+                    let leds = std::array::from_fn(|i| {
+                        let color = colors.get(i).copied().flatten();
+                        if color.is_none() {
+                            let [r, g, b_, _] = led_regs(b, i as u8).unwrap();
+                            unknown_leds.extend([r, g, b_]);
+                        }
+                        Led {
+                            color: color.unwrap_or_default(),
+                            brightness,
+                        }
+                    });
+                    Some((b, leds))
                 })
                 .collect();
-            return Some(encode_independent(led_mode, &leds));
+            let w = encode_independent(Independent::Static, &leds);
+            return Some(without(&w, |r| unknown(r) || unknown_leds.contains(&r)));
         }
         _ => Effect::Off,
     };
-    Some(encode(effect))
+    Some(without(&encode(effect), unknown))
+}
+
+/// The state after one change, and the writes that put it on the DIMMs.
+fn update(
+    state: &[Control],
+    blocks: &[u8],
+    control: &str,
+    value: &Value,
+) -> io::Result<(Vec<Control>, Option<Vec<Write>>)> {
+    if matches!(value, Value::LedCount(_)) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "each DIMM has exactly 5 LEDs",
+        ));
+    }
+    let mut next = state.to_vec();
+    apply(&mut next, control, value)?;
+    if control == "reset" {
+        apply(&mut next, "mode", &Value::Index(7))?;
+        forget_timers(&mut next);
+        apply(
+            &mut next,
+            "timer",
+            &Value::Number(Effect::RAINBOW_TIMER.0 as f32),
+        )?;
+        // encode_factory writes no brightness, so it stays as it was on the DIMM: unknown.
+        for c in next.iter_mut().filter(|c| c.id == "brightness") {
+            if let Kind::Slider { value, .. } = &mut c.kind {
+                *value = f32::NAN;
+            }
+        }
+        return Ok((next, Some(encode_factory())));
+    }
+    if control == "mode" {
+        forget_timers(&mut next);
+    }
+    fill_defaults(&mut next);
+    let writes = plan(&next, blocks);
+    Ok((next, writes))
 }
 
 impl Device for HyperxDram {
@@ -712,31 +770,7 @@ impl Device for HyperxDram {
     }
 
     fn set(&mut self, control: &str, value: &Value) -> io::Result<()> {
-        let mut next = self.state.clone();
-        let writes = if control == "reset" {
-            apply(&mut next, control, value)?;
-            apply(&mut next, "mode", &Value::Index(7))?;
-            apply(
-                &mut next,
-                "timer",
-                &Value::Number(Effect::RAINBOW_TIMER.0 as f32),
-            )?;
-            // encode_factory writes no brightness, so it stays as it was on the DIMM: unknown.
-            for c in next.iter_mut().filter(|c| c.id == "brightness") {
-                c.kind = Kind::Slider {
-                    value: f32::NAN,
-                    min: 0.0,
-                    max: 100.0,
-                    step: 1.0,
-                    unit: "%".into(),
-                };
-            }
-            Some(encode_factory())
-        } else {
-            apply(&mut next, control, value)?;
-            fill_defaults(&mut next);
-            plan(&next, &self.blocks)
-        };
+        let (next, writes) = update(&self.state, &self.blocks, control, value)?;
         if let Some(writes) = writes {
             check(&writes)?;
             let verified = self.verified;
@@ -1039,43 +1073,90 @@ mod tests {
         }
     }
 
-    fn device() -> HyperxDram {
+    fn state() -> Vec<Control> {
         let adapter = Adapter {
             dev: "/dev/null".into(),
             name: "test".into(),
             pci: None,
         };
-        HyperxDram::new(adapter, &[1, 3])
+        HyperxDram::new(adapter, &[1, 3]).state
     }
 
-    fn after(d: &mut HyperxDram, changes: &[(&str, Value)]) -> Option<Vec<Write>> {
+    /// Applies `changes` in order like `set` does, returning the last change's writes.
+    fn after(state: &mut Vec<Control>, changes: &[(&str, Value)]) -> Option<Vec<Write>> {
+        let mut last = None;
         for (id, v) in changes {
-            apply(&mut d.state, id, v).unwrap();
+            let (next, w) = update(state, &[1, 3], id, v).unwrap();
+            *state = next;
+            last = w;
         }
-        fill_defaults(&mut d.state);
-        plan(&d.state, &d.blocks)
+        last
+    }
+
+    #[test]
+    fn without_drops_registers_and_empty_frames() {
+        let w = encode(Effect::Static {
+            color: RED,
+            brightness: 50,
+        });
+        assert_eq!(
+            without(&w, |r| (0xEC..=0xEE).contains(&r)),
+            two(&[(0xE4, 0x09)], &[(0xDD, 0x32)])
+        );
+        assert_eq!(
+            without(&w, |r| r >= 0xDD && r != 0xE4),
+            framed(&[(0xE4, 0x09)])
+        );
     }
 
     #[test]
     fn nothing_is_written_until_a_mode_is_chosen() {
-        let mut d = device();
-        assert_eq!(after(&mut d, &[("color", Value::Color(RED))]), None);
-        assert_eq!(index(&d.state, "mode"), None);
+        let mut s = state();
+        assert_eq!(after(&mut s, &[("color", Value::Color(RED))]), None);
+        assert_eq!(index(&s, "mode"), None);
     }
 
     #[test]
-    fn choosing_a_mode_fills_unknowns_with_documented_defaults() {
-        let mut d = device();
-        let w = after(&mut d, &[("mode", Value::Index(1))]);
+    fn unknown_colour_and_brightness_stay_unwritten() {
+        let mut s = state();
+        // Static with nothing known: only the mode frame
+        assert_eq!(
+            after(&mut s, &[("mode", Value::Index(0))]),
+            Some(framed(&[(0xE4, 0x09)]))
+        );
+        // brightness known, colour not: a DD-only second frame
+        let w = after(&mut s, &[("brightness", Value::Number(40.0))]);
+        assert_eq!(w, Some(two(&[(0xE4, 0x09)], &[(0xDD, 0x28)])));
+        let w = after(&mut s, &[("color", Value::Color(RED))]);
+        assert_eq!(
+            w,
+            Some(encode(Effect::Static {
+                color: RED,
+                brightness: 40
+            }))
+        );
+    }
+
+    #[test]
+    fn choosing_a_mode_fills_only_timers_with_documented_defaults() {
+        let mut s = state();
+        let w = after(
+            &mut s,
+            &[
+                ("color", Value::Color(RED)),
+                ("brightness", Value::Number(100.0)),
+                ("mode", Value::Index(1)),
+            ],
+        );
         let e = Effect::Breathing {
-            color: [0xFF; 3],
+            color: RED,
             brightness: 100,
             fade_in: 2000,
             fade_out: 2000,
             off: 0,
         };
         assert_eq!(w, Some(encode(e)));
-        let w = after(&mut d, &[("mode", Value::Index(6))]);
+        let w = after(&mut s, &[("mode", Value::Index(6))]);
         assert_eq!(
             w,
             Some(encode(Effect::Cycle {
@@ -1084,57 +1165,118 @@ mod tests {
                 change: 1500
             }))
         );
-        // known values are kept: the user's colour survives a mode change
-        let w = after(
-            &mut d,
-            &[("color", Value::Color(RED)), ("mode", Value::Index(0))],
-        );
-        assert_eq!(
-            w,
-            Some(encode(Effect::Static {
-                color: RED,
-                brightness: 100
-            }))
-        );
     }
 
     #[test]
-    fn per_led_writes_only_the_detected_blocks() {
-        let mut d = device();
+    fn timers_do_not_leak_between_modes() {
+        let mut s = state();
+        let known = [
+            ("color", Value::Color(RED)),
+            ("brightness", Value::Number(100.0)),
+        ];
+        after(&mut s, &known);
+        after(
+            &mut s,
+            &[
+                ("mode", Value::Index(1)),
+                ("off_time", Value::Number(300.0)),
+            ],
+        );
+        // Blink after Breathing gets its own off time 0x07D0, not Breathing's 0 or 300
+        let w = after(&mut s, &[("mode", Value::Index(2))]).unwrap();
+        assert_eq!(
+            w,
+            encode(Effect::Blink {
+                color: RED,
+                brightness: 100,
+                on: 2000,
+                off: 2000
+            })
+        );
+        assert!(w.windows(2).any(|p| p == [(0xDB, 0x07), (0xDC, 0xD0)]));
+    }
+
+    #[test]
+    fn every_mode_has_a_default_for_each_timer_it_uses() {
+        for (mode, name) in MODES.iter().enumerate() {
+            for id in params(mode)
+                .iter()
+                .filter(|id| !matches!(**id, "color" | "brightness"))
+            {
+                assert!(default_ms(mode, id).is_finite(), "{name} {id}");
+            }
+        }
+    }
+
+    #[test]
+    fn per_led_writes_only_known_leds_of_detected_blocks() {
+        let mut s = state();
         let w = after(
-            &mut d,
+            &mut s,
             &[
                 ("mode", Value::Index(PER_LED)),
                 ("slot1", Value::LedColor(0, RED)),
-                ("brightness", Value::Number(40.0)),
             ],
         );
-        let led = |c| Led {
-            color: c,
-            brightness: 40,
-        };
-        let black = led([0; 3]);
-        let expected = encode_independent(
-            Independent::Static,
-            &[(1, [led(RED), black, black, black, black]), (3, [black; 5])],
+        let [r, g, b, _] = led_regs(1, 0).unwrap();
+        assert_eq!(
+            w,
+            Some(two(&[(0xE5, 0x21)], &[(r, 0xFF), (g, 0x00), (b, 0x10)]))
         );
-        assert_eq!(w, Some(expected));
-        assert!(
-            after(&mut d, &[("led_effect", Value::Index(5))])
-                .unwrap()
-                .contains(&(0xE5, 0x26))
+        let w = after(&mut s, &[("brightness", Value::Number(40.0))]).unwrap();
+        let bri: Vec<Write> = [1u8, 3]
+            .iter()
+            .flat_map(|&b| (0..5).map(move |n| (led_regs(b, n).unwrap()[3], 0x28)))
+            .collect();
+        assert!(bri.iter().all(|x| w.contains(x)) && w.contains(&(r, 0xFF)));
+        assert!(!w.contains(&(led_regs(1, 1).unwrap()[0], 0))); // unknown LED colours unwritten
+    }
+
+    #[test]
+    fn led_count_is_refused_on_the_fixed_strips() {
+        let mut s = state();
+        after(&mut s, &[("mode", Value::Index(PER_LED))]);
+        for n in [0, 4, 5] {
+            assert_eq!(
+                update(&s, &[1, 3], "slot1", &Value::LedCount(n))
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
+    }
+
+    #[test]
+    fn reset_writes_factory_rainbow_and_forgets_brightness_and_timers() {
+        let mut s = state();
+        after(
+            &mut s,
+            &[
+                ("mode", Value::Index(1)),
+                ("brightness", Value::Number(0.0)),
+            ],
         );
+        let w = after(&mut s, &[("reset", Value::Trigger)]);
+        assert_eq!(w, Some(encode_factory()));
+        assert_eq!(index(&s, "mode"), Some(7));
+        assert!(number(&s, "brightness").is_nan() && number(&s, "fade_in").is_nan());
+        assert_eq!(number(&s, "timer"), 2000.0);
     }
 
     #[test]
     fn every_mode_plans_onto_the_allowlist() {
         for (mode, name) in MODES.iter().enumerate() {
-            let mut d = device();
-            let w = after(&mut d, &[("mode", Value::Index(mode))]).unwrap();
+            let mut s = state();
+            let changes = [
+                ("color", Value::Color(RED)),
+                ("brightness", Value::Number(1.0)),
+                ("mode", Value::Index(mode)),
+            ];
+            let w = after(&mut s, &changes).unwrap();
             assert!(check(&w).is_ok(), "{name}");
         }
         assert_eq!(
-            after(&mut device(), &[("mode", Value::Index(9))]),
+            after(&mut state(), &[("mode", Value::Index(9))]),
             Some(encode(Effect::Off))
         );
     }
