@@ -24,7 +24,6 @@ pub type Packet = [u8; PACKET_LEN];
 
 const CMD_EFFECT_BASE: u8 = 0x20; // 0x20..=0x27, one per slot
 const CMD_APPLY: u8 = 0x28;
-const CMD_BEAT: u8 = 0x31;
 const CMD_DIRECT_MASK: u8 = 0x32;
 const CMD_CALIBRATION: u8 = 0x33;
 const CMD_LENGTHS: u8 = 0x34;
@@ -40,7 +39,6 @@ pub const ALLOWED_COMMANDS: &[u8] = &[
     0x26,
     0x27,
     CMD_APPLY,
-    CMD_BEAT,
     CMD_DIRECT_MASK,
     CMD_CALIBRATION,
     CMD_LENGTHS,
@@ -156,7 +154,9 @@ impl ColorOrder {
         Self::Bgr,
     ];
 
-    /// Byte index of (r, g, b) inside a 3-byte LED triple.
+    /// Byte index of (r, g, b) inside a 3-byte LED triple. GRB is verified on the cooler, RGB
+    /// and GRB words in `0x33`; what the firmware makes of the GBR and BRG words is unverified
+    /// (OpenRGB's own table encodes "GBR" as a word it decodes as "BRG").
     const fn indices(self) -> [u8; 3] {
         match self {
             Self::Rgb => [0, 1, 2],
@@ -338,11 +338,6 @@ impl Info {
         })
     }
 
-    pub fn firmware_version(&self) -> String {
-        let [a, b, c, d] = self.firmware;
-        format!("{a}.{b}.{c}.{d}")
-    }
-
     pub fn length_class(&self, h: Header) -> Option<LengthClass> {
         LengthClass::from_nibble(self.length_nibbles[h as usize])
     }
@@ -468,7 +463,12 @@ pub fn encode_effect(zone: Zone, e: &Effect) -> Packet {
         MAX_BRIGHTNESS
     };
     p[12] = e.brightness.min(max);
-    p[14..17].copy_from_slice(&[e.color[2], e.color[1], e.color[0]]);
+    if matches!(
+        e.kind,
+        EffectKind::Static | EffectKind::Pulse | EffectKind::Flash | EffectKind::DoubleFlash
+    ) {
+        p[14..17].copy_from_slice(&[e.color[2], e.color[1], e.color[0]]);
+    }
     let (mut periods, mut params) = timing(e.kind, e.speed);
     match e.kind {
         EffectKind::Pulse | EffectKind::Flash | EffectKind::DoubleFlash => {
@@ -492,12 +492,7 @@ pub fn encode_effect(zone: Zone, e: &Effect) -> Packet {
     p
 }
 
-/// `cc 2i` with an empty body (type 0): clears a slot; a cleared slot shows dark.
-pub fn clear_slot(zone: Zone) -> Packet {
-    packet(CMD_EFFECT_BASE + zone.slot())
-}
-
-/// Empties all eight slots, each with its own apply: Gigabyte's start-up sequence, and the
+/// Empties all eight slots (type 0, an empty body; a cleared slot shows dark), each with its own apply: Gigabyte's start-up sequence, and the
 /// only thing that brought D_LED2 back after a stuck effect in the visual session.
 pub fn clear_all_slots() -> Vec<Packet> {
     (0..8u8)
@@ -520,18 +515,11 @@ pub fn direct_mode(d_led1: bool, d_led2: bool) -> Packet {
     p
 }
 
-/// `cc 31 00`: switch the firmware's audio-beat mode off. There's deliberately no "on".
-pub fn beat_off() -> Packet {
-    packet(CMD_BEAT)
-}
-
 /// Which calibration word a guarded `0x33` changes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CalWord {
     DLed1,
     DLed2,
-    /// LED_C1/LED_C2 (and, per OpenRGB, the onboard zones).
-    Mainboard,
 }
 
 /// The `0x33` field order came from OpenRGB alone. Confirmed on this board (2026-12-21):
@@ -550,10 +538,14 @@ pub fn encode_calibration_change(
         ColorOrder::from_calibration(w)
             .map_err(|w| format!("controller calibration word {w:#010x} is malformed"))?;
     }
+    // The session told the mainboard and spare0 positions apart only because both held the
+    // same value: refuse any other state rather than risk swapping them.
+    if c.mainboard != c.spare0 {
+        return Err("calibration only verified while the mainboard and spare0 words match".into());
+    }
     *match word {
         CalWord::DLed1 => &mut c.d_led1,
         CalWord::DLed2 => &mut c.d_led2,
-        CalWord::Mainboard => &mut c.mainboard,
     } = order.to_calibration();
     Ok(encode_calibration(&c))
 }
@@ -626,8 +618,22 @@ use crate::transport::hidraw::{self, Hidraw, HidrawNode};
 use std::io;
 use std::time::{Duration, Instant};
 
-/// Finds the controller in sysfs by VID:PID and its report descriptor; opens nothing.
+/// Boards whose slot map (§3 of the #6 dossier) has been checked by eye.
+/// shortcut: other RGB Fusion 2 boards put their zones on other slots (OpenRGB keeps a table);
+/// add a board here once its map is checked rather than guessing names.
+const VERIFIED_BOARDS: &[&str] = &["Z790 AORUS ELITE DDR4"];
+
+fn board_is_verified() -> bool {
+    std::fs::read_to_string("/sys/class/dmi/id/board_name")
+        .is_ok_and(|n| VERIFIED_BOARDS.contains(&n.trim()))
+}
+
+/// Finds the controller in sysfs by VID:PID and its report descriptor, on a verified board
+/// only; opens nothing. The firmware name is checked when the node is first opened.
 pub fn probe() -> io::Result<Vec<Box<dyn Device>>> {
+    if !board_is_verified() {
+        return Ok(Vec::new());
+    }
     Ok(hidraw::find(VENDOR_ID, PRODUCT_ID)
         .into_iter()
         .filter(|n| {
@@ -1318,7 +1324,7 @@ mod tests {
     fn decodes_live_info() {
         let i = Info::decode(&hex(LIVE_INFO)).unwrap();
         assert_eq!(i.name, "IT5701-GIGABYTE V3.5.2.0");
-        assert_eq!(i.firmware_version(), "3.5.2.0");
+        assert_eq!(i.firmware, [3, 5, 2, 0]);
         assert_eq!(
             (i.product, i.device_num, i.strip_detect, i.support_flags),
             (1, 0, 7, 0)
@@ -1440,7 +1446,7 @@ mod tests {
     fn color_cycle_ignores_color() {
         let e = Effect {
             kind: EffectKind::ColorCycle,
-            color: [0, 0, 0],
+            color: [9, 8, 7],
             brightness: 100,
             speed: Speed::Ludicrous,
             ..Default::default()
@@ -1470,7 +1476,7 @@ mod tests {
     }
 
     #[test]
-    fn off_is_static_black_and_clear_is_type_0() {
+    fn off_is_static_black() {
         let e = Effect {
             kind: EffectKind::Off,
             color: [9, 9, 9],
@@ -1481,7 +1487,6 @@ mod tests {
             &encode_effect(Zone::DLed2, &e),
             "cc 26 40 00 00 00 00 00 00 00 00 01 00 00 00 00 00",
         );
-        expect(&clear_slot(Zone::DLed2), "cc 26");
     }
 
     #[test]
@@ -1563,14 +1568,13 @@ mod tests {
     }
 
     #[test]
-    fn apply_direct_and_beat() {
+    fn apply_and_direct() {
         let all = Zone::ALL.iter().fold(0, |m, z| m | z.mask());
         assert_eq!(all, 0x76);
         expect(&apply(all), "cc 28 76");
         expect(&apply(0xff), "cc 28 ff");
         expect(&direct_mode(true, true), "cc 32 03");
         expect(&direct_mode(false, true), "cc 32 02");
-        expect(&beat_off(), "cc 31");
     }
 
     #[test]
@@ -1813,6 +1817,9 @@ mod tests {
     fn colour_order_test_sets_the_order() {
         let mut d = driver();
         d.plan("d_led1.leds", &Value::LedCount(4)).unwrap();
+        // Start from RGB, so arriving at GRB proves the answers set it (the controller hint is GRB).
+        d.plan("d_led1.order", &Value::Index(0)).unwrap();
+        assert_eq!(d.headers[0].order, Some(ColorOrder::Rgb));
         let p = d.plan("d_led1.order_test", &Value::Bool(true)).unwrap();
         assert_eq!(p[0], direct_mode(true, false));
         // The rest of the 32-LED class is sent dark too, in case something had lit it.
@@ -1973,9 +1980,11 @@ mod tests {
             )
             .is_err()
         );
-        let p = encode_calibration_change(&info, CalWord::Mainboard, ColorOrder::Rgb).unwrap();
-        assert_eq!(p[6..10], live[48..52]);
-        assert_eq!(p[10..14], [2, 1, 0, 0]);
+        // Mainboard and spare0 positions are only verified while they hold the same word.
+        let mut odd = live.clone();
+        odd[52..56].copy_from_slice(&ColorOrder::Rgb.to_calibration().to_le_bytes());
+        let odd = Info::decode(&odd).unwrap();
+        assert!(encode_calibration_change(&odd, CalWord::DLed2, ColorOrder::Grb).is_err());
     }
 
     #[test]
