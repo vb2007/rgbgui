@@ -2382,18 +2382,39 @@ mod tests {
     /// `RGBGUI_LIVE_WRITE=devices::gigabyte_fusion2::tests::fusion2_session FUSION2_SET='led_c1.mode=i:1;led_c1.color=c:ff0000' cargo test --lib fusion2_session -- --ignored --nocapture`
     /// Without the opt-in it opens nothing, so a bare `cargo test -- --ignored` stays read-only (#35).
     /// Raw steps: `raw_slot=<s>:on|off`, `raw_static=<zone key>:<rrggbb>:<0..255>`, `cal_dled2=<ORDER>`.
+    /// Add `FUSION2_DRY=1` to print the packets instead of sending them.
     #[test]
     #[ignore]
     fn fusion2_session() {
-        if !crate::devices::live_write_opt_in("devices::gigabyte_fusion2::tests::fusion2_session") {
+        // FUSION2_DRY=1 prints the packets the steps would send and opens nothing (no opt-in
+        // needed); it plans against the live 0x60 block recorded above.
+        let dry = std::env::var_os("FUSION2_DRY").is_some();
+        if !dry
+            && !crate::devices::live_write_opt_in(
+                "devices::gigabyte_fusion2::tests::fusion2_session",
+            )
+        {
             return;
         }
-        let node = hidraw::find(VENDOR_ID, PRODUCT_ID)
-            .into_iter()
-            .next()
-            .expect("no 048d:5702");
-        let mut d = Fusion2::new(Some(node));
-        d.open().unwrap();
+        let mut d = if dry {
+            let mut d = Fusion2::new(None);
+            d.calibration_loaded = true;
+            d.set_info(Info::decode(&hex(LIVE_INFO)).unwrap());
+            d
+        } else {
+            let node = hidraw::find(VENDOR_ID, PRODUCT_ID)
+                .into_iter()
+                .next()
+                .expect("no 048d:5702");
+            let mut d = Fusion2::new(Some(node));
+            d.open().unwrap();
+            d
+        };
+        let show = |p: &Packet| {
+            let n = PACKET_LEN - p.iter().rev().take_while(|&&b| b == 0).count();
+            let bytes: Vec<String> = p[..n.max(2)].iter().map(|b| format!("{b:02x}")).collect();
+            println!("dry: {} (rest zero)", bytes.join(" "));
+        };
         for step in std::env::var("FUSION2_SET")
             .unwrap_or_default()
             .split(';')
@@ -2402,7 +2423,11 @@ mod tests {
             let (id, v) = step.split_once('=').unwrap();
             let send = |d: &Fusion2, packets: &[Packet]| {
                 for p in packets {
-                    d.dev.as_ref().unwrap().send_feature(p).unwrap();
+                    if dry {
+                        show(p);
+                    } else {
+                        d.dev.as_ref().unwrap().send_feature(p).unwrap();
+                    }
                 }
             };
             if id == "raw_slot" {
@@ -2457,7 +2482,11 @@ mod tests {
                 d.write_order_unchecked(Header::DLed2).unwrap();
                 dump(&d);
             } else {
-                d.set(id, &parse_value(v)).unwrap();
+                if dry {
+                    d.plan(id, &parse_value(v)).unwrap().iter().for_each(show);
+                } else {
+                    d.set(id, &parse_value(v)).unwrap();
+                }
             }
             println!("sent {step}");
         }
