@@ -15,10 +15,13 @@ export global Theme {
     out property <brush> border: Palette.border;
     out property <brush> selected: Palette.accent-background.with-alpha(0.25);
     out property <brush> focus: Palette.accent-background; // keyboard focus ring
-    out property <color> ok: #3fb950;
-    out property <color> danger: #e5534b;
-    out property <color> warn: #d29922;
-    out property <color> idle: #8b949e;
+    // State colours per scheme, at least 3:1 against the sidebar and the selected row
+    // (WCAG non-text contrast); text on banners stays in the text colour.
+    private property <bool> dark: Palette.color-scheme == ColorScheme.dark;
+    out property <color> ok: dark ? #6fdd8b : #116329;
+    out property <color> danger: dark ? #ff8a80 : #b3261e;
+    out property <color> warn: dark ? #f2c14e : #7d4e00;
+    out property <color> idle: dark ? #c0c7cf : #4d5760;
 
     public pure function state-text(s: DeviceState) -> string {
         s == DeviceState.ok ? "Ready" : s == DeviceState.error ? "Device error" : s == DeviceState.permission ? "No permission" : "Disconnected"
