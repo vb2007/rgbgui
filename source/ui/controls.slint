@@ -1,0 +1,146 @@
+import { Slider, Switch, ComboBox, Button } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { Backend, Control, ControlKind } from "model.slint";
+import { ColorSwatch } from "color-picker.slint";
+import { KeyboardEditor } from "widgets/keyboard.slint";
+import { StripEditor } from "widgets/strip.slint";
+import { ButtonMapEditor } from "widgets/button-map.slint";
+
+// Renders any driver control: a label on the left, the matching widget on the right.
+// The large widgets (per-key, strip, button map) take the full width under their label.
+export component ControlRow inherits VerticalLayout {
+    in property <string> device;
+    in property <Control> control;
+    private property <bool> wide: control.kind == ControlKind.per-key || control.kind == ControlKind.strip || control.kind == ControlKind.button-map;
+    private property <bool> enabled: !control.disabled;
+    spacing: 8px;
+
+    if wide && control.label != control.group: Text {
+        text: control.label;
+        color: Theme.text;
+    }
+    if !wide: HorizontalLayout {
+        spacing: Theme.gap;
+        min-height: 32px;
+
+        Text {
+            width: Theme.label-width;
+            text: control.label;
+            vertical-alignment: center;
+            color: Theme.text;
+            overflow: elide;
+        }
+
+        if control.kind == ControlKind.color: HorizontalLayout {
+            alignment: start;
+
+            ColorSwatch {
+                y: (parent.height - self.height) / 2;
+                enabled: root.enabled;
+                value: control.color;
+                picked(c) => {
+                    Backend.set-color(device, control.id, c);
+                }
+            }
+        }
+        if control.kind == ControlKind.choice: HorizontalLayout {
+            alignment: start;
+
+            ComboBox {
+                min-width: 200px;
+                enabled: root.enabled;
+                model: control.options;
+                current-index: control.index;
+                selected => {
+                    Backend.set-choice(device, control.id, self.current-index);
+                }
+            }
+        }
+        if control.kind == ControlKind.slider: HorizontalLayout {
+            max-width: 480px;
+            spacing: Theme.gap;
+
+            slider := Slider {
+                enabled: root.enabled;
+                minimum: control.min;
+                maximum: control.max;
+                step: control.step;
+                value: control.value;
+                // Snap to the step; send on release so a drag is one device write.
+                released(v) => {
+                    self.value = control.step > 0 ? round(v / control.step) * control.step : v;
+                    Backend.set-value(device, control.id, self.value);
+                }
+            }
+
+            Text {
+                width: 80px;
+                text: (control.step > 0 ? round(slider.value / control.step) * control.step : round(slider.value)) + (control.unit == "" ? "" : " " + control.unit);
+                vertical-alignment: center;
+                color: Theme.muted;
+            }
+        }
+        if control.kind == ControlKind.toggle: HorizontalLayout {
+            alignment: start;
+
+            Switch {
+                enabled: root.enabled;
+                checked: control.on;
+                toggled => {
+                    Backend.set-toggle(device, control.id, self.checked);
+                }
+            }
+        }
+        if control.kind == ControlKind.action: HorizontalLayout {
+            alignment: start;
+
+            Button {
+                enabled: root.enabled;
+                text: control.text == "" ? control.label : control.text;
+                clicked => {
+                    Backend.trigger(device, control.id);
+                }
+            }
+        }
+        if control.kind == ControlKind.readout: Text {
+            text: control.text;
+            vertical-alignment: center;
+            color: Theme.text;
+            font-weight: 600;
+        }
+    }
+
+    if control.kind == ControlKind.per-key: KeyboardEditor {
+        enabled: root.enabled;
+        keys: control.keys;
+        key-edited(led, c) => {
+            Backend.set-led-color(device, control.id, led, c);
+        }
+        fill(c) => {
+            Backend.fill-leds(device, control.id, c);
+        }
+    }
+    if control.kind == ControlKind.strip: StripEditor {
+        enabled: root.enabled;
+        colors: control.colors;
+        count: control.value;
+        max-count: control.max;
+        count-edited(n) => {
+            Backend.set-led-count(device, control.id, n);
+        }
+        led-edited(i, c) => {
+            Backend.set-led-color(device, control.id, i, c);
+        }
+        fill(c) => {
+            Backend.fill-leds(device, control.id, c);
+        }
+    }
+    if control.kind == ControlKind.button-map: ButtonMapEditor {
+        enabled: root.enabled;
+        bindings: control.bindings;
+        actions: control.options;
+        binding-edited(b, a) => {
+            Backend.set-binding(device, control.id, b, a);
+        }
+    }
+}
