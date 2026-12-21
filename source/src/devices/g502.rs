@@ -655,13 +655,20 @@ impl<T: Read + Write> Session<T> {
     /// Refuses unless writes are allowed and the mouse is still in onboard mode (another
     /// tool can switch it to host mode at any time).
     fn check_writable(&mut self) -> io::Result<()> {
+        self.refresh_host_mode()?;
+        self.writable()
+    }
+
+    /// Follows the onboard mode (fn2): sets or clears the host-mode reason, and never
+    /// touches the other reasons (a bad CRC or a failed read stays until a good reload).
+    fn refresh_host_mode(&mut self) -> io::Result<()> {
         let onboard = self.call(F_ONBOARD_PROFILES, 2, &[])?[0] == 1;
         match (onboard, self.read_only.as_deref()) {
             (true, Some(HOST_MODE)) => self.read_only = None,
             (false, None) => self.read_only = Some(HOST_MODE.into()),
             _ => {}
         }
-        self.writable()
+        Ok(())
     }
 
     fn writable(&self) -> io::Result<()> {
@@ -850,13 +857,16 @@ impl<T: Read + Write> Session<T> {
             return Err(refuse(format!("no profile {sector}")));
         }
         if !self.dir.contains(&(sector, true)) {
+            // Back up first, then read the directory and recheck the mode right before the
+            // write, so another tool's change during the backup isn't overwritten.
+            self.backup()?;
+            self.check_writable()?;
             let original = self.read_sector(0)?;
             if !crc_ok(&original) {
                 return Err(refuse("read-only: the profile directory's CRC is wrong"));
             }
             let mut dir = original;
             enable_in_directory(&mut dir, sector)?;
-            self.backup()?;
             self.write_or_restore(0, &dir, &original, "enabling the profile")?;
         }
         let [h, l] = sector.to_be_bytes();
@@ -901,9 +911,14 @@ impl<T: Read + Write> Session<T> {
 
     pub fn controls(&mut self) -> io::Result<Vec<Control>> {
         // The profile buttons can switch profiles behind our back.
+        self.refresh_host_mode()?;
         let c = self.call(F_ONBOARD_PROFILES, 4, &[])?;
+        let current = u16::from_be_bytes([c[0], c[1]]);
         let failed = self.read_only.as_deref() == Some(READ_FAILED);
-        if (u16::from_be_bytes([c[0], c[1]]) != self.active || failed) && !self.dirty() {
+        // Host mode may report no profile; don't reload on every poll for that.
+        let no_profile_in_host_mode =
+            self.read_only.as_deref() == Some(HOST_MODE) && !(1..=self.profiles).contains(&current);
+        if ((current != self.active && !no_profile_in_host_mode) || failed) && !self.dirty() {
             self.reload()?;
         }
         let dpi_index = self.call(F_ONBOARD_PROFILES, 0xB, &[])?[0] as usize;
@@ -1121,7 +1136,11 @@ impl<T: Read + Write> Session<T> {
             }
             ("discard", Value::Trigger) => {
                 self.reload()?;
-                self.show_staged_leds();
+                // Not while read-only: in host mode another tool owns the lighting, and a
+                // bad-CRC profile's LED bytes can't be trusted.
+                if self.read_only.is_none() {
+                    self.show_staged_leds();
+                }
                 Ok(())
             }
             ("factory", Value::Trigger) => self.stage_factory(),
@@ -2386,6 +2405,116 @@ mod tests {
         s.set("dpi1", &Value::Number(500.0)).unwrap();
         s.set("save", &Value::Trigger).unwrap();
         assert_eq!(sent(&st)[3..], [cycle(0), cycle(1)]);
+    }
+
+    fn memory_reads(st: &Rc<RefCell<State>>) -> usize {
+        let st = st.borrow();
+        st.log
+            .iter()
+            .filter(|(f, n, _)| *f == F_ONBOARD_PROFILES && *n == 5)
+            .count()
+    }
+
+    fn led_frames(st: &Rc<RefCell<State>>) -> usize {
+        let st = st.borrow();
+        st.log
+            .iter()
+            .filter(|(f, n, _)| *f == F_COLOR_LED_EFFECTS && *n == 3)
+            .count()
+    }
+
+    #[test]
+    fn a_bad_crc_outlasts_host_mode() {
+        let (mut s, st, _tmp) = session_with("crc-host", |f| {
+            f.sectors.get_mut(&1).unwrap()[100] ^= 1;
+            f.onboard_mode = 2;
+        });
+        s.set("dpi1", &Value::Number(500.0)).unwrap();
+        st.borrow_mut().onboard_mode = 1;
+        assert!(s.save().unwrap_err().to_string().contains("CRC"));
+        s.controls().unwrap();
+        assert!(s.save().unwrap_err().to_string().contains("CRC"));
+        assert_eq!(flash_frames(&st), 0, "a corrupt profile is never resealed");
+    }
+
+    #[test]
+    fn select_keeps_a_directory_change_made_during_the_backup() {
+        let (mut s, st, _tmp) = session("select-backup");
+        // Another tool enables profile 3 while our backup reads the last ROM sector.
+        st.borrow_mut().trigger = Some((
+            0x0101,
+            Box::new(|f: &mut State| {
+                let mut d = f.sectors[&0];
+                enable_in_directory(&mut d, 3).unwrap();
+                f.sectors.insert(0, d);
+            }),
+        ));
+        s.select_profile(2).unwrap();
+        let dir = parse_directory(&st.borrow().sectors[&0]);
+        assert_eq!(dir[..3], [(1, true), (2, true), (3, true)]);
+    }
+
+    #[test]
+    fn select_refuses_host_mode_entered_during_the_backup() {
+        let (mut s, st, _tmp) = session("select-host");
+        st.borrow_mut().trigger = Some((0x0101, Box::new(|f: &mut State| f.onboard_mode = 2)));
+        assert!(
+            s.select_profile(2)
+                .unwrap_err()
+                .to_string()
+                .contains("host mode")
+        );
+        assert_eq!(flash_frames(&st), 0);
+        assert_eq!(st.borrow().current, 1);
+    }
+
+    #[test]
+    fn save_is_offered_again_when_onboard_mode_returns() {
+        let (mut s, st, _tmp) = session_with("host-poll", |f| f.onboard_mode = 2);
+        s.set("dpi1", &Value::Number(500.0)).unwrap();
+        let save_enabled = |s: &mut Session<Fake>| {
+            s.controls()
+                .unwrap()
+                .iter()
+                .find(|c| c.id == "save")
+                .unwrap()
+                .enabled
+        };
+        assert!(!save_enabled(&mut s));
+        st.borrow_mut().onboard_mode = 1;
+        assert!(save_enabled(&mut s));
+        st.borrow_mut().onboard_mode = 2;
+        assert!(!save_enabled(&mut s), "and disabled again when it leaves");
+    }
+
+    #[test]
+    fn discard_leaves_the_lighting_alone_while_read_only() {
+        for (name, tweak) in [
+            (
+                "ro-host",
+                Box::new(|f: &mut State| f.onboard_mode = 2) as Box<dyn FnOnce(&mut State)>,
+            ),
+            (
+                "ro-crc",
+                Box::new(|f: &mut State| f.sectors.get_mut(&1).unwrap()[100] ^= 1),
+            ),
+        ] {
+            let (mut s, st, _tmp) = session_with(name, tweak);
+            s.set("discard", &Value::Trigger).unwrap();
+            assert_eq!(led_frames(&st), 0, "{name}");
+        }
+    }
+
+    #[test]
+    fn host_mode_without_a_profile_doesnt_reload_every_poll() {
+        let (mut s, st, _tmp) = session_with("host-poll-zero", |f| {
+            f.onboard_mode = 2;
+            f.current = 0;
+        });
+        let before = memory_reads(&st);
+        s.controls().unwrap();
+        s.controls().unwrap();
+        assert_eq!(memory_reads(&st), before);
     }
 
     /// Read-only: the real detection and open path, then every control. Sends getters only.
