@@ -1184,6 +1184,7 @@ mod driver_tests {
 }
 
 /// Hardware tests on the real headset: `cargo test --lib g733::live -- --ignored --nocapture --test-threads=1`.
+/// `read_controls` only reads; the round trip writes only with `RGBGUI_G733_LIVE_WRITE=1`.
 /// Check first that no other tool talks to it (`pgrep -a openrgb`).
 #[cfg(test)]
 mod live {
@@ -1214,9 +1215,15 @@ mod live {
     }
 
     /// Writes sidetone and auto-off, reads them back, and restores what was there.
+    /// Writes only with `RGBGUI_G733_LIVE_WRITE=1`, so a bare `--ignored` run stays read-only.
     #[test]
     #[ignore]
     fn sidetone_and_auto_off_round_trip() {
+        // shortcut: own opt-in variable until the shared RGBGUI_LIVE_WRITE helper (#35) lands.
+        if std::env::var_os("RGBGUI_G733_LIVE_WRITE").is_none_or(|v| v != "1") {
+            eprintln!("skipped: set RGBGUI_G733_LIVE_WRITE=1 to write to the headset");
+            return;
+        }
         let mut h = raw();
         for (feature, get, set, test) in [
             (
