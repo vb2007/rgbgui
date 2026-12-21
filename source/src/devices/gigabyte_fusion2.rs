@@ -733,10 +733,28 @@ struct HeaderState {
     last_frame: Option<(ColorOrder, Vec<Rgb>)>,
 }
 
+/// Feature-report I/O: the hidraw node, or a stand-in in tests.
+trait FeatureIo: Send {
+    fn send_feature(&self, report: &[u8]) -> io::Result<()>;
+    fn get_feature(&self, buf: &mut [u8]) -> io::Result<usize>;
+}
+
+impl FeatureIo for Hidraw {
+    fn send_feature(&self, report: &[u8]) -> io::Result<()> {
+        Hidraw::send_feature(self, report)
+    }
+    fn get_feature(&self, buf: &mut [u8]) -> io::Result<usize> {
+        Hidraw::get_feature(self, buf)
+    }
+}
+
 pub struct Fusion2 {
     /// `None` only in unit tests, which never open a device.
     node: Option<HidrawNode>,
-    dev: Option<Hidraw>,
+    dev: Option<Box<dyn FeatureIo>>,
+    /// Saved calibration is applied on the first open only: re-opening after a failed send
+    /// must not reset the user's painted per-LED colours.
+    calibration_loaded: bool,
     info: Option<Info>,
     zones: [ZoneState; 5],
     headers: [HeaderState; 2],
@@ -749,7 +767,7 @@ pub struct Fusion2 {
 
 const EFFECT_INTERVAL: Duration = Duration::from_millis(100);
 
-fn read_info(dev: &Hidraw) -> io::Result<Info> {
+fn read_info(dev: &dyn FeatureIo) -> io::Result<Info> {
     dev.send_feature(&query_info())?;
     let mut buf = [0; PACKET_LEN];
     buf[0] = REPORT_ID;
@@ -773,6 +791,7 @@ impl Fusion2 {
         Self {
             node,
             dev: None,
+            calibration_loaded: false,
             info: None,
             zones: std::array::from_fn(|_| ZoneState {
                 mode: Mode::Unchanged,
@@ -787,21 +806,34 @@ impl Fusion2 {
     }
 
     /// Opens the node and reads the info block once. Only `cc 60` and a get-feature are sent.
-    fn open(&mut self) -> io::Result<&Hidraw> {
+    fn open(&mut self) -> io::Result<&dyn FeatureIo> {
         if self.dev.is_none() {
             let node = self
                 .node
                 .as_ref()
                 .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no device node"))?;
             let dev = Hidraw::open(node)?;
-            let info = read_info(&dev)?;
-            // Calibration first: a stored colour order wins over the controller's hint.
-            self.saved = config::load(&self.id());
-            self.apply_settings(&self.saved.clone());
-            self.set_info(info);
-            self.dev = Some(dev);
+            self.attach(Box::new(dev))?;
         }
-        Ok(self.dev.as_ref().unwrap())
+        Ok(self.dev.as_deref().unwrap())
+    }
+
+    /// Reads `0x60` from a freshly opened node and keeps it.
+    fn attach(&mut self, dev: Box<dyn FeatureIo>) -> io::Result<()> {
+        let info = read_info(&*dev)?;
+        if !self.calibration_loaded {
+            self.load_calibration(config::load(&self.id()));
+        }
+        self.set_info(info);
+        self.dev = Some(dev);
+        Ok(())
+    }
+
+    /// Calibration first: a stored colour order wins over the controller's hint.
+    fn load_calibration(&mut self, saved: Settings) {
+        self.apply_settings(&saved);
+        self.saved = saved;
+        self.calibration_loaded = true;
     }
 
     /// Explicit action only: stores a header's colour order in the controller, where the
@@ -854,6 +886,12 @@ impl Fusion2 {
                 .or(ColorOrder::from_calibration(word).ok().flatten());
         }
         self.info = Some(info);
+    }
+
+    /// What a header's `0x32` bit should be, from its own state.
+    fn wants_direct(&self, h: Header) -> bool {
+        let hs = &self.headers[h as usize];
+        hs.ruler || hs.order_test || self.zones[3 + h as usize].mode == Mode::Direct
     }
 
     /// Drops everything cached about what the controller is showing, so the next change
@@ -920,8 +958,12 @@ impl Fusion2 {
                     .group("Controller"),
             );
             out.push(
-                Control::new("reset", "Reset lighting (all effects off)", Kind::Action)
-                    .group("Controller"),
+                Control::new(
+                    "reset",
+                    "Reset lighting (all effects and per-LED mode off)",
+                    Kind::Action,
+                )
+                .group("Controller"),
             );
         }
         for (zi, zone) in Zone::ALL.into_iter().enumerate() {
@@ -1081,8 +1123,15 @@ impl Fusion2 {
             for z in &mut self.zones {
                 z.mode = Mode::Unchanged;
             }
+            for h in &mut self.headers {
+                h.ruler = false;
+                h.order_test = false;
+            }
             self.forget_hardware_state();
-            return Ok(clear_all_slots());
+            self.direct = [Some(false); 2];
+            let mut out = vec![direct_mode(false, false)];
+            out.extend(clear_all_slots());
+            return Ok(out);
         }
         let (key, field) = id.split_once('.').unwrap_or((id, ""));
         let zi = ZONE_KEYS.iter().position(|k| *k == key).ok_or_else(|| {
@@ -1144,6 +1193,21 @@ impl Fusion2 {
             }
         }
         out.extend(self.render(zone));
+        if let Some(h) = header_of(zone) {
+            // If the shared 0x32 write just (re)asserted the other header's per-LED bit and
+            // its frame is no longer known to be on the strip, send that frame too.
+            let (other, oz) = if h == Header::DLed1 {
+                (Header::DLed2, Zone::DLed2)
+            } else {
+                (Header::DLed1, Zone::DLed1)
+            };
+            if self.wants_direct(other)
+                && self.direct[other as usize] == Some(true)
+                && self.headers[other as usize].last_frame.is_none()
+            {
+                out.extend(self.render(oz));
+            }
+        }
         Ok(out)
     }
 
@@ -1171,6 +1235,12 @@ impl Fusion2 {
                 .as_ref()
                 .and_then(|i| i.length_class(h))
                 .map_or(0, LengthClass::capacity);
+            let other = if h == Header::DLed1 {
+                Header::DLed2
+            } else {
+                Header::DLed1
+            };
+            let other_wants = self.wants_direct(other);
             let hs = &mut self.headers[hi];
             let direct = hs.ruler || hs.order_test || z.mode == Mode::Direct;
             let send = match self.direct[hi] {
@@ -1179,9 +1249,10 @@ impl Fusion2 {
                 None => direct || z.mode != Mode::Unchanged,
             };
             if send {
-                // One register covers both headers; an unknown bit for the other one goes to 0.
+                // One register covers both headers: the other bit follows that header's own
+                // state, so an edit here never takes it out of (or into) per-LED mode.
                 self.direct[hi] = Some(direct);
-                self.direct[1 - hi] = Some(self.direct[1 - hi].unwrap_or(false));
+                self.direct[1 - hi] = Some(other_wants);
                 out.push(direct_mode(
                     self.direct[0] == Some(true),
                     self.direct[1] == Some(true),
@@ -1291,7 +1362,7 @@ impl Fusion2 {
                 }
                 self.last_effect = Some(Instant::now());
             }
-            self.dev.as_ref().unwrap().send_feature(p)?;
+            self.dev.as_deref().unwrap().send_feature(p)?;
             if p[1] == CMD_DIRECT_MASK {
                 std::thread::sleep(Duration::from_millis(50)); // the firmware needs time to switch
             }
@@ -2040,11 +2111,13 @@ mod tests {
         let stat = mode_index(Zone::LedC1, Mode::Effect(EffectKind::Static));
         d.plan("led_c1.mode", &stat).unwrap();
         let p = d.plan("reset", &Value::Trigger).unwrap();
-        assert_eq!(p.len(), 16);
-        expect(&p[0], "cc 20");
-        expect(&p[1], "cc 28 01");
-        expect(&p[14], "cc 27");
-        expect(&p[15], "cc 28 80");
+        assert_eq!(p.len(), 17);
+        expect(&p[0], "cc 32 00"); // per-LED mode off on both headers
+        expect(&p[1], "cc 20");
+        expect(&p[2], "cc 28 01");
+        expect(&p[15], "cc 27");
+        expect(&p[16], "cc 28 80");
+        assert_eq!(d.direct, [Some(false); 2]);
         assert!(
             d.zones
                 .iter()
@@ -2052,6 +2125,112 @@ mod tests {
         );
         // The next effect is written even if it matches the one before the reset.
         assert_eq!(d.plan("led_c1.mode", &stat).unwrap().len(), 2);
+    }
+
+    /// Stands in for the hidraw node: replies with the live 0x60 block, optionally short,
+    /// and can fail every send like an unplugged device.
+    struct FakeIo {
+        reply_len: usize,
+        fail_send: bool,
+    }
+
+    impl FeatureIo for FakeIo {
+        fn send_feature(&self, _report: &[u8]) -> io::Result<()> {
+            if self.fail_send {
+                Err(io::Error::new(io::ErrorKind::NotFound, "unplugged"))
+            } else {
+                Ok(())
+            }
+        }
+        fn get_feature(&self, buf: &mut [u8]) -> io::Result<usize> {
+            let live = hex(LIVE_INFO);
+            buf[..self.reply_len].copy_from_slice(&live[..self.reply_len]);
+            buf[self.reply_len..].fill(0);
+            Ok(self.reply_len)
+        }
+    }
+
+    #[test]
+    fn read_info_decodes_only_the_returned_bytes() {
+        assert!(
+            read_info(&FakeIo {
+                reply_len: 40,
+                fail_send: false
+            })
+            .is_err()
+        );
+        assert!(
+            read_info(&FakeIo {
+                reply_len: 64,
+                fail_send: false
+            })
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn failed_send_forgets_state_but_keeps_painted_colours() {
+        let mut d = driver();
+        d.calibration_loaded = true;
+        d.dev = Some(Box::new(FakeIo {
+            reply_len: 64,
+            fail_send: false,
+        }));
+        d.set("d_led2.leds", &Value::LedCount(2)).unwrap();
+        d.set("d_led2.mode", &mode_index(Zone::DLed2, Mode::Direct))
+            .unwrap();
+        d.set("d_led2.leds", &Value::LedColor(0, [10, 20, 30]))
+            .unwrap();
+        assert_eq!(d.direct, [Some(false), Some(true)]);
+        d.dev = Some(Box::new(FakeIo {
+            reply_len: 64,
+            fail_send: true,
+        }));
+        assert!(
+            d.set("d_led2.leds", &Value::LedColor(1, [1, 2, 3]))
+                .is_err()
+        );
+        assert!(
+            d.dev.is_none(),
+            "a failure drops the node so 0x60 is re-read"
+        );
+        assert_eq!(d.direct, [None; 2]);
+        assert!(d.headers[1].last_frame.is_none());
+        // Re-opening applies saved calibration only once, so the painting survives.
+        d.attach(Box::new(FakeIo {
+            reply_len: 64,
+            fail_send: false,
+        }))
+        .unwrap();
+        assert_eq!(d.headers[1].leds, vec![Some([10, 20, 30]), Some([1, 2, 3])]);
+    }
+
+    #[test]
+    fn an_edit_on_one_header_keeps_the_other_in_per_led_mode() {
+        for (field, value) in [
+            ("mode", mode_index(Zone::DLed1, Mode::Direct)),
+            ("ruler", Value::Bool(true)),
+        ] {
+            let mut d = driver();
+            d.plan("d_led1.leds", &Value::LedCount(3)).unwrap();
+            d.plan(&format!("d_led1.{field}"), &value).unwrap();
+            d.forget_hardware_state(); // as after a failed send
+            let stat = mode_index(Zone::DLed2, Mode::Effect(EffectKind::Static));
+            let p = d.plan("d_led2.mode", &stat).unwrap();
+            assert_eq!(
+                p[0],
+                direct_mode(true, false),
+                "{field}: D_LED1 stays per-LED"
+            );
+            assert!(
+                p.iter().any(|p| p[1] == 0x58),
+                "{field}: D_LED1's frame is re-sent"
+            );
+            assert!(
+                p.iter().any(|p| p[1] == 0x26),
+                "{field}: D_LED2's effect is written"
+            );
+        }
     }
 
     #[test]
@@ -2167,7 +2346,7 @@ mod tests {
             } else if id == "cal_dled2" {
                 // `0x33` field-order check: change only D_LED2's word, then compare `0x60` bytes 40..64.
                 let dump = |d: &Fusion2| {
-                    let i = read_info(d.dev.as_ref().unwrap()).unwrap();
+                    let i = read_info(d.dev.as_deref().unwrap()).unwrap();
                     let c = i.calibration;
                     println!(
                         "0x60 cal: spare0 {:08x} dled1 {:08x} dled2 {:08x} main {:08x} spare1 {:08x}",
