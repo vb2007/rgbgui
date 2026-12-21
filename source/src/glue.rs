@@ -6,6 +6,7 @@ use rgbgui::model::{self, Kind, Rgb, Value};
 use rgbgui::worker::{self, Command, Status, Update};
 use slint::{Color, ComponentHandle, Model, ModelRc, SharedString, Timer, TimerMode, VecModel};
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::Sender;
@@ -49,7 +50,10 @@ pub fn connect(ui: &AppWindow) -> Connection {
     let devices = Rc::new(VecModel::<Device>::default());
     backend.set_devices(devices.clone().into());
 
+    // Arc/Mutex only because the worker's closure must be Send; it runs on the event loop.
+    let bounds = std::sync::Arc::new(std::sync::Mutex::new(CountBounds::default()));
     let weak = ui.as_weak();
+    let b = bounds.clone();
     let (tx, worker) = worker::spawn(move |update| {
         let Some(ui) = weak.upgrade() else { return };
         let model = ui.global::<Backend>().get_devices();
@@ -57,8 +61,13 @@ pub fn connect(ui: &AppWindow) -> Connection {
             return;
         };
         match update {
-            Update::Devices(list) => sync_devices(devices, list.into_iter().map(device).collect()),
+            Update::Devices(list) => {
+                list.iter()
+                    .for_each(|d| b.lock().unwrap().observe(d, false));
+                sync_devices(devices, list.into_iter().map(device).collect())
+            }
             Update::Device(state) => {
+                b.lock().unwrap().observe(&state, true);
                 let new = device(state);
                 if let Some(i) = devices.iter().position(|d| d.id == new.id) {
                     sync_device(devices, i, new, true);
@@ -102,10 +111,6 @@ pub fn connect(ui: &AppWindow) -> Connection {
     let s = send.clone();
     backend.on_trigger(move |d, c| s(d, c, Value::Trigger));
     let s = send.clone();
-    backend.on_set_led_color(move |d, c, i, v| s(d, c, Value::LedColor(index(i), rgb(v))));
-    let s = send.clone();
-    backend.on_set_led_count(move |d, c, n| s(d, c, Value::LedCount(index(n))));
-    let s = send.clone();
     backend.on_set_binding(move |d, c, b, a| s(d, c, Value::Binding(index(b), index(a))));
     backend.on_color_hex(|c| hex(c).into());
     backend.set_version(env!("CARGO_PKG_VERSION").into());
@@ -120,10 +125,27 @@ pub fn connect(ui: &AppWindow) -> Connection {
                 .and_then(|ui| find(&ui.global::<Backend>().get_devices(), d, c))
         }
     };
-    let (s, f) = (send.clone(), found.clone());
-    backend.on_fill_leds(move |d, c, v, limit| {
-        let leds = f(&d, &c).map(|c| fill(&c, limit)).unwrap_or_default();
-        for led in leds {
+    // LED writes on a strip stop at its count as the device will have it when they run.
+    let below = {
+        let (f, bounds) = (found.clone(), bounds.clone());
+        move |d: &str, c: &str| f(d, c).map(|c| bounds.lock().unwrap().limit(d, &c))
+    };
+    let (s, b) = (send.clone(), bounds.clone());
+    backend.on_set_led_count(move |d, c, n| {
+        b.lock().unwrap().queued(&d, &c, index(n));
+        s(d, c, Value::LedCount(index(n)))
+    });
+    let (s, l) = (send.clone(), below.clone());
+    backend.on_set_led_color(move |d, c, i, v| {
+        if l(&d, &c).is_some_and(|limit| index(i) < limit) {
+            s(d, c, Value::LedColor(index(i), rgb(v)));
+        }
+    });
+    let (s, f, l) = (send.clone(), found.clone(), below.clone());
+    backend.on_fill_leds(move |d, c, v| {
+        let limit = l(&d, &c).unwrap_or(0);
+        let leds = f(&d, &c).map(|c| leds(&c)).unwrap_or_default();
+        for led in leds.into_iter().filter(|&led| led < limit) {
             s(d.clone(), c.clone(), Value::LedColor(led, rgb(v)));
         }
     });
@@ -149,8 +171,12 @@ pub fn connect(ui: &AppWindow) -> Connection {
     backend.on_set_text(move |d, c, i, text| {
         // A control the driver disabled takes no writes, from assistive tech either.
         let value = found(&d, &c).filter(|c| !c.disabled);
-        if let Some(value) = value.and_then(|c| from_text(&c, index(i), &text)) {
-            send(d, c, value);
+        let value = value.and_then(|c| from_text(&c, index(i), &text));
+        let in_range = |led| below(&d, &c).is_some_and(|limit| led < limit);
+        match value {
+            Some(Value::LedColor(led, _)) if !in_range(led) => {}
+            Some(value) => send(d, c, value),
+            None => {}
         }
     });
     Connection {
@@ -167,14 +193,49 @@ fn find(devices: &ModelRc<Device>, device: &str, control: &str) -> Option<Contro
         .and_then(|d| d.controls.iter().find(|c| c.id == control))
 }
 
-/// The LED indices of a per-key or strip control.
-/// The LEDs Fill writes: all of them, or for a strip only those below `limit`, the LED count
-/// it just sent (the device may not have confirmed it yet, and refuses LEDs past it).
-fn fill(c: &Control, limit: i32) -> Vec<usize> {
-    let limit = usize::try_from(limit).unwrap_or(usize::MAX); // -1: no limit
-    leds(c).into_iter().filter(|&led| led < limit).collect()
+/// The LED count last sent to each strip, until a reply reports it. The worker runs commands
+/// in order and only merges adjacent writes to the same target, so LED writes queued now run
+/// after that count: LEDs past it would be refused. The widget can't keep this itself: it may
+/// be rebuilt (another device selected) while the count is still in flight.
+#[derive(Default)]
+struct CountBounds(HashMap<(String, String), usize>);
+
+impl CountBounds {
+    fn queued(&mut self, device: &str, control: &str, count: usize) {
+        self.0.insert((device.into(), control.into()), count);
+    }
+
+    /// Releases a strip's bound once a reply reports the count last sent, or for every strip
+    /// of a device whose write failed (the device keeps its own count, and the row is rebuilt).
+    fn observe(&mut self, d: &worker::DeviceState, after_write: bool) {
+        if after_write && d.status != Status::Ok {
+            self.0.retain(|(device, _), _| *device != d.id);
+            return;
+        }
+        for c in &d.controls {
+            if let Kind::Strip { led_count, .. } = c.kind {
+                let key = (d.id.clone(), c.id.clone());
+                if self.0.get(&key) == Some(&led_count) {
+                    self.0.remove(&key);
+                }
+            }
+        }
+    }
+
+    /// How many LEDs from the start may be written: for a strip, its count as the device will
+    /// have it when the write runs; every LED otherwise.
+    fn limit(&self, device: &str, c: &Control) -> usize {
+        match c.kind {
+            ControlKind::Strip => {
+                let queued = self.0.get(&(device.into(), c.id.to_string()));
+                queued.map_or(c.value as usize, |&n| n.min(c.value as usize))
+            }
+            _ => usize::MAX,
+        }
+    }
 }
 
+/// The LED indices of a per-key or strip control.
 fn leds(c: &Control) -> Vec<usize> {
     match c.kind {
         ControlKind::PerKey | ControlKind::PerKeyValue => {
@@ -873,23 +934,104 @@ mod tests {
         assert_eq!(ink([0x9a, 0x00, 0xfe]), Color::from_rgb_u8(255, 255, 255));
     }
 
+    fn strip_state(id: &str, count: usize, status: Status) -> worker::DeviceState {
+        worker::DeviceState {
+            id: "mock:motherboard".into(),
+            name: "M".into(),
+            kind: model::DeviceKind::Motherboard,
+            status,
+            controls: vec![model::Control::new(
+                id,
+                "D_LED1",
+                Kind::Strip {
+                    led_count: count,
+                    max_leds: 120,
+                    colors: vec![None; count],
+                },
+            )],
+        }
+    }
+
+    /// The UI's view of the strip: the count the device last reported.
+    fn shown(count: usize) -> Control {
+        control(strip_state("dled1", count, Status::Ok).controls.remove(0))
+    }
+
     #[test]
-    fn fill_stops_at_the_count_just_sent() {
-        let strip = control(model::Control::new(
-            "s",
-            "S",
-            Kind::Strip {
-                led_count: 30,
-                max_leds: 120,
-                colors: vec![None; 30],
+    fn the_bound_holds_until_the_last_count_sent_is_reported() {
+        let mut b = CountBounds::default();
+        // two counts in flight: 40, then 20, over a strip of 30
+        b.queued("mock:motherboard", "dled1", 40);
+        b.queued("mock:motherboard", "dled1", 20);
+        assert_eq!(b.limit("mock:motherboard", &shown(30)), 20);
+        // the reply to 40 arrives while 20 is still queued: still 20
+        b.observe(&strip_state("dled1", 40, Status::Ok), true);
+        assert_eq!(b.limit("mock:motherboard", &shown(40)), 20);
+        // a refresh in between changes nothing
+        b.observe(&strip_state("dled1", 40, Status::Ok), false);
+        assert_eq!(b.limit("mock:motherboard", &shown(40)), 20);
+        // the reply to 20 releases it
+        b.observe(&strip_state("dled1", 20, Status::Ok), true);
+        assert_eq!(b.limit("mock:motherboard", &shown(20)), 20);
+        assert!(b.0.is_empty());
+    }
+
+    #[test]
+    fn the_bound_outlives_the_widget_and_an_error_releases_it() {
+        let mut b = CountBounds::default();
+        // shrink to 10; the widget is rebuilt (another device selected) and shows 30 again
+        b.queued("mock:motherboard", "dled1", 10);
+        assert_eq!(b.limit("mock:motherboard", &shown(30)), 10);
+        // the device refuses a count: it keeps its own, and the bound goes
+        b.queued("mock:motherboard", "dled1", 500);
+        b.observe(
+            &strip_state("dled1", 30, Status::Error("refused".into())),
+            true,
+        );
+        assert_eq!(b.limit("mock:motherboard", &shown(30)), 30);
+        // per-key LEDs are never bounded
+        let keys = control(model::Control::new(
+            "k",
+            "K",
+            Kind::PerKey {
+                keys: vec![],
+                colors: vec![],
             },
         ));
-        assert_eq!(fill(&strip, 10), (0..10).collect::<Vec<_>>());
-        assert_eq!(
-            fill(&strip, 40).len(),
-            30,
-            "never past the device's count either"
-        );
-        assert_eq!(fill(&strip, -1).len(), 30);
+        assert_eq!(b.limit("mock:motherboard", &keys), usize::MAX);
+    }
+
+    /// The case from the #56 review, through the real worker and mock: two counts and a Fill
+    /// are queued before the worker runs (as behind a slow device). With the bound, no LED
+    /// write is refused; with the device's count, as before, they are.
+    #[test]
+    fn a_fill_behind_two_queued_counts_writes_nothing_the_device_refuses() {
+        let run = |fill_to: &dyn Fn(&CountBounds) -> usize| {
+            let mut b = CountBounds::default();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let set = |value| Command::Set {
+                device: "mock:motherboard".into(),
+                control: "dled1".into(),
+                value,
+            };
+            for n in [40, 20] {
+                b.queued("mock:motherboard", "dled1", n);
+                tx.send(set(Value::LedCount(n))).unwrap();
+            }
+            for led in 0..fill_to(&b) {
+                tx.send(set(Value::LedColor(led, [1, 2, 3]))).unwrap();
+            }
+            drop(tx);
+            let errors = RefCell::new(0);
+            worker::run(rgbgui::devices::mock::probe().unwrap(), rx, |u| {
+                if let Update::Device(d) = u {
+                    *errors.borrow_mut() += matches!(d.status, Status::Error(_)) as usize;
+                }
+            });
+            errors.into_inner()
+        };
+        // the UI still shows the device's 30 LEDs while both counts are in flight
+        assert_eq!(run(&|b| b.limit("mock:motherboard", &shown(30))), 0);
+        assert!(run(&|_| 30) > 0, "the test must fail without the bound");
     }
 }

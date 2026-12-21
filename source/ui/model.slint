@@ -80,9 +80,9 @@ export global Backend {
         callback set-choice(string, string, int);
         callback trigger(string, string);
         callback set-led-color(string, string, int, color);
-        // Every LED of a per-key or strip control, below the int when it isn't -1: a strip
-        // passes the LED count it just sent, which the device may not have confirmed yet.
-        callback fill-leds(string, string, color, int);
+        // Every LED of a per-key or strip control; for a strip, the glue stops at the LED count
+        // last sent, which the device may not have confirmed yet.
+        callback fill-leds(string, string, color);
         callback set-selected-keys(string, string, float); // every selected key of a per-key-value control
     callback select-all-keys(string, string, bool);
         callback set-led-count(string, string, int);
