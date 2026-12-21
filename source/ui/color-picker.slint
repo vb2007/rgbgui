@@ -106,6 +106,8 @@ component ColorPanel inherits Rectangle {
                 background: preset;
                 border-width: 1px;
                 border-color: Theme.border;
+                accessible-role: button;
+                accessible-label: "Preset " + Backend.color-hex(preset);
 
                 TouchArea {
                     clicked => {
@@ -153,12 +155,13 @@ export component ColorSwatch inherits Rectangle {
     popup := PopupWindow {
         x: 0;
         y: root.height + 4px;
+        // A popup takes its parent's size by default; size it to the panel, or presses on
+        // the panel land outside the popup and close it.
+        width: panel.width;
+        height: panel.height;
         close-policy: close-on-click-outside;
 
-        // Without x/y the panel would be centred on the swatch-sized popup.
-        ColorPanel {
-            x: 0;
-            y: 0;
+        panel := ColorPanel {
             value: root.value;
             picked(c) => {
                 root.value = c;
