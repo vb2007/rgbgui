@@ -44,6 +44,7 @@ pub struct Led {
 /// Global effects. Times are in the controller's 16-bit units, probably milliseconds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Effect {
+    /// Wiki only (E3←01); no implementation has sent it yet.
     Off,
     Static {
         color: Rgb,
@@ -158,24 +159,26 @@ fn colour(c: Rgb, brightness: u8) -> [Write; 4] {
     ]
 }
 
-/// The framed writes that switch every DIMM to `effect`.
+/// The framed writes that switch every DIMM to `effect`. Like OpenRGB and enaix, two frames:
+/// the mode and its timers, then the colour and brightness.
+// shortcut: a single combined frame is untested on hardware; merge the frames once checked by eye.
 pub fn encode(effect: Effect) -> Vec<Write> {
     use Effect::*;
-    let mut p = Vec::new();
+    let (mut m, mut c) = (Vec::new(), Vec::new());
     match effect {
-        Off => p.push((REG_MODE1, 0x01)),
+        Off => m.push((REG_MODE1, 0x01)),
         Static { color, brightness } => {
-            p.push((REG_MODE2, 0x09));
-            p.extend(colour(color, brightness));
+            m.push((REG_MODE2, 0x09));
+            c.extend(colour(color, brightness));
         }
         Bounce {
             color,
             brightness,
             timer,
         } => {
-            p.push((REG_MODE2, 0x02));
-            p.extend(colour(color, brightness));
-            p.extend(time(REG_TIMER, timer));
+            m.push((REG_MODE2, 0x02));
+            m.extend(time(REG_TIMER, timer));
+            c.extend(colour(color, brightness));
         }
         Breathing {
             color,
@@ -184,11 +187,11 @@ pub fn encode(effect: Effect) -> Vec<Write> {
             fade_out,
             off,
         } => {
-            p.push((REG_MODE2, 0x03));
-            p.extend(colour(color, brightness));
-            p.extend(time(REG_FADE_IN, fade_in));
-            p.extend(time(REG_FADE_OUT, fade_out));
-            p.extend(time(REG_OFF, off));
+            m.push((REG_MODE2, 0x03));
+            m.extend(time(REG_FADE_IN, fade_in));
+            m.extend(time(REG_FADE_OUT, fade_out));
+            m.extend(time(REG_OFF, off));
+            c.extend(colour(color, brightness));
         }
         Blink {
             color,
@@ -196,10 +199,10 @@ pub fn encode(effect: Effect) -> Vec<Write> {
             on,
             off,
         } => {
-            p.push((REG_MODE2, 0x06));
-            p.extend(colour(color, brightness));
-            p.extend(time(REG_OFF, off));
-            p.extend(time(REG_ON, on));
+            m.push((REG_MODE2, 0x06));
+            m.extend(time(REG_OFF, off));
+            m.extend(time(REG_ON, on));
+            c.extend(colour(color, brightness));
         }
         Heartbeat {
             color,
@@ -208,45 +211,63 @@ pub fn encode(effect: Effect) -> Vec<Write> {
             off,
             delay,
         } => {
-            p.push((REG_MODE2, 0x07));
-            p.extend(colour(color, brightness));
-            p.extend(time(REG_OFF, off));
-            p.extend(time(REG_ON, on));
-            p.extend(time(REG_DELAY, delay));
+            m.push((REG_MODE2, 0x07));
+            m.extend(time(REG_OFF, off));
+            m.extend(time(REG_ON, on));
+            m.extend(time(REG_DELAY, delay));
+            c.extend(colour(color, brightness));
         }
         Comet {
             color,
             brightness,
             timer,
         } => {
-            p.push((REG_MODE2, 0x08));
-            p.extend(colour(color, brightness));
-            p.extend(time(REG_TIMER, timer));
+            m.push((REG_MODE2, 0x08));
+            m.extend(time(REG_TIMER, timer));
+            c.extend(colour(color, brightness));
         }
+        // DD on the E3 modes is in the wiki ("speed, brightness") but no implementation sends it.
         Cycle {
             brightness,
             on,
             change,
         } => {
-            p.push((REG_MODE1, 0x04));
-            p.push((REG_EFFECT_BRIGHTNESS, brightness.min(MAX_BRIGHTNESS)));
-            p.extend(time(REG_ON, on));
-            p.extend(time(REG_CHANGE, change));
+            m.push((REG_MODE1, 0x04));
+            m.extend(time(REG_ON, on));
+            m.extend(time(REG_CHANGE, change));
+            c.push((REG_EFFECT_BRIGHTNESS, brightness.min(MAX_BRIGHTNESS)));
         }
         Rainbow { brightness, timer } => {
-            p.push((REG_MODE1, 0x05));
-            p.push((REG_EFFECT_BRIGHTNESS, brightness.min(MAX_BRIGHTNESS)));
-            p.extend(time(REG_TIMER, timer));
+            m.push((REG_MODE1, 0x05));
+            m.extend(time(REG_TIMER, timer));
+            c.push((REG_EFFECT_BRIGHTNESS, brightness.min(MAX_BRIGHTNESS)));
         }
     }
-    frame(p)
+    let mut w = frame(m);
+    if !c.is_empty() {
+        w.extend(frame(c));
+    }
+    w
 }
 
-/// The framed writes for a per-LED mode. `blocks` pairs a block (SPD slot index 0–3) with
-/// its five LEDs; out-of-range blocks are skipped.
+/// The factory default, Rainbow at its documented timer, exactly as other tools hand the
+/// DIMMs back: one frame, no brightness write. "Reset to factory" and the restore baseline.
+pub fn encode_factory() -> Vec<Write> {
+    frame(
+        [
+            &[(REG_MODE1, 0x05)][..],
+            &time(REG_TIMER, Effect::RAINBOW_TIMER.0),
+        ]
+        .concat(),
+    )
+}
+
+/// The framed writes for a per-LED mode (FURY CTRL's "Five Color"): the E5 mode frame, then
+/// the LED frame. `blocks` pairs a block (SPD slot index 0–3) with its five LEDs; out-of-range
+/// blocks are skipped. Modes other than `Static` are documented in the wiki only, untested.
 // shortcut: E5 0x22–0x26 take the per-LED colours only; which timers drive them is unknown, add them once measured on the DIMMs.
 pub fn encode_independent(mode: Independent, blocks: &[(u8, [Led; 5])]) -> Vec<Write> {
-    let mut p = vec![(REG_MODE3, mode as u8)];
+    let mut p = Vec::new();
     for &(block, leds) in blocks {
         for (n, led) in (0..).zip(leds) {
             let Some([r, g, b, bri]) = led_regs(block, n) else {
@@ -260,7 +281,9 @@ pub fn encode_independent(mode: Independent, blocks: &[(u8, [Led; 5])]) -> Vec<W
             ]);
         }
     }
-    frame(p)
+    let mut w = frame(vec![(REG_MODE3, mode as u8)]);
+    w.extend(frame(p));
+    w
 }
 
 /// What the SPD (read from the kernel's ee1004 `eeprom` file, never from the bus) says.
@@ -298,6 +321,11 @@ mod tests {
         [&[START][..], p, &END].concat()
     }
 
+    /// The mode frame, then the colour frame.
+    fn two(mode: &[Write], colour: &[Write]) -> Vec<Write> {
+        [framed(mode), framed(colour)].concat()
+    }
+
     #[test]
     fn writable_is_exactly_the_documented_registers() {
         let mut expected = vec![];
@@ -313,7 +341,11 @@ mod tests {
         for reg in 0..=u8::MAX {
             assert_eq!(writable(reg), expected.contains(&reg), "{reg:#04x}");
         }
-        assert!(!writable(0xE2) && !writable(0x22) && !writable(0x00) && !writable(0xFF));
+        for reg in [
+            0x00, 0x10, 0x20, 0x22, 0x23, 0x2E, 0x30, 0x50, 0x80, 0xB0, 0xE2, 0xFF,
+        ] {
+            assert!(!writable(reg), "{reg:#04x}");
+        }
     }
 
     #[test]
@@ -328,45 +360,40 @@ mod tests {
     }
 
     #[test]
-    fn off() {
+    fn off_is_one_frame() {
         assert_eq!(encode(Effect::Off), framed(&[(0xE3, 0x01)]));
     }
 
     #[test]
     fn static_clamps_brightness() {
-        assert_eq!(
-            encode(Effect::Static {
-                color: RED,
-                brightness: 200
-            }),
-            framed(&[
-                (0xE4, 0x09),
-                (0xEC, 0xFF),
-                (0xED, 0x00),
-                (0xEE, 0x10),
-                (0xDD, 0x64)
-            ])
-        );
+        let e = Effect::Static {
+            color: RED,
+            brightness: 200,
+        };
+        let colour = [(0xEC, 0xFF), (0xED, 0x00), (0xEE, 0x10), (0xDD, 0x64)];
+        assert_eq!(encode(e), two(&[(0xE4, 0x09)], &colour));
     }
 
     #[test]
     fn bounce_and_comet() {
         let c = [(0xEC, 0xFF), (0xED, 0x00), (0xEE, 0x10), (0xDD, 0x32)];
+        let e = Effect::Bounce {
+            color: RED,
+            brightness: 50,
+            timer: 0x07D0,
+        };
         assert_eq!(
-            encode(Effect::Bounce {
-                color: RED,
-                brightness: 50,
-                timer: 0x07D0
-            }),
-            framed(&[&[(0xE4, 0x02)], &c[..], &[(0xD1, 0x07), (0xD2, 0xD0)]].concat())
+            encode(e),
+            two(&[(0xE4, 0x02), (0xD1, 0x07), (0xD2, 0xD0)], &c)
         );
+        let e = Effect::Comet {
+            color: RED,
+            brightness: 50,
+            timer: 0x0064,
+        };
         assert_eq!(
-            encode(Effect::Comet {
-                color: RED,
-                brightness: 50,
-                timer: 0x0064
-            }),
-            framed(&[&[(0xE4, 0x08)], &c[..], &[(0xD1, 0x00), (0xD2, 0x64)]].concat())
+            encode(e),
+            two(&[(0xE4, 0x08), (0xD1, 0x00), (0xD2, 0x64)], &c)
         );
     }
 
@@ -379,92 +406,99 @@ mod tests {
             fade_out: 0x01F4,
             off: 0,
         };
+        let mode = [
+            (0xE4, 0x03),
+            (0xD7, 0x07),
+            (0xD8, 0xD0),
+            (0xD9, 0x01),
+            (0xDA, 0xF4),
+            (0xDB, 0x00),
+            (0xDC, 0x00),
+        ];
         assert_eq!(
             encode(e),
-            framed(&[
-                (0xE4, 0x03),
-                (0xEC, 1),
-                (0xED, 2),
-                (0xEE, 3),
-                (0xDD, 0x64),
-                (0xD7, 0x07),
-                (0xD8, 0xD0),
-                (0xD9, 0x01),
-                (0xDA, 0xF4),
-                (0xDB, 0x00),
-                (0xDC, 0x00),
-            ])
+            two(&mode, &[(0xEC, 1), (0xED, 2), (0xEE, 3), (0xDD, 0x64)])
         );
     }
 
     #[test]
     fn blink_and_heartbeat() {
         let c = [(0xEC, 1), (0xED, 2), (0xEE, 3), (0xDD, 0x0A)];
+        let e = Effect::Blink {
+            color: [1, 2, 3],
+            brightness: 10,
+            on: 0x07D0,
+            off: 0x01F4,
+        };
         assert_eq!(
-            encode(Effect::Blink {
-                color: [1, 2, 3],
-                brightness: 10,
-                on: 0x07D0,
-                off: 0x01F4
-            }),
-            framed(
+            encode(e),
+            two(
                 &[
-                    &[(0xE4, 0x06)],
-                    &c[..],
-                    &[(0xDB, 0x01), (0xDC, 0xF4), (0xD3, 0x07), (0xD4, 0xD0)]
-                ]
-                .concat()
+                    (0xE4, 0x06),
+                    (0xDB, 0x01),
+                    (0xDC, 0xF4),
+                    (0xD3, 0x07),
+                    (0xD4, 0xD0)
+                ],
+                &c
             )
         );
-        assert_eq!(
-            encode(Effect::Heartbeat {
-                color: [1, 2, 3],
-                brightness: 10,
-                on: 0x0102,
-                off: 0x0304,
-                delay: 0x03E8
-            }),
-            framed(
-                &[
-                    &[(0xE4, 0x07)],
-                    &c[..],
-                    &[
-                        (0xDB, 0x03),
-                        (0xDC, 0x04),
-                        (0xD3, 0x01),
-                        (0xD4, 0x02),
-                        (0xEA, 0x03),
-                        (0xEB, 0xE8)
-                    ],
-                ]
-                .concat()
-            )
-        );
+        let e = Effect::Heartbeat {
+            color: [1, 2, 3],
+            brightness: 10,
+            on: 0x0102,
+            off: 0x0304,
+            delay: 0x03E8,
+        };
+        let mode = [
+            (0xE4, 0x07),
+            (0xDB, 0x03),
+            (0xDC, 0x04),
+            (0xD3, 0x01),
+            (0xD4, 0x02),
+            (0xEA, 0x03),
+            (0xEB, 0xE8),
+        ];
+        assert_eq!(encode(e), two(&mode, &c));
     }
 
     #[test]
     fn cycle_and_rainbow() {
+        let e = Effect::Cycle {
+            brightness: 100,
+            on: 0x05DC,
+            change: 0x00FA,
+        };
+        let mode = [
+            (0xE3, 0x04),
+            (0xD3, 0x05),
+            (0xD4, 0xDC),
+            (0xD5, 0x00),
+            (0xD6, 0xFA),
+        ];
+        assert_eq!(encode(e), two(&mode, &[(0xDD, 0x64)]));
+        let e = Effect::Rainbow {
+            brightness: 0,
+            timer: 0x07D0,
+        };
         assert_eq!(
-            encode(Effect::Cycle {
-                brightness: 100,
-                on: 0x05DC,
-                change: 0x00FA
-            }),
-            framed(&[
-                (0xE3, 0x04),
-                (0xDD, 0x64),
-                (0xD3, 0x05),
-                (0xD4, 0xDC),
-                (0xD5, 0x00),
-                (0xD6, 0xFA)
-            ])
+            encode(e),
+            two(&[(0xE3, 0x05), (0xD1, 0x07), (0xD2, 0xD0)], &[(0xDD, 0x00)])
         );
+    }
+
+    #[test]
+    fn factory_reset_is_rainbow_without_brightness() {
         assert_eq!(
-            encode(Effect::Rainbow {
-                brightness: 0,
-                timer: 0x07D0
-            }),
-            framed(&[(0xE3, 0x05), (0xDD, 0x00), (0xD1, 0x07), (0xD2, 0xD0)])
+            encode_factory(),
+            [
+                (0xE1, 0x01),
+                (0xE3, 0x05),
+                (0xD1, 0x07),
+                (0xD2, 0xD0),
+                (0xE1, 0x02),
+                (0xE1, 0x03)
+            ]
         );
     }
 
@@ -476,7 +510,7 @@ mod tests {
         };
         let leds = [led(0), led(10), led(20), led(30), led(40)];
         let w = encode_independent(Independent::Static, &[(1, leds), (3, leds), (7, leds)]);
-        let mut p = vec![(0xE5, 0x21)];
+        let mut p = vec![];
         for base in [0x41u8, 0xA1] {
             for n in 0..5u8 {
                 let v = 10 * n;
@@ -489,7 +523,7 @@ mod tests {
                 ]);
             }
         }
-        assert_eq!(w, framed(&p)); // block 7 is skipped, brightness clamped to 100
+        assert_eq!(w, two(&[(0xE5, 0x21)], &p)); // block 7 is skipped, brightness clamped to 100
         assert_eq!(
             encode_independent(Independent::Heartbeat, &[])[1],
             (0xE5, 0x26)
@@ -550,11 +584,10 @@ mod tests {
             brightness: 1,
         }; 5];
         let blocks: Vec<_> = (0..4).map(|b| (b, leds)).collect();
-        for w in all
-            .into_iter()
-            .map(encode)
-            .chain([encode_independent(Independent::ChaseLeft, &blocks)])
-        {
+        for w in all.into_iter().map(encode).chain([
+            encode_independent(Independent::ChaseLeft, &blocks),
+            encode_factory(),
+        ]) {
             assert!(w.iter().all(|&(r, _)| writable(r)), "{w:x?}");
             assert_eq!(w[0], START);
             assert_eq!(w[w.len() - 2..], END);
