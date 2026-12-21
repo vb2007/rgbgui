@@ -28,7 +28,8 @@ export component StripEditor inherits VerticalLayout {
             root.led-edited(i, root.brush);
         }
     }
-    spacing: Theme.gap;
+    // room under the controls for the hint below the LED count field
+    spacing: Theme.gap + 6px;
     // The count is typed into a field and only sent on Enter, focus loss or an accessibility
     // set-value: every count sent truncates or extends the strip on the device, so neither the
     // digits of "45" nor mouse-wheel steps may reach it one by one.
@@ -40,6 +41,8 @@ export component StripEditor inherits VerticalLayout {
     }
     // The typed value if it is a number, else the device's count.
     private property <int> pending: count-edit.text.is-float() ? count-edit.text.to-float().round() : count;
+    // a valid typed count that hasn't been sent
+    private property <bool> pending-count: count-edit.text.is-float() && count-edit.text.to-float().round() != root.count;
 
     // The count last sent, until the device confirms it: LEDs past it must not be painted
     // in the meantime, or the write would land after the count and be refused. If the device
@@ -66,30 +69,48 @@ export component StripEditor inherits VerticalLayout {
             color: Theme.muted;
         }
 
-        count-edit := LineEdit {
+        // The field, with the "Enter to apply" hint drawn under it: the hint takes no layout
+        // space, so it can't widen the row or re-wrap the LEDs at narrow widths.
+        Rectangle {
             width: 80px;
-            input-type: number;
-            text: root.count;
-            enabled: root.enabled;
-            accessible-id: root.aid + "/count";
-            accessible-label: root.label + " LED count";
-            accessible-action-set-value(v) => {
-                if v.is-float() {
-                    root.commit(v.to-float());
+            min-height: count-edit.min-height;
+            preferred-height: count-edit.preferred-height;
+
+            count-edit := LineEdit {
+                width: parent.width;
+                height: parent.height;
+                input-type: number;
+                text: root.count;
+                enabled: root.enabled;
+                accessible-id: root.aid + "/count";
+                accessible-label: root.label + " LED count";
+                accessible-description: root.pending-count ? "Press Enter to apply" : "";
+                accessible-action-set-value(v) => {
+                    if v.is-float() {
+                        root.commit(v.to-float());
+                    }
+                }
+                accepted(t) => {
+                    if t.is-float() {
+                        root.commit(t.to-float());
+                    }
+                }
+                // Tab commits too; leaving the field any other way (a click, another window) keeps
+                // the typed value as pending, shown by the hint, rather than sending it.
+                key-pressed(e) => {
+                    if (e.text == Key.Tab || e.text == Key.Backtab) && self.text != root.count && self.text.is-float() {
+                        root.commit(self.text.to-float());
+                    }
+                    reject
                 }
             }
-            accepted(t) => {
-                if t.is-float() {
-                    root.commit(t.to-float());
-                }
-            }
-            // Tab commits too; leaving the field any other way (a click, another window) keeps
-            // the typed value as pending, shown by the hint, rather than sending it.
-            key-pressed(e) => {
-                if (e.text == Key.Tab || e.text == Key.Backtab) && self.text != root.count && self.text.is-float() {
-                    root.commit(self.text.to-float());
-                }
-                reject
+
+            if root.pending-count: Text {
+                x: 2px;
+                y: parent.height + 1px;
+                text: "Enter to apply";
+                font-size: 10px;
+                color: Theme.muted;
             }
         }
 
@@ -122,13 +143,6 @@ export component StripEditor inherits VerticalLayout {
             clicked => {
                 root.fill(root.brush, min(root.count, root.committed));
             }
-        }
-
-        // At the end of the row, so its appearing doesn't move the buttons.
-        if count-edit.text.is-float() && count-edit.text.to-float().round() != root.count: Text {
-            text: "Enter to apply";
-            vertical-alignment: center;
-            color: Theme.muted;
         }
     }
 
