@@ -1,9 +1,7 @@
 //! Connects the Slint UI to the I/O worker: converts the device model into the UI's
 //! structs and turns UI callbacks into worker commands.
 
-use crate::{
-    AppWindow, Backend, Binding, Control, ControlKind, Device, DeviceKind, DeviceState, Key,
-};
+use crate::{AppWindow, Backend, Binding, Control, ControlKind, Device, DeviceState, Key};
 use rgbgui::model::{self, Kind, Rgb, Value};
 use rgbgui::worker::{self, Command, Status, Update};
 use slint::{Color, ComponentHandle, Model, ModelRc, SharedString, Timer, TimerMode, VecModel};
@@ -41,7 +39,7 @@ impl Connection {
 
 pub fn connect(ui: &AppWindow) -> Connection {
     let backend = ui.global::<Backend>();
-    // Replace the placeholder devices from model.slint; the worker fills this in.
+    // A model the glue owns, so updates can edit its rows in place.
     let devices = Rc::new(VecModel::<Device>::default());
     backend.set_devices(devices.clone().into());
 
@@ -339,15 +337,6 @@ fn device(d: worker::DeviceState) -> Device {
         detail: d.id.clone().into(),
         id: d.id.into(),
         name: d.name.into(),
-        kind: match d.kind {
-            model::DeviceKind::Keyboard => DeviceKind::Keyboard,
-            model::DeviceKind::Mouse => DeviceKind::Mouse,
-            model::DeviceKind::Headset => DeviceKind::Headset,
-            model::DeviceKind::Motherboard => DeviceKind::Motherboard,
-            model::DeviceKind::Gpu => DeviceKind::Gpu,
-            model::DeviceKind::Ram => DeviceKind::Ram,
-            model::DeviceKind::Other => DeviceKind::Other,
-        },
         state,
         message: message.into(),
         controls: model(d.controls.into_iter().map(control)),
