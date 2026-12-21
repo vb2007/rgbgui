@@ -1,7 +1,7 @@
 # Agent Instructions
 
-This project uses [Slint](https://slint.dev) for its user interface.
-It started from the [slint-rust-template](https://github.com/slint-ui/slint-rust-template) template.
+RGB GUI controls this PC's devices through its own Rust drivers; see [README.md](README.md).
+It uses [Slint](https://slint.dev) for its user interface. The crate is in `source/`.
 This file may be older than the code.
 Where they disagree, trust the code, and update this file.
 
@@ -24,20 +24,6 @@ codex plugin add slint@slint
 # Other agents
 npx skills add slint-ui/ai-plugins --skill slint
 ```
-
-## Turning the Template Into a Project
-
-Check whether the project still carries parts of the template, and offer to replace them:
-
-- `README.md` still describes the template.
-  Rewrite it for this application: what it does, how to build and run it, and screenshots.
-- The Git history is the template's, for example when `git log` shows commits from the Slint developers.
-  Offer to start a fresh history, and ask before you remove the old one.
-- Names from the template, such as `slint-rust-template` in `Cargo.toml`, remain in the build files and code.
-- This file still describes the template.
-  Update it for this project, and remove this section when nothing of the template is left.
-
-Do nothing here if the project has already done these steps.
 
 ## Development Workflow
 
@@ -69,7 +55,7 @@ Read the matching `.yml` file and copy its parts by hand:
 |---|---|---|
 | `bug.yml` | `[Bug] ` | `bug` |
 | `feature.yml` | `[Feature] ` | `enhancement` |
-| `device.yml` | `[Device] ` | `enhancement` |
+| `device.yml` | `[Device] ` | `device` |
 | `documentation.yml` | `[Docs] ` | `documentation` |
 
 ```sh
@@ -158,10 +144,16 @@ gh pr view --json closingIssuesReferences   # check that the issue is linked
 
 ## Build and Run
 
+Run cargo in `source/`:
+
 ```sh
+cd source
 cargo build
 cargo run
+RGBGUI_MOCK=1 cargo run   # simulated devices, no hardware needed
 ```
+
+A test that writes to hardware must be `#[ignore]` and return early unless `devices::live_write_opt_in` allows it (see `source/src/devices/mod.rs`).
 
 ## Live Preview
 
