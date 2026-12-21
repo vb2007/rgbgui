@@ -603,9 +603,8 @@ pub fn ruler_frame(n: usize, len: usize) -> Vec<Rgb> {
 
 use crate::config::{self, Settings};
 use crate::model::{self, Control, Device, DeviceKind, Kind, Value};
-use crate::transport::hidraw::{self, Hidraw};
+use crate::transport::hidraw::{self, Hidraw, HidrawNode};
 use std::io;
-use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 /// Finds the controller in sysfs by VID:PID and its report descriptor; opens nothing.
@@ -613,7 +612,7 @@ pub fn probe() -> io::Result<Vec<Box<dyn Device>>> {
     Ok(hidraw::find(VENDOR_ID, PRODUCT_ID)
         .into_iter()
         .filter(|n| n.report_descriptor().is_ok_and(|d| is_fusion2_descriptor(&d)))
-        .map(|n| Box::new(Fusion2::new(n.dev)) as Box<dyn Device>)
+        .map(|n| Box::new(Fusion2::new(Some(n))) as Box<dyn Device>)
         .collect())
 }
 
@@ -669,9 +668,10 @@ fn header_of(zone: Zone) -> Option<Header> {
     }
 }
 
+/// The modes a user can pick. `Unchanged` isn't one: it's the unknown starting state (index `None`).
 fn modes(zone: Zone) -> Vec<Mode> {
     use EffectKind::*;
-    let mut m = vec![Mode::Unchanged];
+    let mut m = Vec::new();
     m.extend([Off, Static, Pulse, Flash, DoubleFlash, ColorCycle, Random].map(Mode::Effect));
     if header_of(zone).is_some() {
         m.extend([Mode::Effect(Wave), Mode::Direct]);
@@ -690,7 +690,7 @@ struct ZoneState {
 #[derive(Default)]
 struct HeaderState {
     /// Strip colours; the length is the user-calibrated LED count (0 = not set up).
-    leds: Vec<Rgb>,
+    leds: Vec<Option<Rgb>>,
     order: Option<ColorOrder>,
     ruler: bool,
     order_test: bool,
@@ -702,7 +702,8 @@ struct HeaderState {
 }
 
 pub struct Fusion2 {
-    path: PathBuf,
+    /// `None` only in unit tests, which never open a device.
+    node: Option<HidrawNode>,
     dev: Option<Hidraw>,
     info: Option<Info>,
     zones: [ZoneState; 5],
@@ -725,9 +726,9 @@ fn read_info(dev: &Hidraw) -> io::Result<Info> {
 }
 
 impl Fusion2 {
-    fn new(path: PathBuf) -> Self {
+    fn new(node: Option<HidrawNode>) -> Self {
         Self {
-            path,
+            node,
             dev: None,
             info: None,
             zones: std::array::from_fn(|_| ZoneState { mode: Mode::Unchanged, e: Effect::default(), sent: None }),
@@ -741,7 +742,8 @@ impl Fusion2 {
     /// Opens the node and reads the info block once. Only `cc 60` and a get-feature are sent.
     fn open(&mut self) -> io::Result<&Hidraw> {
         if self.dev.is_none() {
-            let dev = Hidraw::open(&self.path)?;
+            let node = self.node.as_ref().ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no device node"))?;
+            let dev = Hidraw::open(node)?;
             let info = read_info(&dev)?;
             // Calibration first: a stored colour order wins over the controller's hint.
             self.saved = config::load(&self.id());
@@ -808,7 +810,7 @@ impl Fusion2 {
     fn apply_settings(&mut self, s: &Settings) {
         for (key, h) in ["d_led1", "d_led2"].into_iter().zip(&mut self.headers) {
             if let Some(n) = s.get(&format!("{key}.leds.count")).and_then(|v| v.parse().ok()) {
-                h.leds = vec![[0, 0, 0]; usize::min(n, MAX_ARGB_LEDS)];
+                h.leds = vec![None; usize::min(n, MAX_ARGB_LEDS)];
             }
             if let Some(v) = s.get(&format!("{key}.order.value")) {
                 h.order = ColorOrder::ALL.into_iter().find(|o| format!("{o:?}").eq_ignore_ascii_case(v)).or(h.order);
@@ -827,13 +829,13 @@ impl Fusion2 {
             let (key, group, z) = (ZONE_KEYS[zi], zone.name(), &self.zones[zi]);
             let id = |f: &str| format!("{key}.{f}");
             let options = modes(zone);
-            let index = options.iter().position(|m| *m == z.mode).unwrap_or(0);
+            let index = options.iter().position(|m| *m == z.mode);
             let labels = options.iter().map(|m| m.label().to_string()).collect();
             out.push(Control::new(&id("mode"), "Mode", Kind::Choice { options: labels, index }).group(group));
             if let Mode::Effect(k) = z.mode {
                 use EffectKind::*;
                 if matches!(k, Static | Pulse | Flash | DoubleFlash) {
-                    out.push(Control::new(&id("color"), "Colour", Kind::Color(z.e.color)).group(group));
+                    out.push(Control::new(&id("color"), "Colour", Kind::Color(Some(z.e.color))).group(group));
                 }
                 if k != Off {
                     let kind = Kind::Slider { value: z.e.brightness as f32, min: 0.0, max: 100.0, step: 1.0, unit: "%".into() };
@@ -841,7 +843,7 @@ impl Fusion2 {
                 }
                 if matches!(k, Pulse | Flash | DoubleFlash | ColorCycle | Wave) {
                     let options = SPEEDS.iter().map(|s| s.1.to_string()).collect();
-                    let index = SPEEDS.iter().position(|s| s.0 == z.e.speed).unwrap();
+                    let index = SPEEDS.iter().position(|s| s.0 == z.e.speed);
                     out.push(Control::new(&id("speed"), "Speed", Kind::Choice { options, index }).group(group));
                 }
                 let slider = |value: u8, min: f32| Kind::Slider { value: value as f32, min, max: 7.0, step: 1.0, unit: String::new() };
@@ -852,7 +854,7 @@ impl Fusion2 {
                 if k == ColorCycle {
                     let n = if z.e.colors == 0 { 7 } else { z.e.colors };
                     out.push(Control::new(&id("colors"), "Palette colours", slider(n, 1.0)).group(group));
-                    out.push(Control::new(&id("fade"), "Fade between colours", Kind::Toggle(z.e.fade)).group(group));
+                    out.push(Control::new(&id("fade"), "Fade between colours", Kind::Toggle(Some(z.e.fade))).group(group));
                 }
                 if k == Flash {
                     out.push(Control::new(&id("flashes"), "Flashes", slider(z.e.flashes, 1.0)).group(group));
@@ -862,11 +864,11 @@ impl Fusion2 {
             let hs = &self.headers[h as usize];
             let strip = Kind::Strip { led_count: hs.leds.len(), max_leds: MAX_ARGB_LEDS, colors: hs.leds.clone() };
             out.push(Control::new(&id("leds"), "LEDs", strip).group(group));
-            out.push(Control::new(&id("ruler"), "Calibration ruler", Kind::Toggle(hs.ruler)).group(group));
+            out.push(Control::new(&id("ruler"), "Calibration ruler", Kind::Toggle(Some(hs.ruler))).group(group));
             let options = ColorOrder::ALL.iter().map(|o| format!("{o:?}").to_uppercase()).collect();
-            let index = ColorOrder::ALL.iter().position(|o| Some(*o) == hs.order).unwrap_or(2);
+            let index = ColorOrder::ALL.iter().position(|o| Some(*o) == hs.order);
             out.push(Control::new(&id("order"), "Colour order", Kind::Choice { options, index }).group(group));
-            out.push(Control::new(&id("order_test"), "Test colour order", Kind::Toggle(hs.order_test)).group(group));
+            out.push(Control::new(&id("order_test"), "Test colour order", Kind::Toggle(Some(hs.order_test))).group(group));
             // The firmware's own effects use the controller's stored order, not ours.
             let mut write = Control::new(&id("order_write"), "Use this order for hardware effects too", Kind::Action);
             write.enabled = CALIBRATION_FIELD_ORDER_VERIFIED;
@@ -874,7 +876,7 @@ impl Fusion2 {
             if hs.order_test {
                 for (k, label) in ["LED 1 is sent red; it shows", "LED 2 is sent green; it shows"].into_iter().enumerate() {
                     let options = ["?", "Red", "Green", "Blue"].map(String::from).to_vec();
-                    let index = SEEN.iter().position(|s| *s == hs.seen[k]).unwrap();
+                    let index = SEEN.iter().position(|s| *s == hs.seen[k]);
                     let f = if k == 0 { "seen_red" } else { "seen_green" };
                     out.push(Control::new(&id(f), label, Kind::Choice { options, index }).group(group));
                 }
@@ -909,9 +911,9 @@ impl Fusion2 {
                 let h = header_of(zone).expect("only headers have other controls");
                 let hs = &mut self.headers[h as usize];
                 match (field, value) {
-                    ("leds", Value::LedColor(i, c)) => hs.leds[*i] = *c,
+                    ("leds", Value::LedColor(i, c)) => hs.leds[*i] = Some(*c),
                     ("leds", Value::LedCount(n)) => {
-                        hs.leds.resize(*n, [0, 0, 0]);
+                        hs.leds.resize(*n, None);
                         out.extend(self.length_packet(h, *n));
                     }
                     ("ruler", Value::Bool(b)) => {
@@ -986,7 +988,7 @@ impl Fusion2 {
                 } else if hs.order_test {
                     (vec![[255, 0, 0], [0, 255, 0]], ColorOrder::Rgb)
                 } else {
-                    (hs.leds.clone(), hs.order.unwrap_or(ColorOrder::Grb))
+                    (hs.leds.iter().map(|c| c.unwrap_or_default()).collect(), hs.order.unwrap_or(ColorOrder::Grb))
                 };
                 let mut shown = frame.clone();
                 while shown.last() == Some(&[0, 0, 0]) {
@@ -1395,7 +1397,7 @@ mod tests {
                                    06 89 ff 09 cc a1 01 85 cc 09 01 15 00 26 ff 00 75 08 95 3f b1 00 c0";
 
     fn driver() -> Fusion2 {
-        let mut d = Fusion2::new(PathBuf::from("/nonexistent"));
+        let mut d = Fusion2::new(None);
         d.set_info(Info::decode(&hex(LIVE_INFO)).unwrap());
         d
     }
@@ -1415,13 +1417,13 @@ mod tests {
         let d = driver();
         let c = d.build_controls();
         let mode = c.iter().find(|c| c.id == "led_c1.mode").unwrap();
-        assert!(matches!(&mode.kind, Kind::Choice { index: 0, options } if options[0] == "Unchanged"));
+        assert!(matches!(&mode.kind, Kind::Choice { index: None, options } if options[0] == "Off"));
         assert!(!c.iter().any(|c| c.id == "led_c1.color"));
         let leds = c.iter().find(|c| c.id == "d_led1.leds").unwrap();
         assert_eq!(leds.kind, Kind::Strip { led_count: 0, max_leds: 1024, colors: vec![] });
         // Colour order is read back from the controller's calibration (GRB).
         let order = c.iter().find(|c| c.id == "d_led2.order").unwrap();
-        assert!(matches!(&order.kind, Kind::Choice { index: 2, .. }));
+        assert!(matches!(&order.kind, Kind::Choice { index: Some(2), .. }));
     }
 
     #[test]
@@ -1476,6 +1478,9 @@ mod tests {
     fn identical_frames_are_skipped() {
         let mut d = driver();
         d.plan("d_led2.leds", &Value::LedCount(3)).unwrap();
+        // Never-written LEDs are unknown, not black.
+        assert!(matches!(&d.build_controls().iter().find(|c| c.id == "d_led2.leds").unwrap().kind,
+            Kind::Strip { colors, .. } if *colors == vec![None; 3]));
         d.plan("d_led2.mode", &mode_index(Zone::DLed2, Mode::Direct)).unwrap();
         assert_eq!(d.plan("d_led2.order", &Value::Index(2)).unwrap(), Vec::<Packet>::new()); // GRB again
         let p = d.plan("d_led2.leds", &Value::LedColor(0, [10, 20, 30])).unwrap();
@@ -1524,7 +1529,7 @@ mod tests {
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .into();
         assert_eq!(s, want);
-        let mut fresh = Fusion2::new(PathBuf::from("/nonexistent"));
+        let mut fresh = Fusion2::new(None);
         fresh.apply_settings(&s);
         fresh.set_info(Info::decode(&hex(LIVE_INFO)).unwrap()); // controller hint must not override
         assert_eq!(fresh.headers[0].leds.len(), 27);
@@ -1631,7 +1636,7 @@ mod tests {
     #[ignore]
     fn fusion2_session() {
         let node = hidraw::find(VENDOR_ID, PRODUCT_ID).into_iter().next().expect("no 048d:5702");
-        let mut d = Fusion2::new(node.dev);
+        let mut d = Fusion2::new(Some(node));
         d.open().unwrap();
         for step in std::env::var("FUSION2_SET").unwrap_or_default().split(';').filter(|s| !s.is_empty()) {
             let (id, v) = step.split_once('=').unwrap();
