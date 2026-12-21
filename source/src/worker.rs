@@ -67,6 +67,9 @@ pub fn run(devices: Vec<Box<dyn Device>>, commands: Receiver<Command>, send: imp
     let mut slots: Vec<_> = devices
         .into_iter()
         .map(|device| Slot {
+            id: device.id(),
+            name: device.name(),
+            kind: device.kind(),
             device,
             cache: Vec::new(),
             panicked: None,
@@ -85,7 +88,7 @@ pub fn run(devices: Vec<Box<dyn Device>>, commands: Receiver<Command>, send: imp
                     control,
                     value,
                 } => {
-                    let Some(slot) = slots.iter_mut().find(|s| s.device.id() == device) else {
+                    let Some(slot) = slots.iter_mut().find(|s| s.id == device) else {
                         eprintln!("worker: no device {device}");
                         continue;
                     };
@@ -100,6 +103,10 @@ pub fn run(devices: Vec<Box<dyn Device>>, commands: Receiver<Command>, send: imp
 /// One device and what the worker knows about it.
 struct Slot {
     device: Box<dyn Device>,
+    // read once, so a driver that panicked is never called again, not even for these
+    id: String,
+    name: String,
+    kind: DeviceKind,
     /// The last controls read from the device: kept when a read fails.
     cache: Vec<Control>,
     /// Set once the driver panicked. Its state may be torn mid-call, so it is never called
@@ -123,6 +130,10 @@ impl Slot {
     fn state(&mut self, written: io::Result<()>) -> DeviceState {
         let read = self.call(|d| d.controls()).map(|c| self.cache = c);
         let status = match written.and(read) {
+            // a panic outranks any other error: the device stays dead from now on
+            _ if self.panicked.is_some() => {
+                Status::Error(self.panicked.clone().unwrap_or_default())
+            }
             Ok(()) => Status::Ok,
             Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
                 Status::PermissionDenied(e.to_string())
@@ -136,9 +147,9 @@ impl Slot {
             Err(e) => Status::Error(e.to_string()),
         };
         DeviceState {
-            id: self.device.id(),
-            name: self.device.name(),
-            kind: self.device.kind(),
+            id: self.id.clone(),
+            name: self.name.clone(),
+            kind: self.kind,
             status,
             controls: self.cache.clone(),
         }
@@ -398,5 +409,66 @@ mod tests {
         );
         assert_eq!(set_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(updates.len(), 5);
+    }
+
+    #[test]
+    fn guarded_reports_the_panic_message() {
+        let literal = guarded::<()>(|| panic!("x")).unwrap_err();
+        assert_eq!(literal.to_string(), "driver panicked: x");
+        let formatted = guarded::<()>(|| panic!("led {}", 3)).unwrap_err();
+        assert_eq!(formatted.to_string(), "driver panicked: led 3");
+        assert_eq!(literal.kind(), io::ErrorKind::Other);
+    }
+
+    /// `controls` works at detection; then `set` fails normally and the `controls` read
+    /// after it panics: the panic is what the user sees.
+    struct FailsThenPanics {
+        reads: usize,
+    }
+
+    impl Device for FailsThenPanics {
+        fn id(&self) -> String {
+            "test:fails".into()
+        }
+        fn name(&self) -> String {
+            "Fails".into()
+        }
+        fn kind(&self) -> DeviceKind {
+            DeviceKind::Other
+        }
+        fn controls(&mut self) -> io::Result<Vec<Control>> {
+            self.reads += 1;
+            if self.reads > 1 {
+                panic!("controls exploded");
+            }
+            Ok(Vec::new())
+        }
+        fn set(&mut self, _: &str, _: &Value) -> io::Result<()> {
+            Err(io::Error::other("write failed"))
+        }
+    }
+
+    #[test]
+    fn a_panic_outranks_the_write_error() {
+        let (tx, rx) = mpsc::channel();
+        let (utx, urx) = mpsc::channel();
+        tx.send(Command::Set {
+            device: "test:fails".into(),
+            control: "c".into(),
+            value: Value::Trigger,
+        })
+        .unwrap();
+        drop(tx);
+        run(vec![Box::new(FailsThenPanics { reads: 0 })], rx, |u| {
+            utx.send(u).unwrap()
+        });
+        let updates: Vec<_> = urx.try_iter().collect();
+        let Update::Device(d) = &updates[1] else {
+            panic!("{:?}", updates[1])
+        };
+        assert_eq!(
+            d.status,
+            Status::Error("driver panicked: controls exploded".into())
+        );
     }
 }
