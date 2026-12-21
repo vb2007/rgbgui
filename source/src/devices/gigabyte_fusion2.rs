@@ -1956,15 +1956,13 @@ mod tests {
     }
 
     /// Visual session with the user: writes to the board, one step per run.
-    /// `RGBGUI_Z790_LIVE_WRITE=1 FUSION2_SET='led_c1.mode=i:1;led_c1.color=c:ff0000' cargo test --lib fusion2_session -- --ignored --nocapture`
+    /// `RGBGUI_LIVE_WRITE=devices::gigabyte_fusion2::tests::fusion2_session FUSION2_SET='led_c1.mode=i:1;led_c1.color=c:ff0000' cargo test --lib fusion2_session -- --ignored --nocapture`
     /// Without the opt-in it opens nothing, so a bare `cargo test -- --ignored` stays read-only (#35).
     /// Raw steps: `raw_slot=<s>:on|off`, `raw_static=<zone key>:<rrggbb>:<0..255>`, `cal_dled2=<ORDER>`.
     #[test]
     #[ignore]
     fn fusion2_session() {
-        // shortcut: own opt-in variable until the shared RGBGUI_LIVE_WRITE helper (#35) lands.
-        if std::env::var("RGBGUI_Z790_LIVE_WRITE").as_deref() != Ok("1") {
-            eprintln!("skipped: set RGBGUI_Z790_LIVE_WRITE=1 to write to the board");
+        if !crate::devices::live_write_opt_in("devices::gigabyte_fusion2::tests::fusion2_session") {
             return;
         }
         let node = hidraw::find(VENDOR_ID, PRODUCT_ID)
