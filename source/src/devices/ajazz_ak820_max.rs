@@ -975,7 +975,8 @@ pub fn encode_change(
     match (control, value) {
         ("effect", Value::Index(i)) => {
             let mode = EFFECTS.get(*i).ok_or_else(bad)?.0;
-            led = match modes.get(usize::from(mode)).copied().flatten() {
+            let own = modes.get(usize::from(mode)).copied().flatten();
+            led = match own {
                 // the target effect's own settings, as last read
                 Some(own) => own,
                 // never read: keep brightness and speed, carry the colour only from an effect
@@ -998,8 +999,16 @@ pub fn encode_change(
             };
             led.mode = mode;
             match mode {
-                // the vendor app: picture 1, a fixed cyan the firmware ignores
-                13 => (led.flags, led.rgb) = (0x00, [0x00, 0xC8, 0xC8]),
+                // the picture number (high nibble) from its own settings, else picture 1; the
+                // vendor's fixed cyan, which the firmware ignores
+                13 => {
+                    let picture = if own.is_some() {
+                        led.flags & 0xF0
+                    } else {
+                        0x00
+                    };
+                    (led.flags, led.rgb) = (picture, [0x00, 0xC8, 0xC8]);
+                }
                 3 => led.flags = (led.flags & 0xF0) | 7,
                 _ => {}
             }
@@ -1736,6 +1745,17 @@ mod tests {
         modes[1] = Some(state.led);
         let r = encode_change(&picture, &modes, "effect", &Value::Index(0)).unwrap();
         assert_eq!(&r[..9], &[7, 1, 2, 4, 2, 0xb4, 0xb4, 0xb4, 0xD3]);
+        // picture mode read before on picture 2: it stays picture 2
+        let mut pics = vec![None; 32];
+        pics[13] = Some(LedParam {
+            mode: 13,
+            speed: 2,
+            brightness: 4,
+            flags: 0x10,
+            rgb: [0, 0xC8, 0xC8],
+        });
+        let r = encode_change(&state, &pics, "effect", &Value::Index(12)).unwrap();
+        assert_eq!(&r[..8], &[7, 13, 2, 4, 0x10, 0, 0xC8, 0xC8]);
         // a wave's direction option doesn't leak into a fresh effect
         let wave = State {
             led: LedParam {
