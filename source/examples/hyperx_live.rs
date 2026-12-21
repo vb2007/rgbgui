@@ -7,6 +7,10 @@
 //! test    four blocks red/green/blue/magenta, brightness ramp 20..100 %
 //! cyan    OpenRGB's saved Direct cyan (00 FB FF, brightness 100) on all four blocks
 //! rainbow factory default
+//! order   LED 0 white, LEDs 1-4 black (LED order)
+//! off     E3<-01 (wiki-only)
+//! black   Static black (fallback for off)
+//! rainbow-fast  Rainbow at timer 0x01F4
 
 use rgbgui::devices::hyperx_dram::{self as ram, ADDR, Independent, Led, Write};
 use rgbgui::transport::i2c::I2c;
@@ -37,7 +41,35 @@ fn plan(which: &str) -> Vec<Write> {
             ram::encode_independent(Independent::Static, &b)
         }
         "rainbow" => ram::encode_factory(),
-        _ => fail("usage: hyperx_live <test|cyan|rainbow> [--live]"),
+        // LED 0 white, LEDs 1-4 black, on the two detected DIMMs (blocks 0x41, 0xA1) only
+        "order" => {
+            let white = Led {
+                color: [0xFF; 3],
+                brightness: 100,
+            };
+            let black = Led {
+                color: [0; 3],
+                brightness: 100,
+            };
+            let leds = [white, black, black, black, black];
+            ram::encode_independent(Independent::Static, &[(1, leds), (3, leds)])
+        }
+        "off" => ram::encode(ram::Effect::Off),
+        "black" => ram::encode(ram::Effect::Static {
+            color: [0; 3],
+            brightness: 100,
+        }),
+        // the mode frame only, like encode_factory: no DD write on E3 modes (untested)
+        "rainbow-fast" => {
+            let mut w = ram::encode(ram::Effect::Rainbow {
+                brightness: 100,
+                timer: 0x01F4,
+            });
+            w.truncate(6);
+            assert_eq!(w[5], (0xE1, 0x03));
+            w
+        }
+        _ => fail("usage: hyperx_live <test|cyan|rainbow|order|off|black|rainbow-fast> [--live]"),
     }
 }
 
