@@ -737,12 +737,13 @@ mod tests {
         assert_eq!(firmware(Identity([0x14, 0, 0])), "1.4");
     }
 
-    /// Live gates, then identify. Exits on the first error; nothing is retried.
-    /// `RGBGUI_GPU_LIVE` must name the test, so a blanket `--ignored` run touches nothing.
-    // shortcut: own variable until #35's shared RGBGUI_LIVE_WRITE helper lands.
-    fn live_bus(test: &str) -> I2c {
-        let opted_in = std::env::var("RGBGUI_GPU_LIVE").is_ok_and(|v| v == test);
-        assert!(opted_in, "set RGBGUI_GPU_LIVE={test} to run this live test");
+    /// Live gates, then identify. `None` unless `RGBGUI_LIVE_WRITE` names this test, so a
+    /// blanket `--ignored` run touches nothing. Exits on the first error; nothing is retried.
+    fn live_bus(test: &str) -> Option<I2c> {
+        let test = format!("devices::gigabyte_rtx4060ti::tests::{test}");
+        if !crate::devices::live_write_opt_in(&test) {
+            return None;
+        }
         let openrgb = std::process::Command::new("pgrep")
             .args(["-afi", "openrgb"])
             .output();
@@ -765,11 +766,11 @@ mod tests {
         let id = identify(&bus);
         println!("identify -> {id:?}");
         id.unwrap();
-        bus
+        Some(bus)
     }
 
     fn send_live(test: &str, frames: [[u8; 4]; 3]) {
-        let bus = live_bus(test);
+        let Some(bus) = live_bus(test) else { return };
         for f in frames {
             println!("write {f:02X?}");
             Bus::write(&bus, &f).unwrap();
@@ -777,7 +778,7 @@ mod tests {
     }
 
     // Live tests. Each needs the orchestrator's approval and a cold boot, and is run on its own:
-    // `RGBGUI_GPU_LIVE=<name> cargo test devices::gigabyte_rtx4060ti::tests::<name> -- --exact --ignored --nocapture`
+    // `RGBGUI_LIVE_WRITE=devices::gigabyte_rtx4060ti::tests::<name> cargo test devices::gigabyte_rtx4060ti::tests::<name> -- --exact --ignored --nocapture`
 
     /// Sends only the identify command.
     #[test]
