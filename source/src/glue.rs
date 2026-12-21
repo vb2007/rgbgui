@@ -28,7 +28,7 @@ pub fn connect(ui: &AppWindow) {
             Update::Device(state) => {
                 let new = device(state);
                 if let Some(i) = devices.iter().position(|d| d.id == new.id) {
-                    sync_device(devices, i, new);
+                    sync_device(devices, i, new, true);
                 }
             }
         }
@@ -190,16 +190,18 @@ fn sync_devices(devices: &VecModel<Device>, new: Vec<Device>) {
         return;
     }
     for (i, d) in new.into_iter().enumerate() {
-        sync_device(devices, i, d);
+        sync_device(devices, i, d, false);
     }
 }
 
-fn sync_device(devices: &VecModel<Device>, row: usize, mut new: Device) {
+/// `after_write`: this is the worker's reply to a Set, not a periodic refresh.
+fn sync_device(devices: &VecModel<Device>, row: usize, mut new: Device, after_write: bool) {
     let Some(old) = devices.row_data(row) else {
         return;
     };
     // After a failed write, rebuild the rows so widgets drop the value the device refused.
-    if new.state != DeviceState::Ok {
+    // Not on refresh: that would close popups on a device in error every 30 s.
+    if after_write && new.state != DeviceState::Ok {
         devices.set_row_data(row, new);
         return;
     }
@@ -459,6 +461,10 @@ mod tests {
         let devices = VecModel::from(vec![dev(DeviceState::Ok)]);
         let before = devices.row_data(0).unwrap().controls;
         sync_devices(&devices, vec![dev(DeviceState::Error)]);
+        let refreshed = devices.row_data(0).unwrap();
+        assert!(before == refreshed.controls, "a refresh rebuilt the rows");
+        assert_eq!(refreshed.state, DeviceState::Error);
+        sync_device(&devices, 0, dev(DeviceState::Error), true);
         assert!(before != devices.row_data(0).unwrap().controls);
     }
 
