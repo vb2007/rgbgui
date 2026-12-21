@@ -28,7 +28,6 @@ pub mod func {
     pub const EQ_GET_INFO: u8 = 0;
     pub const EQ_GET_FREQUENCIES: u8 = 1;
     pub const EQ_GET: u8 = 2;
-    pub const EQ_SET: u8 = 3;
     pub const SIDETONE_GET: u8 = 0;
     pub const SIDETONE_SET: u8 = 1;
     pub const ADC_GET: u8 = 0;
@@ -166,24 +165,6 @@ pub fn parse_eq_frequencies(p: &[u8], band_count: u8) -> Vec<u16> {
 /// EQ `get(0)` reply: the stored signed dB per band, starting at byte 0 (Solaar; confirmed by the #10 verifier).
 pub fn parse_eq(p: &[u8]) -> [i8; 10] {
     std::array::from_fn(|i| p[i] as i8)
-}
-
-/// Where an EQ write goes (OpenLogi; unverified on this v1 feature, so treat every write as a flash write).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum EqStore {
-    Ram = 0x00,
-    RamAndEeprom = 0x01,
-    Eeprom = 0x02,
-}
-
-/// EQ `set` parameters: the store selector, then signed dB per band, clamped to ±`range_db`.
-pub fn set_eq(store: EqStore, gains: &[i8; 10], range_db: i8) -> [u8; 11] {
-    let mut p = [0u8; 11];
-    p[0] = store as u8;
-    for (b, g) in p[1..].iter_mut().zip(gains) {
-        *b = (*g).clamp(-range_db, range_db) as u8;
-    }
-    p
 }
 
 /// Sidetone level, 0–100, for both `get` replies and `set` parameters.
@@ -356,10 +337,6 @@ pub struct G733<T: Read + Write> {
     open: Box<dyn FnMut() -> io::Result<T> + Send>,
     session: Option<Session<T>>,
     lights: [Light; 2],
-    /// Gains moved in the UI but not yet applied: every EQ write may reach flash (dossier §9).
-    eq_pending: Option<[i8; 10]>,
-    /// Gains last applied: the read-back may show the stored copy instead.
-    eq_written: Option<[i8; 10]>,
 }
 
 impl<T: Read + Write> G733<T> {
@@ -368,8 +345,6 @@ impl<T: Read + Write> G733<T> {
             open: Box::new(open),
             session: None,
             lights: [Light::default(); 2],
-            eq_pending: None,
-            eq_written: None,
         }
     }
 
@@ -439,8 +414,9 @@ impl<T: Read + Write> G733<T> {
             )
             .group("Audio"),
         );
-        let read = parse_eq(&s.hidpp.call(feature::EQUALIZER, func::EQ_GET, &[0x00])?);
-        let gains = self.eq_pending.or(self.eq_written).unwrap_or(read);
+        // shortcut: read-only; fw U2 00.06 rejects every known setEQ layout (dossier §9),
+        // enable writes once a G HUB capture shows the v1 format.
+        let gains = parse_eq(&s.hidpp.call(feature::EQUALIZER, func::EQ_GET, &[0x00])?);
         let range = info.eq_range as f32;
         for (b, hz) in info.eq_bands.iter().enumerate() {
             let label = if *hz >= 1000 {
@@ -448,23 +424,19 @@ impl<T: Read + Write> G733<T> {
             } else {
                 format!("{hz} Hz")
             };
-            out.push(
-                slider(
-                    &format!("eq.{b}"),
-                    &label,
-                    gains[b] as f32,
-                    -range,
-                    range,
-                    1.0,
-                    "dB",
-                )
-                .group("Equalizer"),
-            );
+            let mut band = slider(
+                &format!("eq.{b}"),
+                &label,
+                gains[b] as f32,
+                -range,
+                range,
+                1.0,
+                "dB",
+            )
+            .group("Equalizer");
+            band.enabled = false;
+            out.push(band);
         }
-        let mut apply =
-            Control::new("eq.apply", "Apply equalizer", Kind::Action).group("Equalizer");
-        apply.enabled = self.eq_pending.is_some();
-        out.push(apply);
         let minutes = s
             .hidpp
             .call(feature::ADC_MEASUREMENT, func::AUTO_OFF_GET, &[])?[0];
@@ -536,28 +508,6 @@ impl<T: Read + Write> G733<T> {
                     func::SIDETONE_SET,
                     &set_sidetone(v.round() as u8),
                 )?;
-            }
-            ("eq.apply", Value::Trigger) => {
-                if let Some(gains) = self.eq_pending.take() {
-                    s.hidpp.call(
-                        feature::EQUALIZER,
-                        func::EQ_SET,
-                        &set_eq(EqStore::Ram, &gains, info.eq_range),
-                    )?;
-                    self.eq_written = Some(gains);
-                }
-            }
-            (c, Value::Number(v)) if c.starts_with("eq.") => {
-                let band: usize = c[3..].parse().map_err(|_| hidpp::Error::BadParams)?;
-                if band >= info.eq_bands.len() {
-                    return Err(hidpp::Error::BadParams);
-                }
-                let mut gains = match self.eq_pending.or(self.eq_written) {
-                    Some(g) => g,
-                    None => parse_eq(&s.hidpp.call(feature::EQUALIZER, func::EQ_GET, &[0x00])?),
-                };
-                gains[band] = (v.round() as i8).clamp(-info.eq_range, info.eq_range);
-                self.eq_pending = Some(gains);
             }
             ("auto_off", Value::Index(i)) => {
                 let current = s
@@ -897,12 +847,6 @@ mod tests {
             parse_eq(&reply(&[0xF4, 0x0C, 0x03])),
             [-12, 12, 3, 0, 0, 0, 0, 0, 0, 0]
         );
-        assert_eq!(
-            set_eq(EqStore::Ram, &[-12, 12, 3, 0, 0, 0, 0, 0, -20, 20], 12),
-            [0x00, 0xF4, 0x0C, 0x03, 0, 0, 0, 0, 0, 0xF4, 0x0C]
-        );
-        // Solaar's write: EEPROM only.
-        assert_eq!(set_eq(EqStore::Eeprom, &[0; 10], 12)[0], 0x02);
     }
 
     #[test]
@@ -996,10 +940,6 @@ mod driver_tests {
                 ],
                 (0x8310, 1) => vec![0x07, 0x0F, 0xA0, 0x1F, 0x40, 0x3E, 0x80],
                 (0x8310, 2) => self.eq.map(|g| g as u8).to_vec(),
-                (0x8310, 3) => {
-                    self.eq = std::array::from_fn(|i| p[1 + i] as i8);
-                    vec![]
-                }
                 (0x8300, 0) => vec![self.sidetone],
                 (0x8300, 1) => {
                     self.sidetone = p[0];
@@ -1011,7 +951,7 @@ mod driver_tests {
 
         /// Requests that set something: (feature index, function, params).
         fn writes(&self) -> Vec<(u8, u8, Vec<u8>)> {
-            let set = |f: u8, func: u8| matches!((f, func), (4, 3) | (6, 3) | (7, 1) | (8, 2));
+            let set = |f: u8, func: u8| matches!((f, func), (4, 3) | (7, 1) | (8, 2));
             self.log
                 .iter()
                 .filter(|(f, func, _)| set(*f, *func))
@@ -1109,7 +1049,7 @@ mod driver_tests {
         assert!(!c.iter().any(|c| c.id == "primary.color"));
         let labels: Vec<_> = c
             .iter()
-            .filter(|c| c.id.starts_with("eq.") && c.id != "eq.apply")
+            .filter(|c| c.id.starts_with("eq."))
             .map(|c| c.label.as_str())
             .collect();
         assert_eq!(
@@ -1181,30 +1121,17 @@ mod driver_tests {
     }
 
     #[test]
-    fn eq_moves_stay_pending_until_applied() {
-        let (mut d, sim) = g733(baseline());
-        d.controls().unwrap();
-        d.set("eq.0", &Value::Number(6.0)).unwrap();
-        d.set("eq.9", &Value::Number(-3.0)).unwrap();
-        assert!(
-            sim.lock().unwrap().writes().is_empty(),
-            "no write per slider tick"
-        );
+    fn eq_is_read_only() {
+        let (mut d, sim) = g733(Sim {
+            eq: [3, 0, 0, 0, 0, 0, 0, 0, 0, -2],
+            ..baseline()
+        });
         let c = d.controls().unwrap();
-        assert!(c.iter().find(|c| c.id == "eq.apply").unwrap().enabled);
-        d.set("eq.apply", &Value::Trigger).unwrap();
-        let writes = sim.lock().unwrap().writes();
-        let mut p = vec![0x00, 0x06, 0, 0, 0, 0, 0, 0, 0, 0, 0xFD];
-        p.resize(16, 0);
-        assert_eq!(writes, [(6, 3, p)], "one RAM-store write");
-        assert!(
-            !d.controls()
-                .unwrap()
-                .iter()
-                .find(|c| c.id == "eq.apply")
-                .unwrap()
-                .enabled
-        );
+        let band0 = c.iter().find(|c| c.id == "eq.0").unwrap();
+        assert!(!band0.enabled);
+        assert!(matches!(band0.kind, Kind::Slider { value, .. } if value == 3.0));
+        assert!(d.set("eq.0", &Value::Number(6.0)).is_err());
+        assert!(sim.lock().unwrap().writes().is_empty());
     }
 
     #[test]
@@ -1235,15 +1162,13 @@ mod driver_tests {
         d.controls().unwrap();
         d.set("logo.effect", &Value::Index(1)).unwrap();
         d.set("sidetone", &Value::Number(1.0)).unwrap();
-        d.set("eq.1", &Value::Number(1.0)).unwrap();
-        d.set("eq.apply", &Value::Trigger).unwrap();
         d.set("auto_off", &Value::Index(1)).unwrap();
         d.controls().unwrap();
         let allowed = |f: u16, func: u8| match f {
             0x0000 => func == 0,
             0x0003 => func == 1,
             0x8070 => matches!(func, 0 | 1 | 2 | 3 | 0xE),
-            0x8310 => func <= 3,
+            0x8310 => func <= 2,
             0x8300 => func <= 1,
             0x1F20 => func <= 2,
             _ => false,
@@ -1288,43 +1213,32 @@ mod live {
         }
     }
 
-    /// Writes sidetone and the RAM-store EQ, reads them back, and restores what was there.
+    /// Writes sidetone and auto-off, reads them back, and restores what was there.
     #[test]
     #[ignore]
-    fn sidetone_and_eq_round_trip() {
+    fn sidetone_and_auto_off_round_trip() {
         let mut h = raw();
-        let sidetone = h.call(feature::SIDETONE, func::SIDETONE_GET, &[]).unwrap()[0];
-        let eq = parse_eq(&h.call(feature::EQUALIZER, func::EQ_GET, &[0]).unwrap());
-        println!("before: sidetone {sidetone}, eq {eq:?}");
-
-        h.call(feature::SIDETONE, func::SIDETONE_SET, &set_sidetone(20))
-            .unwrap();
-        let back = h.call(feature::SIDETONE, func::SIDETONE_GET, &[]).unwrap()[0];
-        h.call(
-            feature::SIDETONE,
-            func::SIDETONE_SET,
-            &set_sidetone(sidetone),
-        )
-        .unwrap();
-        let restored = h.call(feature::SIDETONE, func::SIDETONE_GET, &[]).unwrap()[0];
-        println!("sidetone: wrote 20, read {back}, restored {restored}");
-
-        let mut test = eq;
-        test[0] = if eq[0] == 3 { 4 } else { 3 };
-        let store = EqStore::Ram;
-        let w = h.call(feature::EQUALIZER, func::EQ_SET, &set_eq(store, &test, 12));
-        let after = h
-            .call(feature::EQUALIZER, func::EQ_GET, &[0])
-            .map(|p| parse_eq(&p));
-        // restore only if the test write was accepted
-        let r = w
-            .is_ok()
-            .then(|| h.call(feature::EQUALIZER, func::EQ_SET, &set_eq(store, &eq, 12)));
-        let restored_eq = parse_eq(&h.call(feature::EQUALIZER, func::EQ_GET, &[0]).unwrap());
-        println!("eq {store:?}: write {w:?}, read {after:?}, restore {r:?}, now {restored_eq:?}");
-
-        assert_eq!((back, restored), (20, sidetone));
-        assert!(w.is_ok());
-        assert_eq!(restored_eq, eq);
+        for (feature, get, set, test) in [
+            (
+                feature::SIDETONE,
+                func::SIDETONE_GET,
+                func::SIDETONE_SET,
+                20,
+            ),
+            (
+                feature::ADC_MEASUREMENT,
+                func::AUTO_OFF_GET,
+                func::AUTO_OFF_SET,
+                15,
+            ),
+        ] {
+            let before = h.call(feature, get, &[]).unwrap()[0];
+            h.call(feature, set, &[test]).unwrap();
+            let back = h.call(feature, get, &[]).unwrap()[0];
+            h.call(feature, set, &[before]).unwrap();
+            let restored = h.call(feature, get, &[]).unwrap()[0];
+            println!("{feature:04X}: {before} -> wrote {test}, read {back}, restored {restored}");
+            assert_eq!((back, restored), (test, before));
+        }
     }
 }
