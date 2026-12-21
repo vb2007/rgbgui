@@ -385,7 +385,7 @@ pub enum EffectKind {
 pub struct Effect {
     pub kind: EffectKind,
     pub color: Rgb,
-    /// 0..=100, clamped.
+    /// 0..=255 ([`MAX_BRIGHTNESS`]); pulse is clamped to [`MAX_PULSE_BRIGHTNESS`].
     pub brightness: u8,
     pub speed: Speed,
     /// Pulse, flash and double flash: 0 uses `color`, 1..=7 cycle through that many palette
@@ -492,9 +492,17 @@ pub fn encode_effect(zone: Zone, e: &Effect) -> Packet {
     p
 }
 
-/// `cc 2i` with an empty body (type 0): clears a slot. What a cleared slot shows is unverified.
+/// `cc 2i` with an empty body (type 0): clears a slot; a cleared slot shows dark.
 pub fn clear_slot(zone: Zone) -> Packet {
     packet(CMD_EFFECT_BASE + zone.slot())
+}
+
+/// Empties all eight slots, each with its own apply: Gigabyte's start-up sequence, and the
+/// only thing that brought D_LED2 back after a stuck effect in the visual session.
+pub fn clear_all_slots() -> Vec<Packet> {
+    (0..8u8)
+        .flat_map(|s| [packet(CMD_EFFECT_BASE + s), apply(1 << s)])
+        .collect()
 }
 
 /// `cc 28`: apply the staged effects of every zone in `mask`.
@@ -888,6 +896,10 @@ impl Fusion2 {
                 Control::new("saving", "Saving to the board", Kind::Readout(save.into()))
                     .group("Controller"),
             );
+            out.push(
+                Control::new("reset", "Reset lighting (all effects off)", Kind::Action)
+                    .group("Controller"),
+            );
         }
         for (zi, zone) in Zone::ALL.into_iter().enumerate() {
             let (key, group, z) = (ZONE_KEYS[zi], zone.name(), &self.zones[zi]);
@@ -1042,6 +1054,13 @@ impl Fusion2 {
     /// returns the packets that bring the board in line. Talks to no hardware.
     fn plan(&mut self, id: &str, value: &Value) -> io::Result<Vec<Packet>> {
         model::apply(&mut self.build_controls(), id, value)?;
+        if id == "reset" {
+            for z in &mut self.zones {
+                z.mode = Mode::Unchanged;
+                z.sent = None;
+            }
+            return Ok(clear_all_slots());
+        }
         let (key, field) = id.split_once('.').unwrap_or((id, ""));
         let zi = ZONE_KEYS.iter().position(|k| *k == key).ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, format!("{id} is read-only"))
@@ -1119,6 +1138,8 @@ impl Fusion2 {
     fn render(&mut self, zone: Zone) -> Vec<Packet> {
         let mut out = Vec::new();
         let z = &self.zones[Zone::ALL.iter().position(|x| *x == zone).unwrap()];
+        // Set when the header just left per-LED mode: its effect slot must be written again.
+        let mut resend = false;
         if let Some(h) = header_of(zone) {
             let hi = h as usize;
             let capacity = self
@@ -1141,6 +1162,7 @@ impl Fusion2 {
                     self.direct[0] == Some(true),
                     self.direct[1] == Some(true),
                 ));
+                resend = !direct;
                 if direct {
                     // Blank whatever an earlier run or app may have lit, up to the length class.
                     hs.last_frame = None;
@@ -1177,7 +1199,7 @@ impl Fusion2 {
         if let Mode::Effect(kind) = z.mode {
             let p = encode_effect(zone, &Effect { kind, ..z.e });
             let zi = Zone::ALL.iter().position(|x| *x == zone).unwrap();
-            if self.zones[zi].sent != Some(p) {
+            if resend || self.zones[zi].sent != Some(p) {
                 self.zones[zi].sent = Some(p);
                 out.push(p);
                 out.push(apply(zone.mask())); // exactly the slot just written
@@ -1908,6 +1930,38 @@ mod tests {
     }
 
     #[test]
+    fn leaving_the_ruler_rewrites_an_unchanged_effect() {
+        let mut d = driver();
+        let stat = mode_index(Zone::DLed2, Mode::Effect(EffectKind::Static));
+        let p = d.plan("d_led2.mode", &stat).unwrap();
+        let effect = p[1];
+        d.plan("d_led2.ruler", &Value::Bool(true)).unwrap();
+        // The effect itself didn't change, but the slot must show again.
+        let p = d.plan("d_led2.ruler", &Value::Bool(false)).unwrap();
+        assert_eq!(p, vec![direct_mode(false, false), effect, apply(0x40)]);
+    }
+
+    #[test]
+    fn reset_empties_every_slot_and_forgets_modes() {
+        let mut d = driver();
+        let stat = mode_index(Zone::LedC1, Mode::Effect(EffectKind::Static));
+        d.plan("led_c1.mode", &stat).unwrap();
+        let p = d.plan("reset", &Value::Trigger).unwrap();
+        assert_eq!(p.len(), 16);
+        expect(&p[0], "cc 20");
+        expect(&p[1], "cc 28 01");
+        expect(&p[14], "cc 27");
+        expect(&p[15], "cc 28 80");
+        assert!(
+            d.zones
+                .iter()
+                .all(|z| z.mode == Mode::Unchanged && z.sent.is_none())
+        );
+        // The next effect is written even if it matches the one before the reset.
+        assert_eq!(d.plan("led_c1.mode", &stat).unwrap().len(), 2);
+    }
+
+    #[test]
     fn leaving_per_led_restores_the_effect_slot() {
         let mut d = driver();
         d.plan("d_led1.mode", &mode_index(Zone::DLed1, Mode::Direct))
@@ -1999,7 +2053,7 @@ mod tests {
                 }
                 send(&d, &[p, apply(1 << slot)]);
             } else if id == "raw_static" {
-                // `<zone key>:<rrggbb>:<brightness byte>`: static colour past the 100 clamp, for the
+                // `<zone key>:<rrggbb>:<brightness byte>`: static colour with a raw brightness byte, for the
                 // brightness-scale check and restoring OpenRGB's 255.
                 let mut it = v.split(':');
                 let (key, rgb, b) = (it.next().unwrap(), it.next().unwrap(), it.next().unwrap());
