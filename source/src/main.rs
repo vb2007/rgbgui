@@ -3,9 +3,6 @@
 
 use std::error::Error;
 
-#[allow(dead_code)] // used by the Logitech drivers (#9, #10)
-mod hidpp;
-
 slint::include_modules!();
 
 fn main() -> Result<(), Box<dyn Error>> {
