@@ -1,4 +1,4 @@
-import { SpinBox, Button } from "std-widgets.slint";
+import { LineEdit, Button } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
 import { Backend } from "../model.slint";
 import { ColorSwatch } from "../color-picker.slint";
@@ -19,9 +19,20 @@ export component StripEditor inherits VerticalLayout {
     private property <length> dot: 22px;
     private property <int> per-row: max(1, (self.width / (dot + 6px)).floor());
     spacing: Theme.gap;
-    // Typing into the SpinBox replaces its binding; follow the device's count again.
+    // The count is typed into a field and only sent on Enter, focus loss or an accessibility
+    // set-value: every count sent truncates or extends the strip on the device, so neither the
+    // digits of "45" nor mouse-wheel steps may reach it one by one.
     changed count => {
-        spin.value = count;
+        count-edit.text = count;
+    }
+    // The typed value if it is a number, else the device's count.
+    private property <int> pending: count-edit.text.is-float() ? count-edit.text.to-float().round() : count;
+
+    function commit(n: float) {
+        if root.enabled {
+            root.count-edited(clamp(round(n), 0, root.max-count));
+        }
+        count-edit.text = root.count;
     }
 
     HorizontalLayout {
@@ -34,31 +45,40 @@ export component StripEditor inherits VerticalLayout {
             color: Theme.muted;
         }
 
-        spin := SpinBox {
-            accessible-id: root.aid + "/count";
-            width: 110px;
+        count-edit := LineEdit {
+            width: 80px;
+            input-type: number;
+            text: root.count;
             enabled: root.enabled;
-            minimum: 0;
-            maximum: root.max-count;
-            value: root.count;
-            edited(n) => {
-                root.count-edited(n);
+            accessible-id: root.aid + "/count";
+            accessible-label: "LED count";
+            accessible-action-set-value(v) => {
+                if v.is-float() {
+                    root.commit(v.to-float());
+                }
+            }
+            accepted(t) => {
+                if t.is-float() {
+                    root.commit(t.to-float());
+                }
+            }
+            changed has-focus => {
+                if !self.has-focus && self.text != root.count {
+                    if self.text.is-float() {
+                        root.commit(self.text.to-float());
+                    } else {
+                        self.text = root.count;
+                    }
+                }
             }
         }
 
-        Button {
-            text: "−10";
-            enabled: root.enabled && root.count > 0;
+        for step in [-10, -1, 1, 10]: Button {
+            text: step < 0 ? "−" + (-step) : "+" + step;
+            accessible-label: (step < 0 ? "Decrease LED count by " : "Increase LED count by ") + abs(step);
+            enabled: root.enabled && (step < 0 ? root.pending > 0 : root.pending < root.max-count);
             clicked => {
-                root.count-edited(max(0, root.count - 10));
-            }
-        }
-
-        Button {
-            text: "+10";
-            enabled: root.enabled && root.count < root.max-count;
-            clicked => {
-                root.count-edited(min(root.max-count, root.count + 10));
+                root.commit(root.pending + step);
             }
         }
 
