@@ -1,9 +1,10 @@
-//! Per-device calibration that the hardware can't store or report (ARGB LED count, colour
-//! order), kept across runs in `$XDG_CONFIG_HOME/rgbgui/calibration.conf`. Calibration only:
-//! no lighting profiles.
+//! Per-device calibration that the hardware can't detect or store (for example the ARGB LED
+//! count per header), kept across runs in `$XDG_CONFIG_HOME/rgbgui/calibration.conf`.
+//! Calibration only: no lighting profiles.
 //!
 //! A driver calls `load(&id)` when it creates its device and `save(&id, &settings)` when the
-//! user changes a calibration value. The file is one section per device id:
+//! user changes a calibration value. Run one instance at a time: with two, the last save wins.
+//! The file is one section per device id:
 //!
 //! ```text
 //! [z790:048d:5702]
@@ -18,37 +19,58 @@ use std::path::{Path, PathBuf};
 pub type Settings = BTreeMap<String, String>;
 type Sections = BTreeMap<String, Settings>;
 
-/// The device's calibration. A missing or unreadable file means no calibration.
+/// The device's calibration. A missing, unreadable or corrupt file means no calibration.
 pub fn load(device_id: &str) -> Settings {
     path().map(|p| load_from(&p, device_id)).unwrap_or_default()
 }
 
 /// Replaces the device's calibration (an empty map removes it) and writes the file atomically.
+/// Errors are `ErrorKind::Other`, so they never read as a missing or forbidden device.
 pub fn save(device_id: &str, settings: &Settings) -> io::Result<()> {
     let path = path().ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::NotFound,
-            "neither XDG_CONFIG_HOME nor HOME is set",
-        )
+        io::Error::other("calibration not saved: no absolute XDG_CONFIG_HOME or HOME")
     })?;
     save_to(&path, device_id, settings)
 }
 
 fn path() -> Option<PathBuf> {
-    let xdg = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute());
-    let base = xdg.or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".config")))?;
+    let xdg = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
+    let base = xdg.filter(|p| p.is_absolute()).or_else(|| {
+        let home = std::env::home_dir().filter(|p| p.is_absolute())?;
+        Some(home.join(".config"))
+    })?;
     Some(base.join("rgbgui/calibration.conf"))
 }
 
 fn load_from(path: &Path, device_id: &str) -> Settings {
-    read(path).remove(device_id).unwrap_or_default()
+    match read(path) {
+        Ok(mut sections) => sections.remove(device_id).unwrap_or_default(),
+        Err(e) => {
+            eprintln!("{}: ignoring saved calibration: {e}", path.display());
+            Settings::new()
+        }
+    }
 }
 
 fn save_to(path: &Path, device_id: &str, settings: &Settings) -> io::Result<()> {
+    write_section(path, device_id, settings)
+        .map_err(|e| io::Error::other(format!("calibration not saved: {}: {e}", path.display())))
+}
+
+fn write_section(path: &Path, device_id: &str, settings: &Settings) -> io::Result<()> {
     check(device_id, settings)?;
-    let mut sections = read(path);
+    let mut sections = match read(path) {
+        Ok(sections) => sections,
+        // Corrupt: keep it for the user as .bad instead of overwriting it, then start fresh.
+        Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+            let bad = path.with_extension("conf.bad");
+            fs::rename(path, &bad)?;
+            eprintln!("{}: {e}; moved to {}", path.display(), bad.display());
+            Sections::new()
+        }
+        // Unreadable right now (EACCES, EIO): writing would erase the other devices.
+        Err(e) => return Err(e),
+    };
     if settings.is_empty() {
         sections.remove(device_id);
     } else {
@@ -58,21 +80,25 @@ fn save_to(path: &Path, device_id: &str, settings: &Settings) -> io::Result<()> 
     fs::create_dir_all(dir)?;
     // Write a temp file beside it and rename over it, so a crash leaves the old file or the new one.
     let tmp = dir.join(format!(".calibration.conf.{}", std::process::id()));
-    let mut file = fs::File::create(&tmp)?;
-    file.write_all(format(&sections).as_bytes())?;
-    file.sync_all()?;
-    fs::rename(&tmp, path)
+    let written = fs::File::create(&tmp).and_then(|mut file| {
+        file.write_all(format(&sections).as_bytes())?;
+        file.sync_all()?;
+        fs::rename(&tmp, path)
+    });
+    if written.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    written
 }
 
-/// The whole file, or nothing when it is missing or corrupt.
-fn read(path: &Path) -> Sections {
-    let Ok(text) = fs::read_to_string(path) else {
-        return Sections::new();
+/// The whole file: empty when it doesn't exist, InvalidData when it isn't ours to parse.
+fn read(path: &Path) -> io::Result<Sections> {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Sections::new()),
+        Err(e) => return Err(e), // a non-UTF-8 file is InvalidData too
     };
-    parse(&text).unwrap_or_else(|| {
-        eprintln!("{}: unreadable, ignoring saved calibration", path.display());
-        Sections::new()
-    })
+    parse(&text).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "not a calibration file"))
 }
 
 fn parse(text: &str) -> Option<Sections> {
@@ -132,10 +158,12 @@ fn check(device_id: &str, settings: &Settings) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
 
     fn dir(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("rgbgui-config-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
         d
     }
 
@@ -152,7 +180,8 @@ mod tests {
         let path = d.join("rgbgui/calibration.conf");
         assert_eq!(load_from(&path, "z790:048d:5702"), Settings::new());
 
-        let z790 = settings(&[("dled1.count", "60"), ("dled1.order", "GRB")]);
+        // values may hold '=', '#' and '[': only keys and ids are restricted
+        let z790 = settings(&[("dled1.count", "60"), ("note", "a=b #c [d]")]);
         save_to(&path, "z790:048d:5702", &z790).unwrap();
         save_to(&path, "gpu:i2c", &settings(&[("order", "RGB")])).unwrap();
         assert_eq!(load_from(&path, "z790:048d:5702"), z790);
@@ -166,26 +195,69 @@ mod tests {
     }
 
     #[test]
-    fn corrupt_file_means_no_calibration_and_is_replaced_on_save() {
+    fn corrupt_file_is_ignored_on_load_and_kept_as_bad_on_save() {
         let d = dir("corrupt");
         let path = d.join("calibration.conf");
-        fs::create_dir_all(&d).unwrap();
-        fs::write(&path, "count=60\n[z790]\n").unwrap(); // a key before any section
-        assert_eq!(load_from(&path, "z790"), Settings::new());
-        fs::write(&path, [0xff, 0xfe]).unwrap(); // not UTF-8
+        let corrupt = "[z790]\ndled1.count=60\nnot a setting\n";
+        fs::write(&path, corrupt).unwrap();
         assert_eq!(load_from(&path, "z790"), Settings::new());
 
-        save_to(&path, "z790", &settings(&[("dled1.count", "30")])).unwrap();
-        assert_eq!(load_from(&path, "z790"), settings(&[("dled1.count", "30")]));
+        save_to(&path, "gpu", &settings(&[("order", "RGB")])).unwrap();
+        assert_eq!(
+            fs::read_to_string(d.join("calibration.conf.bad")).unwrap(),
+            corrupt
+        );
+        assert_eq!(load_from(&path, "gpu"), settings(&[("order", "RGB")]));
+
+        fs::write(&path, [b'[', b'z', b']', b'\n', 0xff, 0xfe]).unwrap(); // not UTF-8
+        assert_eq!(load_from(&path, "z"), Settings::new());
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn unreadable_file_is_left_alone_and_the_error_is_not_a_device_error() {
+        let d = dir("unreadable");
+        let path = d.join("calibration.conf");
+        save_to(&path, "z790", &settings(&[("dled1.count", "60")])).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read(&path).is_ok() {
+            fs::remove_dir_all(&d).unwrap();
+            return; // running as root: permissions don't apply
+        }
+        let err = save_to(&path, "gpu", &settings(&[("order", "RGB")])).unwrap_err();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::Other);
+        assert!(
+            err.to_string().starts_with("calibration not saved: "),
+            "{err}"
+        );
+        assert_eq!(load_from(&path, "z790"), settings(&[("dled1.count", "60")]));
+        assert_eq!(fs::read_dir(&d).unwrap().count(), 1);
         fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]
     fn values_the_format_cant_hold_are_refused() {
         let path = dir("refused").join("calibration.conf");
-        assert!(save_to(&path, "a]b", &settings(&[("k", "v")])).is_err());
-        assert!(save_to(&path, "dev", &settings(&[("k=x", "v")])).is_err());
-        assert!(save_to(&path, "dev", &settings(&[("k", "two\nlines")])).is_err());
+        let refused = [
+            ("a]b", "k", "v"),
+            ("a\nb", "k", "v"),
+            (" dev", "k", "v"),
+            ("", "k", "v"),
+            ("dev", "k=x", "v"),
+            ("dev", "[k", "v"),
+            ("dev", "#k", "v"),
+            ("dev", "k\nx", "v"),
+            ("dev", " k", "v"),
+            ("dev", "", "v"),
+            ("dev", "k", "two\nlines"),
+            ("dev", "k", " v"),
+            ("dev", "k", "v "),
+        ];
+        for (id, key, value) in refused {
+            let err = save_to(&path, id, &settings(&[(key, value)])).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::Other, "{id:?} {key:?} {value:?}");
+        }
         assert!(!path.exists());
     }
 
