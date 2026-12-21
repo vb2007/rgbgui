@@ -55,7 +55,7 @@ pub fn detect() -> Vec<Box<dyn Device>> {
         .iter()
         .filter(|(name, _)| (*name == "mock") == mock)
         .flat_map(|(name, probe)| {
-            probe().unwrap_or_else(|e| {
+            crate::worker::guarded(probe).unwrap_or_else(|e| {
                 eprintln!("{name}: detection failed: {e}");
                 Vec::new()
             })

@@ -5,6 +5,7 @@ use crate::devices;
 use crate::model::{Control, Device, DeviceKind, Value};
 use std::io;
 use std::mem::discriminant;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 
@@ -87,7 +88,7 @@ pub fn run(devices: Vec<Box<dyn Device>>, commands: Receiver<Command>, send: imp
                         eprintln!("worker: no device {device}");
                         continue;
                     };
-                    let written = d.set(&control, &value);
+                    let written = guarded(|| d.set(&control, &value));
                     send(Update::Device(state(d.as_mut(), cache, written)));
                 }
             }
@@ -133,12 +134,25 @@ fn coalesce(first: Command, rest: impl Iterator<Item = Command>) -> Vec<Command>
         .collect()
 }
 
+/// Runs one driver call, turning a panic into an error for that device only, so a bug in
+/// one driver doesn't stop I/O for every device.
+pub(crate) fn guarded<T>(call: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+    catch_unwind(AssertUnwindSafe(call)).unwrap_or_else(|panic| {
+        let message = panic
+            .downcast_ref::<&str>()
+            .map(|s| s.to_string())
+            .or_else(|| panic.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "unknown cause".into());
+        Err(io::Error::other(format!("driver panicked: {message}")))
+    })
+}
+
 fn state(
     device: &mut dyn Device,
     cache: &mut Vec<Control>,
     written: io::Result<()>,
 ) -> DeviceState {
-    let read = device.controls().map(|c| *cache = c);
+    let read = guarded(|| device.controls()).map(|c| *cache = c);
     let status = match written.and(read) {
         Ok(()) => Status::Ok,
         Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
@@ -257,5 +271,83 @@ mod tests {
             mouse.controls[0].kind,
             Kind::Slider { value: 3200.0, .. }
         ));
+    }
+
+    /// Panics in `set`, or in `controls` once `explode` is set.
+    struct Panicky {
+        explode: bool,
+    }
+
+    impl Device for Panicky {
+        fn id(&self) -> String {
+            "test:panicky".into()
+        }
+        fn name(&self) -> String {
+            "Panicky".into()
+        }
+        fn kind(&self) -> DeviceKind {
+            DeviceKind::Other
+        }
+        fn controls(&mut self) -> io::Result<Vec<Control>> {
+            if self.explode {
+                panic!("controls exploded");
+            }
+            Ok(vec![Control::new("c", "Colour", Kind::Color(None))])
+        }
+        fn set(&mut self, _: &str, _: &Value) -> io::Result<()> {
+            self.explode = true;
+            let leds: Vec<u8> = Vec::new();
+            let _ = leds[3]; // the kind of index bug the review found
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_panicking_driver_fails_alone() {
+        let (tx, rx) = mpsc::channel();
+        let (utx, urx) = mpsc::channel();
+        let panicky = Command::Set {
+            device: "test:panicky".into(),
+            control: "c".into(),
+            value: Value::Color([1, 2, 3]),
+        };
+        tx.send(panicky).unwrap();
+        tx.send(set("dpi", Value::Number(3200.0))).unwrap();
+        tx.send(Command::Refresh).unwrap();
+        drop(tx);
+        let mut devices = devices::mock::probe().unwrap();
+        devices.push(Box::new(Panicky { explode: false }));
+        run(devices, rx, |u| utx.send(u).unwrap());
+        let updates: Vec<_> = urx.try_iter().collect();
+
+        // set panicked, then controls panicked too: one Error, the last good controls kept
+        let Update::Device(p) = &updates[1] else {
+            panic!("{:?}", updates[1])
+        };
+        let Status::Error(msg) = &p.status else {
+            panic!("{:?}", p.status)
+        };
+        assert!(
+            msg.starts_with("driver panicked: index out of bounds"),
+            "{msg}"
+        );
+        assert_eq!(p.controls.len(), 1);
+        // the worker lives on: the next device's write and a refresh still work
+        let Update::Device(mouse) = &updates[2] else {
+            panic!("{:?}", updates[2])
+        };
+        assert_eq!(
+            (mouse.id.as_str(), &mouse.status),
+            ("mock:mouse", &Status::Ok)
+        );
+        let Update::Devices(all) = &updates[3] else {
+            panic!("{:?}", updates[3])
+        };
+        let p = all.iter().find(|d| d.id == "test:panicky").unwrap();
+        assert!(matches!(&p.status, Status::Error(m) if m == "driver panicked: controls exploded"));
+        assert!(
+            all.iter()
+                .any(|d| d.id == "mock:mouse" && d.status == Status::Ok)
+        );
     }
 }
