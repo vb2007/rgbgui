@@ -16,6 +16,10 @@ export component StripEditor inherits VerticalLayout {
     private property <length> dot: 22px;
     private property <int> per-row: max(1, (self.width / (dot + 6px)).floor());
     spacing: Theme.gap;
+    // Typing into the SpinBox replaces its binding; follow the device's count again.
+    changed count => {
+        spin.value = count;
+    }
 
     HorizontalLayout {
         spacing: Theme.gap;
@@ -27,7 +31,7 @@ export component StripEditor inherits VerticalLayout {
             color: Theme.muted;
         }
 
-        SpinBox {
+        spin := SpinBox {
             width: 110px;
             enabled: root.enabled;
             minimum: 0;
