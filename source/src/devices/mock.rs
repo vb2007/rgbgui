@@ -76,7 +76,7 @@ impl Device for Mock {
         self.check()?;
         // Mode parameters: "color" applies to Static and Breathing, "speed" to Breathing and Wave.
         let mode = self.state.iter().find_map(|c| match (&*c.id, &c.kind) {
-            ("mode", Kind::Choice { index, .. }) => Some(*index),
+            ("mode", Kind::Choice { index, .. }) => *index,
             _ => None,
         });
         let shown = |c: &&Control| {
@@ -97,7 +97,7 @@ impl Device for Mock {
 fn choice(options: &[&str], index: usize) -> Kind {
     Kind::Choice {
         options: options.iter().map(|s| s.to_string()).collect(),
-        index,
+        index: Some(index),
     }
 }
 
@@ -113,7 +113,8 @@ fn slider(value: f32, min: f32, max: f32, step: f32, unit: &str) -> Kind {
 
 fn keyboard() -> Vec<Control> {
     let keys = layout_60();
-    let colors = vec![[255, 255, 255]; keys.len()];
+    // per-key colours are write-only on real keyboards: unknown until set
+    let colors = vec![None; keys.len()];
     vec![
         Control::new(
             "mode",
@@ -121,7 +122,7 @@ fn keyboard() -> Vec<Control> {
             choice(&["Static", "Breathing", "Wave", "Off"], 0),
         )
         .group("Lighting"),
-        Control::new("color", "Colour", Kind::Color([0, 128, 255])).group("Lighting"),
+        Control::new("color", "Colour", Kind::Color(Some([0, 128, 255]))).group("Lighting"),
         Control::new("speed", "Speed", slider(3.0, 1.0, 5.0, 1.0, "")).group("Lighting"),
         Control::new(
             "brightness",
@@ -159,7 +160,7 @@ fn keyboard() -> Vec<Control> {
             },
         )
         .group("Keys"),
-        Control::new("nkro", "N-key rollover", Kind::Toggle(true)).group("Keyboard"),
+        Control::new("nkro", "N-key rollover", Kind::Toggle(Some(true))).group("Keyboard"),
         Control::new("save", "Save to device", Kind::Action),
         Control::new("firmware", "Firmware", Kind::Readout("1.0.4".into())).group("Info"),
     ]
@@ -190,7 +191,7 @@ fn mouse() -> Vec<Control> {
             choice(&["125 Hz", "250 Hz", "500 Hz", "1000 Hz"], 3),
         )
         .group("Sensor"),
-        Control::new("color", "Logo colour", Kind::Color([0, 255, 0])).group("Lighting"),
+        Control::new("color", "Logo colour", Kind::Color(Some([0, 255, 0]))).group("Lighting"),
         Control::new(
             "buttons",
             "Buttons",
@@ -206,14 +207,20 @@ fn mouse() -> Vec<Control> {
 
 fn motherboard() -> Vec<Control> {
     vec![
-        Control::new("chipset", "Chipset accent", Kind::Color([255, 0, 0])).group("Zones"),
+        // a write-only controller: nothing is known until the user sets it
+        Control::new("chipset", "Chipset accent", Kind::Color(None)).group("Zones"),
+        Control::new("effect", "Effect", Kind::Choice { options: ["Static", "Pulse", "Cycle"].map(String::from).to_vec(), index: None })
+            .group("Zones"),
+        Control::new("speed", "Effect speed", Kind::Slider { value: f32::NAN, min: 1.0, max: 10.0, step: 1.0, unit: String::new() })
+            .group("Zones"),
+        Control::new("enabled", "Lighting on", Kind::Toggle(None)).group("Zones"),
         Control::new(
             "dled1",
             "D_LED1",
             Kind::Strip {
                 led_count: 30,
                 max_leds: 120,
-                colors: vec![[255, 0, 255]; 30],
+                colors: vec![None; 30],
             },
         )
         .group("Zones"),
@@ -266,10 +273,10 @@ mod tests {
             }
         }
         for k in [
-            Kind::Color([0; 3]),
+            Kind::Color(None),
             choice(&[], 0),
             slider(0.0, 0.0, 0.0, 0.0, ""),
-            Kind::Toggle(false),
+            Kind::Toggle(None),
             Kind::Action,
             Kind::Readout(String::new()),
             Kind::PerKey {

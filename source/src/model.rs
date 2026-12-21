@@ -29,26 +29,31 @@ pub struct Key {
 /// A control's type, its constraints and its current value.
 /// A lighting mode is a `Choice`; its parameters are ordinary controls that follow it,
 /// and the driver returns a different list when the mode changes.
+///
+/// Most of this hardware can't report its state, so every value can be unknown until the
+/// user sets it: `None`, or NaN for numbers. Never invent a value the device didn't report.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Kind {
-    Color(Rgb),
+    Color(Option<Rgb>),
     Choice {
         options: Vec<String>,
-        index: usize,
+        index: Option<usize>,
     },
     Slider {
+        /// NaN when unknown.
         value: f32,
         min: f32,
         max: f32,
         step: f32,
         unit: String,
     },
-    Toggle(bool),
+    Toggle(Option<bool>),
     Action,
     Readout(String),
+    /// `colors` is indexed by `led_index`.
     PerKey {
         keys: Vec<Key>,
-        colors: Vec<Rgb>,
+        colors: Vec<Option<Rgb>>,
     },
     /// One number per key, indexed by `led_index` (actuation point, rapid-trigger sensitivity).
     /// NaN means unknown (write-only firmware). With `options`, values are option indices
@@ -65,7 +70,7 @@ pub enum Kind {
     Strip {
         led_count: usize,
         max_leds: usize,
-        colors: Vec<Rgb>,
+        colors: Vec<Option<Rgb>>,
     },
     /// `buttons[i] = (name, index into actions)`.
     ButtonMap {
@@ -105,8 +110,10 @@ impl Control {
     /// Drivers that cache state can call this before writing to the device.
     pub fn apply(&mut self, value: &Value) -> io::Result<()> {
         match (&mut self.kind, value) {
-            (Kind::Color(c), Value::Color(v)) => *c = *v,
-            (Kind::Choice { options, index }, Value::Index(i)) if *i < options.len() => *index = *i,
+            (Kind::Color(c), Value::Color(v)) => *c = Some(*v),
+            (Kind::Choice { options, index }, Value::Index(i)) if *i < options.len() => {
+                *index = Some(*i)
+            }
             (
                 Kind::Slider {
                     value,
@@ -137,12 +144,12 @@ impl Control {
                 }
                 .ok_or_else(|| invalid(format!("{value:?} is not valid for control {}", self.id)))?
             }
-            (Kind::Toggle(b), Value::Bool(v)) => *b = *v,
+            (Kind::Toggle(b), Value::Bool(v)) => *b = Some(*v),
             (Kind::Action, Value::Trigger) => {}
             (Kind::PerKey { colors, .. } | Kind::Strip { colors, .. }, Value::LedColor(i, c))
                 if *i < colors.len() =>
             {
-                colors[*i] = *c
+                colors[*i] = Some(*c)
             }
             (
                 Kind::Strip {
@@ -153,7 +160,7 @@ impl Control {
                 Value::LedCount(n),
             ) if *n <= *max_leds => {
                 *led_count = *n;
-                colors.resize(*n, [0, 0, 0]);
+                colors.resize(*n, None); // new LEDs are unknown
             }
             (Kind::ButtonMap { buttons, actions }, Value::Binding(b, a))
                 if *b < buttons.len() && *a < actions.len() =>
@@ -272,18 +279,19 @@ mod tests {
             Kind::Strip {
                 led_count: 2,
                 max_leds: 4,
-                colors: vec![[1, 1, 1]; 2],
+                colors: vec![Some([1, 1, 1]), None],
             },
         );
         assert!(c.apply(&Value::LedColor(2, [9, 9, 9])).is_err());
-        c.apply(&Value::LedCount(3)).unwrap();
+        c.apply(&Value::LedCount(4)).unwrap();
         c.apply(&Value::LedColor(2, [9, 9, 9])).unwrap();
+        // unknown LEDs stay unknown, new ones start unknown, set ones become known
         assert_eq!(
             c.kind,
             Kind::Strip {
-                led_count: 3,
+                led_count: 4,
                 max_leds: 4,
-                colors: vec![[1, 1, 1], [1, 1, 1], [9, 9, 9]]
+                colors: vec![Some([1, 1, 1]), None, Some([9, 9, 9]), None]
             }
         );
         assert!(c.apply(&Value::LedCount(5)).is_err());
@@ -324,5 +332,33 @@ mod tests {
         c.apply(&Value::KeyValue(0, 2.0)).unwrap();
         assert!(c.apply(&Value::KeyValue(0, 3.0)).is_err());
         assert!(c.apply(&Value::KeyValue(0, 0.5)).is_err());
+    }
+
+    #[test]
+    fn unknown_values_become_known_when_set() {
+        let mut controls = vec![
+            Control::new("c", "Colour", Kind::Color(None)),
+            Control::new(
+                "m",
+                "Mode",
+                Kind::Choice {
+                    options: vec!["A".into(), "B".into()],
+                    index: None,
+                },
+            ),
+            Control::new("t", "On", Kind::Toggle(None)),
+        ];
+        apply(&mut controls, "c", &Value::Color([1, 2, 3])).unwrap();
+        apply(&mut controls, "m", &Value::Index(1)).unwrap();
+        apply(&mut controls, "t", &Value::Bool(false)).unwrap();
+        assert_eq!(controls[0].kind, Kind::Color(Some([1, 2, 3])));
+        assert_eq!(
+            controls[1].kind,
+            Kind::Choice {
+                options: vec!["A".into(), "B".into()],
+                index: Some(1)
+            }
+        );
+        assert_eq!(controls[2].kind, Kind::Toggle(Some(false)));
     }
 }
