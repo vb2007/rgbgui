@@ -3,6 +3,12 @@
 
 use std::error::Error;
 
+// shortcut: inline module until #3's devices/mod.rs lands; replace with its drivers! entry on rebase.
+#[allow(dead_code)]
+mod devices {
+    pub mod g733;
+}
+
 slint::include_modules!();
 
 fn main() -> Result<(), Box<dyn Error>> {
