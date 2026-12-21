@@ -1412,6 +1412,9 @@ mod live {
 
     /// One step of the #38 visual check, chosen with `G733_LIGHT_STEP` = red, blue, off or restore.
     /// Writes with p12 = 0 and reads each zone's effect back with fnE.
+    /// `q2` settles dossier Q2 unasked: the logo gets breathing addressed by its ID (0x0A).
+    /// INVALID_ARGUMENT means the byte is the effect index; acceptance means the ID, and the
+    /// logo is restored to the colour cycle at once.
     #[test]
     #[ignore]
     fn lighting_step() {
@@ -1426,12 +1429,49 @@ mod live {
             intensity: 100,
         };
         let step = std::env::var("G733_LIGHT_STEP").unwrap_or_default();
+        if step == "q2" {
+            let mut h = raw();
+            let breathing = Effect::Breathing {
+                rgb: [0, 0, 0xFF],
+                period_ms: 4000,
+                intensity: 100,
+            };
+            let mut p = set_zone_effect(ZONE_LOGO, &breathing, false);
+            p[1] = 0x0A;
+            let r = h.call(feature::COLOR_LED_EFFECTS, func::LED_SET_ZONE_EFFECT, &p);
+            println!("q2: setZoneEffect {p:02x?} -> {r:?}");
+            if r.is_ok() {
+                let e = h.call(
+                    feature::COLOR_LED_EFFECTS,
+                    func::LED_GET_ZONE_EFFECT,
+                    &[ZONE_LOGO],
+                );
+                println!("q2: accepted (ID semantics); getZoneEffect {e:02x?}; restoring");
+                let back = set_zone_effect(ZONE_LOGO, &cycle, false);
+                h.call(feature::COLOR_LED_EFFECTS, func::LED_SET_ZONE_EFFECT, &back)
+                    .unwrap();
+            }
+            let now = h
+                .call(
+                    feature::COLOR_LED_EFFECTS,
+                    func::LED_GET_ZONE_EFFECT,
+                    &[ZONE_LOGO],
+                )
+                .unwrap();
+            println!("q2: logo now {:02x?}", &now[..2]);
+            assert_eq!(
+                parse_zone_effect(ZONE_LOGO, &now),
+                Some(3),
+                "logo back on the cycle"
+            );
+            return;
+        }
         let writes: &[(u8, Effect)] = match step.as_str() {
             "red" => &[(ZONE_LOGO, red)],
             "blue" => &[(ZONE_PRIMARY, blue)],
             "off" => &[(ZONE_LOGO, Effect::Off), (ZONE_PRIMARY, Effect::Off)],
             "restore" => &[(ZONE_LOGO, cycle), (ZONE_PRIMARY, cycle)],
-            _ => panic!("set G733_LIGHT_STEP to red, blue, off or restore"),
+            _ => panic!("set G733_LIGHT_STEP to red, blue, off, restore or q2"),
         };
         let mut h = raw();
         for (zone, effect) in writes {
