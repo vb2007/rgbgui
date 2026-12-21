@@ -32,6 +32,7 @@ macro_rules! drivers {
 }
 
 drivers! {
+    ajazz_ak820_max,
     g733,
     hyperx_dram,
     mock,

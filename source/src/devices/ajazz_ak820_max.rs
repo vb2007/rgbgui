@@ -2,7 +2,8 @@
 //!
 //! The protocol is 64-byte feature reports, report ID 0, on the vendor interface (usage page
 //! 0xFFFF, usage 2, USB interface 2). See the research dossier on issue #11.
-//! These are plain packet encoders and decoders; the transport comes with #3.
+//! Reads are live. Writes stay off (`WRITES_ENABLED`) until the vendor app spec and the
+//! protocol review confirm them.
 
 pub const VID: u16 = 0x3151;
 pub const PID: u16 = 0x4015;
@@ -141,7 +142,7 @@ pub fn encode_userpic(colors: &[[u8; 3]; 128]) -> Vec<Report> {
 
 /// One key cap for the per-key widget. x/y/w/h in key units (1.0 = one key), x/y top-left.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Key {
+pub struct KeyCap {
     pub label: &'static str,
     pub x: f32,
     pub y: f32,
@@ -151,8 +152,8 @@ pub struct Key {
     pub led_index: u8,
 }
 
-const fn k(label: &'static str, x: f32, y: f32, w: f32, led_index: u8) -> Key {
-    Key {
+const fn k(label: &'static str, x: f32, y: f32, w: f32, led_index: u8) -> KeyCap {
+    KeyCap {
         label,
         x,
         y,
@@ -165,7 +166,7 @@ const fn k(label: &'static str, x: f32, y: f32, w: f32, led_index: u8) -> Key {
 /// 75% ANSI, 81 keys; slots read from this board's keymap. The knob (press = slot 53, turns =
 /// slots 90/91) has no LED and is not listed.
 /// shortcut: F-row gaps and the knob/screen area are a generic 75% guess, not measured.
-pub const KEYS: &[Key] = &[
+pub const KEYS: &[KeyCap] = &[
     k("Esc", 0.0, 0.0, 1.0, 0),
     k("F1", 1.25, 0.0, 1.0, 6),
     k("F2", 2.25, 0.0, 1.0, 12),
@@ -248,6 +249,323 @@ pub const KEYS: &[Key] = &[
     k("Down", 14.0, 5.0, 1.0, 83),
     k("Right", 15.0, 5.0, 1.0, 89),
 ];
+
+// ---- Driver ----------------------------------------------------------------------------
+
+use crate::model::{Control, Device, DeviceKind, Key, Kind, Rgb, Value};
+use crate::transport::hidraw::{self, Hidraw, HidrawNode};
+use std::io;
+use std::thread::sleep;
+use std::time::Duration;
+
+/// shortcut: every write is refused until the protocol review and the vendor app spec confirm
+/// SET_LEDPARAM, the options write and SET_USERPIC on this board; enable after that (#11).
+const WRITES_ENABLED: bool = false;
+
+/// The reply is ready about 100 ms after the request; faster polling can stall the endpoint.
+const REPLY_DELAY: Duration = Duration::from_millis(100);
+const GAP: Duration = Duration::from_millis(20);
+
+/// Wire effect numbers and names, in the Effect choice's order. 13 is the per-key picture.
+const EFFECTS: &[(u8, &str)] = &[
+    (1, "Static"),
+    (2, "Breathing"),
+    (3, "Spectrum"),
+    (4, "Wave"),
+    (5, "Ripple"),
+    (6, "Star dots"),
+    (7, "Flow"),
+    (8, "Key shadow"),
+    (9, "Layers"),
+    (10, "Sine"),
+    (11, "Spring"),
+    (12, "Neon"),
+    (13, "Per-key picture"),
+    (14, "Radiant"),
+    (15, "Loop"),
+    (16, "Colour grid"),
+    (17, "Snowfall"),
+    (18, "Meteor"),
+    (19, "Silent snow"),
+];
+
+/// The flags low nibble, confirmed on this board with the Fn+→ cycle: 0..=6 presets,
+/// 7 the packet's RGB, 8 rainbow.
+const COLOUR_MODES: &[&str] = &[
+    "Red", "Orange", "Yellow", "Green", "Cyan", "Blue", "Magenta", "Custom", "Rainbow",
+];
+
+/// Options bitfield (GET 0x86 byte 2), confirmed live with Fn+Win and Fn+X.
+const OPT_WIN_LOCK: u8 = 0x01;
+const OPT_BACKLIGHT_OFF: u8 = 0x10;
+
+/// One request/reply exchange on the vendor interface.
+pub trait Port {
+    fn query(&mut self, request: &Report) -> io::Result<Report>;
+}
+
+impl Port for Hidraw {
+    fn query(&mut self, request: &Report) -> io::Result<Report> {
+        let mut buf = [0u8; REPORT_LEN + 1]; // report id 0, then the 64 bytes
+        buf[1..].copy_from_slice(request);
+        self.send_feature(&buf)?;
+        sleep(REPLY_DELAY);
+        buf.fill(0);
+        let n = self.get_feature(&mut buf)?;
+        sleep(GAP);
+        if n != buf.len() {
+            return Err(io::Error::other(format!("short feature report: {n} bytes")));
+        }
+        let mut reply = [0u8; REPORT_LEN];
+        reply.copy_from_slice(&buf[1..]);
+        Ok(reply)
+    }
+}
+
+fn get<P: Port>(port: &mut P, opcode: u8) -> io::Result<Report> {
+    let reply = port.query(&packet(opcode, &[]))?;
+    check_echo(&reply, opcode).copied().ok_or_else(|| {
+        io::Error::other(format!(
+            "no reply to {opcode:#04x} (stale {:#04x})",
+            reply[0]
+        ))
+    })
+}
+
+/// Everything the board reports, read in one pass.
+#[derive(Debug, Clone, PartialEq)]
+pub struct State {
+    pub revision: String,
+    pub led: LedParam,
+    pub options: u8,
+    pub debounce: u8,
+    /// Seconds: light sleep BT, light sleep 2.4G, deep sleep BT, deep sleep 2.4G.
+    pub sleep: [u16; 4],
+    pub auto_os: bool,
+}
+
+pub fn read_state<P: Port>(port: &mut P) -> io::Result<State> {
+    let id = decode_identify(&get(port, op::IDENTIFY)?).unwrap_or_default();
+    if id != DEVICE_ID {
+        // Other boards share this USB id and opcodes mean other registers there.
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!("ROYUAN board id {id} is not the AK820 MAX ({DEVICE_ID})"),
+        ));
+    }
+    let revision = decode_revision(&get(port, op::GET_REV)?).unwrap_or_default();
+    let led = decode_ledparam(&get(port, op::GET_LEDPARAM)?).expect("echo checked");
+    let options = get(port, op::GET_KBOPTION)?[2];
+    let debounce = get(port, op::GET_DEBOUNCE)?[2];
+    let s = get(port, op::GET_SLEEP)?;
+    let sleep = [0, 1, 2, 3].map(|i| u16::from_le_bytes([s[1 + 2 * i], s[2 + 2 * i]]));
+    let auto_os = get(port, op::GET_AUTO_OS)?[1] == 1;
+    Ok(State {
+        revision,
+        led,
+        options,
+        debounce,
+        sleep,
+        auto_os,
+    })
+}
+
+fn keys() -> Vec<Key> {
+    KEYS.iter()
+        .map(|k| Key {
+            label: k.label.into(),
+            x: k.x,
+            y: k.y,
+            w: k.w,
+            h: k.h,
+            led_index: k.led_index.into(),
+        })
+        .collect()
+}
+
+fn slider(value: f32, max: f32, unit: &str) -> Kind {
+    Kind::Slider {
+        value,
+        min: 0.0,
+        max,
+        step: 1.0,
+        unit: unit.into(),
+    }
+}
+
+fn choice(options: impl IntoIterator<Item = impl Into<String>>, index: Option<usize>) -> Kind {
+    Kind::Choice {
+        options: options.into_iter().map(Into::into).collect(),
+        index,
+    }
+}
+
+/// The controls for `state`. `picture` is the host's per-key picture (the board can't report it).
+pub fn controls_for(state: &State, picture: &[Option<Rgb>]) -> Vec<Control> {
+    let led = &state.led;
+    let effect = EFFECTS.iter().position(|(n, _)| *n == led.mode);
+    let colour = usize::from(led.flags & 0x0F);
+    let colour = (colour < COLOUR_MODES.len()).then_some(colour);
+    // yc500 speed is a frame divider: wire 1 fastest .. 5 slowest, shown as 0 slow .. 4 fast.
+    let speed = if (1..=5).contains(&led.speed) {
+        f32::from(5 - led.speed)
+    } else {
+        f32::NAN
+    };
+    let [ls_bt, ls_rf, ds_bt, ds_rf] = state.sleep.map(|s| format!("{} min {} s", s / 60, s % 60));
+    let off = |c: Control| Control {
+        enabled: WRITES_ENABLED,
+        ..c
+    };
+    vec![
+        Control::new(
+            "firmware",
+            "Firmware",
+            Kind::Readout(state.revision.clone()),
+        )
+        .group("Device"),
+        off(Control::new(
+            "backlight",
+            "Backlight on",
+            Kind::Toggle(Some(state.options & OPT_BACKLIGHT_OFF == 0)),
+        ))
+        .group("Lighting"),
+        off(Control::new(
+            "effect",
+            "Effect",
+            choice(EFFECTS.iter().map(|(_, n)| *n), effect),
+        ))
+        .group("Lighting"),
+        off(Control::new(
+            "brightness",
+            "Brightness",
+            slider(f32::from(led.brightness), 4.0, ""),
+        ))
+        .group("Lighting"),
+        off(Control::new("speed", "Speed", slider(speed, 4.0, ""))).group("Lighting"),
+        off(Control::new(
+            "colour_mode",
+            "Colour",
+            choice(COLOUR_MODES.iter().copied(), colour),
+        ))
+        .group("Lighting"),
+        off(Control::new(
+            "colour",
+            "Custom colour",
+            Kind::Color(Some(led.rgb)),
+        ))
+        .group("Lighting"),
+        off(Control::new(
+            "keys",
+            "Key colours",
+            Kind::PerKey {
+                keys: keys(),
+                colors: picture.to_vec(),
+            },
+        ))
+        .group("Per-key colour"),
+        off(Control::new(
+            "keys_apply",
+            "Apply key colours",
+            Kind::Action,
+        ))
+        .group("Per-key colour"),
+        off(Control::new(
+            "win_lock",
+            "Win key lock",
+            Kind::Toggle(Some(state.options & OPT_WIN_LOCK != 0)),
+        ))
+        .group("Keys"),
+        Control::new(
+            "debounce",
+            "Debounce",
+            Kind::Readout(state.debounce.to_string()),
+        )
+        .group("System"),
+        Control::new("sleep_bt", "Light sleep (Bluetooth)", Kind::Readout(ls_bt)).group("System"),
+        Control::new("sleep_rf", "Light sleep (2.4 GHz)", Kind::Readout(ls_rf)).group("System"),
+        Control::new("deep_bt", "Deep sleep (Bluetooth)", Kind::Readout(ds_bt)).group("System"),
+        Control::new("deep_rf", "Deep sleep (2.4 GHz)", Kind::Readout(ds_rf)).group("System"),
+        Control::new(
+            "auto_os",
+            "Automatic OS detection",
+            Kind::Readout(if state.auto_os { "On" } else { "Off" }.into()),
+        )
+        .group("System"),
+    ]
+}
+
+/// The vendor interface: `0xFFFF:2`, no report id, 64-byte feature report. Interfaces 0 and 1
+/// carry the keystrokes and are never opened.
+fn is_vendor_node(interface: Option<u8>, descriptor: &[u8]) -> bool {
+    interface == Some(2) && descriptor.starts_with(&[0x06, 0xFF, 0xFF, 0x09, 0x02])
+}
+
+pub fn probe() -> io::Result<Vec<Box<dyn Device>>> {
+    Ok(hidraw::find(VID, PID)
+        .into_iter()
+        .filter(|n| {
+            n.report_descriptor()
+                .is_ok_and(|d| is_vendor_node(n.interface, &d))
+        })
+        .map(|node| {
+            Box::new(Ak820Max {
+                name: "ROYUAN keyboard".into(),
+                node,
+                port: None,
+                picture: vec![None; 128],
+            }) as Box<dyn Device>
+        })
+        .collect())
+}
+
+struct Ak820Max {
+    name: String,
+    node: HidrawNode,
+    port: Option<Hidraw>,
+    picture: Vec<Option<Rgb>>,
+}
+
+impl Ak820Max {
+    fn port(&mut self) -> io::Result<&mut Hidraw> {
+        if self.port.is_none() {
+            self.port = Some(Hidraw::open(&self.node)?);
+        }
+        Ok(self.port.as_mut().expect("just opened"))
+    }
+}
+
+impl Device for Ak820Max {
+    fn id(&self) -> String {
+        format!("ajazz_ak820_max:{VID:04x}:{PID:04x}:{}", self.node.phys)
+    }
+    fn name(&self) -> String {
+        self.name.clone()
+    }
+    fn kind(&self) -> DeviceKind {
+        DeviceKind::Keyboard
+    }
+
+    fn controls(&mut self) -> io::Result<Vec<Control>> {
+        let state = read_state(self.port()?).inspect_err(|_| self.port = None)?;
+        self.name = "AJAZZ AK820 MAX".into();
+        Ok(controls_for(&state, &self.picture))
+    }
+
+    fn set(&mut self, control: &str, value: &Value) -> io::Result<()> {
+        if !WRITES_ENABLED {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "{control}: writes to this keyboard are off until its protocol is verified (#11)"
+                ),
+            ));
+        }
+        Err(io::Error::other(format!(
+            "{control} {value:?}: not implemented yet"
+        )))
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -381,5 +699,156 @@ mod tests {
                 .iter()
                 .all(|s| (*s as usize) < 128 && ![53, 90, 91].contains(s))
         );
+    }
+
+    /// Replays replies captured from the board and records every request.
+    struct Replay {
+        replies: Vec<Report>,
+        sent: Vec<Report>,
+    }
+
+    impl Port for Replay {
+        fn query(&mut self, request: &Report) -> io::Result<Report> {
+            self.sent.push(*request);
+            Ok(self.replies.remove(0))
+        }
+    }
+
+    // The read pass from 2026-12-21: identify, revision, LEDPARAM, options, debounce, sleep, auto-OS.
+    fn captured() -> Replay {
+        let replies = [
+            "8f9e060000000070",
+            "801301000000007f",
+            "8701020402b4b4b4",
+            "8600000000000079",
+            "910001000000006e",
+            "927800780090069006",
+            "9701000000000068",
+        ];
+        Replay {
+            replies: replies.iter().map(|r| hex(r)).collect(),
+            sent: vec![],
+        }
+    }
+
+    #[test]
+    fn read_state_decodes_the_captured_pass() {
+        let mut port = captured();
+        let state = read_state(&mut port).unwrap();
+        assert_eq!(
+            state,
+            State {
+                revision: "1.13".into(),
+                led: LedParam {
+                    mode: 1,
+                    speed: 2,
+                    brightness: 4,
+                    flags: 2,
+                    rgb: [0xb4; 3]
+                },
+                options: 0,
+                debounce: 1,
+                sleep: [120, 120, 1680, 1680],
+                auto_os: true,
+            }
+        );
+        let opcodes: Vec<u8> = port.sent.iter().map(|r| r[0]).collect();
+        assert_eq!(
+            opcodes,
+            [0x8F, 0x80, 0x87, 0x86, 0x91, 0x92, 0x97],
+            "reads only"
+        );
+    }
+
+    #[test]
+    fn other_boards_and_stale_replies_are_refused() {
+        let mut port = captured();
+        port.replies[0] = hex("8f9f060000000070"); // id 1695
+        assert_eq!(
+            read_state(&mut port).unwrap_err().kind(),
+            io::ErrorKind::Unsupported
+        );
+        assert_eq!(port.sent.len(), 1, "nothing after a foreign identify");
+
+        let mut port = captured();
+        port.replies[3] = port.replies[2]; // 0x86 answered with the previous reply
+        assert!(read_state(&mut port).is_err());
+    }
+
+    #[test]
+    fn controls_map_the_board_state() {
+        let state = read_state(&mut captured()).unwrap();
+        let controls = controls_for(&state, &[None; 128]);
+        let kind = |id: &str| &controls.iter().find(|c| c.id == id).unwrap().kind;
+        assert_eq!(kind("firmware"), &Kind::Readout("1.13".into()));
+        assert_eq!(kind("backlight"), &Kind::Toggle(Some(true)));
+        assert!(matches!(
+            kind("effect"),
+            Kind::Choice { index: Some(0), .. }
+        )); // Static
+        assert!(matches!(
+            kind("colour_mode"),
+            Kind::Choice { index: Some(2), .. }
+        )); // Yellow
+        assert!(matches!(kind("speed"), Kind::Slider { value, .. } if *value == 3.0)); // wire 2
+        assert_eq!(kind("deep_rf"), &Kind::Readout("28 min 0 s".into()));
+        let Kind::PerKey { keys, colors } = kind("keys") else {
+            panic!()
+        };
+        assert_eq!((keys.len(), colors.len()), (81, 128));
+        assert!(
+            colors.iter().all(Option::is_none),
+            "the board can't report the picture"
+        );
+        assert!(
+            controls
+                .iter()
+                .filter(|c| !matches!(c.kind, Kind::Readout(_)))
+                .all(|c| !c.enabled)
+        );
+    }
+
+    #[test]
+    fn unknown_effect_and_colour_values_are_unknown() {
+        let mut state = read_state(&mut captured()).unwrap();
+        state.led = LedParam {
+            mode: 25,
+            speed: 0,
+            flags: 0x0B,
+            ..state.led
+        };
+        let controls = controls_for(&state, &[None; 128]);
+        let kind = |id: &str| &controls.iter().find(|c| c.id == id).unwrap().kind;
+        assert!(matches!(kind("effect"), Kind::Choice { index: None, .. }));
+        assert!(matches!(
+            kind("colour_mode"),
+            Kind::Choice { index: None, .. }
+        ));
+        assert!(matches!(kind("speed"), Kind::Slider { value, .. } if value.is_nan()));
+    }
+
+    #[test]
+    fn only_the_vendor_interface_matches() {
+        // Report descriptors read from this board's three interfaces.
+        let vendor = [0x06, 0xff, 0xff, 0x09, 0x02, 0xa1, 0x01];
+        let keyboard = [0x05, 0x01, 0x09, 0x06, 0xa1, 0x01];
+        let multi = [0x05, 0x0c, 0x09, 0x01, 0xa1, 0x01];
+        assert!(is_vendor_node(Some(2), &vendor));
+        assert!(!is_vendor_node(Some(0), &keyboard));
+        assert!(!is_vendor_node(Some(1), &multi));
+        assert!(!is_vendor_node(Some(1), &vendor), "interface must be 2 too");
+    }
+
+    /// Live, read-only: `cargo test -- --ignored ak820_live_read` with the keyboard plugged in.
+    #[test]
+    #[ignore = "needs the keyboard"]
+    fn ak820_live_read() {
+        let mut devices = probe().unwrap();
+        assert_eq!(devices.len(), 1, "exactly one vendor interface");
+        let controls = devices[0].controls().unwrap();
+        assert_eq!(devices[0].name(), "AJAZZ AK820 MAX");
+        for c in &controls {
+            eprintln!("{:<12} {:?}", c.id, c.kind);
+        }
     }
 }
