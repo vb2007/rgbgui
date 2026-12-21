@@ -1240,4 +1240,114 @@ mod tests {
             "a no-op write changed the state"
         );
     }
+
+    /// Live lighting and options writes, one SET per step, each read back; ends restored to the
+    /// state it started from. Runs only with `RGBGUI_AK820_LIVE_WRITE=1`. A failed transfer
+    /// stops everything (the endpoint may have stalled); a wrong read-back stops the steps and
+    /// restores.
+    #[test]
+    #[ignore = "writes to the keyboard"]
+    fn ak820_live_lighting_writes() {
+        if std::env::var("RGBGUI_AK820_LIVE_WRITE").as_deref() != Ok("1") {
+            eprintln!("skipped: set RGBGUI_AK820_LIVE_WRITE=1 to write to the keyboard");
+            return;
+        }
+        let nodes: Vec<_> = hidraw::find(VID, PID)
+            .into_iter()
+            .filter(|n| {
+                n.report_descriptor()
+                    .is_ok_and(|d| is_vendor_node(n.interface, &d))
+            })
+            .collect();
+        assert_eq!(nodes.len(), 1, "exactly one vendor interface");
+        let mut link = Link::new(
+            Hidraw::open(&nodes[0]).unwrap(),
+            SystemClock(Instant::now()),
+        );
+        identify(&mut link).unwrap();
+        let baseline = read_state(&mut link).unwrap();
+        let start = LedParam {
+            mode: 1,
+            speed: 2,
+            brightness: 4,
+            flags: 2,
+            rgb: [0xb4; 3],
+        };
+        assert_eq!(
+            (baseline.led, baseline.options[0]),
+            (start, 0),
+            "not at the expected baseline"
+        );
+
+        let led = |mode, speed, brightness, flags, rgb| LedParam {
+            mode,
+            speed,
+            brightness,
+            flags,
+            rgb,
+        };
+        let b4 = [0xb4; 3];
+        let blue = [0x20, 0x60, 0xC0];
+        // (control, value, expected LEDPARAM, expected option bits) after the step
+        let steps: &[(&str, Value, LedParam, u8)] = &[
+            ("brightness", Value::Number(3.0), led(1, 2, 3, 2, b4), 0),
+            ("brightness", Value::Number(4.0), led(1, 2, 4, 2, b4), 0),
+            ("speed", Value::Number(3.0), led(1, 1, 4, 2, b4), 0),
+            ("speed", Value::Number(2.0), led(1, 2, 4, 2, b4), 0),
+            ("colour_mode", Value::Index(3), led(1, 2, 4, 3, b4), 0),
+            ("colour", Value::Color(blue), led(1, 2, 4, 7, blue), 0),
+            ("colour", Value::Color(b4), led(1, 2, 4, 7, b4), 0),
+            ("colour_mode", Value::Index(2), led(1, 2, 4, 2, b4), 0),
+            // breathing keeps its own store; the Fn session read it as 02 04 08 b4b4b4
+            ("effect", Value::Index(1), led(2, 2, 4, 2, b4), 0),
+            ("colour_mode", Value::Index(RAINBOW), led(2, 2, 4, 8, b4), 0),
+            ("effect", Value::Index(0), led(1, 2, 4, 8, b4), 0),
+            ("colour_mode", Value::Index(2), led(1, 2, 4, 2, b4), 0),
+            (
+                "backlight",
+                Value::Bool(false),
+                led(1, 2, 4, 2, b4),
+                OPT_BACKLIGHT_OFF,
+            ),
+            ("backlight", Value::Bool(true), led(1, 2, 4, 2, b4), 0),
+            (
+                "win_lock",
+                Value::Bool(true),
+                led(1, 2, 4, 2, b4),
+                OPT_WIN_LOCK,
+            ),
+            ("win_lock", Value::Bool(false), led(1, 2, 4, 2, b4), 0),
+        ];
+        let mut state = baseline.clone();
+        let mut mismatch = None;
+        for (control, value, want_led, want_opt) in steps {
+            let report = encode_change(&state, control, value).unwrap();
+            eprintln!("SET {control} {value:?}: {:02x?}", &report[..9]);
+            link.write(&report)
+                .expect("SET failed: stop, the endpoint may have stalled");
+            state = read_state(&mut link)
+                .expect("read-back failed: stop, the endpoint may have stalled");
+            eprintln!("    read {:02x?} options {:02x?}", state.led, state.options);
+            if state.led != *want_led || state.options[0] != *want_opt {
+                mismatch = Some(format!(
+                    "{control} {value:?}: wanted {want_led:?}/{want_opt:#04x}, read {:?}/{:#04x}",
+                    state.led, state.options[0]
+                ));
+                break;
+            }
+        }
+        if mismatch.is_some() {
+            // restore the start: lighting exactly as read, then options if they moved
+            link.write(&encode_ledparam(&start).unwrap()).unwrap();
+            state = read_state(&mut link).unwrap();
+            if state.options != baseline.options {
+                let o = baseline.options;
+                link.write(&packet(op::SET_KBOPTION, &[0, o[0], o[1], o[2]]))
+                    .unwrap();
+                state = read_state(&mut link).unwrap();
+            }
+        }
+        assert_eq!(state, baseline, "not back at the start");
+        assert!(mismatch.is_none(), "{}", mismatch.unwrap());
+    }
 }
