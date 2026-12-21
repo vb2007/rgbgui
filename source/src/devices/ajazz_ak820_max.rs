@@ -18,6 +18,10 @@ pub mod op {
     pub const SET_LEDPARAM: u8 = 0x07;
     pub const SET_USERPIC: u8 = 0x0C;
     pub const SET_KEY_SLOT: u8 = 0x13;
+    pub const SET_MACRO: u8 = 0x16;
+    pub const SET_HALL_KEY: u8 = 0x1A;
+    pub const SET_HALL_PRESET: u8 = 0x1D;
+    pub const GET_MACRO: u8 = 0x8B;
     pub const GET_REV: u8 = 0x80;
     pub const GET_PROFILE: u8 = 0x85;
     pub const GET_KBOPTION: u8 = 0x86;
@@ -136,6 +140,32 @@ pub fn encode_key_slot(layer: u8, slot: u8, action: [u8; 4]) -> Option<Report> {
     let mut r = packet(op::SET_KEY_SLOT, &[layer, slot]);
     r[8..12].copy_from_slice(&action);
     Some(r)
+}
+
+/// Macro slots: 50, each a 256-byte blob read as 4 raw pages with `op::GET_MACRO [slot, page]`.
+pub const MACRO_SLOTS: u8 = 50;
+pub const MACRO_BYTES: usize = 256;
+
+/// A macro blob as `16 slot page 38 last … CK` pages with 56 bytes from byte 8, from page 0
+/// up to the last page holding data (at least one, so an all-zero blob clears the slot).
+pub fn encode_macro(slot: u8, blob: &[u8]) -> Option<Vec<Report>> {
+    if slot >= MACRO_SLOTS || blob.len() > MACRO_BYTES {
+        return None;
+    }
+    let used = blob.iter().rposition(|b| *b != 0).map_or(1, |i| i / 56 + 1);
+    Some(
+        (0..used)
+            .map(|page| {
+                let last = u8::from(page + 1 == used);
+                let mut r = packet(op::SET_MACRO, &[slot, page as u8, 56, last]);
+                let data = blob
+                    .get(page * 56..blob.len().min(page * 56 + 56))
+                    .unwrap_or(&[]);
+                r[8..8 + data.len()].copy_from_slice(data);
+                r
+            })
+            .collect(),
+    )
 }
 
 pub const USERPIC_BYTES: usize = 128 * 3;
@@ -291,9 +321,17 @@ const UPLOAD_INTERVAL: Duration = Duration::from_secs(10);
 const READS: &[u8] = &[
     0x8F, 0x80, 0x84, 0x85, 0x86, 0x87, 0x89, 0x90, 0x8B, 0x91, 0x92, 0x97, 0x9D,
 ];
-/// Writes confirmed safe enough to send: lighting (read back by 0x87), options (0x86) and
-/// single keymap slots (read back by 0x89).
-const WRITES: &[u8] = &[op::SET_LEDPARAM, op::SET_KBOPTION, op::SET_KEY_SLOT];
+/// Writes this driver may send: lighting (read back by 0x87), options (0x86), single keymap
+/// slots (0x89), macros (0x8B), and the Hall key record and preset (0x9D; values write-only).
+/// `payload_ok` refuses the dangerous variants of each.
+const WRITES: &[u8] = &[
+    op::SET_LEDPARAM,
+    op::SET_KBOPTION,
+    op::SET_KEY_SLOT,
+    op::SET_MACRO,
+    op::SET_HALL_KEY,
+    op::SET_HALL_PRESET,
+];
 /// Multi-page uploads, sent only through `Link::write_pages`.
 /// shortcut: empty until the per-key upload is approved; then add op::SET_USERPIC (#11).
 const UPLOADS: &[u8] = &[];
@@ -467,13 +505,27 @@ impl<T: Transport, C: Clock> Link<T, C> {
 }
 
 fn allowed(report: &Report, list: &[u8]) -> io::Result<()> {
-    if list.contains(&report[0]) {
+    if list.contains(&report[0]) && payload_ok(report) {
         return Ok(());
     }
     Err(io::Error::new(
         io::ErrorKind::PermissionDenied,
         format!("opcode {:#04x} is not allowed on this keyboard", report[0]),
     ))
+}
+
+/// Variants that are never sent even for an allowed opcode.
+fn payload_ok(r: &Report) -> bool {
+    match r[0] {
+        // some yc500 images have no mode range guard
+        op::SET_LEDPARAM => r[1] <= 31,
+        op::SET_KBOPTION => r[2] & OPT_KEYBOARD_LOCK == 0,
+        // keyboardDisable and gamepadEnable may stop typing
+        op::SET_HALL_PRESET => r[1] <= 3 && r[2] == 0 && r[3] == 0,
+        // a bottom dead zone of 0 may read every key as bottomed out
+        op::SET_HALL_KEY => r[25] != 0,
+        _ => true,
+    }
 }
 
 fn get<T: Transport, C: Clock>(link: &mut Link<T, C>, opcode: u8) -> io::Result<Report> {
@@ -1245,9 +1297,9 @@ mod tests {
         // spec section 5: boot, erase, test, calibration, live travel, reset, key enable, RF boot
         const NEVER: &[u8] = &[
             0x7F, 0x30, 0x31, 0x40, 0x41, 0xBA, 0xB0, 0xB1, 0xB2, 0x32, 0xC0, 0xC1, 0xAC, 0x2C,
-            0x7A, 0x7B, 0x7C, 0x7D, 0x7E, 0x0A, 0x02, 0x1B, 0x1C, 0x1E, 0x1D, 0x1A, 0xF8, 0xAA,
-            0x0C, 0x09, 0x10, 0x15, 0x16, 0x04, 0x05, 0x11, 0x12, 0x0D, 0x0E, 0x14, 0x18, 0x19,
-            0x25, 0xA5, 0x28, 0x27, 0x65, 0xE5, 0x8C,
+            0x7A, 0x7B, 0x7C, 0x7D, 0x7E, 0x0A, 0x02, 0x1B, 0x1C, 0x1E, 0xF8, 0xAA, 0x0C, 0x09,
+            0x10, 0x15, 0x04, 0x05, 0x11, 0x12, 0x0D, 0x0E, 0x14, 0x18, 0x19, 0x25, 0xA5, 0x28,
+            0x27, 0x65, 0xE5, 0x8C,
         ];
         let mut l = link(&[]);
         for &op in NEVER {
@@ -1313,6 +1365,52 @@ mod tests {
         "000041000000250000000c0000000e00000010000300e20000004200000026000000",
         "120000000f00000036000000e60000004300000027000000130000003300"
     );
+
+    #[test]
+    fn macro_pages_and_dangerous_variants() {
+        // slot 49: repeat 1, A down 50 ms, A up 50 ms, end
+        let blob = [0x01, 0x00, 0x04, 0xB2, 0x04, 0x32, 0, 0, 0, 0];
+        let pages = encode_macro(49, &blob).unwrap();
+        assert_eq!(pages.len(), 1);
+        assert_eq!(
+            &pages[0][..18],
+            &hex("163100380100007f010004b204320000000000")[..18]
+        );
+        let clear = encode_macro(49, &[0; MACRO_BYTES]).unwrap();
+        assert_eq!(clear.len(), 1, "an empty blob clears with page 0");
+        assert_eq!(&clear[0][..8], &hex("163100380100007f")[..8]);
+        assert!(clear[0][8..].iter().all(|b| *b == 0));
+        let long = encode_macro(0, &[1; 120]).unwrap();
+        assert_eq!(
+            long.iter().map(|p| (p[2], p[4])).collect::<Vec<_>>(),
+            [(0, 0), (1, 0), (2, 1)]
+        );
+        assert!(encode_macro(MACRO_SLOTS, &blob).is_none());
+
+        let mut l = link(&[]);
+        let preset = |m, kd, ge| packet(op::SET_HALL_PRESET, &[m, kd, ge]);
+        for bad in [preset(0, 1, 0), preset(0, 0, 1), preset(4, 0, 0)] {
+            assert_eq!(
+                l.write(&bad).unwrap_err().kind(),
+                io::ErrorKind::PermissionDenied,
+                "{:02x?}",
+                &bad[..4]
+            );
+        }
+        let mut hall = packet(op::SET_HALL_KEY, &[0, 1, 0, 14, 0, 60]);
+        assert!(l.write(&hall).is_err(), "dead zone 0");
+        let mut mode = packet(op::SET_LEDPARAM, &[66]);
+        mode[8] = 0;
+        assert!(l.write(&mode).is_err(), "mode 66");
+        assert!(
+            l.write(&packet(op::SET_KBOPTION, &[0, 0x80])).is_err(),
+            "keyboard lock"
+        );
+        assert!(l.transport.log.is_empty());
+        hall[25] = 36;
+        assert_eq!(l.write(&preset(0, 0, 0)).map_err(|e| e.kind()), Ok(()));
+        assert_eq!(l.write(&hall).map_err(|e| e.kind()), Ok(()));
+    }
 
     #[test]
     fn uploads_are_paced() {
@@ -1553,6 +1651,63 @@ mod tests {
             &before[..],
             "a no-op key write changed the page"
         );
+        assert!(read_state(&mut link).is_ok(), "endpoint healthy afterwards");
+    }
+
+    /// Live macro write: slot 49 (unbound) written, read back, cleared, read back empty.
+    /// Runs only with `RGBGUI_AK820_LIVE_WRITE=1`.
+    #[test]
+    #[ignore = "writes to the keyboard"]
+    fn ak820_live_macro_write_clear() {
+        if std::env::var("RGBGUI_AK820_LIVE_WRITE").as_deref() != Ok("1") {
+            eprintln!("skipped: set RGBGUI_AK820_LIVE_WRITE=1 to write to the keyboard");
+            return;
+        }
+        let nodes: Vec<_> = hidraw::find(VID, PID)
+            .into_iter()
+            .filter(|n| {
+                n.report_descriptor()
+                    .is_ok_and(|d| is_vendor_node(n.interface, &d))
+            })
+            .collect();
+        assert_eq!(nodes.len(), 1, "exactly one vendor interface");
+        let mut link = Link::new(
+            Hidraw::open(&nodes[0]).unwrap(),
+            SystemClock(Instant::now()),
+        );
+        identify(&mut link).unwrap();
+        let read = |link: &mut Link<Hidraw, SystemClock>| -> Vec<u8> {
+            (0..4)
+                .flat_map(|p| {
+                    read_page(link, op::GET_MACRO, 49, p).expect("macro read failed: stop")
+                })
+                .collect()
+        };
+        assert!(
+            read(&mut link).iter().all(|b| *b == 0),
+            "slot 49 is not empty: not writing"
+        );
+        let blob = [0x01, 0x00, 0x04, 0xB2, 0x04, 0x32, 0, 0, 0, 0];
+        for page in encode_macro(49, &blob).unwrap() {
+            eprintln!("SET {:02x?}", &page[..18]);
+            link.write(&page)
+                .expect("SET failed: stop, the endpoint may have stalled");
+        }
+        let written = read(&mut link);
+        eprintln!("read {:02x?}", &written[..12]);
+        let mut want = vec![0u8; MACRO_BYTES];
+        want[..blob.len()].copy_from_slice(&blob);
+        let ok = written == want;
+        for page in encode_macro(49, &[0; MACRO_BYTES]).unwrap() {
+            eprintln!("SET {:02x?}", &page[..9]);
+            link.write(&page)
+                .expect("SET failed: stop, the endpoint may have stalled");
+        }
+        assert!(
+            read(&mut link).iter().all(|b| *b == 0),
+            "slot 49 not empty after the clear"
+        );
+        assert!(ok, "written macro read back as {written:02x?}");
         assert!(read_state(&mut link).is_ok(), "endpoint healthy afterwards");
     }
 }
