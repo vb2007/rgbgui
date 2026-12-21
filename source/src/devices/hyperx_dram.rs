@@ -733,7 +733,7 @@ fn update(
         }
         return Ok((next, Some(encode_factory())));
     }
-    if control == "mode" {
+    if index(&next, "mode") != index(state, "mode") {
         forget_timers(&mut next);
     }
     fill_defaults(&mut next);
@@ -1230,6 +1230,36 @@ mod tests {
             .collect();
         assert!(bri.iter().all(|x| w.contains(x)) && w.contains(&(r, 0xFF)));
         assert!(!w.contains(&(led_regs(1, 1).unwrap()[0], 0))); // unknown LED colours unwritten
+    }
+
+    #[test]
+    fn plan_survives_a_short_strip() {
+        let mut s = state();
+        after(
+            &mut s,
+            &[
+                ("mode", Value::Index(PER_LED)),
+                ("slot1", Value::LedColor(0, RED)),
+            ],
+        );
+        for c in s.iter_mut() {
+            if let Kind::Strip { colors, .. } = &mut c.kind {
+                colors.truncate(2);
+            }
+        }
+        let w = plan(&s, &[1, 3]).unwrap();
+        assert!(w.contains(&(0x41, 0xFF)) && check(&w).is_ok());
+    }
+
+    #[test]
+    fn resending_the_same_mode_keeps_its_timers() {
+        let mut s = state();
+        after(
+            &mut s,
+            &[("mode", Value::Index(4)), ("timer", Value::Number(300.0))],
+        );
+        after(&mut s, &[("mode", Value::Index(4))]);
+        assert_eq!(number(&s, "timer"), 300.0);
     }
 
     #[test]
