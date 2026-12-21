@@ -1,0 +1,71 @@
+import { Button } from "std-widgets.slint";
+import { Theme } from "../theme.slint";
+import { Key } from "../model.slint";
+import { ColorSwatch } from "../color-picker.slint";
+
+// Per-key colours on the keyboard's real layout; click a key to paint it with the brush.
+export component KeyboardEditor inherits VerticalLayout {
+    in property <[Key]> keys;
+    in property <bool> enabled: true;
+    callback key-edited(int, color); // (led index, colour)
+    callback fill(color);
+    private property <color> brush: #00c8ff;
+    private property <length> unit: 44px;
+    private property <float> cols: 16;
+    private property <float> rows: 6.25;
+    spacing: Theme.gap;
+
+    HorizontalLayout {
+        spacing: Theme.gap;
+        alignment: start;
+
+        Text {
+            text: "Brush";
+            vertical-alignment: center;
+            color: Theme.muted;
+        }
+
+        ColorSwatch {
+            enabled: root.enabled;
+            value <=> root.brush;
+        }
+
+        Button {
+            text: "Fill all";
+            enabled: root.enabled;
+            clicked => {
+                root.fill(root.brush);
+            }
+        }
+    }
+
+    Rectangle {
+        width: root.cols * root.unit;
+        height: root.rows * root.unit;
+        for k in root.keys: Rectangle {
+            x: k.x * root.unit + 2px;
+            y: k.y * root.unit + 2px;
+            width: k.w * root.unit - 4px;
+            height: k.h * root.unit - 4px;
+            border-radius: 5px;
+            background: k.color.darker(0.55);
+            border-width: 2px;
+            border-color: k.color;
+
+            Text {
+                text: k.label;
+                font-size: 11px;
+                color: white;
+            }
+
+            TouchArea {
+                enabled: root.enabled;
+                mouse-cursor: pointer;
+                clicked => {
+                    k.color = root.brush;
+                    root.key-edited(k.led, root.brush);
+                }
+            }
+        }
+    }
+}

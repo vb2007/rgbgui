@@ -1,0 +1,82 @@
+import { SpinBox, Button } from "std-widgets.slint";
+import { Theme } from "../theme.slint";
+import { ColorSwatch } from "../color-picker.slint";
+
+// ARGB strip: LED count plus one dot per LED; click a dot to paint it with the brush colour.
+export component StripEditor inherits VerticalLayout {
+    // in-out so a paint shows at once: index writes go into the shared model.
+    in-out property <[color]> colors;
+    in property <int> count;
+    in property <int> max-count;
+    in property <bool> enabled: true;
+    callback count-edited(int);
+    callback led-edited(int, color);
+    callback fill(color);
+    private property <color> brush: #ff0000;
+    private property <length> dot: 22px;
+    private property <int> per-row: max(1, (self.width / (dot + 6px)).floor());
+    spacing: Theme.gap;
+
+    HorizontalLayout {
+        spacing: Theme.gap;
+        alignment: start;
+
+        Text {
+            text: "LED count";
+            vertical-alignment: center;
+            color: Theme.muted;
+        }
+
+        SpinBox {
+            width: 110px;
+            enabled: root.enabled;
+            minimum: 0;
+            maximum: root.max-count;
+            value: root.count;
+            edited(n) => {
+                root.count-edited(n);
+            }
+        }
+
+        Text {
+            text: "Brush";
+            vertical-alignment: center;
+            color: Theme.muted;
+        }
+
+        ColorSwatch {
+            enabled: root.enabled;
+            value <=> root.brush;
+        }
+
+        Button {
+            text: "Fill all";
+            enabled: root.enabled;
+            clicked => {
+                root.fill(root.brush);
+            }
+        }
+    }
+
+    Rectangle {
+        height: ((root.count + root.per-row - 1) / root.per-row).floor() * (root.dot + 6px);
+        for i in root.count: Rectangle {
+            x: mod(i, root.per-row) * (root.dot + 6px);
+            y: (i / root.per-row).floor() * (root.dot + 6px);
+            width: root.dot;
+            height: root.dot;
+            border-radius: root.dot / 2;
+            background: root.colors[i];
+            border-width: 1px;
+            border-color: Theme.border;
+
+            TouchArea {
+                enabled: root.enabled;
+                clicked => {
+                    root.colors[i] = root.brush;
+                    root.led-edited(i, root.brush);
+                }
+            }
+        }
+    }
+}
