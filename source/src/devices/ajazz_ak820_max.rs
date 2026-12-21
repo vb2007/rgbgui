@@ -1,9 +1,11 @@
-//! AJAZZ AK820 MAX (sold as Epomaker x AJAZZ), ROYUAN yc500 firmware on USB 3151:4015.
+//! AJAZZ AK820 MAX (AJAZZ × NACODEX, magnetic switches, screen), ROYUAN yc500 firmware on
+//! USB 3151:4015, board id 1694.
 //!
 //! The protocol is 64-byte feature reports, report ID 0, on the vendor interface (usage page
 //! 0xFFFF, usage 2, USB interface 2). See the research dossier on issue #11.
-//! Reads are live. Writes stay off (`WRITES_ENABLED`) until the vendor app spec and the
-//! protocol review confirm them.
+//! All traffic goes through `Link`: an opcode allowlist with payload checks, and pacing (2 s of
+//! silence after every SET) after a SET stalled the endpoint once. Every write class here was
+//! verified on the board; per-key Hall values are write-only on firmware 1.13.
 
 pub const VID: u16 = 0x3151;
 pub const PID: u16 = 0x4015;
