@@ -724,18 +724,62 @@ fn duration(s: u16) -> String {
     }
 }
 
-/// The controls for `state`. `picture` is the host's per-key picture (the board can't report it).
-pub fn controls_for(revision: &str, state: &State, picture: &[Option<Rgb>]) -> Vec<Control> {
+/// What the host keeps for state the board can't report back.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Host {
+    /// The per-key picture being edited, by slot (`None` = not set yet, sent as black).
+    pub picture: Vec<Option<Rgb>>,
+    /// The picture changed since the last upload.
+    pub unsaved: bool,
+    /// False within `UPLOAD_INTERVAL` of the last upload.
+    pub upload_ready: bool,
+    /// Hall settings written per slot this session (write-only on firmware 1.13).
+    pub hall: Vec<Option<HallKey>>,
+}
+
+impl Default for Host {
+    fn default() -> Self {
+        Self {
+            picture: vec![None; 128],
+            unsaved: false,
+            upload_ready: true,
+            hall: vec![None; 128],
+        }
+    }
+}
+
+fn per_key_value(
+    host: &Host,
+    value: impl Fn(&HallKey) -> f32,
+    (min, max): (f32, f32),
+    options: &[&str],
+) -> Kind {
+    Kind::PerKeyValue {
+        keys: keys(),
+        values: host
+            .hall
+            .iter()
+            .map(|k| k.as_ref().map_or(f32::NAN, &value))
+            .collect(),
+        min,
+        max,
+        step: 0.1,
+        unit: if options.is_empty() {
+            "mm".into()
+        } else {
+            String::new()
+        },
+        options: options.iter().map(|o| o.to_string()).collect(),
+    }
+}
+
+/// The controls for `state`, plus what the host keeps in `host`.
+pub fn controls_for(revision: &str, state: &State, host: &Host) -> Vec<Control> {
     let led = &state.led;
     let effect = EFFECTS.iter().position(|(n, _)| *n == led.mode);
     let flags = state.options[0];
     let [ls_bt, ls_rf, ds_bt, ds_rf] = state.sleep.map(duration);
-    let preset = ["Comfort", "Sensitive", "Gaming", "Custom"]
-        .get(usize::from(state.hall_preset))
-        .map_or_else(
-            || format!("unknown ({})", state.hall_preset),
-            |s| s.to_string(),
-        );
+    let preset = (state.hall_preset <= 3).then_some(usize::from(state.hall_preset));
     let rate = match state.report_rate {
         1 => "1000 Hz".into(),
         2 => "500 Hz".into(),
@@ -745,10 +789,6 @@ pub fn controls_for(revision: &str, state: &State, picture: &[Option<Rgb>]) -> V
     };
     let readout =
         |id, label, text: String, group| Control::new(id, label, Kind::Readout(text)).group(group);
-    let picture_off = |c: Control| Control {
-        enabled: false,
-        ..c
-    }; // needs the per-key upload approval
     vec![
         readout("firmware", "Firmware", revision.into(), "Device"),
         Control::new(
@@ -777,28 +817,78 @@ pub fn controls_for(revision: &str, state: &State, picture: &[Option<Rgb>]) -> V
         )
         .group("Lighting"),
         Control::new("colour", "Custom colour", Kind::Color(Some(led.rgb))).group("Lighting"),
-        picture_off(Control::new(
+        Control::new(
             "keys",
             "Key colours",
             Kind::PerKey {
                 keys: keys(),
-                colors: picture.to_vec(),
+                colors: host.picture.clone(),
             },
-        ))
+        )
         .group("Per-key colour"),
-        picture_off(Control::new(
-            "keys_apply",
-            "Apply key colours",
-            Kind::Action,
-        ))
+        Control {
+            enabled: host.upload_ready,
+            ..Control::new("keys_apply", "Apply key colours", Kind::Action)
+        }
         .group("Per-key colour"),
+        readout(
+            "keys_state",
+            "Key colours",
+            if host.unsaved {
+                "Unsaved changes"
+            } else {
+                "Saved"
+            }
+            .into(),
+            "Per-key colour",
+        ),
         Control::new(
             "win_lock",
             "Win key lock",
             Kind::Toggle(Some(flags & OPT_WIN_LOCK != 0)),
         )
         .group("Keys"),
-        readout("hall_preset", "Switch preset", preset, "Keys"),
+        Control::new(
+            "hall_preset",
+            "Switch preset",
+            choice(["Comfort", "Sensitive", "Gaming", "Custom"], preset),
+        )
+        .group("Switches"),
+        Control::new(
+            "hall_mode",
+            "Key mode",
+            per_key_value(
+                host,
+                |k| f32::from(u8::from(k.mode & 0x80 != 0)),
+                (0.0, 1.0),
+                &HALL_MODES,
+            ),
+        )
+        .group("Switches"),
+        Control::new(
+            "hall_actuation",
+            "Actuation point",
+            per_key_value(host, |k| f32::from(k.actuation + 1) / 10.0, TRAVEL, &[]),
+        )
+        .group("Switches"),
+        Control::new(
+            "hall_release",
+            "Release point",
+            per_key_value(host, |k| f32::from(k.release + 1) / 10.0, TRAVEL, &[]),
+        )
+        .group("Switches"),
+        Control::new(
+            "hall_rt_press",
+            "Rapid trigger, press",
+            per_key_value(host, |k| f32::from(k.rt_press) / 10.0, RT_STEP, &[]),
+        )
+        .group("Switches"),
+        Control::new(
+            "hall_rt_release",
+            "Rapid trigger, release",
+            per_key_value(host, |k| f32::from(k.rt_release) / 10.0, RT_STEP, &[]),
+        )
+        .group("Switches"),
         readout("debounce", "Debounce", state.debounce.to_string(), "System"),
         readout("sleep_bt", "Light sleep (Bluetooth)", ls_bt, "System"),
         readout("sleep_rf", "Light sleep (2.4 GHz)", ls_rf, "System"),
@@ -873,6 +963,39 @@ fn set_bit(byte: &mut u8, bit: u8, on: bool) {
     if on { *byte |= bit } else { *byte &= !bit }
 }
 
+/// Actuation and release travel in mm: the vendor's 0.1..4.0, capped at the default 3.7 mm
+/// bottom dead zone as the vendor app caps it.
+const TRAVEL: (f32, f32) = (0.1, 3.7);
+/// Rapid-trigger steps in mm.
+const RT_STEP: (f32, f32) = (0.2, 2.5);
+/// shortcut: DKS, mod-tap and toggle need their own editor (they bind actions in layers 1..3).
+const HALL_MODES: [&str; 2] = ["Normal", "Rapid trigger"];
+
+/// One key's Hall settings after a per-key control change, or `None` if the value is out of range.
+pub fn hall_change(key: HallKey, control: &str, v: f32) -> Option<HallKey> {
+    let tenths = (v * 10.0).round();
+    let in_range = |(min, max): (f32, f32)| v >= min - 1e-4 && v <= max + 1e-4;
+    let mut k = key;
+    match control {
+        "hall_mode" if v == 0.0 || v == 1.0 => k.mode = if v == 1.0 { 0x80 } else { 0 },
+        "hall_actuation" if in_range(TRAVEL) => k.actuation = tenths as u8 - 1,
+        "hall_release" if in_range(TRAVEL) => k.release = tenths as u8 - 1,
+        "hall_rt_press" if in_range(RT_STEP) => k.rt_press = tenths as u8,
+        "hall_rt_release" if in_range(RT_STEP) => k.rt_release = tenths as u8,
+        _ => return None,
+    }
+    Some(k)
+}
+
+/// The picture as the upload sends it: unset keys black.
+pub fn picture_colors(picture: &[Option<Rgb>]) -> [[u8; 3]; 128] {
+    let mut colors = [[0u8; 3]; 128];
+    for (c, p) in colors.iter_mut().zip(picture) {
+        *c = p.unwrap_or([0; 3]);
+    }
+    colors
+}
+
 /// The vendor interface: `0xFFFF:2`, no report id, 64-byte feature report. Interfaces 0 and 1
 /// carry the keystrokes and are never opened.
 fn is_vendor_node(interface: Option<u8>, descriptor: &[u8]) -> bool {
@@ -892,7 +1015,8 @@ pub fn probe() -> io::Result<Vec<Box<dyn Device>>> {
                 node,
                 link: None,
                 state: None,
-                picture: vec![None; 128],
+                host: Host::default(),
+                last_upload: None,
             }) as Box<dyn Device>
         })
         .collect())
@@ -904,7 +1028,8 @@ struct Ak820Max {
     /// The open link and the firmware revision it identified.
     link: Option<(Link<Hidraw, SystemClock>, String)>,
     state: Option<State>,
-    picture: Vec<Option<Rgb>>,
+    host: Host,
+    last_upload: Option<Instant>,
 }
 
 impl Ak820Max {
@@ -934,7 +1059,10 @@ impl Device for Ak820Max {
         let (link, revision) = self.link()?;
         let revision = revision.clone();
         let state = read_state(link).inspect_err(|_| self.link = None)?;
-        let controls = controls_for(&revision, &state, &self.picture);
+        self.host.upload_ready = self
+            .last_upload
+            .is_none_or(|t| t.elapsed() >= UPLOAD_INTERVAL);
+        let controls = controls_for(&revision, &state, &self.host);
         self.state = Some(state);
         Ok(controls)
     }
@@ -944,9 +1072,70 @@ impl Device for Ak820Max {
             .state
             .clone()
             .ok_or_else(|| io::Error::other("state not read yet"))?;
-        let report = encode_change(&state, control, value)?;
-        let (link, _) = self.link()?;
-        link.write(&report).inspect_err(|_| self.link = None)
+        let invalid = || {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{control}: {value:?} not valid"),
+            )
+        };
+        match (control, value) {
+            ("keys", Value::LedColor(i, c)) if *i < self.host.picture.len() => {
+                self.host.picture[*i] = Some(*c);
+                self.host.unsaved = true;
+                Ok(()) // uploaded by "keys_apply", never per change (flash)
+            }
+            ("keys_apply", Value::Trigger) => {
+                if self
+                    .last_upload
+                    .is_some_and(|t| t.elapsed() < UPLOAD_INTERVAL)
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "one upload per 10 s",
+                    ));
+                }
+                let pages = encode_userpic(&picture_colors(&self.host.picture));
+                let select = (state.led.mode != 13)
+                    .then(|| encode_change(&state, "effect", &Value::Index(12)))
+                    .transpose()?;
+                let (link, _) = self.link()?;
+                if let Some(select) = select {
+                    link.write(&select).inspect_err(|_| self.link = None)?;
+                }
+                let (link, _) = self.link()?;
+                link.write_pages(&pages).inspect_err(|_| self.link = None)?;
+                self.last_upload = Some(Instant::now());
+                self.host.unsaved = false;
+                Ok(())
+            }
+            ("hall_preset", Value::Index(i)) => {
+                let report = encode_hall_preset(u8::try_from(*i).map_err(|_| invalid())?)
+                    .ok_or_else(invalid)?;
+                let (link, _) = self.link()?;
+                link.write(&report).inspect_err(|_| self.link = None)
+            }
+            (c, Value::KeyValue(slot, v)) if c.starts_with("hall_") => {
+                // only real keys; the knob slots have no switch
+                let slot = KEYS
+                    .iter()
+                    .find(|k| usize::from(k.led_index) == *slot)
+                    .ok_or_else(invalid)?
+                    .led_index;
+                let key = self.host.hall[usize::from(slot)].unwrap_or(HALL_DEFAULT);
+                let key = hall_change(key, c, *v).ok_or_else(invalid)?;
+                // shortcut: writes layer 0 (UI layer 1, the active one); layer 4 needs a layer control
+                let report = encode_hall_key(0, slot, &key).ok_or_else(invalid)?;
+                let (link, _) = self.link()?;
+                link.write(&report).inspect_err(|_| self.link = None)?;
+                self.host.hall[usize::from(slot)] = Some(key); // the board switches to custom (3)
+                Ok(())
+            }
+            _ => {
+                let report = encode_change(&state, control, value)?;
+                let (link, _) = self.link()?;
+                link.write(&report).inspect_err(|_| self.link = None)
+            }
+        }
     }
 }
 
@@ -1203,7 +1392,7 @@ mod tests {
         };
         state.options = [OPT_BACKLIGHT_OFF, 0, 0];
         state.sleep = [0, 90, 1680, 60];
-        let c = controls_for("1.13", &state, &[None; 128]);
+        let c = controls_for("1.13", &state, &Host::default());
         let kind = |id: &str| c.iter().find(|c| c.id == id).unwrap().kind.clone();
         assert_eq!(kind("backlight"), Kind::Toggle(Some(false)));
         assert_eq!(kind("win_lock"), Kind::Toggle(Some(false)));
@@ -1221,11 +1410,14 @@ mod tests {
         assert_eq!(kind("sleep_bt"), Kind::Readout("Never".into()));
         assert_eq!(kind("sleep_rf"), Kind::Readout("1 min 30 s".into()));
         assert_eq!(kind("deep_rf"), Kind::Readout("1 min".into()));
-        assert_eq!(kind("hall_preset"), Kind::Readout("Comfort".into()));
+        assert!(matches!(
+            kind("hall_preset"),
+            Kind::Choice { index: Some(0), .. }
+        ));
         assert_eq!(kind("report_rate"), Kind::Readout("1000 Hz".into()));
 
         state.options = [OPT_WIN_LOCK, 0, 0];
-        let c = controls_for("1.13", &state, &[None; 128]);
+        let c = controls_for("1.13", &state, &Host::default());
         let kind = |id: &str| c.iter().find(|c| c.id == id).unwrap().kind.clone();
         assert_eq!(kind("backlight"), Kind::Toggle(Some(true)));
         assert_eq!(kind("win_lock"), Kind::Toggle(Some(true)));
@@ -1524,6 +1716,82 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn host_state_drives_per_key_and_hall_controls() {
+        let state = captured_state();
+        let mut host = Host {
+            upload_ready: false,
+            unsaved: true,
+            ..Host::default()
+        };
+        host.picture[0] = Some([1, 2, 3]);
+        host.hall[60] = Some(HallKey {
+            mode: 0x80,
+            actuation: 14,
+            rt_press: 3,
+            ..HALL_DEFAULT
+        });
+        let c = controls_for("1.13", &state, &host);
+        let find = |id: &str| c.iter().find(|c| c.id == id).unwrap().clone();
+        assert!(
+            find("keys").enabled && !find("keys_apply").enabled,
+            "Apply greyed during the cooldown"
+        );
+        assert_eq!(
+            find("keys_state").kind,
+            Kind::Readout("Unsaved changes".into())
+        );
+        let Kind::PerKey { colors, .. } = find("keys").kind else {
+            panic!()
+        };
+        assert_eq!((colors[0], colors[1]), (Some([1, 2, 3]), None));
+        let value = |id: &str, slot: usize| match find(id).kind {
+            Kind::PerKeyValue { values, .. } => values[slot],
+            _ => panic!(),
+        };
+        assert!((value("hall_actuation", 60) - 1.5).abs() < 1e-6);
+        assert!((value("hall_release", 60) - 2.9).abs() < 1e-6);
+        assert!((value("hall_rt_press", 60) - 0.3).abs() < 1e-6);
+        assert_eq!(value("hall_mode", 60), 1.0);
+        assert!(
+            value("hall_actuation", 0).is_nan(),
+            "never written: unknown"
+        );
+    }
+
+    #[test]
+    fn hall_changes_convert_millimetres() {
+        let d = HALL_DEFAULT;
+        assert_eq!(hall_change(d, "hall_actuation", 1.5).unwrap().actuation, 14);
+        assert_eq!(hall_change(d, "hall_actuation", 0.1).unwrap().actuation, 0);
+        assert_eq!(hall_change(d, "hall_release", 3.7).unwrap().release, 36);
+        assert_eq!(hall_change(d, "hall_rt_press", 0.2).unwrap().rt_press, 2);
+        assert_eq!(
+            hall_change(d, "hall_rt_release", 2.5).unwrap().rt_release,
+            25
+        );
+        assert_eq!(hall_change(d, "hall_mode", 1.0).unwrap().mode, 0x80);
+        assert_eq!(
+            hall_change(HallKey { mode: 0x80, ..d }, "hall_mode", 0.0)
+                .unwrap()
+                .mode,
+            0
+        );
+        for (c, v) in [
+            ("hall_actuation", 3.8),
+            ("hall_actuation", 0.0),
+            ("hall_rt_press", 0.1),
+            ("hall_mode", 2.0),
+            ("hall_dks", 1.0),
+        ] {
+            assert_eq!(hall_change(d, c, v), None, "{c} {v}");
+        }
+        let mut picture = vec![None; 128];
+        picture[89] = Some([9, 8, 7]);
+        let colors = picture_colors(&picture);
+        assert_eq!((colors[89], colors[0]), ([9, 8, 7], [0, 0, 0]));
     }
 
     #[test]
