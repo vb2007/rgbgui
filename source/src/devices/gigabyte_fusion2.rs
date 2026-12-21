@@ -571,12 +571,11 @@ fn encode_calibration(c: &Calibration) -> Packet {
     p
 }
 
-/// `cc 34`: set the length classes. The four registers this board doesn't use are kept
-/// exactly as `current` read them.
-pub fn encode_lengths(d_led1: LengthClass, d_led2: LengthClass, current: &Info) -> Packet {
+/// `cc 34`: set one header's length class. Every other nibble, including the other header's
+/// and any malformed one, is kept exactly as `current` read it.
+pub fn encode_lengths(h: Header, class: LengthClass, current: &Info) -> Packet {
     let mut n = current.length_nibbles;
-    n[0] = d_led1 as u8;
-    n[1] = d_led2 as u8;
+    n[h as usize] = class as u8;
     let mut p = packet(CMD_LENGTHS);
     for i in 0..3 {
         p[2 + i] = (n[2 * i + 1] & 0x0f) << 4 | (n[2 * i] & 0x0f);
@@ -748,8 +747,14 @@ fn read_info(dev: &Hidraw) -> io::Result<Info> {
     dev.send_feature(&query_info())?;
     let mut buf = [0; PACKET_LEN];
     buf[0] = REPORT_ID;
-    dev.get_feature(&mut buf)?;
-    Info::decode(&buf).map_err(|e| {
+    let n = dev.get_feature(&mut buf)?;
+    decode_reply(&buf[..n])
+}
+
+/// Decodes only the bytes the device actually returned: a short reply must fail, not decode
+/// as zero calibration words (which read as OFF and would let a `0x33` erase them).
+fn decode_reply(reply: &[u8]) -> io::Result<Info> {
+    Info::decode(reply).map_err(|e| {
         io::Error::new(
             io::ErrorKind::InvalidData,
             format!("unexpected controller: {e:?}"),
@@ -843,6 +848,18 @@ impl Fusion2 {
                 .or(ColorOrder::from_calibration(word).ok().flatten());
         }
         self.info = Some(info);
+    }
+
+    /// Drops everything cached about what the controller is showing, so the next change
+    /// writes it again: after Reset lighting and after any failed send.
+    fn forget_hardware_state(&mut self) {
+        self.direct = [None; 2];
+        for z in &mut self.zones {
+            z.sent = None;
+        }
+        for h in &mut self.headers {
+            h.last_frame = None;
+        }
     }
 
     /// LED count and colour order per header: the calibration this controller can't keep.
@@ -1057,8 +1074,8 @@ impl Fusion2 {
         if id == "reset" {
             for z in &mut self.zones {
                 z.mode = Mode::Unchanged;
-                z.sent = None;
             }
+            self.forget_hardware_state();
             return Ok(clear_all_slots());
         }
         let (key, field) = id.split_once('.').unwrap_or((id, ""));
@@ -1111,6 +1128,15 @@ impl Fusion2 {
                 }
             }
         }
+        if let Some(h) = header_of(zone) {
+            // A power cycle or another app may have changed the length class since the count
+            // was saved: put it back before the first effect or frame on a calibrated header.
+            let hs = &self.headers[h as usize];
+            let writes = hs.ruler || hs.order_test || self.zones[zi].mode != Mode::Unchanged;
+            if writes && !hs.leds.is_empty() {
+                out.extend(self.length_packet(h, self.headers[h as usize].leds.len()));
+            }
+        }
         out.extend(self.render(zone));
         Ok(out)
     }
@@ -1122,15 +1148,7 @@ impl Fusion2 {
         if info.length_class(h) == Some(want) {
             return None;
         }
-        // shortcut: a malformed nibble on the other header is rewritten as 32 LEDs; it reads 0 here.
-        let class = |x: Header| {
-            if x == h {
-                want
-            } else {
-                info.length_class(x).unwrap_or(LengthClass::Upto32)
-            }
-        };
-        let p = encode_lengths(class(Header::DLed1), class(Header::DLed2), info);
+        let p = encode_lengths(h, want, info);
         info.length_nibbles[h as usize] = want as u8;
         Some(p)
     }
@@ -1237,7 +1255,26 @@ impl Device for Fusion2 {
                 Header::DLed2
             });
         }
-        for p in self.plan(control, value)? {
+        let packets = self.plan(control, value)?;
+        if let Err(e) = self.send_all(&packets) {
+            // The caches above were committed before the I/O: drop them and re-read 0x60
+            // (length classes) on the next call.
+            self.forget_hardware_state();
+            self.dev = None;
+            return Err(e);
+        }
+        let now = self.settings();
+        if now != self.saved {
+            config::save(&self.id(), &now)?;
+            self.saved = now;
+        }
+        Ok(())
+    }
+}
+
+impl Fusion2 {
+    fn send_all(&mut self, packets: &[Packet]) -> io::Result<()> {
+        for p in packets {
             if (CMD_EFFECT_BASE..CMD_APPLY).contains(&p[1]) {
                 // Flash wear on effect writes is unknown: at most one every 100 ms.
                 if let Some(wait) = self
@@ -1248,15 +1285,10 @@ impl Device for Fusion2 {
                 }
                 self.last_effect = Some(Instant::now());
             }
-            self.dev.as_ref().unwrap().send_feature(&p)?;
+            self.dev.as_ref().unwrap().send_feature(p)?;
             if p[1] == CMD_DIRECT_MASK {
                 std::thread::sleep(Duration::from_millis(50)); // the firmware needs time to switch
             }
-        }
-        let now = self.settings();
-        if now != self.saved {
-            config::save(&self.id(), &now)?;
-            self.saved = now;
         }
         Ok(())
     }
@@ -1560,12 +1592,25 @@ mod tests {
         assert_eq!(LengthClass::for_count(257), LengthClass::Upto512);
         assert_eq!(LengthClass::for_count(1000), LengthClass::Upto1024);
         let mut b = hex(LIVE_INFO);
-        b[9] = 0x31; // unused registers must survive the write
+        b[8] = 0x05; // a malformed D_LED1 nibble survives a D_LED2 write…
+        b[9] = 0x31; // …and so do the unused registers
         let info = Info::decode(&b).unwrap();
         expect(
-            &encode_lengths(LengthClass::Upto64, LengthClass::Upto1024, &info),
-            "cc 34 41 31 00",
+            &encode_lengths(Header::DLed2, LengthClass::Upto1024, &info),
+            "cc 34 45 31 00",
         );
+        expect(
+            &encode_lengths(Header::DLed1, LengthClass::Upto64, &info),
+            "cc 34 01 31 00",
+        );
+    }
+
+    #[test]
+    fn short_info_reply_is_refused() {
+        // A get-feature that returns fewer bytes must not decode as zero (OFF) calibration words.
+        let live = hex(LIVE_INFO);
+        assert!(decode_reply(&live[..40]).is_err());
+        assert!(decode_reply(&live).is_ok());
     }
 
     #[test]
@@ -1809,11 +1854,50 @@ mod tests {
                 .len(),
             2
         );
-        // "Unchanged" on an unknown register leaves it alone.
-        assert_eq!(
-            d.plan("d_led2.order", &Value::Index(0)).unwrap(),
-            Vec::<Packet>::new()
-        );
+        // "Unchanged" on an unknown register leaves it alone (a fresh driver, so no bit is known).
+        let mut fresh = driver();
+        assert_eq!(fresh.direct, [None; 2]);
+        let p = fresh.plan("d_led2.order", &Value::Index(0)).unwrap();
+        assert_eq!(p, Vec::<Packet>::new());
+        assert_eq!(fresh.direct, [None; 2]);
+    }
+
+    #[test]
+    fn reset_and_failed_sends_forget_cached_hardware_state() {
+        let mut d = driver();
+        let direct = mode_index(Zone::DLed2, Mode::Direct);
+        d.plan("d_led2.leds", &Value::LedCount(2)).unwrap();
+        d.plan("d_led2.mode", &direct).unwrap();
+        d.plan("reset", &Value::Trigger).unwrap();
+        // Per LED again after Reset: the 0x32 bit and the frame are both sent again.
+        let p = d.plan("d_led2.mode", &direct).unwrap();
+        assert_eq!(p[0], direct_mode(false, true));
+        assert_eq!(p[1][1], 0x59);
+        // A failed send of a planned cc 32 (set() forgets on error): the next edit resends it.
+        let stat = mode_index(Zone::DLed2, Mode::Effect(EffectKind::Static));
+        let p = d.plan("d_led2.mode", &stat).unwrap();
+        assert_eq!(p[0], direct_mode(false, false));
+        d.forget_hardware_state();
+        let p = d.plan("d_led2.color", &Value::Color([1, 2, 3])).unwrap();
+        assert_eq!(p[0], direct_mode(false, false));
+        assert_eq!(p.len(), 3); // and the effect is rewritten too
+    }
+
+    #[test]
+    fn saved_count_restores_the_length_class_before_the_first_write() {
+        // Saved 100 LEDs, but the controller came up at the 32 class (e.g. after a power cycle).
+        let mut d = Fusion2::new(None);
+        let saved: Settings = [("d_led1.leds.count".to_string(), "100".to_string())].into();
+        d.apply_settings(&saved);
+        d.set_info(Info::decode(&hex(LIVE_INFO)).unwrap());
+        let stat = mode_index(Zone::DLed1, Mode::Effect(EffectKind::Static));
+        let p = d.plan("d_led1.mode", &stat).unwrap();
+        expect(&p[0], "cc 34 02 00 00");
+        assert_eq!(p.len(), 4); // lengths, cc 32, effect, apply
+        // Uncalibrated headers and untouched modes leave the class alone.
+        let mut d = driver();
+        let p = d.plan("d_led2.order", &Value::Index(1)).unwrap();
+        assert!(p.iter().all(|p| p[1] != 0x34));
     }
 
     #[test]
