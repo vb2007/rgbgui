@@ -1882,7 +1882,8 @@ mod tests {
 
     impl Drop for TmpDir {
         fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
+            // A directory, or the blocker file of the backup-failure test.
+            let _ = std::fs::remove_dir_all(&self.0).or_else(|_| std::fs::remove_file(&self.0));
         }
     }
 
