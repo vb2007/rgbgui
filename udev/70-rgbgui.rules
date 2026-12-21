@@ -28,4 +28,5 @@ SUBSYSTEM=="hidraw", ATTRS{modalias}=="usb:v046DpC08Dd*in02", TAG+="uaccess"
 
 # I2C adapters, by the i2c-dev node's adapter name (bus numbers change between boots)
 SUBSYSTEM=="i2c-dev", ATTR{name}=="SMBus I801 adapter at *", TAG+="uaccess"
-SUBSYSTEM=="i2c-dev", ATTR{name}=="NVIDIA i2c adapter 1 at *", TAG+="uaccess"
+# GPU: adapter 1 of this RTX 4060 Ti Gaming OC only (PCI subsystem 1458:4112, on the PCI parent).
+SUBSYSTEM=="i2c-dev", ATTR{name}=="NVIDIA i2c adapter 1 at *", ATTRS{subsystem_vendor}=="0x1458", ATTRS{subsystem_device}=="0x4112", TAG+="uaccess"
