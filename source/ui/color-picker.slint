@@ -149,7 +149,10 @@ export component ColorSwatch inherits Rectangle {
         y: root.height + 4px;
         close-policy: close-on-click-outside;
 
+        // Without x/y the panel would be centred on the swatch-sized popup.
         ColorPanel {
+            x: 0;
+            y: 0;
             value: root.value;
             picked(c) => {
                 root.value = c;

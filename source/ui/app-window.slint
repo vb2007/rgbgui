@@ -113,7 +113,7 @@ component DevicePage inherits VerticalLayout {
             padding-right: Theme.pad;
             for c[i] in device.controls: VerticalLayout {
                 spacing: 6px;
-                if i == 0 || device.controls[i - 1].group != c.group: Text {
+                if c.group != "" && (i == 0 || device.controls[i - 1].group != c.group): Text {
                     text: c.group;
                     font-size: 15px;
                     font-weight: 700;

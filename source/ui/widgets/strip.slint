@@ -38,6 +38,22 @@ export component StripEditor inherits VerticalLayout {
             }
         }
 
+        Button {
+            text: "−10";
+            enabled: root.enabled && root.count > 0;
+            clicked => {
+                root.count-edited(max(0, root.count - 10));
+            }
+        }
+
+        Button {
+            text: "+10";
+            enabled: root.enabled && root.count < root.max-count;
+            clicked => {
+                root.count-edited(min(root.max-count, root.count + 10));
+            }
+        }
+
         Text {
             text: "Brush";
             vertical-alignment: center;
