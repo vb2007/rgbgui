@@ -4,8 +4,8 @@
 //! - Adapters are found by name and PCI id, never by bus number, and nothing scans the bus.
 //! - The address is bound once, in `open`, with `I2C_SLAVE`. `I2C_SLAVE_FORCE` is never used,
 //!   so an address that a kernel driver owns fails with EBUSY.
-//! - No transaction of any kind reaches 0x30–0x37 (DDR4 SPD commands) or 0x50–0x57 (SPD
-//!   EEPROMs). An SMBus read sends its command byte as a write first, so reads are refused too.
+//! - No transaction of any kind reaches 0x18–0x1F (DIMM thermal sensors), 0x30–0x37 (DDR4 SPD
+//!   commands) or 0x50–0x57 (SPD EEPROMs). An SMBus read sends its command byte as a write first, so reads are refused too.
 //! - The fd stays private, and only byte, byte-data and I2C-block transfers exist: no quick,
 //!   no process call, no `I2C_RDWR`.
 
@@ -37,7 +37,7 @@ struct SmbusIoctl {
 
 /// Whether the guard lets any transaction reach `addr`.
 pub const fn allowed(addr: u8) -> bool {
-    matches!(addr, 0x08..=0x77) && !matches!(addr, 0x30..=0x37 | 0x50..=0x57)
+    matches!(addr, 0x08..=0x77) && !matches!(addr, 0x18..=0x1F | 0x30..=0x37 | 0x50..=0x57)
 }
 
 fn refuse(addr: u8) -> io::Result<()> {
@@ -210,7 +210,7 @@ fn block(data: &[u8]) -> io::Result<SmbusData> {
 mod tests {
     use super::*;
 
-    const FORBIDDEN: [std::ops::RangeInclusive<u8>; 2] = [0x30..=0x37, 0x50..=0x57];
+    const FORBIDDEN: [std::ops::RangeInclusive<u8>; 3] = [0x18..=0x1F, 0x30..=0x37, 0x50..=0x57];
 
     #[test]
     fn guard_allows_only_valid_unprotected_addresses() {
@@ -308,5 +308,14 @@ mod tests {
                 }),
             }]
         );
+    }
+
+    /// Reads the live /sys only (opens no node): `cargo test -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn print_live_adapters() {
+        for a in adapters() {
+            println!("{a:?}");
+        }
     }
 }
