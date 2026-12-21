@@ -1587,13 +1587,14 @@ mod tests {
     }
 
     /// Live write, a no-op: writes back the brightness just read and checks that the board
-    /// reads back the same state. Runs only with `RGBGUI_AK820_LIVE_WRITE=1`, because
-    /// `cargo test -- --ignored` runs every ignored test at once.
+    /// reads back the same state. Runs only when `RGBGUI_LIVE_WRITE` names this test
+    /// (`devices::live_write_opt_in`).
     #[test]
     #[ignore = "writes to the keyboard"]
     fn ak820_live_noop_write() {
-        if std::env::var("RGBGUI_AK820_LIVE_WRITE").as_deref() != Ok("1") {
-            eprintln!("skipped: set RGBGUI_AK820_LIVE_WRITE=1 to write to the keyboard");
+        if !crate::devices::live_write_opt_in(
+            "devices::ajazz_ak820_max::tests::ak820_live_noop_write",
+        ) {
             return;
         }
         let mut devices = probe().unwrap();
@@ -1616,14 +1617,15 @@ mod tests {
     }
 
     /// Live lighting and options writes, one SET per step, each read back; ends restored to the
-    /// state it started from. Runs only with `RGBGUI_AK820_LIVE_WRITE=1`. A failed transfer
+    /// state it started from. Runs only when `RGBGUI_LIVE_WRITE` names this test. A failed transfer
     /// stops everything (the endpoint may have stalled); a wrong read-back stops the steps and
     /// restores.
     #[test]
     #[ignore = "writes to the keyboard"]
     fn ak820_live_lighting_writes() {
-        if std::env::var("RGBGUI_AK820_LIVE_WRITE").as_deref() != Ok("1") {
-            eprintln!("skipped: set RGBGUI_AK820_LIVE_WRITE=1 to write to the keyboard");
+        if !crate::devices::live_write_opt_in(
+            "devices::ajazz_ak820_max::tests::ak820_live_lighting_writes",
+        ) {
             return;
         }
         let nodes: Vec<_> = hidraw::find(VID, PID)
@@ -1726,12 +1728,13 @@ mod tests {
     }
 
     /// Live keymap write, a no-op: F10 (layer 0, slot 60) written back as itself, its page read
-    /// before and after. Runs only with `RGBGUI_AK820_LIVE_WRITE=1`.
+    /// before and after. Runs only when `RGBGUI_LIVE_WRITE` names this test.
     #[test]
     #[ignore = "writes to the keyboard"]
     fn ak820_live_keymap_noop() {
-        if std::env::var("RGBGUI_AK820_LIVE_WRITE").as_deref() != Ok("1") {
-            eprintln!("skipped: set RGBGUI_AK820_LIVE_WRITE=1 to write to the keyboard");
+        if !crate::devices::live_write_opt_in(
+            "devices::ajazz_ak820_max::tests::ak820_live_keymap_noop",
+        ) {
             return;
         }
         let nodes: Vec<_> = hidraw::find(VID, PID)
@@ -1769,12 +1772,13 @@ mod tests {
     }
 
     /// Live macro write: slot 49 (unbound) written, read back, cleared, read back empty.
-    /// Runs only with `RGBGUI_AK820_LIVE_WRITE=1`.
+    /// Runs only when `RGBGUI_LIVE_WRITE` names this test.
     #[test]
     #[ignore = "writes to the keyboard"]
     fn ak820_live_macro_write_clear() {
-        if std::env::var("RGBGUI_AK820_LIVE_WRITE").as_deref() != Ok("1") {
-            eprintln!("skipped: set RGBGUI_AK820_LIVE_WRITE=1 to write to the keyboard");
+        if !crate::devices::live_write_opt_in(
+            "devices::ajazz_ak820_max::tests::ak820_live_macro_write_clear",
+        ) {
             return;
         }
         let nodes: Vec<_> = hidraw::find(VID, PID)
@@ -1827,12 +1831,13 @@ mod tests {
 
     /// Live Hall test: F10 to 1.5 mm, back to the defaults, preset back to comfort, the preset
     /// read after each step. Only while nobody types (it changes how keys actuate), and only
-    /// with `RGBGUI_AK820_LIVE_WRITE=1`.
+    /// when `RGBGUI_LIVE_WRITE` names this test.
     #[test]
     #[ignore = "writes to the keyboard"]
     fn ak820_live_hall_key() {
-        if std::env::var("RGBGUI_AK820_LIVE_WRITE").as_deref() != Ok("1") {
-            eprintln!("skipped: set RGBGUI_AK820_LIVE_WRITE=1 to write to the keyboard");
+        if !crate::devices::live_write_opt_in(
+            "devices::ajazz_ak820_max::tests::ak820_live_hall_key",
+        ) {
             return;
         }
         let nodes: Vec<_> = hidraw::find(VID, PID)
