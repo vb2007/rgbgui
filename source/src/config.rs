@@ -15,6 +15,14 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// Serialises every save in the process: each one reads, changes and replaces the whole file,
+/// so two at once would drop one device's section.
+static SAVING: Mutex<()> = Mutex::new(());
+/// Makes each temp file name unique, even within one process.
+static TEMP_SEQ: AtomicUsize = AtomicUsize::new(0);
 
 pub type Settings = BTreeMap<String, String>;
 type Sections = BTreeMap<String, Settings>;
@@ -63,6 +71,10 @@ fn load_from(path: &Path, device_id: &str) -> Settings {
 }
 
 fn save_to(path: &Path, device_id: &str, settings: &Settings) -> io::Result<()> {
+    // a panic while holding the lock leaves no half state behind (writes go via rename)
+    let _saving = SAVING
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     write_section(path, device_id, settings)
         .map_err(|e| io::Error::other(format!("calibration not saved: {}: {e}", path.display())))
 }
@@ -93,7 +105,8 @@ fn write_section(path: &Path, device_id: &str, settings: &Settings) -> io::Resul
     let dir = path.parent().unwrap_or(Path::new("."));
     fs::create_dir_all(dir)?;
     // Write a temp file beside it and rename over it, so a crash leaves the old file or the new one.
-    let tmp = dir.join(format!(".calibration.conf.{}", std::process::id()));
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!(".calibration.conf.{}.{seq}", std::process::id()));
     let written = fs::File::create(&tmp).and_then(|mut file| {
         file.write_all(format(&sections).as_bytes())?;
         file.sync_all()?;
@@ -101,8 +114,12 @@ fn write_section(path: &Path, device_id: &str, settings: &Settings) -> io::Resul
     });
     if written.is_err() {
         let _ = fs::remove_file(&tmp);
+        return written;
     }
-    written
+    // Make the renames (this one and any move to .bad) durable. The error is ignored: the
+    // file is already replaced, and a failed directory fsync can't be undone here.
+    let _ = fs::File::open(dir).and_then(|d| d.sync_all());
+    Ok(())
 }
 
 /// The whole file: empty when it doesn't exist, InvalidData when it isn't ours to parse.
@@ -317,5 +334,42 @@ mod tests {
             .and_then(|p| Some((fs::read(p).ok()?, fs::metadata(p).ok()?.modified().ok()?)));
         assert_eq!(before, after);
         save("test:isolation", &Settings::new()).unwrap();
+    }
+
+    #[test]
+    fn concurrent_saves_of_distinct_devices_all_survive() {
+        let d = dir("concurrent");
+        let path = d.join("calibration.conf");
+        let threads: Vec<_> = (0..16)
+            .map(|t| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    for i in 0..20 {
+                        save_to(
+                            &path,
+                            &format!("dev{t}"),
+                            &settings(&[("n", &i.to_string())]),
+                        )
+                        .unwrap();
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        for t in 0..16 {
+            assert_eq!(
+                load_from(&path, &format!("dev{t}")),
+                settings(&[("n", "19")]),
+                "dev{t}"
+            );
+        }
+        assert_eq!(
+            fs::read_dir(&d).unwrap().count(),
+            1,
+            "a temp file was left behind"
+        );
+        fs::remove_dir_all(&d).unwrap();
     }
 }
