@@ -2190,9 +2190,11 @@ mod tests {
             panic!("no brightness")
         };
         dev.set("brightness", &Value::Number(*value)).unwrap();
+        // NaN (unknown per-key values) never equals itself, so compare the printed lists
+        let after = dev.controls().unwrap();
         assert_eq!(
-            dev.controls().unwrap(),
-            before,
+            format!("{after:?}"),
+            format!("{before:?}"),
             "a no-op write changed the state"
         );
     }
