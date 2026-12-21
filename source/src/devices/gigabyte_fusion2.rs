@@ -692,6 +692,24 @@ impl Mode {
     }
 }
 
+fn other(h: Header) -> Header {
+    match h {
+        Header::DLed1 => Header::DLed2,
+        Header::DLed2 => Header::DLed1,
+    }
+}
+
+fn header_zone(h: Header) -> Zone {
+    match h {
+        Header::DLed1 => Zone::DLed1,
+        Header::DLed2 => Zone::DLed2,
+    }
+}
+
+fn header_zone_index(h: Header) -> usize {
+    zone_index(header_zone(h))
+}
+
 fn zone_index(zone: Zone) -> usize {
     Zone::ALL.iter().position(|z| *z == zone).unwrap()
 }
@@ -733,8 +751,9 @@ struct HeaderState {
     seen: [Option<Channel>; 2],
     /// How many LEDs the last frame lit, so a shorter frame blanks the rest.
     lit: usize,
-    /// What the last frame lit (trailing dark LEDs trimmed) and its byte order.
-    last_frame: Option<(ColorOrder, Vec<Rgb>)>,
+    /// What the last frame lit (trailing dark LEDs trimmed), its byte order and the
+    /// calibrated count it darkened up to.
+    last_frame: Option<(ColorOrder, Vec<Rgb>, usize)>,
 }
 
 /// Feature-report I/O: the hidraw node, or a stand-in in tests.
@@ -769,7 +788,17 @@ pub struct Fusion2 {
     last_effect: Option<Instant>,
 }
 
-const EFFECT_INTERVAL: Duration = Duration::from_millis(100);
+const EFFECT_INTERVAL: Duration = if cfg!(test) {
+    Duration::ZERO // unit tests drive thousands of sends through a simulated controller
+} else {
+    Duration::from_millis(100)
+};
+/// The firmware needs time to switch after `0x32`.
+const DIRECT_SWITCH_WAIT: Duration = if cfg!(test) {
+    Duration::ZERO
+} else {
+    Duration::from_millis(50)
+};
 
 fn read_info(dev: &dyn FeatureIo) -> io::Result<Info> {
     dev.send_feature(&query_info())?;
@@ -901,7 +930,7 @@ impl Fusion2 {
     /// What a header's `0x32` bit should be, from its own state.
     fn wants_direct(&self, h: Header) -> bool {
         let hs = &self.headers[h as usize];
-        hs.ruler || hs.order_test || self.zones[3 + h as usize].mode == Mode::Direct
+        hs.ruler || hs.order_test || self.zones[header_zone_index(h)].mode == Mode::Direct
     }
 
     /// Drops everything cached about what the controller is showing, so the next change
@@ -1193,59 +1222,86 @@ impl Fusion2 {
                 }
             }
         }
-        if let Some(h) = header_of(zone) {
-            // A power cycle or another app may have changed the length class since the count
-            // was saved: put it back before the first effect or frame on a calibrated header.
-            let hs = &self.headers[h as usize];
-            let writes = hs.ruler || hs.order_test || self.zones[zi].mode != Mode::Unchanged;
-            if writes && !hs.leds.is_empty() {
-                out.extend(self.length_packet(h, self.headers[h as usize].leds.len()));
-            }
+        // Bring the board in line, in one order for every header touched: length classes,
+        // then the shared 0x32, then each header's content (frame, or effect and apply).
+        let Some(h) = header_of(zone) else {
+            out.extend(self.content(zone));
+            return Ok(out);
+        };
+        let stale = self.mask_change(h);
+        let mut targets = vec![h];
+        if stale.is_some_and(|s| s[other(h) as usize]) {
+            // The 0x32 moves the other header too: bring it up to date the same way.
+            targets.push(other(h));
         }
-        out.extend(self.render(zone));
-        if let Some(h) = header_of(zone) {
-            // If the shared 0x32 write just (re)asserted the other header's per-LED bit and
-            // its frame is no longer known to be on the strip, send that frame too.
-            let (other, oz) = if h == Header::DLed1 {
-                (Header::DLed2, Zone::DLed2)
-            } else {
-                (Header::DLed1, Zone::DLed1)
-            };
-            if self.wants_direct(other)
-                && self.direct[other as usize] == Some(true)
-                && self.headers[other as usize].last_frame.is_none()
-            {
-                // Same steps as entering per-LED mode on that header itself.
-                let n = self.headers[other as usize].leds.len();
-                if n > 0
-                    && let Some(lengths) = self.length_packet(other, n)
-                {
-                    // Before the 0x32 that re-asserted its bit, as on its own entry.
-                    let at = out
-                        .iter()
-                        .position(|p| p[1] == CMD_DIRECT_MASK)
-                        .unwrap_or(0);
-                    out.insert(at, lengths);
-                }
-                let capacity = self
-                    .info
-                    .as_ref()
-                    .and_then(|i| i.length_class(other))
-                    .map_or(0, LengthClass::capacity);
-                let hs = &mut self.headers[other as usize];
-                hs.lit = MAX_ARGB_LEDS.min(hs.lit.max(n).max(capacity));
-                out.extend(self.render(oz));
-            } else if !self.wants_direct(other)
-                && out.iter().any(|p| p[1] == CMD_DIRECT_MASK)
-                && matches!(self.zones[zone_index(oz)].mode, Mode::Effect(_))
-                && self.zones[zone_index(oz)].sent.is_none()
-            {
-                // The shared 0x32 just put the other header back on its effect slot, whose
-                // content is no longer known: write its effect again.
-                out.extend(self.render(oz));
-            }
+        for &t in &targets {
+            out.extend(self.length_for(t));
+        }
+        if let Some(stale) = stale {
+            out.push(self.commit_mask(stale));
+        }
+        for &t in &targets {
+            out.extend(self.content(header_zone(t)));
         }
         Ok(out)
+    }
+
+    /// `cc 34` for a header that is shown (effect, frame, ruler or test) and calibrated, when
+    /// the controller's class doesn't fit its LED count (e.g. after a power cycle).
+    fn length_for(&mut self, h: Header) -> Option<Packet> {
+        let n = self.headers[h as usize].leds.len();
+        let hs = &self.headers[h as usize];
+        let shown =
+            hs.ruler || hs.order_test || self.zones[header_zone_index(h)].mode != Mode::Unchanged;
+        if shown && n > 0 {
+            self.length_packet(h, n)
+        } else {
+            None
+        }
+    }
+
+    /// Whether editing header `h` needs a `0x32`, and which headers' bits it would change.
+    /// The other header's bit always follows that header's own state.
+    fn mask_change(&self, h: Header) -> Option<[bool; 2]> {
+        let want = [
+            self.wants_direct(Header::DLed1),
+            self.wants_direct(Header::DLed2),
+        ];
+        let hi = h as usize;
+        let send = match self.direct[hi] {
+            Some(known) => known != want[hi],
+            // Unknown register: leave it alone while the header stays "Unchanged".
+            None => want[hi] || self.zones[header_zone_index(h)].mode != Mode::Unchanged,
+        };
+        send.then(|| [0, 1].map(|i| self.direct[i] != Some(want[i])))
+    }
+
+    /// Records the new `0x32` bits and marks what they make stale: a header entering per-LED
+    /// mode blanks up to its (already restored) length class, one leaving it gets its effect
+    /// written again.
+    fn commit_mask(&mut self, stale: [bool; 2]) -> Packet {
+        let want = [
+            self.wants_direct(Header::DLed1),
+            self.wants_direct(Header::DLed2),
+        ];
+        for (i, h) in [Header::DLed1, Header::DLed2].into_iter().enumerate() {
+            if stale[i] {
+                if want[i] {
+                    let capacity = self
+                        .info
+                        .as_ref()
+                        .and_then(|info| info.length_class(h))
+                        .map_or(0, LengthClass::capacity);
+                    let hs = &mut self.headers[i];
+                    hs.last_frame = None;
+                    hs.lit = MAX_ARGB_LEDS.min(hs.lit.max(hs.leds.len()).max(capacity));
+                } else {
+                    self.zones[header_zone_index(h)].sent = None;
+                }
+            }
+            self.direct[i] = Some(want[i]);
+        }
+        direct_mode(want[0], want[1])
     }
 
     /// `cc 34` when the header's length class has to change for `n` LEDs.
@@ -1260,78 +1316,51 @@ impl Fusion2 {
         Some(p)
     }
 
-    fn render(&mut self, zone: Zone) -> Vec<Packet> {
+    /// A zone's content: the per-LED frame while a header shows one, otherwise its effect and
+    /// an apply of exactly that slot. Skips what is already known to be on the controller.
+    fn content(&mut self, zone: Zone) -> Vec<Packet> {
         let mut out = Vec::new();
-        let z = &self.zones[Zone::ALL.iter().position(|x| *x == zone).unwrap()];
-        // Set when the header just left per-LED mode: its effect slot must be written again.
-        let mut resend = false;
-        if let Some(h) = header_of(zone) {
-            let hi = h as usize;
-            let capacity = self
-                .info
-                .as_ref()
-                .and_then(|i| i.length_class(h))
-                .map_or(0, LengthClass::capacity);
-            let other = if h == Header::DLed1 {
-                Header::DLed2
+        let zi = zone_index(zone);
+        if let Some(h) = header_of(zone)
+            && self.wants_direct(h)
+        {
+            let hs = &mut self.headers[h as usize];
+            let n = hs.leds.len();
+            let (mut frame, order) = if hs.ruler {
+                (ruler_frame(n, 0), hs.order.unwrap_or(ColorOrder::Grb))
+            } else if hs.order_test {
+                (vec![[255, 0, 0], [0, 255, 0]], ColorOrder::Rgb)
             } else {
-                Header::DLed1
+                (
+                    hs.leds.iter().map(|c| c.unwrap_or_default()).collect(),
+                    hs.order.unwrap_or(ColorOrder::Grb),
+                )
             };
-            let other_wants = self.wants_direct(other);
-            let hs = &mut self.headers[hi];
-            let direct = hs.ruler || hs.order_test || z.mode == Mode::Direct;
-            let send = match self.direct[hi] {
-                Some(known) => known != direct,
-                // Unknown register: leave it alone while the header stays "Unchanged".
-                None => direct || z.mode != Mode::Unchanged,
-            };
-            if send {
-                // One register covers both headers: the other bit follows that header's own
-                // state, so an edit here never takes it out of (or into) per-LED mode.
-                self.direct[hi] = Some(direct);
-                self.direct[1 - hi] = Some(other_wants);
-                out.push(direct_mode(
-                    self.direct[0] == Some(true),
-                    self.direct[1] == Some(true),
-                ));
-                resend = !direct;
-                if direct {
-                    // Blank whatever an earlier run or app may have lit, up to the length class.
-                    hs.last_frame = None;
-                    hs.lit = MAX_ARGB_LEDS.min(hs.lit.max(hs.leds.len()).max(capacity));
-                }
+            let mut shown = frame.clone();
+            while shown.last() == Some(&[0, 0, 0]) {
+                shown.pop();
             }
-            if direct {
-                let n = hs.leds.len();
-                let (mut frame, order) = if hs.ruler {
-                    (ruler_frame(n, 0), hs.order.unwrap_or(ColorOrder::Grb))
-                } else if hs.order_test {
-                    (vec![[255, 0, 0], [0, 255, 0]], ColorOrder::Rgb)
-                } else {
-                    (
-                        hs.leds.iter().map(|c| c.unwrap_or_default()).collect(),
-                        hs.order.unwrap_or(ColorOrder::Grb),
-                    )
-                };
-                let mut shown = frame.clone();
-                while shown.last() == Some(&[0, 0, 0]) {
-                    shown.pop();
-                }
-                let key = Some((order, shown));
-                if key != hs.last_frame {
-                    let lit = frame.len();
-                    frame.resize(lit.max(hs.lit), [0, 0, 0]);
-                    hs.lit = lit;
-                    out.extend(encode_frame(h, &frame, order));
-                    hs.last_frame = key;
-                }
-                return out;
+            let key = Some((order, shown, n));
+            if key != hs.last_frame {
+                let lit = frame.len();
+                // Dark up to the calibrated count (a shorter frame, like the colour test, must
+                // not leave the rest showing old data) and over anything lit before.
+                frame.resize(lit.max(hs.lit).max(n), [0, 0, 0]);
+                hs.lit = lit;
+                out.extend(encode_frame(h, &frame, order));
+                hs.last_frame = key;
             }
+            return out;
         }
-        if let Mode::Effect(kind) = z.mode {
-            let p = encode_effect(zone, &Effect { kind, ..z.e });
-            let zi = Zone::ALL.iter().position(|x| *x == zone).unwrap();
-            if resend || self.zones[zi].sent != Some(p) {
+        if let Mode::Effect(kind) = self.zones[zi].mode {
+            let p = encode_effect(
+                zone,
+                &Effect {
+                    kind,
+                    ..self.zones[zi].e
+                },
+            );
+            if self.zones[zi].sent != Some(p) {
                 self.zones[zi].sent = Some(p);
                 out.push(p);
                 out.push(apply(zone.mask())); // exactly the slot just written
@@ -1406,7 +1435,7 @@ impl Fusion2 {
             }
             self.dev.as_deref().unwrap().send_feature(p)?;
             if p[1] == CMD_DIRECT_MASK {
-                std::thread::sleep(Duration::from_millis(50)); // the firmware needs time to switch
+                std::thread::sleep(DIRECT_SWITCH_WAIT);
             }
         }
         Ok(())
@@ -2355,12 +2384,47 @@ mod tests {
         let stat2 = mode_index(Zone::DLed2, Mode::Effect(EffectKind::Static));
         let p = d.plan("d_led2.mode", &stat2).unwrap();
         assert_eq!(p[0], direct_mode(false, false));
-        assert!(
-            p.iter().any(|p| p[1] == 0x25),
-            "D_LED1's effect is rewritten"
+        let static1 = encode_effect(
+            Zone::DLed1,
+            &Effect {
+                kind: EffectKind::Static,
+                ..d.zones[3].e
+            },
         );
-        assert!(p.contains(&apply(0x20)));
+        let at = p
+            .iter()
+            .position(|q| *q == static1)
+            .expect("D_LED1's Static is rewritten");
+        assert_eq!(p[at + 1], apply(0x20), "and applied right after");
         assert!(p.contains(&apply(0x40)));
+    }
+
+    #[test]
+    fn sibling_effect_resend_restores_its_length_class() {
+        // Saved D_LED1 at 100 LEDs; Static on D_LED1 fails on its 0x34, and the re-read 0x60
+        // shows the 32 class again. The next D_LED2 edit must restore D_LED1's class too.
+        let mut d = Fusion2::new(None);
+        d.apply_settings(&[("d_led1.leds.count".to_string(), "100".to_string())].into());
+        let fresh = Info::decode(&hex(LIVE_INFO)).unwrap();
+        d.set_info(fresh.clone());
+        let stat1 = mode_index(Zone::DLed1, Mode::Effect(EffectKind::Static));
+        let p = d.plan("d_led1.mode", &stat1).unwrap();
+        expect(&p[0], "cc 34 02 00 00");
+        d.forget_hardware_state(); // the send failed…
+        d.set_info(fresh); // …and the re-attach read the 32 class back
+        let stat2 = mode_index(Zone::DLed2, Mode::Effect(EffectKind::Static));
+        let p = d.plan("d_led2.mode", &stat2).unwrap();
+        let lengths = p
+            .iter()
+            .position(|q| q[1] == 0x34)
+            .expect("D_LED1's class restored");
+        let mask = p.iter().position(|q| q[1] == 0x32).unwrap();
+        let effect = p
+            .iter()
+            .position(|q| q[1] == 0x25)
+            .expect("D_LED1's effect rewritten");
+        expect(&p[lengths], "cc 34 02 00 00");
+        assert!(lengths < mask && mask < effect);
     }
 
     #[test]
@@ -2384,6 +2448,235 @@ mod tests {
         );
         // The last 0x34 written leaves D_LED1 at 256 (2) and D_LED2 at 512 (3).
         expect(lengths[1], "cc 34 32 00 00");
+    }
+
+    /// A simulated controller: applies what the driver sends, and can fail one send.
+    struct SimState {
+        mask: u8,
+        lengths: [u8; 3],
+        staged: [Option<Packet>; 8],
+        applied: [Option<Packet>; 8],
+        frames: [Vec<u8>; 2],
+        fail_at: Option<usize>,
+        sent: usize,
+        log: Vec<Packet>,
+    }
+
+    struct Sim(std::sync::Arc<std::sync::Mutex<SimState>>);
+
+    impl FeatureIo for Sim {
+        fn send_feature(&self, report: &[u8]) -> io::Result<()> {
+            let mut s = self.0.lock().unwrap();
+            let p: Packet = report.try_into().unwrap();
+            if p[1] == 0x60 {
+                return Ok(());
+            }
+            if s.fail_at == Some(s.sent) {
+                s.fail_at = None;
+                return Err(io::Error::new(io::ErrorKind::NotFound, "unplugged"));
+            }
+            s.sent += 1;
+            match p[1] {
+                0x20..=0x27 => s.staged[(p[1] - 0x20) as usize] = Some(p),
+                0x28 => {
+                    let mask = u32::from_le_bytes(p[2..6].try_into().unwrap());
+                    for i in 0..8 {
+                        if mask & (1 << i) != 0 {
+                            s.applied[i] = s.staged[i];
+                        }
+                    }
+                }
+                0x32 => s.mask = p[2],
+                0x34 => s.lengths.copy_from_slice(&p[2..5]),
+                0x58 | 0x59 => {
+                    let (off, n) = (u16::from_le_bytes([p[2], p[3]]) as usize, p[4] as usize);
+                    s.frames[(p[1] - 0x58) as usize][off..off + n].copy_from_slice(&p[5..5 + n]);
+                }
+                other => panic!("unexpected command {other:#04x}"),
+            }
+            s.log.push(p);
+            Ok(())
+        }
+        fn get_feature(&self, buf: &mut [u8]) -> io::Result<usize> {
+            let mut info = hex(LIVE_INFO);
+            info[8..11].copy_from_slice(&self.0.lock().unwrap().lengths);
+            buf[..64].copy_from_slice(&info);
+            Ok(64)
+        }
+    }
+
+    /// Does the controller show what the driver's controls say for `zone`? `Unchanged`
+    /// claims nothing.
+    fn shows(d: &Fusion2, s: &SimState, zone: Zone) -> Result<(), String> {
+        let z = &d.zones[zone_index(zone)];
+        if let Some(h) = header_of(zone) {
+            let hi = h as usize;
+            let hs = &d.headers[hi];
+            let shown = hs.ruler || hs.order_test || z.mode != Mode::Unchanged;
+            let class = (s.lengths[0] >> (4 * hi)) & 0x0f;
+            if shown && !hs.leds.is_empty() && class != LengthClass::for_count(hs.leds.len()) as u8
+            {
+                return Err(format!(
+                    "{h:?}: length class {class} for {} LEDs",
+                    hs.leds.len()
+                ));
+            }
+            let direct = s.mask & (1 << hi) != 0;
+            if d.wants_direct(h) {
+                if !direct {
+                    return Err(format!("{h:?}: not in per-LED mode"));
+                }
+                let n = hs.leds.len();
+                let (frame, order) = if hs.ruler {
+                    (ruler_frame(n, 0), hs.order.unwrap_or(ColorOrder::Grb))
+                } else if hs.order_test {
+                    (vec![[255, 0, 0], [0, 255, 0]], ColorOrder::Rgb)
+                } else {
+                    (
+                        hs.leds.iter().map(|c| c.unwrap_or_default()).collect(),
+                        hs.order.unwrap_or(ColorOrder::Grb),
+                    )
+                };
+                let want: Vec<u8> = frame.iter().flat_map(|c| order.pack(*c)).collect();
+                let got = &s.frames[hi];
+                if got[..want.len()] != want[..] {
+                    return Err(format!("{h:?}: frame differs"));
+                }
+                // The calibrated strip past a shorter frame (the colour test lights two LEDs)
+                // must be dark; LEDs past the count don't exist.
+                if got[want.len()..(n * 3).max(want.len())]
+                    .iter()
+                    .any(|&b| b != 0)
+                {
+                    return Err(format!("{h:?}: stale LEDs past the frame"));
+                }
+                return Ok(());
+            }
+            if matches!(z.mode, Mode::Effect(_)) && direct {
+                return Err(format!("{h:?}: still in per-LED mode"));
+            }
+        }
+        if let Mode::Effect(kind) = z.mode {
+            let want = encode_effect(zone, &Effect { kind, ..z.e });
+            if s.applied[zone.slot() as usize] != Some(want) {
+                return Err(format!("{zone:?}: effect not applied"));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn model_check_against_a_simulated_controller() {
+        use std::sync::{Arc, Mutex};
+        let sim = Arc::new(Mutex::new(SimState {
+            mask: 0,
+            lengths: [0; 3],
+            staged: [None; 8],
+            applied: [None; 8],
+            frames: [vec![0xaa; 3072], vec![0xaa; 3072]], // garbage, to catch missing blanking
+            fail_at: None,
+            sent: 0,
+            log: Vec::new(),
+        }));
+        let mut d = Fusion2::new(None);
+        d.calibration_loaded = true;
+        d.attach(Box::new(Sim(sim.clone())), Settings::new).unwrap();
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut rand = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        let mut dirty = [false; 5];
+        let (mut ok, mut failed) = (0, 0);
+        let (mut power_cycles, mut checked_after_failure) = (0, 0);
+        for step in 0..12000 {
+            if rand(200) == 0 {
+                // A power cycle under the running app: class and mask back to defaults, the
+                // slots emptied. The driver only notices through its next failed send.
+                let mut s = sim.lock().unwrap();
+                s.lengths = [0; 3];
+                s.mask = 0;
+                s.staged = [None; 8];
+                s.applied = [None; 8];
+                s.fail_at = Some(0);
+                power_cycles += 1;
+                dirty = [true; 5]; // nothing the driver showed is on the controller any more
+            }
+            let zone = Zone::ALL[rand(5)];
+            let key = ZONE_KEYS[zone_index(zone)];
+            let (id, value) = match (header_of(zone), rand(10)) {
+                (_, 0) if rand(8) == 0 => ("reset".to_string(), Value::Trigger),
+                (Some(_), 1) => (format!("{key}.ruler"), Value::Bool(rand(2) == 0)),
+                (Some(_), 2) => (format!("{key}.order_test"), Value::Bool(rand(3) == 0)),
+                (Some(_), 3) => (
+                    format!("{key}.leds"),
+                    Value::LedCount([0, 2, 24, 40, 100, 300, 600][rand(7)]),
+                ),
+                (Some(h), 4) => {
+                    let n = d.headers[h as usize].leds.len().max(1);
+                    (
+                        format!("{key}.leds"),
+                        Value::LedColor(rand(n), [rand(256) as u8, 7, 9]),
+                    )
+                }
+                (Some(_), 5) => (format!("{key}.order"), Value::Index(rand(6))),
+                (_, 6) => (
+                    format!("{key}.color"),
+                    Value::Color([rand(256) as u8, 1, 2]),
+                ),
+                (_, 7) => (format!("{key}.brightness"), Value::Number(rand(256) as f32)),
+                _ => (format!("{key}.mode"), Value::Index(rand(modes(zone).len()))),
+            };
+            {
+                let mut s = sim.lock().unwrap();
+                s.log.clear();
+                s.sent = 0;
+                if s.fail_at.is_none() {
+                    s.fail_at = (rand(6) == 0).then(|| rand(4));
+                }
+            }
+            let mask_before = sim.lock().unwrap().mask;
+            match d.set(&id, &value) {
+                Ok(()) => {
+                    ok += 1;
+                    let s = sim.lock().unwrap();
+                    for (zi, z) in Zone::ALL.into_iter().enumerate() {
+                        // Written to, or moved by the shared 0x32: either way it must now match.
+                        let written = s.log.iter().any(|p| {
+                            p[1] == 0x20 + z.slot()
+                                || header_of(z).is_some_and(|h| p[1] == 0x58 + h as u8)
+                        }) || header_of(z)
+                            .is_some_and(|h| (mask_before ^ s.mask) & (1 << h as u8) != 0);
+                        if written && dirty[zi] {
+                            checked_after_failure += 1;
+                        }
+                        let result = shows(&d, &s, z);
+                        if (written || !dirty[zi])
+                            && let Err(e) = &result
+                        {
+                            panic!("step {step}, after {id} = {value:?}: {e}");
+                        }
+                        if result.is_ok() {
+                            dirty[zi] = false;
+                        }
+                    }
+                }
+                Err(_) if d.dev.is_none() => {
+                    // An injected send failure: re-open (re-reads 0x60), and nothing is known.
+                    failed += 1;
+                    d.attach(Box::new(Sim(sim.clone())), Settings::new).unwrap();
+                    dirty = [true; 5];
+                }
+                Err(_) => {} // a value the controls refused: nothing was sent
+            }
+        }
+        assert!(
+            ok > 6000 && failed > 500 && power_cycles > 20 && checked_after_failure > 500,
+            "exercised: {ok} ok, {failed} failed, {power_cycles} power cycles, \
+             {checked_after_failure} checks of rewritten zones after a failure"
+        );
     }
 
     #[test]
