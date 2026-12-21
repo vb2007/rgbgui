@@ -8,6 +8,9 @@
 //! Safety: `encode` only emits registers on the allowlist (`writable`), and the driver refuses
 //! to send anything else. Readback isn't known to work, so the state lives on the host.
 
+use crate::transport::i2c::{self, Adapter, I2c};
+use std::{fs, io};
+
 /// The controller's SMBus address.
 pub const ADDR: u8 = 0x27;
 /// Colour blocks; the SPD slot index (`spd_addr - 0x50`) selects one.
@@ -284,6 +287,72 @@ pub fn encode_independent(mode: Independent, blocks: &[(u8, [Led; 5])]) -> Vec<W
     let mut w = frame(vec![(REG_MODE3, mode as u8)]);
     w.extend(frame(p));
     w
+}
+
+/// The chipset SMBus adapters the DIMMs sit on, by name and PCI id.
+// shortcut: Intel 700-series (8086:7a23) only, the board this was verified on; add other chipsets' SMBus ids as they are tested.
+pub fn adapters() -> Vec<Adapter> {
+    i2c::adapters()
+        .into_iter()
+        .filter(|a| {
+            a.name.starts_with("SMBus I801 adapter")
+                && a.pci
+                    .is_some_and(|p| (p.vendor, p.device) == (0x8086, 0x7a23))
+        })
+        .collect()
+}
+
+/// The adapter's bus number N, from `/dev/i2c-N`.
+pub fn bus_number(adapter: &Adapter) -> Option<u32> {
+    adapter
+        .dev
+        .file_name()?
+        .to_str()?
+        .strip_prefix("i2c-")?
+        .parse()
+        .ok()
+}
+
+/// The SPD of the DIMM at `spd_addr`, from the kernel's ee1004 sysfs file. Never touches the bus
+/// directly: the kernel driver owns the SPD and its page select.
+pub fn read_spd(bus: u32, spd_addr: u8) -> io::Result<Vec<u8>> {
+    fs::read(format!("/sys/bus/i2c/devices/{bus}-{spd_addr:04x}/eeprom"))
+}
+
+/// Whether `reg` takes a 0–100 brightness.
+fn is_brightness(reg: u8) -> bool {
+    reg == REG_EFFECT_BRIGHTNESS
+        || (writable(reg) && reg < 0xC0 && (reg & 0x0F) % 3 == 1 && (reg >> 4) % 3 == 2)
+}
+
+/// Checks a whole write list before any of it goes out: every register on the allowlist and
+/// every brightness within 0–100.
+pub fn check(writes: &[Write]) -> io::Result<()> {
+    match writes
+        .iter()
+        .find(|&&(r, v)| !writable(r) || (is_brightness(r) && v > MAX_BRIGHTNESS))
+    {
+        Some(&(r, v)) => Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("refusing write {r:#04x}={v:#04x}"),
+        )),
+        None => Ok(()),
+    }
+}
+
+/// Sends `writes` to [`ADDR`] in order, after `check`. Stops at the first error, no retry.
+pub fn send(bus: &I2c, writes: &[Write]) -> io::Result<()> {
+    check(writes)?;
+    for &(r, v) in writes {
+        bus.write_byte_data(r, v)?;
+    }
+    Ok(())
+}
+
+/// The controller answers a register read with the register's own number (dossier §8). A
+/// read-only fingerprint, checked on a data register before any write.
+pub fn echoes(bus: &I2c) -> io::Result<bool> {
+    Ok(bus.read_byte_data(REG_EFFECT_RGB)? == REG_EFFECT_RGB)
 }
 
 /// What the SPD (read from the kernel's ee1004 `eeprom` file, never from the bus) says.
@@ -602,6 +671,28 @@ mod tests {
         s[329..349].copy_from_slice(b"KF3600C18D4/16GX    ");
         s[359] = 0x01;
         s
+    }
+
+    #[test]
+    fn brightness_registers_are_exactly_dd_and_the_per_led_ones() {
+        let mut expected = vec![0xDD];
+        for b in 0..4 {
+            for n in 0..5 {
+                expected.push(led_regs(b, n).unwrap()[3]);
+            }
+        }
+        for reg in 0..=u8::MAX {
+            assert_eq!(is_brightness(reg), expected.contains(&reg), "{reg:#04x}");
+        }
+    }
+
+    #[test]
+    fn check_refuses_the_whole_list_on_one_bad_write() {
+        assert!(check(&encode(Effect::Off)).is_ok());
+        assert!(check(&[(0xE1, 0x01), (0xE2, 0x00)]).is_err());
+        assert!(check(&[(0x21, 0x65)]).is_err());
+        assert!(check(&[(0xDD, 0x65)]).is_err());
+        assert!(check(&[(0x11, 0xFF), (0x21, 0x64)]).is_ok());
     }
 
     #[test]
