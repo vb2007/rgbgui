@@ -1,0 +1,355 @@
+//! Fake devices covering every control type, for UI work, CI and e2e tests (`RGBGUI_MOCK=1`).
+
+use crate::model::{Control, Device, DeviceKind, Key, Kind, Value, apply};
+use std::io;
+
+pub fn probe() -> io::Result<Vec<Box<dyn Device>>> {
+    Ok(vec![
+        Box::new(Mock::new(
+            "mock:keyboard",
+            "Mock Keyboard",
+            DeviceKind::Keyboard,
+            keyboard(),
+        )),
+        Box::new(Mock::new(
+            "mock:mouse",
+            "Mock Mouse",
+            DeviceKind::Mouse,
+            mouse(),
+        )),
+        Box::new(Mock::new(
+            "mock:motherboard",
+            "Mock Motherboard",
+            DeviceKind::Motherboard,
+            motherboard(),
+        )),
+        Box::new(Mock {
+            denied: true,
+            ..Mock::new("mock:ram", "Mock RAM (no access)", DeviceKind::Ram, vec![])
+        }),
+    ])
+}
+
+struct Mock {
+    id: &'static str,
+    name: &'static str,
+    kind: DeviceKind,
+    state: Vec<Control>,
+    /// Fails every call like a node without read/write permission.
+    denied: bool,
+}
+
+impl Mock {
+    fn new(id: &'static str, name: &'static str, kind: DeviceKind, state: Vec<Control>) -> Self {
+        Self {
+            id,
+            name,
+            kind,
+            state,
+            denied: false,
+        }
+    }
+
+    fn check(&self) -> io::Result<()> {
+        if self.denied {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "permission denied: /dev/mock (udev rules missing?)",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl Device for Mock {
+    fn id(&self) -> String {
+        self.id.into()
+    }
+    fn name(&self) -> String {
+        self.name.into()
+    }
+    fn kind(&self) -> DeviceKind {
+        self.kind
+    }
+
+    fn controls(&mut self) -> io::Result<Vec<Control>> {
+        self.check()?;
+        // Mode parameters: "color" applies to Static and Breathing, "speed" to Breathing and Wave.
+        let mode = self.state.iter().find_map(|c| match (&*c.id, &c.kind) {
+            ("mode", Kind::Choice { index, .. }) => *index,
+            _ => None,
+        });
+        let shown = |c: &&Control| {
+            !matches!(
+                (&*c.id, mode),
+                ("color", Some(2 | 3)) | ("speed", Some(0 | 3))
+            )
+        };
+        Ok(self.state.iter().filter(shown).cloned().collect())
+    }
+
+    fn set(&mut self, control: &str, value: &Value) -> io::Result<()> {
+        self.check()?;
+        apply(&mut self.state, control, value)
+    }
+}
+
+fn choice(options: &[&str], index: usize) -> Kind {
+    Kind::Choice {
+        options: options.iter().map(|s| s.to_string()).collect(),
+        index: Some(index),
+    }
+}
+
+fn slider(value: f32, min: f32, max: f32, step: f32, unit: &str) -> Kind {
+    Kind::Slider {
+        value,
+        min,
+        max,
+        step,
+        unit: unit.into(),
+    }
+}
+
+fn keyboard() -> Vec<Control> {
+    let keys = layout_60();
+    // per-key colours are write-only on real keyboards: unknown until set
+    let colors = vec![None; keys.len()];
+    vec![
+        Control::new(
+            "mode",
+            "Mode",
+            choice(&["Static", "Breathing", "Wave", "Off"], 0),
+        )
+        .group("Lighting"),
+        Control::new("color", "Colour", Kind::Color(Some([0, 128, 255]))).group("Lighting"),
+        Control::new("speed", "Speed", slider(3.0, 1.0, 5.0, 1.0, "")).group("Lighting"),
+        Control::new(
+            "brightness",
+            "Brightness",
+            slider(100.0, 0.0, 100.0, 1.0, "%"),
+        )
+        .group("Lighting"),
+        Control::new(
+            "keys",
+            "Per-key colour",
+            Kind::PerKey {
+                keys: keys.clone(),
+                colors,
+            },
+        )
+        .group("Lighting"),
+        Control::new(
+            "actuation",
+            "Actuation point",
+            Kind::PerKeyValue {
+                values: vec![2.0; keys.len()],
+                keys: keys.clone(),
+                min: 0.1,
+                max: 4.0,
+                step: 0.1,
+                unit: "mm".into(),
+                options: vec![],
+            },
+        )
+        .group("Keys"),
+        Control::new(
+            "key-mode",
+            "Key mode",
+            Kind::PerKeyValue {
+                // unknown until written, like write-only firmware
+                values: vec![f32::NAN; keys.len()],
+                keys,
+                min: 0.0,
+                max: 0.0,
+                step: 0.0,
+                unit: String::new(),
+                options: ["Normal", "Rapid trigger", "DKS"]
+                    .map(String::from)
+                    .to_vec(),
+            },
+        )
+        .group("Keys"),
+        Control::new("nkro", "N-key rollover", Kind::Toggle(Some(true))).group("Keyboard"),
+        Control::new("save", "Save to device", Kind::Action),
+        Control::new("firmware", "Firmware", Kind::Readout("1.0.4".into())).group("Info"),
+    ]
+}
+
+fn mouse() -> Vec<Control> {
+    let names = ["Left", "Right", "Middle", "Back", "Forward", "DPI shift"];
+    let actions = [
+        "Left click",
+        "Right click",
+        "Middle click",
+        "Back",
+        "Forward",
+        "DPI up",
+        "DPI down",
+        "Disabled",
+    ];
+    let buttons = names
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (n.to_string(), i.min(7)))
+        .collect();
+    vec![
+        Control::new("dpi", "DPI", slider(1600.0, 100.0, 25600.0, 50.0, "dpi")).group("Sensor"),
+        Control::new(
+            "rate",
+            "Report rate",
+            choice(&["125 Hz", "250 Hz", "500 Hz", "1000 Hz"], 3),
+        )
+        .group("Sensor"),
+        Control::new("color", "Logo colour", Kind::Color(Some([0, 255, 0]))).group("Lighting"),
+        Control::new(
+            "buttons",
+            "Buttons",
+            Kind::ButtonMap {
+                buttons,
+                actions: actions.iter().map(|s| s.to_string()).collect(),
+            },
+        )
+        .group("Buttons"),
+        Control::new("battery", "Battery", Kind::Readout("85 %".into())).group("Info"),
+    ]
+}
+
+fn motherboard() -> Vec<Control> {
+    vec![
+        // a write-only controller: nothing is known until the user sets it
+        Control::new("chipset", "Chipset accent", Kind::Color(None)).group("Zones"),
+        Control::new(
+            "effect",
+            "Effect",
+            Kind::Choice {
+                options: ["Static", "Pulse", "Cycle"].map(String::from).to_vec(),
+                index: None,
+            },
+        )
+        .group("Zones"),
+        Control::new(
+            "speed",
+            "Effect speed",
+            Kind::Slider {
+                value: f32::NAN,
+                min: 1.0,
+                max: 10.0,
+                step: 1.0,
+                unit: String::new(),
+            },
+        )
+        .group("Zones"),
+        Control::new("enabled", "Lighting on", Kind::Toggle(None)).group("Zones"),
+        Control::new(
+            "dled1",
+            "D_LED1",
+            Kind::Strip {
+                led_count: 30,
+                max_leds: 120,
+                colors: vec![None; 30],
+            },
+        )
+        .group("Zones"),
+        Control::new("save", "Save to device", Kind::Action),
+    ]
+}
+
+/// A 60 % ANSI layout; `label:width` with width 1 when left out.
+fn layout_60() -> Vec<Key> {
+    let rows = [
+        "Esc 1 2 3 4 5 6 7 8 9 0 - = Bksp:2",
+        "Tab:1.5 Q W E R T Y U I O P [ ] \\:1.5",
+        "Caps:1.75 A S D F G H J K L ; ' Enter:2.25",
+        "Shift:2.25 Z X C V B N M , . / Shift:2.75",
+        "Ctrl:1.25 Win:1.25 Alt:1.25 Space:6.25 Alt:1.25 Fn:1.25 Menu:1.25 Ctrl:1.25",
+    ];
+    let mut keys = Vec::new();
+    for (y, row) in rows.iter().enumerate() {
+        let mut x = 0.0;
+        for token in row.split(' ') {
+            let (label, w) = token
+                .rsplit_once(':')
+                .map_or((token, 1.0), |(l, w)| (l, w.parse().unwrap()));
+            let led_index = keys.len();
+            keys.push(Key {
+                label: label.into(),
+                x,
+                y: y as f32,
+                w,
+                h: 1.0,
+                led_index,
+            });
+            x += w;
+        }
+    }
+    keys
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_control_type_is_covered_and_rows_are_15_units() {
+        let devices = probe().unwrap();
+        let mut kinds = Vec::new();
+        for mut d in devices {
+            for c in d.controls().unwrap_or_default() {
+                kinds.push(std::mem::discriminant(&c.kind));
+            }
+        }
+        for k in [
+            Kind::Color(None),
+            choice(&[], 0),
+            slider(0.0, 0.0, 0.0, 0.0, ""),
+            Kind::Toggle(None),
+            Kind::Action,
+            Kind::Readout(String::new()),
+            Kind::PerKey {
+                keys: vec![],
+                colors: vec![],
+            },
+            Kind::Strip {
+                led_count: 0,
+                max_leds: 0,
+                colors: vec![],
+            },
+            Kind::PerKeyValue {
+                keys: vec![],
+                values: vec![],
+                min: 0.0,
+                max: 0.0,
+                step: 0.0,
+                unit: String::new(),
+                options: vec![],
+            },
+            Kind::ButtonMap {
+                buttons: vec![],
+                actions: vec![],
+            },
+        ] {
+            assert!(kinds.contains(&std::mem::discriminant(&k)), "{k:?} missing");
+        }
+        let keys = layout_60();
+        for y in 0..5 {
+            let width: f32 = keys.iter().filter(|k| k.y == y as f32).map(|k| k.w).sum();
+            assert_eq!(width, 15.0, "row {y}");
+        }
+    }
+
+    #[test]
+    fn mode_change_changes_parameters() {
+        let mut kb = Mock::new("k", "k", DeviceKind::Keyboard, keyboard());
+        let ids = |d: &mut Mock| {
+            d.controls()
+                .unwrap()
+                .into_iter()
+                .map(|c| c.id)
+                .collect::<Vec<_>>()
+        };
+        assert!(ids(&mut kb).contains(&"color".into()) && !ids(&mut kb).contains(&"speed".into()));
+        kb.set("mode", &Value::Index(2)).unwrap();
+        assert!(!ids(&mut kb).contains(&"color".into()) && ids(&mut kb).contains(&"speed".into()));
+    }
+}
