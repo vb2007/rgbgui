@@ -1,22 +1,101 @@
 # RGB GUI
 
-GUI RGB controller for Linux supporting various PC components and peripherals.
+A Linux desktop app that controls the lighting and settings of the devices in this PC: keyboard, mouse, headset and RAM, with the motherboard and GPU in progress.
 
-## Usage
+It talks to each device itself, through its own Rust driver over `hidraw` and `i2c-dev`. It doesn't use OpenRGB or any vendor software at runtime. Protocol facts were researched from the devices themselves and from public projects, which were read for facts only.
 
-1. Install Rust by following its [getting-started guide](https://www.rust-lang.org/learn/get-started).
-   Once this is done, you should have the `rustc` compiler and the `cargo` build system installed in your `PATH`.
-2. Download and extract the [ZIP archive of this repository](https://github.com/slint-ui/slint-rust-template/archive/refs/heads/main.zip).
-3. Rename the extracted directory and change into it:
-    ```
-    mv slint-rust-template-main my-project
-    cd my-project    
-    ```
-4. Build with `cargo`:
-    ```
-    cargo build
-    ```
-5. Run the application binary:
-    ```
-    cargo run
-    ```
+![The keyboard page in demo mode, with the colour picker open](docs/screenshots/keyboard-and-picker.png)
+
+## What it can do
+
+The app reads each device's settings back where the device allows it. A value the device can't report shows as "—" until you set it; the app never invents one.
+
+| Device | Controls |
+|---|---|
+| **AJAZZ AK820 MAX** keyboard (magnetic switches; USB `3151:4015`, wired) | Lighting: 19 effects, brightness, speed, colour (7 presets, custom or rainbow) and direction · per-key colour picture, saved to the keyboard with "Apply" · backlight on/off · Windows-key lock · switches: preset (comfort, sensitive, gaming, custom) and per-key actuation point, release point and rapid trigger · firmware, debounce, sleep timers, report rate, active key layer |
+| **Logitech G502 LIGHTSPEED** mouse (`046d:c08d`, on its cable) | Edits the active onboard profile: 5 DPI levels, current, default and sniper level, report rate, lighting for the DPI lights and logo (effect, colour, period, brightness) and the 11 button bindings, then "Save to mouse" · switch, discard or reset profiles · battery, firmware |
+| **Logitech G733** headset (`046d:0afe`, through its receiver) | Lighting for both zones (effect, colour, period, brightness) · sidetone · auto power-off · battery · equalizer (read-only) · firmware |
+| **Kingston HyperX Fury / FURY Beast DDR4 RGB** (SMBus address `0x27`) | Effects (static, breathing, blink, heartbeat, comet, bounce, cycle, rainbow, off) with colour, brightness and timings · per-LED colour for each stick · reset to factory |
+
+In progress: the Gigabyte Z790 AORUS ELITE motherboard's RGB Fusion 2 ([#6](https://github.com/vb2007/rgbgui/issues/6)) and the Gigabyte RTX 4060 Ti Gaming OC ([#7](https://github.com/vb2007/rgbgui/issues/7)). The Steam Controller puck ([#12](https://github.com/vb2007/rgbgui/issues/12)) and the Xbox 360 wireless receiver ([#13](https://github.com/vb2007/rgbgui/issues/13)) are being evaluated.
+
+Planned per device: keymap and macro editing ([#41](https://github.com/vb2007/rgbgui/issues/41), [#24](https://github.com/vb2007/rgbgui/issues/24)), the AK820 MAX's screen ([#42](https://github.com/vb2007/rgbgui/issues/42)) and its remaining settings ([#45](https://github.com/vb2007/rgbgui/issues/45)), the G733 equalizer write ([#37](https://github.com/vb2007/rgbgui/issues/37)) and reconnect handling ([#39](https://github.com/vb2007/rgbgui/issues/39), [#47](https://github.com/vb2007/rgbgui/issues/47)), and the RAM's power-off check ([#43](https://github.com/vb2007/rgbgui/issues/43)).
+
+## Build and run
+
+You need Linux, a current stable [Rust](https://www.rust-lang.org/learn/get-started) toolchain and the fontconfig development files (`libfontconfig-dev` on Debian and Ubuntu, `fontconfig` on Arch).
+
+```sh
+cd source
+cargo run --release
+```
+
+### Demo mode
+
+`RGBGUI_MOCK=1` shows a set of simulated devices instead of the real ones, covering every kind of control. It needs no hardware and no permissions.
+
+```sh
+cd source
+RGBGUI_MOCK=1 cargo run
+```
+
+### Device permissions
+
+By default only root can open the device nodes. The rules in [`udev/`](udev/) give the logged-in user access to exactly the devices the app drives. For the keyboard and the mouse, that's only their configuration interface, so the interfaces that carry keystrokes and pointer movement stay root-only. `i2c-dev` is loaded at boot so that the RAM and GPU buses get device nodes.
+
+```sh
+sudo install -m 644 udev/70-rgbgui.rules /etc/udev/rules.d/
+sudo install -m 644 udev/rgbgui-i2c.conf /etc/modules-load.d/
+sudo modprobe i2c-dev
+sudo udevadm control --reload
+sudo udevadm trigger --subsystem-match=hidraw --subsystem-match=i2c-dev
+```
+
+Then reboot. Replugging refreshes only the USB devices, and permissions set by other tools' rules stay until a node is recreated. To check, run `getfacl /dev/hidrawN /dev/i2c-N`: your user should be listed. A device the app can't open shows "No permission" with the reason.
+
+![A device without permission](docs/screenshots/permission.png)
+
+### Files the app writes
+
+- `$XDG_CONFIG_HOME/rgbgui/calibration.conf`: settings the hardware can't detect or store, such as the LED count on an ARGB header.
+- `$XDG_DATA_HOME/rgbgui/backup/` (default `~/.local/share/rgbgui/backup/`): before the first flash write of a session, the G502 driver saves all the mouse's profile sectors here.
+
+## How it works
+
+- Each driver describes its device as a list of typed controls: choices, sliders, colours, toggles, LED strips, per-key colours and values, button maps and actions. One generic page renders them all, so a new device needs no UI code.
+- Device I/O runs on a worker thread, so a slow or unplugged device never blocks the window.
+- **Guards:** every driver sends only the commands on its own allowlist and refuses everything else before it reaches the device. Drivers whose hardware is sensitive to pacing (the keyboard) or to flash wear (per-key colour, mouse profiles) rate-limit their writes. Flash changes wait for an explicit "Save" or "Apply" instead of going out on every slider move.
+
+## Screenshots
+
+All screenshots are of demo mode.
+
+| | |
+|---|---|
+| ![Mouse page](docs/screenshots/mouse.png) | ![Per-key values](docs/screenshots/per-key-values.png) |
+| Mouse: DPI, report rate, lighting and button bindings | Per-key switch settings: select keys, then apply a value |
+| ![ARGB strip](docs/screenshots/strip.png) | ![Unknown values](docs/screenshots/unknown-values.png) |
+| An ARGB header: LED count and per-LED colours | Values the device can't report show as "—" |
+
+## Development
+
+The crate lives in `source/`. CI runs these three checks on every pull request:
+
+```sh
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+```
+
+Tests that need real hardware are `#[ignore]`d. A read-only hardware test runs with `--ignored`. **A test that writes to a device also needs `RGBGUI_LIVE_WRITE` set to that test's full path**, so a plain `cargo test -- --ignored` can never write anything:
+
+```sh
+RGBGUI_LIVE_WRITE=devices::<driver>::tests::<test> \
+  cargo test devices::<driver>::tests::<test> -- --ignored --exact --nocapture
+```
+
+Each driver's research, protocol notes and live test results are in its device issue. The development workflow (issues, branches, pull requests) is in [AGENTS.md](AGENTS.md).
+
+## License
+
+[MIT](LICENSE)
