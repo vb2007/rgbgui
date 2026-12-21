@@ -5,17 +5,19 @@
 //! `transport::i2c::adapters` for adapter name and PCI id, plus its fixed address) and opens
 //! no device node, so detection never talks to hardware. Open the node in `controls` or `set`.
 //!
-//! To add a driver, add a line with its module name to the `drivers!` list below.
-//! On a merge conflict in that list, keep both lines.
+//! To add a driver, add two lines: `pub mod <name>;` and `<name>,` in the `drivers!` list.
+//! The modules stay outside the macro so that rustfmt formats their files.
+//! On a merge conflict in either list, keep both lines.
 
 use crate::model::Device;
 use std::io;
+
+pub mod mock;
 
 type Probe = fn() -> io::Result<Vec<Box<dyn Device>>>;
 
 macro_rules! drivers {
     ($($name:ident),* $(,)?) => {
-        $(pub mod $name;)*
         const PROBES: &[(&str, Probe)] = &[$((stringify!($name), $name::probe)),*];
     };
 }

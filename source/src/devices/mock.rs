@@ -130,7 +130,15 @@ fn keyboard() -> Vec<Control> {
             slider(100.0, 0.0, 100.0, 1.0, "%"),
         )
         .group("Lighting"),
-        Control::new("keys", "Per-key colour", Kind::PerKey { keys: keys.clone(), colors }).group("Lighting"),
+        Control::new(
+            "keys",
+            "Per-key colour",
+            Kind::PerKey {
+                keys: keys.clone(),
+                colors,
+            },
+        )
+        .group("Lighting"),
         Control::new(
             "actuation",
             "Actuation point",
@@ -156,7 +164,9 @@ fn keyboard() -> Vec<Control> {
                 max: 0.0,
                 step: 0.0,
                 unit: String::new(),
-                options: ["Normal", "Rapid trigger", "DKS"].map(String::from).to_vec(),
+                options: ["Normal", "Rapid trigger", "DKS"]
+                    .map(String::from)
+                    .to_vec(),
             },
         )
         .group("Keys"),
@@ -209,10 +219,27 @@ fn motherboard() -> Vec<Control> {
     vec![
         // a write-only controller: nothing is known until the user sets it
         Control::new("chipset", "Chipset accent", Kind::Color(None)).group("Zones"),
-        Control::new("effect", "Effect", Kind::Choice { options: ["Static", "Pulse", "Cycle"].map(String::from).to_vec(), index: None })
-            .group("Zones"),
-        Control::new("speed", "Effect speed", Kind::Slider { value: f32::NAN, min: 1.0, max: 10.0, step: 1.0, unit: String::new() })
-            .group("Zones"),
+        Control::new(
+            "effect",
+            "Effect",
+            Kind::Choice {
+                options: ["Static", "Pulse", "Cycle"].map(String::from).to_vec(),
+                index: None,
+            },
+        )
+        .group("Zones"),
+        Control::new(
+            "speed",
+            "Effect speed",
+            Kind::Slider {
+                value: f32::NAN,
+                min: 1.0,
+                max: 10.0,
+                step: 1.0,
+                unit: String::new(),
+            },
+        )
+        .group("Zones"),
         Control::new("enabled", "Lighting on", Kind::Toggle(None)).group("Zones"),
         Control::new(
             "dled1",
