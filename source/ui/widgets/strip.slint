@@ -63,7 +63,7 @@ export component StripEditor inherits VerticalLayout {
             text: root.count;
             enabled: root.enabled;
             accessible-id: root.aid + "/count";
-            accessible-label: "LED count";
+            accessible-label: root.label + " LED count";
             accessible-action-set-value(v) => {
                 if v.is-float() {
                     root.commit(v.to-float());
@@ -74,20 +74,25 @@ export component StripEditor inherits VerticalLayout {
                     root.commit(t.to-float());
                 }
             }
-            changed has-focus => {
-                if !self.has-focus && self.text != root.count {
-                    if self.text.is-float() {
-                        root.commit(self.text.to-float());
-                    } else {
-                        self.text = root.count;
-                    }
+            // Tab commits too; leaving the field any other way (a click, another window) keeps
+            // the typed value as pending, shown by the hint, rather than sending it.
+            key-pressed(e) => {
+                if (e.text == Key.Tab || e.text == Key.Backtab) && self.text != root.count && self.text.is-float() {
+                    root.commit(self.text.to-float());
                 }
+                reject
             }
+        }
+
+        if count-edit.text != root.count: Text {
+            text: "Enter to apply";
+            vertical-alignment: center;
+            color: Theme.muted;
         }
 
         for step in [-10, -1, 1, 10]: Button {
             text: step < 0 ? "−" + (-step) : "+" + step;
-            accessible-label: (step < 0 ? "Decrease LED count by " : "Increase LED count by ") + abs(step);
+            accessible-label: root.label + (step < 0 ? ": decrease LED count by " : ": increase LED count by ") + abs(step);
             enabled: root.enabled && (step < 0 ? root.pending > 0 : root.pending < root.max-count);
             clicked => {
                 root.commit(root.pending + step);
@@ -101,7 +106,7 @@ export component StripEditor inherits VerticalLayout {
         }
 
         ColorSwatch {
-            label: "Brush colour";
+            label: root.label + " brush colour";
             enabled: root.enabled;
             value <=> root.brush;
         }
@@ -109,6 +114,7 @@ export component StripEditor inherits VerticalLayout {
         Button {
             accessible-id: root.aid + "/fill";
             text: "Fill all";
+            accessible-label: "Fill all " + root.label + " LEDs";
             enabled: root.enabled;
             clicked => {
                 root.fill(root.brush);

@@ -151,10 +151,18 @@ export component ControlRow inherits VerticalLayout {
         if control.kind == ControlKind.toggle: HorizontalLayout {
             alignment: start;
             spacing: Theme.gap;
+            // The first toggle of an unknown switch replaces it with a known one; hand focus over.
+            property <bool> refocus;
 
             // A known toggle is a plain Switch. An unknown one has no on/off state to report,
             // so its accessible node is a button with the value "unknown" that turns it on.
             if !control.unknown: Switch {
+                init => {
+                    if refocus {
+                        refocus = false;
+                        self.focus();
+                    }
+                }
                 // A toggle replaces the Switch's own binding; follow the device's value again.
                 property <bool> current: control.on;
                 changed current => {
@@ -185,6 +193,7 @@ export component ControlRow inherits VerticalLayout {
                     accessible-role: none;
                     enabled: root.enabled;
                     toggled => {
+                        refocus = self.has-focus;
                         Backend.set-toggle(device, control.id, self.checked);
                     }
                 }

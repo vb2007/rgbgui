@@ -1,4 +1,4 @@
-import { Button, Slider, ComboBox, Palette } from "std-widgets.slint";
+import { Button, Slider, ComboBox } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
 import { Backend, Key } from "../model.slint";
 import { ColorSwatch } from "../color-picker.slint";
@@ -68,7 +68,7 @@ export component KeyboardEditor inherits VerticalLayout {
         }
 
         ColorSwatch {
-            label: "Brush colour";
+            label: root.label + " brush colour";
             enabled: root.enabled;
             value <=> root.brush;
         }
@@ -76,6 +76,7 @@ export component KeyboardEditor inherits VerticalLayout {
         Button {
             accessible-id: root.aid + "/fill";
             text: "Fill all";
+            accessible-label: "Fill all " + root.label;
             enabled: root.enabled;
             clicked => {
                 root.fill(root.brush);
@@ -111,8 +112,10 @@ export component KeyboardEditor inherits VerticalLayout {
                 enabled: root.enabled;
                 minimum: root.min;
                 maximum: root.max;
+                step: root.step;
                 value <=> root.pending;
                 accessible-label: root.label + " for selected keys";
+                accessible-value: root.fixed(self.value) + (root.unit == "" ? "" : " " + root.unit);
                 released(v) => {
                     root.pending = root.snap(v);
                 }
@@ -127,6 +130,7 @@ export component KeyboardEditor inherits VerticalLayout {
         }
         Button {
             text: "Apply to selected keys";
+            accessible-label: "Apply " + root.label + " to selected keys";
             enabled: root.enabled;
             clicked => {
                 root.set-selected(root.options.length > 0 ? root.pending : root.snap(root.pending));
@@ -135,6 +139,7 @@ export component KeyboardEditor inherits VerticalLayout {
 
         Button {
             text: "Select all";
+            accessible-label: "Select all keys for " + root.label;
             enabled: root.enabled;
             clicked => {
                 root.select-all(true);
@@ -143,6 +148,7 @@ export component KeyboardEditor inherits VerticalLayout {
 
         Button {
             text: "Clear";
+            accessible-label: "Clear the key selection for " + root.label;
             enabled: root.enabled;
             clicked => {
                 root.select-all(false);
@@ -182,8 +188,9 @@ export component KeyboardEditor inherits VerticalLayout {
             border-radius: 5px;
             // Value mode, and keys whose colour is unknown, use the neutral look.
             background: root.value-mode ? (k.selected ? Theme.selected : Theme.sidebar) : k.color == transparent ? Theme.sidebar : k.color;
-            border-width: root.value-mode && k.selected ? 2px : 1px;
-            border-color: root.value-mode && k.selected ? Palette.accent-background : Theme.border;
+            // selection is the tinted background; the focus ring is drawn on top of it
+            border-width: 1px;
+            border-color: Theme.border;
             accessible-role: button;
             accessible-label: "Key " + k.label;
             accessible-id: root.aid + "/" + k.led;
