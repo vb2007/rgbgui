@@ -1,0 +1,262 @@
+//! Device model: every driver describes what its device can do as a list of typed controls.
+
+use std::io;
+
+pub type Rgb = [u8; 3];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeviceKind {
+    Keyboard,
+    Mouse,
+    Headset,
+    Motherboard,
+    Gpu,
+    Ram,
+    Other,
+}
+
+/// One key of a per-key layout, positioned in key units.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Key {
+    pub label: String,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub led_index: usize,
+}
+
+/// A control's type, its constraints and its current value.
+/// A lighting mode is a `Choice`; its parameters are ordinary controls that follow it,
+/// and the driver returns a different list when the mode changes.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Kind {
+    Color(Rgb),
+    Choice {
+        options: Vec<String>,
+        index: usize,
+    },
+    Slider {
+        value: f32,
+        min: f32,
+        max: f32,
+        step: f32,
+        unit: String,
+    },
+    Toggle(bool),
+    Action,
+    Readout(String),
+    PerKey {
+        keys: Vec<Key>,
+        colors: Vec<Rgb>,
+    },
+    Strip {
+        led_count: usize,
+        max_leds: usize,
+        colors: Vec<Rgb>,
+    },
+    /// `buttons[i] = (name, index into actions)`.
+    ButtonMap {
+        buttons: Vec<(String, usize)>,
+        actions: Vec<String>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Control {
+    /// Stable and unique within its device.
+    pub id: String,
+    pub label: String,
+    /// Section heading in the UI.
+    pub group: Option<String>,
+    pub enabled: bool,
+    pub kind: Kind,
+}
+
+impl Control {
+    pub fn new(id: &str, label: &str, kind: Kind) -> Self {
+        Self {
+            id: id.into(),
+            label: label.into(),
+            group: None,
+            enabled: true,
+            kind,
+        }
+    }
+
+    pub fn group(mut self, group: &str) -> Self {
+        self.group = Some(group.into());
+        self
+    }
+
+    /// Checks `value` against this control's constraints and stores it.
+    /// Drivers that cache state can call this before writing to the device.
+    pub fn apply(&mut self, value: &Value) -> io::Result<()> {
+        match (&mut self.kind, value) {
+            (Kind::Color(c), Value::Color(v)) => *c = *v,
+            (Kind::Choice { options, index }, Value::Index(i)) if *i < options.len() => *index = *i,
+            (
+                Kind::Slider {
+                    value,
+                    min,
+                    max,
+                    step,
+                    ..
+                },
+                Value::Number(v),
+            ) if v.is_finite() && *v >= *min && *v <= *max => {
+                let snapped = if *step > 0.0 {
+                    *min + ((*v - *min) / *step).round() * *step
+                } else {
+                    *v
+                };
+                *value = snapped.min(*max);
+            }
+            (Kind::Toggle(b), Value::Bool(v)) => *b = *v,
+            (Kind::Action, Value::Trigger) => {}
+            (Kind::PerKey { colors, .. } | Kind::Strip { colors, .. }, Value::LedColor(i, c))
+                if *i < colors.len() =>
+            {
+                colors[*i] = *c
+            }
+            (
+                Kind::Strip {
+                    led_count,
+                    max_leds,
+                    colors,
+                },
+                Value::LedCount(n),
+            ) if *n <= *max_leds => {
+                *led_count = *n;
+                colors.resize(*n, [0, 0, 0]);
+            }
+            (Kind::ButtonMap { buttons, actions }, Value::Binding(b, a))
+                if *b < buttons.len() && *a < actions.len() =>
+            {
+                buttons[*b].1 = *a
+            }
+            _ => {
+                return Err(invalid(format!(
+                    "{value:?} is not valid for control {}",
+                    self.id
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A change sent from the UI: the dynamic part of a `Kind`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Value {
+    Color(Rgb),
+    Index(usize),
+    Number(f32),
+    Bool(bool),
+    Trigger,
+    /// For `PerKey` the index is the key's `led_index`.
+    LedColor(usize, Rgb),
+    LedCount(usize),
+    /// (button index, action index)
+    Binding(usize, usize),
+}
+
+/// Finds control `id` and applies `value` to it.
+pub fn apply(controls: &mut [Control], id: &str, value: &Value) -> io::Result<()> {
+    controls
+        .iter_mut()
+        .find(|c| c.id == id)
+        .ok_or_else(|| invalid(format!("no control {id}")))?
+        .apply(value)
+}
+
+fn invalid(msg: String) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, msg)
+}
+
+/// One connected device. Drivers are created by `devices::detect` and then used only
+/// from the I/O worker thread.
+pub trait Device: Send {
+    /// Stable id: `"<driver>:<vid:pid or adapter>"`.
+    fn id(&self) -> String;
+    fn name(&self) -> String;
+    fn kind(&self) -> DeviceKind;
+    /// The current controls, read back from the device where it can report them.
+    /// Open the device node here or in `set`, not in `probe`, so that a permission
+    /// error shows on the device instead of hiding it.
+    fn controls(&mut self) -> io::Result<Vec<Control>>;
+    /// Writes one change. The worker calls `controls` afterwards.
+    fn set(&mut self, control: &str, value: &Value) -> io::Result<()>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn slider() -> Control {
+        let kind = Kind::Slider {
+            value: 800.0,
+            min: 100.0,
+            max: 25600.0,
+            step: 50.0,
+            unit: "dpi".into(),
+        };
+        Control::new("dpi", "DPI", kind)
+    }
+
+    #[test]
+    fn slider_snaps_to_step_and_rejects_out_of_range() {
+        let mut c = slider();
+        c.apply(&Value::Number(1234.0)).unwrap();
+        assert_eq!(c.kind, slider_with(1250.0));
+        assert!(c.apply(&Value::Number(25601.0)).is_err());
+        assert!(c.apply(&Value::Number(f32::NAN)).is_err());
+        assert_eq!(c.kind, slider_with(1250.0));
+    }
+
+    fn slider_with(v: f32) -> Kind {
+        Kind::Slider {
+            value: v,
+            min: 100.0,
+            max: 25600.0,
+            step: 50.0,
+            unit: "dpi".into(),
+        }
+    }
+
+    #[test]
+    fn strip_count_resizes_colors_and_bounds_indices() {
+        let mut c = Control::new(
+            "s",
+            "Strip",
+            Kind::Strip {
+                led_count: 2,
+                max_leds: 4,
+                colors: vec![[1, 1, 1]; 2],
+            },
+        );
+        assert!(c.apply(&Value::LedColor(2, [9, 9, 9])).is_err());
+        c.apply(&Value::LedCount(3)).unwrap();
+        c.apply(&Value::LedColor(2, [9, 9, 9])).unwrap();
+        assert_eq!(
+            c.kind,
+            Kind::Strip {
+                led_count: 3,
+                max_leds: 4,
+                colors: vec![[1, 1, 1], [1, 1, 1], [9, 9, 9]]
+            }
+        );
+        assert!(c.apply(&Value::LedCount(5)).is_err());
+    }
+
+    #[test]
+    fn wrong_value_type_and_read_only_are_refused() {
+        let mut controls = vec![
+            slider(),
+            Control::new("fw", "Firmware", Kind::Readout("1.0".into())),
+        ];
+        assert!(apply(&mut controls, "dpi", &Value::Bool(true)).is_err());
+        assert!(apply(&mut controls, "fw", &Value::Trigger).is_err());
+        assert!(apply(&mut controls, "nope", &Value::Trigger).is_err());
+    }
+}
