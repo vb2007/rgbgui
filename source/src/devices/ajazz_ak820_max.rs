@@ -14,6 +14,7 @@ pub const REPORT_LEN: usize = 64;
 pub type Report = [u8; REPORT_LEN];
 
 pub mod op {
+    pub const SET_KBOPTION: u8 = 0x06;
     pub const SET_LEDPARAM: u8 = 0x07;
     pub const SET_USERPIC: u8 = 0x0C;
     pub const GET_REV: u8 = 0x80;
@@ -25,6 +26,8 @@ pub mod op {
     pub const GET_DEBOUNCE: u8 = 0x91;
     pub const GET_SLEEP: u8 = 0x92;
     pub const GET_AUTO_OS: u8 = 0x97;
+    pub const GET_HALL_PRESET: u8 = 0x9D;
+    pub const GET_REPORT_RATE: u8 = 0x84;
     pub const IDENTIFY: u8 = 0x8F;
 }
 
@@ -56,7 +59,7 @@ pub fn decode_revision(reply: &Report) -> Option<String> {
     check_echo(reply, op::GET_REV).map(|r| format!("{:x}.{:02x}", r[2], r[1]))
 }
 
-/// Backlight state. `speed` is the wire value (yc500: 1 fastest .. 5 slowest).
+/// Backlight state. `speed` is the wire value (4 − the shown speed on this board).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LedParam {
     pub mode: u8,
@@ -73,7 +76,8 @@ pub const MAX_MODE: u8 = 19;
 
 /// `None` for a field the board does not take, so a restore never sends something else.
 pub fn encode_ledparam(p: &LedParam) -> Option<Report> {
-    if p.mode > MAX_MODE || !(1..=5).contains(&p.speed) || p.brightness > 4 {
+    // shortcut: speed 1..=4 is valid on every reported scale; widen once a read-back settles it
+    if p.mode > MAX_MODE || !(1..=4).contains(&p.speed) || p.brightness > 4 {
         return None;
     }
     let mut r = [0u8; REPORT_LEN];
@@ -101,7 +105,8 @@ pub fn decode_ledparam(reply: &Report) -> Option<LedParam> {
     })
 }
 
-/// 128 slots × 4 bytes, read as 8 raw pages with `packet(GET_KEYMATRIX | GET_FN, &[profile, page])`.
+/// 128 slots × 4 bytes, read as 8 raw pages: `packet(op::GET_KEYMATRIX, &[layer, page])`,
+/// or `op::GET_FN` with `[0, page]`.
 pub const KEYMAP_PAGES: u8 = 8;
 pub type Keymap = [[u8; 4]; 128];
 
@@ -255,38 +260,47 @@ pub const KEYS: &[KeyCap] = &[
 use crate::model::{Control, Device, DeviceKind, Key, Kind, Rgb, Value};
 use crate::transport::hidraw::{self, Hidraw, HidrawNode};
 use std::io;
-use std::thread::sleep;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-/// shortcut: every write is refused until the protocol review and the vendor app spec confirm
-/// SET_LEDPARAM, the options write and SET_USERPIC on this board; enable after that (#11).
-const WRITES_ENABLED: bool = false;
-
-/// The reply is ready about 100 ms after the request; faster polling can stall the endpoint.
+/// The reply is ready about 100 ms after the request.
 const REPLY_DELAY: Duration = Duration::from_millis(100);
 const GAP: Duration = Duration::from_millis(20);
+/// Quiet before a SET (OpenRGB's Akko pacing, and the vendor's 500 ms before 0x07).
+const PRE_SET: Duration = Duration::from_millis(500);
+/// Total silence after a SET, reads included. A read 0.5 s after a 0x07 worked but the next
+/// transfer stalled the endpoint until a replug (2026-12-21, #11), so the board gets 2 s.
+const POST_SET: Duration = Duration::from_secs(2);
 
-/// Wire effect numbers and names, in the Effect choice's order. 13 is the per-key picture.
+/// Opcodes the driver may send. Everything else is refused before it reaches the wire:
+/// unknown opcodes can be live writes on this firmware family (boot, erase, calibration).
+const READS: &[u8] = &[
+    0x8F, 0x80, 0x84, 0x85, 0x86, 0x87, 0x89, 0x90, 0x8B, 0x91, 0x92, 0x97, 0x9D,
+];
+/// Writes confirmed safe enough to send: lighting (read back by 0x87) and options (0x86).
+const WRITES: &[u8] = &[op::SET_LEDPARAM, op::SET_KBOPTION];
+
+/// Effect type per wire number (from the vendor app's effect types), in the Effect choice's
+/// order. 13 shows the stored per-key picture. 20–22 need a host stream and are not offered.
 const EFFECTS: &[(u8, &str)] = &[
     (1, "Static"),
     (2, "Breathing"),
-    (3, "Spectrum"),
+    (3, "Spectrum cycle"),
     (4, "Wave"),
     (5, "Ripple"),
-    (6, "Star dots"),
-    (7, "Flow"),
-    (8, "Key shadow"),
-    (9, "Layers"),
-    (10, "Sine"),
-    (11, "Spring"),
-    (12, "Neon"),
+    (6, "Raindrops"),
+    (7, "Snake"),
+    (8, "Reactive"),
+    (9, "Converge"),
+    (10, "Sine wave"),
+    (11, "Kaleidoscope"),
+    (12, "Line wave"),
     (13, "Per-key picture"),
-    (14, "Radiant"),
-    (15, "Loop"),
-    (16, "Colour grid"),
-    (17, "Snowfall"),
+    (14, "Laser"),
+    (15, "Circle wave"),
+    (16, "Random colours"),
+    (17, "Rain down"),
     (18, "Meteor"),
-    (19, "Silent snow"),
+    (19, "Reactive off"),
 ];
 
 /// The flags low nibble, confirmed on this board with the Fn+→ cycle: 0..=6 presets,
@@ -294,36 +308,114 @@ const EFFECTS: &[(u8, &str)] = &[
 const COLOUR_MODES: &[&str] = &[
     "Red", "Orange", "Yellow", "Green", "Cyan", "Blue", "Magenta", "Custom", "Rainbow",
 ];
+const CUSTOM: usize = 7;
+const RAINBOW: usize = 8;
 
 /// Options bitfield (GET 0x86 byte 2), confirmed live with Fn+Win and Fn+X.
 const OPT_WIN_LOCK: u8 = 0x01;
 const OPT_BACKLIGHT_OFF: u8 = 0x10;
+/// Locks the whole keyboard; never sent.
+const OPT_KEYBOARD_LOCK: u8 = 0x80;
 
-/// One request/reply exchange on the vendor interface.
-pub trait Port {
-    fn query(&mut self, request: &Report) -> io::Result<Report>;
+/// Raw feature-report access to the vendor interface.
+pub trait Transport {
+    fn set(&mut self, report: &Report) -> io::Result<()>;
+    fn get(&mut self) -> io::Result<Report>;
 }
 
-impl Port for Hidraw {
-    fn query(&mut self, request: &Report) -> io::Result<Report> {
+impl Transport for Hidraw {
+    fn set(&mut self, report: &Report) -> io::Result<()> {
         let mut buf = [0u8; REPORT_LEN + 1]; // report id 0, then the 64 bytes
-        buf[1..].copy_from_slice(request);
-        self.send_feature(&buf)?;
-        sleep(REPLY_DELAY);
-        buf.fill(0);
+        buf[1..].copy_from_slice(report);
+        self.send_feature(&buf)
+    }
+    fn get(&mut self) -> io::Result<Report> {
+        let mut buf = [0u8; REPORT_LEN + 1];
         let n = self.get_feature(&mut buf)?;
-        sleep(GAP);
         if n != buf.len() {
             return Err(io::Error::other(format!("short feature report: {n} bytes")));
         }
-        let mut reply = [0u8; REPORT_LEN];
-        reply.copy_from_slice(&buf[1..]);
-        Ok(reply)
+        Ok(buf[1..].try_into().expect("64 bytes"))
     }
 }
 
-fn get<P: Port>(port: &mut P, opcode: u8) -> io::Result<Report> {
-    let reply = port.query(&packet(opcode, &[]))?;
+pub trait Clock {
+    fn now(&self) -> Duration;
+    fn sleep(&mut self, d: Duration);
+}
+
+pub struct SystemClock(Instant);
+
+impl Clock for SystemClock {
+    fn now(&self) -> Duration {
+        self.0.elapsed()
+    }
+    fn sleep(&mut self, d: Duration) {
+        std::thread::sleep(d)
+    }
+}
+
+/// The only path to the wire: checks every opcode and enforces the pacing above.
+pub struct Link<T, C> {
+    transport: T,
+    clock: C,
+    /// No transfer may start before this.
+    quiet_until: Duration,
+    last_transfer: Duration,
+}
+
+impl<T: Transport, C: Clock> Link<T, C> {
+    pub fn new(transport: T, clock: C) -> Self {
+        Self {
+            transport,
+            clock,
+            quiet_until: Duration::ZERO,
+            last_transfer: Duration::ZERO,
+        }
+    }
+
+    fn wait_until(&mut self, t: Duration) {
+        let now = self.clock.now();
+        if now < t {
+            self.clock.sleep(t - now);
+        }
+    }
+
+    /// A GET: request, then the reply, which must echo the opcode.
+    pub fn query(&mut self, request: &Report) -> io::Result<Report> {
+        allowed(request, READS)?;
+        self.wait_until(self.quiet_until);
+        self.transport.set(request)?;
+        self.clock.sleep(REPLY_DELAY);
+        let reply = self.transport.get()?;
+        self.last_transfer = self.clock.now();
+        self.clock.sleep(GAP);
+        Ok(reply)
+    }
+
+    /// A SET, followed by `POST_SET` of silence.
+    pub fn write(&mut self, report: &Report) -> io::Result<()> {
+        allowed(report, WRITES)?;
+        self.wait_until(self.quiet_until.max(self.last_transfer + PRE_SET));
+        let sent = self.transport.set(report);
+        self.last_transfer = self.clock.now();
+        self.quiet_until = self.last_transfer + POST_SET;
+        sent
+    }
+}
+
+fn allowed(report: &Report, list: &[u8]) -> io::Result<()> {
+    if list.contains(&report[0]) {
+        return Ok(());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        format!("opcode {:#04x} is not allowed on this keyboard", report[0]),
+    ))
+}
+
+fn get<T: Transport, C: Clock>(link: &mut Link<T, C>, opcode: u8) -> io::Result<Report> {
+    let reply = link.query(&packet(opcode, &[]))?;
     check_echo(&reply, opcode).copied().ok_or_else(|| {
         io::Error::other(format!(
             "no reply to {opcode:#04x} (stale {:#04x})",
@@ -332,20 +424,9 @@ fn get<P: Port>(port: &mut P, opcode: u8) -> io::Result<Report> {
     })
 }
 
-/// Everything the board reports, read in one pass.
-#[derive(Debug, Clone, PartialEq)]
-pub struct State {
-    pub revision: String,
-    pub led: LedParam,
-    pub options: u8,
-    pub debounce: u8,
-    /// Seconds: light sleep BT, light sleep 2.4G, deep sleep BT, deep sleep 2.4G.
-    pub sleep: [u16; 4],
-    pub auto_os: bool,
-}
-
-pub fn read_state<P: Port>(port: &mut P) -> io::Result<State> {
-    let id = decode_identify(&get(port, op::IDENTIFY)?).unwrap_or_default();
+/// Checks that the board is the AK820 MAX and reads its firmware revision.
+pub fn identify<T: Transport, C: Clock>(link: &mut Link<T, C>) -> io::Result<String> {
+    let id = decode_identify(&get(link, op::IDENTIFY)?).unwrap_or_default();
     if id != DEVICE_ID {
         // Other boards share this USB id and opcodes mean other registers there.
         return Err(io::Error::new(
@@ -353,21 +434,68 @@ pub fn read_state<P: Port>(port: &mut P) -> io::Result<State> {
             format!("ROYUAN board id {id} is not the AK820 MAX ({DEVICE_ID})"),
         ));
     }
-    let revision = decode_revision(&get(port, op::GET_REV)?).unwrap_or_default();
-    let led = decode_ledparam(&get(port, op::GET_LEDPARAM)?).expect("echo checked");
-    let options = get(port, op::GET_KBOPTION)?[2];
-    let debounce = get(port, op::GET_DEBOUNCE)?[2];
-    let s = get(port, op::GET_SLEEP)?;
+    Ok(decode_revision(&get(link, op::GET_REV)?).unwrap_or_default())
+}
+
+/// Everything the board reports, read in one pass.
+#[derive(Debug, Clone, PartialEq)]
+pub struct State {
+    pub led: LedParam,
+    /// GET 0x86 bytes 2..=4: option bits, Fn-matrix flag, power save.
+    pub options: [u8; 3],
+    pub debounce: u8,
+    /// Seconds (0 = never): light sleep BT, light sleep 2.4G, deep sleep BT, deep sleep 2.4G.
+    pub sleep: [u16; 4],
+    pub auto_os: bool,
+    /// Hall-effect preset (0x9D): 0 comfort, 1 sensitive, 2 gaming, 3 custom.
+    pub hall_preset: u8,
+    /// Report-rate code (0x84): 1 = 1000 Hz, 2 = 500, 4 = 250, 8 = 125.
+    pub report_rate: u8,
+}
+
+pub fn read_state<T: Transport, C: Clock>(link: &mut Link<T, C>) -> io::Result<State> {
+    let led = decode_ledparam(&get(link, op::GET_LEDPARAM)?).expect("echo checked");
+    let o = get(link, op::GET_KBOPTION)?;
+    let debounce = get(link, op::GET_DEBOUNCE)?[2];
+    let s = get(link, op::GET_SLEEP)?;
     let sleep = [0, 1, 2, 3].map(|i| u16::from_le_bytes([s[1 + 2 * i], s[2 + 2 * i]]));
-    let auto_os = get(port, op::GET_AUTO_OS)?[1] == 1;
+    let auto_os = get(link, op::GET_AUTO_OS)?[1] == 1;
+    let hall_preset = get(link, op::GET_HALL_PRESET)?[1];
+    let report_rate = get(link, op::GET_REPORT_RATE)?[2];
     Ok(State {
-        revision,
         led,
-        options,
+        options: [o[2], o[3], o[4]],
         debounce,
         sleep,
         auto_os,
+        hall_preset,
+        report_rate,
     })
+}
+
+/// The colour choice for `led`, or `None` where the mode has no colour or the value is unknown.
+fn colour_index(led: &LedParam) -> Option<usize> {
+    let nibble = usize::from(led.flags & 0x0F);
+    match led.mode {
+        3 | 13 | 21 => None,
+        // the music modes invert the nibble: 0 rainbow, 4 fixed colour
+        20 | 22 => match nibble {
+            0 => Some(RAINBOW),
+            4 => Some(CUSTOM),
+            _ => None,
+        },
+        _ => (nibble < COLOUR_MODES.len()).then_some(nibble),
+    }
+}
+
+/// Speed shown 0 (slow) ..= 4 (fast). The vendor app writes wire = 4 − speed on this board.
+/// shortcut: provisional until a write plus a 0x87 read-back settles the wire range.
+fn speed_from_wire(wire: u8) -> f32 {
+    if wire <= 4 {
+        f32::from(4 - wire)
+    } else {
+        f32::NAN
+    }
 }
 
 fn keys() -> Vec<Key> {
@@ -383,13 +511,13 @@ fn keys() -> Vec<Key> {
         .collect()
 }
 
-fn slider(value: f32, max: f32, unit: &str) -> Kind {
+fn slider(value: f32, max: f32) -> Kind {
     Kind::Slider {
         value,
         min: 0.0,
         max,
         step: 1.0,
-        unit: unit.into(),
+        unit: String::new(),
     }
 }
 
@@ -400,62 +528,68 @@ fn choice(options: impl IntoIterator<Item = impl Into<String>>, index: Option<us
     }
 }
 
+fn duration(s: u16) -> String {
+    match s {
+        0 => "Never".into(),
+        s if s % 60 == 0 => format!("{} min", s / 60),
+        s => format!("{} min {} s", s / 60, s % 60),
+    }
+}
+
 /// The controls for `state`. `picture` is the host's per-key picture (the board can't report it).
-pub fn controls_for(state: &State, picture: &[Option<Rgb>]) -> Vec<Control> {
+pub fn controls_for(revision: &str, state: &State, picture: &[Option<Rgb>]) -> Vec<Control> {
     let led = &state.led;
     let effect = EFFECTS.iter().position(|(n, _)| *n == led.mode);
-    let colour = usize::from(led.flags & 0x0F);
-    let colour = (colour < COLOUR_MODES.len()).then_some(colour);
-    // yc500 speed is a frame divider: wire 1 fastest .. 5 slowest, shown as 0 slow .. 4 fast.
-    let speed = if (1..=5).contains(&led.speed) {
-        f32::from(5 - led.speed)
-    } else {
-        f32::NAN
+    let flags = state.options[0];
+    let [ls_bt, ls_rf, ds_bt, ds_rf] = state.sleep.map(duration);
+    let preset = ["Comfort", "Sensitive", "Gaming", "Custom"]
+        .get(usize::from(state.hall_preset))
+        .map_or_else(
+            || format!("unknown ({})", state.hall_preset),
+            |s| s.to_string(),
+        );
+    let rate = match state.report_rate {
+        1 => "1000 Hz".into(),
+        2 => "500 Hz".into(),
+        4 => "250 Hz".into(),
+        8 => "125 Hz".into(),
+        n => format!("unknown ({n})"),
     };
-    let [ls_bt, ls_rf, ds_bt, ds_rf] = state.sleep.map(|s| format!("{} min {} s", s / 60, s % 60));
-    let off = |c: Control| Control {
-        enabled: WRITES_ENABLED,
+    let readout =
+        |id, label, text: String, group| Control::new(id, label, Kind::Readout(text)).group(group);
+    let picture_off = |c: Control| Control {
+        enabled: false,
         ..c
-    };
+    }; // needs the per-key upload approval
     vec![
+        readout("firmware", "Firmware", revision.into(), "Device"),
         Control::new(
-            "firmware",
-            "Firmware",
-            Kind::Readout(state.revision.clone()),
-        )
-        .group("Device"),
-        off(Control::new(
             "backlight",
             "Backlight on",
-            Kind::Toggle(Some(state.options & OPT_BACKLIGHT_OFF == 0)),
-        ))
+            Kind::Toggle(Some(flags & OPT_BACKLIGHT_OFF == 0)),
+        )
         .group("Lighting"),
-        off(Control::new(
+        Control::new(
             "effect",
             "Effect",
             choice(EFFECTS.iter().map(|(_, n)| *n), effect),
-        ))
+        )
         .group("Lighting"),
-        off(Control::new(
+        Control::new(
             "brightness",
             "Brightness",
-            slider(f32::from(led.brightness), 4.0, ""),
-        ))
+            slider(f32::from(led.brightness), 4.0),
+        )
         .group("Lighting"),
-        off(Control::new("speed", "Speed", slider(speed, 4.0, ""))).group("Lighting"),
-        off(Control::new(
+        Control::new("speed", "Speed", slider(speed_from_wire(led.speed), 4.0)).group("Lighting"),
+        Control::new(
             "colour_mode",
             "Colour",
-            choice(COLOUR_MODES.iter().copied(), colour),
-        ))
+            choice(COLOUR_MODES.iter().copied(), colour_index(led)),
+        )
         .group("Lighting"),
-        off(Control::new(
-            "colour",
-            "Custom colour",
-            Kind::Color(Some(led.rgb)),
-        ))
-        .group("Lighting"),
-        off(Control::new(
+        Control::new("colour", "Custom colour", Kind::Color(Some(led.rgb))).group("Lighting"),
+        picture_off(Control::new(
             "keys",
             "Key colours",
             Kind::PerKey {
@@ -464,35 +598,91 @@ pub fn controls_for(state: &State, picture: &[Option<Rgb>]) -> Vec<Control> {
             },
         ))
         .group("Per-key colour"),
-        off(Control::new(
+        picture_off(Control::new(
             "keys_apply",
             "Apply key colours",
             Kind::Action,
         ))
         .group("Per-key colour"),
-        off(Control::new(
+        Control::new(
             "win_lock",
             "Win key lock",
-            Kind::Toggle(Some(state.options & OPT_WIN_LOCK != 0)),
-        ))
-        .group("Keys"),
-        Control::new(
-            "debounce",
-            "Debounce",
-            Kind::Readout(state.debounce.to_string()),
+            Kind::Toggle(Some(flags & OPT_WIN_LOCK != 0)),
         )
-        .group("System"),
-        Control::new("sleep_bt", "Light sleep (Bluetooth)", Kind::Readout(ls_bt)).group("System"),
-        Control::new("sleep_rf", "Light sleep (2.4 GHz)", Kind::Readout(ls_rf)).group("System"),
-        Control::new("deep_bt", "Deep sleep (Bluetooth)", Kind::Readout(ds_bt)).group("System"),
-        Control::new("deep_rf", "Deep sleep (2.4 GHz)", Kind::Readout(ds_rf)).group("System"),
-        Control::new(
+        .group("Keys"),
+        readout("hall_preset", "Switch preset", preset, "Keys"),
+        readout("debounce", "Debounce", state.debounce.to_string(), "System"),
+        readout("sleep_bt", "Light sleep (Bluetooth)", ls_bt, "System"),
+        readout("sleep_rf", "Light sleep (2.4 GHz)", ls_rf, "System"),
+        readout("deep_bt", "Deep sleep (Bluetooth)", ds_bt, "System"),
+        readout("deep_rf", "Deep sleep (2.4 GHz)", ds_rf, "System"),
+        readout("report_rate", "Report rate", rate, "System"),
+        readout(
             "auto_os",
             "Automatic OS detection",
-            Kind::Readout(if state.auto_os { "On" } else { "Off" }.into()),
-        )
-        .group("System"),
+            if state.auto_os { "On" } else { "Off" }.into(),
+            "System",
+        ),
     ]
+}
+
+/// One SET for a control change, from the last state read. `None` for a change this driver
+/// does not write.
+pub fn encode_change(state: &State, control: &str, value: &Value) -> io::Result<Report> {
+    let bad = || {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{control}: {value:?} not valid"),
+        )
+    };
+    let mut led = state.led;
+    let mut options = state.options;
+    match (control, value) {
+        ("effect", Value::Index(i)) => {
+            led.mode = EFFECTS.get(*i).ok_or_else(bad)?.0;
+            match led.mode {
+                // the vendor app: picture 1, a fixed cyan the firmware ignores
+                13 => (led.flags, led.rgb) = (0x00, [0x00, 0xC8, 0xC8]),
+                3 => led.flags = (led.flags & 0xF0) | 7,
+                _ => {}
+            }
+        }
+        ("brightness", Value::Number(v)) if (0.0..=4.0).contains(v) => led.brightness = *v as u8,
+        // shortcut: wire 0 (speed 4) stays unsent until the speed range is settled on this board
+        ("speed", Value::Number(v)) if (0.0..=3.0).contains(v) => led.speed = 4 - *v as u8,
+        ("colour_mode", Value::Index(i)) if *i < COLOUR_MODES.len() => {
+            led.flags = (led.flags & 0xF0) | *i as u8
+        }
+        ("colour", Value::Color(rgb)) => {
+            led.rgb = if *rgb == [0xFF; 3] {
+                [0xFA, 0xFF, 0xFA]
+            } else {
+                *rgb
+            }; // as the vendor sends white
+            led.flags = (led.flags & 0xF0) | CUSTOM as u8;
+        }
+        ("backlight", Value::Bool(on)) => set_bit(&mut options[0], OPT_BACKLIGHT_OFF, !on),
+        ("win_lock", Value::Bool(on)) => set_bit(&mut options[0], OPT_WIN_LOCK, *on),
+        _ => return Err(bad()),
+    }
+    if options != state.options {
+        if options[0] & OPT_KEYBOARD_LOCK != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "keyboard-lock bit is set; not writing options",
+            ));
+        }
+        // read-modify-write of all three bytes keeps the bits this driver does not model
+        return Ok(packet(
+            op::SET_KBOPTION,
+            &[0, options[0], options[1], options[2]],
+        ));
+    }
+    encode_ledparam(&led).ok_or_else(bad)
+}
+
+fn set_bit(byte: &mut u8, bit: u8, on: bool) {
+    if on { *byte |= bit } else { *byte &= !bit }
 }
 
 /// The vendor interface: `0xFFFF:2`, no report id, 64-byte feature report. Interfaces 0 and 1
@@ -512,7 +702,8 @@ pub fn probe() -> io::Result<Vec<Box<dyn Device>>> {
             Box::new(Ak820Max {
                 name: "ROYUAN keyboard".into(),
                 node,
-                port: None,
+                link: None,
+                state: None,
                 picture: vec![None; 128],
             }) as Box<dyn Device>
         })
@@ -522,16 +713,21 @@ pub fn probe() -> io::Result<Vec<Box<dyn Device>>> {
 struct Ak820Max {
     name: String,
     node: HidrawNode,
-    port: Option<Hidraw>,
+    /// The open link and the firmware revision it identified.
+    link: Option<(Link<Hidraw, SystemClock>, String)>,
+    state: Option<State>,
     picture: Vec<Option<Rgb>>,
 }
 
 impl Ak820Max {
-    fn port(&mut self) -> io::Result<&mut Hidraw> {
-        if self.port.is_none() {
-            self.port = Some(Hidraw::open(&self.node)?);
+    fn link(&mut self) -> io::Result<&mut (Link<Hidraw, SystemClock>, String)> {
+        if self.link.is_none() {
+            let mut link = Link::new(Hidraw::open(&self.node)?, SystemClock(Instant::now()));
+            let revision = identify(&mut link)?;
+            self.name = "AJAZZ AK820 MAX".into();
+            self.link = Some((link, revision));
         }
-        Ok(self.port.as_mut().expect("just opened"))
+        Ok(self.link.as_mut().expect("just opened"))
     }
 }
 
@@ -547,23 +743,22 @@ impl Device for Ak820Max {
     }
 
     fn controls(&mut self) -> io::Result<Vec<Control>> {
-        let state = read_state(self.port()?).inspect_err(|_| self.port = None)?;
-        self.name = "AJAZZ AK820 MAX".into();
-        Ok(controls_for(&state, &self.picture))
+        let (link, revision) = self.link()?;
+        let revision = revision.clone();
+        let state = read_state(link).inspect_err(|_| self.link = None)?;
+        let controls = controls_for(&revision, &state, &self.picture);
+        self.state = Some(state);
+        Ok(controls)
     }
 
     fn set(&mut self, control: &str, value: &Value) -> io::Result<()> {
-        if !WRITES_ENABLED {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!(
-                    "{control}: writes to this keyboard are off until its protocol is verified (#11)"
-                ),
-            ));
-        }
-        Err(io::Error::other(format!(
-            "{control} {value:?}: not implemented yet"
-        )))
+        let state = self
+            .state
+            .clone()
+            .ok_or_else(|| io::Error::other("state not read yet"))?;
+        let report = encode_change(&state, control, value)?;
+        let (link, _) = self.link()?;
+        link.write(&report).inspect_err(|_| self.link = None)
     }
 }
 
@@ -645,7 +840,7 @@ mod tests {
                 ..ok
             },
             LedParam { speed: 0, ..ok },
-            LedParam { speed: 6, ..ok },
+            LedParam { speed: 5, ..ok },
             LedParam {
                 brightness: 5,
                 ..ok
@@ -701,44 +896,77 @@ mod tests {
         );
     }
 
-    /// Replays replies captured from the board and records every request.
-    struct Replay {
+    /// Replays captured replies; records every transfer with the fake clock's time.
+    struct Fake {
         replies: Vec<Report>,
-        sent: Vec<Report>,
+        log: Vec<(Duration, char, u8)>,
+        now: std::rc::Rc<std::cell::Cell<Duration>>,
     }
 
-    impl Port for Replay {
-        fn query(&mut self, request: &Report) -> io::Result<Report> {
-            self.sent.push(*request);
+    impl Transport for Fake {
+        fn set(&mut self, report: &Report) -> io::Result<()> {
+            self.log.push((self.now.get(), 'S', report[0]));
+            Ok(())
+        }
+        fn get(&mut self) -> io::Result<Report> {
+            self.log.push((self.now.get(), 'G', 0));
             Ok(self.replies.remove(0))
         }
     }
 
-    // The read pass from 2026-12-21: identify, revision, LEDPARAM, options, debounce, sleep, auto-OS.
-    fn captured() -> Replay {
-        let replies = [
-            "8f9e060000000070",
-            "801301000000007f",
-            "8701020402b4b4b4",
-            "8600000000000079",
-            "910001000000006e",
-            "927800780090069006",
-            "9701000000000068",
-        ];
-        Replay {
-            replies: replies.iter().map(|r| hex(r)).collect(),
-            sent: vec![],
+    struct FakeClock(std::rc::Rc<std::cell::Cell<Duration>>);
+
+    impl Clock for FakeClock {
+        fn now(&self) -> Duration {
+            self.0.get()
+        }
+        fn sleep(&mut self, d: Duration) {
+            self.0.set(self.0.get() + d)
         }
     }
 
+    fn link(replies: &[&str]) -> Link<Fake, FakeClock> {
+        let now = std::rc::Rc::new(std::cell::Cell::new(Duration::ZERO));
+        let fake = Fake {
+            replies: replies.iter().map(|r| hex(r)).collect(),
+            log: vec![],
+            now: now.clone(),
+        };
+        Link::new(fake, FakeClock(now))
+    }
+
+    fn sent(link: &Link<Fake, FakeClock>) -> Vec<u8> {
+        link.transport
+            .log
+            .iter()
+            .filter(|e| e.1 == 'S')
+            .map(|e| e.2)
+            .collect()
+    }
+
+    // Replies captured from the board on 2026-12-21.
+    const IDENTIFY: [&str; 2] = ["8f9e060000000070", "801301000000007f"];
+    const PASS: [&str; 7] = [
+        "8701020402b4b4b4",
+        "8600000000000079",
+        "910001000000006e",
+        "927800780090069006",
+        "9701000000000068",
+        "9d00000000000000",
+        "840001000000007b",
+    ];
+
+    fn captured_state() -> State {
+        read_state(&mut link(&PASS)).unwrap()
+    }
+
     #[test]
-    fn read_state_decodes_the_captured_pass() {
-        let mut port = captured();
-        let state = read_state(&mut port).unwrap();
+    fn identify_and_read_pass_decode_the_capture() {
+        let mut l = link(&[&IDENTIFY[..], &PASS[..]].concat());
+        assert_eq!(identify(&mut l).unwrap(), "1.13");
         assert_eq!(
-            state,
+            read_state(&mut l).unwrap(),
             State {
-                revision: "1.13".into(),
                 led: LedParam {
                     mode: 1,
                     speed: 2,
@@ -746,52 +974,73 @@ mod tests {
                     flags: 2,
                     rgb: [0xb4; 3]
                 },
-                options: 0,
+                options: [0, 0, 0],
                 debounce: 1,
                 sleep: [120, 120, 1680, 1680],
                 auto_os: true,
+                hall_preset: 0,
+                report_rate: 1,
             }
         );
-        let opcodes: Vec<u8> = port.sent.iter().map(|r| r[0]).collect();
         assert_eq!(
-            opcodes,
-            [0x8F, 0x80, 0x87, 0x86, 0x91, 0x92, 0x97],
+            sent(&l),
+            [0x8F, 0x80, 0x87, 0x86, 0x91, 0x92, 0x97, 0x9D, 0x84],
             "reads only"
         );
     }
 
     #[test]
     fn other_boards_and_stale_replies_are_refused() {
-        let mut port = captured();
-        port.replies[0] = hex("8f9f060000000070"); // id 1695
+        let mut l = link(&["8f9f060000000070"]); // id 1695
         assert_eq!(
-            read_state(&mut port).unwrap_err().kind(),
+            identify(&mut l).unwrap_err().kind(),
             io::ErrorKind::Unsupported
         );
-        assert_eq!(port.sent.len(), 1, "nothing after a foreign identify");
+        assert_eq!(sent(&l), [0x8F], "nothing after a foreign identify");
 
-        let mut port = captured();
-        port.replies[3] = port.replies[2]; // 0x86 answered with the previous reply
-        assert!(read_state(&mut port).is_err());
+        let mut replies = PASS.to_vec();
+        replies[1] = PASS[0]; // 0x86 answered with the previous reply
+        assert!(read_state(&mut link(&replies)).is_err());
     }
 
     #[test]
-    fn controls_map_the_board_state() {
-        let state = read_state(&mut captured()).unwrap();
-        let controls = controls_for(&state, &[None; 128]);
-        let kind = |id: &str| &controls.iter().find(|c| c.id == id).unwrap().kind;
-        assert_eq!(kind("firmware"), &Kind::Readout("1.13".into()));
-        assert_eq!(kind("backlight"), &Kind::Toggle(Some(true)));
+    fn controls_decode_distinct_fields() {
+        let mut state = captured_state();
+        state.led = LedParam {
+            mode: 4,
+            speed: 0,
+            brightness: 3,
+            flags: 0x35,
+            rgb: [1, 2, 3],
+        };
+        state.options = [OPT_BACKLIGHT_OFF, 0, 0];
+        state.sleep = [0, 90, 1680, 60];
+        let c = controls_for("1.13", &state, &[None; 128]);
+        let kind = |id: &str| c.iter().find(|c| c.id == id).unwrap().kind.clone();
+        assert_eq!(kind("backlight"), Kind::Toggle(Some(false)));
+        assert_eq!(kind("win_lock"), Kind::Toggle(Some(false)));
         assert!(matches!(
             kind("effect"),
-            Kind::Choice { index: Some(0), .. }
-        )); // Static
+            Kind::Choice { index: Some(3), .. }
+        )); // wave
         assert!(matches!(
             kind("colour_mode"),
-            Kind::Choice { index: Some(2), .. }
-        )); // Yellow
-        assert!(matches!(kind("speed"), Kind::Slider { value, .. } if *value == 3.0)); // wire 2
-        assert_eq!(kind("deep_rf"), &Kind::Readout("28 min 0 s".into()));
+            Kind::Choice { index: Some(5), .. }
+        )); // low nibble only
+        assert!(matches!(kind("speed"), Kind::Slider { value, .. } if value == 4.0)); // wire 0
+        assert!(matches!(kind("brightness"), Kind::Slider { value, .. } if value == 3.0));
+        assert_eq!(kind("colour"), Kind::Color(Some([1, 2, 3])));
+        assert_eq!(kind("sleep_bt"), Kind::Readout("Never".into()));
+        assert_eq!(kind("sleep_rf"), Kind::Readout("1 min 30 s".into()));
+        assert_eq!(kind("deep_rf"), Kind::Readout("1 min".into()));
+        assert_eq!(kind("hall_preset"), Kind::Readout("Comfort".into()));
+        assert_eq!(kind("report_rate"), Kind::Readout("1000 Hz".into()));
+
+        state.options = [OPT_WIN_LOCK, 0, 0];
+        let c = controls_for("1.13", &state, &[None; 128]);
+        let kind = |id: &str| c.iter().find(|c| c.id == id).unwrap().kind.clone();
+        assert_eq!(kind("backlight"), Kind::Toggle(Some(true)));
+        assert_eq!(kind("win_lock"), Kind::Toggle(Some(true)));
         let Kind::PerKey { keys, colors } = kind("keys") else {
             panic!()
         };
@@ -800,31 +1049,131 @@ mod tests {
             colors.iter().all(Option::is_none),
             "the board can't report the picture"
         );
+    }
+
+    #[test]
+    fn colour_and_speed_follow_the_mode() {
+        let led = |mode, flags| LedParam {
+            mode,
+            speed: 2,
+            brightness: 4,
+            flags,
+            rgb: [0; 3],
+        };
+        assert_eq!(
+            colour_index(&led(13, 0x10)),
+            None,
+            "picture mode: the nibble is the picture"
+        );
+        assert_eq!(
+            colour_index(&led(3, 0x07)),
+            None,
+            "spectrum cycle has no colour"
+        );
+        assert_eq!(colour_index(&led(20, 0x00)), Some(RAINBOW));
+        assert_eq!(colour_index(&led(22, 0x04)), Some(CUSTOM));
+        assert_eq!(colour_index(&led(22, 0x07)), None);
+        assert_eq!(colour_index(&led(1, 0x0B)), None);
+        assert!(speed_from_wire(5).is_nan());
+        assert_eq!(speed_from_wire(2), 2.0);
+    }
+
+    #[test]
+    fn changes_encode_to_exact_bytes() {
+        let state = captured_state();
+        let enc = |c, v| encode_change(&state, c, &v);
+        // brightness 3, everything else as read: 07 01 02 03 02 b4 b4 b4, Bit8 checksum
+        assert_eq!(
+            &enc("brightness", Value::Number(3.0)).unwrap()[..10],
+            &[7, 1, 2, 3, 2, 0xb4, 0xb4, 0xb4, 0xD4, 0]
+        );
+        assert_eq!(&enc("speed", Value::Number(3.0)).unwrap()[..3], &[7, 1, 1]);
         assert!(
-            controls
-                .iter()
-                .filter(|c| !matches!(c.kind, Kind::Readout(_)))
-                .all(|c| !c.enabled)
+            enc("speed", Value::Number(4.0)).is_err(),
+            "wire 0 unsent until settled"
+        );
+        assert_eq!(
+            &enc("colour", Value::Color([0xFF; 3])).unwrap()[..8],
+            &[7, 1, 2, 4, 7, 0xFA, 0xFF, 0xFA]
+        );
+        assert_eq!(
+            &enc("colour_mode", Value::Index(RAINBOW)).unwrap()[..5],
+            &[7, 1, 2, 4, 8]
+        );
+        assert_eq!(
+            &enc("effect", Value::Index(12)).unwrap()[..8],
+            &[7, 13, 2, 4, 0, 0, 0xC8, 0xC8]
+        );
+        assert!(enc("effect", Value::Index(EFFECTS.len())).is_err());
+        // options: read-modify-write of bytes 2..=4, Bit7
+        assert_eq!(
+            &enc("backlight", Value::Bool(false)).unwrap()[..8],
+            &[6, 0, 0x10, 0, 0, 0, 0, 0xE9]
+        );
+        assert_eq!(
+            &enc("win_lock", Value::Bool(true)).unwrap()[..8],
+            &[6, 0, 0x01, 0, 0, 0, 0, 0xF8]
+        );
+        let locked = State {
+            options: [OPT_KEYBOARD_LOCK, 0, 0],
+            ..state.clone()
+        };
+        assert!(encode_change(&locked, "win_lock", &Value::Bool(true)).is_err());
+        assert!(
+            enc("debounce", Value::Number(2.0)).is_err(),
+            "not a writable control yet"
         );
     }
 
     #[test]
-    fn unknown_effect_and_colour_values_are_unknown() {
-        let mut state = read_state(&mut captured()).unwrap();
-        state.led = LedParam {
-            mode: 25,
-            speed: 0,
-            flags: 0x0B,
-            ..state.led
-        };
-        let controls = controls_for(&state, &[None; 128]);
-        let kind = |id: &str| &controls.iter().find(|c| c.id == id).unwrap().kind;
-        assert!(matches!(kind("effect"), Kind::Choice { index: None, .. }));
-        assert!(matches!(
-            kind("colour_mode"),
-            Kind::Choice { index: None, .. }
-        ));
-        assert!(matches!(kind("speed"), Kind::Slider { value, .. } if value.is_nan()));
+    fn writes_get_two_seconds_of_silence() {
+        let mut l = link(&[PASS[0], PASS[0], PASS[0]]);
+        l.query(&packet(op::GET_LEDPARAM, &[])).unwrap();
+        let report = encode_change(&captured_state(), "brightness", &Value::Number(3.0)).unwrap();
+        l.write(&report).unwrap();
+        l.query(&packet(op::GET_LEDPARAM, &[])).unwrap();
+        l.write(&report).unwrap();
+        l.query(&packet(op::GET_LEDPARAM, &[])).unwrap();
+        let log = &l.transport.log;
+        for (i, e) in log
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.2 == op::SET_LEDPARAM)
+        {
+            let previous = log[i - 1].0;
+            let next = log[i + 1].0;
+            assert!(e.0 - previous >= PRE_SET, "quiet before a SET: {log:?}");
+            assert!(next - e.0 >= POST_SET, "silence after a SET: {log:?}");
+        }
+    }
+
+    #[test]
+    fn opcodes_outside_the_allowlist_never_reach_the_wire() {
+        // spec section 5: boot, erase, test, calibration, live travel, reset, key enable, RF boot
+        const NEVER: &[u8] = &[
+            0x7F, 0x30, 0x31, 0x40, 0x41, 0xBA, 0xB0, 0xB1, 0xB2, 0x32, 0xC0, 0xC1, 0xAC, 0x2C,
+            0x7A, 0x7B, 0x7C, 0x7D, 0x7E, 0x0A, 0x02, 0x1B, 0x1C, 0x1E, 0x1D, 0x1A, 0xF8, 0xAA,
+            0x0C, 0x09, 0x10, 0x13, 0x15, 0x16, 0x04, 0x05, 0x11, 0x12, 0x0D, 0x0E, 0x14, 0x18,
+            0x19, 0x25, 0xA5, 0x28, 0x27, 0x65, 0xE5, 0x8C,
+        ];
+        let mut l = link(&[]);
+        for &op in NEVER {
+            let mut r = [0u8; REPORT_LEN];
+            r[0] = op;
+            assert_eq!(
+                l.query(&r).unwrap_err().kind(),
+                io::ErrorKind::PermissionDenied,
+                "{op:#04x}"
+            );
+            assert_eq!(
+                l.write(&r).unwrap_err().kind(),
+                io::ErrorKind::PermissionDenied,
+                "{op:#04x}"
+            );
+        }
+        let read = packet(op::GET_LEDPARAM, &[]);
+        assert!(l.write(&read).is_err(), "a read opcode is not a write");
+        assert!(l.transport.log.is_empty());
     }
 
     #[test]
