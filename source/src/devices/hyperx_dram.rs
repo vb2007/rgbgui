@@ -254,16 +254,19 @@ pub fn encode(effect: Effect) -> Vec<Write> {
     w
 }
 
-/// The factory default, Rainbow at its documented timer, exactly as other tools hand the
-/// DIMMs back: one frame, no brightness write. "Reset to factory" and the restore baseline.
+/// The factory default: Rainbow at its documented timer, then full brightness. DD carries over
+/// between modes, so without the brightness frame a reset after brightness 0 stays dark (seen
+/// on the DIMMs, #8). "Reset to factory" and the restore baseline.
 pub fn encode_factory() -> Vec<Write> {
-    frame(
+    let mut w = frame(
         [
             &[(REG_MODE1, 0x05)][..],
             &time(REG_TIMER, Effect::RAINBOW_TIMER.0),
         ]
         .concat(),
-    )
+    );
+    w.extend(frame(vec![(REG_EFFECT_BRIGHTNESS, MAX_BRIGHTNESS)]));
+    w
 }
 
 /// The framed writes for a per-LED mode (FURY CTRL's "Five Color"): the E5 mode frame, then
@@ -398,9 +401,9 @@ pub fn identify(spd: &[u8]) -> Option<Dimm> {
 
 // ---- Device: one per adapter, covering every HyperX DIMM on it (they share 0x27). ----
 
-const MODES: [&str; 10] = [
+// Breathing is left out: on these DIMMs it showed nothing (#8 live check, #44).
+const MODES: [&str; 9] = [
     "Static",
-    "Breathing",
     "Blink",
     "Heartbeat",
     "Comet",
@@ -410,7 +413,14 @@ const MODES: [&str; 10] = [
     "Per-LED",
     "Off",
 ];
-const PER_LED: usize = 8;
+const STATIC: usize = 0;
+const BLINK: usize = 1;
+const HEARTBEAT: usize = 2;
+const COMET: usize = 3;
+const BOUNCE: usize = 4;
+const CYCLE: usize = 5;
+const RAINBOW: usize = 6;
+const PER_LED: usize = 7;
 
 /// Finds HyperX DIMMs through sysfs only: the adapter by name and PCI id, the DIMMs by their SPD
 /// files. Opens nothing.
@@ -555,13 +565,12 @@ fn number(state: &[Control], id: &str) -> f32 {
 /// The controls each mode uses, besides "mode" and "reset".
 fn params(mode: usize) -> &'static [&'static str] {
     match mode {
-        0 => &["color", "brightness"],
-        1 => &["color", "brightness", "fade_in", "fade_out", "off_time"],
-        2 => &["color", "brightness", "on_time", "off_time"],
-        3 => &["color", "brightness", "on_time", "off_time", "delay"],
-        4 | 5 => &["color", "brightness", "timer"],
-        6 => &["brightness", "on_time", "change"],
-        7 => &["brightness", "timer"],
+        STATIC => &["color", "brightness"],
+        BLINK => &["color", "brightness", "on_time", "off_time"],
+        HEARTBEAT => &["color", "brightness", "on_time", "off_time", "delay"],
+        COMET | BOUNCE => &["color", "brightness", "timer"],
+        CYCLE => &["brightness", "on_time", "change"],
+        RAINBOW => &["brightness", "timer"],
         PER_LED => &["brightness"],
         _ => &[],
     }
@@ -570,16 +579,14 @@ fn params(mode: usize) -> &'static [&'static str] {
 /// The slow-end documented value of a timing control in `mode`, used when it is still unknown.
 fn default_ms(mode: usize, id: &str) -> f32 {
     let ms = match (mode, id) {
-        (1, "fade_in" | "fade_out") => Effect::BREATHING_FADE.0,
-        (1, "off_time") => 0,
-        (2, "on_time") => Effect::BLINK_ON,
-        (2, "off_time") => Effect::BLINK_OFF.0,
-        (3, "on_time" | "off_time") => Effect::HEARTBEAT_ON_OFF.0,
-        (3, "delay") => Effect::HEARTBEAT_DELAY,
-        (4, "timer") => Effect::COMET_TIMER.0,
-        (5, "timer") => Effect::BOUNCE_TIMER.0,
-        (6, "on_time" | "change") => Effect::CYCLE_ON_CHANGE.0,
-        (7, "timer") => Effect::RAINBOW_TIMER.0,
+        (BLINK, "on_time") => Effect::BLINK_ON,
+        (BLINK, "off_time") => Effect::BLINK_OFF.0,
+        (HEARTBEAT, "on_time" | "off_time") => Effect::HEARTBEAT_ON_OFF.0,
+        (HEARTBEAT, "delay") => Effect::HEARTBEAT_DELAY,
+        (COMET, "timer") => Effect::COMET_TIMER.0,
+        (BOUNCE, "timer") => Effect::BOUNCE_TIMER.0,
+        (CYCLE, "on_time" | "change") => Effect::CYCLE_ON_CHANGE.0,
+        (RAINBOW, "timer") => Effect::RAINBOW_TIMER.0,
         _ => return f32::NAN,
     };
     ms as f32
@@ -632,46 +639,39 @@ fn plan(state: &[Control], blocks: &[u8]) -> Option<Vec<Write>> {
     };
     let c = color.unwrap_or_default();
     let effect = match mode {
-        0 => Effect::Static {
+        STATIC => Effect::Static {
             color: c,
             brightness,
         },
-        1 => Effect::Breathing {
-            color: c,
-            brightness,
-            fade_in: t("fade_in"),
-            fade_out: t("fade_out"),
-            off: t("off_time"),
-        },
-        2 => Effect::Blink {
+        BLINK => Effect::Blink {
             color: c,
             brightness,
             on: t("on_time"),
             off: t("off_time"),
         },
-        3 => Effect::Heartbeat {
+        HEARTBEAT => Effect::Heartbeat {
             color: c,
             brightness,
             on: t("on_time"),
             off: t("off_time"),
             delay: t("delay"),
         },
-        4 => Effect::Comet {
+        COMET => Effect::Comet {
             color: c,
             brightness,
             timer: t("timer"),
         },
-        5 => Effect::Bounce {
+        BOUNCE => Effect::Bounce {
             color: c,
             brightness,
             timer: t("timer"),
         },
-        6 => Effect::Cycle {
+        CYCLE => Effect::Cycle {
             brightness,
             on: t("on_time"),
             change: t("change"),
         },
-        7 => Effect::Rainbow {
+        RAINBOW => Effect::Rainbow {
             brightness,
             timer: t("timer"),
         },
@@ -723,19 +723,18 @@ fn update(
     let mut next = state.to_vec();
     apply(&mut next, control, value)?;
     if control == "reset" {
-        apply(&mut next, "mode", &Value::Index(7))?;
+        apply(&mut next, "mode", &Value::Index(RAINBOW))?;
         forget_timers(&mut next);
         apply(
             &mut next,
             "timer",
             &Value::Number(Effect::RAINBOW_TIMER.0 as f32),
         )?;
-        // encode_factory writes no brightness, so it stays as it was on the DIMM: unknown.
-        for c in next.iter_mut().filter(|c| c.id == "brightness") {
-            if let Kind::Slider { value, .. } = &mut c.kind {
-                *value = f32::NAN;
-            }
-        }
+        apply(
+            &mut next,
+            "brightness",
+            &Value::Number(MAX_BRIGHTNESS as f32),
+        )?;
         return Ok((next, Some(encode_factory())));
     }
     if index(&next, "mode") != index(state, "mode") {
@@ -972,18 +971,9 @@ mod tests {
     }
 
     #[test]
-    fn factory_reset_is_rainbow_without_brightness() {
-        assert_eq!(
-            encode_factory(),
-            [
-                (0xE1, 0x01),
-                (0xE3, 0x05),
-                (0xD1, 0x07),
-                (0xD2, 0xD0),
-                (0xE1, 0x02),
-                (0xE1, 0x03)
-            ]
-        );
+    fn factory_reset_is_rainbow_then_full_brightness() {
+        let rainbow = [(0xE3, 0x05), (0xD1, 0x07), (0xD2, 0xD0)];
+        assert_eq!(encode_factory(), two(&rainbow, &[(0xDD, 0x64)]));
     }
 
     #[test]
@@ -1126,7 +1116,7 @@ mod tests {
         let mut s = state();
         // Static with nothing known: only the mode frame
         assert_eq!(
-            after(&mut s, &[("mode", Value::Index(0))]),
+            after(&mut s, &[("mode", Value::Index(STATIC))]),
             Some(framed(&[(0xE4, 0x09)]))
         );
         // brightness known, colour not: a DD-only second frame
@@ -1145,23 +1135,21 @@ mod tests {
     #[test]
     fn choosing_a_mode_fills_only_timers_with_documented_defaults() {
         let mut s = state();
-        let w = after(
-            &mut s,
-            &[
-                ("color", Value::Color(RED)),
-                ("brightness", Value::Number(100.0)),
-                ("mode", Value::Index(1)),
-            ],
-        );
-        let e = Effect::Breathing {
+        let known = [
+            ("color", Value::Color(RED)),
+            ("brightness", Value::Number(100.0)),
+        ];
+        after(&mut s, &known);
+        let w = after(&mut s, &[("mode", Value::Index(HEARTBEAT))]);
+        let e = Effect::Heartbeat {
             color: RED,
             brightness: 100,
-            fade_in: 2000,
-            fade_out: 2000,
-            off: 0,
+            on: 2000,
+            off: 2000,
+            delay: 1000,
         };
         assert_eq!(w, Some(encode(e)));
-        let w = after(&mut s, &[("mode", Value::Index(6))]);
+        let w = after(&mut s, &[("mode", Value::Index(CYCLE))]);
         assert_eq!(
             w,
             Some(encode(Effect::Cycle {
@@ -1183,12 +1171,12 @@ mod tests {
         after(
             &mut s,
             &[
-                ("mode", Value::Index(1)),
+                ("mode", Value::Index(HEARTBEAT)),
                 ("off_time", Value::Number(300.0)),
             ],
         );
-        // Blink after Breathing gets its own off time 0x07D0, not Breathing's 0 or 300
-        let w = after(&mut s, &[("mode", Value::Index(2))]).unwrap();
+        // Blink after Heartbeat gets its own off time 0x07D0, not Heartbeat's 300
+        let w = after(&mut s, &[("mode", Value::Index(BLINK))]).unwrap();
         assert_eq!(
             w,
             encode(Effect::Blink {
@@ -1261,9 +1249,12 @@ mod tests {
         let mut s = state();
         after(
             &mut s,
-            &[("mode", Value::Index(4)), ("timer", Value::Number(300.0))],
+            &[
+                ("mode", Value::Index(COMET)),
+                ("timer", Value::Number(300.0)),
+            ],
         );
-        after(&mut s, &[("mode", Value::Index(4))]);
+        after(&mut s, &[("mode", Value::Index(COMET))]);
         assert_eq!(number(&s, "timer"), 300.0);
     }
 
@@ -1282,19 +1273,20 @@ mod tests {
     }
 
     #[test]
-    fn reset_writes_factory_rainbow_and_forgets_brightness_and_timers() {
+    fn reset_writes_factory_rainbow_at_full_brightness_and_forgets_timers() {
         let mut s = state();
         after(
             &mut s,
             &[
-                ("mode", Value::Index(1)),
+                ("mode", Value::Index(BLINK)),
                 ("brightness", Value::Number(0.0)),
             ],
         );
         let w = after(&mut s, &[("reset", Value::Trigger)]);
         assert_eq!(w, Some(encode_factory()));
-        assert_eq!(index(&s, "mode"), Some(7));
-        assert!(number(&s, "brightness").is_nan() && number(&s, "fade_in").is_nan());
+        assert_eq!(index(&s, "mode"), Some(RAINBOW));
+        assert_eq!(number(&s, "brightness"), 100.0);
+        assert!(number(&s, "on_time").is_nan());
         assert_eq!(number(&s, "timer"), 2000.0);
     }
 
@@ -1311,7 +1303,7 @@ mod tests {
             assert!(check(&w).is_ok(), "{name}");
         }
         assert_eq!(
-            after(&mut state(), &[("mode", Value::Index(9))]),
+            after(&mut state(), &[("mode", Value::Index(MODES.len() - 1))]),
             Some(encode(Effect::Off))
         );
     }
