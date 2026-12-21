@@ -36,9 +36,13 @@ impl Mode {
     }
 }
 
-/// Bytes 1..4 of the identify reply (`AB 10 52 03` on the reference card).
+/// Bytes 1..4 of the identify reply.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Identity(pub [u8; 3]);
+
+/// GCC's capture on this card (OpenRGB #4047). Any other accepted identity is
+/// different firmware: stop and review before sending mode or colour commands.
+pub const REFERENCE: Identity = Identity([0x10, 0x52, 0x03]);
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Error {
@@ -92,7 +96,15 @@ mod tests {
     #[test]
     fn identify_matches_gcc_capture() {
         assert_eq!(IDENTIFY, [0xAB, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
-        assert_eq!(parse_identify([0xAB, 0x10, 0x52, 0x03]), Ok(Identity([0x10, 0x52, 0x03])));
+        assert_eq!(parse_identify([0xAB, 0x10, 0x52, 0x03]), Ok(REFERENCE));
+    }
+
+    #[test]
+    fn identify_other_firmware_is_not_reference() {
+        for second in [0x10, 0x11, 0x12, 0x14] {
+            let id = parse_identify([0xAB, second, 0x01, 0x07]).unwrap();
+            assert_ne!(id, REFERENCE);
+        }
     }
 
     #[test]
