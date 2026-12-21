@@ -661,14 +661,15 @@ impl<T: Read + Write> Session<T> {
 
     /// Follows the onboard mode (fn2): sets or clears the host-mode reason, and never
     /// touches the other reasons (a bad CRC or a failed read stays until a good reload).
-    fn refresh_host_mode(&mut self) -> io::Result<()> {
+    /// Returns whether the mouse is in onboard mode.
+    fn refresh_host_mode(&mut self) -> io::Result<bool> {
         let onboard = self.call(F_ONBOARD_PROFILES, 2, &[])?[0] == 1;
         match (onboard, self.read_only.as_deref()) {
             (true, Some(HOST_MODE)) => self.read_only = None,
             (false, None) => self.read_only = Some(HOST_MODE.into()),
             _ => {}
         }
-        Ok(())
+        Ok(onboard)
     }
 
     fn writable(&self) -> io::Result<()> {
@@ -856,9 +857,14 @@ impl<T: Read + Write> Session<T> {
         if !(1..=self.profiles).contains(&sector) {
             return Err(refuse(format!("no profile {sector}")));
         }
-        if !self.dir.contains(&(sector, true)) {
-            // Back up first, then read the directory and recheck the mode right before the
-            // write, so another tool's change during the backup isn't overwritten.
+        // Decide from the directory on the mouse, not the cached one.
+        let fresh = self.read_sector(0)?;
+        if !crc_ok(&fresh) {
+            return Err(refuse("read-only: the profile directory's CRC is wrong"));
+        }
+        if !parse_directory(&fresh).contains(&(sector, true)) {
+            // Back up first, then read the directory again and recheck the mode right
+            // before the write, so another tool's change during the backup isn't lost.
             self.backup()?;
             self.check_writable()?;
             let original = self.read_sector(0)?;
@@ -889,39 +895,53 @@ impl<T: Read + Write> Session<T> {
         Ok(())
     }
 
-    /// Shows a zone's staged effect right away, without touching flash (best effort).
-    /// Not while read-only: in host mode another tool owns the lighting, and a bad-CRC
-    /// profile's LED bytes can't be trusted. Staging still works.
-    fn preview_led(&mut self, zone: usize) {
-        if self.read_only.is_some() {
-            return;
-        }
-        if let Some(p) = zone_effect_params(
+    /// Sends a zone's staged effect to the LEDs (RAM only, persistence 0).
+    fn send_staged_led(&mut self, zone: usize) -> io::Result<()> {
+        match zone_effect_params(
             &self.staged.led_bytes(zone),
             zone as u8,
             &self.effect_ids[zone],
         ) {
-            let _ = self.call(F_COLOR_LED_EFFECTS, 3, &p);
+            Some(p) => self.call(F_COLOR_LED_EFFECTS, 3, &p).map(drop),
+            None => Err(io::Error::other(format!(
+                "zone {zone} has an effect this mouse lacks"
+            ))),
+        }
+    }
+
+    /// True when it's fine to drive the LEDs: writable, with the mode read just now. In
+    /// host mode another tool owns the lighting, and a bad-CRC profile's LED bytes can't
+    /// be trusted.
+    fn may_drive_leds(&mut self) -> bool {
+        self.refresh_host_mode().is_ok() && self.read_only.is_none()
+    }
+
+    /// Shows a zone's staged effect right away, without touching flash (best effort;
+    /// staging works either way).
+    fn preview_led(&mut self, zone: usize) {
+        if self.may_drive_leds() {
+            let _ = self.send_staged_led(zone);
         }
     }
 
     /// Re-sends every zone's staged effect. Reselecting the active profile doesn't bring
     /// its LEDs back after a preview (live logo check, #32), so Discard and Save use this.
     fn show_staged_leds(&mut self) {
-        for zone in 0..ZONES {
-            self.preview_led(zone);
+        if self.may_drive_leds() {
+            for zone in 0..ZONES {
+                let _ = self.send_staged_led(zone);
+            }
         }
     }
 
     pub fn controls(&mut self) -> io::Result<Vec<Control>> {
         // The profile buttons can switch profiles behind our back.
-        self.refresh_host_mode()?;
+        let onboard = self.refresh_host_mode()?;
         let c = self.call(F_ONBOARD_PROFILES, 4, &[])?;
         let current = u16::from_be_bytes([c[0], c[1]]);
         let failed = self.read_only.as_deref() == Some(READ_FAILED);
         // Host mode may report no profile; don't reload on every poll for that.
-        let no_profile_in_host_mode =
-            self.read_only.as_deref() == Some(HOST_MODE) && !(1..=self.profiles).contains(&current);
+        let no_profile_in_host_mode = !onboard && !(1..=self.profiles).contains(&current);
         if ((current != self.active && !no_profile_in_host_mode) || failed) && !self.dirty() {
             self.reload()?;
         }
@@ -2519,6 +2539,77 @@ mod tests {
         assert_eq!(memory_reads(&st), before);
     }
 
+    #[test]
+    fn host_mode_entered_by_another_tool_stops_the_lighting_at_once() {
+        let (mut s, st, _tmp) = session("host-leds");
+        st.borrow_mut().onboard_mode = 2; // after open, behind our back
+        s.set("led1_effect", &Value::Index(1)).unwrap();
+        assert_eq!(led_frames(&st), 0, "no preview");
+        s.staged = s.flash.clone();
+        s.set("save", &Value::Trigger).unwrap(); // nothing staged: Ok, but no re-send
+        assert_eq!(led_frames(&st), 0, "no re-send after Save");
+        assert!(no_writes(&st));
+    }
+
+    #[test]
+    fn a_bad_directory_crc_outlasts_host_mode() {
+        let (mut s, st, _tmp) = session_with("dircrc-host", |f| {
+            f.sectors.get_mut(&0).unwrap()[40] ^= 1;
+            f.onboard_mode = 2;
+        });
+        s.set("dpi1", &Value::Number(500.0)).unwrap();
+        st.borrow_mut().onboard_mode = 1;
+        s.controls().unwrap();
+        assert!(s.save().unwrap_err().to_string().contains("CRC"));
+        s.staged = s.flash.clone();
+        assert!(s.select_profile(2).unwrap_err().to_string().contains("CRC"));
+        assert_eq!(flash_frames(&st), 0);
+    }
+
+    #[test]
+    fn a_profile_changed_on_the_mouse_is_refused_before_the_backup() {
+        let (mut s, st, tmp) = session("changed-early");
+        s.set("dpi1", &Value::Number(500.0)).unwrap();
+        st.borrow_mut().sectors.get_mut(&1).unwrap()[3] = 0x20;
+        assert!(s.save().is_err());
+        assert!(
+            !tmp.0.exists(),
+            "refused by the first check, before any backup"
+        );
+        assert_eq!(flash_frames(&st), 0);
+    }
+
+    #[test]
+    fn select_decides_from_the_directory_on_the_mouse() {
+        let (mut s, st, tmp) = session("select-fresh");
+        // Another tool enabled profile 2 after we read the directory.
+        let mut d = st.borrow().sectors[&0];
+        enable_in_directory(&mut d, 2).unwrap();
+        st.borrow_mut().sectors.insert(0, d);
+        s.select_profile(2).unwrap();
+        assert_eq!(
+            flash_frames(&st),
+            0,
+            "already enabled on the mouse: no directory write"
+        );
+        assert!(!tmp.0.exists(), "and no backup");
+        assert_eq!(st.borrow().current, 2);
+    }
+
+    #[test]
+    fn no_reload_every_poll_in_host_mode_even_behind_a_crc_reason() {
+        let (mut s, st, _tmp) = session_with("host-zero-crc", |f| {
+            f.onboard_mode = 2;
+            f.current = 0;
+            f.sectors.get_mut(&1).unwrap()[100] ^= 1;
+        });
+        assert!(s.read_only.as_deref().unwrap().contains("CRC"));
+        let before = memory_reads(&st);
+        s.controls().unwrap();
+        s.controls().unwrap();
+        assert_eq!(memory_reads(&st), before);
+    }
+
     /// Read-only: the real detection and open path, then every control. Sends getters only.
     /// `cargo test devices::g502::tests::live_controls -- --ignored --nocapture`
     #[test]
@@ -2797,6 +2888,12 @@ mod tests {
         let Some(mut s) = live_session("devices::g502::tests::live_zone_effect") else {
             return;
         };
+        assert_eq!(
+            s.call(F_ONBOARD_PROFILES, 2, &[]).unwrap()[0],
+            1,
+            "onboard mode"
+        );
+        assert!(s.read_only.is_none(), "{:?}", s.read_only);
         assert_eq!(s.active, 1, "profile 1 active");
         let level = s.call(F_ONBOARD_PROFILES, 0xB, &[]).unwrap()[0];
         let green = Led::Breathing {
@@ -2849,10 +2946,14 @@ mod tests {
         }
         // Restore: re-send the profile's own effects (reselecting the active profile does
         // not restore them, as this check showed).
-        s.show_staged_leds();
+        // Sent directly, so a failure shows instead of being skipped.
+        let restore: Vec<io::Result<()>> = (0..ZONES).map(|z| s.send_staged_led(z)).collect();
         let level_restore = s.call(F_ONBOARD_PROFILES, 0xC, &[level]);
         println!("\n>>> DONE: both zones go back to the profile's colour cycle.");
-        println!("steps {steps:?}; level {level_restore:?}");
+        println!("steps {steps:?}; restore {restore:?}; level {level_restore:?}");
+        for r in restore {
+            r.unwrap();
+        }
         level_restore.unwrap();
         assert_eq!(s.call(F_ONBOARD_PROFILES, 0xB, &[]).unwrap()[0], level);
         for st in steps {
