@@ -33,7 +33,17 @@ pub fn save(device_id: &str, settings: &Settings) -> io::Result<()> {
     save_to(&path, device_id, settings)
 }
 
+/// The calibration file. Unit tests get a private per-process file instead, so a driver test
+/// that goes through `set` can never overwrite the user's real calibration.
 fn path() -> Option<PathBuf> {
+    if cfg!(test) {
+        let dir = std::env::temp_dir().join(format!("rgbgui-test-config-{}", std::process::id()));
+        return Some(dir.join("rgbgui/calibration.conf"));
+    }
+    user_path()
+}
+
+fn user_path() -> Option<PathBuf> {
     let xdg = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
     let base = xdg.filter(|p| p.is_absolute()).or_else(|| {
         let home = std::env::home_dir().filter(|p| p.is_absolute())?;
@@ -280,5 +290,32 @@ mod tests {
     fn parse_tolerates_comments_blank_lines_and_spaces() {
         let s = parse("# saved by rgbgui\n\n[z790:048d:5702]\n dled1.count = 60 \n").unwrap();
         assert_eq!(s["z790:048d:5702"], settings(&[("dled1.count", "60")]));
+    }
+
+    #[test]
+    fn tests_never_touch_the_users_calibration() {
+        let test_path = path().unwrap();
+        assert!(
+            test_path.starts_with(std::env::temp_dir()),
+            "{}",
+            test_path.display()
+        );
+        let user = user_path();
+        assert_ne!(Some(&test_path), user.as_ref());
+        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
+            assert!(!test_path.starts_with(xdg));
+        }
+        // a save through the public API lands in the test file, and the user's file (if any)
+        // is byte-for-byte and mtime-for-mtime unchanged
+        let before = user
+            .as_ref()
+            .and_then(|p| Some((fs::read(p).ok()?, fs::metadata(p).ok()?.modified().ok()?)));
+        save("test:isolation", &settings(&[("dled1.count", "2")])).unwrap();
+        assert_eq!(load("test:isolation"), settings(&[("dled1.count", "2")]));
+        let after = user
+            .as_ref()
+            .and_then(|p| Some((fs::read(p).ok()?, fs::metadata(p).ok()?.modified().ok()?)));
+        assert_eq!(before, after);
+        save("test:isolation", &Settings::new()).unwrap();
     }
 }
