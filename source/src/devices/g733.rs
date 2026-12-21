@@ -93,19 +93,24 @@ pub fn set_zone_effect(zone: u8, effect: &Effect, persist: bool) -> [u8; 13] {
             intensity,
         } => {
             e[..3].copy_from_slice(&rgb);
-            e[3..5].copy_from_slice(&period_ms.to_be_bytes());
-            e[6] = intensity.min(100);
+            e[3..5].copy_from_slice(&period(period_ms));
+            e[6] = intensity.clamp(1, 100);
         }
         Effect::Cycle {
             period_ms,
             intensity,
         } => {
-            e[5..7].copy_from_slice(&period_ms.to_be_bytes());
-            e[7] = intensity.min(100);
+            e[5..7].copy_from_slice(&period(period_ms));
+            e[7] = intensity.clamp(1, 100);
         }
     }
     p[12] = persist as u8;
     p
+}
+
+/// Effect period, clamped to the 1000–20000 ms the firmware accepts.
+fn period(ms: u16) -> [u8; 2] {
+    ms.clamp(1000, 20_000).to_be_bytes()
 }
 
 /// `getInfo`: (zone count, extended capabilities). Ext bit 1 means effect settings can't be read back.
@@ -145,15 +150,23 @@ pub fn parse_eq_frequencies(p: &[u8], band_count: u8) -> Vec<u16> {
         .collect()
 }
 
-/// EQ `get(0)` reply: signed dB per band, starting at byte 0 (Solaar's layout, unverified on the device).
+/// EQ `get(0)` reply: the stored signed dB per band, starting at byte 0 (Solaar; confirmed by the #10 verifier).
 pub fn parse_eq(p: &[u8]) -> [i8; 10] {
     std::array::from_fn(|i| p[i] as i8)
 }
 
-/// EQ `set` parameters: selector 0x02, then signed dB per band, clamped to ±`range_db`.
-pub fn set_eq(gains: &[i8; 10], range_db: i8) -> [u8; 11] {
+/// Where an EQ write goes (OpenLogi; unverified on this v1 feature, so treat every write as a flash write).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EqStore {
+    Ram = 0x00,
+    RamAndEeprom = 0x01,
+    Eeprom = 0x02,
+}
+
+/// EQ `set` parameters: the store selector, then signed dB per band, clamped to ±`range_db`.
+pub fn set_eq(store: EqStore, gains: &[i8; 10], range_db: i8) -> [u8; 11] {
     let mut p = [0u8; 11];
-    p[0] = 0x02;
+    p[0] = store as u8;
     for (b, g) in p[1..].iter_mut().zip(gains) {
         *b = (*g).clamp(-range_db, range_db) as u8;
     }
@@ -266,6 +279,28 @@ mod tests {
     }
 
     #[test]
+    fn effect_values_are_clamped() {
+        // Period outside 1000–20000 ms, and intensity 0 (which the firmware reads as 100%).
+        let slow = Effect::Cycle {
+            period_ms: 60_000,
+            intensity: 0,
+        };
+        assert_eq!(
+            set_zone_effect(ZONE_LOGO, &slow, false)[7..10],
+            [0x4E, 0x20, 0x01]
+        );
+        let fast = Effect::Breathing {
+            rgb: [1, 2, 3],
+            period_ms: 10,
+            intensity: 0,
+        };
+        assert_eq!(
+            set_zone_effect(ZONE_LOGO, &fast, false)[5..9],
+            [0x03, 0xE8, 0x00, 0x01]
+        );
+    }
+
+    #[test]
     fn effect_indices_match_device_table() {
         // getZoneEffectInfo replies read from the headset (fw U2 00.06), zone 0.
         let live = [
@@ -322,9 +357,11 @@ mod tests {
             [-12, 12, 3, 0, 0, 0, 0, 0, 0, 0]
         );
         assert_eq!(
-            set_eq(&[-12, 12, 3, 0, 0, 0, 0, 0, -20, 20], 12),
-            [0x02, 0xF4, 0x0C, 0x03, 0, 0, 0, 0, 0, 0xF4, 0x0C]
+            set_eq(EqStore::Ram, &[-12, 12, 3, 0, 0, 0, 0, 0, -20, 20], 12),
+            [0x00, 0xF4, 0x0C, 0x03, 0, 0, 0, 0, 0, 0xF4, 0x0C]
         );
+        // Solaar's write: EEPROM only.
+        assert_eq!(set_eq(EqStore::Eeprom, &[0; 10], 12)[0], 0x02);
     }
 
     #[test]
