@@ -19,6 +19,7 @@ use crate::model::Device;
 use std::io;
 
 pub mod g733;
+pub mod hyperx_dram;
 pub mod mock;
 
 type Probe = fn() -> io::Result<Vec<Box<dyn Device>>>;
