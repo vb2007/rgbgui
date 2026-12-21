@@ -46,7 +46,8 @@ pub enum Update {
 }
 
 /// Detects devices on a new thread and serves commands there. `apply` runs on the Slint
-/// event loop, so it can build models and touch the window.
+/// event loop, so it can build models and touch the window. Call it after the window exists:
+/// an update that arrives before the event loop runs is dropped.
 pub fn spawn(apply: impl Fn(Update) + Send + Clone + 'static) -> Sender<Command> {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
@@ -99,7 +100,12 @@ pub fn run(devices: Vec<Box<dyn Device>>, commands: Receiver<Command>, send: imp
 fn coalesce(first: Command, rest: impl Iterator<Item = Command>) -> Vec<Command> {
     let queued: Vec<_> = std::iter::once(first).chain(rest).collect();
     let key = |c: &Command| match c {
-        Command::Refresh => None,
+        // a press is not idempotent: two presses stay two
+        Command::Set {
+            value: Value::Trigger,
+            ..
+        } => None,
+        Command::Refresh => Some(Default::default()),
         Command::Set {
             device,
             control,
@@ -109,14 +115,19 @@ fn coalesce(first: Command, rest: impl Iterator<Item = Command>) -> Vec<Command>
                 Value::LedColor(i, _) | Value::Binding(i, _) => Some(*i),
                 _ => None,
             };
-            Some((device.clone(), control.clone(), discriminant(value), slot))
+            Some((
+                device.clone(),
+                control.clone(),
+                Some(discriminant(value)),
+                slot,
+            ))
         }
     };
     let keys: Vec<_> = queued.iter().map(key).collect();
     queued
         .into_iter()
         .enumerate()
-        .filter(|(i, _)| !keys[i + 1..].contains(&keys[*i]))
+        .filter(|(i, _)| keys[*i].is_none() || !keys[i + 1..].contains(&keys[*i]))
         .map(|(_, c)| c)
         .collect()
 }
@@ -170,6 +181,8 @@ mod tests {
                 Command::Refresh,
                 set("strip", Value::LedColor(0, [3, 3, 3])),
                 Command::Refresh,
+                set("save", Value::Trigger),
+                set("save", Value::Trigger),
             ]
             .into_iter(),
         );
@@ -180,6 +193,8 @@ mod tests {
                 set("strip", Value::LedColor(1, [2, 2, 2])),
                 set("strip", Value::LedColor(0, [3, 3, 3])),
                 Command::Refresh,
+                set("save", Value::Trigger),
+                set("save", Value::Trigger),
             ]
         );
     }
