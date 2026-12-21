@@ -13,8 +13,12 @@ pub const REPORT_ID: u8 = 0xcc;
 pub const PACKET_LEN: usize = 64;
 /// Manual: D_LED headers drive at most 1000 LEDs; the length register tops out at 1024.
 pub const MAX_ARGB_LEDS: usize = 1024;
-/// Vendor scale (Gigabyte app, liquidctl and SignalRGB captures never exceed 100).
-pub const MAX_BRIGHTNESS: u8 = 100;
+/// The brightness byte is 0..=255 on this board: 255 is visibly brighter and whiter than 100
+/// (visual session, 2026-12-21). Lower values tint white towards orange.
+pub const MAX_BRIGHTNESS: u8 = 255;
+/// Pulse stays at the vendor's old 0..=100 scale: OpenRGB caps it there for controller quirks
+/// and above 100 is unchecked.
+pub const MAX_PULSE_BRIGHTNESS: u8 = 100;
 
 pub type Packet = [u8; PACKET_LEN];
 
@@ -372,9 +376,8 @@ pub enum EffectKind {
     Flash,
     DoubleFlash,
     ColorCycle,
-    /// Addressable headers only. Parameters from OpenRGB; pending a visual check.
-    Wave,
-    /// Parameters from OpenRGB; pending a visual check.
+    /// Parameters from OpenRGB; seen working on this board. (Type 6 "wave" is left out on
+    /// purpose: on D_LED2 it blacked the header until its slot was cleared with type 0.)
     Random,
 }
 
@@ -400,7 +403,7 @@ impl Default for Effect {
         Self {
             kind: EffectKind::Static,
             color: [255, 255, 255],
-            brightness: 90,
+            brightness: MAX_BRIGHTNESS,
             speed: Speed::Normal,
             colors: 0,
             flashes: 1,
@@ -436,8 +439,6 @@ fn timing(kind: EffectKind, speed: Speed) -> ([u16; 4], [u8; 4]) {
             ],
             [7, 0, 0, 0],
         ),
-        // OpenRGB formula floor(((k+1)^2 + (k+1) + 10) * 5 / 2) at k = 9, 7, 5, 3, 1, 0.
-        EffectKind::Wave => ([[300, 205, 130, 75, 40, 30][s], 0, 0, 0], [7, 1, 0, 0]),
         EffectKind::Random => ([100, 0, 0, 0], [1, 5, 0, 0]),
     }
 }
@@ -449,7 +450,6 @@ fn effect_type(kind: EffectKind) -> u8 {
         EffectKind::Pulse => 2,
         EffectKind::Flash | EffectKind::DoubleFlash => 3,
         EffectKind::ColorCycle => 4,
-        EffectKind::Wave => 6,
         EffectKind::Random => 8,
     }
 }
@@ -462,7 +462,12 @@ pub fn encode_effect(zone: Zone, e: &Effect) -> Packet {
     if e.kind == EffectKind::Off {
         return p;
     }
-    p[12] = e.brightness.min(MAX_BRIGHTNESS);
+    let max = if e.kind == EffectKind::Pulse {
+        MAX_PULSE_BRIGHTNESS
+    } else {
+        MAX_BRIGHTNESS
+    };
+    p[12] = e.brightness.min(max);
     p[14..17].copy_from_slice(&[e.color[2], e.color[1], e.color[0]]);
     let (mut periods, mut params) = timing(e.kind, e.speed);
     match e.kind {
@@ -521,9 +526,9 @@ pub enum CalWord {
     Mainboard,
 }
 
-/// The `0x33` field order rests on OpenRGB alone: until a session confirms that changing
-/// D_LED2's word moves only `0x60` bytes 48..51, the driver's action stays disabled.
-pub const CALIBRATION_FIELD_ORDER_VERIFIED: bool = false;
+/// The `0x33` field order came from OpenRGB alone. Confirmed on this board (2026-12-21):
+/// changing D_LED2's word moved only `0x60` bytes 48..51, and writing it back restored them.
+pub const CALIBRATION_FIELD_ORDER_VERIFIED: bool = true;
 
 /// Builds a whole `0x33` from a `0x60` read taken just before, with exactly one word changed.
 /// Every `0x33` carries all five words (0 = OFF), so a malformed word in the read refuses the write.
@@ -668,7 +673,6 @@ impl Mode {
                 EffectKind::Flash => "Flash",
                 EffectKind::DoubleFlash => "Double flash",
                 EffectKind::ColorCycle => "Colour cycle",
-                EffectKind::Wave => "Wave",
                 EffectKind::Random => "Random",
             },
         }
@@ -689,7 +693,7 @@ fn modes(zone: Zone) -> Vec<Mode> {
     let mut m = Vec::new();
     m.extend([Off, Static, Pulse, Flash, DoubleFlash, ColorCycle, Random].map(Mode::Effect));
     if header_of(zone).is_some() {
-        m.extend([Mode::Effect(Wave), Mode::Direct]);
+        m.push(Mode::Direct);
     }
     m
 }
@@ -911,16 +915,21 @@ impl Fusion2 {
                     );
                 }
                 if k != Off {
+                    let max = if k == Pulse {
+                        MAX_PULSE_BRIGHTNESS
+                    } else {
+                        MAX_BRIGHTNESS
+                    };
                     let kind = Kind::Slider {
-                        value: z.e.brightness as f32,
+                        value: z.e.brightness.min(max) as f32,
                         min: 0.0,
-                        max: 100.0,
+                        max: max as f32,
                         step: 1.0,
-                        unit: "%".into(),
+                        unit: String::new(),
                     };
                     out.push(Control::new(&id("brightness"), "Brightness", kind).group(group));
                 }
-                if matches!(k, Pulse | Flash | DoubleFlash | ColorCycle | Wave) {
+                if matches!(k, Pulse | Flash | DoubleFlash | ColorCycle) {
                     let options = SPEEDS.iter().map(|s| s.1.to_string()).collect();
                     let index = SPEEDS.iter().position(|s| s.0 == z.e.speed);
                     out.push(
@@ -1390,13 +1399,18 @@ mod tests {
     }
 
     #[test]
-    fn brightness_is_clamped_to_vendor_scale() {
+    fn brightness_is_full_range_except_pulse() {
         let e = Effect {
             kind: EffectKind::Static,
             color: [0, 0, 0],
             brightness: 255,
             speed: Speed::Normal,
             ..Default::default()
+        };
+        assert_eq!(encode_effect(Zone::LedC1, &e)[12], 255);
+        let e = Effect {
+            kind: EffectKind::Pulse,
+            ..e
         };
         assert_eq!(encode_effect(Zone::LedC1, &e)[12], 100);
     }
@@ -1482,22 +1496,10 @@ mod tests {
     }
 
     #[test]
-    fn wave_and_random() {
-        let e = Effect {
-            kind: EffectKind::Wave,
-            color: [0, 0, 0],
-            brightness: 100,
-            speed: Speed::Slowest,
-            ..Default::default()
-        };
-        let p = encode_effect(Zone::DLed1, &e);
-        assert_eq!(
-            (p[11], &p[22..24], &p[30..34]),
-            (6, &[0x2c, 0x01][..], &[7, 1, 0, 0][..])
-        );
+    fn random() {
         let e = Effect {
             kind: EffectKind::Random,
-            ..e
+            ..Default::default()
         };
         let p = encode_effect(Zone::DLed1, &e);
         assert_eq!(
@@ -1656,7 +1658,7 @@ mod tests {
         let e = Effect {
             kind: EffectKind::Static,
             color: [255, 255, 255],
-            brightness: 90,
+            brightness: 255,
             speed: Speed::Normal,
             ..Default::default()
         };
@@ -1871,11 +1873,22 @@ mod tests {
     }
 
     #[test]
-    fn calibration_write_stays_off_the_default_path() {
-        let d = driver();
+    fn calibration_write_is_an_explicit_action_only() {
+        let mut d = driver();
         let c = d.build_controls();
-        let w = c.iter().find(|c| c.id == "d_led1.order_write").unwrap();
-        assert!(!w.enabled);
+        assert!(
+            c.iter()
+                .find(|c| c.id == "d_led1.order_write")
+                .unwrap()
+                .enabled
+        );
+        // No other control ever plans a 0x33.
+        let mut packets = d.plan("d_led1.order", &Value::Index(0)).unwrap();
+        packets.extend(
+            d.plan("d_led1.mode", &mode_index(Zone::DLed1, Mode::Direct))
+                .unwrap(),
+        );
+        assert!(packets.iter().all(|p| p[1] != 0x33));
     }
 
     #[test]
@@ -1902,11 +1915,11 @@ mod tests {
         let p = d
             .plan(
                 "d_led1.mode",
-                &mode_index(Zone::DLed1, Mode::Effect(EffectKind::Wave)),
+                &mode_index(Zone::DLed1, Mode::Effect(EffectKind::Random)),
             )
             .unwrap();
         assert_eq!(p[0], direct_mode(false, false));
-        assert_eq!((p[1][1], p[1][11]), (0x25, 6));
+        assert_eq!((p[1][1], p[1][11]), (0x25, 8));
         assert_eq!(p[2], apply(0x20));
     }
 
