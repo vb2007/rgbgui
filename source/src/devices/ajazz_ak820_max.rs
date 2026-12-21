@@ -658,6 +658,8 @@ pub struct State {
     pub hall_preset: u8,
     /// Report-rate code (0x84): 1 = 1000 Hz, 2 = 500, 4 = 250, 8 = 125.
     pub report_rate: u8,
+    /// Active keymap layer (0x85): 0 = UI layer 1, 4 = UI layer 2.
+    pub profile: u8,
 }
 
 pub fn read_state<T: Transport, C: Clock>(link: &mut Link<T, C>) -> io::Result<State> {
@@ -669,6 +671,7 @@ pub fn read_state<T: Transport, C: Clock>(link: &mut Link<T, C>) -> io::Result<S
     let auto_os = get(link, op::GET_AUTO_OS)?[1] == 1;
     let hall_preset = get(link, op::GET_HALL_PRESET)?[1];
     let report_rate = get(link, op::GET_REPORT_RATE)?[2];
+    let profile = get(link, op::GET_PROFILE)?[1];
     Ok(State {
         led,
         options: [o[2], o[3], o[4]],
@@ -677,6 +680,7 @@ pub fn read_state<T: Transport, C: Clock>(link: &mut Link<T, C>) -> io::Result<S
         auto_os,
         hall_preset,
         report_rate,
+        profile,
     })
 }
 
@@ -934,6 +938,16 @@ pub fn controls_for(revision: &str, state: &State, host: &Host) -> Vec<Control> 
         readout("deep_rf", "Deep sleep (2.4 GHz)", ds_rf, "System"),
         readout("report_rate", "Report rate", rate, "System"),
         readout(
+            "layer",
+            "Active key layer",
+            match state.profile {
+                0 => "Layer 1".into(),
+                4 => "Layer 2".into(),
+                n => format!("unknown ({n})"),
+            },
+            "Keys",
+        ),
+        readout(
             "auto_os",
             "Automatic OS detection",
             if state.auto_os { "On" } else { "Off" }.into(),
@@ -1018,6 +1032,17 @@ pub fn encode_change(
         _ => return Err(bad()),
     }
     if options != state.options {
+        // shortcut: options and Hall records are written for layer 0; the vendor addresses them
+        // by the active layer, so refuse on layer 4 until a layer control exists
+        if state.profile != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!(
+                    "options are written for layer 0 only; the keyboard is on layer {}",
+                    state.profile
+                ),
+            ));
+        }
         if options[0] & OPT_KEYBOARD_LOCK != 0 {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -1252,6 +1277,15 @@ impl Device for Ak820Max {
                 link.write(&report).inspect_err(|_| self.drop_link())
             }
             (c, Value::KeyValue(slot, v)) if c.starts_with("hall_") => {
+                if state.profile != 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        format!(
+                            "switch settings are written for layer 0 only; the keyboard is on layer {}",
+                            state.profile
+                        ),
+                    ));
+                }
                 // only real keys; the knob slots have no switch
                 let slot = KEYS
                     .iter()
@@ -1459,7 +1493,7 @@ mod tests {
 
     // Replies captured from the board on 2026-12-21.
     const IDENTIFY: [&str; 2] = ["8f9e060000000070", "801301000000007f"];
-    const PASS: [&str; 7] = [
+    const PASS: [&str; 8] = [
         "8701020402b4b4b4",
         "8600000000000079",
         "910001000000006e",
@@ -1467,6 +1501,7 @@ mod tests {
         "9701000000000068",
         "9d00000000000000",
         "840001000000007b",
+        "850000000000007a",
     ];
 
     fn captured_state() -> State {
@@ -1493,11 +1528,12 @@ mod tests {
                 auto_os: true,
                 hall_preset: 0,
                 report_rate: 1,
+                profile: 0,
             }
         );
         assert_eq!(
             sent(&l),
-            [0x8F, 0x80, 0x87, 0x86, 0x91, 0x92, 0x97, 0x9D, 0x84],
+            [0x8F, 0x80, 0x87, 0x86, 0x91, 0x92, 0x97, 0x9D, 0x84, 0x85],
             "reads only"
         );
     }
@@ -1650,6 +1686,20 @@ mod tests {
         assert_eq!(
             &enc("win_lock", Value::Bool(true)).unwrap()[..8],
             &[6, 0, 0x01, 0, 0, 0, 0, 0xF8]
+        );
+        let layer2 = State {
+            profile: 4,
+            ..state.clone()
+        };
+        assert_eq!(
+            encode_change(&layer2, &[], "win_lock", &Value::Bool(true))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::Unsupported
+        );
+        assert!(
+            encode_change(&layer2, &[], "brightness", &Value::Number(3.0)).is_ok(),
+            "lighting has no layer"
         );
         let locked = State {
             options: [OPT_KEYBOARD_LOCK, 0, 0],
