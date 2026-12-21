@@ -1409,4 +1409,50 @@ mod live {
             assert_eq!((back.ok(), restored.ok()), (Some(test), Some(before)));
         }
     }
+
+    /// One step of the #38 visual check, chosen with `G733_LIGHT_STEP` = red, blue, off or restore.
+    /// Writes with p12 = 0 and reads each zone's effect back with fnE.
+    #[test]
+    #[ignore]
+    fn lighting_step() {
+        if !crate::devices::live_write_opt_in("devices::g733::live::lighting_step") {
+            return;
+        }
+        let red = Effect::Static { rgb: [0xFF, 0, 0] };
+        let blue = Effect::Static { rgb: [0, 0, 0xFF] };
+        // shortcut: 5 s at 100% stands in for the factory cycle, which can't be read back (#38)
+        let cycle = Effect::Cycle {
+            period_ms: 5000,
+            intensity: 100,
+        };
+        let step = std::env::var("G733_LIGHT_STEP").unwrap_or_default();
+        let writes: &[(u8, Effect)] = match step.as_str() {
+            "red" => &[(ZONE_LOGO, red)],
+            "blue" => &[(ZONE_PRIMARY, blue)],
+            "off" => &[(ZONE_LOGO, Effect::Off), (ZONE_PRIMARY, Effect::Off)],
+            "restore" => &[(ZONE_LOGO, cycle), (ZONE_PRIMARY, cycle)],
+            _ => panic!("set G733_LIGHT_STEP to red, blue, off or restore"),
+        };
+        let mut h = raw();
+        for (zone, effect) in writes {
+            let p = set_zone_effect(*zone, effect, false);
+            let r = h.call(feature::COLOR_LED_EFFECTS, func::LED_SET_ZONE_EFFECT, &p);
+            println!("zone {zone}: setZoneEffect {p:02x?} -> {r:?}");
+            r.unwrap();
+        }
+        for zone in [ZONE_LOGO, ZONE_PRIMARY] {
+            let p = h
+                .call(
+                    feature::COLOR_LED_EFFECTS,
+                    func::LED_GET_ZONE_EFFECT,
+                    &[zone],
+                )
+                .unwrap();
+            println!(
+                "zone {zone}: getZoneEffect {:02x?} -> effect {:?}",
+                &p[..2],
+                parse_zone_effect(zone, &p)
+            );
+        }
+    }
 }
