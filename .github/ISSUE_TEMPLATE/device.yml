@@ -1,7 +1,7 @@
 name: Device support
 description: Request support for an RGB device (motherboard, GPU, RAM, keyboard, mouse, fan controller, etc.) that isn't recognized yet.
 title: "[Device] "
-labels: ["enhancement"]
+labels: ["device"]
 assignees:
   - vb2007
 body:
