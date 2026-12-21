@@ -22,6 +22,7 @@ pub mod op {
     pub const SET_HALL_KEY: u8 = 0x1A;
     pub const SET_HALL_PRESET: u8 = 0x1D;
     pub const GET_MACRO: u8 = 0x8B;
+    pub const GET_USERPIC: u8 = 0x8C;
     pub const GET_REV: u8 = 0x80;
     pub const GET_PROFILE: u8 = 0x85;
     pub const GET_KBOPTION: u8 = 0x86;
@@ -373,7 +374,7 @@ const UPLOAD_INTERVAL: Duration = Duration::from_secs(10);
 /// Opcodes the driver may send. Everything else is refused before it reaches the wire:
 /// unknown opcodes can be live writes on this firmware family (boot, erase, calibration).
 const READS: &[u8] = &[
-    0x8F, 0x80, 0x84, 0x85, 0x86, 0x87, 0x89, 0x90, 0x8B, 0x91, 0x92, 0x97, 0x9D,
+    0x8F, 0x80, 0x84, 0x85, 0x86, 0x87, 0x89, 0x90, 0x8B, 0x8C, 0x91, 0x92, 0x97, 0x9D,
 ];
 /// Writes this driver may send: lighting (read back by 0x87), options (0x86), single keymap
 /// slots (0x89), macros (0x8B), and the Hall key record and preset (0x9D; values write-only).
@@ -386,9 +387,8 @@ const WRITES: &[u8] = &[
     op::SET_HALL_KEY,
     op::SET_HALL_PRESET,
 ];
-/// Multi-page uploads, sent only through `Link::write_pages`.
-/// shortcut: empty until the per-key upload is approved; then add op::SET_USERPIC (#11).
-const UPLOADS: &[u8] = &[];
+/// Multi-page uploads, sent only through `Link::write_pages` (per-key picture, flash).
+const UPLOADS: &[u8] = &[op::SET_USERPIC];
 
 /// Effect type per wire number (from the vendor app's effect types), in the Effect choice's
 /// order. 13 shows the stored per-key picture. 20–22 need a host stream and are not offered.
@@ -1353,7 +1353,7 @@ mod tests {
             0x7F, 0x30, 0x31, 0x40, 0x41, 0xBA, 0xB0, 0xB1, 0xB2, 0x32, 0xC0, 0xC1, 0xAC, 0x2C,
             0x7A, 0x7B, 0x7C, 0x7D, 0x7E, 0x0A, 0x02, 0x1B, 0x1C, 0x1E, 0xF8, 0xAA, 0x0C, 0x09,
             0x10, 0x15, 0x04, 0x05, 0x11, 0x12, 0x0D, 0x0E, 0x14, 0x18, 0x19, 0x25, 0xA5, 0x28,
-            0x27, 0x65, 0xE5, 0x8C,
+            0x27, 0x65, 0xE5,
         ];
         let mut l = link(&[]);
         for &op in NEVER {
@@ -1559,11 +1559,12 @@ mod tests {
     }
 
     #[test]
-    fn uploads_are_refused_until_allowed_and_must_share_one_opcode() {
+    fn uploads_outside_their_allowlist_or_mixed_are_refused() {
         let mut l = link(&[]);
         let pages = encode_userpic(&[[0; 3]; 128]);
+        let keymap: Vec<Report> = (0..9).map(|p| packet(0x09, &[0, 0xF8, 1, p])).collect();
         assert_eq!(
-            l.write_pages(&pages).unwrap_err().kind(),
+            l.write_pages(&keymap).unwrap_err().kind(),
             io::ErrorKind::PermissionDenied
         );
         let mut mixed = pages.clone();
@@ -1877,5 +1878,119 @@ mod tests {
         }
         assert_eq!(preset(&mut link), 0, "preset not back to comfort");
         assert!(read_state(&mut link).is_ok(), "endpoint healthy afterwards");
+    }
+
+    /// The corner-key picture for the per-key test: Esc, LCtrl, F12, Right in white.
+    fn corner_picture() -> [[u8; 3]; 128] {
+        let mut colors = [[0u8; 3]; 128];
+        for slot in [0, 5, 72, 89] {
+            colors[slot] = [0xFF; 3];
+        }
+        colors
+    }
+
+    fn live_link() -> Link<Hidraw, SystemClock> {
+        let nodes: Vec<_> = hidraw::find(VID, PID)
+            .into_iter()
+            .filter(|n| {
+                n.report_descriptor()
+                    .is_ok_and(|d| is_vendor_node(n.interface, &d))
+            })
+            .collect();
+        assert_eq!(nodes.len(), 1, "exactly one vendor interface");
+        let mut link = Link::new(
+            Hidraw::open(&nodes[0]).unwrap(),
+            SystemClock(Instant::now()),
+        );
+        identify(&mut link).unwrap();
+        link
+    }
+
+    #[test]
+    fn corner_picture_matches_the_reviewed_pages() {
+        let pages = encode_userpic(&corner_picture());
+        let p0 = hex("0c00800100000072ffffff000000000000000000000000ffffff");
+        assert_eq!(&pages[0][..26], &p0[..26]);
+        assert_eq!(&pages[3][56..59], &[0xFF; 3]);
+        assert_eq!(&pages[4][51..54], &[0xFF; 3]);
+        let lit: usize = pages
+            .iter()
+            .map(|p| p[8..].iter().filter(|b| **b != 0).count())
+            .sum();
+        assert_eq!(lit, 12, "four keys × RGB");
+    }
+
+    /// Live per-key, part 1: picture mode, then the corner-key upload; the board is left
+    /// showing it for the user to check. Runs only when `RGBGUI_LIVE_WRITE` names this test.
+    #[test]
+    #[ignore = "writes to the keyboard"]
+    fn ak820_live_perkey_show() {
+        if !crate::devices::live_write_opt_in(
+            "devices::ajazz_ak820_max::tests::ak820_live_perkey_show",
+        ) {
+            return;
+        }
+        let mut link = live_link();
+        let start = read_state(&mut link).unwrap();
+        let baseline = LedParam {
+            mode: 1,
+            speed: 2,
+            brightness: 4,
+            flags: 2,
+            rgb: [0xb4; 3],
+        };
+        assert_eq!(
+            (start.led, start.options[0]),
+            (baseline, 0),
+            "not at the expected baseline"
+        );
+        let select = encode_change(&start, "effect", &Value::Index(12)).unwrap();
+        eprintln!("SET {:02x?}", &select[..9]);
+        link.write(&select)
+            .expect("SET failed: stop, the endpoint may have stalled");
+        let led = read_state(&mut link).expect("read-back failed: stop").led;
+        assert_eq!(led.mode, 13, "picture mode not selected: {led:02x?}");
+        let pages = encode_userpic(&corner_picture());
+        for p in &pages {
+            eprintln!("PAGE {:02x?}", &p[..8]);
+        }
+        link.write_pages(&pages)
+            .expect("upload failed: stop, the endpoint may have stalled");
+        let after = read_state(&mut link).expect("read after the upload failed: stop");
+        eprintln!("read {:02x?}", after.led);
+    }
+
+    /// Live per-key, part 2: one 0x8C read of the picture (stale or faithful?), then back to the
+    /// baseline. Runs only when `RGBGUI_LIVE_WRITE` names this test.
+    #[test]
+    #[ignore = "writes to the keyboard"]
+    fn ak820_live_perkey_readback_restore() {
+        if !crate::devices::live_write_opt_in(
+            "devices::ajazz_ak820_max::tests::ak820_live_perkey_readback_restore",
+        ) {
+            return;
+        }
+        let mut link = live_link();
+        let before = read_state(&mut link).unwrap();
+        assert_eq!(before.led.mode, 13, "not in picture mode");
+        let picture: Vec<u8> = (0..6)
+            .flat_map(|p| {
+                read_page(&mut link, op::GET_USERPIC, 0, p).expect("0x8C read failed: stop")
+            })
+            .collect();
+        let want: Vec<u8> = corner_picture().iter().flatten().copied().collect();
+        eprintln!("0x8C faithful: {}", picture == want);
+        eprintln!("0x8C first bytes {:02x?}", &picture[..24]);
+        let baseline = LedParam {
+            mode: 1,
+            speed: 2,
+            brightness: 4,
+            flags: 2,
+            rgb: [0xb4; 3],
+        };
+        link.write(&encode_ledparam(&baseline).unwrap())
+            .expect("restore SET failed: stop");
+        let after = read_state(&mut link).expect("read-back failed: stop");
+        assert_eq!(after.led, baseline, "not back at the baseline");
     }
 }
