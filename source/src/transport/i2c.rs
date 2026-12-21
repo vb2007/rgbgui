@@ -370,7 +370,8 @@ mod tests {
         );
     }
 
-    /// Reads the live /sys only (opens no node): `cargo test -- --ignored --nocapture`.
+    /// Reads the live /sys only (opens no node). Run it alone, never all ignored tests:
+    /// `cargo test transport::i2c::tests::print_live_adapters -- --exact --ignored --nocapture`
     #[test]
     #[ignore]
     fn print_live_adapters() {

@@ -285,7 +285,8 @@ mod tests {
         assert!(Hidraw::open(&node).is_err());
     }
 
-    /// Reads the live /sys only (opens no node): `cargo test -- --ignored --nocapture`.
+    /// Reads the live /sys only (opens no node). Run it alone, never all ignored tests:
+    /// `cargo test transport::hidraw::tests::print_live_hidraw_nodes -- --exact --ignored --nocapture`
     #[test]
     #[ignore]
     fn print_live_hidraw_nodes() {
