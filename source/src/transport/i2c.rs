@@ -213,7 +213,7 @@ impl I2c {
         Ok(())
     }
 
-    /// The only path to the bus besides `read`.
+    /// The only path to the bus besides `read` and `write`.
     fn smbus(
         &self,
         read_write: u8,
