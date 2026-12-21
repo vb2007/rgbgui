@@ -44,6 +44,7 @@ drivers! {
     mock,
     gigabyte_fusion2,
     steam_controller,
+    gigabyte_rtx4060ti,
 }
 
 /// True only when `RGBGUI_LIVE_WRITE` names exactly this test (its full path, as
