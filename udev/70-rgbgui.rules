@@ -8,7 +8,8 @@
 #   modprobe i2c-dev
 #   udevadm control --reload
 #   udevadm trigger --subsystem-match=hidraw --subsystem-match=i2c-dev
-# Then re-plug the USB devices or log out and back in if access is still missing.
+# Then reboot: re-plugging refreshes only the USB nodes, and ACLs applied by
+# other rules (e.g. OpenRGB's) stay until the node is recreated.
 # Check with: getfacl /dev/hidrawN /dev/i2c-N   (your user should be listed)
 
 # USB HID devices, hidraw nodes only, by VID:PID.
