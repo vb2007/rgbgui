@@ -64,34 +64,83 @@ pub fn spawn(apply: impl Fn(Update) + Send + Clone + 'static) -> Sender<Command>
 
 /// The worker loop, separate from Slint so tests can drive it.
 pub fn run(devices: Vec<Box<dyn Device>>, commands: Receiver<Command>, send: impl Fn(Update)) {
-    let mut devices: Vec<_> = devices.into_iter().map(|d| (d, Vec::new())).collect();
-    let refresh = |devices: &mut Vec<(Box<dyn Device>, Vec<Control>)>| {
-        Update::Devices(
-            devices
-                .iter_mut()
-                .map(|(d, cache)| state(d.as_mut(), cache, Ok(())))
-                .collect(),
-        )
+    let mut slots: Vec<_> = devices
+        .into_iter()
+        .map(|device| Slot {
+            device,
+            cache: Vec::new(),
+            panicked: None,
+        })
+        .collect();
+    let refresh = |slots: &mut Vec<Slot>| {
+        Update::Devices(slots.iter_mut().map(|s| s.state(Ok(()))).collect())
     };
-    send(refresh(&mut devices));
+    send(refresh(&mut slots));
     while let Ok(first) = commands.recv() {
         for command in coalesce(first, commands.try_iter()) {
             match command {
-                Command::Refresh => send(refresh(&mut devices)),
+                Command::Refresh => send(refresh(&mut slots)),
                 Command::Set {
                     device,
                     control,
                     value,
                 } => {
-                    let Some((d, cache)) = devices.iter_mut().find(|(d, _)| d.id() == device)
-                    else {
+                    let Some(slot) = slots.iter_mut().find(|s| s.device.id() == device) else {
                         eprintln!("worker: no device {device}");
                         continue;
                     };
-                    let written = guarded(|| d.set(&control, &value));
-                    send(Update::Device(state(d.as_mut(), cache, written)));
+                    let written = slot.call(|d| d.set(&control, &value));
+                    send(Update::Device(slot.state(written)));
                 }
             }
+        }
+    }
+}
+
+/// One device and what the worker knows about it.
+struct Slot {
+    device: Box<dyn Device>,
+    /// The last controls read from the device: kept when a read fails.
+    cache: Vec<Control>,
+    /// Set once the driver panicked. Its state may be torn mid-call, so it is never called
+    /// again and the device reports this error until the app restarts.
+    panicked: Option<String>,
+}
+
+impl Slot {
+    fn call<T>(&mut self, call: impl FnOnce(&mut dyn Device) -> io::Result<T>) -> io::Result<T> {
+        if let Some(message) = &self.panicked {
+            return Err(io::Error::other(message.clone()));
+        }
+        let device = self.device.as_mut();
+        catch(|| call(device)).unwrap_or_else(|panic| {
+            let message = format!("driver panicked: {panic}");
+            self.panicked = Some(message.clone());
+            Err(io::Error::other(message))
+        })
+    }
+
+    fn state(&mut self, written: io::Result<()>) -> DeviceState {
+        let read = self.call(|d| d.controls()).map(|c| self.cache = c);
+        let status = match written.and(read) {
+            Ok(()) => Status::Ok,
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                Status::PermissionDenied(e.to_string())
+            }
+            Err(e)
+                if e.kind() == io::ErrorKind::NotFound
+                    || e.raw_os_error() == Some(libc::ENODEV) =>
+            {
+                Status::Disconnected
+            }
+            Err(e) => Status::Error(e.to_string()),
+        };
+        DeviceState {
+            id: self.device.id(),
+            name: self.device.name(),
+            kind: self.device.kind(),
+            status,
+            controls: self.cache.clone(),
         }
     }
 }
@@ -134,42 +183,24 @@ fn coalesce(first: Command, rest: impl Iterator<Item = Command>) -> Vec<Command>
         .collect()
 }
 
-/// Runs one driver call, turning a panic into an error for that device only, so a bug in
-/// one driver doesn't stop I/O for every device.
-pub(crate) fn guarded<T>(call: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
-    catch_unwind(AssertUnwindSafe(call)).unwrap_or_else(|panic| {
-        let message = panic
+#[cfg(panic = "abort")]
+compile_error!("worker::guarded needs panic = \"unwind\"");
+
+/// Runs `call`, returning the panic message instead of unwinding when it panics.
+fn catch<T>(call: impl FnOnce() -> T) -> Result<T, String> {
+    catch_unwind(AssertUnwindSafe(call)).map_err(|panic| {
+        panic
             .downcast_ref::<&str>()
             .map(|s| s.to_string())
             .or_else(|| panic.downcast_ref::<String>().cloned())
-            .unwrap_or_else(|| "unknown cause".into());
-        Err(io::Error::other(format!("driver panicked: {message}")))
+            .unwrap_or_else(|| "unknown cause".into())
     })
 }
 
-fn state(
-    device: &mut dyn Device,
-    cache: &mut Vec<Control>,
-    written: io::Result<()>,
-) -> DeviceState {
-    let read = guarded(|| device.controls()).map(|c| *cache = c);
-    let status = match written.and(read) {
-        Ok(()) => Status::Ok,
-        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
-            Status::PermissionDenied(e.to_string())
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound || e.raw_os_error() == Some(libc::ENODEV) => {
-            Status::Disconnected
-        }
-        Err(e) => Status::Error(e.to_string()),
-    };
-    DeviceState {
-        id: device.id(),
-        name: device.name(),
-        kind: device.kind(),
-        status,
-        controls: cache.clone(),
-    }
+/// Runs one driver call, turning a panic into an error, so a bug in one driver doesn't stop
+/// I/O for every device.
+pub(crate) fn guarded<T>(call: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+    catch(call).unwrap_or_else(|panic| Err(io::Error::other(format!("driver panicked: {panic}"))))
 }
 
 #[cfg(test)]
@@ -273,9 +304,10 @@ mod tests {
         ));
     }
 
-    /// Panics in `set`, or in `controls` once `explode` is set.
+    /// Panics in `set`. Its `controls` keep working and change after the panic, so a test can
+    /// tell whether the worker kept calling it.
     struct Panicky {
-        explode: bool,
+        set_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     }
 
     impl Device for Panicky {
@@ -289,13 +321,15 @@ mod tests {
             DeviceKind::Other
         }
         fn controls(&mut self) -> io::Result<Vec<Control>> {
-            if self.explode {
-                panic!("controls exploded");
+            let mut list = vec![Control::new("c", "Colour", Kind::Color(None))];
+            if self.set_calls.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+                list.push(Control::new("torn", "Torn state", Kind::Toggle(None)));
             }
-            Ok(vec![Control::new("c", "Colour", Kind::Color(None))])
+            Ok(list)
         }
         fn set(&mut self, _: &str, _: &Value) -> io::Result<()> {
-            self.explode = true;
+            self.set_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let leds: Vec<u8> = Vec::new();
             let _ = leds[3]; // the kind of index bug the review found
             Ok(())
@@ -303,36 +337,44 @@ mod tests {
     }
 
     #[test]
-    fn a_panicking_driver_fails_alone() {
+    fn a_panicking_driver_fails_alone_and_stays_failed() {
         let (tx, rx) = mpsc::channel();
         let (utx, urx) = mpsc::channel();
-        let panicky = Command::Set {
+        let panicky = || Command::Set {
             device: "test:panicky".into(),
             control: "c".into(),
             value: Value::Color([1, 2, 3]),
         };
-        tx.send(panicky).unwrap();
+        tx.send(panicky()).unwrap();
         tx.send(set("dpi", Value::Number(3200.0))).unwrap();
         tx.send(Command::Refresh).unwrap();
+        tx.send(panicky()).unwrap();
         drop(tx);
+        let set_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let mut devices = devices::mock::probe().unwrap();
-        devices.push(Box::new(Panicky { explode: false }));
+        devices.push(Box::new(Panicky {
+            set_calls: set_calls.clone(),
+        }));
         run(devices, rx, |u| utx.send(u).unwrap());
         let updates: Vec<_> = urx.try_iter().collect();
+        let panicky_state = |u: &Update| match u {
+            Update::Device(d) => d.clone(),
+            Update::Devices(all) => all.iter().find(|d| d.id == "test:panicky").unwrap().clone(),
+        };
+        let error = |d: &DeviceState| match &d.status {
+            Status::Error(m) => m.clone(),
+            other => panic!("{other:?}"),
+        };
 
-        // set panicked, then controls panicked too: one Error, the last good controls kept
-        let Update::Device(p) = &updates[1] else {
-            panic!("{:?}", updates[1])
-        };
-        let Status::Error(msg) = &p.status else {
-            panic!("{:?}", p.status)
-        };
+        // the panic in set: an Error, and the controls from before the panic
+        let p = panicky_state(&updates[1]);
+        let message = error(&p);
         assert!(
-            msg.starts_with("driver panicked: index out of bounds"),
-            "{msg}"
+            message.starts_with("driver panicked: index out of bounds"),
+            "{message}"
         );
         assert_eq!(p.controls.len(), 1);
-        // the worker lives on: the next device's write and a refresh still work
+        // the worker lives on: the next device's write still works
         let Update::Device(mouse) = &updates[2] else {
             panic!("{:?}", updates[2])
         };
@@ -340,14 +382,21 @@ mod tests {
             (mouse.id.as_str(), &mouse.status),
             ("mock:mouse", &Status::Ok)
         );
+        // latched: a Refresh and a later write report the same error, never call the driver
+        // (its controls would now list "torn"), and keep the pre-panic controls
+        for update in &updates[3..5] {
+            let p = panicky_state(update);
+            assert_eq!(error(&p), message);
+            assert_eq!(p.controls.len(), 1);
+        }
         let Update::Devices(all) = &updates[3] else {
             panic!("{:?}", updates[3])
         };
-        let p = all.iter().find(|d| d.id == "test:panicky").unwrap();
-        assert!(matches!(&p.status, Status::Error(m) if m == "driver panicked: controls exploded"));
         assert!(
             all.iter()
                 .any(|d| d.id == "mock:mouse" && d.status == Status::Ok)
         );
+        assert_eq!(set_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(updates.len(), 5);
     }
 }

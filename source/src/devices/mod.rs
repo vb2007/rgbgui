@@ -50,8 +50,13 @@ fn opted_in(env: Option<&std::ffi::OsStr>, test: &str) -> bool {
 
 /// Creates one driver per connected device. With `RGBGUI_MOCK` set, returns only the mock devices.
 pub fn detect() -> Vec<Box<dyn Device>> {
-    let mock = std::env::var_os("RGBGUI_MOCK").is_some();
-    PROBES
+    detect_from(PROBES, std::env::var_os("RGBGUI_MOCK").is_some())
+}
+
+/// Runs the probes (only "mock" when `mock`, all others otherwise). A probe that fails or
+/// panics is logged and skipped.
+fn detect_from(probes: &[(&str, Probe)], mock: bool) -> Vec<Box<dyn Device>> {
+    probes
         .iter()
         .filter(|(name, _)| (*name == "mock") == mock)
         .flat_map(|(name, probe)| {
@@ -82,5 +87,16 @@ mod tests {
             assert!(!opted_in(env.map(OsStr::new), me), "{env:?}");
         }
         assert!(!opted_in(Some(OsStr::new("")), ""));
+    }
+
+    fn panics() -> io::Result<Vec<Box<dyn Device>>> {
+        panic!("probe exploded")
+    }
+
+    #[test]
+    fn a_panicking_probe_is_skipped() {
+        let probes: &[(&str, Probe)] = &[("broken", panics), ("other", mock::probe)];
+        let found = detect_from(probes, false);
+        assert_eq!(found.len(), mock::probe().unwrap().len());
     }
 }
