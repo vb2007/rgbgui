@@ -42,7 +42,9 @@ export component StripEditor inherits VerticalLayout {
     private property <int> pending: count-edit.text.is-float() ? count-edit.text.to-float().round() : count;
 
     // The count last sent, until the device confirms it: LEDs past it must not be painted
-    // in the meantime, or the write would land after the count and be refused.
+    // in the meantime, or the write would land after the count and be refused. If the device
+    // refuses the count, the reply carries an error and the glue rebuilds this row, which
+    // binds `committed` to the device's count again.
     private property <int> committed: count;
 
     function commit(n: float) {
