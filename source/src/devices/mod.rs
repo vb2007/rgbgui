@@ -18,6 +18,7 @@
 use crate::model::Device;
 use std::io;
 
+pub mod g733;
 pub mod mock;
 
 type Probe = fn() -> io::Result<Vec<Box<dyn Device>>>;
@@ -29,6 +30,7 @@ macro_rules! drivers {
 }
 
 drivers! {
+    g733,
     mock,
 }
 
