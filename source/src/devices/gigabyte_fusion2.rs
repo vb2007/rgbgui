@@ -466,7 +466,9 @@ pub fn encode_effect(zone: Zone, e: &Effect) -> Packet {
     p[14..17].copy_from_slice(&[e.color[2], e.color[1], e.color[0]]);
     let (mut periods, mut params) = timing(e.kind, e.speed);
     match e.kind {
-        EffectKind::Pulse | EffectKind::Flash | EffectKind::DoubleFlash => params[0] = e.colors.min(7),
+        EffectKind::Pulse | EffectKind::Flash | EffectKind::DoubleFlash => {
+            params[0] = e.colors.min(7)
+        }
         EffectKind::ColorCycle => {
             params[0] = if e.colors == 0 { 7 } else { e.colors.min(7) };
             if !e.fade {
@@ -525,10 +527,15 @@ pub const CALIBRATION_FIELD_ORDER_VERIFIED: bool = false;
 
 /// Builds a whole `0x33` from a `0x60` read taken just before, with exactly one word changed.
 /// Every `0x33` carries all five words (0 = OFF), so a malformed word in the read refuses the write.
-pub fn encode_calibration_change(fresh: &Info, word: CalWord, order: ColorOrder) -> Result<Packet, String> {
+pub fn encode_calibration_change(
+    fresh: &Info,
+    word: CalWord,
+    order: ColorOrder,
+) -> Result<Packet, String> {
     let mut c = fresh.calibration;
     for w in [c.d_led1, c.d_led2, c.mainboard, c.spare0, c.spare1] {
-        ColorOrder::from_calibration(w).map_err(|w| format!("controller calibration word {w:#010x} is malformed"))?;
+        ColorOrder::from_calibration(w)
+            .map_err(|w| format!("controller calibration word {w:#010x} is malformed"))?;
     }
     *match word {
         CalWord::DLed1 => &mut c.d_led1,
@@ -611,7 +618,10 @@ use std::time::{Duration, Instant};
 pub fn probe() -> io::Result<Vec<Box<dyn Device>>> {
     Ok(hidraw::find(VENDOR_ID, PRODUCT_ID)
         .into_iter()
-        .filter(|n| n.report_descriptor().is_ok_and(|d| is_fusion2_descriptor(&d)))
+        .filter(|n| {
+            n.report_descriptor()
+                .is_ok_and(|d| is_fusion2_descriptor(&d))
+        })
         .map(|n| Box::new(Fusion2::new(Some(n))) as Box<dyn Device>)
         .collect())
 }
@@ -630,7 +640,12 @@ const SPEEDS: [(Speed, &str); 6] = [
     (Speed::Fastest, "Fastest"),
     (Speed::Ludicrous, "Ludicrous"),
 ];
-const SEEN: [Option<Channel>; 4] = [None, Some(Channel::Red), Some(Channel::Green), Some(Channel::Blue)];
+const SEEN: [Option<Channel>; 4] = [
+    None,
+    Some(Channel::Red),
+    Some(Channel::Green),
+    Some(Channel::Blue),
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode {
@@ -722,7 +737,12 @@ fn read_info(dev: &Hidraw) -> io::Result<Info> {
     let mut buf = [0; PACKET_LEN];
     buf[0] = REPORT_ID;
     dev.get_feature(&mut buf)?;
-    Info::decode(&buf).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("unexpected controller: {e:?}")))
+    Info::decode(&buf).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("unexpected controller: {e:?}"),
+        )
+    })
 }
 
 impl Fusion2 {
@@ -731,7 +751,11 @@ impl Fusion2 {
             node,
             dev: None,
             info: None,
-            zones: std::array::from_fn(|_| ZoneState { mode: Mode::Unchanged, e: Effect::default(), sent: None }),
+            zones: std::array::from_fn(|_| ZoneState {
+                mode: Mode::Unchanged,
+                e: Effect::default(),
+                sent: None,
+            }),
             headers: Default::default(),
             direct: [None; 2],
             saved: Settings::new(),
@@ -742,7 +766,10 @@ impl Fusion2 {
     /// Opens the node and reads the info block once. Only `cc 60` and a get-feature are sent.
     fn open(&mut self) -> io::Result<&Hidraw> {
         if self.dev.is_none() {
-            let node = self.node.as_ref().ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no device node"))?;
+            let node = self
+                .node
+                .as_ref()
+                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no device node"))?;
             let dev = Hidraw::open(node)?;
             let info = read_info(&dev)?;
             // Calibration first: a stored colour order wins over the controller's hint.
@@ -765,13 +792,23 @@ impl Fusion2 {
     }
 
     fn write_order_unchecked(&mut self, h: Header) -> io::Result<()> {
-        let order = self.headers[h as usize].order.ok_or_else(|| io::Error::other("no colour order chosen"))?;
-        let word = if h == Header::DLed1 { CalWord::DLed1 } else { CalWord::DLed2 };
+        let order = self.headers[h as usize]
+            .order
+            .ok_or_else(|| io::Error::other("no colour order chosen"))?;
+        let word = if h == Header::DLed1 {
+            CalWord::DLed1
+        } else {
+            CalWord::DLed2
+        };
         let dev = self.open()?;
         let before = read_info(dev)?;
         let packet = encode_calibration_change(&before, word, order).map_err(io::Error::other)?;
         let mut want = before.calibration;
-        *if h == Header::DLed1 { &mut want.d_led1 } else { &mut want.d_led2 } = order.to_calibration();
+        *if h == Header::DLed1 {
+            &mut want.d_led1
+        } else {
+            &mut want.d_led2
+        } = order.to_calibration();
         if want != before.calibration {
             dev.send_feature(&packet)?;
         }
@@ -779,7 +816,9 @@ impl Fusion2 {
         let ok = after.calibration == want;
         self.info = Some(after);
         if !ok {
-            return Err(io::Error::other("calibration read back differs from what was written"));
+            return Err(io::Error::other(
+                "calibration read back differs from what was written",
+            ));
         }
         Ok(())
     }
@@ -787,7 +826,9 @@ impl Fusion2 {
     fn set_info(&mut self, info: Info) {
         let c = info.calibration;
         for (h, word) in self.headers.iter_mut().zip([c.d_led1, c.d_led2]) {
-            h.order = h.order.or(ColorOrder::from_calibration(word).ok().flatten());
+            h.order = h
+                .order
+                .or(ColorOrder::from_calibration(word).ok().flatten());
         }
         self.info = Some(info);
     }
@@ -800,7 +841,10 @@ impl Fusion2 {
                 s.insert(format!("{key}.leds.count"), h.leds.len().to_string());
             }
             if let Some(o) = h.order {
-                s.insert(format!("{key}.order.value"), format!("{o:?}").to_uppercase());
+                s.insert(
+                    format!("{key}.order.value"),
+                    format!("{o:?}").to_uppercase(),
+                );
             }
         }
         s
@@ -809,11 +853,17 @@ impl Fusion2 {
     /// Ignores missing or malformed entries: calibration is a convenience, never an error.
     fn apply_settings(&mut self, s: &Settings) {
         for (key, h) in ["d_led1", "d_led2"].into_iter().zip(&mut self.headers) {
-            if let Some(n) = s.get(&format!("{key}.leds.count")).and_then(|v| v.parse().ok()) {
+            if let Some(n) = s
+                .get(&format!("{key}.leds.count"))
+                .and_then(|v| v.parse().ok())
+            {
                 h.leds = vec![None; usize::min(n, MAX_ARGB_LEDS)];
             }
             if let Some(v) = s.get(&format!("{key}.order.value")) {
-                h.order = ColorOrder::ALL.into_iter().find(|o| format!("{o:?}").eq_ignore_ascii_case(v)).or(h.order);
+                h.order = ColorOrder::ALL
+                    .into_iter()
+                    .find(|o| format!("{o:?}").eq_ignore_ascii_case(v))
+                    .or(h.order);
             }
         }
     }
@@ -821,9 +871,19 @@ impl Fusion2 {
     fn build_controls(&self) -> Vec<Control> {
         let mut out = Vec::new();
         if let Some(info) = &self.info {
-            out.push(Control::new("firmware", "Firmware", Kind::Readout(info.name.clone())).group("Controller"));
-            let save = if info.supports_persistence() { "Supported, not used yet" } else { "Not supported by this firmware" };
-            out.push(Control::new("saving", "Saving to the board", Kind::Readout(save.into())).group("Controller"));
+            out.push(
+                Control::new("firmware", "Firmware", Kind::Readout(info.name.clone()))
+                    .group("Controller"),
+            );
+            let save = if info.supports_persistence() {
+                "Supported, not used yet"
+            } else {
+                "Not supported by this firmware"
+            };
+            out.push(
+                Control::new("saving", "Saving to the board", Kind::Readout(save.into()))
+                    .group("Controller"),
+            );
         }
         for (zi, zone) in Zone::ALL.into_iter().enumerate() {
             let (key, group, z) = (ZONE_KEYS[zi], zone.name(), &self.zones[zi]);
@@ -831,54 +891,138 @@ impl Fusion2 {
             let options = modes(zone);
             let index = options.iter().position(|m| *m == z.mode);
             let labels = options.iter().map(|m| m.label().to_string()).collect();
-            out.push(Control::new(&id("mode"), "Mode", Kind::Choice { options: labels, index }).group(group));
+            out.push(
+                Control::new(
+                    &id("mode"),
+                    "Mode",
+                    Kind::Choice {
+                        options: labels,
+                        index,
+                    },
+                )
+                .group(group),
+            );
             if let Mode::Effect(k) = z.mode {
                 use EffectKind::*;
                 if matches!(k, Static | Pulse | Flash | DoubleFlash) {
-                    out.push(Control::new(&id("color"), "Colour", Kind::Color(Some(z.e.color))).group(group));
+                    out.push(
+                        Control::new(&id("color"), "Colour", Kind::Color(Some(z.e.color)))
+                            .group(group),
+                    );
                 }
                 if k != Off {
-                    let kind = Kind::Slider { value: z.e.brightness as f32, min: 0.0, max: 100.0, step: 1.0, unit: "%".into() };
+                    let kind = Kind::Slider {
+                        value: z.e.brightness as f32,
+                        min: 0.0,
+                        max: 100.0,
+                        step: 1.0,
+                        unit: "%".into(),
+                    };
                     out.push(Control::new(&id("brightness"), "Brightness", kind).group(group));
                 }
                 if matches!(k, Pulse | Flash | DoubleFlash | ColorCycle | Wave) {
                     let options = SPEEDS.iter().map(|s| s.1.to_string()).collect();
                     let index = SPEEDS.iter().position(|s| s.0 == z.e.speed);
-                    out.push(Control::new(&id("speed"), "Speed", Kind::Choice { options, index }).group(group));
+                    out.push(
+                        Control::new(&id("speed"), "Speed", Kind::Choice { options, index })
+                            .group(group),
+                    );
                 }
-                let slider = |value: u8, min: f32| Kind::Slider { value: value as f32, min, max: 7.0, step: 1.0, unit: String::new() };
+                let slider = |value: u8, min: f32| Kind::Slider {
+                    value: value as f32,
+                    min,
+                    max: 7.0,
+                    step: 1.0,
+                    unit: String::new(),
+                };
                 if matches!(k, Pulse | Flash | DoubleFlash) {
-                    let c = Control::new(&id("colors"), "Palette colours (0 = this colour)", slider(z.e.colors, 0.0));
+                    let c = Control::new(
+                        &id("colors"),
+                        "Palette colours (0 = this colour)",
+                        slider(z.e.colors, 0.0),
+                    );
                     out.push(c.group(group));
                 }
                 if k == ColorCycle {
                     let n = if z.e.colors == 0 { 7 } else { z.e.colors };
-                    out.push(Control::new(&id("colors"), "Palette colours", slider(n, 1.0)).group(group));
-                    out.push(Control::new(&id("fade"), "Fade between colours", Kind::Toggle(Some(z.e.fade))).group(group));
+                    out.push(
+                        Control::new(&id("colors"), "Palette colours", slider(n, 1.0)).group(group),
+                    );
+                    out.push(
+                        Control::new(
+                            &id("fade"),
+                            "Fade between colours",
+                            Kind::Toggle(Some(z.e.fade)),
+                        )
+                        .group(group),
+                    );
                 }
                 if k == Flash {
-                    out.push(Control::new(&id("flashes"), "Flashes", slider(z.e.flashes, 1.0)).group(group));
+                    out.push(
+                        Control::new(&id("flashes"), "Flashes", slider(z.e.flashes, 1.0))
+                            .group(group),
+                    );
                 }
             }
             let Some(h) = header_of(zone) else { continue };
             let hs = &self.headers[h as usize];
-            let strip = Kind::Strip { led_count: hs.leds.len(), max_leds: MAX_ARGB_LEDS, colors: hs.leds.clone() };
+            let strip = Kind::Strip {
+                led_count: hs.leds.len(),
+                max_leds: MAX_ARGB_LEDS,
+                colors: hs.leds.clone(),
+            };
             out.push(Control::new(&id("leds"), "LEDs", strip).group(group));
-            out.push(Control::new(&id("ruler"), "Calibration ruler", Kind::Toggle(Some(hs.ruler))).group(group));
-            let options = ColorOrder::ALL.iter().map(|o| format!("{o:?}").to_uppercase()).collect();
+            out.push(
+                Control::new(
+                    &id("ruler"),
+                    "Calibration ruler",
+                    Kind::Toggle(Some(hs.ruler)),
+                )
+                .group(group),
+            );
+            let options = ColorOrder::ALL
+                .iter()
+                .map(|o| format!("{o:?}").to_uppercase())
+                .collect();
             let index = ColorOrder::ALL.iter().position(|o| Some(*o) == hs.order);
-            out.push(Control::new(&id("order"), "Colour order", Kind::Choice { options, index }).group(group));
-            out.push(Control::new(&id("order_test"), "Test colour order", Kind::Toggle(Some(hs.order_test))).group(group));
+            out.push(
+                Control::new(
+                    &id("order"),
+                    "Colour order",
+                    Kind::Choice { options, index },
+                )
+                .group(group),
+            );
+            out.push(
+                Control::new(
+                    &id("order_test"),
+                    "Test colour order",
+                    Kind::Toggle(Some(hs.order_test)),
+                )
+                .group(group),
+            );
             // The firmware's own effects use the controller's stored order, not ours.
-            let mut write = Control::new(&id("order_write"), "Use this order for hardware effects too", Kind::Action);
+            let mut write = Control::new(
+                &id("order_write"),
+                "Use this order for hardware effects too",
+                Kind::Action,
+            );
             write.enabled = CALIBRATION_FIELD_ORDER_VERIFIED;
             out.push(write.group(group));
             if hs.order_test {
-                for (k, label) in ["LED 1 is sent red; it shows", "LED 2 is sent green; it shows"].into_iter().enumerate() {
+                for (k, label) in [
+                    "LED 1 is sent red; it shows",
+                    "LED 2 is sent green; it shows",
+                ]
+                .into_iter()
+                .enumerate()
+                {
                     let options = ["?", "Red", "Green", "Blue"].map(String::from).to_vec();
                     let index = SEEN.iter().position(|s| *s == hs.seen[k]);
                     let f = if k == 0 { "seen_red" } else { "seen_green" };
-                    out.push(Control::new(&id(f), label, Kind::Choice { options, index }).group(group));
+                    out.push(
+                        Control::new(&id(f), label, Kind::Choice { options, index }).group(group),
+                    );
                 }
             }
         }
@@ -951,7 +1095,13 @@ impl Fusion2 {
             return None;
         }
         // shortcut: a malformed nibble on the other header is rewritten as 32 LEDs; it reads 0 here.
-        let class = |x: Header| if x == h { want } else { info.length_class(x).unwrap_or(LengthClass::Upto32) };
+        let class = |x: Header| {
+            if x == h {
+                want
+            } else {
+                info.length_class(x).unwrap_or(LengthClass::Upto32)
+            }
+        };
         let p = encode_lengths(class(Header::DLed1), class(Header::DLed2), info);
         info.length_nibbles[h as usize] = want as u8;
         Some(p)
@@ -962,7 +1112,11 @@ impl Fusion2 {
         let z = &self.zones[Zone::ALL.iter().position(|x| *x == zone).unwrap()];
         if let Some(h) = header_of(zone) {
             let hi = h as usize;
-            let capacity = self.info.as_ref().and_then(|i| i.length_class(h)).map_or(0, LengthClass::capacity);
+            let capacity = self
+                .info
+                .as_ref()
+                .and_then(|i| i.length_class(h))
+                .map_or(0, LengthClass::capacity);
             let hs = &mut self.headers[hi];
             let direct = hs.ruler || hs.order_test || z.mode == Mode::Direct;
             let send = match self.direct[hi] {
@@ -974,7 +1128,10 @@ impl Fusion2 {
                 // One register covers both headers; an unknown bit for the other one goes to 0.
                 self.direct[hi] = Some(direct);
                 self.direct[1 - hi] = Some(self.direct[1 - hi].unwrap_or(false));
-                out.push(direct_mode(self.direct[0] == Some(true), self.direct[1] == Some(true)));
+                out.push(direct_mode(
+                    self.direct[0] == Some(true),
+                    self.direct[1] == Some(true),
+                ));
                 if direct {
                     // Blank whatever an earlier run or app may have lit, up to the length class.
                     hs.last_frame = None;
@@ -988,7 +1145,10 @@ impl Fusion2 {
                 } else if hs.order_test {
                     (vec![[255, 0, 0], [0, 255, 0]], ColorOrder::Rgb)
                 } else {
-                    (hs.leds.iter().map(|c| c.unwrap_or_default()).collect(), hs.order.unwrap_or(ColorOrder::Grb))
+                    (
+                        hs.leds.iter().map(|c| c.unwrap_or_default()).collect(),
+                        hs.order.unwrap_or(ColorOrder::Grb),
+                    )
                 };
                 let mut shown = frame.clone();
                 while shown.last() == Some(&[0, 0, 0]) {
@@ -1040,12 +1200,19 @@ impl Device for Fusion2 {
         self.open()?;
         if let Some(key) = control.strip_suffix(".order_write") {
             model::apply(&mut self.build_controls(), control, value)?;
-            return self.write_order(if key == "d_led1" { Header::DLed1 } else { Header::DLed2 });
+            return self.write_order(if key == "d_led1" {
+                Header::DLed1
+            } else {
+                Header::DLed2
+            });
         }
         for p in self.plan(control, value)? {
             if (CMD_EFFECT_BASE..CMD_APPLY).contains(&p[1]) {
                 // Flash wear on effect writes is unknown: at most one every 100 ms.
-                if let Some(wait) = self.last_effect.map(|t| EFFECT_INTERVAL.saturating_sub(t.elapsed())) {
+                if let Some(wait) = self
+                    .last_effect
+                    .map(|t| EFFECT_INTERVAL.saturating_sub(t.elapsed()))
+                {
                     std::thread::sleep(wait);
                 }
                 self.last_effect = Some(Instant::now());
@@ -1155,7 +1322,8 @@ mod tests {
             kind: EffectKind::Static,
             color: [0xff, 0x21, 0x00],
             brightness: 90,
-            speed: Speed::Normal, ..Default::default()
+            speed: Speed::Normal,
+            ..Default::default()
         };
         expect(
             &encode_effect(Zone::LedC1, &e),
@@ -1170,7 +1338,8 @@ mod tests {
             kind: EffectKind::Pulse,
             color: [1, 2, 3],
             brightness: 100,
-            speed: Speed::Normal, ..Default::default()
+            speed: Speed::Normal,
+            ..Default::default()
         };
         expect(
             &encode_effect(Zone::DLed1, &e),
@@ -1185,7 +1354,8 @@ mod tests {
             kind: EffectKind::Flash,
             color: [0, 0, 0xff],
             brightness: 100,
-            speed: Speed::Slowest, ..Default::default()
+            speed: Speed::Slowest,
+            ..Default::default()
         };
         expect(
             &encode_effect(Zone::LedC2, &e),
@@ -1209,7 +1379,8 @@ mod tests {
             kind: EffectKind::ColorCycle,
             color: [0, 0, 0],
             brightness: 100,
-            speed: Speed::Ludicrous, ..Default::default()
+            speed: Speed::Ludicrous,
+            ..Default::default()
         };
         expect(
             &encode_effect(Zone::ChipsetAccent, &e),
@@ -1224,41 +1395,80 @@ mod tests {
             kind: EffectKind::Static,
             color: [0, 0, 0],
             brightness: 255,
-            speed: Speed::Normal, ..Default::default()
+            speed: Speed::Normal,
+            ..Default::default()
         };
         assert_eq!(encode_effect(Zone::LedC1, &e)[12], 100);
     }
 
     #[test]
     fn off_is_static_black_and_clear_is_type_0() {
-        let e = Effect { kind: EffectKind::Off, color: [9, 9, 9], brightness: 50, ..Default::default() };
-        expect(&encode_effect(Zone::DLed2, &e), "cc 26 40 00 00 00 00 00 00 00 00 01 00 00 00 00 00");
+        let e = Effect {
+            kind: EffectKind::Off,
+            color: [9, 9, 9],
+            brightness: 50,
+            ..Default::default()
+        };
+        expect(
+            &encode_effect(Zone::DLed2, &e),
+            "cc 26 40 00 00 00 00 00 00 00 00 01 00 00 00 00 00",
+        );
         expect(&clear_slot(Zone::DLed2), "cc 26");
     }
 
     #[test]
     fn flash_typo_is_fixed() {
-        let e = Effect { kind: EffectKind::Flash, speed: Speed::Slower, ..Default::default() };
+        let e = Effect {
+            kind: EffectKind::Flash,
+            speed: Speed::Slower,
+            ..Default::default()
+        };
         assert_eq!(encode_effect(Zone::LedC1, &e)[26..28], [0x98, 0x08]);
-        let e = Effect { kind: EffectKind::DoubleFlash, speed: Speed::Normal, ..Default::default() };
+        let e = Effect {
+            kind: EffectKind::DoubleFlash,
+            speed: Speed::Normal,
+            ..Default::default()
+        };
         assert_eq!(encode_effect(Zone::LedC1, &e)[26..28], [0x98, 0x08]);
     }
 
     #[test]
     fn palette_flash_count_and_cut_are_bounded() {
-        let e = Effect { kind: EffectKind::Pulse, colors: 200, ..Default::default() };
+        let e = Effect {
+            kind: EffectKind::Pulse,
+            colors: 200,
+            ..Default::default()
+        };
         assert_eq!(encode_effect(Zone::LedC1, &e)[30], 7);
-        let e = Effect { kind: EffectKind::Flash, colors: 3, flashes: 0, ..Default::default() };
+        let e = Effect {
+            kind: EffectKind::Flash,
+            colors: 3,
+            flashes: 0,
+            ..Default::default()
+        };
         assert_eq!(encode_effect(Zone::LedC1, &e)[30..33], [3, 1, 1]);
         let e = Effect { flashes: 99, ..e };
         assert_eq!(encode_effect(Zone::LedC1, &e)[32], 7);
         // Double flash keeps its fixed count of 2.
-        let e = Effect { kind: EffectKind::DoubleFlash, flashes: 5, ..e };
+        let e = Effect {
+            kind: EffectKind::DoubleFlash,
+            flashes: 5,
+            ..e
+        };
         assert_eq!(encode_effect(Zone::LedC1, &e)[32], 2);
-        let e = Effect { kind: EffectKind::ColorCycle, colors: 0, fade: false, ..Default::default() };
+        let e = Effect {
+            kind: EffectKind::ColorCycle,
+            colors: 0,
+            fade: false,
+            ..Default::default()
+        };
         let p = encode_effect(Zone::LedC1, &e);
         assert_eq!((p[30], &p[24..26]), (7, &[0, 0][..]));
-        let e = Effect { colors: 3, fade: true, ..e };
+        let e = Effect {
+            colors: 3,
+            fade: true,
+            ..e
+        };
         assert_eq!(encode_effect(Zone::LedC1, &e)[30], 3);
     }
 
@@ -1277,7 +1487,8 @@ mod tests {
             kind: EffectKind::Wave,
             color: [0, 0, 0],
             brightness: 100,
-            speed: Speed::Slowest, ..Default::default()
+            speed: Speed::Slowest,
+            ..Default::default()
         };
         let p = encode_effect(Zone::DLed1, &e);
         assert_eq!(
@@ -1420,7 +1631,14 @@ mod tests {
         assert!(matches!(&mode.kind, Kind::Choice { index: None, options } if options[0] == "Off"));
         assert!(!c.iter().any(|c| c.id == "led_c1.color"));
         let leds = c.iter().find(|c| c.id == "d_led1.leds").unwrap();
-        assert_eq!(leds.kind, Kind::Strip { led_count: 0, max_leds: 1024, colors: vec![] });
+        assert_eq!(
+            leds.kind,
+            Kind::Strip {
+                led_count: 0,
+                max_leds: 1024,
+                colors: vec![]
+            }
+        );
         // Colour order is read back from the controller's calibration (GRB).
         let order = c.iter().find(|c| c.id == "d_led2.order").unwrap();
         assert!(matches!(&order.kind, Kind::Choice { index: Some(2), .. }));
@@ -1429,8 +1647,19 @@ mod tests {
     #[test]
     fn static_on_led_c1_sends_effect_and_apply() {
         let mut d = driver();
-        let p = d.plan("led_c1.mode", &mode_index(Zone::LedC1, Mode::Effect(EffectKind::Static))).unwrap();
-        let e = Effect { kind: EffectKind::Static, color: [255, 255, 255], brightness: 90, speed: Speed::Normal, ..Default::default() };
+        let p = d
+            .plan(
+                "led_c1.mode",
+                &mode_index(Zone::LedC1, Mode::Effect(EffectKind::Static)),
+            )
+            .unwrap();
+        let e = Effect {
+            kind: EffectKind::Static,
+            color: [255, 255, 255],
+            brightness: 90,
+            speed: Speed::Normal,
+            ..Default::default()
+        };
         assert_eq!(p, vec![encode_effect(Zone::LedC1, &e), apply(0x02)]);
         let p = d.plan("led_c1.color", &Value::Color([1, 2, 3])).unwrap();
         assert_eq!(p[0][14..17], [3, 2, 1]);
@@ -1451,9 +1680,16 @@ mod tests {
         let mut d = driver();
         // Ruler on an uncalibrated header: direct mode, then the 32-LED class blanked once.
         let mut want = vec![direct_mode(true, false)];
-        want.extend(encode_frame(Header::DLed1, &[[0, 0, 0]; 32], ColorOrder::Grb));
+        want.extend(encode_frame(
+            Header::DLed1,
+            &[[0, 0, 0]; 32],
+            ColorOrder::Grb,
+        ));
         assert_eq!(d.plan("d_led1.ruler", &Value::Bool(true)).unwrap(), want);
-        assert_eq!(d.plan("d_led1.ruler", &Value::Bool(false)).unwrap(), vec![direct_mode(false, false)]);
+        assert_eq!(
+            d.plan("d_led1.ruler", &Value::Bool(false)).unwrap(),
+            vec![direct_mode(false, false)]
+        );
     }
 
     #[test]
@@ -1461,14 +1697,23 @@ mod tests {
         let mut d = driver();
         d.plan("d_led1.ruler", &Value::Bool(true)).unwrap();
         let p = d.plan("d_led1.leds", &Value::LedCount(12)).unwrap();
-        assert_eq!(p, encode_frame(Header::DLed1, &ruler_frame(12, 0), ColorOrder::Grb));
+        assert_eq!(
+            p,
+            encode_frame(Header::DLed1, &ruler_frame(12, 0), ColorOrder::Grb)
+        );
         let p = d.plan("d_led1.leds", &Value::LedCount(40)).unwrap();
         expect(&p[0], "cc 34 01 00 00");
-        assert_eq!(p[1..], encode_frame(Header::DLed1, &ruler_frame(40, 0), ColorOrder::Grb)[..]);
+        assert_eq!(
+            p[1..],
+            encode_frame(Header::DLed1, &ruler_frame(40, 0), ColorOrder::Grb)[..]
+        );
         // Shrinking resends the old range so LEDs past the new end go dark.
         let p = d.plan("d_led1.leds", &Value::LedCount(5)).unwrap();
         expect(&p[0], "cc 34 00 00 00");
-        assert_eq!(p[1..], encode_frame(Header::DLed1, &ruler_frame(5, 40), ColorOrder::Grb)[..]);
+        assert_eq!(
+            p[1..],
+            encode_frame(Header::DLed1, &ruler_frame(5, 40), ColorOrder::Grb)[..]
+        );
         // The next frame no longer needs to.
         let p = d.plan("d_led1.leds", &Value::LedCount(6)).unwrap();
         assert_eq!(p.len(), 1);
@@ -1479,11 +1724,19 @@ mod tests {
         let mut d = driver();
         d.plan("d_led2.leds", &Value::LedCount(3)).unwrap();
         // Never-written LEDs are unknown, not black.
-        assert!(matches!(&d.build_controls().iter().find(|c| c.id == "d_led2.leds").unwrap().kind,
-            Kind::Strip { colors, .. } if *colors == vec![None; 3]));
-        d.plan("d_led2.mode", &mode_index(Zone::DLed2, Mode::Direct)).unwrap();
-        assert_eq!(d.plan("d_led2.order", &Value::Index(2)).unwrap(), Vec::<Packet>::new()); // GRB again
-        let p = d.plan("d_led2.leds", &Value::LedColor(0, [10, 20, 30])).unwrap();
+        assert!(
+            matches!(&d.build_controls().iter().find(|c| c.id == "d_led2.leds").unwrap().kind,
+            Kind::Strip { colors, .. } if *colors == vec![None; 3])
+        );
+        d.plan("d_led2.mode", &mode_index(Zone::DLed2, Mode::Direct))
+            .unwrap();
+        assert_eq!(
+            d.plan("d_led2.order", &Value::Index(2)).unwrap(),
+            Vec::<Packet>::new()
+        ); // GRB again
+        let p = d
+            .plan("d_led2.leds", &Value::LedColor(0, [10, 20, 30]))
+            .unwrap();
         expect(&p[0], "cc 59 00 00 09 14 0a 1e");
     }
 
@@ -1496,9 +1749,16 @@ mod tests {
         // The rest of the 32-LED class is sent dark too, in case something had lit it.
         expect(&p[1], "cc 58 00 00 39 ff 00 00 00 ff 00");
         assert_eq!(p.len(), 3);
-        assert!(d.build_controls().iter().any(|c| c.id == "d_led1.seen_green"));
+        assert!(
+            d.build_controls()
+                .iter()
+                .any(|c| c.id == "d_led1.seen_green")
+        );
         // A GRB strip shows green for byte 0 and red for byte 1.
-        assert_eq!(d.plan("d_led1.seen_red", &Value::Index(2)).unwrap(), Vec::<Packet>::new());
+        assert_eq!(
+            d.plan("d_led1.seen_red", &Value::Index(2)).unwrap(),
+            Vec::<Packet>::new()
+        );
         let p = d.plan("d_led1.seen_green", &Value::Index(1)).unwrap();
         assert_eq!(d.headers[0].order, Some(ColorOrder::Grb));
         assert!(!d.headers[0].order_test);
@@ -1510,13 +1770,26 @@ mod tests {
     fn unknown_direct_mask_is_cleared_before_an_effect() {
         // OpenRGB or an earlier run may have left a header in per-LED mode.
         let mut d = driver();
-        let p = d.plan("d_led1.mode", &mode_index(Zone::DLed1, Mode::Effect(EffectKind::Static))).unwrap();
+        let p = d
+            .plan(
+                "d_led1.mode",
+                &mode_index(Zone::DLed1, Mode::Effect(EffectKind::Static)),
+            )
+            .unwrap();
         expect(&p[0], "cc 32 00");
         assert_eq!(p.len(), 3);
         // Known now: the next effect change doesn't resend it.
-        assert_eq!(d.plan("d_led1.brightness", &Value::Number(50.0)).unwrap().len(), 2);
+        assert_eq!(
+            d.plan("d_led1.brightness", &Value::Number(50.0))
+                .unwrap()
+                .len(),
+            2
+        );
         // "Unchanged" on an unknown register leaves it alone.
-        assert_eq!(d.plan("d_led2.order", &Value::Index(0)).unwrap(), Vec::<Packet>::new());
+        assert_eq!(
+            d.plan("d_led2.order", &Value::Index(0)).unwrap(),
+            Vec::<Packet>::new()
+        );
     }
 
     #[test]
@@ -1525,9 +1798,13 @@ mod tests {
         d.plan("d_led1.leds", &Value::LedCount(27)).unwrap();
         d.plan("d_led2.order", &Value::Index(0)).unwrap();
         let s = d.settings();
-        let want: Settings = [("d_led1.leds.count", "27"), ("d_led1.order.value", "GRB"), ("d_led2.order.value", "RGB")]
-            .map(|(k, v)| (k.to_string(), v.to_string()))
-            .into();
+        let want: Settings = [
+            ("d_led1.leds.count", "27"),
+            ("d_led1.order.value", "GRB"),
+            ("d_led2.order.value", "RGB"),
+        ]
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .into();
         assert_eq!(s, want);
         let mut fresh = Fusion2::new(None);
         fresh.apply_settings(&s);
@@ -1535,11 +1812,18 @@ mod tests {
         assert_eq!(fresh.headers[0].leds.len(), 27);
         assert_eq!(fresh.headers[1].order, Some(ColorOrder::Rgb));
         // Garbage is ignored and the count is capped.
-        let bad: Settings = [("d_led1.leds.count", "x"), ("d_led2.leds.count", "99999"), ("d_led2.order.value", "XYZ")]
-            .map(|(k, v)| (k.to_string(), v.to_string()))
-            .into();
+        let bad: Settings = [
+            ("d_led1.leds.count", "x"),
+            ("d_led2.leds.count", "99999"),
+            ("d_led2.order.value", "XYZ"),
+        ]
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .into();
         fresh.apply_settings(&bad);
-        assert_eq!((fresh.headers[0].leds.len(), fresh.headers[1].leds.len()), (27, MAX_ARGB_LEDS));
+        assert_eq!(
+            (fresh.headers[0].leds.len(), fresh.headers[1].leds.len()),
+            (27, MAX_ARGB_LEDS)
+        );
         assert_eq!(fresh.headers[1].order, Some(ColorOrder::Rgb));
     }
 
@@ -1560,11 +1844,27 @@ mod tests {
         let mut after = live.clone();
         after[48..52].copy_from_slice(&p[6..10]);
         let c = Info::decode(&after).unwrap().calibration;
-        assert_eq!((c.d_led1, c.d_led2, c.mainboard, c.spare0, c.spare1), (info.calibration.d_led1, 0x0000_0102, info.calibration.mainboard, info.calibration.spare0, 0));
+        assert_eq!(
+            (c.d_led1, c.d_led2, c.mainboard, c.spare0, c.spare1),
+            (
+                info.calibration.d_led1,
+                0x0000_0102,
+                info.calibration.mainboard,
+                info.calibration.spare0,
+                0
+            )
+        );
         // A malformed word anywhere refuses the whole write.
         let mut bad = live.clone();
         bad[60] = 0x05;
-        assert!(encode_calibration_change(&Info::decode(&bad).unwrap(), CalWord::DLed1, ColorOrder::Grb).is_err());
+        assert!(
+            encode_calibration_change(
+                &Info::decode(&bad).unwrap(),
+                CalWord::DLed1,
+                ColorOrder::Grb
+            )
+            .is_err()
+        );
         let p = encode_calibration_change(&info, CalWord::Mainboard, ColorOrder::Rgb).unwrap();
         assert_eq!(p[6..10], live[48..52]);
         assert_eq!(p[10..14], [2, 1, 0, 0]);
@@ -1583,15 +1883,28 @@ mod tests {
         let mut d = driver();
         let mode = mode_index(Zone::LedC2, Mode::Effect(EffectKind::Static));
         assert_eq!(d.plan("led_c2.mode", &mode).unwrap().len(), 2);
-        assert_eq!(d.plan("led_c2.color", &Value::Color([255, 255, 255])).unwrap(), Vec::<Packet>::new());
-        assert_eq!(d.plan("led_c2.color", &Value::Color([255, 0, 0])).unwrap()[1], apply(0x10));
+        assert_eq!(
+            d.plan("led_c2.color", &Value::Color([255, 255, 255]))
+                .unwrap(),
+            Vec::<Packet>::new()
+        );
+        assert_eq!(
+            d.plan("led_c2.color", &Value::Color([255, 0, 0])).unwrap()[1],
+            apply(0x10)
+        );
     }
 
     #[test]
     fn leaving_per_led_restores_the_effect_slot() {
         let mut d = driver();
-        d.plan("d_led1.mode", &mode_index(Zone::DLed1, Mode::Direct)).unwrap();
-        let p = d.plan("d_led1.mode", &mode_index(Zone::DLed1, Mode::Effect(EffectKind::Wave))).unwrap();
+        d.plan("d_led1.mode", &mode_index(Zone::DLed1, Mode::Direct))
+            .unwrap();
+        let p = d
+            .plan(
+                "d_led1.mode",
+                &mode_index(Zone::DLed1, Mode::Effect(EffectKind::Wave)),
+            )
+            .unwrap();
         assert_eq!(p[0], direct_mode(false, false));
         assert_eq!((p[1][1], p[1][11]), (0x25, 6));
         assert_eq!(p[2], apply(0x20));
@@ -1635,10 +1948,17 @@ mod tests {
     #[test]
     #[ignore]
     fn fusion2_session() {
-        let node = hidraw::find(VENDOR_ID, PRODUCT_ID).into_iter().next().expect("no 048d:5702");
+        let node = hidraw::find(VENDOR_ID, PRODUCT_ID)
+            .into_iter()
+            .next()
+            .expect("no 048d:5702");
         let mut d = Fusion2::new(Some(node));
         d.open().unwrap();
-        for step in std::env::var("FUSION2_SET").unwrap_or_default().split(';').filter(|s| !s.is_empty()) {
+        for step in std::env::var("FUSION2_SET")
+            .unwrap_or_default()
+            .split(';')
+            .filter(|s| !s.is_empty())
+        {
             let (id, v) = step.split_once('=').unwrap();
             let send = |d: &Fusion2, packets: &[Packet]| {
                 for p in packets {
@@ -1649,7 +1969,10 @@ mod tests {
                 // `<slot>:on` lights an unmapped slot (0, 3, 7) white; `<slot>:off` clears any slot (type 0).
                 let (slot, on) = v.split_once(':').unwrap();
                 let slot: u8 = slot.parse().unwrap();
-                assert!(slot < 8 && (on == "off" || [0, 3, 7].contains(&slot)), "raw_slot {v} not allowed");
+                assert!(
+                    slot < 8 && (on == "off" || [0, 3, 7].contains(&slot)),
+                    "raw_slot {v} not allowed"
+                );
                 let mut p = packet(CMD_EFFECT_BASE + slot);
                 if on == "on" {
                     put_u32(&mut p, 2, 1 << slot);
@@ -1664,8 +1987,17 @@ mod tests {
                 let mut it = v.split(':');
                 let (key, rgb, b) = (it.next().unwrap(), it.next().unwrap(), it.next().unwrap());
                 let zone = Zone::ALL[ZONE_KEYS.iter().position(|k| *k == key).unwrap()];
-                let Value::Color(color) = parse_value(&format!("c:{rgb}")) else { unreachable!() };
-                let mut p = encode_effect(zone, &Effect { color, brightness: 100, ..Default::default() });
+                let Value::Color(color) = parse_value(&format!("c:{rgb}")) else {
+                    unreachable!()
+                };
+                let mut p = encode_effect(
+                    zone,
+                    &Effect {
+                        color,
+                        brightness: 100,
+                        ..Default::default()
+                    },
+                );
                 p[12] = b.parse().unwrap();
                 send(&d, &[p, apply(zone.mask())]);
             } else if id == "cal_dled2" {
@@ -1673,10 +2005,15 @@ mod tests {
                 let dump = |d: &Fusion2| {
                     let i = read_info(d.dev.as_ref().unwrap()).unwrap();
                     let c = i.calibration;
-                    println!("0x60 cal: spare0 {:08x} dled1 {:08x} dled2 {:08x} main {:08x} spare1 {:08x}", c.spare0, c.d_led1, c.d_led2, c.mainboard, c.spare1);
+                    println!(
+                        "0x60 cal: spare0 {:08x} dled1 {:08x} dled2 {:08x} main {:08x} spare1 {:08x}",
+                        c.spare0, c.d_led1, c.d_led2, c.mainboard, c.spare1
+                    );
                 };
                 dump(&d);
-                d.headers[1].order = ColorOrder::ALL.into_iter().find(|o| format!("{o:?}").eq_ignore_ascii_case(v));
+                d.headers[1].order = ColorOrder::ALL
+                    .into_iter()
+                    .find(|o| format!("{o:?}").eq_ignore_ascii_case(v));
                 d.write_order_unchecked(Header::DLed2).unwrap();
                 dump(&d);
             } else {
