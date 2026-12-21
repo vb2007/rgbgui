@@ -72,19 +72,25 @@ export component ControlRow inherits VerticalLayout {
             }
 
             // A Rectangle, so the "—" for an unknown choice can sit over the empty ComboBox.
+            // It also carries the accessibility: std ComboBox binds its accessible-value to
+            // current-value, which is "" for an unknown choice and can't be overridden.
             Rectangle {
                 min-width: 200px;
                 min-height: combo.min-height;
                 preferred-height: combo.preferred-height;
+                accessible-role: combobox;
+                accessible-id: root.aid;
+                accessible-label: control.label;
+                accessible-value: combo.current-index < 0 ? "unknown" : combo.current-value;
+                accessible-enabled: root.enabled;
+                accessible-action-set-value(v) => {
+                    Backend.set-text(device, control.id, -1, v);
+                }
 
                 combo := ComboBox {
                     width: parent.width;
                     height: parent.height;
-                    accessible-id: root.aid;
-                    accessible-value: self.current-index < 0 ? "unknown" : control.options[self.current-index];
-                    accessible-action-set-value(v) => {
-                        Backend.set-text(device, control.id, -1, v);
-                    }
+                    accessible-role: none;
                     enabled: root.enabled;
                     model: control.options;
                     current-index: control.index;
