@@ -3,21 +3,13 @@
 
 use std::error::Error;
 
+mod glue;
+
 slint::include_modules!();
 
 fn main() -> Result<(), Box<dyn Error>> {
     let ui = AppWindow::new()?;
-
-    // shortcut: logs detected devices until the UI (#5) renders them.
-    let _commands = rgbgui::worker::spawn(|update| {
-        if let rgbgui::worker::Update::Devices(list) = update {
-            for d in list {
-                eprintln!("{} ({}): {:?}", d.name, d.id, d.status);
-            }
-        }
-    });
-
+    glue::connect(&ui);
     ui.run()?;
-
     Ok(())
 }

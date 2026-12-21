@@ -1,0 +1,612 @@
+//! Connects the Slint UI to the I/O worker: converts the device model into the UI's
+//! structs and turns UI callbacks into worker commands.
+
+use crate::{
+    AppWindow, Backend, Binding, Control, ControlKind, Device, DeviceKind, DeviceState, Key,
+};
+use rgbgui::model::{self, Kind, Rgb, Value};
+use rgbgui::worker::{self, Command, Status, Update};
+use slint::{Color, ComponentHandle, Model, ModelRc, SharedString, Timer, TimerMode, VecModel};
+use std::rc::Rc;
+use std::time::Duration;
+
+pub fn connect(ui: &AppWindow) {
+    let backend = ui.global::<Backend>();
+    // Replace the placeholder devices from model.slint; the worker fills this in.
+    let devices = Rc::new(VecModel::<Device>::default());
+    backend.set_devices(devices.clone().into());
+
+    let weak = ui.as_weak();
+    let tx = worker::spawn(move |update| {
+        let Some(ui) = weak.upgrade() else { return };
+        let model = ui.global::<Backend>().get_devices();
+        let Some(devices) = model.as_any().downcast_ref::<VecModel<Device>>() else {
+            return;
+        };
+        match update {
+            Update::Devices(list) => sync_devices(devices, list.into_iter().map(device).collect()),
+            Update::Device(state) => {
+                let new = device(state);
+                if let Some(i) = devices.iter().position(|d| d.id == new.id) {
+                    sync_device(devices, i, new);
+                }
+            }
+        }
+    });
+
+    // Read-only values (battery and so on) aren't pushed by the worker.
+    let timer = Timer::default();
+    let refresh = tx.clone();
+    timer.start(TimerMode::Repeated, Duration::from_secs(30), move || {
+        let _ = refresh.send(Command::Refresh);
+    });
+    std::mem::forget(timer); // lives as long as the app
+
+    let send = move |device: SharedString, control: SharedString, value: Value| {
+        let _ = tx.send(Command::Set {
+            device: device.into(),
+            control: control.into(),
+            value,
+        });
+    };
+    let s = send.clone();
+    backend.on_set_color(move |d, c, v| s(d, c, Value::Color(rgb(v))));
+    let s = send.clone();
+    backend.on_set_value(move |d, c, v| s(d, c, Value::Number(v)));
+    let s = send.clone();
+    backend.on_set_toggle(move |d, c, v| s(d, c, Value::Bool(v)));
+    let s = send.clone();
+    backend.on_set_choice(move |d, c, i| s(d, c, Value::Index(index(i))));
+    let s = send.clone();
+    backend.on_trigger(move |d, c| s(d, c, Value::Trigger));
+    let s = send.clone();
+    backend.on_set_led_color(move |d, c, i, v| s(d, c, Value::LedColor(index(i), rgb(v))));
+    let s = send.clone();
+    backend.on_set_led_count(move |d, c, n| s(d, c, Value::LedCount(index(n))));
+    let s = send.clone();
+    backend.on_set_binding(move |d, c, b, a| s(d, c, Value::Binding(index(b), index(a))));
+    backend.on_color_hex(|c| hex(c).into());
+
+    // The callbacks below act on what the UI currently shows, so they look the control up.
+    let found = {
+        let weak = ui.as_weak();
+        move |d: &str, c: &str| {
+            weak.upgrade()
+                .and_then(|ui| find(&ui.global::<Backend>().get_devices(), d, c))
+        }
+    };
+    let (s, f) = (send.clone(), found.clone());
+    backend.on_fill_leds(move |d, c, v| {
+        for led in f(&d, &c).map(|c| leds(&c)).unwrap_or_default() {
+            s(d.clone(), c.clone(), Value::LedColor(led, rgb(v)));
+        }
+    });
+    let (s, f) = (send.clone(), found.clone());
+    backend.on_set_selected_keys(move |d, c, v| {
+        let keys = f(&d, &c)
+            .map(|c| c.keys.iter().collect())
+            .unwrap_or(Vec::<Key>::new());
+        for k in keys.iter().filter(|k| k.selected) {
+            s(d.clone(), c.clone(), Value::KeyValue(index(k.led), v));
+        }
+    });
+    let f = found.clone();
+    backend.on_select_all_keys(move |d, c, on| {
+        if let Some(c) = f(&d, &c) {
+            for i in 0..c.keys.row_count() {
+                let mut k = c.keys.row_data(i).unwrap();
+                k.selected = on;
+                c.keys.set_row_data(i, k);
+            }
+        }
+    });
+    backend.on_set_text(move |d, c, i, text| {
+        if let Some(value) = found(&d, &c).and_then(|c| from_text(&c, index(i), &text)) {
+            send(d, c, value);
+        }
+    });
+}
+
+fn find(devices: &ModelRc<Device>, device: &str, control: &str) -> Option<Control> {
+    devices
+        .iter()
+        .find(|d| d.id == device)
+        .and_then(|d| d.controls.iter().find(|c| c.id == control))
+}
+
+/// The LED indices of a per-key or strip control.
+fn leds(c: &Control) -> Vec<usize> {
+    match c.kind {
+        ControlKind::PerKey | ControlKind::PerKeyValue => {
+            c.keys.iter().map(|k| index(k.led)).collect()
+        }
+        _ => (0..index(c.value as i32)).collect(),
+    }
+}
+
+/// A value from text, as accessibility (and e2e) set-value sends it: "#rrggbb" for colours,
+/// an option or action name for choices, a number for per-key values. `i` is the LED or button index.
+fn from_text(c: &Control, i: usize, text: &str) -> Option<Value> {
+    let option = |names: &ModelRc<SharedString>| names.iter().position(|n| n == text.trim());
+    Some(match c.kind {
+        ControlKind::Color => Value::Color(parse_hex(text)?),
+        ControlKind::Choice => Value::Index(option(&c.options)?),
+        ControlKind::PerKey | ControlKind::Strip => Value::LedColor(i, parse_hex(text)?),
+        ControlKind::PerKeyValue if c.options.row_count() > 0 => {
+            Value::KeyValue(i, option(&c.options)? as f32)
+        }
+        ControlKind::PerKeyValue => Value::KeyValue(i, text.trim().parse().ok()?),
+        ControlKind::ButtonMap => Value::Binding(i, option(&c.options)?),
+        _ => return None,
+    })
+}
+
+/// Accessible text for a colour; transparent is how the UI marks a colour the device can't report.
+fn hex(c: Color) -> String {
+    if c.alpha() == 0 {
+        return "unknown".into();
+    }
+    format!("#{:02x}{:02x}{:02x}", c.red(), c.green(), c.blue())
+}
+
+fn parse_hex(text: &str) -> Option<Rgb> {
+    let hex = text.trim().strip_prefix('#')?;
+    if hex.len() != 6 {
+        return None;
+    }
+    let n = u32::from_str_radix(hex, 16).ok()?;
+    Some([(n >> 16) as u8, (n >> 8) as u8, n as u8])
+}
+
+// Slint hands over ints; a negative one would be a UI bug, so it maps to an index no control accepts.
+fn index(i: i32) -> usize {
+    usize::try_from(i).unwrap_or(usize::MAX)
+}
+
+fn rgb(c: Color) -> Rgb {
+    [c.red(), c.green(), c.blue()]
+}
+
+fn color([r, g, b]: Rgb) -> Color {
+    Color::from_rgb_u8(r, g, b)
+}
+
+/// An unknown colour becomes transparent, which the UI shows as "—".
+fn maybe(c: Option<Rgb>) -> Color {
+    c.map(color).unwrap_or_default()
+}
+
+fn model<T: Clone + 'static>(items: impl IntoIterator<Item = T>) -> ModelRc<T> {
+    ModelRc::new(VecModel::from_iter(items))
+}
+
+/// Updates rows in place when the same devices come back, so open popups, scroll positions
+/// and widget state survive a refresh; replaces the list only when devices come or go.
+fn sync_devices(devices: &VecModel<Device>, new: Vec<Device>) {
+    let same =
+        devices.row_count() == new.len() && devices.iter().zip(&new).all(|(a, b)| a.id == b.id);
+    if !same {
+        devices.set_vec(new);
+        return;
+    }
+    for (i, d) in new.into_iter().enumerate() {
+        sync_device(devices, i, d);
+    }
+}
+
+fn sync_device(devices: &VecModel<Device>, row: usize, mut new: Device) {
+    let Some(old) = devices.row_data(row) else {
+        return;
+    };
+    // After a failed write, rebuild the rows so widgets drop the value the device refused.
+    if new.state != DeviceState::Ok {
+        devices.set_row_data(row, new);
+        return;
+    }
+    if let Some(controls) = old.controls.as_any().downcast_ref::<VecModel<Control>>() {
+        let fresh: Vec<Control> = new.controls.iter().collect();
+        let same = controls.row_count() == fresh.len()
+            && controls
+                .iter()
+                .zip(&fresh)
+                .all(|(a, b)| a.id == b.id && a.kind == b.kind);
+        if same {
+            for (i, mut c) in fresh.into_iter().enumerate() {
+                let old = controls.row_data(i).unwrap();
+                keep_selection(&old.keys, &c.keys);
+                // A ComboBox given a new model resets an unknown (-1) selection to the first
+                // option, so keep the old options model while its contents are the same.
+                if old.options.iter().eq(c.options.iter()) {
+                    c.options = old.options;
+                }
+                controls.set_row_data(i, c);
+            }
+            new.controls = old.controls.clone();
+        }
+    }
+    if new.controls != old.controls
+        || new.name != old.name
+        || new.state != old.state
+        || new.message != old.message
+    {
+        devices.set_row_data(row, new);
+    }
+}
+
+/// Key selection lives only in the UI, so it moves from the old keys to the new ones.
+fn keep_selection(old: &ModelRc<Key>, new: &ModelRc<Key>) {
+    if old.row_count() != new.row_count() {
+        return;
+    }
+    for (i, k) in old.iter().enumerate() {
+        if k.selected {
+            let mut n = new.row_data(i).unwrap();
+            n.selected = true;
+            new.set_row_data(i, n);
+        }
+    }
+}
+
+fn device(d: worker::DeviceState) -> Device {
+    let (state, message) = match d.status {
+        Status::Ok => (DeviceState::Ok, String::new()),
+        Status::Error(m) => (DeviceState::Error, m),
+        Status::PermissionDenied(m) => (DeviceState::Permission, m),
+        Status::Disconnected => (DeviceState::Disconnected, String::new()),
+    };
+    Device {
+        detail: d.id.clone().into(),
+        id: d.id.into(),
+        name: d.name.into(),
+        kind: match d.kind {
+            model::DeviceKind::Keyboard => DeviceKind::Keyboard,
+            model::DeviceKind::Mouse => DeviceKind::Mouse,
+            model::DeviceKind::Headset => DeviceKind::Headset,
+            model::DeviceKind::Motherboard => DeviceKind::Motherboard,
+            model::DeviceKind::Gpu => DeviceKind::Gpu,
+            model::DeviceKind::Ram => DeviceKind::Ram,
+            model::DeviceKind::Other => DeviceKind::Other,
+        },
+        state,
+        message: message.into(),
+        controls: model(d.controls.into_iter().map(control)),
+    }
+}
+
+fn control(c: model::Control) -> Control {
+    let mut out = Control {
+        id: c.id.into(),
+        label: c.label.into(),
+        group: c.group.unwrap_or_default().into(),
+        disabled: !c.enabled,
+        ..Default::default()
+    };
+    match c.kind {
+        Kind::Color(v) => {
+            out.kind = ControlKind::Color;
+            out.color = maybe(v);
+        }
+        Kind::Choice { options, index } => {
+            out.kind = ControlKind::Choice;
+            out.options = model(options.into_iter().map(SharedString::from));
+            out.index = index.map_or(-1, |i| i as i32);
+        }
+        Kind::Slider {
+            value,
+            min,
+            max,
+            step,
+            unit,
+        } => {
+            out.kind = ControlKind::Slider;
+            out.unknown = value.is_nan();
+            out.value = if value.is_nan() { min } else { value };
+            (out.min, out.max, out.step) = (min, max, step);
+            out.unit = unit.into();
+        }
+        Kind::Toggle(on) => {
+            out.kind = ControlKind::Toggle;
+            out.on = on.unwrap_or(false);
+            out.unknown = on.is_none();
+        }
+        Kind::Action => out.kind = ControlKind::Action,
+        Kind::Readout(text) => {
+            out.kind = ControlKind::Readout;
+            out.text = text.into();
+        }
+        Kind::PerKey { keys, colors } => {
+            out.kind = ControlKind::PerKey;
+            (out.cols, out.rows) = extent(&keys);
+            out.keys = model(keys.into_iter().map(|k| Key {
+                color: maybe(colors.get(k.led_index).copied().flatten()),
+                ..key(k)
+            }));
+        }
+        Kind::PerKeyValue {
+            keys,
+            values,
+            min,
+            max,
+            step,
+            unit,
+            options,
+        } => {
+            out.kind = ControlKind::PerKeyValue;
+            (out.cols, out.rows) = extent(&keys);
+            (out.min, out.max, out.step) = (min, max, step);
+            out.unit = unit.into();
+            out.options = model(options.into_iter().map(SharedString::from));
+            out.keys = model(keys.into_iter().map(|k| {
+                // NaN (or no entry) means the device can't report this key's value.
+                let value = values.get(k.led_index).copied().unwrap_or(f32::NAN);
+                Key {
+                    value: if value.is_nan() { 0.0 } else { value },
+                    known: !value.is_nan(),
+                    ..key(k)
+                }
+            }));
+        }
+        Kind::Strip {
+            led_count,
+            max_leds,
+            colors,
+        } => {
+            out.kind = ControlKind::Strip;
+            out.value = led_count as f32;
+            out.max = max_leds as f32;
+            out.colors = model(colors.into_iter().map(maybe));
+        }
+        Kind::ButtonMap { buttons, actions } => {
+            out.kind = ControlKind::ButtonMap;
+            out.bindings = model(buttons.into_iter().map(|(button, action)| Binding {
+                button: button.into(),
+                action: action as i32,
+            }));
+            out.options = model(actions.into_iter().map(SharedString::from));
+        }
+    }
+    out
+}
+
+fn key(k: model::Key) -> Key {
+    Key {
+        label: k.label.into(),
+        led: k.led_index as i32,
+        x: k.x,
+        y: k.y,
+        w: k.w,
+        h: k.h,
+        ..Default::default()
+    }
+}
+
+/// Layout width and height in key units, which the keyboard widget sizes itself by.
+fn extent(keys: &[model::Key]) -> (f32, f32) {
+    keys.iter().fold((0.0, 0.0), |(w, h), k| {
+        (f32::max(w, k.x + k.w), f32::max(h, k.y + k.h))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn colours_round_trip() {
+        assert_eq!(rgb(color([1, 128, 255])), [1, 128, 255]);
+    }
+
+    #[test]
+    fn per_key_takes_colour_by_led_index() {
+        let key = |label: &str, led| model::Key {
+            label: label.into(),
+            x: 0.0,
+            y: 0.0,
+            w: 1.0,
+            h: 1.0,
+            led_index: led,
+        };
+        let c = control(model::Control::new(
+            "k",
+            "Keys",
+            Kind::PerKey {
+                keys: vec![key("A", 1), key("B", 0)],
+                colors: vec![Some([255, 0, 0]), Some([0, 255, 0])],
+            },
+        ));
+        let keys: Vec<Key> = c.keys.iter().collect();
+        assert_eq!((keys[0].led, rgb(keys[0].color)), (1, [0, 255, 0]));
+        assert_eq!((keys[1].led, rgb(keys[1].color)), (0, [255, 0, 0]));
+    }
+
+    #[test]
+    fn sync_keeps_the_controls_model_when_the_same_controls_return() {
+        let dev = |v: f32| Device {
+            id: "mock:a".into(),
+            controls: model([control(model::Control::new(
+                "s",
+                "S",
+                Kind::Slider {
+                    value: v,
+                    min: 0.0,
+                    max: 10.0,
+                    step: 1.0,
+                    unit: String::new(),
+                },
+            ))]),
+            ..Default::default()
+        };
+        let devices = VecModel::from(vec![dev(1.0)]);
+        let before = devices.row_data(0).unwrap().controls;
+        sync_devices(&devices, vec![dev(5.0)]);
+        let after = devices.row_data(0).unwrap().controls;
+        assert!(before == after, "controls model was replaced");
+        assert_eq!(after.row_data(0).unwrap().value, 5.0);
+    }
+
+    #[test]
+    fn a_failed_write_replaces_the_controls_model() {
+        let dev = |state| Device {
+            id: "mock:a".into(),
+            state,
+            controls: model([control(model::Control::new(
+                "t",
+                "T",
+                Kind::Toggle(Some(false)),
+            ))]),
+            ..Default::default()
+        };
+        let devices = VecModel::from(vec![dev(DeviceState::Ok)]);
+        let before = devices.row_data(0).unwrap().controls;
+        sync_devices(&devices, vec![dev(DeviceState::Error)]);
+        assert!(before != devices.row_data(0).unwrap().controls);
+    }
+
+    #[test]
+    fn fill_covers_every_led_of_a_strip() {
+        let strip = control(model::Control::new(
+            "s",
+            "S",
+            Kind::Strip {
+                led_count: 3,
+                max_leds: 8,
+                colors: vec![None; 3],
+            },
+        ));
+        let devices = model([Device {
+            id: "d".into(),
+            controls: model([strip]),
+            ..Default::default()
+        }]);
+        assert_eq!(leds(&find(&devices, "d", "s").unwrap()), vec![0, 1, 2]);
+    }
+
+    fn mk(label: &str, led: usize) -> model::Key {
+        model::Key {
+            label: label.into(),
+            x: 0.0,
+            y: 0.0,
+            w: 1.0,
+            h: 1.0,
+            led_index: led,
+        }
+    }
+
+    #[test]
+    fn per_key_value_marks_unknown_values() {
+        let kind = Kind::PerKeyValue {
+            keys: vec![mk("A", 0), mk("B", 1)],
+            values: vec![2.0, f32::NAN],
+            min: 0.1,
+            max: 4.0,
+            step: 0.1,
+            unit: "mm".into(),
+            options: vec![],
+        };
+        let keys: Vec<Key> = control(model::Control::new("a", "A", kind))
+            .keys
+            .iter()
+            .collect();
+        assert!(keys[0].known && keys[0].value == 2.0);
+        assert!(!keys[1].known);
+    }
+
+    #[test]
+    fn text_values_follow_the_control_kind() {
+        let colour = control(model::Control::new("c", "C", Kind::Color(Some([0; 3]))));
+        assert_eq!(
+            from_text(&colour, 0, "#0a0B0c"),
+            Some(Value::Color([10, 11, 12]))
+        );
+        assert_eq!(from_text(&colour, 0, "red"), None);
+        let choice = control(model::Control::new(
+            "m",
+            "M",
+            Kind::Choice {
+                options: vec!["Static".into(), "Wave".into()],
+                index: Some(0),
+            },
+        ));
+        assert_eq!(from_text(&choice, 0, "Wave"), Some(Value::Index(1)));
+        assert_eq!(from_text(&choice, 0, "Nope"), None);
+        let modes = control(model::Control::new(
+            "k",
+            "K",
+            Kind::PerKeyValue {
+                keys: vec![mk("A", 3)],
+                values: vec![f32::NAN; 4],
+                min: 0.0,
+                max: 0.0,
+                step: 0.0,
+                unit: String::new(),
+                options: vec!["Normal".into(), "Rapid trigger".into()],
+            },
+        ));
+        assert_eq!(
+            from_text(&modes, 3, "Rapid trigger"),
+            Some(Value::KeyValue(3, 1.0))
+        );
+    }
+
+    #[test]
+    fn selection_survives_an_update() {
+        let keys = |selected| {
+            model([Key {
+                led: 0,
+                selected,
+                ..Default::default()
+            }])
+        };
+        let (old, new) = (keys(true), keys(false));
+        keep_selection(&old, &new);
+        assert!(new.row_data(0).unwrap().selected);
+    }
+
+    #[test]
+    fn unknown_values_map_to_the_ui_markers() {
+        let c = |kind| control(model::Control::new("x", "X", kind));
+        assert_eq!(c(Kind::Color(None)).color, Color::default());
+        assert_eq!(hex(c(Kind::Color(None)).color), "unknown");
+        let choice = Kind::Choice {
+            options: vec!["A".into()],
+            index: None,
+        };
+        assert_eq!(c(choice).index, -1);
+        let toggle = c(Kind::Toggle(None));
+        assert!(toggle.unknown && !toggle.on);
+        let slider = Kind::Slider {
+            value: f32::NAN,
+            min: 1.0,
+            max: 5.0,
+            step: 1.0,
+            unit: String::new(),
+        };
+        let slider = c(slider);
+        assert!(slider.unknown && slider.value == 1.0);
+    }
+
+    #[test]
+    fn unchanged_options_keep_their_model() {
+        let choice = |i| Kind::Choice {
+            options: vec!["A".into(), "B".into()],
+            index: i,
+        };
+        let dev = |i| Device {
+            id: "d".into(),
+            controls: model([control(model::Control::new("m", "M", choice(i)))]),
+            ..Default::default()
+        };
+        let devices = VecModel::from(vec![dev(None)]);
+        let before = devices
+            .row_data(0)
+            .unwrap()
+            .controls
+            .row_data(0)
+            .unwrap()
+            .options;
+        sync_devices(&devices, vec![dev(Some(1))]);
+        let after = devices.row_data(0).unwrap().controls.row_data(0).unwrap();
+        assert!(before == after.options, "options model was replaced");
+        assert_eq!(after.index, 1);
+    }
+}
