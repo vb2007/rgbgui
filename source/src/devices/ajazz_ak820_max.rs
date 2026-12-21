@@ -168,6 +168,60 @@ pub fn encode_macro(slot: u8, blob: &[u8]) -> Option<Vec<Report>> {
     )
 }
 
+/// One key's Hall-effect settings as raw wire values (write-only on firmware 1.13).
+/// Actuation and release: tenths of a mm − 1 (0..=39). Rapid-trigger steps: tenths (2..=25).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HallKey {
+    /// Low 7 bits: 0 normal, 2 DKS, 3 mod-tap, 4/5 toggle; bit 7 rapid trigger.
+    pub mode: u8,
+    pub actuation: u8,
+    pub release: u8,
+    pub rt_press: u8,
+    pub rt_release: u8,
+    /// Mod-tap hold time in 10 ms units.
+    pub mod_tap: u8,
+    /// Bottom dead zone, tenths of a mm − 1; never 0.
+    pub dead_zone: u8,
+}
+
+/// The firmware defaults for a key with no saved settings (the vendor app's fill values).
+pub const HALL_DEFAULT: HallKey = HallKey {
+    mode: 0,
+    actuation: 18,
+    release: 28,
+    rt_press: 2,
+    rt_release: 2,
+    mod_tap: 20,
+    dead_zone: 36,
+};
+
+/// `1A layer 01 mode actuation 00 slot CK release rt rt …`, dead zone at byte 25.
+pub fn encode_hall_key(layer: u8, slot: u8, k: &HallKey) -> Option<Report> {
+    let ok = layer <= 7
+        && slot <= 127
+        && k.actuation <= 39
+        && k.release <= 39
+        && (2..=25).contains(&k.rt_press)
+        && (2..=25).contains(&k.rt_release)
+        && (1..=39).contains(&k.dead_zone);
+    if !ok {
+        return None;
+    }
+    let mut r = packet(op::SET_HALL_KEY, &[layer, 1, k.mode, k.actuation, 0, slot]);
+    r[8] = k.release;
+    r[9] = k.rt_press;
+    r[10] = k.rt_release;
+    r[16] = k.mod_tap;
+    r[25] = k.dead_zone;
+    Some(r)
+}
+
+/// `1D preset 00 00`: 0 comfort, 1 sensitive, 2 gaming, 3 custom; keyboardDisable and
+/// gamepadEnable always off.
+pub fn encode_hall_preset(preset: u8) -> Option<Report> {
+    (preset <= 3).then(|| packet(op::SET_HALL_PRESET, &[preset, 0, 0]))
+}
+
 pub const USERPIC_BYTES: usize = 128 * 3;
 const USERPIC_PAGE: usize = 56;
 
@@ -1413,6 +1467,66 @@ mod tests {
     }
 
     #[test]
+    fn hall_records_match_the_reviewed_bytes() {
+        let f10 = HallKey {
+            actuation: 14,
+            release: 14,
+            rt_press: 3,
+            rt_release: 3,
+            ..HALL_DEFAULT
+        };
+        let want = hex("1a000100 0e003c9a 0e030300 00000000 14000000 00000000 0024"
+            .replace(' ', "")
+            .as_str());
+        assert_eq!(&encode_hall_key(0, 60, &f10).unwrap()[..], &want[..]);
+        let want = hex("1a000100 12003c96 1c020200 00000000 14000000 00000000 0024"
+            .replace(' ', "")
+            .as_str());
+        assert_eq!(
+            &encode_hall_key(0, 60, &HALL_DEFAULT).unwrap()[..],
+            &want[..]
+        );
+        assert_eq!(
+            &encode_hall_preset(0).unwrap()[..8],
+            &hex("1d000000000000e2")[..8]
+        );
+        assert!(encode_hall_preset(4).is_none());
+        assert!(
+            encode_hall_key(
+                0,
+                60,
+                &HallKey {
+                    dead_zone: 0,
+                    ..HALL_DEFAULT
+                }
+            )
+            .is_none()
+        );
+        assert!(
+            encode_hall_key(
+                0,
+                60,
+                &HallKey {
+                    actuation: 40,
+                    ..HALL_DEFAULT
+                }
+            )
+            .is_none()
+        );
+        assert!(
+            encode_hall_key(
+                0,
+                60,
+                &HallKey {
+                    rt_press: 1,
+                    ..HALL_DEFAULT
+                }
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
     fn uploads_are_paced() {
         let mut l = link(&[PASS[0]]);
         let pages = encode_userpic(&[[0; 3]; 128]);
@@ -1708,6 +1822,55 @@ mod tests {
             "slot 49 not empty after the clear"
         );
         assert!(ok, "written macro read back as {written:02x?}");
+        assert!(read_state(&mut link).is_ok(), "endpoint healthy afterwards");
+    }
+
+    /// Live Hall test: F10 to 1.5 mm, back to the defaults, preset back to comfort, the preset
+    /// read after each step. Only while nobody types (it changes how keys actuate), and only
+    /// with `RGBGUI_AK820_LIVE_WRITE=1`.
+    #[test]
+    #[ignore = "writes to the keyboard"]
+    fn ak820_live_hall_key() {
+        if std::env::var("RGBGUI_AK820_LIVE_WRITE").as_deref() != Ok("1") {
+            eprintln!("skipped: set RGBGUI_AK820_LIVE_WRITE=1 to write to the keyboard");
+            return;
+        }
+        let nodes: Vec<_> = hidraw::find(VID, PID)
+            .into_iter()
+            .filter(|n| {
+                n.report_descriptor()
+                    .is_ok_and(|d| is_vendor_node(n.interface, &d))
+            })
+            .collect();
+        assert_eq!(nodes.len(), 1, "exactly one vendor interface");
+        let mut link = Link::new(
+            Hidraw::open(&nodes[0]).unwrap(),
+            SystemClock(Instant::now()),
+        );
+        identify(&mut link).unwrap();
+        let preset = |link: &mut Link<Hidraw, SystemClock>| {
+            get(link, op::GET_HALL_PRESET).expect("0x9D failed: stop")[1]
+        };
+        assert_eq!(preset(&mut link), 0, "not in comfort: not writing");
+        let f10 = HallKey {
+            actuation: 14,
+            release: 14,
+            rt_press: 3,
+            rt_release: 3,
+            ..HALL_DEFAULT
+        };
+        let steps = [
+            encode_hall_key(0, 60, &f10).unwrap(),
+            encode_hall_key(0, 60, &HALL_DEFAULT).unwrap(),
+            encode_hall_preset(0).unwrap(),
+        ];
+        for report in &steps {
+            eprintln!("SET {:02x?}", &report[..26]);
+            link.write(report)
+                .expect("SET failed: stop, the endpoint may have stalled");
+            eprintln!("    preset {}", preset(&mut link));
+        }
+        assert_eq!(preset(&mut link), 0, "preset not back to comfort");
         assert!(read_state(&mut link).is_ok(), "endpoint healthy afterwards");
     }
 }
