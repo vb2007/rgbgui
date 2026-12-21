@@ -852,6 +852,13 @@ mod tests {
             parse_eq_info(&reply(&[0x0A, 0x0C, 0x01, 0x00, 0x00])),
             (10, -12, 12)
         );
+        // a range byte past i8::MAX clamps instead of overflowing on negation
+        for range in [0x80, 0xFF] {
+            assert_eq!(
+                parse_eq_info(&reply(&[0x0A, range, 0x01, 0x00, 0x00])),
+                (10, -127, 127)
+            );
+        }
         let f0 = reply(&[
             0x00, 0x00, 0x20, 0x00, 0x40, 0x00, 0x7D, 0x00, 0xFA, 0x01, 0xF4, 0x03, 0xE8, 0x07,
             0xD0,
@@ -920,6 +927,10 @@ mod driver_tests {
         set_effect_error: Option<u8>,
         /// getFrequencies echoes offset 0 whatever was asked.
         bad_eq_echo: bool,
+        /// 8070 getInfo extended capabilities (the real headset: 0x0003).
+        ext_caps: u16,
+        /// Every write to the node fails with an I/O error, like an unplugged dongle.
+        io_error: bool,
         /// Every request received: (feature index, function, params).
         log: Vec<(u8, u8, Vec<u8>)>,
     }
@@ -950,7 +961,7 @@ mod driver_tests {
                     0x00, b'U', b'2', b' ', 0x00, 0x06, 0x00, 0x00, 0x01, 0x0A, 0xFE,
                 ],
                 (0x8070, 0) if self.info_fails => return Err(0x05),
-                (0x8070, 0) => vec![0x02, 0x00, 0x01, 0x00, 0x03],
+                (0x8070, 0) => [&[0x02, 0x00, 0x01][..], &self.ext_caps.to_be_bytes()].concat(),
                 (0x8070, 1) => vec![p[0], 0x00, 2 - p[0], 0x04],
                 (0x8070, 2) => {
                     let id = Effect::id_of_index(p[1]).unwrap().to_be_bytes();
@@ -1006,6 +1017,9 @@ mod driver_tests {
 
     impl Write for Link {
         fn write(&mut self, r: &[u8]) -> io::Result<usize> {
+            if self.sim.lock().unwrap().io_error {
+                return Err(io::Error::from_raw_os_error(libc::ENODEV));
+            }
             assert_eq!(
                 (r[0], r[1], r.len()),
                 (0x11, 0xFF, 20),
@@ -1063,6 +1077,7 @@ mod driver_tests {
         Sim {
             effects: [3, 3],
             auto_off: 30,
+            ext_caps: 0x0003,
             ..Sim::default()
         }
     }
@@ -1225,6 +1240,42 @@ mod driver_tests {
             panic!()
         };
         assert_eq!(*value, 3.0);
+    }
+
+    #[test]
+    fn a_dropped_node_forgets_lighting_parameters() {
+        let (mut d, sim) = g733(baseline());
+        d.controls().unwrap();
+        d.set("primary.effect", &Value::Index(1)).unwrap();
+        sim.lock().unwrap().io_error = true;
+        let e = d.controls().unwrap_err();
+        assert_eq!(e.raw_os_error(), Some(libc::ENODEV));
+        sim.lock().unwrap().io_error = false;
+        // reopened: the colour the app wrote may no longer be what the headset shows
+        let c = d.controls().unwrap();
+        assert_eq!(find(&c, "primary.color"), &Kind::Color(None));
+    }
+
+    #[test]
+    fn no_zone_effect_reads_without_ext_caps_bit_0() {
+        let (mut d, sim) = g733(Sim {
+            ext_caps: 0x0002,
+            ..baseline()
+        });
+        let c = d.controls().unwrap();
+        let Kind::Choice { index, .. } = find(&c, "primary.effect") else {
+            panic!()
+        };
+        assert_eq!(*index, None);
+        assert!(d.set("primary.period", &Value::Number(2.0)).is_err());
+        d.set("primary.effect", &Value::Index(3)).unwrap();
+        d.set("primary.period", &Value::Number(2.0)).unwrap();
+        let s = sim.lock().unwrap();
+        assert!(
+            !s.log.iter().any(|(f, func, _)| *f == 4 && *func == 0xE),
+            "no fnE sent"
+        );
+        assert_eq!(s.writes().len(), 2);
     }
 
     #[test]
