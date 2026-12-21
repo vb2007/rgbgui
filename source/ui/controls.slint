@@ -13,6 +13,11 @@ export component ControlRow inherits VerticalLayout {
     in property <Control> control;
     private property <bool> wide: control.kind == ControlKind.per-key || control.kind == ControlKind.strip || control.kind == ControlKind.button-map;
     private property <bool> enabled: !control.disabled;
+    // Same snapping as model.rs, so a snapped value never falls below min.
+    pure function snap(v: float) -> float {
+        control.step > 0 ? control.min + round((v - control.min) / control.step) * control.step : v
+    }
+
     spacing: 8px;
 
     if wide && control.label != control.group: Text {
@@ -69,14 +74,14 @@ export component ControlRow inherits VerticalLayout {
                 value: control.value;
                 // Snap to the step; send on release so a drag is one device write.
                 released(v) => {
-                    self.value = control.step > 0 ? round(v / control.step) * control.step : v;
+                    self.value = root.snap(v);
                     Backend.set-value(device, control.id, self.value);
                 }
             }
 
             Text {
                 width: 80px;
-                text: (control.step > 0 ? round(slider.value / control.step) * control.step : round(slider.value)) + (control.unit == "" ? "" : " " + control.unit);
+                text: root.snap(slider.value) + (control.unit == "" ? "" : " " + control.unit);
                 vertical-alignment: center;
                 color: Theme.muted;
             }
