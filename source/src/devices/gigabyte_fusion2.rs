@@ -813,16 +813,22 @@ impl Fusion2 {
                 .as_ref()
                 .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no device node"))?;
             let dev = Hidraw::open(node)?;
-            self.attach(Box::new(dev))?;
+            let id = self.id();
+            self.attach(Box::new(dev), || config::load(&id))?;
         }
         Ok(self.dev.as_deref().unwrap())
     }
 
     /// Reads `0x60` from a freshly opened node and keeps it.
-    fn attach(&mut self, dev: Box<dyn FeatureIo>) -> io::Result<()> {
+    /// `saved` loads the calibration store; it runs on the first open only.
+    fn attach(
+        &mut self,
+        dev: Box<dyn FeatureIo>,
+        saved: impl FnOnce() -> Settings,
+    ) -> io::Result<()> {
         let info = read_info(&*dev)?;
         if !self.calibration_loaded {
-            self.load_calibration(config::load(&self.id()));
+            self.load_calibration(saved());
         }
         self.set_info(info);
         self.dev = Some(dev);
@@ -1207,8 +1213,15 @@ impl Fusion2 {
             {
                 // Same steps as entering per-LED mode on that header itself.
                 let n = self.headers[other as usize].leds.len();
-                if n > 0 {
-                    out.extend(self.length_packet(other, n));
+                if n > 0
+                    && let Some(lengths) = self.length_packet(other, n)
+                {
+                    // Before the 0x32 that re-asserted its bit, as on its own entry.
+                    let at = out
+                        .iter()
+                        .position(|p| p[1] == CMD_DIRECT_MASK)
+                        .unwrap_or(0);
+                    out.insert(at, lengths);
                 }
                 let capacity = self
                     .info
@@ -2152,14 +2165,25 @@ mod tests {
 
     /// Stands in for the hidraw node: replies with the live 0x60 block, optionally short,
     /// and can fail every send like an unplugged device.
+    /// Always replies with the live `0x60` block, so a `0x33` never shows in the read-back.
     struct FakeIo {
         reply_len: usize,
-        fail_send: bool,
+        /// Fails every send of this command, like an unplug mid-way.
+        fail_cmd: Option<u8>,
+    }
+
+    impl FakeIo {
+        fn ok() -> Box<Self> {
+            Box::new(Self {
+                reply_len: 64,
+                fail_cmd: None,
+            })
+        }
     }
 
     impl FeatureIo for FakeIo {
-        fn send_feature(&self, _report: &[u8]) -> io::Result<()> {
-            if self.fail_send {
+        fn send_feature(&self, report: &[u8]) -> io::Result<()> {
+            if self.fail_cmd == Some(report[1]) {
                 Err(io::Error::new(io::ErrorKind::NotFound, "unplugged"))
             } else {
                 Ok(())
@@ -2178,29 +2202,17 @@ mod tests {
         assert!(
             read_info(&FakeIo {
                 reply_len: 40,
-                fail_send: false
+                ..*FakeIo::ok()
             })
             .is_err()
         );
-        assert!(
-            read_info(&FakeIo {
-                reply_len: 64,
-                fail_send: false
-            })
-            .is_ok()
-        );
+        assert!(read_info(&*FakeIo::ok()).is_ok());
     }
 
     #[test]
     fn failed_send_forgets_state_but_keeps_painted_colours() {
         let mut d = driver();
         d.calibration_loaded = true;
-        d.dev = Some(Box::new(FakeIo {
-            reply_len: 64,
-            fail_send: false,
-        }));
-        // Setup through plan(), never a succeeding set(): that would call config::save and
-        // write the user's real calibration file (until #46 isolates the store in tests).
         d.plan("d_led2.leds", &Value::LedCount(2)).unwrap();
         d.plan("d_led2.mode", &mode_index(Zone::DLed2, Mode::Direct))
             .unwrap();
@@ -2208,8 +2220,8 @@ mod tests {
             .unwrap();
         assert_eq!(d.direct, [Some(false), Some(true)]);
         d.dev = Some(Box::new(FakeIo {
-            reply_len: 64,
-            fail_send: true,
+            fail_cmd: Some(0x59),
+            ..*FakeIo::ok()
         }));
         assert!(
             d.set("d_led2.leds", &Value::LedColor(1, [1, 2, 3]))
@@ -2221,13 +2233,46 @@ mod tests {
         );
         assert_eq!(d.direct, [None; 2]);
         assert!(d.headers[1].last_frame.is_none());
-        // Re-opening applies saved calibration only once, so the painting survives.
-        d.attach(Box::new(FakeIo {
-            reply_len: 64,
-            fail_send: false,
-        }))
-        .unwrap();
+        // Re-opening must not re-apply the saved calibration (here a different count), or the
+        // painting would be reset to unknown LEDs.
+        let saved: Settings = [("d_led2.leds.count".to_string(), "5".to_string())].into();
+        d.attach(FakeIo::ok(), || saved).unwrap();
         assert_eq!(d.headers[1].leds, vec![Some([10, 20, 30]), Some([1, 2, 3])]);
+    }
+
+    #[test]
+    fn failed_order_writes_forget_state_and_drop_the_node() {
+        for (case, io) in [
+            ("read-back mismatch", FakeIo::ok()),
+            (
+                "failing 0x33",
+                Box::new(FakeIo {
+                    fail_cmd: Some(0x33),
+                    ..*FakeIo::ok()
+                }),
+            ),
+            (
+                "short 0x60",
+                Box::new(FakeIo {
+                    reply_len: 40,
+                    ..*FakeIo::ok()
+                }),
+            ),
+        ] {
+            let mut d = driver();
+            d.calibration_loaded = true;
+            d.plan("d_led2.mode", &mode_index(Zone::DLed2, Mode::Direct))
+                .unwrap();
+            d.plan("d_led2.order", &Value::Index(0)).unwrap(); // RGB, differs from the stored GRB
+            assert_eq!(d.direct, [Some(false), Some(true)]);
+            d.dev = Some(io);
+            assert!(
+                d.set("d_led2.order_write", &Value::Trigger).is_err(),
+                "{case}"
+            );
+            assert!(d.dev.is_none(), "{case}: node dropped");
+            assert_eq!(d.direct, [None; 2], "{case}: state forgotten");
+        }
     }
 
     #[test]
@@ -2277,7 +2322,11 @@ mod tests {
             .iter()
             .position(|p| p[1] == 0x58)
             .expect("D_LED1 frame sent");
-        assert!(lengths < frame);
+        let mask = p.iter().position(|p| p[1] == 0x32).expect("cc 32 sent");
+        assert!(
+            lengths < mask && mask < frame,
+            "cc 34, then cc 32, then the frame"
+        );
         expect(&p[lengths], "cc 34 02 00 00");
     }
 
