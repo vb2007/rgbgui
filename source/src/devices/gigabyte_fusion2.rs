@@ -1626,7 +1626,7 @@ mod tests {
 
     /// Visual session with the user: writes to the board, one step per run.
     /// `FUSION2_SET='led_c1.mode=i:2;led_c1.color=c:ff0000' cargo test --lib fusion2_session -- --ignored --nocapture`
-    /// `raw_slot=s:on|off` lights or clears the unmapped slots 0, 3 and 7 only.
+    /// Raw steps: `raw_slot=<s>:on|off`, `raw_white=<zone key>:<0..255>`, `cal_dled2=<ORDER>`.
     #[test]
     #[ignore]
     fn fusion2_session() {
@@ -1635,10 +1635,16 @@ mod tests {
         d.open().unwrap();
         for step in std::env::var("FUSION2_SET").unwrap_or_default().split(';').filter(|s| !s.is_empty()) {
             let (id, v) = step.split_once('=').unwrap();
+            let send = |d: &Fusion2, packets: &[Packet]| {
+                for p in packets {
+                    d.dev.as_ref().unwrap().send_feature(p).unwrap();
+                }
+            };
             if id == "raw_slot" {
+                // `<slot>:on` lights an unmapped slot (0, 3, 7) white; `<slot>:off` clears any slot (type 0).
                 let (slot, on) = v.split_once(':').unwrap();
                 let slot: u8 = slot.parse().unwrap();
-                assert!([0, 3, 7].contains(&slot), "raw_slot is only for the unmapped slots");
+                assert!(slot < 8 && (on == "off" || [0, 3, 7].contains(&slot)), "raw_slot {v} not allowed");
                 let mut p = packet(CMD_EFFECT_BASE + slot);
                 if on == "on" {
                     put_u32(&mut p, 2, 1 << slot);
@@ -1646,9 +1652,25 @@ mod tests {
                     p[12] = MAX_BRIGHTNESS;
                     p[14..17].copy_from_slice(&[255, 255, 255]);
                 }
-                for p in [p, apply(1 << slot)] {
-                    d.dev.as_ref().unwrap().send_feature(&p).unwrap();
-                }
+                send(&d, &[p, apply(1 << slot)]);
+            } else if id == "raw_white" {
+                // `<zone key>:<brightness byte>`: static white past the 100 clamp, for the brightness-scale check.
+                let (key, b) = v.split_once(':').unwrap();
+                let zone = Zone::ALL[ZONE_KEYS.iter().position(|k| *k == key).unwrap()];
+                let mut p = encode_effect(zone, &Effect { brightness: 100, ..Default::default() });
+                p[12] = b.parse().unwrap();
+                send(&d, &[p, apply(zone.mask())]);
+            } else if id == "cal_dled2" {
+                // `0x33` field-order check: change only D_LED2's word, then compare `0x60` bytes 40..64.
+                let dump = |d: &Fusion2| {
+                    let i = read_info(d.dev.as_ref().unwrap()).unwrap();
+                    let c = i.calibration;
+                    println!("0x60 cal: spare0 {:08x} dled1 {:08x} dled2 {:08x} main {:08x} spare1 {:08x}", c.spare0, c.d_led1, c.d_led2, c.mainboard, c.spare1);
+                };
+                dump(&d);
+                d.headers[1].order = ColorOrder::ALL.into_iter().find(|o| format!("{o:?}").eq_ignore_ascii_case(v));
+                d.write_order_unchecked(Header::DLed2).unwrap();
+                dump(&d);
             } else {
                 d.set(id, &parse_value(v)).unwrap();
             }
