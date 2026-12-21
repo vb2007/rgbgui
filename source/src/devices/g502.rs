@@ -2477,12 +2477,20 @@ mod tests {
         if visual {
             let red = zone_effect_params(&Led::Fixed([0xFF, 0, 0]).encode(), 1, &[0, 1, 3, 0x0A])
                 .unwrap();
-            println!(">>> LOGO NOW: should be FIXED RED for 6 s");
+            println!("\n==========================================================");
+            println!("  G502 LOGO CHECK: watch the G logo on the back of the mouse");
+            println!("  Two steps, one question each: WHAT COLOUR is the logo?");
+            println!("==========================================================");
+            for n in (1..=10).rev() {
+                println!("  starting in {n} s ...");
+                wait(1);
+            }
+            println!("\n>>> STEP 1 (6 s): is the logo SOLID RED?");
             steps.push(s.call(F_COLOR_LED_EFFECTS, 3, &red));
             wait(6);
             breathing[1] = 3;
             println!(
-                ">>> LOGO NOW: breathing GREEN = index, colour CYCLE = ID, still RED = ignored (10 s)"
+                "\n>>> STEP 2 (10 s): what colour now? GREEN (pulsing is fine) / RED / CHANGING COLOURS"
             );
             steps.push(s.call(F_COLOR_LED_EFFECTS, 3, &breathing));
             wait(10);
@@ -2491,7 +2499,7 @@ mod tests {
         // default DPI level, so set the current one again.
         let reload = s.call(F_ONBOARD_PROFILES, 3, &[0, 1]);
         let level_restore = s.call(F_ONBOARD_PROFILES, 0xC, &[level]);
-        println!(">>> LOGO NOW: back to the profile's colour cycle");
+        println!("\n>>> DONE: the logo goes back to its usual changing colours.");
         println!("steps {steps:?}; reload {reload:?}; level {level_restore:?}");
         reload.unwrap();
         level_restore.unwrap();
