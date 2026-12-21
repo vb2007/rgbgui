@@ -494,11 +494,12 @@ impl HyperxDram {
                 max_leds: 5,
                 colors: vec![None; 5],
             };
-            // shortcut: labelled by SPD address; name the physical slot once the eye test maps blocks to slots.
+            // Block = SPD index, checked by eye on this board: SPD 0x51 (slot 2, near the CPU) lit
+            // block 0x41, SPD 0x53 (slot 4) lit 0xA1.
             state.push(
                 Control::new(
                     &format!("slot{b}"),
-                    &format!("DIMM at SPD {:#04x}", 0x50 + b),
+                    &format!("DIMM slot {} (SPD {:#04x})", b + 1, 0x50 + b),
                     kind,
                 )
                 .group("Per-LED"),
