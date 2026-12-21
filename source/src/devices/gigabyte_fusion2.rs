@@ -531,6 +531,7 @@ pub fn ruler_frame(n: usize, len: usize) -> Vec<Rgb> {
 // Device driver
 // ---------------------------------------------------------------------------------------
 
+use crate::config::{self, Settings};
 use crate::model::{self, Control, Device, DeviceKind, Kind, Value};
 use crate::transport::hidraw::{self, Hidraw};
 use std::io;
@@ -636,6 +637,8 @@ pub struct Fusion2 {
     headers: [HeaderState; 2],
     /// The `0x32` bits as last sent; `None` until then, since the register can't be read back.
     direct: [Option<bool>; 2],
+    /// User calibration as last saved to the config store (#22).
+    saved: Settings,
 }
 
 impl Fusion2 {
@@ -652,6 +655,7 @@ impl Fusion2 {
             }),
             headers: Default::default(),
             direct: [None; 2],
+            saved: Settings::new(),
         }
     }
 
@@ -666,6 +670,9 @@ impl Fusion2 {
             let info = Info::decode(&buf).map_err(|e| {
                 io::Error::new(io::ErrorKind::InvalidData, format!("unexpected controller: {e:?}"))
             })?;
+            // Calibration first: a stored colour order wins over the controller's hint.
+            self.saved = config::load(&self.id());
+            self.apply_settings(&self.saved.clone());
             self.set_info(info);
             self.dev = Some(dev);
         }
@@ -678,6 +685,32 @@ impl Fusion2 {
             h.order = h.order.or(ColorOrder::from_calibration(word).ok().flatten());
         }
         self.info = Some(info);
+    }
+
+    /// LED count and colour order per header: the calibration this controller can't keep.
+    fn settings(&self) -> Settings {
+        let mut s = Settings::new();
+        for (key, h) in ["d_led1", "d_led2"].into_iter().zip(&self.headers) {
+            if !h.leds.is_empty() {
+                s.insert(format!("{key}.leds.count"), h.leds.len().to_string());
+            }
+            if let Some(o) = h.order {
+                s.insert(format!("{key}.order.value"), format!("{o:?}").to_uppercase());
+            }
+        }
+        s
+    }
+
+    /// Ignores missing or malformed entries: calibration is a convenience, never an error.
+    fn apply_settings(&mut self, s: &Settings) {
+        for (key, h) in ["d_led1", "d_led2"].into_iter().zip(&mut self.headers) {
+            if let Some(n) = s.get(&format!("{key}.leds.count")).and_then(|v| v.parse().ok()) {
+                h.leds = vec![[0, 0, 0]; usize::min(n, MAX_ARGB_LEDS)];
+            }
+            if let Some(v) = s.get(&format!("{key}.order.value")) {
+                h.order = ColorOrder::ALL.into_iter().find(|o| format!("{o:?}").eq_ignore_ascii_case(v)).or(h.order);
+            }
+        }
     }
 
     fn build_controls(&self) -> Vec<Control> {
@@ -875,6 +908,11 @@ impl Device for Fusion2 {
         self.open()?;
         for p in self.plan(control, value)? {
             self.dev.as_ref().unwrap().send_feature(&p)?;
+        }
+        let now = self.settings();
+        if now != self.saved {
+            config::save(&self.id(), &now)?;
+            self.saved = now;
         }
         Ok(())
     }
@@ -1299,6 +1337,30 @@ mod tests {
         assert_eq!(d.plan("d_led1.brightness", &Value::Number(50.0)).unwrap().len(), 2);
         // "Unchanged" on an unknown register leaves it alone.
         assert_eq!(d.plan("d_led2.order", &Value::Index(0)).unwrap(), Vec::<Packet>::new());
+    }
+
+    #[test]
+    fn calibration_round_trips_through_settings() {
+        let mut d = driver();
+        d.plan("d_led1.leds", &Value::LedCount(27)).unwrap();
+        d.plan("d_led2.order", &Value::Index(0)).unwrap();
+        let s = d.settings();
+        let want: Settings = [("d_led1.leds.count", "27"), ("d_led1.order.value", "GRB"), ("d_led2.order.value", "RGB")]
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .into();
+        assert_eq!(s, want);
+        let mut fresh = Fusion2::new(PathBuf::from("/nonexistent"));
+        fresh.apply_settings(&s);
+        fresh.set_info(Info::decode(&hex(LIVE_INFO)).unwrap()); // controller hint must not override
+        assert_eq!(fresh.headers[0].leds.len(), 27);
+        assert_eq!(fresh.headers[1].order, Some(ColorOrder::Rgb));
+        // Garbage is ignored and the count is capped.
+        let bad: Settings = [("d_led1.leds.count", "x"), ("d_led2.leds.count", "99999"), ("d_led2.order.value", "XYZ")]
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .into();
+        fresh.apply_settings(&bad);
+        assert_eq!((fresh.headers[0].leds.len(), fresh.headers[1].leds.len()), (27, MAX_ARGB_LEDS));
+        assert_eq!(fresh.headers[1].order, Some(ColorOrder::Rgb));
     }
 
     #[test]
