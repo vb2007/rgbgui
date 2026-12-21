@@ -955,7 +955,7 @@ impl<T: Read + Write> Session<T> {
         Ok(out)
     }
 
-    /// The only function that writes flash. Writes one sector and reads it back.
+    /// Writes the directory or a user profile (sealed) and reads it back.
     fn write_sector(&mut self, sector: u16, data: &[u8; SECTOR_SIZE]) -> io::Result<()> {
         // Guard: the directory and the user profiles only, never ROM (0x01xx) or macro sectors.
         if sector > self.profiles {
@@ -964,6 +964,59 @@ impl<T: Read + Write> Session<T> {
         if !crc_ok(data) {
             return Err(refuse("sector CRC is wrong"));
         }
+        self.write_raw(sector, data)
+    }
+
+    /// Macro sectors: after the user profiles, before the sector count; never ROM.
+    fn is_macro_sector(&self, sector: u16) -> bool {
+        sector > self.profiles && sector < self.sectors
+    }
+
+    /// Writes one macro sector, sealed, over `original` (the bytes read from the mouse just
+    /// before). Backs up first, refuses if the sector changed on the mouse or in host mode,
+    /// and writes `original` back byte for byte if the write fails; `original` may be an
+    /// erased sector (all FF, no valid CRC), which only this restore may write.
+    /// Not called by the UI yet: the macro-sector format is unverified on the mouse (#24).
+    pub fn write_macro_sector(
+        &mut self,
+        sector: u16,
+        data: &[u8; SECTOR_SIZE],
+        original: &[u8; SECTOR_SIZE],
+    ) -> io::Result<()> {
+        if !self.is_macro_sector(sector) {
+            return Err(refuse(format!(
+                "sector {sector:#06X} is not a macro sector"
+            )));
+        }
+        if !crc_ok(data) {
+            return Err(refuse("macro sectors are written sealed (CRC)"));
+        }
+        self.check_writable()?;
+        self.backup()?;
+        self.check_writable()?;
+        if self.read_sector(sector)? != *original {
+            return Err(refuse(format!(
+                "macro sector {sector} changed on the mouse"
+            )));
+        }
+        let Err(e) = self.write_raw(sector, data) else {
+            return Ok(());
+        };
+        let restore = match self.write_raw(sector, original) {
+            Ok(()) => "the old contents were written back".to_string(),
+            Err(r) => format!(
+                "writing the old contents back failed too ({r}); a backup is in {}",
+                self.backup_root.display()
+            ),
+        };
+        Err(io::Error::other(format!(
+            "writing macro sector {sector} failed: {e}; {restore}"
+        )))
+    }
+
+    /// The only function that sends flash writes: memoryAddrWrite, 16 memoryWrite frames,
+    /// memoryWriteEnd, then a read-back. Callers do the guarding.
+    fn write_raw(&mut self, sector: u16, data: &[u8; SECTOR_SIZE]) -> io::Result<()> {
         let [sh, sl] = sector.to_be_bytes();
         let [nh, nl] = (SECTOR_SIZE as u16).to_be_bytes();
         self.call(F_ONBOARD_PROFILES, 6, &[sh, sl, 0, 0, nh, nl])?;
@@ -1030,6 +1083,18 @@ impl<T: Read + Write> Session<T> {
     fn validate(&self, p: &Profile) -> io::Result<()> {
         if p.binding(0) != Binding::Mouse(0x01) {
             return Err(refuse("left click must stay bound to left click"));
+        }
+        for i in 0..16 {
+            for b in [p.binding(i), p.gshift_binding(i)] {
+                if let Binding::Macro { sector, .. } = b
+                    && !self.is_macro_sector(sector as u16)
+                {
+                    return Err(refuse(format!(
+                        "button {} points at sector {sector}, outside the macro sectors",
+                        i + 1
+                    )));
+                }
+            }
         }
         let (min, max, step) = self.dpi_range;
         for i in 0..DPI_LEVELS {
@@ -3517,6 +3582,112 @@ mod tests {
         let mut lp = [0xFFu8; SECTOR_SIZE];
         lp[..5].copy_from_slice(&[0x60, 0x00, 0x06, 0x00, 0x00]); // jumps to itself
         assert_eq!(decode_macro(|_| Some(lp), 6, 0), Err(MacroError::TooLong));
+    }
+
+    fn sealed_macro(ops: &[MacroOp]) -> [u8; SECTOR_SIZE] {
+        let mut d = [0xFFu8; SECTOR_SIZE];
+        let m = encode_macro(ops);
+        d[..m.len()].copy_from_slice(&m);
+        seal(&mut d);
+        d
+    }
+
+    const TYPE_A: [MacroOp; 2] = [
+        MacroOp::Key {
+            down: true,
+            modifiers: 0,
+            key: 0x04,
+        },
+        MacroOp::Key {
+            down: false,
+            modifiers: 0,
+            key: 0x04,
+        },
+    ];
+
+    #[test]
+    fn macro_sector_write_backs_up_seals_and_reads_back() {
+        let (mut s, st, tmp) = session("macro-write");
+        let data = sealed_macro(&TYPE_A);
+        s.write_macro_sector(6, &data, &[0xFF; SECTOR_SIZE])
+            .unwrap();
+        assert_eq!(st.borrow().sectors[&6], data);
+        assert!(tmp.0.exists(), "backed up first");
+        let f = st.borrow();
+        let first = f
+            .log
+            .iter()
+            .find(|(ff, n, _)| *ff == F_ONBOARD_PROFILES && *n == 6)
+            .unwrap();
+        assert_eq!(first.2[..6], [0x00, 0x06, 0x00, 0x00, 0x00, 0xFF]);
+        assert_eq!(&data[..7], &[0x43, 0x00, 0x04, 0x44, 0x00, 0x04, 0xFF]);
+    }
+
+    #[test]
+    fn macro_sector_writes_are_guarded() {
+        let (mut s, st, _tmp) = session("macro-guards");
+        let data = sealed_macro(&TYPE_A);
+        let erased = [0xFF; SECTOR_SIZE];
+        for sector in [0, 1, 5, 16, 0x0100, 0x0101] {
+            assert!(
+                s.write_macro_sector(sector, &data, &erased).is_err(),
+                "{sector:#x}"
+            );
+        }
+        assert!(
+            s.write_macro_sector(6, &erased, &erased).is_err(),
+            "unsealed"
+        );
+        let mut other = erased;
+        other[0] = 0x00;
+        assert!(
+            s.write_macro_sector(6, &data, &other)
+                .unwrap_err()
+                .to_string()
+                .contains("changed")
+        );
+        st.borrow_mut().onboard_mode = 2;
+        assert!(
+            s.write_macro_sector(6, &data, &erased)
+                .unwrap_err()
+                .to_string()
+                .contains("host")
+        );
+        assert_eq!(flash_frames(&st), 0);
+    }
+
+    #[test]
+    fn a_failed_macro_write_restores_the_erased_sector_exactly() {
+        let (mut s, st, _tmp) = session("macro-restore");
+        st.borrow_mut().corrupt_next_write = true;
+        let e = s.write_macro_sector(6, &sealed_macro(&TYPE_A), &[0xFF; SECTOR_SIZE]);
+        assert!(e.unwrap_err().to_string().contains("written back"));
+        assert_eq!(
+            st.borrow().sectors[&6],
+            [0xFF; SECTOR_SIZE],
+            "erased again, CRC bytes too"
+        );
+    }
+
+    #[test]
+    fn macro_bindings_must_point_into_the_macro_sectors() {
+        let (mut s, _st, _tmp) = session("macro-validate");
+        for (sector, ok) in [(6u8, true), (15, true), (3, false), (0, false), (16, false)] {
+            let mut p = s.flash.clone();
+            p.set_gshift_binding(4, Binding::Macro { sector, address: 0 });
+            assert_eq!(s.validate(&p).is_ok(), ok, "G-Shift bank, sector {sector}");
+            let mut p = s.flash.clone();
+            p.set_binding(8, Binding::Macro { sector, address: 0 });
+            assert_eq!(s.validate(&p).is_ok(), ok, "normal bank, sector {sector}");
+        }
+        s.staged.set_binding(
+            8,
+            Binding::Macro {
+                sector: 3,
+                address: 0,
+            },
+        );
+        assert!(s.save().is_err());
     }
 
     /// Read-only: the real detection and open path, then every control. Sends getters only.
