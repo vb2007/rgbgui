@@ -873,7 +873,10 @@ impl<T: Read + Write> Session<T> {
             }
             let mut dir = original;
             enable_in_directory(&mut dir, sector)?;
-            self.write_or_restore(0, &dir, &original, "enabling the profile")?;
+            // Another tool may have enabled it during the backup.
+            if dir != original {
+                self.write_or_restore(0, &dir, &original, "enabling the profile")?;
+            }
         }
         let [h, l] = sector.to_be_bytes();
         self.call(F_ONBOARD_PROFILES, 3, &[h, l])?;
@@ -2608,6 +2611,23 @@ mod tests {
         s.controls().unwrap();
         s.controls().unwrap();
         assert_eq!(memory_reads(&st), before);
+    }
+
+    #[test]
+    fn select_skips_the_write_when_the_directory_is_already_right() {
+        let (mut s, st, _tmp) = session("select-noop");
+        // Another tool enables profile 2 while our backup runs.
+        st.borrow_mut().trigger = Some((
+            0x0101,
+            Box::new(|f: &mut State| {
+                let mut d = f.sectors[&0];
+                enable_in_directory(&mut d, 2).unwrap();
+                f.sectors.insert(0, d);
+            }),
+        ));
+        s.select_profile(2).unwrap();
+        assert_eq!(flash_frames(&st), 0, "nothing to write");
+        assert_eq!(st.borrow().current, 2);
     }
 
     /// Read-only: the real detection and open path, then every control. Sends getters only.
