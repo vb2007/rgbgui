@@ -10,6 +10,7 @@ export component KeyboardEditor inherits VerticalLayout {
     in property <[Key]> keys;
     in property <bool> enabled: true;
     in property <string> aid; // accessible-id prefix: <device>/<control>
+    in property <string> label; // the control's label, for accessible names
     in property <float> cols: 16; // layout extent in key units
     in property <float> rows: 6.25;
     // Value mode: the range, or option names when the value is an option index.
@@ -26,7 +27,8 @@ export component KeyboardEditor inherits VerticalLayout {
     callback select-all(bool);
     private property <color> brush: #00c8ff;
     private property <length> unit-size: 44px;
-    private property <float> pending: (min + max) / 2;
+    // The staged value: an option index, or a number in the range.
+    private property <float> pending: options.length > 0 ? 0 : (min + max) / 2;
     spacing: Theme.gap;
 
     pure function snap(v: float) -> float {
@@ -75,29 +77,15 @@ export component KeyboardEditor inherits VerticalLayout {
             color: Theme.muted;
         }
 
-        // Starts empty and empties again after each pick: a ComboBox doesn't report picking
-        // the item it already shows, so every pick must be a change.
-        if options.length > 0: Rectangle {
+        // Picking a value only stages it; "Apply to selected keys" writes it. Arrow keys on a
+        // ComboBox or Slider would otherwise write every step to the device.
+        if options.length > 0: ComboBox {
             width: 200px;
-            min-height: combo.min-height;
-            preferred-height: combo.preferred-height;
-
-            combo := ComboBox {
-                width: parent.width;
-                height: parent.height;
-                enabled: root.enabled;
-                model: root.options;
-                current-index: -1;
-                selected => {
-                    root.set-selected(self.current-index);
-                    self.current-index = -1;
-                }
-            }
-
-            if combo.current-index < 0: Text {
-                x: 12px;
-                text: "Set to…";
-                color: Theme.muted;
+            enabled: root.enabled;
+            model: root.options;
+            accessible-label: root.label + " for selected keys";
+            selected => {
+                root.pending = self.current-index;
             }
         }
         if options.length == 0: HorizontalLayout {
@@ -109,9 +97,9 @@ export component KeyboardEditor inherits VerticalLayout {
                 minimum: root.min;
                 maximum: root.max;
                 value <=> root.pending;
+                accessible-label: root.label + " for selected keys";
                 released(v) => {
                     root.pending = root.snap(v);
-                    root.set-selected(root.pending);
                 }
             }
 
@@ -122,6 +110,14 @@ export component KeyboardEditor inherits VerticalLayout {
                 color: Theme.muted;
             }
         }
+        Button {
+            text: "Apply to selected keys";
+            enabled: root.enabled;
+            clicked => {
+                root.set-selected(root.options.length > 0 ? root.pending : root.snap(root.pending));
+            }
+        }
+
         Button {
             text: "Select all";
             enabled: root.enabled;
