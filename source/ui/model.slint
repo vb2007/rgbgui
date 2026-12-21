@@ -5,438 +5,466 @@ export enum DeviceKind { keyboard, mouse, headset, motherboard, gpu, ram, other 
 
 export enum DeviceState { ok, error, permission, disconnected }
 
-export enum ControlKind { color, choice, slider, toggle, action, readout, per-key, strip, button-map }
+export enum ControlKind {
+    color,
+    choice,
+    slider,
+    toggle,
+    action,
+    readout,
+    per-key,
+    per-key-value,
+    strip,
+    button-map }
 
 // Geometry in key units (1 = one standard key); led is the index the driver writes.
-export struct Key { label: string, led: int, x: float, y: float, w: float, h: float, color: color }
+// value/known: the key's value in a per-key-value control (known is false while the device can't tell).
+// selected: UI-only selection for editing values; the glue keeps it across updates.
+export struct Key {
+        label: string,
+        led: int,
+        x: float,
+        y: float,
+        w: float,
+        h: float,
+        color: color,
+        value: float,
+        known: bool,
+        selected: bool
+    }
 
 export struct Binding { button: string, action: int }
 
 // One flat struct for every kind; each kind reads only its own fields:
 // color: color · choice: options, index · slider: value, min, max, step, unit · toggle: on
-// readout: text · per-key: keys, max × value (layout width × height in key units) · strip: colors, value (LED count), max · button-map: bindings, options
+// readout: text · per-key: keys, cols × rows (layout extent in key units)
+// per-key-value: keys (with value), cols × rows, min, max, step, unit, or options for an option index per key · strip: colors, value (LED count), max · button-map: bindings, options
 export struct Control {
-    id: string,
-    label: string,
-    group: string,
-    kind: ControlKind,
-    disabled: bool,
-    color: color,
-    value: float,
-    min: float,
-    max: float,
-    step: float,
-    unit: string,
-    on: bool,
-    options: [string],
-    index: int,
-    text: string,
-    keys: [Key],
-    colors: [color],
-    bindings: [Binding],
-}
+        id: string,
+        label: string,
+        group: string,
+        kind: ControlKind,
+        disabled: bool,
+        color: color,
+        value: float,
+        min: float,
+        max: float,
+        step: float,
+        unit: string,
+        on: bool,
+        options: [string],
+        index: int,
+        text: string,
+        keys: [Key],
+        cols: float,
+        rows: float,
+        colors: [color],
+        bindings: [Binding],
+    }
 
 export struct Device {
-    id: string,
-    name: string,
-    detail: string,
-    kind: DeviceKind,
-    state: DeviceState,
-    message: string,
-    controls: [Control],
-}
+        id: string,
+        name: string,
+        detail: string,
+        kind: DeviceKind,
+        state: DeviceState,
+        message: string,
+        controls: [Control],
+    }
 
 export global Backend {
-    in-out property <int> selected;
+        in-out property <int> selected;
     // Every callback takes (device id, control id, ...).
     callback set-color(string, string, color);
-    callback set-value(string, string, float);
-    callback set-toggle(string, string, bool);
-    callback set-choice(string, string, int);
-    callback trigger(string, string);
-    callback set-led-color(string, string, int, color);
-    callback fill-leds(string, string, color); // every LED of a per-key or strip control
-    callback set-led-count(string, string, int);
-    callback set-binding(string, string, int, int);
+        callback set-value(string, string, float);
+        callback set-toggle(string, string, bool);
+        callback set-choice(string, string, int);
+        callback trigger(string, string);
+        callback set-led-color(string, string, int, color);
+        callback fill-leds(string, string, color); // every LED of a per-key or strip control
+    callback set-selected-keys(string, string, float); // every selected key of a per-key-value control
+    callback select-all-keys(string, string, bool);
+        callback set-led-count(string, string, int);
+        callback set-binding(string, string, int, int);
     // Accessibility (and e2e): set a control from text: "#rrggbb", an option or an action name.
     // The int is the LED or button index, or -1 for the control itself.
     callback set-text(string, string, int, string);
-    pure callback color-hex(color) -> string;
+        pure callback color-hex(color) -> string;
 
-    in-out property <[Device]> devices: [
-        {
-            id: "mock:z790",
-            name: "Z790 AORUS ELITE DDR4",
-            detail: "RGB Fusion 2 · USB 048d:5702",
-            kind: DeviceKind.motherboard,
-            controls: [
-                {
-                    id: "accent-mode",
-                    label: "Mode",
-                    group: "Chipset accent",
-                    kind: ControlKind.choice,
-                    options: ["Static", "Breathing", "Flashing", "Color cycle", "Off"],
-                    index: 1
-                },
-                {
-                    id: "accent-color",
-                    label: "Colour",
-                    group: "Chipset accent",
-                    kind: ControlKind.color,
-                    color: #7c3aed
-                },
-                {
-                    id: "accent-speed",
-                    label: "Speed",
-                    group: "Chipset accent",
-                    kind: ControlKind.slider,
-                    value: 3,
-                    min: 1,
-                    max: 5,
-                    step: 1
-                },
-                {
-                    id: "dled1",
-                    label: "LEDs",
-                    group: "D_LED1 (ARGB header)",
-                    kind: ControlKind.strip,
-                    value: 24,
-                    max: 120,
-                    colors: [
-                        #ff0000,
-                        #ff4000,
-                        #ff8000,
-                        #ffbf00,
-                        #ffff00,
-                        #bfff00,
-                        #80ff00,
-                        #40ff00,
-                        #00ff00,
-                        #00ff40,
-                        #00ff80,
-                        #00ffbf,
-                        #00ffff,
-                        #00bfff,
-                        #0080ff,
-                        #0040ff,
-                        #0000ff,
-                        #4000ff,
-                        #8000ff,
-                        #bf00ff,
-                        #ff00ff,
-                        #ff00bf,
-                        #ff0080,
-                        #ff0040
-                    ]
-                },
-                {
-                    id: "ledc1",
-                    label: "Colour",
-                    group: "LED_C1 (RGB header)",
-                    kind: ControlKind.color,
-                    color: #00b4ff
-                },
-            ],
-        },
-        {
-            id: "mock:gpu",
-            name: "RTX 4060 Ti Gaming OC",
-            detail: "RGB Fusion GPU · I2C 0x71",
-            kind: DeviceKind.gpu,
-            state: DeviceState.error,
-            message: "Write to I2C 0x71 failed: no such device or address (os error 6).",
-            controls: [
-                {
-                    id: "mode",
-                    label: "Mode",
-                    group: "Lighting",
-                    kind: ControlKind.choice,
-                    options: ["Static", "Breathing", "Flashing", "Color cycle"]
-                },
-                { id: "color", label: "Colour", group: "Lighting", kind: ControlKind.color, color: #ff6a00 },
-                {
-                    id: "brightness",
-                    label: "Brightness",
-                    group: "Lighting",
-                    kind: ControlKind.slider,
-                    value: 80,
-                    min: 0,
-                    max: 100,
-                    step: 1,
-                    unit: "%"
-                },
-            ],
-        },
-        {
-            id: "mock:ram",
-            name: "HyperX Fury RGB ×2",
-            detail: "SMBus I801 · 0x27",
-            kind: DeviceKind.ram,
-            state: DeviceState.permission,
-            message: "Cannot open /dev/i2c-0: permission denied. Install the app's udev rules, then log out and back in.",
-        },
-        {
-            id: "mock:epomaker",
-            name: "AJAZZ AK820 MAX",
-            detail: "ROYUAN · USB 3151:4015",
-            kind: DeviceKind.keyboard,
-            controls: [
-                {
-                    id: "mode",
-                    label: "Mode",
-                    group: "Lighting",
-                    kind: ControlKind.choice,
-                    options: ["Per-key", "Static", "Wave", "Breathing", "Reactive"]
-                },
-                {
-                    id: "brightness",
-                    label: "Brightness",
-                    group: "Lighting",
-                    kind: ControlKind.slider,
-                    value: 4,
-                    min: 0,
-                    max: 4,
-                    step: 1
-                },
-                {
-                    id: "keys",
-                    label: "Key colours",
-                    group: "Lighting",
-                    kind: ControlKind.per-key,
-                    max: 16,
-                    value: 6.25,
-                    keys: [
-                        { label: "Esc", led: 0, x: 0, y: 0, w: 1, h: 1, color: #ff2626 },
-                        { label: "F1", led: 1, x: 1.25, y: 0, w: 1, h: 1, color: #ff8b26 },
-                        { label: "F2", led: 2, x: 2.25, y: 0, w: 1, h: 1, color: #ffdd26 },
-                        { label: "F3", led: 3, x: 3.25, y: 0, w: 1, h: 1, color: #cfff26 },
-                        { label: "F4", led: 4, x: 4.25, y: 0, w: 1, h: 1, color: #7eff26 },
-                        { label: "F5", led: 5, x: 5.5, y: 0, w: 1, h: 1, color: #26ff33 },
-                        { label: "F6", led: 6, x: 6.5, y: 0, w: 1, h: 1, color: #26ff85 },
-                        { label: "F7", led: 7, x: 7.5, y: 0, w: 1, h: 1, color: #26ffd6 },
-                        { label: "F8", led: 8, x: 8.5, y: 0, w: 1, h: 1, color: #26d6ff },
-                        { label: "F9", led: 9, x: 9.75, y: 0, w: 1, h: 1, color: #2670ff },
-                        { label: "F10", led: 10, x: 10.75, y: 0, w: 1, h: 1, color: #2d26ff },
-                        { label: "F11", led: 11, x: 11.75, y: 0, w: 1, h: 1, color: #7e26ff },
-                        { label: "F12", led: 12, x: 12.75, y: 0, w: 1, h: 1, color: #cf26ff },
-                        { label: "PrtSc", led: 13, x: 14, y: 0, w: 1, h: 1, color: #ff26c8 },
-                        { label: "Del", led: 14, x: 15, y: 0, w: 1, h: 1, color: #ff2677 },
-                        { label: "`", led: 15, x: 0, y: 1.25, w: 1, h: 1, color: #ff2626 },
-                        { label: "1", led: 16, x: 1, y: 1.25, w: 1, h: 1, color: #ff7726 },
-                        { label: "2", led: 17, x: 2, y: 1.25, w: 1, h: 1, color: #ffc826 },
-                        { label: "3", led: 18, x: 3, y: 1.25, w: 1, h: 1, color: #e3ff26 },
-                        { label: "4", led: 19, x: 4, y: 1.25, w: 1, h: 1, color: #92ff26 },
-                        { label: "5", led: 20, x: 5, y: 1.25, w: 1, h: 1, color: #41ff26 },
-                        { label: "6", led: 21, x: 6, y: 1.25, w: 1, h: 1, color: #26ff5c },
-                        { label: "7", led: 22, x: 7, y: 1.25, w: 1, h: 1, color: #26ffad },
-                        { label: "8", led: 23, x: 8, y: 1.25, w: 1, h: 1, color: #26ffff },
-                        { label: "9", led: 24, x: 9, y: 1.25, w: 1, h: 1, color: #26adff },
-                        { label: "0", led: 25, x: 10, y: 1.25, w: 1, h: 1, color: #265cff },
-                        { label: "-", led: 26, x: 11, y: 1.25, w: 1, h: 1, color: #4126ff },
-                        { label: "=", led: 27, x: 12, y: 1.25, w: 1, h: 1, color: #9226ff },
-                        { label: "Bksp", led: 28, x: 13, y: 1.25, w: 2, h: 1, color: #e326ff },
-                        { label: "Home", led: 29, x: 15, y: 1.25, w: 1, h: 1, color: #ff2677 },
-                        { label: "Tab", led: 30, x: 0, y: 2.25, w: 1.5, h: 1, color: #ff2626 },
-                        { label: "Q", led: 31, x: 1.5, y: 2.25, w: 1, h: 1, color: #ffa026 },
-                        { label: "W", led: 32, x: 2.5, y: 2.25, w: 1, h: 1, color: #fff126 },
-                        { label: "E", led: 33, x: 3.5, y: 2.25, w: 1, h: 1, color: #bbff26 },
-                        { label: "R", led: 34, x: 4.5, y: 2.25, w: 1, h: 1, color: #69ff26 },
-                        { label: "T", led: 35, x: 5.5, y: 2.25, w: 1, h: 1, color: #26ff33 },
-                        { label: "Y", led: 36, x: 6.5, y: 2.25, w: 1, h: 1, color: #26ff85 },
-                        { label: "U", led: 37, x: 7.5, y: 2.25, w: 1, h: 1, color: #26ffd6 },
-                        { label: "I", led: 38, x: 8.5, y: 2.25, w: 1, h: 1, color: #26d6ff },
-                        { label: "O", led: 39, x: 9.5, y: 2.25, w: 1, h: 1, color: #2685ff },
-                        { label: "P", led: 40, x: 10.5, y: 2.25, w: 1, h: 1, color: #2633ff },
-                        { label: "[", led: 41, x: 11.5, y: 2.25, w: 1, h: 1, color: #6926ff },
-                        { label: "]", led: 42, x: 12.5, y: 2.25, w: 1, h: 1, color: #bb26ff },
-                        { label: "\\", led: 43, x: 13.5, y: 2.25, w: 1.5, h: 1, color: #ff26f1 },
-                        { label: "PgUp", led: 44, x: 15, y: 2.25, w: 1, h: 1, color: #ff2677 },
-                        { label: "Caps", led: 45, x: 0, y: 3.25, w: 1.75, h: 1, color: #ff2626 },
-                        { label: "A", led: 46, x: 1.75, y: 3.25, w: 1, h: 1, color: #ffb426 },
-                        { label: "S", led: 47, x: 2.75, y: 3.25, w: 1, h: 1, color: #f8ff26 },
-                        { label: "D", led: 48, x: 3.75, y: 3.25, w: 1, h: 1, color: #a6ff26 },
-                        { label: "F", led: 49, x: 4.75, y: 3.25, w: 1, h: 1, color: #55ff26 },
-                        { label: "G", led: 50, x: 5.75, y: 3.25, w: 1, h: 1, color: #26ff48 },
-                        { label: "H", led: 51, x: 6.75, y: 3.25, w: 1, h: 1, color: #26ff99 },
-                        { label: "J", led: 52, x: 7.75, y: 3.25, w: 1, h: 1, color: #26ffea },
-                        { label: "K", led: 53, x: 8.75, y: 3.25, w: 1, h: 1, color: #26c2ff },
-                        { label: "L", led: 54, x: 9.75, y: 3.25, w: 1, h: 1, color: #2670ff },
-                        { label: ";", led: 55, x: 10.75, y: 3.25, w: 1, h: 1, color: #2d26ff },
-                        { label: "'", led: 56, x: 11.75, y: 3.25, w: 1, h: 1, color: #7e26ff },
-                        { label: "Enter", led: 57, x: 12.75, y: 3.25, w: 2.25, h: 1, color: #cf26ff },
-                        { label: "PgDn", led: 58, x: 15, y: 3.25, w: 1, h: 1, color: #ff2677 },
-                        { label: "Shift", led: 59, x: 0, y: 4.25, w: 2.25, h: 1, color: #ff2626 },
-                        { label: "Z", led: 60, x: 2.25, y: 4.25, w: 1, h: 1, color: #ffdd26 },
-                        { label: "X", led: 61, x: 3.25, y: 4.25, w: 1, h: 1, color: #cfff26 },
-                        { label: "C", led: 62, x: 4.25, y: 4.25, w: 1, h: 1, color: #7eff26 },
-                        { label: "V", led: 63, x: 5.25, y: 4.25, w: 1, h: 1, color: #2dff26 },
-                        { label: "B", led: 64, x: 6.25, y: 4.25, w: 1, h: 1, color: #26ff70 },
-                        { label: "N", led: 65, x: 7.25, y: 4.25, w: 1, h: 1, color: #26ffc2 },
-                        { label: "M", led: 66, x: 8.25, y: 4.25, w: 1, h: 1, color: #26eaff },
-                        { label: ",", led: 67, x: 9.25, y: 4.25, w: 1, h: 1, color: #2699ff },
-                        { label: ".", led: 68, x: 10.25, y: 4.25, w: 1, h: 1, color: #2648ff },
-                        { label: "/", led: 69, x: 11.25, y: 4.25, w: 1, h: 1, color: #5526ff },
-                        { label: "Shift", led: 70, x: 12.25, y: 4.25, w: 1.75, h: 1, color: #a626ff },
-                        { label: "↑", led: 71, x: 14, y: 4.25, w: 1, h: 1, color: #ff26c8 },
-                        { label: "End", led: 72, x: 15, y: 4.25, w: 1, h: 1, color: #ff2677 },
-                        { label: "Ctrl", led: 73, x: 0, y: 5.25, w: 1.25, h: 1, color: #ff2626 },
-                        { label: "Win", led: 74, x: 1.25, y: 5.25, w: 1.25, h: 1, color: #ff8b26 },
-                        { label: "Alt", led: 75, x: 2.5, y: 5.25, w: 1.25, h: 1, color: #fff126 },
-                        { label: "", led: 76, x: 3.75, y: 5.25, w: 6.25, h: 1, color: #a6ff26 },
-                        { label: "Alt", led: 77, x: 10, y: 5.25, w: 1, h: 1, color: #265cff },
-                        { label: "Fn", led: 78, x: 11, y: 5.25, w: 1, h: 1, color: #4126ff },
-                        { label: "Ctrl", led: 79, x: 12, y: 5.25, w: 1, h: 1, color: #9226ff },
-                        { label: "←", led: 80, x: 13, y: 5.25, w: 1, h: 1, color: #e326ff },
-                        { label: "↓", led: 81, x: 14, y: 5.25, w: 1, h: 1, color: #ff26c8 },
-                        { label: "→", led: 82, x: 15, y: 5.25, w: 1, h: 1, color: #ff2677 }
-                    ]
-                },
-            ],
-        },
-        {
-            id: "mock:g502",
-            name: "G502 LIGHTSPEED",
-            detail: "Logitech HID++ 2.0 · USB 046d:c08d",
-            kind: DeviceKind.mouse,
-            controls: [
-                {
-                    id: "battery",
-                    label: "Battery",
-                    group: "Status",
-                    kind: ControlKind.readout,
-                    text: "82 %, discharging"
-                },
-                {
-                    id: "dpi",
-                    label: "DPI",
-                    group: "Sensor",
-                    kind: ControlKind.slider,
-                    value: 1600,
-                    min: 100,
-                    max: 25600,
-                    step: 50,
-                    unit: "DPI"
-                },
-                {
-                    id: "rate",
-                    label: "Report rate",
-                    group: "Sensor",
-                    kind: ControlKind.choice,
-                    options: ["125 Hz", "250 Hz", "500 Hz", "1000 Hz"],
-                    index: 3
-                },
-                {
-                    id: "logo",
-                    label: "Logo colour",
-                    group: "Lighting",
-                    kind: ControlKind.color,
-                    color: #00e0a0
-                },
-                {
-                    id: "buttons",
-                    label: "Buttons",
-                    group: "Buttons",
-                    kind: ControlKind.button-map,
-                    options: [
-                        "Left click",
-                        "Right click",
-                        "Middle click",
-                        "Back",
-                        "Forward",
-                        "DPI up",
-                        "DPI down",
-                        "DPI shift",
-                        "Scroll left",
-                        "Scroll right",
-                        "Disabled"
-                    ],
-                    bindings: [
-                        { button: "Left", action: 0 },
-                        { button: "Right", action: 1 },
-                        { button: "Middle", action: 2 },
-                        { button: "Back (G4)", action: 3 },
-                        { button: "Forward (G5)", action: 4 },
-                        { button: "DPI up (G7)", action: 5 },
-                        { button: "DPI down (G8)", action: 6 },
-                        { button: "Sniper (G6)", action: 7 },
-                        { button: "Wheel left", action: 8 },
-                        { button: "Wheel right", action: 9 },
-                    ]
-                },
-                {
-                    id: "onboard",
-                    label: "Onboard memory mode",
-                    group: "Profiles",
-                    kind: ControlKind.toggle,
-                    on: true
-                },
-                {
-                    id: "profile",
-                    label: "Active profile",
-                    group: "Profiles",
-                    kind: ControlKind.choice,
-                    options: ["Profile 1", "Profile 2", "Profile 3", "Profile 4", "Profile 5"]
-                },
-                {
-                    id: "save",
-                    label: "Write settings",
-                    group: "Profiles",
-                    kind: ControlKind.action,
-                    text: "Save to onboard profile"
-                },
-            ],
-        },
-        {
-            id: "mock:g733",
-            name: "G733 LIGHTSPEED",
-            detail: "Logitech HID++ 2.0 · USB 046d:0ab5",
-            kind: DeviceKind.headset,
-            controls: [
-                {
-                    id: "battery",
-                    label: "Battery",
-                    group: "Status",
-                    kind: ControlKind.readout,
-                    text: "64 %"
-                },
-                {
-                    id: "sidetone",
-                    label: "Sidetone",
-                    group: "Audio",
-                    kind: ControlKind.slider,
-                    value: 30,
-                    min: 0,
-                    max: 100,
-                    step: 1,
-                    unit: "%"
-                },
-                {
-                    id: "eq",
-                    label: "Equalizer",
-                    group: "Audio",
-                    kind: ControlKind.choice,
-                    options: ["Flat", "Bass boost", "Footsteps", "Voice"]
-                },
-                {
-                    id: "autooff",
-                    label: "Auto-off",
-                    group: "Power",
-                    kind: ControlKind.slider,
-                    value: 30,
-                    min: 0,
-                    max: 90,
-                    step: 5,
-                    unit: "min"
-                },
-                {
-                    id: "mode",
-                    label: "Mode",
-                    group: "Lighting",
-                    kind: ControlKind.choice,
-                    options: ["Static", "Breathing", "Color cycle", "Off"]
-                },
-                { id: "color", label: "Colour", group: "Lighting", kind: ControlKind.color, color: #ff2d55 },
-            ],
-        },
-    ];
-}
+        in-out property <[Device]> devices: [
+            {
+                id: "mock:z790",
+                name: "Z790 AORUS ELITE DDR4",
+                detail: "RGB Fusion 2 · USB 048d:5702",
+                kind: DeviceKind.motherboard,
+                controls: [
+                    {
+                        id: "accent-mode",
+                        label: "Mode",
+                        group: "Chipset accent",
+                        kind: ControlKind.choice,
+                        options: ["Static", "Breathing", "Flashing", "Color cycle", "Off"],
+                        index: 1
+                    },
+                    {
+                        id: "accent-color",
+                        label: "Colour",
+                        group: "Chipset accent",
+                        kind: ControlKind.color,
+                        color: #7c3aed
+                    },
+                    {
+                        id: "accent-speed",
+                        label: "Speed",
+                        group: "Chipset accent",
+                        kind: ControlKind.slider,
+                        value: 3,
+                        min: 1,
+                        max: 5,
+                        step: 1
+                    },
+                    {
+                        id: "dled1",
+                        label: "LEDs",
+                        group: "D_LED1 (ARGB header)",
+                        kind: ControlKind.strip,
+                        value: 24,
+                        max: 120,
+                        colors: [
+                            #ff0000,
+                            #ff4000,
+                            #ff8000,
+                            #ffbf00,
+                            #ffff00,
+                            #bfff00,
+                            #80ff00,
+                            #40ff00,
+                            #00ff00,
+                            #00ff40,
+                            #00ff80,
+                            #00ffbf,
+                            #00ffff,
+                            #00bfff,
+                            #0080ff,
+                            #0040ff,
+                            #0000ff,
+                            #4000ff,
+                            #8000ff,
+                            #bf00ff,
+                            #ff00ff,
+                            #ff00bf,
+                            #ff0080,
+                            #ff0040
+                        ]
+                    },
+                    {
+                        id: "ledc1",
+                        label: "Colour",
+                        group: "LED_C1 (RGB header)",
+                        kind: ControlKind.color,
+                        color: #00b4ff
+                    },
+                ],
+            },
+            {
+                id: "mock:gpu",
+                name: "RTX 4060 Ti Gaming OC",
+                detail: "RGB Fusion GPU · I2C 0x71",
+                kind: DeviceKind.gpu,
+                state: DeviceState.error,
+                message: "Write to I2C 0x71 failed: no such device or address (os error 6).",
+                controls: [
+                    {
+                        id: "mode",
+                        label: "Mode",
+                        group: "Lighting",
+                        kind: ControlKind.choice,
+                        options: ["Static", "Breathing", "Flashing", "Color cycle"]
+                    },
+                    { id: "color", label: "Colour", group: "Lighting", kind: ControlKind.color, color: #ff6a00 },
+                    {
+                        id: "brightness",
+                        label: "Brightness",
+                        group: "Lighting",
+                        kind: ControlKind.slider,
+                        value: 80,
+                        min: 0,
+                        max: 100,
+                        step: 1,
+                        unit: "%"
+                    },
+                ],
+            },
+            {
+                id: "mock:ram",
+                name: "HyperX Fury RGB ×2",
+                detail: "SMBus I801 · 0x27",
+                kind: DeviceKind.ram,
+                state: DeviceState.permission,
+                message: "Cannot open /dev/i2c-0: permission denied. Install the app's udev rules, then log out and back in.",
+            },
+            {
+                id: "mock:epomaker",
+                name: "AJAZZ AK820 MAX",
+                detail: "ROYUAN · USB 3151:4015",
+                kind: DeviceKind.keyboard,
+                controls: [
+                    {
+                        id: "mode",
+                        label: "Mode",
+                        group: "Lighting",
+                        kind: ControlKind.choice,
+                        options: ["Per-key", "Static", "Wave", "Breathing", "Reactive"]
+                    },
+                    {
+                        id: "brightness",
+                        label: "Brightness",
+                        group: "Lighting",
+                        kind: ControlKind.slider,
+                        value: 4,
+                        min: 0,
+                        max: 4,
+                        step: 1
+                    },
+                    {
+                        id: "keys",
+                        label: "Key colours",
+                        group: "Lighting",
+                        kind: ControlKind.per-key,
+                        cols: 16,
+                        rows: 6.25,
+                        keys: [
+                            { label: "Esc", led: 0, x: 0, y: 0, w: 1, h: 1, color: #ff2626 },
+                            { label: "F1", led: 1, x: 1.25, y: 0, w: 1, h: 1, color: #ff8b26 },
+                            { label: "F2", led: 2, x: 2.25, y: 0, w: 1, h: 1, color: #ffdd26 },
+                            { label: "F3", led: 3, x: 3.25, y: 0, w: 1, h: 1, color: #cfff26 },
+                            { label: "F4", led: 4, x: 4.25, y: 0, w: 1, h: 1, color: #7eff26 },
+                            { label: "F5", led: 5, x: 5.5, y: 0, w: 1, h: 1, color: #26ff33 },
+                            { label: "F6", led: 6, x: 6.5, y: 0, w: 1, h: 1, color: #26ff85 },
+                            { label: "F7", led: 7, x: 7.5, y: 0, w: 1, h: 1, color: #26ffd6 },
+                            { label: "F8", led: 8, x: 8.5, y: 0, w: 1, h: 1, color: #26d6ff },
+                            { label: "F9", led: 9, x: 9.75, y: 0, w: 1, h: 1, color: #2670ff },
+                            { label: "F10", led: 10, x: 10.75, y: 0, w: 1, h: 1, color: #2d26ff },
+                            { label: "F11", led: 11, x: 11.75, y: 0, w: 1, h: 1, color: #7e26ff },
+                            { label: "F12", led: 12, x: 12.75, y: 0, w: 1, h: 1, color: #cf26ff },
+                            { label: "PrtSc", led: 13, x: 14, y: 0, w: 1, h: 1, color: #ff26c8 },
+                            { label: "Del", led: 14, x: 15, y: 0, w: 1, h: 1, color: #ff2677 },
+                            { label: "`", led: 15, x: 0, y: 1.25, w: 1, h: 1, color: #ff2626 },
+                            { label: "1", led: 16, x: 1, y: 1.25, w: 1, h: 1, color: #ff7726 },
+                            { label: "2", led: 17, x: 2, y: 1.25, w: 1, h: 1, color: #ffc826 },
+                            { label: "3", led: 18, x: 3, y: 1.25, w: 1, h: 1, color: #e3ff26 },
+                            { label: "4", led: 19, x: 4, y: 1.25, w: 1, h: 1, color: #92ff26 },
+                            { label: "5", led: 20, x: 5, y: 1.25, w: 1, h: 1, color: #41ff26 },
+                            { label: "6", led: 21, x: 6, y: 1.25, w: 1, h: 1, color: #26ff5c },
+                            { label: "7", led: 22, x: 7, y: 1.25, w: 1, h: 1, color: #26ffad },
+                            { label: "8", led: 23, x: 8, y: 1.25, w: 1, h: 1, color: #26ffff },
+                            { label: "9", led: 24, x: 9, y: 1.25, w: 1, h: 1, color: #26adff },
+                            { label: "0", led: 25, x: 10, y: 1.25, w: 1, h: 1, color: #265cff },
+                            { label: "-", led: 26, x: 11, y: 1.25, w: 1, h: 1, color: #4126ff },
+                            { label: "=", led: 27, x: 12, y: 1.25, w: 1, h: 1, color: #9226ff },
+                            { label: "Bksp", led: 28, x: 13, y: 1.25, w: 2, h: 1, color: #e326ff },
+                            { label: "Home", led: 29, x: 15, y: 1.25, w: 1, h: 1, color: #ff2677 },
+                            { label: "Tab", led: 30, x: 0, y: 2.25, w: 1.5, h: 1, color: #ff2626 },
+                            { label: "Q", led: 31, x: 1.5, y: 2.25, w: 1, h: 1, color: #ffa026 },
+                            { label: "W", led: 32, x: 2.5, y: 2.25, w: 1, h: 1, color: #fff126 },
+                            { label: "E", led: 33, x: 3.5, y: 2.25, w: 1, h: 1, color: #bbff26 },
+                            { label: "R", led: 34, x: 4.5, y: 2.25, w: 1, h: 1, color: #69ff26 },
+                            { label: "T", led: 35, x: 5.5, y: 2.25, w: 1, h: 1, color: #26ff33 },
+                            { label: "Y", led: 36, x: 6.5, y: 2.25, w: 1, h: 1, color: #26ff85 },
+                            { label: "U", led: 37, x: 7.5, y: 2.25, w: 1, h: 1, color: #26ffd6 },
+                            { label: "I", led: 38, x: 8.5, y: 2.25, w: 1, h: 1, color: #26d6ff },
+                            { label: "O", led: 39, x: 9.5, y: 2.25, w: 1, h: 1, color: #2685ff },
+                            { label: "P", led: 40, x: 10.5, y: 2.25, w: 1, h: 1, color: #2633ff },
+                            { label: "[", led: 41, x: 11.5, y: 2.25, w: 1, h: 1, color: #6926ff },
+                            { label: "]", led: 42, x: 12.5, y: 2.25, w: 1, h: 1, color: #bb26ff },
+                            { label: "\\", led: 43, x: 13.5, y: 2.25, w: 1.5, h: 1, color: #ff26f1 },
+                            { label: "PgUp", led: 44, x: 15, y: 2.25, w: 1, h: 1, color: #ff2677 },
+                            { label: "Caps", led: 45, x: 0, y: 3.25, w: 1.75, h: 1, color: #ff2626 },
+                            { label: "A", led: 46, x: 1.75, y: 3.25, w: 1, h: 1, color: #ffb426 },
+                            { label: "S", led: 47, x: 2.75, y: 3.25, w: 1, h: 1, color: #f8ff26 },
+                            { label: "D", led: 48, x: 3.75, y: 3.25, w: 1, h: 1, color: #a6ff26 },
+                            { label: "F", led: 49, x: 4.75, y: 3.25, w: 1, h: 1, color: #55ff26 },
+                            { label: "G", led: 50, x: 5.75, y: 3.25, w: 1, h: 1, color: #26ff48 },
+                            { label: "H", led: 51, x: 6.75, y: 3.25, w: 1, h: 1, color: #26ff99 },
+                            { label: "J", led: 52, x: 7.75, y: 3.25, w: 1, h: 1, color: #26ffea },
+                            { label: "K", led: 53, x: 8.75, y: 3.25, w: 1, h: 1, color: #26c2ff },
+                            { label: "L", led: 54, x: 9.75, y: 3.25, w: 1, h: 1, color: #2670ff },
+                            { label: ";", led: 55, x: 10.75, y: 3.25, w: 1, h: 1, color: #2d26ff },
+                            { label: "'", led: 56, x: 11.75, y: 3.25, w: 1, h: 1, color: #7e26ff },
+                            { label: "Enter", led: 57, x: 12.75, y: 3.25, w: 2.25, h: 1, color: #cf26ff },
+                            { label: "PgDn", led: 58, x: 15, y: 3.25, w: 1, h: 1, color: #ff2677 },
+                            { label: "Shift", led: 59, x: 0, y: 4.25, w: 2.25, h: 1, color: #ff2626 },
+                            { label: "Z", led: 60, x: 2.25, y: 4.25, w: 1, h: 1, color: #ffdd26 },
+                            { label: "X", led: 61, x: 3.25, y: 4.25, w: 1, h: 1, color: #cfff26 },
+                            { label: "C", led: 62, x: 4.25, y: 4.25, w: 1, h: 1, color: #7eff26 },
+                            { label: "V", led: 63, x: 5.25, y: 4.25, w: 1, h: 1, color: #2dff26 },
+                            { label: "B", led: 64, x: 6.25, y: 4.25, w: 1, h: 1, color: #26ff70 },
+                            { label: "N", led: 65, x: 7.25, y: 4.25, w: 1, h: 1, color: #26ffc2 },
+                            { label: "M", led: 66, x: 8.25, y: 4.25, w: 1, h: 1, color: #26eaff },
+                            { label: ",", led: 67, x: 9.25, y: 4.25, w: 1, h: 1, color: #2699ff },
+                            { label: ".", led: 68, x: 10.25, y: 4.25, w: 1, h: 1, color: #2648ff },
+                            { label: "/", led: 69, x: 11.25, y: 4.25, w: 1, h: 1, color: #5526ff },
+                            { label: "Shift", led: 70, x: 12.25, y: 4.25, w: 1.75, h: 1, color: #a626ff },
+                            { label: "↑", led: 71, x: 14, y: 4.25, w: 1, h: 1, color: #ff26c8 },
+                            { label: "End", led: 72, x: 15, y: 4.25, w: 1, h: 1, color: #ff2677 },
+                            { label: "Ctrl", led: 73, x: 0, y: 5.25, w: 1.25, h: 1, color: #ff2626 },
+                            { label: "Win", led: 74, x: 1.25, y: 5.25, w: 1.25, h: 1, color: #ff8b26 },
+                            { label: "Alt", led: 75, x: 2.5, y: 5.25, w: 1.25, h: 1, color: #fff126 },
+                            { label: "", led: 76, x: 3.75, y: 5.25, w: 6.25, h: 1, color: #a6ff26 },
+                            { label: "Alt", led: 77, x: 10, y: 5.25, w: 1, h: 1, color: #265cff },
+                            { label: "Fn", led: 78, x: 11, y: 5.25, w: 1, h: 1, color: #4126ff },
+                            { label: "Ctrl", led: 79, x: 12, y: 5.25, w: 1, h: 1, color: #9226ff },
+                            { label: "←", led: 80, x: 13, y: 5.25, w: 1, h: 1, color: #e326ff },
+                            { label: "↓", led: 81, x: 14, y: 5.25, w: 1, h: 1, color: #ff26c8 },
+                            { label: "→", led: 82, x: 15, y: 5.25, w: 1, h: 1, color: #ff2677 }
+                        ]
+                    },
+                ],
+            },
+            {
+                id: "mock:g502",
+                name: "G502 LIGHTSPEED",
+                detail: "Logitech HID++ 2.0 · USB 046d:c08d",
+                kind: DeviceKind.mouse,
+                controls: [
+                    {
+                        id: "battery",
+                        label: "Battery",
+                        group: "Status",
+                        kind: ControlKind.readout,
+                        text: "82 %, discharging"
+                    },
+                    {
+                        id: "dpi",
+                        label: "DPI",
+                        group: "Sensor",
+                        kind: ControlKind.slider,
+                        value: 1600,
+                        min: 100,
+                        max: 25600,
+                        step: 50,
+                        unit: "DPI"
+                    },
+                    {
+                        id: "rate",
+                        label: "Report rate",
+                        group: "Sensor",
+                        kind: ControlKind.choice,
+                        options: ["125 Hz", "250 Hz", "500 Hz", "1000 Hz"],
+                        index: 3
+                    },
+                    {
+                        id: "logo",
+                        label: "Logo colour",
+                        group: "Lighting",
+                        kind: ControlKind.color,
+                        color: #00e0a0
+                    },
+                    {
+                        id: "buttons",
+                        label: "Buttons",
+                        group: "Buttons",
+                        kind: ControlKind.button-map,
+                        options: [
+                            "Left click",
+                            "Right click",
+                            "Middle click",
+                            "Back",
+                            "Forward",
+                            "DPI up",
+                            "DPI down",
+                            "DPI shift",
+                            "Scroll left",
+                            "Scroll right",
+                            "Disabled"
+                        ],
+                        bindings: [
+                            { button: "Left", action: 0 },
+                            { button: "Right", action: 1 },
+                            { button: "Middle", action: 2 },
+                            { button: "Back (G4)", action: 3 },
+                            { button: "Forward (G5)", action: 4 },
+                            { button: "DPI up (G7)", action: 5 },
+                            { button: "DPI down (G8)", action: 6 },
+                            { button: "Sniper (G6)", action: 7 },
+                            { button: "Wheel left", action: 8 },
+                            { button: "Wheel right", action: 9 },
+                        ]
+                    },
+                    {
+                        id: "onboard",
+                        label: "Onboard memory mode",
+                        group: "Profiles",
+                        kind: ControlKind.toggle,
+                        on: true
+                    },
+                    {
+                        id: "profile",
+                        label: "Active profile",
+                        group: "Profiles",
+                        kind: ControlKind.choice,
+                        options: ["Profile 1", "Profile 2", "Profile 3", "Profile 4", "Profile 5"]
+                    },
+                    {
+                        id: "save",
+                        label: "Write settings",
+                        group: "Profiles",
+                        kind: ControlKind.action,
+                        text: "Save to onboard profile"
+                    },
+                ],
+            },
+            {
+                id: "mock:g733",
+                name: "G733 LIGHTSPEED",
+                detail: "Logitech HID++ 2.0 · USB 046d:0ab5",
+                kind: DeviceKind.headset,
+                controls: [
+                    {
+                        id: "battery",
+                        label: "Battery",
+                        group: "Status",
+                        kind: ControlKind.readout,
+                        text: "64 %"
+                    },
+                    {
+                        id: "sidetone",
+                        label: "Sidetone",
+                        group: "Audio",
+                        kind: ControlKind.slider,
+                        value: 30,
+                        min: 0,
+                        max: 100,
+                        step: 1,
+                        unit: "%"
+                    },
+                    {
+                        id: "eq",
+                        label: "Equalizer",
+                        group: "Audio",
+                        kind: ControlKind.choice,
+                        options: ["Flat", "Bass boost", "Footsteps", "Voice"]
+                    },
+                    {
+                        id: "autooff",
+                        label: "Auto-off",
+                        group: "Power",
+                        kind: ControlKind.slider,
+                        value: 30,
+                        min: 0,
+                        max: 90,
+                        step: 5,
+                        unit: "min"
+                    },
+                    {
+                        id: "mode",
+                        label: "Mode",
+                        group: "Lighting",
+                        kind: ControlKind.choice,
+                        options: ["Static", "Breathing", "Color cycle", "Off"]
+                    },
+                    { id: "color", label: "Colour", group: "Lighting", kind: ControlKind.color, color: #ff2d55 },
+                ],
+            },
+        ];
+    }

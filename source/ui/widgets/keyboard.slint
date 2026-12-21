@@ -1,23 +1,42 @@
-import { Button } from "std-widgets.slint";
+import { Button, Slider, ComboBox, Palette } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
 import { Backend, Key } from "../model.slint";
 import { ColorSwatch } from "../color-picker.slint";
 
-// Per-key colours on the keyboard's real layout; click a key to paint it with the brush.
+// The keyboard's real layout, in one of two modes:
+// colours: click a key to paint it with the brush;
+// values (actuation, key mode…): click keys to select them, then set the selection at once.
 export component KeyboardEditor inherits VerticalLayout {
     in property <[Key]> keys;
     in property <bool> enabled: true;
     in property <string> aid; // accessible-id prefix: <device>/<control>
-    callback key-edited(int, color); // (led index, colour)
-    callback fill(color);
-    callback key-text(int, string); // (led index, "#rrggbb")
-    private property <color> brush: #00c8ff;
-    private property <length> unit: 44px;
     in property <float> cols: 16; // layout extent in key units
     in property <float> rows: 6.25;
+    // Value mode: the range, or option names when the value is an option index.
+    in property <bool> value-mode;
+    in property <float> min;
+    in property <float> max;
+    in property <float> step;
+    in property <string> unit;
+    in property <[string]> options;
+    callback key-edited(int, color); // (led index, colour)
+    callback fill(color);
+    callback key-text(int, string); // (led index, "#rrggbb", a number or an option name)
+    callback set-selected(float); // value for every selected key
+    callback select-all(bool);
+    private property <color> brush: #00c8ff;
+    private property <length> unit-size: 44px;
+    private property <float> pending: (min + max) / 2;
     spacing: Theme.gap;
 
-    HorizontalLayout {
+    pure function snap(v: float) -> float {
+        step > 0 ? min + round((v - min) / step) * step : v
+    }
+    pure function show(k: Key) -> string {
+        !k.known ? "–" : options.length > 0 ? options[round(k.value)] : snap(k.value) + unit
+    }
+
+    if !value-mode: HorizontalLayout {
         spacing: Theme.gap;
         alignment: start;
 
@@ -42,39 +61,112 @@ export component KeyboardEditor inherits VerticalLayout {
             }
         }
     }
+    if value-mode: HorizontalLayout {
+        spacing: Theme.gap;
+        alignment: start;
+
+        Text {
+            text: "Selected keys";
+            vertical-alignment: center;
+            color: Theme.muted;
+        }
+
+        if options.length > 0: ComboBox {
+            width: 200px;
+            enabled: root.enabled;
+            model: root.options;
+            selected => {
+                root.set-selected(self.current-index);
+            }
+        }
+        if options.length == 0: HorizontalLayout {
+            spacing: Theme.gap;
+
+            Slider {
+                width: 260px;
+                enabled: root.enabled;
+                minimum: root.min;
+                maximum: root.max;
+                value <=> root.pending;
+                released(v) => {
+                    root.pending = root.snap(v);
+                    root.set-selected(root.pending);
+                }
+            }
+
+            Text {
+                width: 70px;
+                text: root.snap(root.pending) + root.unit;
+                vertical-alignment: center;
+                color: Theme.muted;
+            }
+        }
+        Button {
+            text: "Select all";
+            enabled: root.enabled;
+            clicked => {
+                root.select-all(true);
+            }
+        }
+
+        Button {
+            text: "Clear";
+            enabled: root.enabled;
+            clicked => {
+                root.select-all(false);
+            }
+        }
+    }
 
     Rectangle {
-        width: root.cols * root.unit;
-        height: root.rows * root.unit;
+        width: root.cols * root.unit-size;
+        height: root.rows * root.unit-size;
         for k in root.keys: Rectangle {
-            x: k.x * root.unit + 2px;
-            y: k.y * root.unit + 2px;
-            width: k.w * root.unit - 4px;
-            height: k.h * root.unit - 4px;
+            x: k.x * root.unit-size + 2px;
+            y: k.y * root.unit-size + 2px;
+            width: k.w * root.unit-size - 4px;
+            height: k.h * root.unit-size - 4px;
             border-radius: 5px;
-            background: k.color.darker(0.55);
+            background: root.value-mode ? (k.selected ? Theme.selected : Theme.sidebar) : k.color.darker(0.55);
             border-width: 2px;
-            border-color: k.color;
+            border-color: root.value-mode ? (k.selected ? Palette.accent-background : Theme.border) : k.color;
             accessible-role: button;
             accessible-label: "Key " + k.label;
             accessible-id: root.aid + "/" + k.led;
-            accessible-value: Backend.color-hex(k.color);
+            accessible-value: root.value-mode ? root.show(k) : Backend.color-hex(k.color);
+            accessible-item-selected: k.selected;
             accessible-action-set-value(v) => {
                 root.key-text(k.led, v);
             }
 
-            Text {
-                text: k.label;
-                font-size: 11px;
-                color: white;
+            VerticalLayout {
+                alignment: center;
+
+                Text {
+                    text: k.label;
+                    font-size: 11px;
+                    horizontal-alignment: center;
+                    color: root.value-mode ? Theme.text : white;
+                }
+
+                if root.value-mode: Text {
+                    text: root.show(k);
+                    font-size: 10px;
+                    horizontal-alignment: center;
+                    color: Theme.muted;
+                }
             }
 
             TouchArea {
                 enabled: root.enabled;
                 mouse-cursor: pointer;
                 clicked => {
-                    k.color = root.brush;
-                    root.key-edited(k.led, root.brush);
+                    if root.value-mode {
+                        k.selected = !k.selected;
+                    } else {
+                        k.color = root.brush;
+                        root.key-edited(k.led, root.brush);
+                    }
                 }
             }
         }

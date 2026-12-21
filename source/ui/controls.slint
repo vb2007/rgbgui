@@ -11,7 +11,7 @@ import { ButtonMapEditor } from "widgets/button-map.slint";
 export component ControlRow inherits VerticalLayout {
     in property <string> device;
     in property <Control> control;
-    private property <bool> wide: control.kind == ControlKind.per-key || control.kind == ControlKind.strip || control.kind == ControlKind.button-map;
+    private property <bool> wide: control.kind == ControlKind.per-key || control.kind == ControlKind.per-key-value || control.kind == ControlKind.strip || control.kind == ControlKind.button-map;
     private property <bool> enabled: !control.disabled;
     private property <string> aid: device + "/" + control.id; // accessible-id, used by e2e tests
     // Widgets below mirror their control value in `current`: a user edit replaces the widget's
@@ -149,12 +149,24 @@ export component ControlRow inherits VerticalLayout {
         }
     }
 
-    if control.kind == ControlKind.per-key: KeyboardEditor {
+    if control.kind == ControlKind.per-key || control.kind == ControlKind.per-key-value: KeyboardEditor {
         aid: root.aid;
         enabled: root.enabled;
         keys: control.keys;
-        cols: control.max;
-        rows: control.value;
+        cols: control.cols;
+        rows: control.rows;
+        value-mode: control.kind == ControlKind.per-key-value;
+        min: control.min;
+        max: control.max;
+        step: control.step;
+        unit: control.unit;
+        options: control.options;
+        set-selected(v) => {
+            Backend.set-selected-keys(device, control.id, v);
+        }
+        select-all(on) => {
+            Backend.select-all-keys(device, control.id, on);
+        }
         key-edited(led, c) => {
             Backend.set-led-color(device, control.id, led, c);
         }
