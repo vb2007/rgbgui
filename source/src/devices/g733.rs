@@ -1257,3 +1257,74 @@ mod driver_tests {
         }
     }
 }
+
+/// Hardware tests on the real headset: `cargo test --lib g733::live -- --ignored --nocapture --test-threads=1`.
+/// Check first that no other tool talks to it (`pgrep -a openrgb`).
+#[cfg(test)]
+mod live {
+    use super::*;
+
+    fn raw() -> Hidpp<std::fs::File> {
+        let node = hidraw::find(VID, PID)
+            .into_iter()
+            .find(|n| {
+                n.report_descriptor()
+                    .is_ok_and(|d| d.windows(3).any(|w| w == [0x06, 0x43, 0xFF]))
+            })
+            .expect("G733 connected");
+        let file = hidpp::open_hidraw(&node.dev).unwrap();
+        hidraw::verify(&file, &node).unwrap();
+        Hidpp::new(file, hidpp::DEVICE_INDEX_WIRED)
+    }
+
+    /// Read-only: prints every control the driver reports.
+    #[test]
+    #[ignore]
+    fn read_controls() {
+        let mut devices = probe().unwrap();
+        assert_eq!(devices.len(), 1);
+        for c in devices[0].controls().unwrap() {
+            println!("{:<18} {:?}", c.id, c.kind);
+        }
+    }
+
+    /// Writes sidetone and the RAM-store EQ, reads them back, and restores what was there.
+    #[test]
+    #[ignore]
+    fn sidetone_and_eq_round_trip() {
+        let mut h = raw();
+        let sidetone = h.call(feature::SIDETONE, func::SIDETONE_GET, &[]).unwrap()[0];
+        let eq = parse_eq(&h.call(feature::EQUALIZER, func::EQ_GET, &[0]).unwrap());
+        println!("before: sidetone {sidetone}, eq {eq:?}");
+
+        h.call(feature::SIDETONE, func::SIDETONE_SET, &set_sidetone(20))
+            .unwrap();
+        let back = h.call(feature::SIDETONE, func::SIDETONE_GET, &[]).unwrap()[0];
+        h.call(
+            feature::SIDETONE,
+            func::SIDETONE_SET,
+            &set_sidetone(sidetone),
+        )
+        .unwrap();
+        let restored = h.call(feature::SIDETONE, func::SIDETONE_GET, &[]).unwrap()[0];
+        println!("sidetone: wrote 20, read {back}, restored {restored}");
+
+        let mut test = eq;
+        test[0] = if eq[0] == 3 { 4 } else { 3 };
+        let store = EqStore::Ram;
+        let w = h.call(feature::EQUALIZER, func::EQ_SET, &set_eq(store, &test, 12));
+        let after = h
+            .call(feature::EQUALIZER, func::EQ_GET, &[0])
+            .map(|p| parse_eq(&p));
+        // restore only if the test write was accepted
+        let r = w
+            .is_ok()
+            .then(|| h.call(feature::EQUALIZER, func::EQ_SET, &set_eq(store, &eq, 12)));
+        let restored_eq = parse_eq(&h.call(feature::EQUALIZER, func::EQ_GET, &[0]).unwrap());
+        println!("eq {store:?}: write {w:?}, read {after:?}, restore {r:?}, now {restored_eq:?}");
+
+        assert_eq!((back, restored), (20, sidetone));
+        assert!(w.is_ok());
+        assert_eq!(restored_eq, eq);
+    }
+}
