@@ -10,6 +10,7 @@ use crate::model::{Control, Device, DeviceKind, Kind, Value, apply as apply_valu
 use crate::transport::i2c::{self, Adapter, I2c};
 use std::io;
 
+pub const PCI_DEVICE: (u16, u16) = (0x10de, 0x2805);
 pub const SUBSYSTEM: (u16, u16) = (0x1458, 0x4112);
 pub const ADAPTER_NAME: &str = "NVIDIA i2c adapter 1 at 1:00.0";
 pub const ADDRESS: u8 = 0x71;
@@ -114,18 +115,25 @@ const MODE_VALUES: [Mode; 6] = [
 
 /// Finds the card's adapter through sysfs only; opens nothing.
 pub fn probe() -> io::Result<Vec<Box<dyn Device>>> {
-    Ok(i2c::adapters()
-        .into_iter()
-        .filter(is_our_adapter)
-        .take(1)
+    let mut found: Vec<_> = i2c::adapters().into_iter().filter(is_our_adapter).collect();
+    if found.len() > 1 {
+        return Err(io::Error::other(
+            "more than one matching adapter, refusing to guess",
+        ));
+    }
+    Ok(found
+        .pop()
         .map(|adapter| Box::new(Gpu::new(adapter)) as Box<dyn Device>)
+        .into_iter()
         .collect())
 }
 
 fn is_our_adapter(a: &Adapter) -> bool {
     a.name == ADAPTER_NAME
-        && a.pci
-            .is_some_and(|p| (p.subsystem_vendor, p.subsystem_device) == SUBSYSTEM)
+        && a.pci.is_some_and(|p| {
+            (p.vendor, p.device) == PCI_DEVICE
+                && (p.subsystem_vendor, p.subsystem_device) == SUBSYSTEM
+        })
 }
 
 /// Sends the identify command and checks the reply against the reference card.
@@ -195,9 +203,9 @@ impl Gpu {
 }
 
 /// Values used for fields still unknown when the first write needs them; they become known.
-const DEFAULTS: [(&str, Value); 4] = [
+/// Colour has none: while it is unknown the colour write is skipped and the card keeps its own.
+const DEFAULTS: [(&str, Value); 3] = [
     ("mode", Value::Index(0)),
-    ("color", Value::Color([255, 255, 255])),
     ("speed", Value::Number(5.0)),
     ("brightness", Value::Number(BRIGHTNESS_MAX as f32)),
 ];
@@ -234,16 +242,22 @@ fn commands(state: &[Control]) -> io::Result<Vec<[u8; 4]>> {
     if mode == OFF {
         return Ok(off());
     }
-    let (
-        Kind::Color(Some(rgb)),
-        Kind::Slider { value: speed, .. },
-        Kind::Slider { value: bright, .. },
-    ) = (kind(&s, "color"), kind(&s, "speed"), kind(&s, "brightness"))
+    let (Kind::Color(rgb), Kind::Slider { value: speed, .. }, Kind::Slider { value: bright, .. }) =
+        (kind(&s, "color"), kind(&s, "speed"), kind(&s, "brightness"))
     else {
-        unreachable!("filled")
+        unreachable!("fixed control list")
     };
-    apply(MODE_VALUES[mode], *speed as u8, *bright as u8, *rgb)
-        .map_err(|e| io::Error::other(format!("{e:?}")))
+    let mut cmds = apply(
+        MODE_VALUES[mode],
+        *speed as u8,
+        *bright as u8,
+        rgb.unwrap_or_default(),
+    )
+    .map_err(|e| io::Error::other(format!("{e:?}")))?;
+    if rgb.is_none() {
+        cmds.retain(|c| c[0] != 0x40);
+    }
+    Ok(cmds)
 }
 
 fn fill_defaults(state: &mut [Control]) {
@@ -336,6 +350,9 @@ mod tests {
             SUBSYSTEM
         )));
         assert!(!is_our_adapter(&adapter(ADAPTER_NAME, (0x1458, 0x4111))));
+        let mut other_gpu = adapter(ADAPTER_NAME, SUBSYSTEM);
+        other_gpu.pci.as_mut().unwrap().device = 0x2803;
+        assert!(!is_our_adapter(&other_gpu));
         assert!(!is_our_adapter(&Adapter {
             pci: None,
             ..adapter(ADAPTER_NAME, SUBSYSTEM)
@@ -351,6 +368,18 @@ mod tests {
                 .iter()
                 .all(|id| is_unknown(kind(&g.state, id)))
         );
+    }
+
+    #[test]
+    fn unknown_colour_is_not_overwritten() {
+        let mut s = gpu().state;
+        set(&mut s, "brightness", &Value::Number(50.0)).unwrap();
+        assert_eq!(
+            commands(&s).unwrap(),
+            vec![[0xAC, 0x01, 0x00, 0x00], [0x88, 0x01, 0x05, 0x32]]
+        );
+        fill_defaults(&mut s);
+        assert!(is_unknown(kind(&s, "color")));
     }
 
     #[test]
@@ -417,7 +446,7 @@ mod tests {
     }
 
     /// Live: sends only the identify command. Needs the orchestrator's approval and a cold boot.
-    /// `cargo test identify_live -- --ignored --nocapture`
+    /// `cargo test devices::gigabyte_rtx4060ti::tests::identify_live -- --exact --ignored --nocapture`
     #[test]
     #[ignore]
     fn identify_live() {
@@ -434,6 +463,15 @@ mod tests {
             .filter(is_our_adapter)
             .collect::<Vec<_>>();
         assert_eq!(adapter.len(), 1, "exactly one matching adapter");
+        let holders = std::process::Command::new("fuser")
+            .arg(&adapter[0].dev)
+            .output()
+            .unwrap();
+        assert!(
+            holders.stdout.is_empty(),
+            "another process holds {:?}",
+            adapter[0].dev
+        );
         assert_eq!(IDENTIFY, [0xAB, 0, 0, 0, 0, 0, 0, 0]);
         println!(
             "{} addr {ADDRESS:#04x} write {IDENTIFY:02X?} then read 4",
