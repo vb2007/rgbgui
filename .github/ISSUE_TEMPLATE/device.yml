@@ -1,0 +1,41 @@
+name: Device support
+description: Request support for an RGB device (motherboard, GPU, RAM, keyboard, mouse, fan controller, etc.) that isn't recognized yet.
+title: "[Device] "
+labels: ["enhancement"]
+assignees:
+  - vb2007
+body:
+  - type: dropdown
+    attributes:
+      label: Device type
+      options:
+        - Motherboard
+        - GPU
+        - RAM
+        - Keyboard
+        - Mouse
+        - Headset
+        - Fan / LED controller
+        - Other
+    validations:
+      required: true
+  - type: input
+    attributes:
+      label: Manufacturer & model
+      placeholder: ex. ASUS ROG Strix B550-F Gaming
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: Device IDs
+      description: For USB devices, the matching line from `lsusb`. For PCI devices (GPUs), the line from `lspci -nn`. For RAM / motherboard, the output of `sudo i2cdetect -l` if you have it.
+      render: shell
+  - type: input
+    attributes:
+      label: Known working software
+      description: Other tools that can already control it, if any (useful as a protocol reference).
+      placeholder: ex. OpenRGB 0.9, vendor's Windows app
+  - type: textarea
+    attributes:
+      label: Additional info
+      description: Number of zones / LEDs, supported effects, links to protocol docs, etc.
