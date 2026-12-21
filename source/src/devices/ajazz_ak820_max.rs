@@ -1077,6 +1077,15 @@ pub fn encode_change(
     encode_ledparam(&led).ok_or_else(bad)
 }
 
+/// True for a toggle set to the value it already has: nothing to send.
+pub fn unchanged_toggle(state: &State, control: &str, value: &Value) -> bool {
+    match (control, value) {
+        ("backlight", Value::Bool(on)) => (state.options[0] & OPT_BACKLIGHT_OFF == 0) == *on,
+        ("win_lock", Value::Bool(on)) => (state.options[0] & OPT_WIN_LOCK != 0) == *on,
+        _ => false,
+    }
+}
+
 fn set_bit(byte: &mut u8, bit: u8, on: bool) {
     if on { *byte |= bit } else { *byte &= !bit }
 }
@@ -1323,6 +1332,7 @@ impl Device for Ak820Max {
                 self.host.hall[usize::from(slot)] = Some(key); // the board switches to custom (3)
                 Ok(())
             }
+            _ if unchanged_toggle(&state, control, value) => Ok(()),
             _ => {
                 let report = encode_change(&state, &self.host.modes, control, value)?;
                 let (link, _) = self.link()?;
@@ -1709,6 +1719,10 @@ mod tests {
             &enc("win_lock", Value::Bool(true)).unwrap()[..8],
             &[6, 0, 0x01, 0, 0, 0, 0, 0xF8]
         );
+        assert!(unchanged_toggle(&state, "backlight", &Value::Bool(true)));
+        assert!(unchanged_toggle(&state, "win_lock", &Value::Bool(false)));
+        assert!(!unchanged_toggle(&state, "win_lock", &Value::Bool(true)));
+        assert!(!unchanged_toggle(&state, "brightness", &Value::Number(4.0)));
         let layer2 = State {
             profile: 4,
             ..state.clone()
