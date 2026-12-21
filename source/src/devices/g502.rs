@@ -889,9 +889,13 @@ impl<T: Read + Write> Session<T> {
         Ok(())
     }
 
-    /// Shows a zone's staged effect right away, without touching flash (best effort:
-    /// in onboard mode the next profile load replaces it anyway).
+    /// Shows a zone's staged effect right away, without touching flash (best effort).
+    /// Not while read-only: in host mode another tool owns the lighting, and a bad-CRC
+    /// profile's LED bytes can't be trusted. Staging still works.
     fn preview_led(&mut self, zone: usize) {
+        if self.read_only.is_some() {
+            return;
+        }
         if let Some(p) = zone_effect_params(
             &self.staged.led_bytes(zone),
             zone as u8,
@@ -1136,11 +1140,7 @@ impl<T: Read + Write> Session<T> {
             }
             ("discard", Value::Trigger) => {
                 self.reload()?;
-                // Not while read-only: in host mode another tool owns the lighting, and a
-                // bad-CRC profile's LED bytes can't be trusted.
-                if self.read_only.is_none() {
-                    self.show_staged_leds();
-                }
+                self.show_staged_leds(); // skipped while read-only, see preview_led
                 Ok(())
             }
             ("factory", Value::Trigger) => self.stage_factory(),
@@ -2488,7 +2488,7 @@ mod tests {
     }
 
     #[test]
-    fn discard_leaves_the_lighting_alone_while_read_only() {
+    fn read_only_sessions_leave_the_lighting_alone() {
         for (name, tweak) in [
             (
                 "ro-host",
@@ -2501,6 +2501,8 @@ mod tests {
         ] {
             let (mut s, st, _tmp) = session_with(name, tweak);
             s.set("discard", &Value::Trigger).unwrap();
+            s.set("led1_effect", &Value::Index(1)).unwrap(); // staged, not previewed
+            assert_eq!(s.staged.led(1), Led::Fixed([0xFF; 3]), "{name}");
             assert_eq!(led_frames(&st), 0, "{name}");
         }
     }
@@ -2779,13 +2781,16 @@ mod tests {
         );
     }
 
-    /// setZoneEffect on the logo (zone 1), RAM only (`p12 = 0`), then restored by
-    /// reloading profile 1. Index or ID for `p1`:
+    /// setZoneEffect on one zone (`RGBGUI_G502_ZONE`: 0 = DPI lights, 1 = logo, the
+    /// default), RAM only (`p12 = 0`), then restored by re-sending the profile's effects
+    /// for both zones (reselecting the active profile does not restore them). Index or ID
+    /// for `p1`:
     /// - probe, no eyes needed: `p1 = 0x0A` is out of range as an index (4 effects) but is
     ///   breathing as an ID, so an error means index;
     /// - with `RGBGUI_G502_VISUAL=1`: fixed red for 6 s (`p1 = 1` means fixed either way),
     ///   then `p1 = 3` with breathing parameters for 10 s: breathing green = index,
-    ///   colour cycle = ID, still red = ignored in onboard mode.
+    ///   colour cycle = ID, still red = ignored in onboard mode. `RGBGUI_G502_RED_ONLY=1`
+    ///   skips the countdown and shows only solid red, for 10 s.
     #[test]
     #[ignore = "changes G502 lighting; needs RGBGUI_LIVE_WRITE=<this test>"]
     fn live_zone_effect() {
