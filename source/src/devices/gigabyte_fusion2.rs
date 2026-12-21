@@ -692,6 +692,10 @@ impl Mode {
     }
 }
 
+fn zone_index(zone: Zone) -> usize {
+    Zone::ALL.iter().position(|z| *z == zone).unwrap()
+}
+
 fn header_of(zone: Zone) -> Option<Header> {
     match zone {
         Zone::DLed1 => Some(Header::DLed1),
@@ -1230,6 +1234,14 @@ impl Fusion2 {
                     .map_or(0, LengthClass::capacity);
                 let hs = &mut self.headers[other as usize];
                 hs.lit = MAX_ARGB_LEDS.min(hs.lit.max(n).max(capacity));
+                out.extend(self.render(oz));
+            } else if !self.wants_direct(other)
+                && out.iter().any(|p| p[1] == CMD_DIRECT_MASK)
+                && matches!(self.zones[zone_index(oz)].mode, Mode::Effect(_))
+                && self.zones[zone_index(oz)].sent.is_none()
+            {
+                // The shared 0x32 just put the other header back on its effect slot, whose
+                // content is no longer known: write its effect again.
                 out.extend(self.render(oz));
             }
         }
@@ -2331,6 +2343,50 @@ mod tests {
     }
 
     #[test]
+    fn leaving_per_led_after_a_failure_rewrites_the_other_effect() {
+        // D_LED1 leaves per-LED mode for Static, but that send fails (state forgotten).
+        let mut d = driver();
+        d.plan("d_led1.mode", &mode_index(Zone::DLed1, Mode::Direct))
+            .unwrap();
+        let stat1 = mode_index(Zone::DLed1, Mode::Effect(EffectKind::Static));
+        d.plan("d_led1.mode", &stat1).unwrap();
+        d.forget_hardware_state();
+        // The next D_LED2 edit sends cc 32 00, which puts D_LED1 on its slot: rewrite it.
+        let stat2 = mode_index(Zone::DLed2, Mode::Effect(EffectKind::Static));
+        let p = d.plan("d_led2.mode", &stat2).unwrap();
+        assert_eq!(p[0], direct_mode(false, false));
+        assert!(
+            p.iter().any(|p| p[1] == 0x25),
+            "D_LED1's effect is rewritten"
+        );
+        assert!(p.contains(&apply(0x20)));
+        assert!(p.contains(&apply(0x40)));
+    }
+
+    #[test]
+    fn both_headers_restore_their_length_class_in_one_plan() {
+        // D_LED1 saved at 100 (per-LED), D_LED2 at 300; the controller holds 32 for both.
+        let mut d = Fusion2::new(None);
+        let saved: Settings = [("d_led1.leds.count", "100"), ("d_led2.leds.count", "300")]
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .into();
+        d.apply_settings(&saved);
+        d.set_info(Info::decode(&hex(LIVE_INFO)).unwrap());
+        d.zones[3].mode = Mode::Direct;
+        let stat = mode_index(Zone::DLed2, Mode::Effect(EffectKind::Static));
+        let p = d.plan("d_led2.mode", &stat).unwrap();
+        let lengths: Vec<_> = p.iter().filter(|p| p[1] == 0x34).collect();
+        assert_eq!(lengths.len(), 2);
+        let mask = p.iter().position(|p| p[1] == 0x32).unwrap();
+        assert!(
+            p[..mask].iter().filter(|p| p[1] == 0x34).count() == 2,
+            "both before cc 32"
+        );
+        // The last 0x34 written leaves D_LED1 at 256 (2) and D_LED2 at 512 (3).
+        expect(lengths[1], "cc 34 32 00 00");
+    }
+
+    #[test]
     fn leaving_per_led_restores_the_effect_slot() {
         let mut d = driver();
         d.plan("d_led1.mode", &mode_index(Zone::DLed1, Mode::Direct))
@@ -2475,12 +2531,19 @@ mod tests {
                         c.spare0, c.d_led1, c.d_led2, c.mainboard, c.spare1
                     );
                 };
-                dump(&d);
-                d.headers[1].order = ColorOrder::ALL
+                let order = ColorOrder::ALL
                     .into_iter()
-                    .find(|o| format!("{o:?}").eq_ignore_ascii_case(v));
-                d.write_order_unchecked(Header::DLed2).unwrap();
-                dump(&d);
+                    .find(|o| format!("{o:?}").eq_ignore_ascii_case(v))
+                    .expect("cal_dled2=<ORDER>");
+                if dry {
+                    let info = d.info.as_ref().unwrap();
+                    show(&encode_calibration_change(info, CalWord::DLed2, order).unwrap());
+                } else {
+                    dump(&d);
+                    d.headers[1].order = Some(order);
+                    d.write_order_unchecked(Header::DLed2).unwrap();
+                    dump(&d);
+                }
             } else {
                 if dry {
                     d.plan(id, &parse_value(v)).unwrap().iter().for_each(show);
@@ -2488,7 +2551,7 @@ mod tests {
                     d.set(id, &parse_value(v)).unwrap();
                 }
             }
-            println!("sent {step}");
+            println!("{} {step}", if dry { "dry" } else { "sent" });
         }
     }
 }
