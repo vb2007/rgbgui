@@ -1,0 +1,33 @@
+# RGB GUI: give the logged-in user (systemd-logind "uaccess") read/write access
+# to exactly the devices the app drives, and nothing else.
+# The 70- prefix runs these before 73-seat-late.rules, which applies uaccess.
+#
+# Install (as root), together with rgbgui-i2c.conf:
+#   install -m 644 udev/70-rgbgui.rules /etc/udev/rules.d/
+#   install -m 644 udev/rgbgui-i2c.conf /etc/modules-load.d/
+#   modprobe i2c-dev
+#   udevadm control --reload
+#   udevadm trigger --subsystem-match=hidraw --subsystem-match=i2c-dev
+# Then reboot: re-plugging refreshes only the USB nodes, and ACLs applied by
+# other rules (e.g. OpenRGB's) stay until the node is recreated.
+# Check with: getfacl /dev/hidrawN /dev/i2c-N   (your user should be listed)
+
+# USB HID devices, hidraw nodes only, by VID:PID.
+# Single-interface devices: the whole device.
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="048d", ATTRS{idProduct}=="5702", TAG+="uaccess"
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="046d", ATTRS{idProduct}=="0afe", TAG+="uaccess"
+
+# Devices that also type or point: only their configuration interface, so the
+# keystroke and pointer interfaces stay root-only. The USB interface's modalias
+# carries VID, PID and interface number in one attribute (one ATTRS rule can't
+# span the interface and its parent device). Interface numbers are from sysfs.
+# Epomaker keyboard: interface 2, vendor page 0xFFFF (interfaces 0 and 1 are keys).
+SUBSYSTEM=="hidraw", ATTRS{modalias}=="usb:v3151p4015d*in02", TAG+="uaccess"
+# G502 LIGHTSPEED on its cable: interface 2, HID++ (vendor page 0xFF00).
+# Its LIGHTSPEED receiver has another PID and gets its own line once #9 supports it.
+SUBSYSTEM=="hidraw", ATTRS{modalias}=="usb:v046DpC08Dd*in02", TAG+="uaccess"
+
+# I2C adapters, by the i2c-dev node's adapter name (bus numbers change between boots)
+SUBSYSTEM=="i2c-dev", ATTR{name}=="SMBus I801 adapter at *", TAG+="uaccess"
+# GPU: adapter 1 of this RTX 4060 Ti Gaming OC only (PCI subsystem 1458:4112, on the PCI parent).
+SUBSYSTEM=="i2c-dev", ATTR{name}=="NVIDIA i2c adapter 1 at *", ATTRS{subsystem_vendor}=="0x1458", ATTRS{subsystem_device}=="0x4112", TAG+="uaccess"
