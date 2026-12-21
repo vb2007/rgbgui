@@ -1,0 +1,154 @@
+import { Theme } from "theme.slint";
+
+// Saturation/value square, hue bar and presets. Emits picked() while dragging.
+component ColorPanel inherits Rectangle {
+    in property <color> value;
+    callback picked(color);
+    private property <float> h: value.to-hsv().hue;
+    private property <float> s: value.to-hsv().saturation;
+    private property <float> v: value.to-hsv().value;
+    width: 240px;
+    height: layout.preferred-height;
+    background: Theme.page;
+    border-radius: Theme.radius;
+    border-width: 1px;
+    border-color: Theme.border;
+
+    function emit() {
+        root.picked(hsv(h, s, v));
+    }
+
+    layout := VerticalLayout {
+        padding: 12px;
+        spacing: 10px;
+
+        Rectangle {
+            height: 150px;
+            border-radius: 4px;
+            background: @linear-gradient(90deg, #ffffff 0%, hsv(h, 1, 1) 100%);
+
+            Rectangle {
+                border-radius: 4px;
+                background: @linear-gradient(0deg, #000000 0%, #00000000 100%);
+            }
+
+            Rectangle {
+                x: s * parent.width - 6px;
+                y: (1 - v) * parent.height - 6px;
+                width: 12px;
+                height: 12px;
+                border-radius: 6px;
+                border-width: 2px;
+                border-color: white;
+            }
+
+            sv := TouchArea {
+                function apply() {
+                    s = clamp(self.mouse-x / self.width, 0, 1);
+                    v = 1 - clamp(self.mouse-y / self.height, 0, 1);
+                    emit();
+                }
+                pointer-event(e) => {
+                    if e.kind == PointerEventKind.down {
+                        apply();
+                    }
+                }
+                moved => {
+                    if self.pressed {
+                        apply();
+                    }
+                }
+            }
+        }
+
+        Rectangle {
+            height: 14px;
+            border-radius: 7px;
+            background: @linear-gradient(90deg, #ff0000 0%, #ffff00 16.67%, #00ff00 33.33%, #00ffff 50%, #0000ff 66.67%, #ff00ff 83.33%, #ff0000 100%);
+
+            Rectangle {
+                x: h / 360 * parent.width - 7px;
+                width: 14px;
+                height: 14px;
+                border-radius: 7px;
+                border-width: 2px;
+                border-color: white;
+            }
+
+            TouchArea {
+                function apply() {
+                    h = clamp(self.mouse-x / self.width, 0, 1) * 359.9;
+                    emit();
+                }
+                pointer-event(e) => {
+                    if e.kind == PointerEventKind.down {
+                        apply();
+                    }
+                }
+                moved => {
+                    if self.pressed {
+                        apply();
+                    }
+                }
+            }
+        }
+
+        HorizontalLayout {
+            spacing: 6px;
+            for preset in [#ff0000, #ff8000, #ffff00, #00ff00, #00ffff, #0000ff, #ff00ff, #ffffff]: Rectangle {
+                height: 22px;
+                border-radius: 4px;
+                background: preset;
+                border-width: 1px;
+                border-color: Theme.border;
+
+                TouchArea {
+                    clicked => {
+                        h = preset.to-hsv().hue;
+                        s = preset.to-hsv().saturation;
+                        v = preset.to-hsv().value;
+                        emit();
+                    }
+                }
+            }
+        }
+    }
+}
+
+// A colour swatch that opens the picker when clicked.
+export component ColorSwatch inherits Rectangle {
+    // Set locally on pick so the swatch follows the drag; the next device update rebinds it.
+    in-out property <color> value;
+    in property <bool> enabled: true;
+    callback picked(color);
+    width: 56px;
+    height: 28px;
+    border-radius: 6px;
+    border-width: 1px;
+    border-color: Theme.border;
+    background: value;
+    opacity: enabled ? 1 : 0.4;
+    accessible-role: button;
+    accessible-label: "Colour";
+
+    TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => {
+            popup.show();
+        }
+    }
+
+    popup := PopupWindow {
+        y: root.height + 4px;
+        close-policy: close-on-click-outside;
+
+        ColorPanel {
+            value: root.value;
+            picked(c) => {
+                root.value = c;
+                root.picked(c);
+            }
+        }
+    }
+}
