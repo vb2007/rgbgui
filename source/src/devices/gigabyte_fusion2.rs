@@ -250,6 +250,10 @@ impl LengthClass {
         }
     }
 
+    pub fn capacity(self) -> usize {
+        [32, 64, 256, 512, 1024][self as usize]
+    }
+
     fn from_nibble(n: u8) -> Option<Self> {
         [
             Self::Upto32,
@@ -630,7 +634,8 @@ pub struct Fusion2 {
     info: Option<Info>,
     zones: [ZoneState; 5],
     headers: [HeaderState; 2],
-    direct: [bool; 2],
+    /// The `0x32` bits as last sent; `None` until then, since the register can't be read back.
+    direct: [Option<bool>; 2],
 }
 
 impl Fusion2 {
@@ -646,7 +651,7 @@ impl Fusion2 {
                 speed: Speed::Normal,
             }),
             headers: Default::default(),
-            direct: [false; 2],
+            direct: [None; 2],
         }
     }
 
@@ -795,13 +800,25 @@ impl Fusion2 {
         let mut out = Vec::new();
         let z = &self.zones[Zone::ALL.iter().position(|x| *x == zone).unwrap()];
         if let Some(h) = header_of(zone) {
-            let hs = &mut self.headers[h as usize];
+            let hi = h as usize;
+            let capacity = self.info.as_ref().and_then(|i| i.length_class(h)).map_or(0, LengthClass::capacity);
+            let hs = &mut self.headers[hi];
             let direct = hs.ruler || hs.order_test || z.mode == Mode::Direct;
-            if direct != self.direct[h as usize] {
-                self.direct[h as usize] = direct;
-                out.push(direct_mode(self.direct[0], self.direct[1]));
-                hs.last_frame = None;
-                hs.lit = MAX_ARGB_LEDS.min(hs.lit.max(hs.leds.len()));
+            let send = match self.direct[hi] {
+                Some(known) => known != direct,
+                // Unknown register: leave it alone while the header stays "Unchanged".
+                None => direct || z.mode != Mode::Unchanged,
+            };
+            if send {
+                // One register covers both headers; an unknown bit for the other one goes to 0.
+                self.direct[hi] = Some(direct);
+                self.direct[1 - hi] = Some(self.direct[1 - hi].unwrap_or(false));
+                out.push(direct_mode(self.direct[0] == Some(true), self.direct[1] == Some(true)));
+                if direct {
+                    // Blank whatever an earlier run or app may have lit, up to the length class.
+                    hs.last_frame = None;
+                    hs.lit = MAX_ARGB_LEDS.min(hs.lit.max(hs.leds.len()).max(capacity));
+                }
             }
             if direct {
                 let n = hs.leds.len();
@@ -1217,8 +1234,10 @@ mod tests {
     #[test]
     fn nothing_connected_is_quiet() {
         let mut d = driver();
-        // Ruler on an uncalibrated header: direct mode, but no LED data at all.
-        assert_eq!(d.plan("d_led1.ruler", &Value::Bool(true)).unwrap(), vec![direct_mode(true, false)]);
+        // Ruler on an uncalibrated header: direct mode, then the 32-LED class blanked once.
+        let mut want = vec![direct_mode(true, false)];
+        want.extend(encode_frame(Header::DLed1, &[[0, 0, 0]; 32], ColorOrder::Grb));
+        assert_eq!(d.plan("d_led1.ruler", &Value::Bool(true)).unwrap(), want);
         assert_eq!(d.plan("d_led1.ruler", &Value::Bool(false)).unwrap(), vec![direct_mode(false, false)]);
     }
 
@@ -1256,8 +1275,9 @@ mod tests {
         d.plan("d_led1.leds", &Value::LedCount(4)).unwrap();
         let p = d.plan("d_led1.order_test", &Value::Bool(true)).unwrap();
         assert_eq!(p[0], direct_mode(true, false));
-        // LEDs 3..4 are sent dark too, in case the effect slot had lit them.
-        expect(&p[1], "cc 58 00 00 0c ff 00 00 00 ff 00");
+        // The rest of the 32-LED class is sent dark too, in case something had lit it.
+        expect(&p[1], "cc 58 00 00 39 ff 00 00 00 ff 00");
+        assert_eq!(p.len(), 3);
         assert!(d.build_controls().iter().any(|c| c.id == "d_led1.seen_green"));
         // A GRB strip shows green for byte 0 and red for byte 1.
         assert_eq!(d.plan("d_led1.seen_red", &Value::Index(2)).unwrap(), Vec::<Packet>::new());
@@ -1266,6 +1286,19 @@ mod tests {
         assert!(!d.headers[0].order_test);
         // Back to the header's mode (Unchanged): leave direct mode.
         assert_eq!(p, vec![direct_mode(false, false)]);
+    }
+
+    #[test]
+    fn unknown_direct_mask_is_cleared_before_an_effect() {
+        // OpenRGB or an earlier run may have left a header in per-LED mode.
+        let mut d = driver();
+        let p = d.plan("d_led1.mode", &mode_index(Zone::DLed1, Mode::Effect(EffectKind::Static))).unwrap();
+        expect(&p[0], "cc 32 00");
+        assert_eq!(p.len(), 3);
+        // Known now: the next effect change doesn't resend it.
+        assert_eq!(d.plan("d_led1.brightness", &Value::Number(50.0)).unwrap().len(), 2);
+        // "Unchanged" on an unknown register leaves it alone.
+        assert_eq!(d.plan("d_led2.order", &Value::Index(0)).unwrap(), Vec::<Packet>::new());
     }
 
     #[test]
