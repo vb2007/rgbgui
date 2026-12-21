@@ -1,0 +1,25 @@
+import { Palette } from "std-widgets.slint";
+import { DeviceState } from "model.slint";
+
+// Follows the system light/dark scheme through the std-widgets Palette.
+export global Theme {
+    out property <length> pad: 16px;
+    out property <length> gap: 10px;
+    out property <length> radius: 8px;
+    out property <length> label-width: 180px;
+    out property <length> sidebar-width: 260px;
+    out property <brush> sidebar: Palette.alternate-background;
+    out property <brush> page: Palette.background;
+    out property <brush> text: Palette.foreground;
+    out property <brush> muted: Palette.foreground.with-alpha(0.6);
+    out property <brush> border: Palette.border;
+    out property <brush> selected: Palette.accent-background.with-alpha(0.25);
+    out property <color> ok: #3fb950;
+    out property <color> danger: #e5534b;
+    out property <color> warn: #d29922;
+    out property <color> idle: #8b949e;
+
+    public pure function state-color(s: DeviceState) -> color {
+        s == DeviceState.ok ? ok : s == DeviceState.error ? danger : s == DeviceState.permission ? warn : idle
+    }
+}
