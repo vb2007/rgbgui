@@ -145,6 +145,8 @@ export component KeyboardEditor inherits VerticalLayout {
 
             VerticalLayout {
                 alignment: center;
+                padding-left: 2px;
+                padding-right: 2px;
 
                 Text {
                     text: k.label;
@@ -156,6 +158,7 @@ export component KeyboardEditor inherits VerticalLayout {
                 if root.value-mode: Text {
                     text: root.show(k);
                     font-size: 10px;
+                    overflow: elide;
                     horizontal-alignment: center;
                     color: Theme.muted;
                 }
