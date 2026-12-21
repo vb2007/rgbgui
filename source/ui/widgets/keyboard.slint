@@ -207,8 +207,8 @@ export component KeyboardEditor inherits VerticalLayout {
                     text: k.label;
                     font-size: 11px;
                     horizontal-alignment: center;
-                    // black or white, whichever reads on the key's own colour
-                    color: root.value-mode || k.color == transparent ? Theme.text : k.color.to-oklch().lightness > 0.65 ? black : white;
+                    // black or white, whichever contrasts more: they are equal near oklch lightness 0.56
+                    color: root.value-mode || k.color == transparent ? Theme.text : k.color.to-oklch().lightness > 0.56 ? black : white;
                 }
 
                 if root.value-mode: Text {
