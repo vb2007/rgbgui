@@ -411,8 +411,8 @@ impl Device for Gpu {
             return self.write_all(&[SAVE]);
         }
         // Raw colour is host-only: resend only when it changes what the card shows.
-        let resend = control != "raw_color"
-            || (mode_of(&next).is_some() && !is_unknown(kind(&next, "color")));
+        let shows_colour = mode_of(&next).is_some_and(|m| m != OFF && MODE_VALUES[m].uses_color());
+        let resend = control != "raw_color" || (shows_colour && !is_unknown(kind(&next, "color")));
         if resend {
             let frames = commands(&next)?;
             self.write_all(&frames)?;
@@ -556,6 +556,13 @@ mod tests {
         g.set("color", &Value::Color([0xFF, 0, 0])).unwrap();
         g.set("raw_color", &Value::Bool(false)).unwrap();
         assert_eq!(take_log().last().unwrap(), &vec![0x40, 0x99, 0x00, 0x00]);
+        // nothing visible changes in Cycle or Off
+        for mode in [4, OFF] {
+            g.set("mode", &Value::Index(mode)).unwrap();
+            take_log();
+            g.set("raw_color", &Value::Bool(true)).unwrap();
+            assert!(take_log().is_empty());
+        }
     }
 
     #[test]
@@ -814,7 +821,7 @@ mod tests {
     }
 
     #[test]
-    fn identify_rejects_mirror_and_others() {
+    fn identify_rejects_bad_replies() {
         assert!(parse_identify([0xAB; 4]).is_err());
         assert!(parse_identify([0xFF, 0x10, 0x52, 0x03]).is_err());
         assert!(parse_identify([0xAB, 0x13, 0x52, 0x03]).is_err());
