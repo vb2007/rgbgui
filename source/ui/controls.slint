@@ -21,6 +21,9 @@ export component ControlRow inherits VerticalLayout {
     pure function snap(v: float) -> float {
         control.step > 0 ? control.min + round((v - control.min) / control.step) * control.step : v
     }
+    pure function fixed(v: float) -> string {
+        snap(v).to-fixed(control.step >= 1 || control.step <= 0 ? 0 : control.step >= 0.1 ? 1 : 2)
+    }
 
     spacing: 8px;
 
@@ -106,7 +109,7 @@ export component ControlRow inherits VerticalLayout {
 
             Text {
                 width: 80px;
-                text: root.snap(slider.value) + (control.unit == "" ? "" : " " + control.unit);
+                text: root.fixed(slider.value) + (control.unit == "" ? "" : " " + control.unit);
                 vertical-alignment: center;
                 color: Theme.muted;
             }

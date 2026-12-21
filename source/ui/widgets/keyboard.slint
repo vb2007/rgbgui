@@ -32,8 +32,12 @@ export component KeyboardEditor inherits VerticalLayout {
     pure function snap(v: float) -> float {
         step > 0 ? min + round((v - min) / step) * step : v
     }
+    // As many decimals as the step has, so 0.1 mm steps show "2.1", not "2.1000001".
+    pure function fixed(v: float) -> string {
+        snap(v).to-fixed(step >= 1 || step <= 0 ? 0 : step >= 0.1 ? 1 : 2)
+    }
     pure function show(k: Key) -> string {
-        !k.known ? "–" : options.length > 0 ? options[round(k.value)] : snap(k.value) + unit
+        !k.known ? "–" : options.length > 0 ? options[round(k.value)] : fixed(k.value)
     }
 
     if !value-mode: HorizontalLayout {
@@ -96,7 +100,7 @@ export component KeyboardEditor inherits VerticalLayout {
 
             Text {
                 width: 70px;
-                text: root.snap(root.pending) + root.unit;
+                text: root.fixed(root.pending) + (root.unit == "" ? "" : " " + root.unit);
                 vertical-alignment: center;
                 color: Theme.muted;
             }
