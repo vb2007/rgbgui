@@ -281,6 +281,10 @@ const PRE_SET: Duration = Duration::from_millis(500);
 /// Total silence after a SET, reads included. A read 0.5 s after a 0x07 worked but the next
 /// transfer stalled the endpoint until a replug (2026-12-21, #11), so the board gets 2 s.
 const POST_SET: Duration = Duration::from_secs(2);
+/// Multi-page uploads (per-key picture): pages 100 ms apart, at most one upload per 10 s.
+/// Faster cadences stalled the endpoint on other boards of this family.
+const PAGE_GAP: Duration = Duration::from_millis(100);
+const UPLOAD_INTERVAL: Duration = Duration::from_secs(10);
 
 /// Opcodes the driver may send. Everything else is refused before it reaches the wire:
 /// unknown opcodes can be live writes on this firmware family (boot, erase, calibration).
@@ -290,6 +294,9 @@ const READS: &[u8] = &[
 /// Writes confirmed safe enough to send: lighting (read back by 0x87), options (0x86) and
 /// single keymap slots (read back by 0x89).
 const WRITES: &[u8] = &[op::SET_LEDPARAM, op::SET_KBOPTION, op::SET_KEY_SLOT];
+/// Multi-page uploads, sent only through `Link::write_pages`.
+/// shortcut: empty until the per-key upload is approved; then add op::SET_USERPIC (#11).
+const UPLOADS: &[u8] = &[];
 
 /// Effect type per wire number (from the vendor app's effect types), in the Effect choice's
 /// order. 13 shows the stored per-key picture. 20–22 need a host stream and are not offered.
@@ -374,6 +381,8 @@ pub struct Link<T, C> {
     /// No transfer may start before this.
     quiet_until: Duration,
     last_transfer: Duration,
+    /// When the last multi-page upload started (`None` before the first).
+    last_upload: Option<Duration>,
 }
 
 impl<T: Transport, C: Clock> Link<T, C> {
@@ -383,6 +392,7 @@ impl<T: Transport, C: Clock> Link<T, C> {
             clock,
             quiet_until: Duration::ZERO,
             last_transfer: Duration::ZERO,
+            last_upload: None,
         }
     }
 
@@ -413,6 +423,46 @@ impl<T: Transport, C: Clock> Link<T, C> {
         self.last_transfer = self.clock.now();
         self.quiet_until = self.last_transfer + POST_SET;
         sent
+    }
+}
+
+impl<T: Transport, C: Clock> Link<T, C> {
+    /// A multi-page SET (all pages one opcode): `PAGE_GAP` between pages, `POST_SET` of
+    /// silence after the last, and at most one upload per `UPLOAD_INTERVAL`.
+    pub fn write_pages(&mut self, pages: &[Report]) -> io::Result<()> {
+        self.write_pages_from(pages, UPLOADS)
+    }
+
+    fn write_pages_from(&mut self, pages: &[Report], list: &[u8]) -> io::Result<()> {
+        let opcode = pages.first().map(|p| p[0]);
+        if pages.is_empty() || pages.iter().any(|p| Some(p[0]) != opcode) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "pages of one opcode",
+            ));
+        }
+        for p in pages {
+            allowed(p, list)?;
+        }
+        let earliest = self
+            .last_upload
+            .map_or(Duration::ZERO, |t| t + UPLOAD_INTERVAL);
+        self.wait_until(
+            self.quiet_until
+                .max(self.last_transfer + PRE_SET)
+                .max(earliest),
+        );
+        self.last_upload = Some(self.clock.now());
+        for (i, p) in pages.iter().enumerate() {
+            if i > 0 {
+                self.clock.sleep(PAGE_GAP);
+            }
+            let sent = self.transport.set(p);
+            self.last_transfer = self.clock.now();
+            self.quiet_until = self.last_transfer + POST_SET;
+            sent?;
+        }
+        Ok(())
     }
 }
 
@@ -1263,6 +1313,53 @@ mod tests {
         "000041000000250000000c0000000e00000010000300e20000004200000026000000",
         "120000000f00000036000000e60000004300000027000000130000003300"
     );
+
+    #[test]
+    fn uploads_are_paced() {
+        let mut l = link(&[PASS[0]]);
+        let pages = encode_userpic(&[[0; 3]; 128]);
+        let up = [op::SET_USERPIC];
+        l.write_pages_from(&pages, &up).unwrap();
+        l.query(&packet(op::GET_LEDPARAM, &[])).unwrap();
+        l.write_pages_from(&pages, &up).unwrap();
+        let log = &l.transport.log;
+        let page_times: Vec<_> = log
+            .iter()
+            .filter(|e| e.2 == op::SET_USERPIC)
+            .map(|e| e.0)
+            .collect();
+        assert_eq!(page_times.len(), 14);
+        for burst in page_times.chunks(7) {
+            assert!(
+                burst.windows(2).all(|w| w[1] - w[0] >= PAGE_GAP),
+                "{burst:?}"
+            );
+        }
+        assert!(
+            page_times[7] - page_times[0] >= UPLOAD_INTERVAL,
+            "one upload per 10 s"
+        );
+        let read = log.iter().position(|e| e.2 == op::GET_LEDPARAM).unwrap();
+        assert!(
+            log[read].0 - page_times[6] >= POST_SET,
+            "silence after the last page"
+        );
+    }
+
+    #[test]
+    fn uploads_are_refused_until_allowed_and_must_share_one_opcode() {
+        let mut l = link(&[]);
+        let pages = encode_userpic(&[[0; 3]; 128]);
+        assert_eq!(
+            l.write_pages(&pages).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        let mut mixed = pages.clone();
+        mixed[3][0] = op::SET_LEDPARAM;
+        assert!(l.write_pages(&mixed).is_err());
+        assert!(l.write_pages(&[]).is_err());
+        assert!(l.transport.log.is_empty());
+    }
 
     /// Live, read-only: `cargo test -- --ignored ak820_live_read` with the keyboard plugged in.
     #[test]
