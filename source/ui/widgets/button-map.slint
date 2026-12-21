@@ -7,7 +7,9 @@ export component ButtonMapEditor inherits VerticalLayout {
     in property <[Binding]> bindings;
     in property <[string]> actions;
     in property <bool> enabled: true;
+    in property <string> aid; // accessible-id prefix: <device>/<control>
     callback binding-edited(int, int); // (button row, action index)
+    callback binding-text(int, string); // (button row, action name)
     spacing: 6px;
 
     for b[i] in root.bindings: HorizontalLayout {
@@ -22,6 +24,10 @@ export component ButtonMapEditor inherits VerticalLayout {
 
         ComboBox {
             width: 200px;
+            accessible-id: root.aid + "/" + i;
+            accessible-action-set-value(v) => {
+                root.binding-text(i, v);
+            }
             enabled: root.enabled;
             model: root.actions;
             current-index: b.action;

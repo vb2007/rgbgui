@@ -14,6 +14,10 @@ component DeviceItem inherits Rectangle {
     accessible-role: list-item;
     accessible-label: device.name;
     accessible-item-selected: selected;
+    accessible-id: "device:" + device.id;
+    accessible-action-default => {
+        root.clicked();
+    }
 
     touch := TouchArea {
         clicked => {
@@ -58,6 +62,9 @@ component DeviceItem inherits Rectangle {
 component StateBanner inherits Rectangle {
     in property <Device> device;
     private property <color> tint: Theme.state-color(device.state);
+    accessible-role: text;
+    accessible-id: "status:" + device.id;
+    accessible-label: device.message;
     border-radius: Theme.radius;
     background: tint.with-alpha(0.15);
     border-width: 1px;

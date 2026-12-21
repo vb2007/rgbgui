@@ -1,4 +1,5 @@
 import { Theme } from "theme.slint";
+import { Backend } from "model.slint";
 
 // Saturation/value square, hue bar and presets. Emits picked() while dragging.
 component ColorPanel inherits Rectangle {
@@ -126,6 +127,7 @@ export component ColorSwatch inherits Rectangle {
     in property <bool> enabled: true;
     in property <string> label: "Colour";
     callback picked(color);
+    callback text-edited(string);
     width: 56px;
     height: 28px;
     border-radius: 6px;
@@ -135,6 +137,10 @@ export component ColorSwatch inherits Rectangle {
     opacity: enabled ? 1 : 0.4;
     accessible-role: button;
     accessible-label: label;
+    accessible-value: Backend.color-hex(value);
+    accessible-action-set-value(v) => {
+        root.text-edited(v);
+    }
 
     TouchArea {
         enabled: root.enabled;

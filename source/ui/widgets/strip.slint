@@ -1,5 +1,6 @@
 import { SpinBox, Button } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
+import { Backend } from "../model.slint";
 import { ColorSwatch } from "../color-picker.slint";
 
 // ARGB strip: LED count plus one dot per LED; click a dot to paint it with the brush colour.
@@ -9,9 +10,11 @@ export component StripEditor inherits VerticalLayout {
     in property <int> count;
     in property <int> max-count;
     in property <bool> enabled: true;
+    in property <string> aid; // accessible-id prefix: <device>/<control>
     callback count-edited(int);
     callback led-edited(int, color);
     callback fill(color);
+    callback led-text(int, string); // (led index, "#rrggbb")
     private property <color> brush: #ff0000;
     private property <length> dot: 22px;
     private property <int> per-row: max(1, (self.width / (dot + 6px)).floor());
@@ -32,6 +35,7 @@ export component StripEditor inherits VerticalLayout {
         }
 
         spin := SpinBox {
+            accessible-id: root.aid + "/count";
             width: 110px;
             enabled: root.enabled;
             minimum: 0;
@@ -71,6 +75,7 @@ export component StripEditor inherits VerticalLayout {
         }
 
         Button {
+            accessible-id: root.aid + "/fill";
             text: "Fill all";
             enabled: root.enabled;
             clicked => {
@@ -92,6 +97,11 @@ export component StripEditor inherits VerticalLayout {
             border-color: Theme.border;
             accessible-role: button;
             accessible-label: "LED " + (i + 1);
+            accessible-id: root.aid + "/" + i;
+            accessible-value: Backend.color-hex(root.colors[i]);
+            accessible-action-set-value(v) => {
+                root.led-text(i, v);
+            }
 
             TouchArea {
                 enabled: root.enabled;

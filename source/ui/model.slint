@@ -58,6 +58,10 @@ export global Backend {
     callback fill-leds(string, string, color); // every LED of a per-key or strip control
     callback set-led-count(string, string, int);
     callback set-binding(string, string, int, int);
+    // Accessibility (and e2e): set a control from text: "#rrggbb", an option or an action name.
+    // The int is the LED or button index, or -1 for the control itself.
+    callback set-text(string, string, int, string);
+    pure callback color-hex(color) -> string;
 
     in-out property <[Device]> devices: [
         {
@@ -173,7 +177,7 @@ export global Backend {
         },
         {
             id: "mock:epomaker",
-            name: "Epomaker keyboard",
+            name: "AJAZZ AK820 MAX",
             detail: "ROYUAN · USB 3151:4015",
             kind: DeviceKind.keyboard,
             controls: [

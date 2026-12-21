@@ -1,14 +1,16 @@
 import { Button } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
-import { Key } from "../model.slint";
+import { Backend, Key } from "../model.slint";
 import { ColorSwatch } from "../color-picker.slint";
 
 // Per-key colours on the keyboard's real layout; click a key to paint it with the brush.
 export component KeyboardEditor inherits VerticalLayout {
     in property <[Key]> keys;
     in property <bool> enabled: true;
+    in property <string> aid; // accessible-id prefix: <device>/<control>
     callback key-edited(int, color); // (led index, colour)
     callback fill(color);
+    callback key-text(int, string); // (led index, "#rrggbb")
     private property <color> brush: #00c8ff;
     private property <length> unit: 44px;
     in property <float> cols: 16; // layout extent in key units
@@ -32,6 +34,7 @@ export component KeyboardEditor inherits VerticalLayout {
         }
 
         Button {
+            accessible-id: root.aid + "/fill";
             text: "Fill all";
             enabled: root.enabled;
             clicked => {
@@ -54,6 +57,11 @@ export component KeyboardEditor inherits VerticalLayout {
             border-color: k.color;
             accessible-role: button;
             accessible-label: "Key " + k.label;
+            accessible-id: root.aid + "/" + k.led;
+            accessible-value: Backend.color-hex(k.color);
+            accessible-action-set-value(v) => {
+                root.key-text(k.led, v);
+            }
 
             Text {
                 text: k.label;

@@ -13,6 +13,7 @@ export component ControlRow inherits VerticalLayout {
     in property <Control> control;
     private property <bool> wide: control.kind == ControlKind.per-key || control.kind == ControlKind.strip || control.kind == ControlKind.button-map;
     private property <bool> enabled: !control.disabled;
+    private property <string> aid: device + "/" + control.id; // accessible-id, used by e2e tests
     // Widgets below mirror their control value in `current`: a user edit replaces the widget's
     // own binding, so a `changed` handler puts the device's value back.
 
@@ -49,10 +50,14 @@ export component ControlRow inherits VerticalLayout {
             swatch := ColorSwatch {
                 y: (parent.height - self.height) / 2;
                 enabled: root.enabled;
+                accessible-id: root.aid;
                 label: control.label;
                 value: control.color;
                 picked(c) => {
                     Backend.set-color(device, control.id, c);
+                }
+                text-edited(t) => {
+                    Backend.set-text(device, control.id, -1, t);
                 }
             }
         }
@@ -65,6 +70,10 @@ export component ControlRow inherits VerticalLayout {
 
             combo := ComboBox {
                 min-width: 200px;
+                accessible-id: root.aid;
+                accessible-action-set-value(v) => {
+                    Backend.set-text(device, control.id, -1, v);
+                }
                 enabled: root.enabled;
                 model: control.options;
                 current-index: control.index;
@@ -82,6 +91,7 @@ export component ControlRow inherits VerticalLayout {
             }
 
             slider := Slider {
+                accessible-id: root.aid;
                 enabled: root.enabled;
                 minimum: control.min;
                 maximum: control.max;
@@ -109,6 +119,7 @@ export component ControlRow inherits VerticalLayout {
             }
 
             switch := Switch {
+                accessible-id: root.aid;
                 enabled: root.enabled;
                 checked: control.on;
                 toggled => {
@@ -120,6 +131,7 @@ export component ControlRow inherits VerticalLayout {
             alignment: start;
 
             Button {
+                accessible-id: root.aid;
                 enabled: root.enabled;
                 text: control.text == "" ? control.label : control.text;
                 clicked => {
@@ -128,6 +140,8 @@ export component ControlRow inherits VerticalLayout {
             }
         }
         if control.kind == ControlKind.readout: Text {
+            accessible-id: root.aid;
+            accessible-value: control.text;
             text: control.text;
             vertical-alignment: center;
             color: Theme.text;
@@ -136,6 +150,7 @@ export component ControlRow inherits VerticalLayout {
     }
 
     if control.kind == ControlKind.per-key: KeyboardEditor {
+        aid: root.aid;
         enabled: root.enabled;
         keys: control.keys;
         cols: control.max;
@@ -143,11 +158,15 @@ export component ControlRow inherits VerticalLayout {
         key-edited(led, c) => {
             Backend.set-led-color(device, control.id, led, c);
         }
+        key-text(led, t) => {
+            Backend.set-text(device, control.id, led, t);
+        }
         fill(c) => {
             Backend.fill-leds(device, control.id, c);
         }
     }
     if control.kind == ControlKind.strip: StripEditor {
+        aid: root.aid;
         enabled: root.enabled;
         colors: control.colors;
         count: control.value;
@@ -158,16 +177,23 @@ export component ControlRow inherits VerticalLayout {
         led-edited(i, c) => {
             Backend.set-led-color(device, control.id, i, c);
         }
+        led-text(i, t) => {
+            Backend.set-text(device, control.id, i, t);
+        }
         fill(c) => {
             Backend.fill-leds(device, control.id, c);
         }
     }
     if control.kind == ControlKind.button-map: ButtonMapEditor {
+        aid: root.aid;
         enabled: root.enabled;
         bindings: control.bindings;
         actions: control.options;
         binding-edited(b, a) => {
             Backend.set-binding(device, control.id, b, a);
+        }
+        binding-text(b, t) => {
+            Backend.set-text(device, control.id, b, t);
         }
     }
 }
