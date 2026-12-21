@@ -889,6 +889,14 @@ impl<T: Read + Write> Session<T> {
         }
     }
 
+    /// Re-sends every zone's staged effect. Reselecting the active profile doesn't bring
+    /// its LEDs back after a preview (live logo check, #32), so Discard and Save use this.
+    fn show_staged_leds(&mut self) {
+        for zone in 0..ZONES {
+            self.preview_led(zone);
+        }
+    }
+
     pub fn controls(&mut self) -> io::Result<Vec<Control>> {
         // The profile buttons can switch profiles behind our back.
         let c = self.call(F_ONBOARD_PROFILES, 4, &[])?;
@@ -1104,8 +1112,16 @@ impl<T: Read + Write> Session<T> {
             ("profile", Value::Index(i)) if *i < self.profiles as usize => {
                 self.select_profile(*i as u16 + 1)
             }
-            ("save", Value::Trigger) => self.save(),
-            ("discard", Value::Trigger) => self.reload(),
+            ("save", Value::Trigger) => {
+                self.save()?;
+                self.show_staged_leds();
+                Ok(())
+            }
+            ("discard", Value::Trigger) => {
+                self.reload()?;
+                self.show_staged_leds();
+                Ok(())
+            }
             ("factory", Value::Trigger) => self.stage_factory(),
             ("dpi_active", Value::Index(i)) if *i < DPI_LEVELS => {
                 self.check_writable()?;
@@ -1921,7 +1937,11 @@ mod tests {
         assert_eq!(writes[16].2[..15], want.sealed()[240..255]);
         assert_eq!(writes[16].2[15], 0);
         // No reselect: the firmware reloads the active profile itself.
-        assert!(!f.log.iter().any(|(_, n, _)| *n == 3 || *n == 0xC));
+        assert!(
+            !f.log
+                .iter()
+                .any(|(ff, n, _)| *ff == F_ONBOARD_PROFILES && (*n == 3 || *n == 0xC))
+        );
         assert_eq!((f.current, f.dpi_index), (1, 2));
         assert!(!s.dirty());
 
@@ -2345,6 +2365,27 @@ mod tests {
         assert!(no_writes(&st));
     }
 
+    #[test]
+    fn discard_and_save_show_the_saved_lighting() {
+        let (mut s, st, _tmp) = session("show-saved");
+        s.set("led1_effect", &Value::Index(1)).unwrap(); // preview fixed
+        s.set("discard", &Value::Trigger).unwrap();
+        let sent = |st: &Rc<RefCell<State>>| -> Vec<Vec<u8>> {
+            let st = st.borrow();
+            st.log
+                .iter()
+                .filter(|(f, n, _)| *f == F_COLOR_LED_EFFECTS && *n == 3)
+                .map(|(_, _, p)| p[..13].to_vec())
+                .collect()
+        };
+        // Both zones back to the profile's colour cycle (index 2, 8000 ms, 100 %), RAM only.
+        let cycle = |z| vec![z, 2, 0, 0, 0, 0, 0, 0x1F, 0x40, 0, 0, 0, 0];
+        assert_eq!(sent(&st)[1..], [cycle(0), cycle(1)]);
+        s.set("dpi1", &Value::Number(500.0)).unwrap();
+        s.set("save", &Value::Trigger).unwrap();
+        assert_eq!(sent(&st)[3..], [cycle(0), cycle(1)]);
+    }
+
     /// Read-only: the real detection and open path, then every control. Sends getters only.
     /// `cargo test devices::g502::tests::live_controls -- --ignored --nocapture`
     #[test]
@@ -2656,13 +2697,12 @@ mod tests {
             steps.push(s.call(F_COLOR_LED_EFFECTS, 3, &breathing));
             wait(10);
         }
-        // Restore: reloading the active profile puts its LEDs back; the switch loads the
-        // default DPI level, so set the current one again.
-        let reload = s.call(F_ONBOARD_PROFILES, 3, &[0, 1]);
+        // Restore: re-send the profile's own effects (reselecting the active profile does
+        // not restore them, as this check showed).
+        s.show_staged_leds();
         let level_restore = s.call(F_ONBOARD_PROFILES, 0xC, &[level]);
         println!("\n>>> DONE: the logo goes back to its usual changing colours.");
-        println!("steps {steps:?}; reload {reload:?}; level {level_restore:?}");
-        reload.unwrap();
+        println!("steps {steps:?}; level {level_restore:?}");
         level_restore.unwrap();
         assert_eq!(s.call(F_ONBOARD_PROFILES, 0xB, &[]).unwrap()[0], level);
         for st in steps {
