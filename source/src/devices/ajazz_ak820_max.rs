@@ -764,7 +764,8 @@ fn duration(s: u16) -> String {
 /// What the host keeps for state the board can't report back.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Host {
-    /// The per-key picture being edited, by slot (`None` = not set yet, sent as black).
+    /// The per-key picture being edited, by slot (`None` = not known yet; filled from the
+    /// stored picture before an upload, never sent as black).
     pub picture: Vec<Option<Rgb>>,
     /// The picture changed since the last upload.
     pub unsaved: bool,
@@ -2645,7 +2646,7 @@ mod tests {
         assert_eq!(&f10_feel(0)[..], &shallow[..]);
         assert_eq!(&f10_feel(34)[..], &deep[..]);
         assert!(
-            f10_feel(36)[4] <= f10_feel(36)[25],
+            f10_feel(34)[4] < f10_feel(34)[25],
             "actuation within the dead zone"
         );
     }
