@@ -44,7 +44,7 @@ Do nothing here if the project has already done these steps.
 These rules apply to every agent and every task, with no exceptions.
 
 1. **Issue first.** Each task starts from an issue made from one of the templates in `.github/ISSUE_TEMPLATE/`.
-2. **Track its status** on the [project board](https://github.com/users/vb2007/projects/10): Todo when created, In Progress when work starts.
+2. **Track its status** on the [project board](https://github.com/users/vb2007/projects/10). The board's automations add each new issue and set it to Todo, so your job is to set In Progress when work starts.
    Don't set Done: merging the PR closes the issue, and the board's workflows handle the rest.
 3. **One branch per issue**, named `<issue>-<slug>`, for example `12-static-color`, created from `main`.
 4. **Use a separate worktree when agents work in parallel**, so that no two agents share a checkout.
@@ -89,13 +89,18 @@ These are the project's IDs, taken from project 10, "RGB GUI development trackin
 | Status: In Progress | `47fc9ee4` |
 | Status: Done | `98236657` (don't set it) |
 
-Add the issue to the board.
-`item-add` is idempotent: if the board's auto-add workflow already added the issue, it returns the same item.
-The item starts as Todo.
+Don't add the issue to the board or set it to Todo yourself.
+The board's automations add every new issue on their own and set it to Todo.
+
+When work starts, look up the issue's board item:
 
 ```sh
-ITEM=$(gh project item-add 10 --owner vb2007 --url https://github.com/vb2007/rgbgui/issues/12 --format json --jq .id)
+ITEM=$(gh api graphql -F n=12 -f query='query($n:Int!){repository(owner:"vb2007",name:"rgbgui"){issue(number:$n){
+  projectItems(first:5){nodes{id project{number}}}}}}' --jq '.data.repository.issue.projectItems.nodes[]|select(.project.number==10).id')
 ```
+
+If `$ITEM` comes back empty, the automation hasn't run yet.
+Wait a few seconds and look again, or add the issue yourself with `gh project item-add 10 --owner vb2007 --url <issue url> --format json --jq .id`.
 
 When work starts, move the item to In Progress:
 
@@ -113,7 +118,7 @@ gh api graphql -f query='mutation($p:ID!,$i:ID!,$f:ID!,$o:String!){
   -f p=PVT_kwHOBBFN8M4Bwqvs -f i="$ITEM" -f f=PVTSSF_lAHOBBFN8M4BwqvszhumFYw -f o=47fc9ee4
 ```
 
-To find an existing issue's item ID and its current status:
+To see an issue's current status:
 
 ```sh
 gh api graphql -F n=12 -f query='query($n:Int!){repository(owner:"vb2007",name:"rgbgui"){issue(number:$n){
