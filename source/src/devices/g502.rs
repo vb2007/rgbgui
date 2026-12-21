@@ -219,7 +219,14 @@ pub enum Binding {
     /// `0x90` special function, see [`SPECIALS`].
     Special(u8),
     Disabled,
-    /// Macros and anything unknown: kept byte for byte.
+    /// Runs the macro at `address` in flash `sector`. libratbag reads `00 <sector> 00
+    /// <address>`, Solaar a 4-bit behaviour (0 = run), a 12-bit sector and a 16-bit address;
+    /// both agree for the small values used here.
+    Macro {
+        sector: u16,
+        address: u16,
+    },
+    /// Anything unknown (such as Solaar's "stop macro", behaviour 1): kept byte for byte.
     Raw([u8; 4]),
 }
 
@@ -234,6 +241,10 @@ impl Binding {
             },
             [0x80, 0x03, h, l] => Binding::Consumer(u16::from_be_bytes([h, l])),
             [0x90, code, ..] => Binding::Special(code),
+            [b0 @ 0x00..=0x0F, s, ah, al] => Binding::Macro {
+                sector: u16::from_be_bytes([b0, s]),
+                address: u16::from_be_bytes([ah, al]),
+            },
             [0xFF, ..] => Binding::Disabled,
             raw => Binding::Raw(raw),
         }
@@ -252,6 +263,11 @@ impl Binding {
             }
             Binding::Special(code) => [0x90, code, 0x00, 0x00],
             Binding::Disabled => [0xFF; 4],
+            Binding::Macro { sector, address } => {
+                let [sh, sl] = (sector & 0x0FFF).to_be_bytes();
+                let [ah, al] = address.to_be_bytes();
+                [sh, sl, ah, al]
+            }
             Binding::Raw(raw) => raw,
         }
     }
@@ -299,6 +315,7 @@ const P_DEFAULT_DPI: usize = 1;
 const P_SHIFT_DPI: usize = 2;
 const P_DPI: usize = 3;
 const P_BUTTONS: usize = 32;
+const P_GSHIFT: usize = 96;
 const P_LEDS: usize = 208;
 
 impl Profile {
@@ -340,6 +357,14 @@ impl Profile {
         let o = P_BUTTONS + 4 * i;
         self.0[o..o + 4].copy_from_slice(&b.encode());
     }
+    /// The G-Shift bank: what button `i` does while a G-Shift button is held.
+    pub fn gshift_binding(&self, i: usize) -> Binding {
+        Binding::decode(&self.0[P_GSHIFT + 4 * i..])
+    }
+    pub fn set_gshift_binding(&mut self, i: usize, b: Binding) {
+        let o = P_GSHIFT + 4 * i;
+        self.0[o..o + 4].copy_from_slice(&b.encode());
+    }
     pub fn led(&self, zone: usize) -> Led {
         Led::decode(&self.0[P_LEDS + 11 * zone..])
     }
@@ -367,6 +392,205 @@ impl Profile {
         seal(&mut b);
         b
     }
+}
+
+/// One step of an onboard macro (0x8100 macro format 1). Sizes and layouts follow
+/// libratbag where it reads them (delay, key, jump, noop, end); the other opcodes follow
+/// the opcode-range convention and are unverified on the mouse (#24).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MacroOp {
+    /// Waits one macro step.
+    Noop,
+    /// 0x20 vertical / 0x21 horizontal wheel.
+    Wheel { horizontal: bool, delta: i8 },
+    /// 0x40, milliseconds, big-endian.
+    Delay(u16),
+    /// 0x41 down / 0x42 up, mouse-button mask (big-endian, as in bindings).
+    Buttons { down: bool, mask: u16 },
+    /// 0x43 press / 0x44 release: modifier bitmask and a keyboard (page 7) usage.
+    Key { down: bool, modifiers: u8, key: u8 },
+    /// 0x45 down / 0x46 up, consumer (page 0x0C) usage, big-endian.
+    Consumer { down: bool, usage: u16 },
+    /// 0x60: continue at `offset` in `sector` (3 bytes, as libratbag reads it).
+    Jump { sector: u8, offset: u8 },
+    /// 0x61, pointer move, big-endian i16s (unverified).
+    Move { dx: i16, dy: i16 },
+    /// 0xFF
+    End,
+}
+
+impl MacroOp {
+    /// Decodes one op at the start of `b`: the op and its length, or `None` for an unknown
+    /// opcode or a truncated op.
+    pub fn decode(b: &[u8]) -> Option<(MacroOp, usize)> {
+        let be = |i: usize| Some(u16::from_be_bytes([*b.get(i)?, *b.get(i + 1)?]));
+        let op = *b.first()?;
+        Some(match op {
+            0x00 => (MacroOp::Noop, 1),
+            0x20 | 0x21 => (
+                MacroOp::Wheel {
+                    horizontal: op == 0x21,
+                    delta: *b.get(1)? as i8,
+                },
+                2,
+            ),
+            0x40 => (MacroOp::Delay(be(1)?), 3),
+            0x41 | 0x42 => (
+                MacroOp::Buttons {
+                    down: op == 0x41,
+                    mask: be(1)?,
+                },
+                3,
+            ),
+            0x43 | 0x44 => (
+                MacroOp::Key {
+                    down: op == 0x43,
+                    modifiers: *b.get(1)?,
+                    key: *b.get(2)?,
+                },
+                3,
+            ),
+            0x45 | 0x46 => (
+                MacroOp::Consumer {
+                    down: op == 0x45,
+                    usage: be(1)?,
+                },
+                3,
+            ),
+            0x60 => (
+                MacroOp::Jump {
+                    offset: *b.get(1)?,
+                    sector: *b.get(2)?,
+                },
+                3,
+            ),
+            0x61 => (
+                MacroOp::Move {
+                    dx: be(1)? as i16,
+                    dy: be(3)? as i16,
+                },
+                5,
+            ),
+            0xFF => (MacroOp::End, 1),
+            _ => return None,
+        })
+    }
+
+    pub fn encode(&self, out: &mut Vec<u8>) {
+        match *self {
+            MacroOp::Noop => out.push(0x00),
+            MacroOp::Wheel { horizontal, delta } => {
+                out.extend([if horizontal { 0x21 } else { 0x20 }, delta as u8])
+            }
+            MacroOp::Delay(ms) => {
+                out.push(0x40);
+                out.extend(ms.to_be_bytes());
+            }
+            MacroOp::Buttons { down, mask } => {
+                out.push(if down { 0x41 } else { 0x42 });
+                out.extend(mask.to_be_bytes());
+            }
+            MacroOp::Key {
+                down,
+                modifiers,
+                key,
+            } => out.extend([if down { 0x43 } else { 0x44 }, modifiers, key]),
+            MacroOp::Consumer { down, usage } => {
+                out.push(if down { 0x45 } else { 0x46 });
+                out.extend(usage.to_be_bytes());
+            }
+            MacroOp::Jump { sector, offset } => out.extend([0x60, offset, sector]),
+            MacroOp::Move { dx, dy } => {
+                out.push(0x61);
+                out.extend(dx.to_be_bytes());
+                out.extend(dy.to_be_bytes());
+            }
+            MacroOp::End => out.push(0xFF),
+        }
+    }
+}
+
+/// Why a macro couldn't be read; the binding is then kept as it is.
+#[derive(Debug, PartialEq, Eq)]
+pub enum MacroError {
+    UnknownOpcode {
+        sector: u16,
+        offset: usize,
+        opcode: u8,
+    },
+    /// An op runs into the sector's last two bytes (its CRC) or past its end.
+    Truncated { sector: u16, offset: usize },
+    /// More than `MAX_MACRO_OPS` ops or `MAX_MACRO_JUMPS` jumps: probably a loop.
+    TooLong,
+    /// A jump or a binding points outside the macro sectors.
+    BadSector(u16),
+}
+
+pub const MAX_MACRO_OPS: usize = 1024;
+pub const MAX_MACRO_JUMPS: usize = 16;
+
+/// Reads the macro starting at (`sector`, `offset`), following jumps, up to its End.
+/// `sector_bytes` returns a sector's bytes, or `None` for a sector outside the macro area.
+/// The returned ops exclude jumps and the End.
+pub fn decode_macro(
+    mut sector_bytes: impl FnMut(u16) -> Option<[u8; SECTOR_SIZE]>,
+    mut sector: u16,
+    mut offset: usize,
+) -> Result<Vec<MacroOp>, MacroError> {
+    let mut ops = Vec::new();
+    let mut jumps = 0;
+    let mut data = sector_bytes(sector).ok_or(MacroError::BadSector(sector))?;
+    loop {
+        if ops.len() >= MAX_MACRO_OPS {
+            return Err(MacroError::TooLong);
+        }
+        let body = &data[..SECTOR_SIZE - 2]; // the CRC is not macro data
+        let Some((op, len)) = MacroOp::decode(body.get(offset..).unwrap_or(&[])) else {
+            // A known opcode that doesn't fit is truncated; anything else is unknown.
+            return Err(match body.get(offset) {
+                Some(&opcode) if MacroOp::decode(&[opcode, 0, 0, 0, 0]).is_none() => {
+                    MacroError::UnknownOpcode {
+                        sector,
+                        offset,
+                        opcode,
+                    }
+                }
+                _ => MacroError::Truncated { sector, offset },
+            });
+        };
+        match op {
+            MacroOp::End => return Ok(ops),
+            MacroOp::Jump {
+                sector: s,
+                offset: o,
+            } => {
+                jumps += 1;
+                if jumps > MAX_MACRO_JUMPS {
+                    return Err(MacroError::TooLong);
+                }
+                sector = s as u16;
+                offset = o as usize;
+                data = sector_bytes(sector).ok_or(MacroError::BadSector(sector))?;
+            }
+            op => {
+                ops.push(op);
+                offset += len;
+            }
+        }
+    }
+}
+
+/// Encodes ops as one stream ending in End (no jumps; placing it in flash is separate).
+pub fn encode_macro(ops: &[MacroOp]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for op in ops
+        .iter()
+        .filter(|op| !matches!(op, MacroOp::Jump { .. } | MacroOp::End))
+    {
+        op.encode(&mut out);
+    }
+    MacroOp::End.encode(&mut out);
+    out
 }
 
 /// 0x1001 getBatteryVoltage: millivolts and, on external power, the charge state.
@@ -1731,9 +1955,12 @@ mod tests {
             (Binding::Special(0x0C), [0x90, 0x0C, 0x00, 0x00]),
             (Binding::Disabled, [0xFF; 4]),
             (
-                Binding::Raw([0x00, 0x05, 0x00, 0x10]),
+                Binding::Macro {
+                    sector: 5,
+                    address: 0x10,
+                },
                 [0x00, 0x05, 0x00, 0x10],
-            ), // macro
+            ),
         ];
         for (b, bytes) in cases {
             assert_eq!(b.encode(), bytes, "{b:?}");
@@ -3066,6 +3293,212 @@ mod tests {
         );
         assert!(s.save().unwrap_err().to_string().contains("CRC"));
         assert_eq!(flash_frames(&st), 0);
+    }
+
+    #[test]
+    fn macro_and_gshift_bindings() {
+        // libratbag's and Solaar's readings of a macro binding.
+        assert_eq!(
+            Binding::decode(&[0x00, 0x06, 0x00, 0x10]),
+            Binding::Macro {
+                sector: 6,
+                address: 0x10
+            }
+        );
+        let m = Binding::Macro {
+            sector: 0x0A,
+            address: 0x0123,
+        };
+        assert_eq!(m.encode(), [0x00, 0x0A, 0x01, 0x23]);
+        assert_eq!(Binding::decode(&m.encode()), m);
+        // Solaar's "stop macro" (behaviour 1) stays raw.
+        assert_eq!(
+            Binding::decode(&[0x10, 0x06, 0, 0]),
+            Binding::Raw([0x10, 0x06, 0, 0])
+        );
+        // The user's profiles: no macros in either bank; the G-Shift bank is unused.
+        for sector in [P1, P2] {
+            let p = Profile::from_sector(sector).unwrap();
+            for i in 0..16 {
+                assert!(!matches!(p.binding(i), Binding::Macro { .. }));
+                assert_eq!(p.gshift_binding(i), Binding::Disabled, "slot {i}");
+            }
+        }
+        let mut p = Profile::from_sector(P1).unwrap();
+        p.set_gshift_binding(3, Binding::Special(0x03));
+        assert_eq!(&p.0[96 + 12..96 + 16], &[0x90, 0x03, 0x00, 0x00]);
+        assert_eq!(
+            p.binding(3),
+            Binding::Mouse(0x08),
+            "the normal bank is untouched"
+        );
+    }
+
+    #[test]
+    fn macro_ops_round_trip_byte_exact() {
+        let cases: [(MacroOp, &[u8]); 13] = [
+            (MacroOp::Noop, &[0x00]),
+            (
+                MacroOp::Wheel {
+                    horizontal: false,
+                    delta: -3,
+                },
+                &[0x20, 0xFD],
+            ),
+            (
+                MacroOp::Wheel {
+                    horizontal: true,
+                    delta: 2,
+                },
+                &[0x21, 0x02],
+            ),
+            (MacroOp::Delay(0x01F4), &[0x40, 0x01, 0xF4]),
+            (
+                MacroOp::Buttons {
+                    down: true,
+                    mask: 0x0001,
+                },
+                &[0x41, 0x00, 0x01],
+            ),
+            (
+                MacroOp::Buttons {
+                    down: false,
+                    mask: 0x0001,
+                },
+                &[0x42, 0x00, 0x01],
+            ),
+            (
+                MacroOp::Key {
+                    down: true,
+                    modifiers: 0x02,
+                    key: 0x04,
+                },
+                &[0x43, 0x02, 0x04],
+            ),
+            (
+                MacroOp::Key {
+                    down: false,
+                    modifiers: 0x02,
+                    key: 0x04,
+                },
+                &[0x44, 0x02, 0x04],
+            ),
+            (
+                MacroOp::Consumer {
+                    down: true,
+                    usage: 0x00E9,
+                },
+                &[0x45, 0x00, 0xE9],
+            ),
+            (
+                MacroOp::Consumer {
+                    down: false,
+                    usage: 0x00E9,
+                },
+                &[0x46, 0x00, 0xE9],
+            ),
+            (
+                MacroOp::Jump {
+                    sector: 7,
+                    offset: 0x20,
+                },
+                &[0x60, 0x20, 0x07],
+            ),
+            (
+                MacroOp::Move { dx: -10, dy: 300 },
+                &[0x61, 0xFF, 0xF6, 0x01, 0x2C],
+            ),
+            (MacroOp::End, &[0xFF]),
+        ];
+        for (op, bytes) in cases {
+            let mut out = vec![];
+            op.encode(&mut out);
+            assert_eq!(out, bytes, "{op:?}");
+            assert_eq!(MacroOp::decode(bytes), Some((op, bytes.len())));
+        }
+        assert_eq!(MacroOp::decode(&[0x47, 0, 0]), None, "unknown opcode");
+        assert_eq!(MacroOp::decode(&[0x40, 0x01]), None, "truncated");
+    }
+
+    #[test]
+    fn macros_decode_across_jumps_and_refuse_garbage() {
+        // "Shift+A, 500 ms, volume up" split across sectors 6 and 7.
+        let ops = [
+            MacroOp::Key {
+                down: true,
+                modifiers: 0x02,
+                key: 0x04,
+            },
+            MacroOp::Key {
+                down: false,
+                modifiers: 0x02,
+                key: 0x04,
+            },
+            MacroOp::Delay(500),
+            MacroOp::Consumer {
+                down: true,
+                usage: 0x00E9,
+            },
+            MacroOp::Consumer {
+                down: false,
+                usage: 0x00E9,
+            },
+        ];
+        let mut s6 = [0xFFu8; SECTOR_SIZE];
+        let mut s7 = [0xFFu8; SECTOR_SIZE];
+        let mut first = vec![];
+        for op in &ops[..3] {
+            op.encode(&mut first);
+        }
+        MacroOp::Jump {
+            sector: 7,
+            offset: 0x10,
+        }
+        .encode(&mut first);
+        s6[0x20..0x20 + first.len()].copy_from_slice(&first);
+        let rest = encode_macro(&ops[3..]);
+        s7[0x10..0x10 + rest.len()].copy_from_slice(&rest);
+        let sectors = |s| match s {
+            6 => Some(s6),
+            7 => Some(s7),
+            _ => None,
+        };
+        assert_eq!(decode_macro(sectors, 6, 0x20).unwrap(), ops);
+        assert_eq!(encode_macro(&ops[..1]), [0x43, 0x02, 0x04, 0xFF]);
+
+        // The mouse today: every macro sector erased, so any macro there is empty.
+        let erased = |_| Some([0xFF; SECTOR_SIZE]);
+        assert_eq!(decode_macro(erased, 6, 0), Ok(vec![]));
+        // Garbage, a run into the CRC, a jump outside the macro area, a jump loop.
+        let mut junk = [0xFFu8; SECTOR_SIZE];
+        junk[0] = 0x47;
+        assert_eq!(
+            decode_macro(|_| Some(junk), 6, 0),
+            Err(MacroError::UnknownOpcode {
+                sector: 6,
+                offset: 0,
+                opcode: 0x47
+            })
+        );
+        let mut tail = [0xFFu8; SECTOR_SIZE];
+        tail[251..253].copy_from_slice(&[0x40, 0x01]);
+        assert_eq!(
+            decode_macro(|_| Some(tail), 6, 251),
+            Err(MacroError::Truncated {
+                sector: 6,
+                offset: 251
+            })
+        );
+        let mut out = [0xFFu8; SECTOR_SIZE];
+        out[..3].copy_from_slice(&[0x60, 0x00, 0x01]); // jump to sector 1, a profile
+        let macro_area = |s: u16| (6..16).contains(&s).then_some(out);
+        assert_eq!(
+            decode_macro(macro_area, 6, 0),
+            Err(MacroError::BadSector(1))
+        );
+        let mut lp = [0xFFu8; SECTOR_SIZE];
+        lp[..3].copy_from_slice(&[0x60, 0x00, 0x06]); // jumps to itself
+        assert_eq!(decode_macro(|_| Some(lp), 6, 0), Err(MacroError::TooLong));
     }
 
     /// Read-only: the real detection and open path, then every control. Sends getters only.
