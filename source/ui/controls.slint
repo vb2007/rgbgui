@@ -192,6 +192,14 @@ export component ControlRow inherits VerticalLayout {
                 unknown-switch := Switch {
                     accessible-role: none;
                     enabled: root.enabled;
+                    // Hand focus over only if it is still here when the reply swaps the
+                    // switch: a user who tabbed on in the meantime keeps their place. (A focus
+                    // loss caused by the swap itself happens after control.unknown turned false.)
+                    changed has-focus => {
+                        if !self.has-focus && control.unknown {
+                            refocus = false;
+                        }
+                    }
                     toggled => {
                         refocus = self.has-focus;
                         Backend.set-toggle(device, control.id, self.checked);
