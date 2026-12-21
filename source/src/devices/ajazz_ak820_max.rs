@@ -17,6 +17,7 @@ pub mod op {
     pub const SET_KBOPTION: u8 = 0x06;
     pub const SET_LEDPARAM: u8 = 0x07;
     pub const SET_USERPIC: u8 = 0x0C;
+    pub const SET_KEY_SLOT: u8 = 0x13;
     pub const GET_REV: u8 = 0x80;
     pub const GET_PROFILE: u8 = 0x85;
     pub const GET_KBOPTION: u8 = 0x86;
@@ -125,6 +126,16 @@ pub fn decode_keymap(pages: &[Report]) -> Option<Keymap> {
         map[i] = [*slot[0], *slot[1], *slot[2], *slot[3]];
     }
     Some(map)
+}
+
+/// One keymap slot: `13 layer slot … CK` with the 4-byte action at bytes 8..12. Flash write.
+pub fn encode_key_slot(layer: u8, slot: u8, action: [u8; 4]) -> Option<Report> {
+    if layer > 7 || slot > 127 {
+        return None;
+    }
+    let mut r = packet(op::SET_KEY_SLOT, &[layer, slot]);
+    r[8..12].copy_from_slice(&action);
+    Some(r)
 }
 
 pub const USERPIC_BYTES: usize = 128 * 3;
@@ -276,8 +287,9 @@ const POST_SET: Duration = Duration::from_secs(2);
 const READS: &[u8] = &[
     0x8F, 0x80, 0x84, 0x85, 0x86, 0x87, 0x89, 0x90, 0x8B, 0x91, 0x92, 0x97, 0x9D,
 ];
-/// Writes confirmed safe enough to send: lighting (read back by 0x87) and options (0x86).
-const WRITES: &[u8] = &[op::SET_LEDPARAM, op::SET_KBOPTION];
+/// Writes confirmed safe enough to send: lighting (read back by 0x87), options (0x86) and
+/// single keymap slots (read back by 0x89).
+const WRITES: &[u8] = &[op::SET_LEDPARAM, op::SET_KBOPTION, op::SET_KEY_SLOT];
 
 /// Effect type per wire number (from the vendor app's effect types), in the Effect choice's
 /// order. 13 shows the stored per-key picture. 20–22 need a host stream and are not offered.
@@ -422,6 +434,26 @@ fn get<T: Transport, C: Clock>(link: &mut Link<T, C>, opcode: u8) -> io::Result<
             reply[0]
         ))
     })
+}
+
+/// A raw page (keymap, Fn layer, macro): no opcode echo, so it is read twice after a 0x80
+/// sentinel and refused if it equals the sentinel, its own request, or the other read.
+pub fn read_page<T: Transport, C: Clock>(
+    link: &mut Link<T, C>,
+    opcode: u8,
+    a: u8,
+    b: u8,
+) -> io::Result<Report> {
+    let sentinel = link.query(&packet(op::GET_REV, &[]))?;
+    let request = packet(opcode, &[a, b]);
+    let first = link.query(&request)?;
+    let second = link.query(&request)?;
+    if first != second || first == sentinel || first == request {
+        return Err(io::Error::other(format!(
+            "no reliable reply to {opcode:#04x} {a} {b}"
+        )));
+    }
+    Ok(first)
 }
 
 /// Checks that the board is the AK820 MAX and reads its firmware revision.
@@ -1164,8 +1196,8 @@ mod tests {
         const NEVER: &[u8] = &[
             0x7F, 0x30, 0x31, 0x40, 0x41, 0xBA, 0xB0, 0xB1, 0xB2, 0x32, 0xC0, 0xC1, 0xAC, 0x2C,
             0x7A, 0x7B, 0x7C, 0x7D, 0x7E, 0x0A, 0x02, 0x1B, 0x1C, 0x1E, 0x1D, 0x1A, 0xF8, 0xAA,
-            0x0C, 0x09, 0x10, 0x13, 0x15, 0x16, 0x04, 0x05, 0x11, 0x12, 0x0D, 0x0E, 0x14, 0x18,
-            0x19, 0x25, 0xA5, 0x28, 0x27, 0x65, 0xE5, 0x8C,
+            0x0C, 0x09, 0x10, 0x15, 0x16, 0x04, 0x05, 0x11, 0x12, 0x0D, 0x0E, 0x14, 0x18, 0x19,
+            0x25, 0xA5, 0x28, 0x27, 0x65, 0xE5, 0x8C,
         ];
         let mut l = link(&[]);
         for &op in NEVER {
@@ -1198,6 +1230,39 @@ mod tests {
         assert!(!is_vendor_node(Some(1), &multi));
         assert!(!is_vendor_node(Some(1), &vendor), "interface must be 2 too");
     }
+
+    #[test]
+    fn key_slot_write_and_page_reads() {
+        // F10 on layer 0 written back as itself: 13 00 3c … b0, action 00 00 43 00
+        let r = encode_key_slot(0, 60, [0, 0, 0x43, 0]).unwrap();
+        assert_eq!(&r[..13], &[0x13, 0, 60, 0, 0, 0, 0, 0xB0, 0, 0, 0x43, 0, 0]);
+        assert!(
+            encode_key_slot(8, 0, [0; 4]).is_none() && encode_key_slot(0, 128, [0; 4]).is_none()
+        );
+
+        let rev = "801301000000007f";
+        let ok = link(&[rev, PAGE3, PAGE3]);
+        let mut ok = ok;
+        assert_eq!(
+            &read_page(&mut ok, op::GET_KEYMATRIX, 0, 3).unwrap()[..],
+            &hex(PAGE3)[..]
+        );
+        assert_eq!(sent(&ok), [0x80, 0x89, 0x89]);
+        assert!(
+            read_page(&mut link(&[rev, rev, rev]), op::GET_KEYMATRIX, 0, 3).is_err(),
+            "sentinel"
+        );
+        assert!(
+            read_page(&mut link(&[rev, PAGE3, rev]), op::GET_KEYMATRIX, 0, 3).is_err(),
+            "unstable"
+        );
+    }
+
+    /// Layer 0, page 3 (slots 48..63) as read from the board and kept in the backup.
+    const PAGE3: &str = concat!(
+        "000041000000250000000c0000000e00000010000300e20000004200000026000000",
+        "120000000f00000036000000e60000004300000027000000130000003300"
+    );
 
     /// Live, read-only: `cargo test -- --ignored ak820_live_read` with the keyboard plugged in.
     #[test]
@@ -1349,5 +1414,48 @@ mod tests {
         }
         assert_eq!(state, baseline, "not back at the start");
         assert!(mismatch.is_none(), "{}", mismatch.unwrap());
+    }
+
+    /// Live keymap write, a no-op: F10 (layer 0, slot 60) written back as itself, its page read
+    /// before and after. Runs only with `RGBGUI_AK820_LIVE_WRITE=1`.
+    #[test]
+    #[ignore = "writes to the keyboard"]
+    fn ak820_live_keymap_noop() {
+        if std::env::var("RGBGUI_AK820_LIVE_WRITE").as_deref() != Ok("1") {
+            eprintln!("skipped: set RGBGUI_AK820_LIVE_WRITE=1 to write to the keyboard");
+            return;
+        }
+        let nodes: Vec<_> = hidraw::find(VID, PID)
+            .into_iter()
+            .filter(|n| {
+                n.report_descriptor()
+                    .is_ok_and(|d| is_vendor_node(n.interface, &d))
+            })
+            .collect();
+        assert_eq!(nodes.len(), 1, "exactly one vendor interface");
+        let mut link = Link::new(
+            Hidraw::open(&nodes[0]).unwrap(),
+            SystemClock(Instant::now()),
+        );
+        identify(&mut link).unwrap();
+        let before = read_page(&mut link, op::GET_KEYMATRIX, 0, 3).unwrap();
+        assert_eq!(
+            &before[..],
+            &hex(PAGE3)[..],
+            "live page differs from the backup: not writing"
+        );
+        let f10: [u8; 4] = before[48..52].try_into().unwrap();
+        assert_eq!(f10, [0, 0, 0x43, 0]);
+        let report = encode_key_slot(0, 60, f10).unwrap();
+        eprintln!("SET {:02x?}", &report[..12]);
+        link.write(&report)
+            .expect("SET failed: stop, the endpoint may have stalled");
+        let after = read_page(&mut link, op::GET_KEYMATRIX, 0, 3).expect("read-back failed: stop");
+        assert_eq!(
+            &after[..],
+            &before[..],
+            "a no-op key write changed the page"
+        );
+        assert!(read_state(&mut link).is_ok(), "endpoint healthy afterwards");
     }
 }
