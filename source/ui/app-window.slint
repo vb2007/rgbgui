@@ -1,18 +1,221 @@
-import { Button, VerticalBox } from "std-widgets.slint";
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { Backend, Device, DeviceState } from "model.slint";
+import { ControlRow } from "controls.slint";
 
-export component AppWindow inherits Window {
-    in-out property <int> counter: 42;
-    callback request-increase-value();
-    VerticalBox {
-        Text {
-            text: "Counter: \{root.counter}";
+export { Backend }
+component DeviceItem inherits Rectangle {
+    in property <Device> device;
+    in property <bool> selected;
+    in property <bool> focused; // the device list has keyboard focus and this item is selected
+    callback clicked();
+    height: 58px;
+    border-radius: Theme.radius;
+    background: selected ? Theme.selected : touch.has-hover ? Theme.selected.with-alpha(0.1) : transparent;
+    border-width: focused ? 2px : 0;
+    border-color: Theme.focus;
+    accessible-role: list-item;
+    accessible-label: device.name;
+    // The dot shows the state only in colour; say it in words too.
+    accessible-description: Theme.state-text(device.state);
+    accessible-item-selected: selected;
+    accessible-id: "device:" + device.id;
+    accessible-action-default => {
+        root.clicked();
+    }
+
+    touch := TouchArea {
+        clicked => {
+            root.clicked();
+        }
+    }
+
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        spacing: 10px;
+
+        Rectangle {
+            y: (parent.height - self.height) / 2;
+            width: 10px;
+            height: 10px;
+            border-radius: 5px;
+            background: Theme.state-color(device.state);
         }
 
-        Button {
-            text: "Increase value";
-            clicked => {
-                root.request-increase-value();
+        VerticalLayout {
+            alignment: center;
+
+            Text {
+                text: device.name;
+                color: Theme.text;
+                font-weight: 600;
+                overflow: elide;
             }
+
+            Text {
+                text: device.detail;
+                color: Theme.muted;
+                font-size: 11px;
+                overflow: elide;
+            }
+        }
+    }
+}
+
+// Error, permission and disconnected states are shown, never swallowed.
+component StateBanner inherits Rectangle {
+    in property <Device> device;
+    private property <color> tint: Theme.state-color(device.state);
+    private property <string> title: Theme.state-text(device.state);
+    accessible-role: text;
+    accessible-id: "status:" + device.id;
+    accessible-label: device.message == "" ? title : title + ": " + device.message;
+    border-radius: Theme.radius;
+    background: tint.with-alpha(0.15);
+    border-width: 1px;
+    border-color: tint;
+
+    VerticalLayout {
+        padding: 12px;
+        spacing: 4px;
+
+        Text {
+            text: root.title;
+            // The tint marks the banner; the title stays in text colour for contrast.
+            color: Theme.text;
+            font-weight: 700;
+        }
+
+        Text {
+            text: device.message;
+            color: Theme.text;
+            wrap: word-wrap;
+        }
+    }
+}
+
+component DevicePage inherits VerticalLayout {
+    in property <Device> device;
+    padding: Theme.pad * 1.5;
+    spacing: Theme.pad;
+
+    VerticalLayout {
+        spacing: 2px;
+
+        Text {
+            text: device.name;
+            font-size: 22px;
+            font-weight: 700;
+            color: Theme.text;
+        }
+
+        Text {
+            text: device.detail;
+            color: Theme.muted;
+        }
+    }
+
+    if device.state != DeviceState.ok: StateBanner {
+        device: root.device;
+    }
+
+    ScrollView {
+        VerticalLayout {
+            alignment: start;
+            spacing: 6px;
+            padding-right: Theme.pad;
+            for c[i] in device.controls: VerticalLayout {
+                spacing: 6px;
+                if c.group != "" && (i == 0 || device.controls[i - 1].group != c.group): Text {
+                    text: c.group;
+                    font-size: 15px;
+                    font-weight: 700;
+                    color: Theme.text;
+                }
+                ControlRow {
+                    device: root.device.id;
+                    control: c;
+                }
+
+                if i + 1 < device.controls.length && device.controls[i + 1].group != c.group: Rectangle {
+                    height: 14px;
+                }
+            }
+            if device.controls.length == 0: Text {
+                text: "This device has no controls to show.";
+                color: Theme.muted;
+            }
+        }
+    }
+}
+
+export component AppWindow inherits Window {
+    title: "RGB GUI";
+    preferred-width: 1100px;
+    preferred-height: 720px;
+    min-width: 960px;
+    min-height: 520px;
+    background: Theme.page;
+
+    HorizontalLayout {
+        Rectangle {
+            width: Theme.sidebar-width;
+            background: Theme.sidebar;
+
+            VerticalLayout {
+                padding: 12px;
+                spacing: 4px;
+
+                Text {
+                    text: "Devices";
+                    font-size: 13px;
+                    font-weight: 700;
+                    color: Theme.muted;
+                }
+
+                // One tab stop: Up and Down move the selection, as in a list box.
+                device-list := FocusScope {
+                    accessible-role: list;
+                    accessible-label: "Devices";
+                    key-pressed(e) => {
+                        if e.text == Key.UpArrow {
+                            Backend.selected = max(0, Backend.selected - 1);
+                        } else if e.text == Key.DownArrow && Backend.devices.length > 0 {
+                            Backend.selected = min(Backend.devices.length - 1, Backend.selected + 1);
+                        } else {
+                            return reject;
+                        }
+                        accept
+                    }
+
+                    ScrollView {
+                        VerticalLayout {
+                            alignment: start;
+                            spacing: 4px;
+                            for d[i] in Backend.devices: DeviceItem {
+                                device: d;
+                                selected: i == Backend.selected;
+                                focused: device-list.has-focus && i == Backend.selected;
+                                clicked => {
+                                    device-list.focus();
+                                    Backend.selected = i;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if Backend.devices.length == 0: Text {
+            text: "No devices found.";
+            color: Theme.muted;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+        if Backend.devices.length > 0: DevicePage {
+            device: Backend.devices[Backend.selected];
         }
     }
 }

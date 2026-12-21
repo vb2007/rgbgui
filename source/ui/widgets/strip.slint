@@ -1,0 +1,205 @@
+import { LineEdit, Button } from "std-widgets.slint";
+import { Theme } from "../theme.slint";
+import { Backend } from "../model.slint";
+import { ColorSwatch } from "../color-picker.slint";
+import { FocusRing } from "../focus-ring.slint";
+
+// ARGB strip: LED count plus one dot per LED; click a dot to paint it with the brush colour.
+export component StripEditor inherits VerticalLayout {
+    // in-out so a paint shows at once: index writes go into the shared model.
+    in-out property <[color]> colors;
+    in property <int> count;
+    in property <int> max-count;
+    in property <bool> enabled: true;
+    in property <string> aid; // accessible-id prefix: <device>/<control>
+    in property <string> label; // the control's label, for accessible names
+    callback count-edited(int);
+    callback led-edited(int, color);
+    callback fill(color);
+    callback led-text(int, string); // (led index, "#rrggbb")
+    private property <color> brush: #ff0000;
+    private property <length> dot: 22px;
+    private property <int> per-row: max(1, (self.width / (dot + 6px)).floor());
+    private property <int> cursor; // the LED the keyboard cursor is on
+
+    function paint(i: int) {
+        if root.enabled && i >= 0 && i < min(root.count, root.committed) {
+            root.colors[i] = root.brush;
+            root.led-edited(i, root.brush);
+        }
+    }
+    spacing: Theme.gap;
+    // The count is typed into a field and only sent on Enter, focus loss or an accessibility
+    // set-value: every count sent truncates or extends the strip on the device, so neither the
+    // digits of "45" nor mouse-wheel steps may reach it one by one.
+    changed count => {
+        count-edit.text = count;
+        root.committed = count;
+        // keep the keyboard cursor on an LED that still exists
+        root.cursor = clamp(root.cursor, 0, max(0, root.count - 1));
+    }
+    // The typed value if it is a number, else the device's count.
+    private property <int> pending: count-edit.text.is-float() ? count-edit.text.to-float().round() : count;
+
+    // The count last sent, until the device confirms it: LEDs past it must not be painted
+    // in the meantime, or the write would land after the count and be refused. If the device
+    // refuses the count, the reply carries an error and the glue rebuilds this row, which
+    // binds `committed` to the device's count again.
+    private property <int> committed: count;
+
+    function commit(n: float) {
+        if root.enabled {
+            root.committed = clamp(round(n), 0, root.max-count);
+            root.cursor = clamp(root.cursor, 0, max(0, root.committed - 1));
+            root.count-edited(root.committed);
+        }
+        count-edit.text = root.count;
+    }
+
+    HorizontalLayout {
+        spacing: Theme.gap;
+        alignment: start;
+
+        Text {
+            text: "LED count";
+            vertical-alignment: center;
+            color: Theme.muted;
+        }
+
+        count-edit := LineEdit {
+            width: 80px;
+            input-type: number;
+            text: root.count;
+            enabled: root.enabled;
+            accessible-id: root.aid + "/count";
+            accessible-label: root.label + " LED count";
+            accessible-action-set-value(v) => {
+                if v.is-float() {
+                    root.commit(v.to-float());
+                }
+            }
+            accepted(t) => {
+                if t.is-float() {
+                    root.commit(t.to-float());
+                }
+            }
+            // Tab commits too; leaving the field any other way (a click, another window) keeps
+            // the typed value as pending, shown by the hint, rather than sending it.
+            key-pressed(e) => {
+                if (e.text == Key.Tab || e.text == Key.Backtab) && self.text != root.count && self.text.is-float() {
+                    root.commit(self.text.to-float());
+                }
+                reject
+            }
+        }
+
+        for step in [-10, -1, 1, 10]: Button {
+            text: step < 0 ? "−" + (-step) : "+" + step;
+            accessible-label: root.label + (step < 0 ? ": decrease LED count by " : ": increase LED count by ") + abs(step);
+            enabled: root.enabled && (step < 0 ? root.pending > 0 : root.pending < root.max-count);
+            clicked => {
+                root.commit(root.pending + step);
+            }
+        }
+
+        Text {
+            text: "Brush";
+            vertical-alignment: center;
+            color: Theme.muted;
+        }
+
+        ColorSwatch {
+            label: root.label + " brush colour";
+            enabled: root.enabled;
+            value <=> root.brush;
+        }
+
+        Button {
+            accessible-id: root.aid + "/fill";
+            text: "Fill all";
+            accessible-label: "Fill all " + root.label + " LEDs";
+            enabled: root.enabled;
+            clicked => {
+                root.fill(root.brush);
+            }
+        }
+
+        // At the end of the row, so its appearing doesn't move the buttons.
+        if count-edit.text.is-float() && count-edit.text.to-float().round() != root.count: Text {
+            text: "Enter to apply";
+            vertical-alignment: center;
+            color: Theme.muted;
+        }
+    }
+
+    // One tab stop for the strip: arrows move a cursor between LEDs, Space or Enter paints.
+    leds := FocusScope {
+        height: ((root.count + root.per-row - 1) / root.per-row).floor() * (root.dot + 6px);
+        accessible-role: list;
+        accessible-label: root.label;
+        key-pressed(e) => {
+            if e.text == Key.LeftArrow {
+                root.cursor = max(0, root.cursor - 1);
+            } else if e.text == Key.RightArrow {
+                root.cursor = min(root.count - 1, root.cursor + 1);
+            } else if e.text == Key.UpArrow {
+                root.cursor = root.cursor >= root.per-row ? root.cursor - root.per-row : root.cursor;
+            } else if e.text == Key.DownArrow {
+                root.cursor = root.cursor + root.per-row < root.count ? root.cursor + root.per-row : root.cursor;
+            } else if e.text == " " || e.text == "\n" {
+                root.paint(root.cursor);
+            } else {
+                return reject;
+            }
+            accept
+        }
+
+        for i in root.count: Rectangle {
+            x: mod(i, root.per-row) * (root.dot + 6px);
+            y: (i / root.per-row).floor() * (root.dot + 6px);
+            width: root.dot;
+            height: root.dot;
+            border-radius: root.dot / 2;
+            background: root.colors[i];
+            border-width: 1px;
+            border-color: Theme.border;
+            accessible-role: button;
+            accessible-label: "LED " + (i + 1);
+            accessible-id: root.aid + "/" + i;
+            accessible-value: Backend.color-hex(root.colors[i]);
+            accessible-enabled: root.enabled;
+            accessible-action-default => {
+                root.paint(i);
+            }
+            accessible-action-set-value(v) => {
+                if root.enabled {
+                    root.led-text(i, v);
+                }
+            }
+
+            // an LED whose colour the device can't report
+            if root.colors[i] == transparent: Text {
+                text: "—";
+                font-size: 10px;
+                color: Theme.muted;
+            }
+
+            if leds.has-focus && i == root.cursor: FocusRing {
+                x: -3px;
+                y: -3px;
+                width: parent.width + 6px;
+                height: parent.height + 6px;
+                border-radius: self.width / 2;
+            }
+
+            TouchArea {
+                enabled: root.enabled;
+                clicked => {
+                    leds.focus();
+                    root.cursor = i;
+                    root.paint(i);
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,247 @@
+import { Button, Slider, ComboBox, Palette } from "std-widgets.slint";
+import { Theme } from "../theme.slint";
+import { Backend, Key } from "../model.slint";
+import { ColorSwatch } from "../color-picker.slint";
+import { FocusRing } from "../focus-ring.slint";
+
+// The keyboard's real layout, in one of two modes:
+// colours: click a key to paint it with the brush;
+// values (actuation, key mode…): click keys to select them, then set the selection at once.
+export component KeyboardEditor inherits VerticalLayout {
+    // in-out so a paint or selection shows at once: index writes go into the shared model.
+    in-out property <[Key]> keys;
+    in property <bool> enabled: true;
+    in property <string> aid; // accessible-id prefix: <device>/<control>
+    in property <string> label; // the control's label, for accessible names
+    in property <float> cols: 16; // layout extent in key units
+    in property <float> rows: 6.25;
+    // Value mode: the range, or option names when the value is an option index.
+    in property <bool> value-mode;
+    in property <float> min;
+    in property <float> max;
+    in property <float> step;
+    in property <string> unit;
+    in property <[string]> options;
+    callback key-edited(int, color); // (led index, colour)
+    callback fill(color);
+    callback key-text(int, string); // (led index, "#rrggbb", a number or an option name)
+    callback set-selected(float); // value for every selected key
+    callback select-all(bool);
+    private property <color> brush: #00c8ff;
+    private property <length> unit-size: 44px;
+    private property <int> cursor; // the key the keyboard cursor is on (index into keys)
+    // The staged value: an option index, or a number in the range.
+    private property <float> pending: options.length > 0 ? 0 : snap((min + max) / 2);
+    spacing: Theme.gap;
+
+    function activate(i: int) {
+        if !root.enabled {
+            return;
+        }
+        if root.value-mode {
+            root.keys[i].selected = !root.keys[i].selected;
+        } else {
+            root.keys[i].color = root.brush;
+            root.key-edited(root.keys[i].led, root.brush);
+        }
+    }
+
+    pure function snap(v: float) -> float {
+        step > 0 ? Math.min(root.max, root.min + round((v - root.min) / root.step) * root.step) : v
+    }
+    // As many decimals as the step has, so 0.1 mm steps show "2.1", not "2.1000001".
+    pure function fixed(v: float) -> string {
+        snap(v).to-fixed(step >= 1 || step <= 0 ? 0 : step >= 0.1 ? 1 : 2)
+    }
+    pure function show(k: Key) -> string {
+        !k.known ? "—" : options.length > 0 ? options[round(k.value)] : fixed(k.value)
+    }
+
+    if !value-mode: HorizontalLayout {
+        spacing: Theme.gap;
+        alignment: start;
+
+        Text {
+            text: "Brush";
+            vertical-alignment: center;
+            color: Theme.muted;
+        }
+
+        ColorSwatch {
+            label: root.label + " brush colour";
+            enabled: root.enabled;
+            value <=> root.brush;
+        }
+
+        Button {
+            accessible-id: root.aid + "/fill";
+            text: "Fill all";
+            accessible-label: "Fill all " + root.label;
+            enabled: root.enabled;
+            clicked => {
+                root.fill(root.brush);
+            }
+        }
+    }
+    if value-mode: HorizontalLayout {
+        spacing: Theme.gap;
+        alignment: start;
+
+        Text {
+            text: "Selected keys";
+            vertical-alignment: center;
+            color: Theme.muted;
+        }
+
+        // Picking a value only stages it; "Apply to selected keys" writes it. Arrow keys on a
+        // ComboBox or Slider would otherwise write every step to the device.
+        if options.length > 0: ComboBox {
+            width: 200px;
+            enabled: root.enabled;
+            model: root.options;
+            accessible-label: root.label + " for selected keys";
+            selected => {
+                root.pending = self.current-index;
+            }
+        }
+        if options.length == 0: HorizontalLayout {
+            spacing: Theme.gap;
+
+            Slider {
+                width: 260px;
+                enabled: root.enabled;
+                minimum: root.min;
+                maximum: root.max;
+                step: root.step;
+                value <=> root.pending;
+                accessible-label: root.label + " for selected keys";
+                accessible-value: root.fixed(self.value) + (root.unit == "" ? "" : " " + root.unit);
+                released(v) => {
+                    root.pending = root.snap(v);
+                }
+            }
+
+            Text {
+                width: 70px;
+                text: root.fixed(root.pending) + (root.unit == "" ? "" : " " + root.unit);
+                vertical-alignment: center;
+                color: Theme.muted;
+            }
+        }
+        Button {
+            text: "Apply to selected keys";
+            accessible-label: "Apply " + root.label + " to selected keys";
+            enabled: root.enabled;
+            clicked => {
+                root.set-selected(root.options.length > 0 ? root.pending : root.snap(root.pending));
+            }
+        }
+
+        Button {
+            text: "Select all";
+            accessible-label: "Select all keys for " + root.label;
+            enabled: root.enabled;
+            clicked => {
+                root.select-all(true);
+            }
+        }
+
+        Button {
+            text: "Clear";
+            accessible-label: "Clear the key selection for " + root.label;
+            enabled: root.enabled;
+            clicked => {
+                root.select-all(false);
+            }
+        }
+    }
+
+    // One tab stop for the whole layout: arrows move a cursor between keys, Space or Enter
+    // paints the key (colours) or toggles its selection (values).
+    grid := FocusScope {
+        width: root.cols * root.unit-size;
+        height: root.rows * root.unit-size;
+        accessible-role: list;
+        accessible-label: root.label;
+        key-pressed(e) => {
+            if e.text == Key.LeftArrow {
+                root.cursor = Backend.neighbour(root.keys, root.cursor, -1, 0);
+            } else if e.text == Key.RightArrow {
+                root.cursor = Backend.neighbour(root.keys, root.cursor, 1, 0);
+            } else if e.text == Key.UpArrow {
+                root.cursor = Backend.neighbour(root.keys, root.cursor, 0, -1);
+            } else if e.text == Key.DownArrow {
+                root.cursor = Backend.neighbour(root.keys, root.cursor, 0, 1);
+            } else if e.text == " " || e.text == "\n" {
+                root.activate(root.cursor);
+            } else {
+                return reject;
+            }
+            accept
+        }
+
+        for k[i] in root.keys: Rectangle {
+            x: k.x * root.unit-size + 2px;
+            y: k.y * root.unit-size + 2px;
+            width: k.w * root.unit-size - 4px;
+            height: k.h * root.unit-size - 4px;
+            border-radius: 5px;
+            // Value mode, and keys whose colour is unknown, use the neutral look.
+            // A selected key is filled with the accent colour: at least 3:1 against unselected keys.
+            background: root.value-mode ? (k.selected ? Palette.accent-background : Theme.sidebar) : k.color == transparent ? Theme.sidebar : k.color;
+            border-width: 1px;
+            border-color: Theme.border;
+            accessible-role: button;
+            accessible-label: "Key " + k.label;
+            accessible-id: root.aid + "/" + k.led;
+            accessible-value: root.value-mode ? (k.known ? root.show(k) : "unknown") : Backend.color-hex(k.color);
+            accessible-item-selected: k.selected;
+            accessible-enabled: root.enabled;
+            accessible-action-default => {
+                root.activate(i);
+            }
+            accessible-action-set-value(v) => {
+                if root.enabled {
+                    root.key-text(k.led, v);
+                }
+            }
+
+            VerticalLayout {
+                alignment: center;
+                padding-left: 2px;
+                padding-right: 2px;
+
+                Text {
+                    text: k.label;
+                    font-size: 11px;
+                    horizontal-alignment: center;
+                    color: root.value-mode ? (k.selected ? Palette.accent-foreground : Theme.text) : k.color == transparent ? Theme.text : Backend.ink(k.color);
+                }
+
+                if root.value-mode: Text {
+                    text: root.show(k);
+                    font-size: 10px;
+                    overflow: elide;
+                    horizontal-alignment: center;
+                    color: k.selected ? Palette.accent-foreground : Theme.muted;
+                }
+            }
+
+            if grid.has-focus && i == root.cursor: FocusRing {
+                border-radius: 5px;
+                outer: root.value-mode && k.selected ? Theme.page : Theme.focus;
+                inner: root.value-mode && k.selected ? Theme.text : Theme.page;
+            }
+
+            TouchArea {
+                enabled: root.enabled;
+                mouse-cursor: pointer;
+                clicked => {
+                    grid.focus();
+                    root.cursor = i;
+                    root.activate(i);
+                }
+            }
+        }
+    }
+}

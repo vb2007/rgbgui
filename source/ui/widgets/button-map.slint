@@ -1,0 +1,50 @@
+import { ComboBox } from "std-widgets.slint";
+import { Theme } from "../theme.slint";
+import { Binding } from "../model.slint";
+
+// One row per physical button, each with its assigned action.
+export component ButtonMapEditor inherits VerticalLayout {
+    in property <[Binding]> bindings;
+    in property <[string]> actions;
+    in property <bool> enabled: true;
+    in property <string> aid; // accessible-id prefix: <device>/<control>
+    callback binding-edited(int, int); // (button row, action index)
+    callback binding-text(int, string); // (button row, action name)
+    spacing: 6px;
+
+    for b[i] in root.bindings: HorizontalLayout {
+        spacing: Theme.gap;
+        // A pick replaces the ComboBox's own binding; follow the device's binding again.
+        property <int> current: b.action;
+        changed current => {
+            combo.current-index = current;
+        }
+
+        Text {
+            width: Theme.label-width;
+            text: b.button;
+            vertical-alignment: center;
+            color: Theme.text;
+        }
+
+        combo := ComboBox {
+            width: 200px;
+            accessible-id: root.aid + "/" + i;
+            accessible-label: b.button;
+            accessible-action-set-value(v) => {
+                if root.enabled {
+                    root.binding-text(i, v);
+                }
+            }
+            enabled: root.enabled;
+            model: root.actions;
+            current-index: b.action;
+            selected => {
+                b.action = self.current-index;
+                root.binding-edited(i, self.current-index);
+            }
+        }
+
+        Rectangle { }
+    }
+}

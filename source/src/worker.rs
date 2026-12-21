@@ -6,8 +6,10 @@ use crate::model::{Control, Device, DeviceKind, Value};
 use std::io;
 use std::mem::discriminant;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::thread;
+use std::thread::{self, JoinHandle};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
@@ -46,24 +48,44 @@ pub enum Update {
     Device(DeviceState),
 }
 
+/// The worker thread. It ends once every Sender is dropped and the queued commands are done,
+/// or, after `stop` is set, once the command in flight is done.
+pub struct Worker {
+    pub handle: JoinHandle<()>,
+    pub stop: Arc<AtomicBool>,
+}
+
 /// Detects devices on a new thread and serves commands there. `apply` runs on the Slint
 /// event loop, so it can build models and touch the window. Call it after the window exists:
 /// an update that arrives before the event loop runs is dropped.
-pub fn spawn(apply: impl Fn(Update) + Send + Clone + 'static) -> Sender<Command> {
+pub fn spawn(apply: impl Fn(Update) + Send + Clone + 'static) -> (Sender<Command>, Worker) {
     let (tx, rx) = mpsc::channel();
-    thread::spawn(move || {
-        run(devices::detect(), rx, |update| {
+    let stop = Arc::new(AtomicBool::new(false));
+    let flag = stop.clone();
+    let handle = thread::spawn(move || {
+        let send = |update| {
             let apply = apply.clone();
-            if let Err(e) = slint::invoke_from_event_loop(move || apply(update)) {
-                eprintln!("worker: event loop gone: {e}");
-            }
-        })
+            // Fails only once the window has closed, while queued writes drain: nothing to show.
+            let _ = slint::invoke_from_event_loop(move || apply(update));
+        };
+        run_until(devices::detect(), rx, send, &flag)
     });
-    tx
+    (tx, Worker { handle, stop })
 }
 
 /// The worker loop, separate from Slint so tests can drive it.
 pub fn run(devices: Vec<Box<dyn Device>>, commands: Receiver<Command>, send: impl Fn(Update)) {
+    run_until(devices, commands, send, &AtomicBool::new(false));
+}
+
+/// `run`, but once `stop` is set it returns before the next command: the command in flight
+/// finishes, so a device is never left with half a write, and the rest are dropped.
+pub fn run_until(
+    devices: Vec<Box<dyn Device>>,
+    commands: Receiver<Command>,
+    send: impl Fn(Update),
+    stop: &AtomicBool,
+) {
     let mut slots: Vec<_> = devices
         .into_iter()
         .map(|device| Slot {
@@ -81,6 +103,9 @@ pub fn run(devices: Vec<Box<dyn Device>>, commands: Receiver<Command>, send: imp
     send(refresh(&mut slots));
     while let Ok(first) = commands.recv() {
         for command in coalesce(first, commands.try_iter()) {
+            if stop.load(Ordering::Acquire) {
+                return;
+            }
             match command {
                 Command::Refresh => send(refresh(&mut slots)),
                 Command::Set {
@@ -470,5 +495,38 @@ mod tests {
             d.status,
             Status::Error("driver panicked: controls exploded".into())
         );
+    }
+
+    #[test]
+    fn stop_finishes_the_command_in_flight_and_drops_the_rest() {
+        let (tx, rx) = mpsc::channel();
+        // three writes that don't coalesce (the middle one fails)
+        tx.send(set("dpi", Value::Number(3200.0))).unwrap();
+        tx.send(set("dpi", Value::Bool(true))).unwrap();
+        tx.send(set("dpi", Value::Number(800.0))).unwrap();
+        drop(tx);
+        let stop = AtomicBool::new(false);
+        let updates = std::cell::RefCell::new(Vec::new());
+        run_until(
+            devices::mock::probe().unwrap(),
+            rx,
+            |u| {
+                // stop arrives while the first write is in flight
+                if matches!(u, Update::Device(_)) {
+                    stop.store(true, Ordering::Release);
+                }
+                updates.borrow_mut().push(u);
+            },
+            &stop,
+        );
+        let updates = updates.into_inner();
+        assert_eq!(updates.len(), 2, "initial list plus the first write only");
+        let Update::Device(mouse) = &updates[1] else {
+            panic!()
+        };
+        assert!(matches!(
+            mouse.controls[0].kind,
+            Kind::Slider { value: 3200.0, .. }
+        ));
     }
 }

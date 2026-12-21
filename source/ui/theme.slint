@@ -1,0 +1,33 @@
+import { Palette } from "std-widgets.slint";
+import { DeviceState } from "model.slint";
+
+// Follows the system light/dark scheme through the std-widgets Palette.
+export global Theme {
+    out property <length> pad: 16px;
+    out property <length> gap: 10px;
+    out property <length> radius: 8px;
+    out property <length> label-width: 180px;
+    out property <length> sidebar-width: 260px;
+    out property <brush> sidebar: Palette.alternate-background;
+    out property <brush> page: Palette.background;
+    out property <brush> text: Palette.foreground;
+    out property <brush> muted: Palette.foreground.with-alpha(0.6);
+    out property <brush> border: Palette.border;
+    out property <brush> selected: Palette.accent-background.with-alpha(0.25);
+    out property <brush> focus: Palette.accent-background; // keyboard focus ring
+    // State colours per scheme, at least 3:1 against the sidebar and the selected row
+    // (WCAG non-text contrast); text on banners stays in the text colour.
+    private property <bool> dark: Palette.color-scheme == ColorScheme.dark;
+    out property <color> ok: dark ? #6fdd8b : #116329;
+    out property <color> danger: dark ? #ff8a80 : #b3261e;
+    out property <color> warn: dark ? #f2c14e : #7d4e00;
+    out property <color> idle: dark ? #c0c7cf : #4d5760;
+
+    public pure function state-text(s: DeviceState) -> string {
+        s == DeviceState.ok ? "Ready" : s == DeviceState.error ? "Device error" : s == DeviceState.permission ? "No permission" : "Disconnected"
+    }
+
+    public pure function state-color(s: DeviceState) -> color {
+        s == DeviceState.ok ? ok : s == DeviceState.error ? danger : s == DeviceState.permission ? warn : idle
+    }
+}

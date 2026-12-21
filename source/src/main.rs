@@ -2,28 +2,16 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::error::Error;
+use std::time::Duration;
+
+mod glue;
 
 slint::include_modules!();
 
 fn main() -> Result<(), Box<dyn Error>> {
     let ui = AppWindow::new()?;
-
-    // shortcut: logs detected devices until the UI (#5) renders them.
-    let _commands = rgbgui::worker::spawn(|update| {
-        if let rgbgui::worker::Update::Devices(list) = update {
-            for d in list {
-                eprintln!("{} ({}): {:?}", d.name, d.id, d.status);
-            }
-        }
-    });
-
-    let ui_handle = ui.as_weak();
-    ui.on_request_increase_value(move || {
-        let ui = ui_handle.unwrap();
-        ui.set_counter(ui.get_counter() + 1);
-    });
-
+    let connection = glue::connect(&ui);
     ui.run()?;
-
+    connection.finish(Duration::from_secs(15));
     Ok(())
 }

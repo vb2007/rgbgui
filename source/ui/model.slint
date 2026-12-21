@@ -1,0 +1,105 @@
+// The UI's view of the device model (#3); src/glue.rs converts the worker's devices into it.
+
+export enum DeviceState { ok, error, permission, disconnected }
+
+export enum ControlKind {
+    color,
+    choice,
+    slider,
+    toggle,
+    action,
+    readout,
+    per-key,
+    per-key-value,
+    strip,
+    button-map }
+
+// Geometry in key units (1 = one standard key); led is the index the driver writes.
+// value/known: the key's value in a per-key-value control (known is false while the device can't tell).
+// selected: UI-only selection for editing values; the glue keeps it across updates.
+export struct Key {
+        label: string,
+        led: int,
+        x: float,
+        y: float,
+        w: float,
+        h: float,
+        color: color,
+        value: float,
+        known: bool,
+        selected: bool
+    }
+
+export struct Binding { button: string, action: int }
+
+// One flat struct for every kind; each kind reads only its own fields:
+// color: color · choice: options, index · slider: value, min, max, step, unit · toggle: on
+// readout: text · per-key: keys, cols × rows (layout extent in key units)
+// per-key-value: keys (with value), cols × rows, min, max, step, unit, or options for an option index per key · strip: colors, value (LED count), max · button-map: bindings, options
+// Unknown values (write-only devices that can't report them) show as "—":
+// colours and LEDs are transparent, a choice has index -1, toggles and sliders set `unknown`.
+export struct Control {
+        id: string,
+        label: string,
+        group: string,
+        kind: ControlKind,
+        disabled: bool,
+        unknown: bool,
+        color: color,
+        value: float,
+        min: float,
+        max: float,
+        step: float,
+        unit: string,
+        on: bool,
+        options: [string],
+        index: int,
+        text: string,
+        keys: [Key],
+        cols: float,
+        rows: float,
+        colors: [color],
+        bindings: [Binding],
+    }
+
+export struct Device {
+        id: string,
+        name: string,
+        detail: string,
+        state: DeviceState,
+        message: string,
+        controls: [Control],
+    }
+
+export global Backend {
+        in-out property <int> selected;
+    // Every callback takes (device id, control id, ...).
+    callback set-color(string, string, color);
+        callback set-value(string, string, float);
+        callback set-toggle(string, string, bool);
+        callback set-choice(string, string, int);
+        callback trigger(string, string);
+        callback set-led-color(string, string, int, color);
+        callback fill-leds(string, string, color); // every LED of a per-key or strip control
+    callback set-selected-keys(string, string, float); // every selected key of a per-key-value control
+    callback select-all-keys(string, string, bool);
+        callback set-led-count(string, string, int);
+        callback set-binding(string, string, int, int);
+    // Accessibility (and e2e): set a control from text: "#rrggbb", an option or an action name.
+    // The int is the LED or button index, or -1 for the control itself.
+    callback set-text(string, string, int, string);
+        pure callback color-hex(color) -> string;
+    // Keyboard navigation on a key layout: the key nearest to key `index` in direction
+    // (dx, dy), or `index` itself if there is none.
+    pure callback neighbour([Key], int, int, int) -> int;
+    // Black or white, whichever contrasts more with a colour (WCAG relative luminance, in the
+    // glue). The body here is only a fallback for previews without the Rust side.
+    pure callback ink(color) -> color;
+        ink(c) => {
+            c.to-oklch().lightness > 0.56 ? black : white
+        }
+
+        // Filled in by the glue from the I/O worker. Preview with the mock backend:
+        // SLINT_LIVE_PREVIEW=1 RGBGUI_MOCK=1 cargo run --features slint/live-preview
+        in-out property <[Device]> devices;
+    }
