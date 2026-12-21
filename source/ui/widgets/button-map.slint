@@ -14,6 +14,11 @@ export component ButtonMapEditor inherits VerticalLayout {
 
     for b[i] in root.bindings: HorizontalLayout {
         spacing: Theme.gap;
+        // A pick replaces the ComboBox's own binding; follow the device's binding again.
+        property <int> current: b.action;
+        changed current => {
+            combo.current-index = current;
+        }
 
         Text {
             width: Theme.label-width;
@@ -22,11 +27,14 @@ export component ButtonMapEditor inherits VerticalLayout {
             color: Theme.text;
         }
 
-        ComboBox {
+        combo := ComboBox {
             width: 200px;
             accessible-id: root.aid + "/" + i;
+            accessible-label: b.button;
             accessible-action-set-value(v) => {
-                root.binding-text(i, v);
+                if root.enabled {
+                    root.binding-text(i, v);
+                }
             }
             enabled: root.enabled;
             model: root.actions;

@@ -250,20 +250,22 @@ fn sync_device(devices: &VecModel<Device>, row: usize, mut new: Device, after_wr
     }
     if let Some(controls) = old.controls.as_any().downcast_ref::<VecModel<Control>>() {
         let fresh: Vec<Control> = new.controls.iter().collect();
+        // A choice whose option list changed counts as a new control: a ComboBox keeps its
+        // index across a model change, so only a fresh one shows the device's selection.
         let same = controls.row_count() == fresh.len()
-            && controls
-                .iter()
-                .zip(&fresh)
-                .all(|(a, b)| a.id == b.id && a.kind == b.kind);
+            && controls.iter().zip(&fresh).all(|(a, b)| {
+                a.id == b.id && a.kind == b.kind && a.options.iter().eq(b.options.iter())
+            });
         if same {
             for (i, mut c) in fresh.into_iter().enumerate() {
                 let old = controls.row_data(i).unwrap();
-                keep_selection(&old.keys, &c.keys);
-                // A ComboBox given a new model resets an unknown (-1) selection to the first
-                // option, so keep the old options model while its contents are the same.
-                if old.options.iter().eq(c.options.iter()) {
-                    c.options = old.options;
-                }
+                // Keep every nested model and update its rows, so repeaters don't rebuild:
+                // a rebuilt row loses keyboard focus and closes its popup. A ComboBox given a
+                // new model would also reset an unknown (-1) selection to the first option.
+                c.options = old.options;
+                c.bindings = update_rows(&old.bindings, c.bindings, |_, _| {});
+                // Key selection lives only in the UI.
+                c.keys = update_rows(&old.keys, c.keys, |o, n| n.selected = o.selected);
                 controls.set_row_data(i, c);
             }
             new.controls = old.controls.clone();
@@ -278,18 +280,24 @@ fn sync_device(devices: &VecModel<Device>, row: usize, mut new: Device, after_wr
     }
 }
 
-/// Key selection lives only in the UI, so it moves from the old keys to the new ones.
-fn keep_selection(old: &ModelRc<Key>, new: &ModelRc<Key>) {
+/// Writes `new`'s rows into `old` and returns `old`, when both have the same length;
+/// otherwise returns `new`. `keep` copies UI-only state from each old row to the new one.
+fn update_rows<T: Clone + PartialEq + 'static>(
+    old: &ModelRc<T>,
+    new: ModelRc<T>,
+    keep: impl Fn(&T, &mut T),
+) -> ModelRc<T> {
     if old.row_count() != new.row_count() {
-        return;
+        return new;
     }
-    for (i, k) in old.iter().enumerate() {
-        if k.selected {
-            let mut n = new.row_data(i).unwrap();
-            n.selected = true;
-            new.set_row_data(i, n);
+    for (i, mut n) in new.iter().enumerate() {
+        let o = old.row_data(i).unwrap();
+        keep(&o, &mut n);
+        if n != o {
+            old.set_row_data(i, n);
         }
     }
+    old.clone()
 }
 
 fn device(d: worker::DeviceState) -> Device {
@@ -607,8 +615,29 @@ mod tests {
             }])
         };
         let (old, new) = (keys(true), keys(false));
-        keep_selection(&old, &new);
-        assert!(new.row_data(0).unwrap().selected);
+        let kept = update_rows(&old, new, |o, n| n.selected = o.selected);
+        assert!(kept == old, "keys model was replaced");
+        assert!(kept.row_data(0).unwrap().selected);
+    }
+
+    #[test]
+    fn a_changed_option_list_rebuilds_the_controls() {
+        let dev = |options: &[&str]| Device {
+            id: "d".into(),
+            controls: model([control(model::Control::new(
+                "m",
+                "M",
+                Kind::Choice {
+                    options: options.iter().map(|s| s.to_string()).collect(),
+                    index: Some(1),
+                },
+            ))]),
+            ..Default::default()
+        };
+        let devices = VecModel::from(vec![dev(&["A", "B", "C"])]);
+        let before = devices.row_data(0).unwrap().controls;
+        sync_devices(&devices, vec![dev(&["A", "C"])]);
+        assert!(before != devices.row_data(0).unwrap().controls);
     }
 
     #[test]
