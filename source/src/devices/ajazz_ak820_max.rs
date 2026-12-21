@@ -1061,13 +1061,35 @@ pub fn hall_change(key: HallKey, control: &str, v: f32) -> Option<HallKey> {
     Some(k)
 }
 
-/// The picture as the upload sends it: unset keys black.
-pub fn picture_colors(picture: &[Option<Rgb>]) -> [[u8; 3]; 128] {
+/// The picture as the upload sends it, or `None` while any slot is unknown: unknown keys are
+/// filled from the stored picture first, never sent as black.
+pub fn picture_colors(picture: &[Option<Rgb>]) -> Option<[[u8; 3]; 128]> {
     let mut colors = [[0u8; 3]; 128];
     for (c, p) in colors.iter_mut().zip(picture) {
-        *c = p.unwrap_or([0; 3]);
+        *c = (*p)?;
     }
-    colors
+    (picture.len() == 128).then_some(colors)
+}
+
+/// Fills only the unknown slots of `picture` from the stored picture.
+pub fn fill_unknown(picture: &mut [Option<Rgb>], stored: &[Rgb]) {
+    for (p, s) in picture.iter_mut().zip(stored) {
+        p.get_or_insert(*s);
+    }
+}
+
+/// The stored picture (`0x8C`, 6 raw pages, 128 × RGB). Faithful on this board only while
+/// picture mode (13) is selected.
+pub fn read_picture<T: Transport, C: Clock>(link: &mut Link<T, C>) -> io::Result<Vec<Rgb>> {
+    let mut bytes = Vec::with_capacity(6 * REPORT_LEN);
+    for page in 0..6 {
+        bytes.extend_from_slice(&read_page(link, op::GET_USERPIC, 0, page)?);
+    }
+    Ok(bytes
+        .chunks(3)
+        .take(128)
+        .map(|c| [c[0], c[1], c[2]])
+        .collect())
 }
 
 /// The vendor interface: `0xFFFF:2`, no report id, 64-byte feature report. Interfaces 0 and 1
@@ -1163,18 +1185,13 @@ impl Device for Ak820Max {
         if let Some(m) = self.host.modes.get_mut(usize::from(state.led.mode)) {
             *m = Some(state.led);
         }
-        // in picture mode 0x8C reads the stored picture back (seen on this board); once per link
+        // in picture mode 0x8C reads the stored picture back (seen on this board); once per
+        // link, and only into slots the user hasn't set, so unsaved edits survive
         if state.led.mode == 13 && !self.picture_read {
             self.picture_read = true;
             let (link, _) = self.link()?;
-            let pages: io::Result<Vec<Report>> = (0..6)
-                .map(|p| read_page(link, op::GET_USERPIC, 0, p))
-                .collect();
-            if let Ok(pages) = pages {
-                let bytes: Vec<u8> = pages.iter().flatten().copied().collect();
-                for (slot, rgb) in bytes.chunks(3).take(128).enumerate() {
-                    self.host.picture[slot] = Some([rgb[0], rgb[1], rgb[2]]);
-                }
+            if let Ok(stored) = read_picture(link) {
+                fill_unknown(&mut self.host.picture, &stored);
             }
         }
         self.host.upload_ready = self.upload_ready();
@@ -1207,7 +1224,6 @@ impl Device for Ak820Max {
                         "one upload per 10 s",
                     ));
                 }
-                let pages = encode_userpic(&picture_colors(&self.host.picture));
                 let select = (state.led.mode != 13)
                     .then(|| encode_change(&state, &self.host.modes, "effect", &Value::Index(12)))
                     .transpose()?;
@@ -1215,8 +1231,17 @@ impl Device for Ak820Max {
                 if let Some(select) = select {
                     link.write(&select).inspect_err(|_| self.drop_link())?;
                 }
+                if self.host.picture.iter().any(Option::is_none) {
+                    // keys the user didn't set keep their stored colour; refuse if unreadable
+                    let (link, _) = self.link()?;
+                    let stored = read_picture(link).inspect_err(|_| self.drop_link())?;
+                    fill_unknown(&mut self.host.picture, &stored);
+                }
+                let colors = picture_colors(&self.host.picture)
+                    .ok_or_else(|| io::Error::other("per-key picture still has unknown keys"))?;
                 let (link, _) = self.link()?;
-                link.write_pages(&pages).inspect_err(|_| self.drop_link())?;
+                link.write_pages(&encode_userpic(&colors))
+                    .inspect_err(|_| self.drop_link())?;
                 self.host.unsaved = false;
                 Ok(())
             }
@@ -1976,8 +2001,18 @@ mod tests {
         }
         let mut picture = vec![None; 128];
         picture[89] = Some([9, 8, 7]);
-        let colors = picture_colors(&picture);
-        assert_eq!((colors[89], colors[0]), ([9, 8, 7], [0, 0, 0]));
+        assert_eq!(
+            picture_colors(&picture),
+            None,
+            "unknown keys are never sent as black"
+        );
+        fill_unknown(&mut picture, &[[1, 1, 1]; 128]);
+        let colors = picture_colors(&picture).unwrap();
+        assert_eq!(
+            (colors[89], colors[0]),
+            ([9, 8, 7], [1, 1, 1]),
+            "set keys keep their colour"
+        );
     }
 
     #[test]
