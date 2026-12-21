@@ -532,6 +532,7 @@ pub const EFFECTS: [&str; 4] = ["Off", "Fixed colour", "Colour cycle", "Breathin
 const ZONE_NAMES: [&str; ZONES] = ["DPI lights", "Logo"];
 const PERIOD_MIN: u16 = 1000;
 const READ_FAILED: &str = "reading the mouse's state failed; discard to try again";
+const NO_PROFILE: &str = "the mouse reports no active user profile";
 const HOST_MODE: &str =
     "onboard profiles are disabled (host mode); enable them, e.g. by replugging the mouse";
 const PERIOD_MAX: u16 = 20000;
@@ -619,19 +620,15 @@ impl<T: Read + Write> Session<T> {
         let c = self.call(F_ONBOARD_PROFILES, 4, &[])?;
         let current = u16::from_be_bytes([c[0], c[1]]);
         let profiles = 1..=self.profiles;
-        let active = if profiles.contains(&current) {
+        // No user profile (host mode, or a ROM profile in onboard mode): show the last (or
+        // first) one, read-only, instead of failing to open.
+        let in_range = profiles.contains(&current);
+        let active = if in_range {
             current
-        } else if host {
-            // Host mode may report no profile; show the last (or first) one, read-only.
-            if profiles.contains(&self.active) {
-                self.active
-            } else {
-                1
-            }
+        } else if profiles.contains(&self.active) {
+            self.active
         } else {
-            return Err(io::Error::other(format!(
-                "active profile is sector {current:#06X}, not a user profile"
-            )));
+            1
         };
         let flash = Profile(self.read_sector(active)?);
         // CRC reasons first: check_writable clears only the host-mode reason.
@@ -642,6 +639,8 @@ impl<T: Read + Write> Session<T> {
         } else if host {
             // Solaar's "Onboard Profiles: Disabled" (host mode) does this.
             Some(HOST_MODE.into())
+        } else if !in_range {
+            Some(NO_PROFILE.into())
         } else {
             None
         };
@@ -942,11 +941,23 @@ impl<T: Read + Write> Session<T> {
         let onboard = self.refresh_host_mode()?;
         let c = self.call(F_ONBOARD_PROFILES, 4, &[])?;
         let current = u16::from_be_bytes([c[0], c[1]]);
-        let failed = self.read_only.as_deref() == Some(READ_FAILED);
-        // Host mode may report no profile; don't reload on every poll for that.
-        let no_profile_in_host_mode = !onboard && !(1..=self.profiles).contains(&current);
-        if ((current != self.active && !no_profile_in_host_mode) || failed) && !self.dirty() {
-            self.reload()?;
+        let in_range = (1..=self.profiles).contains(&current);
+        let reason = self.read_only.as_deref();
+        if !self.dirty() {
+            // Reload on a profile switch, to retry a failed read, or once a profile is back.
+            let retry = reason == Some(READ_FAILED) || (in_range && reason == Some(NO_PROFILE));
+            if (in_range && current != self.active) || retry {
+                self.reload()?;
+            } else if !in_range && reason.is_none() {
+                // Show the last state read-only rather than reload on every poll.
+                self.read_only = Some(NO_PROFILE.into());
+            }
+        } else if in_range && reason == Some(NO_PROFILE) {
+            // A profile is back; keep the staged edits. NO_PROFILE is only ever set from
+            // None, so this hides no other reason; save() rechecks the mouse anyway.
+            self.read_only = (!onboard).then(|| HOST_MODE.into());
+        } else if !in_range && reason.is_none() {
+            self.read_only = Some(NO_PROFILE.into());
         }
         let dpi_index = self.call(F_ONBOARD_PROFILES, 0xB, &[])?[0] as usize;
         let (mv, charge) = decode_battery(&self.call(F_BATTERY_VOLTAGE, 0, &[])?);
@@ -2271,14 +2282,14 @@ mod tests {
     fn out_of_range_current_profile_is_refused_not_panicking() {
         let (mut s, st, _tmp) = session("brk3");
         st.borrow_mut().current = 0;
-        assert!(s.controls().is_err());
-        assert!(s.set("discard", &Value::Trigger).is_err());
+        assert!(s.controls().is_ok(), "shown read-only, not an error");
+        assert_eq!(s.read_only.as_deref(), Some(NO_PROFILE));
+        s.set("discard", &Value::Trigger).unwrap(); // reloads the last profile, read-only
         assert_eq!(s.active, 1, "active stays valid");
-        assert!(s.read_only.is_some());
+        assert_eq!(s.read_only.as_deref(), Some(NO_PROFILE));
         st.borrow_mut().current = 1;
-        s.set("discard", &Value::Trigger).unwrap();
-        assert!(s.read_only.is_none());
-        assert!(s.controls().is_ok());
+        s.controls().unwrap();
+        assert!(s.read_only.is_none(), "recovers on the next poll");
     }
 
     #[test]
@@ -2628,6 +2639,112 @@ mod tests {
         s.select_profile(2).unwrap();
         assert_eq!(flash_frames(&st), 0, "nothing to write");
         assert_eq!(st.borrow().current, 2);
+    }
+
+    #[test]
+    fn no_reload_every_poll_without_a_current_profile_in_onboard_mode() {
+        let (mut s, st, _tmp) = session("onboard-zero");
+        st.borrow_mut().current = 0;
+        s.controls().unwrap();
+        let before = memory_reads(&st);
+        s.controls().unwrap();
+        s.controls().unwrap();
+        assert_eq!(memory_reads(&st), before);
+        assert!(s.select_profile(2).is_err());
+        s.set("dpi1", &Value::Number(500.0)).unwrap();
+        assert!(
+            s.save()
+                .unwrap_err()
+                .to_string()
+                .contains("no active user profile")
+        );
+        assert!(no_writes(&st));
+    }
+
+    #[test]
+    fn no_profile_clears_by_itself_when_a_profile_is_back() {
+        let (mut s, st, _tmp) = session("noprof-back");
+        st.borrow_mut().current = 0x0101; // a ROM profile
+        s.controls().unwrap();
+        assert_eq!(s.read_only.as_deref(), Some(NO_PROFILE));
+        st.borrow_mut().current = 1;
+        let before = memory_reads(&st);
+        s.controls().unwrap(); // no Discard
+        assert!(s.read_only.is_none());
+        assert_eq!(
+            memory_reads(&st) - before,
+            32,
+            "exactly one reload (sectors 0 and 1)"
+        );
+        let after = memory_reads(&st);
+        s.controls().unwrap();
+        s.controls().unwrap();
+        assert_eq!(memory_reads(&st), after, "none on later polls");
+    }
+
+    #[test]
+    fn no_profile_clears_without_dropping_staged_edits() {
+        let save_enabled = |s: &mut Session<Fake>| {
+            s.controls()
+                .unwrap()
+                .iter()
+                .find(|c| c.id == "save")
+                .unwrap()
+                .enabled
+        };
+        let (mut s, st, _tmp) = session("noprof-dirty");
+        s.set("dpi1", &Value::Number(500.0)).unwrap();
+        st.borrow_mut().current = 0x0101;
+        assert!(!save_enabled(&mut s));
+        st.borrow_mut().current = 1;
+        let before = memory_reads(&st);
+        assert!(
+            save_enabled(&mut s),
+            "\"Unsaved changes\" with Save enabled again"
+        );
+        assert_eq!(memory_reads(&st), before, "no reload: the edits stay");
+        assert!(s.dirty());
+        s.save().unwrap();
+        assert_eq!(Profile(st.borrow().sectors[&1]).dpi(0), 500);
+
+        // The same in host mode: the reason becomes host mode, not None.
+        let (mut s, st, _tmp) = session("noprof-dirty-host");
+        s.set("dpi1", &Value::Number(500.0)).unwrap();
+        st.borrow_mut().current = 0x0101;
+        s.controls().unwrap();
+        st.borrow_mut().current = 1;
+        st.borrow_mut().onboard_mode = 2;
+        s.controls().unwrap();
+        assert_eq!(s.read_only.as_deref(), Some(HOST_MODE));
+    }
+
+    #[test]
+    fn a_failed_read_in_host_mode_without_a_profile_is_retried() {
+        let (mut s, st, _tmp) = session_with("host-zero-retry", |f| {
+            f.onboard_mode = 2;
+            f.current = 0;
+        });
+        st.borrow_mut().fail_next = Some((F_ONBOARD_PROFILES, 5, BUSY));
+        assert!(s.set("discard", &Value::Trigger).is_err());
+        assert_eq!(s.read_only.as_deref(), Some(READ_FAILED));
+        s.controls().unwrap();
+        assert_eq!(
+            s.read_only.as_deref(),
+            Some(HOST_MODE),
+            "retried, back to host mode"
+        );
+    }
+
+    #[test]
+    fn a_rom_profile_in_onboard_mode_opens_read_only() {
+        let (mut s, st, _tmp) = session_with("rom-open", |f| f.current = 0x0101);
+        assert_eq!(s.read_only.as_deref(), Some(NO_PROFILE));
+        assert_eq!(s.active, 1);
+        let before = memory_reads(&st);
+        s.controls().unwrap();
+        s.controls().unwrap();
+        assert_eq!(memory_reads(&st), before, "no reload on every poll");
+        assert!(no_writes(&st));
     }
 
     /// Read-only: the real detection and open path, then every control. Sends getters only.
