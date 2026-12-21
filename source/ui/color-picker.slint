@@ -1,5 +1,6 @@
 import { Theme } from "theme.slint";
 import { Backend } from "model.slint";
+import { FocusRing } from "focus-ring.slint";
 
 // A focusable area that acts as a slider for keyboard and assistive tech: arrows move it,
 // Escape asks to close the picker.
@@ -78,8 +79,6 @@ component ColorPanel inherits Rectangle {
         Rectangle {
             height: 150px;
             border-radius: 4px;
-            border-width: sv.has-focus ? 2px : 0;
-            border-color: Theme.focus;
             background: @linear-gradient(90deg, #ffffff 0%, hsv(h, 1, 1) 100%);
 
             Rectangle {
@@ -95,6 +94,14 @@ component ColorPanel inherits Rectangle {
                 border-radius: 6px;
                 border-width: 2px;
                 border-color: white;
+            }
+
+            if sv.has-focus: FocusRing {
+                x: -3px;
+                y: -3px;
+                width: parent.width + 6px;
+                height: parent.height + 6px;
+                border-radius: 7px;
             }
 
             sv := PickerArea {
@@ -133,8 +140,6 @@ component ColorPanel inherits Rectangle {
         Rectangle {
             height: 14px;
             border-radius: 7px;
-            border-width: hue.has-focus ? 2px : 0;
-            border-color: Theme.focus;
             background: @linear-gradient(90deg, #ff0000 0%, #ffff00 16.67%, #00ff00 33.33%, #00ffff 50%, #0000ff 66.67%, #ff00ff 83.33%, #ff0000 100%);
 
             Rectangle {
@@ -144,6 +149,14 @@ component ColorPanel inherits Rectangle {
                 border-radius: 7px;
                 border-width: 2px;
                 border-color: white;
+            }
+
+            if hue.has-focus: FocusRing {
+                x: -3px;
+                y: -3px;
+                width: parent.width + 6px;
+                height: parent.height + 6px;
+                border-radius: 10px;
             }
 
             hue := PickerArea {
@@ -183,8 +196,16 @@ component ColorPanel inherits Rectangle {
                 height: 22px;
                 border-radius: 4px;
                 background: preset;
-                border-width: fs.has-focus ? 2px : 1px;
-                border-color: fs.has-focus ? Theme.focus : Theme.border;
+                border-width: 1px;
+                border-color: Theme.border;
+
+                if fs.has-focus: FocusRing {
+                    x: -3px;
+                    y: -3px;
+                    width: parent.width + 6px;
+                    height: parent.height + 6px;
+                    border-radius: 7px;
+                }
 
                 function pick() {
                     h = preset.to-hsv().hue;
@@ -235,8 +256,8 @@ export component ColorSwatch inherits Rectangle {
     width: 56px;
     height: 28px;
     border-radius: 6px;
-    border-width: fs.has-focus ? 2px : 1px;
-    border-color: fs.has-focus ? Theme.focus : Theme.border;
+    border-width: 1px;
+    border-color: Theme.border;
     background: value;
     opacity: enabled ? 1 : 0.4;
 
@@ -249,6 +270,14 @@ export component ColorSwatch inherits Rectangle {
     if value == transparent: Text {
         text: "—";
         color: Theme.muted;
+    }
+
+    if fs.has-focus: FocusRing {
+        x: -3px;
+        y: -3px;
+        width: parent.width + 6px;
+        height: parent.height + 6px;
+        border-radius: parent.border-radius + 3px;
     }
 
     fs := FocusScope {

@@ -2,6 +2,7 @@ import { Button, Slider, ComboBox, Palette } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
 import { Backend, Key } from "../model.slint";
 import { ColorSwatch } from "../color-picker.slint";
+import { FocusRing } from "../focus-ring.slint";
 
 // The keyboard's real layout, in one of two modes:
 // colours: click a key to paint it with the brush;
@@ -181,8 +182,8 @@ export component KeyboardEditor inherits VerticalLayout {
             border-radius: 5px;
             // Value mode, and keys whose colour is unknown, use the neutral look.
             background: root.value-mode ? (k.selected ? Theme.selected : Theme.sidebar) : k.color == transparent ? Theme.sidebar : k.color;
-            border-width: grid.has-focus && i == root.cursor ? 3px : root.value-mode && k.selected ? 2px : 1px;
-            border-color: grid.has-focus && i == root.cursor ? Theme.focus : root.value-mode && k.selected ? Palette.accent-background : Theme.border;
+            border-width: root.value-mode && k.selected ? 2px : 1px;
+            border-color: root.value-mode && k.selected ? Palette.accent-background : Theme.border;
             accessible-role: button;
             accessible-label: "Key " + k.label;
             accessible-id: root.aid + "/" + k.led;
@@ -218,6 +219,10 @@ export component KeyboardEditor inherits VerticalLayout {
                     horizontal-alignment: center;
                     color: Theme.muted;
                 }
+            }
+
+            if grid.has-focus && i == root.cursor: FocusRing {
+                border-radius: 5px;
             }
 
             TouchArea {

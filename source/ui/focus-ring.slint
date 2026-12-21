@@ -1,0 +1,18 @@
+import { Theme } from "theme.slint";
+
+// A keyboard focus ring that reads on any colour: accent outside, page colour inside.
+// Place it over the focused element and size it there, with an outset where there is room.
+export component FocusRing inherits Rectangle {
+    border-width: 2px;
+    border-color: Theme.focus;
+
+    Rectangle {
+        x: 2px;
+        y: 2px;
+        width: parent.width - 4px;
+        height: parent.height - 4px;
+        border-radius: max(0px, parent.border-radius - 2px);
+        border-width: 1px;
+        border-color: Theme.page;
+    }
+}

@@ -2,6 +2,7 @@ import { LineEdit, Button } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
 import { Backend } from "../model.slint";
 import { ColorSwatch } from "../color-picker.slint";
+import { FocusRing } from "../focus-ring.slint";
 
 // ARGB strip: LED count plus one dot per LED; click a dot to paint it with the brush colour.
 export component StripEditor inherits VerticalLayout {
@@ -142,8 +143,8 @@ export component StripEditor inherits VerticalLayout {
             height: root.dot;
             border-radius: root.dot / 2;
             background: root.colors[i];
-            border-width: leds.has-focus && i == root.cursor ? 3px : 1px;
-            border-color: leds.has-focus && i == root.cursor ? Theme.focus : Theme.border;
+            border-width: 1px;
+            border-color: Theme.border;
             accessible-role: button;
             accessible-label: "LED " + (i + 1);
             accessible-id: root.aid + "/" + i;
@@ -163,6 +164,14 @@ export component StripEditor inherits VerticalLayout {
                 text: "—";
                 font-size: 10px;
                 color: Theme.muted;
+            }
+
+            if leds.has-focus && i == root.cursor: FocusRing {
+                x: -3px;
+                y: -3px;
+                width: parent.width + 6px;
+                height: parent.height + 6px;
+                border-radius: self.width / 2;
             }
 
             TouchArea {
