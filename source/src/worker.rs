@@ -95,8 +95,9 @@ pub fn run(devices: Vec<Box<dyn Device>>, commands: Receiver<Command>, send: imp
     }
 }
 
-/// Drops commands that a later queued command makes redundant, so dragging a colour picker
-/// or slider doesn't queue a write per mouse move. Order of the remaining commands is kept.
+/// Drops a queued write when the very next command writes the same target, so dragging a
+/// colour picker or slider doesn't queue a write per mouse move. Only adjacent writes merge:
+/// anything in between (an LED count, a mode, a press) may change what the earlier one means.
 fn coalesce(first: Command, rest: impl Iterator<Item = Command>) -> Vec<Command> {
     let queued: Vec<_> = std::iter::once(first).chain(rest).collect();
     let key = |c: &Command| match c {
@@ -127,14 +128,7 @@ fn coalesce(first: Command, rest: impl Iterator<Item = Command>) -> Vec<Command>
     queued
         .into_iter()
         .enumerate()
-        // a press is a barrier: it must act on the state queued before it
-        .filter(|(i, _)| {
-            keys[*i].is_none()
-                || !keys[i + 1..]
-                    .iter()
-                    .take_while(|k| k.is_some())
-                    .any(|k| *k == keys[*i])
-        })
+        .filter(|(i, _)| keys[*i].is_none() || keys.get(i + 1) != Some(&keys[*i]))
         .map(|(_, c)| c)
         .collect()
 }
@@ -178,15 +172,16 @@ mod tests {
     }
 
     #[test]
-    fn coalesce_keeps_last_write_per_target() {
+    fn coalesce_merges_only_adjacent_writes_to_the_same_target() {
         let out = coalesce(
             set("dpi", Value::Number(800.0)),
             [
+                set("dpi", Value::Number(850.0)),
                 set("dpi", Value::Number(900.0)),
-                set("strip", Value::LedColor(0, [1, 1, 1])),
-                set("strip", Value::LedColor(1, [2, 2, 2])),
+                set("strip", Value::LedColor(5, [1, 1, 1])),
+                set("strip", Value::LedCount(3)),
+                set("strip", Value::LedColor(5, [2, 2, 2])),
                 Command::Refresh,
-                set("strip", Value::LedColor(0, [3, 3, 3])),
                 Command::Refresh,
                 set("save", Value::Trigger),
                 set("save", Value::Trigger),
@@ -197,8 +192,10 @@ mod tests {
             out,
             vec![
                 set("dpi", Value::Number(900.0)),
-                set("strip", Value::LedColor(1, [2, 2, 2])),
-                set("strip", Value::LedColor(0, [3, 3, 3])),
+                // the LED count in between may change what LED 5 is: both writes stay
+                set("strip", Value::LedColor(5, [1, 1, 1])),
+                set("strip", Value::LedCount(3)),
+                set("strip", Value::LedColor(5, [2, 2, 2])),
                 Command::Refresh,
                 set("save", Value::Trigger),
                 set("save", Value::Trigger),
