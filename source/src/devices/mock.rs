@@ -129,7 +129,36 @@ fn keyboard() -> Vec<Control> {
             slider(100.0, 0.0, 100.0, 1.0, "%"),
         )
         .group("Lighting"),
-        Control::new("keys", "Per-key colour", Kind::PerKey { keys, colors }).group("Lighting"),
+        Control::new("keys", "Per-key colour", Kind::PerKey { keys: keys.clone(), colors }).group("Lighting"),
+        Control::new(
+            "actuation",
+            "Actuation point",
+            Kind::PerKeyValue {
+                values: vec![2.0; keys.len()],
+                keys: keys.clone(),
+                min: 0.1,
+                max: 4.0,
+                step: 0.1,
+                unit: "mm".into(),
+                options: vec![],
+            },
+        )
+        .group("Keys"),
+        Control::new(
+            "key-mode",
+            "Key mode",
+            Kind::PerKeyValue {
+                // unknown until written, like write-only firmware
+                values: vec![f32::NAN; keys.len()],
+                keys,
+                min: 0.0,
+                max: 0.0,
+                step: 0.0,
+                unit: String::new(),
+                options: ["Normal", "Rapid trigger", "DKS"].map(String::from).to_vec(),
+            },
+        )
+        .group("Keys"),
         Control::new("nkro", "N-key rollover", Kind::Toggle(true)).group("Keyboard"),
         Control::new("save", "Save to device", Kind::Action),
         Control::new("firmware", "Firmware", Kind::Readout("1.0.4".into())).group("Info"),
@@ -251,6 +280,15 @@ mod tests {
                 led_count: 0,
                 max_leds: 0,
                 colors: vec![],
+            },
+            Kind::PerKeyValue {
+                keys: vec![],
+                values: vec![],
+                min: 0.0,
+                max: 0.0,
+                step: 0.0,
+                unit: String::new(),
+                options: vec![],
             },
             Kind::ButtonMap {
                 buttons: vec![],

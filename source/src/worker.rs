@@ -112,7 +112,7 @@ fn coalesce(first: Command, rest: impl Iterator<Item = Command>) -> Vec<Command>
             value,
         } => {
             let slot = match value {
-                Value::LedColor(i, _) | Value::Binding(i, _) => Some(*i),
+                Value::LedColor(i, _) | Value::Binding(i, _) | Value::KeyValue(i, _) => Some(*i),
                 _ => None,
             };
             Some((

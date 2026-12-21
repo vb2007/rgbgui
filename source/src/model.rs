@@ -50,6 +50,18 @@ pub enum Kind {
         keys: Vec<Key>,
         colors: Vec<Rgb>,
     },
+    /// One number per key, indexed by `led_index` (actuation point, rapid-trigger sensitivity).
+    /// NaN means unknown (write-only firmware). With `options`, values are option indices
+    /// (a per-key mode) and `min`, `max` and `step` are ignored.
+    PerKeyValue {
+        keys: Vec<Key>,
+        values: Vec<f32>,
+        min: f32,
+        max: f32,
+        step: f32,
+        unit: String,
+        options: Vec<String>,
+    },
     Strip {
         led_count: usize,
         max_leds: usize,
@@ -104,13 +116,26 @@ impl Control {
                     ..
                 },
                 Value::Number(v),
-            ) if v.is_finite() && *v >= *min && *v <= *max => {
-                let snapped = if *step > 0.0 {
-                    *min + ((*v - *min) / *step).round() * *step
+            ) if snap(*v, *min, *max, *step).is_some() => {
+                *value = snap(*v, *min, *max, *step).unwrap()
+            }
+            (
+                Kind::PerKeyValue {
+                    values,
+                    min,
+                    max,
+                    step,
+                    options,
+                    ..
+                },
+                Value::KeyValue(i, v),
+            ) if *i < values.len() => {
+                values[*i] = if options.is_empty() {
+                    snap(*v, *min, *max, *step)
                 } else {
-                    *v
-                };
-                *value = snapped.min(*max);
+                    (*v >= 0.0 && v.fract() == 0.0 && (*v as usize) < options.len()).then_some(*v)
+                }
+                .ok_or_else(|| invalid(format!("{value:?} is not valid for control {}", self.id)))?
             }
             (Kind::Toggle(b), Value::Bool(v)) => *b = *v,
             (Kind::Action, Value::Trigger) => {}
@@ -156,9 +181,24 @@ pub enum Value {
     Trigger,
     /// For `PerKey` the index is the key's `led_index`.
     LedColor(usize, Rgb),
+    /// (led_index, value) for `PerKeyValue`.
+    KeyValue(usize, f32),
     LedCount(usize),
     /// (button index, action index)
     Binding(usize, usize),
+}
+
+/// A finite value in `min..=max`, snapped to `step` from `min`.
+fn snap(v: f32, min: f32, max: f32, step: f32) -> Option<f32> {
+    if !v.is_finite() || v < min || v > max {
+        return None;
+    }
+    let snapped = if step > 0.0 {
+        min + ((v - min) / step).round() * step
+    } else {
+        v
+    };
+    Some(snapped.min(max))
 }
 
 /// Finds control `id` and applies `value` to it.
@@ -258,5 +298,31 @@ mod tests {
         assert!(apply(&mut controls, "dpi", &Value::Bool(true)).is_err());
         assert!(apply(&mut controls, "fw", &Value::Trigger).is_err());
         assert!(apply(&mut controls, "nope", &Value::Trigger).is_err());
+    }
+
+    #[test]
+    fn per_key_value_snaps_or_takes_option_index() {
+        let kind = |options: &[&str]| Kind::PerKeyValue {
+            keys: vec![],
+            values: vec![f32::NAN; 2],
+            min: 0.1,
+            max: 4.0,
+            step: 0.1,
+            unit: "mm".into(),
+            options: options.iter().map(|s| s.to_string()).collect(),
+        };
+        let mut c = Control::new("act", "Actuation", kind(&[]));
+        c.apply(&Value::KeyValue(1, 2.04)).unwrap();
+        let Kind::PerKeyValue { values, .. } = &c.kind else {
+            panic!()
+        };
+        assert!(values[0].is_nan() && (values[1] - 2.0).abs() < 1e-6);
+        assert!(c.apply(&Value::KeyValue(1, 4.1)).is_err());
+        assert!(c.apply(&Value::KeyValue(2, 1.0)).is_err());
+
+        let mut c = Control::new("mode", "Key mode", kind(&["Normal", "RT", "DKS"]));
+        c.apply(&Value::KeyValue(0, 2.0)).unwrap();
+        assert!(c.apply(&Value::KeyValue(0, 3.0)).is_err());
+        assert!(c.apply(&Value::KeyValue(0, 0.5)).is_err());
     }
 }
