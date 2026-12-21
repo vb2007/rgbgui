@@ -196,4 +196,13 @@ mod tests {
         );
         assert_eq!(nodes[0].dev, Path::new("/dev/hidraw5"));
     }
+
+    /// Reads the live /sys only (opens no node): `cargo test -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn print_live_hidraw_nodes() {
+        for n in enumerate(Path::new("/sys")) {
+            println!("{n:?}");
+        }
+    }
 }
