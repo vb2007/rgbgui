@@ -527,7 +527,9 @@ pub fn actions() -> Vec<(String, Binding)> {
 }
 
 pub const EFFECTS: [&str; 4] = ["Off", "Fixed colour", "Colour cycle", "Breathing"];
-const ZONE_NAMES: [&str; ZONES] = ["Primary", "Logo"];
+/// Zone 0 (0x8070 location 1) is the DPI indicator, zone 1 (location 2) the G logo,
+/// both confirmed by eye on the mouse.
+const ZONE_NAMES: [&str; ZONES] = ["DPI lights", "Logo"];
 const PERIOD_MIN: u16 = 1000;
 const READ_FAILED: &str = "reading the mouse's state failed; discard to try again";
 const HOST_MODE: &str =
@@ -2668,7 +2670,13 @@ mod tests {
             period_ms: 2000,
             brightness: 100,
         };
-        let mut breathing = zone_effect_params(&green.encode(), 1, &[0, 1, 3, 0x0A]).unwrap();
+        // RGBGUI_G502_ZONE=0 checks the DPI lights instead of the logo (zone 1).
+        let zone: u8 = std::env::var("RGBGUI_G502_ZONE").map_or(1, |z| z.parse().unwrap());
+        let what = [
+            "the 3 DPI lights on the left side",
+            "the G logo on the back",
+        ][zone as usize];
+        let mut breathing = zone_effect_params(&green.encode(), zone, &[0, 1, 3, 0x0A]).unwrap();
         let wait = |secs| std::thread::sleep(std::time::Duration::from_secs(secs));
 
         breathing[1] = 0x0A;
@@ -2677,31 +2685,39 @@ mod tests {
         let visual = std::env::var("RGBGUI_G502_VISUAL").as_deref() == Ok("1");
         let mut steps = vec![];
         if visual {
-            let red = zone_effect_params(&Led::Fixed([0xFF, 0, 0]).encode(), 1, &[0, 1, 3, 0x0A])
-                .unwrap();
+            let red =
+                zone_effect_params(&Led::Fixed([0xFF, 0, 0]).encode(), zone, &[0, 1, 3, 0x0A])
+                    .unwrap();
             println!("\n==========================================================");
-            println!("  G502 LOGO CHECK: watch the G logo on the back of the mouse");
-            println!("  Two steps, one question each: WHAT COLOUR is the logo?");
+            println!("  G502 LIGHTING CHECK: watch {what} of the mouse");
+            println!("  Two steps, one question each: WHAT COLOUR is it?");
             println!("==========================================================");
-            for n in (1..=10).rev() {
+            // RGBGUI_G502_RED_ONLY=1: no countdown, solid red for 10 s, then the restore.
+            let red_only = std::env::var("RGBGUI_G502_RED_ONLY").as_deref() == Ok("1");
+            for n in (1..=10).rev().filter(|_| !red_only) {
                 println!("  starting in {n} s ...");
                 wait(1);
             }
-            println!("\n>>> STEP 1 (6 s): is the logo SOLID RED?");
-            steps.push(s.call(F_COLOR_LED_EFFECTS, 3, &red));
-            wait(6);
-            breathing[1] = 3;
             println!(
-                "\n>>> STEP 2 (10 s): what colour now? GREEN (pulsing is fine) / RED / CHANGING COLOURS"
+                "\n>>> STEP 1 ({} s): is it SOLID RED?",
+                if red_only { 10 } else { 6 }
             );
-            steps.push(s.call(F_COLOR_LED_EFFECTS, 3, &breathing));
-            wait(10);
+            steps.push(s.call(F_COLOR_LED_EFFECTS, 3, &red));
+            wait(if red_only { 10 } else { 6 });
+            if !red_only {
+                breathing[1] = 3;
+                println!(
+                    "\n>>> STEP 2 (10 s): what colour now? GREEN (pulsing is fine) / RED / CHANGING COLOURS"
+                );
+                steps.push(s.call(F_COLOR_LED_EFFECTS, 3, &breathing));
+                wait(10);
+            }
         }
         // Restore: re-send the profile's own effects (reselecting the active profile does
         // not restore them, as this check showed).
         s.show_staged_leds();
         let level_restore = s.call(F_ONBOARD_PROFILES, 0xC, &[level]);
-        println!("\n>>> DONE: the logo goes back to its usual changing colours.");
+        println!("\n>>> DONE: both zones go back to the profile's colour cycle.");
         println!("steps {steps:?}; level {level_restore:?}");
         level_restore.unwrap();
         assert_eq!(s.call(F_ONBOARD_PROFILES, 0xB, &[]).unwrap()[0], level);
