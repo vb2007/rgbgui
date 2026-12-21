@@ -1133,8 +1133,19 @@ mod tests {
         l.write(&report).unwrap();
         l.query(&packet(op::GET_LEDPARAM, &[])).unwrap();
         l.write(&report).unwrap();
+        l.write(&report).unwrap(); // back to back, as when the user drags a slider
         l.query(&packet(op::GET_LEDPARAM, &[])).unwrap();
         let log = &l.transport.log;
+        let sets: Vec<_> = log
+            .iter()
+            .filter(|e| e.1 == 'S' && e.2 == op::SET_LEDPARAM)
+            .map(|e| e.0)
+            .collect();
+        assert_eq!(sets.len(), 3);
+        assert!(
+            sets.windows(2).all(|w| w[1] - w[0] >= POST_SET),
+            "SETs 2 s apart: {sets:?}"
+        );
         for (i, e) in log
             .iter()
             .enumerate()
@@ -1199,5 +1210,34 @@ mod tests {
         for c in &controls {
             eprintln!("{:<12} {:?}", c.id, c.kind);
         }
+    }
+
+    /// Live write, a no-op: writes back the brightness just read and checks that the board
+    /// reads back the same state. Runs only with `RGBGUI_AK820_LIVE_WRITE=1`, because
+    /// `cargo test -- --ignored` runs every ignored test at once.
+    #[test]
+    #[ignore = "writes to the keyboard"]
+    fn ak820_live_noop_write() {
+        if std::env::var("RGBGUI_AK820_LIVE_WRITE").as_deref() != Ok("1") {
+            eprintln!("skipped: set RGBGUI_AK820_LIVE_WRITE=1 to write to the keyboard");
+            return;
+        }
+        let mut devices = probe().unwrap();
+        assert_eq!(devices.len(), 1, "exactly one vendor interface");
+        let dev = &mut devices[0];
+        let before = dev.controls().unwrap();
+        let Some(Kind::Slider { value, .. }) = before
+            .iter()
+            .find(|c| c.id == "brightness")
+            .map(|c| &c.kind)
+        else {
+            panic!("no brightness")
+        };
+        dev.set("brightness", &Value::Number(*value)).unwrap();
+        assert_eq!(
+            dev.controls().unwrap(),
+            before,
+            "a no-op write changed the state"
+        );
     }
 }
