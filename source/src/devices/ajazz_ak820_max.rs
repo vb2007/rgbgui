@@ -1296,6 +1296,9 @@ impl Device for Ak820Max {
                 let key = hall_change(key, c, *v).ok_or_else(invalid)?;
                 // shortcut: writes layer 0 (UI layer 1, the active one); layer 4 needs a layer control
                 let report = encode_hall_key(0, slot, &key).ok_or_else(invalid)?;
+                // unknown until the write is known to have landed; a failed write may have
+                // landed partly, so the key goes back to unknown
+                self.host.hall[usize::from(slot)] = None;
                 let (link, _) = self.link()?;
                 link.write(&report).inspect_err(|_| self.drop_link())?;
                 self.host.hall[usize::from(slot)] = Some(key); // the board switches to custom (3)
