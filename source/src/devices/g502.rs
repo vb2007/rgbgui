@@ -1,0 +1,2503 @@
+//! Logitech G502 LIGHTSPEED (`046d:c08d`, on its cable) over HID++ 2.0.
+//!
+//! The mouse runs from onboard profiles (feature 0x8100): DPI levels, report rate,
+//! button bindings and lighting live in 255-byte flash sectors. The driver edits the
+//! active profile and keeps every byte it doesn't understand. Protocol notes and the
+//! live feature table are in the research dossier on issue #9.
+
+use crate::hidpp::{self, DEVICE_INDEX_WIRED, Hidpp};
+use crate::model::{Control, Device, DeviceKind, Kind, Value};
+use crate::transport::hidraw;
+use std::fs::File;
+use std::io::{self, Read, Write};
+use std::path::PathBuf;
+
+/// Feature IDs used by this driver; nothing else is ever sent to the mouse.
+pub const F_BATTERY_VOLTAGE: u16 = 0x1001;
+pub const F_COLOR_LED_EFFECTS: u16 = 0x8070;
+pub const F_ONBOARD_PROFILES: u16 = 0x8100;
+pub const F_REPORT_RATE: u16 = 0x8060;
+pub const F_ADJUSTABLE_DPI: u16 = 0x2201;
+
+pub const SECTOR_SIZE: usize = 255;
+pub const BUTTONS: usize = 11;
+pub const ZONES: usize = 2;
+pub const DPI_LEVELS: usize = 5;
+
+/// CRC-16/CCITT-FALSE (poly 0x1021, init 0xFFFF), as stored big-endian at the end of a sector.
+pub fn crc16(data: &[u8]) -> u16 {
+    let mut crc = 0xFFFFu16;
+    for &b in data {
+        crc ^= (b as u16) << 8;
+        for _ in 0..8 {
+            crc = if crc & 0x8000 != 0 {
+                (crc << 1) ^ 0x1021
+            } else {
+                crc << 1
+            };
+        }
+    }
+    crc
+}
+
+/// True if the sector's last two bytes are the CRC of the rest.
+pub fn crc_ok(sector: &[u8]) -> bool {
+    let n = sector.len();
+    n > 2 && crc16(&sector[..n - 2]).to_be_bytes() == sector[n - 2..]
+}
+
+/// Writes the CRC into the sector's last two bytes.
+pub fn seal(sector: &mut [u8]) {
+    let n = sector.len();
+    let crc = crc16(&sector[..n - 2]);
+    sector[n - 2..].copy_from_slice(&crc.to_be_bytes());
+}
+
+/// Profile directory (sector 0): `(sector, enabled)` per profile, ending at `FF FF`.
+pub fn parse_directory(sector: &[u8]) -> Vec<(u16, bool)> {
+    sector
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|e| (u16::from_be_bytes([e[0], e[1]]), e[2] != 0))
+        .take_while(|&(s, _)| s != 0xFFFF)
+        .collect()
+}
+
+/// Enables `sector` in a directory read from the mouse, editing only its entry (or
+/// appending one before the `FF FF` terminator), and reseals it.
+pub fn enable_in_directory(dir: &mut [u8; SECTOR_SIZE], sector: u16) -> io::Result<()> {
+    let mut off = 0;
+    while off + 8 <= SECTOR_SIZE - 2 {
+        let s = u16::from_be_bytes([dir[off], dir[off + 1]]);
+        if s == sector {
+            dir[off + 2] = 1;
+            seal(dir);
+            return Ok(());
+        }
+        if s == 0xFFFF {
+            dir[off..off + 4].copy_from_slice(&[
+                sector.to_be_bytes()[0],
+                sector.to_be_bytes()[1],
+                1,
+                0,
+            ]);
+            dir[off + 4..off + 8].copy_from_slice(&[0xFF, 0xFF, 0, 0]);
+            seal(dir);
+            return Ok(());
+        }
+        off += 4;
+    }
+    Err(io::Error::other(
+        "profile directory is full or has no terminator",
+    ))
+}
+
+/// One lighting effect, as the 11-byte LED struct of a profile.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Led {
+    Off,
+    Fixed([u8; 3]),
+    /// Colour cycle; `brightness` 1..=100.
+    Cycle {
+        period_ms: u16,
+        brightness: u8,
+    },
+    Breathing {
+        color: [u8; 3],
+        period_ms: u16,
+        brightness: u8,
+    },
+    /// Anything else (a G HUB effect we don't model): kept byte for byte.
+    Other([u8; 11]),
+}
+
+pub const EFFECT_OFF: u8 = 0x00;
+pub const EFFECT_FIXED: u8 = 0x01;
+pub const EFFECT_CYCLE: u8 = 0x03;
+pub const EFFECT_BREATHING: u8 = 0x0A;
+
+/// Intensity 0 means 100 %.
+fn brightness(b: u8) -> u8 {
+    if b == 0 { 100 } else { b.min(100) }
+}
+
+impl Led {
+    pub fn decode(b: &[u8]) -> Led {
+        let b: [u8; 11] = b[..11].try_into().unwrap();
+        let rgb = [b[1], b[2], b[3]];
+        match b[0] {
+            EFFECT_OFF => Led::Off,
+            EFFECT_FIXED => Led::Fixed(rgb),
+            EFFECT_CYCLE => Led::Cycle {
+                period_ms: u16::from_be_bytes([b[6], b[7]]),
+                brightness: brightness(b[8]),
+            },
+            EFFECT_BREATHING => Led::Breathing {
+                color: rgb,
+                period_ms: u16::from_be_bytes([b[4], b[5]]),
+                brightness: brightness(b[7]),
+            },
+            _ => Led::Other(b),
+        }
+    }
+
+    fn id(&self) -> u8 {
+        match self {
+            Led::Off => EFFECT_OFF,
+            Led::Fixed(_) => EFFECT_FIXED,
+            Led::Cycle { .. } => EFFECT_CYCLE,
+            Led::Breathing { .. } => EFFECT_BREATHING,
+            Led::Other(raw) => raw[0],
+        }
+    }
+
+    /// Writes this effect into an existing 11-byte struct. For the same effect only the
+    /// fields modelled here change, so the rest (the breathing waveform, the fixed ramp)
+    /// keeps its value; a different effect starts from zeros.
+    pub fn apply_to(&self, b: &mut [u8; 11]) {
+        if let Led::Other(raw) = self {
+            *b = *raw;
+            return;
+        }
+        if b[0] != self.id() {
+            *b = [0; 11];
+            b[0] = self.id();
+        }
+        match *self {
+            Led::Fixed(c) => b[1..4].copy_from_slice(&c),
+            Led::Cycle {
+                period_ms,
+                brightness,
+            } => {
+                b[6..8].copy_from_slice(&period_ms.to_be_bytes());
+                b[8] = brightness;
+            }
+            Led::Breathing {
+                color,
+                period_ms,
+                brightness,
+            } => {
+                b[1..4].copy_from_slice(&color);
+                b[4..6].copy_from_slice(&period_ms.to_be_bytes());
+                b[7] = brightness;
+            }
+            Led::Off | Led::Other(_) => {}
+        }
+    }
+
+    pub fn encode(&self) -> [u8; 11] {
+        let mut b = [0u8; 11];
+        self.apply_to(&mut b);
+        b
+    }
+}
+
+/// 0x8070 setZoneEffect parameters for an 11-byte LED struct: zone, the effect's index
+/// in the zone's effect list (`effect_ids`, from getZoneEffectInfo; the mouse rejects an
+/// effect ID here), the struct's parameter bytes, and persistence 0 (the zones report no
+/// persistence support).
+pub fn zone_effect_params(led: &[u8; 11], zone: u8, effect_ids: &[u8]) -> Option<[u8; 13]> {
+    let index = effect_ids.iter().position(|&id| id == led[0])? as u8;
+    let mut p = [0u8; 13];
+    p[0] = zone;
+    p[1] = index;
+    p[2..12].copy_from_slice(&led[1..11]);
+    Some(p)
+}
+
+/// One button binding (4 bytes in the profile).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Binding {
+    /// HID mouse-button bitmask (1 left, 2 right, 4 middle, 8 back, 0x10 forward).
+    Mouse(u16),
+    Key {
+        modifiers: u8,
+        key: u8,
+    },
+    Consumer(u16),
+    /// `0x90` special function, see [`SPECIALS`].
+    Special(u8),
+    Disabled,
+    /// Macros and anything unknown: kept byte for byte.
+    Raw([u8; 4]),
+}
+
+impl Binding {
+    pub fn decode(b: &[u8]) -> Binding {
+        let b: [u8; 4] = b[..4].try_into().unwrap();
+        match b {
+            [0x80, 0x01, h, l] => Binding::Mouse(u16::from_be_bytes([h, l])),
+            [0x80, 0x02, m, k] => Binding::Key {
+                modifiers: m,
+                key: k,
+            },
+            [0x80, 0x03, h, l] => Binding::Consumer(u16::from_be_bytes([h, l])),
+            [0x90, code, ..] => Binding::Special(code),
+            [0xFF, ..] => Binding::Disabled,
+            raw => Binding::Raw(raw),
+        }
+    }
+
+    pub fn encode(&self) -> [u8; 4] {
+        match *self {
+            Binding::Mouse(m) => {
+                let [h, l] = m.to_be_bytes();
+                [0x80, 0x01, h, l]
+            }
+            Binding::Key { modifiers, key } => [0x80, 0x02, modifiers, key],
+            Binding::Consumer(u) => {
+                let [h, l] = u.to_be_bytes();
+                [0x80, 0x03, h, l]
+            }
+            Binding::Special(code) => [0x90, code, 0x00, 0x00],
+            Binding::Disabled => [0xFF; 4],
+            Binding::Raw(raw) => raw,
+        }
+    }
+}
+
+/// Special function codes (`0x90`), named after G HUB's actions.
+pub const SPECIALS: &[(u8, &str)] = &[
+    (0x01, "Wheel tilt left"),
+    (0x02, "Wheel tilt right"),
+    (0x03, "DPI up"),
+    (0x04, "DPI down"),
+    (0x05, "DPI cycle"),
+    (0x06, "DPI default"),
+    (0x07, "DPI shift"),
+    (0x08, "Next profile"),
+    (0x09, "Previous profile"),
+    (0x0A, "Cycle profile"),
+    (0x0B, "G-Shift"),
+    (0x0C, "Battery indicator"),
+    (0x10, "Scroll down"),
+    (0x11, "Scroll up"),
+];
+
+/// The physical buttons, in profile slot order (from the factory bindings).
+pub const BUTTON_NAMES: [&str; BUTTONS] = [
+    "Left click",
+    "Right click",
+    "Middle click",
+    "Back (G4)",
+    "Forward (G5)",
+    "Sniper (G6)",
+    "G7",
+    "G8",
+    "G9",
+    "Wheel tilt right",
+    "Wheel tilt left",
+];
+
+/// One onboard profile sector. Every byte not named here is kept as read.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Profile(pub [u8; SECTOR_SIZE]);
+
+const P_RATE: usize = 0;
+const P_DEFAULT_DPI: usize = 1;
+const P_SHIFT_DPI: usize = 2;
+const P_DPI: usize = 3;
+const P_BUTTONS: usize = 32;
+const P_LEDS: usize = 208;
+
+impl Profile {
+    pub fn from_sector(b: &[u8]) -> Option<Profile> {
+        Some(Profile(b.try_into().ok()?))
+    }
+
+    pub fn report_interval_ms(&self) -> u8 {
+        self.0[P_RATE]
+    }
+    pub fn set_report_interval_ms(&mut self, ms: u8) {
+        self.0[P_RATE] = ms;
+    }
+    pub fn default_dpi_index(&self) -> u8 {
+        self.0[P_DEFAULT_DPI]
+    }
+    pub fn set_default_dpi_index(&mut self, i: u8) {
+        self.0[P_DEFAULT_DPI] = i;
+    }
+    pub fn shift_dpi_index(&self) -> u8 {
+        self.0[P_SHIFT_DPI]
+    }
+    pub fn set_shift_dpi_index(&mut self, i: u8) {
+        self.0[P_SHIFT_DPI] = i;
+    }
+    /// DPI of level `i`; 0 means the level is off.
+    pub fn dpi(&self, i: usize) -> u16 {
+        let o = P_DPI + 2 * i;
+        u16::from_le_bytes([self.0[o], self.0[o + 1]])
+    }
+    pub fn set_dpi(&mut self, i: usize, dpi: u16) {
+        let o = P_DPI + 2 * i;
+        self.0[o..o + 2].copy_from_slice(&dpi.to_le_bytes());
+    }
+    pub fn binding(&self, i: usize) -> Binding {
+        Binding::decode(&self.0[P_BUTTONS + 4 * i..])
+    }
+    pub fn set_binding(&mut self, i: usize, b: Binding) {
+        let o = P_BUTTONS + 4 * i;
+        self.0[o..o + 4].copy_from_slice(&b.encode());
+    }
+    pub fn led(&self, zone: usize) -> Led {
+        Led::decode(&self.0[P_LEDS + 11 * zone..])
+    }
+    pub fn led_bytes(&self, zone: usize) -> [u8; 11] {
+        let o = P_LEDS + 11 * zone;
+        self.0[o..o + 11].try_into().unwrap()
+    }
+    /// Sets the zone's LED, and its alternate slot when that is in use.
+    /// shortcut: the alternate slot's meaning is unknown (#9 dossier, open question 4);
+    /// libratbag's writer, which wrote the user's profile 1, copies the LED into it, so we
+    /// do the same. Expose it as its own control once its meaning is confirmed.
+    pub fn set_led(&mut self, zone: usize, led: Led) {
+        let mut b = self.led_bytes(zone);
+        led.apply_to(&mut b);
+        let o = P_LEDS + 11 * zone;
+        self.0[o..o + 11].copy_from_slice(&b);
+        let alt = o + 11 * ZONES;
+        if self.0[alt..alt + 11] != [0xFF; 11] {
+            self.0[alt..alt + 11].copy_from_slice(&b);
+        }
+    }
+    /// The sector, ready to write, with a fresh CRC.
+    pub fn sealed(&self) -> [u8; SECTOR_SIZE] {
+        let mut b = self.0;
+        seal(&mut b);
+        b
+    }
+}
+
+/// 0x1001 getBatteryVoltage: millivolts and, on external power, the charge state.
+/// Bits 0-2 are only meaningful with bit 7 (external power) set; bit 4 is trickle charging.
+pub fn decode_battery(p: &[u8]) -> (u16, Option<&'static str>) {
+    let mv = u16::from_be_bytes([p[0], p[1]]);
+    let flags = p[2];
+    let state = (flags & 0x80 != 0).then_some(match flags & 0x07 {
+        0 if flags & 0x10 != 0 => "trickle charging",
+        0 => "charging",
+        1 => "full",
+        2 => "not charging",
+        _ => "charge error",
+    });
+    (mv, state)
+}
+
+/// Rough charge estimate from millivolts, rounded to 10 %: a straight line from 3.50 V
+/// (treated as empty) to 4.15 V (a rested full Li-ion/LiPo cell). The real discharge
+/// curve is not linear, so the UI also shows the voltage.
+pub fn battery_percent(mv: u16) -> u8 {
+    const EMPTY: u32 = 3500;
+    const FULL: u32 = 4150;
+    let mv = (mv as u32).clamp(EMPTY, FULL);
+    let pct = (mv - EMPTY) * 100 / (FULL - EMPTY);
+    (((pct + 5) / 10) * 10) as u8
+}
+
+/// 0x2201 getSensorDpiList: `(min, max, step)`. Values after the sensor byte are BE u16,
+/// zero-terminated; one with the top three bits set is the step between its neighbours.
+pub fn decode_dpi_range(p: &[u8]) -> Option<(u16, u16, u16)> {
+    let vals: Vec<u16> = p[1..]
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&c| u16::from_be_bytes(c))
+        .take_while(|&v| v != 0)
+        .collect();
+    match vals[..] {
+        [min, step, max, ..] if step >= 0xE000 && step & 0x1FFF != 0 && min <= max => {
+            Some((min, max, step & 0x1FFF))
+        }
+        _ => None,
+    }
+}
+
+/// 0x8060 getReportRateList: the supported intervals in ms (bit n = n+1 ms).
+pub fn decode_rate_list(mask: u8) -> Vec<u8> {
+    (0..8)
+        .filter(|i| mask & (1 << i) != 0)
+        .map(|i| i + 1)
+        .collect()
+}
+
+// ---------------------------------------------------------------------------------------
+// Session: the mouse's state, staged edits and every write, over any Read + Write handle.
+// ---------------------------------------------------------------------------------------
+
+/// Device firmware info feature (identification only).
+pub const F_DEVICE_FW: u16 = 0x0003;
+const ROM_BASE: u16 = 0x0100;
+
+fn hid(e: hidpp::Error) -> io::Error {
+    match e {
+        hidpp::Error::Io(e) => e,
+        hidpp::Error::Timeout => io::Error::new(io::ErrorKind::TimedOut, e),
+        e => io::Error::other(e),
+    }
+}
+
+/// Errors after which the node must be reopened: no reply, unplugged, or another device.
+fn device_gone(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::TimedOut | io::ErrorKind::NotFound | io::ErrorKind::BrokenPipe
+    ) || matches!(
+        e.raw_os_error(),
+        Some(libc::ENODEV | libc::EIO | libc::ENXIO)
+    )
+}
+
+/// Refusals of a request: the session stays usable.
+fn refuse(msg: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, msg.into())
+}
+
+/// The actions a button can be bound to, in the order the UI lists them.
+pub fn actions() -> Vec<(String, Binding)> {
+    let mut a: Vec<(String, Binding)> = [
+        ("Left click", Binding::Mouse(0x01)),
+        ("Right click", Binding::Mouse(0x02)),
+        ("Middle click", Binding::Mouse(0x04)),
+        ("Back", Binding::Mouse(0x08)),
+        ("Forward", Binding::Mouse(0x10)),
+    ]
+    .into_iter()
+    .map(|(n, b)| (n.to_string(), b))
+    .collect();
+    a.extend(
+        SPECIALS
+            .iter()
+            .map(|&(c, n)| (n.to_string(), Binding::Special(c))),
+    );
+    for (n, b) in [
+        ("Volume up", Binding::Consumer(0x00E9)),
+        ("Volume down", Binding::Consumer(0x00EA)),
+        ("Mute", Binding::Consumer(0x00E2)),
+        ("Play/pause", Binding::Consumer(0x00CD)),
+        ("Next track", Binding::Consumer(0x00B5)),
+        ("Previous track", Binding::Consumer(0x00B6)),
+        (
+            "Copy (Ctrl+C)",
+            Binding::Key {
+                modifiers: 0x01,
+                key: 0x06,
+            },
+        ),
+        (
+            "Cut (Ctrl+X)",
+            Binding::Key {
+                modifiers: 0x01,
+                key: 0x1B,
+            },
+        ),
+        (
+            "Paste (Ctrl+V)",
+            Binding::Key {
+                modifiers: 0x01,
+                key: 0x19,
+            },
+        ),
+        (
+            "Undo (Ctrl+Z)",
+            Binding::Key {
+                modifiers: 0x01,
+                key: 0x1D,
+            },
+        ),
+        (
+            "Enter",
+            Binding::Key {
+                modifiers: 0,
+                key: 0x28,
+            },
+        ),
+        (
+            "Escape",
+            Binding::Key {
+                modifiers: 0,
+                key: 0x29,
+            },
+        ),
+        ("Disabled", Binding::Disabled),
+    ] {
+        a.push((n.to_string(), b));
+    }
+    a
+}
+
+pub const EFFECTS: [&str; 4] = ["Off", "Fixed colour", "Colour cycle", "Breathing"];
+const ZONE_NAMES: [&str; ZONES] = ["Primary", "Logo"];
+const PERIOD_MIN: u16 = 1000;
+const HOST_MODE: &str =
+    "onboard profiles are disabled (host mode); enable them, e.g. by replugging the mouse";
+const PERIOD_MAX: u16 = 20000;
+
+pub struct Session<T: Read + Write> {
+    h: Hidpp<T>,
+    firmware: String,
+    profiles: u16,
+    /// All flash sectors: directory, profiles, then macros.
+    sectors: u16,
+    roms: u16,
+    dpi_range: (u16, u16, u16),
+    /// Supported report intervals in ms.
+    rates: Vec<u8>,
+    /// Effect IDs of each zone, in effect-index order.
+    effect_ids: [Vec<u8>; ZONES],
+    dir: Vec<(u16, bool)>,
+    /// Sector of the active profile.
+    active: u16,
+    /// The active profile as it is in flash, and with the user's unsaved edits.
+    flash: Profile,
+    staged: Profile,
+    /// Why the mouse is read-only this session (bad CRC, host mode), if it is.
+    read_only: Option<String>,
+    backup_root: PathBuf,
+    backed_up: bool,
+}
+
+impl<T: Read + Write> Session<T> {
+    pub fn open(io: T, backup_root: PathBuf) -> io::Result<Self> {
+        let mut h = Hidpp::new(io, DEVICE_INDEX_WIRED);
+        let firmware = read_firmware(&mut h)?;
+        let d = h.call(F_ONBOARD_PROFILES, 0, &[]).map_err(hid)?;
+        // Guard: only the onboard-memory layout researched in #9 (format 3, 255-byte sectors).
+        if d[0] != 1 || d[1] != 3 || u16::from_be_bytes([d[7], d[8]]) as usize != SECTOR_SIZE {
+            return Err(io::Error::other(format!(
+                "unsupported onboard-profile layout {:02X?}",
+                &d[..9]
+            )));
+        }
+        let dpi = h.call(F_ADJUSTABLE_DPI, 1, &[0]).map_err(hid)?;
+        let dpi_range = decode_dpi_range(&dpi).ok_or_else(|| io::Error::other("bad DPI list"))?;
+        let rates = decode_rate_list(h.call(F_REPORT_RATE, 0, &[]).map_err(hid)?[0]);
+        let mut effect_ids: [Vec<u8>; ZONES] = Default::default();
+        for (z, ids) in effect_ids.iter_mut().enumerate() {
+            let n = h.call(F_COLOR_LED_EFFECTS, 1, &[z as u8]).map_err(hid)?[3];
+            for i in 0..n {
+                let e = h.call(F_COLOR_LED_EFFECTS, 2, &[z as u8, i]).map_err(hid)?;
+                ids.push(e[3]);
+            }
+        }
+        let blank = Profile([0xFF; SECTOR_SIZE]);
+        let mut s = Session {
+            h,
+            firmware,
+            profiles: d[3] as u16,
+            sectors: d[6] as u16,
+            roms: d[4] as u16,
+            dpi_range,
+            rates,
+            effect_ids,
+            dir: Vec::new(),
+            active: 0,
+            flash: blank.clone(),
+            staged: blank,
+            read_only: None,
+            backup_root,
+            backed_up: false,
+        };
+        s.reload()?;
+        Ok(s)
+    }
+
+    fn call(&mut self, feature: u16, function: u8, params: &[u8]) -> io::Result<[u8; 16]> {
+        self.h.call(feature, function, params).map_err(hid)
+    }
+
+    /// Re-reads the onboard mode, the directory and the active profile; drops staged edits.
+    /// A bad CRC or host mode makes the session read-only. Nothing is replaced until every
+    /// read has succeeded, and a failed reload leaves the session read-only.
+    fn reload(&mut self) -> io::Result<()> {
+        self.read_only = Some("reading the mouse's state failed; discard to try again".into());
+        let host = self.call(F_ONBOARD_PROFILES, 2, &[])?[0] != 1;
+        let dir = self.read_sector(0)?;
+        let c = self.call(F_ONBOARD_PROFILES, 4, &[])?;
+        let active = u16::from_be_bytes([c[0], c[1]]);
+        if !(1..=self.profiles).contains(&active) {
+            return Err(io::Error::other(format!(
+                "active profile is sector {active:#06X}, not a user profile"
+            )));
+        }
+        let flash = Profile(self.read_sector(active)?);
+        self.read_only = if host {
+            // Solaar's "Onboard Profiles: Disabled" (host mode) does this.
+            Some(HOST_MODE.into())
+        } else if !crc_ok(&dir) {
+            Some("the profile directory's CRC is wrong".into())
+        } else if !crc_ok(&flash.0) {
+            Some(format!("profile {active}'s CRC is wrong"))
+        } else {
+            None
+        };
+        self.dir = parse_directory(&dir);
+        self.active = active;
+        self.staged = flash.clone();
+        self.flash = flash;
+        Ok(())
+    }
+
+    /// Refuses unless writes are allowed and the mouse is still in onboard mode (another
+    /// tool can switch it to host mode at any time).
+    fn check_writable(&mut self) -> io::Result<()> {
+        self.writable()?;
+        if self.call(F_ONBOARD_PROFILES, 2, &[])?[0] != 1 {
+            self.read_only = Some(HOST_MODE.into());
+            return self.writable();
+        }
+        Ok(())
+    }
+
+    fn writable(&self) -> io::Result<()> {
+        match &self.read_only {
+            Some(why) => Err(refuse(format!("read-only: {why}"))),
+            None => Ok(()),
+        }
+    }
+
+    /// Unsaved edits; the CRC bytes don't count.
+    pub fn dirty(&self) -> bool {
+        self.staged.0[..SECTOR_SIZE - 2] != self.flash.0[..SECTOR_SIZE - 2]
+    }
+
+    pub fn read_sector(&mut self, sector: u16) -> io::Result<[u8; SECTOR_SIZE]> {
+        let mut out = [0u8; SECTOR_SIZE];
+        let [sh, sl] = sector.to_be_bytes();
+        let mut off = 0;
+        while off < SECTOR_SIZE {
+            // Reads may not start past size-16, so the last chunk overlaps the one before.
+            let o = off.min(SECTOR_SIZE - 16);
+            let [oh, ol] = (o as u16).to_be_bytes();
+            let p = self.call(F_ONBOARD_PROFILES, 5, &[sh, sl, oh, ol])?;
+            out[o..o + 16].copy_from_slice(&p);
+            off += 16;
+        }
+        Ok(out)
+    }
+
+    /// The only function that writes flash. Writes one sector and reads it back.
+    fn write_sector(&mut self, sector: u16, data: &[u8; SECTOR_SIZE]) -> io::Result<()> {
+        // Guard: the directory and the user profiles only, never ROM (0x01xx) or macro sectors.
+        if sector > self.profiles {
+            return Err(refuse(format!("sector {sector:#06X} is not writable")));
+        }
+        if !crc_ok(data) {
+            return Err(refuse("sector CRC is wrong"));
+        }
+        let [sh, sl] = sector.to_be_bytes();
+        let [nh, nl] = (SECTOR_SIZE as u16).to_be_bytes();
+        self.call(F_ONBOARD_PROFILES, 6, &[sh, sl, 0, 0, nh, nl])?;
+        // 16 frames of 16 bytes; the last carries the final 15 bytes plus one 0x00 pad.
+        for o in (0..SECTOR_SIZE).step_by(16) {
+            let mut chunk = [0u8; 16];
+            let n = (SECTOR_SIZE - o).min(16);
+            chunk[..n].copy_from_slice(&data[o..o + n]);
+            self.call(F_ONBOARD_PROFILES, 7, &chunk)?;
+        }
+        self.call(F_ONBOARD_PROFILES, 8, &[])?;
+        if self.read_sector(sector)? != *data {
+            return Err(io::Error::other(format!(
+                "sector {sector:#06X} read back differently"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Saves every user and ROM sector to disk once per session, before the first write.
+    fn backup(&mut self) -> io::Result<()> {
+        if self.backed_up {
+            return Ok(());
+        }
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let fw: String = self
+            .firmware
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '.' {
+                    c
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        let dir = self.backup_root.join(format!("g502-{fw}-{secs}"));
+        let sectors: Vec<u16> = (0..self.sectors.max(self.profiles + 1))
+            .chain(ROM_BASE..=ROM_BASE + self.roms)
+            .collect();
+        let mut data = Vec::with_capacity(sectors.len());
+        for s in sectors {
+            data.push((s, self.read_sector(s)?));
+        }
+        let write = || -> io::Result<()> {
+            std::fs::create_dir_all(&dir)?;
+            for (s, d) in &data {
+                std::fs::write(dir.join(format!("sector-{s:04X}.bin")), d)?;
+            }
+            Ok(())
+        };
+        write().map_err(|e| {
+            io::Error::other(format!(
+                "backing up the mouse to {} failed ({e}); nothing was written",
+                dir.display()
+            ))
+        })?;
+        self.backed_up = true;
+        Ok(())
+    }
+
+    fn validate(&self, p: &Profile) -> io::Result<()> {
+        if p.binding(0) != Binding::Mouse(0x01) {
+            return Err(refuse("left click must stay bound to left click"));
+        }
+        let (min, max, step) = self.dpi_range;
+        for i in 0..DPI_LEVELS {
+            let d = p.dpi(i);
+            if d != 0 && (d < min || d > max || !(d - min).is_multiple_of(step)) {
+                return Err(refuse(format!("DPI level {} is out of range: {d}", i + 1)));
+            }
+        }
+        for i in [p.default_dpi_index(), p.shift_dpi_index()] {
+            if i as usize >= DPI_LEVELS || p.dpi(i as usize) == 0 {
+                return Err(refuse(format!("DPI level {} is off", i + 1)));
+            }
+        }
+        if !self.rates.contains(&p.report_interval_ms()) {
+            return Err(refuse("unsupported report rate"));
+        }
+        Ok(())
+    }
+
+    /// Writes `new` over `original`; if that fails, writes `original` back and reports both.
+    fn write_or_restore(
+        &mut self,
+        sector: u16,
+        new: &[u8; SECTOR_SIZE],
+        original: &[u8; SECTOR_SIZE],
+        what: &str,
+    ) -> io::Result<()> {
+        let Err(e) = self.write_sector(sector, new) else {
+            return Ok(());
+        };
+        let restore = match self.write_sector(sector, original) {
+            Ok(()) => "the old contents were written back".to_string(),
+            Err(r) => format!(
+                "writing the old contents back failed too ({r}); a backup is in {}",
+                self.backup_root.display()
+            ),
+        };
+        Err(io::Error::other(format!("{what} failed: {e}; {restore}")))
+    }
+
+    /// Refuses if the active profile on the mouse differs from what we read (another tool
+    /// wrote it, or a read went wrong).
+    fn check_unchanged(&mut self) -> io::Result<()> {
+        if self.read_sector(self.active)? != self.flash.0 {
+            return Err(refuse(
+                "the profile changed on the mouse; discard the changes to reload it",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Writes the staged edits to the active profile's sector.
+    pub fn save(&mut self) -> io::Result<()> {
+        if !self.dirty() {
+            return Ok(());
+        }
+        self.check_writable()?;
+        self.validate(&self.staged)?;
+        self.check_unchanged()?;
+        self.backup()?;
+        // Again right before writing, to keep the window for another tool small.
+        self.check_unchanged()?;
+        let data = self.staged.sealed();
+        let original = self.flash.0;
+        self.write_or_restore(self.active, &data, &original, "saving the profile")?;
+        self.flash = Profile(data);
+        self.staged = self.flash.clone();
+        // The firmware reloads the active profile after a write and keeps the current DPI
+        // level (live test live_save_active_profile), so no reselect is needed.
+        Ok(())
+    }
+
+    /// Makes `sector` the active profile, enabling it in the directory if needed.
+    pub fn select_profile(&mut self, sector: u16) -> io::Result<()> {
+        self.check_writable()?;
+        if self.dirty() {
+            return Err(refuse("save or discard the changes first"));
+        }
+        if !(1..=self.profiles).contains(&sector) {
+            return Err(refuse(format!("no profile {sector}")));
+        }
+        if !self.dir.contains(&(sector, true)) {
+            let original = self.read_sector(0)?;
+            if !crc_ok(&original) {
+                return Err(refuse("read-only: the profile directory's CRC is wrong"));
+            }
+            let mut dir = original;
+            enable_in_directory(&mut dir, sector)?;
+            self.backup()?;
+            self.write_or_restore(0, &dir, &original, "enabling the profile")?;
+        }
+        let [h, l] = sector.to_be_bytes();
+        self.call(F_ONBOARD_PROFILES, 3, &[h, l])?;
+        self.reload()
+    }
+
+    /// Stages the ROM factory profile into the active profile; Save writes it.
+    pub fn stage_factory(&mut self) -> io::Result<()> {
+        let rom = parse_directory(&self.read_sector(ROM_BASE)?);
+        let &(sector, _) = rom
+            .first()
+            .ok_or_else(|| io::Error::other("no ROM profile"))?;
+        if !(ROM_BASE..=ROM_BASE + self.roms).contains(&sector) {
+            return Err(io::Error::other(format!(
+                "odd ROM directory entry {sector:#06X}"
+            )));
+        }
+        self.staged = Profile(self.read_sector(sector)?);
+        Ok(())
+    }
+
+    /// Shows a zone's staged effect right away, without touching flash (best effort:
+    /// in onboard mode the next profile load replaces it anyway).
+    fn preview_led(&mut self, zone: usize) {
+        if let Some(p) = zone_effect_params(
+            &self.staged.led_bytes(zone),
+            zone as u8,
+            &self.effect_ids[zone],
+        ) {
+            let _ = self.call(F_COLOR_LED_EFFECTS, 3, &p);
+        }
+    }
+
+    pub fn controls(&mut self) -> io::Result<Vec<Control>> {
+        // The profile buttons can switch profiles behind our back.
+        let c = self.call(F_ONBOARD_PROFILES, 4, &[])?;
+        if u16::from_be_bytes([c[0], c[1]]) != self.active && !self.dirty() {
+            self.reload()?;
+        }
+        let dpi_index = self.call(F_ONBOARD_PROFILES, 0xB, &[])?[0] as usize;
+        let (mv, charge) = decode_battery(&self.call(F_BATTERY_VOLTAGE, 0, &[])?);
+        let p = &self.staged;
+        let dirty = self.dirty();
+        let mut v = Vec::new();
+
+        let profiles = (1..=self.profiles)
+            .map(|s| {
+                let on = self.dir.contains(&(s, true));
+                format!("Profile {s}{}", if on { "" } else { " (off)" })
+            })
+            .collect();
+        v.push(
+            Control::new(
+                "profile",
+                "Active profile",
+                choice(profiles, self.active as usize - 1),
+            )
+            .group("Profile"),
+        );
+        let status = match (&self.read_only, dirty) {
+            (Some(why), _) => format!("Read-only: {why}"),
+            (None, true) => "Unsaved changes".into(),
+            (None, false) => "Saved".into(),
+        };
+        v.push(Control::new("status", "Status", Kind::Readout(status)).group("Profile"));
+        v.push(Control {
+            enabled: dirty && self.read_only.is_none(),
+            ..Control::new("save", "Save to mouse", Kind::Action).group("Profile")
+        });
+        v.push(Control {
+            enabled: dirty,
+            ..Control::new("discard", "Discard changes", Kind::Action).group("Profile")
+        });
+        v.push(Control::new("factory", "Load factory settings", Kind::Action).group("Profile"));
+
+        let (min, max, step) = self.dpi_range;
+        let labels = |p: &Profile| -> Vec<String> {
+            (0..DPI_LEVELS)
+                .map(|i| format!("{}: {} DPI", i + 1, p.dpi(i)))
+                .collect()
+        };
+        let levels = labels(p);
+        for i in 0..DPI_LEVELS {
+            let kind = Kind::Slider {
+                value: p.dpi(i).clamp(min, max) as f32,
+                min: min as f32,
+                max: max as f32,
+                step: step as f32,
+                unit: "DPI".into(),
+            };
+            v.push(
+                Control::new(
+                    &format!("dpi{}", i + 1),
+                    &format!("DPI level {}", i + 1),
+                    kind,
+                )
+                .group("Sensitivity"),
+            );
+        }
+        v.push(
+            // The mouse runs the saved levels, so this one is labelled from flash.
+            Control {
+                enabled: self.read_only.is_none(),
+                ..Control::new(
+                    "dpi_active",
+                    "Current level",
+                    choice(labels(&self.flash), dpi_index.min(DPI_LEVELS - 1)),
+                )
+                .group("Sensitivity")
+            },
+        );
+        v.push(
+            Control::new(
+                "dpi_default",
+                "Default level",
+                choice(levels.clone(), p.default_dpi_index() as usize),
+            )
+            .group("Sensitivity"),
+        );
+        v.push(
+            Control::new(
+                "dpi_shift",
+                "Sniper (DPI shift) level",
+                choice(levels, p.shift_dpi_index() as usize),
+            )
+            .group("Sensitivity"),
+        );
+        let rates = self
+            .rates
+            .iter()
+            .map(|ms| format!("{} Hz", 1000 / *ms as u32))
+            .collect();
+        let rate = self
+            .rates
+            .iter()
+            .position(|&ms| ms == p.report_interval_ms())
+            .unwrap_or(0);
+        v.push(Control::new("rate", "Report rate", choice(rates, rate)).group("Sensitivity"));
+
+        for (z, zone) in ZONE_NAMES.iter().enumerate() {
+            let led = p.led(z);
+            let mut effects: Vec<String> = EFFECTS.iter().map(|s| s.to_string()).collect();
+            let index = match led {
+                Led::Off => 0,
+                Led::Fixed(_) => 1,
+                Led::Cycle { .. } => 2,
+                Led::Breathing { .. } => 3,
+                Led::Other(_) => {
+                    effects.push("Other (set by G HUB)".into());
+                    4
+                }
+            };
+            let g = "Lighting";
+            v.push(
+                Control::new(
+                    &format!("led{z}_effect"),
+                    &format!("{zone} effect"),
+                    choice(effects, index),
+                )
+                .group(g),
+            );
+            if let Led::Fixed(c) | Led::Breathing { color: c, .. } = led {
+                v.push(
+                    Control::new(
+                        &format!("led{z}_color"),
+                        &format!("{zone} colour"),
+                        Kind::Color(Some(c)),
+                    )
+                    .group(g),
+                );
+            }
+            if let Led::Cycle {
+                period_ms,
+                brightness,
+            }
+            | Led::Breathing {
+                period_ms,
+                brightness,
+                ..
+            } = led
+            {
+                let speed = Kind::Slider {
+                    value: period_ms.clamp(PERIOD_MIN, PERIOD_MAX) as f32,
+                    min: PERIOD_MIN as f32,
+                    max: PERIOD_MAX as f32,
+                    step: 100.0,
+                    unit: "ms".into(),
+                };
+                v.push(
+                    Control::new(&format!("led{z}_period"), &format!("{zone} period"), speed)
+                        .group(g),
+                );
+                let b = Kind::Slider {
+                    value: brightness as f32,
+                    min: 1.0,
+                    max: 100.0,
+                    step: 1.0,
+                    unit: "%".into(),
+                };
+                v.push(
+                    Control::new(
+                        &format!("led{z}_brightness"),
+                        &format!("{zone} brightness"),
+                        b,
+                    )
+                    .group(g),
+                );
+            }
+        }
+
+        let mut acts = actions();
+        let custom = acts.len();
+        let buttons = (0..BUTTONS)
+            .map(|i| {
+                let b = p.binding(i);
+                let a = acts.iter().position(|(_, x)| *x == b).unwrap_or(custom);
+                (BUTTON_NAMES[i].to_string(), a)
+            })
+            .collect::<Vec<_>>();
+        if buttons.iter().any(|&(_, a)| a == custom) {
+            acts.push(("Custom (current)".into(), Binding::Disabled));
+        }
+        let actions = acts.into_iter().map(|(n, _)| n).collect();
+        v.push(
+            Control::new("buttons", "Buttons", Kind::ButtonMap { buttons, actions })
+                .group("Buttons"),
+        );
+
+        let battery = match charge {
+            Some(state) => format!("{state} ({mv} mV)"),
+            None => format!("{} % ({mv} mV)", battery_percent(mv)),
+        };
+        v.push(Control::new("battery", "Battery", Kind::Readout(battery)).group("Device"));
+        v.push(
+            Control::new("firmware", "Firmware", Kind::Readout(self.firmware.clone()))
+                .group("Device"),
+        );
+        Ok(v)
+    }
+
+    pub fn set(&mut self, control: &str, value: &Value) -> io::Result<()> {
+        let bad = || refuse(format!("{value:?} is not valid for {control}"));
+        match (control, value) {
+            ("profile", Value::Index(i)) if *i < self.profiles as usize => {
+                self.select_profile(*i as u16 + 1)
+            }
+            ("save", Value::Trigger) => self.save(),
+            ("discard", Value::Trigger) => self.reload(),
+            ("factory", Value::Trigger) => self.stage_factory(),
+            ("dpi_active", Value::Index(i)) if *i < DPI_LEVELS => {
+                self.check_writable()?;
+                // The mouse runs the saved levels, not the staged ones.
+                if self.flash.dpi(*i) == 0 {
+                    return Err(bad());
+                }
+                self.call(F_ONBOARD_PROFILES, 0xC, &[*i as u8]).map(drop)
+            }
+            ("dpi_default", Value::Index(i)) if *i < DPI_LEVELS => {
+                self.staged.set_default_dpi_index(*i as u8);
+                Ok(())
+            }
+            ("dpi_shift", Value::Index(i)) if *i < DPI_LEVELS => {
+                self.staged.set_shift_dpi_index(*i as u8);
+                Ok(())
+            }
+            ("rate", Value::Index(i)) => {
+                let ms = *self.rates.get(*i).ok_or_else(bad)?;
+                self.staged.set_report_interval_ms(ms);
+                Ok(())
+            }
+            ("buttons", Value::Binding(b, a)) => {
+                let acts = actions();
+                let (_, binding) = acts
+                    .get(*a)
+                    .ok_or_else(|| refuse("pick a named action for this button"))?;
+                if *b >= BUTTONS || (*b == 0 && *binding != Binding::Mouse(0x01)) {
+                    return Err(refuse("left click must stay bound to left click"));
+                }
+                self.staged.set_binding(*b, *binding);
+                Ok(())
+            }
+            (c, Value::Number(n)) if c.starts_with("dpi") => {
+                let i = c[3..]
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|i| (1..=DPI_LEVELS).contains(i))
+                    .ok_or_else(bad)?;
+                let (min, max, step) = self.dpi_range;
+                if !n.is_finite() || *n < min as f32 || *n > max as f32 {
+                    return Err(bad());
+                }
+                let snapped = min + ((*n - min as f32) / step as f32).round() as u16 * step;
+                self.staged.set_dpi(i - 1, snapped.min(max));
+                Ok(())
+            }
+            (c, v) if c.starts_with("led") && c.len() > 4 => {
+                let zone = c[3..4]
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|z| *z < ZONES)
+                    .ok_or_else(bad)?;
+                let led = self.staged.led(zone);
+                let (color, period, bright) = match led {
+                    Led::Fixed(c) => (c, 8000, 100),
+                    Led::Cycle {
+                        period_ms,
+                        brightness,
+                    } => ([0xFF; 3], period_ms, brightness),
+                    Led::Breathing {
+                        color,
+                        period_ms,
+                        brightness,
+                    } => (color, period_ms, brightness),
+                    _ => ([0xFF; 3], 8000, 100),
+                };
+                let new = match (&c[4..], v) {
+                    ("_effect", Value::Index(0)) => Led::Off,
+                    ("_effect", Value::Index(1)) => Led::Fixed(color),
+                    ("_effect", Value::Index(2)) => Led::Cycle {
+                        period_ms: period,
+                        brightness: bright,
+                    },
+                    ("_effect", Value::Index(3)) => Led::Breathing {
+                        color,
+                        period_ms: period,
+                        brightness: bright,
+                    },
+                    ("_color", Value::Color(c)) => match led {
+                        Led::Fixed(_) => Led::Fixed(*c),
+                        Led::Breathing {
+                            period_ms,
+                            brightness,
+                            ..
+                        } => Led::Breathing {
+                            color: *c,
+                            period_ms,
+                            brightness,
+                        },
+                        _ => return Err(bad()),
+                    },
+                    ("_period", Value::Number(n))
+                        if (PERIOD_MIN as f32..=PERIOD_MAX as f32).contains(n) =>
+                    {
+                        let ms = (*n / 100.0).round() as u16 * 100;
+                        match led {
+                            Led::Cycle { brightness, .. } => Led::Cycle {
+                                period_ms: ms,
+                                brightness,
+                            },
+                            Led::Breathing {
+                                color, brightness, ..
+                            } => Led::Breathing {
+                                color,
+                                period_ms: ms,
+                                brightness,
+                            },
+                            _ => return Err(bad()),
+                        }
+                    }
+                    ("_brightness", Value::Number(n)) if (1.0..=100.0).contains(n) => {
+                        let b = n.round() as u8;
+                        match led {
+                            Led::Cycle { period_ms, .. } => Led::Cycle {
+                                period_ms,
+                                brightness: b,
+                            },
+                            Led::Breathing {
+                                color, period_ms, ..
+                            } => Led::Breathing {
+                                color,
+                                period_ms,
+                                brightness: b,
+                            },
+                            _ => return Err(bad()),
+                        }
+                    }
+                    _ => return Err(bad()),
+                };
+                self.staged.set_led(zone, new);
+                self.preview_led(zone);
+                Ok(())
+            }
+            _ => Err(bad()),
+        }
+    }
+}
+
+fn choice(options: Vec<String>, index: usize) -> Kind {
+    Kind::Choice {
+        options,
+        index: Some(index),
+    }
+}
+
+/// "MPM 17.00 B0008" from the main-firmware entity of 0x0003.
+fn read_firmware<T: Read + Write>(h: &mut Hidpp<T>) -> io::Result<String> {
+    let n = h.call(F_DEVICE_FW, 0, &[]).map_err(hid)?[0];
+    for e in 0..n {
+        let f = h.call(F_DEVICE_FW, 1, &[e]).map_err(hid)?;
+        if f[0] == 0 {
+            let prefix = String::from_utf8_lossy(&f[1..4]).into_owned();
+            return Ok(format!(
+                "{prefix} {:02X}.{:02X} B{:02X}{:02X}",
+                f[4], f[5], f[6], f[7]
+            ));
+        }
+    }
+    Ok("unknown".into())
+}
+
+// ---------------------------------------------------------------------------------------
+// Device: finds the HID++ node, opens it lazily.
+// ---------------------------------------------------------------------------------------
+
+const VID: u16 = 0x046D;
+const PID: u16 = 0xC08D;
+
+pub fn probe() -> io::Result<Vec<Box<dyn Device>>> {
+    Ok(hidraw::find(VID, PID)
+        .into_iter()
+        // HID++ is the interface whose descriptor starts on the vendor page 0xFF00.
+        .filter(|n| {
+            n.report_descriptor()
+                .is_ok_and(|d| d.starts_with(&[0x06, 0x00, 0xFF]))
+        })
+        .map(|node| {
+            Box::new(G502 {
+                node,
+                session: None,
+            }) as Box<dyn Device>
+        })
+        .collect())
+}
+
+struct G502 {
+    node: hidraw::HidrawNode,
+    session: Option<Session<File>>,
+}
+
+fn backup_root() -> PathBuf {
+    std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
+        .unwrap_or_else(std::env::temp_dir)
+        .join("rgbgui/backup")
+}
+
+impl G502 {
+    fn with<R>(&mut self, f: impl FnOnce(&mut Session<File>) -> io::Result<R>) -> io::Result<R> {
+        if self.session.is_none() {
+            let file = hidpp::open_hidraw(&self.node.dev)?;
+            // The node number may now belong to another device after an unplug.
+            hidraw::verify(&file, &self.node)?;
+            self.session = Some(Session::open(file, backup_root())?);
+        }
+        let r = f(self.session.as_mut().unwrap());
+        // Reopen next time only when the device is gone; any other error keeps the staged edits.
+        if r.as_ref().is_err_and(device_gone) {
+            self.session = None;
+        }
+        r
+    }
+}
+
+impl Device for G502 {
+    fn id(&self) -> String {
+        "g502:046d:c08d".into()
+    }
+    fn name(&self) -> String {
+        "Logitech G502 LIGHTSPEED".into()
+    }
+    fn kind(&self) -> DeviceKind {
+        DeviceKind::Mouse
+    }
+    fn controls(&mut self) -> io::Result<Vec<Control>> {
+        self.with(|s| s.controls())
+    }
+    fn set(&mut self, control: &str, value: &Value) -> io::Result<()> {
+        self.with(|s| s.set(control, value))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const DIR: &[u8] = include_bytes!("../../tests/fixtures/g502/sector-0000.bin");
+    const P1: &[u8] = include_bytes!("../../tests/fixtures/g502/sector-0001.bin");
+    const P2: &[u8] = include_bytes!("../../tests/fixtures/g502/sector-0002.bin");
+    /// First bytes of ROM sector 0x0100; the rest is not profile data.
+    const ROM_DIR: &[u8] = &[0x01, 0x01, 0x01, 0xFF, 0xFF, 0xFF, 0x00, 0x00];
+    const ROM_P: &[u8] = include_bytes!("../../tests/fixtures/g502/sector-0101.bin");
+
+    #[test]
+    fn crc_matches_real_sectors() {
+        assert_eq!(crc16(b"123456789"), 0x29B1); // CRC-16/CCITT-FALSE check value
+        assert!(crc_ok(DIR) && crc_ok(P1) && crc_ok(P2));
+        assert_eq!(crc16(&DIR[..253]), 0x1B6F);
+        assert_eq!(crc16(&P1[..253]), 0x8D82);
+        // The ROM factory profile isn't CRC'd but equals profile 2 apart from the CRC.
+        assert!(!crc_ok(ROM_P));
+        assert_eq!(&ROM_P[..253], &P2[..253]);
+    }
+
+    #[test]
+    fn directory_round_trips() {
+        let d = parse_directory(DIR);
+        assert_eq!(
+            d,
+            vec![(1, true), (2, false), (3, false), (4, false), (5, false)]
+        );
+        // Enabling profile 2 changes its enabled byte and the CRC, nothing else.
+        let mut dir: [u8; SECTOR_SIZE] = DIR.try_into().unwrap();
+        enable_in_directory(&mut dir, 2).unwrap();
+        let mut want = DIR.to_vec();
+        want[6] = 1;
+        let crc = crc16(&want[..253]);
+        want[253..].copy_from_slice(&crc.to_be_bytes());
+        assert_eq!(&dir[..], &want[..]);
+        // Enabling an unlisted sector appends it and moves the terminator.
+        let mut dir: [u8; SECTOR_SIZE] = DIR.try_into().unwrap();
+        enable_in_directory(&mut dir, 6).unwrap();
+        assert_eq!(
+            &dir[20..28],
+            &[0x00, 0x06, 0x01, 0x00, 0xFF, 0xFF, 0x00, 0x00]
+        );
+        assert_eq!(&dir[28..253], &DIR[28..253]);
+        assert!(crc_ok(&dir));
+        assert_eq!(parse_directory(ROM_DIR), vec![(0x0101, true)]);
+    }
+
+    #[test]
+    fn decodes_active_profile() {
+        let p = Profile::from_sector(P1).unwrap();
+        assert_eq!(p.report_interval_ms(), 1);
+        assert_eq!(p.default_dpi_index(), 1);
+        assert_eq!(p.shift_dpi_index(), 0);
+        let dpi: Vec<u16> = (0..DPI_LEVELS).map(|i| p.dpi(i)).collect();
+        assert_eq!(dpi, [400, 800, 1600, 3200, 6400]);
+        let b: Vec<Binding> = (0..BUTTONS).map(|i| p.binding(i)).collect();
+        use Binding::*;
+        assert_eq!(
+            b,
+            [
+                Mouse(1),
+                Mouse(2),
+                Mouse(4),
+                Mouse(8),
+                Mouse(0x10),
+                Special(7),
+                Special(4),
+                Special(3),
+                Special(0x0C),
+                Special(2),
+                Special(1)
+            ]
+        );
+        let cycle = Led::Cycle {
+            period_ms: 8000,
+            brightness: 100,
+        };
+        assert_eq!((p.led(0), p.led(1)), (cycle, cycle));
+        assert_eq!(
+            p.sealed(),
+            p.0,
+            "unchanged profile reseals to the same bytes"
+        );
+    }
+
+    #[test]
+    fn edits_touch_only_their_bytes() {
+        let mut p = Profile::from_sector(P1).unwrap();
+        p.set_report_interval_ms(2);
+        p.set_default_dpi_index(3);
+        p.set_shift_dpi_index(1);
+        p.set_dpi(4, 25600);
+        p.set_binding(
+            8,
+            Binding::Key {
+                modifiers: 0x01,
+                key: 0x06,
+            },
+        );
+        p.set_led(1, Led::Fixed([0x12, 0x34, 0x56]));
+        let s = p.sealed();
+        assert!(crc_ok(&s));
+        let mut want = P1.to_vec();
+        want[0] = 2;
+        want[1] = 3;
+        want[2] = 1;
+        want[11..13].copy_from_slice(&[0x00, 0x64]); // 25600 LE
+        want[64..68].copy_from_slice(&[0x80, 0x02, 0x01, 0x06]);
+        let fixed = [0x01, 0x12, 0x34, 0x56, 0, 0, 0, 0, 0, 0, 0];
+        want[219..230].copy_from_slice(&fixed);
+        want[241..252].copy_from_slice(&fixed); // alternate slot follows
+        let crc = crc16(&want[..253]);
+        want[253..255].copy_from_slice(&crc.to_be_bytes());
+        assert_eq!(&s[..], &want[..]);
+
+        // A profile without alternate slots (all FF) keeps them FF.
+        let mut p2 = Profile::from_sector(P2).unwrap();
+        p2.set_led(0, Led::Off);
+        assert_eq!(&p2.0[230..241], &[0xFF; 11]);
+        assert_eq!(&p2.0[208..219], &[0; 11]);
+    }
+
+    #[test]
+    fn led_structs_round_trip() {
+        let cases: [(Led, [u8; 11]); 5] = [
+            (Led::Off, [0; 11]),
+            (Led::Fixed([1, 2, 3]), [1, 1, 2, 3, 0, 0, 0, 0, 0, 0, 0]),
+            (
+                Led::Cycle {
+                    period_ms: 8000,
+                    brightness: 50,
+                },
+                [3, 0, 0, 0, 0, 0, 0x1F, 0x40, 50, 0, 0],
+            ),
+            (
+                Led::Breathing {
+                    color: [9, 8, 7],
+                    period_ms: 0x0BB8,
+                    brightness: 100,
+                },
+                [0x0A, 9, 8, 7, 0x0B, 0xB8, 0, 100, 0, 0, 0],
+            ),
+            (
+                Led::Other([0x0B, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]),
+                [0x0B, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+            ),
+        ];
+        for (led, bytes) in cases {
+            assert_eq!(led.encode(), bytes, "{led:?}");
+            assert_eq!(Led::decode(&bytes), led);
+        }
+        // Intensity 0 reads as 100 %.
+        assert_eq!(
+            Led::decode(&[3, 0, 0, 0, 0, 0, 0x03, 0xE8, 0, 0, 0]),
+            Led::Cycle {
+                period_ms: 1000,
+                brightness: 100
+            }
+        );
+    }
+
+    #[test]
+    fn zone_effect_uses_effect_index() {
+        // This mouse's effect list: index 0 off, 1 fixed, 2 cycle (ID 3), 3 breathing (ID 0x0A).
+        let ids = [0x00, 0x01, 0x03, 0x0A];
+        let b = Led::Breathing {
+            color: [0xFF, 0, 0x80],
+            period_ms: 3000,
+            brightness: 60,
+        };
+        assert_eq!(
+            zone_effect_params(&b.encode(), 1, &ids).unwrap(),
+            [1, 3, 0xFF, 0, 0x80, 0x0B, 0xB8, 0, 60, 0, 0, 0, 0]
+        );
+        let c = Led::Cycle {
+            period_ms: 8000,
+            brightness: 100,
+        };
+        assert_eq!(
+            zone_effect_params(&c.encode(), 0, &ids).unwrap(),
+            [0, 2, 0, 0, 0, 0, 0, 0x1F, 0x40, 100, 0, 0, 0]
+        );
+        assert_eq!(zone_effect_params(&[0x0B; 11], 0, &ids), None);
+    }
+
+    #[test]
+    fn bindings_round_trip() {
+        let cases: [(Binding, [u8; 4]); 6] = [
+            (Binding::Mouse(0x10), [0x80, 0x01, 0x00, 0x10]),
+            (
+                Binding::Key {
+                    modifiers: 0x02,
+                    key: 0x04,
+                },
+                [0x80, 0x02, 0x02, 0x04],
+            ),
+            (Binding::Consumer(0x00E9), [0x80, 0x03, 0x00, 0xE9]),
+            (Binding::Special(0x0C), [0x90, 0x0C, 0x00, 0x00]),
+            (Binding::Disabled, [0xFF; 4]),
+            (
+                Binding::Raw([0x00, 0x05, 0x00, 0x10]),
+                [0x00, 0x05, 0x00, 0x10],
+            ), // macro
+        ];
+        for (b, bytes) in cases {
+            assert_eq!(b.encode(), bytes, "{b:?}");
+            assert_eq!(Binding::decode(&bytes), b);
+        }
+        // G HUB writes FF in byte 2 of specials; it still decodes as the same special.
+        assert_eq!(
+            Binding::decode(&[0x90, 0x07, 0xFF, 0x00]),
+            Binding::Special(7)
+        );
+    }
+
+    #[test]
+    fn decodes_getters_from_the_live_mouse() {
+        assert_eq!(decode_battery(&[0x10, 0x77, 0x81]), (4215, Some("full")));
+        assert_eq!(
+            decode_battery(&[0x0F, 0xA0, 0x80]),
+            (4000, Some("charging"))
+        );
+        assert_eq!(
+            decode_battery(&[0x0F, 0xA0, 0x90]),
+            (4000, Some("trickle charging"))
+        );
+        assert_eq!(
+            decode_battery(&[0x0F, 0xA0, 0x82]),
+            (4000, Some("not charging"))
+        );
+        // Without external power the low bits mean nothing.
+        assert_eq!(decode_battery(&[0x0E, 0xD8, 0x01]), (3800, None));
+        // Linear 3.50 V (0 %) to 4.15 V (100 %), rounded to 10 %.
+        assert_eq!(battery_percent(4215), 100);
+        assert_eq!(battery_percent(4150), 100);
+        assert_eq!(battery_percent(3825), 50);
+        assert_eq!(battery_percent(3760), 40);
+        assert_eq!(battery_percent(3500), 0);
+        assert_eq!(battery_percent(3400), 0);
+        assert_eq!(
+            decode_dpi_range(&[0x00, 0x00, 0x64, 0xE0, 0x32, 0x64, 0x00, 0x00, 0x00]),
+            Some((100, 25600, 50))
+        );
+        assert_eq!(decode_dpi_range(&[0x00, 0x00, 0x64, 0x00, 0x00]), None);
+        assert_eq!(
+            decode_dpi_range(&[0, 0x00, 0x64, 0xE0, 0x00, 0x64, 0x00]),
+            None,
+            "step 0"
+        );
+        assert_eq!(
+            decode_dpi_range(&[0, 0x64, 0x00, 0xE0, 0x32, 0x00, 0x64]),
+            None,
+            "min > max"
+        );
+        assert_eq!(decode_rate_list(0x8B), [1, 2, 4, 8]);
+    }
+
+    // ---- Session against an in-memory mouse built from the real dumps ----
+
+    use std::cell::RefCell;
+    use std::collections::{HashMap, VecDeque};
+    use std::rc::Rc;
+
+    const FEATURES: [(u16, u8); 6] = [
+        (F_DEVICE_FW, 2),
+        (F_BATTERY_VOLTAGE, 6),
+        (F_COLOR_LED_EFFECTS, 7),
+        (F_ONBOARD_PROFILES, 9),
+        (F_REPORT_RATE, 11),
+        (F_ADJUSTABLE_DPI, 12),
+    ];
+
+    struct State {
+        sectors: HashMap<u16, [u8; SECTOR_SIZE]>,
+        current: u16,
+        dpi_index: u8,
+        onboard_mode: u8,
+        /// Fails the next request to (feature, function) with this HID++ 2.0 error.
+        fail_next: Option<(u16, u8, u8)>,
+        pending: Option<(u16, Vec<u8>)>,
+        corrupt_next_write: bool,
+        /// (feature, function, params) of every request.
+        log: Vec<(u16, u8, Vec<u8>)>,
+        out: VecDeque<Vec<u8>>,
+    }
+
+    /// Shared so a test can look inside while the session owns the handle.
+    #[derive(Clone)]
+    struct Fake(Rc<RefCell<State>>);
+
+    fn fake() -> Fake {
+        let mut sectors = HashMap::new();
+        sectors.insert(0, DIR.try_into().unwrap());
+        sectors.insert(1, P1.try_into().unwrap());
+        for s in 2..=5 {
+            sectors.insert(s, P2.try_into().unwrap());
+        }
+        let mut rom_dir = [0xA5u8; SECTOR_SIZE];
+        rom_dir[..ROM_DIR.len()].copy_from_slice(ROM_DIR);
+        sectors.insert(0x0100, rom_dir);
+        sectors.insert(0x0101, ROM_P.try_into().unwrap());
+        for s in 6..16 {
+            sectors.insert(s, [0xFF; SECTOR_SIZE]); // erased macro sectors, as on the mouse
+        }
+        Fake(Rc::new(RefCell::new(State {
+            sectors,
+            current: 1,
+            dpi_index: 2,
+            onboard_mode: 1,
+            fail_next: None,
+            pending: None,
+            corrupt_next_write: false,
+            log: vec![],
+            out: VecDeque::new(),
+        })))
+    }
+
+    impl State {
+        fn reply(&mut self, feature: u16, f: u8, p: &[u8]) -> Result<Vec<u8>, u8> {
+            if let Some((ff, fnum, code)) = self.fail_next
+                && (ff, fnum) == (feature, f)
+            {
+                self.fail_next = None;
+                return Err(code);
+            }
+            Ok(match (feature, f) {
+                (0x0000, 0) => {
+                    let id = u16::from_be_bytes([p[0], p[1]]);
+                    let i = FEATURES.iter().find(|x| x.0 == id).map_or(0, |x| x.1);
+                    vec![i, 0, 0]
+                }
+                (F_DEVICE_FW, 0) => vec![3],
+                (F_DEVICE_FW, 1) => match p[0] {
+                    0 => vec![0x01, b'B', b'O', b'T', 0x92, 0x00, 0x00, 0x08, 0x00],
+                    1 => vec![
+                        0x00, b'M', b'P', b'M', 0x17, 0x00, 0x00, 0x08, 0x01, 0xC0, 0x8D,
+                    ],
+                    _ => vec![0x05],
+                },
+                (F_BATTERY_VOLTAGE, 0) => vec![0x10, 0x77, 0x81],
+                (F_COLOR_LED_EFFECTS, 1) => vec![p[0], 0x00, p[0] + 1, 4, 0],
+                (F_COLOR_LED_EFFECTS, 2) => {
+                    vec![p[0], p[1], 0x00, [0x00, 0x01, 0x03, 0x0A][p[1] as usize]]
+                }
+                (F_COLOR_LED_EFFECTS, 3) => p[..1].to_vec(),
+                (F_ADJUSTABLE_DPI, 1) => vec![0x00, 0x00, 0x64, 0xE0, 0x32, 0x64, 0x00],
+                (F_REPORT_RATE, 0) => vec![0x8B],
+                (F_ONBOARD_PROFILES, 0) => vec![1, 3, 1, 5, 1, 11, 16, 0x00, 0xFF, 0x0A, 0x04],
+                (F_ONBOARD_PROFILES, 3) => {
+                    self.current = u16::from_be_bytes([p[0], p[1]]);
+                    vec![]
+                }
+                (F_ONBOARD_PROFILES, 2) => vec![self.onboard_mode],
+                (F_ONBOARD_PROFILES, 4) => self.current.to_be_bytes().to_vec(),
+                (F_ONBOARD_PROFILES, 5) => {
+                    let s = u16::from_be_bytes([p[0], p[1]]);
+                    let o = u16::from_be_bytes([p[2], p[3]]) as usize;
+                    match self.sectors.get(&s) {
+                        Some(d) if o <= SECTOR_SIZE - 16 => d[o..o + 16].to_vec(),
+                        _ => return Err(0x02),
+                    }
+                }
+                (F_ONBOARD_PROFILES, 6) => {
+                    assert_eq!(&p[2..6], &[0, 0, 0x00, 0xFF], "offset 0, length 255");
+                    self.pending = Some((u16::from_be_bytes([p[0], p[1]]), vec![]));
+                    vec![]
+                }
+                (F_ONBOARD_PROFILES, 7) => {
+                    self.pending
+                        .as_mut()
+                        .ok_or(0x05)?
+                        .1
+                        .extend_from_slice(&p[..16]);
+                    vec![]
+                }
+                (F_ONBOARD_PROFILES, 8) => {
+                    let (s, data) = self.pending.take().ok_or(0x05)?;
+                    let mut d: [u8; SECTOR_SIZE] = data[..SECTOR_SIZE].try_into().unwrap();
+                    if std::mem::take(&mut self.corrupt_next_write) {
+                        d[100] ^= 0xFF;
+                    }
+                    self.sectors.insert(s, d);
+                    vec![]
+                }
+                (F_ONBOARD_PROFILES, 0xB) => vec![self.dpi_index],
+                (F_ONBOARD_PROFILES, 0xC) => {
+                    self.dpi_index = p[0];
+                    vec![]
+                }
+                _ => return Err(0x07),
+            })
+        }
+    }
+
+    impl Write for Fake {
+        fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+            let mut st = self.0.borrow_mut();
+            let feature = if b[2] == 0 {
+                0
+            } else {
+                FEATURES.iter().find(|x| x.1 == b[2]).unwrap().0
+            };
+            let (f, p) = (b[3] >> 4, &b[4..20]);
+            st.log.push((feature, f, p.to_vec()));
+            let mut r = vec![0u8; 20];
+            r[0] = 0x11;
+            r[1] = 0xFF;
+            match st.reply(feature, f, p) {
+                Ok(params) => {
+                    r[2] = b[2];
+                    r[3] = b[3];
+                    r[4..4 + params.len()].copy_from_slice(&params);
+                }
+                Err(code) => r[2..6].copy_from_slice(&[0xFF, b[2], b[3], code]),
+            }
+            st.out.push_back(r);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Read for Fake {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let r = self
+                .0
+                .borrow_mut()
+                .out
+                .pop_front()
+                .ok_or(io::ErrorKind::WouldBlock)?;
+            buf[..r.len()].copy_from_slice(&r);
+            Ok(r.len())
+        }
+    }
+
+    /// A test's backup directory, removed when the test ends.
+    struct TmpDir(PathBuf);
+
+    impl Drop for TmpDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn tmp(name: &str) -> TmpDir {
+        let d = std::env::temp_dir().join(format!("rgbgui-g502-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        TmpDir(d)
+    }
+
+    fn session(name: &str) -> (Session<Fake>, Rc<RefCell<State>>, TmpDir) {
+        session_with(name, |_| {})
+    }
+
+    /// A session on a fake mouse changed by `tweak` before it is opened.
+    fn session_with(
+        name: &str,
+        tweak: impl FnOnce(&mut State),
+    ) -> (Session<Fake>, Rc<RefCell<State>>, TmpDir) {
+        let f = fake();
+        tweak(&mut f.0.borrow_mut());
+        let state = f.0.clone();
+        let dir = tmp(name);
+        (Session::open(f, dir.0.clone()).unwrap(), state, dir)
+    }
+
+    fn find<'a>(c: &'a [Control], id: &str) -> &'a Kind {
+        &c.iter()
+            .find(|c| c.id == id)
+            .unwrap_or_else(|| panic!("no {id}"))
+            .kind
+    }
+
+    #[test]
+    fn session_reads_the_mouse() {
+        let (mut s, st, _tmp) = session("read");
+        assert_eq!(s.firmware, "MPM 17.00 B0008");
+        assert_eq!(s.effect_ids, [vec![0, 1, 3, 0x0A], vec![0, 1, 3, 0x0A]]);
+        let c = s.controls().unwrap();
+        assert_eq!(find(&c, "battery"), &Kind::Readout("full (4215 mV)".into()));
+        assert!(matches!(
+            find(&c, "dpi3"),
+            Kind::Slider {
+                value: 1600.0,
+                min: 100.0,
+                max: 25600.0,
+                step: 50.0,
+                ..
+            }
+        ));
+        assert!(matches!(
+            find(&c, "dpi_active"),
+            Kind::Choice { index: Some(2), .. }
+        ));
+        assert!(
+            matches!(find(&c, "rate"), Kind::Choice { index: Some(0), options } if options[0] == "1000 Hz")
+        );
+        assert!(
+            matches!(find(&c, "profile"), Kind::Choice { index: Some(0), options } if options[1] == "Profile 2 (off)")
+        );
+        let Kind::ButtonMap { buttons, actions } = find(&c, "buttons") else {
+            panic!()
+        };
+        assert_eq!(actions[buttons[8].1], "Battery indicator");
+        assert_eq!(actions[buttons[5].1], "DPI shift");
+        assert!(!actions.contains(&"Custom (current)".to_string()));
+        assert!(!c.iter().find(|c| c.id == "save").unwrap().enabled);
+        // Reading never writes.
+        let writes = |&(f, n): &(u16, u8)| {
+            f == F_ONBOARD_PROFILES && [3, 6, 7, 8, 0xC].contains(&n)
+                || f == F_COLOR_LED_EFFECTS && n == 3
+        };
+        assert!(!st.borrow().log.iter().any(|(f, n, _)| writes(&(*f, *n))));
+    }
+
+    #[test]
+    fn save_backs_up_writes_and_reads_back() {
+        let (mut s, st, tmp) = session("save");
+        s.set("dpi5", &Value::Number(12345.0)).unwrap(); // snaps to 12350
+        s.set("rate", &Value::Index(3)).unwrap(); // 125 Hz
+        let vol = actions()
+            .iter()
+            .position(|(n, _)| n == "Volume up")
+            .unwrap();
+        s.set("buttons", &Value::Binding(8, vol)).unwrap(); // G9
+        assert!(s.dirty());
+        assert_eq!(
+            st.borrow_mut().sectors[&1],
+            <[u8; 255]>::try_from(P1).unwrap(),
+            "nothing written before Save"
+        );
+        s.set("save", &Value::Trigger).unwrap();
+
+        let mut want = Profile::from_sector(P1).unwrap();
+        want.set_dpi(4, 12350);
+        want.set_report_interval_ms(8);
+        want.set_binding(8, Binding::Consumer(0x00E9));
+        let f = st.borrow();
+        assert_eq!(f.sectors[&1], want.sealed());
+        // fn6 + 16 x fn7 + fn8, the last chunk padded.
+        let writes: Vec<_> = f
+            .log
+            .iter()
+            .filter(|(_, n, _)| (6..=8).contains(n))
+            .collect();
+        assert_eq!(writes.len(), 18);
+        assert_eq!(writes[0].2[..6], [0x00, 0x01, 0x00, 0x00, 0x00, 0xFF]);
+        assert_eq!(writes[16].2[..15], want.sealed()[240..255]);
+        assert_eq!(writes[16].2[15], 0);
+        // No reselect: the firmware reloads the active profile itself.
+        assert!(!f.log.iter().any(|(_, n, _)| *n == 3 || *n == 0xC));
+        assert_eq!((f.current, f.dpi_index), (1, 2));
+        assert!(!s.dirty());
+
+        let dir = std::fs::read_dir(&tmp.0)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let mut names: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        assert_eq!(names.len(), 18, "16 flash sectors and 2 ROM");
+        assert_eq!(names[0], "sector-0000.bin");
+        assert_eq!(names[15], "sector-000F.bin");
+        assert_eq!(names[17], "sector-0101.bin");
+        assert_eq!(
+            std::fs::read(dir.join("sector-0001.bin")).unwrap(),
+            P1,
+            "backup holds the old profile"
+        );
+    }
+
+    #[test]
+    fn bad_read_back_restores_the_old_profile() {
+        let (mut s, st, _tmp) = session("restore");
+        s.set("dpi1", &Value::Number(500.0)).unwrap();
+        st.borrow_mut().corrupt_next_write = true;
+        let e = s.save().unwrap_err();
+        assert!(e.to_string().contains("written back"), "{e}");
+        assert_eq!(
+            st.borrow_mut().sectors[&1],
+            <[u8; 255]>::try_from(P1).unwrap()
+        );
+        assert!(s.dirty(), "edits survive for another try");
+    }
+
+    #[test]
+    fn guards_refuse_unsafe_edits() {
+        let (mut s, st, _tmp) = session("guards");
+        let acts = actions();
+        let right = acts.iter().position(|(n, _)| n == "Right click").unwrap();
+        let e = s.set("buttons", &Value::Binding(0, right)).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
+        assert!(
+            s.set("buttons", &Value::Binding(3, acts.len())).is_err(),
+            "Custom can't be picked"
+        );
+        assert!(s.set("dpi1", &Value::Number(30000.0)).is_err());
+        assert!(
+            s.write_sector(6, &Profile::from_sector(P2).unwrap().sealed())
+                .is_err()
+        );
+        assert!(
+            s.write_sector(0x0101, &Profile::from_sector(P2).unwrap().sealed())
+                .is_err()
+        );
+        let mut bad_crc = Profile::from_sector(P1).unwrap().0;
+        bad_crc[0] = 2;
+        assert!(s.write_sector(1, &bad_crc).is_err());
+        s.set("dpi_default", &Value::Index(4)).unwrap();
+        s.staged.set_dpi(4, 0);
+        assert!(s.save().is_err(), "default level must not be off");
+        assert!(s.select_profile(2).is_err(), "dirty");
+        assert!(
+            !st.borrow_mut()
+                .log
+                .iter()
+                .any(|(_, n, _)| (6..=8).contains(n)),
+            "nothing written"
+        );
+    }
+
+    #[test]
+    fn selecting_a_disabled_profile_enables_it() {
+        let (mut s, st, _tmp) = session("select");
+        s.set("profile", &Value::Index(1)).unwrap();
+        let f = st.borrow();
+        assert_eq!(f.current, 2);
+        assert_eq!(
+            parse_directory(&f.sectors[&0]),
+            vec![(1, true), (2, true), (3, false), (4, false), (5, false)]
+        );
+        assert!(crc_ok(&f.sectors[&0]));
+        assert_eq!(s.active, 2);
+        assert_eq!(s.staged.0[..], P2[..]);
+    }
+
+    #[test]
+    fn led_edits_preview_and_stage() {
+        let (mut s, st, _tmp) = session("led");
+        s.set("led1_effect", &Value::Index(3)).unwrap(); // breathing, keeps period/brightness
+        s.set("led1_color", &Value::Color([0x10, 0x20, 0x30]))
+            .unwrap();
+        s.set("led1_period", &Value::Number(3000.0)).unwrap();
+        assert_eq!(
+            s.staged.led(1),
+            Led::Breathing {
+                color: [0x10, 0x20, 0x30],
+                period_ms: 3000,
+                brightness: 100
+            }
+        );
+        let previews: Vec<_> = st
+            .borrow_mut()
+            .log
+            .iter()
+            .filter(|(f, n, _)| *f == F_COLOR_LED_EFFECTS && *n == 3)
+            .map(|x| x.2.clone())
+            .collect();
+        assert_eq!(previews.len(), 3);
+        assert_eq!(
+            previews[2][..13],
+            [1, 3, 0x10, 0x20, 0x30, 0x0B, 0xB8, 0, 100, 0, 0, 0, 0]
+        );
+        assert!(
+            s.set("led0_color", &Value::Color([1, 2, 3])).is_err(),
+            "cycle has no colour"
+        );
+        let c = s.controls().unwrap();
+        assert!(c.iter().any(|c| c.id == "led1_color"));
+        assert!(!c.iter().any(|c| c.id == "led0_color"));
+    }
+
+    #[test]
+    fn factory_settings_stage_the_rom_profile() {
+        let (mut s, st, _tmp) = session("factory");
+        s.set("factory", &Value::Trigger).unwrap();
+        assert_eq!(s.staged.0[..253], P2[..253]);
+        s.save().unwrap();
+        assert!(crc_ok(&st.borrow_mut().sectors[&1]));
+        assert_eq!(st.borrow_mut().sectors[&1][..], P2[..]);
+    }
+
+    fn no_writes(st: &Rc<RefCell<State>>) -> bool {
+        !st.borrow()
+            .log
+            .iter()
+            .any(|(f, n, _)| *f == F_ONBOARD_PROFILES && [3, 6, 7, 8, 0xC].contains(n))
+    }
+
+    #[test]
+    fn host_mode_is_read_only() {
+        let (mut s, st, _tmp) = session_with("host", |f| f.onboard_mode = 2);
+        s.set("dpi1", &Value::Number(500.0)).unwrap(); // staging still works
+        for (id, v) in [
+            ("save", Value::Trigger),
+            ("profile", Value::Index(1)),
+            ("dpi_active", Value::Index(0)),
+        ] {
+            let e = s.set(id, &v).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::InvalidInput, "{id}");
+            assert!(e.to_string().contains("host mode"), "{id}: {e}");
+        }
+        let c = s.controls().unwrap();
+        assert!(matches!(find(&c, "status"), Kind::Readout(r) if r.starts_with("Read-only")));
+        assert!(!c.iter().find(|c| c.id == "save").unwrap().enabled);
+        assert!(no_writes(&st));
+    }
+
+    #[test]
+    fn bad_crc_is_read_only() {
+        let (mut s, st, _tmp) = session_with("crc", |f| f.sectors.get_mut(&1).unwrap()[100] ^= 1);
+        s.set("dpi1", &Value::Number(500.0)).unwrap();
+        assert!(s.save().unwrap_err().to_string().contains("CRC"));
+        let (mut s2, st2, _tmp2) =
+            session_with("dircrc", |f| f.sectors.get_mut(&0).unwrap()[40] ^= 1);
+        assert!(
+            s2.select_profile(2)
+                .unwrap_err()
+                .to_string()
+                .contains("CRC")
+        );
+        assert!(no_writes(&st) && no_writes(&st2));
+    }
+
+    #[test]
+    fn save_refuses_a_profile_changed_on_the_mouse() {
+        let (mut s, st, _tmp) = session("changed");
+        s.set("dpi1", &Value::Number(500.0)).unwrap();
+        st.borrow_mut().sectors.get_mut(&1).unwrap()[3] = 0x20; // another tool wrote it
+        let e = s.save().unwrap_err();
+        assert!(e.to_string().contains("changed on the mouse"), "{e}");
+        assert!(no_writes(&st));
+        s.set("discard", &Value::Trigger).unwrap();
+        assert!(!s.dirty());
+        assert_eq!(s.flash.0[3], 0x20, "discard reloads from the mouse");
+    }
+
+    #[test]
+    fn failed_directory_write_restores_it() {
+        let (mut s, st, _tmp) = session("dirfail");
+        st.borrow_mut().corrupt_next_write = true;
+        let e = s.select_profile(2).unwrap_err();
+        assert!(e.to_string().contains("written back"), "{e}");
+        assert_eq!(&st.borrow().sectors[&0][..], DIR);
+        assert_eq!(st.borrow().current, 1, "no switch after a failed write");
+    }
+
+    #[test]
+    fn led_edits_keep_unmodelled_bytes() {
+        let mut p = Profile::from_sector(P1).unwrap();
+        // Breathing with waveform 2 (square) in byte 6 and a stray byte 10.
+        let raw = [0x0A, 1, 2, 3, 0x0B, 0xB8, 2, 50, 0, 0, 7];
+        p.0[208..219].copy_from_slice(&raw);
+        p.set_led(
+            0,
+            Led::Breathing {
+                color: [1, 2, 3],
+                period_ms: 4000,
+                brightness: 50,
+            },
+        );
+        assert_eq!(p.led_bytes(0), [0x0A, 1, 2, 3, 0x0F, 0xA0, 2, 50, 0, 0, 7]);
+        // A different effect starts from zeros.
+        p.set_led(0, Led::Fixed([9, 9, 9]));
+        assert_eq!(p.led_bytes(0), [1, 9, 9, 9, 0, 0, 0, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn dirty_ignores_the_crc_and_bad_indices_are_refused() {
+        let (mut s, _st, _tmp) = session("dirty");
+        s.staged.0[253] ^= 0xFF;
+        assert!(!s.dirty());
+        assert!(s.set("profile", &Value::Index(5)).is_err());
+        assert!(s.set("profile", &Value::Index(usize::MAX)).is_err());
+    }
+
+    #[test]
+    fn only_device_errors_drop_the_session() {
+        assert!(device_gone(&io::Error::new(io::ErrorKind::TimedOut, "x")));
+        assert!(device_gone(&io::Error::from_raw_os_error(libc::ENODEV)));
+        assert!(device_gone(&hid(hidpp::Error::Timeout)));
+        assert!(!device_gone(&io::Error::other("backing up failed")));
+        assert!(!device_gone(&hid(hidpp::Error::Hidpp20(2))));
+        assert!(!device_gone(&refuse("no")));
+    }
+
+    #[test]
+    fn backup_failure_writes_nothing_and_keeps_edits() {
+        let blocker = tmp("blocker");
+        std::fs::write(&blocker.0, b"a file, not a directory").unwrap();
+        let f = fake();
+        let st = f.0.clone();
+        let mut s = Session::open(f, blocker.0.join("backup")).unwrap();
+        s.set("dpi1", &Value::Number(500.0)).unwrap();
+        let e = s.save().unwrap_err();
+        assert!(e.to_string().contains("nothing was written"), "{e}");
+        assert!(!device_gone(&e));
+        assert!(s.dirty());
+        assert!(no_writes(&st));
+        let _ = std::fs::remove_file(&blocker.0);
+    }
+
+    const BUSY: u8 = 0x08;
+
+    #[test]
+    fn failed_reload_keeps_a_corrupt_profile_read_only() {
+        let (mut s, st, _tmp) = session_with("brk1", |f| f.sectors.get_mut(&1).unwrap()[100] ^= 1);
+        assert!(s.read_only.is_some());
+        st.borrow_mut().fail_next = Some((F_ONBOARD_PROFILES, 5, BUSY));
+        assert!(s.set("discard", &Value::Trigger).is_err());
+        s.set("dpi1", &Value::Number(500.0)).unwrap();
+        assert!(s.save().is_err());
+        assert!(no_writes(&st), "a corrupt profile must never be resealed");
+        s.set("discard", &Value::Trigger).unwrap();
+        assert!(s.read_only.as_deref().unwrap().contains("CRC"));
+    }
+
+    #[test]
+    fn failed_reload_keeps_host_mode_read_only() {
+        let (mut s, st, _tmp) = session_with("brk2", |f| f.onboard_mode = 2);
+        st.borrow_mut().fail_next = Some((F_ONBOARD_PROFILES, 5, BUSY));
+        assert!(s.set("discard", &Value::Trigger).is_err());
+        s.set("dpi1", &Value::Number(500.0)).unwrap();
+        assert!(s.save().is_err());
+        assert!(no_writes(&st), "no flash frames in host mode");
+    }
+
+    #[test]
+    fn out_of_range_current_profile_is_refused_not_panicking() {
+        let (mut s, st, _tmp) = session("brk3");
+        st.borrow_mut().current = 0;
+        assert!(s.controls().is_err());
+        assert!(s.set("discard", &Value::Trigger).is_err());
+        assert_eq!(s.active, 1, "active stays valid");
+        assert!(s.read_only.is_some());
+        st.borrow_mut().current = 1;
+        s.set("discard", &Value::Trigger).unwrap();
+        assert!(s.read_only.is_none());
+        assert!(s.controls().is_ok());
+    }
+
+    #[test]
+    fn host_mode_entered_mid_session_blocks_save() {
+        let (mut s, st, _tmp) = session("brk6");
+        s.set("dpi1", &Value::Number(500.0)).unwrap();
+        st.borrow_mut().onboard_mode = 2;
+        let e = s.save().unwrap_err();
+        assert!(e.to_string().contains("host mode"), "{e}");
+        assert!(s.set("profile", &Value::Index(1)).is_err());
+        assert!(no_writes(&st));
+        assert!(s.dirty(), "edits kept");
+    }
+
+    /// Read-only: the real detection and open path, then every control. Sends getters only.
+    /// `cargo test devices::g502::tests::live_controls -- --ignored --nocapture`
+    #[test]
+    #[ignore = "needs the G502 on its cable"]
+    fn live_controls() {
+        let mut devices = probe().unwrap();
+        assert_eq!(devices.len(), 1, "one HID++ node for 046d:c08d");
+        for c in devices[0].controls().unwrap() {
+            println!(
+                "{:<12} {:<26} {:?}",
+                c.group.unwrap_or_default(),
+                c.id,
+                c.kind
+            );
+        }
+    }
+
+    /// Live tests that write run only when `RGBGUI_LIVE_WRITE` names the test, so a plain
+    /// `cargo test -- --ignored` reports them skipped. Run one at a time, nothing else on the node:
+    /// `RGBGUI_LIVE_WRITE=<full test path> cargo test <full test path> -- --ignored --exact --test-threads=1 --nocapture`
+    fn live_session(test: &str) -> Option<Session<File>> {
+        if !crate::devices::live_write_opt_in(test) {
+            return None;
+        }
+        let node = hidraw::find(VID, PID)
+            .into_iter()
+            .find(|n| {
+                n.report_descriptor()
+                    .is_ok_and(|d| d.starts_with(&[0x06, 0x00, 0xFF]))
+            })
+            .expect("G502 HID++ node");
+        let file = hidpp::open_hidraw(&node.dev).unwrap();
+        hidraw::verify(&file, &node).unwrap();
+        Some(Session::open(file, backup_root()).unwrap())
+    }
+
+    /// Writes disabled profile 2 (DPI level 5: 6400 -> 6450), reads it back, writes the
+    /// original back and checks sectors 0-5, the active profile and the DPI level are as before.
+    #[test]
+    #[ignore = "writes G502 flash; needs RGBGUI_LIVE_WRITE=<this test>"]
+    fn live_write_disabled_profile() {
+        let Some(mut s) = live_session("devices::g502::tests::live_write_disabled_profile") else {
+            return;
+        };
+        assert_eq!(
+            s.call(F_ONBOARD_PROFILES, 2, &[]).unwrap()[0],
+            1,
+            "onboard mode"
+        );
+        assert_eq!(s.active, 1, "profile 1 active");
+        let dpi_index = s.call(F_ONBOARD_PROFILES, 0xB, &[]).unwrap()[0];
+        let before: Vec<[u8; SECTOR_SIZE]> = (0..=5).map(|x| s.read_sector(x).unwrap()).collect();
+        assert_eq!(
+            parse_directory(&before[0])[1],
+            (2, false),
+            "profile 2 disabled"
+        );
+        assert_eq!(
+            &before[2][..],
+            P2,
+            "profile 2 unchanged since the research dump"
+        );
+        s.backup().unwrap();
+
+        let original = before[2];
+        let mut p = Profile(original);
+        p.set_dpi(4, 6450);
+        let changed = p.sealed();
+        let wrote = s.write_sector(2, &changed);
+        let read = s.read_sector(2);
+        // Restore before any assert, so a failure never leaves the profile changed.
+        let restored = s.write_sector(2, &original);
+        let after: Vec<[u8; SECTOR_SIZE]> = (0..=5).map(|x| s.read_sector(x).unwrap()).collect();
+        let current = s.call(F_ONBOARD_PROFILES, 4, &[]).unwrap();
+        let dpi_after = s.call(F_ONBOARD_PROFILES, 0xB, &[]).unwrap()[0];
+        println!(
+            "write: {wrote:?}\nread back changed: {:?}\nrestore: {restored:?}",
+            read.as_ref().map(|r| r[..] == changed[..])
+        );
+
+        wrote.unwrap();
+        assert_eq!(read.unwrap()[..], changed[..]);
+        restored.unwrap();
+        assert!(after == before, "sectors 0-5 differ from before the test");
+        assert_eq!((current[0], current[1], dpi_after), (0, 1, dpi_index));
+    }
+
+    /// RAM only: sets the current DPI level to another one, reads it back, restores it.
+    #[test]
+    #[ignore = "changes G502 state; needs RGBGUI_LIVE_WRITE=<this test>"]
+    fn live_dpi_level() {
+        let Some(mut s) = live_session("devices::g502::tests::live_dpi_level") else {
+            return;
+        };
+        let before = s.call(F_ONBOARD_PROFILES, 0xB, &[]).unwrap()[0];
+        let other = if before == 3 { 2 } else { 3 };
+        let set = s.call(F_ONBOARD_PROFILES, 0xC, &[other]);
+        let read = s.call(F_ONBOARD_PROFILES, 0xB, &[]).map(|r| r[0]);
+        let sensor = s
+            .call(F_ADJUSTABLE_DPI, 2, &[0])
+            .map(|r| u16::from_be_bytes([r[1], r[2]]));
+        let restored = s.call(F_ONBOARD_PROFILES, 0xC, &[before]);
+        let after = s.call(F_ONBOARD_PROFILES, 0xB, &[]).unwrap()[0];
+        let sensor_after = s.call(F_ADJUSTABLE_DPI, 2, &[0]).unwrap();
+        println!(
+            "level {before} -> {other}: set {set:?}, read {read:?}, sensor {sensor:?}; restore {restored:?} -> {after}, sensor {:?}",
+            u16::from_be_bytes([sensor_after[1], sensor_after[2]])
+        );
+        set.unwrap();
+        assert_eq!(read.unwrap(), other);
+        assert_eq!(
+            sensor.unwrap(),
+            s.staged.dpi(other as usize),
+            "sensor follows the level"
+        );
+        restored.unwrap();
+        assert_eq!(after, before);
+    }
+
+    /// Active profile 1, current DPI level (1600 -> 1650):
+    /// 1. raw write_sector without reselect: does the firmware reload by itself? (0x2201 fn2)
+    /// 2. the same change through save() (the firmware reloads it; no reselect);
+    /// 3. restore through save(); sectors 0-5, profile and level must be as before.
+    #[test]
+    #[ignore = "writes G502 flash; needs RGBGUI_LIVE_WRITE=<this test>"]
+    fn live_save_active_profile() {
+        let Some(mut s) = live_session("devices::g502::tests::live_save_active_profile") else {
+            return;
+        };
+        // Never panics: a failed read must not skip the restore below.
+        let sensor = |s: &mut Session<File>| {
+            s.call(F_ADJUSTABLE_DPI, 2, &[0])
+                .map_or(0, |r| u16::from_be_bytes([r[1], r[2]]))
+        };
+        assert_eq!(s.active, 1, "profile 1 active");
+        assert!(!s.dirty());
+        let level = s.call(F_ONBOARD_PROFILES, 0xB, &[]).unwrap()[0] as usize;
+        let before: Vec<[u8; SECTOR_SIZE]> = (0..=5).map(|x| s.read_sector(x).unwrap()).collect();
+        let old_dpi = s.flash.dpi(level);
+        let new_dpi = old_dpi + 50;
+        assert_eq!(sensor(&mut s), old_dpi, "sensor runs the current level");
+        s.backup().unwrap();
+
+        let original = before[1];
+        let mut p = Profile(original);
+        p.set_dpi(level, new_dpi);
+        let changed = p.sealed();
+        let raw = s.write_sector(1, &changed);
+        let sensor_raw = sensor(&mut s);
+        let raw_restore = s.write_sector(1, &original);
+        let sensor_raw_restore = sensor(&mut s);
+
+        s.staged.set_dpi(level, new_dpi);
+        let saved = s.save();
+        let sensor_saved = sensor(&mut s);
+        let level_saved = s
+            .call(F_ONBOARD_PROFILES, 0xB, &[])
+            .map_or(9, |r| r[0] as usize);
+        s.staged = Profile(original);
+        let restored = s.save();
+        let sensor_restored = sensor(&mut s);
+
+        let after: Vec<[u8; SECTOR_SIZE]> = (0..=5).map(|x| s.read_sector(x).unwrap()).collect();
+        let current = s.call(F_ONBOARD_PROFILES, 4, &[]).unwrap();
+        let level_after = s.call(F_ONBOARD_PROFILES, 0xB, &[]).unwrap()[0] as usize;
+        println!("level {level}: {old_dpi} -> {new_dpi}");
+        println!(
+            "raw write {raw:?}: sensor {sensor_raw} (auto reload: {})",
+            sensor_raw == new_dpi
+        );
+        println!("raw restore {raw_restore:?}: sensor {sensor_raw_restore}");
+        println!("save {saved:?}: sensor {sensor_saved}, level {level_saved}");
+        println!("restore save {restored:?}: sensor {sensor_restored}, level {level_after}");
+
+        raw.unwrap();
+        raw_restore.unwrap();
+        saved.unwrap();
+        assert_eq!(
+            (sensor_saved, level_saved),
+            (new_dpi, level),
+            "save applies the change"
+        );
+        restored.unwrap();
+        assert!(after == before, "sectors 0-5 differ from before the test");
+        assert_eq!(
+            (current[0], current[1], level_after, sensor_restored),
+            (0, 1, level, old_dpi)
+        );
+    }
+
+    /// Enables disabled profile 2 through select_profile (writes the directory), switches
+    /// to it, switches back, restores the DPI level and writes the original directory back.
+    #[test]
+    #[ignore = "writes the G502 profile directory; needs RGBGUI_LIVE_WRITE=<this test>"]
+    fn live_select_profile() {
+        let Some(mut s) = live_session("devices::g502::tests::live_select_profile") else {
+            return;
+        };
+        let sensor = |s: &mut Session<File>| {
+            s.call(F_ADJUSTABLE_DPI, 2, &[0])
+                .map_or(0, |r| u16::from_be_bytes([r[1], r[2]]))
+        };
+        assert_eq!(
+            s.call(F_ONBOARD_PROFILES, 2, &[]).unwrap()[0],
+            1,
+            "onboard mode"
+        );
+        assert_eq!(s.active, 1, "profile 1 active");
+        let level = s.call(F_ONBOARD_PROFILES, 0xB, &[]).unwrap()[0];
+        let before: Vec<[u8; SECTOR_SIZE]> = (0..=5).map(|x| s.read_sector(x).unwrap()).collect();
+        assert_eq!(
+            &before[0][..],
+            DIR,
+            "directory unchanged since the research dump"
+        );
+        let dpi_before = sensor(&mut s);
+        s.backup().unwrap();
+
+        // Keep the window on profile 2 short (the pointer runs at its default level).
+        let selected = s.select_profile(2);
+        let on_2 = (s.active, sensor(&mut s));
+        let back = s.select_profile(1);
+        let dir_written = s.read_sector(0).ok();
+        let level_restore = s.call(F_ONBOARD_PROFILES, 0xC, &[level]);
+        // Restore before any assert.
+        let dir_restore = s.write_sector(0, &before[0]);
+        let after: Vec<[u8; SECTOR_SIZE]> = (0..=5).map(|x| s.read_sector(x).unwrap()).collect();
+        let current = s.call(F_ONBOARD_PROFILES, 4, &[]).unwrap();
+        let level_after = s.call(F_ONBOARD_PROFILES, 0xB, &[]).unwrap()[0];
+        let dpi_after = sensor(&mut s);
+        println!("select 2 {selected:?}: active {} sensor {}", on_2.0, on_2.1);
+        println!(
+            "directory after select: {:02X?}",
+            dir_written.map(|d| d[..8].to_vec())
+        );
+        println!(
+            "select 1 {back:?}; level restore {level_restore:?}; directory restore {dir_restore:?}"
+        );
+        println!(
+            "after: profile {:02X?} level {level_after} sensor {dpi_after}",
+            &current[..2]
+        );
+
+        selected.unwrap();
+        let mut want_dir = before[0];
+        want_dir[6] = 1;
+        seal(&mut want_dir);
+        assert_eq!(dir_written.map(|d| d[..] == want_dir[..]), Some(true));
+        assert_eq!(
+            on_2,
+            (2, s.staged.dpi(s.staged.default_dpi_index() as usize))
+        );
+        back.unwrap();
+        level_restore.unwrap();
+        dir_restore.unwrap();
+        assert!(after == before, "sectors 0-5 differ from before the test");
+        assert_eq!(
+            (current[0], current[1], level_after, dpi_after),
+            (0, 1, level, dpi_before)
+        );
+    }
+
+    /// setZoneEffect on the logo (zone 1), RAM only (`p12 = 0`), then restored by
+    /// reloading profile 1. Index or ID for `p1`:
+    /// - probe, no eyes needed: `p1 = 0x0A` is out of range as an index (4 effects) but is
+    ///   breathing as an ID, so an error means index;
+    /// - with `RGBGUI_G502_VISUAL=1`: fixed red for 6 s (`p1 = 1` means fixed either way),
+    ///   then `p1 = 3` with breathing parameters for 10 s: breathing green = index,
+    ///   colour cycle = ID, still red = ignored in onboard mode.
+    #[test]
+    #[ignore = "changes G502 lighting; needs RGBGUI_LIVE_WRITE=<this test>"]
+    fn live_zone_effect() {
+        let Some(mut s) = live_session("devices::g502::tests::live_zone_effect") else {
+            return;
+        };
+        assert_eq!(s.active, 1, "profile 1 active");
+        let level = s.call(F_ONBOARD_PROFILES, 0xB, &[]).unwrap()[0];
+        let green = Led::Breathing {
+            color: [0, 0xFF, 0],
+            period_ms: 2000,
+            brightness: 100,
+        };
+        let mut breathing = zone_effect_params(&green.encode(), 1, &[0, 1, 3, 0x0A]).unwrap();
+        let wait = |secs| std::thread::sleep(std::time::Duration::from_secs(secs));
+
+        breathing[1] = 0x0A;
+        let probe = s.call(F_COLOR_LED_EFFECTS, 3, &breathing);
+        println!("probe p1=0x0A: {probe:?} (error = index, Ok = ID)");
+        let visual = std::env::var("RGBGUI_G502_VISUAL").as_deref() == Ok("1");
+        let mut steps = vec![];
+        if visual {
+            let red = zone_effect_params(&Led::Fixed([0xFF, 0, 0]).encode(), 1, &[0, 1, 3, 0x0A])
+                .unwrap();
+            println!(">>> LOGO NOW: should be FIXED RED for 6 s");
+            steps.push(s.call(F_COLOR_LED_EFFECTS, 3, &red));
+            wait(6);
+            breathing[1] = 3;
+            println!(
+                ">>> LOGO NOW: breathing GREEN = index, colour CYCLE = ID, still RED = ignored (10 s)"
+            );
+            steps.push(s.call(F_COLOR_LED_EFFECTS, 3, &breathing));
+            wait(10);
+        }
+        // Restore: reloading the active profile puts its LEDs back; the switch loads the
+        // default DPI level, so set the current one again.
+        let reload = s.call(F_ONBOARD_PROFILES, 3, &[0, 1]);
+        let level_restore = s.call(F_ONBOARD_PROFILES, 0xC, &[level]);
+        println!(">>> LOGO NOW: back to the profile's colour cycle");
+        println!("steps {steps:?}; reload {reload:?}; level {level_restore:?}");
+        reload.unwrap();
+        level_restore.unwrap();
+        assert_eq!(s.call(F_ONBOARD_PROFILES, 0xB, &[]).unwrap()[0], level);
+        for st in steps {
+            st.unwrap();
+        }
+    }
+}
