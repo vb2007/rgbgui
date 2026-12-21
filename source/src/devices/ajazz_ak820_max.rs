@@ -70,20 +70,24 @@ pub struct LedParam {
 /// Highest wire mode we ever send; some yc500 images have no range guard.
 pub const MAX_MODE: u8 = 19;
 
-pub fn encode_ledparam(p: &LedParam) -> Report {
+/// `None` for a field the board does not take, so a restore never sends something else.
+pub fn encode_ledparam(p: &LedParam) -> Option<Report> {
+    if p.mode > MAX_MODE || !(1..=5).contains(&p.speed) || p.brightness > 4 {
+        return None;
+    }
     let mut r = [0u8; REPORT_LEN];
     r[..8].copy_from_slice(&[
         op::SET_LEDPARAM,
-        p.mode.min(MAX_MODE),
-        p.speed.clamp(1, 5),
-        p.brightness.min(4),
+        p.mode,
+        p.speed,
+        p.brightness,
         p.flags,
         p.rgb[0],
         p.rgb[1],
         p.rgb[2],
     ]);
     r[8] = ck(&r[..8]); // LEDPARAM is "Bit8": checksum over 0..=7 at byte 8
-    r
+    Some(r)
 }
 
 pub fn decode_ledparam(reply: &Report) -> Option<LedParam> {
@@ -302,21 +306,35 @@ mod tests {
                 rgb: [0xb4; 3]
             }
         );
-        let r = encode_ledparam(&p);
+        let r = encode_ledparam(&p).unwrap();
         assert_eq!(&r[..10], &[0x07, 1, 2, 4, 2, 0xb4, 0xb4, 0xb4, 0xD3, 0]);
         assert!(r[10..].iter().all(|b| *b == 0));
     }
 
     #[test]
-    fn ledparam_clamps_out_of_range_fields() {
-        let r = encode_ledparam(&LedParam {
-            mode: 200,
-            speed: 0,
-            brightness: 9,
+    fn ledparam_refuses_out_of_range_fields() {
+        let ok = LedParam {
+            mode: 1,
+            speed: 1,
+            brightness: 4,
             flags: 7,
             rgb: [0; 3],
-        });
-        assert_eq!(&r[..4], &[0x07, MAX_MODE, 1, 4]);
+        };
+        assert!(encode_ledparam(&ok).is_some());
+        for bad in [
+            LedParam {
+                mode: MAX_MODE + 1,
+                ..ok
+            },
+            LedParam { speed: 0, ..ok },
+            LedParam { speed: 6, ..ok },
+            LedParam {
+                brightness: 5,
+                ..ok
+            },
+        ] {
+            assert_eq!(encode_ledparam(&bad), None, "{bad:?}");
+        }
     }
 
     #[test]
