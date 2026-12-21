@@ -11,8 +11,8 @@ export component KeyboardEditor inherits VerticalLayout {
     callback fill(color);
     private property <color> brush: #00c8ff;
     private property <length> unit: 44px;
-    private property <float> cols: 16;
-    private property <float> rows: 6.25;
+    in property <float> cols: 16; // layout extent in key units
+    in property <float> rows: 6.25;
     spacing: Theme.gap;
 
     HorizontalLayout {

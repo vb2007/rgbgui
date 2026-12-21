@@ -14,7 +14,7 @@ export struct Binding { button: string, action: int }
 
 // One flat struct for every kind; each kind reads only its own fields:
 // color: color · choice: options, index · slider: value, min, max, step, unit · toggle: on
-// readout: text · per-key: keys · strip: colors, value (LED count), max · button-map: bindings, options
+// readout: text · per-key: keys, max × value (layout width × height in key units) · strip: colors, value (LED count), max · button-map: bindings, options
 export struct Control {
     id: string,
     label: string,
@@ -199,6 +199,8 @@ export global Backend {
                     label: "Key colours",
                     group: "Lighting",
                     kind: ControlKind.per-key,
+                    max: 16,
+                    value: 6.25,
                     keys: [
                         { label: "Esc", led: 0, x: 0, y: 0, w: 1, h: 1, color: #ff2626 },
                         { label: "F1", led: 1, x: 1.25, y: 0, w: 1, h: 1, color: #ff8b26 },

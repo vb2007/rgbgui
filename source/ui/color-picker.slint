@@ -43,6 +43,8 @@ component ColorPanel inherits Rectangle {
             }
 
             sv := TouchArea {
+                accessible-role: slider;
+                accessible-label: "Saturation and brightness";
                 function apply() {
                     s = clamp(self.mouse-x / self.width, 0, 1);
                     v = 1 - clamp(self.mouse-y / self.height, 0, 1);
@@ -76,6 +78,8 @@ component ColorPanel inherits Rectangle {
             }
 
             TouchArea {
+                accessible-role: slider;
+                accessible-label: "Hue";
                 function apply() {
                     h = clamp(self.mouse-x / self.width, 0, 1) * 359.9;
                     emit();

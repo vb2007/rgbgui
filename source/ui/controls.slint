@@ -114,6 +114,8 @@ export component ControlRow inherits VerticalLayout {
     if control.kind == ControlKind.per-key: KeyboardEditor {
         enabled: root.enabled;
         keys: control.keys;
+        cols: control.max;
+        rows: control.value;
         key-edited(led, c) => {
             Backend.set-led-color(device, control.id, led, c);
         }
