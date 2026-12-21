@@ -12,3 +12,7 @@ slint-build = "1.19.0"
 [profile.release]
 codegen-units = 1
 lto = true
+
+[profile.dev]
+# Line tables keep backtraces with file:line but drop variable info: a much smaller target dir.
+debug = "line-tables-only"
