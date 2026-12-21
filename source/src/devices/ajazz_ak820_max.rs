@@ -2623,4 +2623,122 @@ mod tests {
         let after = read_state(&mut link).expect("read-back failed: stop");
         assert_eq!(after.led, baseline, "not back at the baseline");
     }
+
+    /// F10 records for the switch-feel check: only the actuation point differs from the
+    /// defaults (0.1 mm, then 3.7 mm, which equals the 3.7 mm dead zone and doesn't exceed it).
+    fn f10_feel(actuation: u8) -> Report {
+        encode_hall_key(
+            0,
+            60,
+            &HallKey {
+                actuation,
+                ..HALL_DEFAULT
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn feel_frames_match_the_sent_bytes() {
+        let shallow = hex("1a00010000003ca81c0202000000000014000000000000000024");
+        let deep = hex("1a00010024003c841c0202000000000014000000000000000024");
+        assert_eq!(&f10_feel(0)[..], &shallow[..]);
+        assert_eq!(&f10_feel(36)[..], &deep[..]);
+        assert!(
+            f10_feel(36)[4] <= f10_feel(36)[25],
+            "actuation within the dead zone"
+        );
+    }
+
+    /// Live switch-feel check, one step per run, chosen by `RGBGUI_AK820_STEP`:
+    /// `shallow` (F10 at 0.1 mm), `deep` (F10 at 3.7 mm), `restore` (F10 defaults, then
+    /// Comfort). The user presses F10 between steps. Runs only when `RGBGUI_LIVE_WRITE` names it.
+    #[test]
+    #[ignore = "writes to the keyboard"]
+    fn ak820_live_feel_step() {
+        if !crate::devices::live_write_opt_in(
+            "devices::ajazz_ak820_max::tests::ak820_live_feel_step",
+        ) {
+            return;
+        }
+        let step = std::env::var("RGBGUI_AK820_STEP").expect("set RGBGUI_AK820_STEP");
+        let reports = match step.as_str() {
+            "shallow" => vec![f10_feel(0)],
+            "deep" => vec![f10_feel(36)],
+            "restore" => vec![
+                encode_hall_key(0, 60, &HALL_DEFAULT).unwrap(),
+                encode_hall_preset(0).unwrap(),
+            ],
+            other => panic!("unknown step {other}"),
+        };
+        let mut link = live_link();
+        assert_eq!(
+            read_state(&mut link).unwrap().profile,
+            0,
+            "not on layer 0: not writing"
+        );
+        let mut preset = 0xFF;
+        for report in &reports {
+            eprintln!("SET {:02x?}", &report[..26]);
+            link.write(report)
+                .expect("SET failed: stop, the endpoint may have stalled");
+            preset = get(&mut link, op::GET_HALL_PRESET).expect("0x9D failed: stop")[1];
+            eprintln!("    preset {preset}");
+        }
+        if step == "restore" {
+            assert_eq!(preset, 0, "preset not back to comfort");
+        }
+    }
+
+    /// Live look check, one lighting SET per run, chosen by `RGBGUI_AK820_STEP`: `red`, `blue`,
+    /// `rainbow`, `breathing`, `spectrum`, `wave`, `ripple`, `restore` (static yellow).
+    /// Each is read back. Runs only when `RGBGUI_LIVE_WRITE` names it.
+    #[test]
+    #[ignore = "writes to the keyboard"]
+    fn ak820_live_look_step() {
+        if !crate::devices::live_write_opt_in(
+            "devices::ajazz_ak820_max::tests::ak820_live_look_step",
+        ) {
+            return;
+        }
+        let step = std::env::var("RGBGUI_AK820_STEP").expect("set RGBGUI_AK820_STEP");
+        let mut link = live_link();
+        let state = read_state(&mut link).unwrap();
+        let baseline = LedParam {
+            mode: 1,
+            speed: 2,
+            brightness: 4,
+            flags: 2,
+            rgb: [0xb4; 3],
+        };
+        let report = match step.as_str() {
+            "red" => encode_change(&state, &[], "colour", &Value::Color([0xFF, 0, 0])),
+            "blue" => encode_change(&state, &[], "colour", &Value::Color([0, 0, 0xFF])),
+            "rainbow" => encode_change(&state, &[], "colour_mode", &Value::Index(RAINBOW)),
+            "breathing" => encode_change(&state, &[], "effect", &Value::Index(1)),
+            "spectrum" => encode_change(&state, &[], "effect", &Value::Index(2)),
+            "wave" => encode_change(&state, &[], "effect", &Value::Index(3)),
+            "ripple" => encode_change(&state, &[], "effect", &Value::Index(4)),
+            "restore" => Ok(encode_ledparam(&baseline).unwrap()),
+            other => panic!("unknown step {other}"),
+        }
+        .unwrap();
+        eprintln!("SET {:02x?}", &report[..9]);
+        link.write(&report)
+            .expect("SET failed: stop, the endpoint may have stalled");
+        let after = read_state(&mut link).expect("read-back failed: stop").led;
+        eprintln!("read {after:02x?}");
+        assert_eq!(
+            &report[1..8],
+            &[
+                after.mode,
+                after.speed,
+                after.brightness,
+                after.flags,
+                after.rgb[0],
+                after.rgb[1],
+                after.rgb[2]
+            ]
+        );
+    }
 }
