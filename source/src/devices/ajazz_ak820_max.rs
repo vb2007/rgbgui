@@ -2625,7 +2625,7 @@ mod tests {
     }
 
     /// F10 records for the switch-feel check: only the actuation point differs from the
-    /// defaults (0.1 mm, then 3.7 mm, which equals the 3.7 mm dead zone and doesn't exceed it).
+    /// defaults (0.1 mm, then 3.5 mm, a margin below the 3.7 mm dead zone).
     fn f10_feel(actuation: u8) -> Report {
         encode_hall_key(
             0,
@@ -2641,9 +2641,9 @@ mod tests {
     #[test]
     fn feel_frames_match_the_sent_bytes() {
         let shallow = hex("1a00010000003ca81c0202000000000014000000000000000024");
-        let deep = hex("1a00010024003c841c0202000000000014000000000000000024");
+        let deep = hex("1a00010022003c861c0202000000000014000000000000000024");
         assert_eq!(&f10_feel(0)[..], &shallow[..]);
-        assert_eq!(&f10_feel(36)[..], &deep[..]);
+        assert_eq!(&f10_feel(34)[..], &deep[..]);
         assert!(
             f10_feel(36)[4] <= f10_feel(36)[25],
             "actuation within the dead zone"
@@ -2651,7 +2651,7 @@ mod tests {
     }
 
     /// Live switch-feel check, one step per run, chosen by `RGBGUI_AK820_STEP`:
-    /// `shallow` (F10 at 0.1 mm), `deep` (F10 at 3.7 mm), `restore` (F10 defaults, then
+    /// `shallow` (F10 at 0.1 mm), `deep` (F10 at 3.5 mm), `restore` (F10 defaults, then
     /// Comfort). The user presses F10 between steps. Runs only when `RGBGUI_LIVE_WRITE` names it.
     #[test]
     #[ignore = "writes to the keyboard"]
@@ -2664,7 +2664,7 @@ mod tests {
         let step = std::env::var("RGBGUI_AK820_STEP").expect("set RGBGUI_AK820_STEP");
         let reports = match step.as_str() {
             "shallow" => vec![f10_feel(0)],
-            "deep" => vec![f10_feel(36)],
+            "deep" => vec![f10_feel(34)],
             "restore" => vec![
                 encode_hall_key(0, 60, &HALL_DEFAULT).unwrap(),
                 encode_hall_preset(0).unwrap(),
