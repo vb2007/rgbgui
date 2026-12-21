@@ -15,7 +15,7 @@ export component StripEditor inherits VerticalLayout {
     in property <string> label; // the control's label, for accessible names
     callback count-edited(int);
     callback led-edited(int, color);
-    callback fill(color);
+    callback fill(color, int); // (colour, number of LEDs from the start)
     callback led-text(int, string); // (led index, "#rrggbb")
     private property <color> brush: #ff0000;
     private property <length> dot: 22px;
@@ -120,7 +120,7 @@ export component StripEditor inherits VerticalLayout {
             accessible-label: "Fill all " + root.label + " LEDs";
             enabled: root.enabled;
             clicked => {
-                root.fill(root.brush);
+                root.fill(root.brush, min(root.count, root.committed));
             }
         }
 
@@ -172,7 +172,7 @@ export component StripEditor inherits VerticalLayout {
                 root.paint(i);
             }
             accessible-action-set-value(v) => {
-                if root.enabled {
+                if root.enabled && i < min(root.count, root.committed) {
                     root.led-text(i, v);
                 }
             }

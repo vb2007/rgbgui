@@ -261,7 +261,7 @@ export component ControlRow inherits VerticalLayout {
             Backend.set-text(device, control.id, led, t);
         }
         fill(c) => {
-            Backend.fill-leds(device, control.id, c);
+            Backend.fill-leds(device, control.id, c, -1);
         }
     }
     if control.kind == ControlKind.strip: StripEditor {
@@ -280,8 +280,8 @@ export component ControlRow inherits VerticalLayout {
         led-text(i, t) => {
             Backend.set-text(device, control.id, i, t);
         }
-        fill(c) => {
-            Backend.fill-leds(device, control.id, c);
+        fill(c, n) => {
+            Backend.fill-leds(device, control.id, c, n);
         }
     }
     if control.kind == ControlKind.button-map: ButtonMapEditor {

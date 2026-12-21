@@ -121,8 +121,9 @@ pub fn connect(ui: &AppWindow) -> Connection {
         }
     };
     let (s, f) = (send.clone(), found.clone());
-    backend.on_fill_leds(move |d, c, v| {
-        for led in f(&d, &c).map(|c| leds(&c)).unwrap_or_default() {
+    backend.on_fill_leds(move |d, c, v, limit| {
+        let leds = f(&d, &c).map(|c| fill(&c, limit)).unwrap_or_default();
+        for led in leds {
             s(d.clone(), c.clone(), Value::LedColor(led, rgb(v)));
         }
     });
@@ -167,6 +168,13 @@ fn find(devices: &ModelRc<Device>, device: &str, control: &str) -> Option<Contro
 }
 
 /// The LED indices of a per-key or strip control.
+/// The LEDs Fill writes: all of them, or for a strip only those below `limit`, the LED count
+/// it just sent (the device may not have confirmed it yet, and refuses LEDs past it).
+fn fill(c: &Control, limit: i32) -> Vec<usize> {
+    let limit = usize::try_from(limit).unwrap_or(usize::MAX); // -1: no limit
+    leds(c).into_iter().filter(|&led| led < limit).collect()
+}
+
 fn leds(c: &Control) -> Vec<usize> {
     match c.kind {
         ControlKind::PerKey | ControlKind::PerKeyValue => {
@@ -863,5 +871,25 @@ mod tests {
         assert!(worst >= 4.5, "worst label contrast {worst}");
         // the review's example: black gave 3.81:1 here
         assert_eq!(ink([0x9a, 0x00, 0xfe]), Color::from_rgb_u8(255, 255, 255));
+    }
+
+    #[test]
+    fn fill_stops_at_the_count_just_sent() {
+        let strip = control(model::Control::new(
+            "s",
+            "S",
+            Kind::Strip {
+                led_count: 30,
+                max_leds: 120,
+                colors: vec![None; 30],
+            },
+        ));
+        assert_eq!(fill(&strip, 10), (0..10).collect::<Vec<_>>());
+        assert_eq!(
+            fill(&strip, 40).len(),
+            30,
+            "never past the device's count either"
+        );
+        assert_eq!(fill(&strip, -1).len(), 30);
     }
 }
