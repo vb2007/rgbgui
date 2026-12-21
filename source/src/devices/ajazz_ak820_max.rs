@@ -82,8 +82,9 @@ pub const MAX_MODE: u8 = 19;
 
 /// `None` for a field the board does not take, so a restore never sends something else.
 pub fn encode_ledparam(p: &LedParam) -> Option<Report> {
-    // shortcut: speed 1..=4 is valid on every reported scale; widen once a read-back settles it
-    if p.mode > MAX_MODE || !(1..=4).contains(&p.speed) || p.brightness > 4 {
+    // speed up to 5 covers every scale reported for this family, so the board's own value
+    // passes through; the speed control itself only sends 1..=4
+    if p.mode > MAX_MODE || p.speed > 5 || p.brightness > 4 {
         return None;
     }
     let mut r = [0u8; REPORT_LEN];
@@ -264,9 +265,11 @@ const fn k(label: &'static str, x: f32, y: f32, w: f32, led_index: u8) -> KeyCap
     }
 }
 
-/// 75% ANSI, 81 keys; slots read from this board's keymap. The knob (press = slot 53, turns =
-/// slots 90/91) has no LED and is not listed.
-/// shortcut: F-row gaps and the knob/screen area are a generic 75% guess, not measured.
+/// 75% ANSI, 81 keys; slots read from this board's keymap, LED index = slot (seen by the user).
+/// Positions follow the vendor app's drawing of this board (its key rectangles at 35 px per key):
+/// a 0.25 gap under the F row, the nav column at 15.375 and the arrow cluster 0.125 right and
+/// 0.25 down. The knob (press = slot 53, turns = slots 90/91, top right) has no LED and is not
+/// listed.
 pub const KEYS: &[KeyCap] = &[
     k("Esc", 0.0, 0.0, 1.0, 0),
     k("F1", 1.25, 0.0, 1.0, 6),
@@ -281,74 +284,74 @@ pub const KEYS: &[KeyCap] = &[
     k("F10", 10.75, 0.0, 1.0, 60),
     k("F11", 11.75, 0.0, 1.0, 66),
     k("F12", 12.75, 0.0, 1.0, 72),
-    k("`", 0.0, 1.0, 1.0, 1),
-    k("1", 1.0, 1.0, 1.0, 7),
-    k("2", 2.0, 1.0, 1.0, 13),
-    k("3", 3.0, 1.0, 1.0, 19),
-    k("4", 4.0, 1.0, 1.0, 25),
-    k("5", 5.0, 1.0, 1.0, 31),
-    k("6", 6.0, 1.0, 1.0, 37),
-    k("7", 7.0, 1.0, 1.0, 43),
-    k("8", 8.0, 1.0, 1.0, 49),
-    k("9", 9.0, 1.0, 1.0, 55),
-    k("0", 10.0, 1.0, 1.0, 61),
-    k("-", 11.0, 1.0, 1.0, 67),
-    k("=", 12.0, 1.0, 1.0, 73),
-    k("Backspace", 13.0, 1.0, 2.0, 79),
-    k("Del", 15.0, 1.0, 1.0, 85),
-    k("Tab", 0.0, 2.0, 1.5, 2),
-    k("Q", 1.5, 2.0, 1.0, 8),
-    k("W", 2.5, 2.0, 1.0, 14),
-    k("E", 3.5, 2.0, 1.0, 20),
-    k("R", 4.5, 2.0, 1.0, 26),
-    k("T", 5.5, 2.0, 1.0, 32),
-    k("Y", 6.5, 2.0, 1.0, 38),
-    k("U", 7.5, 2.0, 1.0, 44),
-    k("I", 8.5, 2.0, 1.0, 50),
-    k("O", 9.5, 2.0, 1.0, 56),
-    k("P", 10.5, 2.0, 1.0, 62),
-    k("[", 11.5, 2.0, 1.0, 68),
-    k("]", 12.5, 2.0, 1.0, 74),
-    k("\\", 13.5, 2.0, 1.5, 80),
-    k("PgUp", 15.0, 2.0, 1.0, 86),
-    k("Caps", 0.0, 3.0, 1.75, 3),
-    k("A", 1.75, 3.0, 1.0, 9),
-    k("S", 2.75, 3.0, 1.0, 15),
-    k("D", 3.75, 3.0, 1.0, 21),
-    k("F", 4.75, 3.0, 1.0, 27),
-    k("G", 5.75, 3.0, 1.0, 33),
-    k("H", 6.75, 3.0, 1.0, 39),
-    k("J", 7.75, 3.0, 1.0, 45),
-    k("K", 8.75, 3.0, 1.0, 51),
-    k("L", 9.75, 3.0, 1.0, 57),
-    k(";", 10.75, 3.0, 1.0, 63),
-    k("'", 11.75, 3.0, 1.0, 69),
-    k("Enter", 12.75, 3.0, 2.25, 81),
-    k("PgDn", 15.0, 3.0, 1.0, 87),
-    k("Shift", 0.0, 4.0, 2.25, 4),
-    k("Z", 2.25, 4.0, 1.0, 16),
-    k("X", 3.25, 4.0, 1.0, 22),
-    k("C", 4.25, 4.0, 1.0, 28),
-    k("V", 5.25, 4.0, 1.0, 34),
-    k("B", 6.25, 4.0, 1.0, 40),
-    k("N", 7.25, 4.0, 1.0, 46),
-    k("M", 8.25, 4.0, 1.0, 52),
-    k(",", 9.25, 4.0, 1.0, 58),
-    k(".", 10.25, 4.0, 1.0, 64),
-    k("/", 11.25, 4.0, 1.0, 70),
-    k("Shift", 12.25, 4.0, 1.75, 76),
-    k("Up", 14.0, 4.0, 1.0, 82),
-    k("End", 15.0, 4.0, 1.0, 88),
-    k("Ctrl", 0.0, 5.0, 1.25, 5),
-    k("Win", 1.25, 5.0, 1.25, 17),
-    k("Alt", 2.5, 5.0, 1.25, 23),
-    k("Space", 3.75, 5.0, 6.25, 41),
-    k("Alt", 10.0, 5.0, 1.0, 59),
-    k("Fn", 11.0, 5.0, 1.0, 65),
-    k("Ctrl", 12.0, 5.0, 1.0, 71),
-    k("Left", 13.0, 5.0, 1.0, 77),
-    k("Down", 14.0, 5.0, 1.0, 83),
-    k("Right", 15.0, 5.0, 1.0, 89),
+    k("`", 0.0, 1.25, 1.0, 1),
+    k("1", 1.0, 1.25, 1.0, 7),
+    k("2", 2.0, 1.25, 1.0, 13),
+    k("3", 3.0, 1.25, 1.0, 19),
+    k("4", 4.0, 1.25, 1.0, 25),
+    k("5", 5.0, 1.25, 1.0, 31),
+    k("6", 6.0, 1.25, 1.0, 37),
+    k("7", 7.0, 1.25, 1.0, 43),
+    k("8", 8.0, 1.25, 1.0, 49),
+    k("9", 9.0, 1.25, 1.0, 55),
+    k("0", 10.0, 1.25, 1.0, 61),
+    k("-", 11.0, 1.25, 1.0, 67),
+    k("=", 12.0, 1.25, 1.0, 73),
+    k("Backspace", 13.0, 1.25, 2.0, 79),
+    k("Del", 15.375, 1.25, 1.0, 85),
+    k("Tab", 0.0, 2.25, 1.5, 2),
+    k("Q", 1.5, 2.25, 1.0, 8),
+    k("W", 2.5, 2.25, 1.0, 14),
+    k("E", 3.5, 2.25, 1.0, 20),
+    k("R", 4.5, 2.25, 1.0, 26),
+    k("T", 5.5, 2.25, 1.0, 32),
+    k("Y", 6.5, 2.25, 1.0, 38),
+    k("U", 7.5, 2.25, 1.0, 44),
+    k("I", 8.5, 2.25, 1.0, 50),
+    k("O", 9.5, 2.25, 1.0, 56),
+    k("P", 10.5, 2.25, 1.0, 62),
+    k("[", 11.5, 2.25, 1.0, 68),
+    k("]", 12.5, 2.25, 1.0, 74),
+    k("\\", 13.5, 2.25, 1.5, 80),
+    k("PgUp", 15.375, 2.25, 1.0, 86),
+    k("Caps", 0.0, 3.25, 1.75, 3),
+    k("A", 1.75, 3.25, 1.0, 9),
+    k("S", 2.75, 3.25, 1.0, 15),
+    k("D", 3.75, 3.25, 1.0, 21),
+    k("F", 4.75, 3.25, 1.0, 27),
+    k("G", 5.75, 3.25, 1.0, 33),
+    k("H", 6.75, 3.25, 1.0, 39),
+    k("J", 7.75, 3.25, 1.0, 45),
+    k("K", 8.75, 3.25, 1.0, 51),
+    k("L", 9.75, 3.25, 1.0, 57),
+    k(";", 10.75, 3.25, 1.0, 63),
+    k("'", 11.75, 3.25, 1.0, 69),
+    k("Enter", 12.75, 3.25, 2.25, 81),
+    k("PgDn", 15.375, 3.25, 1.0, 87),
+    k("Shift", 0.0, 4.25, 2.25, 4),
+    k("Z", 2.25, 4.25, 1.0, 16),
+    k("X", 3.25, 4.25, 1.0, 22),
+    k("C", 4.25, 4.25, 1.0, 28),
+    k("V", 5.25, 4.25, 1.0, 34),
+    k("B", 6.25, 4.25, 1.0, 40),
+    k("N", 7.25, 4.25, 1.0, 46),
+    k("M", 8.25, 4.25, 1.0, 52),
+    k(",", 9.25, 4.25, 1.0, 58),
+    k(".", 10.25, 4.25, 1.0, 64),
+    k("/", 11.25, 4.25, 1.0, 70),
+    k("Shift", 12.25, 4.25, 1.75, 76),
+    k("Up", 14.125, 4.5, 1.0, 82),
+    k("End", 15.375, 4.25, 1.0, 88),
+    k("Ctrl", 0.0, 5.25, 1.25, 5),
+    k("Win", 1.25, 5.25, 1.25, 17),
+    k("Alt", 2.5, 5.25, 1.25, 23),
+    k("Space", 3.75, 5.25, 6.25, 41),
+    k("Alt", 10.0, 5.25, 1.0, 59),
+    k("Fn", 11.0, 5.25, 1.0, 65),
+    k("Ctrl", 12.0, 5.25, 1.0, 71),
+    k("Left", 13.125, 5.5, 1.0, 77),
+    k("Down", 14.125, 5.5, 1.0, 83),
+    k("Right", 15.125, 5.5, 1.0, 89),
 ];
 
 // ---- Driver ----------------------------------------------------------------------------
@@ -676,15 +679,20 @@ fn colour_index(led: &LedParam) -> Option<usize> {
     }
 }
 
-/// Speed shown 0 (slow) ..= 4 (fast). The vendor app writes wire = 4 − speed on this board.
-/// shortcut: provisional until a write plus a 0x87 read-back settles the wire range.
+/// Speed shown 0 (slow) ..= 3 (fast) for wire 4 ..= 1 (the vendor app writes wire = 4 − speed).
+/// shortcut: wire 0 and 5 show as unknown and are never sent until a read-back settles the
+/// range; the board's own value still passes through unchanged.
 fn speed_from_wire(wire: u8) -> f32 {
-    if wire <= 4 {
+    if (1..=4).contains(&wire) {
         f32::from(4 - wire)
     } else {
         f32::NAN
     }
 }
+
+/// Effects without a speed, and without a colour choice.
+const NO_SPEED: &[u8] = &[1, 13];
+const NO_COLOUR: &[u8] = &[3, 13, 21];
 
 fn keys() -> Vec<Key> {
     KEYS.iter()
@@ -735,6 +743,8 @@ pub struct Host {
     pub upload_ready: bool,
     /// Hall settings written per slot this session (write-only on firmware 1.13).
     pub hall: Vec<Option<HallKey>>,
+    /// The last state read for each effect, by mode number (the board keeps one per effect).
+    pub modes: Vec<Option<LedParam>>,
 }
 
 impl Default for Host {
@@ -744,6 +754,7 @@ impl Default for Host {
             unsaved: false,
             upload_ready: true,
             hall: vec![None; 128],
+            modes: vec![None; 32],
         }
     }
 }
@@ -809,14 +820,25 @@ pub fn controls_for(revision: &str, state: &State, host: &Host) -> Vec<Control> 
             slider(f32::from(led.brightness), 4.0),
         )
         .group("Lighting"),
-        Control::new("speed", "Speed", slider(speed_from_wire(led.speed), 4.0)).group("Lighting"),
-        Control::new(
-            "colour_mode",
-            "Colour",
-            choice(COLOUR_MODES.iter().copied(), colour_index(led)),
-        )
+        Control {
+            enabled: !NO_SPEED.contains(&led.mode),
+            ..Control::new("speed", "Speed", slider(speed_from_wire(led.speed), 3.0))
+        }
         .group("Lighting"),
-        Control::new("colour", "Custom colour", Kind::Color(Some(led.rgb))).group("Lighting"),
+        Control {
+            enabled: !NO_COLOUR.contains(&led.mode),
+            ..Control::new(
+                "colour_mode",
+                "Colour",
+                choice(COLOUR_MODES.iter().copied(), colour_index(led)),
+            )
+        }
+        .group("Lighting"),
+        Control {
+            enabled: !NO_COLOUR.contains(&led.mode),
+            ..Control::new("colour", "Custom colour", Kind::Color(Some(led.rgb)))
+        }
+        .group("Lighting"),
         Control::new(
             "keys",
             "Key colours",
@@ -904,9 +926,14 @@ pub fn controls_for(revision: &str, state: &State, host: &Host) -> Vec<Control> 
     ]
 }
 
-/// One SET for a control change, from the last state read. `None` for a change this driver
-/// does not write.
-pub fn encode_change(state: &State, control: &str, value: &Value) -> io::Result<Report> {
+/// One SET for a control change, from the last state read. `modes` holds the last state read
+/// for each effect (the board keeps one per effect), indexed by mode number.
+pub fn encode_change(
+    state: &State,
+    modes: &[Option<LedParam>],
+    control: &str,
+    value: &Value,
+) -> io::Result<Report> {
     let bad = || {
         io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -917,13 +944,44 @@ pub fn encode_change(state: &State, control: &str, value: &Value) -> io::Result<
     let mut options = state.options;
     match (control, value) {
         ("effect", Value::Index(i)) => {
-            led.mode = EFFECTS.get(*i).ok_or_else(bad)?.0;
-            match led.mode {
+            let mode = EFFECTS.get(*i).ok_or_else(bad)?.0;
+            led = match modes.get(usize::from(mode)).copied().flatten() {
+                // the target effect's own settings, as last read
+                Some(own) => own,
+                // never read: keep brightness and speed, carry the colour only from an effect
+                // that has one, and start with no direction option
+                None => LedParam {
+                    mode,
+                    speed: if (1..=4).contains(&led.speed) {
+                        led.speed
+                    } else {
+                        2
+                    },
+                    brightness: led.brightness,
+                    flags: colour_index(&led).unwrap_or(RAINBOW) as u8,
+                    rgb: if led.mode == 13 {
+                        [0xFA, 0xFF, 0xFA]
+                    } else {
+                        led.rgb
+                    },
+                },
+            };
+            led.mode = mode;
+            match mode {
                 // the vendor app: picture 1, a fixed cyan the firmware ignores
                 13 => (led.flags, led.rgb) = (0x00, [0x00, 0xC8, 0xC8]),
                 3 => led.flags = (led.flags & 0xF0) | 7,
                 _ => {}
             }
+        }
+        ("speed" | "colour" | "colour_mode", _)
+            if NO_SPEED.contains(&led.mode) && control == "speed"
+                || NO_COLOUR.contains(&led.mode) && control != "speed" =>
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{control} does not apply to effect {}", led.mode),
+            ));
         }
         ("brightness", Value::Number(v)) if (0.0..=4.0).contains(v) => led.brightness = *v as u8,
         // shortcut: wire 0 (speed 4) stays unsent until the speed range is settled on this board
@@ -1017,6 +1075,7 @@ pub fn probe() -> io::Result<Vec<Box<dyn Device>>> {
                 state: None,
                 host: Host::default(),
                 last_upload: None,
+                picture_read: false,
             }) as Box<dyn Device>
         })
         .collect())
@@ -1030,6 +1089,8 @@ struct Ak820Max {
     state: Option<State>,
     host: Host,
     last_upload: Option<Instant>,
+    /// The picture was read back (or tried) on this link.
+    picture_read: bool,
 }
 
 impl Ak820Max {
@@ -1039,6 +1100,7 @@ impl Ak820Max {
             let revision = identify(&mut link)?;
             self.name = "AJAZZ AK820 MAX".into();
             self.link = Some((link, revision));
+            self.picture_read = false;
         }
         Ok(self.link.as_mut().expect("just opened"))
     }
@@ -1059,6 +1121,23 @@ impl Device for Ak820Max {
         let (link, revision) = self.link()?;
         let revision = revision.clone();
         let state = read_state(link).inspect_err(|_| self.link = None)?;
+        if let Some(m) = self.host.modes.get_mut(usize::from(state.led.mode)) {
+            *m = Some(state.led);
+        }
+        // in picture mode 0x8C reads the stored picture back (seen on this board); once per link
+        if state.led.mode == 13 && !self.picture_read {
+            self.picture_read = true;
+            let (link, _) = self.link()?;
+            let pages: io::Result<Vec<Report>> = (0..6)
+                .map(|p| read_page(link, op::GET_USERPIC, 0, p))
+                .collect();
+            if let Ok(pages) = pages {
+                let bytes: Vec<u8> = pages.iter().flatten().copied().collect();
+                for (slot, rgb) in bytes.chunks(3).take(128).enumerate() {
+                    self.host.picture[slot] = Some([rgb[0], rgb[1], rgb[2]]);
+                }
+            }
+        }
         self.host.upload_ready = self
             .last_upload
             .is_none_or(|t| t.elapsed() >= UPLOAD_INTERVAL);
@@ -1096,7 +1175,7 @@ impl Device for Ak820Max {
                 }
                 let pages = encode_userpic(&picture_colors(&self.host.picture));
                 let select = (state.led.mode != 13)
-                    .then(|| encode_change(&state, "effect", &Value::Index(12)))
+                    .then(|| encode_change(&state, &self.host.modes, "effect", &Value::Index(12)))
                     .transpose()?;
                 let (link, _) = self.link()?;
                 if let Some(select) = select {
@@ -1131,7 +1210,7 @@ impl Device for Ak820Max {
                 Ok(())
             }
             _ => {
-                let report = encode_change(&state, control, value)?;
+                let report = encode_change(&state, &self.host.modes, control, value)?;
                 let (link, _) = self.link()?;
                 link.write(&report).inspect_err(|_| self.link = None)
             }
@@ -1216,8 +1295,7 @@ mod tests {
                 mode: MAX_MODE + 1,
                 ..ok
             },
-            LedParam { speed: 0, ..ok },
-            LedParam { speed: 5, ..ok },
+            LedParam { speed: 6, ..ok },
             LedParam {
                 brightness: 5,
                 ..ok
@@ -1404,7 +1482,7 @@ mod tests {
             kind("colour_mode"),
             Kind::Choice { index: Some(5), .. }
         )); // low nibble only
-        assert!(matches!(kind("speed"), Kind::Slider { value, .. } if value == 4.0)); // wire 0
+        assert!(matches!(kind("speed"), Kind::Slider { value, .. } if value.is_nan())); // wire 0 unsettled
         assert!(matches!(kind("brightness"), Kind::Slider { value, .. } if value == 3.0));
         assert_eq!(kind("colour"), Kind::Color(Some([1, 2, 3])));
         assert_eq!(kind("sleep_bt"), Kind::Readout("Never".into()));
@@ -1427,7 +1505,7 @@ mod tests {
         assert_eq!((keys.len(), colors.len()), (81, 128));
         assert!(
             colors.iter().all(Option::is_none),
-            "the board can't report the picture"
+            "the picture starts unknown"
         );
     }
 
@@ -1461,16 +1539,37 @@ mod tests {
     #[test]
     fn changes_encode_to_exact_bytes() {
         let state = captured_state();
-        let enc = |c, v| encode_change(&state, c, &v);
+        let enc = |c, v| encode_change(&state, &[], c, &v);
         // brightness 3, everything else as read: 07 01 02 03 02 b4 b4 b4, Bit8 checksum
         assert_eq!(
             &enc("brightness", Value::Number(3.0)).unwrap()[..10],
             &[7, 1, 2, 3, 2, 0xb4, 0xb4, 0xb4, 0xD4, 0]
         );
-        assert_eq!(&enc("speed", Value::Number(3.0)).unwrap()[..3], &[7, 1, 1]);
         assert!(
-            enc("speed", Value::Number(4.0)).is_err(),
-            "wire 0 unsent until settled"
+            enc("speed", Value::Number(3.0)).is_err(),
+            "static has no speed"
+        );
+        let breathing = State {
+            led: LedParam {
+                mode: 2,
+                ..state.led
+            },
+            ..state.clone()
+        };
+        let speed = |v| encode_change(&breathing, &[], "speed", &Value::Number(v));
+        assert_eq!(&speed(3.0).unwrap()[..3], &[7, 2, 1]);
+        assert!(speed(4.0).is_err(), "wire 0 unsent until settled");
+        // the board's own unsettled speed passes through other changes unchanged
+        let fast = State {
+            led: LedParam {
+                speed: 0,
+                ..state.led
+            },
+            ..state.clone()
+        };
+        assert_eq!(
+            &encode_change(&fast, &[], "brightness", &Value::Number(3.0)).unwrap()[..4],
+            &[7, 1, 0, 3]
         );
         assert_eq!(
             &enc("colour", Value::Color([0xFF; 3])).unwrap()[..8],
@@ -1498,7 +1597,7 @@ mod tests {
             options: [OPT_KEYBOARD_LOCK, 0, 0],
             ..state.clone()
         };
-        assert!(encode_change(&locked, "win_lock", &Value::Bool(true)).is_err());
+        assert!(encode_change(&locked, &[], "win_lock", &Value::Bool(true)).is_err());
         assert!(
             enc("debounce", Value::Number(2.0)).is_err(),
             "not a writable control yet"
@@ -1506,10 +1605,64 @@ mod tests {
     }
 
     #[test]
+    fn leaving_picture_mode_does_not_carry_its_flags() {
+        let state = captured_state();
+        let picture = State {
+            led: LedParam {
+                mode: 13,
+                speed: 2,
+                brightness: 4,
+                flags: 0x00,
+                rgb: [0, 0xC8, 0xC8],
+            },
+            ..state.clone()
+        };
+        // Static never read: rainbow, not flags 0 (red), and no picture cyan
+        let r = encode_change(&picture, &[], "effect", &Value::Index(0)).unwrap();
+        assert_eq!(&r[..8], &[7, 1, 2, 4, RAINBOW as u8, 0xFA, 0xFF, 0xFA]);
+        // Static read before: its own settings come back exactly
+        let mut modes = vec![None; 32];
+        modes[1] = Some(state.led);
+        let r = encode_change(&picture, &modes, "effect", &Value::Index(0)).unwrap();
+        assert_eq!(&r[..9], &[7, 1, 2, 4, 2, 0xb4, 0xb4, 0xb4, 0xD3]);
+        // a wave's direction option doesn't leak into a fresh effect
+        let wave = State {
+            led: LedParam {
+                mode: 4,
+                flags: 0x35,
+                ..state.led
+            },
+            ..state.clone()
+        };
+        let r = encode_change(&wave, &[], "effect", &Value::Index(1)).unwrap();
+        assert_eq!(r[4], 0x05);
+        for c in ["colour", "colour_mode"] {
+            let v = if c == "colour" {
+                Value::Color([1, 2, 3])
+            } else {
+                Value::Index(1)
+            };
+            assert!(
+                encode_change(&picture, &[], c, &v).is_err(),
+                "{c} in picture mode"
+            );
+        }
+        let c = controls_for("1.13", &picture, &Host::default());
+        let enabled = |id: &str| c.iter().find(|c| c.id == id).unwrap().enabled;
+        assert!(
+            !enabled("speed")
+                && !enabled("colour")
+                && !enabled("colour_mode")
+                && enabled("brightness")
+        );
+    }
+
+    #[test]
     fn writes_get_two_seconds_of_silence() {
         let mut l = link(&[PASS[0], PASS[0], PASS[0]]);
         l.query(&packet(op::GET_LEDPARAM, &[])).unwrap();
-        let report = encode_change(&captured_state(), "brightness", &Value::Number(3.0)).unwrap();
+        let report =
+            encode_change(&captured_state(), &[], "brightness", &Value::Number(3.0)).unwrap();
         l.write(&report).unwrap();
         l.query(&packet(op::GET_LEDPARAM, &[])).unwrap();
         l.write(&report).unwrap();
@@ -1937,14 +2090,14 @@ mod tests {
         let steps: &[(&str, Value, LedParam, u8)] = &[
             ("brightness", Value::Number(3.0), led(1, 2, 3, 2, b4), 0),
             ("brightness", Value::Number(4.0), led(1, 2, 4, 2, b4), 0),
-            ("speed", Value::Number(3.0), led(1, 1, 4, 2, b4), 0),
-            ("speed", Value::Number(2.0), led(1, 2, 4, 2, b4), 0),
             ("colour_mode", Value::Index(3), led(1, 2, 4, 3, b4), 0),
             ("colour", Value::Color(blue), led(1, 2, 4, 7, blue), 0),
             ("colour", Value::Color(b4), led(1, 2, 4, 7, b4), 0),
             ("colour_mode", Value::Index(2), led(1, 2, 4, 2, b4), 0),
             // breathing keeps its own store; the Fn session read it as 02 04 08 b4b4b4
             ("effect", Value::Index(1), led(2, 2, 4, 2, b4), 0),
+            ("speed", Value::Number(3.0), led(2, 1, 4, 2, b4), 0),
+            ("speed", Value::Number(2.0), led(2, 2, 4, 2, b4), 0),
             ("colour_mode", Value::Index(RAINBOW), led(2, 2, 4, 8, b4), 0),
             ("effect", Value::Index(0), led(1, 2, 4, 8, b4), 0),
             ("colour_mode", Value::Index(2), led(1, 2, 4, 2, b4), 0),
@@ -1966,7 +2119,7 @@ mod tests {
         let mut state = baseline.clone();
         let mut mismatch = None;
         for (control, value, want_led, want_opt) in steps {
-            let report = encode_change(&state, control, value).unwrap();
+            let report = encode_change(&state, &[], control, value).unwrap();
             eprintln!("SET {control} {value:?}: {:02x?}", &report[..9]);
             link.write(&report)
                 .expect("SET failed: stop, the endpoint may have stalled");
@@ -2212,7 +2365,7 @@ mod tests {
             (baseline, 0),
             "not at the expected baseline"
         );
-        let select = encode_change(&start, "effect", &Value::Index(12)).unwrap();
+        let select = encode_change(&start, &[], "effect", &Value::Index(12)).unwrap();
         eprintln!("SET {:02x?}", &select[..9]);
         link.write(&select)
             .expect("SET failed: stop, the endpoint may have stalled");
