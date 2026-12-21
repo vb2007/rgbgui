@@ -219,14 +219,14 @@ pub enum Binding {
     /// `0x90` special function, see [`SPECIALS`].
     Special(u8),
     Disabled,
-    /// Runs the macro at `address` in flash `sector`. libratbag reads `00 <sector> 00
-    /// <address>`, Solaar a 4-bit behaviour (0 = run), a 12-bit sector and a 16-bit address;
-    /// both agree for the small values used here.
+    /// Runs the macro at `address` (big-endian) in writable flash `sector`:
+    /// `00 <sector> <address>`. The first byte is the memory type, 0 = writable (hidpp's
+    /// ProfileFormat); a macro in ROM (1) is kept as `Raw`.
     Macro {
-        sector: u16,
+        sector: u8,
         address: u16,
     },
-    /// Anything unknown (such as Solaar's "stop macro", behaviour 1): kept byte for byte.
+    /// Anything unknown (a ROM macro, Solaar's "stop macro"): kept byte for byte.
     Raw([u8; 4]),
 }
 
@@ -241,8 +241,8 @@ impl Binding {
             },
             [0x80, 0x03, h, l] => Binding::Consumer(u16::from_be_bytes([h, l])),
             [0x90, code, ..] => Binding::Special(code),
-            [b0 @ 0x00..=0x0F, s, ah, al] => Binding::Macro {
-                sector: u16::from_be_bytes([b0, s]),
+            [0x00, sector, ah, al] => Binding::Macro {
+                sector,
                 address: u16::from_be_bytes([ah, al]),
             },
             [0xFF, ..] => Binding::Disabled,
@@ -264,9 +264,8 @@ impl Binding {
             Binding::Special(code) => [0x90, code, 0x00, 0x00],
             Binding::Disabled => [0xFF; 4],
             Binding::Macro { sector, address } => {
-                let [sh, sl] = (sector & 0x0FFF).to_be_bytes();
                 let [ah, al] = address.to_be_bytes();
-                [sh, sl, ah, al]
+                [0x00, sector, ah, al]
             }
             Binding::Raw(raw) => raw,
         }
@@ -394,13 +393,17 @@ impl Profile {
     }
 }
 
-/// One step of an onboard macro (0x8100 macro format 1). Sizes and layouts follow
-/// libratbag where it reads them (delay, key, jump, noop, end); the other opcodes follow
-/// the opcode-range convention and are unverified on the mouse (#24).
+/// One step of an onboard macro (0x8100 macro format 1). An op's length follows its
+/// opcode range (0x00-1F: 1, 0x20-3F: 2, 0x40-5F: 3, 0x60-7F: 5 bytes), multi-byte values
+/// are big-endian, and a jump carries a full address, as cvuchener/hidpp's MacroFormat
+/// reads and writes them. None of it is verified on the mouse yet (#24).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MacroOp {
     /// Waits one macro step.
     Noop,
+    /// 0x01 wait for release, 0x02 repeat until release, 0x03 repeat forever: loop and
+    /// play-mode markers. Decoded so a macro reads, but not offered for editing.
+    Flow(u8),
     /// 0x20 vertical / 0x21 horizontal wheel.
     Wheel { horizontal: bool, delta: i8 },
     /// 0x40, milliseconds, big-endian.
@@ -411,8 +414,8 @@ pub enum MacroOp {
     Key { down: bool, modifiers: u8, key: u8 },
     /// 0x45 down / 0x46 up, consumer (page 0x0C) usage, big-endian.
     Consumer { down: bool, usage: u16 },
-    /// 0x60: continue at `offset` in `sector` (3 bytes, as libratbag reads it).
-    Jump { sector: u8, offset: u8 },
+    /// 0x60 `<memory type 0> <sector> <offset BE>`: continue in another writable sector.
+    Jump { sector: u8, offset: u16 },
     /// 0x61, pointer move, big-endian i16s (unverified).
     Move { dx: i16, dy: i16 },
     /// 0xFF
@@ -427,6 +430,7 @@ impl MacroOp {
         let op = *b.first()?;
         Some(match op {
             0x00 => (MacroOp::Noop, 1),
+            0x01..=0x03 => (MacroOp::Flow(op), 1),
             0x20 | 0x21 => (
                 MacroOp::Wheel {
                     horizontal: op == 0x21,
@@ -457,12 +461,13 @@ impl MacroOp {
                 },
                 3,
             ),
-            0x60 => (
+            // Jumps within writable memory (type 0) only; a ROM jump doesn't decode.
+            0x60 if *b.get(1)? == 0 => (
                 MacroOp::Jump {
-                    offset: *b.get(1)?,
                     sector: *b.get(2)?,
+                    offset: be(3)?,
                 },
-                3,
+                5,
             ),
             0x61 => (
                 MacroOp::Move {
@@ -479,6 +484,7 @@ impl MacroOp {
     pub fn encode(&self, out: &mut Vec<u8>) {
         match *self {
             MacroOp::Noop => out.push(0x00),
+            MacroOp::Flow(op) => out.push(op),
             MacroOp::Wheel { horizontal, delta } => {
                 out.extend([if horizontal { 0x21 } else { 0x20 }, delta as u8])
             }
@@ -499,7 +505,10 @@ impl MacroOp {
                 out.push(if down { 0x45 } else { 0x46 });
                 out.extend(usage.to_be_bytes());
             }
-            MacroOp::Jump { sector, offset } => out.extend([0x60, offset, sector]),
+            MacroOp::Jump { sector, offset } => {
+                out.extend([0x60, 0x00, sector]);
+                out.extend(offset.to_be_bytes());
+            }
             MacroOp::Move { dx, dy } => {
                 out.push(0x61);
                 out.extend(dx.to_be_bytes());
@@ -548,7 +557,10 @@ pub fn decode_macro(
         let Some((op, len)) = MacroOp::decode(body.get(offset..).unwrap_or(&[])) else {
             // A known opcode that doesn't fit is truncated; anything else is unknown.
             return Err(match body.get(offset) {
-                Some(&opcode) if MacroOp::decode(&[opcode, 0, 0, 0, 0]).is_none() => {
+                Some(&opcode)
+                    if MacroOp::decode(&[opcode, 0, 0, 0, 0]).is_none()
+                        || (opcode == 0x60 && body.get(offset + 1).is_some_and(|&t| t != 0)) =>
+                {
                     MacroError::UnknownOpcode {
                         sector,
                         offset,
@@ -3336,8 +3348,9 @@ mod tests {
 
     #[test]
     fn macro_ops_round_trip_byte_exact() {
-        let cases: [(MacroOp, &[u8]); 13] = [
+        let cases: [(MacroOp, &[u8]); 14] = [
             (MacroOp::Noop, &[0x00]),
+            (MacroOp::Flow(0x02), &[0x02]),
             (
                 MacroOp::Wheel {
                     horizontal: false,
@@ -3400,9 +3413,9 @@ mod tests {
             (
                 MacroOp::Jump {
                     sector: 7,
-                    offset: 0x20,
+                    offset: 0x0120,
                 },
-                &[0x60, 0x20, 0x07],
+                &[0x60, 0x00, 0x07, 0x01, 0x20],
             ),
             (
                 MacroOp::Move { dx: -10, dy: 300 },
@@ -3417,6 +3430,11 @@ mod tests {
             assert_eq!(MacroOp::decode(bytes), Some((op, bytes.len())));
         }
         assert_eq!(MacroOp::decode(&[0x47, 0, 0]), None, "unknown opcode");
+        assert_eq!(
+            MacroOp::decode(&[0x60, 0x01, 0x06, 0, 0]),
+            None,
+            "a jump into ROM"
+        );
         assert_eq!(MacroOp::decode(&[0x40, 0x01]), None, "truncated");
     }
 
@@ -3490,14 +3508,14 @@ mod tests {
             })
         );
         let mut out = [0xFFu8; SECTOR_SIZE];
-        out[..3].copy_from_slice(&[0x60, 0x00, 0x01]); // jump to sector 1, a profile
+        out[..5].copy_from_slice(&[0x60, 0x00, 0x01, 0x00, 0x00]); // jump to sector 1, a profile
         let macro_area = |s: u16| (6..16).contains(&s).then_some(out);
         assert_eq!(
             decode_macro(macro_area, 6, 0),
             Err(MacroError::BadSector(1))
         );
         let mut lp = [0xFFu8; SECTOR_SIZE];
-        lp[..3].copy_from_slice(&[0x60, 0x00, 0x06]); // jumps to itself
+        lp[..5].copy_from_slice(&[0x60, 0x00, 0x06, 0x00, 0x00]); // jumps to itself
         assert_eq!(decode_macro(|_| Some(lp), 6, 0), Err(MacroError::TooLong));
     }
 
