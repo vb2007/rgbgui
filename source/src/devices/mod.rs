@@ -23,6 +23,9 @@ drivers! {
     mock,
 }
 
+// shortcut: protocol layer only until its probe() exists; then move it into `drivers!`.
+pub mod hyperx_dram;
+
 /// Creates one driver per connected device. With `RGBGUI_MOCK` set, returns only the mock devices.
 pub fn detect() -> Vec<Box<dyn Device>> {
     let mock = std::env::var_os("RGBGUI_MOCK").is_some();
