@@ -1,4 +1,4 @@
-import { Button, Slider, ComboBox } from "std-widgets.slint";
+import { Button, Slider, ComboBox, Palette } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
 import { Backend, Key } from "../model.slint";
 import { ColorSwatch } from "../color-picker.slint";
@@ -31,7 +31,7 @@ export component KeyboardEditor inherits VerticalLayout {
     private property <length> unit-size: 44px;
     private property <int> cursor; // the key the keyboard cursor is on (index into keys)
     // The staged value: an option index, or a number in the range.
-    private property <float> pending: options.length > 0 ? 0 : (min + max) / 2;
+    private property <float> pending: options.length > 0 ? 0 : snap((min + max) / 2);
     spacing: Theme.gap;
 
     function activate(i: int) {
@@ -187,8 +187,8 @@ export component KeyboardEditor inherits VerticalLayout {
             height: k.h * root.unit-size - 4px;
             border-radius: 5px;
             // Value mode, and keys whose colour is unknown, use the neutral look.
-            background: root.value-mode ? (k.selected ? Theme.selected : Theme.sidebar) : k.color == transparent ? Theme.sidebar : k.color;
-            // selection is the tinted background; the focus ring is drawn on top of it
+            // A selected key is filled with the accent colour: at least 3:1 against unselected keys.
+            background: root.value-mode ? (k.selected ? Palette.accent-background : Theme.sidebar) : k.color == transparent ? Theme.sidebar : k.color;
             border-width: 1px;
             border-color: Theme.border;
             accessible-role: button;
@@ -215,7 +215,7 @@ export component KeyboardEditor inherits VerticalLayout {
                     text: k.label;
                     font-size: 11px;
                     horizontal-alignment: center;
-                    color: root.value-mode || k.color == transparent ? Theme.text : Backend.ink(k.color);
+                    color: root.value-mode ? (k.selected ? Palette.accent-foreground : Theme.text) : k.color == transparent ? Theme.text : Backend.ink(k.color);
                 }
 
                 if root.value-mode: Text {
@@ -223,12 +223,14 @@ export component KeyboardEditor inherits VerticalLayout {
                     font-size: 10px;
                     overflow: elide;
                     horizontal-alignment: center;
-                    color: Theme.muted;
+                    color: k.selected ? Palette.accent-foreground : Theme.muted;
                 }
             }
 
             if grid.has-focus && i == root.cursor: FocusRing {
                 border-radius: 5px;
+                outer: root.value-mode && k.selected ? Theme.page : Theme.focus;
+                inner: root.value-mode && k.selected ? Theme.text : Theme.page;
             }
 
             TouchArea {

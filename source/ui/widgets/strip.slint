@@ -23,7 +23,7 @@ export component StripEditor inherits VerticalLayout {
     private property <int> cursor; // the LED the keyboard cursor is on
 
     function paint(i: int) {
-        if root.enabled && i >= 0 && i < root.count {
+        if root.enabled && i >= 0 && i < min(root.count, root.committed) {
             root.colors[i] = root.brush;
             root.led-edited(i, root.brush);
         }
@@ -34,15 +34,22 @@ export component StripEditor inherits VerticalLayout {
     // digits of "45" nor mouse-wheel steps may reach it one by one.
     changed count => {
         count-edit.text = count;
+        root.committed = count;
         // keep the keyboard cursor on an LED that still exists
         root.cursor = clamp(root.cursor, 0, max(0, root.count - 1));
     }
     // The typed value if it is a number, else the device's count.
     private property <int> pending: count-edit.text.is-float() ? count-edit.text.to-float().round() : count;
 
+    // The count last sent, until the device confirms it: LEDs past it must not be painted
+    // in the meantime, or the write would land after the count and be refused.
+    private property <int> committed: count;
+
     function commit(n: float) {
         if root.enabled {
-            root.count-edited(clamp(round(n), 0, root.max-count));
+            root.committed = clamp(round(n), 0, root.max-count);
+            root.cursor = clamp(root.cursor, 0, max(0, root.committed - 1));
+            root.count-edited(root.committed);
         }
         count-edit.text = root.count;
     }
@@ -84,12 +91,6 @@ export component StripEditor inherits VerticalLayout {
             }
         }
 
-        if count-edit.text != root.count: Text {
-            text: "Enter to apply";
-            vertical-alignment: center;
-            color: Theme.muted;
-        }
-
         for step in [-10, -1, 1, 10]: Button {
             text: step < 0 ? "−" + (-step) : "+" + step;
             accessible-label: root.label + (step < 0 ? ": decrease LED count by " : ": increase LED count by ") + abs(step);
@@ -119,6 +120,13 @@ export component StripEditor inherits VerticalLayout {
             clicked => {
                 root.fill(root.brush);
             }
+        }
+
+        // At the end of the row, so its appearing doesn't move the buttons.
+        if count-edit.text.is-float() && count-edit.text.to-float().round() != root.count: Text {
+            text: "Enter to apply";
+            vertical-alignment: center;
+            color: Theme.muted;
         }
     }
 
