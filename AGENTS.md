@@ -53,6 +53,7 @@ These rules apply to every agent and every task, with no exceptions.
 6. **Commit often and traceably.** Make small commits, each one a single logical step.
    The message is `<type>: <summary> (#<issue>)`, where type is `feat`, `fix`, `docs`, `refactor`, `test` or `chore`.
 7. **Open a PR when the work is finished.** Its body links the issue with a closing keyword (`Closes #12`), so merging closes the issue.
+   Assign it to `vb2007` and give it at least one label, usually the issue's label. Add more labels if they fit.
    Don't merge it yourself.
 
 ### 1. Create the issue from a template
@@ -144,7 +145,7 @@ Remove the worktree once its PR is merged: `git worktree remove .claude/worktree
 
 ```sh
 git push -u origin 12-static-color
-gh pr create --base main --title "Static color for all devices" --body $'Closes #12\n\n<what changed and how it was checked>'
+gh pr create --base main --assignee vb2007 --label enhancement --title "Static color for all devices" --body $'Closes #12\n\n<what changed and how it was checked>'
 gh pr view --json closingIssuesReferences   # check that the issue is linked
 ```
 
