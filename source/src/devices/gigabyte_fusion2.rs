@@ -1205,6 +1205,18 @@ impl Fusion2 {
                 && self.direct[other as usize] == Some(true)
                 && self.headers[other as usize].last_frame.is_none()
             {
+                // Same steps as entering per-LED mode on that header itself.
+                let n = self.headers[other as usize].leds.len();
+                if n > 0 {
+                    out.extend(self.length_packet(other, n));
+                }
+                let capacity = self
+                    .info
+                    .as_ref()
+                    .and_then(|i| i.length_class(other))
+                    .map_or(0, LengthClass::capacity);
+                let hs = &mut self.headers[other as usize];
+                hs.lit = MAX_ARGB_LEDS.min(hs.lit.max(n).max(capacity));
                 out.extend(self.render(oz));
             }
         }
@@ -1326,11 +1338,16 @@ impl Device for Fusion2 {
         self.open()?;
         if let Some(key) = control.strip_suffix(".order_write") {
             model::apply(&mut self.build_controls(), control, value)?;
-            return self.write_order(if key == "d_led1" {
+            let r = self.write_order(if key == "d_led1" {
                 Header::DLed1
             } else {
                 Header::DLed2
             });
+            if r.is_err() {
+                self.forget_hardware_state();
+                self.dev = None;
+            }
+            return r;
         }
         let packets = self.plan(control, value)?;
         if let Err(e) = self.send_all(&packets) {
@@ -2110,7 +2127,13 @@ mod tests {
         let mut d = driver();
         let stat = mode_index(Zone::LedC1, Mode::Effect(EffectKind::Static));
         d.plan("led_c1.mode", &stat).unwrap();
+        d.plan("d_led1.ruler", &Value::Bool(true)).unwrap();
+        d.plan("d_led2.order_test", &Value::Bool(true)).unwrap();
         let p = d.plan("reset", &Value::Trigger).unwrap();
+        assert!(
+            !d.headers[0].ruler && !d.headers[1].order_test,
+            "Reset ends ruler and test"
+        );
         assert_eq!(p.len(), 17);
         expect(&p[0], "cc 32 00"); // per-LED mode off on both headers
         expect(&p[1], "cc 20");
@@ -2176,10 +2199,12 @@ mod tests {
             reply_len: 64,
             fail_send: false,
         }));
-        d.set("d_led2.leds", &Value::LedCount(2)).unwrap();
-        d.set("d_led2.mode", &mode_index(Zone::DLed2, Mode::Direct))
+        // Setup through plan(), never a succeeding set(): that would call config::save and
+        // write the user's real calibration file (until #46 isolates the store in tests).
+        d.plan("d_led2.leds", &Value::LedCount(2)).unwrap();
+        d.plan("d_led2.mode", &mode_index(Zone::DLed2, Mode::Direct))
             .unwrap();
-        d.set("d_led2.leds", &Value::LedColor(0, [10, 20, 30]))
+        d.plan("d_led2.leds", &Value::LedColor(0, [10, 20, 30]))
             .unwrap();
         assert_eq!(d.direct, [Some(false), Some(true)]);
         d.dev = Some(Box::new(FakeIo {
@@ -2210,6 +2235,7 @@ mod tests {
         for (field, value) in [
             ("mode", mode_index(Zone::DLed1, Mode::Direct)),
             ("ruler", Value::Bool(true)),
+            ("order_test", Value::Bool(true)),
         ] {
             let mut d = driver();
             d.plan("d_led1.leds", &Value::LedCount(3)).unwrap();
@@ -2222,15 +2248,37 @@ mod tests {
                 direct_mode(true, false),
                 "{field}: D_LED1 stays per-LED"
             );
-            assert!(
-                p.iter().any(|p| p[1] == 0x58),
-                "{field}: D_LED1's frame is re-sent"
+            let frame: Vec<_> = p.iter().filter(|p| p[1] == 0x58).collect();
+            // Blanked up to the 32-LED length class, like entering per-LED mode: 19 + 13 LEDs.
+            assert_eq!(
+                frame.len(),
+                2,
+                "{field}: D_LED1's frame is re-sent, blanked"
             );
+            assert_eq!((frame[0][4], frame[1][4]), (57, 39), "{field}");
             assert!(
                 p.iter().any(|p| p[1] == 0x26),
                 "{field}: D_LED2's effect is written"
             );
         }
+    }
+
+    #[test]
+    fn sibling_resend_restores_its_length_class() {
+        // D_LED1 calibrated at 100 LEDs while the controller holds the 32 class.
+        let mut d = Fusion2::new(None);
+        d.apply_settings(&[("d_led1.leds.count".to_string(), "100".to_string())].into());
+        d.set_info(Info::decode(&hex(LIVE_INFO)).unwrap());
+        d.zones[3].mode = Mode::Direct;
+        let stat = mode_index(Zone::DLed2, Mode::Effect(EffectKind::Static));
+        let p = d.plan("d_led2.mode", &stat).unwrap();
+        let lengths = p.iter().position(|p| p[1] == 0x34).expect("cc 34 sent");
+        let frame = p
+            .iter()
+            .position(|p| p[1] == 0x58)
+            .expect("D_LED1 frame sent");
+        assert!(lengths < frame);
+        expect(&p[lengths], "cc 34 02 00 00");
     }
 
     #[test]
