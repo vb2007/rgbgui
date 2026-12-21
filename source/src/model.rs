@@ -30,8 +30,9 @@ pub struct Key {
 /// A lighting mode is a `Choice`; its parameters are ordinary controls that follow it,
 /// and the driver returns a different list when the mode changes.
 ///
-/// Most of this hardware can't report its state, so every value can be unknown until the
-/// user sets it: `None`, or NaN for numbers. Never invent a value the device didn't report.
+/// Most of this hardware can't report its state, so colours, choices, toggles, slider and
+/// per-key values, and LED colours can be unknown until the user sets them: `None`, or NaN
+/// for numbers. Never invent a value the device didn't report.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Kind {
     Color(Option<Rgb>),
