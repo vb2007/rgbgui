@@ -1416,7 +1416,8 @@ mod live {
         }
     }
 
-    /// One step of the #38 visual check, chosen with `G733_LIGHT_STEP` = red, blue, off or restore.
+    /// One step of the #38 visual check, chosen with `G733_LIGHT_STEP` = red, blue, both, off,
+    /// restore or read (no writes). `both` paints both zones blue for the power-cycle check.
     /// Writes with p12 = 0 and reads each zone's effect back with fnE.
     /// `q2` settles dossier Q2 unasked: the logo gets breathing addressed by its ID (0x0A).
     /// INVALID_ARGUMENT means the byte is the effect index; acceptance means the ID, and the
@@ -1475,9 +1476,11 @@ mod live {
         let writes: &[(u8, Effect)] = match step.as_str() {
             "red" => &[(ZONE_LOGO, red)],
             "blue" => &[(ZONE_PRIMARY, blue)],
+            "both" => &[(ZONE_LOGO, blue), (ZONE_PRIMARY, blue)],
+            "read" => &[],
             "off" => &[(ZONE_LOGO, Effect::Off), (ZONE_PRIMARY, Effect::Off)],
             "restore" => &[(ZONE_LOGO, cycle), (ZONE_PRIMARY, cycle)],
-            _ => panic!("set G733_LIGHT_STEP to red, blue, off, restore or q2"),
+            _ => panic!("set G733_LIGHT_STEP to red, blue, both, off, restore, read or q2"),
         };
         let mut h = raw();
         for (zone, effect) in writes {
