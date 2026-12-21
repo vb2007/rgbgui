@@ -597,6 +597,13 @@ fn payload_ok(r: &Report) -> bool {
         op::SET_HALL_PRESET => r[1] <= 3 && r[2] == 0 && r[3] == 0,
         // a bottom dead zone of 0 may read every key as bottomed out
         op::SET_HALL_KEY => r[25] != 0,
+        // shortcut: Esc and Fn keep their actions until #41 brings a remap editor with a
+        // recovery path; losing Fn loses the Fn layer
+        op::SET_KEY_SLOT => match r[2] {
+            0 => r[8..12] == [0x00, 0x00, 0x29, 0x00],
+            65 => r[8..12] == [0x0A, 0x01, 0x00, 0x00],
+            _ => true,
+        },
         _ => true,
     }
 }
@@ -1871,6 +1878,21 @@ mod tests {
         assert_eq!(&r[..13], &[0x13, 0, 60, 0, 0, 0, 0, 0xB0, 0, 0, 0x43, 0, 0]);
         assert!(
             encode_key_slot(8, 0, [0; 4]).is_none() && encode_key_slot(0, 128, [0; 4]).is_none()
+        );
+        let mut l = link(&[]);
+        for (slot, action) in [(65, [0, 0, 0x29, 0]), (0, [0, 0, 0x04, 0]), (0, [0; 4])] {
+            let r = encode_key_slot(0, slot, action).unwrap();
+            assert_eq!(
+                l.write(&r).unwrap_err().kind(),
+                io::ErrorKind::PermissionDenied,
+                "slot {slot}"
+            );
+        }
+        assert!(l.transport.log.is_empty());
+        assert!(
+            l.write(&encode_key_slot(0, 65, [0x0A, 1, 0, 0]).unwrap())
+                .is_ok(),
+            "Fn back to Fn"
         );
 
         let rev = "801301000000007f";
