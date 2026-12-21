@@ -134,6 +134,15 @@ pub fn decode_reply(report: &[u8], device_index: u8, feature_index: u8, fn_sw: u
     Reply::Other
 }
 
+/// A start in 0x2..=0xF that differs between processes, so two sessions on one node
+/// (two app instances, parallel hardware tests) rarely share software IDs.
+fn first_sw_id() -> u8 {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
+    2 + ((std::process::id() ^ nanos) % 14) as u8
+}
+
 pub struct Hidpp<T: Read + Write> {
     io: T,
     device_index: u8,
@@ -150,7 +159,7 @@ impl<T: Read + Write> Hidpp<T> {
             io,
             device_index,
             timeout: Duration::from_secs(1),
-            sw_id: 0x2,
+            sw_id: first_sw_id(),
             index_cache: HashMap::new(),
         }
     }
@@ -257,13 +266,10 @@ impl<T: Read + Write> Hidpp<T> {
 #[cfg(target_os = "linux")]
 pub fn open_hidraw(path: impl AsRef<std::path::Path>) -> io::Result<std::fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
-    // shortcut: O_NONBLOCK is 0o4000 on x86, ARM and RISC-V Linux but not on MIPS, SPARC
-    // or Alpha; use libc::O_NONBLOCK if the crate gains a libc dependency.
-    const O_NONBLOCK: i32 = 0o4000;
     std::fs::OpenOptions::new()
         .read(true)
         .write(true)
-        .custom_flags(O_NONBLOCK)
+        .custom_flags(libc::O_NONBLOCK)
         .open(path)
 }
 
@@ -400,8 +406,9 @@ mod tests {
             sw_ids.push(w[3] & 0x0F);
         }
         assert!(sw_ids.iter().all(|&s| (2..=0xF).contains(&s)));
-        assert_eq!(&sw_ids[..3], &[2, 3, 4]);
-        assert_eq!(sw_ids[14], 2, "wraps from 0xF back to 0x2");
+        let next = |s: u8| if s == 0xF { 2 } else { s + 1 };
+        assert!(sw_ids.windows(2).all(|w| w[1] == next(w[0])), "{sw_ids:?}");
+        assert_eq!(sw_ids[14], sw_ids[0], "cycles through all 14 IDs");
     }
 
     #[test]
@@ -477,7 +484,11 @@ mod tests {
         assert_eq!(h.feature_index(0x8070).unwrap(), Some(2), "cached");
         assert_eq!(h.io.written.len(), n);
         // getFeature request bytes: feature ID big-endian.
-        assert_eq!(&h.io.written[1][..6], &[0x11, 0xFF, 0x00, 0x03, 0x80, 0x70]);
+        let w = &h.io.written[1];
+        assert_eq!(
+            (&w[..3], w[3] >> 4, &w[4..6]),
+            (&[0x11, 0xFF, 0x00][..], 0, &[0x80, 0x70][..])
+        );
 
         assert!(matches!(
             h.call(0x1234, 0, &[]),
