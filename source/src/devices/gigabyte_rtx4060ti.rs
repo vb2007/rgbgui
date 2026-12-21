@@ -31,7 +31,9 @@ pub enum Mode {
     Breathing = 0x02,
     Flashing = 0x04,
     DualFlashing = 0x08,
+    /// GCC's "Cycle".
     ColorCycle = 0x10,
+    /// OpenRGB only, not in GCC. Not offered until a visual test shows it differs from Cycle.
     SpectrumCycle = 0x11,
 }
 
@@ -80,7 +82,7 @@ pub fn color_cmd(r: u8, g: u8, b: u8) -> [u8; 4] {
 }
 
 /// The write sequence GCC sends for one change. Cycle modes skip the colour
-/// write, which can interrupt a hardware cycle.
+/// write, which stops a hardware cycle.
 pub fn apply(mode: Mode, speed: u8, brightness: u8, rgb: [u8; 3]) -> Result<Vec<[u8; 4]>, Error> {
     let mut cmds = vec![PREPARE, mode_cmd(mode, speed, brightness)?];
     if mode.uses_color() {
@@ -94,23 +96,32 @@ pub fn off() -> Vec<[u8; 4]> {
     apply(Mode::Static, 6, BRIGHTNESS_MAX, [0, 0, 0]).expect("constants in range")
 }
 
-const MODES: [&str; 7] = [
-    "Static",
-    "Breathing",
-    "Flashing",
-    "Dual Flashing",
-    "Color Cycle",
-    "Spectrum Cycle",
-    "Off",
-];
-const OFF: usize = 6;
-const MODE_VALUES: [Mode; 6] = [
+/// GCC scales every colour on the host to keep the LEDs inside its drive range:
+/// ×0.35 when all channels are above 150, else ×0.6, truncated (GvLedLib, per the #7 verifier).
+/// White becomes `59 59 59`, as in GCC's capture.
+pub fn gcc_scale(rgb: [u8; 3]) -> [u8; 3] {
+    let k = if rgb.iter().all(|&c| c > 150) {
+        0.35
+    } else {
+        0.6
+    };
+    rgb.map(|c| (c as f32 * k) as u8)
+}
+
+/// Firmware version from identify byte 1: `0x10` is 1.0.
+pub fn firmware(id: Identity) -> String {
+    format!("{}.{}", id.0[0] >> 4, id.0[0] & 0x0F)
+}
+
+/// GCC's effect names.
+const MODES: [&str; 6] = ["Static", "Pulse", "Flash", "Double Flash", "Cycle", "Off"];
+const OFF: usize = 5;
+const MODE_VALUES: [Mode; 5] = [
     Mode::Static,
     Mode::Breathing,
     Mode::Flashing,
     Mode::DualFlashing,
     Mode::ColorCycle,
-    Mode::SpectrumCycle,
 ];
 
 /// Finds the card's adapter through sysfs only; opens nothing.
@@ -143,7 +154,8 @@ pub fn identify(bus: &I2c) -> io::Result<Identity> {
     bus.read(&mut reply)?;
     let id = parse_identify(reply).map_err(|e| io::Error::other(format!("{e:?}")))?;
     if id != REFERENCE {
-        // shortcut: only the captured firmware is trusted, add others once a capture confirms them.
+        // shortcut: exact match until the first live identify passes; then match GCC
+        // (byte 0 AB, byte 3 in {03, 06, 0F}, firmware 1.0 only).
         return Err(io::Error::other(format!(
             "unrecognised controller firmware {id:?}, not writing"
         )));
@@ -154,6 +166,7 @@ pub fn identify(bus: &I2c) -> io::Result<Identity> {
 struct Gpu {
     adapter: Adapter,
     bus: Option<I2c>,
+    firmware: Option<Identity>,
     /// What we last wrote; the device can't report it.
     state: Vec<Control>,
 }
@@ -183,11 +196,17 @@ impl Gpu {
                 "Brightness",
                 slider(BRIGHTNESS_MAX as f32, ""),
             ),
+            Control::new(
+                "raw_color",
+                "Raw colour (skip GCC's LED scaling)",
+                Kind::Toggle(Some(false)),
+            ),
             Control::new("save", "Save to card", Kind::Action),
         ];
         Self {
             adapter,
             bus: None,
+            firmware: None,
             state,
         }
     }
@@ -195,7 +214,7 @@ impl Gpu {
     fn bus(&mut self) -> io::Result<&I2c> {
         if self.bus.is_none() {
             let bus = I2c::open(&self.adapter, ADDRESS)?;
-            identify(&bus)?;
+            self.firmware = Some(identify(&bus)?);
             self.bus = Some(bus);
         }
         Ok(self.bus.as_ref().expect("just opened"))
@@ -242,16 +261,33 @@ fn commands(state: &[Control]) -> io::Result<Vec<[u8; 4]>> {
     if mode == OFF {
         return Ok(off());
     }
-    let (Kind::Color(rgb), Kind::Slider { value: speed, .. }, Kind::Slider { value: bright, .. }) =
-        (kind(&s, "color"), kind(&s, "speed"), kind(&s, "brightness"))
+    let (
+        Kind::Color(rgb),
+        Kind::Slider { value: speed, .. },
+        Kind::Slider { value: bright, .. },
+        Kind::Toggle(raw),
+    ) = (
+        kind(&s, "color"),
+        kind(&s, "speed"),
+        kind(&s, "brightness"),
+        kind(&s, "raw_color"),
+    )
     else {
         unreachable!("fixed control list")
     };
+    let mode = MODE_VALUES[mode];
+    // Fusion-family breathing fails below full brightness; GCC always sends 0x63.
+    let bright = if mode == Mode::Breathing {
+        BRIGHTNESS_MAX
+    } else {
+        *bright as u8
+    };
+    let scaled = |c: [u8; 3]| if *raw == Some(true) { c } else { gcc_scale(c) };
     let mut cmds = apply(
-        MODE_VALUES[mode],
+        mode,
         *speed as u8,
-        *bright as u8,
-        rgb.unwrap_or_default(),
+        bright,
+        rgb.map(scaled).unwrap_or_default(),
     )
     .map_err(|e| io::Error::other(format!("{e:?}")))?;
     if rgb.is_none() {
@@ -287,11 +323,20 @@ impl Device for Gpu {
         let mode = mode_of(&self.state);
         let shown = |c: &&Control| match (&*c.id, mode) {
             (_, Some(OFF)) => matches!(&*c.id, "mode" | "save"),
-            ("color", Some(m)) => MODE_VALUES[m].uses_color(),
-            ("speed", Some(0)) => false,
+            ("color" | "raw_color", Some(m)) => MODE_VALUES[m].uses_color(),
+            ("speed", Some(0)) | ("brightness", Some(1)) => false,
             _ => true,
         };
-        Ok(self.state.iter().filter(shown).cloned().collect())
+        let fw = self
+            .firmware
+            .map_or("unknown until first change".into(), firmware);
+        let mut list: Vec<_> = self.state.iter().filter(shown).cloned().collect();
+        list.push(Control::new(
+            "firmware",
+            "Controller firmware",
+            Kind::Readout(fw),
+        ));
+        Ok(list)
     }
 
     fn set(&mut self, control: &str, value: &Value) -> io::Result<()> {
@@ -391,13 +436,13 @@ mod tests {
             vec![
                 [0xAC, 0x01, 0x00, 0x00],
                 [0x88, 0x01, 0x05, 0x63],
-                [0x40, 0x00, 0xFB, 0xFF]
+                [0x40, 0x00, 0x96, 0x99]
             ]
         );
     }
 
     #[test]
-    fn breathing_uses_set_speed_and_brightness() {
+    fn pulse_forces_full_brightness_and_scales_colour() {
         let mut s = gpu().state;
         set(&mut s, "mode", &Value::Index(1)).unwrap();
         set(&mut s, "speed", &Value::Number(9.0)).unwrap();
@@ -407,10 +452,12 @@ mod tests {
             commands(&s).unwrap(),
             vec![
                 [0xAC, 0x01, 0x00, 0x00],
-                [0x88, 0x02, 0x09, 0x0A],
-                [0x40, 1, 2, 3]
+                [0x88, 0x02, 0x09, 0x63],
+                [0x40, 0, 1, 1]
             ]
         );
+        set(&mut s, "raw_color", &Value::Bool(true)).unwrap();
+        assert_eq!(commands(&s).unwrap()[2], [0x40, 1, 2, 3]);
         assert!(set(&mut s, "speed", &Value::Number(10.0)).is_err());
         assert!(set(&mut s, "brightness", &Value::Number(100.0)).is_err());
     }
@@ -421,7 +468,7 @@ mod tests {
         set(&mut g.state, "mode", &Value::Index(OFF)).unwrap();
         assert_eq!(commands(&g.state).unwrap(), off());
         let shown: Vec<_> = g.controls().unwrap().into_iter().map(|c| c.id).collect();
-        assert_eq!(shown, ["mode", "save"]);
+        assert_eq!(shown, ["mode", "save", "firmware"]);
         assert!(is_unknown(kind(&g.state, "color")));
     }
 
@@ -435,52 +482,116 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         let mut g = gpu();
+        let all = [
+            "mode",
+            "color",
+            "speed",
+            "brightness",
+            "raw_color",
+            "save",
+            "firmware",
+        ];
+        assert_eq!(ids(&mut g), all);
+        set(&mut g.state, "mode", &Value::Index(0)).unwrap();
         assert_eq!(
             ids(&mut g),
-            ["mode", "color", "speed", "brightness", "save"]
+            [
+                "mode",
+                "color",
+                "brightness",
+                "raw_color",
+                "save",
+                "firmware"
+            ]
         );
-        set(&mut g.state, "mode", &Value::Index(0)).unwrap();
-        assert_eq!(ids(&mut g), ["mode", "color", "brightness", "save"]);
-        set(&mut g.state, "mode", &Value::Index(5)).unwrap();
-        assert_eq!(ids(&mut g), ["mode", "speed", "brightness", "save"]);
+        set(&mut g.state, "mode", &Value::Index(1)).unwrap();
+        assert_eq!(
+            ids(&mut g),
+            ["mode", "color", "speed", "raw_color", "save", "firmware"]
+        );
+        set(&mut g.state, "mode", &Value::Index(4)).unwrap();
+        assert_eq!(
+            ids(&mut g),
+            ["mode", "speed", "brightness", "save", "firmware"]
+        );
+        assert_eq!(MODE_VALUES[4], Mode::ColorCycle);
+        let fw = g.controls().unwrap().pop().unwrap().kind;
+        assert_eq!(fw, Kind::Readout("unknown until first change".into()));
     }
 
-    /// Live: sends only the identify command. Needs the orchestrator's approval and a cold boot.
-    /// `cargo test devices::gigabyte_rtx4060ti::tests::identify_live -- --exact --ignored --nocapture`
     #[test]
-    #[ignore]
-    fn identify_live() {
-        assert!(
-            std::process::Command::new("pgrep")
-                .args(["-afi", "openrgb"])
-                .output()
-                .unwrap()
-                .stdout
-                .is_empty()
-        );
-        let adapter = i2c::adapters()
-            .into_iter()
-            .filter(is_our_adapter)
-            .collect::<Vec<_>>();
+    fn gcc_colour_scaling_matches_capture() {
+        assert_eq!(gcc_scale([0xFF, 0xFF, 0xFF]), [0x59, 0x59, 0x59]);
+        assert_eq!(gcc_scale([0xFF, 0x00, 0x00]), [0x99, 0x00, 0x00]);
+        assert_eq!(gcc_scale([0x00, 0xFB, 0xFF]), [0x00, 0x96, 0x99]);
+        // all channels must exceed 150 for the near-white factor
+        assert_eq!(gcc_scale([151, 151, 151]), [52, 52, 52]);
+        assert_eq!(gcc_scale([150, 255, 255]), [90, 153, 153]);
+    }
+
+    #[test]
+    fn firmware_from_identify_byte_one() {
+        assert_eq!(firmware(REFERENCE), "1.0");
+        assert_eq!(firmware(Identity([0x14, 0, 0])), "1.4");
+    }
+
+    /// Live gates, then identify. Exits on the first error; nothing is retried.
+    fn live_bus() -> I2c {
+        let openrgb = std::process::Command::new("pgrep")
+            .args(["-afi", "openrgb"])
+            .output();
+        assert!(openrgb.unwrap().stdout.is_empty(), "openrgb is running");
+        let adapter: Vec<_> = i2c::adapters().into_iter().filter(is_our_adapter).collect();
         assert_eq!(adapter.len(), 1, "exactly one matching adapter");
         let holders = std::process::Command::new("fuser")
             .arg(&adapter[0].dev)
-            .output()
-            .unwrap();
+            .output();
         assert!(
-            holders.stdout.is_empty(),
-            "another process holds {:?}",
-            adapter[0].dev
+            holders.unwrap().stdout.is_empty(),
+            "another process holds the node"
         );
         assert_eq!(IDENTIFY, [0xAB, 0, 0, 0, 0, 0, 0, 0]);
         println!(
-            "{} addr {ADDRESS:#04x} write {IDENTIFY:02X?} then read 4",
+            "{} addr {ADDRESS:#04x}: write {IDENTIFY:02X?}, read 4",
             adapter[0].dev.display()
         );
         let bus = I2c::open(&adapter[0], ADDRESS).unwrap();
         let id = identify(&bus);
-        println!("{id:?}");
+        println!("identify -> {id:?}");
         id.unwrap();
+        bus
+    }
+
+    fn send_live(frames: [[u8; 4]; 3]) {
+        let bus = live_bus();
+        for f in frames {
+            println!("write {f:02X?}");
+            bus.write(&f).unwrap();
+        }
+    }
+
+    // Live tests. Each needs the orchestrator's approval and a cold boot, and is run on its own:
+    // `cargo test devices::gigabyte_rtx4060ti::tests::<name> -- --exact --ignored --nocapture`
+
+    /// Sends only the identify command.
+    #[test]
+    #[ignore]
+    fn identify_live() {
+        live_bus();
+    }
+
+    /// Approved step a: GCC-scaled static red. The user should see the logo turn red.
+    #[test]
+    #[ignore]
+    fn red_live() {
+        send_live([PREPARE, [0x88, 0x01, 0x06, 0x63], [0x40, 0x99, 0x00, 0x00]]);
+    }
+
+    /// Approved step b: restore OpenRGB's cyan bytes. No save.
+    #[test]
+    #[ignore]
+    fn restore_cyan_live() {
+        send_live([PREPARE, [0x88, 0x01, 0x06, 0x63], [0x40, 0x00, 0xFB, 0xFF]]);
     }
 
     #[test]
