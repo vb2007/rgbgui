@@ -401,13 +401,14 @@ pub fn identify(spd: &[u8]) -> Option<Dimm> {
 
 // ---- Device: one per adapter, covering every HyperX DIMM on it (they share 0x27). ----
 
-// Breathing is left out: on these DIMMs it showed nothing (#8 live check, #44).
+// Breathing is left out: on these DIMMs it showed nothing. The colour effects light only the
+// DIMM in slot 2, so their labels say so (#8 live check, #44).
 const MODES: [&str; 9] = [
     "Static",
-    "Blink",
-    "Heartbeat",
-    "Comet",
-    "Bounce",
+    "Blink (one DIMM only, #44)",
+    "Heartbeat (one DIMM only, #44)",
+    "Comet (one DIMM only, #44)",
+    "Bounce (one DIMM only, #44)",
     "Cycle",
     "Rainbow",
     "Per-LED",
