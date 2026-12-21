@@ -131,13 +131,14 @@ export component KeyboardEditor inherits VerticalLayout {
             width: k.w * root.unit-size - 4px;
             height: k.h * root.unit-size - 4px;
             border-radius: 5px;
-            background: root.value-mode ? (k.selected ? Theme.selected : Theme.sidebar) : k.color.darker(0.55);
+            // Value mode, and keys whose colour is unknown, use the neutral look.
+            background: root.value-mode ? (k.selected ? Theme.selected : Theme.sidebar) : k.color == transparent ? Theme.sidebar : k.color.darker(0.55);
             border-width: 2px;
-            border-color: root.value-mode ? (k.selected ? Palette.accent-background : Theme.border) : k.color;
+            border-color: root.value-mode ? (k.selected ? Palette.accent-background : Theme.border) : k.color == transparent ? Theme.border : k.color;
             accessible-role: button;
             accessible-label: "Key " + k.label;
             accessible-id: root.aid + "/" + k.led;
-            accessible-value: root.value-mode ? root.show(k) : Backend.color-hex(k.color);
+            accessible-value: root.value-mode ? (k.known ? root.show(k) : "unknown") : Backend.color-hex(k.color);
             accessible-item-selected: k.selected;
             accessible-action-set-value(v) => {
                 root.key-text(k.led, v);
@@ -152,7 +153,7 @@ export component KeyboardEditor inherits VerticalLayout {
                     text: k.label;
                     font-size: 11px;
                     horizontal-alignment: center;
-                    color: root.value-mode ? Theme.text : white;
+                    color: root.value-mode || k.color == transparent ? Theme.text : white;
                 }
 
                 if root.value-mode: Text {

@@ -144,6 +144,11 @@ export component ColorSwatch inherits Rectangle {
         root.text-edited(v);
     }
 
+    if value == transparent: Text {
+        text: "—";
+        color: Theme.muted;
+    }
+
     TouchArea {
         enabled: root.enabled;
         mouse-cursor: pointer;

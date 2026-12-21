@@ -71,17 +71,32 @@ export component ControlRow inherits VerticalLayout {
                 combo.current-index = current;
             }
 
-            combo := ComboBox {
+            // A Rectangle, so the "—" for an unknown choice can sit over the empty ComboBox.
+            Rectangle {
                 min-width: 200px;
-                accessible-id: root.aid;
-                accessible-action-set-value(v) => {
-                    Backend.set-text(device, control.id, -1, v);
+                min-height: combo.min-height;
+                preferred-height: combo.preferred-height;
+
+                combo := ComboBox {
+                    width: parent.width;
+                    height: parent.height;
+                    accessible-id: root.aid;
+                    accessible-value: self.current-index < 0 ? "unknown" : control.options[self.current-index];
+                    accessible-action-set-value(v) => {
+                        Backend.set-text(device, control.id, -1, v);
+                    }
+                    enabled: root.enabled;
+                    model: control.options;
+                    current-index: control.index;
+                    selected => {
+                        Backend.set-choice(device, control.id, self.current-index);
+                    }
                 }
-                enabled: root.enabled;
-                model: control.options;
-                current-index: control.index;
-                selected => {
-                    Backend.set-choice(device, control.id, self.current-index);
+
+                if combo.current-index < 0: Text {
+                    x: 12px;
+                    text: "—";
+                    color: Theme.muted;
                 }
             }
         }
@@ -93,8 +108,15 @@ export component ControlRow inherits VerticalLayout {
                 slider.value = current;
             }
 
+            // Unknown until the device reports a value, or the user moves it.
+            property <bool> touched;
+
             slider := Slider {
                 accessible-id: root.aid;
+                accessible-value: control.unknown && !touched ? "unknown" : root.fixed(self.value);
+                changed => {
+                    touched = true;
+                }
                 enabled: root.enabled;
                 minimum: control.min;
                 maximum: control.max;
@@ -109,13 +131,14 @@ export component ControlRow inherits VerticalLayout {
 
             Text {
                 width: 80px;
-                text: root.fixed(slider.value) + (control.unit == "" ? "" : " " + control.unit);
+                text: control.unknown && !touched ? "—" : root.fixed(slider.value) + (control.unit == "" ? "" : " " + control.unit);
                 vertical-alignment: center;
                 color: Theme.muted;
             }
         }
         if control.kind == ControlKind.toggle: HorizontalLayout {
             alignment: start;
+            spacing: Theme.gap;
             property <bool> current: control.on;
             changed current => {
                 switch.checked = current;
@@ -123,11 +146,18 @@ export component ControlRow inherits VerticalLayout {
 
             switch := Switch {
                 accessible-id: root.aid;
+                accessible-value: control.unknown ? "unknown" : "";
                 enabled: root.enabled;
                 checked: control.on;
                 toggled => {
                     Backend.set-toggle(device, control.id, self.checked);
                 }
+            }
+
+            if control.unknown: Text {
+                text: "—";
+                vertical-alignment: center;
+                color: Theme.muted;
             }
         }
         if control.kind == ControlKind.action: HorizontalLayout {

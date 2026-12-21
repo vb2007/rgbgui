@@ -39,12 +39,15 @@ export struct Binding { button: string, action: int }
 // color: color · choice: options, index · slider: value, min, max, step, unit · toggle: on
 // readout: text · per-key: keys, cols × rows (layout extent in key units)
 // per-key-value: keys (with value), cols × rows, min, max, step, unit, or options for an option index per key · strip: colors, value (LED count), max · button-map: bindings, options
+// Unknown values (write-only devices that can't report them) show as "—":
+// colours and LEDs are transparent, a choice has index -1, toggles and sliders set `unknown`.
 export struct Control {
         id: string,
         label: string,
         group: string,
         kind: ControlKind,
         disabled: bool,
+        unknown: bool,
         color: color,
         value: float,
         min: float,
