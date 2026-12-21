@@ -176,22 +176,26 @@ impl<T: Read + Write> Hidpp<T> {
         let deadline = Instant::now() + self.timeout;
         let mut buf = [0u8; 64];
         loop {
-            match self.io.read(&mut buf) {
-                Ok(0) => {}
-                Ok(n) => match decode_reply(&buf[..n], self.device_index, feature_index, fn_sw) {
-                    Reply::Ok(p) => return Ok(p),
-                    Reply::Err(Error20Or10::V20(c)) => return Err(Error::Hidpp20(c)),
-                    Reply::Err(Error20Or10::V10(c)) => return Err(Error::Hidpp10(c)),
-                    Reply::Other => continue,
-                },
-                Err(e) if e.kind() == ErrorKind::WouldBlock => {}
-                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                Err(e) => return Err(e.into()),
-            }
+            // Checked before every read, so a stream of foreign reports can't stall us.
             if Instant::now() >= deadline {
                 return Err(Error::Timeout);
             }
-            std::thread::sleep(Duration::from_millis(1));
+            match self.io.read(&mut buf) {
+                Ok(n) if n > 0 => {
+                    match decode_reply(&buf[..n], self.device_index, feature_index, fn_sw) {
+                        Reply::Ok(p) => return Ok(p),
+                        Reply::Err(Error20Or10::V20(c)) => return Err(Error::Hidpp20(c)),
+                        Reply::Err(Error20Or10::V10(c)) => return Err(Error::Hidpp10(c)),
+                        Reply::Other => {}
+                    }
+                }
+                Ok(_) => std::thread::sleep(Duration::from_millis(1)),
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(1))
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) => return Err(e.into()),
+            }
         }
     }
 
@@ -226,6 +230,7 @@ impl<T: Read + Write> Hidpp<T> {
     }
 
     /// Reads the whole feature table with feature 0x0001; the root (index 0) comes first.
+    /// Some firmware (G733) reports version 0 here; root `getFeature` has the real one.
     pub fn features(&mut self) -> Result<Vec<FeatureInfo>> {
         let set = self
             .feature_index(FEATURE_SET)?
@@ -252,7 +257,8 @@ impl<T: Read + Write> Hidpp<T> {
 #[cfg(target_os = "linux")]
 pub fn open_hidraw(path: impl AsRef<std::path::Path>) -> io::Result<std::fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
-    // O_NONBLOCK on Linux; std has no constant for it and this avoids a libc dependency.
+    // shortcut: O_NONBLOCK is 0o4000 on x86, ARM and RISC-V Linux but not on MIPS, SPARC
+    // or Alpha; use libc::O_NONBLOCK if the crate gains a libc dependency.
     const O_NONBLOCK: i32 = 0o4000;
     std::fs::OpenOptions::new()
         .read(true)
@@ -404,6 +410,25 @@ mod tests {
             Hidpp::new(Fake::new(|_: &[u8]| vec![]), 0xFF).with_timeout(Duration::from_millis(5));
         assert!(matches!(h.request(1, 0, &[]), Err(Error::Timeout)));
 
+        // Only foreign traffic, endlessly (never WouldBlock): must still time out.
+        struct Noisy;
+        impl Read for Noisy {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                buf[..20].copy_from_slice(&long(&[0x11, 0xFF, 0x01, 0x01]));
+                Ok(20)
+            }
+        }
+        impl Write for Noisy {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut h = Hidpp::new(Noisy, 0xFF).with_timeout(Duration::from_millis(5));
+        assert!(matches!(h.request(1, 0, &[]), Err(Error::Timeout)));
+
         let mut h = Hidpp::new(
             Fake::new(|req: &[u8]| vec![long(&[0x11, 0xFF, 0xFF, req[2], req[3], 0x07])]),
             0xFF,
@@ -486,6 +511,7 @@ mod tests {
     /// Read-only: prints the feature table of the first HID++ node with this VID:PID.
     /// `RGBGUI_HIDPP_ID=046D:C08D cargo test hidpp::tests::dump_feature_table -- --ignored --nocapture`
     #[test]
+    #[cfg(target_os = "linux")]
     #[ignore = "needs hardware"]
     fn dump_feature_table() {
         let id = std::env::var("RGBGUI_HIDPP_ID")
@@ -504,6 +530,7 @@ mod tests {
     }
 
     /// The hidraw node of `vid:pid` (like "046D:C08D") whose descriptor is on the 0xFF00 page.
+    #[cfg(target_os = "linux")]
     fn find_hidpp_node(id: &str) -> Option<std::path::PathBuf> {
         let (vid, pid) = id.split_once(':')?;
         let want = format!("0000{vid}:0000{pid}");
