@@ -286,6 +286,15 @@ mod tests {
             bus.write_byte_data(0, 0).unwrap_err().raw_os_error(),
             Some(libc::ENOTTY)
         );
+        // /dev/null reads 0 bytes: the guard let it through to read()
+        assert_eq!(
+            bus.read(&mut [0; 4]).unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+        assert_eq!(
+            bus.read(&mut [0; 33]).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
     }
 
     #[test]
