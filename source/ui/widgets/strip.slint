@@ -45,6 +45,7 @@ export component StripEditor inherits VerticalLayout {
         }
 
         ColorSwatch {
+            label: "Brush colour";
             enabled: root.enabled;
             value <=> root.brush;
         }
@@ -69,6 +70,8 @@ export component StripEditor inherits VerticalLayout {
             background: root.colors[i];
             border-width: 1px;
             border-color: Theme.border;
+            accessible-role: button;
+            accessible-label: "LED " + (i + 1);
 
             TouchArea {
                 enabled: root.enabled;

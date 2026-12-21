@@ -37,6 +37,7 @@ export component ControlRow inherits VerticalLayout {
             ColorSwatch {
                 y: (parent.height - self.height) / 2;
                 enabled: root.enabled;
+                label: control.label;
                 value: control.color;
                 picked(c) => {
                     Backend.set-color(device, control.id, c);

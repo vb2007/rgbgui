@@ -26,6 +26,7 @@ export component KeyboardEditor inherits VerticalLayout {
         }
 
         ColorSwatch {
+            label: "Brush colour";
             enabled: root.enabled;
             value <=> root.brush;
         }
@@ -51,6 +52,8 @@ export component KeyboardEditor inherits VerticalLayout {
             background: k.color.darker(0.55);
             border-width: 2px;
             border-color: k.color;
+            accessible-role: button;
+            accessible-label: "Key " + k.label;
 
             Text {
                 text: k.label;

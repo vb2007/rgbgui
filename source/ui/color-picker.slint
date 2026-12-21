@@ -120,6 +120,7 @@ export component ColorSwatch inherits Rectangle {
     // Set locally on pick so the swatch follows the drag; the next device update rebinds it.
     in-out property <color> value;
     in property <bool> enabled: true;
+    in property <string> label: "Colour";
     callback picked(color);
     width: 56px;
     height: 28px;
@@ -129,7 +130,7 @@ export component ColorSwatch inherits Rectangle {
     background: value;
     opacity: enabled ? 1 : 0.4;
     accessible-role: button;
-    accessible-label: "Colour";
+    accessible-label: label;
 
     TouchArea {
         enabled: root.enabled;
@@ -140,6 +141,7 @@ export component ColorSwatch inherits Rectangle {
     }
 
     popup := PopupWindow {
+        x: 0;
         y: root.height + 4px;
         close-policy: close-on-click-outside;
 
