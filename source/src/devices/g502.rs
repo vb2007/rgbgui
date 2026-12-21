@@ -2859,4 +2859,54 @@ mod tests {
             st.unwrap();
         }
     }
+
+    /// Lighting through flash, in two runs with a replug in between (a replug ends the
+    /// session). `RGBGUI_G502_LED_STEP=save`: Save logo = fixed blue to the active profile
+    /// 1 through the normal Save path. `RGBGUI_G502_LED_STEP=restore`: write the original
+    /// profile 1 bytes (the research dump) back, refusing if anything but the LED slots
+    /// and the CRC differs from it.
+    #[test]
+    #[ignore = "writes G502 flash; needs RGBGUI_LIVE_WRITE=<this test>"]
+    fn live_led_flash() {
+        let Some(mut s) = live_session("devices::g502::tests::live_led_flash") else {
+            return;
+        };
+        assert_eq!(s.active, 1, "profile 1 active");
+        assert!(s.read_only.is_none(), "{:?}", s.read_only);
+        let current = s.read_sector(1).unwrap();
+        match std::env::var("RGBGUI_G502_LED_STEP").as_deref() {
+            Ok("save") => {
+                assert_eq!(
+                    &current[..],
+                    P1,
+                    "profile 1 unchanged since the research dump"
+                );
+                s.set("led1_effect", &Value::Index(1)).unwrap();
+                s.set("led1_color", &Value::Color([0, 0, 0xFF])).unwrap();
+                s.set("save", &Value::Trigger).unwrap();
+                let saved = s.read_sector(1).unwrap();
+                println!(
+                    "saved logo LED {:02X?}, alt {:02X?}",
+                    &saved[219..230],
+                    &saved[241..252]
+                );
+                println!(">>> Replug the cable now: the logo should stay SOLID BLUE.");
+            }
+            Ok("restore") => {
+                let only_leds =
+                    (0..SECTOR_SIZE - 2).all(|i| current[i] == P1[i] || (208..252).contains(&i));
+                assert!(
+                    only_leds,
+                    "profile 1 differs outside the LED slots; not restoring"
+                );
+                let original: [u8; SECTOR_SIZE] = P1.try_into().unwrap();
+                s.backup().unwrap();
+                s.write_or_restore(1, &original, &current, "restoring profile 1")
+                    .unwrap();
+                assert_eq!(&s.read_sector(1).unwrap()[..], P1);
+                println!(">>> Restored. Replug the cable: both zones should cycle colours again.");
+            }
+            _ => panic!("set RGBGUI_G502_LED_STEP=save or restore"),
+        }
+    }
 }
