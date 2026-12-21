@@ -174,6 +174,7 @@ impl I2c {
     }
 
     /// A plain read with no command byte: `S addr+R d0..dn P`, 1 to 32 bytes.
+    /// Needs an adapter with I2C_FUNC_I2C (e.g. NVIDIA); SMBus-only adapters like i801 give EOPNOTSUPP.
     pub fn read(&self, buf: &mut [u8]) -> io::Result<()> {
         refuse(self.addr)?;
         if buf.is_empty() || buf.len() > BLOCK_MAX {
