@@ -529,6 +529,7 @@ pub fn actions() -> Vec<(String, Binding)> {
 pub const EFFECTS: [&str; 4] = ["Off", "Fixed colour", "Colour cycle", "Breathing"];
 const ZONE_NAMES: [&str; ZONES] = ["Primary", "Logo"];
 const PERIOD_MIN: u16 = 1000;
+const READ_FAILED: &str = "reading the mouse's state failed; discard to try again";
 const HOST_MODE: &str =
     "onboard profiles are disabled (host mode); enable them, e.g. by replugging the mouse";
 const PERIOD_MAX: u16 = 20000;
@@ -610,24 +611,35 @@ impl<T: Read + Write> Session<T> {
     /// A bad CRC or host mode makes the session read-only. Nothing is replaced until every
     /// read has succeeded, and a failed reload leaves the session read-only.
     fn reload(&mut self) -> io::Result<()> {
-        self.read_only = Some("reading the mouse's state failed; discard to try again".into());
+        self.read_only = Some(READ_FAILED.into());
         let host = self.call(F_ONBOARD_PROFILES, 2, &[])?[0] != 1;
         let dir = self.read_sector(0)?;
         let c = self.call(F_ONBOARD_PROFILES, 4, &[])?;
-        let active = u16::from_be_bytes([c[0], c[1]]);
-        if !(1..=self.profiles).contains(&active) {
+        let current = u16::from_be_bytes([c[0], c[1]]);
+        let profiles = 1..=self.profiles;
+        let active = if profiles.contains(&current) {
+            current
+        } else if host {
+            // Host mode may report no profile; show the last (or first) one, read-only.
+            if profiles.contains(&self.active) {
+                self.active
+            } else {
+                1
+            }
+        } else {
             return Err(io::Error::other(format!(
-                "active profile is sector {active:#06X}, not a user profile"
+                "active profile is sector {current:#06X}, not a user profile"
             )));
-        }
+        };
         let flash = Profile(self.read_sector(active)?);
-        self.read_only = if host {
-            // Solaar's "Onboard Profiles: Disabled" (host mode) does this.
-            Some(HOST_MODE.into())
-        } else if !crc_ok(&dir) {
+        // CRC reasons first: check_writable clears only the host-mode reason.
+        self.read_only = if !crc_ok(&dir) {
             Some("the profile directory's CRC is wrong".into())
         } else if !crc_ok(&flash.0) {
             Some(format!("profile {active}'s CRC is wrong"))
+        } else if host {
+            // Solaar's "Onboard Profiles: Disabled" (host mode) does this.
+            Some(HOST_MODE.into())
         } else {
             None
         };
@@ -641,12 +653,13 @@ impl<T: Read + Write> Session<T> {
     /// Refuses unless writes are allowed and the mouse is still in onboard mode (another
     /// tool can switch it to host mode at any time).
     fn check_writable(&mut self) -> io::Result<()> {
-        self.writable()?;
-        if self.call(F_ONBOARD_PROFILES, 2, &[])?[0] != 1 {
-            self.read_only = Some(HOST_MODE.into());
-            return self.writable();
+        let onboard = self.call(F_ONBOARD_PROFILES, 2, &[])?[0] == 1;
+        match (onboard, self.read_only.as_deref()) {
+            (true, Some(HOST_MODE)) => self.read_only = None,
+            (false, None) => self.read_only = Some(HOST_MODE.into()),
+            _ => {}
         }
-        Ok(())
+        self.writable()
     }
 
     fn writable(&self) -> io::Result<()> {
@@ -811,7 +824,9 @@ impl<T: Read + Write> Session<T> {
         self.validate(&self.staged)?;
         self.check_unchanged()?;
         self.backup()?;
-        // Again right before writing, to keep the window for another tool small.
+        // Again right before writing (the backup takes ~290 reads), to keep the window for
+        // another tool small.
+        self.check_writable()?;
         self.check_unchanged()?;
         let data = self.staged.sealed();
         let original = self.flash.0;
@@ -877,7 +892,8 @@ impl<T: Read + Write> Session<T> {
     pub fn controls(&mut self) -> io::Result<Vec<Control>> {
         // The profile buttons can switch profiles behind our back.
         let c = self.call(F_ONBOARD_PROFILES, 4, &[])?;
-        if u16::from_be_bytes([c[0], c[1]]) != self.active && !self.dirty() {
+        let failed = self.read_only.as_deref() == Some(READ_FAILED);
+        if (u16::from_be_bytes([c[0], c[1]]) != self.active || failed) && !self.dirty() {
             self.reload()?;
         }
         let dpi_index = self.call(F_ONBOARD_PROFILES, 0xB, &[])?[0] as usize;
@@ -910,8 +926,9 @@ impl<T: Read + Write> Session<T> {
             enabled: dirty && self.read_only.is_none(),
             ..Control::new("save", "Save to mouse", Kind::Action).group("Profile")
         });
+        // Also the way out of a read-only state ("discard to try again").
         v.push(Control {
-            enabled: dirty,
+            enabled: dirty || self.read_only.is_some(),
             ..Control::new("discard", "Discard changes", Kind::Action).group("Profile")
         });
         v.push(Control::new("factory", "Load factory settings", Kind::Action).group("Profile"));
@@ -1597,6 +1614,8 @@ mod tests {
         (F_ADJUSTABLE_DPI, 12),
     ];
 
+    type Trigger = Box<dyn FnOnce(&mut State)>;
+
     struct State {
         sectors: HashMap<u16, [u8; SECTOR_SIZE]>,
         current: u16,
@@ -1604,6 +1623,10 @@ mod tests {
         onboard_mode: u8,
         /// Fails the next request to (feature, function) with this HID++ 2.0 error.
         fail_next: Option<(u16, u8, u8)>,
+        /// Fails the memoryRead after this many more reads, with this error.
+        fail_after_reads: Option<(usize, u8)>,
+        /// Runs once when this sector's first chunk is read (another tool acting mid-save).
+        trigger: Option<(u16, Trigger)>,
         pending: Option<(u16, Vec<u8>)>,
         corrupt_next_write: bool,
         /// (feature, function, params) of every request.
@@ -1635,6 +1658,8 @@ mod tests {
             dpi_index: 2,
             onboard_mode: 1,
             fail_next: None,
+            fail_after_reads: None,
+            trigger: None,
             pending: None,
             corrupt_next_write: false,
             log: vec![],
@@ -1649,6 +1674,26 @@ mod tests {
             {
                 self.fail_next = None;
                 return Err(code);
+            }
+            if (feature, f) == (F_ONBOARD_PROFILES, 5) {
+                let at = (
+                    u16::from_be_bytes([p[0], p[1]]),
+                    u16::from_be_bytes([p[2], p[3]]),
+                );
+                if self
+                    .trigger
+                    .as_ref()
+                    .is_some_and(|(sector, _)| at == (*sector, 0))
+                {
+                    let (_, run) = self.trigger.take().unwrap();
+                    run(self);
+                }
+                if let Some((n, code)) = self.fail_after_reads {
+                    self.fail_after_reads = n.checked_sub(1).map(|m| (m, code));
+                    if n == 0 {
+                        return Err(code);
+                    }
+                }
             }
             Ok(match (feature, f) {
                 (0x0000, 0) => {
@@ -2182,6 +2227,122 @@ mod tests {
         assert!(s.set("profile", &Value::Index(1)).is_err());
         assert!(no_writes(&st));
         assert!(s.dirty(), "edits kept");
+    }
+
+    fn flash_frames(st: &Rc<RefCell<State>>) -> usize {
+        let st = st.borrow();
+        st.log
+            .iter()
+            .filter(|(f, n, _)| *f == F_ONBOARD_PROFILES && (6..=8).contains(n))
+            .count()
+    }
+
+    #[test]
+    fn profile_changed_during_the_backup_is_refused() {
+        let (mut s, st, tmp) = session("during-backup");
+        s.set("dpi1", &Value::Number(500.0)).unwrap();
+        // Another tool writes profile 1 while the backup reads the last ROM sector.
+        st.borrow_mut().trigger = Some((
+            0x0101,
+            Box::new(|f: &mut State| {
+                let mut p = Profile(f.sectors[&1]);
+                p.set_dpi(4, 6450);
+                f.sectors.insert(1, p.sealed());
+            }),
+        ));
+        let e = s.save().unwrap_err();
+        assert!(e.to_string().contains("changed on the mouse"), "{e}");
+        assert_eq!(flash_frames(&st), 0);
+        assert!(tmp.0.exists(), "the backup ran first");
+        assert_eq!(
+            Profile(st.borrow().sectors[&1]).dpi(4),
+            6450,
+            "the other tool's change kept"
+        );
+    }
+
+    #[test]
+    fn host_mode_entered_during_the_backup_is_refused() {
+        let (mut s, st, _tmp) = session("host-backup");
+        s.set("dpi1", &Value::Number(500.0)).unwrap();
+        st.borrow_mut().trigger = Some((0x0101, Box::new(|f: &mut State| f.onboard_mode = 2)));
+        assert!(s.save().unwrap_err().to_string().contains("host mode"));
+        assert_eq!(flash_frames(&st), 0);
+    }
+
+    #[test]
+    fn directory_corrupted_mid_session_is_refused() {
+        let (mut s, st, _tmp) = session("dir-mid");
+        st.borrow_mut().sectors.get_mut(&0).unwrap()[40] ^= 1;
+        assert!(s.select_profile(2).unwrap_err().to_string().contains("CRC"));
+        assert!(no_writes(&st));
+    }
+
+    #[test]
+    fn failed_read_after_a_profile_switch_keeps_the_old_profile() {
+        for n in 16..32 {
+            let (mut s, st, _tmp) = session(&format!("switch-{n}"));
+            st.borrow_mut().current = 2; // the profile button switched profiles
+            st.borrow_mut().fail_after_reads = Some((n, BUSY));
+            assert!(s.controls().is_err(), "n={n}");
+            assert_eq!((s.active, &s.flash.0[..]), (1, P1), "n={n}");
+            assert!(s.read_only.is_some());
+            // The next poll reloads and recovers.
+            let c = s.controls().unwrap();
+            assert_eq!((s.active, s.read_only.as_deref()), (2, None));
+            assert!(matches!(
+                find(&c, "profile"),
+                Kind::Choice { index: Some(1), .. }
+            ));
+        }
+    }
+
+    #[test]
+    fn a_failed_reload_can_be_retried() {
+        let (mut s, st, _tmp) = session("retry");
+        st.borrow_mut().fail_next = Some((F_ONBOARD_PROFILES, 5, BUSY));
+        assert!(s.set("discard", &Value::Trigger).is_err());
+        assert_eq!(s.read_only.as_deref(), Some(READ_FAILED));
+        // No staged edits: the next poll retries, and Discard is offered meanwhile.
+        let c = s.controls().unwrap();
+        assert!(s.read_only.is_none());
+        assert!(c.iter().any(|c| c.id == "discard"));
+    }
+
+    #[test]
+    fn discard_is_offered_while_read_only() {
+        let (mut s, st, _tmp) = session_with("ro-discard", |f| f.onboard_mode = 2);
+        let c = s.controls().unwrap();
+        assert!(c.iter().find(|c| c.id == "discard").unwrap().enabled);
+        assert!(!c.iter().find(|c| c.id == "save").unwrap().enabled);
+        assert!(no_writes(&st));
+    }
+
+    #[test]
+    fn host_mode_clears_when_onboard_mode_returns() {
+        let (mut s, st, _tmp) = session("host-back");
+        s.set("dpi1", &Value::Number(500.0)).unwrap();
+        st.borrow_mut().onboard_mode = 2;
+        assert!(s.save().is_err());
+        st.borrow_mut().onboard_mode = 1;
+        s.save().unwrap();
+        assert_eq!(
+            Profile(st.borrow().sectors[&1]).dpi(0),
+            500,
+            "edits kept and saved"
+        );
+    }
+
+    #[test]
+    fn host_mode_without_a_current_profile_opens_read_only() {
+        let (mut s, st, _tmp) = session_with("host-zero", |f| {
+            f.onboard_mode = 2;
+            f.current = 0;
+        });
+        assert_eq!(s.read_only.as_deref(), Some(HOST_MODE));
+        assert_eq!(s.active, 1);
+        assert!(s.controls().is_ok());
+        assert!(no_writes(&st));
     }
 
     /// Read-only: the real detection and open path, then every control. Sends getters only.
