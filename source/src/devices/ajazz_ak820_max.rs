@@ -787,6 +787,8 @@ pub struct Host {
     pub hall: Vec<Option<HallKey>>,
     /// The last state read for each effect, by mode number (the board keeps one per effect).
     pub modes: Vec<Option<LedParam>>,
+    /// Which stored picture `picture` belongs to (picture mode's flags high nibble).
+    pub picture_number: Option<u8>,
 }
 
 impl Default for Host {
@@ -797,6 +799,7 @@ impl Default for Host {
             upload_ready: true,
             hall: vec![None; 128],
             modes: vec![None; 32],
+            picture_number: None,
         }
     }
 }
@@ -1272,6 +1275,16 @@ impl Device for Ak820Max {
         let state = read_state(link).inspect_err(|_| self.drop_link())?;
         if let Some(m) = self.host.modes.get_mut(usize::from(state.led.mode)) {
             *m = Some(state.led);
+        }
+        // another stored picture became active: the cached colours belong to the old one
+        if state.led.mode == 13 {
+            let number = state.led.flags >> 4;
+            if self.host.picture_number.is_some_and(|n| n != number) {
+                self.host.picture = vec![None; 128];
+                self.host.unsaved = false;
+                self.picture_read = false;
+            }
+            self.host.picture_number = Some(number);
         }
         // in picture mode 0x8C reads the stored picture back (seen on this board); once per
         // link, and only into slots the user hasn't set, so unsaved edits survive
