@@ -264,8 +264,10 @@ impl Binding {
                 let [h, l] = u.to_be_bytes();
                 [0x80, 0x03, h, l]
             }
-            // The form libratbag writes (as in the user's profile 1); ROM has 00 here.
-            Binding::Special(code) => [0x90, code, 0xFF, 0x00],
+            // The factory form: the ROM profile (sector 0x0101), G HUB's profiles 2-5 and a
+            // G HUB G-Shift profile on this mouse (libratbag#1089) all have 00 in byte 2. With
+            // libratbag's FF there, G-Shift (0x0B) didn't engage on the user's G502 (#97).
+            Binding::Special(code) => [0x90, code, 0x00, 0x00],
             Binding::Disabled => [0xFF; 4],
             Binding::Macro { sector, address } => {
                 let [ah, al] = address.to_be_bytes();
@@ -359,13 +361,11 @@ impl Profile {
     pub fn set_binding(&mut self, i: usize, b: Binding) {
         self.put_binding(P_BUTTONS + 4 * i, b);
     }
-    /// Writes a binding; a special replacing a special keeps the slot's bytes 2-3, so only
-    /// the code byte changes.
+    /// Writes a binding; a slot that already holds this same special keeps its bytes 2-3,
+    /// and any other special goes in the factory form.
     fn put_binding(&mut self, o: usize, b: Binding) {
         let new = b.encode();
-        if new[0] == 0x90 && self.0[o] == 0x90 {
-            self.0[o + 1] = new[1];
-        } else {
+        if !(new[0] == 0x90 && self.0[o..o + 2] == new[..2]) {
             self.0[o..o + 4].copy_from_slice(&new);
         }
     }
@@ -2513,7 +2513,7 @@ mod tests {
                 [0x80, 0x02, 0x02, 0x04],
             ),
             (Binding::Consumer(0x00E9), [0x80, 0x03, 0x00, 0xE9]),
-            (Binding::Special(0x0C), [0x90, 0x0C, 0xFF, 0x00]),
+            (Binding::Special(0x0C), [0x90, 0x0C, 0x00, 0x00]),
             (Binding::Disabled, [0xFF; 4]),
             (
                 Binding::Macro {
@@ -3888,7 +3888,7 @@ mod tests {
         }
         let mut p = Profile::from_sector(P1).unwrap();
         p.set_gshift_binding(3, Binding::Special(0x03));
-        assert_eq!(&p.0[96 + 12..96 + 16], &[0x90, 0x03, 0xFF, 0x00]);
+        assert_eq!(&p.0[96 + 12..96 + 16], &[0x90, 0x03, 0x00, 0x00]);
         assert_eq!(
             p.binding(3),
             Binding::Mouse(0x08),
@@ -4206,13 +4206,15 @@ mod tests {
     }
 
     #[test]
-    fn a_special_replacing_a_special_keeps_its_other_bytes() {
-        let mut p = Profile::from_sector(P2).unwrap(); // ROM form: 90 0C 00 00 on G9
-        p.set_binding(8, Binding::Special(0x0B));
+    fn specials_go_in_the_factory_form_unless_the_slot_already_holds_them() {
+        let mut p = Profile::from_sector(P1).unwrap(); // libratbag's form: 90 0C FF 00 on G9
+        p.set_binding(8, Binding::Special(0x0C)); // the same special: kept as read
+        assert_eq!(p.0[64..68], [0x90, 0x0C, 0xFF, 0x00]);
+        p.set_binding(8, Binding::Special(0x0B)); // another special: the factory form
         assert_eq!(p.0[64..68], [0x90, 0x0B, 0x00, 0x00]);
         p.set_binding(8, Binding::Mouse(0x01));
-        p.set_binding(8, Binding::Special(0x0B)); // fresh: the writers' form
-        assert_eq!(p.0[64..68], [0x90, 0x0B, 0xFF, 0x00]);
+        p.set_binding(8, Binding::Special(0x0B));
+        assert_eq!(p.0[64..68], [0x90, 0x0B, 0x00, 0x00]);
     }
 
     #[test]
@@ -4419,7 +4421,7 @@ mod tests {
         s.save().unwrap();
         let saved = Profile(st.borrow().sectors[&1]);
         assert_eq!(saved.gshift_binding(0), Binding::Special(0x03));
-        assert_eq!(&saved.0[96..100], &[0x90, 0x03, 0xFF, 0x00]);
+        assert_eq!(&saved.0[96..100], &[0x90, 0x03, 0x00, 0x00]);
         assert_eq!(
             saved.binding(0),
             Binding::Mouse(0x01),
@@ -4620,7 +4622,9 @@ mod tests {
     }
 
     /// The sector the live G-Shift step writes, from the given profile 1.
-    fn gshift_test_sector(p1: &[u8; SECTOR_SIZE]) -> [u8; SECTOR_SIZE] {
+    /// `own_slot` also fills G9's own G-Shift slot with left click, as G HUB never leaves it
+    /// empty (libratbag#1089); the second try if the first doesn't engage (#97).
+    fn gshift_test_sector(p1: &[u8; SECTOR_SIZE], own_slot: bool) -> [u8; SECTOR_SIZE] {
         let mut p = Profile(*p1);
         p.set_binding(8, Binding::Special(0x0B)); // G9: battery check -> G-Shift
         p.set_gshift_binding(
@@ -4630,21 +4634,31 @@ mod tests {
                 key: 0x04,
             },
         ); // G-Shift + G8: "a"
+        if own_slot {
+            p.set_gshift_binding(8, Binding::Mouse(0x01)); // G-Shift + G9: left click
+        }
         p.sealed()
     }
 
     #[test]
     fn the_g_shift_test_writes_exactly_the_checked_bytes() {
         let original: [u8; SECTOR_SIZE] = P1.try_into().unwrap();
-        let new = gshift_test_sector(&original);
+        let new = gshift_test_sector(&original, false);
         let diff: Vec<usize> = (0..SECTOR_SIZE)
             .filter(|&i| new[i] != original[i])
             .collect();
-        assert_eq!(diff, [65, 124, 125, 126, 127, 253, 254]);
-        assert_eq!(new[64..68], [0x90, 0x0B, 0xFF, 0x00], "byte 66 stays FF");
+        assert_eq!(diff, [65, 66, 124, 125, 126, 127, 253, 254]);
+        // G HUB's own G-Shift binding on this mouse (libratbag#1089), and the ROM's form.
+        assert_eq!(new[64..68], [0x90, 0x0B, 0x00, 0x00]);
         assert_eq!(new[124..128], [0x80, 0x02, 0x00, 0x04]);
-        assert_eq!(new[253..255], [0xB5, 0x76]);
+        assert_eq!(new[253..255], [0x72, 0x0C]);
         assert!(crc_ok(&new));
+        let second = gshift_test_sector(&original, true);
+        let diff: Vec<usize> = (0..SECTOR_SIZE).filter(|&i| second[i] != new[i]).collect();
+        assert_eq!(diff, [128, 129, 130, 131, 253, 254]);
+        assert_eq!(second[128..132], [0x80, 0x01, 0x00, 0x01]);
+        assert_eq!(second[253..255], [0x42, 0xB0]);
+        assert!(crc_ok(&second));
     }
 
     #[test]
@@ -5330,8 +5344,10 @@ mod tests {
     /// the G-Shift bank DPI up (G8) types "a". The user holds G9, presses G8 in a text field,
     /// and releases G8 before G9. While G9 is held, left and right click do nothing (the rest
     /// of the bank is unused).
-    /// `restore`: puts the original profile 1 back. It runs from a terminal with the keyboard
-    /// alone, in case G-Shift sticks.
+    /// With `RGBGUI_G502_GSHIFT_OWN_SLOT=1`, save also makes G-Shift + G9 a left click (the
+    /// second try).
+    /// `restore`: puts the original profile 1 back from either save. It runs from a terminal
+    /// with the keyboard alone, in case G-Shift sticks.
     #[test]
     #[ignore = "writes G502 flash; needs RGBGUI_LIVE_WRITE=<this test>"]
     fn live_gshift() {
@@ -5358,9 +5374,12 @@ mod tests {
                 current, original,
                 "profile 1 unchanged since the research dump"
             );
-            s.staged = Profile(gshift_test_sector(&original));
+            let own_slot =
+                std::env::var_os("RGBGUI_G502_GSHIFT_OWN_SLOT").is_some_and(|v| v == "1");
+            let target = gshift_test_sector(&original, own_slot);
+            s.staged = Profile(target);
             s.save().unwrap();
-            assert_eq!(s.read_sector(1).unwrap(), gshift_test_sector(&original));
+            assert_eq!(s.read_sector(1).unwrap(), target);
             println!(">>> Saved. In a text field: hold G9 (battery check), press G8 (DPI up):");
             println!(
                 ">>> it types 'a'. Release G8 before G9. Left/right click pause while G9 is held."
@@ -5370,9 +5389,9 @@ mod tests {
                 println!(">>> Profile 1 is already the original; nothing to write.");
                 return;
             }
-            assert_eq!(
-                current,
-                gshift_test_sector(&original),
+            assert!(
+                current == gshift_test_sector(&original, false)
+                    || current == gshift_test_sector(&original, true),
                 "only the test change; not restoring"
             );
             s.backup().unwrap();
