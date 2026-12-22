@@ -1051,10 +1051,9 @@ pub fn actions() -> Vec<(String, Binding)> {
 
 /// The macro step kinds the app writes: the ones run on the mouse in a live test (#24). Key
 /// down and up ran in #202's sitting; Delay, Consumer, vertical Scroll (down) and Move
-/// (right) in the mixed-macro sitting. The wheel's FD scrolled a little down, so its byte is
-/// signed and scrolling up is offered too. Button stays out (a stray click isn't worth a
-/// test). `set_macro` refuses sideways scroll (its own op, 0x21) and moves left or up: +400
-/// reads the same signed or unsigned, so a negative move could still fly the other way.
+/// (right) in the mixed-macro sitting; scroll up and moves left and up in the sign check, so
+/// both move fields and the wheel byte are signed. Button stays out (a stray click isn't
+/// worth a test), and `set_macro` refuses sideways scroll (its own op, 0x21).
 const MACRO_STEPS: [StepKind; 5] = [
     StepKind::Key,
     StepKind::Consumer,
@@ -1940,14 +1939,6 @@ impl<T: Read + Write> Session<T> {
         {
             return Err(refuse(
                 "sideways scrolling isn't verified on this mouse yet; scroll up or down instead",
-            ));
-        }
-        if steps
-            .iter()
-            .any(|s| matches!(s, Step::Move { dx, dy } if *dx < 0 || *dy < 0))
-        {
-            return Err(refuse(
-                "moving left or up isn't verified on this mouse yet; move right or down instead",
             ));
         }
         let bytes = steps_to_ops(steps)
@@ -5705,13 +5696,21 @@ mod tests {
                 down: true,
             }],
             vec![Step::Scroll { dx: 1, dy: 0 }],
-            vec![Step::Move { dx: -400, dy: 0 }],
-            vec![Step::Move { dx: 0, dy: -1 }],
             vec![key(true); 90], // 270 bytes
         ] {
             assert!(s.set("macros", &Value::Macro(1, m(steps))).is_err());
         }
         assert_eq!(flash_frames(&st), writes);
+        // The sign check's steps (scroll up, move left and up) are offered and write its sector.
+        let signs = vec![
+            Step::Scroll { dx: 0, dy: 3 },
+            Step::Delay(2000),
+            Step::Move { dx: -400, dy: 0 },
+            Step::Delay(2000),
+            Step::Move { dx: 0, dy: -300 },
+        ];
+        s.set("macros", &Value::Macro(2, m(signs))).unwrap();
+        assert_eq!(st.borrow().sectors[&8], signs_test_sectors(&original).0);
         // The mixed-macro sitting's steps, as the editor sends them, write its exact sector.
         let press = |usage, down| Step::Key { usage, down };
         let mixed = vec![
