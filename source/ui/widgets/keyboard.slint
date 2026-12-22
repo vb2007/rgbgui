@@ -294,4 +294,10 @@ export component KeyboardEditor inherits VerticalLayout {
             }
         }
     }
+
+    // A key's action is elided on small keys; the key under the keyboard cursor shows in full.
+    if root.action-mode && root.keys.length > 0: Text {
+        text: root.keys[root.cursor].label + ": " + root.keys[root.cursor].text + (root.keys[root.cursor].pending ? " (being written)" : "");
+        color: Theme.muted;
+    }
 }

@@ -1285,4 +1285,61 @@ mod tests {
         );
         drop(link);
     }
+
+    fn key_map() -> Control {
+        let key = |label: &str, x: f32, led| model::Key {
+            label: label.into(),
+            x,
+            y: 0.0,
+            w: 1.0,
+            h: 1.0,
+            led_index: led,
+        };
+        control(model::Control::new(
+            "layer1",
+            "Layer 1",
+            Kind::KeyMap {
+                // the knob's led_index repeats another key's; key maps index by position
+                keys: vec![key("A", 0.0, 7), key("Knob", 1.0, 7), key("C", 2.0, 3)],
+                actions: vec![
+                    Some(model::Action::Named(1)),
+                    None,
+                    Some(model::Action::Keys(vec![0x0007_00E0, 0x0007_0006])),
+                ],
+                options: vec!["Default".into(), "Vol +".into()],
+                max_keys: 3,
+            },
+        ))
+    }
+
+    #[test]
+    fn key_maps_number_keys_by_position_and_show_their_actions() {
+        let c = key_map();
+        assert_eq!(c.kind, ControlKind::KeyMap);
+        let keys: Vec<Key> = c.keys.iter().collect();
+        assert_eq!(
+            keys.iter().map(|k| k.led).collect::<Vec<_>>(),
+            vec![0, 1, 2]
+        );
+        let texts: Vec<String> = keys.iter().map(|k| k.text.to_string()).collect();
+        assert_eq!(texts, vec!["Vol +", "—", "L Ctrl + C"]);
+        assert_eq!(c.max, 3.0);
+    }
+
+    #[test]
+    fn key_map_text_input_names_an_option_or_a_chord() {
+        let c = key_map();
+        assert_eq!(
+            from_text(&c, 1, "Vol +"),
+            Some(Value::Action(1, model::Action::Named(1)))
+        );
+        assert_eq!(
+            from_text(&c, 2, "L Shift + F13"),
+            Some(Value::Action(
+                2,
+                model::Action::Keys(vec![0x0007_00E1, 0x0007_0068])
+            ))
+        );
+        assert_eq!(from_text(&c, 0, "Nonsense"), None);
+    }
 }
