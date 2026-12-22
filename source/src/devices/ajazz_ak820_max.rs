@@ -21,6 +21,9 @@ pub mod op {
     pub const SET_DEBOUNCE: u8 = 0x11;
     pub const SET_SLEEP: u8 = 0x12;
     pub const SET_CLOCK: u8 = 0x28;
+    /// Screen picture announce and data. Not on any list yet: no path sends them.
+    pub const SCREEN_START: u8 = 0xA5;
+    pub const SCREEN_DATA: u8 = 0x25;
 
     pub const SET_LEDPARAM: u8 = 0x07;
     pub const SET_USERPIC: u8 = 0x0C;
@@ -318,6 +321,72 @@ pub fn encode_userpic(colors: &[[u8; 3]; 128]) -> Vec<Report> {
             r
         })
         .collect()
+}
+
+/// The screen: 128 × 128 RGB565, five stored picture slots.
+pub const SCREEN_SIDE: usize = 128;
+pub const SCREEN_SLOTS: u8 = 5;
+const FRAME_BYTES: usize = SCREEN_SIDE * SCREEN_SIDE * 2;
+const SCREEN_PAGE: usize = 56;
+
+/// A still picture for stored slot 0..=4: the `0xA5` announce and its `0x25` pages. `pixels`
+/// is row-major (`y * 128 + x`); the stream goes column by column, RGB565 high byte first.
+/// shortcut: always the full 128×128 box, not the vendor's box around non-black pixels; trim it
+/// if uploads get slow or GIFs run short of flash.
+pub fn encode_still(slot: u8, pixels: &[Rgb]) -> Option<(Report, Vec<Report>)> {
+    if slot >= SCREEN_SLOTS || pixels.len() != SCREEN_SIDE * SCREEN_SIDE {
+        return None;
+    }
+    let stream: Vec<u8> = (0..SCREEN_SIDE)
+        .flat_map(|x| (0..SCREEN_SIDE).map(move |y| pixels[y * SCREEN_SIDE + x]))
+        .flat_map(|[r, g, b]| {
+            (u16::from(r >> 3) << 11 | u16::from(g >> 2) << 5 | u16::from(b >> 3)).to_be_bytes()
+        })
+        .collect();
+    let len = (FRAME_BYTES as u32).to_le_bytes();
+    let (frames, delay) = (1, 0);
+    let mut start = packet(op::SCREEN_START, &[slot, frames, delay, len[0], len[1], 0]);
+    start[8..16].copy_from_slice(&[0, 0, 128, 128, 0, 0, 0, 0]); // box low bytes, then high
+    start[16..18].copy_from_slice(&len[2..4]);
+    let pages = stream
+        .chunks(SCREEN_PAGE)
+        .enumerate()
+        .map(|(i, data)| {
+            let i = (i as u16).to_le_bytes();
+            let n = data.len() as u8;
+            let mut r = packet(op::SCREEN_DATA, &[slot, frames, delay, i[0], i[1], n]);
+            r[8..8 + data.len()].copy_from_slice(data);
+            r
+        })
+        .collect();
+    Some((start, pages))
+}
+
+/// The data length an announce gives: bytes 4..6 and 16..18, little-endian.
+fn screen_len(r: &Report) -> usize {
+    u32::from_le_bytes([r[4], r[5], r[16], r[17]]) as usize
+}
+
+/// The whole upload, checked before its first byte goes out: every page in order, of the
+/// announce's slot, count and delay, 56 bytes each but the last, adding up to the length.
+pub fn screen_upload_ok(start: &Report, pages: &[Report]) -> bool {
+    let len = screen_len(start);
+    let count = len.div_ceil(SCREEN_PAGE);
+    start[0] == op::SCREEN_START
+        && payload_ok(start)
+        && pages.len() == count
+        && pages.iter().enumerate().all(|(i, p)| {
+            let want = if i + 1 == count {
+                len - SCREEN_PAGE * i
+            } else {
+                SCREEN_PAGE
+            };
+            p[0] == op::SCREEN_DATA
+                && payload_ok(p)
+                && p[1..4] == start[1..4]
+                && usize::from(u16::from_le_bytes([p[4], p[5]])) == i
+                && usize::from(p[6]) == want
+        })
 }
 
 /// One key cap for the per-key widget. x/y/w/h in key units (1.0 = one key), x/y top-left.
@@ -732,6 +801,23 @@ fn payload_ok(r: &Report) -> bool {
         }
         // the two user layers only
         op::SET_PROFILE => (r[1] == 0 || r[1] == 4) && r[2..7] == [0; 5],
+        // a still picture, one full frame to slot 0..=4 (frame count 1, delay 0)
+        op::SCREEN_START => {
+            r[1] < SCREEN_SLOTS
+                && r[2..4] == [1, 0]
+                && r[6] == 0
+                && screen_len(r) == FRAME_BYTES
+                && r[8..16] == [0, 0, 128, 128, 0, 0, 0, 0]
+                && r[18..].iter().all(|b| *b == 0)
+        }
+        op::SCREEN_DATA => {
+            let n = usize::from(r[6]);
+            r[1] < SCREEN_SLOTS
+                && r[2..4] == [1, 0]
+                && usize::from(u16::from_le_bytes([r[4], r[5]])) < FRAME_BYTES.div_ceil(SCREEN_PAGE)
+                && (1..=SCREEN_PAGE).contains(&n)
+                && r[8 + n..].iter().all(|b| *b == 0)
+        }
         op::SET_CLOCK => {
             let year = u16::from_be_bytes([r[8], r[9]]);
             r[1..7] == [0; 6]
@@ -2265,6 +2351,9 @@ fn backup_root() -> std::path::PathBuf {
 pub fn probe() -> io::Result<Vec<Box<dyn Device>>> {
     Ok(hidraw::find(VID, PID)
         .into_iter()
+        // wired only (PID 4015, a USB bus path): Bluetooth writes are other reports, and the
+        // board refuses screen uploads over 2.4 GHz and Bluetooth
+        .filter(|n| n.phys.starts_with("usb-"))
         .filter(|n| {
             n.report_descriptor()
                 .is_ok_and(|d| is_vendor_node(n.interface, &d))
@@ -3645,6 +3734,79 @@ mod tests {
         let mut dev = sim(&[]);
         dev.set("screen_clock", &Value::Trigger).unwrap();
         assert_eq!(sim_sets(&dev), [op::SET_CLOCK]);
+    }
+
+    #[test]
+    fn still_pictures_encode_column_by_column_in_big_endian_565() {
+        // asymmetric: green at (0,0), blue at (0,1), red at (1,0); a mirror-image bug moves them
+        let mut px = vec![[0u8; 3]; SCREEN_SIDE * SCREEN_SIDE];
+        px[0] = [0, 255, 0];
+        px[SCREEN_SIDE] = [0, 0, 255]; // x 0, y 1
+        px[1] = [255, 0, 0]; // x 1, y 0
+        let (start, pages) = encode_still(2, &px).unwrap();
+        assert_eq!(
+            &start[..18],
+            &hex("a5020100008000d7000080800000000000 00"
+                .replace(' ', "")
+                .as_str())[..18]
+        );
+        assert!(start[18..].iter().all(|b| *b == 0));
+        assert_eq!(pages.len(), 586);
+        assert_eq!(&pages[0][..12], &hex("250201000000389f07e0001f")[..12]);
+        // red: stream byte 256 (column 1, row 0) = page 4, offset 32
+        assert_eq!(&pages[4][..8], &hex("250201000400389b")[..8]);
+        assert_eq!(&pages[4][40..42], &[0xF8, 0x00]);
+        assert_eq!(&pages[585][..8], &hex("2502010049020884")[..8]);
+        assert!(pages[585][16..].iter().all(|b| *b == 0));
+        assert!(screen_upload_ok(&start, &pages));
+        assert!(encode_still(5, &px).is_none() && encode_still(0, &px[1..]).is_none());
+    }
+
+    #[test]
+    fn screen_uploads_are_refused_unless_whole_and_in_order() {
+        let px = vec![[9u8; 3]; SCREEN_SIDE * SCREEN_SIDE];
+        let (start, pages) = encode_still(0, &px).unwrap();
+        let resealed = |mut r: Report, i: usize, v: u8| {
+            r[i] = v;
+            r[7] = ck(&r[..7]);
+            r
+        };
+        // the announce: length, box, frame count and slot are fixed for a still
+        for bad in [
+            resealed(start, 4, 2),
+            resealed(start, 1, 5),
+            resealed(start, 2, 2),
+            resealed(start, 3, 50),
+        ] {
+            assert!(!payload_ok(&bad) && !screen_upload_ok(&bad, &pages));
+        }
+        let mut wide = start;
+        wide[10] = 129;
+        assert!(!payload_ok(&wide));
+        // a page: too long, empty, past the end, bytes past its length
+        let mut tail = pages[585];
+        tail[16] = 1;
+        for bad in [
+            resealed(pages[0], 6, 57),
+            resealed(pages[0], 6, 0),
+            resealed(pages[0], 5, 3),
+            tail,
+        ] {
+            assert!(!payload_ok(&bad));
+        }
+        // the whole: a page missing, two swapped, another slot, a short page mid-stream
+        let mut v = pages.clone();
+        v.pop();
+        assert!(!screen_upload_ok(&start, &v));
+        let mut v = pages.clone();
+        v.swap(1, 2);
+        assert!(!screen_upload_ok(&start, &v));
+        let mut v = pages.clone();
+        v[3] = resealed(v[3], 1, 1);
+        assert!(!screen_upload_ok(&start, &v));
+        let mut v = pages.clone();
+        v[3] = resealed(v[3], 6, 8);
+        assert!(!screen_upload_ok(&start, &v));
     }
 
     #[test]
