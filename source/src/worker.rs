@@ -73,14 +73,36 @@ pub fn spawn(apply: impl Fn(Update) + Send + Clone + 'static) -> (Sender<Command
     let stop = Arc::new(AtomicBool::new(false));
     let flag = stop.clone();
     let handle = thread::spawn(move || {
-        let send = |update| {
+        let send = |update: Update| {
             let apply = apply.clone();
             // Fails only once the window has closed, while queued writes drain: nothing to show.
             let _ = slint::invoke_from_event_loop(move || apply(update));
         };
+        // Low-battery checks; `show` sends each notification from a thread of its own.
+        let send = with_battery_watch(send, crate::notify::show, std::time::Instant::now);
         run_until(devices::detect(), rx, send, &flag)
     });
     (tx, Worker { handle, stop })
+}
+
+/// Wraps `send` so every device-list update is checked for low batteries first; `show` gets
+/// each notification that is due at `clock()`.
+pub fn with_battery_watch(
+    send: impl Fn(Update),
+    show: impl Fn(&crate::notify::Notification),
+    clock: impl Fn() -> std::time::Instant,
+) -> impl Fn(Update) {
+    let watch = std::cell::RefCell::new(crate::notify::BatteryWatch::default());
+    move |update| {
+        if let Update::Devices(list) = &update {
+            watch
+                .borrow_mut()
+                .check(list, clock())
+                .iter()
+                .for_each(&show);
+        }
+        send(update)
+    }
 }
 
 /// The worker loop, separate from Slint so tests can drive it.
@@ -360,6 +382,83 @@ pub(crate) fn guarded<T>(call: impl FnOnce() -> io::Result<T>) -> io::Result<T> 
 mod tests {
     use super::*;
     use crate::model::{Fit, Kind};
+
+    /// A headset whose battery readout follows a script, one entry per read.
+    struct Draining(std::collections::VecDeque<&'static str>);
+
+    impl Device for Draining {
+        fn id(&self) -> String {
+            "test:headset".into()
+        }
+        fn name(&self) -> String {
+            "Test Headset".into()
+        }
+        fn kind(&self) -> DeviceKind {
+            DeviceKind::Headset
+        }
+        fn controls(&mut self) -> io::Result<Vec<Control>> {
+            let text = self.0.pop_front().unwrap_or("50%");
+            Ok(vec![Control::new(
+                "battery",
+                "Battery",
+                Kind::Readout(text.into()),
+            )])
+        }
+        fn set(&mut self, _: &str, _: &Value) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn poll_noise_gives_one_notification_through_the_worker() {
+        // 30 s refreshes of a voltage estimate wobbling around 15 %, then a charge, then low
+        // again: two episodes, so exactly two notifications.
+        let script = [
+            "16%",
+            "14%",
+            "15%",
+            "14%",
+            "13%",
+            "14%",
+            "16%",
+            "12%",
+            "13%", // first episode
+            "13% (estimate), charging",
+            "14%",
+            "14%",
+            "13%", // charged, then low again
+        ];
+        let reads = script.len();
+        let device = Draining(script.into_iter().collect());
+        let (tx, rx) = mpsc::channel();
+        for _ in 1..reads {
+            tx.send(Command::Refresh).unwrap();
+            // keeps the refreshes from being coalesced into one
+            tx.send(Command::Set {
+                device: "none".into(),
+                control: "x".into(),
+                value: Value::Trigger,
+            })
+            .unwrap();
+        }
+        drop(tx);
+        let start = std::time::Instant::now();
+        let tick = std::cell::Cell::new(0u64);
+        let clock = || {
+            let t = tick.get();
+            tick.set(t + 1);
+            start + std::time::Duration::from_secs(30 * t)
+        };
+        let shown = std::cell::RefCell::new(Vec::new());
+        let show = |n: &crate::notify::Notification| shown.borrow_mut().push(n.summary.clone());
+        run(
+            vec![Box::new(device)],
+            rx,
+            with_battery_watch(|_| {}, show, clock),
+        );
+        assert_eq!(tick.get(), reads as u64, "one check per refresh");
+        assert_eq!(*shown.borrow(), ["Test Headset: battery low"; 2]);
+    }
 
     fn set(control: &str, value: Value) -> Command {
         Command::Set {
