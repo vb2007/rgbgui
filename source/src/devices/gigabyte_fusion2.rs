@@ -733,7 +733,51 @@ fn modes(zone: Zone) -> Vec<Mode> {
     m
 }
 
+/// Per-zone white balance: the gain on each channel, out of 255, for every colour this driver
+/// sends to the zone (effect colours and per-LED frames; black stays black). The board's own
+/// LEDs have weak blue, so full white looks orange there (#6, #205); the presets lower red more
+/// than green, in steps big enough to tell apart. Colours the board picks itself (colour cycle,
+/// random, palette effects) can't be corrected.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WhiteBalance {
+    #[default]
+    None,
+    Light,
+    Medium,
+    Strong,
+}
+
+impl WhiteBalance {
+    pub const ALL: [Self; 4] = [Self::None, Self::Light, Self::Medium, Self::Strong];
+
+    /// Red, green and blue gains out of 255.
+    pub fn gains(self) -> [u8; 3] {
+        match self {
+            Self::None => [255, 255, 255],
+            Self::Light => [210, 225, 255],
+            Self::Medium => [160, 190, 255],
+            Self::Strong => [110, 150, 255],
+        }
+    }
+
+    pub fn scale(self, c: Rgb) -> Rgb {
+        let g = self.gains();
+        std::array::from_fn(|i| ((u16::from(c[i]) * u16::from(g[i]) + 127) / 255) as u8)
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::Light => "Light",
+            Self::Medium => "Medium",
+            Self::Strong => "Strong",
+        }
+    }
+}
+
 struct ZoneState {
+    /// Applied to every colour sent to this zone.
+    wb: WhiteBalance,
     mode: Mode,
     /// Effect parameters; `kind` comes from `mode`.
     e: Effect,
@@ -827,6 +871,7 @@ impl Fusion2 {
             calibration_loaded: false,
             info: None,
             zones: std::array::from_fn(|_| ZoneState {
+                wb: WhiteBalance::None,
                 mode: Mode::Unchanged,
                 e: Effect::default(),
                 sent: None,
@@ -949,9 +994,15 @@ impl Fusion2 {
         }
     }
 
-    /// LED count and colour order per header: the calibration this controller can't keep.
+    /// LED count and colour order per header, and white balance per zone: the calibration this
+    /// controller can't keep.
     fn settings(&self) -> Settings {
         let mut s = Settings::new();
+        for (key, z) in ZONE_KEYS.iter().zip(&self.zones) {
+            if z.wb != WhiteBalance::None {
+                s.insert(format!("{key}.white_balance.value"), z.wb.label().into());
+            }
+        }
         for (key, h) in ["d_led1", "d_led2"].into_iter().zip(&self.headers) {
             if !h.leds.is_empty() {
                 s.insert(format!("{key}.leds.count"), h.leds.len().to_string());
@@ -968,6 +1019,14 @@ impl Fusion2 {
 
     /// Ignores missing or malformed entries: calibration is a convenience, never an error.
     fn apply_settings(&mut self, s: &Settings) {
+        for (key, z) in ZONE_KEYS.iter().zip(&mut self.zones) {
+            if let Some(v) = s.get(&format!("{key}.white_balance.value")) {
+                z.wb = WhiteBalance::ALL
+                    .into_iter()
+                    .find(|w| w.label().eq_ignore_ascii_case(v))
+                    .unwrap_or(z.wb);
+            }
+        }
         for (key, h) in ["d_led1", "d_led2"].into_iter().zip(&mut self.headers) {
             if let Some(n) = s
                 .get(&format!("{key}.leds.count"))
@@ -1023,6 +1082,16 @@ impl Fusion2 {
                         options: labels,
                         index,
                     },
+                )
+                .group(group),
+            );
+            let options = WhiteBalance::ALL.map(|w| w.label().to_string()).to_vec();
+            let index = WhiteBalance::ALL.iter().position(|w| *w == z.wb);
+            out.push(
+                Control::new(
+                    &id("white_balance"),
+                    "White balance",
+                    Kind::Choice { options, index },
                 )
                 .group(group),
             );
@@ -1194,6 +1263,7 @@ impl Fusion2 {
             ("colors", Value::Number(n)) => z.e.colors = *n as u8,
             ("flashes", Value::Number(n)) => z.e.flashes = *n as u8,
             ("fade", Value::Bool(b)) => z.e.fade = *b,
+            ("white_balance", Value::Index(i)) => z.wb = WhiteBalance::ALL[*i],
             _ => {
                 let h = header_of(zone).expect("only headers have other controls");
                 let hs = &mut self.headers[h as usize];
@@ -1325,6 +1395,7 @@ impl Fusion2 {
     fn content(&mut self, zone: Zone) -> Vec<Packet> {
         let mut out = Vec::new();
         let zi = zone_index(zone);
+        let wb = self.zones[zi].wb;
         if let Some(h) = header_of(zone)
             && self.wants_direct(h)
         {
@@ -1336,7 +1407,11 @@ impl Fusion2 {
                 (vec![[255, 0, 0], [0, 255, 0]], ColorOrder::Rgb)
             } else {
                 (
-                    hs.leds.iter().map(|c| c.unwrap_or_default()).collect(),
+                    // The ruler and colour test above stay pure channels: they find the order.
+                    hs.leds
+                        .iter()
+                        .map(|c| wb.scale(c.unwrap_or_default()))
+                        .collect(),
                     hs.order.unwrap_or(ColorOrder::Grb),
                 )
             };
@@ -1357,11 +1432,13 @@ impl Fusion2 {
             return out;
         }
         if let Mode::Effect(kind) = self.zones[zi].mode {
+            let e = self.zones[zi].e;
             let p = encode_effect(
                 zone,
                 &Effect {
                     kind,
-                    ..self.zones[zi].e
+                    color: wb.scale(e.color),
+                    ..e
                 },
             );
             if self.zones[zi].sent != Some(p) {
@@ -1900,6 +1977,117 @@ mod tests {
 
     fn mode_index(zone: Zone, m: Mode) -> Value {
         Value::Index(modes(zone).iter().position(|x| *x == m).unwrap())
+    }
+
+    #[test]
+    fn white_balance_presets_lower_red_and_green_in_clear_steps_and_keep_black() {
+        assert_eq!(WhiteBalance::None.scale([12, 200, 255]), [12, 200, 255]);
+        let whites = WhiteBalance::ALL.map(|w| w.scale([255, 255, 255]));
+        assert_eq!(
+            whites,
+            [
+                [255, 255, 255],
+                [210, 225, 255],
+                [160, 190, 255],
+                [110, 150, 255]
+            ]
+        );
+        for pair in whites.windows(2) {
+            // Each step lowers red and green by at least 30, so neighbours look different.
+            assert!(pair[0][0] - pair[1][0] >= 30 && pair[0][1] - pair[1][1] >= 30);
+        }
+        for w in WhiteBalance::ALL {
+            assert_eq!(w.scale([0, 0, 0]), [0, 0, 0], "{w:?}: black stays black");
+        }
+        assert_eq!(
+            WhiteBalance::Medium.scale([255, 0, 0]),
+            [160, 0, 0],
+            "pure red stays red"
+        );
+    }
+
+    #[test]
+    fn an_effect_colour_is_sent_white_balanced_and_a_preset_change_resends_it() {
+        let mut d = driver();
+        let stat = mode_index(Zone::ChipsetAccent, Mode::Effect(EffectKind::Static));
+        d.plan("accent.mode", &stat).unwrap();
+        d.plan("accent.color", &Value::Color([255, 255, 255]))
+            .unwrap();
+        let p = d.plan("accent.white_balance", &Value::Index(2)).unwrap();
+        // BGR on the wire: blue ff, green be (190), red a0 (160).
+        assert_eq!(
+            &p[0][..17],
+            &[
+                0xcc, 0x22, 0x04, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0xff, 0, 0xff, 0xbe, 0xa0
+            ]
+        );
+        assert_eq!(p[1], apply(0x04));
+        assert!(
+            d.plan("accent.white_balance", &Value::Index(2))
+                .unwrap()
+                .is_empty(),
+            "unchanged"
+        );
+        // The user's chosen colour stays as chosen; only the wire is scaled.
+        assert_eq!(
+            d.zones[zone_index(Zone::ChipsetAccent)].e.color,
+            [255, 255, 255]
+        );
+        // Off is unaffected.
+        let off = mode_index(Zone::ChipsetAccent, Mode::Effect(EffectKind::Off));
+        let p = d.plan("accent.mode", &off).unwrap();
+        assert_eq!(p[0][11..17], [1, 0, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn per_led_frames_are_white_balanced_but_the_ruler_isnt() {
+        let mut d = driver();
+        d.plan("d_led2.leds", &Value::LedCount(1)).unwrap();
+        d.plan("d_led2.white_balance", &Value::Index(3)).unwrap();
+        d.plan("d_led2.mode", &mode_index(Zone::DLed2, Mode::Direct))
+            .unwrap();
+        let p = d
+            .plan("d_led2.leds", &Value::LedColor(0, [255, 255, 255]))
+            .unwrap();
+        let order = d.headers[1].order.unwrap_or(ColorOrder::Grb);
+        assert_eq!(p, encode_frame(Header::DLed2, &[[110, 150, 255]], order));
+        // A preset change on a lit strip re-sends the frame, scaled the new way.
+        let p = d.plan("d_led2.white_balance", &Value::Index(1)).unwrap();
+        assert_eq!(p, encode_frame(Header::DLed2, &[[210, 225, 255]], order));
+        let p = d.plan("d_led2.ruler", &Value::Bool(true)).unwrap();
+        assert!(
+            p.ends_with(&encode_frame(Header::DLed2, &ruler_frame(1, 0), order)),
+            "the ruler stays pure channels"
+        );
+    }
+
+    #[test]
+    fn white_balance_is_kept_in_the_calibration_store() {
+        let mut d = driver();
+        assert!(
+            !d.settings().keys().any(|k| k.contains("white_balance")),
+            "None isn't stored"
+        );
+        d.plan("accent.white_balance", &Value::Index(2)).unwrap();
+        let s = d.settings();
+        assert_eq!(
+            s.get("accent.white_balance.value").map(String::as_str),
+            Some("Medium")
+        );
+        let mut e = driver();
+        e.apply_settings(&s);
+        assert_eq!(
+            e.zones[zone_index(Zone::ChipsetAccent)].wb,
+            WhiteBalance::Medium
+        );
+        let mut bad = Settings::new();
+        bad.insert("accent.white_balance.value".into(), "Purple".into());
+        e.apply_settings(&bad);
+        assert_eq!(
+            e.zones[zone_index(Zone::ChipsetAccent)].wb,
+            WhiteBalance::Medium,
+            "ignored"
+        );
     }
 
     #[test]
@@ -2675,7 +2863,10 @@ mod tests {
                     (vec![[255, 0, 0], [0, 255, 0]], ColorOrder::Rgb)
                 } else {
                     (
-                        hs.leds.iter().map(|c| c.unwrap_or_default()).collect(),
+                        hs.leds
+                            .iter()
+                            .map(|c| z.wb.scale(c.unwrap_or_default()))
+                            .collect(),
                         hs.order.unwrap_or(ColorOrder::Grb),
                     )
                 };
@@ -2699,7 +2890,8 @@ mod tests {
             }
         }
         if let Mode::Effect(kind) = z.mode {
-            let want = encode_effect(zone, &Effect { kind, ..z.e });
+            let color = z.wb.scale(z.e.color);
+            let want = encode_effect(zone, &Effect { kind, color, ..z.e });
             if s.applied[zone.slot() as usize] != Some(want) {
                 return Err(format!("{zone:?}: effect not applied"));
             }
@@ -2780,6 +2972,7 @@ mod tests {
                     Value::Color([rand(256) as u8, 1, 2]),
                 ),
                 (_, 7) => (format!("{key}.brightness"), Value::Number(rand(256) as f32)),
+                (_, 8) => (format!("{key}.white_balance"), Value::Index(rand(4))),
                 _ => (format!("{key}.mode"), Value::Index(rand(modes(zone).len()))),
             };
             {
