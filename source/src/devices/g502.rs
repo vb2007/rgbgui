@@ -1427,15 +1427,21 @@ impl Device for G502 {
         self.with(|s| s.set(control, value))
     }
     fn scene(&self, scene: &Scene) -> ScenePlan {
-        scene_plan(scene)
+        let read_only = self.session.as_ref().and_then(|s| s.read_only.as_deref());
+        scene_plan(scene, read_only)
     }
 }
 
 /// A scene on both zones (DPI lights, then logo), each zone's effect before its colour.
 /// LED edits only preview and stage: a scene never saves to the mouse's flash, so the staged
-/// profile shows unsaved changes and the plan says so, whatever the look.
-fn scene_plan(scene: &Scene) -> ScenePlan {
-    const UNSAVED: &str = "shown, not saved to the mouse: Save keeps it, Discard reverts";
+/// profile shows unsaved changes and the plan says so, whatever the look. While the mouse is
+/// read-only (`read_only`: host mode, a bad CRC, no user profile) an edit is staged but not
+/// shown, so the scene is unsupported then instead of applying invisibly.
+fn scene_plan(scene: &Scene, read_only: Option<&str>) -> ScenePlan {
+    if let Some(why) = read_only {
+        return ScenePlan::unsupported(&format!("the mouse can't show changes now: {why}"));
+    }
+    const UNSAVED: &str = "shown, not saved to the mouse: Save or Discard before switching profiles; a replug or Discard reverts it";
     let mut changes = Vec::new();
     for z in 0..ZONES {
         let (effect, color) = match *scene {
@@ -1474,7 +1480,7 @@ mod tests {
         for sc in &scenes {
             let (mut s, st, _tmp) = session("scene");
             let before = st.borrow().log.len();
-            for (id, v) in &scene_plan(sc).changes {
+            for (id, v) in &scene_plan(sc, None).changes {
                 s.set(id, v)
                     .unwrap_or_else(|e| panic!("{sc:?} {id}: {e:?}"));
             }
@@ -1496,7 +1502,7 @@ mod tests {
             );
         }
         let (mut s, _st, _tmp) = session("scene2");
-        for (id, v) in &scene_plan(&Scene::TwoColour([1, 1, 1], [2, 2, 2])).changes {
+        for (id, v) in &scene_plan(&Scene::TwoColour([1, 1, 1], [2, 2, 2]), None).changes {
             s.set(id, v).unwrap();
         }
         assert!(matches!(
@@ -1517,6 +1523,8 @@ mod tests {
             EFFECTS,
             ["Off", "Fixed colour", "Colour cycle", "Breathing"]
         );
+        let ro = scene_plan(&Scene::Static([1, 1, 1]), Some(HOST_MODE));
+        assert!(ro.changes.is_empty() && matches!(ro.fit, crate::model::Fit::Unsupported(_)));
     }
 
     const DIR: &[u8] = include_bytes!("../../tests/fixtures/g502/sector-0000.bin");
