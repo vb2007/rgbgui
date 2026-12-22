@@ -20,6 +20,8 @@ pub mod op {
     pub const SET_LEDPARAM: u8 = 0x07;
     pub const SET_USERPIC: u8 = 0x0C;
     pub const SET_KEY_SLOT: u8 = 0x13;
+    pub const SET_FN_SLOT: u8 = 0x15;
+
     pub const SET_MACRO: u8 = 0x16;
     pub const SET_HALL_KEY: u8 = 0x1A;
     pub const SET_HALL_PRESET: u8 = 0x1D;
@@ -358,7 +360,9 @@ pub const KEYS: &[KeyCap] = &[
 
 // ---- Driver ----------------------------------------------------------------------------
 
-use crate::model::{Control, Device, DeviceKind, Key, Kind, Rgb, Value};
+use crate::model::{
+    Action, Control, Device, DeviceKind, Key, Kind, Macro, MacroSize, Rgb, Step, StepKind, Value,
+};
 use crate::transport::hidraw::{self, Hidraw, HidrawNode};
 use std::io;
 use std::time::{Duration, Instant};
@@ -375,6 +379,8 @@ const POST_SET: Duration = Duration::from_secs(2);
 /// Faster cadences stalled the endpoint on other boards of this family.
 const PAGE_GAP: Duration = Duration::from_millis(100);
 const UPLOAD_INTERVAL: Duration = Duration::from_secs(10);
+/// How long one refresh may spend loading keymaps and macros (the worker serves every device).
+const LOAD_BUDGET: Duration = Duration::from_millis(1000);
 
 /// Opcodes the driver may send. Everything else is refused before it reaches the wire:
 /// unknown opcodes can be live writes on this firmware family (boot, erase, calibration).
@@ -388,6 +394,7 @@ const WRITES: &[u8] = &[
     op::SET_LEDPARAM,
     op::SET_KBOPTION,
     op::SET_KEY_SLOT,
+    op::SET_FN_SLOT,
     op::SET_MACRO,
     op::SET_HALL_KEY,
     op::SET_HALL_PRESET,
@@ -601,11 +608,17 @@ fn payload_ok(r: &Report) -> bool {
         op::SET_HALL_KEY => r[25] != 0,
         // shortcut: Esc and Fn keep their actions until #41 brings a remap editor with a
         // recovery path; losing Fn loses the Fn layer
-        op::SET_KEY_SLOT => match r[2] {
-            0 => r[8..12] == [0x00, 0x00, 0x29, 0x00],
-            65 => r[8..12] == [0x0A, 0x01, 0x00, 0x00],
-            _ => true,
-        },
+        // only the user layers (0 and 4); 1..3 and 5..7 hold DKS, mod-tap and toggle bindings
+        op::SET_KEY_SLOT => {
+            (r[1] == 0 || r[1] == 4)
+                && match r[2] {
+                    0 => r[8..12] == [0x00, 0x00, 0x29, 0x00],
+                    65 => r[8..12] == [0x0A, 0x01, 0x00, 0x00],
+                    _ => true,
+                }
+        }
+        // the one Fn layer (index 0); its Fn-key slot stays empty, as the vendor leaves it
+        op::SET_FN_SLOT => r[1] == 0 && (r[2] != 65 || r[8..12] == [0, 0, 0, 0]),
         _ => true,
     }
 }
@@ -1259,10 +1272,668 @@ pub fn read_picture<T: Transport, C: Clock>(link: &mut Link<T, C>) -> io::Result
         .collect())
 }
 
+// ---- Keymap and macros --------------------------------------------------------------------
+
+/// The keymap layers this driver edits. Device layers 1–3 and 5–7 hold the DKS, mod-tap and
+/// toggle bindings and belong to a Hall editor (#45).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Layer {
+    /// UI layer 1, device layer 0.
+    Base1,
+    /// UI layer 2, device layer 4.
+    Base2,
+    Fn,
+}
+
+impl Layer {
+    /// Load order: the active layer first, then Fn, then the second layer.
+    pub const ALL: [Layer; 3] = [Layer::Base1, Layer::Fn, Layer::Base2];
+
+    fn index(self) -> usize {
+        match self {
+            Layer::Base1 => 0,
+            Layer::Fn => 1,
+            Layer::Base2 => 2,
+        }
+    }
+
+    fn id(self) -> &'static str {
+        match self {
+            Layer::Base1 => "keymap_1",
+            Layer::Base2 => "keymap_2",
+            Layer::Fn => "keymap_fn",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Layer::Base1 => "Layer 1",
+            Layer::Base2 => "Layer 2",
+            Layer::Fn => "Fn layer",
+        }
+    }
+
+    fn from_id(id: &str) -> Option<Layer> {
+        Layer::ALL.into_iter().find(|l| l.id() == id)
+    }
+
+    /// The read opcode and its first parameter (layer, or the Fn-layer index 0).
+    fn read(self) -> (u8, u8) {
+        match self {
+            Layer::Base1 => (op::GET_KEYMATRIX, 0),
+            Layer::Base2 => (op::GET_KEYMATRIX, 4),
+            Layer::Fn => (op::GET_FN, 0),
+        }
+    }
+
+    /// The single-slot write for `slot`.
+    fn write(self, slot: u8, action: [u8; 4]) -> Option<Report> {
+        match self {
+            Layer::Base1 => encode_key_slot(0, slot, action),
+            Layer::Base2 => encode_key_slot(4, slot, action),
+            Layer::Fn => encode_fn_slot(slot, action),
+        }
+    }
+}
+
+/// One Fn-layer slot: `15 00 slot … CK` with the action at bytes 8..12. Flash write.
+pub fn encode_fn_slot(slot: u8, action: [u8; 4]) -> Option<Report> {
+    if slot > 127 {
+        return None;
+    }
+    let mut r = packet(op::SET_FN_SLOT, &[0, slot]);
+    r[8..12].copy_from_slice(&action);
+    Some(r)
+}
+
+/// The knob's three remappable slots: no LED, drawn above the nav column.
+const KNOB: [(&str, f32, u8); 3] = [
+    ("Knob ↺", 14.0, 91),
+    ("Knob", 14.875, 53),
+    ("Knob ↻", 15.625, 90),
+];
+
+/// The remappable keys in `KeyMap` order (the 81 keys, then the knob) and their slots.
+pub fn keymap_keys() -> Vec<(Key, u8)> {
+    let mut keys: Vec<(Key, u8)> = keys()
+        .into_iter()
+        .map(|k| {
+            let slot = k.led_index as u8;
+            (k, slot)
+        })
+        .collect();
+    for (label, x, slot) in KNOB {
+        keys.push((
+            Key {
+                label: label.into(),
+                x,
+                y: 0.0,
+                w: 0.75,
+                h: 1.0,
+                led_index: usize::from(slot),
+            },
+            slot,
+        ));
+    }
+    keys
+}
+
+/// Named actions with a fixed code. Positions 0 and 1 share the all-zero code: "Disabled" in a
+/// base layer, "Base layer" (fall through) in the Fn layer.
+const NAMED: &[(&str, [u8; 4])] = &[
+    ("Disabled", [0, 0, 0, 0]),
+    ("Base layer", [0, 0, 0, 0]),
+    ("Fn", [0x0A, 0x01, 0x00, 0x00]),
+    ("Right Fn", [0x0A, 0x01, 0x01, 0x00]),
+    ("Mouse left", [0x01, 0x00, 0xF0, 0x00]),
+    ("Mouse right", [0x01, 0x00, 0xF1, 0x00]),
+    ("Mouse middle", [0x01, 0x00, 0xF2, 0x00]),
+    ("Mouse back", [0x01, 0x00, 0xF3, 0x00]),
+    ("Mouse forward", [0x01, 0x00, 0xF4, 0x00]),
+    ("Wheel up", [0x01, 0x00, 0xF5, 0x01]),
+    ("Wheel down", [0x01, 0x00, 0xF5, 0xFF]),
+    ("Power", [0x02, 0x81, 0x00, 0x00]),
+    ("Sleep", [0x02, 0x82, 0x00, 0x00]),
+    ("Wake", [0x02, 0x83, 0x00, 0x00]),
+];
+const DISABLED: usize = 0;
+const BASE_LAYER: usize = 1;
+/// Macro binding modes, `09 mode slot 00`.
+const MACRO_MODES: [&str; 3] = ["repeat", "toggle", "while held"];
+const MACRO_OPTIONS: usize = MACRO_SLOTS as usize * MACRO_MODES.len();
+
+/// The keymap action list shared by the three layers: `NAMED`, then the macro bindings, then
+/// every code read from the board that has no name. Append-only for the device's lifetime,
+/// because `Action::Named` is a position.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Actions {
+    unnamed: Vec<[u8; 4]>,
+}
+
+impl Actions {
+    pub fn options(&self) -> Vec<String> {
+        let mut options: Vec<String> = NAMED.iter().map(|(n, _)| n.to_string()).collect();
+        for slot in 0..MACRO_SLOTS {
+            for mode in MACRO_MODES {
+                options.push(format!("Macro {} ({mode})", slot + 1));
+            }
+        }
+        for c in &self.unnamed {
+            options.push(format!(
+                "System {:02X} {:02X} {:02X} {:02X}",
+                c[0], c[1], c[2], c[3]
+            ));
+        }
+        options
+    }
+
+    /// The action for a slot's code; a code without a name is appended as an option.
+    pub fn decode(&mut self, code: [u8; 4], layer: Layer) -> Action {
+        if code == [0; 4] {
+            return Action::Named(if layer == Layer::Fn {
+                BASE_LAYER
+            } else {
+                DISABLED
+            });
+        }
+        let key = |b: u8| (0x04..=0xE7).contains(&b);
+        let page7 =
+            |bs: &[u8]| Action::Keys(bs.iter().map(|b| 0x0007_0000 | u32::from(*b)).collect());
+        match code {
+            // only the layouts the vendor writes, so a re-encode gives the same bytes
+            [0, 0, k, 0] if key(k) => return page7(&[k]),
+            [0, m, k, 0] if key(m) && key(k) => return page7(&[m, k]),
+            [0, m1, m2, k] if key(m1) && key(m2) && key(k) => return page7(&[m1, m2, k]),
+            [0x03, 0, lo, hi] if (lo, hi) != (0, 0) => {
+                return Action::Keys(vec![0x000C_0000 | u32::from(u16::from_le_bytes([lo, hi]))]);
+            }
+            [0x09, mode, slot, 0]
+                if usize::from(mode) < MACRO_MODES.len() && slot < MACRO_SLOTS =>
+            {
+                return Action::Named(
+                    NAMED.len() + usize::from(slot) * MACRO_MODES.len() + usize::from(mode),
+                );
+            }
+            _ => {}
+        }
+        if let Some(i) = NAMED.iter().skip(2).position(|(_, c)| *c == code) {
+            return Action::Named(i + 2);
+        }
+        let i = self
+            .unnamed
+            .iter()
+            .position(|c| *c == code)
+            .unwrap_or_else(|| {
+                self.unnamed.push(code);
+                self.unnamed.len() - 1
+            });
+        Action::Named(NAMED.len() + MACRO_OPTIONS + i)
+    }
+
+    /// The code for an action, or `InvalidInput` for one this keyboard can't store there.
+    pub fn encode(&self, action: &Action, layer: Layer) -> io::Result<[u8; 4]> {
+        let bad =
+            |why: &str| io::Error::new(io::ErrorKind::InvalidInput, format!("{action:?}: {why}"));
+        match action {
+            Action::Named(DISABLED) if layer == Layer::Fn => Err(bad(
+                "an empty Fn-layer slot falls through to the base layer; pick \"Base layer\"",
+            )),
+            Action::Named(BASE_LAYER) if layer != Layer::Fn => {
+                Err(bad("only the Fn layer falls through"))
+            }
+            Action::Named(n) if *n < NAMED.len() => Ok(NAMED[*n].1),
+            Action::Named(n) if *n < NAMED.len() + MACRO_OPTIONS => {
+                let i = n - NAMED.len();
+                Ok([
+                    0x09,
+                    (i % MACRO_MODES.len()) as u8,
+                    (i / MACRO_MODES.len()) as u8,
+                    0,
+                ])
+            }
+            Action::Named(n) => self
+                .unnamed
+                .get(n - NAMED.len() - MACRO_OPTIONS)
+                .copied()
+                .ok_or_else(|| bad("no such option")),
+            Action::Keys(usages) => {
+                let ids: Option<Vec<u8>> = usages
+                    .iter()
+                    .map(|u| {
+                        (u >> 16 == 0x07 && (0x04..=0xE7).contains(&(u & 0xFFFF)))
+                            .then_some((u & 0xFF) as u8)
+                    })
+                    .collect();
+                match (ids.as_deref(), usages.as_slice()) {
+                    (Some([k]), _) => Ok([0, 0, *k, 0]),
+                    (Some([m, k]), _) => Ok([0, *m, *k, 0]),
+                    (Some([m1, m2, k]), _) => Ok([0, *m1, *m2, *k]),
+                    (_, [u]) if u >> 16 == 0x0C && u & 0xFFFF != 0 => {
+                        let [lo, hi] = ((u & 0xFFFF) as u16).to_le_bytes();
+                        Ok([0x03, 0, lo, hi])
+                    }
+                    _ => Err(bad("up to 3 keyboard keys together, or one consumer key")),
+                }
+            }
+        }
+    }
+}
+
+/// Encoded macro: u16 LE repeat count, then records, then `00 00 00 00`. Keys and buttons are
+/// `code flags` (bit 7 down, bits 0..6 an inline delay of 1..127 ms, else a u16 delay follows),
+/// a move is `F9 flags dx dy` (plus a u16 delay when flags is 0), a lone delay `00 00 lo hi`.
+/// Zero delays are dropped: a zero lone delay would read as the end.
+pub fn encode_macro_steps(repeat: u16, steps: &[Step]) -> io::Result<Vec<u8>> {
+    let bad = |why: String| io::Error::new(io::ErrorKind::InvalidInput, why);
+    let lone = |out: &mut Vec<u8>, mut ms: u32| {
+        while ms > 0 {
+            let d = ms.min(0xFFFF) as u16;
+            out.extend_from_slice(&[0, 0]);
+            out.extend_from_slice(&d.to_le_bytes());
+            ms -= u32::from(d);
+        }
+    };
+    let mut out = repeat.to_le_bytes().to_vec();
+    let mut i = 0;
+    // delays before the first event
+    while let Some(Step::Delay(ms)) = steps.get(i) {
+        lone(&mut out, *ms);
+        i += 1;
+    }
+    while i < steps.len() {
+        let (code, down, mv) = match steps[i] {
+            Step::Key { usage, down }
+                if usage >> 16 == 0x07 && (0x04..=0xE7).contains(&(usage & 0xFFFF)) =>
+            {
+                ((usage & 0xFF) as u8, down, None)
+            }
+            Step::Button { button, down } if (1..=5).contains(&button) => {
+                (0xF0 + button - 1, down, None)
+            }
+            Step::Move { dx, dy } => {
+                let (Ok(dx), Ok(dy)) = (i8::try_from(dx), i8::try_from(dy)) else {
+                    return Err(bad(format!("a move of ({dx}, {dy}) is beyond ±127")));
+                };
+                (0xF9, false, Some((dx, dy)))
+            }
+            s => {
+                return Err(bad(format!(
+                    "{s:?} can't be stored in this keyboard's macros"
+                )));
+            }
+        };
+        i += 1;
+        let mut delay: u32 = 0;
+        while let Some(Step::Delay(ms)) = steps.get(i) {
+            delay = delay.saturating_add(*ms);
+            i += 1;
+        }
+        let inline = if (1..=127).contains(&delay) {
+            delay as u8
+        } else {
+            0
+        };
+        match mv {
+            Some((dx, dy)) => out.extend_from_slice(&[0xF9, inline, dx as u8, dy as u8]),
+            None => out.extend_from_slice(&[code, u8::from(down) << 7 | inline]),
+        }
+        if inline == 0 {
+            let first = delay.min(0xFFFF) as u16;
+            out.extend_from_slice(&first.to_le_bytes());
+            lone(&mut out, delay - u32::from(first));
+        }
+    }
+    out.extend_from_slice(&[0, 0, 0, 0]);
+    Ok(out)
+}
+
+/// The repeat count and steps of a macro blob, or `None` for bytes this driver can't read.
+pub fn decode_macro_steps(blob: &[u8]) -> Option<(u16, Vec<Step>)> {
+    let repeat = u16::from_le_bytes([*blob.first()?, *blob.get(1)?]);
+    let mut steps = Vec::new();
+    let mut i = 2;
+    let u16_at = |i: usize| Some(u16::from_le_bytes([*blob.get(i)?, *blob.get(i + 1)?]));
+    let delay = |steps: &mut Vec<Step>, inline: u8, i: &mut usize| -> Option<()> {
+        let ms = if inline > 0 {
+            u32::from(inline)
+        } else {
+            let d = u16_at(*i)?;
+            *i += 2;
+            u32::from(d)
+        };
+        if ms > 0 {
+            steps.push(Step::Delay(ms));
+        }
+        Some(())
+    };
+    loop {
+        let code = *blob.get(i)?;
+        match code {
+            0 if blob.get(i..i + 4)? == [0, 0, 0, 0] => return Some((repeat, steps)),
+            0 if *blob.get(i + 1)? == 0 => {
+                steps.push(Step::Delay(u32::from(u16_at(i + 2)?)));
+                i += 4;
+            }
+            0x04..=0xE7 | 0xF0..=0xF4 => {
+                let flags = *blob.get(i + 1)?;
+                let down = flags & 0x80 != 0;
+                steps.push(if code >= 0xF0 {
+                    Step::Button {
+                        button: code - 0xF0 + 1,
+                        down,
+                    }
+                } else {
+                    Step::Key {
+                        usage: 0x0007_0000 | u32::from(code),
+                        down,
+                    }
+                });
+                i += 2;
+                delay(&mut steps, flags & 0x7F, &mut i)?;
+            }
+            0xF9 => {
+                let flags = *blob.get(i + 1)?;
+                let (dx, dy) = (*blob.get(i + 2)? as i8, *blob.get(i + 3)? as i8);
+                steps.push(Step::Move {
+                    dx: dx.into(),
+                    dy: dy.into(),
+                });
+                i += 4;
+                delay(&mut steps, flags & 0x7F, &mut i)?;
+            }
+            _ => return None,
+        }
+    }
+}
+
+/// The encoder's byte count, for the model's size checks (unencodable steps count as too big).
+fn macro_size(steps: &[Step]) -> usize {
+    encode_macro_steps(1, steps).map_or(usize::MAX, |b| b.len())
+}
+
+/// The vendor app treats a macro of 248 or more bytes as full.
+pub const MACRO_MAX_BYTES: usize = 248;
+
+/// Keymaps and macros as read from the board, filled a little at a time.
+#[derive(Debug, Clone, Default)]
+pub struct Stored {
+    /// By `Layer::index`.
+    pub layers: [Option<Keymap>; 3],
+    /// Raw 256-byte blobs by slot (`None` = not read yet).
+    pub macros: Vec<Option<Vec<u8>>>,
+}
+
+impl Stored {
+    fn new() -> Self {
+        Self {
+            layers: [None, None, None],
+            macros: vec![None; usize::from(MACRO_SLOTS)],
+        }
+    }
+
+    fn loaded(&self) -> (usize, usize) {
+        (
+            self.layers.iter().flatten().count(),
+            self.macros.iter().flatten().count(),
+        )
+    }
+
+    /// Whether any loaded layer binds macro `slot`.
+    fn bound(&self, slot: u8) -> bool {
+        self.layers
+            .iter()
+            .flatten()
+            .flatten()
+            .any(|c| c[0] == 0x09 && c[2] == slot && c[3] == 0)
+    }
+}
+
+/// Raw pages read once each after one 0x80 sentinel; a page equal to the sentinel or to its
+/// own request is refused. For display; writes verify with the double read of `read_page`.
+fn read_pages<T: Transport, C: Clock>(
+    link: &mut Link<T, C>,
+    opcode: u8,
+    a: u8,
+    pages: std::ops::Range<u8>,
+) -> io::Result<Vec<Report>> {
+    let sentinel = link.query(&packet(op::GET_REV, &[]))?;
+    pages
+        .map(|page| {
+            let request = packet(opcode, &[a, page]);
+            let reply = link.query(&request)?;
+            if reply == sentinel || reply == request {
+                return Err(io::Error::other(format!(
+                    "no reply to {opcode:#04x} {a} {page}"
+                )));
+            }
+            Ok(reply)
+        })
+        .collect()
+}
+
+/// A macro slot's blob: page 0, and pages 1..=3 only when page 0 isn't empty.
+fn read_macro<T: Transport, C: Clock>(link: &mut Link<T, C>, slot: u8) -> io::Result<Vec<u8>> {
+    let first = read_pages(link, op::GET_MACRO, slot, 0..1)?;
+    let mut blob: Vec<u8> = first[0].to_vec();
+    if blob.iter().any(|b| *b != 0) {
+        for page in read_pages(link, op::GET_MACRO, slot, 1..4)? {
+            blob.extend_from_slice(&page);
+        }
+    }
+    blob.resize(MACRO_BYTES, 0);
+    Ok(blob)
+}
+
+/// Loads what isn't loaded yet, in order (layer 1, Fn, layer 2, then macros), stopping once
+/// `budget` is used up, so one refresh never blocks the worker for long.
+pub fn load_some<T: Transport, C: Clock>(
+    link: &mut Link<T, C>,
+    stored: &mut Stored,
+    budget: Duration,
+    now: impl Fn() -> Duration,
+) -> io::Result<()> {
+    let start = now();
+    for layer in Layer::ALL {
+        if stored.layers[layer.index()].is_none() {
+            if now() - start >= budget {
+                return Ok(());
+            }
+            let (opcode, a) = layer.read();
+            let pages = read_pages(link, opcode, a, 0..KEYMAP_PAGES)?;
+            stored.layers[layer.index()] = decode_keymap(&pages);
+        }
+    }
+    for slot in 0..MACRO_SLOTS {
+        if stored.macros[usize::from(slot)].is_none() {
+            if now() - start >= budget {
+                return Ok(());
+            }
+            stored.macros[usize::from(slot)] = Some(read_macro(link, slot)?);
+        }
+    }
+    Ok(())
+}
+
+/// Writes one keymap slot: re-reads its page first (refusing if the board changed since it was
+/// loaded), writes, then re-reads the page and fills `stored` from that read only, failing if
+/// the slot doesn't hold the new code. A write the firmware drops is an error, never a success.
+pub fn write_key_slot<T: Transport, C: Clock>(
+    link: &mut Link<T, C>,
+    stored: &mut Stored,
+    layer: Layer,
+    slot: u8,
+    code: [u8; 4],
+) -> io::Result<()> {
+    let map = stored.layers[layer.index()]
+        .ok_or_else(|| io::Error::other(format!("{} not loaded yet", layer.label())))?;
+    let report = layer
+        .write(slot, code)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "bad slot"))?;
+    let (opcode, a) = layer.read();
+    let page = slot / 16;
+    let fresh = read_page(link, opcode, a, page)?;
+    let cached: Vec<u8> = map[usize::from(page) * 16..usize::from(page) * 16 + 16]
+        .iter()
+        .flatten()
+        .copied()
+        .collect();
+    if fresh[..] != cached[..] {
+        stored.layers[layer.index()] = None; // reload on the next refresh
+        return Err(io::Error::other(format!(
+            "{} changed on the keyboard; reloading",
+            layer.label()
+        )));
+    }
+    link.write(&report)?;
+    let after = read_page(link, opcode, a, page)?;
+    let mut map = map;
+    for (i, c) in after.chunks(4).enumerate() {
+        map[usize::from(page) * 16 + i] = [c[0], c[1], c[2], c[3]];
+    }
+    stored.layers[layer.index()] = Some(map);
+    let landed = map[usize::from(slot)];
+    if landed != code {
+        return Err(io::Error::other(format!(
+            "the keyboard kept {landed:02x?} in {} slot {slot}, not {code:02x?}",
+            layer.label()
+        )));
+    }
+    Ok(())
+}
+
+/// Writes one macro slot, then reads it back and fills `stored` from that read, failing unless
+/// it decodes to the same repeat count and steps. Old bytes past the new end may remain; only
+/// the part up to the end marker counts.
+pub fn write_macro<T: Transport, C: Clock>(
+    link: &mut Link<T, C>,
+    stored: &mut Stored,
+    slot: u8,
+    repeat: u16,
+    steps: &[Step],
+) -> io::Result<()> {
+    let blob = encode_macro_steps(repeat, steps)?;
+    if blob.len() > MACRO_MAX_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} bytes, the limit is {MACRO_MAX_BYTES}", blob.len()),
+        ));
+    }
+    let want = decode_macro_steps(&blob).expect("own encoding decodes");
+    let pages = encode_macro(slot, &blob)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "bad macro slot"))?;
+    for page in &pages {
+        link.write(page)?;
+    }
+    let mut after = Vec::with_capacity(MACRO_BYTES);
+    for page in 0..4 {
+        after.extend_from_slice(&read_page(link, op::GET_MACRO, slot, page)?);
+    }
+    let got = decode_macro_steps(&after);
+    stored.macros[usize::from(slot)] = Some(after);
+    if got.as_ref() != Some(&want) {
+        return Err(io::Error::other(format!(
+            "macro {} read back as {got:?}",
+            slot + 1
+        )));
+    }
+    Ok(())
+}
+
+/// The three `KeyMap` controls and the `Macros` control, from what's loaded so far.
+pub fn keymap_controls(stored: &Stored, actions: &mut Actions) -> Vec<Control> {
+    let keys = keymap_keys();
+    let mut controls: Vec<Control> = Vec::new();
+    let mut decoded = Vec::new();
+    for layer in [Layer::Base1, Layer::Base2, Layer::Fn] {
+        let acts: Vec<Option<Action>> = match &stored.layers[layer.index()] {
+            Some(map) => keys
+                .iter()
+                .map(|(_, slot)| Some(actions.decode(map[usize::from(*slot)], layer)))
+                .collect(),
+            None => vec![None; keys.len()],
+        };
+        decoded.push((layer, acts));
+    }
+    let options = actions.options(); // after decoding, so new unnamed codes are in it
+    for (layer, acts) in decoded {
+        controls.push(
+            Control::new(
+                layer.id(),
+                layer.label(),
+                Kind::KeyMap {
+                    keys: keys.iter().map(|(k, _)| k.clone()).collect(),
+                    actions: acts,
+                    options: options.clone(),
+                    max_keys: 3,
+                },
+            )
+            .group("Keymap"),
+        );
+    }
+    let macros = (0..MACRO_SLOTS)
+        .map(|slot| {
+            let read = stored.macros[usize::from(slot)]
+                .as_deref()
+                .and_then(decode_macro_steps);
+            Macro {
+                name: format!("Macro {}", slot + 1),
+                // an empty slot reads repeat 0; offer 1 for a new macro there
+                repeat: Some(
+                    read.as_ref()
+                        .map_or(1, |(r, s)| if s.is_empty() && *r == 0 { 1 } else { *r }),
+                ),
+                steps: read.map(|(_, s)| s),
+                bound: stored.bound(slot),
+            }
+        })
+        .collect();
+    controls.push(
+        Control::new(
+            "macros",
+            "Macros",
+            Kind::Macros {
+                macros,
+                steps: vec![
+                    StepKind::Key,
+                    StepKind::Button,
+                    StepKind::Delay,
+                    StepKind::Move,
+                ],
+                buttons: 5,
+                max_bytes: MACRO_MAX_BYTES,
+                max_total: usize::from(MACRO_SLOTS) * MACRO_MAX_BYTES,
+                size: MacroSize(macro_size),
+            },
+        )
+        .group("Macros"),
+    );
+    let (layers, macros) = stored.loaded();
+    let state = if layers == 3 && macros == usize::from(MACRO_SLOTS) {
+        "Loaded".to_string()
+    } else {
+        format!("Loading: {layers} of 3 layers, {macros} of {MACRO_SLOTS} macros")
+    };
+    controls.push(
+        Control::new("keymap_state", "Keymap and macros", Kind::Readout(state)).group("Keymap"),
+    );
+    controls
+}
+
 /// The vendor interface: `0xFFFF:2`, no report id, 64-byte feature report. Interfaces 0 and 1
 /// carry the keystrokes and are never opened.
 fn is_vendor_node(interface: Option<u8>, descriptor: &[u8]) -> bool {
     interface == Some(2) && descriptor.starts_with(&[0x06, 0xFF, 0xFF, 0x09, 0x02])
+}
+
+/// `$XDG_DATA_HOME/rgbgui/backup` (or `~/.local/share/rgbgui/backup`), as the G502 driver uses.
+fn backup_root() -> std::path::PathBuf {
+    std::env::var_os("XDG_DATA_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".local/share"))
+        })
+        .unwrap_or_else(std::env::temp_dir)
+        .join("rgbgui/backup")
 }
 
 pub fn probe() -> io::Result<Vec<Box<dyn Device>>> {
@@ -1282,6 +1953,9 @@ pub fn probe() -> io::Result<Vec<Box<dyn Device>>> {
                 epoch: Instant::now(),
                 pacing: Pacing::default(),
                 picture_read: false,
+                stored: Stored::new(),
+                actions: Actions::default(),
+                backed_up: false,
             }) as Box<dyn Device>
         })
         .collect())
@@ -1300,6 +1974,12 @@ struct Ak820Max {
     pacing: Pacing,
     /// The picture was read back (or tried) on this link.
     picture_read: bool,
+    /// Keymaps and macros read so far on this link.
+    stored: Stored,
+    /// The keymap action list; append-only for the device's lifetime (survives reopens).
+    actions: Actions,
+    /// Keymaps and macros were backed up before this link's first keymap or macro write.
+    backed_up: bool,
 }
 
 impl Ak820Max {
@@ -1314,6 +1994,9 @@ impl Ak820Max {
             self.name = "AJAZZ AK820 MAX".into();
             self.link = Some((link, revision));
             self.picture_read = false;
+            // the board may have changed while the link was down (another tool, a replug)
+            self.stored = Stored::new();
+            self.backed_up = false;
         }
         Ok(self.link.as_mut().expect("just opened"))
     }
@@ -1337,6 +2020,32 @@ impl Ak820Max {
         if let Some((link, _)) = self.link.take() {
             self.pacing = link.pacing();
         }
+    }
+
+    /// Saves the loaded keymaps and macros before the first keymap or macro write of a link.
+    /// A failed backup refuses the write.
+    fn backup(&mut self) -> io::Result<()> {
+        if self.backed_up {
+            return Ok(());
+        }
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let dir = backup_root().join(format!("ak820max-{secs}"));
+        std::fs::create_dir_all(&dir)?;
+        for layer in Layer::ALL {
+            if let Some(map) = &self.stored.layers[layer.index()] {
+                let bytes: Vec<u8> = map.iter().flatten().copied().collect();
+                std::fs::write(dir.join(format!("{}.bin", layer.id())), bytes)?;
+            }
+        }
+        for (slot, blob) in self.stored.macros.iter().enumerate() {
+            if let Some(blob) = blob {
+                std::fs::write(dir.join(format!("macro-{:02}.bin", slot + 1)), blob)?;
+            }
+        }
+        self.backed_up = true;
+        Ok(())
     }
 
     fn upload_ready(&self) -> bool {
@@ -1386,7 +2095,13 @@ impl Device for Ak820Max {
             }
         }
         self.host.upload_ready = self.upload_ready();
-        let controls = controls_for(&revision, &state, &self.host);
+        let epoch = self.epoch;
+        self.link()?;
+        let (link, _) = self.link.as_mut().expect("opened above");
+        let loaded = load_some(link, &mut self.stored, LOAD_BUDGET, || epoch.elapsed());
+        loaded.inspect_err(|_| self.drop_link())?;
+        let mut controls = controls_for(&revision, &state, &self.host);
+        controls.extend(keymap_controls(&self.stored, &mut self.actions));
         self.state = Some(state);
         Ok(controls)
     }
@@ -1447,6 +2162,52 @@ impl Device for Ak820Max {
                 link.write(&report).inspect_err(|_| self.drop_link())?;
                 self.host.hall[usize::from(slot)] = Some(key); // the board switches to custom (3)
                 Ok(())
+            }
+            (id, Value::Action(i, action)) if Layer::from_id(id).is_some() => {
+                let layer = Layer::from_id(id).expect("matched");
+                let slot = keymap_keys().get(*i).ok_or_else(invalid)?.1;
+                let code = self.actions.encode(action, layer)?;
+                if self.stored.layers[layer.index()].is_some_and(|m| m[usize::from(slot)] == code) {
+                    return Ok(()); // already so
+                }
+                if self.stored.layers[layer.index()].is_none() {
+                    return Err(io::Error::other(format!(
+                        "{} is still loading",
+                        layer.label()
+                    )));
+                }
+                self.backup()?;
+                self.link()?;
+                let (link, _) = self.link.as_mut().expect("opened above");
+                let written = write_key_slot(link, &mut self.stored, layer, slot, code);
+                written.inspect_err(|e| {
+                    if e.raw_os_error().is_some() {
+                        self.drop_link()
+                    }
+                })
+            }
+            ("macros", Value::Macro(i, m)) => {
+                let slot = u8::try_from(*i)
+                    .ok()
+                    .filter(|s| *s < MACRO_SLOTS)
+                    .ok_or_else(invalid)?;
+                let steps = m.steps.as_deref().ok_or_else(invalid)?;
+                if self.stored.macros[usize::from(slot)].is_none() {
+                    return Err(io::Error::other(format!(
+                        "macro {} is still loading",
+                        slot + 1
+                    )));
+                }
+                self.backup()?;
+                self.link()?;
+                let (link, _) = self.link.as_mut().expect("opened above");
+                let written =
+                    write_macro(link, &mut self.stored, slot, m.repeat.unwrap_or(1), steps);
+                written.inspect_err(|e| {
+                    if e.raw_os_error().is_some() {
+                        self.drop_link()
+                    }
+                })
             }
             _ if unchanged_toggle(&state, control, value) => Ok(()),
             ("backlight" | "win_lock", _) => {
@@ -2074,8 +2835,8 @@ mod tests {
         const NEVER: &[u8] = &[
             0x7F, 0x30, 0x31, 0x40, 0x41, 0xBA, 0xB0, 0xB1, 0xB2, 0x32, 0xC0, 0xC1, 0xAC, 0x2C,
             0x7A, 0x7B, 0x7C, 0x7D, 0x7E, 0x0A, 0x02, 0x1B, 0x1C, 0x1E, 0xF8, 0xAA, 0x0C, 0x09,
-            0x10, 0x15, 0x04, 0x05, 0x11, 0x12, 0x0D, 0x0E, 0x14, 0x18, 0x19, 0x25, 0xA5, 0x28,
-            0x27, 0x65, 0xE5, 0xF1, 0xF6, 0xF7, 0xFB, 0xFC, 0xFD, 0xFE, 0x01, 0x03,
+            0x10, 0x04, 0x05, 0x11, 0x12, 0x0D, 0x0E, 0x14, 0x18, 0x19, 0x25, 0xA5, 0x28, 0x27,
+            0x65, 0xE5, 0xF1, 0xF6, 0xF7, 0xFB, 0xFC, 0xFD, 0xFE, 0x01, 0x03,
         ];
         let mut l = link(&[]);
         for &op in NEVER {
@@ -2975,6 +3736,351 @@ mod tests {
                 after.rgb[1],
                 after.rgb[2]
             ]
+        );
+    }
+
+    /// Layer 0 and the Fn layer as read from the board on 2026-12-21 (slots 0..95; 96..127 are
+    /// zero), byte for byte the vendor defaults.
+    const LAYER0_DUMP: &str = "000029000000350000002b00000039000000e1000000e00000003a0000001e000000140000000400000000000000000000003b0000001f0000001a000000160000001d000000e30000003c0000002000000008000000070000001b000000e20000003d00000021000000150000000900000006000000000000003e00000022000000170000000a00000019000000000000003f000000230000001c0000000b000000050000002c0000004000000024000000180000000d000000110000000000000041000000250000000c0000000e00000010000300e20000004200000026000000120000000f00000036000000e60000004300000027000000130000003300000037000a0100000000440000002d0000002f0000003400000038000000e4000000450000002e0000003000000000000000e500000050000000000000002a00000031000000280000005200000051000000000000004c0000004b0000004e0000004d0000004f000300e9000300ea0000000000000000000000000000000000";
+    const FN_DUMP: &str = "000000000d06800000000000000000000000000000000000030083010d0600000e0000000000000000000000000000000300ea000d0601000e00010000000000000000000a0300000300e9000d0602000e000200000000000a090000000000000300e200000000000e000500000000000a190000000000000300b7000000000000000000000000000a200000000000000300b6000000000000000000000000000a2100000a0200000300cd000000000000000000000000000a220000000000000300b500000000000000000000000000000000000000000003008a010000000000000000000000000000000000000000030023020000000000000000000000000000000000000000030094010d03010000000000000000000000000000000000030092010d0302000000000000000000000000000d050000000000000a0800000d010000000000000d0201000d0202000000000000004a000000460000004800000049000d050100000000000000000000000000000000000000000000000000";
+
+    fn dump_map(hexstr: &str) -> Keymap {
+        let mut map = [[0u8; 4]; 128];
+        for (i, c) in (0..hexstr.len()).step_by(8).enumerate() {
+            for j in 0..4 {
+                map[i][j] = u8::from_str_radix(&hexstr[c + 2 * j..c + 2 * j + 2], 16).unwrap();
+            }
+        }
+        map
+    }
+
+    #[test]
+    fn actions_round_trip_the_real_keymaps() {
+        let mut actions = Actions::default();
+        for (layer, map) in [
+            (Layer::Base1, dump_map(LAYER0_DUMP)),
+            (Layer::Fn, dump_map(FN_DUMP)),
+        ] {
+            for (slot, code) in map.iter().enumerate() {
+                let action = actions.decode(*code, layer);
+                assert_eq!(
+                    actions.encode(&action, layer).unwrap(),
+                    *code,
+                    "{layer:?} slot {slot}"
+                );
+            }
+        }
+        let base = dump_map(LAYER0_DUMP);
+        let fn_map = dump_map(FN_DUMP);
+        let mut a = actions.clone();
+        assert_eq!(
+            a.decode(base[0], Layer::Base1),
+            Action::Keys(vec![0x0007_0029])
+        ); // Esc
+        assert_eq!(
+            a.decode(base[53], Layer::Base1),
+            Action::Keys(vec![0x000C_00E2])
+        ); // knob: Mute
+        assert_eq!(a.decode(base[65], Layer::Base1), Action::Named(2)); // Fn
+        assert_eq!(a.decode(base[10], Layer::Base1), Action::Named(DISABLED));
+        assert_eq!(a.decode(fn_map[0], Layer::Fn), Action::Named(BASE_LAYER));
+        assert_eq!(a, actions, "nothing new appended on a second decode");
+        let options = actions.options();
+        assert!(
+            options.iter().any(|o| o == "System 0D 02 01 00"),
+            "brightness up keeps its code"
+        );
+        assert_eq!(
+            options.len(),
+            NAMED.len() + MACRO_OPTIONS + actions.unnamed.len()
+        );
+        assert_eq!(options[NAMED.len()], "Macro 1 (repeat)");
+    }
+
+    #[test]
+    fn actions_refuse_what_the_keyboard_cant_store() {
+        let a = Actions::default();
+        let ctrl_c = Action::Keys(vec![0x0007_00E0, 0x0007_0006]);
+        assert_eq!(a.encode(&ctrl_c, Layer::Base1).unwrap(), [0, 0xE0, 0x06, 0]);
+        assert_eq!(
+            a.encode(&Action::Keys(vec![0x000C_00E9]), Layer::Fn)
+                .unwrap(),
+            [3, 0, 0xE9, 0]
+        );
+        assert_eq!(
+            a.encode(&Action::Named(NAMED.len() + 3 * 3 + 2), Layer::Base1)
+                .unwrap(),
+            [9, 2, 3, 0]
+        );
+        for (action, layer) in [
+            (Action::Named(DISABLED), Layer::Fn),
+            (Action::Named(BASE_LAYER), Layer::Base2),
+            (Action::Keys(vec![0x0007_00E0, 0x000C_00E9]), Layer::Base1),
+            (Action::Keys(vec![0x000C_00E9, 0x000C_00EA]), Layer::Base1),
+            (Action::Keys(vec![0x0007_0004; 4]), Layer::Base1),
+            (Action::Keys(vec![0x0007_00F0]), Layer::Base1),
+            (Action::Named(NAMED.len() + MACRO_OPTIONS), Layer::Base1),
+        ] {
+            assert!(a.encode(&action, layer).is_err(), "{action:?} on {layer:?}");
+        }
+    }
+
+    #[test]
+    fn macro_codec_matches_the_board_and_its_traps() {
+        // slot 49 as written and read back live: A down 50 ms, A up 50 ms, repeat 1
+        let blob = hex("010004b2043200000000");
+        let (repeat, steps) = decode_macro_steps(&blob).unwrap();
+        let a = |down| Step::Key {
+            usage: 0x0007_0004,
+            down,
+        };
+        assert_eq!(
+            (repeat, steps.clone()),
+            (1, vec![a(true), Step::Delay(50), a(false), Step::Delay(50)])
+        );
+        assert_eq!(encode_macro_steps(1, &steps).unwrap(), blob[..10].to_vec());
+        assert_eq!(macro_size(&steps), 10);
+        // long and zero delays, a leading delay, a button and a move
+        let steps = vec![
+            Step::Delay(200),
+            Step::Button {
+                button: 1,
+                down: true,
+            },
+            Step::Delay(0),
+            Step::Button {
+                button: 1,
+                down: false,
+            },
+            Step::Delay(70_000),
+            Step::Move { dx: -5, dy: 7 },
+        ];
+        let enc = encode_macro_steps(2, &steps).unwrap();
+        assert_eq!(
+            enc,
+            hex(
+                "0200 0000c800 f080 0000 f000 ffff 00007111 f900fb07 0000 00000000"
+                    .replace(' ', "")
+                    .as_str()
+            )[..28]
+                .to_vec()
+        );
+        let (r, back) = decode_macro_steps(&enc).unwrap();
+        assert_eq!(r, 2);
+        assert_eq!(
+            back,
+            vec![
+                Step::Delay(200),
+                Step::Button {
+                    button: 1,
+                    down: true
+                },
+                Step::Button {
+                    button: 1,
+                    down: false
+                },
+                Step::Delay(65_535),
+                Step::Delay(4_465),
+                Step::Move { dx: -5, dy: 7 },
+            ]
+        );
+        assert_eq!(macro_size(&steps), enc.len());
+        for bad in [
+            Step::Move { dx: 128, dy: 0 },
+            Step::Key {
+                usage: 0x000C_00E9,
+                down: true,
+            },
+            Step::Scroll { dx: 0, dy: 1 },
+        ] {
+            assert!(encode_macro_steps(1, &[bad]).is_err(), "{bad:?}");
+            assert_eq!(macro_size(&[bad]), usize::MAX);
+        }
+        // an old tail past the end marker doesn't count
+        let mut tail = blob.to_vec();
+        tail[12] = 0x55;
+        assert_eq!(decode_macro_steps(&tail).unwrap().1.len(), 4);
+        assert_eq!(decode_macro_steps(&hex("0100ee80")), None, "unknown record");
+    }
+
+    #[test]
+    fn macro_size_limit_is_248_bytes() {
+        // 2 (repeat) + 4 (end) + 2-byte events with inline delays
+        let event = |n| {
+            (0..n)
+                .flat_map(|_| {
+                    [
+                        Step::Key {
+                            usage: 0x0007_0004,
+                            down: true,
+                        },
+                        Step::Delay(1),
+                    ]
+                })
+                .collect::<Vec<_>>()
+        };
+        let fits = event(121);
+        assert_eq!(macro_size(&fits), MACRO_MAX_BYTES);
+        let mut l = link(&[]);
+        let mut stored = Stored::new();
+        let too_big = event(122);
+        assert_eq!(macro_size(&too_big), MACRO_MAX_BYTES + 2);
+        assert_eq!(
+            write_macro(&mut l, &mut stored, 3, 1, &too_big)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert!(l.transport.log.is_empty());
+    }
+
+    fn page_hex(map: &Keymap, page: usize) -> String {
+        map[page * 16..page * 16 + 16]
+            .iter()
+            .flatten()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+
+    #[test]
+    fn layers_and_macros_load_in_order_within_the_budget() {
+        let rev = "801301000000007f";
+        let base = dump_map(LAYER0_DUMP);
+        let fn_map = dump_map(FN_DUMP);
+        let mut replies: Vec<String> = vec![rev.into()];
+        replies.extend((0..8).map(|p| page_hex(&base, p)));
+        replies.push(rev.into());
+        replies.extend((0..8).map(|p| page_hex(&fn_map, p)));
+        let r: Vec<&str> = replies.iter().map(String::as_str).collect();
+        let mut l = link(&r);
+        let mut stored = Stored::new();
+        // a budget that runs out after two items: layer 1 and Fn, not layer 2
+        let calls = std::cell::Cell::new(0);
+        let now = || {
+            calls.set(calls.get() + 1);
+            Duration::from_millis(if calls.get() <= 3 { 0 } else { 2000 })
+        };
+        load_some(&mut l, &mut stored, Duration::from_secs(1), now).unwrap();
+        assert_eq!(stored.layers[Layer::Base1.index()], Some(base));
+        assert_eq!(stored.layers[Layer::Fn.index()], Some(fn_map));
+        assert_eq!(stored.layers[Layer::Base2.index()], None);
+        assert_eq!(stored.loaded(), (2, 0));
+        assert_eq!(sent(&l).iter().filter(|o| **o == 0x89).count(), 8);
+        assert_eq!(sent(&l).iter().filter(|o| **o == 0x90).count(), 8);
+        // an empty macro is one page; a used one is four
+        let mut l = link(&[rev, &"00".repeat(64)]);
+        assert_eq!(read_macro(&mut l, 7).unwrap(), vec![0; MACRO_BYTES]);
+        assert_eq!(sent(&l), [0x80, 0x8B]);
+    }
+
+    #[test]
+    fn key_writes_verify_before_and_after() {
+        let rev = "801301000000007f";
+        let base = dump_map(LAYER0_DUMP);
+        let mut stored = Stored::new();
+        stored.layers[0] = Some(base);
+        let mut changed = base;
+        changed[60] = [0, 0, 0x73, 0]; // F10 -> F24
+        let before = page_hex(&base, 3);
+        let after = page_hex(&changed, 3);
+        // lands: pre-read (sentinel, page, page), the SET, post-read
+        let mut l = link(&[rev, &before, &before, rev, &after, &after]);
+        write_key_slot(&mut l, &mut stored, Layer::Base1, 60, [0, 0, 0x73, 0]).unwrap();
+        assert_eq!(stored.layers[0].unwrap()[60], [0, 0, 0x73, 0]);
+        let sets: Vec<u8> = l
+            .transport
+            .log
+            .iter()
+            .filter(|e| e.1 == 'S')
+            .map(|e| e.2)
+            .collect();
+        assert_eq!(sets, [0x80, 0x89, 0x89, 0x13, 0x80, 0x89, 0x89]);
+        // dropped by the firmware: the page reads back unchanged, which is an error
+        let mut stored = Stored::new();
+        stored.layers[0] = Some(base);
+        let mut l = link(&[rev, &before, &before, rev, &before, &before]);
+        assert!(write_key_slot(&mut l, &mut stored, Layer::Base1, 60, [0, 0, 0x73, 0]).is_err());
+        assert_eq!(
+            stored.layers[0].unwrap()[60],
+            base[60],
+            "the cache follows the board"
+        );
+        // changed on the board since loading: refused before any SET, and reloaded later
+        let mut stored = Stored::new();
+        stored.layers[0] = Some(base);
+        let mut l = link(&[rev, &after, &after]);
+        assert!(write_key_slot(&mut l, &mut stored, Layer::Base1, 60, [0, 0, 0x73, 0]).is_err());
+        assert!(!sent(&l).contains(&0x13));
+        assert_eq!(stored.layers[0], None);
+    }
+
+    #[test]
+    fn keymap_writes_stay_on_the_user_layers() {
+        let mut l = link(&[]);
+        let refused = [
+            packet(op::SET_KEY_SLOT, &[1, 60]), // a DKS/mod-tap layer
+            encode_fn_slot(65, [0, 0, 0x04, 0]).unwrap(), // the Fn key in the Fn layer
+            packet(op::SET_FN_SLOT, &[1, 60]),  // no second Fn layer
+        ];
+        for r in refused {
+            assert_eq!(
+                l.write(&r).unwrap_err().kind(),
+                io::ErrorKind::PermissionDenied,
+                "{:02x?}",
+                &r[..3]
+            );
+        }
+        assert!(l.transport.log.is_empty());
+        assert!(
+            l.write(&encode_key_slot(4, 60, [0, 0, 0x43, 0]).unwrap())
+                .is_ok()
+        );
+        assert!(
+            l.write(&encode_fn_slot(60, [0, 0, 0x43, 0]).unwrap())
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn keymap_controls_show_loaded_layers_and_bound_macros() {
+        let mut stored = Stored::new();
+        let mut base = dump_map(LAYER0_DUMP);
+        base[60] = [0x09, 1, 4, 0]; // F10 plays macro 5, toggle
+        stored.layers[0] = Some(base);
+        stored.macros[4] = Some(hex("010004b2043200000000").to_vec());
+        let mut actions = Actions::default();
+        let c = keymap_controls(&stored, &mut actions);
+        let find = |id: &str| c.iter().find(|c| c.id == id).unwrap().kind.clone();
+        let Kind::KeyMap {
+            keys,
+            actions: acts,
+            options,
+            max_keys,
+        } = find("keymap_1")
+        else {
+            panic!()
+        };
+        assert_eq!((keys.len(), acts.len(), max_keys), (84, 84, 3));
+        let f10 = keymap_keys().iter().position(|(_, s)| *s == 60).unwrap();
+        assert_eq!(
+            options[match &acts[f10] {
+                Some(Action::Named(n)) => *n,
+                a => panic!("{a:?}"),
+            }],
+            "Macro 5 (toggle)"
+        );
+        assert!(
+            matches!(find("keymap_2"), Kind::KeyMap { actions, .. } if actions.iter().all(Option::is_none))
+        );
+        let Kind::Macros { macros, .. } = find("macros") else {
+            panic!()
+        };
+        assert!(macros[4].bound && !macros[3].bound);
+        assert_eq!(macros[4].steps.as_ref().map(Vec::len), Some(4));
+        assert_eq!(macros[0].steps, None, "not read yet");
+        assert_eq!(
+            find("keymap_state"),
+            Kind::Readout("Loading: 1 of 3 layers, 1 of 50 macros".into())
         );
     }
 }
