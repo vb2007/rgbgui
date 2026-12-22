@@ -9,6 +9,7 @@ use crate::{
     AppWindow, Backend, Binding, Control, ControlKind, Device, DeviceState, Key, SavedScene,
     SceneRow, Tray,
 };
+use rgbgui::config;
 use rgbgui::model::Fit;
 use rgbgui::model::{self, Kind, Rgb, Scene, Value};
 use rgbgui::scene::SceneResult;
@@ -166,12 +167,37 @@ fn focus(ui: &AppWindow) -> Option<()> {
 /// Creates the tray icon and wires it to the window and the worker. `None` when no tray host
 /// answers in time (see `tray_host_ready`) or the icon can't be made: the app then runs as
 /// usual. `quit` is the app's one quit path (it marks the instance closing first).
+/// App-level settings in settings.conf: a section no device id can take (ids have a colon).
+const APP_SECTION: &str = "app";
+const KEEP_RUNNING: &str = "keep_running";
+
+/// Whether closing the window leaves the app in the tray (#231): on unless the user switched
+/// it off, so a missing or unreadable setting means on.
+fn keep_running() -> bool {
+    let app = config::load_in(config::SETTINGS, APP_SECTION);
+    app.get(KEEP_RUNNING).is_none_or(|v| v != "off")
+}
+
+/// Saves the tray's keep-running choice, keeping the section's other values.
+fn save_keep_running(on: bool) -> std::io::Result<()> {
+    let mut app = config::load_in(config::SETTINGS, APP_SECTION);
+    let v = if on { "on" } else { "off" };
+    app.insert(KEEP_RUNNING.into(), v.into());
+    config::save_in(config::SETTINGS, APP_SECTION, &app)
+}
+
 pub fn tray(ui: &AppWindow, connection: &Connection, quit: Rc<dyn Fn()>) -> Option<Tray> {
     if !tray_host_ready() {
         eprintln!("rgbgui: no tray host answered within {TRAY_HOST_TIMEOUT:?}; no tray icon");
         return None;
     }
     let tray = Tray::new().ok()?;
+    tray.set_close_to_tray(keep_running());
+    tray.on_close_to_tray_changed(|on| {
+        if let Err(e) = save_keep_running(on) {
+            eprintln!("rgbgui: keep running when the window closes: {e}");
+        }
+    });
     let names: Vec<SharedString> = QUICK_SCENES.iter().map(|(n, _)| (*n).into()).collect();
     tray.set_scenes(ModelRc::new(VecModel::from(names)));
     let send = connection.sender();
@@ -1754,6 +1780,26 @@ mod tests {
         ];
         assert_eq!(results_summary(&all), "Shown on 2 of 4 devices");
         assert_eq!(results_summary(&all[..1]), "Shown on 1 of 1 device");
+    }
+
+    #[test]
+    fn the_keep_running_choice_holds_across_launches_and_defaults_to_on() {
+        crate::private_test_env();
+        // another value in the app section stays when the choice is saved
+        let other = config::Settings::from([("x".to_string(), "1".to_string())]);
+        config::save_in(config::SETTINGS, APP_SECTION, &config::Settings::new()).unwrap();
+        assert!(keep_running(), "absent: on");
+        config::save_in(config::SETTINGS, APP_SECTION, &other).unwrap();
+        save_keep_running(false).unwrap();
+        assert!(
+            !keep_running(),
+            "switched off: stays off at the next launch"
+        );
+        let app = config::load_in(config::SETTINGS, APP_SECTION);
+        assert_eq!(app.get("x").map(String::as_str), Some("1"));
+        save_keep_running(true).unwrap();
+        assert!(keep_running());
+        config::save_in(config::SETTINGS, APP_SECTION, &config::Settings::new()).unwrap();
     }
 
     #[test]
