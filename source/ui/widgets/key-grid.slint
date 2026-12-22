@@ -90,7 +90,11 @@ export component KeyGridEditor inherits VerticalLayout {
         text: "Pick a key to see or set what it does at each stage.";
         color: Theme.muted;
     }
-    if root.editing && Backend.grid-edit.dirty: Text {
+    if root.editing && Backend.grid-edit.applying: Text {
+        text: "Applying…";
+        color: Theme.muted;
+    }
+    if root.editing && Backend.grid-edit.dirty && !Backend.grid-edit.applying: Text {
         text: "Apply or discard the changes to pick another key.";
         color: Theme.muted;
     }

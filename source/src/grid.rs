@@ -94,7 +94,12 @@ impl GridState {
         }
     }
 
+    /// Not while an Apply is in flight (its button is disabled then, but one that kept the
+    /// focus can still fire): the reply decides what the cells become.
     pub fn discard(&mut self, control: &Control) {
+        if self.applying.is_some() {
+            return;
+        }
         self.dirty = false;
         self.follow(control);
     }
@@ -208,5 +213,16 @@ mod tests {
         assert!(!s.view().dirty);
         s.follow(&c); // now it shows the device again
         assert_eq!(s.view().cells.iter().collect::<Vec<_>>(), [2, 1]);
+    }
+
+    #[test]
+    fn discard_waits_for_an_apply_in_flight() {
+        let c = control();
+        let mut s = GridState::default();
+        s.pick("d", &c, 1);
+        s.set(0, 0);
+        s.sending(5);
+        s.discard(&c);
+        assert!(s.view().dirty && s.view().applying, "discarded mid-Apply");
     }
 }

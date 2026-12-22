@@ -674,6 +674,12 @@ async fn scenario() {
     by_label(&ui, "Apply Dynamic keystroke to key Q").invoke_accessible_default_action();
     let q = || dks().keys.row_data(15).unwrap();
     assert!(q().pending, "the applied key isn't pending");
+    let shows = |t: &str| {
+        ElementHandle::find_by_accessible_label(&ui, t)
+            .next()
+            .is_some()
+    };
+    assert!(shows("Applying…") && !shows("Apply or discard the changes to pick another key."));
     until("dks cells on the device", || {
         let cells: Vec<i32> = dks().cells.iter().skip(15 * 16).take(16).collect();
         !q().pending && cells[0] == 1 && cells[5] == 3 && cells[1] == 0
