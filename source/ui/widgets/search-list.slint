@@ -1,4 +1,4 @@
-import { LineEdit, ListView } from "std-widgets.slint";
+import { LineEdit, ListView, Palette } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
 import { Backend } from "../model.slint";
 
@@ -26,7 +26,7 @@ export component SearchList inherits VerticalLayout {
         entries.content-y = clamp(entries.content-y, entries.visible-height - (root.cursor + 1) * root.row-height, -root.cursor * root.row-height);
     }
 
-    LineEdit {
+    search := LineEdit {
         enabled: root.enabled;
         placeholder-text: "Search";
         accessible-label: "Search " + root.label;
@@ -57,7 +57,11 @@ export component SearchList inherits VerticalLayout {
         accessible-label: root.label;
         for idx[i] in root.shown: Rectangle {
             height: root.row-height;
-            background: idx == root.picked ? Theme.selected : i == root.cursor ? Theme.selected.with-alpha(0.1) : transparent;
+            // The picked item is filled with the accent colour (at least 3:1 against the list);
+            // the cursor, which Up and Down move while the search has focus, is outlined.
+            background: idx == root.picked ? Palette.accent-background : transparent;
+            border-width: search.has-focus && i == root.cursor ? 2px : 0;
+            border-color: Theme.focus;
             accessible-role: list-item;
             accessible-label: root.items[idx];
             accessible-item-selected: idx == root.picked;
@@ -71,7 +75,7 @@ export component SearchList inherits VerticalLayout {
                 Text {
                     text: root.items[idx];
                     vertical-alignment: center;
-                    color: Theme.text;
+                    color: idx == root.picked ? Palette.accent-foreground : Theme.text;
                     overflow: elide;
                 }
             }

@@ -1135,7 +1135,9 @@ mod tests {
 
         /// Waits until the motherboard is inside a write (so later commands queue behind it).
         fn busy(&self) {
-            self.entered.recv().unwrap();
+            // a wrong step order fails here instead of hanging the test run
+            (self.entered.recv_timeout(Duration::from_secs(10)))
+                .expect("the device never started a write");
         }
 
         /// Lets one write finish and handles its reply as the UI would.
@@ -1145,7 +1147,8 @@ mod tests {
         }
 
         fn reply(&mut self) {
-            let update = self.updates.recv().unwrap();
+            let update = (self.updates.recv_timeout(Duration::from_secs(10)))
+                .expect("no reply within 10 s: is the write still gated?");
             self.link.replied(&update);
             let states = match &update {
                 Update::Devices(all) => all.clone(),
