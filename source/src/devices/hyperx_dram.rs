@@ -10,7 +10,7 @@
 
 use crate::model::{Control, Device, DeviceKind, Kind, Value, apply};
 use crate::transport::i2c::{self, Adapter, I2c};
-use std::{fs, io};
+use std::{fs, io, thread, time::Duration};
 
 /// The controller's SMBus address.
 pub const ADDR: u8 = 0x27;
@@ -411,6 +411,58 @@ pub fn send(bus: &I2c, writes: &[Write]) -> io::Result<()> {
     Ok(())
 }
 
+/// How many times `send_repeated` sends each change.
+///
+/// Workaround, not a fix: one DIMM sometimes misses part of a send (#44 live run: a colour
+/// frame once, a burst of LED writes once), and the other DIMM's ACK on the shared address
+/// hides it. Every write sets an absolute value, so a second pass is harmless, and a repeat
+/// healed the loss. The cause is still open (#64).
+pub const PASSES: usize = 2;
+/// Sleep after each apply (`E1←03`) inside a pass.
+pub const APPLY_PAUSE: Duration = Duration::from_millis(20);
+/// Sleep between passes, so a loss that comes in bursts is unlikely to hit both.
+pub const PASS_GAP: Duration = Duration::from_millis(50);
+
+/// `writes` [`PASSES`] times over, each write with the sleep after it: [`APPLY_PAUSE`] after an
+/// apply, [`PASS_GAP`] at the end of a pass, nothing after the last write.
+pub fn schedule(writes: &[Write]) -> Vec<(Write, Duration)> {
+    let mut out = Vec::with_capacity(writes.len() * PASSES);
+    for pass in 0..PASSES {
+        for (i, &w) in writes.iter().enumerate() {
+            let sleep = match (i + 1 == writes.len(), pass + 1 == PASSES) {
+                (true, true) => Duration::ZERO,
+                (true, false) => PASS_GAP,
+                _ if w == (REG_APPLY, 0x03) => APPLY_PAUSE,
+                _ => Duration::ZERO,
+            };
+            out.push((w, sleep));
+        }
+    }
+    out
+}
+
+/// Sends `writes` by [`schedule`] through `write`, sleeping with `sleep`. Stops at the first
+/// error, no retry.
+fn deliver(
+    writes: &[Write],
+    mut write: impl FnMut(Write) -> io::Result<()>,
+    mut sleep: impl FnMut(Duration),
+) -> io::Result<()> {
+    for (w, d) in schedule(writes) {
+        write(w)?;
+        if !d.is_zero() {
+            sleep(d);
+        }
+    }
+    Ok(())
+}
+
+/// Sends `writes` to [`ADDR`] by [`schedule`], after `check`. Stops at the first error.
+pub fn send_repeated(bus: &I2c, writes: &[Write]) -> io::Result<()> {
+    check(writes)?;
+    deliver(writes, |(r, v)| bus.write_byte_data(r, v), thread::sleep)
+}
+
 /// The controller answers a register read with the register's own number (dossier §8). A
 /// read-only fingerprint, checked on a data register before any write.
 pub fn echoes(bus: &I2c) -> io::Result<bool> {
@@ -803,6 +855,60 @@ fn update(
     Ok((next, writes))
 }
 
+/// One change: the new state, its writes checked and handed to `send`. After a failed send the
+/// DIMMs may run the old effect, the new one or a mix, so the mode and every control the writes
+/// touched become unknown instead of keeping a value the hardware may not show.
+fn change(
+    state: &mut Vec<Control>,
+    blocks: &[u8],
+    control: &str,
+    value: &Value,
+    send: impl FnOnce(&[Write]) -> io::Result<()>,
+) -> io::Result<()> {
+    let (mut next, writes) = update(state, blocks, control, value)?;
+    if let Some(writes) = writes {
+        check(&writes)?;
+        if let Err(e) = send(&writes) {
+            forget_written(&mut next, blocks, &writes);
+            *state = next;
+            return Err(e);
+        }
+    }
+    *state = next;
+    Ok(())
+}
+
+/// Marks unknown: the mode and its timers, the effect colour and brightness if written, and
+/// each LED whose colour registers were written.
+fn forget_written(state: &mut [Control], blocks: &[u8], writes: &[Write]) {
+    let wrote = |r: u8| writes.iter().any(|&(w, _)| w == r);
+    forget_timers(state);
+    for c in state.iter_mut() {
+        match &mut c.kind {
+            Kind::Choice { index, .. } if c.id == "mode" => *index = None,
+            Kind::Color(v) if (REG_EFFECT_RGB..REG_EFFECT_RGB + 3).any(wrote) => *v = None,
+            Kind::Slider { value, .. }
+                if c.id == "brightness" && writes.iter().any(|&(r, _)| is_brightness(r)) =>
+            {
+                *value = f32::NAN
+            }
+            Kind::Strip { colors, .. } => {
+                for &b in blocks {
+                    if c.id != format!("slot{b}") {
+                        continue;
+                    }
+                    for (n, color) in (0..).zip(colors.iter_mut()) {
+                        if led_regs(b, n).is_some_and(|regs| regs[..3].iter().any(|&r| wrote(r))) {
+                            *color = None;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 impl Device for HyperxDram {
     fn id(&self) -> String {
         format!("hyperx_dram:{}", self.adapter.name)
@@ -832,21 +938,26 @@ impl Device for HyperxDram {
     }
 
     fn set(&mut self, control: &str, value: &Value) -> io::Result<()> {
-        let (next, writes) = update(&self.state, &self.blocks, control, value)?;
-        if let Some(writes) = writes {
-            check(&writes)?;
-            let verified = self.verified;
-            let bus = self.open()?;
-            if !verified && !echoes(bus)? {
+        let Self {
+            adapter,
+            blocks,
+            state,
+            bus,
+            verified,
+        } = self;
+        change(state, blocks, control, value, |writes| {
+            if bus.is_none() {
+                *bus = Some(I2c::open(adapter, ADDR)?);
+            }
+            let bus = bus.as_ref().unwrap();
+            if !*verified && !echoes(bus)? {
                 return Err(io::Error::other(
                     "no HyperX controller echo at 0x27, refusing to write",
                 ));
             }
-            self.verified = true;
-            send(self.bus.as_ref().unwrap(), &writes)?;
-        }
-        self.state = next;
-        Ok(())
+            *verified = true;
+            send_repeated(bus, writes)
+        })
     }
 }
 
@@ -1119,6 +1230,35 @@ mod tests {
     }
 
     #[test]
+    fn schedule_sends_two_passes_with_pauses() {
+        let w = encode(Effect::Static {
+            color: RED,
+            brightness: 100,
+        });
+        let ms = Duration::from_millis;
+        let pass = |end: Duration| {
+            vec![
+                ((0xE1, 0x01), ms(0)),
+                ((0xE4, 0x09), ms(0)),
+                ((0xE1, 0x02), ms(0)),
+                ((0xE1, 0x03), ms(20)),
+                ((0xE1, 0x01), ms(0)),
+                ((0xEC, 0xFF), ms(0)),
+                ((0xED, 0x00), ms(0)),
+                ((0xEE, 0x10), ms(0)),
+                ((0xDD, 0x64), ms(0)),
+                ((0xE1, 0x02), ms(0)),
+                ((0xE1, 0x03), end),
+            ]
+        };
+        assert_eq!(schedule(&w), [pass(ms(50)), pass(ms(0))].concat());
+        // Added latency per two-frame change: 20 + 50 + 20 ms of sleep, plus the second pass.
+        let slept: Duration = schedule(&w).iter().map(|&(_, d)| d).sum();
+        assert_eq!(slept, ms(90));
+        assert_eq!(PASSES, 2);
+    }
+
+    #[test]
     fn every_encoding_stays_on_the_allowlist() {
         let c = [9, 9, 9];
         let all = [
@@ -1374,6 +1514,109 @@ mod tests {
         ]
         .concat();
         assert_eq!(w, Some(want));
+    }
+
+    /// `change` with a fake bus: the writes it sends, the sleeps, and its result. `fail_at`
+    /// makes that write (0-based, across both passes) fail.
+    fn change_on_fake_bus(
+        s: &mut Vec<Control>,
+        control: &str,
+        value: Value,
+        fail_at: Option<usize>,
+    ) -> (Vec<Write>, Vec<Duration>, io::Result<()>) {
+        let (mut sent, mut slept) = (Vec::new(), Vec::new());
+        let r = change(s, &[1, 3], control, &value, |w| {
+            deliver(
+                w,
+                |x| match fail_at {
+                    Some(n) if sent.len() == n => Err(io::Error::other("nack")),
+                    _ => {
+                        sent.push(x);
+                        Ok(())
+                    }
+                },
+                |d| slept.push(d),
+            )
+        });
+        (sent, slept, r)
+    }
+
+    #[test]
+    fn a_change_goes_out_twice() {
+        let mut s = state();
+        after(
+            &mut s,
+            &[
+                ("color", Value::Color(RED)),
+                ("brightness", Value::Number(100.0)),
+            ],
+        );
+        let (sent, slept, r) = change_on_fake_bus(&mut s, "mode", Value::Index(STATIC), None);
+        r.unwrap();
+        let w = encode(Effect::Static {
+            color: RED,
+            brightness: 100,
+        });
+        assert_eq!(sent, [w.clone(), w].concat());
+        let ms = Duration::from_millis;
+        assert_eq!(slept, [ms(20), ms(50), ms(20)]);
+        assert_eq!(index(&s, "mode"), Some(STATIC));
+    }
+
+    #[test]
+    fn a_failed_second_pass_leaves_the_mode_and_touched_controls_unknown() {
+        let mut s = state();
+        after(
+            &mut s,
+            &[
+                ("mode", Value::Index(PER_LED)),
+                ("slot1", Value::LedColor(0, RED)),
+                ("color", Value::Color(RED)),
+                ("brightness", Value::Number(100.0)),
+                ("mode", Value::Index(STATIC)),
+            ],
+        );
+        // Static is 11 writes a pass: write 14 is in the second pass's colour frame.
+        let (sent, _, r) =
+            change_on_fake_bus(&mut s, "color", Value::Color([0, 0, 0xFF]), Some(14));
+        assert!(r.is_err());
+        assert_eq!(sent.len(), 14);
+        assert_eq!(index(&s, "mode"), None);
+        assert!(number(&s, "brightness").is_nan());
+        assert!(
+            s.iter()
+                .any(|c| c.id == "color" && c.kind == Kind::Color(None))
+        );
+        // Static wrote no LED register, so the per-LED colour stays known.
+        assert!(s.iter().any(|c| c.id == "slot1"
+            && matches!(&c.kind, Kind::Strip { colors, .. } if colors[0] == Some(RED))));
+    }
+
+    #[test]
+    fn a_failed_per_led_send_forgets_the_leds_it_wrote() {
+        let mut s = state();
+        after(
+            &mut s,
+            &[
+                ("mode", Value::Index(PER_LED)),
+                ("slot1", Value::LedColor(0, RED)),
+                ("slot3", Value::LedColor(2, RED)),
+            ],
+        );
+        let (_, _, r) = change_on_fake_bus(&mut s, "slot1", Value::LedColor(1, RED), Some(5));
+        assert!(r.is_err());
+        let strip = |id: &str| {
+            s.iter()
+                .find_map(|c| match &c.kind {
+                    Kind::Strip { colors, .. } if c.id == id => Some(colors.clone()),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        // Every known LED was in the send: all forgotten, the never-set ones stay unknown.
+        assert!(strip("slot1").iter().all(Option::is_none));
+        assert!(strip("slot3").iter().all(Option::is_none));
+        assert_eq!(index(&s, "mode"), None);
     }
 
     #[test]
