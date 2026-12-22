@@ -127,6 +127,7 @@ export component ControlRow inherits VerticalLayout {
                     accessible-id: root.aid;
                     accessible-label: control.label;
                     accessible-value: control.unknown && !touched ? "unknown" : root.fixed(self.value);
+                    accessible-description: control.unknown && !touched ? "unknown" : ""; // as for toggles
                     changed => {
                         touched = true;
                     }
@@ -198,6 +199,7 @@ export component ControlRow inherits VerticalLayout {
                 accessible-id: root.aid;
                 accessible-label: control.label;
                 accessible-value: "unknown";
+                accessible-description: "unknown"; // AT-SPI drops string values; descriptions arrive
                 enabled: root.enabled;
                 // Hand focus over only if it is here when the switch becomes known, by a
                 // toggle's reply or a refresh: a user who tabbed on keeps their place. (The
@@ -233,9 +235,9 @@ export component ControlRow inherits VerticalLayout {
         }
         if control.kind == ControlKind.readout: Text {
             accessible-id: root.aid;
-            // the label says which value this is; a Text's default name is only its text
-            accessible-label: control.label;
-            accessible-value: control.text;
+            // The name says which value this is: AT-SPI drops string values and names a Text by
+            // its value or text, which would be only "85 %".
+            accessible-label: control.label + ": " + control.text;
             text: control.text;
             vertical-alignment: center;
             color: Theme.text;

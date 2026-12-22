@@ -97,8 +97,10 @@ async fn scenario() {
     select(&ui, "mock:mouse").await;
     // A readout is named by its label, not only by the value it shows.
     let battery = element(&ui, "mock:mouse/battery");
-    assert_eq!(battery.accessible_label().unwrap_or_default(), "Battery");
-    assert_eq!(battery.accessible_value().unwrap_or_default(), "85 %");
+    assert_eq!(
+        battery.accessible_label().unwrap_or_default(),
+        "Battery: 85 %"
+    );
     set(&ui, "mock:mouse/dpi", "3200");
     until("dpi 3200", || {
         control(&ui, "mock:mouse", "dpi").value == 3200.0
