@@ -661,25 +661,34 @@ async fn scenario() {
     })
     .await;
 
-    // `rgbgui --scene` (#143): a request over a private instance socket goes through the
-    // same Link and reaches the mock devices.
-    let dir = std::env::temp_dir().join(format!("rgbgui-e2e-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let rgbgui::instance::Start::First(guard) = rgbgui::instance::start(&dir, "e2e").unwrap()
-    else {
-        panic!("a private socket has no other instance");
+    // `rgbgui --scene` (#143): requests over a private instance socket, answered by the app's
+    // own handler. A scene goes through the same Link and reaches the mock devices.
+    let base = std::env::temp_dir().join(format!("rgbgui-e2e-{}", std::process::id()));
+    let (dir, other) = (base.join("serving"), base.join("other"));
+    let first = |dir: &std::path::Path| {
+        std::fs::create_dir_all(dir).unwrap();
+        match rgbgui::instance::start(dir, "e2e").unwrap() {
+            rgbgui::instance::Start::First(guard) => guard,
+            rgbgui::instance::Start::Shown => panic!("a private socket has no other instance"),
+        }
     };
-    let send = connection.sender();
+    let guard = first(&dir);
+    // the handler's closer comes from a second guard, so setting it reaches the handler while
+    // the serving guard's accept loop still hands requests over
+    let closer = first(&other).closer();
     guard
-        .on_request(move |request| match request {
-            rgbgui::instance::Request::Scene(scene, ack) => crate::queue_scene(&send, scene, ack),
-            rgbgui::instance::Request::Show(_) => panic!("a show where a scene was expected"),
-        })
+        .on_request(crate::request_handler(
+            ui.as_weak(),
+            closer.clone(),
+            connection.sender(),
+        ))
         .unwrap();
-    let client = {
+    // `send` blocks until answered, and a show is answered from this event loop
+    let request = |line: &'static str| {
         let dir = dir.clone();
-        std::thread::spawn(move || rgbgui::instance::send(&dir, "e2e", "scene static:040506\n"))
+        std::thread::spawn(move || rgbgui::instance::send(&dir, "e2e", line))
     };
+    let client = request("scene static:040506\n");
     until("socket scene on the keyboard", || {
         controls(&ui, "mock:keyboard")
             .iter()
@@ -687,8 +696,27 @@ async fn scenario() {
     })
     .await;
     assert_eq!(client.join().unwrap(), Ok(()));
+    // a launch is shown (`send` takes the show answer as an instance too old for its line)
+    let client = request("");
+    until("show answered", || client.is_finished()).await;
+    assert!(client.join().unwrap().unwrap_err().contains("too old"));
+    // quitting: a show and a scene both hear that rgbgui is closing, and the scene isn't sent
+    closer.close();
+    for line in ["", "scene static:070809\n"] {
+        let client = request(line);
+        until("closing answered", || client.is_finished()).await;
+        let e = client.join().unwrap().unwrap_err();
+        assert!(e.contains("closing"), "{line:?}: {e}");
+    }
+    sleep(Duration::from_millis(200)).await;
+    assert!(
+        !controls(&ui, "mock:keyboard")
+            .iter()
+            .any(|c| c.id == "color" && c.color == rgb(7, 8, 9)),
+        "a scene was queued while closing"
+    );
     drop(guard);
-    std::fs::remove_dir_all(&dir).unwrap();
+    std::fs::remove_dir_all(&base).unwrap();
 
     // Closing (#81, #68). The tray itself isn't created here: it would register on the real
     // session bus. With keep-running on, the window hides and nothing quits; otherwise it

@@ -24,7 +24,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         .iter()
         .any(|a| a.to_string_lossy().starts_with("--scene"))
     {
-        std::process::exit(scene_command(&args));
+        std::process::exit(scene_command(&args, instance::runtime_dir));
     }
     // One instance per user (#105). Mock runs drive no hardware, so they skip the guard and
     // never meet a real instance or each other.
@@ -49,37 +49,11 @@ fn main() -> Result<(), Box<dyn Error>> {
     // `--scene` client gives up after 2 s ("didn't answer"), yet its scene still applies once
     // served. Binding after this point would let a second launch race the first; keep it.
     if let Some(guard) = &guard {
-        let window = ui.as_weak();
-        let closer = guard.closer();
-        let send = connection.sender();
-        guard.on_request(move |request| {
-            let ack = match request {
-                Request::Show(ack) => ack,
-                // quitting already: like a show, the client hears that rgbgui is closing
-                Request::Scene(_, ack) if closer.is_closing() => return ack.closing(),
-                Request::Scene(scene, ack) => return queue_scene(&send, scene, ack),
-            };
-            let window = window.clone();
-            let closer = closer.clone();
-            // If the event loop has stopped, this never runs and the ack goes unsent: the
-            // launch then waits for this instance to exit instead of being told it worked.
-            let _ = slint::invoke_from_event_loop(move || {
-                // quitting already (see `quit`): the launch hears so and waits for the lock
-                if closer.is_closing() {
-                    ack.closing();
-                    return;
-                }
-                if let Some(ui) = window.upgrade() {
-                    eprintln!("rgbgui: another launch asked for the window");
-                    if let Err(e) = glue::bring_forward(&ui) {
-                        // no ack: the launch waits for this instance instead of trusting it
-                        eprintln!("rgbgui: couldn't show the window: {e}");
-                        return;
-                    }
-                    ack.shown();
-                }
-            });
-        })?;
+        guard.on_request(request_handler(
+            ui.as_weak(),
+            guard.closer(),
+            connection.sender(),
+        ))?;
     }
     // The one way the app quits (closing the window, the tray's Quit): it marks the instance
     // closing inside the loop, before the loop stops, so a launch whose show arrives
@@ -118,6 +92,44 @@ fn main() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+/// Answers the instance socket's requests (#105, #143): a later launch brings the window
+/// forward, a scene is queued through the Link. Once `closer` is set, both hear that rgbgui
+/// is closing.
+fn request_handler(
+    window: slint::Weak<AppWindow>,
+    closer: instance::Closer,
+    send: impl Fn(Command) -> bool + Send + Sync + 'static,
+) -> impl Fn(Request) + Send + Sync + 'static {
+    move |request| {
+        let ack = match request {
+            Request::Show(ack) => ack,
+            // quitting already: like a show, the client hears that rgbgui is closing
+            Request::Scene(_, ack) if closer.is_closing() => return ack.closing(),
+            Request::Scene(scene, ack) => return queue_scene(&send, scene, ack),
+        };
+        let window = window.clone();
+        let closer = closer.clone();
+        // If the event loop has stopped, this never runs and the ack goes unsent: the
+        // launch then waits for this instance to exit instead of being told it worked.
+        let _ = slint::invoke_from_event_loop(move || {
+            // quitting already (see `quit`): the launch hears so and waits for the lock
+            if closer.is_closing() {
+                ack.closing();
+                return;
+            }
+            if let Some(ui) = window.upgrade() {
+                eprintln!("rgbgui: another launch asked for the window");
+                if let Err(e) = glue::bring_forward(&ui) {
+                    // no ack: the launch waits for this instance instead of trusting it
+                    eprintln!("rgbgui: couldn't show the window: {e}");
+                    return;
+                }
+                ack.shown();
+            }
+        });
+    }
+}
+
 /// Queues a `rgbgui --scene` request through the Link, like the tray's scenes, and answers
 /// once it is queued. Once `finish` has closed the channel nothing is queued or answered, so
 /// the client reports no answer instead of success.
@@ -127,9 +139,12 @@ fn queue_scene(send: &impl Fn(Command) -> bool, scene: rgbgui::model::Scene, ack
     }
 }
 
-/// `rgbgui --scene <scene>` (#143): hands the scene to the running instance and returns the
-/// exit code. It never starts a worker of its own.
-fn scene_command(args: &[std::ffi::OsString]) -> i32 {
+/// `rgbgui --scene <scene>` (#143): hands the scene to the running instance in `runtime_dir`
+/// and returns the exit code. It never starts a worker of its own.
+fn scene_command(
+    args: &[std::ffi::OsString],
+    runtime_dir: impl FnOnce() -> std::io::Result<std::path::PathBuf>,
+) -> i32 {
     let arg = match args {
         [flag, arg] if flag == "--scene" => arg.to_str(),
         _ => None,
@@ -142,7 +157,7 @@ fn scene_command(args: &[std::ffi::OsString]) -> i32 {
         eprintln!("rgbgui: {e}");
         return 2;
     }
-    let sent = instance::runtime_dir()
+    let sent = runtime_dir()
         .map_err(|e| e.to_string())
         .and_then(|dir| instance::send(&dir, "rgbgui", &format!("scene {arg}\n")));
     match sent {
@@ -152,5 +167,71 @@ fn scene_command(args: &[std::ffi::OsString]) -> i32 {
             eprintln!("{e}");
             1
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsString;
+    use std::path::{Path, PathBuf};
+
+    fn args(a: &[&str]) -> Vec<OsString> {
+        a.iter().map(OsString::from).collect()
+    }
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("rgbgui-cli-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn running(dir: &Path) -> instance::Guard {
+        match instance::start(dir, "rgbgui").unwrap() {
+            instance::Start::First(guard) => guard,
+            instance::Start::Shown => panic!("a private dir has no other instance"),
+        }
+    }
+
+    #[test]
+    fn scene_command_exit_codes() {
+        let never = || -> std::io::Result<PathBuf> { panic!("looked for the instance") };
+        // usage and unknown scenes: 2, before looking for an instance
+        for bad in [
+            &["--scene"][..],
+            &["--scene=off"],
+            &["--scene", "off", "extra"],
+            &["foo", "--scene", "off"],
+            &["--scene", "Off"],
+            &["--scene", "static:#ff0000"],
+        ] {
+            assert_eq!(scene_command(&args(bad), never), 2, "{bad:?}");
+        }
+        let off = args(&["--scene", "off"]);
+        // no runtime dir, or nothing running in it: 1
+        let no_dir = || Err(std::io::Error::other("no runtime dir"));
+        assert_eq!(scene_command(&off, no_dir), 1);
+        let dir = temp_dir("exit-codes");
+        assert_eq!(scene_command(&off, || Ok(dir.clone())), 1, "not running");
+        // queued: 0
+        let guard = running(&dir);
+        let (tx, rx) = std::sync::mpsc::channel();
+        guard
+            .on_request(move |request| match request {
+                Request::Scene(scene, ack) => queue_scene(&|c| tx.send(c).is_ok(), scene, ack),
+                Request::Show(_) => panic!("a show where a scene was expected"),
+            })
+            .unwrap();
+        let rainbow = args(&["--scene", "rainbow"]);
+        assert_eq!(scene_command(&rainbow, || Ok(dir.clone())), 0);
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            Command::Scene(rgbgui::model::Scene::Rainbow)
+        );
+        // closing: 1
+        guard.closing();
+        assert_eq!(scene_command(&off, || Ok(dir.clone())), 1, "closing");
+        drop(guard);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

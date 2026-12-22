@@ -709,6 +709,11 @@ pub trait Device: Send {
     fn scene(&self, _scene: &Scene) -> ScenePlan {
         ScenePlan::unsupported("no scene support yet")
     }
+    /// Whether the device has lights at all. Scenes leave out a device without them (the
+    /// sensors), rather than listing it as "not shown".
+    fn has_lighting(&self) -> bool {
+        true
+    }
 }
 
 #[cfg(test)]
