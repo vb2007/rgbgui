@@ -829,8 +829,22 @@ fn per_key_value(
     }
 }
 
-/// The controls for `state`, plus what the host keeps in `host`.
+/// The controls for `state`, plus what the host keeps in `host`. Layer-0 controls are greyed
+/// while the keyboard is on another layer.
 pub fn controls_for(revision: &str, state: &State, host: &Host) -> Vec<Control> {
+    let mut controls = all_controls(revision, state, host);
+    if state.profile != 0 {
+        for c in controls
+            .iter_mut()
+            .filter(|c| LAYER0_CONTROLS.contains(&c.id.as_str()))
+        {
+            c.enabled = false;
+        }
+    }
+    controls
+}
+
+fn all_controls(revision: &str, state: &State, host: &Host) -> Vec<Control> {
     let led = &state.led;
     let effect = EFFECTS.iter().position(|(n, _)| *n == led.mode);
     let flags = state.options[0];
@@ -987,8 +1001,11 @@ pub fn controls_for(revision: &str, state: &State, host: &Host) -> Vec<Control> 
             "Active key layer",
             match state.profile {
                 0 => "Layer 1".into(),
-                4 => "Layer 2".into(),
-                n => format!("unknown ({n})"),
+                4 => "Layer 2: backlight, Win lock and switch settings are written on Layer 1 only"
+                    .into(),
+                n => format!(
+                    "unknown ({n}): backlight, Win lock and switch settings are written on Layer 1 only"
+                ),
             },
             "Keys",
         ),
@@ -1017,6 +1034,14 @@ pub fn encode_change(
     };
     let mut led = state.led;
     let mut options = state.options;
+    if let ("hall_preset", Value::Index(i)) = (control, value) {
+        // 0x1D has no layer byte, but the switch settings live per layer (#65)
+        layer_guard(state, "switch settings")?;
+        return u8::try_from(*i)
+            .ok()
+            .and_then(encode_hall_preset)
+            .ok_or_else(bad);
+    }
     match (control, value) {
         ("effect", Value::Index(i)) => {
             let mode = EFFECTS.get(*i).ok_or_else(bad)?.0;
@@ -1091,15 +1116,7 @@ pub fn encode_change(
     if options != state.options {
         // shortcut: options and Hall records are written for layer 0; the vendor addresses them
         // by the active layer, so refuse on layer 4 until a layer control exists
-        if state.profile != 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                format!(
-                    "options are written for layer 0 only; the keyboard is on layer {}",
-                    state.profile
-                ),
-            ));
-        }
+        layer_guard(state, "options")?;
         if options[0] & OPT_KEYBOARD_LOCK != 0 {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -1113,6 +1130,33 @@ pub fn encode_change(
         ));
     }
     encode_ledparam(&led).ok_or_else(bad)
+}
+
+/// Controls written for key layer 0 only: options and the switch settings.
+const LAYER0_CONTROLS: &[&str] = &[
+    "backlight",
+    "win_lock",
+    "hall_preset",
+    "hall_mode",
+    "hall_actuation",
+    "hall_release",
+    "hall_rt_press",
+    "hall_rt_release",
+];
+
+/// Refuses a layer-0 write while the keyboard is on another layer.
+/// shortcut: until a layer control exists (#45), these writes only target layer 0.
+pub fn layer_guard(state: &State, what: &str) -> io::Result<()> {
+    if state.profile == 0 {
+        return Ok(());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        format!(
+            "{what} are written for layer 0 only; the keyboard is on layer {}",
+            state.profile
+        ),
+    ))
 }
 
 /// True for a toggle set to the value it already has: nothing to send.
@@ -1150,6 +1194,38 @@ pub fn hall_change(key: HallKey, control: &str, v: f32) -> Option<HallKey> {
         _ => return None,
     }
     Some(k)
+}
+
+/// One per-key switch change: the layer guard, the slot lookup (keys only: the knob slots
+/// have no switch) and the `0x1A` record, from the settings written so far (`hall`).
+pub fn encode_hall_change(
+    state: &State,
+    hall: &[Option<HallKey>],
+    control: &str,
+    slot: usize,
+    v: f32,
+) -> io::Result<(u8, HallKey, Report)> {
+    let bad = || {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{control}: slot {slot}, {v} not valid"),
+        )
+    };
+    layer_guard(state, "switch settings")?;
+    let slot = KEYS
+        .iter()
+        .find(|k| usize::from(k.led_index) == slot)
+        .ok_or_else(bad)?
+        .led_index;
+    let key = hall
+        .get(usize::from(slot))
+        .copied()
+        .flatten()
+        .unwrap_or(HALL_DEFAULT);
+    let key = hall_change(key, control, v).ok_or_else(bad)?;
+    // shortcut: writes layer 0 (UI layer 1); layer 4 needs a layer control (#45)
+    let report = encode_hall_key(0, slot, &key).ok_or_else(bad)?;
+    Ok((slot, key, report))
 }
 
 /// The picture as the upload sends it, or `None` while any slot is unknown: unknown keys are
@@ -1242,6 +1318,20 @@ impl Ak820Max {
         Ok(self.link.as_mut().expect("just opened"))
     }
 
+    /// The last state read, with the key layer read fresh from 0x85: a layer changed on the
+    /// keyboard since the last refresh must not pass a layer-0 write. The fresh value is kept,
+    /// so the next refresh greys the layer-0 controls.
+    fn fresh_layer(&mut self) -> io::Result<State> {
+        let (link, _) = self.link()?;
+        let profile = get(link, op::GET_PROFILE).inspect_err(|_| self.drop_link())?[1];
+        let state = self
+            .state
+            .as_mut()
+            .ok_or_else(|| io::Error::other("state not read yet"))?;
+        state.profile = profile;
+        Ok(state.clone())
+    }
+
     /// Closes the link after an error, keeping its pacing for the next one.
     fn drop_link(&mut self) {
         if let Some((link, _)) = self.link.take() {
@@ -1306,12 +1396,6 @@ impl Device for Ak820Max {
             .state
             .clone()
             .ok_or_else(|| io::Error::other("state not read yet"))?;
-        let invalid = || {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("{control}: {value:?} not valid"),
-            )
-        };
         match (control, value) {
             ("keys", Value::LedColor(i, c)) if *i < self.host.picture.len() => {
                 self.host.picture[*i] = Some(*c);
@@ -1346,32 +1430,16 @@ impl Device for Ak820Max {
                 self.host.unsaved = false;
                 Ok(())
             }
-            ("hall_preset", Value::Index(i)) => {
-                let report = encode_hall_preset(u8::try_from(*i).map_err(|_| invalid())?)
-                    .ok_or_else(invalid)?;
+            ("hall_preset", Value::Index(_)) => {
+                let state = self.fresh_layer()?;
+                let report = encode_change(&state, &self.host.modes, control, value)?;
                 let (link, _) = self.link()?;
                 link.write(&report).inspect_err(|_| self.drop_link())
             }
             (c, Value::KeyValue(slot, v)) if c.starts_with("hall_") => {
-                if state.profile != 0 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::Unsupported,
-                        format!(
-                            "switch settings are written for layer 0 only; the keyboard is on layer {}",
-                            state.profile
-                        ),
-                    ));
-                }
-                // only real keys; the knob slots have no switch
-                let slot = KEYS
-                    .iter()
-                    .find(|k| usize::from(k.led_index) == *slot)
-                    .ok_or_else(invalid)?
-                    .led_index;
-                let key = self.host.hall[usize::from(slot)].unwrap_or(HALL_DEFAULT);
-                let key = hall_change(key, c, *v).ok_or_else(invalid)?;
-                // shortcut: writes layer 0 (UI layer 1, the active one); layer 4 needs a layer control
-                let report = encode_hall_key(0, slot, &key).ok_or_else(invalid)?;
+                let state = self.fresh_layer()?;
+                let (slot, key, report) =
+                    encode_hall_change(&state, &self.host.hall, c, *slot, *v)?;
                 // unknown until the write is known to have landed; a failed write may have
                 // landed partly, so the key goes back to unknown
                 self.host.hall[usize::from(slot)] = None;
@@ -1381,6 +1449,12 @@ impl Device for Ak820Max {
                 Ok(())
             }
             _ if unchanged_toggle(&state, control, value) => Ok(()),
+            ("backlight" | "win_lock", _) => {
+                let state = self.fresh_layer()?;
+                let report = encode_change(&state, &self.host.modes, control, value)?;
+                let (link, _) = self.link()?;
+                link.write(&report).inspect_err(|_| self.drop_link())
+            }
             _ => {
                 let report = encode_change(&state, &self.host.modes, control, value)?;
                 let (link, _) = self.link()?;
@@ -1894,6 +1968,69 @@ mod tests {
         );
         let c = controls_for("1.13", &state, &Host::default());
         assert!(!c.iter().find(|c| c.id == "direction").unwrap().enabled);
+    }
+
+    #[test]
+    fn preset_and_per_key_switch_writes_are_guarded_in_pure_code() {
+        let state = captured_state();
+        // layer 0: the preset goes out as 1D 0n 00 00, Bit7
+        for n in 0..4u8 {
+            let r = encode_change(&state, &[], "hall_preset", &Value::Index(n.into())).unwrap();
+            assert_eq!(&r[..8], &[0x1D, n, 0, 0, 0, 0, 0, 0xE2 - n]);
+        }
+        assert!(encode_change(&state, &[], "hall_preset", &Value::Index(4)).is_err());
+        let (slot, key, r) =
+            encode_hall_change(&state, &[None; 128], "hall_actuation", 60, 1.5).unwrap();
+        assert_eq!(
+            (slot, key.actuation, r[0], r[6]),
+            (60, 14, op::SET_HALL_KEY, 60)
+        );
+        assert!(
+            encode_hall_change(&state, &[None; 128], "hall_actuation", 53, 1.5).is_err(),
+            "knob"
+        );
+        // layer 2 (device layer 4): both refused as Unsupported
+        let layer2 = State {
+            profile: 4,
+            ..state.clone()
+        };
+        let preset = encode_change(&layer2, &[], "hall_preset", &Value::Index(1));
+        assert_eq!(preset.unwrap_err().kind(), io::ErrorKind::Unsupported);
+        let per_key = encode_hall_change(&layer2, &[None; 128], "hall_actuation", 60, 1.5);
+        assert_eq!(per_key.unwrap_err().kind(), io::ErrorKind::Unsupported);
+        let c = controls_for("1.13", &layer2, &Host::default());
+        let layer = &c.iter().find(|c| c.id == "layer").unwrap().kind;
+        assert!(
+            matches!(layer, Kind::Readout(t) if t.starts_with("Layer 2:") && t.contains("Layer 1 only"))
+        );
+    }
+
+    #[test]
+    fn layer_0_writes_are_refused_and_greyed_on_layer_4() {
+        let state = captured_state();
+        assert!(layer_guard(&state, "switch settings").is_ok());
+        let layer2 = State {
+            profile: 4,
+            ..state.clone()
+        };
+        let err = layer_guard(&layer2, "switch settings").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+        assert!(err.to_string().contains("layer 4"));
+        let c = controls_for("1.13", &layer2, &Host::default());
+        let enabled = |id: &str| c.iter().find(|c| c.id == id).unwrap().enabled;
+        for id in LAYER0_CONTROLS {
+            assert!(!enabled(id), "{id} greyed on layer 4");
+        }
+        assert!(
+            enabled("brightness") && enabled("effect"),
+            "lighting has no layer"
+        );
+        let c = controls_for("1.13", &state, &Host::default());
+        assert!(
+            LAYER0_CONTROLS
+                .iter()
+                .all(|id| c.iter().find(|c| c.id == *id).unwrap().enabled)
+        );
     }
 
     #[test]
