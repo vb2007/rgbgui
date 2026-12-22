@@ -625,7 +625,8 @@ fn params(mode: usize) -> &'static [&'static str] {
     }
 }
 
-/// The slow-end documented value of a timing control in `mode`, used when it is still unknown.
+/// The default of a timing control in `mode`, used while it is unknown: the documented slow end,
+/// except Rainbow, where the user found it far too slow (#44) and picked the fast end.
 fn default_ms(mode: usize, id: &str) -> f32 {
     let ms = match (mode, id) {
         (BLINK | PER_LED_BLINK, "on_time") => Effect::BLINK_ON,
@@ -635,7 +636,7 @@ fn default_ms(mode: usize, id: &str) -> f32 {
         (COMET | RANDOM_COMET, "timer") => Effect::COMET_TIMER.0,
         (BOUNCE, "timer") => Effect::BOUNCE_TIMER.0,
         (CYCLE, "on_time" | "change") => Effect::CYCLE_ON_CHANGE.0,
-        (RAINBOW, "timer") => Effect::RAINBOW_TIMER.0,
+        (RAINBOW, "timer") => Effect::RAINBOW_TIMER.1,
         _ => return f32::NAN,
     };
     ms as f32
@@ -1317,6 +1318,24 @@ mod tests {
                 assert!(default_ms(mode, id).is_finite(), "{name} {id}");
             }
         }
+    }
+
+    #[test]
+    fn rainbow_defaults_to_the_fast_timer_but_reset_stays_factory() {
+        let mut s = state();
+        let w = after(
+            &mut s,
+            &[
+                ("brightness", Value::Number(100.0)),
+                ("mode", Value::Index(RAINBOW)),
+            ],
+        );
+        let e = Effect::Rainbow {
+            brightness: 100,
+            timer: 0x0064,
+        };
+        assert_eq!(w, Some(encode(e)));
+        assert_eq!(encode_factory()[2..4], [(0xD1, 0x07), (0xD2, 0xD0)]);
     }
 
     #[test]
