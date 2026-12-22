@@ -1,49 +1,28 @@
-import { Button, ComboBox } from "std-widgets.slint";
+import { Button } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
 import { Backend, Key } from "../model.slint";
 import { KeyboardEditor } from "keyboard.slint";
+import { FitComboBox } from "fit-combobox.slint";
 
 // One cell: the options its column allows; "—" while the device can't tell. The choice also
 // goes in the description, since AT-SPI drops a ComboBox's value on Linux (Slint 1.19).
-component Cell inherits Rectangle {
+component Cell inherits FitComboBox {
     in property <[int]> allowed; // option indices
     in property <[string]> options;
     in property <int> value; // option index, -1 for unknown
-    in property <bool> enabled;
-    in property <string> label;
-    in property <string> aid;
     callback picked(int); // option index
-    private property <[string]> names: Backend.grid-names(root.options, root.allowed);
     private property <int> at: Backend.position(root.allowed, root.value);
-    min-height: combo.min-height;
-    preferred-height: combo.preferred-height;
-    width: 130px; // equal columns, whatever the longest choice
-
-    combo := ComboBox {
-        width: parent.width;
-        height: parent.height;
-        enabled: root.enabled;
-        model: root.names;
-        current-index: root.at;
-        // a user pick replaces the binding: follow the staged value again
-        property <int> follow: root.at;
-        changed follow => {
-            self.current-index = self.follow;
-        }
-        accessible-label: root.label;
-        accessible-id: root.aid;
-        accessible-description: root.at < 0 ? "unknown" : self.current-value;
-        selected => {
-            root.picked(root.allowed[self.current-index]);
-        }
+    // a user pick replaces the binding: follow the staged value again
+    private property <int> follow: root.at;
+    changed follow => {
+        root.current-index = root.follow;
     }
-
-    if root.at < 0: Text {
-        x: 12px;
-        text: "—";
-        vertical-alignment: center;
-        color: Theme.muted;
-        accessible-role: none;
+    floor: 130px; // near-equal columns
+    model: Backend.grid-names(root.options, root.allowed);
+    current-index: root.at;
+    description: root.at < 0 ? "unknown" : self.current-value;
+    selected => {
+        root.picked(root.allowed[root.current-index]);
     }
 }
 
@@ -114,42 +93,43 @@ export component KeyGridEditor inherits VerticalLayout {
             wrap: word-wrap;
         }
 
-        // stage names on top
-        HorizontalLayout {
-            spacing: 6px;
-
-            Rectangle {
-                width: 80px;
-            }
-
-            for name in root.grid-cols: Text {
-                width: 130px;
-                text: name;
-                wrap: word-wrap;
-                vertical-alignment: bottom;
-                color: Theme.muted;
-            }
-        }
-
-        for row-name[r] in root.grid-rows: HorizontalLayout {
-            spacing: 6px;
+        // A row's name above its cells, and each cell's stage above its box: the cells wrap
+        // onto a second line when they don't fit (a narrow window, a large font), and each
+        // still says which stage it is.
+        for row-name[r] in root.grid-rows: VerticalLayout {
+            spacing: 4px;
 
             Text {
-                width: 80px;
                 text: row-name;
-                vertical-alignment: center;
+                font-weight: 600;
                 color: Theme.text;
+                wrap: word-wrap;
             }
 
-            for col-name[c] in root.grid-cols: Cell {
-                allowed: c < root.grid-allowed.length ? root.grid-allowed[c] : [];
-                options: root.options;
-                value: Backend.grid-edit.cells[r * root.width-cols + c];
-                enabled: root.enabled && !Backend.grid-edit.applying;
-                label: row-name + ", " + col-name + ", key " + root.key-name;
-                aid: root.aid + "/" + root.key + "/" + r + "/" + c;
-                picked(option) => {
-                    Backend.grid-set(r * root.width-cols + c, option);
+            FlexboxLayout {
+                spacing: 6px;
+
+                for col-name[c] in root.grid-cols: VerticalLayout {
+                    alignment: end; // boxes line up under labels of one or two lines
+                    spacing: 2px;
+
+                    Text {
+                        text: col-name;
+                        color: Theme.muted;
+                        wrap: word-wrap;
+                    }
+
+                    Cell {
+                        allowed: c < root.grid-allowed.length ? root.grid-allowed[c] : [];
+                        options: root.options;
+                        value: Backend.grid-edit.cells[r * root.width-cols + c];
+                        enabled: root.enabled && !Backend.grid-edit.applying;
+                        label: row-name + ", " + col-name + ", key " + root.key-name;
+                        aid: root.aid + "/" + root.key + "/" + r + "/" + c;
+                        picked(option) => {
+                            Backend.grid-set(r * root.width-cols + c, option);
+                        }
+                    }
                 }
             }
         }
