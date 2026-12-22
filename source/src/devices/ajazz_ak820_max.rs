@@ -3037,6 +3037,31 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
     }
 
     /// The last state read, with the lighting read fresh from 0x87 and kept.
+    /// Keeps the cached state in step with a lighting or options SET that landed, so the next
+    /// change builds on it: a scene sends its changes with no read between (#234).
+    fn remember(&mut self, r: &Report) {
+        let Some(state) = self.state.as_mut() else {
+            return;
+        };
+        match r[0] {
+            op::SET_LEDPARAM => {
+                let led = LedParam {
+                    mode: r[1],
+                    speed: r[2],
+                    brightness: r[3],
+                    flags: r[4],
+                    rgb: [r[5], r[6], r[7]],
+                };
+                state.led = led;
+                if let Some(m) = self.host.modes.get_mut(usize::from(led.mode)) {
+                    *m = Some(led);
+                }
+            }
+            op::SET_KBOPTION => state.options = [r[2], r[3], r[4]],
+            _ => {}
+        }
+    }
+
     fn fresh_led(&mut self) -> io::Result<State> {
         let (link, _) = self.link()?;
         let reply = get(link, op::GET_LEDPARAM).inspect_err(|_| self.drop_link())?;
@@ -3565,7 +3590,9 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
                     report = encode_change(&state, &self.host.modes, control, value)?;
                 }
                 let (link, _) = self.link()?;
-                link.write(&report).inspect_err(|_| self.drop_link())
+                link.write(&report).inspect_err(|_| self.drop_link())?;
+                self.remember(&report);
+                Ok(())
             }
         }
     }
@@ -3710,6 +3737,8 @@ mod tests {
         log: Vec<(Duration, char, u8)>,
         /// Every SET, whole.
         frames: Vec<Report>,
+        /// With no reply left, a 0x87 read answers with the last 0x07 written, else this.
+        board_led: Option<Report>,
         now: Now,
     }
 
@@ -3721,6 +3750,16 @@ mod tests {
         }
         fn get(&mut self) -> io::Result<Report> {
             self.log.push((self.now.get(), 'G', 0));
+            let asked_led = self.frames.last().is_some_and(|f| f[0] == op::GET_LEDPARAM);
+            if let (true, true, Some(start)) = (self.replies.is_empty(), asked_led, self.board_led)
+            {
+                // a board that keeps its lighting: 0x87 answers with the last 0x07 written
+                let mut r = start;
+                if let Some(f) = self.frames.iter().rev().find(|f| f[0] == op::SET_LEDPARAM) {
+                    r[1..8].copy_from_slice(&f[1..8]);
+                }
+                return Ok(r);
+            }
             if self.replies.is_empty() {
                 return Err(io::Error::other(
                     "the simulated keyboard has no more replies",
@@ -3761,6 +3800,7 @@ mod tests {
             replies: replies.iter().map(|r| hex(r)).collect(),
             log: vec![],
             frames: vec![],
+            board_led: None,
             now: now.clone(),
         };
         Link::new(fake, FakeClock(now))
@@ -3869,6 +3909,46 @@ mod tests {
         assert!(frame[9..].iter().all(|b| *b == 0));
         let restore = encode_ledparam(&baseline).unwrap();
         assert_eq!(restore[..9], hex("0701020402b4b4b4d3")[..9]);
+    }
+
+    /// #234: every scene, from several starting effects, ends on its planned effect: each SET
+    /// that lands updates the cached state, so a later change doesn't re-send the old effect.
+    #[test]
+    fn every_scene_ends_on_its_planned_effect_from_any_effect() {
+        let scenes = [
+            (Scene::Static([1, 2, 3]), 1),
+            (Scene::Rainbow, 4),
+            (Scene::TwoColour([255, 0, 0], [0, 0, 255]), 2),
+        ];
+        for start in [1u8, 2, 3, 4, 13] {
+            for (scene, want) in &scenes {
+                // a planned frame equal to the cache is read fresh first, from a board that
+                // keeps what was last written
+                let mut dev = sim(&[]);
+                dev.link().unwrap();
+                let board = hex(&format!("87{start:02x}020402b4b4b4"));
+                dev.link.as_mut().unwrap().0.transport.board_led = Some(board);
+                let st = dev.state.as_mut().unwrap();
+                st.led.mode = start;
+                st.led.speed = 2;
+                let plan = scene_plan(scene, dev.state.as_ref());
+                crate::scene::run(&mut dev, &plan)
+                    .unwrap_or_else(|(i, e)| panic!("{scene:?} from {start}: change {i}: {e}"));
+                let frames = &dev.link.as_ref().unwrap().0.transport.frames;
+                let last = frames
+                    .iter()
+                    .rev()
+                    .find(|f| f[0] == op::SET_LEDPARAM)
+                    .expect("a lighting SET");
+                assert_eq!(last[1], *want, "{scene:?} from effect {start}: {last:02x?}");
+                if *scene == Scene::Rainbow {
+                    assert_eq!(last[4] & 0x0F, RAINBOW as u8, "rainbow colour");
+                }
+                if let Scene::TwoColour(a, _) = scene {
+                    assert_eq!(last[5..8], a[..], "the first colour");
+                }
+            }
+        }
     }
 
     #[test]
@@ -4433,6 +4513,7 @@ mod tests {
             replies: all.iter().map(|r| hex(r)).collect(),
             log: vec![],
             frames: vec![],
+            board_led: None,
             now: now.clone(),
         };
         let mut once = Some(fake);
@@ -5825,10 +5906,12 @@ mod tests {
             .last()
             .unwrap();
         assert_eq!(&frame[1..8], &[1, 3, 4, 2, 0xB4, 0xB4, 0xB4]);
+        // the cache follows the write that landed, on top of the fresh read (#234)
+        let led = dev.state.as_ref().unwrap().led;
         assert_eq!(
-            dev.state.as_ref().unwrap().led.brightness,
-            3,
-            "the fresh read is kept"
+            (led.speed, led.brightness),
+            (3, 4),
+            "fresh speed, written brightness"
         );
     }
 
@@ -6337,6 +6420,7 @@ mod tests {
             replies,
             log: vec![],
             frames: vec![],
+            board_led: None,
             now: now.clone(),
         };
         let mut first = Link::new(fake(vec![]), FakeClock(now.clone()));
