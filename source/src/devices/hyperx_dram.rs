@@ -84,6 +84,11 @@ pub enum Effect {
         brightness: u8,
         timer: u16,
     },
+    /// Comet's E4 value written to E3: the comet takes a new colour on each pass (#44 live).
+    RandomComet {
+        brightness: u8,
+        timer: u16,
+    },
     Cycle {
         brightness: u8,
         on: u16,
@@ -230,6 +235,11 @@ pub fn encode(effect: Effect) -> Vec<Write> {
             m.extend(time(REG_TIMER, timer));
             c.extend(colour(color, brightness));
         }
+        RandomComet { brightness, timer } => {
+            m.push((REG_MODE1, 0x08));
+            m.extend(time(REG_TIMER, timer));
+            c.push((REG_EFFECT_BRIGHTNESS, brightness.min(MAX_BRIGHTNESS)));
+        }
         // DD on the E3 modes is in the wiki ("speed, brightness") but no implementation sends it.
         Cycle {
             brightness,
@@ -271,8 +281,9 @@ pub fn encode_factory() -> Vec<Write> {
 
 /// The framed writes for a per-LED mode (FURY CTRL's "Five Color"): the E5 mode frame, then
 /// the LED frame. `blocks` pairs a block (SPD slot index 0–3) with its five LEDs; out-of-range
-/// blocks are skipped. Modes other than `Static` are documented in the wiki only, untested.
-// shortcut: E5 0x22–0x26 take the per-LED colours only; which timers drive them is unknown, add them once measured on the DIMMs.
+/// blocks are skipped. `Static` and `Blink` (see `encode_per_led_blink`) were seen on the DIMMs;
+/// the other modes are documented in the wiki only, untested.
+// shortcut: E5 0x22–0x24 and 0x26 take the per-LED colours only; which timers drive them is unknown, add them once measured on the DIMMs.
 pub fn encode_independent(mode: Independent, blocks: &[(u8, [Led; 5])]) -> Vec<Write> {
     let mut p = Vec::new();
     for &(block, leds) in blocks {
@@ -290,6 +301,36 @@ pub fn encode_independent(mode: Independent, blocks: &[(u8, [Led; 5])]) -> Vec<W
     }
     let mut w = frame(vec![(REG_MODE3, mode as u8)]);
     w.extend(frame(p));
+    w
+}
+
+/// Per-LED Blink (E5←25), in the shape seen blinking on both DIMMs in #44: the mode frame with
+/// every timer pair, the LED frame, then DD. The pairs other than on (D3/D4) and off (DB/DC)
+/// keep the live step's values. Which timers drive E5←25 is unverified, so `on` and `off` may
+/// do nothing (#71).
+pub fn encode_per_led_blink(
+    on: u16,
+    off: u16,
+    brightness: u8,
+    blocks: &[(u8, [Led; 5])],
+) -> Vec<Write> {
+    let mut w = encode_independent(Independent::Blink, blocks);
+    let timers = [
+        time(REG_TIMER, 0x01F4),
+        time(REG_ON, on),
+        time(REG_CHANGE, 0x03E8),
+        time(REG_FADE_IN, 0),
+        time(REG_FADE_OUT, 0),
+        time(REG_OFF, off),
+        time(REG_DELAY, 0),
+    ]
+    .concat();
+    // The mode frame is E1←01, E5←25, E1←02, E1←03: the timers go after the mode.
+    w.splice(2..2, timers);
+    w.extend(frame(vec![(
+        REG_EFFECT_BRIGHTNESS,
+        brightness.min(MAX_BRIGHTNESS),
+    )]));
     w
 }
 
@@ -404,25 +445,29 @@ pub fn identify(spd: &[u8]) -> Option<Dimm> {
 // Breathing is left out: on these DIMMs it stays dark, even with every timer set (#44). The far
 // DIMM runs the colour effects too (#44): its dark run on #28 most likely came from DD=0 left
 // over from an earlier step.
-const MODES: [&str; 9] = [
+const MODES: [&str; 11] = [
     "Static",
     "Blink",
     "Heartbeat",
     "Comet",
+    "Comet (random colours)",
     "Bounce",
     "Cycle",
     "Rainbow",
     "Per-LED",
+    "Per-LED blink",
     "Off",
 ];
 const STATIC: usize = 0;
 const BLINK: usize = 1;
 const HEARTBEAT: usize = 2;
 const COMET: usize = 3;
-const BOUNCE: usize = 4;
-const CYCLE: usize = 5;
-const RAINBOW: usize = 6;
-const PER_LED: usize = 7;
+const RANDOM_COMET: usize = 4;
+const BOUNCE: usize = 5;
+const CYCLE: usize = 6;
+const RAINBOW: usize = 7;
+const PER_LED: usize = 8;
+const PER_LED_BLINK: usize = 9;
 
 /// Finds HyperX DIMMs through sysfs only: the adapter by name and PCI id, the DIMMs by their SPD
 /// files. Opens nothing.
@@ -571,9 +616,11 @@ fn params(mode: usize) -> &'static [&'static str] {
         BLINK => &["color", "brightness", "on_time", "off_time"],
         HEARTBEAT => &["color", "brightness", "on_time", "off_time", "delay"],
         COMET | BOUNCE => &["color", "brightness", "timer"],
+        RANDOM_COMET => &["brightness", "timer"],
         CYCLE => &["brightness", "on_time", "change"],
         RAINBOW => &["brightness", "timer"],
         PER_LED => &["brightness"],
+        PER_LED_BLINK => &["brightness", "on_time", "off_time"],
         _ => &[],
     }
 }
@@ -581,11 +628,11 @@ fn params(mode: usize) -> &'static [&'static str] {
 /// The slow-end documented value of a timing control in `mode`, used when it is still unknown.
 fn default_ms(mode: usize, id: &str) -> f32 {
     let ms = match (mode, id) {
-        (BLINK, "on_time") => Effect::BLINK_ON,
-        (BLINK, "off_time") => Effect::BLINK_OFF.0,
+        (BLINK | PER_LED_BLINK, "on_time") => Effect::BLINK_ON,
+        (BLINK | PER_LED_BLINK, "off_time") => Effect::BLINK_OFF.0,
         (HEARTBEAT, "on_time" | "off_time") => Effect::HEARTBEAT_ON_OFF.0,
         (HEARTBEAT, "delay") => Effect::HEARTBEAT_DELAY,
-        (COMET, "timer") => Effect::COMET_TIMER.0,
+        (COMET | RANDOM_COMET, "timer") => Effect::COMET_TIMER.0,
         (BOUNCE, "timer") => Effect::BOUNCE_TIMER.0,
         (CYCLE, "on_time" | "change") => Effect::CYCLE_ON_CHANGE.0,
         (RAINBOW, "timer") => Effect::RAINBOW_TIMER.0,
@@ -663,6 +710,10 @@ fn plan(state: &[Control], blocks: &[u8]) -> Option<Vec<Write>> {
             brightness,
             timer: t("timer"),
         },
+        RANDOM_COMET => Effect::RandomComet {
+            brightness,
+            timer: t("timer"),
+        },
         BOUNCE => Effect::Bounce {
             color: c,
             brightness,
@@ -677,8 +728,8 @@ fn plan(state: &[Control], blocks: &[u8]) -> Option<Vec<Write>> {
             brightness,
             timer: t("timer"),
         },
-        PER_LED => {
-            // shortcut: per-LED Static only; E5 0x22–0x26 stay hidden until checked by eye.
+        PER_LED | PER_LED_BLINK => {
+            // shortcut: per-LED Static and Blink only; E5 0x22–0x24 and 0x26 stay hidden until checked by eye.
             let mut unknown_leds = Vec::new();
             let leds: Vec<(u8, [Led; 5])> = blocks
                 .iter()
@@ -701,7 +752,11 @@ fn plan(state: &[Control], blocks: &[u8]) -> Option<Vec<Write>> {
                     Some((b, leds))
                 })
                 .collect();
-            let w = encode_independent(Independent::Static, &leds);
+            let w = if mode == PER_LED {
+                encode_independent(Independent::Static, &leds)
+            } else {
+                encode_per_led_blink(t("on_time"), t("off_time"), brightness, &leds)
+            };
             return Some(without(&w, |r| unknown(r) || unknown_leds.contains(&r)));
         }
         _ => Effect::Off,
@@ -767,7 +822,7 @@ impl Device for HyperxDram {
             .iter()
             .filter(|c| match (mode, &*c.id) {
                 (_, "mode" | "reset") => true,
-                (Some(PER_LED), id) if id.starts_with("slot") => true,
+                (Some(PER_LED | PER_LED_BLINK), id) if id.starts_with("slot") => true,
                 (Some(m), id) => params(m).contains(&id),
                 (None, _) => false,
             })
@@ -1007,6 +1062,62 @@ mod tests {
     }
 
     #[test]
+    fn random_comet_is_comet_on_mode_control_1_without_colour() {
+        let e = Effect::RandomComet {
+            brightness: 100,
+            timer: 0x01F4,
+        };
+        // The bytes of #44's live `comet-random` step.
+        assert_eq!(
+            encode(e),
+            two(&[(0xE3, 0x08), (0xD1, 0x01), (0xD2, 0xF4)], &[(0xDD, 0x64)])
+        );
+    }
+
+    /// The mode frame of #44's live `e5-blink` step, with `on` and `off` in place.
+    fn per_led_blink_mode(on: [u8; 2], off: [u8; 2]) -> Vec<Write> {
+        vec![
+            (0xE5, 0x25),
+            (0xD1, 0x01),
+            (0xD2, 0xF4),
+            (0xD3, on[0]),
+            (0xD4, on[1]),
+            (0xD5, 0x03),
+            (0xD6, 0xE8),
+            (0xD7, 0x00),
+            (0xD8, 0x00),
+            (0xD9, 0x00),
+            (0xDA, 0x00),
+            (0xDB, off[0]),
+            (0xDC, off[1]),
+            (0xEA, 0x00),
+            (0xEB, 0x00),
+        ]
+    }
+
+    #[test]
+    fn per_led_blink_matches_the_live_step() {
+        let led = Led {
+            color: [0xFF, 0, 0],
+            brightness: 100,
+        };
+        let w = encode_per_led_blink(0x07D0, 0x07D0, 100, &[(1, [led; 5]), (3, [led; 5])]);
+        let leds: Vec<Write> = [1u8, 3]
+            .iter()
+            .flat_map(|&b| (0..5).map(move |n| led_regs(b, n).unwrap()))
+            .flat_map(|[r, g, b, bri]| [(r, 0xFF), (g, 0x00), (b, 0x00), (bri, 0x64)])
+            .collect();
+        // #44 step 8, without its EC/ED/EE (per-LED colours come from the LED frame).
+        let want = [
+            framed(&per_led_blink_mode([0x07, 0xD0], [0x07, 0xD0])),
+            framed(&leds),
+            framed(&[(0xDD, 0x64)]),
+        ]
+        .concat();
+        assert_eq!(w, want);
+    }
+
+    #[test]
     fn every_encoding_stays_on_the_allowlist() {
         let c = [9, 9, 9];
         let all = [
@@ -1054,6 +1165,10 @@ mod tests {
                 brightness: 1,
                 timer: 1,
             },
+            Effect::RandomComet {
+                brightness: 1,
+                timer: 1,
+            },
         ];
         let leds = [Led {
             color: c,
@@ -1062,6 +1177,7 @@ mod tests {
         let blocks: Vec<_> = (0..4).map(|b| (b, leds)).collect();
         for w in all.into_iter().map(encode).chain([
             encode_independent(Independent::ChaseLeft, &blocks),
+            encode_per_led_blink(1, 1, 1, &blocks),
             encode_factory(),
         ]) {
             assert!(w.iter().all(|&(r, _)| writable(r)), "{w:x?}");
@@ -1207,6 +1323,38 @@ mod tests {
     fn mode_labels_carry_no_one_dimm_warning() {
         assert!(MODES.iter().all(|m| !m.contains("one DIMM")));
         assert!(!MODES.iter().any(|m| m.contains("Breathing")));
+    }
+
+    #[test]
+    fn per_led_blink_writes_its_timers_and_only_known_leds() {
+        let mut s = state();
+        let w = after(
+            &mut s,
+            &[
+                ("brightness", Value::Number(100.0)),
+                ("mode", Value::Index(PER_LED_BLINK)),
+                ("slot3", Value::LedColor(4, RED)),
+            ],
+        );
+        // Brightness is known for every LED; only LED 5 of slot 4 has a colour.
+        let leds: Vec<Write> = [1u8, 3]
+            .iter()
+            .flat_map(|&b| (0..5).map(move |n| (b, n)))
+            .flat_map(|(b, n)| {
+                let [r, g, bl, bri] = led_regs(b, n).unwrap();
+                match (b, n) {
+                    (3, 4) => vec![(r, 0xFF), (g, 0x00), (bl, 0x10), (bri, 0x64)],
+                    _ => vec![(bri, 0x64)],
+                }
+            })
+            .collect();
+        let want = [
+            framed(&per_led_blink_mode([0x07, 0xD0], [0x07, 0xD0])),
+            framed(&leds),
+            framed(&[(0xDD, 0x64)]),
+        ]
+        .concat();
+        assert_eq!(w, Some(want));
     }
 
     #[test]
