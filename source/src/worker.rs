@@ -199,7 +199,11 @@ fn coalesce(first: Command, rest: impl Iterator<Item = Command>) -> Vec<Command>
             value,
         } => {
             let slot = match value {
-                Value::LedColor(i, _) | Value::Binding(i, _) | Value::KeyValue(i, _) => Some(*i),
+                Value::LedColor(i, _)
+                | Value::Binding(i, _)
+                | Value::KeyValue(i, _)
+                | Value::Action(i, _)
+                | Value::Macro(i, _) => Some(*i),
                 _ => None,
             };
             Some((
@@ -528,5 +532,30 @@ mod tests {
             mouse.controls[0].kind,
             Kind::Slider { value: 3200.0, .. }
         ));
+    }
+
+    #[test]
+    fn coalesce_keeps_writes_to_different_keys_and_macros() {
+        use crate::model::{Action, Macro};
+        let action = |i, n| set("layer1", Value::Action(i, Action::Named(n)));
+        let mac = |i| {
+            set(
+                "macros",
+                Value::Macro(
+                    i,
+                    Macro {
+                        name: String::new(),
+                        repeat: None,
+                        steps: Some(vec![]),
+                        bound: false,
+                    },
+                ),
+            )
+        };
+        let out = coalesce(
+            action(3, 0),
+            [action(4, 0), action(4, 1), mac(0), mac(1)].into_iter(),
+        );
+        assert_eq!(out, vec![action(3, 0), action(4, 1), mac(0), mac(1)]);
     }
 }
