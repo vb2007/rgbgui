@@ -35,7 +35,8 @@ fn ui_on_mock_backend() {
 
 async fn scenario() {
     let ui = AppWindow::new().unwrap();
-    crate::glue::connect(&ui);
+    // Kept for the whole scenario: dropping it closes the command channel.
+    let connection = crate::glue::connect(&ui);
     ui.show().unwrap();
     // Tall enough that every control row is laid out and instantiated.
     ui.window()
@@ -352,6 +353,7 @@ async fn scenario() {
         control(&ui, "mock:mouse", "color").color == rgb(0, 255, 255)
     })
     .await;
+    connection.finish(Duration::from_secs(5));
 }
 
 /// Writes a slider and waits for the device's reply, which carries every control of the device.

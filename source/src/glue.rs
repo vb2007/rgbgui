@@ -20,27 +20,42 @@ pub struct Connection {
     // the window, and its callbacks, still exist.
     link: Arc<Mutex<Link>>,
     _refresh: Timer,
-    worker: worker::Worker,
+    /// Taken by `finish`.
+    worker: Option<worker::Worker>,
+}
+
+/// Dropping a Connection without `finish` (tests do) still closes the channel, so the worker
+/// drains what is queued and ends instead of waiting for commands forever: its reply closure
+/// holds the Link, and with it the Sender.
+impl Drop for Connection {
+    fn drop(&mut self) {
+        if let Ok(mut link) = self.link.lock() {
+            link.tx.take();
+        }
+    }
 }
 
 impl Connection {
     /// Closes the command channel and lets the worker drain it. After `limit`, the worker
     /// drops what is still queued but finishes the command in flight, so no device is left
     /// with half a write; then this returns.
-    pub fn finish(self, limit: Duration) {
-        drop(self._refresh);
+    pub fn finish(mut self, limit: Duration) {
+        self._refresh.stop();
         self.link.lock().unwrap().tx.take();
+        let Some(worker) = self.worker.take() else {
+            return;
+        };
         let deadline = Instant::now() + limit;
-        while !self.worker.handle.is_finished() && Instant::now() < deadline {
+        while !worker.handle.is_finished() && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(20));
         }
-        if !self.worker.handle.is_finished() {
+        if !worker.handle.is_finished() {
             eprintln!(
                 "rgbgui: device writes still queued after {limit:?}; finishing the current one"
             );
-            self.worker.stop.store(true, Ordering::Release);
+            worker.stop.store(true, Ordering::Release);
         }
-        let _ = self.worker.handle.join();
+        let _ = worker.handle.join();
     }
 }
 
@@ -167,7 +182,7 @@ pub fn connect(ui: &AppWindow) -> Connection {
     Connection {
         link,
         _refresh: refresh,
-        worker,
+        worker: Some(worker),
     }
 }
 
@@ -856,7 +871,7 @@ mod tests {
         let connection = Connection {
             link: link.clone(),
             _refresh: Timer::default(),
-            worker: worker::Worker { handle, stop },
+            worker: Some(worker::Worker { handle, stop }),
         };
         (connection, link, counts)
     }
@@ -1198,5 +1213,25 @@ mod tests {
         h.reply(); // the mouse's reply #2
         h.fill(); // must stop at 10
         assert_eq!(h.finish(), 0);
+    }
+
+    /// A Connection dropped without `finish` (as tests do) closes the channel, so the worker
+    /// drains and ends, though another holder of the Link (the worker's reply closure) remains.
+    #[test]
+    fn dropping_a_connection_lets_the_worker_end() {
+        let (mut connection, link, counts) = stand_in(5, 3);
+        let handle = connection.worker.take().unwrap().handle;
+        drop(connection);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !handle.is_finished() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(handle.is_finished(), "the worker kept waiting for commands");
+        assert_eq!(
+            counts.1.load(Ordering::SeqCst),
+            3,
+            "queued commands not drained"
+        );
+        drop(link);
     }
 }
