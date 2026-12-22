@@ -613,7 +613,7 @@ pub fn ruler_frame(n: usize, len: usize) -> Vec<Rgb> {
 // ---------------------------------------------------------------------------------------
 
 use crate::config::{self, Settings};
-use crate::model::{self, Control, Device, DeviceKind, Kind, Value};
+use crate::model::{self, Control, Device, DeviceKind, Kind, Scene, ScenePlan, Value};
 use crate::transport::hidraw::{self, Hidraw, HidrawNode};
 use std::io;
 use std::time::{Duration, Instant};
@@ -1387,6 +1387,10 @@ impl Device for Fusion2 {
         DeviceKind::Motherboard
     }
 
+    fn scene(&self, scene: &Scene) -> ScenePlan {
+        scene_plan(scene)
+    }
+
     fn controls(&mut self) -> io::Result<Vec<Control>> {
         self.open()?;
         Ok(self.build_controls())
@@ -1422,6 +1426,51 @@ impl Device for Fusion2 {
         }
         Ok(())
     }
+}
+
+/// A scene on every zone, each zone's mode before its colour (the colour control exists only
+/// in a colour mode). The board has no save-to-flash, so this changes nothing persistent.
+/// Effect writes are paced 100 ms apart, so the plan is marked slow.
+fn scene_plan(scene: &Scene) -> ScenePlan {
+    use EffectKind::*;
+    let mut changes = Vec::new();
+    for (zi, zone) in Zone::ALL.into_iter().enumerate() {
+        let key = ZONE_KEYS[zi];
+        let mut set = |f: &str, v: Value| changes.push((format!("{key}.{f}"), v));
+        let mode = |k| {
+            let i = modes(zone).iter().position(|m| *m == Mode::Effect(k));
+            Value::Index(i.expect("every zone has the effect modes"))
+        };
+        match *scene {
+            Scene::Off => set("mode", mode(Off)),
+            Scene::Static(c) => {
+                set("mode", mode(Static));
+                set("color", Value::Color(c));
+            }
+            Scene::Rainbow => {
+                set("mode", mode(ColorCycle));
+                set("fade", Value::Bool(true));
+            }
+            // Pulse's palette is the board's own, so each zone pulses in one of the two colours.
+            Scene::TwoColour(a, b) => {
+                set("mode", mode(Pulse));
+                set("color", Value::Color(if zi % 2 == 0 { a } else { b }));
+            }
+        }
+    }
+    let mut plan = match scene {
+        Scene::Off | Scene::Static(_) => ScenePlan::exact(changes),
+        Scene::Rainbow => ScenePlan::close(
+            changes,
+            "each zone fades through the board's colour palette on its own",
+        ),
+        Scene::TwoColour(..) => ScenePlan::close(
+            changes,
+            "zones alternate between the two colours, each pulsing",
+        ),
+    };
+    plan.slow = true;
+    plan
 }
 
 impl Fusion2 {
@@ -1840,6 +1889,43 @@ mod tests {
 
     fn mode_index(zone: Zone, m: Mode) -> Value {
         Value::Index(modes(zone).iter().position(|x| *x == m).unwrap())
+    }
+
+    #[test]
+    fn scene_plans_go_through_the_drivers_own_checks() {
+        let scenes = [
+            Scene::Off,
+            Scene::Static([1, 2, 3]),
+            Scene::Rainbow,
+            Scene::TwoColour([255, 0, 0], [0, 0, 255]),
+        ];
+        for s in &scenes {
+            let plan = scene_plan(s);
+            assert!(plan.slow);
+            // `plan` re-renders the controls before each change, as `set` does, so a colour
+            // before its mode or a value out of range fails here.
+            let mut d = driver();
+            for (id, v) in &plan.changes {
+                assert!(!id.contains("reset"), "{s:?}: {id}");
+                d.plan(id, v).unwrap_or_else(|e| panic!("{s:?} {id}: {e}"));
+            }
+            for key in ZONE_KEYS {
+                assert!(
+                    plan.changes.iter().any(|(id, _)| id.starts_with(key)),
+                    "{s:?} {key}"
+                );
+            }
+        }
+        let two = scene_plan(&Scene::TwoColour([1, 1, 1], [2, 2, 2])).changes;
+        assert_eq!(
+            two[0],
+            (
+                "led_c1.mode".into(),
+                mode_index(Zone::LedC1, Mode::Effect(EffectKind::Pulse))
+            )
+        );
+        assert_eq!(two[1], ("led_c1.color".into(), Value::Color([1, 1, 1])));
+        assert_eq!(two[3], ("accent.color".into(), Value::Color([2, 2, 2])));
     }
 
     #[test]
