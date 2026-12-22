@@ -728,9 +728,10 @@ pub trait Device: Send {
     /// A blocking wait for the device's next pushed event, such as a headset coming back on
     /// (#98). The worker calls it over and over on a thread of its own and reads the device
     /// after each `Ok`, so it must use its own handle, never the one the worker reads through,
-    /// and return only for an event that changes what a read shows. An error ends the
-    /// watching: the device is then read only at the UI's timed refresh. Most devices push
-    /// nothing, and have no watcher.
+    /// and return only for an event that changes what a read shows. A handle on the same node
+    /// also gets the replies to the worker's own requests: skip them, or every read would wake
+    /// the worker again. An error ends the watching: the device is then read only at the UI's
+    /// timed refresh. Most devices push nothing, and have no watcher.
     fn watcher(&mut self) -> Option<Watcher> {
         None
     }

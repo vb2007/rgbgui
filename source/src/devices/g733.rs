@@ -374,7 +374,7 @@ impl<T: Read + Write> G733<T> {
             // A lost node, not a lone timeout: a flaky link mustn't count as a power cycle.
             // shortcut: a power cycle seen only as a timeout raises no PoweredOn, and the
             // lights cleared above leave the cycle check nothing to compare: nothing is restored
-            // until the next off read. #89's off event and #112's poll fix it.
+            // until the next off read. #89's G733 watcher (its power-on event) fixes it.
             self.on &= !matches!(result, Err(hidpp::Error::Io(_)));
         }
         result.map_err(to_io)
