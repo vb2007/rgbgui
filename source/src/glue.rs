@@ -1802,6 +1802,7 @@ mod tests {
 
         /// The mock devices, with `id`'s writes gated.
         fn gating(id: &str) -> Self {
+            crate::private_test_env();
             let mut devices = rgbgui::devices::mock::probe().unwrap();
             let at = devices.iter().position(|d| d.id() == id).unwrap();
             let (etx, entered) = std::sync::mpsc::channel();

@@ -16,14 +16,8 @@ use std::time::Duration;
 
 #[test]
 fn ui_on_mock_backend() {
-    // The library in a bin test isn't cfg(test), so config::save would reach the real
-    // ~/.config: point it at a private directory first, in case a future step saves.
-    let config = std::env::temp_dir().join(format!("rgbgui-e2e-config-{}", std::process::id()));
-    // SAFETY: set before the worker thread starts, and nothing else in this binary reads the env.
-    unsafe {
-        std::env::set_var("RGBGUI_MOCK", "1");
-        std::env::set_var("XDG_CONFIG_HOME", &config);
-    }
+    // demo mode, and the config away from the user's, before the worker starts
+    crate::private_test_env();
     i_slint_backend_testing::init_integration_test_with_system_time();
     slint::spawn_local(async {
         scenario().await;

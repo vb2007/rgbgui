@@ -17,6 +17,25 @@ mod picture;
 
 slint::include_modules!();
 
+/// For tests in this binary, run once before any worker starts: demo mode, and a private
+/// config directory. The library isn't built with cfg(test) here, so a worker reading the
+/// mock devices' restore settings would otherwise read and write the user's real files.
+#[cfg(test)]
+pub(crate) fn private_test_env() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let pid = std::process::id();
+        let config = std::env::temp_dir().join(format!("rgbgui-e2e-config-{pid}"));
+        // SAFETY: every test here that starts a worker or a Slint backend calls this first,
+        // and call_once holds the others until it returns, so nothing reads the environment
+        // while it changes. std's own env access is locked.
+        unsafe {
+            std::env::set_var("RGBGUI_MOCK", "1");
+            std::env::set_var("XDG_CONFIG_HOME", &config);
+        }
+    });
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     // `--scene=off` and other near misses get the usage line, not the window
