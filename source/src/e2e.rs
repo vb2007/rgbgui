@@ -610,6 +610,35 @@ async fn scenario() {
     })
     .await;
 
+    // `rgbgui --scene` (#143): a request over a private instance socket goes through the
+    // same Link and reaches the mock devices.
+    let dir = std::env::temp_dir().join(format!("rgbgui-e2e-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let rgbgui::instance::Start::First(guard) = rgbgui::instance::start(&dir, "e2e").unwrap()
+    else {
+        panic!("a private socket has no other instance");
+    };
+    let send = connection.sender();
+    guard
+        .on_request(move |request| match request {
+            rgbgui::instance::Request::Scene(scene, ack) => crate::queue_scene(&send, scene, ack),
+            rgbgui::instance::Request::Show(_) => panic!("a show where a scene was expected"),
+        })
+        .unwrap();
+    let client = {
+        let dir = dir.clone();
+        std::thread::spawn(move || rgbgui::instance::send(&dir, "e2e", "scene static:040506\n"))
+    };
+    until("socket scene on the keyboard", || {
+        controls(&ui, "mock:keyboard")
+            .iter()
+            .any(|c| c.id == "color" && c.color == rgb(4, 5, 6))
+    })
+    .await;
+    assert_eq!(client.join().unwrap(), Ok(()));
+    drop(guard);
+    std::fs::remove_dir_all(&dir).unwrap();
+
     // Closing the window quits, unless the tray's opt-in "keep running" is on (#81). The
     // tray itself isn't created here: it would register on the real session bus.
     let quits = Rc::new(std::cell::Cell::new(0));

@@ -2,7 +2,7 @@
 //! device (#76). #82 (reapply at login and on reconnect) replays its saved changes through
 //! `replay` too, so both paths report failures the same way.
 
-use crate::model::{Device, Fit, ScenePlan, Value};
+use crate::model::{Device, Fit, Scene, ScenePlan, Value};
 use std::io;
 
 /// What a replay did: the indices of the changes `set` accepted, and every failure.
@@ -78,6 +78,29 @@ pub fn run(device: &mut dyn Device, plan: &ScenePlan) -> Result<(), (String, io:
     apply(device, &plan.changes).map_err(|(i, e)| (plan.changes[i].0.clone(), e))
 }
 
+/// The scenes `rgbgui --scene` accepts (#143), for messages.
+pub const FORMS: &str = "off, white, rainbow or static:RRGGBB";
+
+/// Parses a `--scene` argument. It also reads the running instance's socket, so only these
+/// exact forms pass: `off`, `white`, `rainbow`, `static:` and 6 hex digits.
+pub fn parse(arg: &str) -> Result<Scene, String> {
+    let hex = |h: &str| {
+        let ok = h.len() == 6 && h.bytes().all(|b| b.is_ascii_hexdigit());
+        let byte = |i| u8::from_str_radix(&h[i..i + 2], 16).ok();
+        ok.then(|| Some([byte(0)?, byte(2)?, byte(4)?])).flatten()
+    };
+    match arg {
+        "off" => Ok(Scene::Off),
+        "white" => Ok(Scene::Static([255, 255, 255])),
+        "rainbow" => Ok(Scene::Rainbow),
+        _ => arg
+            .strip_prefix("static:")
+            .and_then(hex)
+            .map(Scene::Static)
+            .ok_or_else(|| format!("unknown scene {arg:?}: use {FORMS}")),
+    }
+}
+
 /// For drivers' tests: whether `plan` fits `controls` (the driver's full state). Every change
 /// names an existing control that isn't an `Action`, with a value that control accepts, applied
 /// in order to a copy. An unsupported plan has no changes.
@@ -108,6 +131,44 @@ pub(crate) fn check_plan(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_accepts_only_the_listed_forms() {
+        assert_eq!(parse("off"), Ok(Scene::Off));
+        assert_eq!(parse("white"), Ok(Scene::Static([255, 255, 255])));
+        assert_eq!(parse("rainbow"), Ok(Scene::Rainbow));
+        assert_eq!(parse("static:ff8000"), Ok(Scene::Static([255, 128, 0])));
+        assert_eq!(parse("static:0A0b0C"), Ok(Scene::Static([10, 11, 12])));
+        for bad in [
+            "",
+            "Off",
+            "OFF",
+            " off",
+            "off ",
+            "off\n",
+            "rainbow\0",
+            "static:",
+            "static:fff",
+            "static:12345",
+            "static:1234567",
+            "static:gg0000",
+            "static:#ff0000",
+            "#ff0000",
+            "ff0000",
+            "static: ff000",
+            "static:ff 000",
+            "static:+f0000",
+            "static:ff0000\n",
+            "STATIC:ff0000",
+            "static:ff0000,00ff00",
+            "two:ff0000,00ff00",
+            "scene off",
+            "static:ff000é",
+        ] {
+            let e = parse(bad).expect_err(bad);
+            assert!(e.contains(FORMS), "{bad:?}: {e}");
+        }
+    }
     use crate::model::{Control, DeviceKind, Kind, Scene};
 
     /// Records every set; fails the ones named in `refuse` with `kind`.
