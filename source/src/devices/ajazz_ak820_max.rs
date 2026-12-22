@@ -2761,7 +2761,9 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
                 "this key has DKS bindings in layers 2 and 3, which this app can't edit yet",
             ));
         }
-        if ADVANCED.contains(&mode) && fn_action(k[0]) {
+        // a mod-tap keeps a tap already in layer 1, so that one mustn't be Fn either (another
+        // tool may have left it)
+        if ADVANCED.contains(&mode) && fn_action(k[0]) || mode == MOD_TAP && fn_action(k[1]) {
             return Err(fn_keeps_normal());
         }
         let tap = match (mode == MOD_TAP, k[1] == [0; 4]) {
@@ -4586,6 +4588,16 @@ mod tests {
             assert_eq!(e.kind(), io::ErrorKind::Unsupported, "mode {mode}");
             assert!(sim_sets(&dev).is_empty());
         }
+        // a mod-tap keeps a tap already in layer 1: refused if another tool left Fn there
+        let mut replies = vec!["8500", "9d03"];
+        replies.extend(page_reads(""));
+        replies.extend(page_reads(&fn_page)); // layer 1 holds Fn at F10
+        replies.extend(page_reads(""));
+        replies.extend(page_reads(""));
+        let mut dev = sim_with_layers(&replies);
+        let e = dev.set("hall_mode", &Value::KeyValue(60, 4.0)).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::Unsupported, "kept Fn tap");
+        assert!(sim_sets(&dev).is_empty());
         // remap after mode: a key toggled this session can't become Fn or Right Fn
         let mut dev = sim_with_layers(&[]);
         dev.host.hall[60] = Some(HallKey {
@@ -7200,6 +7212,12 @@ mod tests {
             write_key_slot(&mut link, &mut stored, layer, slot, code)
                 .expect("binding write failed or didn't land: stop");
         };
+        if ["toggle_hold", "toggle_dots", "mod_tap"].contains(&step.as_str()) {
+            assert!(
+                !fn_action(k[0]),
+                "the key's layer-1 action is Fn: not writing"
+            );
+        }
         let frame = match step.as_str() {
             "toggle_hold" | "toggle_dots" => {
                 assert!(k[1] == [0; 4], "layer 1 holds a binding: not writing");
