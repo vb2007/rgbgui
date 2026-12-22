@@ -35,6 +35,9 @@ pub trait Backend {
     fn restore(&mut self, id: &str, saved: &str) -> io::Result<()>;
 }
 
+/// How often curves that couldn't be taken back are tried again (s).
+const RETRY_EVERY: f64 = 10.0;
+
 pub const BEST_EFFORT: &str =
     "stall and prove-writes checks on GPU fans are best effort: NVML may report the intended speed";
 
@@ -119,9 +122,8 @@ fn load_conf(path: &Path) -> (BTreeMap<String, Setting>, Vec<String>) {
     (out, bad)
 }
 
-fn conf_text(settings: &BTreeMap<String, Setting>) -> String {
+fn conf_text<'a>(settings: impl Iterator<Item = (&'a String, &'a Setting)>) -> String {
     settings
-        .iter()
         .map(|(id, s)| {
             let points: Vec<String> = s
                 .curve
@@ -140,6 +142,10 @@ pub struct Helper {
     state: State,
     conf: PathBuf,
     settings: BTreeMap<String, Setting>,
+    /// Curves from fans.conf whose fan or sensor isn't there (yet): kept in the file and
+    /// retried, dropped only by an explicit release.
+    pending: BTreeMap<String, Setting>,
+    last_retry: f64,
     /// Why each fan last left control, or what went wrong with it.
     notes: BTreeMap<String, String>,
     sensors: Vec<Sensor>,
@@ -156,6 +162,8 @@ impl Helper {
             state: State::load(state),
             conf: conf.into(),
             settings: BTreeMap::new(),
+            pending: BTreeMap::new(),
+            last_retry: f64::NEG_INFINITY,
             notes: BTreeMap::new(),
             sensors: Vec::new(),
             log: Vec::new(),
@@ -168,12 +176,26 @@ impl Helper {
         }
         let (settings, bad) = load_conf(conf);
         h.log.extend(bad);
-        for (id, s) in settings {
-            if let Err(e) = h.enable(&id, s) {
-                h.log.push(format!("{id}: not taken back: {e}"));
+        h.pending = settings;
+        h.retry_pending(0.0, true);
+        h
+    }
+
+    /// Tries the pending curves again, at most every `RETRY_EVERY` seconds.
+    fn retry_pending(&mut self, now: f64, log: bool) {
+        if now - self.last_retry < RETRY_EVERY {
+            return;
+        }
+        self.last_retry = now;
+        // each stays in `pending` (and so in fans.conf) until its enable succeeds
+        for (id, s) in self.pending.clone() {
+            if let Err(e) = self.enable(&id, s)
+                && log
+            {
+                self.log
+                    .push(format!("{id}: not taken back yet, retrying: {e}"));
             }
         }
-        h
     }
 
     /// Lines for the service's log since the last call.
@@ -218,22 +240,30 @@ impl Helper {
             self.ctl.enable(id, kind, setting.clone());
         }
         self.notes.remove(id);
+        self.pending.remove(id);
         self.settings.insert(id.into(), setting);
         self.save_conf();
         Ok(())
     }
 
     /// The user hands a fan back: it leaves the curves file too.
+    /// Also for a fan the helper already let go of (a stall, another program): its curve and
+    /// any restore entry a failed restore kept go too.
     pub fn release(&mut self, id: &str) -> Result<(), String> {
-        let action = self.ctl.release(id, "released").ok_or("not controlled")?;
-        self.settings.remove(id);
+        let action = self.ctl.release(id, "released");
+        let curve = self.settings.remove(id).is_some() | self.pending.remove(id).is_some();
+        if action.is_none() && !curve && !self.state.saved.contains_key(id) {
+            return Err("not controlled".into());
+        }
         self.save_conf();
-        self.run(vec![action]);
+        self.run(action.into_iter().collect());
+        self.restore(id);
         Ok(())
     }
 
     pub fn release_all(&mut self) {
         self.settings.clear();
+        self.pending.clear();
         self.save_conf();
         self.shutdown("released");
     }
@@ -249,7 +279,8 @@ impl Helper {
     }
 
     fn save_conf(&mut self) {
-        if let Err(e) = write_atomic(&self.conf, &conf_text(&self.settings)) {
+        let text = conf_text(self.settings.iter().chain(&self.pending));
+        if let Err(e) = write_atomic(&self.conf, &text) {
             self.log
                 .push(format!("can't save {}: {e}", self.conf.display()));
         }
@@ -261,6 +292,7 @@ impl Helper {
 
     /// One loop at `now` (seconds).
     pub fn tick(&mut self, now: f64) {
+        self.retry_pending(now, false);
         self.sensors = self.all_sensors();
         let fans: Vec<(String, Option<u8>)> = self
             .ctl
@@ -272,7 +304,10 @@ impl Helper {
         for (id, last) in fans {
             match self.backend(&id).map(|b| b.read(&id, last)) {
                 Some(Ok(r)) => _ = readings.insert(id, r),
-                Some(Err(e)) => _ = self.notes.insert(id, format!("read failed: {e}")),
+                Some(Err(e)) => {
+                    self.log.push(format!("{id}: read failed: {e}"));
+                    self.notes.insert(id, format!("read failed: {e}"));
+                }
                 None => {}
             }
         }
@@ -507,6 +542,12 @@ mod tests {
         }
     }
 
+    impl Drop for Paths {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
     fn fan0() -> String {
         format!("nvml@{PCI}/fan0")
     }
@@ -632,7 +673,7 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_restore_leaves_the_fan_at_full_speed_and_keeps_the_entry() {
+    fn a_lost_card_keeps_the_entry_and_is_restored_once_it_answers() {
         let (g, p) = (FakeGpu::new(50), Paths::new("failrestore"));
         let mut h = helper(&g, &p);
         h.handle(&curve_req());
@@ -654,7 +695,14 @@ mod tests {
         let (g, p) = (FakeGpu::new(50), Paths::new("fallback"));
         let mut h = helper(&g, &p);
         h.handle(&curve_req());
-        h.tick(0.0);
+        for t in 0..=12 {
+            h.tick(t as f64);
+        }
+        assert_eq!(
+            g.s.borrow().fans[0],
+            (POLICY_MANUAL, 47),
+            "settled below full speed"
+        );
         g.s.borrow_mut().fail_default = true;
         assert!(
             h.handle(&format!(r#"{{"cmd":"release","channel":"{}"}}"#, fan0()))
@@ -665,11 +713,15 @@ mod tests {
             (POLICY_MANUAL, 100),
             "left at full speed"
         );
+        assert_eq!(
+            g.s.borrow().writes.last().unwrap(),
+            &format!("SetFanSpeed_v2({PCI}, 0, 100)")
+        );
         let entry = format!("{}\tdefault\n", fan0());
         assert_eq!(fs::read_to_string(p.state()).unwrap(), entry);
         // still failing a second later: no new log line
         h.take_log();
-        h.tick(1.0);
+        h.tick(13.0);
         assert!(h.take_log().is_empty());
         // re-enabled meanwhile: the kept entry is the original, never our manual state
         h.handle(&curve_req());
@@ -678,6 +730,70 @@ mod tests {
         drop(h);
         assert_eq!(g.s.borrow().fans[0], (0, 40));
         assert_eq!(fs::read_to_string(p.state()).unwrap(), "");
+    }
+
+    #[test]
+    fn restore_after_a_kill_falls_back_to_full_speed_and_keeps_the_entry() {
+        let (g, p) = (FakeGpu::new(50), Paths::new("killfallback"));
+        let mut h = helper(&g, &p);
+        h.handle(&curve_req());
+        for t in 0..=12 {
+            h.tick(t as f64);
+        }
+        std::mem::forget(h); // SIGKILL at 47 %
+        g.s.borrow_mut().fail_default = true;
+        let mut b: Vec<Box<dyn Backend>> = vec![Box::new(Nvidia::new(g.clone()))];
+        assert_eq!(restore_file(&mut b, &p.state()).unwrap().len(), 1);
+        assert_eq!(g.s.borrow().fans[0], (POLICY_MANUAL, 100));
+        assert_eq!(
+            g.s.borrow().writes.last().unwrap(),
+            &format!("SetFanSpeed_v2({PCI}, 0, 100)")
+        );
+        assert!(fs::read_to_string(p.state()).unwrap().contains(&fan0()));
+    }
+
+    #[test]
+    fn releasing_a_fan_already_let_go_drops_its_curve() {
+        let (g, p) = (FakeGpu::new(50), Paths::new("releaselet"));
+        let mut h = helper(&g, &p);
+        h.handle(&curve_req());
+        h.tick(0.0);
+        h.tick(1.0);
+        g.s.borrow_mut().fans[0] = (POLICY_MANUAL, 70); // another program
+        h.tick(2.0);
+        assert!(h.ctl.fans().is_empty(), "forgotten");
+        let r = h.handle(&format!(r#"{{"cmd":"release","channel":"{}"}}"#, fan0()));
+        assert!(r.contains("true"), "{r}");
+        assert_eq!(fs::read_to_string(p.conf()).unwrap(), "");
+        drop(h);
+        let mut h = helper(&g, &p);
+        h.tick(10.0);
+        assert_eq!(g.s.borrow().fans[0], (POLICY_MANUAL, 70), "not taken back");
+    }
+
+    #[test]
+    fn curves_that_cant_be_taken_back_at_start_stay_and_are_retried() {
+        let (g, p) = (FakeGpu::new(50), Paths::new("pending"));
+        let line = |fan: &str| format!("nvml@{PCI}/{fan}\tnvml@{PCI}/temp\t0\t40:30 70:80\n");
+        let other = "nvml@0000:02:00.0/fan0\tnvml@0000:02:00.0/temp\t0\t40:30\n".to_string();
+        fs::write(p.conf(), format!("{}{}{other}", line("fan0"), line("fan1"))).unwrap();
+        g.s.borrow_mut().fail = true; // NVML not up yet at boot
+        let mut h = helper(&g, &p);
+        assert!(h.ctl.fans().is_empty());
+        g.s.borrow_mut().fail = false;
+        // a curve set meanwhile doesn't drop the pending ones from the file
+        h.handle(&curve_req());
+        let conf = fs::read_to_string(p.conf()).unwrap();
+        assert!(
+            conf.contains(&line("fan1")) && conf.contains(&other),
+            "{conf}"
+        );
+        h.tick(10.0);
+        assert_eq!(h.ctl.fans().len(), 2, "fan1 taken back on the retry");
+        // the card that isn't there stays pending until released by name
+        assert!(fs::read_to_string(p.conf()).unwrap().contains(&other));
+        h.handle(r#"{"cmd":"release","channel":"nvml@0000:02:00.0/fan0"}"#);
+        assert!(!fs::read_to_string(p.conf()).unwrap().contains(&other));
     }
 
     #[test]
@@ -756,6 +872,33 @@ mod tests {
         assert_eq!(hwmon::tests::file(&root, "pwm2_enable"), "2");
     }
 
+    #[test]
+    fn a_header_another_program_changes_goes_back_to_its_saved_mode() {
+        let root = hwmon::tests::fake("foreignheader");
+        let p = Paths::new("foreignheader");
+        let mut h = Helper::start(
+            vec![Box::new(Hwmon::new(&root, true))],
+            &p.state(),
+            &p.conf(),
+        );
+        let id = "it8689@it87.2624/pwm2";
+        let req = format!(
+            r#"{{"cmd":"set-curve","channel":"{id}","sensor":"coretemp@coretemp.0/temp1","points":[[40,30],[70,80]]}}"#
+        );
+        h.handle(&req);
+        for t in 0..=2 {
+            h.tick(t as f64);
+        }
+        assert_eq!(hwmon::tests::file(&root, "pwm2_enable"), "1");
+        // fancontrol (say) writes its own duty
+        fs::write(root.join("hwmon3/pwm2"), "200").unwrap();
+        h.tick(3.0);
+        assert!(h.ctl.fans().is_empty());
+        assert_eq!(hwmon::tests::file(&root, "pwm2_enable"), "2");
+        // automatic again; its duty is the chip's own business then (not written back)
+        assert_eq!(fs::read_to_string(p.state()).unwrap(), "");
+    }
+
     /// A restore that fails keeps the original entry; enabling the fan again must not replace
     /// it with our own manual state.
     #[test]
@@ -792,33 +935,6 @@ mod tests {
         fs::set_permissions(&enable, fs::Permissions::from_mode(0o644)).unwrap();
         drop(h);
         assert_eq!(hwmon::tests::file(&root, "pwm2_enable"), "2");
-        assert_eq!(fs::read_to_string(p.state()).unwrap(), "");
-    }
-
-    #[test]
-    fn a_header_another_program_changes_goes_back_to_its_saved_mode() {
-        let root = hwmon::tests::fake("foreignheader");
-        let p = Paths::new("foreignheader");
-        let mut h = Helper::start(
-            vec![Box::new(Hwmon::new(&root, true))],
-            &p.state(),
-            &p.conf(),
-        );
-        let id = "it8689@it87.2624/pwm2";
-        let req = format!(
-            r#"{{"cmd":"set-curve","channel":"{id}","sensor":"coretemp@coretemp.0/temp1","points":[[40,30],[70,80]]}}"#
-        );
-        h.handle(&req);
-        for t in 0..=2 {
-            h.tick(t as f64);
-        }
-        assert_eq!(hwmon::tests::file(&root, "pwm2_enable"), "1");
-        // fancontrol (say) writes its own duty
-        fs::write(root.join("hwmon3/pwm2"), "200").unwrap();
-        h.tick(3.0);
-        assert!(h.ctl.fans().is_empty());
-        assert_eq!(hwmon::tests::file(&root, "pwm2_enable"), "2");
-        // automatic again; its duty is the chip's own business then (not written back)
         assert_eq!(fs::read_to_string(p.state()).unwrap(), "");
     }
 }
