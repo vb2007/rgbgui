@@ -333,7 +333,7 @@ export component MacroEditor inherits VerticalLayout {
         }
 
         if Backend.macro-edit.unread: Text {
-            text: "This slot couldn't be read from the device: saving replaces whatever it holds.";
+            text: "This slot couldn't be read from the device. Saving replaces whatever it holds, if the device allows it.";
             wrap: word-wrap;
             color: Theme.muted;
         }
