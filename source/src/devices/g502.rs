@@ -3422,6 +3422,38 @@ mod tests {
         assert_eq!(sent(&st)[3..], [cycle(0), cycle(1)]);
     }
 
+    /// A scene is staged, so the app's own Save writes it into the profile and shows it again
+    /// after the firmware's reload; the stored cycle never comes back (#203).
+    #[test]
+    fn a_scene_survives_the_apps_own_save() {
+        let (mut s, st, _tmp) = session("scene-save");
+        for (c, v) in &scene_plan(&Scene::Static([255, 255, 255]), None).changes {
+            s.set(c, v).unwrap();
+        }
+        s.set("dpi1", &Value::Number(500.0)).unwrap();
+        s.set("save", &Value::Trigger).unwrap();
+        let white = |z| vec![z, 1, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0];
+        let st = st.borrow();
+        let leds: Vec<Vec<u8>> = st
+            .log
+            .iter()
+            .filter(|(f, n, _)| *f == F_COLOR_LED_EFFECTS && *n == 3)
+            .map(|(_, _, p)| p[..13].to_vec())
+            .collect();
+        assert_eq!(
+            leds[leds.len() - 2..],
+            [white(0), white(1)],
+            "re-sent after the save"
+        );
+        let saved = Profile(st.sectors[&1]);
+        assert_eq!(
+            saved.led_bytes(0)[..4],
+            [1, 255, 255, 255],
+            "saved with the profile"
+        );
+        assert_eq!(saved.led_bytes(1)[..4], [1, 255, 255, 255]);
+    }
+
     fn memory_reads(st: &Rc<RefCell<State>>) -> usize {
         let st = st.borrow();
         st.log
@@ -5169,6 +5201,8 @@ mod tests {
     /// Live tests that write run only when `RGBGUI_LIVE_WRITE` names the test, so a plain
     /// `cargo test -- --ignored` reports them skipped. Run one at a time, nothing else on the node:
     /// `RGBGUI_LIVE_WRITE=<full test path> cargo test <full test path> -- --ignored --exact --test-threads=1 --nocapture`
+    /// A profile write makes the firmware reload the profile, which puts back its stored
+    /// lighting: live lighting an app sent earlier (a scene, a preview) is gone after one (#203).
     fn live_session(test: &str) -> Option<Session<File>> {
         if !crate::devices::live_write_opt_in(test) {
             return None;

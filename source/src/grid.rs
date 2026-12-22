@@ -40,10 +40,22 @@ impl GridState {
         self.cells = cells_of(control, key);
     }
 
-    /// With nothing staged or being applied, shows what the device now holds.
+    /// Shows what the device now holds, unless an Apply is in flight. Staged cells stay; a
+    /// cell still unknown takes the device's value once it has one (a key entering DKS
+    /// reports its starting grid), so Apply doesn't write it as the first choice.
     pub fn follow(&mut self, control: &Control) {
-        if let Some(key) = self.key.filter(|_| !self.dirty && self.applying.is_none()) {
-            self.cells = cells_of(control, key);
+        let Some(key) = self.key.filter(|_| self.applying.is_none()) else {
+            return;
+        };
+        let now = cells_of(control, key);
+        if self.dirty {
+            for (cell, device) in self.cells.iter_mut().zip(now) {
+                if *cell < 0 {
+                    *cell = device;
+                }
+            }
+        } else {
+            self.cells = now;
         }
     }
 
@@ -213,6 +225,22 @@ mod tests {
         assert!(!s.view().dirty);
         s.follow(&c); // now it shows the device again
         assert_eq!(s.view().cells.iter().collect::<Vec<_>>(), [2, 1]);
+    }
+
+    /// From the #157 review: cells staged on an unknown key, which the device then reports
+    /// (its mode set to DKS seeds a grid), keep the staged cells and fill in the rest.
+    #[test]
+    fn staged_cells_stay_and_unknown_ones_fill_in_from_the_device() {
+        let mut c = control();
+        let mut s = GridState::default();
+        s.pick("d", &c, 0);
+        s.set(0, 0);
+        c.cells = ModelRc::new(VecModel::from(vec![2, 1, 2, 1])); // key 0 now known
+        s.follow(&c);
+        let v = s.view();
+        assert!(v.dirty);
+        assert_eq!(v.cells.iter().collect::<Vec<_>>(), [0, 1]);
+        assert_eq!(s.apply(&c).unwrap().2, Value::KeyGrid(0, vec![0, 1]));
     }
 
     #[test]
