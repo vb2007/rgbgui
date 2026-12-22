@@ -1,0 +1,94 @@
+name: Release
+
+# Started by hand from the Actions tab, on main only. It releases the version in
+# source/Cargo.toml and Cargo.lock, so bump both in a normal PR first.
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Build and upload the package as a workflow artifact only, with no tag or release
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - name: Refuse anything but main
+        if: github.ref != 'refs/heads/main'
+        run: |
+          echo "::error::Releases are built from main only, not from $GITHUB_REF."
+          exit 1
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Read the version
+        id: version
+        run: |
+          id=$(cargo pkgid --offline --manifest-path source/Cargo.toml)
+          echo "version=${id##*[#@]}" >> "$GITHUB_OUTPUT"
+      - name: Refuse an existing tag
+        run: packaging/check-tag.sh "v${{ steps.version.outputs.version }}"
+
+  ci:
+    needs: check
+    uses: ./.github/workflows/ci.yml
+
+  build:
+    needs: [check, ci]
+    runs-on: ubuntu-latest
+    # The oldest glibc the binary supports (2.35): it runs on Ubuntu 22.04 and newer.
+    # A build on ubuntu-latest would need the runner's much newer glibc.
+    container: ubuntu:22.04
+    steps:
+      - name: Install build tools
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            ca-certificates curl git build-essential pkg-config libfontconfig-dev
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-about@0.9.3
+      - name: Build the package
+        run: packaging/build-release.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: rgbgui-${{ needs.check.outputs.version }}
+          path: dist/
+          if-no-files-found: error
+
+  release:
+    needs: [check, build]
+    if: ${{ !inputs.dry_run }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      VERSION: ${{ needs.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: rgbgui-${{ needs.check.outputs.version }}
+          path: dist/
+      - name: Refuse an existing tag
+        run: packaging/check-tag.sh "v$VERSION"
+      # The notes start with the install steps, then GitHub's generated list of changes,
+      # grouped by label as .github/release.yml says.
+      - name: Tag and release
+        run: |
+          gh release create "v$VERSION" --target "$GITHUB_SHA" --generate-notes \
+            --notes-file dist/release-notes.md \
+            "dist/rgbgui-$VERSION-x86_64-linux.tar.gz" dist/SHA256SUMS
