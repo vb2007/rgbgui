@@ -335,8 +335,9 @@ export component ControlRow inherits VerticalLayout {
         control: control.id;
         label: control.label;
         enabled: root.enabled;
-        slots: control.options;
+        slots: control.slots;
         kinds: control.step-kinds;
+        move-limit: control.move-limit;
         buttons: control.buttons;
         max-bytes: control.max;
         max-total: control.max-total;

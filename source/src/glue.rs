@@ -705,13 +705,16 @@ impl Link {
 
     /// Starts a batch on `device`, ending at the last command sent so far.
     /// The commands `first..=sent` to `device` are one batch.
+    /// A second batch on a device whose first is still running extends it, so the first
+    /// one's refusal stays until both have run.
     fn batch(&mut self, device: &str, first: u64) {
+        let old = self.batches.remove(device);
         self.batches.insert(
             device.into(),
             Batch {
-                first,
+                first: old.as_ref().map_or(first, |b| b.first),
                 last: self.sent,
-                error: None,
+                error: old.and_then(|b| b.error),
             },
         );
     }
@@ -1054,6 +1057,7 @@ fn sync_device(devices: &VecModel<Device>, row: usize, mut new: Device, after_wr
                 // a rebuilt row loses keyboard focus and closes its popup. A ComboBox given a
                 // new model would also reset an unknown (-1) selection to the first option.
                 c.options = old.options;
+                c.slots = update_rows(&old.slots, c.slots, |_, _| {});
                 c.bindings = update_rows(&old.bindings, c.bindings, |_, _| {});
                 // Key selection lives only in the UI.
                 // Selection and the pending mark live only in the UI; mark_pending recalculates the latter
@@ -1231,10 +1235,12 @@ fn control(c: model::Control) -> Control {
             buttons,
             max_bytes,
             max_total,
+            size,
             ..
         } => {
             out.kind = ControlKind::Macros;
-            out.options = model(macros::summaries(&macros));
+            out.slots = model(macros::summaries(&macros));
+            out.move_limit = macros::move_limit(&size);
             out.step_kinds = model(steps.into_iter().map(macros::kind_index));
             out.buttons = buttons.into();
             out.max = max_bytes as f32;
@@ -2311,6 +2317,31 @@ mod tests {
         h.link.closing = h.link.send(Command::Refresh);
         h.link.replied(&Update::Devices(vec![]));
         assert!(h.link.idle() && h.link.drained());
+        h.gate = None;
+        h.link.tx = None;
+        h.worker.join().unwrap();
+    }
+
+    /// From the #141 review: a second Apply on the same device while the first batch runs
+    /// keeps the first batch's refusal until both have run.
+    #[test]
+    fn a_second_batch_keeps_the_first_ones_refusal() {
+        const KB: &str = "mock:keyboard";
+        let mut h = Harness::gating("mock:mouse");
+        let fn_key = 58; // the mock refuses to remap Fn
+        h.link
+            .set(KB, "layer1", Value::Action(fn_key, model::Action::Named(1))); // #1 refused
+        h.link.batch(KB, 1);
+        h.reply();
+        h.link
+            .set(KB, "layer1", Value::Action(0, model::Action::Named(1))); // #2, a new batch
+        h.link.batch(KB, 2);
+        h.reply();
+        let held = h.link.batches.get(KB).and_then(|b| b.error.clone());
+        assert!(
+            matches!(held, Some((DeviceState::Error, _))),
+            "the first refusal was dropped"
+        );
         h.gate = None;
         h.link.tx = None;
         h.worker.join().unwrap();

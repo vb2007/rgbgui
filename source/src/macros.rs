@@ -2,7 +2,7 @@
 //! model's steps and the UI's.
 
 use crate::{MacroEdit, MacroStep};
-use rgbgui::model::{self, Kind, Macro, Step, StepKind, Value};
+use rgbgui::model::{self, Kind, Macro, MacroSize, Step, StepKind, Value};
 use rgbgui::worker::{self, Status, Update};
 use slint::{ModelRc, SharedString, VecModel};
 use std::collections::HashMap;
@@ -100,6 +100,21 @@ pub fn kind_name(kind: i32) -> &'static str {
     .get(kind as usize)
     .copied()
     .unwrap_or("")
+}
+
+fn clamp_i32(n: usize) -> i32 {
+    i32::try_from(n).unwrap_or(i32::MAX)
+}
+
+/// The largest move (each way) one step can hold on this device: devices that store moves
+/// as a byte (the AK820) can't encode one of 128, so their size function says usize::MAX.
+pub fn move_limit(size: &MacroSize) -> i32 {
+    let step = Step::Move { dx: 128, dy: 0 };
+    if size.0(&[step]) == usize::MAX {
+        127
+    } else {
+        i16::MAX.into()
+    }
 }
 
 pub fn new_step(kind: StepKind) -> Step {
@@ -203,12 +218,12 @@ impl Editor {
             return MacroEdit::default();
         };
         let bytes = size.0(&self.steps);
-        let others: usize = macros
+        let others = macros
             .iter()
             .enumerate()
             .filter(|(i, _)| *i != self.slot)
             .map(|(_, m)| m.steps.as_deref().map_or(0, |s| size.0(s)))
-            .sum();
+            .fold(0usize, usize::saturating_add);
         // the device model's own checks, so Save is blocked exactly when it would be refused
         let problem = self.value(kind).and_then(|v| {
             model::Control::new("macros", "Macros", kind.clone())
@@ -235,8 +250,9 @@ impl Editor {
             unread: m.steps.is_none(),
             steps: ModelRc::new(VecModel::from_iter(self.steps.iter().map(to_ui))),
             repeat: self.repeat.map_or(-1, i32::from),
-            bytes: bytes as i32,
-            total: (others + bytes) as i32,
+            // a step the device can't encode sizes as usize::MAX: clamp, so it reads as over
+            bytes: clamp_i32(bytes),
+            total: clamp_i32(others.saturating_add(bytes)),
             problem: SharedString::from(problem.unwrap_or_default()),
             dirty: self.dirty,
             saving: self.saving.is_some(),
@@ -305,18 +321,34 @@ impl MacroState {
                 }
             }
         }
-        let Update::Device(d) = update else { return };
         let Some(e) = &mut self.editor else { return };
-        if e.device == d.id && e.saving.is_some_and(|n| d.seq >= n) {
+        if let Update::Device(d) = update
+            && e.device == d.id
+            && e.saving.is_some_and(|n| d.seq >= n)
+        {
             e.saving = None;
-            if d.status == Status::Ok {
-                let (device, control, slot) = (e.device.clone(), e.control.clone(), e.slot);
-                self.open(&device, &control, slot);
+            if d.status != Status::Ok {
+                return; // keep the staged edits: the banner says why
             }
+            e.dirty = false; // saved: reopened from the device below
+        }
+        // With nothing staged, the editor follows the device: an unread slot ("—") that has
+        // loaded since, or a saved one, shows what the device holds, so a later Save never
+        // overwrites steps the user never saw.
+        let updated = states.iter().any(|d| d.id == e.device);
+        if updated && !e.dirty && e.saving.is_none() {
+            let (device, control, slot) = (e.device.clone(), e.control.clone(), e.slot);
+            self.editor = None;
+            self.open(&device, &control, slot);
         }
     }
 
+    /// Opens a slot for editing, unless another macro has unsaved edits (the UI disables the
+    /// slot pickers then; this holds for assistive tech too).
     pub fn open(&mut self, device: &str, control: &str, slot: usize) {
+        if self.editor.as_ref().is_some_and(|e| e.dirty) {
+            return;
+        }
         let key = (device.to_string(), control.to_string());
         self.editor = self
             .kinds
@@ -528,5 +560,80 @@ mod tests {
         s.observe(&reply(8, Status::Ok, after));
         let e = s.editor.as_ref().unwrap();
         assert!(!e.dirty && e.saving.is_none() && e.steps.len() == 3);
+    }
+
+    /// From the #141 review: a device that can't encode a step (the AK820's moves past
+    /// ±127) sizes it as usize::MAX; the view clamps instead of overflowing, and blocks Save.
+    #[test]
+    fn a_step_the_device_cant_encode_reads_as_over_the_limit() {
+        fn bytewise(steps: &[Step]) -> usize {
+            if steps
+                .iter()
+                .any(|s| matches!(s, Step::Move { dx, .. } if dx.unsigned_abs() > 127))
+            {
+                usize::MAX
+            } else {
+                4 * steps.len() + 4
+            }
+        }
+        let Kind::Macros { size, .. } = kind() else {
+            unreachable!()
+        };
+        assert_eq!(move_limit(&size), i32::from(i16::MAX));
+        let mut k = kind();
+        if let Kind::Macros { size, .. } = &mut k {
+            *size = MacroSize(bytewise);
+        }
+        let Kind::Macros { size, .. } = &k else {
+            unreachable!()
+        };
+        assert_eq!(move_limit(size), 127);
+        let mut e = Editor::open("d", "macros", &k, 0).unwrap();
+        e.insert(0, Step::Move { dx: 300, dy: 0 });
+        let v = e.view(&k);
+        assert_eq!((v.bytes, v.total), (i32::MAX, i32::MAX));
+        assert!(!v.problem.is_empty());
+    }
+
+    #[test]
+    fn save_value_refuses_what_the_model_refuses() {
+        let mut s = state_with(kind());
+        s.open("d", "macros", 0);
+        s.editor
+            .as_mut()
+            .unwrap()
+            .insert(0, Step::Scroll { dx: 0, dy: 1 }); // not stored
+        assert!(s.save_value().is_none());
+    }
+
+    #[test]
+    fn an_untouched_editor_follows_the_device_and_a_dirty_one_doesnt() {
+        use slint::Model;
+        let mut s = state_with(kind());
+        s.open("d", "macros", 1); // unread
+        assert!(s.view().unread);
+        let read = |steps| {
+            let mut k = kind();
+            if let Kind::Macros { macros, .. } = &mut k {
+                macros[1].steps = Some(steps);
+            }
+            k
+        };
+        s.observe(&reply(1, Status::Ok, read(vec![Step::Delay(9)])));
+        let v = s.view();
+        assert!(
+            !v.unread && v.steps.row_count() == 1,
+            "didn't follow the device"
+        );
+        // with edits staged it stays, and opening another slot is refused
+        s.editor.as_mut().unwrap().insert(0, Step::Delay(1));
+        s.observe(&reply(2, Status::Ok, read(vec![])));
+        assert_eq!(s.view().steps.row_count(), 2);
+        s.open("d", "macros", 0);
+        assert_eq!(
+            s.editor.as_ref().unwrap().slot,
+            1,
+            "opened over unsaved edits"
+        );
     }
 }

@@ -11,6 +11,7 @@ component StepRow inherits HorizontalLayout {
     in property <int> count;
     in property <[int]> kinds; // the step kinds the device stores
     in property <int> buttons;
+    in property <int> move-limit: 32767; // the largest move a step holds, each way
     in property <bool> enabled;
     in property <string> label; // e.g. "Macro 1", for accessible names
     private property <string> name: "step " + (index + 1);
@@ -168,7 +169,7 @@ component StepRow inherits HorizontalLayout {
         spacing: 6px;
         horizontal-stretch: 0;
         // move: right and down are positive; scroll: up is positive
-        property <int> limit: root.step.kind == 4 ? 32767 : 127;
+        property <int> limit: root.step.kind == 4 ? root.move-limit : 127;
 
         Text {
             text: root.step.kind == 4 ? "right" : "horizontal";
@@ -255,6 +256,7 @@ export component MacroEditor inherits VerticalLayout {
     in property <int> buttons;
     in property <float> max-bytes;
     in property <float> max-total;
+    in property <int> move-limit: 32767;
     in property <bool> enabled: true;
     in property <string> aid;
     private property <bool> editing: Backend.macro-edit.open && Backend.macro-edit.device == root.device && Backend.macro-edit.control == root.control;
@@ -281,20 +283,20 @@ export component MacroEditor inherits VerticalLayout {
             accessible-label: root.label + " slot";
             accessible-description: self.current-index < 0 ? "none picked" : self.current-value;
             model: root.slots;
-            // opening another slot would drop the staged edits
-            enabled: !root.dirty;
+            // opening a slot, here or on another device, would drop staged edits
+            enabled: !Backend.macro-edit.dirty;
             property <int> current: root.editing ? Backend.macro-edit.slot : -1;
             changed current => {
                 self.current-index = current;
             }
-            current-index: -1;
+            current-index: root.editing ? Backend.macro-edit.slot : -1;
             selected => {
                 Backend.macro-open(root.device, root.control, self.current-index);
             }
         }
 
-        if root.dirty: Text {
-            text: "Save or discard the changes to pick another slot.";
+        if Backend.macro-edit.dirty: Text {
+            text: root.dirty ? "Save or discard the changes to pick another slot." : "Save or discard the changes to " + Backend.macro-edit.name + " first.";
             vertical-alignment: center;
             color: Theme.muted;
         }
@@ -336,6 +338,7 @@ export component MacroEditor inherits VerticalLayout {
             count: Backend.macro-edit.steps.length;
             kinds: root.kinds;
             buttons: root.buttons;
+            move-limit: root.move-limit;
             enabled: root.can-edit;
             label: Backend.macro-edit.name;
         }
@@ -390,7 +393,8 @@ export component MacroEditor inherits VerticalLayout {
         }
 
         Text {
-            text: Backend.macro-edit.bytes + " of " + root.max-bytes + " bytes · all macros " + Backend.macro-edit.total + " of " + root.max-total;
+            // i32::MAX: a step the device can't encode at all
+            text: Backend.macro-edit.bytes == 2147483647 ? "A step is too large for the device to store" : Backend.macro-edit.bytes + " of " + root.max-bytes + " bytes · all macros " + Backend.macro-edit.total + " of " + root.max-total;
             color: Backend.macro-edit.bytes > root.max-bytes || Backend.macro-edit.total > root.max-total ? Theme.danger : Theme.muted;
         }
 

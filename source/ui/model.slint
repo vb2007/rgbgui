@@ -90,11 +90,15 @@ export struct Control {
         index: int,
         text: string,
         keys: [Key],
-    // macros: options summarise the slots; the step kinds the device stores, buttons
-    // 1..=buttons, and the byte limits per macro (max) and for all macros (max-total)
+    // macros: a summary of each slot (kept in place across updates, unlike options, so a
+    // changed summary doesn't rebuild the page), the step kinds the device stores, buttons
+    // 1..=buttons, the byte limits per macro (max) and for all macros (max-total), and the
+    // largest move a step can hold
+        slots: [string],
         step-kinds: [int],
         buttons: int,
         max-total: float,
+        move-limit: int,
         cols: float,
         rows: float,
         colors: [color],

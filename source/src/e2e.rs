@@ -308,7 +308,7 @@ async fn scenario() {
     // reply brings the new summary and the editor starts again from what the device holds.
     let summary = || {
         control(&ui, "mock:keyboard", "macros")
-            .options
+            .slots
             .row_data(0)
             .unwrap()
             .to_string()
