@@ -42,6 +42,10 @@ fn main() -> Result<(), Box<dyn Error>> {
     slint::set_xdg_app_id("io.github.vb2007.rgbgui")?;
     let closer = guard.as_ref().map(|g| g.closer());
     let connection = glue::connect(&ui);
+    // shortcut: the socket is bound in `instance::start`, before the window and the worker
+    // exist; a request in that cold start waits in the backlog until this handler runs. A
+    // `--scene` client gives up after 2 s ("didn't answer"), yet its scene still applies once
+    // served. Binding after this point would let a second launch race the first; keep it.
     if let Some(guard) = &guard {
         let window = ui.as_weak();
         let closer = guard.closer();
@@ -49,8 +53,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         guard.on_request(move |request| {
             let ack = match request {
                 Request::Show(ack) => ack,
-                // quitting already: no ack, like a show, so the client reports no answer
-                Request::Scene(_, _) if closer.is_closing() => return,
+                // quitting already: like a show, the client hears that rgbgui is closing
+                Request::Scene(_, ack) if closer.is_closing() => return ack.closing(),
                 Request::Scene(scene, ack) => return queue_scene(&send, scene, ack),
             };
             let window = window.clone();
