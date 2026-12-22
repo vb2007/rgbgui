@@ -162,6 +162,10 @@ fn dks_row_ok(row: &[u8]) -> bool {
     row[3] <= 1 && (0..3).all(|s| row[s] != 3 || row[s + 1] >= 2)
 }
 
+/// Why `dks_maps` refused a grid of the right size, in the grid's own words.
+pub const HOLD_MUST_END: &str = "a hold must end: put Hold to next or Keep holding after a \
+     Keep holding, and only None or Tap at Release past start";
+
 /// `None` for a malformed grid, or one with a row the board can't end (`dks_row_ok`).
 pub fn dks_maps(cells: &[u8]) -> Option<[u8; 4]> {
     if cells.len() != 16 || cells.iter().any(|c| *c > 3) || !cells.chunks(4).all(dks_row_ok) {
@@ -1885,6 +1889,9 @@ pub fn hall_change(key: HallKey, control: &str, v: f32) -> Option<HallKey> {
             k.mode = MODE_BYTES[v as usize];
             if k.mode == DKS && k.dks_maps == [0; 4] {
                 // an empty grid types nothing; start from one that types like a normal key
+                // shortcut: a grid kept from an earlier DKS this session comes back as it was,
+                // even with action 1 all None (its rows were emptied on leaving); seed whenever
+                // action 1 is empty if that ever confuses anyone
                 k.dks_maps = DKS_SEED;
             }
         }
@@ -3276,13 +3283,8 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
             }
             ("hall_dks", Value::KeyGrid(i, cells)) => {
                 let slot = KEYS.get(*i).ok_or_else(invalid)?.led_index;
-                let maps = dks_maps(cells).ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "a hold must end: put Hold to next or Keep holding after a Keep holding, \
-                         and only None or Tap at Release past start",
-                    )
-                })?;
+                let maps = dks_maps(cells)
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, HOLD_MUST_END))?;
                 let state = self.fresh_switches()?;
                 layer_guard(&state, "switch settings")?;
                 let dks = self.host.hall[usize::from(slot)].filter(|k| k.mode == DKS);
@@ -3335,6 +3337,9 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
                     && self.marks.is_some_and(|m| m[usize::from(slot)] != 0)
                 {
                     // the record landed: a failed save only keeps refusing Fn on this key
+                    // shortcut: a change other than Key mode on a key known only by its mark
+                    // sends Normal without plan_bindings, so a DKS key's rows stay in layers
+                    // 1..3 (idle in Normal); plan them here too if that ever matters
                     let _ = self.mark(slot, 0);
                 }
                 Ok(())
@@ -4789,6 +4794,10 @@ mod tests {
         );
         let e = r.unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::Unsupported, "{e}");
+        assert_eq!(
+            e.to_string(),
+            "this action needs the key in Mod-tap or DKS mode (set with this app)"
+        );
     }
 
     /// A simulated keyboard sharing `key`'s marks, as after a restart.
@@ -5349,6 +5358,14 @@ mod tests {
         dev.set("hall_dks", &Value::KeyGrid(i, cells.clone()))
             .unwrap();
         assert_eq!(sim_sets(&dev), [op::SET_HALL_KEY, op::SET_HALL_KEY]);
+        // a lone Keep holding: refused before anything is read or sent
+        let mut lone = vec![0u8; 16];
+        lone[1] = 3; // action 1: Keep holding at Bottom out, then nothing
+        let frames = dev.link.as_ref().unwrap().0.transport.frames.len();
+        let e = dev.set("hall_dks", &Value::KeyGrid(i, lone)).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(e.to_string(), HOLD_MUST_END);
+        assert_eq!(dev.link.as_ref().unwrap().0.transport.frames.len(), frames);
         let last = *dev
             .link
             .as_ref()
@@ -5434,6 +5451,10 @@ mod tests {
             )
             .unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::Unsupported);
+        assert_eq!(
+            e.to_string(),
+            "this action needs the key in DKS mode (set with this app)"
+        );
     }
 
     #[test]

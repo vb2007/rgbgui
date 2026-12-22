@@ -677,7 +677,7 @@ async fn scenario() {
         [0, 1]
     );
     backend.invoke_grid_set(0, 1); // Row 1, Press: Tap
-    backend.invoke_grid_set(5, 3); // Row 2, Bottom out: Keep holding
+    backend.invoke_grid_set(5, 2); // Row 2, Bottom out: Hold to next
     assert!(backend.get_grid_edit().dirty);
     press(&ui, "mock:keyboard/save"); // 100 ms, so the write waits behind it
     by_label(&ui, "Apply Dynamic keystroke to key Q").invoke_accessible_default_action();
@@ -691,7 +691,7 @@ async fn scenario() {
     assert!(shows("Applying…") && !shows("Apply or discard the changes to pick another key."));
     until("dks cells on the device", || {
         let cells: Vec<i32> = dks().cells.iter().skip(15 * 16).take(16).collect();
-        !q().pending && cells[0] == 1 && cells[5] == 3 && cells[1] == 0
+        !q().pending && cells[0] == 1 && cells[5] == 2 && cells[1] == 0
     })
     .await;
     assert_eq!(q().text, "set");

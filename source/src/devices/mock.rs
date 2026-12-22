@@ -130,6 +130,15 @@ impl Device for Mock {
                 "Fn can't be remapped on this keyboard",
             ));
         }
+        // as on the AK820: every row's hold must end
+        if let (true, Value::KeyGrid(_, cells)) = (control == "dks", value)
+            && super::ajazz_ak820_max::dks_maps(cells).is_none()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                super::ajazz_ak820_max::HOLD_MUST_END,
+            ));
+        }
         apply(&mut self.state, control, value)?;
         // Count presses in a readout, so tests can see that no press was lost.
         if *value == Value::Trigger {
@@ -661,5 +670,18 @@ mod tests {
         )
         .unwrap();
         assert_eq!(options(&mut kb), before);
+    }
+
+    #[test]
+    fn the_demo_grid_refuses_a_hold_that_cant_end_as_the_ak820_does() {
+        let mut kb = Mock::new("k", "k", DeviceKind::Keyboard, keyboard());
+        let mut cells = vec![0u8; 16];
+        cells[5] = 3; // Row 2, Bottom out: Keep holding, then nothing
+        let e = kb
+            .set("dks", &Value::KeyGrid(15, cells.clone()))
+            .unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
+        cells[6] = 2; // Release from bottom: Hold to next ends it
+        kb.set("dks", &Value::KeyGrid(15, cells)).unwrap();
     }
 }
