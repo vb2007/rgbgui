@@ -31,6 +31,7 @@ const REPORT_BATTERY: u8 = 0x43;
 const REPORT_WIRELESS: u8 = 0x79;
 const FEATURE_REPORT_ID: u8 = 0x01;
 const FEATURE_LEN: usize = 64;
+/// Pinned on purpose: one bit away are 0x86 (factory reset) and 0xA7 (calibrate trackpads).
 const ID_SET_SETTINGS_VALUES: u8 = 0x87;
 /// `SETTING_LED_USER_BRIGHTNESS`, entry 45 of the controller's settings enum.
 const SETTING_LED_USER_BRIGHTNESS: u8 = 0x2d;
@@ -141,27 +142,72 @@ fn find_power_supply(sys: &Path) -> Option<PathBuf> {
         })
 }
 
-/// True when the Steam client runs (a process named `steam`) or any process other than `me`
-/// holds one of `nodes` open.
-fn steam_running(proc: &Path, nodes: &[PathBuf], me: u32) -> bool {
-    let Ok(entries) = fs::read_dir(proc) else {
-        return false;
-    };
-    entries.flatten().any(|e| {
-        let Some(pid) = e.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else {
-            return false;
-        };
-        if pid == me {
-            return false;
-        }
-        let is_steam = fs::read_to_string(e.path().join("comm")).is_ok_and(|c| c.trim() == "steam");
-        is_steam
-            || fs::read_dir(e.path().join("fd")).is_ok_and(|fds| {
-                fds.flatten()
-                    .filter_map(|fd| fs::read_link(fd.path()).ok())
-                    .any(|target| nodes.contains(&target))
-            })
+/// Pids other than `me` under `proc`.
+fn other_pids(proc: &Path, me: u32) -> impl Iterator<Item = PathBuf> {
+    fs::read_dir(proc)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(move |e| {
+            e.file_name()
+                .to_str()
+                .and_then(|s| s.parse::<u32>().ok())
+                .is_some_and(|pid| pid != me)
+        })
+        .map(|e| e.path())
+}
+
+/// A process named `steam` (the client or its launcher) runs.
+fn steam_process(proc: &Path, me: u32) -> bool {
+    other_pids(proc, me)
+        .any(|p| fs::read_to_string(p.join("comm")).is_ok_and(|c| c.trim() == "steam"))
+}
+
+/// Another process holds `node` open: only then may we open it too, because our open and
+/// close would otherwise make hid-steam drop and re-register the controller, which sends it
+/// default mappings and settings.
+fn held_by_other(proc: &Path, node: &Path, me: u32) -> bool {
+    other_pids(proc, me).any(|p| {
+        fs::read_dir(p.join("fd")).is_ok_and(|fds| {
+            fds.flatten()
+                .filter_map(|fd| fs::read_link(fd.path()).ok())
+                .any(|target| target == node)
+        })
     })
+}
+
+/// The slot whose client node shares a USB interface with the HID device under `psy`.
+/// hid-steam puts its battery on the real HID device; the hidraw node we see belongs to its
+/// client sibling, so they only meet at the interface (e.g. `1-5:1.2`).
+fn slot_for_power_supply(sys: &Path, psy: &Path, nodes: &[PathBuf]) -> Option<usize> {
+    let interface = fs::canonicalize(psy.join("device"))
+        .ok()?
+        .parent()?
+        .to_path_buf();
+    nodes.iter().position(|dev| {
+        let name = dev.file_name().unwrap_or_default();
+        fs::canonicalize(sys.join("class/hidraw").join(name).join("device"))
+            .is_ok_and(|d| d.parent() == Some(interface.as_path()))
+    })
+}
+
+/// Waits up to `timeout` for one input report on a read-only node; `Ok(0)` if none came.
+fn read_report(file: &fs::File, buf: &mut [u8], timeout: Duration) -> io::Result<usize> {
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+    let mut pfd = libc::pollfd {
+        fd: file.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let ms = timeout.as_millis().min(i32::MAX as u128) as i32;
+    // SAFETY: one valid pollfd.
+    match unsafe { libc::poll(&mut pfd, 1, ms) } {
+        r if r < 0 => Err(io::Error::last_os_error()),
+        0 => Ok(0),
+        _ if pfd.revents & libc::POLLIN == 0 => Err(io::Error::from_raw_os_error(libc::ENODEV)),
+        _ => (&*file).read(buf),
+    }
 }
 
 /// What the last poll found.
@@ -194,13 +240,19 @@ pub fn probe() -> io::Result<Vec<Box<dyn Device>>> {
     })])
 }
 
-/// Listens on the slot nodes while Steam holds them: a slot with traffic has the controller;
-/// on it, wait up to `window` for a battery report. Reads only, then closes.
+/// Listens on the slot nodes another process (Steam) holds: a slot with traffic has the
+/// controller; on it, wait up to `window` for a battery report (it comes every ~3.5 s).
+/// Opens read-only, writes nothing, and skips a node nobody else holds.
 fn listen(slots: &[HidrawNode], window: Duration) -> io::Result<(Option<bool>, Option<Battery>)> {
+    let (proc, me) = (Path::new("/proc"), std::process::id());
     let mut buf = [0u8; 128];
-    for node in slots {
-        let dev = Hidraw::open(node)?;
-        let Ok(n) = dev.read_timeout(&mut buf, Duration::from_millis(100)) else {
+    for node in slots.iter().filter(|n| held_by_other(proc, &n.dev, me)) {
+        let file = fs::File::open(&node.dev)?;
+        hidraw::verify(&file, node)?;
+        if !held_by_other(proc, &node.dev, me) {
+            continue; // Steam let go meanwhile: close at once
+        }
+        let Ok(n) = read_report(&file, &mut buf, Duration::from_millis(100)) else {
             continue;
         };
         if n == 0 {
@@ -220,7 +272,7 @@ fn listen(slots: &[HidrawNode], window: Duration) -> io::Result<(Option<bool>, O
             if left.is_zero() {
                 return Ok((connected, None));
             }
-            match dev.read_timeout(&mut buf, left) {
+            match read_report(&file, &mut buf, left) {
                 Ok(0) | Err(_) => return Ok((connected, None)),
                 Ok(n) => report = buf[..n].to_vec(),
             }
@@ -235,9 +287,17 @@ impl SteamController {
     }
 
     fn poll(&mut self) -> io::Result<()> {
-        let steam = steam_running(Path::new("/proc"), &self.node_paths(), std::process::id());
-        if steam {
-            let (connected, battery) = listen(&self.slots, Duration::from_millis(1500))?;
+        let (proc, me) = (Path::new("/proc"), std::process::id());
+        let held = self.slots.iter().any(|n| held_by_other(proc, &n.dev, me));
+        let steam = held || steam_process(proc, me);
+        if held {
+            // Long enough to catch one battery report the first time, shorter afterwards.
+            let window = if self.status.battery.is_some() {
+                1500
+            } else {
+                4000
+            };
+            let (connected, battery) = listen(&self.slots, Duration::from_millis(window))?;
             self.status = Status {
                 steam,
                 connected,
@@ -245,6 +305,8 @@ impl SteamController {
                 battery: battery.or(self.status.battery.filter(|_| connected == Some(true))),
             };
         } else {
+            // Nobody holds the nodes, so hid-steam owns the controller: read its sysfs battery
+            // and open nothing.
             let psy = find_power_supply(Path::new("/sys"));
             self.status = Status {
                 steam,
@@ -320,13 +382,9 @@ impl SteamController {
 
     /// The slot node that carries the connected controller, from the power supply's device.
     fn connected_slot(&self) -> Option<&HidrawNode> {
-        let psy = find_power_supply(Path::new("/sys"))?;
-        let hid = fs::canonicalize(psy.join("device")).ok()?;
-        self.slots.iter().find(|n| {
-            let name = n.dev.file_name().unwrap_or_default();
-            fs::canonicalize(Path::new("/sys/class/hidraw").join(name).join("device"))
-                .is_ok_and(|d| d == hid)
-        })
+        let sys = Path::new("/sys");
+        let psy = find_power_supply(sys)?;
+        slot_for_power_supply(sys, &psy, &self.node_paths()).map(|i| &self.slots[i])
     }
 }
 
@@ -349,6 +407,11 @@ impl Device for SteamController {
     }
 
     fn set(&mut self, control: &str, value: &Value) -> io::Result<()> {
+        if !LED_WRITE_VERIFIED {
+            return Err(io::Error::other(
+                "LED brightness unavailable: waiting for its first hardware check",
+            ));
+        }
         apply(&mut self.build_controls(), control, value)?;
         // Check again right before writing: Steam may have started since the last poll.
         self.poll()?;
@@ -363,7 +426,7 @@ impl Device for SteamController {
         let node = self
             .connected_slot()
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no connected slot"))?;
-        let percent = *v as u16;
+        let percent = v.round() as u16;
         // Open, send, close: hid-steam steps back only while the node is open.
         Hidraw::open(node)?.send_feature(&encode_led_brightness(percent))?;
         self.led = Some(percent.min(MAX_LED_BRIGHTNESS));
@@ -447,7 +510,7 @@ mod tests {
     }
 
     #[test]
-    fn steam_detection_by_name_or_held_node() {
+    fn steam_detection_and_node_holders() {
         let proc = tmp("proc");
         let node = proc.join("hidraw8");
         fs::write(&node, "").unwrap();
@@ -460,19 +523,72 @@ mod tests {
             }
         };
         add(10, "bash", false);
-        assert!(!steam_running(&proc, std::slice::from_ref(&node), 99));
+        assert!(!held_by_other(&proc, &node, 99));
+        assert!(!steam_process(&proc, 99));
+        // Steam's launcher alone: a "steam" process, but nobody holds the node, so we must not
+        // open it.
+        add(12, "steam", false);
+        assert!(steam_process(&proc, 99));
+        assert!(!held_by_other(&proc, &node, 99));
         add(11, "rgbgui", true); // ourselves
         assert!(
-            !steam_running(&proc, std::slice::from_ref(&node), 11),
+            !held_by_other(&proc, &node, 11),
             "our own handle doesn't count"
         );
-        assert!(
-            steam_running(&proc, std::slice::from_ref(&node), 99),
-            "another holder counts"
-        );
-        add(12, "steam", false);
-        assert!(steam_running(&proc, &[], 11), "the client itself counts");
+        assert!(held_by_other(&proc, &node, 99), "another holder counts");
         fs::remove_dir_all(&proc).unwrap();
+    }
+
+    #[test]
+    fn slot_found_through_the_shared_usb_interface() {
+        // hid-steam's battery hangs off the real HID device (.0033); the hidraw node we use
+        // belongs to its client sibling (.0034) under the same interface.
+        let sys = tmp("sys");
+        let iface2 = sys.join("devices/usb1/1-5/1-5:1.2");
+        let iface3 = sys.join("devices/usb1/1-5/1-5:1.3");
+        for d in [
+            iface2.join("0003:28DE:1304.0033"),
+            iface2.join("0003:28DE:1304.0034"),
+            iface3.join("0003:28DE:1304.0036"),
+        ] {
+            fs::create_dir_all(d).unwrap();
+        }
+        let psy = sys.join("class/power_supply/steam-ABC");
+        fs::create_dir_all(&psy).unwrap();
+        std::os::unix::fs::symlink(iface2.join("0003:28DE:1304.0033"), psy.join("device")).unwrap();
+        for (node, dev) in [
+            ("hidraw9", iface3.join("0003:28DE:1304.0036")),
+            ("hidraw8", iface2.join("0003:28DE:1304.0034")),
+        ] {
+            fs::create_dir_all(sys.join("class/hidraw").join(node)).unwrap();
+            std::os::unix::fs::symlink(dev, sys.join("class/hidraw").join(node).join("device"))
+                .unwrap();
+        }
+        let nodes = [PathBuf::from("/dev/hidraw9"), PathBuf::from("/dev/hidraw8")];
+        let found = slot_for_power_supply(&sys, &psy, &nodes);
+        assert_eq!(
+            found,
+            Some(1),
+            "hidraw8 shares 1-5:1.2 with the battery's device"
+        );
+        fs::remove_dir_all(&sys).unwrap();
+    }
+
+    #[test]
+    fn led_frames_are_pinned_and_set_refuses_until_verified() {
+        let mut zero = [0u8; 64];
+        zero[..6].copy_from_slice(&[0x01, 0x87, 0x03, 0x2d, 0x00, 0x00]);
+        assert_eq!(encode_led_brightness(0), zero);
+        let mut full = [0u8; 64];
+        full[..6].copy_from_slice(&[0x01, 0x87, 0x03, 0x2d, 0x64, 0x00]);
+        assert_eq!(encode_led_brightness(100), full);
+        let mut d = device(Status {
+            steam: false,
+            connected: Some(true),
+            battery: None,
+        });
+        let e = d.set("led_brightness", &Value::Number(50.0)).unwrap_err();
+        assert!(LED_WRITE_VERIFIED || e.to_string().contains("first hardware check"));
     }
 
     fn device(status: Status) -> SteamController {
