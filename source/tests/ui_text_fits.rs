@@ -11,6 +11,9 @@
 //! - `field-width`: a LineEdit with a px width: its placeholder doesn't grow with the font.
 //! - `button`: a Button whose caption is data or longer than 24 characters. Buttons neither
 //!   wrap nor elide.
+//! - `scroll-height`: a scroll view whose content layout doesn't set
+//!   `min-height: self.preferred-height`. A scroll view lays its content out at the min height,
+//!   where Slint 1.19 measures a wrapped Text too short and cuts its last lines.
 //!
 //! Text that has to be cut anyway goes in `ALLOWED`, with where its whole text can be read.
 //! An entry that matches nothing fails too, so the list stays true.
@@ -148,6 +151,10 @@ fn scanner_catches_each_rule() {
             "field-width",
         ),
         ("Button { text: control.label; }", "button"),
+        (
+            "ScrollView { VerticalLayout { Text { text: t; wrap: word-wrap; } } }",
+            "scroll-height",
+        ),
     ];
     for (src, rule) in cases {
         let found = scan(
@@ -161,6 +168,8 @@ fn scanner_catches_each_rule() {
     }
     // and stays quiet on the shapes that keep text whole
     let fine = [
+        "ScrollView { VerticalLayout { min-height: self.preferred-height; alignment: start; } }",
+        "ScrollView { @children }",
         "Text { text: device.name; wrap: word-wrap; }",
         "Text { text: a ? \"Short\" : \"Also short\"; }",
         "Text { width: 180px; text: label; wrap: word-wrap; }",
@@ -244,6 +253,19 @@ fn scan(file: &str, src: &str) -> Vec<Found> {
                 hit("field-width", prop("placeholder-text").unwrap_or(""))
             }
             "Button" if has_text && !short_literal(text, 24) => hit("button", text),
+            // the first child: the content, unless the scroll view only forwards @children
+            "ScrollView" | "ScrollPane" if !masked[open..close].contains("@children") => {
+                let child = elements_any(&m[..close], open + 1).next();
+                let ok = child.is_some_and(|(_, child_open)| {
+                    let props = properties(src, m, child_open, matching(m, child_open));
+                    props
+                        .iter()
+                        .any(|(n, v)| n == "min-height" && v == "self.preferred-height")
+                });
+                if !ok {
+                    hit("scroll-height", name);
+                }
+            }
             _ => {}
         }
     }
@@ -328,7 +350,15 @@ fn words<'a>(m: &'a [u8], word: &'a str) -> impl Iterator<Item = usize> + 'a {
 /// Each element instance of the kinds the rules look at: (name, offset, offset of its `{`).
 fn elements(m: &[u8]) -> Vec<(&'static str, usize, usize)> {
     let mut out = Vec::new();
-    for name in ["Text", "ComboBox", "LineEdit", "Button"] {
+    // ScrollPane: #189's wrapper around a ScrollView
+    for name in [
+        "Text",
+        "ComboBox",
+        "LineEdit",
+        "Button",
+        "ScrollView",
+        "ScrollPane",
+    ] {
         for at in words(m, name) {
             let after = at + name.len();
             let Some(open) = (after..m.len()).find(|&i| !m[i].is_ascii_whitespace()) else {
@@ -346,6 +376,18 @@ fn elements(m: &[u8]) -> Vec<(&'static str, usize, usize)> {
         }
     }
     out
+}
+
+/// The elements after `from`, in order, whatever their name: (offset of the name, of its `{`).
+fn elements_any(m: &[u8], from: usize) -> impl Iterator<Item = (usize, usize)> + '_ {
+    (from..m.len()).filter_map(move |open| {
+        if m[open] != b'{' {
+            return None;
+        }
+        let end = (from..open).rev().find(|&i| !m[i].is_ascii_whitespace())? + 1;
+        let start = (from..end).rev().take_while(|&i| is_ident(m[i])).last()?;
+        m[start].is_ascii_uppercase().then_some((start, open))
+    })
 }
 
 fn matching(m: &[u8], open: usize) -> usize {
