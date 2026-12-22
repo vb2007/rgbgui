@@ -1839,7 +1839,8 @@ const DKS_STAGES: [&str; 4] = [
     "Release from bottom",
     "Release past start",
 ];
-const DKS_EVENTS: [&str; 4] = ["None", "Tap", "End of hold", "Hold through"];
+/// What a cell does from its stage on (see `dks_row_ok`).
+const DKS_EVENTS: [&str; 4] = ["None", "Tap", "Hold to next", "Keep holding"];
 /// The grid a key enters DKS with when its known grid is empty: action 1 (the key's own) held
 /// from press past start until release past start, the vendor's widest bar (3, 3, 2, 0), so the
 /// key types like a normal key until the grid is edited. Its last stage is 0 (no late hold).

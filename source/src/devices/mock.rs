@@ -431,9 +431,10 @@ fn key_grid() -> Kind {
         keys,
         rows: strings(&["Row 1", "Row 2", "Row 3", "Row 4"]),
         cols: strings(&["Press", "Bottom out", "Release from bottom", "Release"]),
-        options: strings(&["None", "Tap", "End of hold", "Hold through"]),
-        // as on the AK820: a hold that starts at the last stage has nothing to end it
-        allowed: vec![vec![], vec![], vec![], vec![0, 1]],
+        options: strings(&["None", "Tap", "Hold to next", "Keep holding"]),
+        // as on the AK820: a hold that starts at the last stage has nothing to end it, nor a
+        // Keep holding just before it
+        allowed: vec![vec![], vec![], vec![0, 1, 2], vec![0, 1]],
     }
 }
 

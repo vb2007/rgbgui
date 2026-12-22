@@ -677,7 +677,7 @@ async fn scenario() {
         [0, 1]
     );
     backend.invoke_grid_set(0, 1); // Row 1, Press: Tap
-    backend.invoke_grid_set(5, 3); // Row 2, Bottom out: Hold through
+    backend.invoke_grid_set(5, 3); // Row 2, Bottom out: Keep holding
     assert!(backend.get_grid_edit().dirty);
     press(&ui, "mock:keyboard/save"); // 100 ms, so the write waits behind it
     by_label(&ui, "Apply Dynamic keystroke to key Q").invoke_accessible_default_action();
@@ -706,7 +706,7 @@ async fn scenario() {
         "Discard kept the edit"
     );
     // The last column offers only None and Tap: three Downs through its list stop at Tap
-    // (through all four options they'd reach Hold through).
+    // (through all four options they'd reach Keep holding).
     element(&ui, "mock:keyboard/dks/15/0/3")
         .single_click(PointerEventButton::Left)
         .await;
