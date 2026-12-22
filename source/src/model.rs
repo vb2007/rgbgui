@@ -78,6 +78,123 @@ pub enum Kind {
         buttons: Vec<(String, usize)>,
         actions: Vec<String>,
     },
+    /// What each key or button does: a keyboard layer, or a mouse's buttons in a simple
+    /// layout. Indexed by position in `keys`; `led_index` is ignored here.
+    KeyMap {
+        keys: Vec<Key>,
+        /// Parallel to `keys`; `None` = unknown.
+        actions: Vec<Option<Action>>,
+        /// The device's named actions. Keep the names short and unique: they show on 1u keys.
+        /// Include codes read from the device that have no name ("System 0D 02 01"), so they
+        /// show and survive. `Action::Named` is a position in this list and writes are queued,
+        /// so the list is append-only for the life of the device: never remove or reorder.
+        options: Vec<String>,
+        /// Most usages one `Action::Keys` may hold.
+        max_keys: usize,
+    },
+    /// The device's macro slots.
+    Macros {
+        macros: Vec<Macro>,
+        /// The step types this device can store.
+        steps: Vec<StepKind>,
+        /// Mouse buttons a `Step::Button` may name: 1..=buttons.
+        buttons: u8,
+        /// Encoded bytes one macro may use.
+        max_bytes: usize,
+        /// Encoded bytes all macros together may use. Unread slots count as 0 here, so a
+        /// driver with a shared pool subtracts their bytes from this itself.
+        max_total: usize,
+        /// The driver's encoder size, for a live "N of M bytes" while editing.
+        size: MacroSize,
+    },
+}
+
+/// What a key or button does.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Action {
+    /// An index into the control's `options`.
+    Named(usize),
+    /// HID usages (`page << 16 | id`) pressed together: a chord such as Ctrl+C
+    /// (`[0x0007_00E0, 0x0007_0006]`, modifiers are page 7 E0..E7), or one consumer usage
+    /// (page 0x0C). A device refuses what it can't encode.
+    Keys(Vec<u32>),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Macro {
+    /// A host-side label ("Macro 3"); neither device stores names.
+    pub name: String,
+    /// Times to play; `None` when the device has no repeat count (never "unknown": an unread
+    /// macro has `steps: None`).
+    pub repeat: Option<u16>,
+    /// `None` = not read from the device.
+    pub steps: Option<Vec<Step>>,
+    /// Whether any key or button is bound to this macro, so the UI can warn before emptying it.
+    /// `false` also when the driver hasn't read its keymaps yet.
+    pub bound: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Step {
+    /// A HID usage, `page << 16 | id`: page 7 (id <= 0xFF) for keys, page 0x0C for consumer
+    /// keys. Other pages are refused.
+    Key { usage: u32, down: bool },
+    /// HID Button page numbering: 1 = primary (left), 2 = secondary (right), 3 = middle,
+    /// 4 = back, 5 = forward.
+    Button { button: u8, down: bool },
+    /// Milliseconds.
+    Delay(u32),
+    /// Relative pointer motion, HID signs: `dx` > 0 moves right, `dy` > 0 moves down.
+    Move { dx: i16, dy: i16 },
+    /// HID wheel signs: `dy` > 0 scrolls up (away from the user), `dx` > 0 scrolls right.
+    Scroll { dx: i8, dy: i8 },
+}
+
+/// Whether a HID usage is one this model handles: a page-7 key or a page-0x0C consumer key.
+pub fn valid_usage(usage: u32) -> bool {
+    matches!(usage >> 16, 0x07 if usage & 0xFFFF <= 0xFF) || usage >> 16 == 0x0C
+}
+
+/// The step types a device supports. `Consumer` is a `Step::Key` on page 0x0C.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StepKind {
+    Key,
+    Consumer,
+    Button,
+    Delay,
+    Move,
+    Scroll,
+}
+
+impl Step {
+    /// `Key` steps on page 0x0C are `Consumer`. The kind says nothing about validity: `apply`
+    /// also checks usages and button numbers.
+    pub fn kind(&self) -> StepKind {
+        match self {
+            Step::Key { usage, .. } if usage >> 16 == 0x0C => StepKind::Consumer,
+            Step::Key { .. } => StepKind::Key,
+            Step::Button { .. } => StepKind::Button,
+            Step::Delay(_) => StepKind::Delay,
+            Step::Move { .. } => StepKind::Move,
+            Step::Scroll { .. } => StepKind::Scroll,
+        }
+    }
+}
+
+/// A driver's encoded-size function. Compared by address, so `Kind` can stay `PartialEq`.
+#[derive(Clone, Copy)]
+pub struct MacroSize(pub fn(&[Step]) -> usize);
+
+impl PartialEq for MacroSize {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::fn_addr_eq(self.0, other.0)
+    }
+}
+
+impl std::fmt::Debug for MacroSize {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("MacroSize")
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -168,6 +285,92 @@ impl Control {
             {
                 buttons[*b].1 = *a
             }
+            (
+                Kind::KeyMap {
+                    keys,
+                    actions,
+                    options,
+                    max_keys,
+                },
+                Value::Action(i, action),
+            ) if *i < keys.len()
+                && *i < actions.len()
+                && match action {
+                    Action::Named(n) => *n < options.len(),
+                    Action::Keys(usages) => {
+                        (1..=*max_keys).contains(&usages.len())
+                            && usages.iter().all(|u| valid_usage(*u))
+                    }
+                } =>
+            {
+                actions[*i] = Some(action.clone())
+            }
+            (
+                Kind::Macros {
+                    macros,
+                    steps,
+                    buttons,
+                    max_bytes,
+                    max_total,
+                    size,
+                },
+                Value::Macro(i, new),
+            ) if *i < macros.len() => {
+                let bad_step = |s: &Step| match s {
+                    Step::Key { usage, .. } if !valid_usage(*usage) => {
+                        Some(format!("usage {usage:#x} isn't a key or consumer key"))
+                    }
+                    Step::Button { button, .. } if *button == 0 || button > buttons => {
+                        Some(format!("button {button} isn't 1..={buttons}"))
+                    }
+                    s if !steps.contains(&s.kind()) => {
+                        Some(format!("{:?} steps aren't supported", s.kind()))
+                    }
+                    _ => None,
+                };
+                // validate everything before the driver's size fn sees the steps
+                let problem = match (
+                    &new.steps,
+                    new.repeat.is_some(),
+                    macros[*i].repeat.is_some(),
+                ) {
+                    (None, ..) => Some("a macro without steps".to_string()),
+                    (_, true, false) => Some("a repeat count this device doesn't have".to_string()),
+                    (_, false, true) => {
+                        Some("no repeat count, which this device needs".to_string())
+                    }
+                    (Some(new_steps), ..) => new_steps.iter().find_map(bad_step).or_else(|| {
+                        let bytes = size.0(new_steps);
+                        let others: usize = macros
+                            .iter()
+                            .enumerate()
+                            .filter(|(j, _)| j != i)
+                            .filter_map(|(_, m)| m.steps.as_deref().map(size.0))
+                            .sum();
+                        if bytes > *max_bytes {
+                            Some(format!("{bytes} bytes, the limit is {max_bytes}"))
+                        } else if others + bytes > *max_total {
+                            Some(format!(
+                                "{} bytes in all macros, the limit is {max_total}",
+                                others + bytes
+                            ))
+                        } else {
+                            None
+                        }
+                    }),
+                };
+                if let Some(problem) = problem {
+                    return Err(invalid(format!(
+                        "macro {i} for control {}: {problem}",
+                        self.id
+                    )));
+                }
+                // `bound` comes from the driver's keymaps, not from the UI
+                macros[*i] = Macro {
+                    bound: macros[*i].bound,
+                    ..new.clone()
+                };
+            }
             _ => {
                 return Err(invalid(format!(
                     "{value:?} is not valid for control {}",
@@ -194,6 +397,10 @@ pub enum Value {
     LedCount(usize),
     /// (button index, action index)
     Binding(usize, usize),
+    /// (key index in `KeyMap::keys`, action)
+    Action(usize, Action),
+    /// Replaces one macro slot.
+    Macro(usize, Macro),
 }
 
 /// A finite value in `min..=max`, snapped to `step` from `min`.
@@ -207,6 +414,154 @@ fn snap(v: f32, min: f32, max: f32, step: f32) -> Option<f32> {
         v
     };
     Some(snapped.min(max))
+}
+
+/// Short unique names for HID usages (`page << 16 | id`): keyboard keys (page 7) and common
+/// consumer keys (page 0x0C). For key pickers, chords and macro steps.
+pub const USAGES: &[(u32, &str)] = &[
+    (0x0007_0004, "A"),
+    (0x0007_0005, "B"),
+    (0x0007_0006, "C"),
+    (0x0007_0007, "D"),
+    (0x0007_0008, "E"),
+    (0x0007_0009, "F"),
+    (0x0007_000A, "G"),
+    (0x0007_000B, "H"),
+    (0x0007_000C, "I"),
+    (0x0007_000D, "J"),
+    (0x0007_000E, "K"),
+    (0x0007_000F, "L"),
+    (0x0007_0010, "M"),
+    (0x0007_0011, "N"),
+    (0x0007_0012, "O"),
+    (0x0007_0013, "P"),
+    (0x0007_0014, "Q"),
+    (0x0007_0015, "R"),
+    (0x0007_0016, "S"),
+    (0x0007_0017, "T"),
+    (0x0007_0018, "U"),
+    (0x0007_0019, "V"),
+    (0x0007_001A, "W"),
+    (0x0007_001B, "X"),
+    (0x0007_001C, "Y"),
+    (0x0007_001D, "Z"),
+    (0x0007_001E, "1"),
+    (0x0007_001F, "2"),
+    (0x0007_0020, "3"),
+    (0x0007_0021, "4"),
+    (0x0007_0022, "5"),
+    (0x0007_0023, "6"),
+    (0x0007_0024, "7"),
+    (0x0007_0025, "8"),
+    (0x0007_0026, "9"),
+    (0x0007_0027, "0"),
+    (0x0007_0028, "Enter"),
+    (0x0007_0029, "Esc"),
+    (0x0007_002A, "Bksp"),
+    (0x0007_002B, "Tab"),
+    (0x0007_002C, "Space"),
+    (0x0007_002D, "-"),
+    (0x0007_002E, "="),
+    (0x0007_002F, "["),
+    (0x0007_0030, "]"),
+    (0x0007_0031, "\\"),
+    (0x0007_0032, "Non-US #"),
+    (0x0007_0033, ";"),
+    (0x0007_0034, "'"),
+    (0x0007_0035, "`"),
+    (0x0007_0036, ","),
+    (0x0007_0037, "."),
+    (0x0007_0038, "/"),
+    (0x0007_0039, "Caps"),
+    (0x0007_003A, "F1"),
+    (0x0007_003B, "F2"),
+    (0x0007_003C, "F3"),
+    (0x0007_003D, "F4"),
+    (0x0007_003E, "F5"),
+    (0x0007_003F, "F6"),
+    (0x0007_0040, "F7"),
+    (0x0007_0041, "F8"),
+    (0x0007_0042, "F9"),
+    (0x0007_0043, "F10"),
+    (0x0007_0044, "F11"),
+    (0x0007_0045, "F12"),
+    (0x0007_0046, "PrtSc"),
+    (0x0007_0047, "ScrLk"),
+    (0x0007_0048, "Pause"),
+    (0x0007_0049, "Ins"),
+    (0x0007_004A, "Home"),
+    (0x0007_004B, "PgUp"),
+    (0x0007_004C, "Del"),
+    (0x0007_004D, "End"),
+    (0x0007_004E, "PgDn"),
+    (0x0007_004F, "Right"),
+    (0x0007_0050, "Left"),
+    (0x0007_0051, "Down"),
+    (0x0007_0052, "Up"),
+    (0x0007_0053, "NumLk"),
+    (0x0007_0054, "KP /"),
+    (0x0007_0055, "KP *"),
+    (0x0007_0056, "KP -"),
+    (0x0007_0057, "KP +"),
+    (0x0007_0058, "KP Enter"),
+    (0x0007_0059, "KP 1"),
+    (0x0007_005A, "KP 2"),
+    (0x0007_005B, "KP 3"),
+    (0x0007_005C, "KP 4"),
+    (0x0007_005D, "KP 5"),
+    (0x0007_005E, "KP 6"),
+    (0x0007_005F, "KP 7"),
+    (0x0007_0060, "KP 8"),
+    (0x0007_0061, "KP 9"),
+    (0x0007_0062, "KP 0"),
+    (0x0007_0063, "KP ."),
+    (0x0007_0064, "Non-US \\"),
+    (0x0007_0065, "Menu"),
+    (0x0007_0068, "F13"),
+    (0x0007_0069, "F14"),
+    (0x0007_006A, "F15"),
+    (0x0007_006B, "F16"),
+    (0x0007_006C, "F17"),
+    (0x0007_006D, "F18"),
+    (0x0007_006E, "F19"),
+    (0x0007_006F, "F20"),
+    (0x0007_0070, "F21"),
+    (0x0007_0071, "F22"),
+    (0x0007_0072, "F23"),
+    (0x0007_0073, "F24"),
+    (0x0007_00E0, "L Ctrl"),
+    (0x0007_00E1, "L Shift"),
+    (0x0007_00E2, "L Alt"),
+    (0x0007_00E3, "L Win"),
+    (0x0007_00E4, "R Ctrl"),
+    (0x0007_00E5, "R Shift"),
+    (0x0007_00E6, "R Alt"),
+    (0x0007_00E7, "R Win"),
+    (0x000C_006F, "Bright +"),
+    (0x000C_0070, "Bright -"),
+    (0x000C_00B5, "Next"),
+    (0x000C_00B6, "Prev"),
+    (0x000C_00B7, "Stop"),
+    (0x000C_00CD, "Play"),
+    (0x000C_00E2, "Mute"),
+    (0x000C_00E9, "Vol +"),
+    (0x000C_00EA, "Vol -"),
+    (0x000C_0183, "Media"),
+    (0x000C_018A, "Mail"),
+    (0x000C_0192, "Calc"),
+    (0x000C_0194, "Files"),
+    (0x000C_0221, "Search"),
+    (0x000C_0223, "Web"),
+    (0x000C_0224, "Back"),
+    (0x000C_0225, "Forward"),
+];
+
+/// The short name of a HID usage, if `USAGES` has one.
+pub fn usage_name(usage: u32) -> Option<&'static str> {
+    USAGES
+        .iter()
+        .find(|(u, _)| *u == usage)
+        .map(|(_, name)| *name)
 }
 
 /// Finds control `id` and applies `value` to it.
@@ -361,5 +716,239 @@ mod tests {
             }
         );
         assert_eq!(controls[2].kind, Kind::Toggle(Some(false)));
+    }
+
+    fn keymap(keys: usize) -> Control {
+        let key = |i: usize| Key {
+            label: format!("K{i}"),
+            x: i as f32,
+            y: 0.0,
+            w: 1.0,
+            h: 1.0,
+            led_index: 0,
+        };
+        Control::new(
+            "layer",
+            "Layer 1",
+            Kind::KeyMap {
+                keys: (0..keys).map(key).collect(),
+                actions: vec![None; keys],
+                options: vec!["Default".into(), "Macro 1".into()],
+                max_keys: 3,
+            },
+        )
+    }
+
+    #[test]
+    fn keymap_takes_named_actions_and_chords_within_limits() {
+        let mut c = keymap(2);
+        let ctrl_c = Action::Keys(vec![0x0007_00E0, 0x0007_0006]);
+        c.apply(&Value::Action(1, ctrl_c.clone())).unwrap();
+        c.apply(&Value::Action(0, Action::Named(1))).unwrap();
+        let Kind::KeyMap { actions, .. } = &c.kind else {
+            panic!()
+        };
+        assert_eq!(actions, &vec![Some(Action::Named(1)), Some(ctrl_c)]);
+        for bad in [
+            Value::Action(2, Action::Named(0)),
+            Value::Action(0, Action::Named(2)),
+            Value::Action(0, Action::Keys(vec![])),
+            Value::Action(0, Action::Keys(vec![0x0007_0004; 4])),
+        ] {
+            assert!(c.apply(&bad).is_err(), "{bad:?}");
+        }
+    }
+
+    fn size(steps: &[Step]) -> usize {
+        4 * steps.len()
+    }
+
+    fn macro_slots() -> Control {
+        let slot = |steps: Option<Vec<Step>>, bound| Macro {
+            name: "M".into(),
+            repeat: Some(1),
+            steps,
+            bound,
+        };
+        let one = vec![
+            Step::Key {
+                usage: 0x0007_0004,
+                down: true
+            };
+            2
+        ]; // 8 bytes
+        Control::new(
+            "macros",
+            "Macros",
+            Kind::Macros {
+                macros: vec![slot(Some(one), true), slot(None, false)],
+                steps: vec![StepKind::Key, StepKind::Delay, StepKind::Button],
+                buttons: 3,
+                max_bytes: 16,
+                max_total: 20,
+                size: MacroSize(size),
+            },
+        )
+    }
+
+    #[test]
+    fn macros_check_kinds_sizes_repeat_and_keep_bound() {
+        let mut c = macro_slots();
+        let new = |steps: Vec<Step>, repeat| Macro {
+            name: "New".into(),
+            repeat,
+            steps: Some(steps),
+            bound: false,
+        };
+        let three = vec![Step::Delay(10); 3]; // 12 bytes: fits alone, and 8 + 12 = 20 in all
+        c.apply(&Value::Macro(1, new(three.clone(), Some(2))))
+            .unwrap();
+        // replacing slot 0 keeps its driver-computed `bound`
+        c.apply(&Value::Macro(0, new(vec![Step::Delay(1)], Some(1))))
+            .unwrap();
+        let Kind::Macros { macros, .. } = &c.kind else {
+            panic!()
+        };
+        assert_eq!(
+            (macros[0].bound, macros[1].steps.as_ref()),
+            (true, Some(&three))
+        );
+        assert_eq!(macros[1].repeat, Some(2));
+        c.apply(&Value::Macro(
+            1,
+            new(
+                vec![Step::Button {
+                    button: 3,
+                    down: true,
+                }],
+                Some(1),
+            ),
+        ))
+        .unwrap();
+
+        let mut c = macro_slots();
+        let refused = [
+            (0, new(vec![Step::Delay(1); 5], Some(1))), // 20 > 16 per macro; 20 in all fits
+            (1, new(vec![Step::Delay(1); 4], Some(1))), // 16 fits, but 8 + 16 > 20 in all
+            (
+                1,
+                new(
+                    vec![Step::Key {
+                        usage: 0x000C_00E2,
+                        down: true,
+                    }],
+                    Some(1),
+                ),
+            ), // no consumer
+            (
+                1,
+                new(
+                    vec![Step::Key {
+                        usage: 0x0001_0030,
+                        down: true,
+                    }],
+                    Some(1),
+                ),
+            ), // other page
+            (
+                1,
+                new(
+                    vec![Step::Key {
+                        usage: 0x0007_0104,
+                        down: true,
+                    }],
+                    Some(1),
+                ),
+            ), // id > 0xFF
+            (
+                1,
+                new(
+                    vec![Step::Button {
+                        button: 0,
+                        down: true,
+                    }],
+                    Some(1),
+                ),
+            ), // buttons are 1-based
+            (
+                1,
+                new(
+                    vec![Step::Button {
+                        button: 4,
+                        down: true,
+                    }],
+                    Some(1),
+                ),
+            ), // device has 3
+            (1, new(vec![Step::Move { dx: 1, dy: 1 }], Some(1))), // unsupported kind
+            (1, new(vec![Step::Delay(1)], None)),       // repeat missing
+            (2, new(vec![Step::Delay(1)], Some(1))),    // no such slot
+            (
+                1,
+                Macro {
+                    steps: None,
+                    ..new(vec![], Some(1))
+                },
+            ), // no steps
+        ];
+        for (i, m) in refused {
+            assert!(c.apply(&Value::Macro(i, m.clone())).is_err(), "{i} {m:?}");
+        }
+    }
+
+    #[test]
+    fn usage_names_are_unique_and_found() {
+        let mut names: Vec<_> = USAGES.iter().map(|(_, n)| *n).collect();
+        names.sort();
+        let before = names.len();
+        names.dedup();
+        assert_eq!(names.len(), before, "duplicate usage names");
+        assert_eq!(usage_name(0x0007_00E0), Some("L Ctrl"));
+        assert_eq!(usage_name(0x000C_00E9), Some("Vol +"));
+        assert_eq!(usage_name(0x0007_00FF), None);
+        assert_eq!(
+            Step::Key {
+                usage: 0x000C_00E9,
+                down: true
+            }
+            .kind(),
+            StepKind::Consumer
+        );
+    }
+
+    #[test]
+    fn a_short_actions_list_is_an_error_not_a_panic() {
+        let mut c = keymap(2);
+        let Kind::KeyMap { actions, .. } = &mut c.kind else {
+            panic!()
+        };
+        actions.pop(); // a driver bug: fewer actions than keys
+        assert!(c.apply(&Value::Action(1, Action::Named(0))).is_err());
+        assert!(
+            c.apply(&Value::Action(0, Action::Keys(vec![0x0001_0001])))
+                .is_err()
+        ); // bad usage
+    }
+
+    #[test]
+    fn repeat_errors_name_the_right_direction() {
+        let mut c = macro_slots();
+        let Kind::Macros { macros, .. } = &mut c.kind else {
+            panic!()
+        };
+        macros[1].repeat = None; // this slot has no repeat count
+        let m = |repeat| Macro {
+            name: String::new(),
+            repeat,
+            steps: Some(vec![Step::Delay(1)]),
+            bound: false,
+        };
+        let extra = c
+            .apply(&Value::Macro(1, m(Some(1))))
+            .unwrap_err()
+            .to_string();
+        let missing = c.apply(&Value::Macro(0, m(None))).unwrap_err().to_string();
+        assert!(extra.contains("doesn't have"), "{extra}");
+        assert!(missing.contains("needs"), "{missing}");
     }
 }

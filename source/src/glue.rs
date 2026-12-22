@@ -464,6 +464,15 @@ fn control(c: model::Control) -> Control {
             }));
             out.options = model(actions.into_iter().map(SharedString::from));
         }
+        // shortcut: shown as text until the key-map and macro editors land (#41, rgbgui-9e)
+        Kind::KeyMap { keys, .. } => {
+            out.kind = ControlKind::Readout;
+            out.text = format!("{} keys; editor not available yet", keys.len()).into();
+        }
+        Kind::Macros { macros, .. } => {
+            out.kind = ControlKind::Readout;
+            out.text = format!("{} macros; editor not available yet", macros.len()).into();
+        }
     }
     out
 }
