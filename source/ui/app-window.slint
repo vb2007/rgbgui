@@ -229,6 +229,14 @@ export component AppWindow inherits Window {
         }
     }
 
+    // It's centred when opened; close it on a resize rather than leave Close off-screen.
+    changed width => {
+        about.close();
+    }
+    changed height => {
+        about.close();
+    }
+
     about := PopupWindow {
         x: (root.width - panel.width) / 2;
         y: (root.height - panel.height) / 2;

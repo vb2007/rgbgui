@@ -89,10 +89,8 @@ export global Backend {
     // The int is the LED or button index, or -1 for the control itself.
     callback set-text(string, string, int, string);
         pure callback color-hex(color) -> string;
-    // For the About dialog.
+    // The app's version, for the About dialog.
     in property <string> version;
-        in property <string> repository: "https://github.com/vb2007/rgbgui";
-        callback open-url(string);
     // Keyboard navigation on a key layout: the key nearest to key `index` in direction
     // (dx, dy), or `index` itself if there is none.
     pure callback neighbour([Key], int, int, int) -> int;

@@ -109,20 +109,6 @@ pub fn connect(ui: &AppWindow) -> Connection {
     backend.on_set_binding(move |d, c, b, a| s(d, c, Value::Binding(index(b), index(a))));
     backend.on_color_hex(|c| hex(c).into());
     backend.set_version(env!("CARGO_PKG_VERSION").into());
-    backend.on_open_url(|url| {
-        // only web links; the dialog passes the repository's
-        if !url.starts_with("https://") {
-            return;
-        }
-        match std::process::Command::new("xdg-open")
-            .arg(url.as_str())
-            .spawn()
-        {
-            // reap it, or each click leaves a zombie until the app exits
-            Ok(mut child) => drop(thread::spawn(move || child.wait())),
-            Err(e) => eprintln!("rgbgui: can't open {url}: {e}"),
-        }
-    });
     backend.on_ink(|c| ink(rgb(c)));
     backend.on_neighbour(|keys, i, dx, dy| neighbour(&keys.iter().collect::<Vec<_>>(), i, dx, dy));
 
