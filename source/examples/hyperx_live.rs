@@ -31,6 +31,7 @@ const STEPS: &[&str] = &[
     "blink-blue",
     "heartbeat-blue",
     "bounce-blue",
+    "comet-blue",
 ];
 // The far stick (#64): in #8 it ignored DD←64 sent after an animated mode frame. Each pair asks
 // for a new value inside an animated mode. Before each pair: static-dark, then "are both sticks
@@ -54,6 +55,12 @@ fn plan(which: &str) -> Vec<Write> {
         // The animation before each colour check: a fast red comet.
         "comet" => ram::encode(Comet {
             color: RED,
+            brightness: 100,
+            timer: 0x0064,
+        }),
+        // The far stick's pair for Comet (#64): static-dark, comet, then this.
+        "comet-blue" => ram::encode(Comet {
+            color: BLUE,
             brightness: 100,
             timer: 0x0064,
         }),
