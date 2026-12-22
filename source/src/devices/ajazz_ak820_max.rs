@@ -256,7 +256,8 @@ fn decode_sleep(r: &Report) -> [u16; 4] {
 pub fn encode_clock(year: u16, [month, day, hour, minute, second]: [u8; 5]) -> Option<Report> {
     let mut r = packet(op::SET_CLOCK, &[]);
     r[8..10].copy_from_slice(&year.to_be_bytes());
-    r[10..15].copy_from_slice(&[month, day, hour, minute, second.min(59)]); // 60: a leap second
+    let second = if second == 60 { 59 } else { second }; // a leap second; 255 stays refused
+    r[10..15].copy_from_slice(&[month, day, hour, minute, second]);
     payload_ok(&r).then_some(r)
 }
 
@@ -3486,7 +3487,12 @@ mod tests {
             assert!(encode_clock(2026, bad).is_none(), "{bad:?}");
         }
         assert!(encode_clock(1999, [1, 1, 0, 0, 0]).is_none());
-        let (year, [month, day, ..]) = local_time().unwrap();
+        assert!(
+            encode_clock(2026, [1, 1, 0, 0, 255]).is_none(),
+            "the out-of-range sentinel"
+        );
+        let (year, [month, day, hour, minute, second]) = local_time().unwrap();
+        eprintln!("local_time {year}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}");
         assert!(year >= 2026 && (1..=12).contains(&month) && (1..=31).contains(&day));
     }
 
