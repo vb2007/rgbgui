@@ -417,6 +417,7 @@ fn show_scene(
     seq: u64,
     send: &impl Fn(Update),
 ) -> Vec<SceneResult> {
+    let start = Instant::now();
     // a driver that already panicked (in an earlier call) isn't called again
     let stopped: Vec<bool> = slots.iter().map(|s| s.panicked.is_some()).collect();
     // devices without lights aren't part of a scene at all, nor asked for a plan
@@ -432,9 +433,11 @@ fn show_scene(
         .iter()
         .map(|p| p.as_ref().is_ok_and(|p| p.slow))
         .collect();
+    let mut timing = vec![format!("planned in {:?}", start.elapsed())];
     let mut results = Vec::new();
     for i in scene::order(&slow).into_iter().filter(|&i| lit[i]) {
         let slot = &mut slots[i];
+        let (at, mut wrote, mut read) = (start.elapsed(), Duration::ZERO, Duration::ZERO);
         // the list the plan was made from, and the changes that reached the device
         let (mut before, mut accepted) = (Vec::new(), Vec::new());
         // (fit, what reached the device and the report's error), None when nothing was sent
@@ -454,7 +457,9 @@ fn show_scene(
             Ok(plan) if plan.changes.is_empty() => (plan.fit.clone(), None),
             Ok(plan) => {
                 before = slot.cache.clone();
+                let t = Instant::now();
                 let ran = slot.call(|d| Ok(scene::run(d, plan)));
+                wrote = t.elapsed();
                 // the changes before the one that failed reached the device; none when the
                 // plan was refused for a press
                 let press = plan.changes.iter().any(|(_, v)| *v == Value::Trigger);
@@ -489,17 +494,28 @@ fn show_scene(
         let mut error = None;
         if let Some((written, e)) = outcome {
             error = e;
+            let t = Instant::now();
             let state = slot.state(written);
+            read = t.elapsed();
             for (control, value) in &accepted {
                 slot.record(control, value, &before);
             }
             send(Update::Device(DeviceState { seq, ..state }));
         }
+        timing.push(format!(
+            "{} at +{at:.1?}: wrote {wrote:.1?}, read {read:.1?}",
+            slot.id
+        ));
         results.push(SceneResult {
             device: slot.id.clone(),
             fit,
             error,
         });
+    }
+    // #198: where a scene's time goes, per device, when RGBGUI_SCENE_TIMING is set
+    if std::env::var_os("RGBGUI_SCENE_TIMING").is_some() {
+        timing.push(format!("done at +{:.1?}", start.elapsed()));
+        eprintln!("rgbgui: scene {seq} timing: {}", timing.join("; "));
     }
     results
 }
