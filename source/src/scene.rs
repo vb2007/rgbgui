@@ -37,17 +37,6 @@ pub fn replay(
     r
 }
 
-/// `replay` that stops at the first failure and returns its index.
-pub fn apply(
-    device: &mut dyn Device,
-    changes: &[(String, Value)],
-) -> Result<(), (usize, io::Error)> {
-    match replay(device, changes, |_| false).failed.pop() {
-        Some(failure) => Err(failure),
-        None => Ok(()),
-    }
-}
-
 /// One device's part of a scene, for the report.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SceneResult {
@@ -77,7 +66,11 @@ pub fn run(device: &mut dyn Device, plan: &ScenePlan) -> Result<(), (usize, io::
         );
         return Err((i, e));
     }
-    device.apply_scene(&plan.changes)
+    // the index from a driver's override is trusted only this far: the worker slices by it
+    let last = plan.changes.len().saturating_sub(1);
+    device
+        .apply_scene(&plan.changes)
+        .map_err(|(i, e)| (i.min(last), e))
 }
 
 /// The scenes `rgbgui --scene` accepts (#143), for messages.
@@ -526,13 +519,13 @@ mod tests {
     }
 
     #[test]
-    fn apply_stops_at_the_first_failure_and_names_it() {
+    fn the_default_apply_scene_stops_at_the_first_failure_and_names_it() {
         let mut d = Fake::new("d", ScenePlan::unsupported(""));
         d.refuse = vec!["b"];
-        let (i, e) = apply(&mut d, &changes(&["a", "b", "c"])).unwrap_err();
+        let (i, e) = d.apply_scene(&changes(&["a", "b", "c"])).unwrap_err();
         assert_eq!((i, e.to_string()), (1, "b refused".into()));
         assert_eq!(d.sets, ["a"]);
-        assert!(apply(&mut d, &changes(&["a", "c"])).is_ok());
+        assert!(d.apply_scene(&changes(&["a", "c"])).is_ok());
     }
 
     #[test]
@@ -592,6 +585,10 @@ mod tests {
             }
             fn apply_scene(&mut self, c: &[(String, Value)]) -> Result<(), (usize, io::Error)> {
                 self.0.push(c.iter().map(|(id, _)| id.clone()).collect());
+                // an override's index past the plan is clamped by `run`
+                if c.len() == 2 {
+                    return Err((99, io::Error::other("gone")));
+                }
                 Ok(())
             }
         }
@@ -601,6 +598,8 @@ mod tests {
         let press = ScenePlan::exact(vec![("save".into(), Value::Trigger)]);
         assert!(run(&mut d, &press).is_err());
         assert_eq!(d.0.len(), 1);
+        let (i, _) = run(&mut d, &ScenePlan::exact(changes(&["a", "b"]))).unwrap_err();
+        assert_eq!(i, 1);
     }
 
     #[test]

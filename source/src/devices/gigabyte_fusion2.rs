@@ -1910,9 +1910,24 @@ mod tests {
             Scene::Rainbow,
             Scene::TwoColour([255, 0, 0], [0, 0, 255]),
         ];
+        // with a header's calibration on, a scene has two more changes
+        let mut calibrating = driver();
+        calibrating
+            .plan("d_led1.ruler", &Value::Bool(true))
+            .unwrap();
+        calibrating
+            .plan("d_led2.order_test", &Value::Bool(true))
+            .unwrap();
         for s in &scenes {
+            // after the RAM (under 0.5 s) and before one keyboard SET (2 s), in either state (#198)
+            for headers in [&driver().headers, &calibrating.headers] {
+                let cost = scene_plan(s, headers).cost;
+                assert!(
+                    cost >= EFFECT_INTERVAL * 5 && cost < Duration::from_secs(2),
+                    "{s:?}"
+                );
+            }
             let plan = scene_plan(s, &driver().headers);
-            assert!(!plan.cost.is_zero());
             // `plan` re-renders the controls before each change, as `set` does, so a colour
             // before its mode or a value out of range fails here.
             let mut d = driver();

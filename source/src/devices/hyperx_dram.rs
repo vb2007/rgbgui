@@ -1777,8 +1777,9 @@ mod tests {
             for current in [None, Some(STATIC), Some(PER_LED), Some(PER_LED_BLINK)] {
                 let plan = scene_plan(&sc, &[1, 3], current);
                 assert!(!plan.cost.is_zero(), "{sc:?}");
+                // below the board's cheapest scene (0.5 s), so the RAM goes first (#198)
                 assert!(
-                    plan.cost <= Duration::from_millis(500),
+                    plan.cost < Duration::from_millis(500),
                     "{sc:?}: {:?}",
                     plan.cost
                 );
