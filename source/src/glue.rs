@@ -1226,11 +1226,18 @@ fn update_rows<T: Clone + PartialEq + 'static>(
     old.clone()
 }
 
+/// The banner's state and message. Drivers write messages in lowercase ("set the key's mode
+/// to DKS first"), and the banner shows them as a sentence.
 fn status(s: &Status) -> (DeviceState, String) {
+    let sentence = |m: &str| {
+        let mut c = m.chars();
+        c.next()
+            .map_or(String::new(), |f| f.to_uppercase().chain(c).collect())
+    };
     match s {
         Status::Ok => (DeviceState::Ok, String::new()),
-        Status::Error(m) => (DeviceState::Error, m.clone()),
-        Status::PermissionDenied(m) => (DeviceState::Permission, m.clone()),
+        Status::Error(m) => (DeviceState::Error, sentence(m)),
+        Status::PermissionDenied(m) => (DeviceState::Permission, sentence(m)),
         Status::Disconnected => (DeviceState::Disconnected, String::new()),
     }
 }
@@ -2549,4 +2556,10 @@ mod tests {
         assert_eq!(c.keys.row_data(1).unwrap().led, 1, "indexed by position");
     }
 
+    #[test]
+    fn banner_messages_read_as_sentences() {
+        let (_, m) = status(&Status::Error("set the key's mode to DKS first".into()));
+        assert_eq!(m, "Set the key's mode to DKS first");
+        assert_eq!(status(&Status::Error(String::new())).1, "");
+    }
 }

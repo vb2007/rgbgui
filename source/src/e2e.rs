@@ -68,7 +68,8 @@ async fn scenario() {
         .accessible_value()
         .or(banner.accessible_label())
         .unwrap_or_default();
-    assert!(text.contains("permission denied"), "banner says {text}");
+    // the banner capitalises the driver's message
+    assert!(text.contains("Permission denied"), "banner says {text}");
 
     // Every control of every device renders, whatever its kind.
     let mut kinds = Vec::new();
