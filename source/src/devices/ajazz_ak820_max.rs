@@ -382,7 +382,8 @@ const POST_SET: Duration = Duration::from_secs(2);
 const PAGE_GAP: Duration = Duration::from_millis(100);
 const UPLOAD_INTERVAL: Duration = Duration::from_secs(10);
 /// How long one refresh may spend loading keymaps and macros (the worker serves every device).
-const LOAD_BUDGET: Duration = Duration::from_millis(1000);
+/// With double reads a full load is about 24 s of transfers, so about ten refreshes.
+const LOAD_BUDGET: Duration = Duration::from_millis(2500);
 
 /// Opcodes the driver may send. Everything else is refused before it reaches the wire:
 /// unknown opcodes can be live writes on this firmware family (boot, erase, calibration).
@@ -1815,6 +1816,7 @@ pub fn write_key_slot<T: Transport, C: Clock>(
     let report = layer
         .write(slot, code)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "bad slot"))?;
+    allowed(&report, WRITES)?; // before the pre-read, so a refused write changes nothing
     let (opcode, a) = layer.read();
     let page = slot / 16;
     let fresh = read_page(link, opcode, a, page)?;
@@ -2250,6 +2252,8 @@ impl Device for Ak820Max {
                         layer.label()
                     )));
                 };
+                let report = layer.write(slot, code).ok_or_else(invalid)?;
+                allowed(&report, WRITES)?; // a refused write leaves no backup file
                 let bytes: Vec<u8> = map.iter().flatten().copied().collect();
                 self.backup_item(layer.id(), &bytes)?;
                 self.link()?;
@@ -2267,6 +2271,14 @@ impl Device for Ak820Max {
                     .filter(|s| *s < MACRO_SLOTS)
                     .ok_or_else(invalid)?;
                 let steps = m.steps.as_deref().ok_or_else(invalid)?;
+                // refuse before opening anything or writing a backup file
+                let encoded = encode_macro_steps(m.repeat.unwrap_or(1).max(1), steps)?;
+                if encoded.len() > MACRO_MAX_BYTES {
+                    return Err(invalid());
+                }
+                for page in encode_macro(slot, &encoded).ok_or_else(invalid)? {
+                    allowed(&page, WRITES)?;
+                }
                 self.link()?; // a reopen reloads, so check what's loaded after it
                 let Some(blob) = self.stored.macros[usize::from(slot)].clone() else {
                     return Err(io::Error::other(format!(
@@ -3477,64 +3489,6 @@ mod tests {
         assert!(read_state(&mut link).is_ok(), "endpoint healthy afterwards");
     }
 
-    /// Live macro write: slot 49 (unbound) written, read back, cleared, read back empty.
-    /// Runs only when `RGBGUI_LIVE_WRITE` names this test.
-    #[test]
-    #[ignore = "writes to the keyboard"]
-    fn ak820_live_macro_write_clear() {
-        if !crate::devices::live_write_opt_in(
-            "devices::ajazz_ak820_max::tests::ak820_live_macro_write_clear",
-        ) {
-            return;
-        }
-        let nodes: Vec<_> = hidraw::find(VID, PID)
-            .into_iter()
-            .filter(|n| {
-                n.report_descriptor()
-                    .is_ok_and(|d| is_vendor_node(n.interface, &d))
-            })
-            .collect();
-        assert_eq!(nodes.len(), 1, "exactly one vendor interface");
-        let mut link = Link::new(
-            Hidraw::open(&nodes[0]).unwrap(),
-            SystemClock(Instant::now()),
-        );
-        identify(&mut link).unwrap();
-        let read = |link: &mut Link<Hidraw, SystemClock>| -> Vec<u8> {
-            (0..4)
-                .flat_map(|p| {
-                    read_page(link, op::GET_MACRO, 49, p).expect("macro read failed: stop")
-                })
-                .collect()
-        };
-        assert!(
-            read(&mut link).iter().all(|b| *b == 0),
-            "slot 49 is not empty: not writing"
-        );
-        let blob = [0x01, 0x00, 0x04, 0xB2, 0x04, 0x32, 0, 0, 0, 0];
-        for page in encode_macro(49, &blob).unwrap() {
-            eprintln!("SET {:02x?}", &page[..18]);
-            link.write(&page)
-                .expect("SET failed: stop, the endpoint may have stalled");
-        }
-        let written = read(&mut link);
-        eprintln!("read {:02x?}", &written[..12]);
-        let mut want = vec![0u8; MACRO_BYTES];
-        want[..blob.len()].copy_from_slice(&blob);
-        let ok = written == want;
-        for page in encode_macro(49, &[0; MACRO_BYTES]).unwrap() {
-            eprintln!("SET {:02x?}", &page[..9]);
-            link.write(&page)
-                .expect("SET failed: stop, the endpoint may have stalled");
-        }
-        assert!(
-            read(&mut link).iter().all(|b| *b == 0),
-            "slot 49 not empty after the clear"
-        );
-        assert!(ok, "written macro read back as {written:02x?}");
-        assert!(read_state(&mut link).is_ok(), "endpoint healthy afterwards");
-    }
-
     /// Live Hall test: F10 to 1.5 mm, back to the defaults, preset back to comfort, the preset
     /// read after each step. Only while nobody types (it changes how keys actuate), and only
     /// when `RGBGUI_LIVE_WRITE` names this test.
@@ -4318,6 +4272,20 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_key_write_touches_nothing() {
+        let base = dump_map(LAYER0_DUMP);
+        let mut stored = Stored::new();
+        stored.layers[0] = Some(base);
+        let mut l = link(&[]);
+        // Fn (slot 65) bound to A: refused before the pre-read
+        let err =
+            write_key_slot(&mut l, &mut stored, Layer::Base1, 65, [0, 0, 0x04, 0]).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert!(l.transport.log.is_empty());
+        assert_eq!(stored.layers[0], Some(base), "the cache stays as it was");
+    }
+
+    #[test]
     fn keymap_writes_stay_on_the_user_layers() {
         let mut l = link(&[]);
         let refused = [
@@ -4454,7 +4422,8 @@ mod tests {
     /// Live keymap and macro writes, one step per run, named by `RGBGUI_AK820_STEP`:
     /// `remap` (layer 1 F10 → F24), `restore` (F10 back to F10), `fn_remap` (Fn layer F10 →
     /// Mute), `fn_restore` (back to WWW Home), `macro_write` (two pages into empty slot 50),
-    /// `macro_clear` (slot 50 back to all zeros). Every run first backs up layer 0, the Fn layer
+    /// `macro_clear` (slot 50 back to empty: decodes empty with bytes 0..=111 zero; 126/127 are
+    /// the firmware's own). Every run first backs up layer 0, the Fn layer
     /// and macro slot 50 (raw pages, double-read) and compares them with the 2026-12-21 dumps.
     /// Forward steps need the starting value; the restores run from any other value, and the
     /// clear from any content while no layer binds slot 50. Each write is read back.
