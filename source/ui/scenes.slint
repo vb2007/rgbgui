@@ -72,6 +72,7 @@ export component ScenesPage inherits Rectangle {
                     text: "Scene";
                     vertical-alignment: center;
                     color: Theme.text;
+                    wrap: word-wrap;
                 }
 
                 // AT-SPI drops ComboBox values, so the description says the choice too.
@@ -97,6 +98,7 @@ export component ScenesPage inherits Rectangle {
                     text: Backend.scene-kind == 3 ? "Colours" : "Colour";
                     vertical-alignment: center;
                     color: Theme.text;
+                    wrap: word-wrap;
                 }
 
                 ColorSwatch {
@@ -179,11 +181,12 @@ export component ScenesPage inherits Rectangle {
                         background: Theme.state-color(r.state);
                     }
 
+                    // Names wrap: nothing else on this page shows them.
                     Text {
                         width: Theme.label-width - 20px;
                         text: r.name;
                         font-weight: 600;
-                        overflow: elide;
+                        wrap: word-wrap;
                         color: Theme.text;
                     }
 
@@ -267,12 +270,13 @@ export component ScenesPage inherits Rectangle {
                     }
                 }
 
+                // A name has no spaces; a fixed width breaks a long one anywhere.
                 Text {
                     width: Theme.label-width;
                     text: s.name;
                     font-weight: 600;
                     vertical-alignment: center;
-                    overflow: elide;
+                    wrap: word-wrap;
                     color: Theme.text;
                 }
 
@@ -295,11 +299,12 @@ export component ScenesPage inherits Rectangle {
                     }
                 }
 
+                // wraps rather than drop the second colour's code, which the chips don't show
                 Text {
                     width: 200px;
                     text: s.text;
                     vertical-alignment: center;
-                    overflow: elide;
+                    wrap: word-wrap;
                     color: Theme.muted;
                 }
 

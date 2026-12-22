@@ -33,18 +33,20 @@ export component ControlRow inherits VerticalLayout {
 
     if wide && control.label != control.group: Text {
         text: control.label;
+        wrap: word-wrap;
         color: Theme.text;
     }
     if !wide: HorizontalLayout {
         spacing: Theme.gap;
         min-height: 32px;
 
+        // Long labels wrap: the reason a control is off is often at the end.
         Text {
             width: Theme.label-width;
             text: control.label;
             vertical-alignment: center;
             color: Theme.text;
-            overflow: elide;
+            wrap: word-wrap;
         }
 
         if control.kind == ControlKind.color: HorizontalLayout {
@@ -334,6 +336,10 @@ export component ControlRow inherits VerticalLayout {
             vertical-alignment: center;
             color: Theme.text;
             font-weight: 600;
+            // wraps in the value column instead of widening the page
+            wrap: word-wrap;
+            min-width: 0;
+            horizontal-stretch: 1;
         }
     }
 
