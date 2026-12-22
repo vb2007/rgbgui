@@ -1,6 +1,7 @@
-import { Button, ComboBox, LineEdit } from "std-widgets.slint";
+import { Button, LineEdit } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
 import { Backend } from "../model.slint";
+import { FitComboBox } from "fit-combobox.slint";
 
 // A preview frame: the picture at a whole-pixel scale, or a note when there is none.
 component Preview inherits VerticalLayout {
@@ -77,12 +78,12 @@ export component PicturePicker inherits VerticalLayout {
             color: Theme.muted;
         }
 
-        ComboBox {
-            min-width: 160px;
-            accessible-id: root.aid;
+        FitComboBox {
+            floor: 160px;
+            aid: root.aid;
             // AT-SPI drops a ComboBox's value on Linux (Slint 1.19), so the choice goes in the description
-            accessible-label: root.label + " slot";
-            accessible-description: self.current-value;
+            label: root.label + " slot";
+            description: self.current-value;
             enabled: root.enabled && !root.uploading;
             model: root.slots;
             current-index: root.slot;

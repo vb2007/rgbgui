@@ -1,9 +1,10 @@
-import { Button, Slider, ComboBox, Palette } from "std-widgets.slint";
+import { Button, Slider, Palette } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
 import { Backend, Key } from "../model.slint";
 import { ColorSwatch } from "../color-picker.slint";
 import { ActionPicker } from "action-picker.slint";
 import { FocusRing } from "../focus-ring.slint";
+import { FitComboBox } from "fit-combobox.slint";
 
 // The keyboard's real layout, in one of two modes:
 // colours: click a key to paint it with the brush;
@@ -166,12 +167,12 @@ export component KeyboardEditor inherits VerticalLayout {
 
             // Picking a value only stages it; "Apply to selected keys" writes it. Arrow keys on a
         // ComboBox or Slider would otherwise write every step to the device.
-        if options.length > 0: ComboBox {
-                width: 200px;
+        if options.length > 0: FitComboBox {
+                floor: 200px;
                 enabled: root.enabled;
                 model: root.options;
-                accessible-label: root.label + " for selected keys";
-                accessible-description: self.current-value; // AT-SPI drops string values
+                label: root.label + " for selected keys";
+                description: self.current-value; // AT-SPI drops string values
             selected => {
                     root.pending = self.current-index;
                 }

@@ -1,7 +1,8 @@
-import { Button, ComboBox, LineEdit, ScrollView } from "std-widgets.slint";
+import { Button, LineEdit, ScrollView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { Backend, SavedScene, SceneRow } from "model.slint";
 import { ColorSwatch } from "color-picker.slint";
+import { FitComboBox } from "widgets/fit-combobox.slint";
 
 // A solid swatch for a saved scene's colour: no gradients or animation (the user's eyesight).
 component Chip inherits Rectangle {
@@ -76,12 +77,12 @@ export component ScenesPage inherits Rectangle {
                 }
 
                 // AT-SPI drops ComboBox values, so the description says the choice too.
-                ComboBox {
-                    width: 240px;
-                    accessible-id: "scenes/kind";
-                    accessible-label: "Scene";
-                    accessible-description: self.current-value;
-                    accessible-action-set-value(v) => {
+                FitComboBox {
+                    floor: 240px;
+                    aid: "scenes/kind";
+                    label: "Scene";
+                    description: self.current-value;
+                    set-value(v) => {
                         Backend.scene-kind-text(v);
                     }
                     model: ["Off", "One colour", "Rainbow", "Two colours"];

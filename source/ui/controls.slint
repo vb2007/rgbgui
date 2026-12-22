@@ -1,4 +1,4 @@
-import { Slider, Switch, ComboBox, Button } from "std-widgets.slint";
+import { Slider, Switch, Button } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { Backend, Control, ControlKind } from "model.slint";
 import { ColorSwatch } from "color-picker.slint";
@@ -9,6 +9,7 @@ import { ButtonMapEditor } from "widgets/button-map.slint";
 import { PicturePicker } from "widgets/picture-picker.slint";
 import { MacroEditor } from "widgets/macro-editor.slint";
 import { KeyGridEditor } from "widgets/key-grid.slint";
+import { FitComboBox } from "widgets/fit-combobox.slint";
 
 // Renders any driver control: a label on the left, the matching widget on the right.
 // The large widgets (per-key, strip, button map) take the full width under their label.
@@ -77,37 +78,23 @@ export component ControlRow inherits VerticalLayout {
                 combo.current-index = current;
             }
 
-            // A Rectangle, so the "—" for an unknown choice can sit over the empty ComboBox.
-            Rectangle {
-                min-width: 200px;
-                min-height: combo.min-height;
-                preferred-height: combo.preferred-height;
-
-                // The ComboBox takes focus, so it carries the name. AT-SPI drops string values,
-                // so the description says the choice too ("unknown" when the value is "").
-                combo := ComboBox {
-                    width: parent.width;
-                    height: parent.height;
-                    accessible-id: root.aid;
-                    accessible-label: control.label;
-                    accessible-description: self.current-index < 0 ? "unknown" : self.current-value;
-                    accessible-action-set-value(v) => {
-                        if root.enabled {
-                            Backend.set-text(device, control.id, -1, v);
-                        }
-                    }
-                    enabled: root.enabled;
-                    model: control.options;
-                    current-index: control.index;
-                    selected => {
-                        Backend.set-choice(device, control.id, self.current-index);
+            // The drop-down takes focus, so it carries the name. AT-SPI drops string values,
+            // so the description says the choice too ("unknown" when the value is "").
+            combo := FitComboBox {
+                floor: 200px;
+                aid: root.aid;
+                label: control.label;
+                description: self.current-index < 0 ? "unknown" : self.current-value;
+                set-value(v) => {
+                    if root.enabled {
+                        Backend.set-text(device, control.id, -1, v);
                     }
                 }
-
-                if combo.current-index < 0: Text {
-                    x: 12px;
-                    text: "—";
-                    color: Theme.muted;
+                enabled: root.enabled;
+                model: control.options;
+                current-index: control.index;
+                selected => {
+                    Backend.set-choice(device, control.id, self.current-index);
                 }
             }
         }

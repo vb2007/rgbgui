@@ -1,7 +1,8 @@
-import { Button, ComboBox, SpinBox } from "std-widgets.slint";
+import { Button, SpinBox } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
 import { Backend, MacroStep } from "../model.slint";
 import { SearchList } from "search-list.slint";
+import { FitComboBox } from "fit-combobox.slint";
 
 // One step: its kind, its fields, and move/delete. Each field follows the step again after
 // an edit (a SpinBox's own binding is replaced when the user types into it).
@@ -31,13 +32,12 @@ component StepRow inherits HorizontalLayout {
     }
 
     // changing the kind starts a fresh step of that kind in the same place
-    ComboBox {
-        width: 125px;
+    FitComboBox {
         enabled: root.enabled;
         // AT-SPI drops a ComboBox's value on Linux (Slint 1.19), so the choice goes in the description
-        accessible-label: root.label + " " + root.name + " kind";
-        accessible-id: root.aid + "/kind";
-        accessible-description: self.current-value;
+        label: root.label + " " + root.name + " kind";
+        aid: root.aid + "/kind";
+        description: self.current-value;
         // only the kinds the device stores
         model: Backend.kind-names(root.kinds);
         current-index: Backend.position(root.kinds, root.step.kind);
@@ -128,12 +128,11 @@ component StepRow inherits HorizontalLayout {
             root.set({ kind: 2, button: v, down: root.step.down });
         }
     }
-    if step.kind <= 2: ComboBox {
-        width: 95px;
+    if step.kind <= 2: FitComboBox {
         enabled: root.enabled;
-        accessible-label: root.label + " " + root.name + " press or release";
-        accessible-id: root.aid + "/press";
-        accessible-description: self.current-value;
+        label: root.label + " " + root.name + " press or release";
+        aid: root.aid + "/press";
+        description: self.current-value;
         model: ["Press", "Release"];
         current-index: root.step.down ? 0 : 1;
         selected => {
@@ -288,12 +287,12 @@ export component MacroEditor inherits VerticalLayout {
             color: Theme.muted;
         }
 
-        ComboBox {
-            min-width: 280px;
-            accessible-id: root.aid;
+        FitComboBox {
+            floor: 280px;
+            aid: root.aid;
             // AT-SPI drops a ComboBox's value on Linux (Slint 1.19), so the choice goes in the description
-            accessible-label: root.label + " slot";
-            accessible-description: self.current-index < 0 ? "none picked" : self.current-value;
+            label: root.label + " slot";
+            description: self.current-index < 0 ? "none picked" : self.current-value;
             model: root.slots;
             // opening a slot, here or on another device, would drop staged edits
             enabled: !Backend.macro-edit.dirty;
@@ -362,12 +361,11 @@ export component MacroEditor inherits VerticalLayout {
             spacing: Theme.gap;
             alignment: start;
 
-            add := ComboBox {
-                width: 150px;
+            add := FitComboBox {
                 enabled: root.can-edit;
-                accessible-label: "Kind of step to add to " + Backend.macro-edit.name;
-                accessible-id: root.aid + "/add-kind";
-                accessible-description: self.current-value;
+                label: "Kind of step to add to " + Backend.macro-edit.name;
+                aid: root.aid + "/add-kind";
+                description: self.current-value;
                 model: Backend.kind-names(root.kinds);
                 current-index: 0;
             }
