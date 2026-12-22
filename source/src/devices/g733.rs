@@ -422,6 +422,9 @@ impl<T: Read + Write> G733<T> {
             // event the watcher sees before the next full read counts as a power cycle.
             // shortcut: without a watcher (its handle didn't open) a power cycle seen only as
             // a timeout is restored at the next off read; fine while the handle opens.
+            // shortcut: a lone timeout, then a clean full read, clears `lost` but leaves the
+            // lights unknown until a lighting write, so a quick power cycle after it is
+            // neither a power-on nor a divergence, and isn't restored; #213.
             self.on &= !matches!(result, Err(hidpp::Error::Io(_)));
         }
         result.map_err(to_io)
@@ -1610,7 +1613,7 @@ mod driver_tests {
     fn an_effect_that_wont_stick_is_restored_once_and_retried_once_through_the_worker() {
         use crate::worker::{self, Command, Update};
         let _config = CONFIG.lock().unwrap_or_else(|e| e.into_inner());
-        let (d, sim, reports) = watched(baseline());
+        let (d, sim) = g733(baseline());
         let id = d.id();
         let (tx, rx) = std::sync::mpsc::channel();
         let (utx, urx) = std::sync::mpsc::channel();
@@ -1661,8 +1664,7 @@ mod driver_tests {
             2,
             "retried with no command"
         );
-        // a battery update after it is no power-on, and nothing comes after the retry
-        reports.send(event(&[0x0E, 0xF3, 0x03])).unwrap();
+        // nothing comes after the retry, however long it waits
         std::thread::sleep(std::time::Duration::from_millis(3500));
         for _ in 0..4 {
             send(Command::Refresh);
@@ -1813,6 +1815,24 @@ mod driver_tests {
             "only the event woke it, and a closed handle ends it"
         );
         assert!(d.watcher().is_none(), "one watcher");
+    }
+
+    #[test]
+    fn an_app_started_with_the_headset_off_still_wakes_on_its_power_on() {
+        let (mut d, sim, reports) = watched(Sim {
+            off: true,
+            ..baseline()
+        });
+        let mut watch = d.watcher().expect("a watcher, though the headset is off");
+        // the off read still finds the 1F20 index
+        d.controls().unwrap();
+        assert_eq!(d.take_reconnected(), None);
+        sim.lock().unwrap().off = false;
+        reports.send(event(&[0x0F, 0x59, 0x01])).unwrap();
+        drop(reports);
+        assert!(watch().is_ok(), "the power-on event woke it");
+        d.controls().unwrap();
+        assert_eq!(d.take_reconnected(), Some(Reconnect::PoweredOn));
     }
 
     #[test]
