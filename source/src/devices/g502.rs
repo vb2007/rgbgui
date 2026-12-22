@@ -5342,6 +5342,82 @@ mod tests {
         (sealed_macro(&ops), p.sealed())
     }
 
+    /// The second macro sitting's sectors (#24): in sector 7, "a", 2 s, "b", the consumer
+    /// part (`volume`: up, 2 s, down; `mute`: mute, 2 s, mute again; `none`), scroll down 3,
+    /// move 400 px right; and profile 1 with G9 bound to it. Encoded by the editor's own
+    /// `steps_to_ops`, so the sitting checks what the app writes.
+    fn mixed_test_sectors(
+        p1: &[u8; SECTOR_SIZE],
+        consumer: &str,
+    ) -> ([u8; SECTOR_SIZE], [u8; SECTOR_SIZE]) {
+        let press = |usage: u32| {
+            [
+                Step::Key { usage, down: true },
+                Step::Key { usage, down: false },
+            ]
+        };
+        let mut steps = press(0x0007_0004).to_vec();
+        steps.push(Step::Delay(2000));
+        steps.extend(press(0x0007_0005));
+        let pair = match consumer {
+            "volume" => Some((0x000C_00E9, 0x000C_00EA)),
+            "mute" => Some((0x000C_00E2, 0x000C_00E2)),
+            _ => None,
+        };
+        if let Some((first, second)) = pair {
+            steps.extend(press(first));
+            steps.push(Step::Delay(2000));
+            steps.extend(press(second));
+        }
+        steps.push(Step::Scroll { dx: 0, dy: -3 });
+        steps.push(Step::Move { dx: 400, dy: 0 });
+        let mut p = Profile(*p1);
+        p.set_binding(
+            8,
+            Binding::Macro {
+                sector: 7,
+                address: 0,
+            },
+        );
+        (sealed_macro(&steps_to_ops(&steps).unwrap()), p.sealed())
+    }
+
+    #[test]
+    fn the_mixed_macro_test_writes_exactly_the_checked_bytes() {
+        let original: [u8; SECTOR_SIZE] = P1.try_into().unwrap();
+        let head = [
+            0x43, 0x00, 0x04, 0x44, 0x00, 0x04, 0x40, 0x07, 0xD0, 0x43, 0x00, 0x05, 0x44, 0x00,
+            0x05,
+        ];
+        let tail = [0x20, 0xFD, 0x61, 0x01, 0x90, 0x00, 0x00, 0xFF];
+        let volume = [
+            0x45, 0x00, 0xE9, 0x46, 0x00, 0xE9, 0x40, 0x07, 0xD0, 0x45, 0x00, 0xEA, 0x46, 0x00,
+            0xEA,
+        ];
+        let mute = [
+            0x45, 0x00, 0xE2, 0x46, 0x00, 0xE2, 0x40, 0x07, 0xD0, 0x45, 0x00, 0xE2, 0x46, 0x00,
+            0xE2,
+        ];
+        for (consumer, middle, crc) in [
+            ("volume", &volume[..], [0x12, 0xAF]),
+            ("mute", &mute[..], [0x0D, 0x98]),
+            ("none", &[][..], [0x5A, 0xD9]),
+        ] {
+            let (s7, bound) = mixed_test_sectors(&original, consumer);
+            let ops = [&head[..], middle, &tail[..]].concat();
+            assert_eq!(s7[..ops.len()], ops[..], "{consumer}");
+            assert!(s7[ops.len()..253].iter().all(|&b| b == 0xFF), "{consumer}");
+            assert_eq!(s7[253..255], crc, "{consumer}");
+            assert!(crc_ok(&s7));
+            let changed: Vec<usize> = (0..SECTOR_SIZE)
+                .filter(|&i| bound[i] != original[i])
+                .collect();
+            assert_eq!(changed, [64, 65, 66, 253, 254]);
+            assert_eq!(bound[64..68], [0x00, 0x07, 0x00, 0x00]);
+            assert_eq!(bound[253..255], [0x45, 0xA0]);
+        }
+    }
+
     /// The editor's path writes the same bytes the live test ran (#202): Macro 1 = key a down
     /// and up in sector 6 (CRC D9 1D), and G9 bound to it, saved (CRC 3B 25).
     #[test]
@@ -6024,17 +6100,37 @@ mod tests {
         }
     }
 
-    /// A macro on the mouse, in two runs (#24), gating `MACROS_VERIFIED`.
-    /// `RGBGUI_G502_MACRO_STEP=save`: macro sector 6 (erased) gets a macro typing "a", then
-    /// the battery-check button (G9) on profile 1 is bound to it, macro first so the binding
-    /// never points at an empty sector. The user clicks into a text field and presses G9
-    /// once: it types "a". With `RGBGUI_G502_MACRO_DELAY=1` the macro waits 50 ms between key
-    /// down and up (the fallback). `restore`: profile 1 back to the research dump first, then
-    /// sector 6 overwritten with a sealed empty macro (End, then FF, CRC B9 2A), each read back
-    /// byte for byte, from either save or half of one; anything else is refused. Not a raw
-    /// all-FF erase: in the first sitting that one landed but reported a failure, most likely
-    /// memoryWriteEnd refusing a sector without a CRC (#202). Both use the guarded write
-    /// primitives directly, as they did when this test gated macro editing.
+    /// The live macro tests' variants (#24): name, macro sector, its image, profile 1 with G9
+    /// bound to it. "a" ran in #202's sitting; "a-delay" was its fallback; "mixed-*" is the
+    /// second sitting, every other step kind plain to see, with the consumer part picked by
+    /// what the user can notice.
+    fn macro_test_variants(
+        p1: &[u8; SECTOR_SIZE],
+    ) -> Vec<(&'static str, u16, [u8; SECTOR_SIZE], [u8; SECTOR_SIZE])> {
+        let (a, a_bound) = macro_test_sectors(p1, false);
+        let (ad, ad_bound) = macro_test_sectors(p1, true);
+        let mut v = vec![("a", 6, a, a_bound), ("a-delay", 6, ad, ad_bound)];
+        for consumer in ["volume", "mute", "none"] {
+            let (m, bound) = mixed_test_sectors(p1, consumer);
+            let name = match consumer {
+                "volume" => "mixed-volume",
+                "mute" => "mixed-mute",
+                _ => "mixed-none",
+            };
+            v.push((name, 7, m, bound));
+        }
+        v
+    }
+
+    /// A macro on the mouse, in two runs (#24). `RGBGUI_G502_MACRO_VARIANT` picks one of
+    /// `macro_test_variants` (default "a"). `RGBGUI_G502_MACRO_STEP=save`: the variant's macro
+    /// sector (erased, or an empty macro) gets its macro, then the battery-check button (G9)
+    /// on profile 1 is bound to it, macro first so the binding never points at an empty
+    /// sector. `restore`: profile 1 back to the research dump first, then sectors 6 and 7 back
+    /// to a sealed empty macro (End, then FF, CRC B9 2A) where they hold a test macro, each
+    /// read back byte for byte; anything else is refused. Not a raw all-FF erase: in #202's
+    /// sitting that one landed but reported a failure (memoryWriteEnd refuses a sector
+    /// without a CRC). Both use the guarded write primitives directly.
     #[test]
     #[ignore = "writes G502 flash; needs RGBGUI_LIVE_WRITE=<this test>"]
     fn live_macro() {
@@ -6046,26 +6142,29 @@ mod tests {
             ["save", "restore"].contains(&step.as_str()),
             "set RGBGUI_G502_MACRO_STEP=save or restore"
         );
+        let original: [u8; SECTOR_SIZE] = P1.try_into().unwrap();
+        let variants = macro_test_variants(&original);
+        let name = std::env::var("RGBGUI_G502_MACRO_VARIANT").unwrap_or_else(|_| "a".into());
+        let picked = variants.iter().find(|v| v.0 == name).copied();
+        assert!(picked.is_some() || step == "restore", "no variant {name}");
         let Some(mut s) = live_session("devices::g502::tests::live_macro") else {
             return;
         };
         assert_eq!(s.active, 1, "profile 1 active");
         assert!(s.read_only.is_none(), "{:?}", s.read_only);
-        let original: [u8; SECTOR_SIZE] = P1.try_into().unwrap();
         let erased = [0xFF; SECTOR_SIZE];
         let empty = sealed_macro(&[]);
         let p1 = s.read_sector(1).unwrap();
-        let s6 = s.read_sector(6).unwrap();
         if step == "save" {
-            let delay = std::env::var_os("RGBGUI_G502_MACRO_DELAY").is_some_and(|v| v == "1");
-            let (macro_sector, bound) = macro_test_sectors(&original, delay);
+            let (_, sector, macro_sector, bound) = picked.unwrap();
+            let now = s.read_sector(sector).unwrap();
             assert_eq!(p1, original, "profile 1 unchanged since the research dump");
             assert!(
-                s6 == erased || s6 == empty,
-                "macro sector 6 erased or empty"
+                now == erased || now == empty,
+                "macro sector {sector} erased or empty"
             );
-            s.write_macro_sector(6, &macro_sector, &s6).unwrap(); // backs up every sector
-            assert_eq!(s.read_sector(6).unwrap(), macro_sector);
+            s.write_macro_sector(sector, &macro_sector, &now).unwrap(); // backs up every sector
+            assert_eq!(s.read_sector(sector).unwrap(), macro_sector);
             s.check_writable().unwrap();
             assert_eq!(
                 s.read_sector(1).unwrap(),
@@ -6075,17 +6174,13 @@ mod tests {
             s.write_or_restore(1, &bound, &original, "binding G9 to the macro")
                 .unwrap();
             assert_eq!(s.read_sector(1).unwrap(), bound);
-            println!(">>> Saved. Click into a text field, press G9 once and let go: it types 'a'.");
+            println!(">>> Saved {name} in sector {sector}. Press G9 once and let go.");
         } else {
-            let tests = [
-                macro_test_sectors(&original, false),
-                macro_test_sectors(&original, true),
-            ];
             if p1 == original {
                 println!(">>> Profile 1 is already the original.");
             } else {
                 assert!(
-                    tests.iter().any(|(_, bound)| *bound == p1),
+                    variants.iter().any(|v| v.3 == p1),
                     "profile 1 isn't the test's; not restoring"
                 );
                 s.backup().unwrap();
@@ -6096,23 +6191,27 @@ mod tests {
                 assert_eq!(s.read_sector(1).unwrap(), original);
                 println!(">>> Profile 1 restored: G9 is the battery check again.");
             }
-            if s6 == erased || s6 == empty {
-                println!(">>> Sector 6 holds no macro; nothing to write.");
-                return;
-            }
-            assert!(
-                tests.iter().any(|(m, _)| *m == s6),
-                "sector 6 isn't the test's macro; not overwriting"
-            );
-            // The guarded macro-sector writer: backup, checks, and the old bytes back on failure.
-            if let Err(e) = s.write_macro_sector(6, &empty, &s6) {
-                panic!(
-                    "emptying sector 6 failed ({e}); nothing references its macro now: \
-                     report and stop"
+            for sector in [6, 7] {
+                let now = s.read_sector(sector).unwrap();
+                if now == erased || now == empty {
+                    println!(">>> Sector {sector} holds no macro; nothing to write.");
+                    continue;
+                }
+                assert!(
+                    variants.iter().any(|v| v.1 == sector && v.2 == now),
+                    "sector {sector} isn't a test macro; not overwriting"
                 );
+                // The guarded macro-sector writer: backup, checks, and the old bytes back on
+                // failure.
+                if let Err(e) = s.write_macro_sector(sector, &empty, &now) {
+                    panic!(
+                        "emptying sector {sector} failed ({e}); nothing references its macro \
+                         now: report and stop"
+                    );
+                }
+                assert_eq!(s.read_sector(sector).unwrap(), empty);
+                println!(">>> Sector {sector} holds an empty macro now (sealed).");
             }
-            assert_eq!(s.read_sector(6).unwrap(), empty);
-            println!(">>> Sector 6 holds an empty macro now (sealed).");
         }
     }
 }
