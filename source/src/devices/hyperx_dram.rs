@@ -900,12 +900,14 @@ fn scene_plan(scene: &Scene, blocks: &[u8], current: Option<usize>) -> ScenePlan
         Scene::Static(c) => {
             ScenePlan::exact(vec![bright, set("color", Value::Color(c)), mode(STATIC)])
         }
-        // the fast rainbow the user picked (#44), also when the DIMMs already show a slower one
-        Scene::Rainbow => ScenePlan::exact(vec![
+        // The fast rainbow the user picked (#44). Switching into Rainbow gives it by default; over
+        // a slower Rainbow the timer is set first (elsewhere it would resend Comet or Bounce).
+        Scene::Rainbow if current == Some(RAINBOW) => ScenePlan::exact(vec![
             bright,
             set("timer", Value::Number(Effect::RAINBOW_TIMER.1 as f32)),
             mode(RAINBOW),
         ]),
+        Scene::Rainbow => ScenePlan::exact(vec![bright, mode(RAINBOW)]),
         Scene::TwoColour(a, b) => {
             let mut changes = vec![bright];
             for &block in blocks {
@@ -1843,6 +1845,29 @@ mod tests {
         // and shows once a mode uses it
         d.set("mode", &Value::Index(STATIC)).unwrap();
         assert!(bus.log.lock().unwrap().contains(&(0xEC, 0xFF)));
+    }
+
+    #[test]
+    fn the_rainbow_scene_from_a_comet_switches_once_to_the_fast_rainbow() {
+        let bus = FakeBus::default();
+        let mut d = dram_on(&bus);
+        d.set("brightness", &Value::Number(100.0)).unwrap();
+        d.set("mode", &Value::Index(COMET)).unwrap();
+        let plan = d.scene(&Scene::Rainbow);
+        assert!(!plan.changes.iter().any(|(id, _)| id == "timer"));
+        bus.log.lock().unwrap().clear();
+        for (id, v) in &plan.changes {
+            d.set(id, v).unwrap();
+        }
+        // the brightness resends the Comet as it was, then the fast rainbow; no fast comet
+        let fast = encode(Effect::Rainbow {
+            brightness: 100,
+            timer: Effect::RAINBOW_TIMER.1,
+        });
+        let log = bus.log.lock().unwrap().clone();
+        assert!(log.ends_with(&[fast.clone(), fast].concat()));
+        // a timer step would resend the Comet at 0x0064 too: two more D2←64
+        assert_eq!(log.iter().filter(|&&w| w == (0xD2, 0x64)).count(), 2);
     }
 
     #[test]
