@@ -495,8 +495,9 @@ const PLANS: [Plan; 6] = [
 
 fn question(plan: &Plan, look: Look) -> String {
     match (plan.prefix, look) {
-        ("steam_controller:", Look::Solid(..)) => format!("Is {} lit brightly?", plan.what),
-        ("steam_controller:", Look::Off) => format!("Is {} dark or at its dimmest?", plan.what),
+        // on/off only: 100 looks on and 0 looks off; levels in between aren't asked about
+        ("steam_controller:", Look::Solid(..)) => "Is the Steam Controller's light on?".into(),
+        ("steam_controller:", Look::Off) => "Is the Steam Controller's light off?".into(),
         // these sticks show full white (FF FF FF) as yellow-green, so white only asks "lit?"
         ("hyperx_dram:", Look::Solid("white", _)) => {
             "Are both RAM sticks lit? (any colour: white shows yellow-green on these sticks)".into()
@@ -853,6 +854,12 @@ mod tests {
         let q = question(ram, LOOKS[3]);
         assert!(q.contains("lit?") && !q.contains("solid"), "{q}");
         assert!(question(ram, LOOKS[0]).contains("solid red"));
+        let steam = PLANS
+            .iter()
+            .find(|p| p.prefix == "steam_controller:")
+            .unwrap();
+        assert!(question(steam, LOOKS[0]).ends_with("light on?"));
+        assert!(question(steam, Look::Off).ends_with("light off?"));
     }
 
     #[test]
