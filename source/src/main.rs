@@ -58,13 +58,20 @@ fn main() -> Result<(), Box<dyn Error>> {
         })?;
     }
     let connection = glue::connect(&ui);
-    let run = ui.run();
+    // A visible tray icon keeps the event loop running: `tray` decides what closing the
+    // window does (quit, unless the user opted into close-to-tray), so the loop runs here
+    // instead of through `ui.run()`.
+    let _tray = glue::tray(&ui, &connection);
+    let run = ui
+        .show()
+        .and_then(|()| slint::run_event_loop())
+        .and_then(|()| ui.hide());
     // shortcut: a launch in the few ms around the loop's exit can go two ways. If its show
     // never runs, it waits out the 2 s ack timeout and then the lock: only slower. If its
     // show runs after the window closed but before the loop exits, it acks, then run() hides
     // the window and this instance exits: the launch believes it worked and no app is left.
     // Both are rare; launching again recovers. A hook inside the loop (on_close_requested)
-    // would fix it but clash with #104's close-to-tray.
+    // would fix it, but #104's close-to-tray owns that hook.
     if let Some(guard) = &guard {
         guard.closing();
     }

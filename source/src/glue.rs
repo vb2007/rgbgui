@@ -2,8 +2,8 @@
 //! structs and turns UI callbacks into worker commands.
 
 use crate::keymap;
-use crate::{AppWindow, Backend, Binding, Control, ControlKind, Device, DeviceState, Key};
-use rgbgui::model::{self, Kind, Rgb, Value};
+use crate::{AppWindow, Backend, Binding, Control, ControlKind, Device, DeviceState, Key, Tray};
+use rgbgui::model::{self, Kind, Rgb, Scene, Value};
 use rgbgui::worker::{self, Command, Status, Update};
 use slint::{Color, ComponentHandle, Model, ModelRc, SharedString, Timer, TimerMode, VecModel};
 use std::collections::HashMap;
@@ -37,6 +37,16 @@ impl Drop for Connection {
 }
 
 impl Connection {
+    /// Sends a command to the worker; does nothing once `finish` has closed the channel.
+    /// Sends a command through the Link, numbered like every other command, so its replies
+    /// settle what was sent before it; does nothing once `finish` has closed the channel.
+    pub fn sender(&self) -> impl Fn(Command) + 'static {
+        let link = self.link.clone();
+        move |c| {
+            link.lock().unwrap().send(c);
+        }
+    }
+
     /// Closes the command channel and lets the worker drain it. After `limit`, the worker
     /// drops what is still queued but finishes the command in flight, so no device is left
     /// with half a write; then this returns.
@@ -58,6 +68,67 @@ impl Connection {
         }
         let _ = worker.handle.join();
     }
+}
+
+/// The tray menu's quick scenes (#81), until saved scenes exist.
+// shortcut: a fixed list; show the user's saved scenes once the scene page (#76's UI) stores them.
+pub const QUICK_SCENES: [(&str, Scene); 3] = [
+    ("Rainbow", Scene::Rainbow),
+    ("All white", Scene::Static([255, 255, 255])),
+    ("All off", Scene::Off),
+];
+
+/// What closing the window does: quit, unless the user turned on "Keep running when the
+/// window closes" in the tray menu (opt-in, off on every start).
+fn quit_on_close(close_to_tray: bool) -> bool {
+    !close_to_tray
+}
+
+/// Creates the tray icon and wires it to the window and the worker. `None` when it can't be
+/// created; with no tray host running, Slint skips the icon quietly and the app runs as usual.
+pub fn tray(ui: &AppWindow, connection: &Connection) -> Option<Tray> {
+    let tray = Tray::new().ok()?;
+    let names: Vec<SharedString> = QUICK_SCENES.iter().map(|(n, _)| (*n).into()).collect();
+    tray.set_scenes(ModelRc::new(VecModel::from(names)));
+    let send = connection.sender();
+    tray.on_scene(move |i| {
+        if let Some((_, scene)) = usize::try_from(i).ok().and_then(|i| QUICK_SCENES.get(i)) {
+            send(Command::Scene(*scene));
+        }
+    });
+    let window = ui.as_weak();
+    tray.on_show_window(move || {
+        if let Some(w) = window.upgrade() {
+            let _ = w.show();
+        }
+    });
+    tray.on_quit(|| {
+        let _ = slint::quit_event_loop();
+    });
+    let weak = tray.as_weak();
+    on_close(
+        ui,
+        move || weak.upgrade().is_some_and(|t| t.get_close_to_tray()),
+        || {
+            let _ = slint::quit_event_loop();
+        },
+    );
+    tray.show().ok()?;
+    Some(tray)
+}
+
+/// Closing the window hides it and calls `quit`, unless `close_to_tray` says the user opted in.
+pub fn on_close(
+    ui: &AppWindow,
+    close_to_tray: impl Fn() -> bool + 'static,
+    quit: impl Fn() + 'static,
+) {
+    ui.window().on_close_requested(move || {
+        if quit_on_close(close_to_tray()) {
+            quit();
+        }
+        slint::CloseRequestResponse::HideWindow
+    });
 }
 
 pub fn connect(ui: &AppWindow) -> Connection {
@@ -775,6 +846,23 @@ fn extent(keys: &[model::Key]) -> (f32, f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn closing_the_window_quits_unless_the_user_opted_in() {
+        assert!(quit_on_close(false));
+        assert!(!quit_on_close(true));
+    }
+
+    #[test]
+    fn quick_scenes_are_named_and_never_two_colour() {
+        let names: Vec<&str> = QUICK_SCENES.iter().map(|q| q.0).collect();
+        assert_eq!(names, ["Rainbow", "All white", "All off"]);
+        assert!(
+            QUICK_SCENES
+                .iter()
+                .all(|q| !matches!(q.1, Scene::TwoColour(..)))
+        );
+    }
 
     #[test]
     fn colours_round_trip() {
