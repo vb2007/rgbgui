@@ -386,6 +386,8 @@ fn motherboard() -> Vec<Control> {
         )
         .group("Zones"),
         Control::new("save", "Save to device", Kind::Action),
+        // last, so the e2e focus walks above it keep their Tab order
+        Control::new("aux", "Aux LED", Kind::Toggle(None)),
     ]
 }
 

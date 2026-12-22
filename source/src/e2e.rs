@@ -144,6 +144,15 @@ async fn scenario() {
     .await;
     // Per-key values: a number snapped to the step by the device model, and a per-key mode
     // by option text.
+    // The per-key slider sends a bare number, since AT-SPI drops non-numeric values; the unit
+    // is its description.
+    let slider = by_label(&ui, "Actuation point for selected keys");
+    let shown = slider.accessible_value().unwrap_or_default();
+    assert!(
+        shown.parse::<f32>().is_ok(),
+        "per-key slider value {shown:?}"
+    );
+    assert_eq!(slider.accessible_description().unwrap_or_default(), "mm");
     set(&ui, "mock:keyboard/actuation/0", "1.24");
     until("actuation 1.2 mm", || {
         let key = control(&ui, "mock:keyboard", "actuation")
@@ -330,6 +339,20 @@ async fn scenario() {
         assert_eq!(e.accessible_role(), Some(role), "{id}");
         assert_eq!(e.accessible_label().unwrap_or_default(), label, "{id}");
     }
+    // Activating an unknown switch always turns it on, never toggles: twice while the write
+    // waits behind a slow save still ends on (two writes coalesce to the last).
+    assert!(reads_unknown(&ui, "mock:motherboard/aux"));
+    press(&ui, "mock:motherboard/save");
+    press(&ui, "mock:motherboard/aux");
+    press(&ui, "mock:motherboard/aux");
+    until("aux known", || {
+        value(&ui, "mock:motherboard/aux") != "unknown"
+    })
+    .await;
+    assert!(
+        control(&ui, "mock:motherboard", "aux").on,
+        "the second activate turned it off"
+    );
     set(&ui, "mock:motherboard/chipset", "#123456");
     until("chipset known", || {
         value(&ui, "mock:motherboard/chipset") == "#123456"
@@ -559,15 +582,17 @@ fn set_by_label(ui: &AppWindow, label: &str, value: &str) {
     by_label(ui, label).set_accessible_value(value);
 }
 
-/// A choice can't put "unknown" in its value (std ComboBox ties it to the shown text), so it
-/// says so in the description; every other control says it in the value.
+/// "unknown" in the form each widget uses. A choice can't put it in its value (std ComboBox
+/// ties that to the shown text), so it says so in the description. Switches and sliders say
+/// it in both, because AT-SPI drops string values; everything else says it in the value.
 fn reads_unknown(ui: &AppWindow, id: &str) -> bool {
     let e = element(ui, id);
-    if e.type_name().as_deref() == Some("ComboBox") {
-        e.accessible_value().unwrap_or_default().is_empty()
-            && e.accessible_description().is_some_and(|d| d == "unknown")
-    } else {
-        e.accessible_value().is_some_and(|v| v == "unknown")
+    let value = e.accessible_value().unwrap_or_default();
+    let described = e.accessible_description().is_some_and(|d| d == "unknown");
+    match e.type_name().as_deref() {
+        Some("ComboBox") => value.is_empty() && described,
+        Some("Switch" | "Slider") => value == "unknown" && described,
+        _ => value == "unknown",
     }
 }
 
