@@ -224,6 +224,42 @@ async fn scenario() {
         action(6) == "Vol +" && !pending(6)
     })
     .await;
+    // A chord built in the picker: search, Add key up to the mock's limit of 3, Remove last,
+    // Apply. Only the selected key changes.
+    let pick_key = |query: &str, name: &str| {
+        set_by_label(&ui, "Search Layer 1 keys", query);
+        list_item(&ui, name).invoke_accessible_default_action();
+        by_label(&ui, "Add the picked key to the Layer 1 key combination")
+            .invoke_accessible_default_action();
+    };
+    let before: Vec<String> = (0..9).map(action).collect();
+    by_label(&ui, "Clear the key selection for Layer 1").invoke_accessible_default_action();
+    press(&ui, "mock:keyboard/layer1/7");
+    by_label(&ui, "A key combination").invoke_accessible_default_action();
+    pick_key("l shift", "L Shift");
+    pick_key("z", "Z");
+    pick_key("x", "X");
+    assert!(
+        by_label(&ui, "Add the picked key to the Layer 1 key combination").accessible_enabled()
+            == Some(false),
+        "Add key stops at the device's limit"
+    );
+    by_label(&ui, "Remove the last key from the Layer 1 key combination")
+        .invoke_accessible_default_action();
+    by_label(
+        &ui,
+        "Apply the picked action to the keys selected in Layer 1",
+    )
+    .invoke_accessible_default_action();
+    until("chord on key 7", || {
+        value(&ui, "mock:keyboard/layer1/7") == "L Shift + Z" && !pending(7)
+    })
+    .await;
+    for pos in (0..9).filter(|&p| p != 7) {
+        assert_eq!(action(pos), before[pos], "key {pos} changed");
+    }
+    by_label(&ui, "An action").invoke_accessible_default_action();
+
     // The mock refuses to remap Fn. In a batch of Fn and Menu after it, Menu's success
     // doesn't hide Fn's refusal: the banner keeps it while the batch runs.
     let keys = control(&ui, "mock:keyboard", "layer1").keys.row_count();
@@ -449,6 +485,17 @@ fn by_label(ui: &AppWindow, label: &str) -> ElementHandle {
     ElementHandle::find_by_accessible_label(ui, label)
         .next()
         .unwrap_or_else(|| panic!("no element labelled {label}"))
+}
+
+/// A search list's row; key caps show the same names, so match the role too.
+fn list_item(ui: &AppWindow, label: &str) -> ElementHandle {
+    ElementHandle::find_by_accessible_label(ui, label)
+        .find(|e| e.accessible_role() == Some(i_slint_backend_testing::AccessibleRole::ListItem))
+        .unwrap_or_else(|| panic!("no list item {label}"))
+}
+
+fn set_by_label(ui: &AppWindow, label: &str, value: &str) {
+    by_label(ui, label).set_accessible_value(value);
 }
 
 fn value(ui: &AppWindow, id: &str) -> String {
