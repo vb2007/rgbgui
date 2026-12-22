@@ -4,8 +4,9 @@ import { Backend, Device, DeviceState } from "model.slint";
 import { ControlRow } from "controls.slint";
 import { AboutPanel } from "about.slint";
 import { Button } from "std-widgets.slint";
+import { Tray } from "tray.slint";
 
-export { Backend }
+export { Backend, Tray }
 component DeviceItem inherits Rectangle {
     in property <Device> device;
     in property <bool> selected;
