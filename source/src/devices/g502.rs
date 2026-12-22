@@ -5109,6 +5109,10 @@ mod tests {
         assert_eq!(s6d[253..255], [0xA1, 0xBE]);
         assert!(crc_ok(&s6d));
         assert_eq!(bound_d, bound, "the binding is the same either way");
+        // What restore leaves in sector 6: an empty macro (End), sealed.
+        let empty = sealed_macro(&[]);
+        assert_eq!(changed(&erased, &empty), [253, 254]);
+        assert_eq!(empty[253..255], [0xB9, 0x2A]);
         // What the driver's macro scan reads back from them.
         assert_eq!(
             Binding::decode(&bound[64..68]),
@@ -5712,8 +5716,10 @@ mod tests {
     /// never points at an empty sector. The user clicks into a text field and presses G9
     /// once: it types "a". With `RGBGUI_G502_MACRO_DELAY=1` the macro waits 50 ms between key
     /// down and up (the fallback). `restore`: profile 1 back to the research dump first, then
-    /// sector 6 erased again, each byte for byte, from either save or half of one; anything
-    /// else is refused. Both go through the guarded write primitives, not Save, because
+    /// sector 6 overwritten with a sealed empty macro (End, then FF, CRC B9 2A), each read back
+    /// byte for byte, from either save or half of one; anything else is refused. Not a raw
+    /// all-FF erase: in the first sitting that one landed but reported a failure, most likely
+    /// memoryWriteEnd refusing a sector without a CRC (#202). Both go through the guarded write primitives, not Save, because
     /// `validate` refuses macro bindings until this test has passed.
     #[test]
     #[ignore = "writes G502 flash; needs RGBGUI_LIVE_WRITE=<this test>"]
@@ -5733,14 +5739,18 @@ mod tests {
         assert!(s.read_only.is_none(), "{:?}", s.read_only);
         let original: [u8; SECTOR_SIZE] = P1.try_into().unwrap();
         let erased = [0xFF; SECTOR_SIZE];
+        let empty = sealed_macro(&[]);
         let p1 = s.read_sector(1).unwrap();
         let s6 = s.read_sector(6).unwrap();
         if step == "save" {
             let delay = std::env::var_os("RGBGUI_G502_MACRO_DELAY").is_some_and(|v| v == "1");
             let (macro_sector, bound) = macro_test_sectors(&original, delay);
             assert_eq!(p1, original, "profile 1 unchanged since the research dump");
-            assert_eq!(s6, erased, "macro sector 6 erased");
-            s.write_macro_sector(6, &macro_sector, &erased).unwrap(); // backs up every sector
+            assert!(
+                s6 == erased || s6 == empty,
+                "macro sector 6 erased or empty"
+            );
+            s.write_macro_sector(6, &macro_sector, &s6).unwrap(); // backs up every sector
             assert_eq!(s.read_sector(6).unwrap(), macro_sector);
             s.check_writable().unwrap();
             assert_eq!(
@@ -5772,30 +5782,23 @@ mod tests {
                 assert_eq!(s.read_sector(1).unwrap(), original);
                 println!(">>> Profile 1 restored: G9 is the battery check again.");
             }
-            if s6 == erased {
-                println!(">>> Sector 6 is already erased; nothing to write.");
+            if s6 == erased || s6 == empty {
+                println!(">>> Sector 6 holds no macro; nothing to write.");
                 return;
             }
             assert!(
                 tests.iter().any(|(m, _)| *m == s6),
-                "sector 6 isn't the test's macro; not erasing"
+                "sector 6 isn't the test's macro; not overwriting"
             );
-            s.backup().unwrap();
-            s.check_writable().unwrap();
-            assert_eq!(s.read_sector(6).unwrap(), s6, "changed during the backup");
-            // The macro-sector writer takes sealed sectors only, and erased has no CRC.
-            if let Err(e) = s.write_raw(6, &erased) {
+            // The guarded macro-sector writer: backup, checks, and the old bytes back on failure.
+            if let Err(e) = s.write_macro_sector(6, &empty, &s6) {
                 panic!(
-                    "erasing sector 6 failed ({e}); it keeps the test macro, which nothing \
-                     references now: report and stop"
+                    "emptying sector 6 failed ({e}); nothing references its macro now: \
+                     report and stop"
                 );
             }
-            assert_eq!(
-                s.read_sector(6).unwrap(),
-                erased,
-                "sector 6 keeps the test macro, which nothing references now: report and stop"
-            );
-            println!(">>> Sector 6 erased again.");
+            assert_eq!(s.read_sector(6).unwrap(), empty);
+            println!(">>> Sector 6 holds an empty macro now (sealed).");
         }
     }
 }
