@@ -1263,13 +1263,11 @@ fn dks_controls(host: &Host) -> Vec<Control> {
 /// while the keyboard is on another layer.
 pub fn controls_for(revision: &str, state: &State, host: &Host) -> Vec<Control> {
     let mut controls = all_controls(revision, state, host);
-    if DKS_OFFERED {
-        let at = controls
-            .iter()
-            .position(|c| c.id == "hall_mt_time")
-            .map_or(controls.len(), |i| i + 1);
-        controls.splice(at..at, dks_controls(host));
-    }
+    let at = controls
+        .iter()
+        .position(|c| c.id == "hall_mt_time")
+        .map_or(controls.len(), |i| i + 1);
+    controls.splice(at..at, dks_controls(host));
     if state.hall_preset != CUSTOM_PRESET {
         // a per-key write switches the whole board to Custom, whose other keys are unknown
         for c in controls
@@ -1482,8 +1480,8 @@ fn all_controls(revision: &str, state: &State, host: &Host) -> Vec<Control> {
                         .position(|m| *m == k.mode)
                         .map_or(f32::NAN, |i| i as f32)
                 },
-                (0.0, offered_modes().len() as f32 - 1.0),
-                offered_modes(),
+                (0.0, HALL_MODES.len() as f32 - 1.0),
+                &HALL_MODES,
             ),
         )
         .group("Switches"),
@@ -1822,26 +1820,6 @@ const HALL_MODES: [&str; 6] = [
 ];
 const MODE_BYTES: [u8; 6] = [0x00, 0x80, 0x04, 0x05, MOD_TAP, DKS];
 const MOD_TAP: u8 = 0x03;
-/// DKS in the Key mode choice, with its start point, grid and action-row keymaps. Off until the
-/// grid editor (#162) was on main, since a key in DKS with an empty grid stops typing (#163).
-const DKS_OFFERED: bool = true;
-/// The keymap layers shown: all, or all but the DKS action rows (layers 2 and 3).
-fn shown_layers() -> &'static [Layer] {
-    if DKS_OFFERED {
-        &Layer::ALL
-    } else {
-        &Layer::ALL[..4]
-    }
-}
-
-/// The Key mode options offered: all of `HALL_MODES`, or all but DKS.
-fn offered_modes() -> &'static [&'static str] {
-    &HALL_MODES[..if DKS_OFFERED {
-        HALL_MODES.len()
-    } else {
-        HALL_MODES.len() - 1
-    }]
-}
 /// The modes that bind or latch the key's action: refused on Fn keys and actions.
 const ADVANCED: [u8; 4] = [0x04, 0x05, MOD_TAP, DKS];
 const DKS: u8 = 0x02;
@@ -1893,7 +1871,7 @@ pub fn hall_change(key: HallKey, control: &str, v: f32) -> Option<HallKey> {
     let in_range = |(min, max): (f32, f32)| v >= min - 1e-4 && v <= max + 1e-4;
     let mut k = key;
     match control {
-        "hall_mode" if v.fract() == 0.0 && v >= 0.0 && (v as usize) < offered_modes().len() => {
+        "hall_mode" if v.fract() == 0.0 && v >= 0.0 && (v as usize) < HALL_MODES.len() => {
             k.mode = MODE_BYTES[v as usize];
             if k.mode == DKS && k.dks_maps == [0; 4] {
                 // an empty grid types nothing; start from one that types like a normal key
@@ -2055,12 +2033,9 @@ impl Layer {
             Layer::Base1 => "Layer 1",
             Layer::Base2 => "Layer 2",
             Layer::Fn => "Fn layer",
-            Layer::Tap1 if DKS_OFFERED => "Layer 1 taps (mod-tap), DKS action 2",
-            Layer::Tap1 => "Layer 1 mod-tap taps",
-            Layer::Dks3 if DKS_OFFERED => "Layer 1 DKS action 3",
-            Layer::Dks4 if DKS_OFFERED => "Layer 1 DKS action 4",
-            Layer::Dks3 => "Layer 1's extra layer 2",
-            Layer::Dks4 => "Layer 1's extra layer 3",
+            Layer::Tap1 => "Layer 1 taps (mod-tap), DKS action 2",
+            Layer::Dks3 => "Layer 1 DKS action 3",
+            Layer::Dks4 => "Layer 1 DKS action 4",
         }
     }
 
@@ -2676,7 +2651,6 @@ pub fn keymap_controls(stored: &Stored, actions: &mut Actions) -> Vec<Control> {
     let keys = keymap_keys();
     let mut controls: Vec<Control> = Vec::new();
     let mut decoded = Vec::new();
-    let shown = shown_layers();
     for layer in [
         Layer::Base1,
         Layer::Base2,
@@ -2686,7 +2660,6 @@ pub fn keymap_controls(stored: &Stored, actions: &mut Actions) -> Vec<Control> {
         Layer::Dks4,
     ]
     .into_iter()
-    .filter(|l| shown.contains(l))
     {
         let acts: Vec<Option<Action>> = match &stored.layers[layer.index()] {
             Some(map) => keys
@@ -2750,13 +2723,8 @@ pub fn keymap_controls(stored: &Stored, actions: &mut Actions) -> Vec<Control> {
         )
         .group("Macros"),
     );
-    // the layers shown; the hidden DKS layers load with them (layers come before macros)
-    let (_, macros) = stored.loaded();
-    let layers = shown_layers()
-        .iter()
-        .filter(|l| stored.layers[l.index()].is_some())
-        .count();
-    let total = shown_layers().len();
+    let (layers, macros) = stored.loaded();
+    let total = Layer::ALL.len();
     let state = if layers == total && macros == usize::from(MACRO_SLOTS) {
         "Loaded".to_string()
     } else {
@@ -3375,10 +3343,10 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
                 if code != [0; 4] && !uses {
                     return Err(io::Error::new(
                         io::ErrorKind::Unsupported,
-                        if DKS_OFFERED {
+                        if layer == Layer::Tap1 {
                             "this action needs the key in Mod-tap or DKS mode (set with this app)"
                         } else {
-                            "this action needs the key in Mod-tap mode (set with this app)"
+                            "this action needs the key in DKS mode (set with this app)"
                         },
                     ));
                 }
@@ -4091,7 +4059,6 @@ mod tests {
         assert!(
             HALL_PER_KEY
                 .iter()
-                .filter(|id| shown_control(id))
                 .all(|id| !c.iter().find(|c| c.id == *id).expect(id).enabled)
         );
         let state = State {
@@ -4116,7 +4083,6 @@ mod tests {
         assert!(
             HALL_PER_KEY
                 .iter()
-                .filter(|id| shown_control(id))
                 .all(|id| c.iter().find(|c| c.id == *id).expect(id).enabled)
         );
         let (slot, key, r) =
@@ -4208,7 +4174,7 @@ mod tests {
         assert!(err.to_string().contains("layer 4"));
         let c = controls_for("1.13", &layer2, &Host::default());
         let enabled = |id: &str| c.iter().find(|c| c.id == id).unwrap().enabled;
-        for id in LAYER0_CONTROLS.iter().filter(|id| shown_control(id)) {
+        for id in LAYER0_CONTROLS {
             assert!(!enabled(id), "{id} greyed on layer 4");
         }
         assert!(
@@ -4223,7 +4189,6 @@ mod tests {
         assert!(
             LAYER0_CONTROLS
                 .iter()
-                .filter(|id| shown_control(id))
                 .all(|id| c.iter().find(|c| c.id == *id).expect(id).enabled)
         );
     }
@@ -4621,11 +4586,6 @@ mod tests {
             r[3] = mode;
             assert!(!payload_ok(&r), "{mode:#04x}");
         }
-    }
-
-    /// False only for the DKS controls while DKS isn't offered (#162).
-    fn shown_control(id: &str) -> bool {
-        DKS_OFFERED || !["hall_dks", "hall_dks_start"].contains(&id)
     }
 
     /// A raw keymap page read: the 0x80 sentinel, then the page twice.
