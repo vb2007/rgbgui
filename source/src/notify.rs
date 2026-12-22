@@ -5,7 +5,7 @@
 //! it charged or climbed back to [`LOW`] + [`HYSTERESIS`].
 
 use crate::model::{Control, Kind};
-use crate::worker::DeviceState;
+use crate::worker::{DeviceState, Status};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
@@ -68,6 +68,10 @@ impl BatteryWatch {
     pub fn check(&mut self, devices: &[DeviceState], now: Instant) -> Vec<Notification> {
         let mut out = Vec::new();
         for d in devices {
+            // A failed read resends the cached controls: an old reading, not a new one.
+            if d.status != Status::Ok {
+                continue;
+            }
             // No readout (device off, out of range, or wired): nothing changes.
             let Some(b) = battery(&d.controls) else {
                 continue;
@@ -145,7 +149,6 @@ fn show_dbus(n: &Notification) -> zbus::Result<()> {
 mod tests {
     use super::*;
     use crate::model::{Control, DeviceKind};
-    use crate::worker::Status;
 
     fn device(id: &str, readout: Option<&str>) -> DeviceState {
         DeviceState {
@@ -284,6 +287,25 @@ mod tests {
             (999, Some("full (4215 mV)")),
         ];
         assert_eq!(run(&series), [60]);
+    }
+
+    #[test]
+    fn failed_reads_are_not_new_readings() {
+        let start = Instant::now();
+        let mut w = BatteryWatch::default();
+        let low = device("a", Some("10%"));
+        assert!(w.check(std::slice::from_ref(&low), start).is_empty());
+        for (s, status) in [
+            (60, Status::Disconnected),
+            (90, Status::Error("timeout".into())),
+        ] {
+            let stale = DeviceState {
+                status,
+                ..low.clone()
+            };
+            let n = w.check(&[stale], start + Duration::from_secs(s));
+            assert!(n.is_empty(), "the cached 10 % fired at {s} s");
+        }
     }
 
     #[test]
