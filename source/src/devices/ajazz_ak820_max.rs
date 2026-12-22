@@ -2894,6 +2894,9 @@ struct Ak820Max<T: Transport, C: Clock> {
     backup_dir: Option<std::path::PathBuf>,
     /// The items (layers, macro slots) already saved there.
     backed_up: Vec<String>,
+    /// The next `controls()` reads the state only: the first one (detection) and the worker's
+    /// read-back after a `set`, so neither holds the worker for a keymap slice (#227).
+    skip_load: bool,
     /// This board's section in `KEY_MODES`, and its marks (`load_marks`).
     modes_key: String,
     marks: Option<[Mark; 128]>,
@@ -2915,6 +2918,7 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
             actions: Actions::default(),
             backup_dir: None,
             backed_up: Vec::new(),
+            skip_load: true,
             modes_key: KEY_MODES_ID.into(),
             marks: load_marks(KEY_MODES_ID),
         }
@@ -3266,11 +3270,15 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
             }
         }
         self.host.upload_ready = self.upload_ready();
-        let clock = self.clock.clone();
-        self.link()?;
-        let (link, _) = self.link.as_mut().expect("opened above");
-        let loaded = load_some(link, &mut self.stored, LOAD_BUDGET, || clock.now());
-        loaded.inspect_err(|_| self.drop_link())?;
+        // shortcut: keymaps and macros load only in plain refreshes (every 30 s), so a busy user
+        // waits longer for them; move this to worker idle time once there's a hook (#112)
+        if !std::mem::take(&mut self.skip_load) {
+            let clock = self.clock.clone();
+            self.link()?;
+            let (link, _) = self.link.as_mut().expect("opened above");
+            let loaded = load_some(link, &mut self.stored, LOAD_BUDGET, || clock.now());
+            loaded.inspect_err(|_| self.drop_link())?;
+        }
         self.host.layers_same = layers_same(&self.stored);
         let mut controls = controls_for(&revision, &state, &self.host);
         controls.extend(keymap_controls(&self.stored, &mut self.actions));
@@ -3279,6 +3287,7 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
     }
 
     fn set(&mut self, control: &str, value: &Value) -> io::Result<()> {
+        self.skip_load = true; // the worker reads back right after
         if self.marks.is_none() {
             // a fixed or restored file counts without a restart
             self.marks = load_marks(&self.modes_key);
@@ -5754,6 +5763,30 @@ mod tests {
             e.to_string(),
             "this action needs the key in DKS mode (set with this app)"
         );
+    }
+
+    /// #227: the first read (detection) and the worker's read-back after a set read the state
+    /// only; a plain refresh goes on loading keymaps.
+    #[test]
+    fn only_plain_refreshes_load_keymaps() {
+        let mut replies = PASS.to_vec(); // detection
+        replies.push("8701020402b4b4b4"); // the set's fresh read: unchanged, nothing sent
+        replies.extend(PASS); // its read-back
+        replies.extend(PASS); // a plain refresh, then a keymap slice
+        replies.extend(["80010d", "", ""]);
+        let mut dev = sim(&replies);
+        dev.controls().unwrap();
+        assert!(page_requests(&dev).is_empty(), "detection loaded keymaps");
+        dev.set("brightness", &Value::Number(4.0)).unwrap();
+        dev.controls().unwrap();
+        assert!(page_requests(&dev).is_empty(), "a read-back loaded keymaps");
+        let _ = dev.controls(); // runs out of replies mid-slice
+        let frames = &dev
+            .link
+            .as_ref()
+            .map_or(vec![], |l| l.0.transport.frames.clone());
+        let asked = frames.iter().any(|f| f[0] == op::GET_KEYMATRIX) || dev.link.is_none();
+        assert!(asked, "a plain refresh loaded nothing");
     }
 
     #[test]
