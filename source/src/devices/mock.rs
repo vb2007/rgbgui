@@ -201,6 +201,16 @@ fn keyboard() -> Vec<Control> {
         Control::new("firmware", "Firmware", Kind::Readout("1.0.4".into())).group("Info"),
         Control::new("layer1", "Layer 1", keymap()).group("Keymap"),
         Control::new("macros", "Macros", macros()).group("Keymap"),
+        Control::new(
+            "screen",
+            "Screen picture",
+            Kind::Picture {
+                width: 128,
+                height: 128,
+                slots: (1..=5).map(|n| format!("Picture {n}")).collect(),
+            },
+        )
+        .group("Screen"),
     ]
 }
 
@@ -417,6 +427,11 @@ mod tests {
             },
             keymap(),
             macros(),
+            Kind::Picture {
+                width: 0,
+                height: 0,
+                slots: vec![],
+            },
         ] {
             assert!(kinds.contains(&std::mem::discriminant(&k)), "{k:?} missing");
         }
