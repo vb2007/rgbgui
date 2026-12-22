@@ -1717,9 +1717,9 @@ mod tests {
     /// power-off time, sleep inactivity timeout, haptics enabled, haptic master gain, haptic
     /// intensity.
     const SURVEY_SETTINGS: [u8; 7] = [0x00, 0x01, 0x19, 0x32, 0x46, 0x4c, 0x4f];
-    /// Settings the harness may write, each byte-checked first: sleep inactivity timeout and
-    /// haptic intensity.
-    const EXPERIMENT_SETTINGS: [u8; 2] = [0x32, 0x4f];
+    /// Settings the harness may write, each byte-checked first: sleep inactivity timeout,
+    /// haptic intensity and haptics enabled.
+    const EXPERIMENT_SETTINGS: [u8; 3] = [0x32, 0x4f, 0x46];
 
     /// LED session through the real driver (#12), fed one command per line from the FIFO in
     /// `STEAM_LED_FIFO`, so the hold can last across commands:
@@ -1753,7 +1753,14 @@ mod tests {
                     &encode_query(ID_GET_SETTINGS_VALUES, setting),
                 );
             }
-            for (setting, value) in [(0x32, 1800), (0x32, 900), (0x4f, 1), (0x4f, 2)] {
+            for (setting, value) in [
+                (0x32, 1800),
+                (0x32, 900),
+                (0x4f, 1),
+                (0x4f, 2),
+                (0x46, 0),
+                (0x46, 1),
+            ] {
                 show(
                     &format!("write {setting:02x} {value}"),
                     &feature_frame(ID_SET_SETTINGS_VALUES, setting, value),
