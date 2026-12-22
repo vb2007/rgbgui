@@ -91,7 +91,7 @@ pub const MAX_MODE: u8 = 19;
 /// `None` for a field the board does not take, so a restore never sends something else.
 pub fn encode_ledparam(p: &LedParam) -> Option<Report> {
     // speed up to 5 covers every scale reported for this family, so the board's own value
-    // passes through; the speed control itself only sends 1..=4
+    // passes through; the speed control sends wire 0..=4
     if p.mode > MAX_MODE || p.speed > 5 || p.brightness > 4 {
         return None;
     }
@@ -225,7 +225,7 @@ pub fn encode_hall_key(layer: u8, slot: u8, k: &HallKey) -> Option<Report> {
     r[10] = k.rt_release;
     r[16] = k.mod_tap;
     r[25] = k.dead_zone;
-    Some(r)
+    payload_ok(&r).then_some(r)
 }
 
 /// `11 00 value`: debounce ("key sensitivity" in the vendor app), 1 fast ..= 10 slow.
@@ -657,9 +657,24 @@ fn payload_ok(r: &Report) -> bool {
         op::SET_LEDPARAM => r[1] <= 31,
         op::SET_KBOPTION => r[2] & OPT_KEYBOARD_LOCK == 0,
         // keyboardDisable and gamepadEnable may stop typing
-        op::SET_HALL_PRESET => r[1] <= 3 && r[2] == 0 && r[3] == 0,
-        // a bottom dead zone of 0 may read every key as bottomed out
-        op::SET_HALL_KEY => r[25] != 0,
+        op::SET_HALL_PRESET => r[1] <= 3 && r[2..7] == [0; 5],
+        // one key's normal record on layer 0 (layer 4 waits for a live check; byte 5 = 0, never
+        // apply-to-all), mode bit 7 only, travel and RT in the vendor ranges, a dead zone of 1..
+        // (0 may read every key as bottomed out), nothing in the DKS and toggle fields
+        op::SET_HALL_KEY => {
+            r[1..3] == [0, 1]
+                && r[3] & 0x7F == 0
+                && r[4] <= 39
+                && r[5] == 0
+                && KEYS.iter().any(|k| k.led_index == r[6])
+                && r[8] <= 39
+                && (2..=25).contains(&r[9])
+                && (2..=25).contains(&r[10])
+                && r[11..16] == [0; 5]
+                && r[17..25] == [0; 8]
+                && (1..=39).contains(&r[25])
+                && r[26..].iter().all(|b| *b == 0)
+        }
         // shortcut: Esc and Fn keep their actions until the remap editor (#58) has a recovery
         // path; losing Fn loses the Fn layer
         // only the user layers (0 and 4); 1..3 and 5..7 hold DKS, mod-tap and toggle bindings
@@ -933,6 +948,24 @@ fn per_key_value(
 /// while the keyboard is on another layer.
 pub fn controls_for(revision: &str, state: &State, host: &Host) -> Vec<Control> {
     let mut controls = all_controls(revision, state, host);
+    if state.hall_preset != CUSTOM_PRESET {
+        // a per-key write switches the whole board to Custom, whose other keys are unknown
+        for c in controls
+            .iter_mut()
+            .filter(|c| HALL_PER_KEY.contains(&c.id.as_str()))
+        {
+            c.enabled = false;
+        }
+        if let Some(at) = controls.iter().position(|c| c.id == "hall_preset") {
+            let note = Control::new(
+                "hall_note",
+                "Per-key values",
+                Kind::Readout("Apply in the Custom preset only".into()),
+            )
+            .group("Switches");
+            controls.insert(at + 1, note);
+        }
+    }
     if state.profile != 0 {
         for c in controls
             .iter_mut()
@@ -1002,7 +1035,8 @@ fn all_controls(revision: &str, state: &State, host: &Host) -> Vec<Control> {
             let options = direction_options(led.mode);
             let index = usize::from(led.flags >> 4);
             Control {
-                enabled: !options.is_empty(),
+                // another picture would drop unsaved per-key colour edits
+                enabled: !options.is_empty() && !(led.mode == 13 && host.unsaved),
                 ..Control::new(
                     "direction",
                     if led.mode == 13 {
@@ -1239,11 +1273,7 @@ pub fn encode_change(
                 // that has one, and start with no direction option
                 None => LedParam {
                     mode,
-                    speed: if (1..=4).contains(&led.speed) {
-                        led.speed
-                    } else {
-                        2
-                    },
+                    speed: if led.speed <= 4 { led.speed } else { 2 },
                     brightness: led.brightness,
                     flags: colour_index(&led).unwrap_or(RAINBOW) as u8,
                     rgb: if led.mode == 13 {
@@ -1283,7 +1313,7 @@ pub fn encode_change(
             led.speed = 4 - *v as u8
         }
         ("direction", Value::Index(i)) if *i < direction_options(led.mode).len() => {
-            // picture mode sends only the picture number, as the vendor app does
+            // picture mode: the option nibble as the vendor sends it, with a zero low nibble
             let low = if led.mode == 13 { 0 } else { led.flags & 0x0F };
             led.flags = ((*i as u8) << 4) | low
         }
@@ -1322,6 +1352,17 @@ pub fn encode_change(
 }
 
 /// Controls written for key layer 0 only: options and the switch settings.
+/// The preset whose per-key values the per-key controls write (0x9D 3).
+const CUSTOM_PRESET: u8 = 3;
+/// Per-key switch controls: enabled in the Custom preset only, as in the vendor app.
+const HALL_PER_KEY: &[&str] = &[
+    "hall_mode",
+    "hall_actuation",
+    "hall_release",
+    "hall_rt_press",
+    "hall_rt_release",
+];
+
 const LAYER0_CONTROLS: &[&str] = &[
     "backlight",
     "win_lock",
@@ -1421,6 +1462,12 @@ pub fn encode_hall_change(
         )
     };
     layer_guard(state, "switch settings")?;
+    if state.hall_preset != CUSTOM_PRESET {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "per-key switch values apply in the Custom preset only: choose Custom first",
+        ));
+    }
     let slot = KEYS
         .iter()
         .find(|k| usize::from(k.led_index) == slot)
@@ -2287,6 +2334,19 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
         Ok(state.clone())
     }
 
+    /// The last state read, with the layer (0x85) and switch preset (0x9D) read fresh and kept.
+    fn fresh_switches(&mut self) -> io::Result<State> {
+        self.fresh_layer()?;
+        let (link, _) = self.link()?;
+        let preset = get(link, op::GET_HALL_PRESET).inspect_err(|_| self.drop_link())?[1];
+        let state = self
+            .state
+            .as_mut()
+            .ok_or_else(|| io::Error::other("state not read yet"))?;
+        state.hall_preset = preset;
+        Ok(state.clone())
+    }
+
     /// The last state read, with the lighting read fresh from 0x87 and kept.
     fn fresh_led(&mut self) -> io::Result<State> {
         let (link, _) = self.link()?;
@@ -2435,6 +2495,10 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
                 self.host.unsaved = false;
                 Ok(())
             }
+            ("direction", _) if state.led.mode == 13 && self.host.unsaved => Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "apply the key colours before choosing another picture",
+            )),
             ("hall_preset", Value::Index(_)) => {
                 let state = self.fresh_layer()?;
                 let report = encode_change(&state, &self.host.modes, control, value)?;
@@ -2442,7 +2506,7 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
                 link.write(&report).inspect_err(|_| self.drop_link())
             }
             (c, Value::KeyValue(slot, v)) if c.starts_with("hall_") => {
-                let state = self.fresh_layer()?;
+                let state = self.fresh_switches()?;
                 let (slot, key, report) =
                     encode_hall_change(&state, &self.host.hall, c, *slot, *v)?;
                 // unknown until the write is known to have landed; a failed write may have
@@ -3122,6 +3186,28 @@ mod tests {
             assert_eq!(&r[..8], &[0x1D, n, 0, 0, 0, 0, 0, 0xE2 - n]);
         }
         assert!(encode_change(&state, &[], "hall_preset", &Value::Index(4)).is_err());
+        // per-key values only in Custom: elsewhere a write would flip the board to Custom
+        let refused = encode_hall_change(&state, &[None; 128], "hall_actuation", 60, 1.5);
+        assert_eq!(refused.unwrap_err().kind(), io::ErrorKind::Unsupported);
+        let c = controls_for("1.13", &state, &Host::default());
+        let at = c.iter().position(|c| c.id == "hall_preset").unwrap();
+        assert_eq!(c[at + 1].id, "hall_note");
+        assert!(
+            HALL_PER_KEY
+                .iter()
+                .all(|id| !c.iter().find(|c| c.id == *id).unwrap().enabled)
+        );
+        let state = State {
+            hall_preset: CUSTOM_PRESET,
+            ..state
+        };
+        let c = controls_for("1.13", &state, &Host::default());
+        assert!(c.iter().all(|c| c.id != "hall_note"));
+        assert!(
+            HALL_PER_KEY
+                .iter()
+                .all(|id| c.iter().find(|c| c.id == *id).unwrap().enabled)
+        );
         let (slot, key, r) =
             encode_hall_change(&state, &[None; 128], "hall_actuation", 60, 1.5).unwrap();
         assert_eq!(
@@ -3218,7 +3304,11 @@ mod tests {
             enabled("brightness") && enabled("effect"),
             "lighting has no layer"
         );
-        let c = controls_for("1.13", &state, &Host::default());
+        let custom = State {
+            hall_preset: CUSTOM_PRESET,
+            ..state.clone()
+        };
+        let c = controls_for("1.13", &custom, &Host::default());
         assert!(
             LAYER0_CONTROLS
                 .iter()
@@ -3282,6 +3372,54 @@ mod tests {
             .into_iter()
             .filter(|op| op & 0x80 == 0)
             .collect()
+    }
+
+    #[test]
+    fn per_key_switch_writes_read_the_preset_fresh_and_need_custom() {
+        // fresh 0x85 layer 0, 0x9D Comfort: refused, nothing sent
+        let mut dev = sim(&["8500", "9d00"]);
+        let r = dev.set("hall_actuation", &Value::KeyValue(60, 1.5));
+        assert_eq!(r.unwrap_err().kind(), io::ErrorKind::Unsupported);
+        assert!(sim_sets(&dev).is_empty());
+        // the board is in Custom although the cache says Comfort: the record goes out
+        let mut dev = sim(&["8500", "9d03"]);
+        dev.set("hall_actuation", &Value::KeyValue(60, 1.5))
+            .unwrap();
+        assert_eq!(sim_sets(&dev), [op::SET_HALL_KEY]);
+    }
+
+    #[test]
+    fn the_picture_choice_waits_for_unsaved_key_colours() {
+        let mut dev = sim(&[]);
+        dev.state = Some(State {
+            led: LedParam {
+                mode: 13,
+                speed: 2,
+                brightness: 4,
+                flags: 0,
+                rgb: [0, 0xC8, 0xC8],
+            },
+            ..captured_state()
+        });
+        dev.set("keys", &Value::LedColor(5, [255, 0, 0])).unwrap();
+        let r = dev.set("direction", &Value::Index(1));
+        assert_eq!(r.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        assert!(dev.link.is_none(), "nothing sent");
+        let c = controls_for("1.13", dev.state.as_ref().unwrap(), &dev.host);
+        assert!(!c.iter().find(|c| c.id == "direction").unwrap().enabled);
+    }
+
+    #[test]
+    fn wire_0_carries_into_an_effect_not_read_yet() {
+        let fast = State {
+            led: LedParam {
+                speed: 0,
+                ..captured_state().led
+            },
+            ..captured_state()
+        };
+        let r = encode_change(&fast, &[], "effect", &Value::Index(1)).unwrap();
+        assert_eq!(r[2], 0, "speed 4 (wire 0) kept");
     }
 
     #[test]
@@ -3414,12 +3552,12 @@ mod tests {
                 mode: 13,
                 speed: 2,
                 brightness: 4,
-                flags: 0x00,
+                flags: 0x27, // a low nibble the picture frame must drop
                 rgb: [0, 0xC8, 0xC8],
             },
             ..state.clone()
         };
-        // picture 2 as the vendor sends it: the option nibble only, low nibble 0, Bit8
+        // picture 2: the option nibble as the vendor sends it, low nibble 0
         let r = encode_change(&picture, &[], "direction", &Value::Index(1)).unwrap();
         assert_eq!(&r[..9], &[7, 0x0D, 2, 4, 0x10, 0, 0xC8, 0xC8, 0x45]);
         assert!(encode_change(&picture, &[], "direction", &Value::Index(3)).is_err());
@@ -3428,7 +3566,7 @@ mod tests {
         assert_eq!(d.label, "Picture");
         assert!(
             d.enabled
-                && matches!(&d.kind, Kind::Choice { options, index: Some(0) } if options.len() == 3)
+                && matches!(&d.kind, Kind::Choice { options, index: Some(2) } if options.len() == 3) // flags 0x2_: picture 3
         );
     }
 
@@ -3590,7 +3728,37 @@ mod tests {
             );
         }
         let mut hall = packet(op::SET_HALL_KEY, &[0, 1, 0, 14, 0, 60]);
+        (hall[9], hall[10]) = (2, 2);
         assert!(l.write(&hall).is_err(), "dead zone 0");
+        assert!(l.write(&preset(0, 0, 0)).is_ok() && l.transport.frames.len() == 1);
+        let mut deep = preset(0, 0, 0);
+        deep[5] = 1;
+        assert!(l.write(&deep).is_err(), "0x1D bytes 4..7");
+        assert!(!KEYS.iter().any(|k| k.led_index == 127));
+        let mut good = hall;
+        good[25] = 36;
+        assert!(payload_ok(&good));
+        for (i, v, why) in [
+            (1, 4, "layer 4"),
+            (2, 2, "another record type"),
+            (3, 0x81, "mode bits beyond rapid trigger"),
+            (4, 40, "actuation"),
+            (5, 1, "apply to all keys"),
+            (6, 127, "not a key"),
+            (8, 40, "release"),
+            (9, 1, "rapid trigger press"),
+            (10, 26, "rapid trigger release"),
+            (12, 1, "DKS field"),
+            (18, 1, "toggle field"),
+            (25, 40, "dead zone"),
+            (30, 1, "padding"),
+        ] {
+            let mut bad = good;
+            bad[i] = v;
+            assert!(!payload_ok(&bad), "{why}");
+        }
+        l.transport.frames.clear();
+        l.transport.log.clear();
         let mut mode = packet(op::SET_LEDPARAM, &[66]);
         mode[8] = 0;
         assert!(l.write(&mode).is_err(), "mode 66");
