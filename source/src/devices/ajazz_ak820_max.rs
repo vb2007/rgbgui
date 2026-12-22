@@ -147,7 +147,6 @@ pub fn decode_keymap(pages: &[Report]) -> Option<Keymap> {
     Some(map)
 }
 
-/// One keymap slot: `13 layer slot … CK` with the 4-byte action at bytes 8..12. Flash write.
 /// A DKS row byte per action, as the grid's 16 cells (row-major, 0..=3 each), and back.
 pub fn dks_cells(maps: [u8; 4]) -> Vec<u8> {
     maps.iter()
@@ -155,8 +154,11 @@ pub fn dks_cells(maps: [u8; 4]) -> Vec<u8> {
         .collect()
 }
 
+/// `None` for a malformed grid, and for a row whose last stage ("release past start") is
+/// "End of hold" or "Hold through": a hold starting there has nothing to release it, and
+/// neither the vendor app nor sharkfin ever produce one.
 pub fn dks_maps(cells: &[u8]) -> Option<[u8; 4]> {
-    if cells.len() != 16 || cells.iter().any(|c| *c > 3) {
+    if cells.len() != 16 || cells.iter().any(|c| *c > 3) || cells.chunks(4).any(|r| r[3] > 1) {
         return None;
     }
     let mut maps = [0; 4];
@@ -194,6 +196,7 @@ fn fn_action(code: [u8; 4]) -> bool {
     code[..2] == [0x0A, 0x01]
 }
 
+/// One keymap slot: `13 layer slot … CK` with the 4-byte action at bytes 8..12. Flash write.
 pub fn encode_key_slot(layer: u8, slot: u8, action: [u8; 4]) -> Option<Report> {
     if layer > 7 || slot > 127 {
         return None;
@@ -904,7 +907,7 @@ fn payload_ok(r: &Report) -> bool {
                 && (2..=25).contains(&r[9])
                 && (2..=25).contains(&r[10])
                 && if r[3] == DKS {
-                    (3..=23).contains(&r[11])
+                    (3..=23).contains(&r[11]) && r[12..16].iter().all(|m| m >> 6 <= 1)
                 } else {
                     r[11..16] == [0; 5]
                 }
@@ -1211,10 +1214,55 @@ fn per_key_value(
     }
 }
 
+/// The DKS start point and trigger grid; values only for keys set to DKS this session.
+fn dks_controls(host: &Host) -> Vec<Control> {
+    let start = |k: &HallKey| {
+        if k.mode == DKS {
+            f32::from(k.dks_start + 2) / 10.0
+        } else {
+            f32::NAN // only a DKS key has a start point
+        }
+    };
+    vec![
+        Control::new(
+            "hall_dks_start",
+            "DKS start point",
+            per_key_value(host, start, DKS_START, &[]),
+        )
+        .group("Switches"),
+        Control::new(
+            "hall_dks",
+            "DKS actions",
+            Kind::KeyGrid {
+                keys: keys(),
+                rows: (1..=4).map(|n| format!("Action {n}")).collect(),
+                cols: DKS_STAGES.iter().map(|c| c.to_string()).collect(),
+                options: DKS_EVENTS.iter().map(|c| c.to_string()).collect(),
+                allowed: vec![],
+                values: KEYS
+                    .iter()
+                    .map(|k| {
+                        let key = host.hall[usize::from(k.led_index)].filter(|h| h.mode == DKS)?;
+                        Some(dks_cells(key.dks_maps))
+                    })
+                    .collect(),
+            },
+        )
+        .group("Switches"),
+    ]
+}
+
 /// The controls for `state`, plus what the host keeps in `host`. Layer-0 controls are greyed
 /// while the keyboard is on another layer.
 pub fn controls_for(revision: &str, state: &State, host: &Host) -> Vec<Control> {
     let mut controls = all_controls(revision, state, host);
+    if DKS_OFFERED {
+        let at = controls
+            .iter()
+            .position(|c| c.id == "hall_mt_time")
+            .map_or(controls.len(), |i| i + 1);
+        controls.splice(at..at, dks_controls(host));
+    }
     if state.hall_preset != CUSTOM_PRESET {
         // a per-key write switches the whole board to Custom, whose other keys are unknown
         for c in controls
@@ -1427,8 +1475,8 @@ fn all_controls(revision: &str, state: &State, host: &Host) -> Vec<Control> {
                         .position(|m| *m == k.mode)
                         .map_or(f32::NAN, |i| i as f32)
                 },
-                (0.0, 5.0),
-                &HALL_MODES,
+                (0.0, offered_modes().len() as f32 - 1.0),
+                offered_modes(),
             ),
         )
         .group("Switches"),
@@ -1455,31 +1503,6 @@ fn all_controls(revision: &str, state: &State, host: &Host) -> Vec<Control> {
             "hall_mt_note",
             "Leaving mod-tap",
             Kind::Readout("The key keeps its hold action".into()),
-        )
-        .group("Switches"),
-        Control::new(
-            "hall_dks_start",
-            "DKS start point",
-            per_key_value(host, |k| f32::from(k.dks_start + 2) / 10.0, DKS_START, &[]),
-        )
-        .group("Switches"),
-        Control::new(
-            "hall_dks",
-            "DKS actions",
-            Kind::KeyGrid {
-                keys: keys(),
-                rows: (1..=4).map(|n| format!("Action {n}")).collect(),
-                cols: DKS_STAGES.iter().map(|c| c.to_string()).collect(),
-                options: DKS_EVENTS.iter().map(|c| c.to_string()).collect(),
-                allowed: vec![],
-                values: KEYS
-                    .iter()
-                    .map(|k| {
-                        let key = host.hall[usize::from(k.led_index)].filter(|h| h.mode == DKS)?;
-                        Some(dks_cells(key.dks_maps))
-                    })
-                    .collect(),
-            },
         )
         .group("Switches"),
         Control::new(
@@ -1792,6 +1815,18 @@ const HALL_MODES: [&str; 6] = [
 ];
 const MODE_BYTES: [u8; 6] = [0x00, 0x80, 0x04, 0x05, MOD_TAP, DKS];
 const MOD_TAP: u8 = 0x03;
+/// shortcut: DKS stays out of the Key mode choice, its controls and its action rows until the
+/// grid editor lands (#162): a key in DKS with an empty grid stops typing. The driver side is
+/// complete and tested; set this to offer it.
+const DKS_OFFERED: bool = false;
+/// The Key mode options offered: all of `HALL_MODES`, or all but DKS.
+fn offered_modes() -> &'static [&'static str] {
+    &HALL_MODES[..if DKS_OFFERED {
+        HALL_MODES.len()
+    } else {
+        HALL_MODES.len() - 1
+    }]
+}
 /// The modes that bind or latch the key's action: refused on Fn keys and actions.
 const ADVANCED: [u8; 4] = [0x04, 0x05, MOD_TAP, DKS];
 const DKS: u8 = 0x02;
@@ -1838,7 +1873,7 @@ pub fn hall_change(key: HallKey, control: &str, v: f32) -> Option<HallKey> {
     let in_range = |(min, max): (f32, f32)| v >= min - 1e-4 && v <= max + 1e-4;
     let mut k = key;
     match control {
-        "hall_mode" if v.fract() == 0.0 && (0.0..6.0).contains(&v) => {
+        "hall_mode" if v.fract() == 0.0 && v >= 0.0 && (v as usize) < offered_modes().len() => {
             k.mode = MODE_BYTES[v as usize]
         }
         // the vendor's 10..=1000 ms in 10 ms steps
@@ -1887,6 +1922,12 @@ pub fn encode_hall_change(
         .copied()
         .flatten()
         .unwrap_or(HALL_DEFAULT);
+    if control == "hall_dks_start" && key.mode != DKS {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "set the key's mode to DKS first (this session)",
+        ));
+    }
     let key = hall_change(key, control, v).ok_or_else(bad)?;
     if [0, 65].contains(&slot) && key.mode & 0x7F != 0 {
         return Err(io::Error::new(
@@ -1989,7 +2030,8 @@ impl Layer {
             Layer::Base1 => "Layer 1",
             Layer::Base2 => "Layer 2",
             Layer::Fn => "Fn layer",
-            Layer::Tap1 => "Layer 1 taps (mod-tap), DKS action 2",
+            Layer::Tap1 if DKS_OFFERED => "Layer 1 taps (mod-tap), DKS action 2",
+            Layer::Tap1 => "Layer 1 mod-tap taps",
             Layer::Dks3 => "Layer 1 DKS action 3",
             Layer::Dks4 => "Layer 1 DKS action 4",
         }
@@ -2607,6 +2649,11 @@ pub fn keymap_controls(stored: &Stored, actions: &mut Actions) -> Vec<Control> {
     let keys = keymap_keys();
     let mut controls: Vec<Control> = Vec::new();
     let mut decoded = Vec::new();
+    let shown: &[Layer] = if DKS_OFFERED {
+        &Layer::ALL
+    } else {
+        &Layer::ALL[..4]
+    };
     for layer in [
         Layer::Base1,
         Layer::Base2,
@@ -2614,7 +2661,10 @@ pub fn keymap_controls(stored: &Stored, actions: &mut Actions) -> Vec<Control> {
         Layer::Tap1,
         Layer::Dks3,
         Layer::Dks4,
-    ] {
+    ]
+    .into_iter()
+    .filter(|l| shown.contains(l))
+    {
         let acts: Vec<Option<Action>> = match &stored.layers[layer.index()] {
             Some(map) => keys
                 .iter()
@@ -4009,7 +4059,7 @@ mod tests {
         assert!(
             HALL_PER_KEY
                 .iter()
-                .all(|id| !c.iter().find(|c| c.id == *id).unwrap().enabled)
+                .all(|id| c.iter().find(|c| c.id == *id).is_none_or(|c| !c.enabled))
         );
         let state = State {
             hall_preset: CUSTOM_PRESET,
@@ -4033,7 +4083,7 @@ mod tests {
         assert!(
             HALL_PER_KEY
                 .iter()
-                .all(|id| c.iter().find(|c| c.id == *id).unwrap().enabled)
+                .all(|id| c.iter().find(|c| c.id == *id).is_none_or(|c| c.enabled))
         );
         let (slot, key, r) =
             encode_hall_change(&state, &[None; 128], "hall_actuation", 60, 1.5).unwrap();
@@ -4124,7 +4174,10 @@ mod tests {
         assert!(err.to_string().contains("layer 4"));
         let c = controls_for("1.13", &layer2, &Host::default());
         let enabled = |id: &str| c.iter().find(|c| c.id == id).unwrap().enabled;
-        for id in LAYER0_CONTROLS {
+        for id in LAYER0_CONTROLS
+            .iter()
+            .filter(|id| c.iter().any(|c| c.id == **id))
+        {
             assert!(!enabled(id), "{id} greyed on layer 4");
         }
         assert!(
@@ -4139,7 +4192,7 @@ mod tests {
         assert!(
             LAYER0_CONTROLS
                 .iter()
-                .all(|id| c.iter().find(|c| c.id == *id).unwrap().enabled)
+                .all(|id| c.iter().find(|c| c.id == *id).is_none_or(|c| c.enabled))
         );
     }
 
@@ -4528,9 +4581,10 @@ mod tests {
         // the per-key control: the toggles (2, 3) and mod-tap (4), nothing else new
         let k = |v| hall_change(HALL_DEFAULT, "hall_mode", v).map(|k| k.mode);
         assert_eq!((k(2.0), k(3.0)), (Some(0x04), Some(0x05)));
-        assert_eq!((k(4.0), k(5.0)), (Some(MOD_TAP), Some(DKS)));
+        assert_eq!(k(4.0), Some(MOD_TAP));
+        assert_eq!(k(5.0), None, "DKS waits for its grid editor (#162)");
         assert!(k(6.0).is_none() && k(2.5).is_none());
-        // no gamepad or snap yet, and never rapid trigger with a toggle, mod-tap or DKS
+        // no gamepad or snap, never rapid trigger with an advanced mode, and DKS needs a start point
         let mut r = toggle(0x04);
         for mode in [0x01, 0x02, 0x06, 0x07, 0x83, 0x84, 0x85] {
             r[3] = mode;
@@ -4906,7 +4960,7 @@ mod tests {
             r[6] = slot;
             r
         };
-        for mode in [0x03, 0x04, 0x05] {
+        for mode in [0x02, 0x03, 0x04, 0x05] {
             assert!(
                 !payload_ok(&record(0, mode)) && !payload_ok(&record(65, mode)),
                 "{mode:#04x}"
@@ -4959,7 +5013,7 @@ mod tests {
     fn a_key_remapped_to_fn_never_toggles_in_either_order() {
         let fn_page = format!("{}0a010000", "0".repeat(96)); // F10 remapped to Fn
         // mode after remap: the fresh layer-0 read shows Fn, so toggle, mod-tap and DKS are refused
-        for mode in [2.0, 3.0, 4.0, 5.0] {
+        for mode in [2.0, 3.0, 4.0] {
             let mut replies = vec!["8500", "9d03"];
             replies.extend(page_reads(&fn_page));
             for _ in 1..=3 {
@@ -5013,6 +5067,16 @@ mod tests {
             .set("keymap_1", &Value::Action(k, fn_named))
             .unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::Unsupported, "DKS action 1");
+        // DKS keeps its action rows: an Fn another tool left in layer 2 is refused, nothing sent
+        let mut replies = vec![];
+        replies.extend(page_reads(""));
+        replies.extend(page_reads(""));
+        replies.extend(page_reads(&fn_page)); // layer 2 holds Fn at F10
+        replies.extend(page_reads(""));
+        let mut dev = sim_with_layers(&replies);
+        let e = dev.plan_bindings(60, DKS).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::Unsupported, "kept Fn in a DKS row");
+        assert!(sim_sets(&dev).is_empty());
         // and Fn is never a tap action or DKS action 2..4, whatever the mode
         for layer in 1..=3 {
             assert!(
@@ -5073,11 +5137,17 @@ mod tests {
         // the grid's cells pack row by row, stage s at bits 2s..2s+2
         let mut cells = vec![0u8; 16];
         cells[..4].copy_from_slice(&[1, 1, 0, 0]); // action 1: tap past start and at the bottom
-        cells[12..].copy_from_slice(&[0, 0, 2, 3]);
+        cells[12..].copy_from_slice(&[3, 3, 2, 0]); // action 4: the vendor's widest bar
         let maps = dks_maps(&cells).unwrap();
-        assert_eq!(maps, [0x05, 0, 0, 0xE0]);
+        assert_eq!(maps, [0x05, 0, 0, 0x2F]);
         assert_eq!(dks_cells(maps), cells);
         assert!(dks_maps(&cells[1..]).is_none() && dks_maps(&[4; 16]).is_none());
+        // a hold can't start at the last stage: nothing would release it
+        for last in [2, 3] {
+            let mut held = cells.clone();
+            held[7] = last; // action 2, release past start
+            assert!(dks_maps(&held).is_none(), "last stage {last}");
+        }
         let key = HallKey {
             mode: DKS,
             dks_maps: [0x05, 0, 0, 0],
@@ -5110,6 +5180,11 @@ mod tests {
         let mut stray = normal;
         stray[12] = 5;
         assert!(!payload_ok(&stray));
+        for map in [0x80, 0xC0] {
+            let mut held = r;
+            held[13] = map;
+            assert!(!payload_ok(&held), "{map:#04x}: a hold from the last stage");
+        }
         assert_eq!(
             hall_change(HALL_DEFAULT, "hall_dks_start", 1.2).map(|k| k.dks_start),
             Some(10)
@@ -5117,25 +5192,32 @@ mod tests {
     }
 
     #[test]
-    fn dks_mode_then_its_grid() {
-        // DKS on F10 with empty action rows: no binding writes, then the record
-        let mut replies = vec!["8500", "9d03"];
-        for _ in 0..=3 {
-            replies.extend(page_reads(""));
-        }
-        replies.extend(["8500", "9d03"]); // the grid write's fresh reads
-        let mut dev = sim_with_layers(&replies);
+    fn dks_waits_for_its_editor_but_its_paths_work() {
+        // not offered: no Key mode option, no controls, no action-row keymaps
+        assert!(hall_change(HALL_DEFAULT, "hall_mode", 5.0).is_none());
+        let custom = State {
+            hall_preset: CUSTOM_PRESET,
+            ..captured_state()
+        };
+        let c = controls_for("1.13", &custom, &Host::default());
+        assert!(
+            c.iter()
+                .all(|c| !["hall_dks", "hall_dks_start"].contains(&c.id.as_str()))
+        );
+        let maps = keymap_controls(&Stored::new(), &mut Actions::default());
+        assert!(maps.iter().all(|c| !c.id.starts_with("keymap_1_dks")));
+        // a key in DKS (set by the live step or once offered): the grid re-sends its record
+        let mut dev = sim_with_layers(&["8500", "9d03"]);
+        dev.host.hall[60] = Some(HallKey {
+            mode: DKS,
+            ..HALL_DEFAULT
+        });
         let i = KEYS.iter().position(|k| k.led_index == 60).unwrap();
         let mut cells = vec![0u8; 16];
         cells[..2].copy_from_slice(&[1, 1]);
-        // the grid needs DKS first
-        let early =
-            sim_with_layers(&["8500", "9d03"]).set("hall_dks", &Value::KeyGrid(i, cells.clone()));
-        assert_eq!(early.unwrap_err().kind(), io::ErrorKind::Unsupported);
-        dev.set("hall_mode", &Value::KeyValue(60, 5.0)).unwrap();
         dev.set("hall_dks", &Value::KeyGrid(i, cells.clone()))
             .unwrap();
-        assert_eq!(sim_sets(&dev), [op::SET_HALL_KEY, op::SET_HALL_KEY]);
+        assert_eq!(sim_sets(&dev), [op::SET_HALL_KEY]);
         let last = *dev
             .link
             .as_ref()
@@ -5146,21 +5228,15 @@ mod tests {
             .last()
             .unwrap();
         assert_eq!((last[3], last[11], last[12]), (DKS, 5, 0x05));
-        let c = controls_for(
-            "1.13",
-            &State {
-                hall_preset: CUSTOM_PRESET,
-                ..captured_state()
-            },
-            &dev.host,
-        );
+        // its controls show the cells for that key only, and the start point for DKS keys only
+        let dks = dks_controls(&dev.host);
         let Kind::KeyGrid {
             values,
             rows,
             cols,
             options,
             ..
-        } = &c.iter().find(|c| c.id == "hall_dks").unwrap().kind
+        } = &dks[1].kind
         else {
             panic!()
         };
@@ -5173,7 +5249,43 @@ mod tests {
                 .all(|(j, v)| j == i || v.is_none()),
             "unknown elsewhere"
         );
-        // an action in layer 2 or 3 needs DKS; layer 1 takes mod-tap or DKS
+        let Kind::PerKeyValue { values, .. } = &dks[0].kind else {
+            panic!()
+        };
+        assert!(
+            (values[60] - 0.7).abs() < 1e-6 && values.iter().filter(|v| !v.is_nan()).count() == 1
+        );
+        // the grid and the start point need DKS; the grid needs Custom and layer 1
+        for (replies, why) in [
+            (vec!["8500", "9d00"], "Comfort"),
+            (vec!["8504", "9d03"], "layer 2"),
+        ] {
+            let mut dev = sim_with_layers(&replies);
+            dev.host.hall[60] = Some(HallKey {
+                mode: DKS,
+                ..HALL_DEFAULT
+            });
+            let e = dev
+                .set("hall_dks", &Value::KeyGrid(i, cells.clone()))
+                .unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::Unsupported, "{why}");
+            assert!(sim_sets(&dev).is_empty(), "{why}");
+        }
+        let early =
+            sim_with_layers(&["8500", "9d03"]).set("hall_dks", &Value::KeyGrid(i, cells.clone()));
+        assert_eq!(
+            early.unwrap_err().kind(),
+            io::ErrorKind::Unsupported,
+            "not in DKS"
+        );
+        let start =
+            sim_with_layers(&["8500", "9d03"]).set("hall_dks_start", &Value::KeyValue(60, 1.0));
+        assert_eq!(
+            start.unwrap_err().kind(),
+            io::ErrorKind::Unsupported,
+            "start point outside DKS"
+        );
+        // an action in layer 2 or 3 needs DKS
         let mut dev = sim_with_layers(&[]);
         let k = keymap_keys().iter().position(|(_, s)| *s == 60).unwrap();
         let e = dev
@@ -7732,7 +7844,7 @@ mod tests {
             write_key_slot(&mut link, &mut stored, layer, slot, code)
                 .expect("binding write failed or didn't land: stop");
         };
-        if ["toggle_hold", "toggle_dots", "mod_tap"].contains(&step.as_str()) {
+        if ["toggle_hold", "toggle_dots", "mod_tap", "dks"].contains(&step.as_str()) {
             assert!(
                 !fn_action(k[0]),
                 "the key's layer-1 action is Fn: not writing"
