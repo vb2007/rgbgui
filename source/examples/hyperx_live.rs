@@ -26,7 +26,15 @@ const STEPS: &[&str] = &[
     "per-led-blink-fast",
     "heartbeat",
     "bounce",
+    "static-dark",
+    "blink-red",
+    "blink-blue",
+    "heartbeat-blue",
+    "bounce-blue",
 ];
+// The far stick (#64): in #8 it ignored DD←64 sent after an animated mode frame. Each pair asks
+// for a new value inside an animated mode: static-dark, then blink-red ("is the far stick
+// blinking?"), then blink-blue ("blinking blue?"); the same for heartbeat and bounce.
 // Not asked again: rainbow and random-comet speed were answered in #44 for these same
 // bytes.
 
@@ -65,22 +73,49 @@ fn plan(which: &str) -> Vec<Write> {
         // per-led-blink's (about 10 against 2-3 means the On/Off timers drive E5=25).
         "per-led-blink-fast" => ram::encode_per_led_blink(0x01F4, 0x01F4, 100, &all(RED)),
         // Heartbeat and Bounce at the values #28's evening check used on the near stick.
-        "heartbeat" => ram::encode(Heartbeat {
+        "heartbeat" => ram::encode(heartbeat(RED)),
+        "heartbeat-blue" => ram::encode(heartbeat(BLUE)),
+        "bounce" => ram::encode(bounce(RED)),
+        "bounce-blue" => ram::encode(bounce(BLUE)),
+        // Both sticks dark (DD=00), before an animated mode at 100.
+        "static-dark" => ram::encode(Static {
             color: RED,
-            brightness: 100,
-            on: 0x01F4,
-            off: 0x07D0,
-            delay: 0x03E8,
+            brightness: 0,
         }),
-        "bounce" => ram::encode(Bounce {
-            color: RED,
-            brightness: 100,
-            timer: 0x01F4,
-        }),
+        // Blink at the GUI's defaults (2 s on, 2 s off).
+        "blink-red" => ram::encode(blink(RED)),
+        "blink-blue" => ram::encode(blink(BLUE)),
         _ => fail(&format!(
             "usage: hyperx_live <{}> [--live]",
             STEPS.join("|")
         )),
+    }
+}
+
+fn heartbeat(color: [u8; 3]) -> Effect {
+    Effect::Heartbeat {
+        color,
+        brightness: 100,
+        on: 0x01F4,
+        off: 0x07D0,
+        delay: 0x03E8,
+    }
+}
+
+fn bounce(color: [u8; 3]) -> Effect {
+    Effect::Bounce {
+        color,
+        brightness: 100,
+        timer: 0x01F4,
+    }
+}
+
+fn blink(color: [u8; 3]) -> Effect {
+    Effect::Blink {
+        color,
+        brightness: 100,
+        on: Effect::BLINK_ON,
+        off: Effect::BLINK_OFF.0,
     }
 }
 
