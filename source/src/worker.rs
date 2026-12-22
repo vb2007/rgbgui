@@ -191,7 +191,16 @@ pub fn spawn(apply: impl Fn(Update) + Send + Clone + 'static) -> (Sender<Command
         };
         // Low-battery checks; `show` sends each notification from a thread of its own.
         let send = with_battery_watch(send, crate::notify::show, std::time::Instant::now);
-        run_until(devices::detect(), rx, send, &flag)
+        let start = Instant::now();
+        let devices = devices::detect();
+        if timing() {
+            eprintln!(
+                "rgbgui: startup timing: detected {} devices in {:.1?}",
+                devices.len(),
+                start.elapsed()
+            );
+        }
+        run_until(devices, rx, send, &flag)
     });
     (tx, Worker { handle, stop })
 }
@@ -230,6 +239,11 @@ pub fn run_until(
     stop: &AtomicBool,
 ) {
     serve(devices, commands, send, stop, Instant::now);
+}
+
+/// Whether to print where startup and scenes spend their time (#198, #226) on stderr.
+fn timing() -> bool {
+    std::env::var_os("RGBGUI_SCENE_TIMING").is_some()
 }
 
 /// `run_until` with the clock the restore's 10 s gap is measured on, so tests can step it.
@@ -279,7 +293,23 @@ fn serve(
         .filter_map(|(i, s)| Some((i, s.id.clone(), s.call(|d| Ok(d.watcher())).ok()??)))
         .collect();
     let (inbox, queued) = merge(commands, watchers);
-    send(refresh(&mut slots, 0));
+    // #226: every device is listed before any is read, then each arrives as it's read, so one
+    // slow read (the AK820's, seconds) never keeps the window empty
+    let start = Instant::now();
+    send(Update::Devices(slots.iter().map(Slot::listed).collect()));
+    let mut reads = Vec::new();
+    for slot in slots.iter_mut() {
+        let t = Instant::now();
+        send(Update::Device(slot.state(Ok(()))));
+        reads.push(format!("{} read in {:.1?}", slot.id, t.elapsed()));
+    }
+    if timing() {
+        eprintln!(
+            "rgbgui: startup timing: {}; all read at +{:.1?}",
+            reads.join("; "),
+            start.elapsed()
+        );
+    }
     restore_reconnected(&mut slots, 0, &send, clock());
     let mut received = 0;
     'run: loop {
@@ -575,6 +605,18 @@ impl Slot {
             false => &self.cache,
         };
         self.restore.record(self.volatile, control, value, shown);
+    }
+
+    /// The device as listed before its first read: no controls yet (the page says it's reading).
+    fn listed(&self) -> DeviceState {
+        DeviceState {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            kind: self.kind,
+            status: Status::Ok,
+            controls: Vec::new(),
+            seq: 0,
+        }
     }
 
     fn state(&mut self, written: io::Result<()>) -> DeviceState {
@@ -884,7 +926,25 @@ mod tests {
         tx.send(Command::Scene(Scene::Static([1, 2, 3]))).unwrap();
         drop(tx);
         run(devices, rx, |u| utx.send(u).unwrap());
-        urx.try_iter().skip(1).collect()
+        folded(&urx).into_iter().skip(1).collect()
+    }
+
+    /// The updates, with startup's list and the read of each device that follows it (#226)
+    /// folded into one read list, as the worker sent it before, so tests can index the rest.
+    fn folded(urx: &Receiver<Update>) -> Vec<Update> {
+        let mut all: Vec<Update> = urx.try_iter().collect();
+        let Some(Update::Devices(list)) = all.first() else {
+            return all;
+        };
+        let reads = all
+            .drain(1..=list.len())
+            .map(|u| match u {
+                Update::Device(d) => d,
+                u => panic!("not a startup read: {u:?}"),
+            })
+            .collect();
+        all[0] = Update::Devices(reads);
+        all
     }
 
     fn device_update<'a>(updates: &'a [Update], id: &str) -> (usize, &'a DeviceState) {
@@ -975,7 +1035,7 @@ mod tests {
         tx.send(Command::Scene(Scene::Rainbow)).unwrap();
         drop(tx);
         run(devices, rx, |u| utx.send(u).unwrap());
-        let updates: Vec<Update> = urx.try_iter().collect();
+        let updates: Vec<Update> = folded(&urx);
         let r = &report(&updates)[0];
         assert_eq!(
             r.fit,
@@ -1081,7 +1141,7 @@ mod tests {
         run(devices::mock::probe().unwrap(), rx, |u| {
             utx.send(u).unwrap()
         });
-        let updates: Vec<_> = urx.try_iter().collect();
+        let updates: Vec<_> = folded(&urx);
         // Devices, then one Device per written device (keyboard, mouse, motherboard), then Scene.
         let written: Vec<&str> = updates[1..4]
             .iter()
@@ -1125,7 +1185,7 @@ mod tests {
         run(devices::mock::probe().unwrap(), rx, |u| {
             utx.send(u).unwrap()
         });
-        let updates: Vec<_> = urx.try_iter().collect();
+        let updates: Vec<_> = folded(&urx);
 
         let Update::Devices(list) = &updates[0] else {
             panic!()
@@ -1210,7 +1270,7 @@ mod tests {
             set_calls: set_calls.clone(),
         }));
         run(devices, rx, |u| utx.send(u).unwrap());
-        let updates: Vec<_> = urx.try_iter().collect();
+        let updates: Vec<_> = folded(&urx);
         let panicky_state = |u: &Update| match u {
             Update::Device(d) | Update::Pushed(d) => d.clone(),
             Update::Devices(all) => all.iter().find(|d| d.id == "test:panicky").unwrap().clone(),
@@ -1306,7 +1366,7 @@ mod tests {
         run(vec![Box::new(FailsThenPanics { reads: 0 })], rx, |u| {
             utx.send(u).unwrap()
         });
-        let updates: Vec<_> = urx.try_iter().collect();
+        let updates: Vec<_> = folded(&urx);
         let Update::Device(d) = &updates[1] else {
             panic!("{:?}", updates[1])
         };
@@ -1314,6 +1374,35 @@ mod tests {
             d.status,
             Status::Error("driver panicked: controls exploded".into())
         );
+    }
+
+    #[test]
+    fn startup_lists_every_device_before_reading_any() {
+        let (tx, rx) = mpsc::channel::<Command>();
+        drop(tx);
+        let (utx, urx) = mpsc::channel();
+        run(devices::mock::probe().unwrap(), rx, |u| {
+            utx.send(u).unwrap()
+        });
+        let updates: Vec<_> = urx.try_iter().collect();
+        let Update::Devices(listed) = &updates[0] else {
+            panic!("{:?}", updates[0])
+        };
+        // listed unread, so a slow read can't keep the window empty (#226)
+        assert!(listed.len() > 1 && listed.iter().all(|d| d.controls.is_empty()));
+        // then each device, in order, as it's read
+        let read: Vec<&DeviceState> = updates[1..=listed.len()]
+            .iter()
+            .map(|u| match u {
+                Update::Device(d) => d,
+                u => panic!("{u:?}"),
+            })
+            .collect();
+        for (l, r) in listed.iter().zip(&read) {
+            assert_eq!(l.id, r.id);
+            // read fine: its controls; not (mock:ram, no access): an error state instead
+            assert!(!r.controls.is_empty() || r.status != Status::Ok, "{}", r.id);
+        }
     }
 
     #[test]
@@ -1330,8 +1419,8 @@ mod tests {
             devices::mock::probe().unwrap(),
             rx,
             |u| {
-                // stop arrives while the first write is in flight
-                if matches!(u, Update::Device(_)) {
+                // stop arrives while the first write is in flight (startup's reads are seq 0)
+                if matches!(&u, Update::Device(d) if d.seq > 0) {
                     stop.store(true, Ordering::Release);
                 }
                 updates.borrow_mut().push(u);
@@ -1339,8 +1428,12 @@ mod tests {
             &stop,
         );
         let updates = updates.into_inner();
-        assert_eq!(updates.len(), 2, "initial list plus the first write only");
-        let Update::Device(mouse) = &updates[1] else {
+        let Update::Devices(listed) = &updates[0] else {
+            panic!()
+        };
+        // the list, a read of each device, then the first write only
+        assert_eq!(updates.len(), 1 + listed.len() + 1);
+        let Update::Device(mouse) = updates.last().unwrap() else {
             panic!()
         };
         assert!(matches!(
@@ -1387,8 +1480,8 @@ mod tests {
         run(devices::mock::probe().unwrap(), rx, |u| {
             utx.send(u).unwrap()
         });
-        let seqs: Vec<_> = urx
-            .try_iter()
+        let seqs: Vec<_> = folded(&urx)
+            .into_iter()
             .map(|u| match u {
                 Update::Devices(all) => all[0].seq,
                 Update::Device(d) | Update::Pushed(d) => d.seq,

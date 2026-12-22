@@ -562,7 +562,17 @@ pub fn connect(ui: &AppWindow) -> Connection {
             return;
         };
         match update {
-            Update::Devices(list) => sync_devices(devices, list.into_iter().map(device).collect()),
+            Update::Devices(list) => {
+                // the worker's first list comes before any device is read (#226); each one's own
+                // update then brings its controls and clears the mark
+                let first = !ui.global::<Backend>().get_devices_listed();
+                ui.global::<Backend>().set_devices_listed(true);
+                let listed = list.into_iter().map(|d| Device {
+                    reading: first,
+                    ..device(d)
+                });
+                sync_devices(devices, listed.collect())
+            }
             Update::Device(state) => sync_one(devices, state, true),
             // a pushed event syncs like a refresh: a failed read in it is no refused write
             Update::Pushed(state) => sync_one(devices, state, false),
@@ -1482,6 +1492,7 @@ fn sync_device(devices: &VecModel<Device>, row: usize, mut new: Device, after_wr
         || new.name != old.name
         || new.state != old.state
         || new.message != old.message
+        || new.reading != old.reading
     {
         devices.set_row_data(row, new);
     }
@@ -1532,6 +1543,7 @@ fn device(d: worker::DeviceState) -> Device {
         state,
         message: message.into(),
         controls: model(d.controls.into_iter().map(control)),
+        reading: false,
     }
 }
 
@@ -2088,6 +2100,28 @@ mod tests {
     }
 
     #[test]
+    fn a_devices_own_update_clears_its_reading_mark() {
+        let listed = Device {
+            id: "d".into(),
+            reading: true,
+            ..Default::default()
+        };
+        let devices = VecModel::from(vec![listed]);
+        let read = Device {
+            id: "d".into(),
+            controls: model([control(model::Control::new(
+                "t",
+                "T",
+                Kind::Toggle(Some(true)),
+            ))]),
+            ..Default::default()
+        };
+        sync_device(&devices, 0, read, true);
+        let d = devices.row_data(0).unwrap();
+        assert!(!d.reading && d.controls.row_count() == 1);
+    }
+
+    #[test]
     fn a_changed_option_list_rebuilds_the_controls() {
         let dev = |options: &[&str]| Device {
             id: "d".into(),
@@ -2335,6 +2369,7 @@ mod tests {
                 entered: etx,
                 gate,
             }));
+            let listed = devices.len();
             let (tx, rx) = std::sync::mpsc::channel();
             let (utx, updates) = std::sync::mpsc::channel();
             let worker = thread::spawn(move || worker::run(devices, rx, |u| utx.send(u).unwrap()));
@@ -2350,7 +2385,10 @@ mod tests {
                 shown: 30,
                 errors: 0,
             };
-            h.reply(); // the device list at detection
+            // the device list at detection, then each device as it's read (#226)
+            for _ in 0..=listed {
+                h.reply();
+            }
             h
         }
 

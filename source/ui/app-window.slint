@@ -225,6 +225,11 @@ component DevicePage inherits VerticalLayout {
         device: root.device;
     }
 
+    if device.reading: Text {
+        text: "Reading the device…";
+        color: Theme.muted;
+    }
+
     ScrollView {
         VerticalLayout {
             // A scroll view lays its content out at the min height, where Slint 1.19 measures
@@ -251,7 +256,7 @@ component DevicePage inherits VerticalLayout {
                     height: 14px;
                 }
             }
-            if device.controls.length == 0: Text {
+            if device.controls.length == 0 && !device.reading: Text {
                 text: "This device has no controls to show.";
                 color: Theme.muted;
                 wrap: word-wrap;
@@ -353,7 +358,7 @@ export component AppWindow inherits Window {
 
         if Backend.scenes-page: ScenesPage { }
         if !Backend.scenes-page && Backend.devices.length == 0: Text {
-            text: "No devices found.";
+            text: Backend.devices-listed ? "No devices found." : "Looking for devices…";
             color: Theme.muted;
             horizontal-alignment: center;
             vertical-alignment: center;
