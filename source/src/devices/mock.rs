@@ -1,6 +1,8 @@
 //! Fake devices covering every control type, for UI work, CI and e2e tests (`RGBGUI_MOCK=1`).
 
-use crate::model::{Control, Device, DeviceKind, Key, Kind, Value, apply};
+use crate::model::{
+    Action, Control, Device, DeviceKind, Key, Kind, Macro, MacroSize, Step, StepKind, Value, apply,
+};
 use std::io;
 
 pub fn probe() -> io::Result<Vec<Box<dyn Device>>> {
@@ -173,6 +175,8 @@ fn keyboard() -> Vec<Control> {
         Control::new("nkro", "N-key rollover", Kind::Toggle(Some(true))).group("Keyboard"),
         Control::new("save", "Save to device", Kind::Action),
         Control::new("firmware", "Firmware", Kind::Readout("1.0.4".into())).group("Info"),
+        Control::new("layer1", "Layer 1", keymap()).group("Keymap"),
+        Control::new("macros", "Macros", macros()).group("Keymap"),
     ]
 }
 
@@ -255,6 +259,64 @@ fn motherboard() -> Vec<Control> {
     ]
 }
 
+/// One keymap layer: every key does its default, the first key runs Macro 1, and the last
+/// key's binding is unknown (not read back).
+fn keymap() -> Kind {
+    let keys = layout_60();
+    let mut actions = vec![Some(Action::Named(0)); keys.len()];
+    actions[0] = Some(Action::Named(2));
+    *actions.last_mut().unwrap() = None;
+    let options = [
+        "Default", "Disabled", "Macro 1", "Macro 2", "Vol +", "Vol -",
+    ];
+    Kind::KeyMap {
+        keys,
+        actions,
+        options: options.map(String::from).to_vec(),
+        max_keys: 3,
+    }
+}
+
+/// Two macro slots: one read back (and bound to a key), one not read.
+fn macros() -> Kind {
+    let a = 0x0007_0004;
+    let typed_a = vec![
+        Step::Key {
+            usage: a,
+            down: true,
+        },
+        Step::Delay(50),
+        Step::Key {
+            usage: a,
+            down: false,
+        },
+    ];
+    let slot = |n: usize, steps: Option<Vec<Step>>, bound: bool| Macro {
+        name: format!("Macro {n}"),
+        repeat: Some(1),
+        steps,
+        bound,
+    };
+    Kind::Macros {
+        macros: vec![slot(1, Some(typed_a), true), slot(2, None, false)],
+        steps: vec![
+            StepKind::Key,
+            StepKind::Button,
+            StepKind::Delay,
+            StepKind::Move,
+        ],
+        buttons: 5,
+        max_bytes: 64,
+        max_total: 96,
+        size: MacroSize(mock_macro_size),
+    }
+}
+
+/// The mock's "encoding": 4 bytes per step plus a 4-byte end marker.
+fn mock_macro_size(steps: &[Step]) -> usize {
+    4 * steps.len() + 4
+}
+
 /// A 60 % ANSI layout; `label:width` with width 1 when left out.
 fn layout_60() -> Vec<Key> {
     let rows = [
@@ -328,6 +390,8 @@ mod tests {
                 buttons: vec![],
                 actions: vec![],
             },
+            keymap(),
+            macros(),
         ] {
             assert!(kinds.contains(&std::mem::discriminant(&k)), "{k:?} missing");
         }
@@ -351,5 +415,28 @@ mod tests {
         assert!(ids(&mut kb).contains(&"color".into()) && !ids(&mut kb).contains(&"speed".into()));
         kb.set("mode", &Value::Index(2)).unwrap();
         assert!(!ids(&mut kb).contains(&"color".into()) && ids(&mut kb).contains(&"speed".into()));
+    }
+
+    #[test]
+    fn keymap_options_never_change_under_queued_writes() {
+        let mut kb = Mock::new("k", "k", DeviceKind::Keyboard, keyboard());
+        let options = |d: &mut Mock| {
+            d.controls()
+                .unwrap()
+                .into_iter()
+                .find_map(|c| match c.kind {
+                    Kind::KeyMap { options, .. } => Some(options),
+                    _ => None,
+                })
+        };
+        let before = options(&mut kb);
+        kb.set("layer1", &Value::Action(5, Action::Named(4)))
+            .unwrap();
+        kb.set(
+            "layer1",
+            &Value::Action(6, Action::Keys(vec![0x0007_00E0, 0x0007_0006])),
+        )
+        .unwrap();
+        assert_eq!(options(&mut kb), before);
     }
 }
