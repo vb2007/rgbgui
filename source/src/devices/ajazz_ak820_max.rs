@@ -2129,6 +2129,12 @@ impl Device for Ak820Max {
             .state
             .clone()
             .ok_or_else(|| io::Error::other("state not read yet"))?;
+        let invalid = || {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{control}: {value:?} not valid"),
+            )
+        };
         match (control, value) {
             ("keys", Value::LedColor(i, c)) if *i < self.host.picture.len() => {
                 self.host.picture[*i] = Some(*c);
