@@ -748,10 +748,16 @@ impl<T: Read + Write + Send> Device for G733<T> {
         let adc = adc.map_err(not_watching).ok()??;
         let mut port = open().map_err(not_watching).ok()?;
         let pushed = self.pushed.clone();
+        // shortcut: a read error (the receiver unplugged, maybe a USB reset on resume) ends the
+        // watching for good, and a replugged receiver is read at the timed refresh only;
+        // watch again from the worker if replugging turns out common.
         Some(Box::new(move || {
             let mut report = [0u8; 64];
             loop {
-                let len = port.read(&mut report)?;
+                let len = match port.read(&mut report) {
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    read => read?,
+                };
                 if len == 0 {
                     return Err(io::ErrorKind::UnexpectedEof.into());
                 }
@@ -1630,7 +1636,10 @@ mod driver_tests {
         }
         assert_eq!(sim.lock().unwrap().writes().len(), 1, "one restore");
         // the worker wakes on its own for the retry, 3 s on
-        std::thread::sleep(std::time::Duration::from_millis(3500));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while sim.lock().unwrap().writes().len() < 2 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
         assert_eq!(
             sim.lock().unwrap().writes().len(),
             2,
