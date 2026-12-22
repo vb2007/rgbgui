@@ -9,7 +9,8 @@ use std::io;
 use std::time::{Duration, Instant};
 
 /// The worker's toggle on each device that can restore, and its key in the saved section.
-pub const TOGGLE: &str = "restore";
+/// Prefixed, so it can't clash with a driver's own control ids.
+pub const TOGGLE: &str = "rgbgui:restore";
 /// At most one restore per device in this time, so a flapping link writes once.
 const MIN_GAP: Duration = Duration::from_secs(10);
 

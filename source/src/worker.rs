@@ -129,6 +129,7 @@ pub fn run_until(
         .map(|device| {
             let id = device.id();
             let volatile = device.volatile_controls();
+            debug_assert!(!volatile.contains(&restore::TOGGLE), "{id}: reserved id");
             Slot {
                 restore: match volatile.is_empty() {
                     true => Restore::default(),
@@ -226,6 +227,9 @@ pub fn run_until(
             restore_reconnected(&mut slots, seq, &send);
         }
     }
+    // shortcut: when the window's "Close anyway" stops waiting for the worker, the process can
+    // exit before this save ends; the file stays whole (temp + rename) but the last changes are
+    // lost. Fine while closing mid-write is rare; save from the UI thread if it isn't.
     slots.iter_mut().for_each(|s| s.restore.save(&s.id));
 }
 
@@ -310,11 +314,7 @@ fn show_scene(
                 let applied = match &ran {
                     _ if press => 0,
                     Ok(Ok(())) => plan.changes.len(),
-                    Ok(Err((control, _))) => plan
-                        .changes
-                        .iter()
-                        .position(|(id, _)| id == control)
-                        .unwrap_or(0),
+                    Ok(Err((i, _))) => *i,
                     Err(_) => 0,
                 };
                 for (control, value) in &plan.changes[..applied] {
@@ -323,8 +323,8 @@ fn show_scene(
                 let outcome = match ran {
                     Ok(Ok(())) => (Ok(()), None),
                     // the state gets the device's own error, so it reads right (Disconnected)
-                    Ok(Err((control, e))) => {
-                        let error = format!("{control} failed: {e}");
+                    Ok(Err((i, e))) => {
+                        let error = format!("{} failed: {e}", plan.changes[i].0);
                         (Err(e), Some(error))
                     }
                     Err(e) => {
@@ -411,6 +411,11 @@ impl Slot {
             Err(e) => Status::Error(e.to_string()),
         };
         let mut controls = self.cache.clone();
+        debug_assert!(
+            !controls.iter().any(|c| c.id == restore::TOGGLE),
+            "{}: reserved control id",
+            self.id
+        );
         if !self.volatile.is_empty() {
             let label = "Restore my settings when it reconnects";
             let toggle = Control::new(restore::TOGGLE, label, Kind::Toggle(Some(self.restore.on)));
@@ -1355,7 +1360,7 @@ mod tests {
         let saved = crate::config::load_in(crate::config::SETTINGS, id);
         assert_eq!(saved["fx"], "choice:Static");
         assert_eq!(saved["color"], "color:0000ff");
-        assert_eq!(saved["restore"], "on");
+        assert_eq!(saved[restore::TOGGLE], "on");
         crate::config::save_in(crate::config::SETTINGS, id, &Default::default()).unwrap();
     }
 
@@ -1395,7 +1400,7 @@ mod tests {
         let section = [
             ("fx", "choice:Static"),
             ("color", "color:0000ff"),
-            ("restore", "on"),
+            (restore::TOGGLE, "on"),
         ];
         let section = section.map(|(k, v)| (k.to_string(), v.to_string())).into();
         crate::config::save_in(crate::config::SETTINGS, id, &section).unwrap();
@@ -1434,5 +1439,22 @@ mod tests {
         for id in [refused, gone] {
             crate::config::save_in(crate::config::SETTINGS, id, &Default::default()).unwrap();
         }
+    }
+
+    #[test]
+    fn a_device_that_never_reads_back_what_was_written_is_restored_once() {
+        use crate::model::Reconnect::Diverged;
+        let id = "test:restore-never-matches";
+        save_forgetful(id);
+        // diverged on every read: no restore until a write arms it, then one
+        let mut commands = vec![Command::Refresh, set_on(id, "fx", Value::Index(1))];
+        commands.extend(std::iter::repeat_n(Command::Refresh, 4));
+        let (writes, _) = run_forgetful(id, &[Some(Diverged); 12], commands);
+        assert_eq!(
+            writes.len(),
+            3,
+            "the write, then fx and colour once: {writes:?}"
+        );
+        crate::config::save_in(crate::config::SETTINGS, id, &Default::default()).unwrap();
     }
 }

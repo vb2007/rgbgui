@@ -64,18 +64,18 @@ pub fn order(slow: &[bool]) -> Vec<usize> {
 }
 
 /// Applies one device's plan. A plan that presses an action (a `Trigger`: save, apply, reset)
-/// is refused before anything is sent, whatever the driver planned. The error is the control
-/// it failed on and the device's own error, kind and OS code intact, so a lost device still
-/// reads as disconnected.
-pub fn run(device: &mut dyn Device, plan: &ScenePlan) -> Result<(), (String, io::Error)> {
-    if let Some((id, _)) = plan.changes.iter().find(|(_, v)| *v == Value::Trigger) {
+/// is refused before anything is sent, whatever the driver planned. The error is the index
+/// of the change it failed on (a plan may write one control twice) and the device's own
+/// error, kind and OS code intact, so a lost device still reads as disconnected.
+pub fn run(device: &mut dyn Device, plan: &ScenePlan) -> Result<(), (usize, io::Error)> {
+    if let Some(i) = plan.changes.iter().position(|(_, v)| *v == Value::Trigger) {
         let e = io::Error::new(
             io::ErrorKind::InvalidInput,
             "a scene never presses an action",
         );
-        return Err((id.clone(), e));
+        return Err((i, e));
     }
-    apply(device, &plan.changes).map_err(|(i, e)| (plan.changes[i].0.clone(), e))
+    apply(device, &plan.changes)
 }
 
 /// The scenes `rgbgui --scene` accepts (#143), for messages.
@@ -258,11 +258,8 @@ mod tests {
         let mut d = Fake::new("d", ScenePlan::unsupported(""));
         d.refuse = vec!["f1"];
         d.kind = io::ErrorKind::PermissionDenied;
-        let (id, e) = run(&mut d, &ScenePlan::close(changes(&["f1", "f2"]), "near")).unwrap_err();
-        assert_eq!(
-            (id.as_str(), e.kind()),
-            ("f1", io::ErrorKind::PermissionDenied)
-        );
+        let (i, e) = run(&mut d, &ScenePlan::close(changes(&["f1", "f2"]), "near")).unwrap_err();
+        assert_eq!((i, e.kind()), (0, io::ErrorKind::PermissionDenied));
         assert_eq!(e.to_string(), "f1 refused");
         assert!(d.sets.is_empty());
     }
@@ -274,11 +271,8 @@ mod tests {
             ("color".into(), Value::Index(0)),
             ("save".into(), Value::Trigger),
         ]);
-        let (id, e) = run(&mut d, &plan).unwrap_err();
-        assert_eq!(
-            (id.as_str(), e.kind()),
-            ("save", io::ErrorKind::InvalidInput)
-        );
+        let (i, e) = run(&mut d, &plan).unwrap_err();
+        assert_eq!((i, e.kind()), (1, io::ErrorKind::InvalidInput));
         assert!(d.sets.is_empty());
         let controls = [Control::new("save", "Save", Kind::Action)];
         let press = ScenePlan::exact(vec![("save".into(), Value::Trigger)]);
