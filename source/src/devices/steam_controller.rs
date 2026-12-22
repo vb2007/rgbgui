@@ -40,6 +40,13 @@ const ID_GET_SETTINGS_VALUES: u8 = 0x89;
 /// (`GET_SETTINGS_MAXS` 0x8B and `GET_SETTINGS_DEFAULTS` 0x8C stall on this firmware through
 /// the puck, so they aren't here.)
 const FEATURE_COMMANDS: [u8; 2] = [ID_SET_SETTINGS_VALUES, ID_GET_SETTINGS_VALUES];
+/// Output report `HAPTIC_PULSE` (a different id space from the feature commands).
+const REPORT_HAPTIC_PULSE: u8 = 0x81;
+/// `side` on the wire: hid-steam swaps left and right "for legacy reasons", so 0 is the right
+/// pad, 1 the left and 2 both.
+pub const PAD_RIGHT: u8 = 0;
+pub const PAD_LEFT: u8 = 1;
+pub const PAD_BOTH: u8 = 2;
 /// `SETTING_LED_USER_BRIGHTNESS`, entry 45 of the controller's settings enum.
 const SETTING_LED_USER_BRIGHTNESS: u8 = 0x2d;
 pub const MAX_LED_BRIGHTNESS: u16 = 100;
@@ -107,6 +114,26 @@ fn feature_frame(cmd: u8, setting: u8, value: u16) -> [u8; FEATURE_LEN] {
     let mut p = [0; FEATURE_LEN];
     let [lo, hi] = value.to_le_bytes();
     p[..6].copy_from_slice(&[FEATURE_REPORT_ID, cmd, 3, setting, lo, hi]);
+    p
+}
+
+/// Output report `0x81`, one haptic pulse train on a trackpad:
+/// `[81, side, on_us u16 LE, off_us u16 LE, repeat u16 LE]`, 8 bytes (kernel
+/// `steam_ibex_haptic_pulse`). hid-steam's own mode-switch feedback is
+/// `(PAD_RIGHT, 400, 0, 1)`.
+pub fn encode_haptic_pulse(side: u8, on_us: u16, off_us: u16, repeat: u16) -> [u8; 8] {
+    assert!(side <= PAD_BOTH, "haptic side {side} doesn't exist");
+    // Only within what hid-steam itself sends: up to 500 µs on and off, up to 45 repeats.
+    assert!(
+        on_us <= 500 && off_us <= 500 && repeat <= 45,
+        "pulse {on_us}/{off_us} µs × {repeat} is outside the kernel's own use"
+    );
+    let mut p = [0; 8];
+    p[0] = REPORT_HAPTIC_PULSE;
+    p[1] = side;
+    p[2..4].copy_from_slice(&on_us.to_le_bytes());
+    p[4..6].copy_from_slice(&off_us.to_le_bytes());
+    p[6..8].copy_from_slice(&repeat.to_le_bytes());
     p
 }
 
@@ -344,6 +371,8 @@ trait SlotIo: Send {
     fn get_feature(&self, buf: &mut [u8]) -> io::Result<usize>;
     /// One input report within `timeout`; `Ok(0)` if none came.
     fn read_timeout(&self, buf: &mut [u8], timeout: Duration) -> io::Result<usize>;
+    /// One output report (haptics).
+    fn write_output(&self, report: &[u8]) -> io::Result<()>;
 }
 
 impl SlotIo for Hidraw {
@@ -355,6 +384,9 @@ impl SlotIo for Hidraw {
     }
     fn read_timeout(&self, buf: &mut [u8], timeout: Duration) -> io::Result<usize> {
         Hidraw::read_timeout(self, buf, timeout)
+    }
+    fn write_output(&self, report: &[u8]) -> io::Result<()> {
+        Hidraw::write(self, report)
     }
 }
 
@@ -374,6 +406,12 @@ impl SlotIo for fs::File {
     }
     fn read_timeout(&self, buf: &mut [u8], timeout: Duration) -> io::Result<usize> {
         read_report(self, buf, timeout)
+    }
+    fn write_output(&self, _: &[u8]) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "read-only slot",
+        ))
     }
 }
 
@@ -731,11 +769,18 @@ impl SteamController {
             },
         );
         led.enabled = blocked.is_none();
+        let mut buzz = Control::new(
+            "buzz",
+            "Test buzz (a short pulse on the right trackpad)",
+            Kind::Action,
+        );
+        buzz.enabled = !s.steam && s.connected == Some(true);
         let mut out = vec![
             Control::new("steam", "Steam client", Kind::Readout(steam.into())),
             Control::new("connection", "Controller", Kind::Readout(connection.into())),
             Control::new("battery", "Battery", Kind::Readout(battery)),
             led,
+            buzz,
         ];
         if s.lizard == Some(false) && self.held.is_none() {
             out.push(Control::new(
@@ -870,6 +915,29 @@ impl Device for SteamController {
                 self.epipe_retries = retries;
                 self.led = Some(percent);
                 Ok(())
+            }
+            ("buzz", Value::Trigger) => {
+                if self.status.steam || self.status.connected != Some(true) {
+                    return Err(io::Error::other(
+                        "test buzz unavailable: Steam runs or the controller isn't connected",
+                    ));
+                }
+                // hid-steam's own mode-switch feedback, the byte-checked pulse.
+                let frame = encode_haptic_pulse(PAD_RIGHT, 400, 0, 1);
+                if self.held.is_some() {
+                    self.ensure_steam_absent()?;
+                    let (dev, _) = self.held.as_ref().unwrap();
+                    dev.write_output(&frame)
+                } else {
+                    let i = self.connected_slot().ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::NotFound, "no connected slot")
+                    })?;
+                    let dev = (self.env.open_rw)(i)?;
+                    self.ensure_steam_absent()?;
+                    dev.write_output(&frame)?;
+                    self.released_at = Some(Instant::now());
+                    Ok(())
+                }
             }
             _ => unreachable!("apply accepted {value:?} for {control}"),
         }
@@ -1116,6 +1184,10 @@ mod tests {
     struct Fake(std::sync::Arc<std::sync::Mutex<FakeState>>);
 
     impl SlotIo for Fake {
+        fn write_output(&self, report: &[u8]) -> io::Result<()> {
+            self.0.lock().unwrap().sent.push(report.to_vec());
+            Ok(())
+        }
         fn send_feature(&self, report: &[u8]) -> io::Result<()> {
             let mut s = self.0.lock().unwrap();
             if s.dead {
@@ -1424,6 +1496,29 @@ mod tests {
     }
 
     #[test]
+    fn haptic_pulse_frame_is_pinned() {
+        // hid-steam's own mode-switch feedback: right pad (wire 0), 400 µs on, 0 off, once.
+        assert_eq!(
+            encode_haptic_pulse(PAD_RIGHT, 400, 0, 1),
+            [0x81, 0x00, 0x90, 0x01, 0x00, 0x00, 0x01, 0x00]
+        );
+        assert_eq!(
+            encode_haptic_pulse(PAD_BOTH, 1, 2, 3),
+            [0x81, 2, 1, 0, 2, 0, 3, 0]
+        );
+        assert!(
+            std::panic::catch_unwind(|| encode_haptic_pulse(3, 400, 0, 1)).is_err(),
+            "no side 3"
+        );
+        for (on, off, rep) in [(501, 0, 1), (400, 501, 1), (400, 0, 46)] {
+            assert!(
+                std::panic::catch_unwind(|| encode_haptic_pulse(PAD_RIGHT, on, off, rep)).is_err(),
+                "{on}/{off}×{rep} is beyond the kernel's own use"
+            );
+        }
+    }
+
+    #[test]
     fn commands_near_the_pinned_ones_can_never_be_built() {
         // Clear settings, factory reset, set controller mode, load defaults, set serial number,
         // radio erase records, calibrate trackpads, trigger haptic pulse.
@@ -1449,6 +1544,30 @@ mod tests {
         r.fake.0.lock().unwrap().bad_reply = true;
         r.d.poll().unwrap();
         assert_eq!(r.d.led, None, "not a stale 20");
+    }
+
+    #[test]
+    fn test_buzz_sends_the_pinned_pulse_only_when_allowed() {
+        let mut r = Rig::new("rig-buzz", "Y");
+        r.d.poll().unwrap();
+        assert!(r.control("buzz").unwrap().enabled);
+        r.d.set("hold", &Value::Bool(true)).unwrap();
+        r.d.set("buzz", &Value::Trigger).unwrap();
+        let sent = r.fake.0.lock().unwrap().sent.clone();
+        assert_eq!(
+            sent.last().unwrap(),
+            &vec![0x81, 0x00, 0x90, 0x01, 0x00, 0x00, 0x01, 0x00]
+        );
+        r.steam();
+        r.d.poll().unwrap();
+        assert!(!r.control("buzz").unwrap().enabled);
+        let before = r.fake.0.lock().unwrap().sent.len();
+        assert!(r.d.set("buzz", &Value::Trigger).is_err());
+        assert_eq!(
+            r.fake.0.lock().unwrap().sent.len(),
+            before,
+            "nothing while Steam runs"
+        );
     }
 
     #[test]
@@ -1903,6 +2022,19 @@ mod tests {
                             ))),
                         }
                     })(),
+                    None => Ok("not held".into()),
+                },
+                ["buzz"] => match &d.held {
+                    // The byte-checked first pulse only: hid-steam's own mode-switch feedback.
+                    Some(_) => {
+                        let frame = encode_haptic_pulse(PAD_RIGHT, 400, 0, 1);
+                        let hex: Vec<String> = frame.iter().map(|b| format!("{b:02x}")).collect();
+                        println!("output: {}", hex.join(" "));
+                        d.set("buzz", &Value::Trigger).map(|_| {
+                            "pulse written through the driver (no read-back for output reports)"
+                                .into()
+                        })
+                    }
                     None => Ok("not held".into()),
                 },
                 ["quit"] => break,
