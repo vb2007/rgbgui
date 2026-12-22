@@ -41,8 +41,9 @@ fn main() -> Result<(), Box<dyn Error>> {
             // If the event loop has stopped, this never runs and the ack goes unsent: the
             // launch then waits for this instance to exit instead of being told it worked.
             let _ = slint::invoke_from_event_loop(move || {
-                // quitting already (see `quit`): no ack, so the launch waits for the lock
+                // quitting already (see `quit`): the launch hears so and waits for the lock
                 if closer.is_closing() {
+                    ack.closing();
                     return;
                 }
                 if let Some(ui) = window.upgrade() {
