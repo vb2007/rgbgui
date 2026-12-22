@@ -201,6 +201,12 @@ export component ControlRow inherits VerticalLayout {
                 accessible-value: "unknown";
                 accessible-description: "unknown"; // AT-SPI drops string values; descriptions arrive
                 enabled: root.enabled;
+                // From unknown, activating always turns it on, never an arbitrary toggle.
+                accessible-action-default => {
+                    if root.enabled {
+                        Backend.set-toggle(device, control.id, true);
+                    }
+                }
                 // Hand focus over only if it is here when the switch becomes known, by a
                 // toggle's reply or a refresh: a user who tabbed on keeps their place. (The
                 // focus loss caused by the swap itself comes after control.unknown is false.)
