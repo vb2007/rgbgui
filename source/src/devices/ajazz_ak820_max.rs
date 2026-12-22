@@ -158,7 +158,9 @@ pub fn encode_macro(slot: u8, blob: &[u8]) -> Option<Vec<Report>> {
     if slot >= MACRO_SLOTS || blob.len() > MACRO_BYTES {
         return None;
     }
-    let used = blob.iter().rposition(|b| *b != 0).map_or(1, |i| i / 56 + 1);
+    // every page the encoding covers, the end marker included: pages that aren't sent keep
+    // their old bytes on the board (seen live, #67)
+    let used = blob.len().div_ceil(56).max(1);
     Some(
         (0..used)
             .map(|page| {
@@ -388,7 +390,9 @@ const READS: &[u8] = &[
     0x8F, 0x80, 0x84, 0x85, 0x86, 0x87, 0x89, 0x90, 0x8B, 0x8C, 0x91, 0x92, 0x97, 0x9D,
 ];
 /// Writes this driver may send: lighting (read back by 0x87), options (0x86), single keymap
-/// slots (0x89), macros (0x8B), and the Hall key record and preset (0x9D; values write-only).
+/// slots of the two user layers (0x13) and the Fn layer (0x15, both read back by 0x89/0x90),
+/// macros (0x16, read back by 0x8B), and the Hall key record and preset (0x9D; values
+/// write-only).
 /// `payload_ok` refuses the dangerous variants of each.
 const WRITES: &[u8] = &[
     op::SET_LEDPARAM,
@@ -606,12 +610,13 @@ fn payload_ok(r: &Report) -> bool {
         op::SET_HALL_PRESET => r[1] <= 3 && r[2] == 0 && r[3] == 0,
         // a bottom dead zone of 0 may read every key as bottomed out
         op::SET_HALL_KEY => r[25] != 0,
-        // shortcut: Esc and Fn keep their actions until #41 brings a remap editor with a
-        // recovery path; losing Fn loses the Fn layer
+        // shortcut: Esc and Fn keep their actions until the remap editor (#58) has a recovery
+        // path; losing Fn loses the Fn layer
         // only the user layers (0 and 4); 1..3 and 5..7 hold DKS, mod-tap and toggle bindings
         op::SET_KEY_SLOT => {
             (r[1] == 0 || r[1] == 4)
                 && r[2] <= 127
+                && knob_ok(r)
                 && match r[2] {
                     0 => r[8..12] == [0x00, 0x00, 0x29, 0x00],
                     65 => r[8..12] == [0x0A, 0x01, 0x00, 0x00],
@@ -619,13 +624,29 @@ fn payload_ok(r: &Report) -> bool {
                 }
         }
         // the one Fn layer (index 0); its Fn-key slot stays empty, as the vendor leaves it
-        op::SET_FN_SLOT => r[1] == 0 && r[2] <= 127 && (r[2] != 65 || r[8..12] == [0, 0, 0, 0]),
+        // nor Fn or right Fn bindings, nor edits of the knob's turns, which the vendor refuses
+        op::SET_FN_SLOT => {
+            r[1] == 0
+                && r[2] <= 127
+                && (r[2] != 65 || r[8..12] == [0, 0, 0, 0])
+                && !matches!(r[8..10], [0x0A, 0x01])
+                && r[2] != 90
+                && r[2] != 91
+                && knob_ok(r)
+        }
         // macro pages: slot 0..49, page 0..4 (256 bytes), 56 bytes each, last-page flag 0/1
         op::SET_MACRO => {
             r[1] < MACRO_SLOTS && r[2] <= 4 && r[3] == 56 && r[4] <= 1 && r[5..7] == [0, 0]
         }
         _ => true,
     }
+}
+
+/// The knob (press 53, turns 90/91) takes neither Fn, right Fn nor "while held" macros, which
+/// the vendor app refuses there: a turn has no release.
+fn knob_ok(r: &Report) -> bool {
+    ![53, 90, 91].contains(&r[2])
+        || !(matches!(r[8..10], [0x0A, 0x01]) || matches!(r[8..12], [0x09, 0x02, _, 0]))
 }
 
 fn get<T: Transport, C: Clock>(link: &mut Link<T, C>, opcode: u8) -> io::Result<Report> {
@@ -1412,8 +1433,14 @@ const MACRO_OPTIONS: usize = MACRO_SLOTS as usize * MACRO_MODES.len();
 /// because `Action::Named` is a position.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Actions {
-    unnamed: Vec<[u8; 4]>,
+    /// Codes without a name, with the layer slots they were read from. One may only be
+    /// written back where it came from: several are system functions (Fn+Space factory
+    /// reset when held, connection select) that mustn't land on other keys.
+    unnamed: Vec<([u8; 4], Vec<Source>)>,
 }
+
+/// Where a code was read: its layer and slot.
+type Source = (Layer, u8);
 
 impl Actions {
     pub fn options(&self) -> Vec<String> {
@@ -1423,7 +1450,7 @@ impl Actions {
                 options.push(format!("Macro {} ({mode})", slot + 1));
             }
         }
-        for c in &self.unnamed {
+        for (c, _) in &self.unnamed {
             options.push(format!(
                 "System {:02X} {:02X} {:02X} {:02X}",
                 c[0], c[1], c[2], c[3]
@@ -1432,8 +1459,9 @@ impl Actions {
         options
     }
 
-    /// The action for a slot's code; a code without a name is appended as an option.
-    pub fn decode(&mut self, code: [u8; 4], layer: Layer) -> Action {
+    /// The action for a slot's code; a code without a name is appended as an option, and
+    /// the slot it came from is recorded.
+    pub fn decode(&mut self, code: [u8; 4], layer: Layer, slot: u8) -> Action {
         if code == [0; 4] {
             return Action::Named(if layer == Layer::Fn {
                 BASE_LAYER
@@ -1467,16 +1495,20 @@ impl Actions {
         let i = self
             .unnamed
             .iter()
-            .position(|c| *c == code)
+            .position(|(c, _)| *c == code)
             .unwrap_or_else(|| {
-                self.unnamed.push(code);
+                self.unnamed.push((code, Vec::new()));
                 self.unnamed.len() - 1
             });
+        if !self.unnamed[i].1.contains(&(layer, slot)) {
+            self.unnamed[i].1.push((layer, slot));
+        }
         Action::Named(NAMED.len() + MACRO_OPTIONS + i)
     }
 
-    /// The code for an action, or `InvalidInput` for one this keyboard can't store there.
-    pub fn encode(&self, action: &Action, layer: Layer) -> io::Result<[u8; 4]> {
+    /// The code for an action in `layer` at `slot`, or `InvalidInput` for one this keyboard
+    /// can't store there.
+    pub fn encode(&self, action: &Action, layer: Layer, slot: u8) -> io::Result<[u8; 4]> {
         let bad =
             |why: &str| io::Error::new(io::ErrorKind::InvalidInput, format!("{action:?}: {why}"));
         match action {
@@ -1496,11 +1528,19 @@ impl Actions {
                     0,
                 ])
             }
-            Action::Named(n) => self
-                .unnamed
-                .get(n - NAMED.len() - MACRO_OPTIONS)
-                .copied()
-                .ok_or_else(|| bad("no such option")),
+            Action::Named(n) => {
+                let (code, from) = self
+                    .unnamed
+                    .get(n - NAMED.len() - MACRO_OPTIONS)
+                    .ok_or_else(|| bad("no such option"))?;
+                if from.contains(&(layer, slot)) {
+                    Ok(*code)
+                } else {
+                    Err(bad(
+                        "a system code can only go back to the key it was read from",
+                    ))
+                }
+            }
             Action::Keys(usages) => {
                 let ids: Option<Vec<u8>> = usages
                     .iter()
@@ -1693,8 +1733,8 @@ impl Stored {
     }
 }
 
-/// Raw pages read once each after one 0x80 sentinel; a page equal to the sentinel or to its
-/// own request is refused. For display; writes verify with the double read of `read_page`.
+/// Raw pages after one 0x80 sentinel, each read twice; a page that differs between its reads
+/// or equals the sentinel or its own request is refused.
 fn read_pages<T: Transport, C: Clock>(
     link: &mut Link<T, C>,
     opcode: u8,
@@ -1706,7 +1746,8 @@ fn read_pages<T: Transport, C: Clock>(
         .map(|page| {
             let request = packet(opcode, &[a, page]);
             let reply = link.query(&request)?;
-            if reply == sentinel || reply == request {
+            let again = link.query(&request)?;
+            if reply != again || reply == sentinel || reply == request {
                 return Err(io::Error::other(format!(
                     "no reply to {opcode:#04x} {a} {page}"
                 )));
@@ -1789,6 +1830,9 @@ pub fn write_key_slot<T: Transport, C: Clock>(
             layer.label()
         )));
     }
+    // unknown from here until a read-back succeeds: a failed one must not leave the old
+    // value looking current
+    stored.layers[layer.index()] = None;
     link.write(&report)?;
     let after = read_page(link, opcode, a, page)?;
     let mut map = map;
@@ -1820,8 +1864,9 @@ pub fn write_key_slot<T: Transport, C: Clock>(
 }
 
 /// Writes one macro slot, then reads it back and fills `stored` from that read, failing unless
-/// it decodes to the same repeat count and steps. Old bytes past the new end may remain; only
-/// the part up to the end marker counts.
+/// it decodes to the same repeat count and steps. Every page the encoding covers is sent, the
+/// end marker included; pages past it keep their old bytes, so only the part up to the end
+/// marker counts. Blob bytes 126 and 127 are written by the firmware itself (seen live, #67).
 pub fn write_macro<T: Transport, C: Clock>(
     link: &mut Link<T, C>,
     stored: &mut Stored,
@@ -1829,7 +1874,8 @@ pub fn write_macro<T: Transport, C: Clock>(
     repeat: u16,
     steps: &[Step],
 ) -> io::Result<()> {
-    let blob = encode_macro_steps(repeat, steps)?;
+    // a repeat count of 0 has unknown firmware behaviour: write 1
+    let blob = encode_macro_steps(repeat.max(1), steps)?;
     if blob.len() > MACRO_MAX_BYTES {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -1839,6 +1885,7 @@ pub fn write_macro<T: Transport, C: Clock>(
     let want = decode_macro_steps(&blob).expect("own encoding decodes");
     let pages = encode_macro(slot, &blob)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "bad macro slot"))?;
+    stored.macros[usize::from(slot)] = None; // unknown until the read-back succeeds
     for page in &pages {
         link.write(page)?;
     }
@@ -1866,7 +1913,7 @@ pub fn keymap_controls(stored: &Stored, actions: &mut Actions) -> Vec<Control> {
         let acts: Vec<Option<Action>> = match &stored.layers[layer.index()] {
             Some(map) => keys
                 .iter()
-                .map(|(_, slot)| Some(actions.decode(map[usize::from(*slot)], layer)))
+                .map(|(_, slot)| Some(actions.decode(map[usize::from(*slot)], layer, *slot)))
                 .collect(),
             None => vec![None; keys.len()],
         };
@@ -1973,7 +2020,8 @@ pub fn probe() -> io::Result<Vec<Box<dyn Device>>> {
                 picture_read: false,
                 stored: Stored::new(),
                 actions: Actions::default(),
-                backed_up: false,
+                backup_dir: None,
+                backed_up: Vec::new(),
             }) as Box<dyn Device>
         })
         .collect())
@@ -1996,8 +2044,10 @@ struct Ak820Max {
     stored: Stored,
     /// The keymap action list; append-only for the device's lifetime (survives reopens).
     actions: Actions,
-    /// Keymaps and macros were backed up before this link's first keymap or macro write.
-    backed_up: bool,
+    /// This link's backup directory, made on its first keymap or macro write.
+    backup_dir: Option<std::path::PathBuf>,
+    /// The items (layers, macro slots) already saved there.
+    backed_up: Vec<String>,
 }
 
 impl Ak820Max {
@@ -2014,7 +2064,8 @@ impl Ak820Max {
             self.picture_read = false;
             // the board may have changed while the link was down (another tool, a replug)
             self.stored = Stored::new();
-            self.backed_up = false;
+            self.backup_dir = None;
+            self.backed_up.clear();
         }
         Ok(self.link.as_mut().expect("just opened"))
     }
@@ -2040,29 +2091,27 @@ impl Ak820Max {
         }
     }
 
-    /// Saves the loaded keymaps and macros before the first keymap or macro write of a link.
-    /// A failed backup refuses the write.
-    fn backup(&mut self) -> io::Result<()> {
-        if self.backed_up {
+    /// Saves one item (a layer or a macro slot, as read on this link) before the first write
+    /// to it on this link, so items loaded after earlier writes are backed up too. A failed
+    /// backup refuses the write.
+    fn backup_item(&mut self, name: &str, bytes: &[u8]) -> io::Result<()> {
+        if self.backed_up.iter().any(|n| n == name) {
             return Ok(());
         }
-        let secs = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
-        let dir = backup_root().join(format!("ak820max-{secs}"));
-        std::fs::create_dir_all(&dir)?;
-        for layer in Layer::ALL {
-            if let Some(map) = &self.stored.layers[layer.index()] {
-                let bytes: Vec<u8> = map.iter().flatten().copied().collect();
-                std::fs::write(dir.join(format!("{}.bin", layer.id())), bytes)?;
+        let dir = match &self.backup_dir {
+            Some(dir) => dir.clone(),
+            None => {
+                let secs = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs());
+                let dir = backup_root().join(format!("ak820max-{secs}"));
+                std::fs::create_dir_all(&dir)?;
+                self.backup_dir = Some(dir.clone());
+                dir
             }
-        }
-        for (slot, blob) in self.stored.macros.iter().enumerate() {
-            if let Some(blob) = blob {
-                std::fs::write(dir.join(format!("macro-{:02}.bin", slot + 1)), blob)?;
-            }
-        }
-        self.backed_up = true;
+        };
+        std::fs::write(dir.join(format!("{name}.bin")), bytes)?;
+        self.backed_up.push(name.to_string());
         Ok(())
     }
 
@@ -2190,17 +2239,19 @@ impl Device for Ak820Max {
             (id, Value::Action(i, action)) if Layer::from_id(id).is_some() => {
                 let layer = Layer::from_id(id).expect("matched");
                 let slot = keymap_keys().get(*i).ok_or_else(invalid)?.1;
-                let code = self.actions.encode(action, layer)?;
+                let code = self.actions.encode(action, layer, slot)?;
+                self.link()?; // a reopen reloads, so check what's loaded after it
                 if self.stored.layers[layer.index()].is_some_and(|m| m[usize::from(slot)] == code) {
                     return Ok(()); // already so
                 }
-                if self.stored.layers[layer.index()].is_none() {
+                let Some(map) = self.stored.layers[layer.index()] else {
                     return Err(io::Error::other(format!(
                         "{} is still loading",
                         layer.label()
                     )));
-                }
-                self.backup()?;
+                };
+                let bytes: Vec<u8> = map.iter().flatten().copied().collect();
+                self.backup_item(layer.id(), &bytes)?;
                 self.link()?;
                 let (link, _) = self.link.as_mut().expect("opened above");
                 let written = write_key_slot(link, &mut self.stored, layer, slot, code);
@@ -2216,13 +2267,14 @@ impl Device for Ak820Max {
                     .filter(|s| *s < MACRO_SLOTS)
                     .ok_or_else(invalid)?;
                 let steps = m.steps.as_deref().ok_or_else(invalid)?;
-                if self.stored.macros[usize::from(slot)].is_none() {
+                self.link()?; // a reopen reloads, so check what's loaded after it
+                let Some(blob) = self.stored.macros[usize::from(slot)].clone() else {
                     return Err(io::Error::other(format!(
                         "macro {} is still loading",
                         slot + 1
                     )));
-                }
-                self.backup()?;
+                };
+                self.backup_item(&format!("macro-{:02}", slot + 1), &blob)?;
                 self.link()?;
                 let (link, _) = self.link.as_mut().expect("opened above");
                 let written =
@@ -2952,8 +3004,10 @@ mod tests {
             &pages[0][..18],
             &hex("163100380100007f010004b204320000000000")[..18]
         );
-        let clear = encode_macro(49, &[0; MACRO_BYTES]).unwrap();
-        assert_eq!(clear.len(), 1, "an empty blob clears with page 0");
+        // every page the blob covers goes out: unsent pages keep their old bytes (#67)
+        assert_eq!(encode_macro(49, &[0; MACRO_BYTES]).unwrap().len(), 5);
+        let clear = encode_macro(49, &[0; 6]).unwrap();
+        assert_eq!(clear.len(), 1, "a 6-byte empty blob clears with page 0");
         assert_eq!(&clear[0][..8], &hex("163100380100007f")[..8]);
         assert!(clear[0][8..].iter().all(|b| *b == 0));
         let long = encode_macro(0, &[1; 120]).unwrap();
@@ -3786,9 +3840,9 @@ mod tests {
             (Layer::Fn, dump_map(FN_DUMP)),
         ] {
             for (slot, code) in map.iter().enumerate() {
-                let action = actions.decode(*code, layer);
+                let action = actions.decode(*code, layer, slot as u8);
                 assert_eq!(
-                    actions.encode(&action, layer).unwrap(),
+                    actions.encode(&action, layer, slot as u8).unwrap(),
                     *code,
                     "{layer:?} slot {slot}"
                 );
@@ -3798,16 +3852,19 @@ mod tests {
         let fn_map = dump_map(FN_DUMP);
         let mut a = actions.clone();
         assert_eq!(
-            a.decode(base[0], Layer::Base1),
+            a.decode(base[0], Layer::Base1, 0),
             Action::Keys(vec![0x0007_0029])
         ); // Esc
         assert_eq!(
-            a.decode(base[53], Layer::Base1),
+            a.decode(base[53], Layer::Base1, 53),
             Action::Keys(vec![0x000C_00E2])
         ); // knob: Mute
-        assert_eq!(a.decode(base[65], Layer::Base1), Action::Named(2)); // Fn
-        assert_eq!(a.decode(base[10], Layer::Base1), Action::Named(DISABLED));
-        assert_eq!(a.decode(fn_map[0], Layer::Fn), Action::Named(BASE_LAYER));
+        assert_eq!(a.decode(base[65], Layer::Base1, 65), Action::Named(2)); // Fn
+        assert_eq!(
+            a.decode(base[10], Layer::Base1, 10),
+            Action::Named(DISABLED)
+        );
+        assert_eq!(a.decode(fn_map[0], Layer::Fn, 0), Action::Named(BASE_LAYER));
         assert_eq!(a, actions, "nothing new appended on a second decode");
         let options = actions.options();
         assert!(
@@ -3825,14 +3882,17 @@ mod tests {
     fn actions_refuse_what_the_keyboard_cant_store() {
         let a = Actions::default();
         let ctrl_c = Action::Keys(vec![0x0007_00E0, 0x0007_0006]);
-        assert_eq!(a.encode(&ctrl_c, Layer::Base1).unwrap(), [0, 0xE0, 0x06, 0]);
         assert_eq!(
-            a.encode(&Action::Keys(vec![0x000C_00E9]), Layer::Fn)
+            a.encode(&ctrl_c, Layer::Base1, 60).unwrap(),
+            [0, 0xE0, 0x06, 0]
+        );
+        assert_eq!(
+            a.encode(&Action::Keys(vec![0x000C_00E9]), Layer::Fn, 60)
                 .unwrap(),
             [3, 0, 0xE9, 0]
         );
         assert_eq!(
-            a.encode(&Action::Named(NAMED.len() + 3 * 3 + 2), Layer::Base1)
+            a.encode(&Action::Named(NAMED.len() + 3 * 3 + 2), Layer::Base1, 60)
                 .unwrap(),
             [9, 2, 3, 0]
         );
@@ -3845,7 +3905,10 @@ mod tests {
             (Action::Keys(vec![0x0007_00F0]), Layer::Base1),
             (Action::Named(NAMED.len() + MACRO_OPTIONS), Layer::Base1),
         ] {
-            assert!(a.encode(&action, layer).is_err(), "{action:?} on {layer:?}");
+            assert!(
+                a.encode(&action, layer, 60).is_err(),
+                "{action:?} on {layer:?}"
+            );
         }
     }
 
@@ -3972,9 +4035,10 @@ mod tests {
         let base = dump_map(LAYER0_DUMP);
         let fn_map = dump_map(FN_DUMP);
         let mut replies: Vec<String> = vec![rev.into()];
-        replies.extend((0..8).map(|p| page_hex(&base, p)));
+        // each page is read twice
+        replies.extend((0..8).flat_map(|p| [page_hex(&base, p), page_hex(&base, p)]));
         replies.push(rev.into());
-        replies.extend((0..8).map(|p| page_hex(&fn_map, p)));
+        replies.extend((0..8).flat_map(|p| [page_hex(&fn_map, p), page_hex(&fn_map, p)]));
         let r: Vec<&str> = replies.iter().map(String::as_str).collect();
         let mut l = link(&r);
         let mut stored = Stored::new();
@@ -3989,12 +4053,28 @@ mod tests {
         assert_eq!(stored.layers[Layer::Fn.index()], Some(fn_map));
         assert_eq!(stored.layers[Layer::Base2.index()], None);
         assert_eq!(stored.loaded(), (2, 0));
-        assert_eq!(sent(&l).iter().filter(|o| **o == 0x89).count(), 8);
-        assert_eq!(sent(&l).iter().filter(|o| **o == 0x90).count(), 8);
+        assert_eq!(sent(&l).iter().filter(|o| **o == 0x89).count(), 16);
+        assert_eq!(sent(&l).iter().filter(|o| **o == 0x90).count(), 16);
         // an empty macro is one page; a used one is four
-        let mut l = link(&[rev, &"00".repeat(64)]);
+        let zero = "00".repeat(64);
+        let mut l = link(&[rev, &zero, &zero]);
         assert_eq!(read_macro(&mut l, 7).unwrap(), vec![0; MACRO_BYTES]);
-        assert_eq!(sent(&l), [0x80, 0x8B]);
+        assert_eq!(sent(&l), [0x80, 0x8B, 0x8B]);
+        let used = format!("{:0<128}", "010004b2043200000000");
+        let mut l = link(&[
+            rev, &used, &used, rev, &zero, &zero, &zero, &zero, &zero, &zero,
+        ]);
+        let blob = read_macro(&mut l, 7).unwrap();
+        assert_eq!(blob.len(), MACRO_BYTES);
+        assert_eq!(decode_macro_steps(&blob).unwrap().1.len(), 4);
+        assert_eq!(
+            sent(&l).iter().filter(|o| **o == 0x8B).count(),
+            8,
+            "4 pages, each twice"
+        );
+        // a page that differs between its two reads is refused
+        let mut l = link(&[rev, &used, &zero]);
+        assert!(read_macro(&mut l, 7).is_err());
     }
 
     #[test]
@@ -4124,6 +4204,117 @@ mod tests {
             );
         }
         assert!(l.transport.log.is_empty());
+    }
+
+    #[test]
+    fn system_codes_only_go_back_where_they_came_from() {
+        let mut a = Actions::default();
+        let factory = a.decode([0x0A, 0x02, 0, 0], Layer::Fn, 41); // Fn+Space: factory reset held
+        assert_eq!(
+            a.encode(&factory, Layer::Fn, 41).unwrap(),
+            [0x0A, 0x02, 0, 0]
+        );
+        assert!(
+            a.encode(&factory, Layer::Fn, 60).is_err(),
+            "not onto another Fn key"
+        );
+        assert!(
+            a.encode(&factory, Layer::Base1, 41).is_err(),
+            "not onto a base layer"
+        );
+        let bt = a.decode([0x0E, 0, 0, 0], Layer::Fn, 8);
+        assert!(a.encode(&bt, Layer::Base2, 8).is_err());
+        // the same code read from a second slot may go back to either
+        let again = a.decode([0x0E, 0, 0, 0], Layer::Fn, 14);
+        assert_eq!(again, bt);
+        assert!(a.encode(&bt, Layer::Fn, 14).is_ok() && a.encode(&bt, Layer::Fn, 8).is_ok());
+    }
+
+    #[test]
+    fn knob_and_fn_layer_take_only_what_the_vendor_allows() {
+        let mut l = link(&[]);
+        let fn_code = [0x0A, 0x01, 0, 0];
+        let held = [0x09, 0x02, 3, 0];
+        let refused = [
+            encode_key_slot(0, 53, fn_code).unwrap(),
+            encode_key_slot(4, 90, [0x0A, 0x01, 0x01, 0]).unwrap(),
+            encode_key_slot(0, 91, held).unwrap(),
+            encode_fn_slot(60, fn_code).unwrap(),
+            encode_fn_slot(90, [3, 0, 0xE9, 0]).unwrap(),
+            encode_fn_slot(91, [0; 4]).unwrap(),
+        ];
+        for r in refused {
+            assert_eq!(
+                l.write(&r).unwrap_err().kind(),
+                io::ErrorKind::PermissionDenied,
+                "{:02x?}",
+                &r[..12]
+            );
+        }
+        assert!(l.transport.log.is_empty());
+        // the knob keeps ordinary bindings: a toggle macro, a consumer key
+        assert!(
+            l.write(&encode_key_slot(0, 53, [0x09, 0x01, 3, 0]).unwrap())
+                .is_ok()
+        );
+        assert!(
+            l.write(&encode_key_slot(0, 90, [3, 0, 0xE9, 0]).unwrap())
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn macro_encoder_refuses_bad_buttons_and_usages_without_panicking() {
+        for button in [0u8, 6, 16, 255] {
+            assert!(
+                encode_macro_steps(1, &[Step::Button { button, down: true }]).is_err(),
+                "button {button}"
+            );
+        }
+        for usage in [
+            0x0007_0000,
+            0x0007_0003,
+            0x0007_00E8,
+            0x0007_00FF,
+            0x0007_0104,
+            0x000C_00E9,
+            0x0009_0001,
+        ] {
+            assert!(
+                encode_macro_steps(1, &[Step::Key { usage, down: true }]).is_err(),
+                "usage {usage:#x}"
+            );
+        }
+        assert!(
+            encode_macro_steps(
+                1,
+                &[Step::Button {
+                    button: 5,
+                    down: true
+                }]
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn a_failed_read_back_leaves_the_slot_unknown() {
+        let rev = "801301000000007f";
+        let base = dump_map(LAYER0_DUMP);
+        let before = page_hex(&base, 3);
+        let mut changed = base;
+        changed[60] = [0, 0, 0x73, 0];
+        let after = page_hex(&changed, 3);
+        let mut stored = Stored::new();
+        stored.layers[0] = Some(base);
+        // the SET goes out, then the read-back is unstable
+        let mut l = link(&[rev, &before, &before, rev, &after, &before]);
+        assert!(write_key_slot(&mut l, &mut stored, Layer::Base1, 60, [0, 0, 0x73, 0]).is_err());
+        assert!(sent(&l).contains(&0x13));
+        assert_eq!(
+            stored.layers[0], None,
+            "the old value must not look current"
+        );
     }
 
     #[test]
@@ -4414,9 +4605,19 @@ mod tests {
                     }
                     let page1 =
                         read_page(&mut link, op::GET_MACRO, 49, 1).expect("read-back failed: stop");
+                    // cleared = decodes empty and blob bytes 0..=111 are zero; 126/127 (the end
+                    // of GET page 1) are written by the firmware itself (#67) and not asserted
+                    eprintln!("blob bytes 126/127: {:02x?}", &page1[62..64]);
+                    let mut blob = page0.to_vec();
+                    blob.extend_from_slice(&page1);
+                    assert_eq!(
+                        decode_macro_steps(&blob).map(|(_, s)| s.len()),
+                        Some(0),
+                        "slot 50 doesn't decode as empty"
+                    );
                     assert!(
-                        page0.iter().chain(page1.iter()).all(|b| *b == 0),
-                        "slot 50 not all zero after the clear"
+                        blob[..112].iter().all(|b| *b == 0),
+                        "slot 50 bytes 0..=111 not zero after the clear"
                     );
                 }
                 return;
