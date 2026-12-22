@@ -62,7 +62,8 @@ async fn scenario() {
         .accessible_value()
         .or(banner.accessible_label())
         .unwrap_or_default();
-    assert!(text.contains("permission denied"), "banner says {text}");
+    // the banner capitalises the driver's message
+    assert!(text.contains("Permission denied"), "banner says {text}");
 
     // Every control of every device renders, whatever its kind.
     let mut kinds = Vec::new();
@@ -92,6 +93,7 @@ async fn scenario() {
         ControlKind::KeyMap,
         ControlKind::Picture,
         ControlKind::Macros,
+        ControlKind::KeyGrid,
     ] {
         assert!(kinds.contains(&kind), "mock covers {kind:?}");
     }
@@ -656,6 +658,71 @@ async fn scenario() {
     })
     .await;
 
+    // Key grid (DKS): pick a key, stage cells, Apply; the key shows as pending behind a slow
+    // save, then the device's reply carries the cells. A cell left unknown is written as its
+    // column's first choice, and the last column offers only None and Tap.
+    let backend = ui.global::<Backend>();
+    backend.set_selected(0); // the mock keyboard
+    until("dks grid", || find(&ui, "mock:keyboard/dks/15").is_some()).await;
+    press(&ui, "mock:keyboard/dks/15"); // Q (Tab is 14)
+    assert_eq!(backend.get_grid_edit().key, 15);
+    let dks = || control(&ui, "mock:keyboard", "dks");
+    assert_eq!(
+        dks()
+            .grid_allowed
+            .row_data(3)
+            .unwrap()
+            .iter()
+            .collect::<Vec<_>>(),
+        [0, 1]
+    );
+    backend.invoke_grid_set(0, 1); // Row 1, Press: Tap
+    backend.invoke_grid_set(5, 3); // Row 2, Bottom out: Hold through
+    assert!(backend.get_grid_edit().dirty);
+    press(&ui, "mock:keyboard/save"); // 100 ms, so the write waits behind it
+    by_label(&ui, "Apply Dynamic keystroke to key Q").invoke_accessible_default_action();
+    let q = || dks().keys.row_data(15).unwrap();
+    assert!(q().pending, "the applied key isn't pending");
+    let shows = |t: &str| {
+        ElementHandle::find_by_accessible_label(&ui, t)
+            .next()
+            .is_some()
+    };
+    assert!(shows("Applying…") && !shows("Apply or discard the changes to pick another key."));
+    until("dks cells on the device", || {
+        let cells: Vec<i32> = dks().cells.iter().skip(15 * 16).take(16).collect();
+        !q().pending && cells[0] == 1 && cells[5] == 3 && cells[1] == 0
+    })
+    .await;
+    assert_eq!(q().text, "set");
+    assert!(!backend.get_grid_edit().dirty);
+    // Discard drops staged cells
+    backend.invoke_grid_set(0, 2);
+    by_label(&ui, "Discard the Dynamic keystroke changes to key Q")
+        .invoke_accessible_default_action();
+    let e = backend.get_grid_edit();
+    assert!(
+        !e.dirty && e.cells.row_data(0) == Some(1),
+        "Discard kept the edit"
+    );
+    // The last column offers only None and Tap: three Downs through its list stop at Tap
+    // (through all four options they'd reach Hold through).
+    element(&ui, "mock:keyboard/dks/15/0/3")
+        .single_click(PointerEventButton::Left)
+        .await;
+    for _ in 0..3 {
+        key(&ui, "\u{f701}");
+    }
+    key(&ui, "\n");
+    let e = backend.get_grid_edit();
+    assert_eq!(
+        e.cells.row_data(3),
+        Some(1),
+        "the last column offered more than None and Tap"
+    );
+    by_label(&ui, "Discard the Dynamic keystroke changes to key Q")
+        .invoke_accessible_default_action();
+
     // The tray's quick scenes go through the Link, numbered like every command (#81): a scene
     // sent that way reaches the mock devices.
     let send = connection.sender();
@@ -784,17 +851,42 @@ async fn scenario() {
     assert!(backend.get_finishing() && quits.get() == 1);
     until("quit after the later write", || quits.get() == 2).await;
     assert_eq!(saves(), before + 3);
+    // close, show, write, close again before the first barrier is answered: the second close
+    // sends a fresh barrier, so it quits only once the later write has run
+    crate::glue::bring_forward(&ui).unwrap();
+    save(); // A, with the first barrier behind it
+    close();
+    crate::glue::bring_forward(&ui).unwrap();
+    save(); // B, after that barrier
+    close();
+    until("quit after both writes", || quits.get() == 3).await;
+    assert_eq!(saves(), before + 5, "quit before the later write ran");
+    // keep-running switched on while "Finishing…" shows, then off while hidden: the hidden
+    // window's close is off, so the writes' replies don't quit the app
+    crate::glue::bring_forward(&ui).unwrap();
+    save();
+    close();
+    assert!(backend.get_finishing());
+    keep.set(true);
+    close();
+    assert!(!ui.window().is_visible() && !backend.get_finishing());
+    keep.set(false);
+    until("save ran", || saves() == before + 6).await;
+    for _ in 0..20 {
+        sleep(Duration::from_millis(10)).await; // the barrier's reply
+    }
+    assert_eq!(quits.get(), 3, "a reply quit the app hidden to the tray");
     // nothing queued: quits at once
     crate::glue::bring_forward(&ui).unwrap();
     close();
-    assert_eq!(quits.get(), 3);
+    assert_eq!(quits.get(), 4);
     // keep-running: hides, quits nothing, writes or not
     crate::glue::bring_forward(&ui).unwrap();
     keep.set(true);
     save();
     close();
     assert!(
-        !ui.window().is_visible() && quits.get() == 3,
+        !ui.window().is_visible() && quits.get() == 4,
         "keep-running quit"
     );
     connection.finish(Duration::from_secs(5));

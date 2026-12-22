@@ -1,6 +1,7 @@
 //! Connects the Slint UI to the I/O worker: converts the device model into the UI's
 //! structs and turns UI callbacks into worker commands.
 
+use crate::grid::GridState;
 use crate::keymap;
 use crate::macros::{self, MacroState};
 use crate::picture::{self, PictureState};
@@ -206,6 +207,11 @@ pub fn on_close(
     let (weak, l, q) = (ui.as_weak(), connection.link.clone(), quit.clone());
     ui.window().on_close_requested(move || {
         if close_to_tray() {
+            // hidden to the tray: a close waiting on writes is off, or a later reply would
+            // quit the app once keep-running is switched off again
+            if let Some(ui) = weak.upgrade() {
+                ui.global::<Backend>().set_finishing(false);
+            }
             return slint::CloseRequestResponse::HideWindow;
         }
         let mut link = l.lock().unwrap();
@@ -300,10 +306,17 @@ pub fn connect(ui: &AppWindow) -> Connection {
     let pictures = Arc::new(Mutex::new(PictureState::default()));
     let macro_state = Arc::new(Mutex::new(MacroState::default()));
     let weak = ui.as_weak();
-    let (l, ps, ms) = (link.clone(), pictures.clone(), macro_state.clone());
+    let grid = Arc::new(Mutex::new(GridState::default()));
+    let (l, ps, ms, gs) = (
+        link.clone(),
+        pictures.clone(),
+        macro_state.clone(),
+        grid.clone(),
+    );
     let (tx, worker) = worker::spawn(move |update| {
         l.lock().unwrap().replied(&update);
         ps.lock().unwrap().observe(&update);
+        gs.lock().unwrap().observe(&update);
         ms.lock().unwrap().observe(&update);
         let Some(ui) = weak.upgrade() else { return };
         publish_picture(&ui, &ps.lock().unwrap());
@@ -340,6 +353,7 @@ pub fn connect(ui: &AppWindow) -> Connection {
             tray.set_status(tray_status(&list, state.scene.as_deref()).into());
         }
         drop(state);
+        follow_grid(&ui, &mut gs.lock().unwrap());
         let link = l.lock().unwrap();
         mark_pending(&model, &link);
         hold_batch_errors(devices, &link);
@@ -452,6 +466,7 @@ pub fn connect(ui: &AppWindow) -> Connection {
         }
     };
     picture_callbacks(ui, &link, &pictures, found.clone());
+    grid_callbacks(ui, &link, &grid, found.clone());
     // LED writes: a strip's are dropped past its count as the device will have it when they
     // run (see `Link::led_fits`). `shown` is the count the UI shows, for strips only.
     let shown = |c: &Control| (c.kind == ControlKind::Strip).then_some(c.value as usize);
@@ -696,7 +711,7 @@ impl Link {
             _ => None,
         };
         let action_key = match value {
-            Value::Action(i, _) => Some(i),
+            Value::Action(i, _) | Value::KeyGrid(i, _) => Some(i),
             _ => None,
         };
         let command = Command::Set {
@@ -813,6 +828,97 @@ impl Link {
     }
 }
 
+/// With nothing staged, the grid editor shows what the device now holds for its key.
+fn follow_grid(ui: &AppWindow, state: &mut GridState) {
+    let backend = ui.global::<Backend>();
+    let view = state.view();
+    if let Some(control) = find(&backend.get_devices(), &view.device, &view.control) {
+        state.follow(&control);
+    }
+    backend.set_grid_edit(state.view());
+}
+
+/// The key-grid editor's callbacks. A disabled control (outside the AK820's Custom preset)
+/// takes no pick and no write.
+fn grid_callbacks(
+    ui: &AppWindow,
+    link: &Arc<Mutex<Link>>,
+    state: &Arc<Mutex<GridState>>,
+    found: impl Fn(&str, &str) -> Option<Control> + Clone + 'static,
+) {
+    let backend = ui.global::<Backend>();
+    let publish = {
+        let weak = ui.as_weak();
+        move |s: &GridState| {
+            if let Some(ui) = weak.upgrade() {
+                ui.global::<Backend>().set_grid_edit(s.view());
+            }
+        }
+    };
+    let (s, f, p) = (state.clone(), found.clone(), publish.clone());
+    backend.on_grid_pick(move |d, c, key| {
+        let Some(control) = f(&d, &c).filter(|c| !c.disabled) else {
+            return;
+        };
+        let mut s = s.lock().unwrap();
+        s.pick(&d, &control, index(key));
+        p(&s);
+    });
+    let (s, p) = (state.clone(), publish.clone());
+    backend.on_grid_set(move |cell, option| {
+        let mut s = s.lock().unwrap();
+        s.set(index(cell), option);
+        p(&s);
+    });
+    let (s, l, f, p, weak) = (
+        state.clone(),
+        link.clone(),
+        found.clone(),
+        publish.clone(),
+        ui.as_weak(),
+    );
+    backend.on_grid_apply(move || {
+        let mut s = s.lock().unwrap();
+        let view = s.view();
+        let Some(control) = f(&view.device, &view.control).filter(|c| !c.disabled) else {
+            return;
+        };
+        if let Some((d, c, value)) = s.apply(&control) {
+            let mut link = l.lock().unwrap();
+            link.set(&d, &c, value);
+            let seq = link.sent;
+            s.sending(seq);
+            if let Some(ui) = weak.upgrade() {
+                mark_pending(&ui.global::<Backend>().get_devices(), &link);
+            }
+        }
+        p(&s);
+    });
+    let (s, p) = (state.clone(), publish);
+    backend.on_grid_discard(move || {
+        let mut s = s.lock().unwrap();
+        let view = s.view();
+        if let Some(control) = found(&view.device, &view.control) {
+            s.discard(&control);
+        }
+        p(&s);
+    });
+    backend.on_grid_names(|options, indices| {
+        model(
+            indices
+                .iter()
+                .map(|i| options.row_data(index(i)).unwrap_or_default()),
+        )
+    });
+}
+
+/// `load`'s result, or an error if it panicked: the picker waits for a result, and without
+/// one it would stay on "Loading…" and refuse every later load.
+fn reported<T>(path: &str, load: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(load))
+        .unwrap_or_else(|_| Err(format!("Couldn't read {path}: the decoder failed.")))
+}
+
 /// Shows the staged picture and asks the UI to fetch sent previews again.
 fn publish_picture(ui: &AppWindow, state: &PictureState) {
     let backend = ui.global::<Backend>();
@@ -845,7 +951,7 @@ fn picture_callbacks(
         let (w, h) = (control.cols as usize, control.rows as usize);
         let (weak, s) = (weak.clone(), s.clone());
         thread::spawn(move || {
-            let result = picture::load(&path, w, h);
+            let result = reported(&path, || picture::load(&path, w, h));
             let _ = weak.upgrade_in_event_loop(move |ui| {
                 let mut s = s.lock().unwrap();
                 s.loaded(load, result, w, h);
@@ -903,7 +1009,8 @@ fn hold_batch_errors(devices: &VecModel<Device>, link: &Link) {
 /// Marks each key-map key whose action the worker hasn't run yet (see `Link::actions`).
 fn mark_pending(devices: &ModelRc<Device>, link: &Link) {
     for d in devices.iter() {
-        for c in d.controls.iter().filter(|c| c.kind == ControlKind::KeyMap) {
+        let per_key = |c: &Control| matches!(c.kind, ControlKind::KeyMap | ControlKind::KeyGrid);
+        for c in d.controls.iter().filter(per_key) {
             for row in 0..c.keys.row_count() {
                 let mut k = c.keys.row_data(row).unwrap();
                 let pending = link.action_pending(&d.id, &c.id, index(k.led));
@@ -1065,7 +1172,14 @@ fn sync_device(devices: &VecModel<Device>, row: usize, mut new: Device, after_wr
         // index across a model change, so only a fresh one shows the device's selection.
         let same = controls.row_count() == fresh.len()
             && controls.iter().zip(&fresh).all(|(a, b)| {
-                a.id == b.id && a.kind == b.kind && a.options.iter().eq(b.options.iter())
+                a.id == b.id
+                    && a.kind == b.kind
+                    && a.options.iter().eq(b.options.iter())
+                    // a key grid's shape, kept in place below: a change makes a new control
+                    && a.grid_rows.iter().eq(b.grid_rows.iter())
+                    && a.grid_cols.iter().eq(b.grid_cols.iter())
+                    && a.grid_allowed.iter().map(|c| c.iter().collect::<Vec<_>>())
+                        .eq(b.grid_allowed.iter().map(|c| c.iter().collect::<Vec<_>>()))
             });
         if same {
             for (i, mut c) in fresh.into_iter().enumerate() {
@@ -1075,6 +1189,10 @@ fn sync_device(devices: &VecModel<Device>, row: usize, mut new: Device, after_wr
                 // new model would also reset an unknown (-1) selection to the first option.
                 c.options = old.options;
                 c.slots = update_rows(&old.slots, c.slots, |_, _| {});
+                // a key grid's names and rules don't change; its cells update in place
+                (c.grid_rows, c.grid_cols, c.grid_allowed) =
+                    (old.grid_rows, old.grid_cols, old.grid_allowed.clone());
+                c.cells = update_rows(&old.cells, c.cells, |_, _| {});
                 c.bindings = update_rows(&old.bindings, c.bindings, |_, _| {});
                 // Key selection lives only in the UI.
                 // Selection and the pending mark live only in the UI; mark_pending recalculates the latter
@@ -1117,11 +1235,18 @@ fn update_rows<T: Clone + PartialEq + 'static>(
     old.clone()
 }
 
+/// The banner's state and message. Drivers write messages in lowercase ("set the key's mode
+/// to DKS first"), and the banner shows them as a sentence.
 fn status(s: &Status) -> (DeviceState, String) {
+    let sentence = |m: &str| {
+        let mut c = m.chars();
+        c.next()
+            .map_or(String::new(), |f| f.to_uppercase().chain(c).collect())
+    };
     match s {
         Status::Ok => (DeviceState::Ok, String::new()),
-        Status::Error(m) => (DeviceState::Error, m.clone()),
-        Status::PermissionDenied(m) => (DeviceState::Permission, m.clone()),
+        Status::Error(m) => (DeviceState::Error, sentence(m)),
+        Status::PermissionDenied(m) => (DeviceState::Permission, sentence(m)),
         Status::Disconnected => (DeviceState::Disconnected, String::new()),
     }
 }
@@ -1272,18 +1397,42 @@ fn control(c: model::Control) -> Control {
             out.options = model(slots.into_iter().map(SharedString::from));
             (out.cols, out.rows) = (width.into(), height.into());
         }
-        // shortcut: shown as text until the grid editor lands (#137, rgbgui-9e)
         Kind::KeyGrid {
-            keys, rows, cols, ..
+            keys,
+            rows,
+            cols,
+            options,
+            allowed,
+            values,
         } => {
-            out.kind = ControlKind::Readout;
-            out.text = format!(
-                "{} keys, {}×{} each; editor not available yet",
-                keys.len(),
-                rows.len(),
-                cols.len()
-            )
-            .into();
+            out.kind = ControlKind::KeyGrid;
+            (out.cols, out.rows) = extent(&keys);
+            let n = rows.len() * cols.len();
+            out.keys = model(keys.into_iter().enumerate().map(|(i, k)| {
+                Key {
+                    text: match values.get(i) {
+                        Some(Some(_)) => "set",
+                        _ => "—",
+                    }
+                    .into(),
+                    // indexed by position, as key maps are
+                    led: i as i32,
+                    ..key(k)
+                }
+            }));
+            out.cells = model(values.iter().flat_map(|v| match v {
+                Some(cells) => cells.iter().map(|&c| i32::from(c)).collect::<Vec<_>>(),
+                None => vec![-1; n],
+            }));
+            // an empty list allows every option: spell it out for the widget
+            let all: Vec<i32> = (0..options.len() as i32).collect();
+            out.grid_allowed = model((0..cols.len()).map(|c| match allowed.get(c) {
+                Some(a) if !a.is_empty() => model(a.iter().map(|&o| o as i32)),
+                _ => model(all.clone()),
+            }));
+            out.grid_rows = model(rows.into_iter().map(SharedString::from));
+            out.grid_cols = model(cols.into_iter().map(SharedString::from));
+            out.options = model(options.into_iter().map(SharedString::from));
         }
     }
     out
@@ -2398,5 +2547,53 @@ mod tests {
         h.reply();
         h.link.tx = None;
         h.worker.join().unwrap();
+    }
+
+    #[test]
+    fn a_decoder_panic_still_reports_back() {
+        let r: Result<(), String> = reported("x.png", || panic!("decoder bug"));
+        assert_eq!(r.unwrap_err(), "Couldn't read x.png: the decoder failed.");
+        assert_eq!(reported("x.png", || Ok::<_, String>(1)), Ok(1));
+    }
+
+    /// A key grid reaches the UI with every column's allowed options spelled out and each
+    /// key's cells flattened, -1 where the device can't tell.
+    #[test]
+    fn key_grids_spell_out_allowed_options_and_flatten_cells() {
+        let key = |label: &str, x: f32| model::Key {
+            label: label.into(),
+            x,
+            y: 0.0,
+            w: 1.0,
+            h: 1.0,
+            led_index: 0,
+        };
+        let names = |n: &[&str]| n.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let c = control(model::Control::new(
+            "dks",
+            "DKS",
+            Kind::KeyGrid {
+                keys: vec![key("A", 0.0), key("B", 1.0)],
+                rows: names(&["Row 1"]),
+                cols: names(&["Press", "Release"]),
+                options: names(&["None", "Tap", "Hold"]),
+                allowed: vec![vec![], vec![0, 1]],
+                values: vec![None, Some(vec![2, 1])],
+            },
+        ));
+        assert_eq!(c.kind, ControlKind::KeyGrid);
+        let allowed: Vec<Vec<i32>> = c.grid_allowed.iter().map(|a| a.iter().collect()).collect();
+        assert_eq!(allowed, [vec![0, 1, 2], vec![0, 1]]);
+        assert_eq!(c.cells.iter().collect::<Vec<_>>(), [-1, -1, 2, 1]);
+        let texts: Vec<String> = c.keys.iter().map(|k| k.text.to_string()).collect();
+        assert_eq!(texts, ["—", "set"]);
+        assert_eq!(c.keys.row_data(1).unwrap().led, 1, "indexed by position");
+    }
+
+    #[test]
+    fn banner_messages_read_as_sentences() {
+        let (_, m) = status(&Status::Error("set the key's mode to DKS first".into()));
+        assert_eq!(m, "Set the key's mode to DKS first");
+        assert_eq!(status(&Status::Error(String::new())).1, "");
     }
 }
