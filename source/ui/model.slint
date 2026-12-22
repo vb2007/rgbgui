@@ -90,6 +90,8 @@ export struct Control {
         options: [string],
         index: int,
         text: string,
+    // an Action that can't be undone: what it does, asked before the trigger is sent
+        confirm: string,
         keys: [Key],
     // macros: a summary of each slot (kept in place across updates, unlike options, so a
     // changed summary doesn't rebuild the page), the step kinds the device stores, buttons

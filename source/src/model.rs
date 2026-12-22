@@ -234,6 +234,9 @@ pub struct Control {
     pub group: Option<String>,
     pub enabled: bool,
     pub kind: Kind,
+    /// For an irreversible Action: what it does that can't be undone. The UI asks before it
+    /// sends the trigger.
+    pub confirm: Option<String>,
 }
 
 impl Control {
@@ -244,11 +247,17 @@ impl Control {
             group: None,
             enabled: true,
             kind,
+            confirm: None,
         }
     }
 
     pub fn group(mut self, group: &str) -> Self {
         self.group = Some(group.into());
+        self
+    }
+
+    pub fn confirm(mut self, consequence: &str) -> Self {
+        self.confirm = Some(consequence.into());
         self
     }
 
