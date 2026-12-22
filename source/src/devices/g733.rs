@@ -405,10 +405,6 @@ impl<T: Read + Write> G733<T> {
                 if battery.charging { ", charging" } else { "" }
             )),
         )];
-        if !self.on {
-            self.on = true;
-            self.reconnected = Some(Reconnect::PoweredOn);
-        }
         if info.lighting {
             let mut read = [None; 2];
             for (i, &(zone, _, _)) in ZONES.iter().enumerate() {
@@ -487,6 +483,11 @@ impl<T: Read + Write> G733<T> {
             "Firmware",
             Kind::Readout(info.firmware),
         ));
+        // only after a full read, so a restore never works from a stale list
+        if !self.on {
+            self.on = true;
+            self.reconnected = Some(Reconnect::PoweredOn);
+        }
         Ok(out)
     }
 
@@ -514,9 +515,19 @@ impl<T: Read + Write> G733<T> {
                         _ => return Err(hidpp::Error::BadParams),
                     }
                     // a parameter needs the active effect; refuse rather than guess one
-                    zone_effect(&mut s.hidpp, &info, ZONES[zone].0)?
+                    let effect = zone_effect(&mut s.hidpp, &info, ZONES[zone].0)?
                         .or(next.effect)
-                        .ok_or(hidpp::Error::BadParams)?
+                        .ok_or(hidpp::Error::BadParams)?;
+                    // and one the effect uses (as shown): a colour under the cycle would only
+                    // re-send the cycle with default speed, e.g. a colour restored alone
+                    let uses = match field {
+                        "color" => matches!(effect, 1 | 2),
+                        _ => matches!(effect, 2 | 3),
+                    };
+                    if !uses {
+                        return Err(hidpp::Error::BadParams);
+                    }
+                    effect
                 }
             };
             let effect = next.effect(index);
@@ -1071,6 +1082,8 @@ mod driver_tests {
         io_error: bool,
         /// setZoneEffect (fn3) answers but changes nothing: an effect that won't stick.
         ignore_effect_writes: bool,
+        /// Requests after this many are never answered, so the HID++ core times out.
+        mute_after: Option<usize>,
         /// Every request received: (feature index, function, params).
         log: Vec<(u8, u8, Vec<u8>)>,
     }
@@ -1167,7 +1180,11 @@ mod driver_tests {
                 (0x11, 0xFF, 20),
                 "long reports to index 0xFF only"
             );
-            let reply = match self.sim.lock().unwrap().answer(r[2], r[3] >> 4, &r[4..]) {
+            let mut sim = self.sim.lock().unwrap();
+            if sim.mute_after.is_some_and(|n| sim.log.len() >= n) {
+                return Ok(r.len());
+            }
+            let reply = match sim.answer(r[2], r[3] >> 4, &r[4..]) {
                 Ok(mut p) => {
                     p.resize(16, 0);
                     [&r[..4], &p].concat()
@@ -1500,7 +1517,7 @@ mod driver_tests {
             worker::run(vec![Box::new(d)], rx, move |u| utx.send(u).unwrap())
         });
         let mut sent = 0;
-        // sends `c` and waits for its reply, so any restore it caused has run too
+        // sends `c` and waits for its reply; a restore an earlier command caused has run by then
         let mut send = move |c: Command| {
             tx.send(c).unwrap();
             sent += 1;
@@ -1570,7 +1587,32 @@ mod driver_tests {
         assert!(d.set("logo.effect", &Value::Index(4)).is_err());
         assert!(d.set("eq.10", &Value::Number(1.0)).is_err());
         assert!(d.set("firmware", &Value::Trigger).is_err());
+        // the colour cycle uses no colour, Static no period: refused, not a cycle re-sent
+        let refused = d.set("logo.color", &Value::Color([0, 0, 255])).unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::InvalidInput);
+        sim.lock().unwrap().effects = [1, 1];
+        assert!(d.set("logo.period", &Value::Number(4.0)).is_err());
         assert!(sim.lock().unwrap().writes().is_empty());
+    }
+
+    #[test]
+    fn a_timeout_is_not_a_power_cycle_and_a_failed_read_raises_nothing() {
+        let (mut d, sim) = g733(baseline());
+        // the battery read answers, a later one doesn't: no power-on from a partial read
+        sim.lock().unwrap().mute_after = Some(3);
+        assert_eq!(d.controls().unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert_eq!(d.take_reconnected(), None);
+        sim.lock().unwrap().mute_after = None;
+        d.controls().unwrap();
+        assert_eq!(d.take_reconnected(), Some(Reconnect::PoweredOn));
+        // a lone timeout on a headset known to be on: still on, nothing to restore
+        let mut s = sim.lock().unwrap();
+        s.mute_after = Some(s.log.len());
+        drop(s);
+        assert!(d.controls().is_err());
+        sim.lock().unwrap().mute_after = None;
+        d.controls().unwrap();
+        assert_eq!(d.take_reconnected(), None);
     }
 
     #[test]
