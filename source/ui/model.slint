@@ -178,7 +178,7 @@ export global Backend {
     // The slot chosen for a control's uploads, kept by the glue (the widget is rebuilt with
     // its device's rows); pass the generation so it's read again when it changes.
     callback picture-choose(string, string, int);
-    pure callback picture-slot(string, string, int) -> int;
+        pure callback picture-slot(string, string, int) -> int;
         pure callback picture-sent(string, string, int, int) -> image;
     // Macros: the macro being edited and the edits; the glue keeps the staged macro.
     in property <MacroEdit> macro-edit;

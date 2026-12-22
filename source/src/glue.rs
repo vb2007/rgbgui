@@ -2,8 +2,8 @@
 //! structs and turns UI callbacks into worker commands.
 
 use crate::keymap;
-use crate::picture::{self, PictureState};
 use crate::macros::{self, MacroState};
+use crate::picture::{self, PictureState};
 use crate::{AppWindow, Backend, Binding, Control, ControlKind, Device, DeviceState, Key, Tray};
 use rgbgui::model::Fit;
 use rgbgui::model::{self, Kind, Rgb, Scene, Value};
@@ -214,7 +214,12 @@ pub fn on_close(
             q();
             return slint::CloseRequestResponse::HideWindow;
         }
-        if link.closing.is_none() {
+        // a fresh barrier unless one is already being waited for: an earlier close that a
+        // show request cancelled doesn't cover writes sent since
+        let finishing = weak
+            .upgrade()
+            .is_some_and(|ui| ui.global::<Backend>().get_finishing());
+        if link.closing.is_none() || !finishing {
             link.closing = link.send(Command::Refresh);
         }
         if let Some(ui) = weak.upgrade() {
@@ -303,7 +308,6 @@ pub fn connect(ui: &AppWindow) -> Connection {
         let Some(ui) = weak.upgrade() else { return };
         publish_picture(&ui, &ps.lock().unwrap());
         publish_macro(&ui, ms.lock().unwrap().view());
-        close_when_drained(&ui, &mut l.lock().unwrap());
         let model = ui.global::<Backend>().get_devices();
         let Some(devices) = model.as_any().downcast_ref::<VecModel<Device>>() else {
             return;
@@ -339,6 +343,7 @@ pub fn connect(ui: &AppWindow) -> Connection {
         let link = l.lock().unwrap();
         mark_pending(&model, &link);
         hold_batch_errors(devices, &link);
+        drop(link);
         // A screen cooling down after an upload reads as disabled; ask again shortly rather
         // than at the next periodic refresh, so it's usable as soon as it is (for 30 s after
         // an upload, so a screen disabled for another reason isn't polled for ever).
@@ -347,12 +352,19 @@ pub fn connect(ui: &AppWindow) -> Connection {
                 .iter()
                 .any(|c| c.kind == ControlKind::Picture && c.disabled)
         });
-        if cooling && ps.lock().unwrap().cooling() {
-            let l = l.clone();
+        // one poll at a time: every update while cooling (a slider drag) would start another
+        let mut pictures = ps.lock().unwrap();
+        if cooling && pictures.cooling() && !pictures.polling {
+            pictures.polling = true;
+            let (l, ps) = (l.clone(), ps.clone());
             Timer::single_shot(Duration::from_secs(1), move || {
+                ps.lock().unwrap().polling = false;
                 l.lock().unwrap().send(Command::Refresh);
             });
         }
+        drop(pictures);
+        // last, with no lock held: closing again runs on_close, which locks the Link
+        close_when_drained(&ui, &l);
     });
 
     link.lock().unwrap().tx = Some(tx);
@@ -526,14 +538,18 @@ pub fn connect(ui: &AppWindow) -> Connection {
 
 /// Once the close barrier (see `on_close`) is answered, asks to close again, which now quits;
 /// unless a show request cancelled the close meanwhile.
-fn close_when_drained(ui: &AppWindow, link: &mut Link) {
-    if link.drained() {
-        if ui.global::<Backend>().get_finishing() {
-            ui.window()
-                .dispatch_event(slint::platform::WindowEvent::CloseRequested);
-        } else {
+fn close_when_drained(ui: &AppWindow, link: &Arc<Mutex<Link>>) {
+    let close = {
+        let mut link = link.lock().unwrap();
+        let finishing = ui.global::<Backend>().get_finishing();
+        if link.drained() && !finishing {
             link.closing = None;
         }
+        link.drained() && finishing
+    };
+    if close {
+        ui.window()
+            .dispatch_event(slint::platform::WindowEvent::CloseRequested);
     }
 }
 
@@ -593,10 +609,7 @@ fn macro_callbacks(ui: &AppWindow, link: &Arc<Mutex<Link>>, state: &Arc<Mutex<Ma
     let (weak, s) = (ui.as_weak(), state.clone());
     backend.on_macro_discard(move || {
         let mut s = s.lock().unwrap();
-        if let Some(e) = s.editor.as_ref() {
-            let (d, c, slot) = (e.device.clone(), e.control.clone(), e.slot);
-            s.open(&d, &c, slot);
-        }
+        s.discard();
         if let Some(ui) = weak.upgrade() {
             publish_macro(&ui, s.view());
         }
@@ -708,7 +721,11 @@ impl Link {
     /// A second batch on a device whose first is still running extends it, so the first
     /// one's refusal stays until both have run.
     fn batch(&mut self, device: &str, first: u64) {
-        let old = self.batches.remove(device);
+        // a batch whose replies have all come is over: a new one starts clean
+        let old = self
+            .batches
+            .remove(device)
+            .filter(|b| b.last > self.answered);
         self.batches.insert(
             device.into(),
             Batch {
@@ -1240,7 +1257,7 @@ fn control(c: model::Control) -> Control {
         } => {
             out.kind = ControlKind::Macros;
             out.slots = model(macros::summaries(&macros));
-            out.move_limit = macros::move_limit(&size);
+            out.move_limit = macros::move_limit(&size, &steps);
             out.step_kinds = model(steps.into_iter().map(macros::kind_index));
             out.buttons = buttons.into();
             out.max = max_bytes as f32;
@@ -2327,22 +2344,33 @@ mod tests {
     #[test]
     fn a_second_batch_keeps_the_first_ones_refusal() {
         const KB: &str = "mock:keyboard";
-        let mut h = Harness::gating("mock:mouse");
+        let mut h = Harness::gating(KB);
         let fn_key = 58; // the mock refuses to remap Fn
         h.link
-            .set(KB, "layer1", Value::Action(fn_key, model::Action::Named(1))); // #1 refused
+            .set(KB, "layer1", Value::Action(fn_key, model::Action::Named(1))); // #1, held
+        h.busy();
         h.link.batch(KB, 1);
-        h.reply();
+        // a second Apply while the first still runs
         h.link
-            .set(KB, "layer1", Value::Action(0, model::Action::Named(1))); // #2, a new batch
+            .set(KB, "layer1", Value::Action(0, model::Action::Named(1))); // #2
         h.link.batch(KB, 2);
-        h.reply();
+        h.step(); // #1's refusal
+        h.gate = None;
+        h.reply(); // #2's success
         let held = h.link.batches.get(KB).and_then(|b| b.error.clone());
         assert!(
             matches!(held, Some((DeviceState::Error, _))),
             "the first refusal was dropped"
         );
-        h.gate = None;
+        // once both have run, a new batch starts clean
+        h.link
+            .set(KB, "layer1", Value::Action(1, model::Action::Named(1))); // #3
+        h.link.batch(KB, 3);
+        assert!(
+            h.link.batches.get(KB).is_some_and(|b| b.error.is_none()),
+            "an old refusal stuck"
+        );
+        h.reply();
         h.link.tx = None;
         h.worker.join().unwrap();
     }

@@ -263,7 +263,7 @@ export component AppWindow inherits Window {
         }
     }
 
-    // Shown while closing waits for queued device writes (see glue::close_guard).
+    // Shown while closing waits for queued device writes (see glue::on_close).
     if Backend.finishing: Rectangle {
         background: Theme.page.with-alpha(0.85);
 

@@ -106,9 +106,10 @@ fn clamp_i32(n: usize) -> i32 {
 
 /// The largest move (each way) one step can hold on this device: devices that store moves
 /// as a byte (the AK820) can't encode one of 128, so their size function says usize::MAX.
-pub fn move_limit(size: &MacroSize) -> i32 {
+/// Only probed on a device that stores moves: a size function needn't handle the others.
+pub fn move_limit(size: &MacroSize, kinds: &[StepKind]) -> i32 {
     let step = Step::Move { dx: 128, dy: 0 };
-    if size.0(&[step]) == usize::MAX {
+    if kinds.contains(&StepKind::Move) && size.0(&[step]) == usize::MAX {
         127
     } else {
         i16::MAX.into()
@@ -211,13 +212,22 @@ impl Editor {
 
     /// The editor as the UI shows it, checked against the device's current control.
     pub fn view(&self, kind: &Kind) -> MacroEdit {
-        let Kind::Macros { macros, size, .. } = kind else {
+        let Kind::Macros {
+            macros,
+            size,
+            steps: kinds,
+            ..
+        } = kind
+        else {
             return MacroEdit::default();
         };
         let Some(m) = macros.get(self.slot) else {
             return MacroEdit::default();
         };
-        let bytes = size.0(&self.steps);
+        // the driver's size function only sees steps it stores, as in the model's own check
+        // (an unstored kind is the problem shown instead)
+        let stored = self.steps.iter().all(|s| kinds.contains(&s.kind()));
+        let bytes = if stored { size.0(&self.steps) } else { 0 };
         let others = macros
             .iter()
             .enumerate()
@@ -341,6 +351,13 @@ impl MacroState {
             self.editor = None;
             self.open(&device, &control, slot);
         }
+    }
+
+    /// Drops the staged edits and starts again from what the device holds. Not through
+    /// `open`, which refuses while there are unsaved edits.
+    pub fn discard(&mut self) {
+        let Some(e) = self.editor.take() else { return };
+        self.open(&e.device, &e.control, e.slot);
     }
 
     /// Opens a slot for editing, unless another macro has unsaved edits (the UI disables the
@@ -579,7 +596,7 @@ mod tests {
         let Kind::Macros { size, .. } = kind() else {
             unreachable!()
         };
-        assert_eq!(move_limit(&size), i32::from(i16::MAX));
+        assert_eq!(move_limit(&size, &[StepKind::Move]), i32::from(i16::MAX));
         let mut k = kind();
         if let Kind::Macros { size, .. } = &mut k {
             *size = MacroSize(bytewise);
@@ -587,7 +604,12 @@ mod tests {
         let Kind::Macros { size, .. } = &k else {
             unreachable!()
         };
-        assert_eq!(move_limit(size), 127);
+        assert_eq!(move_limit(size, &[StepKind::Move]), 127);
+        assert_eq!(
+            move_limit(size, &[StepKind::Key]),
+            i32::from(i16::MAX),
+            "probed without moves"
+        );
         let mut e = Editor::open("d", "macros", &k, 0).unwrap();
         e.insert(0, Step::Move { dx: 300, dy: 0 });
         let v = e.view(&k);

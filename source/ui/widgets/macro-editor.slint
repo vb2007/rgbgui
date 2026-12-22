@@ -184,7 +184,7 @@ component StepRow inherits HorizontalLayout {
         }
 
         SpinBox {
-            width: 80px;
+            width: 100px;
             enabled: root.enabled;
             accessible-label: root.label + " " + root.name + (root.step.kind == 4 ? " move right" : " scroll right");
             accessible-id: root.aid + "/dx";
@@ -207,7 +207,7 @@ component StepRow inherits HorizontalLayout {
         }
 
         SpinBox {
-            width: 80px;
+            width: 100px;
             enabled: root.enabled;
             accessible-label: root.label + " " + root.name + (root.step.kind == 4 ? " move down" : " scroll up");
             accessible-id: root.aid + "/dy";

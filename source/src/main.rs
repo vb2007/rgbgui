@@ -12,8 +12,8 @@ use std::time::Duration;
 mod e2e;
 mod glue;
 mod keymap;
-mod picture;
 mod macros;
+mod picture;
 
 slint::include_modules!();
 
