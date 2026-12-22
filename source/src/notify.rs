@@ -25,7 +25,7 @@ pub struct Battery {
 }
 
 /// Reads a device's "battery" readout, such as "57% (estimate, 3912 mV), charging",
-/// "50 % (3825 mV)" or "full (4215 mV)".
+/// "87 %, full" or "full (4215 mV)".
 pub fn battery(controls: &[Control]) -> Option<Battery> {
     let text = controls.iter().find_map(|c| match (&*c.id, &c.kind) {
         ("battery", Kind::Readout(t)) => Some(t.to_lowercase()),
@@ -181,7 +181,7 @@ mod tests {
                 charging: true
             }
         );
-        // G502 on battery, and on its cable
+        // G502: only its cable is driven today; the percentage form is for its receiver later
         assert_eq!(
             b("50 % (3825 mV)"),
             Battery {
@@ -208,6 +208,28 @@ mod tests {
             Battery {
                 percent: None,
                 charging: true
+            }
+        );
+        // Steam Controller
+        assert_eq!(
+            b("87 %, charging"),
+            Battery {
+                percent: Some(87),
+                charging: true
+            }
+        );
+        assert_eq!(
+            b("100 %, full"),
+            Battery {
+                percent: Some(100),
+                charging: true
+            }
+        );
+        assert_eq!(
+            b("9 %, charge state unknown"),
+            Battery {
+                percent: Some(9),
+                charging: false
             }
         );
         // mock
