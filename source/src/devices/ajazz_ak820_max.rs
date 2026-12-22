@@ -435,7 +435,8 @@ pub const KEYS: &[KeyCap] = &[
 // ---- Driver ----------------------------------------------------------------------------
 
 use crate::model::{
-    Action, Control, Device, DeviceKind, Key, Kind, Macro, MacroSize, Rgb, Step, StepKind, Value,
+    Action, Control, Device, DeviceKind, Key, Kind, Macro, MacroSize, Rgb, Scene, ScenePlan, Step,
+    StepKind, Value,
 };
 use crate::transport::hidraw::{self, Hidraw};
 use std::io;
@@ -2452,7 +2453,45 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
     }
 }
 
+/// The Effect choice's index of the effect named `name`.
+fn effect_index(name: &str) -> usize {
+    EFFECTS
+        .iter()
+        .position(|e| e.1 == name)
+        .expect("a known effect name")
+}
+
+/// A scene in at most three SETs, each paced 2 s apart, so the plan is marked slow. Backlight
+/// on comes first (a no-op when it already is), then the effect, then its colour. These are
+/// LEDPARAM and option writes, never the per-key picture upload; whether the board keeps them
+/// across a power-off is unverified.
+fn scene_plan(scene: &Scene) -> ScenePlan {
+    let set = |id: &str, v: Value| (id.to_string(), v);
+    let on = set("backlight", Value::Bool(true));
+    let effect = |name| set("effect", Value::Index(effect_index(name)));
+    let mut plan = match *scene {
+        Scene::Off => ScenePlan::exact(vec![set("backlight", Value::Bool(false))]),
+        Scene::Static(c) => {
+            ScenePlan::exact(vec![on, effect("Static"), set("colour", Value::Color(c))])
+        }
+        Scene::Rainbow => ScenePlan::exact(vec![
+            on,
+            effect("Wave"),
+            set("colour_mode", Value::Index(RAINBOW)),
+        ]),
+        Scene::TwoColour(a, _) => ScenePlan::close(
+            vec![on, effect("Breathing"), set("colour", Value::Color(a))],
+            "breathes in the first colour; the keyboard has no two-colour effect",
+        ),
+    };
+    plan.slow = true;
+    plan
+}
+
 impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
+    fn scene(&self, scene: &Scene) -> ScenePlan {
+        scene_plan(scene)
+    }
     fn id(&self) -> String {
         self.id.clone()
     }
@@ -2889,6 +2928,40 @@ mod tests {
 
     fn captured_state() -> State {
         read_state(&mut link(&PASS)).unwrap()
+    }
+
+    #[test]
+    fn scene_plans_encode_step_by_step() {
+        let scenes = [
+            Scene::Off,
+            Scene::Static([1, 2, 3]),
+            Scene::Rainbow,
+            Scene::TwoColour([255, 0, 0], [0, 0, 255]),
+        ];
+        for sc in &scenes {
+            let plan = scene_plan(sc);
+            assert!(plan.slow && plan.changes.len() <= 3, "{sc:?}");
+            let mut state = captured_state();
+            let modes = vec![None; usize::from(MAX_MODE) + 1];
+            for (id, v) in &plan.changes {
+                assert!(!id.starts_with("keys"), "{sc:?}: {id}");
+                let r = encode_change(&state, &modes, id, v)
+                    .unwrap_or_else(|e| panic!("{sc:?} {id}: {e}"));
+                assert_ne!(r[0], op::SET_USERPIC, "{sc:?}: no picture upload");
+                // track what the next change depends on: the effect, and the backlight bit
+                match (id.as_str(), v) {
+                    ("effect", Value::Index(i)) => state.led.mode = EFFECTS[*i].0,
+                    ("backlight", Value::Bool(on)) => {
+                        set_bit(&mut state.options[0], OPT_BACKLIGHT_OFF, !on)
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let rainbow = scene_plan(&Scene::Rainbow).changes;
+        assert_eq!(rainbow[1], ("effect".into(), Value::Index(3)));
+        assert_eq!(EFFECTS[3].1, "Wave");
+        assert_eq!(rainbow[2], ("colour_mode".into(), Value::Index(RAINBOW)));
     }
 
     #[test]
