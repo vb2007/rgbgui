@@ -387,7 +387,10 @@ fn motherboard() -> Vec<Control> {
             "effect",
             "Effect",
             Kind::Choice {
-                options: ["Static", "Pulse", "Cycle"].map(String::from).to_vec(),
+                // the last one long, like real devices' ("Never (drains the battery)")
+                options: ["Static", "Pulse", "Cycle", "Colour cycle across every zone"]
+                    .map(String::from)
+                    .to_vec(),
                 index: None,
             },
         )

@@ -436,6 +436,23 @@ async fn scenario() {
             .unwrap_or_default(),
         "Pulse"
     );
+    // A long choice widens the drop-down past its 200 px minimum instead of being cut off.
+    set(
+        &ui,
+        "mock:motherboard/effect",
+        "Colour cycle across every zone",
+    );
+    until("long effect", || {
+        value(&ui, "mock:motherboard/effect") == "Colour cycle across every zone"
+    })
+    .await;
+    let width = element(&ui, "mock:motherboard/effect").size().width;
+    assert!(width > 200.0, "the long choice is cut off at {width} px");
+    set(&ui, "mock:motherboard/effect", "Pulse");
+    until("effect back", || {
+        value(&ui, "mock:motherboard/effect") == "Pulse"
+    })
+    .await;
     set(&ui, "mock:motherboard/speed", "5");
     // the device's reply, not the slider's own state: known and 5 in the model
     until("speed known", || {
