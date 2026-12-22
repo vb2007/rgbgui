@@ -93,7 +93,10 @@ fn start_within(dir: &Path, name: &str, wait: Duration) -> io::Result<Start> {
         .write(true)
         .open(&path)
         // flock needs no write access: a lock file someone made read-only still works
-        .or_else(|_| File::open(&path))
+        .or_else(|rw| {
+            File::open(&path)
+                .map_err(|ro| io::Error::new(ro.kind(), format!("{rw}; read-only: {ro}")))
+        })
         .map_err(|e| at(&path, e))?;
     let socket = dir.join(format!("{name}.sock"));
     let deadline = Instant::now() + wait;
@@ -115,16 +118,25 @@ fn start_within(dir: &Path, name: &str, wait: Duration) -> io::Result<Start> {
             }
             Err(TryLockError::WouldBlock) => match ask(&socket) {
                 Ok(SHOWN) => return Ok(Start::Shown),
-                Ok(CLOSING) => "it is closing".to_string(),
-                Ok(other) => format!("it answered {other:#04x}"),
-                Err(e) => e.to_string(),
+                Ok(CLOSING) => Err("it is closing".to_string()),
+                Ok(other) => Ok(format!("it answered {other:#04x}")),
+                Err(e) => Ok(e.to_string()),
             },
             Err(TryLockError::Error(e)) => return Err(at(&path, e)),
         };
         if !told {
-            eprintln!("rgbgui is already running ({why}); waiting for it to exit");
+            // plain words here; the technical reason goes into the error if it never exits
+            if why.is_err() {
+                eprintln!("rgbgui is closing; waiting for it to finish");
+            } else {
+                eprintln!(
+                    "rgbgui is already running but didn't answer; waiting up to {} s for it to close",
+                    wait.as_secs()
+                );
+            }
             told = true;
         }
+        let why = why.unwrap_or_else(|closing| closing);
         if Instant::now() >= deadline {
             return Err(io::Error::other(format!(
                 "rgbgui is already running, but it neither came forward nor exited within {} s \
@@ -146,6 +158,21 @@ fn ask(socket: &Path) -> io::Result<u8> {
     Ok(answer[0])
 }
 
+/// Hands each accepted connection to `handle`. A failed accept (say EMFILE, out of file
+/// descriptors) calls `pause` first, so a lasting failure can't spin a core.
+fn serve<S>(
+    incoming: impl Iterator<Item = io::Result<S>>,
+    mut handle: impl FnMut(S),
+    mut pause: impl FnMut(),
+) {
+    for stream in incoming {
+        match stream {
+            Ok(stream) => handle(stream),
+            Err(_) => pause(),
+        }
+    }
+}
+
 fn at(path: &Path, e: io::Error) -> io::Error {
     io::Error::new(e.kind(), format!("{}: {e}", path.display()))
 }
@@ -158,13 +185,17 @@ impl Guard {
         let listener = self.listener.try_clone()?;
         let closing = self.closing.clone();
         std::thread::spawn(move || {
-            for mut stream in listener.incoming().flatten() {
-                if closing.load(Ordering::Acquire) {
-                    let _ = stream.write_all(&[CLOSING]);
-                } else {
-                    show(Ack(stream));
-                }
-            }
+            serve(
+                listener.incoming(),
+                |mut stream| {
+                    if closing.load(Ordering::Acquire) {
+                        let _ = stream.write_all(&[CLOSING]);
+                    } else {
+                        show(Ack(stream));
+                    }
+                },
+                || std::thread::sleep(Duration::from_millis(100)),
+            )
         });
         Ok(())
     }
@@ -297,6 +328,35 @@ mod tests {
         let guard = first(&dir);
         guard.on_show(Ack::shown).unwrap();
         assert!(matches!(start(&dir, "t").unwrap(), Start::Shown));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_failed_accept_pauses_before_the_next() {
+        let incoming = [
+            Err(io::Error::from_raw_os_error(libc::EMFILE)),
+            Err(io::Error::from_raw_os_error(libc::EMFILE)),
+            Ok(7),
+        ];
+        let log = std::cell::RefCell::new(Vec::<String>::new());
+        serve(
+            incoming.into_iter(),
+            |s| log.borrow_mut().push(format!("handle {s}")),
+            || log.borrow_mut().push("pause".into()),
+        );
+        assert_eq!(log.into_inner(), ["pause", "pause", "handle 7"]);
+    }
+
+    #[test]
+    fn an_unopenable_lock_file_reports_both_attempts_and_the_path() {
+        let dir = temp_dir();
+        let e = match start(&dir.join("missing"), "t") {
+            Err(e) => e,
+            Ok(_) => panic!("must fail"),
+        };
+        let text = e.to_string();
+        assert!(text.contains("missing/t.lock"), "{text}");
+        assert!(text.contains("read-only:"), "{text}");
         fs::remove_dir_all(dir).unwrap();
     }
 
