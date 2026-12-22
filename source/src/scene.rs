@@ -77,7 +77,7 @@ pub fn run(device: &mut dyn Device, plan: &ScenePlan) -> Result<(), (usize, io::
         );
         return Err((i, e));
     }
-    apply(device, &plan.changes)
+    device.apply_scene(&plan.changes)
 }
 
 /// The scenes `rgbgui --scene` accepts (#143), for messages.
@@ -568,6 +568,39 @@ mod tests {
         let colour = [Control::new("c", "Colour", Kind::Color(None))];
         let press = ScenePlan::exact(vec![("c".into(), Value::Trigger)]);
         assert_eq!(check_plan(&colour, &press), Err("c: a press".into()));
+    }
+
+    #[test]
+    fn run_hands_a_driver_the_whole_plan_but_never_a_press() {
+        /// Writes a whole look at once: records each batch it was given.
+        struct Batch(Vec<Vec<String>>);
+        impl Device for Batch {
+            fn id(&self) -> String {
+                "batch".into()
+            }
+            fn name(&self) -> String {
+                "batch".into()
+            }
+            fn kind(&self) -> DeviceKind {
+                DeviceKind::Other
+            }
+            fn controls(&mut self) -> io::Result<Vec<Control>> {
+                Ok(Vec::new())
+            }
+            fn set(&mut self, _: &str, _: &Value) -> io::Result<()> {
+                panic!("a batching driver isn't sent the changes one by one")
+            }
+            fn apply_scene(&mut self, c: &[(String, Value)]) -> Result<(), (usize, io::Error)> {
+                self.0.push(c.iter().map(|(id, _)| id.clone()).collect());
+                Ok(())
+            }
+        }
+        let mut d = Batch(Vec::new());
+        run(&mut d, &ScenePlan::exact(changes(&["a", "b", "c"]))).unwrap();
+        assert_eq!(d.0, [["a", "b", "c"]]);
+        let press = ScenePlan::exact(vec![("save".into(), Value::Trigger)]);
+        assert!(run(&mut d, &press).is_err());
+        assert_eq!(d.0.len(), 1);
     }
 
     #[test]
