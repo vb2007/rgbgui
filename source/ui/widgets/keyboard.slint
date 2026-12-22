@@ -22,7 +22,11 @@ export component KeyboardEditor inherits VerticalLayout {
     in property <bool> action-mode;
     in property <int> max-keys; // most usages in one key combination
     callback apply-action(int, [int]); // (option index, or -1 for the key combination)
-    private property <bool> selecting: value-mode || action-mode;
+    // Pick mode (key grids): one key at a time, `picked`; each key shows its text.
+    in property <bool> pick-mode;
+    in property <int> picked: -1;
+    callback key-picked(int);
+    private property <bool> selecting: value-mode || action-mode || pick-mode;
     in property <float> min;
     in property <float> max;
     in property <float> step;
@@ -46,7 +50,9 @@ export component KeyboardEditor inherits VerticalLayout {
         if !root.enabled {
             return;
         }
-        if root.selecting {
+        if root.pick-mode {
+            root.key-picked(i);
+        } else if root.selecting {
             root.keys[i].selected = !root.keys[i].selected;
         } else {
             root.keys[i].color = root.brush;
@@ -263,6 +269,8 @@ export component KeyboardEditor inherits VerticalLayout {
         }
 
         for k[i] in root.keys: Rectangle {
+            // selected: in pick mode, the picked key
+            property <bool> on: root.pick-mode ? i == root.picked : k.selected;
             x: k.x * root.unit-size + 2px;
             y: k.y * root.unit-size + 2px;
             width: k.w * root.unit-size - 4px;
@@ -270,15 +278,15 @@ export component KeyboardEditor inherits VerticalLayout {
             border-radius: 5px;
             // Value mode, and keys whose colour is unknown, use the neutral look.
             // A selected key is filled with the accent colour: at least 3:1 against unselected keys.
-            background: root.selecting ? (k.selected ? Palette.accent-background : Theme.sidebar) : k.color == transparent ? Theme.sidebar : k.color;
+            background: root.selecting ? (on ? Palette.accent-background : Theme.sidebar) : k.color == transparent ? Theme.sidebar : k.color;
             border-width: 1px;
             border-color: Theme.border;
             accessible-role: button;
             accessible-label: "Key " + k.label;
             accessible-id: root.aid + "/" + k.led;
-            accessible-value: root.action-mode ? (k.text == "—" ? "unknown" : k.text) : root.value-mode ? (k.known ? root.show(k) : "unknown") : Backend.color-hex(k.color);
+            accessible-value: root.action-mode || root.pick-mode ? (k.text == "—" ? "unknown" : k.text) : root.value-mode ? (k.known ? root.show(k) : "unknown") : Backend.color-hex(k.color);
             accessible-description: k.pending ? "being written" : "";
-            accessible-item-selected: k.selected;
+            accessible-item-selected: on;
             accessible-enabled: root.enabled;
             accessible-action-default => {
                 root.activate(i);
@@ -299,23 +307,23 @@ export component KeyboardEditor inherits VerticalLayout {
                     font-size: 0.92rem;
                     overflow: elide;
                     horizontal-alignment: center;
-                    color: root.selecting ? (k.selected ? Palette.accent-foreground : Theme.text) : k.color == transparent ? Theme.text : Backend.ink(k.color);
+                    color: root.selecting ? (on ? Palette.accent-foreground : Theme.text) : k.color == transparent ? Theme.text : Backend.ink(k.color);
                 }
 
                 if root.selecting: Text {
                     // a key map's action, marked while its write is still in the queue
-                    text: root.action-mode ? (k.pending ? "… " : "") + k.text : root.show(k);
+                    text: root.action-mode || root.pick-mode ? (k.pending ? "… " : "") + k.text : root.show(k);
                     font-size: 0.9rem;
                     overflow: elide;
                     horizontal-alignment: center;
-                    color: k.selected ? Palette.accent-foreground : Theme.muted;
+                    color: on ? Palette.accent-foreground : Theme.muted;
                 }
             }
 
             if grid.has-focus && i == root.cursor: FocusRing {
                 border-radius: 5px;
-                outer: root.selecting && k.selected ? Theme.page : Theme.focus;
-                inner: root.selecting && k.selected ? Theme.text : Theme.page;
+                outer: root.selecting && on ? Theme.page : Theme.focus;
+                inner: root.selecting && on ? Theme.text : Theme.page;
             }
 
             TouchArea {

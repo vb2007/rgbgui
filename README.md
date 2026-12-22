@@ -119,6 +119,8 @@ All screenshots are of demo mode.
 | The About dialog, with the Slint attribution | A key map: select keys, pick an action or a key combination, apply |
 | ![Macro editor](docs/screenshots/macros.png) | ![Screen picture](docs/screenshots/screen-picture.png) |
 | A macro: key presses, delays and mouse steps, with the device's byte limits | A screen picture: the file as it will be sent, and what was sent this session |
+| ![Dynamic keystroke](docs/screenshots/dks.png) | |
+| Dynamic keystroke: pick a key, then what it does at each stage of travel | |
 
 ## Development
 

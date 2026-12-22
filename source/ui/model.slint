@@ -15,7 +15,8 @@ export enum ControlKind {
     button-map,
     key-map,
     picture,
-    macros }
+    macros,
+    key-grid }
 
 // Geometry in key units (1 = one standard key); led is the index the driver writes.
 // value/known: the key's value in a per-key-value control (known is false while the device can't tell).
@@ -103,6 +104,12 @@ export struct Control {
         rows: float,
         colors: [color],
         bindings: [Binding],
+    // key-grid (DKS): row and column names, the option indices each column allows (options
+    // holds their names), and every key's cells, row-major per key (-1 = unknown)
+        grid-rows: [string],
+        grid-cols: [string],
+        grid-allowed: [[int]],
+        cells: [int],
     }
 
 // The screen picture staged for upload (see src/picture.rs): preview holds the exact pixels
@@ -118,6 +125,16 @@ export struct PictureEdit {
         uploading: bool,
         slot: int,
         done: bool,
+    }
+
+// The key-grid key being edited (see src/grid.rs): its staged cells, -1 for unknown.
+export struct GridEdit {
+        device: string,
+        control: string,
+        key: int,
+        cells: [int],
+        dirty: bool,
+        applying: bool, // an Apply is waiting for the device's reply
     }
 
 export struct Device {
@@ -203,6 +220,13 @@ export global Backend {
     // Closing: device writes are still running; "Close anyway" calls close-now.
     in property <bool> finishing;
         callback close-now();
+    // Key grids (DKS): pick a key, stage a cell's option, apply the key or discard its edits.
+    in property <GridEdit> grid-edit;
+        callback grid-pick(string, string, int); // (device, control, key)
+    callback grid-set(int, int); // (cell, option index)
+    callback grid-apply();
+        callback grid-discard();
+    pure callback grid-names([string], [int]) -> [string]; // (options, indices) → their names
         ink(c) => {
             c.to-oklch().lightness > 0.56 ? black : white
         }
