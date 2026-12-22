@@ -28,6 +28,11 @@ prefix=$(realpath -ms -- "$prefix")
 case $prefix in
     *[!A-Za-z0-9._/-]*) echo "--prefix may hold only letters, digits and . _ / -" >&2; exit 2 ;;
 esac
+# "/" would scatter files over the root, and reach /usr's folders through merged-usr links.
+if [ "$(realpath -m -- "$prefix")" = / ]; then
+    echo "--prefix / is not supported; use /usr or /usr/local" >&2
+    exit 2
+fi
 if [ "$(id -u)" -ne 0 ]; then
     echo "Run it as root: sudo $0" >&2
     exit 1
@@ -43,16 +48,23 @@ rm -f "$prefix/bin/rgbgui" \
     "$prefix/share/doc/rgbgui/README.md" \
     "$prefix/lib/udev/rules.d/70-rgbgui.rules" \
     "$prefix/lib/modules-load.d/rgbgui-i2c.conf"
-# Drop the folders install.sh made, if empty. Under /usr they belong to the system's packages.
-if [ "$prefix" != /usr ]; then
+# Drop the folders install.sh made, if empty. Under /usr they belong to the system's packages,
+# and so do /usr/local's bin, lib and share; compare the resolved path, symlinks included.
+real=$(realpath -m -- "$prefix")
+if [ "$real" = /usr ]; then
+    rmdir "$prefix/share/doc/rgbgui" 2>/dev/null || true
+else
     for d in share/doc/rgbgui share/doc share/applications \
         share/icons/hicolor/48x48/apps share/icons/hicolor/48x48 \
         share/icons/hicolor/scalable/apps share/icons/hicolor/scalable share/icons/hicolor share/icons \
         lib/udev/rules.d lib/udev lib/modules-load.d; do
         rmdir "$prefix/$d" 2>/dev/null || true
     done
-else
-    rmdir "$prefix/share/doc/rgbgui" 2>/dev/null || true
+    if [ "$real" != /usr/local ]; then
+        for d in bin lib share; do
+            rmdir "$prefix/$d" 2>/dev/null || true
+        done
+    fi
 fi
 
 try() { "$@" || echo "warning: '$*' failed; reboot to drop the device access" >&2; }

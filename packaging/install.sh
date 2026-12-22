@@ -26,6 +26,11 @@ prefix=$(realpath -ms -- "$prefix")
 case $prefix in
     *[!A-Za-z0-9._/-]*) echo "--prefix may hold only letters, digits and . _ / -" >&2; exit 2 ;;
 esac
+# "/" would scatter files over the root, and reach /usr's folders through merged-usr links.
+if [ "$(realpath -m -- "$prefix")" = / ]; then
+    echo "--prefix / is not supported; use /usr or /usr/local" >&2
+    exit 2
+fi
 if [ "$(id -u)" -ne 0 ]; then
     echo "Run it as root: sudo $0" >&2
     exit 1

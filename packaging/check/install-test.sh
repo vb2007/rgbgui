@@ -28,3 +28,12 @@ echo "== uninstall --purge"; SUDO_USER=tester ./uninstall.sh --purge 2>&1
 test -e /home/tester/.config/rgbgui && echo "SETTINGS STILL THERE" || echo "settings purged"
 echo "== --prefix /usr/ (normalised to /usr)"; ./install.sh --prefix /usr/ >/dev/null 2>&1; ls /usr/bin/rgbgui /usr/lib/udev/rules.d/70-rgbgui.rules /usr/lib/modules-load.d/rgbgui-i2c.conf; ./uninstall.sh --prefix /usr/ >/dev/null 2>&1; snap >/tmp/after4; echo "left behind after prefix round:"; comm -3 /tmp/after3 /tmp/after4 | grep -v '/home/tester/.config' || true
 echo "== bad args"; ./install.sh --prefix relative || echo "rc=$?"
+echo "== refused prefixes"
+for p in / /. /usr/..; do
+    for s in install uninstall; do
+        if ./$s.sh --prefix "$p" >/dev/null 2>&1; then echo "ACCEPTED: $s --prefix $p"; else echo "refused: $s --prefix $p"; fi
+    done
+done
+echo "== custom prefix /opt/rgbgui"; snap >/tmp/before5
+./install.sh --prefix /opt/rgbgui >/dev/null 2>&1; ./uninstall.sh --prefix /opt/rgbgui >/dev/null 2>&1; snap >/tmp/after5
+echo "left behind:"; comm -3 /tmp/before5 /tmp/after5 | grep -v '/home/tester/.config' || true
