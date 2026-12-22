@@ -164,7 +164,14 @@ fn binding_ok(r: &Report) -> bool {
         && KEYS.iter().any(|k| k.led_index == r[2])
         && ![0, 65, 53, 90, 91].contains(&r[2])
         && r[3..7] == [0; 4]
+        && !fn_action(r[8..12].try_into().expect("4 bytes"))
         && r[12..].iter().all(|b| *b == 0)
+}
+
+/// Fn or Right Fn (`0A 01 xx xx`): never toggled, mod-tapped or bound in an auxiliary layer,
+/// our safety rule (#137); a latched Fn turns later presses into Fn combos.
+fn fn_action(code: [u8; 4]) -> bool {
+    code[..2] == [0x0A, 0x01]
 }
 
 pub fn encode_key_slot(layer: u8, slot: u8, action: [u8; 4]) -> Option<Report> {
@@ -854,8 +861,9 @@ fn payload_ok(r: &Report) -> bool {
         op::SET_HALL_KEY => {
             r[1..3] == [0, 1]
                 && MODE_BYTES.contains(&r[3])
-                // a latched or mod-tap Fn turns later presses into Fn combos (Fn+Space held is a
-                // factory reset); the vendor refuses advanced modes on Esc and Fn too
+                                // our own safety rule (the vendor special-cases Fn inside these modes instead): a
+                // latched or mod-tap Fn turns later presses into Fn combos, and Fn+Space held is
+                // a factory reset
                 && (![0, 65].contains(&r[6]) || r[3] & 0x7F == 0)
                 && r[4] <= 39
                 && r[5] == 0
@@ -1711,6 +1719,8 @@ const HALL_MODES: [&str; 5] = [
 ];
 const MODE_BYTES: [u8; 5] = [0x00, 0x80, 0x04, 0x05, MOD_TAP];
 const MOD_TAP: u8 = 0x03;
+/// The modes that bind or latch the key's action: refused on Fn keys and actions.
+const ADVANCED: [u8; 3] = [0x04, 0x05, MOD_TAP];
 
 /// One key's Hall settings after a per-key control change, or `None` if the value is out of range.
 pub fn hall_change(key: HallKey, control: &str, v: f32) -> Option<HallKey> {
@@ -2574,6 +2584,13 @@ pub fn probe() -> io::Result<Vec<Box<dyn Device>>> {
         .collect())
 }
 
+fn fn_keeps_normal() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Unsupported,
+        "Fn and Right Fn keep Normal or rapid trigger (a latched Fn would act as Fn combos)",
+    )
+}
+
 /// Another picture would drop the unsaved per-key colour edits.
 fn picture_waits() -> io::Error {
     io::Error::new(
@@ -2743,6 +2760,9 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
                 io::ErrorKind::Unsupported,
                 "this key has DKS bindings in layers 2 and 3, which this app can't edit yet",
             ));
+        }
+        if ADVANCED.contains(&mode) && fn_action(k[0]) {
+            return Err(fn_keeps_normal());
         }
         let tap = match (mode == MOD_TAP, k[1] == [0; 4]) {
             (true, true) => k[0], // the key's layer-1 action, as just read
@@ -3024,7 +3044,14 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
                 let layer = Layer::from_id(id).expect("matched");
                 let slot = keymap_keys().get(*i).ok_or_else(invalid)?.1;
                 let code = self.actions.encode(action, layer, slot)?;
-                let mod_tap = self.host.hall[usize::from(slot)].is_some_and(|k| k.mode == MOD_TAP);
+                let mode = self.host.hall[usize::from(slot)].map(|k| k.mode);
+                if layer == Layer::Base1
+                    && fn_action(code)
+                    && mode.is_some_and(|m| ADVANCED.contains(&m))
+                {
+                    return Err(fn_keeps_normal());
+                }
+                let mod_tap = mode == Some(MOD_TAP);
                 if layer == Layer::Tap1 && code != [0; 4] && !mod_tap {
                     return Err(io::Error::new(
                         io::ErrorKind::Unsupported,
@@ -4540,6 +4567,94 @@ mod tests {
         let e = dev.set("hall_mode", &Value::KeyValue(60, 4.0)).unwrap_err();
         assert!(e.to_string().contains("reloading"), "{e}");
         assert!(sim_sets(&dev).is_empty() && dev.stored.layers[Layer::Tap1.index()].is_none());
+    }
+
+    #[test]
+    fn a_key_remapped_to_fn_never_toggles_in_either_order() {
+        let fn_page = format!("{}0a010000", "0".repeat(96)); // F10 remapped to Fn
+        // mode after remap: the fresh layer-0 read shows Fn, so toggle and mod-tap are refused
+        for mode in [2.0, 3.0, 4.0] {
+            let mut replies = vec!["8500", "9d03"];
+            replies.extend(page_reads(&fn_page));
+            for _ in 1..=3 {
+                replies.extend(page_reads(""));
+            }
+            let mut dev = sim_with_layers(&replies);
+            let e = dev
+                .set("hall_mode", &Value::KeyValue(60, mode))
+                .unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::Unsupported, "mode {mode}");
+            assert!(sim_sets(&dev).is_empty());
+        }
+        // remap after mode: a key toggled this session can't become Fn or Right Fn
+        let mut dev = sim_with_layers(&[]);
+        dev.host.hall[60] = Some(HallKey {
+            mode: 0x04,
+            ..HALL_DEFAULT
+        });
+        let k = keymap_keys().iter().position(|(_, s)| *s == 60).unwrap();
+        let fn_named = dev.actions.decode([0x0A, 0x01, 0, 0], Layer::Base1, 60);
+        let e = dev
+            .set("keymap_1", &Value::Action(k, fn_named))
+            .unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::Unsupported);
+        assert!(
+            dev.link
+                .as_ref()
+                .unwrap()
+                .0
+                .transport
+                .frames
+                .iter()
+                .all(|f| f[0] != op::SET_KEY_SLOT)
+        );
+        // and Fn is never a tap action, whatever the mode
+        assert!(encode_binding(1, 60, [0x0A, 0x01, 0, 0]).is_none());
+        assert!(
+            encode_binding(1, 60, [0x0A, 0x01, 0x01, 0]).is_none(),
+            "Right Fn"
+        );
+    }
+
+    #[test]
+    fn refusals_inside_the_binding_write_keep_the_keys_values() {
+        let f10 = format!("{}00004300", "0".repeat(96));
+        let custom = HallKey {
+            actuation: 5,
+            ..HALL_DEFAULT
+        };
+        // the backup can't be written (its folder is a file): refused before any SET
+        let mut replies = vec!["8500", "9d03"];
+        replies.extend(page_reads(&f10));
+        for _ in 1..=3 {
+            replies.extend(page_reads(""));
+        }
+        let mut dev = sim_with_layers(&replies);
+        let blocker =
+            std::env::temp_dir().join(format!("rgbgui-test-blocker-{}", std::process::id()));
+        std::fs::write(&blocker, b"").unwrap();
+        dev.backup_dir = Some(blocker.join("inside-a-file"));
+        dev.host.hall[60] = Some(custom);
+        assert!(dev.set("hall_mode", &Value::KeyValue(60, 4.0)).is_err());
+        assert!(sim_sets(&dev).is_empty());
+        assert_eq!(dev.host.hall[60], Some(custom), "backup failure");
+        let _ = std::fs::remove_file(&blocker);
+        // the pre-read shows another entry changed on that page: refused before the SET
+        let changed = format!("{}0000040000000000", "0".repeat(88)); // slot 59 now holds A
+        let mut replies = vec!["8500", "9d03"];
+        replies.extend(page_reads(&f10));
+        for _ in 1..=3 {
+            replies.extend(page_reads(""));
+        }
+        replies.extend(page_reads(&changed)); // write_key_slot's pre-read of layer 1
+        let mut dev = sim_with_layers(&replies);
+        std::fs::create_dir_all(dev.backup_dir.as_ref().unwrap()).unwrap();
+        dev.host.hall[60] = Some(custom);
+        let e = dev.set("hall_mode", &Value::KeyValue(60, 4.0)).unwrap_err();
+        assert!(e.to_string().contains("changed on the keyboard"), "{e}");
+        assert!(sim_sets(&dev).is_empty());
+        assert_eq!(dev.host.hall[60], Some(custom), "pre-read mismatch");
+        let _ = std::fs::remove_dir_all(dev.backup_dir.clone().unwrap());
     }
 
     #[test]
