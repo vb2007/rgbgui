@@ -566,13 +566,21 @@ fn running_tools() -> Vec<String> {
     let Ok(dir) = std::fs::read_dir("/proc") else {
         return Vec::new();
     };
-    let me = std::process::id().to_string();
-    let mut found: Vec<String> = dir
-        .flatten()
-        .filter(|e| e.file_name().to_str() != Some(me.as_str()))
-        .filter_map(|e| std::fs::read_to_string(e.path().join("comm")).ok())
-        .map(|c| c.trim().to_lowercase())
-        .filter(|c| conflicts(c))
+    let entries = dir.flatten().filter_map(|e| {
+        let name = e.file_name().to_str()?.to_string();
+        let comm = std::fs::read_to_string(e.path().join("comm")).ok()?;
+        Some((name, comm))
+    });
+    conflicting(entries, std::process::id())
+}
+
+/// The conflicting process names among `/proc` entries `(name, comm)`. Only numeric entries
+/// are processes: `self` and `thread-self` are this process under another name.
+fn conflicting(entries: impl Iterator<Item = (String, String)>, me: u32) -> Vec<String> {
+    let mut found: Vec<String> = entries
+        .filter(|(name, _)| name.parse::<u32>().is_ok_and(|pid| pid != me))
+        .map(|(_, comm)| comm.trim().to_lowercase())
+        .filter(|comm| conflicts(comm))
         .collect();
     found.sort();
     found.dedup();
@@ -585,8 +593,8 @@ extern "C" fn on_sigint(_: libc::c_int) {
     INTERRUPTED.store(true, Ordering::SeqCst);
 }
 
-/// Ctrl-C sets a flag instead of killing the test, and interrupts the y/n read (no
-/// SA_RESTART), so the devices are restored first.
+/// Ctrl-C sets a flag instead of killing the test. `ask()` polls for it and the step loop
+/// checks it before each step's writes, so the devices are restored first.
 fn catch_ctrl_c() {
     // SAFETY: a valid handler that only stores to an atomic; sigaction is zero-initialised.
     unsafe {
@@ -720,6 +728,16 @@ fn run_with(devices: Vec<Box<dyn Device>>, mut ask: impl FnMut(&str) -> Answer) 
             if writes.is_empty() {
                 continue;
             }
+            if INTERRUPTED.load(Ordering::SeqCst) {
+                stopped = true;
+                touched.push(Touched {
+                    device,
+                    restore,
+                    restored: plan.restored,
+                    left: plan.left,
+                });
+                break 'devices;
+            }
             if let Err(e) = apply(device.as_mut(), &writes) {
                 report.push(format!("{id}: {look:?} failed: {e}"));
                 break;
@@ -758,9 +776,7 @@ fn run_with(devices: Vec<Box<dyn Device>>, mut ask: impl FnMut(&str) -> Answer) 
         }
     }
     if stopped {
-        report.push(
-            "stopped early; every touched device was restored or turned off as listed above".into(),
-        );
+        report.push("stopped early; each touched device's end state is listed above".into());
     }
     report
 }
@@ -770,12 +786,13 @@ mod tests {
     use super::*;
 
     /// What the plans may ever write. Anything persistent (save, keymaps, macros, pictures,
-    /// calibration, profile switches, holding the Steam controller) is missing on purpose.
+    /// calibration, profile switches) and anything animated (the RAM's factory rainbow) is
+    /// missing on purpose. The Steam hold is allowed: it's taken for the steps and released.
     fn allowed(prefix: &str, id: &str) -> bool {
         let tail = id.rsplit(['.', '_']).next().unwrap_or(id);
         match prefix {
-            "g733:" => matches!(tail, "effect" | "color" | "period" | "intensity"),
-            "hyperx_dram:" => matches!(id, "brightness" | "color" | "mode" | "reset"),
+            "g733:" => matches!(tail, "effect" | "color"),
+            "hyperx_dram:" => matches!(id, "brightness" | "color" | "mode"),
             "gigabyte_fusion2:" => matches!(tail, "mode" | "color"),
             "steam_controller:" => matches!(id, "led_brightness" | "hold"),
             "g502:" => matches!(tail, "effect" | "color") || id == "discard",
@@ -1088,5 +1105,25 @@ mod tests {
             report.iter().any(|l| l.contains("no smoke-test plan")),
             "{report:?}"
         );
+    }
+
+    #[test]
+    fn the_pre_flight_never_counts_this_process() {
+        let me = 4242;
+        let entries = [
+            ("self", "rgbgui-6c4735fd"),
+            ("thread-self", "rgbgui-6c4735fd"),
+            ("4242", "rgbgui-6c4735fd"),
+            ("17", "bash"),
+            ("99", "openrgb"),
+            ("acpi", "openrgb"),
+        ];
+        let found = conflicting(
+            entries
+                .iter()
+                .map(|(n, c)| (n.to_string(), format!("{c}\n"))),
+            me,
+        );
+        assert_eq!(found, ["openrgb"]);
     }
 }
