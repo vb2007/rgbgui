@@ -13,7 +13,7 @@
 
 use rgbgui::fand::hwmon::Hwmon;
 use rgbgui::fand::{Backend, Helper, restore_file};
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::net::{UnixDatagram, UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -143,15 +143,43 @@ fn readable(listener: &UnixListener, ms: i32) -> bool {
     unsafe { libc::poll(&mut pfd, 1, ms) > 0 }
 }
 
-/// One request line, one reply line. A slow or silent client gets 200 ms.
+/// One request line, one reply line, all within one 200 ms deadline: a client that trickles
+/// bytes can't hold up the loop any longer than a silent one.
 fn serve(helper: &mut Helper, stream: UnixStream) -> io::Result<()> {
-    stream.set_nonblocking(false)?;
-    stream.set_read_timeout(Some(Duration::from_millis(200)))?;
-    stream.set_write_timeout(Some(Duration::from_millis(200)))?;
-    let mut line = String::new();
-    BufReader::new((&stream).take(64 * 1024)).read_line(&mut line)?;
+    let deadline = Instant::now() + REQUEST_TIME;
+    let line = read_request(&stream, deadline)?;
     let reply = helper.handle(line.trim());
+    let left = deadline.saturating_duration_since(Instant::now());
+    // a timeout of zero means "none": give the reply at least a millisecond
+    stream.set_write_timeout(Some(left.max(Duration::from_millis(1))))?;
     (&stream).write_all(format!("{reply}\n").as_bytes())
+}
+
+const REQUEST_TIME: Duration = Duration::from_millis(200);
+const REQUEST_MAX: usize = 64 * 1024;
+
+/// The first line (up to `REQUEST_MAX` bytes), or an error once `deadline` passes.
+fn read_request(stream: &UnixStream, deadline: Instant) -> io::Result<String> {
+    stream.set_nonblocking(false)?;
+    let mut line = Vec::new();
+    let mut buf = [0u8; 4096];
+    while !line.contains(&b'\n') && line.len() < REQUEST_MAX {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "request took over 200 ms",
+            ));
+        }
+        stream.set_read_timeout(Some(left))?;
+        match (&*stream).read(&mut buf)? {
+            0 => break,
+            n => line.extend_from_slice(&buf[..n]),
+        }
+    }
+    line.truncate(REQUEST_MAX);
+    let text = String::from_utf8_lossy(&line);
+    Ok(text.lines().next().unwrap_or_default().to_string())
 }
 
 /// `sd_notify`: a datagram to `$NOTIFY_SOCKET`, a path or an abstract name (`@…`).
@@ -192,4 +220,38 @@ fn other_talkers() -> Vec<String> {
     found.sort();
     found.dedup();
     found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One byte every 50 ms, never a newline: dropped at the deadline, not when it stops.
+    #[test]
+    fn a_trickling_client_gets_one_deadline_for_the_whole_request() {
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let writer = std::thread::spawn(move || {
+            for _ in 0..40 {
+                if (&theirs).write_all(b"{").is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        });
+        let start = Instant::now();
+        let r = read_request(&ours, start + REQUEST_TIME);
+        let took = start.elapsed();
+        assert_eq!(r.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert!(took < Duration::from_millis(400), "{took:?}");
+        drop(ours);
+        writer.join().unwrap();
+    }
+
+    #[test]
+    fn a_request_is_its_first_line() {
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        (&theirs).write_all(b"{\"cmd\":\"status\"}\nmore").unwrap();
+        let line = read_request(&ours, Instant::now() + REQUEST_TIME).unwrap();
+        assert_eq!(line, r#"{"cmd":"status"}"#);
+    }
 }
