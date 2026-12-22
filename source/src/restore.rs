@@ -1,7 +1,8 @@
 //! Restoring the settings a device forgets when it powers off (#82). The worker records each
 //! value the user set (or a scene applied) on a control the driver lists in
 //! `Device::volatile_controls`, saves them in `config::SETTINGS` while the device's toggle is
-//! on, and replays them through `set` when the driver reports a `Reconnect`. Never on a timer.
+//! on, and replays them through `set` when the driver reports a `Reconnect`. Never on a timer,
+//! but for the one retry of a restore that didn't stick.
 
 use crate::config::{self, Settings};
 use crate::model::{Control, Kind, Reconnect, Value};
@@ -29,7 +30,8 @@ pub struct Restore {
     /// The last save failed: the next one waits for the next command, or the exit.
     failed: bool,
     /// A `Diverged` restores only while armed. A user write, a power-on and a restore that
-    /// stuck arm it; a restore disarms it. So a value that won't stick is restored once.
+    /// stuck arm it; a restore disarms it. So a value that won't stick is restored once, and
+    /// retried once.
     armed: bool,
     last: Option<Instant>,
     /// A reconnect held back by `MIN_GAP`, retried at the next check after it.
