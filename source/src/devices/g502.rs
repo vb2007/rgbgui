@@ -2795,6 +2795,18 @@ mod tests {
     }
 
     #[test]
+    fn keeping_staged_edits_leaves_a_failed_read_alone() {
+        let (mut s, st, _tmp) = session("dirty-read-failed");
+        s.set("dpi1", &Value::Number(500.0)).unwrap();
+        st.borrow_mut().fail_next = Some((F_ONBOARD_PROFILES, 5, BUSY));
+        assert!(s.set("discard", &Value::Trigger).is_err()); // the reload fails, edits stay
+        assert!(s.dirty());
+        assert_eq!(s.read_only.as_deref(), Some(READ_FAILED));
+        s.controls().unwrap(); // profile 1, in range: only NO_PROFILE would clear here
+        assert_eq!(s.read_only.as_deref(), Some(READ_FAILED));
+    }
+
+    #[test]
     fn no_profile_turns_into_host_mode_when_the_mouse_enters_it() {
         let (mut s, st, _tmp) = session("noprof-to-host");
         st.borrow_mut().current = 0;
