@@ -21,6 +21,7 @@ use std::io;
 pub mod ajazz_ak820_max;
 pub mod g502;
 pub mod g733;
+pub mod gigabyte_fusion2;
 pub mod hyperx_dram;
 pub mod mock;
 
@@ -38,6 +39,7 @@ drivers! {
     g733,
     hyperx_dram,
     mock,
+    gigabyte_fusion2,
 }
 
 /// True only when `RGBGUI_LIVE_WRITE` names exactly this test (its full path, as
