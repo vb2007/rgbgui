@@ -371,7 +371,10 @@ impl<T: Read + Write> G733<T> {
         if matches!(result, Err(hidpp::Error::Io(_) | hidpp::Error::Timeout)) {
             self.session = None;
             self.lights = Default::default();
-            // a lost node, not a lone timeout: a flaky link mustn't count as a power cycle
+            // A lost node, not a lone timeout: a flaky link mustn't count as a power cycle.
+            // shortcut: a power cycle seen only as a timeout raises no PoweredOn. The cycle
+            // check in read_controls catches it if a zone was written this session; otherwise
+            // nothing is restored until the next off read. #89's off event and #112's poll fix it.
             self.on &= !matches!(result, Err(hidpp::Error::Io(_)));
         }
         result.map_err(to_io)
@@ -1597,9 +1600,18 @@ mod driver_tests {
 
     #[test]
     fn a_timeout_is_not_a_power_cycle_and_a_failed_read_raises_nothing() {
+        // where the sidetone read comes, after the battery, info and zone reads
+        let (mut probe, log) = g733(baseline());
+        probe.controls().unwrap();
+        let sidetone = log
+            .lock()
+            .unwrap()
+            .log
+            .iter()
+            .position(|(f, func, _)| TABLE[*f as usize] == 0x8300 && *func == 0);
         let (mut d, sim) = g733(baseline());
-        // the battery read answers, a later one doesn't: no power-on from a partial read
-        sim.lock().unwrap().mute_after = Some(3);
+        // everything up to the sidetone read answers, that one doesn't: no power-on from it
+        sim.lock().unwrap().mute_after = Some(sidetone.unwrap());
         assert_eq!(d.controls().unwrap_err().kind(), io::ErrorKind::TimedOut);
         assert_eq!(d.take_reconnected(), None);
         sim.lock().unwrap().mute_after = None;
