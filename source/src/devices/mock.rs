@@ -92,6 +92,18 @@ impl Device for Mock {
 
     fn set(&mut self, control: &str, value: &Value) -> io::Result<()> {
         self.check()?;
+        // Fn stays Fn, as on many real boards: a refusal for one key of a key-map batch.
+        if let Value::Action(i, _) = value
+            && self.state.iter().any(|c| {
+                c.id == control
+                    && matches!(&c.kind, Kind::KeyMap { keys, .. } if keys.get(*i).is_some_and(|k| k.label == "Fn"))
+            })
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Fn can't be remapped on this keyboard",
+            ));
+        }
         apply(&mut self.state, control, value)?;
         // Count presses in a readout, so tests can see that no press was lost.
         if *value == Value::Trigger {

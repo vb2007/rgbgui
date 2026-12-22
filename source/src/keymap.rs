@@ -33,8 +33,14 @@ pub fn parse_action(text: &str, options: &[String], max_keys: usize) -> Option<A
         return Some(Action::Named(i));
     }
     let usages = parse_chord(text)?;
-    ((1..=max_keys).contains(&usages.len()) && usages.iter().all(|u| model::valid_usage(*u)))
-        .then_some(Action::Keys(usages))
+    let repeated = usages
+        .iter()
+        .enumerate()
+        .any(|(i, u)| usages[..i].contains(u));
+    ((1..=max_keys).contains(&usages.len())
+        && !repeated
+        && usages.iter().all(|u| model::valid_usage(*u)))
+    .then_some(Action::Keys(usages))
 }
 
 /// Splits a chord's text into usages, taking the longest known name at each step, since some
@@ -52,7 +58,12 @@ fn parse_chord(text: &str) -> Option<Vec<u32>> {
             .map(|(u, n)| (*u, n.len()))
             .or_else(|| {
                 let token = rest.split(JOIN).next()?;
-                let usage = u32::from_str_radix(token.strip_prefix("0x")?, 16).ok()?;
+                let hex = token.strip_prefix("0x")?;
+                // from_str_radix takes a sign; a usage is plain hex digits
+                if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return None;
+                }
+                let usage = u32::from_str_radix(hex, 16).ok()?;
                 Some((usage, token.len()))
             })?;
         usages.push(usage);
@@ -145,6 +156,8 @@ mod tests {
         }
         assert_eq!(parse_chord("C + Nope"), None);
         assert_eq!(parse_chord("C +"), None);
+        assert_eq!(parse_chord("0x+70004"), None, "signed hex");
+        assert_eq!(parse_action("C + C", &opts(), 3), None, "a key twice");
     }
 
     #[test]

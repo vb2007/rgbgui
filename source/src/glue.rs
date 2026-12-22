@@ -1528,14 +1528,21 @@ mod tests {
             .set(KB, "layer1", Value::Action(1, model::Action::Named(99))); // #2 refused
         h.link
             .set(KB, "layer1", Value::Action(2, model::Action::Named(1))); // #3 ok
+        let fn_key = 58; // the mock refuses to remap Fn, with its own message
+        h.link.set(KB, "layer1", action(1)); // #4 ok
+        h.link
+            .set(KB, "layer1", Value::Action(fn_key, model::Action::Named(1))); // #5 refused
         h.link.batch(KB);
-        for _ in 0..3 {
+        for _ in 0..5 {
             h.reply();
         }
         let held = h.link.batches.get(KB).and_then(|b| b.error.clone());
+        let Some((DeviceState::Error, first)) = held else {
+            panic!("the refusal wasn't kept")
+        };
         assert!(
-            matches!(held, Some((DeviceState::Error, _))),
-            "the refusal wasn't kept"
+            !first.contains("Fn"),
+            "a later refusal replaced the first: {first}"
         );
 
         // the banner shows it, though the last reply was Ok

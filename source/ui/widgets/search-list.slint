@@ -11,7 +11,7 @@ export component SearchList inherits VerticalLayout {
     in-out property <int> picked: -1; // index into items
     private property <string> query;
     private property <[int]> shown: Backend.filter(root.items, root.query);
-    private property <int> cursor; // index into shown
+    private property <int> cursor: -1; // index into shown; -1 before the first pick
     private property <length> row-height: 26px;
     spacing: 4px;
 
@@ -24,7 +24,16 @@ export component SearchList inherits VerticalLayout {
 
     // keep the picked row in view while arrowing through the list
     changed cursor => {
-        entries.ensure-row-visible(root.cursor, ScrollBehavior.instant);
+        if root.cursor >= 0 {
+            entries.ensure-row-visible(root.cursor, ScrollBehavior.instant);
+        }
+    }
+
+    // a pick reset from outside (the picker resets after Apply) starts the arrows at the top
+    changed picked => {
+        if root.picked < 0 {
+            root.cursor = -1;
+        }
     }
 
     search := LineEdit {
@@ -33,7 +42,8 @@ export component SearchList inherits VerticalLayout {
         accessible-label: "Search " + root.label;
         edited(t) => {
             root.query = t;
-            root.cursor = 0;
+            // the first Down picks the first match
+            root.cursor = -1;
         }
         key-pressed(e) => {
             if e.text == Key.DownArrow {
@@ -60,14 +70,22 @@ export component SearchList inherits VerticalLayout {
             height: root.row-height;
             // the pick is filled with the accent colour, at least 3:1 against the list
             background: idx == root.picked ? Palette.accent-background : transparent;
-            // and gets a ring while the search has focus, since that's where Up and Down act
-            border-width: search.has-focus && idx == root.picked ? 2px : 0;
-            border-color: Theme.page;
             accessible-role: list-item;
             accessible-label: root.items[idx];
             accessible-item-selected: idx == root.picked;
             accessible-action-default => {
                 root.pick(i);
+            }
+
+            // while the search has focus (where Up and Down act), an inner ring in the pick's
+            // text colour, which contrasts with the fill in both themes
+            if search.has-focus && idx == root.picked: Rectangle {
+                x: 2px;
+                y: 2px;
+                width: parent.width - 4px;
+                height: parent.height - 4px;
+                border-width: 1.5px;
+                border-color: Palette.accent-foreground;
             }
 
             HorizontalLayout {

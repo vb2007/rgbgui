@@ -38,6 +38,8 @@ export component ActionPicker inherits VerticalLayout {
     }
 
     if !chord-mode: SearchList {
+
+        max-width: 480px;
         enabled: root.enabled;
         items: root.options;
         label: root.label + " actions";
@@ -53,6 +55,8 @@ export component ActionPicker inherits VerticalLayout {
         }
 
         SearchList {
+
+            max-width: 480px;
             enabled: root.enabled;
             items: Backend.usage-names;
             label: root.label + " keys";
@@ -83,7 +87,7 @@ export component ActionPicker inherits VerticalLayout {
             }
 
             Button {
-                text: "Clear";
+                text: "Clear combination";
                 accessible-label: "Clear the " + root.label + " key combination";
                 enabled: root.enabled && root.chord.length > 0;
                 clicked => {
