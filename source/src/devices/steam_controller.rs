@@ -2076,8 +2076,8 @@ mod tests {
     /// intensity.
     const SURVEY_SETTINGS: [u8; 7] = [0x00, 0x01, 0x19, 0x32, 0x46, 0x4c, 0x4f];
     /// Settings the harness may write, each byte-checked first: sleep inactivity timeout,
-    /// haptic intensity and haptics enabled.
-    const EXPERIMENT_SETTINGS: [u8; 3] = [0x32, 0x4f, 0x46];
+    /// haptic intensity, haptics enabled, mouse sensitivity and mouse acceleration.
+    const EXPERIMENT_SETTINGS: [u8; 5] = [0x32, 0x4f, 0x46, 0x00, 0x01];
 
     /// LED session through the real driver (#12), fed one command per line from the FIFO in
     /// `STEAM_LED_FIFO`, so the hold can last across commands:
