@@ -36,18 +36,10 @@ const ID_SET_SETTINGS_VALUES: u8 = 0x87;
 /// Pinned on purpose: one bit away are 0xA9 (set serial number), 0x88 (clear settings),
 /// 0x81 (clear digital mappings) and 0x8B.
 const ID_GET_SETTINGS_VALUES: u8 = 0x89;
-/// Pinned on purpose: one bit away are 0x8F (trigger haptic pulse), 0x8A, 0x89, 0x83, 0xAB.
-const ID_GET_SETTINGS_MAXS: u8 = 0x8B;
-/// Pinned on purpose: one bit away are 0x8D (set controller mode), 0x8E (load default
-/// settings), 0x88 (clear settings), 0x84, 0xAC.
-const ID_GET_SETTINGS_DEFAULTS: u8 = 0x8C;
 /// The only feature commands this driver can build; [`feature_frame`] refuses all others.
-const FEATURE_COMMANDS: [u8; 4] = [
-    ID_SET_SETTINGS_VALUES,
-    ID_GET_SETTINGS_VALUES,
-    ID_GET_SETTINGS_MAXS,
-    ID_GET_SETTINGS_DEFAULTS,
-];
+/// (`GET_SETTINGS_MAXS` 0x8B and `GET_SETTINGS_DEFAULTS` 0x8C stall on this firmware through
+/// the puck, so they aren't here.)
+const FEATURE_COMMANDS: [u8; 2] = [ID_SET_SETTINGS_VALUES, ID_GET_SETTINGS_VALUES];
 /// `SETTING_LED_USER_BRIGHTNESS`, entry 45 of the controller's settings enum.
 const SETTING_LED_USER_BRIGHTNESS: u8 = 0x2d;
 pub const MAX_LED_BRIGHTNESS: u16 = 100;
@@ -118,16 +110,11 @@ fn feature_frame(cmd: u8, setting: u8, value: u16) -> [u8; FEATURE_LEN] {
     p
 }
 
-/// A read-only query for one setting: its current value (`0x89`), maximum (`0x8B`) or
-/// default (`0x8C`), as `[01, cmd, 03, setting, 0, 0, 0…]`.
+/// A read-only query for one setting's current value (`0x89`):
+/// `[01, cmd, 03, setting, 0, 0, 0…]`.
 pub fn encode_query(cmd: u8, setting: u8) -> [u8; FEATURE_LEN] {
     assert!(
-        [
-            ID_GET_SETTINGS_VALUES,
-            ID_GET_SETTINGS_MAXS,
-            ID_GET_SETTINGS_DEFAULTS
-        ]
-        .contains(&cmd),
+        cmd == ID_GET_SETTINGS_VALUES,
         "{cmd:#04x} is not a settings query"
     );
     feature_frame(cmd, setting, 0)
@@ -193,7 +180,7 @@ fn read_led(dev: &dyn SlotIo, retries: &mut u32) -> io::Result<(Option<u16>, Vec
     )
 }
 
-/// One read-only settings query (`cmd` = values, maximums or defaults) through an open slot:
+/// One read-only settings query (`0x89`, current values) through an open slot:
 /// set-feature, then get-feature until the reply echoes `cmd` and `setting` (at most 5 tries),
 /// with the kernel's EPIPE retries. Returns the value if it came, and the last raw reply.
 fn query(
@@ -1414,29 +1401,34 @@ mod tests {
             f[..b.len()].copy_from_slice(b);
             f
         };
-        assert_eq!(encode_query(0x8b, 0x32), frame(&[0x01, 0x8b, 0x03, 0x32]));
-        assert_eq!(encode_query(0x8c, 0x4f), frame(&[0x01, 0x8c, 0x03, 0x4f]));
+        assert_eq!(encode_query(0x89, 0x32), frame(&[0x01, 0x89, 0x03, 0x32]));
         assert_eq!(encode_query(0x89, 0x00), frame(&[0x01, 0x89, 0x03, 0x00]));
         assert_eq!(
-            (ID_GET_SETTINGS_MAXS, ID_GET_SETTINGS_DEFAULTS),
-            (0x8b, 0x8c)
+            feature_frame(0x87, 0x32, 1800),
+            frame(&[0x01, 0x87, 0x03, 0x32, 0x08, 0x07]),
+            "the byte-checked sleep-timeout write"
         );
-        let mut reply = frame(&[0x01, 0x8b, 0x03, 0x32, 0x10, 0x0e]);
-        assert_eq!(parse_reply(&reply, 0x8b, 0x32), Some(0x0e10));
         assert_eq!(
-            parse_reply(&reply, 0x8c, 0x32),
+            feature_frame(0x87, 0x4f, 1),
+            frame(&[0x01, 0x87, 0x03, 0x4f, 0x01, 0x00])
+        );
+        let mut reply = frame(&[0x01, 0x89, 0x03, 0x32, 0x84, 0x03]);
+        assert_eq!(parse_reply(&reply, 0x89, 0x32), Some(900));
+        assert_eq!(
+            parse_reply(&reply, 0x87, 0x32),
             None,
-            "a reply to another query"
+            "a reply to another command"
         );
         reply[3] = 0x33;
-        assert_eq!(parse_reply(&reply, 0x8b, 0x32), None, "another setting");
+        assert_eq!(parse_reply(&reply, 0x89, 0x32), None, "another setting");
     }
 
     #[test]
     fn commands_near_the_pinned_ones_can_never_be_built() {
         // Clear settings, factory reset, set controller mode, load defaults, set serial number,
         // radio erase records, calibrate trackpads, trigger haptic pulse.
-        for cmd in [0x88u8, 0x86, 0x8d, 0x8e, 0xa9, 0xaf, 0xa7, 0x8f] {
+        // Also the queries that stall on this firmware (0x8B, 0x8C).
+        for cmd in [0x88u8, 0x86, 0x8d, 0x8e, 0xa9, 0xaf, 0xa7, 0x8f, 0x8b, 0x8c] {
             assert!(
                 std::panic::catch_unwind(|| feature_frame(cmd, 0, 0)).is_err(),
                 "{cmd:#04x} must not be buildable"
@@ -1725,6 +1717,9 @@ mod tests {
     /// power-off time, sleep inactivity timeout, haptics enabled, haptic master gain, haptic
     /// intensity.
     const SURVEY_SETTINGS: [u8; 7] = [0x00, 0x01, 0x19, 0x32, 0x46, 0x4c, 0x4f];
+    /// Settings the harness may write, each byte-checked first: sleep inactivity timeout and
+    /// haptic intensity.
+    const EXPERIMENT_SETTINGS: [u8; 2] = [0x32, 0x4f];
 
     /// LED session through the real driver (#12), fed one command per line from the FIFO in
     /// `STEAM_LED_FIFO`, so the hold can last across commands:
@@ -1752,17 +1747,17 @@ mod tests {
         };
         if dry {
             show("get", &encode_get_setting(SETTING_LED_USER_BRIGHTNESS));
-            for cmd in [
-                ID_GET_SETTINGS_VALUES,
-                ID_GET_SETTINGS_MAXS,
-                ID_GET_SETTINGS_DEFAULTS,
-            ] {
-                for setting in SURVEY_SETTINGS {
-                    show(
-                        &format!("survey {cmd:02x} {setting:02x}"),
-                        &encode_query(cmd, setting),
-                    );
-                }
+            for setting in SURVEY_SETTINGS {
+                show(
+                    &format!("survey 89 {setting:02x}"),
+                    &encode_query(ID_GET_SETTINGS_VALUES, setting),
+                );
+            }
+            for (setting, value) in [(0x32, 1800), (0x32, 900), (0x4f, 1), (0x4f, 2)] {
+                show(
+                    &format!("write {setting:02x} {value}"),
+                    &feature_frame(ID_SET_SETTINGS_VALUES, setting, value),
+                );
             }
             for v in [0, 100] {
                 show(&format!("led {v}"), &encode_led_brightness(v));
@@ -1821,11 +1816,7 @@ mod tests {
                     // Read-only: values, maximums and defaults of the candidate settings (#77).
                     Some((dev, _)) => (|| {
                         let mut lines = Vec::new();
-                        for cmd in [
-                            ID_GET_SETTINGS_VALUES,
-                            ID_GET_SETTINGS_MAXS,
-                            ID_GET_SETTINGS_DEFAULTS,
-                        ] {
+                        for cmd in [ID_GET_SETTINGS_VALUES] {
                             for setting in SURVEY_SETTINGS {
                                 let mut retries = 0;
                                 let (v, raw) = match query(dev.as_ref(), cmd, setting, &mut retries)
@@ -1859,6 +1850,51 @@ mod tests {
                             }
                         }
                         Ok(format!("\n{}", lines.join("\n")))
+                    })(),
+                    None => Ok("not held".into()),
+                },
+                ["write", setting, value] => match &d.held {
+                    // Byte-checked experiment writes only (#77), each read back with 0x89.
+                    Some((dev, _)) => (|| {
+                        let setting = u8::from_str_radix(setting, 16).unwrap();
+                        let value: u16 = value.parse().unwrap();
+                        assert!(
+                            EXPERIMENT_SETTINGS.contains(&setting),
+                            "setting {setting:#04x} is not approved"
+                        );
+                        let frame = feature_frame(ID_SET_SETTINGS_VALUES, setting, value);
+                        show("write", &frame);
+                        let mut retries = 0;
+                        match retry_epipe(&mut retries, || dev.send_feature(&frame)) {
+                            Err(e) if e.kind() == io::ErrorKind::BrokenPipe => {
+                                return Ok(format!("send stalled, dropped ({e})"));
+                            }
+                            other => other?,
+                        }
+                        let sent_retries = retries;
+                        let (v, raw) = match query(
+                            dev.as_ref(),
+                            ID_GET_SETTINGS_VALUES,
+                            setting,
+                            &mut retries,
+                        ) {
+                            Err(e) if e.kind() == io::ErrorKind::BrokenPipe => {
+                                return Ok(format!("sent; read-back stalled, dropped ({e})"));
+                            }
+                            other => other?,
+                        };
+                        let hex: Vec<String> = raw.iter().map(|b| format!("{b:02x}")).collect();
+                        match v {
+                            Some(v) => Ok(format!(
+                                "{setting:02x} reads {v} (reply {}; EPIPE {sent_retries} on send, {} on read)",
+                                hex[..6.min(hex.len())].join(" "),
+                                retries - sent_retries
+                            )),
+                            None => Err(io::Error::other(format!(
+                                "reply doesn't echo 89 03 {setting:02x}: {}",
+                                hex.join(" ")
+                            ))),
+                        }
                     })(),
                     None => Ok("not held".into()),
                 },
