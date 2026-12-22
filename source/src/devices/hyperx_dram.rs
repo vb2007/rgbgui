@@ -510,15 +510,16 @@ pub fn identify(spd: &[u8]) -> Option<Dimm> {
 // ---- Device: one per adapter, covering every HyperX DIMM on it (they share 0x27). ----
 
 // Breathing is left out: on these DIMMs it stays dark, even with every timer set (#44). The far
-// DIMM runs the colour effects too (#44): its dark run on #28 most likely came from DD=0 left
-// over from an earlier step.
+// DIMM has run the animated colour effects in #44, but always with the colour and DD it already
+// had. In #8 it ignored DD←64 sent after an animated mode frame, 4 times in a row, and why is
+// open (#64), so those effects keep a caveat until a new value inside them is seen on it.
 const MODES: [&str; 11] = [
     "Static",
-    "Blink",
-    "Heartbeat",
-    "Comet",
+    "Blink (may miss a DIMM, #64)",
+    "Heartbeat (may miss a DIMM, #64)",
+    "Comet (may miss a DIMM, #64)",
     "Comet (random colours)",
-    "Bounce",
+    "Bounce (may miss a DIMM, #64)",
     "Cycle",
     "Rainbow",
     "Per-LED",
@@ -987,7 +988,22 @@ impl Device for HyperxDram {
                 )));
             }
             *verified = true;
-            send_repeated(bus, writes).map_err(Failed::Partial)
+            // `change` has checked the writes. A failure before any write landed changed
+            // nothing on the DIMMs, so the state stays.
+            let mut landed = 0;
+            let wrote = deliver(
+                writes,
+                |(r, v)| {
+                    bus.write_byte_data(r, v)?;
+                    landed += 1;
+                    Ok(())
+                },
+                thread::sleep,
+            );
+            wrote.map_err(|e| match landed {
+                0 => Failed::Untouched(e),
+                _ => Failed::Partial(e),
+            })
         })
     }
 }
@@ -1510,9 +1526,30 @@ mod tests {
     }
 
     #[test]
-    fn mode_labels_carry_no_one_dimm_warning() {
-        assert!(MODES.iter().all(|m| !m.contains("one DIMM")));
+    fn only_the_animated_colour_effects_carry_the_far_dimm_caveat() {
+        let caveat: Vec<usize> = (0..MODES.len())
+            .filter(|&i| MODES[i].contains("#64"))
+            .collect();
+        assert_eq!(caveat, [BLINK, HEARTBEAT, COMET, BOUNCE]);
         assert!(!MODES.iter().any(|m| m.contains("Breathing")));
+    }
+
+    #[test]
+    fn random_comet_defaults_to_its_live_checked_timer() {
+        // #44 step 6's bytes, through the GUI's path
+        assert_eq!(
+            after(
+                &mut state(),
+                &[
+                    ("brightness", Value::Number(100.0)),
+                    ("mode", Value::Index(RANDOM_COMET))
+                ]
+            ),
+            Some(two(
+                &[(0xE3, 0x08), (0xD1, 0x01), (0xD2, 0xF4)],
+                &[(0xDD, 0x64)]
+            ))
+        );
     }
 
     #[test]
@@ -1637,6 +1674,23 @@ mod tests {
         assert!(bus.log.lock().unwrap().is_empty());
         // Debug text, since the unknown timers are NaN and NaN != NaN.
         assert_eq!(format!("{:?}", d.state), format!("{before:?}"));
+    }
+
+    #[test]
+    fn set_keeps_the_state_when_the_first_write_fails() {
+        let bus = FakeBus::default();
+        let mut d = dram_on(&bus);
+        d.set("color", &Value::Color(RED)).unwrap();
+        d.set("brightness", &Value::Number(100.0)).unwrap();
+        d.set("mode", &Value::Index(STATIC)).unwrap();
+        let before = format!("{:?}", d.state);
+        let failing = FakeBus {
+            fail_at: Some(bus.log.lock().unwrap().len()),
+            ..bus.clone()
+        };
+        d.bus = Some(Box::new(failing));
+        assert!(d.set("color", &Value::Color([0, 0, 255])).is_err());
+        assert_eq!(format!("{:?}", d.state), before);
     }
 
     #[test]
