@@ -77,7 +77,7 @@ pub const SETTINGS: [SettingSpec; 2] = [
     SettingSpec {
         id: "sleep_timeout",
         // The unit is seconds: 60 switched the controller off after exactly 60 s idle (#77).
-        label: "Auto power-off after idle (seconds; default 900)",
+        label: "Auto power-off",
         setting: 0x32,
         toggle: false,
         min: 60,
@@ -88,7 +88,7 @@ pub const SETTINGS: [SettingSpec; 2] = [
     SettingSpec {
         id: "haptics",
         // Verified by touch: off stops the trackpads' movement ticks; the test pulse still plays.
-        label: "Haptics (the trackpads' ticks while you move on them; the test buzz plays either way)",
+        label: "Trackpad haptics",
         setting: 0x46,
         toggle: true,
         min: 0,
@@ -823,11 +823,7 @@ impl SteamController {
             },
         );
         led.enabled = blocked.is_none();
-        let mut buzz = Control::new(
-            "buzz",
-            "Test buzz (a short pulse on the right trackpad)",
-            Kind::Action,
-        );
+        let mut buzz = Control::new("buzz", "Test buzz (right pad)", Kind::Action);
         buzz.enabled = !s.steam && s.connected == Some(true);
         let mut out = vec![
             Control::new("steam", "Steam client", Kind::Readout(steam.into())),
@@ -856,6 +852,14 @@ impl SteamController {
             let mut c = Control::new(spec.id, &label, kind);
             c.enabled = blocked.is_none();
             out.push(c);
+            if spec.id == "haptics" {
+                // Labels elide at about 180 px, so what the toggle does goes in a short note.
+                out.push(Control::new(
+                    "haptics_note",
+                    "Haptics",
+                    Kind::Readout("Ticks while you move on a pad; the buzz always plays".into()),
+                ));
+            }
         }
         if s.lizard == Some(false) && self.held.is_none() {
             out.push(Control::new(
