@@ -1627,23 +1627,30 @@ impl<T: Read + Write> Session<T> {
             }
         }
 
-        let mut acts = actions();
-        let custom = acts.len();
-        let buttons = (0..BUTTONS)
-            .map(|i| {
-                let b = p.binding(i);
-                let a = acts.iter().position(|(_, x)| *x == b).unwrap_or(custom);
-                (BUTTON_NAMES[i].to_string(), a)
-            })
-            .collect::<Vec<_>>();
-        if buttons.iter().any(|&(_, a)| a == custom) {
-            acts.push(("Custom (current)".into(), Binding::Disabled));
+        // The G-Shift bank: what each button does while a "G-Shift" button is held.
+        for (id, label, binding) in [
+            (
+                "buttons",
+                "Buttons",
+                Profile::binding as fn(&Profile, usize) -> Binding,
+            ),
+            ("gshift_buttons", "G-Shift buttons", Profile::gshift_binding),
+        ] {
+            let mut acts = actions();
+            let custom = acts.len();
+            let buttons = (0..BUTTONS)
+                .map(|i| {
+                    let b = binding(p, i);
+                    let a = acts.iter().position(|(_, x)| *x == b).unwrap_or(custom);
+                    (BUTTON_NAMES[i].to_string(), a)
+                })
+                .collect::<Vec<_>>();
+            if buttons.iter().any(|&(_, a)| a == custom) {
+                acts.push(("Custom (current)".into(), Binding::Disabled));
+            }
+            let actions = acts.into_iter().map(|(n, _)| n).collect();
+            v.push(Control::new(id, label, Kind::ButtonMap { buttons, actions }).group("Buttons"));
         }
-        let actions = acts.into_iter().map(|(n, _)| n).collect();
-        v.push(
-            Control::new("buttons", "Buttons", Kind::ButtonMap { buttons, actions })
-                .group("Buttons"),
-        );
 
         let battery = match charge {
             Some(state) => format!("{state} ({mv} mV)"),
@@ -1704,6 +1711,14 @@ impl<T: Read + Write> Session<T> {
                     return Err(refuse("left click must stay bound to left click"));
                 }
                 self.staged.set_binding(*b, *binding);
+                Ok(())
+            }
+            ("gshift_buttons", Value::Binding(b, a)) if *b < BUTTONS => {
+                let acts = actions();
+                let (_, binding) = acts
+                    .get(*a)
+                    .ok_or_else(|| refuse("pick a named action for this button"))?;
+                self.staged.set_gshift_binding(*b, *binding);
                 Ok(())
             }
             (c, Value::Number(n)) if c.starts_with("dpi") => {
@@ -4052,6 +4067,36 @@ mod tests {
             "loops aren't shown"
         );
         assert_eq!(ops_to_steps(&[MacroOp::Noop]), None);
+    }
+
+    #[test]
+    fn gshift_bank_edits_stage_through_the_profile() {
+        let (mut s, st, _tmp) = session("gshift");
+        let c = s.controls().unwrap();
+        let Kind::ButtonMap { buttons, actions } = find(&c, "gshift_buttons") else {
+            panic!()
+        };
+        assert_eq!(buttons.len(), BUTTONS);
+        assert!(
+            buttons.iter().all(|&(_, a)| actions[a] == "Disabled"),
+            "unused bank"
+        );
+        let dpi_up = actions.iter().position(|n| n == "DPI up").unwrap();
+        s.set("gshift_buttons", &Value::Binding(0, dpi_up)).unwrap(); // no left-click rule here
+        assert!(s.dirty());
+        s.save().unwrap();
+        let saved = Profile(st.borrow().sectors[&1]);
+        assert_eq!(saved.gshift_binding(0), Binding::Special(0x03));
+        assert_eq!(&saved.0[96..100], &[0x90, 0x03, 0x00, 0x00]);
+        assert_eq!(
+            saved.binding(0),
+            Binding::Mouse(0x01),
+            "the normal bank is untouched"
+        );
+        assert!(
+            s.set("gshift_buttons", &Value::Binding(BUTTONS, dpi_up))
+                .is_err()
+        );
     }
 
     /// Read-only: the real detection and open path, then every control. Sends getters only.
