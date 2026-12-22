@@ -2496,6 +2496,11 @@ mod tests {
         }
         fn get(&mut self) -> io::Result<Report> {
             self.log.push((self.now.get(), 'G', 0));
+            if self.replies.is_empty() {
+                return Err(io::Error::other(
+                    "the simulated keyboard has no more replies",
+                ));
+            }
             Ok(self.replies.remove(0))
         }
     }
@@ -2963,6 +2968,61 @@ mod tests {
         // only lighting frames: an options frame is never "unchanged" here
         let opt = encode_change(&state, &[], "win_lock", &Value::Bool(true)).unwrap();
         assert!(!unchanged_ledparam(&state, &opt));
+    }
+
+    /// A simulated keyboard behind a real `Ak820Max`, with the state of the 2026-12-21 pass.
+    fn sim(replies: &[&str]) -> Ak820Max<Fake, FakeClock> {
+        let now = Now::default();
+        let mut all: Vec<&str> = IDENTIFY.to_vec();
+        all.extend_from_slice(replies);
+        let fake = Fake {
+            replies: all.iter().map(|r| hex(r)).collect(),
+            log: vec![],
+            now: now.clone(),
+        };
+        let mut once = Some(fake);
+        let open = Box::new(move || once.take().ok_or_else(|| io::Error::other("reopened")));
+        let mut dev = Ak820Max::new("sim".into(), open, FakeClock(now));
+        dev.state = Some(captured_state());
+        dev
+    }
+
+    fn sim_sets(dev: &Ak820Max<Fake, FakeClock>) -> Vec<u8> {
+        sent(&dev.link.as_ref().expect("link open").0)
+            .into_iter()
+            .filter(|op| op & 0x80 == 0)
+            .collect()
+    }
+
+    #[test]
+    fn set_skips_an_unchanged_lighting_write_after_a_fresh_read() {
+        // brightness 4 again: one fresh 0x87 that still says brightness 4, then nothing sent
+        let mut dev = sim(&["8701020402b4b4b4"]);
+        dev.set("brightness", &Value::Number(4.0)).unwrap();
+        assert!(sim_sets(&dev).is_empty());
+        // the board changed since the last refresh (brightness 3): re-encoded and sent
+        let mut dev = sim(&["8701020302b4b4b4"]);
+        dev.set("brightness", &Value::Number(4.0)).unwrap();
+        assert_eq!(sim_sets(&dev), [op::SET_LEDPARAM]);
+        assert_eq!(
+            dev.state.as_ref().unwrap().led.brightness,
+            3,
+            "the fresh read is kept"
+        );
+    }
+
+    #[test]
+    fn set_reads_the_layer_fresh_before_a_layer_0_write() {
+        // the keyboard went to layer 2 since the last refresh: refused, and remembered
+        let mut dev = sim(&["850400000000007a"]);
+        let err = dev.set("backlight", &Value::Bool(false)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+        assert!(sim_sets(&dev).is_empty());
+        assert_eq!(dev.state.as_ref().unwrap().profile, 4);
+        // still on layer 1: the options write goes out
+        let mut dev = sim(&["850000000000007a"]);
+        dev.set("backlight", &Value::Bool(false)).unwrap();
+        assert_eq!(sim_sets(&dev), [op::SET_KBOPTION]);
     }
 
     #[test]
