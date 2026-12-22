@@ -2,6 +2,7 @@ import { Slider, Switch, ComboBox, Button } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { Backend, Control, ControlKind } from "model.slint";
 import { ColorSwatch } from "color-picker.slint";
+import { FocusRing } from "focus-ring.slint";
 import { KeyboardEditor } from "widgets/keyboard.slint";
 import { StripEditor } from "widgets/strip.slint";
 import { ButtonMapEditor } from "widgets/button-map.slint";
@@ -119,25 +120,42 @@ export component ControlRow inherits VerticalLayout {
             // Unknown until the device reports a value, or the user moves it.
             property <bool> touched;
 
-            slider := Slider {
-                accessible-id: root.aid;
-                accessible-label: control.label;
-                accessible-value: control.unknown && !touched ? "unknown" : root.fixed(self.value);
-                changed => {
-                    touched = true;
-                }
-                enabled: root.enabled;
-                minimum: control.min;
-                maximum: control.max;
-                step: control.step;
-                value: control.value;
-                // Snap to the step; send on release so a drag is one device write. A press and
-                // release that didn't move an unknown slider must not write its minimum.
-                released(v) => {
-                    if !control.unknown || touched {
-                        self.value = root.snap(v);
-                        Backend.set-value(device, control.id, self.value);
+            // The std Slider shows focus only as a slightly smaller thumb dot; ring it.
+            Rectangle {
+                min-height: slider.min-height;
+                preferred-height: slider.preferred-height;
+                horizontal-stretch: 1;
+
+                slider := Slider {
+                    accessible-id: root.aid;
+                    accessible-label: control.label;
+                    accessible-value: control.unknown && !touched ? "unknown" : root.fixed(self.value);
+                    changed => {
+                        touched = true;
                     }
+                    enabled: root.enabled;
+                    minimum: control.min;
+                    maximum: control.max;
+                    step: control.step;
+                    value: control.value;
+                    // Snap to the step; send on release so a drag is one device write. A press and
+                    // release that didn't move an unknown slider must not write its minimum.
+                    released(v) => {
+                        if !control.unknown || touched {
+                            self.value = root.snap(v);
+                            Backend.set-value(device, control.id, self.value);
+                        }
+                    }
+                    width: parent.width;
+                    height: parent.height;
+                }
+
+                if slider.has-focus: FocusRing {
+                    x: -2px;
+                    y: -2px;
+                    width: parent.width + 4px;
+                    height: parent.height + 4px;
+                    border-radius: 6px;
                 }
             }
 
