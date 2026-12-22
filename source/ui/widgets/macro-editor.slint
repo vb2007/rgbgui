@@ -1,5 +1,6 @@
 import { Button, SpinBox } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
+import { ConfirmBody } from "../confirm-popup.slint";
 import { Backend, MacroStep } from "../model.slint";
 import { SearchList } from "search-list.slint";
 import { FitComboBox } from "fit-combobox.slint";
@@ -475,45 +476,35 @@ export component MacroEditor inherits VerticalLayout {
 
         // Emptying a macro a key is bound to asks first.
         confirm := PopupWindow {
-            width: 360px;
+            width: max(26rem, confirm-body.min-width);
             height: confirm-body.preferred-height;
             close-policy: close-on-click-outside;
             forward-focus: keep;
 
-            Rectangle {
-                background: Theme.page;
-                border-radius: Theme.radius;
-                border-width: 1px;
-                border-color: Theme.border;
+            confirm-body := ConfirmBody {
+                Text {
+                    text: Backend.macro-edit.name + " is bound to a key or button. Saving it empty leaves that key doing nothing.";
+                    wrap: word-wrap;
+                    color: Theme.text;
+                }
 
-                confirm-body := VerticalLayout {
-                    padding: 16px;
+                // wraps at a large font rather than run past the popup's edge
+                FlexboxLayout {
                     spacing: Theme.gap;
+                    alignment: end;
 
-                    Text {
-                        text: Backend.macro-edit.name + " is bound to a key or button. Saving it empty leaves that key doing nothing.";
-                        wrap: word-wrap;
-                        color: Theme.text;
+                    keep := Button {
+                        text: "Keep the macro";
+                        clicked => {
+                            confirm.close();
+                        }
                     }
 
-                    // wraps at a large font rather than run past the popup's edge
-                    FlexboxLayout {
-                        spacing: Theme.gap;
-                        alignment: end;
-
-                        keep := Button {
-                            text: "Keep the macro";
-                            clicked => {
-                                confirm.close();
-                            }
-                        }
-
-                        Button {
-                            text: "Save it empty";
-                            clicked => {
-                                confirm.close();
-                                Backend.macro-save();
-                            }
+                    Button {
+                        text: "Save it empty";
+                        clicked => {
+                            confirm.close();
+                            Backend.macro-save();
                         }
                     }
                 }

@@ -1,5 +1,6 @@
 import { Button, LineEdit } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
+import { ConfirmBody } from "../confirm-popup.slint";
 import { Backend } from "../model.slint";
 import { FitComboBox } from "fit-combobox.slint";
 
@@ -183,22 +184,12 @@ export component PicturePicker inherits VerticalLayout {
 
     // Cancel has the focus: an upload replaces what the slot holds, for good.
     confirm := PopupWindow {
-        width: 380px;
+        width: max(26rem, confirm-body.min-width);
         height: confirm-body.preferred-height;
         close-policy: close-on-click-outside;
         forward-focus: cancel;
 
-        Rectangle {
-            background: Theme.page;
-            border-radius: Theme.radius;
-            border-width: 1px;
-            border-color: Theme.border;
-        }
-
-        confirm-body := VerticalLayout {
-            padding: 16px;
-            spacing: Theme.gap;
-
+        confirm-body := ConfirmBody {
             Text {
                 text: "Replace " + root.slot-name + " on the device?";
                 font-weight: 700;
