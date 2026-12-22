@@ -203,14 +203,19 @@ fn query(
     retries: &mut u32,
 ) -> io::Result<(Option<u16>, Vec<u8>)> {
     let request = encode_query(cmd, setting);
-    retry_epipe(retries, || dev.send_feature(&request))?;
+    let stage = |what: &'static str| {
+        // The kind survives (EPIPE stays BrokenPipe), so callers can still tell a stall apart.
+        move |e: io::Error| io::Error::new(e.kind(), format!("{what}: {e}"))
+    };
+    retry_epipe(retries, || dev.send_feature(&request)).map_err(stage("send"))?;
     let mut last = Vec::new();
     for _ in 0..5 {
         let mut buf = [0u8; FEATURE_LEN];
         let n = retry_epipe(retries, || {
             buf[0] = FEATURE_REPORT_ID;
             dev.get_feature(&mut buf)
-        })?;
+        })
+        .map_err(stage("reply"))?;
         last = buf[..n].to_vec();
         if let Some(v) = parse_reply(&last, cmd, setting) {
             return Ok((Some(v), last));
@@ -1823,7 +1828,18 @@ mod tests {
                         ] {
                             for setting in SURVEY_SETTINGS {
                                 let mut retries = 0;
-                                let (v, raw) = query(dev.as_ref(), cmd, setting, &mut retries)?;
+                                let (v, raw) = match query(dev.as_ref(), cmd, setting, &mut retries)
+                                {
+                                    // A stall after all 50 attempts means this payload shape
+                                    // doesn't work for that command: drop it, don't probe.
+                                    Err(e) if e.kind() == io::ErrorKind::BrokenPipe => {
+                                        lines.push(format!(
+                                            "{cmd:02x} {setting:02x}: stalled, dropped ({e})"
+                                        ));
+                                        continue;
+                                    }
+                                    other => other?,
+                                };
                                 let hex: Vec<String> =
                                     raw.iter().map(|b| format!("{b:02x}")).collect();
                                 match v {
