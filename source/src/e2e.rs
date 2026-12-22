@@ -339,6 +339,13 @@ async fn scenario() {
         value(&ui, "mock:motherboard/effect") == "Pulse"
     })
     .await;
+    // AT-SPI drops string values, so a choice also says itself in the description.
+    assert_eq!(
+        element(&ui, "mock:motherboard/effect")
+            .accessible_description()
+            .unwrap_or_default(),
+        "Pulse"
+    );
     set(&ui, "mock:motherboard/speed", "5");
     // the device's reply, not the slider's own state: known and 5 in the model
     until("speed known", || {

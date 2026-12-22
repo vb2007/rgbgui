@@ -31,6 +31,8 @@ export component ButtonMapEditor inherits VerticalLayout {
             width: 200px;
             accessible-id: root.aid + "/" + i;
             accessible-label: b.button;
+            // AT-SPI drops string values; descriptions arrive
+            accessible-description: self.current-index < 0 ? "unknown" : self.current-value;
             accessible-action-set-value(v) => {
                 if root.enabled {
                     root.binding-text(i, v);

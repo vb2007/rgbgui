@@ -148,6 +148,7 @@ export component KeyboardEditor inherits VerticalLayout {
             enabled: root.enabled;
             model: root.options;
             accessible-label: root.label + " for selected keys";
+            accessible-description: self.current-value; // AT-SPI drops string values
             selected => {
                 root.pending = self.current-index;
             }

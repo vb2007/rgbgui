@@ -78,14 +78,14 @@ export component ControlRow inherits VerticalLayout {
                 min-height: combo.min-height;
                 preferred-height: combo.preferred-height;
 
-                // The ComboBox takes focus, so it carries the name. Its accessible-value is bound
-                // to current-value, "" for an unknown choice, so "unknown" goes in the description.
+                // The ComboBox takes focus, so it carries the name. AT-SPI drops string values,
+                // so the description says the choice too ("unknown" when the value is "").
                 combo := ComboBox {
                     width: parent.width;
                     height: parent.height;
                     accessible-id: root.aid;
                     accessible-label: control.label;
-                    accessible-description: self.current-index < 0 ? "unknown" : "";
+                    accessible-description: self.current-index < 0 ? "unknown" : self.current-value;
                     accessible-action-set-value(v) => {
                         if root.enabled {
                             Backend.set-text(device, control.id, -1, v);
