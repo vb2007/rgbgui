@@ -4526,4 +4526,62 @@ mod tests {
         assert!(!s.dirty());
         assert_eq!(&s.read_sector(1).unwrap()[..], P1, "flash untouched");
     }
+
+    /// The G-Shift bank on the mouse, in two runs. `RGBGUI_G502_GSHIFT_STEP=save`: through the
+    /// normal Save path, G9 becomes "G-Shift" and the G-Shift bank's G8 slot types "a" (the
+    /// user holds G9 and presses G8 in a text field). `restore`: write the original profile 1
+    /// back, refusing if anything but those two slots and the CRC differs.
+    #[test]
+    #[ignore = "writes G502 flash; needs RGBGUI_LIVE_WRITE=<this test>"]
+    fn live_gshift() {
+        let Some(mut s) = live_session("devices::g502::tests::live_gshift") else {
+            return;
+        };
+        assert_eq!(s.active, 1, "profile 1 active");
+        assert!(s.read_only.is_none(), "{:?}", s.read_only);
+        let current = s.read_sector(1).unwrap();
+        match std::env::var("RGBGUI_G502_GSHIFT_STEP").as_deref() {
+            Ok("save") => {
+                assert_eq!(
+                    &current[..],
+                    P1,
+                    "profile 1 unchanged since the research dump"
+                );
+                s.staged.set_binding(8, Binding::Special(0x0B));
+                s.staged.set_gshift_binding(
+                    7,
+                    Binding::Key {
+                        modifiers: 0,
+                        key: 0x04,
+                    },
+                );
+                let staged = s.staged.sealed();
+                let diff: Vec<usize> = (0..SECTOR_SIZE).filter(|&i| staged[i] != P1[i]).collect();
+                assert_eq!(
+                    diff,
+                    [65, 66, 124, 125, 126, 127, 253, 254],
+                    "the checked bytes only"
+                );
+                s.save().unwrap();
+                assert_eq!(s.read_sector(1).unwrap(), staged);
+                println!(">>> Saved. In a text field: hold G9 and press G8 -> types 'a'.");
+            }
+            Ok("restore") => {
+                let only_slots = (0..SECTOR_SIZE - 2).all(|i| {
+                    current[i] == P1[i] || (64..68).contains(&i) || (124..128).contains(&i)
+                });
+                assert!(
+                    only_slots,
+                    "profile 1 differs outside the two slots; not restoring"
+                );
+                let original: [u8; SECTOR_SIZE] = P1.try_into().unwrap();
+                s.backup().unwrap();
+                s.write_or_restore(1, &original, &current, "restoring profile 1")
+                    .unwrap();
+                assert_eq!(&s.read_sector(1).unwrap()[..], P1);
+                println!(">>> Restored: G9 is the battery indicator again.");
+            }
+            _ => panic!("set RGBGUI_G502_GSHIFT_STEP=save or restore"),
+        }
+    }
 }
