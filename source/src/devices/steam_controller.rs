@@ -131,23 +131,64 @@ pub fn parse_setting_reply(reply: &[u8], setting: u8) -> Option<u16> {
 }
 
 /// Asks the controller for its LED brightness through an open slot node.
-/// The puck relays the query over the air, so the reply may take a moment: retry a few times
-/// like the kernel does.
+/// The wireless controller sometimes stalls a feature report (EPIPE) while the puck relays it
+/// over the air; the kernel retries those up to 50 times, 20 ms apart. Retries EPIPE only and
+/// counts the retries.
+fn retry_epipe<T>(retries: &mut u32, mut f: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    for _ in 0..50 {
+        match f() {
+            Err(e) if e.raw_os_error() == Some(libc::EPIPE) => {
+                *retries += 1;
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            r => return r,
+        }
+    }
+    f()
+}
+
+/// The puck relays the query over the air, so the reply may take a moment: a reply that
+/// doesn't parse is asked for again, at most 5 times.
 // shortcut: only the live harness reads back until the frame passes its byte check and a live
 // run; then the driver can show the held LED's real value.
 #[cfg(test)]
-fn read_led(dev: &Hidraw) -> io::Result<Option<u16>> {
-    dev.send_feature(&encode_get_setting(SETTING_LED_USER_BRIGHTNESS))?;
+fn read_led(dev: &Hidraw, retries: &mut u32) -> io::Result<(Option<u16>, Vec<u8>)> {
+    let query = encode_get_setting(SETTING_LED_USER_BRIGHTNESS);
+    retry_epipe(retries, || dev.send_feature(&query))?;
+    let mut last = Vec::new();
     for _ in 0..5 {
         let mut buf = [0u8; FEATURE_LEN];
-        buf[0] = FEATURE_REPORT_ID;
-        let n = dev.get_feature(&mut buf)?;
-        if let Some(v) = parse_setting_reply(&buf[..n], SETTING_LED_USER_BRIGHTNESS) {
-            return Ok(Some(v));
+        let n = retry_epipe(retries, || {
+            buf[0] = FEATURE_REPORT_ID;
+            dev.get_feature(&mut buf)
+        })?;
+        last = buf[..n].to_vec();
+        if let Some(v) = parse_setting_reply(&last, SETTING_LED_USER_BRIGHTNESS) {
+            return Ok((Some(v), last));
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-    Ok(None)
+    Ok((None, last))
+}
+
+/// For the harness: the read-back value, or an error carrying the raw reply when it doesn't
+/// echo `89 03 2d` (the session stops there).
+#[cfg(test)]
+fn read_led_or_stop(dev: &Hidraw) -> io::Result<String> {
+    let mut retries = 0;
+    let (v, raw) = read_led(dev, &mut retries)
+        .map_err(|e| io::Error::new(e.kind(), format!("{e} (after {retries} EPIPE retries)")))?;
+    let hex: Vec<String> = raw.iter().map(|b| format!("{b:02x}")).collect();
+    match v {
+        Some(v) => Ok(format!(
+            "0x2d reads {v} (reply {}; {retries} EPIPE retries)",
+            hex[..6.min(hex.len())].join(" ")
+        )),
+        None => Err(io::Error::other(format!(
+            "reply doesn't echo 89 03 2d: {}",
+            hex.join(" ")
+        ))),
+    }
 }
 
 /// The battery `hid-steam` registers while Steam isn't running (`steam-<serial>`).
@@ -296,6 +337,8 @@ pub struct SteamController {
     led: Option<u16>,
     /// The slot node we hold open at the user's request, and which slot it is.
     held: Option<(Hidraw, usize)>,
+    /// EPIPE retries the last LED write needed (logged by the live harness).
+    epipe_retries: u32,
 }
 
 pub fn probe() -> io::Result<Vec<Box<dyn Device>>> {
@@ -311,6 +354,7 @@ pub fn probe() -> io::Result<Vec<Box<dyn Device>>> {
         status: Status::default(),
         led: None,
         held: None,
+        epipe_retries: 0,
     })])
 }
 
@@ -602,16 +646,19 @@ impl Device for SteamController {
                     )));
                 }
                 let frame = encode_led_brightness(v.round() as u16);
+                let mut retries = 0;
                 match &self.held {
-                    Some((dev, _)) => dev.send_feature(&frame)?,
+                    Some((dev, _)) => retry_epipe(&mut retries, || dev.send_feature(&frame))?,
                     None => {
                         // lizard_mode is off: open, send, close, and the value sticks.
                         let (node, _) = self.connected_slot().ok_or_else(|| {
                             io::Error::new(io::ErrorKind::NotFound, "no connected slot")
                         })?;
-                        Hidraw::open(node)?.send_feature(&frame)?;
+                        let dev = Hidraw::open(node)?;
+                        retry_epipe(&mut retries, || dev.send_feature(&frame))?;
                     }
                 }
+                self.epipe_retries = retries;
                 self.led = Some((v.round() as u16).min(MAX_LED_BRIGHTNESS));
                 Ok(())
             }
@@ -798,12 +845,42 @@ mod tests {
         assert_eq!(parse_setting_reply(&[0x01, 0x89], 0x2d), None, "short");
     }
 
+    #[test]
+    fn epipe_is_retried_like_the_kernel_and_nothing_else() {
+        let epipe = || io::Error::from_raw_os_error(libc::EPIPE);
+        let (mut n, mut calls) = (0, 0);
+        let r = retry_epipe(&mut n, || {
+            calls += 1;
+            if calls < 3 { Err(epipe()) } else { Ok(7) }
+        });
+        assert_eq!((r.unwrap(), n), (7, 2));
+        let (mut n, mut calls) = (0, 0);
+        let r: io::Result<()> = retry_epipe(&mut n, || {
+            calls += 1;
+            Err(io::Error::from_raw_os_error(libc::ENODEV))
+        });
+        assert!(
+            r.is_err() && calls == 1 && n == 0,
+            "other errors are not retried"
+        );
+        let (mut n, mut calls) = (0, 0);
+        let r: io::Result<()> = retry_epipe(&mut n, || {
+            calls += 1;
+            Err(epipe())
+        });
+        assert!(
+            r.is_err() && n == 50 && calls == 51,
+            "50 retries, then give up"
+        );
+    }
+
     fn device(status: Status) -> SteamController {
         SteamController {
             slots: Vec::new(),
             status,
             led: None,
             held: None,
+            epipe_retries: 0,
         }
     }
 
@@ -951,6 +1028,7 @@ mod tests {
             status: Status::default(),
             led: None,
             held: None,
+            epipe_retries: 0,
         };
         let fifo = std::env::var("STEAM_LED_FIFO").expect("STEAM_LED_FIFO");
         let t0 = Instant::now();
@@ -968,10 +1046,10 @@ mod tests {
                     let v: f32 = v.parse().unwrap();
                     show("led", &encode_led_brightness(v as u16));
                     d.set("led_brightness", &Value::Number(v))
-                        .map(|_| format!("led {v} sent"))
+                        .map(|_| format!("led {v} sent ({} EPIPE retries)", d.epipe_retries))
                 }
                 ["get"] => match &d.held {
-                    Some((dev, _)) => read_led(dev).map(|v| format!("0x2d reads {v:?}")),
+                    Some((dev, _)) => read_led_or_stop(dev),
                     None => Ok("not held".into()),
                 },
                 ["peek"] => (|| {
@@ -985,8 +1063,8 @@ mod tests {
                     let (node, _) = d
                         .connected_slot()
                         .ok_or_else(|| io::Error::other("no slot"))?;
-                    let v = read_led(&Hidraw::open(node)?)?;
-                    Ok(format!("0x2d reads {v:?} (opened and closed)"))
+                    let msg = read_led_or_stop(&Hidraw::open(node)?)?;
+                    Ok(format!("{msg} (opened and closed)"))
                 })(),
                 ["status"] => d.controls().map(|c| {
                     c.iter()
