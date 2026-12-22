@@ -33,8 +33,9 @@ const STEPS: &[&str] = &[
     "bounce-blue",
 ];
 // The far stick (#64): in #8 it ignored DD←64 sent after an animated mode frame. Each pair asks
-// for a new value inside an animated mode: static-dark, then blink-red ("is the far stick
-// blinking?"), then blink-blue ("blinking blue?"); the same for heartbeat and bounce.
+// for a new value inside an animated mode. Before each pair: static-dark, then "are both sticks
+// dark?" (a far stick that missed it would answer yes to everything after). Then blink-red ("is
+// the far stick blinking?") and blink-blue ("blinking blue?"); the same for heartbeat and bounce.
 // Not asked again: rainbow and random-comet speed were answered in #44 for these same
 // bytes.
 
