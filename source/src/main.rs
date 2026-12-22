@@ -13,6 +13,7 @@ mod e2e;
 mod glue;
 mod keymap;
 mod picture;
+mod macros;
 
 slint::include_modules!();
 
