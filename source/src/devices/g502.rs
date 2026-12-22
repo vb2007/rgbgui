@@ -654,21 +654,31 @@ impl<T: Read + Write> Session<T> {
     /// Refuses unless writes are allowed and the mouse is still in onboard mode (another
     /// tool can switch it to host mode at any time).
     fn check_writable(&mut self) -> io::Result<()> {
-        self.refresh_host_mode()?;
+        self.refresh_mode()?;
         self.writable()
     }
 
-    /// Follows the onboard mode (fn2): sets or clears the host-mode reason, and never
-    /// touches the other reasons (a bad CRC or a failed read stays until a good reload).
-    /// Returns whether the mouse is in onboard mode.
-    fn refresh_host_mode(&mut self) -> io::Result<bool> {
+    /// Follows the onboard mode (fn2) and the current profile (fn4): host mode gives the
+    /// host-mode reason, onboard mode with no user profile the no-profile reason, and the
+    /// host-mode reason clears once onboard mode is back with a user profile. A no-profile
+    /// reason clears only through `controls()` (a reload, or keeping staged edits). The bad-CRC
+    /// and failed-read reasons are never touched here. Returns (onboard, current profile).
+    fn refresh_mode(&mut self) -> io::Result<(bool, u16)> {
         let onboard = self.call(F_ONBOARD_PROFILES, 2, &[])?[0] == 1;
-        match (onboard, self.read_only.as_deref()) {
-            (true, Some(HOST_MODE)) => self.read_only = None,
-            (false, None) => self.read_only = Some(HOST_MODE.into()),
-            _ => {}
+        let c = self.call(F_ONBOARD_PROFILES, 4, &[])?;
+        let current = u16::from_be_bytes([c[0], c[1]]);
+        let in_range = (1..=self.profiles).contains(&current);
+        let reason = self.read_only.as_deref();
+        if matches!(reason, None | Some(HOST_MODE) | Some(NO_PROFILE)) {
+            if !onboard {
+                self.read_only = Some(HOST_MODE.into());
+            } else if !in_range {
+                self.read_only = Some(NO_PROFILE.into());
+            } else if reason == Some(HOST_MODE) {
+                self.read_only = None;
+            }
         }
-        Ok(onboard)
+        Ok((onboard, current))
     }
 
     fn writable(&self) -> io::Result<()> {
@@ -915,7 +925,7 @@ impl<T: Read + Write> Session<T> {
     /// host mode another tool owns the lighting, and a bad-CRC profile's LED bytes can't
     /// be trusted.
     fn may_drive_leds(&mut self) -> bool {
-        self.refresh_host_mode().is_ok() && self.read_only.is_none()
+        self.refresh_mode().is_ok() && self.read_only.is_none()
     }
 
     /// Shows a zone's staged effect right away, without touching flash (best effort;
@@ -938,9 +948,8 @@ impl<T: Read + Write> Session<T> {
 
     pub fn controls(&mut self) -> io::Result<Vec<Control>> {
         // The profile buttons can switch profiles behind our back.
-        let onboard = self.refresh_host_mode()?;
-        let c = self.call(F_ONBOARD_PROFILES, 4, &[])?;
-        let current = u16::from_be_bytes([c[0], c[1]]);
+        // Sets the host-mode or no-profile reason, so nothing below needs to.
+        let (onboard, current) = self.refresh_mode()?;
         let in_range = (1..=self.profiles).contains(&current);
         let reason = self.read_only.as_deref();
         if !self.dirty() {
@@ -948,16 +957,12 @@ impl<T: Read + Write> Session<T> {
             let retry = reason == Some(READ_FAILED) || (in_range && reason == Some(NO_PROFILE));
             if (in_range && current != self.active) || retry {
                 self.reload()?;
-            } else if !in_range && reason.is_none() {
-                // Show the last state read-only rather than reload on every poll.
-                self.read_only = Some(NO_PROFILE.into());
             }
-        } else if in_range && reason == Some(NO_PROFILE) {
-            // A profile is back; keep the staged edits. NO_PROFILE is only ever set from
-            // None, so this hides no other reason; save() rechecks the mouse anyway.
-            self.read_only = (!onboard).then(|| HOST_MODE.into());
-        } else if !in_range && reason.is_none() {
-            self.read_only = Some(NO_PROFILE.into());
+        } else if onboard && in_range && reason == Some(NO_PROFILE) {
+            // A profile is back; keep the staged edits on the shown profile (if the mouse came
+            // back on another one, Save still writes the shown sector, as before #52). Only the
+            // no-profile reason clears; save() rechecks fn2, fn4 and the sector itself.
+            self.read_only = None;
         }
         let dpi_index = self.call(F_ONBOARD_PROFILES, 0xB, &[])?[0] as usize;
         let (mv, charge) = decode_battery(&self.call(F_BATTERY_VOLTAGE, 0, &[])?);
@@ -2763,6 +2768,39 @@ mod tests {
         s.controls().unwrap();
         assert_eq!(memory_reads(&st), before, "no reload on every poll");
         assert!(no_writes(&st));
+    }
+
+    #[test]
+    fn no_write_when_host_mode_ends_without_a_current_profile() {
+        let (mut s, st, _tmp) = session_with("host-end-zero", |f| {
+            f.onboard_mode = 2;
+            f.current = 0;
+        });
+        assert_eq!(s.read_only.as_deref(), Some(HOST_MODE));
+        st.borrow_mut().onboard_mode = 1; // still no user profile, and no poll yet
+        s.set("led1_effect", &Value::Index(1)).unwrap(); // staged, not previewed
+        assert_eq!(led_frames(&st), 0);
+        let e = s.save().unwrap_err();
+        assert!(e.to_string().contains("no active user profile"), "{e}");
+        s.staged = s.flash.clone();
+        assert!(
+            s.select_profile(2)
+                .unwrap_err()
+                .to_string()
+                .contains("no active user profile")
+        );
+        assert!(no_writes(&st), "no flash frames and no fn3");
+    }
+
+    #[test]
+    fn no_profile_turns_into_host_mode_when_the_mouse_enters_it() {
+        let (mut s, st, _tmp) = session("noprof-to-host");
+        st.borrow_mut().current = 0;
+        s.controls().unwrap();
+        assert_eq!(s.read_only.as_deref(), Some(NO_PROFILE));
+        st.borrow_mut().onboard_mode = 2;
+        s.controls().unwrap();
+        assert_eq!(s.read_only.as_deref(), Some(HOST_MODE));
     }
 
     /// Read-only: the real detection and open path, then every control. Sends getters only.
