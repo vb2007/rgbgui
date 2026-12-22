@@ -2947,6 +2947,26 @@ mod tests {
         assert_eq!(memory_reads(&st) - before, 32, "one reload once it's over");
     }
 
+    #[test]
+    fn a_corrupt_profile_is_never_resealed_after_host_mode() {
+        let (mut s, st, _tmp) = session_with("crc-host-trip", |f| {
+            f.sectors.get_mut(&1).unwrap()[100] ^= 1;
+        });
+        assert!(s.read_only.as_deref().unwrap().contains("CRC"));
+        s.set("dpi1", &Value::Number(500.0)).unwrap();
+        st.borrow_mut().onboard_mode = 2;
+        s.controls().unwrap();
+        st.borrow_mut().onboard_mode = 1;
+        s.controls().unwrap();
+        assert!(
+            s.read_only.as_deref().unwrap().contains("CRC"),
+            "{:?}",
+            s.read_only
+        );
+        assert!(s.save().unwrap_err().to_string().contains("CRC"));
+        assert_eq!(flash_frames(&st), 0);
+    }
+
     /// Read-only: the real detection and open path, then every control. Sends getters only.
     /// `cargo test devices::g502::tests::live_controls -- --ignored --nocapture`
     #[test]
