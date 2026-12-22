@@ -86,7 +86,9 @@ pub fn connect(ui: &AppWindow) -> Connection {
                 }
             }
         }
-        mark_pending(&model, &l.lock().unwrap());
+        let link = l.lock().unwrap();
+        mark_pending(&model, &link);
+        hold_batch_errors(devices, &link);
     });
 
     link.lock().unwrap().tx = Some(tx);
@@ -189,6 +191,7 @@ pub fn connect(ui: &AppWindow) -> Connection {
         for k in control.keys.iter().filter(|k| k.selected) {
             link.set(&d, &c, Value::Action(index(k.led), action.clone()));
         }
+        link.batch(&d);
         mark_pending(&devices, &link);
     });
     let f = found.clone();
@@ -244,6 +247,18 @@ struct Link {
     /// (device, control, key position) → the number of the last key-map action sent to that
     /// key, until it has run: the key shows as pending meanwhile.
     actions: HashMap<(String, String, usize), u64>,
+    /// device → the key-map batch last applied to it: its last command's number, and the
+    /// first refusal among its replies, which the banner keeps (see `Batch`).
+    batches: HashMap<String, Batch>,
+}
+
+/// One "Apply to selected keys": a run of key-map writes to one device. A refusal in it stays
+/// on the banner while the rest of the batch runs, and until a later command or refresh after
+/// the batch replies, so the next key's success doesn't hide it.
+#[derive(Default)]
+struct Batch {
+    last: u64,
+    error: Option<(DeviceState, String)>,
 }
 
 impl Link {
@@ -279,6 +294,17 @@ impl Link {
         }
     }
 
+    /// Starts a batch on `device`, ending at the last command sent so far.
+    fn batch(&mut self, device: &str) {
+        self.batches.insert(
+            device.into(),
+            Batch {
+                last: self.sent,
+                error: None,
+            },
+        );
+    }
+
     fn action_pending(&self, device: &str, control: &str, key: usize) -> bool {
         self.actions
             .contains_key(&(device.into(), control.into(), key))
@@ -303,12 +329,49 @@ impl Link {
     /// error, so every count sent up to n is settled. A Refresh's list is not taken as one: the
     /// count's own reply follows anyway.
     fn replied(&mut self, update: &Update) {
+        // a batch's refusal holds until something after the batch has replied
+        let after = |b: &Batch, seq: u64| seq > b.last;
+        match update {
+            Update::Devices(all) => {
+                let seq = all.first().map_or(0, |d| d.seq);
+                self.batches.retain(|_, b| !after(b, seq));
+            }
+            Update::Device(d) => {
+                if let Some(b) = self.batches.get_mut(&d.id) {
+                    if after(b, d.seq) {
+                        self.batches.remove(&d.id);
+                    } else if b.error.is_none() {
+                        let (state, message) = status(&d.status);
+                        if state != DeviceState::Ok {
+                            b.error = Some((state, message));
+                        }
+                    }
+                }
+            }
+        }
         if let Update::Device(d) = update {
             for pending in self.counts.values_mut() {
                 pending.retain(|&(seq, _)| seq > d.seq);
             }
             self.counts.retain(|_, pending| !pending.is_empty());
             self.actions.retain(|_, &mut seq| seq > d.seq);
+        }
+    }
+}
+
+/// Shows a running batch's first refusal on its device's banner (see `Batch`). Only the status
+/// and message change, so nothing is rebuilt.
+fn hold_batch_errors(devices: &VecModel<Device>, link: &Link) {
+    for (row, mut d) in devices.iter().enumerate() {
+        let held = link
+            .batches
+            .get(d.id.as_str())
+            .and_then(|b| b.error.clone());
+        if let Some((state, message)) = held
+            && (d.state != state || d.message != message.as_str())
+        {
+            (d.state, d.message) = (state, message.into());
+            devices.set_row_data(row, d);
         }
     }
 }
@@ -524,13 +587,17 @@ fn update_rows<T: Clone + PartialEq + 'static>(
     old.clone()
 }
 
-fn device(d: worker::DeviceState) -> Device {
-    let (state, message) = match d.status {
+fn status(s: &Status) -> (DeviceState, String) {
+    match s {
         Status::Ok => (DeviceState::Ok, String::new()),
-        Status::Error(m) => (DeviceState::Error, m),
-        Status::PermissionDenied(m) => (DeviceState::Permission, m),
+        Status::Error(m) => (DeviceState::Error, m.clone()),
+        Status::PermissionDenied(m) => (DeviceState::Permission, m.clone()),
         Status::Disconnected => (DeviceState::Disconnected, String::new()),
-    };
+    }
+}
+
+fn device(d: worker::DeviceState) -> Device {
+    let (state, message) = status(&d.status);
     Device {
         detail: d.id.clone().into(),
         id: d.id.into(),
@@ -1437,6 +1504,45 @@ mod tests {
         assert!(!h.link.action_pending(KB, "layer1", 3));
         mark_pending(&devices, &h.link);
         assert!(!keys.row_data(0).unwrap().pending);
+        h.link.tx = None;
+        h.worker.join().unwrap();
+    }
+
+    /// From rgbgui-92: a refusal in the middle of an "Apply to selected keys" stays on the
+    /// banner after the next key's success, until something after the batch replies.
+    #[test]
+    fn a_batch_keeps_its_first_refusal_on_the_banner_until_it_has_run() {
+        const KB: &str = "mock:keyboard";
+        let mut h = Harness::gating("mock:mouse"); // the keyboard runs freely
+        let action = |n| Value::Action(0, model::Action::Named(n));
+        h.link.set(KB, "layer1", action(1)); // #1 ok
+        h.link
+            .set(KB, "layer1", Value::Action(1, model::Action::Named(99))); // #2 refused
+        h.link
+            .set(KB, "layer1", Value::Action(2, model::Action::Named(1))); // #3 ok
+        h.link.batch(KB);
+        for _ in 0..3 {
+            h.reply();
+        }
+        let held = h.link.batches.get(KB).and_then(|b| b.error.clone());
+        assert!(
+            matches!(held, Some((DeviceState::Error, _))),
+            "the refusal wasn't kept"
+        );
+
+        // the banner shows it, though the last reply was Ok
+        let devices = VecModel::from(vec![Device {
+            id: KB.into(),
+            ..Default::default()
+        }]);
+        hold_batch_errors(&devices, &h.link);
+        assert_eq!(devices.row_data(0).unwrap().state, DeviceState::Error);
+
+        // a later command's reply ends the batch
+        h.link.set(KB, "nkro", Value::Bool(false));
+        h.reply();
+        assert!(h.link.batches.is_empty());
+        h.gate = None;
         h.link.tx = None;
         h.worker.join().unwrap();
     }
