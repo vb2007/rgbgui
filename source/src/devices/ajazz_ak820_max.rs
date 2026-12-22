@@ -3208,9 +3208,11 @@ fn scene_plan(scene: &Scene, state: Option<&State>) -> ScenePlan {
     let (rest, fit): (Vec<(String, Value)>, Option<&str>) = match *scene {
         Scene::Off => (vec![], None),
         Scene::Static(c) => (vec![effect("Static"), set("colour", Value::Color(c))], None),
+        // Wave with the Rainbow colour shows a still rainbow on this board (#229); Spectrum
+        // cycle at speed 2 was seen moving in the live look check
         Scene::Rainbow => (
-            vec![effect("Wave"), set("colour_mode", Value::Index(RAINBOW))],
-            None,
+            vec![effect("Spectrum cycle"), set("speed", Value::Number(2.0))],
+            Some("every key cycles through the rainbow together; the colours don't travel"),
         ),
         Scene::TwoColour(a, _) => (
             vec![effect("Breathing"), set("colour", Value::Color(a))],
@@ -3823,10 +3825,24 @@ mod tests {
                 }
             }
         }
-        let rainbow = scene_plan(&Scene::Rainbow, None).changes;
-        assert_eq!(rainbow[1], ("effect".into(), Value::Index(3)));
-        assert_eq!(EFFECTS[3].1, "Wave");
-        assert_eq!(rainbow[2], ("colour_mode".into(), Value::Index(RAINBOW)));
+        // Rainbow: Spectrum cycle at speed 2 (wire 2), as seen moving live; approximate
+        let plan = scene_plan(&Scene::Rainbow, None);
+        assert!(
+            matches!(plan.fit, crate::model::Fit::Close(_)),
+            "the colours don't travel across the keys"
+        );
+        let rainbow = plan.changes;
+        assert_eq!(rainbow[1], ("effect".into(), Value::Index(2)));
+        assert_eq!(EFFECTS[2], (3, "Spectrum cycle"));
+        assert_eq!(rainbow[2], ("speed".into(), Value::Number(2.0)));
+        let mut state = captured_state();
+        state.led.mode = 3;
+        let speed = encode_change(&state, &[], "speed", &Value::Number(2.0)).unwrap();
+        assert_eq!(
+            (speed[1], speed[2]),
+            (3, 2),
+            "Spectrum cycle at wire speed 2"
+        );
     }
 
     #[test]
@@ -3843,7 +3859,7 @@ mod tests {
         st.profile = 4;
         assert_eq!(
             ids(scene_plan(&Scene::Rainbow, Some(&st))),
-            ["effect", "colour_mode"]
+            ["effect", "speed"]
         );
         // and switching the backlight there works too: the option is global
         assert_eq!(ids(scene_plan(&Scene::Off, Some(&st))), ["backlight"]);
