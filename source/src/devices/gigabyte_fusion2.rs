@@ -786,19 +786,17 @@ pub struct Fusion2 {
     /// User calibration as last saved to the config store (#22).
     saved: Settings,
     last_effect: Option<Instant>,
+    /// Flash wear on effect writes is unknown: at most one per this interval.
+    effect_interval: Duration,
+    /// The firmware needs time to switch after `0x32`.
+    switch_wait: Duration,
+    /// Save LED counts and orders to the calibration store after a change. Only the model
+    /// test turns this (and the waits above) off; the live harness keeps the real values.
+    save_calibration: bool,
 }
 
-const EFFECT_INTERVAL: Duration = if cfg!(test) {
-    Duration::ZERO // unit tests drive thousands of sends through a simulated controller
-} else {
-    Duration::from_millis(100)
-};
-/// The firmware needs time to switch after `0x32`.
-const DIRECT_SWITCH_WAIT: Duration = if cfg!(test) {
-    Duration::ZERO
-} else {
-    Duration::from_millis(50)
-};
+const EFFECT_INTERVAL: Duration = Duration::from_millis(100);
+const DIRECT_SWITCH_WAIT: Duration = Duration::from_millis(50);
 
 fn read_info(dev: &dyn FeatureIo) -> io::Result<Info> {
     dev.send_feature(&query_info())?;
@@ -835,6 +833,9 @@ impl Fusion2 {
             direct: [None; 2],
             saved: Settings::new(),
             last_effect: None,
+            effect_interval: EFFECT_INTERVAL,
+            switch_wait: DIRECT_SWITCH_WAIT,
+            save_calibration: true,
         }
     }
 
@@ -1196,8 +1197,8 @@ impl Fusion2 {
                 match (field, value) {
                     ("leds", Value::LedColor(i, c)) => hs.leds[*i] = Some(*c),
                     ("leds", Value::LedCount(n)) => {
+                        // The class follows in length_for, once the header is shown.
                         hs.leds.resize(*n, None);
-                        out.extend(self.length_packet(h, *n));
                     }
                     ("ruler", Value::Bool(b)) => {
                         hs.ruler = *b;
@@ -1412,7 +1413,7 @@ impl Device for Fusion2 {
             return Err(e);
         }
         let now = self.settings();
-        if now != self.saved {
+        if self.save_calibration && now != self.saved {
             config::save(&self.id(), &now)?;
             self.saved = now;
         }
@@ -1427,7 +1428,7 @@ impl Fusion2 {
                 // Flash wear on effect writes is unknown: at most one every 100 ms.
                 if let Some(wait) = self
                     .last_effect
-                    .map(|t| EFFECT_INTERVAL.saturating_sub(t.elapsed()))
+                    .map(|t| self.effect_interval.saturating_sub(t.elapsed()))
                 {
                     std::thread::sleep(wait);
                 }
@@ -1435,7 +1436,7 @@ impl Fusion2 {
             }
             self.dev.as_deref().unwrap().send_feature(p)?;
             if p[1] == CMD_DIRECT_MASK {
-                std::thread::sleep(DIRECT_SWITCH_WAIT);
+                std::thread::sleep(self.switch_wait);
             }
         }
         Ok(())
@@ -2486,7 +2487,16 @@ mod tests {
                         }
                     }
                 }
-                0x32 => s.mask = p[2],
+                0x32 => {
+                    // A header entering per-LED mode shows nothing known until a frame
+                    // arrives: model its strip as garbage.
+                    for h in 0..2 {
+                        if p[2] & !s.mask & (1 << h) != 0 {
+                            s.frames[h].fill(0xaa);
+                        }
+                    }
+                    s.mask = p[2];
+                }
                 0x34 => s.lengths.copy_from_slice(&p[2..5]),
                 0x58 | 0x59 => {
                     let (off, n) = (u16::from_le_bytes([p[2], p[3]]) as usize, p[4] as usize);
@@ -2580,6 +2590,10 @@ mod tests {
         }));
         let mut d = Fusion2::new(None);
         d.calibration_loaded = true;
+        // Only here: no waits and no calibration file, for thousands of simulated sends.
+        d.effect_interval = Duration::ZERO;
+        d.switch_wait = Duration::ZERO;
+        d.save_calibration = false;
         d.attach(Box::new(Sim(sim.clone())), Settings::new).unwrap();
         let mut seed = 0x2545_f491_4f6c_dd1du64;
         let mut rand = |n: usize| {
@@ -2591,6 +2605,9 @@ mod tests {
         let mut dirty = [false; 5];
         let (mut ok, mut failed) = (0, 0);
         let (mut power_cycles, mut checked_after_failure) = (0, 0);
+        // A power cycle the driver hasn't noticed yet (no send has failed since): until then
+        // it can't know, so the edited zone isn't required to match either.
+        let mut unnoticed = false;
         for step in 0..12000 {
             if rand(200) == 0 {
                 // A power cycle under the running app: class and mask back to defaults, the
@@ -2600,8 +2617,12 @@ mod tests {
                 s.mask = 0;
                 s.staged = [None; 8];
                 s.applied = [None; 8];
+                for f in &mut s.frames {
+                    f.fill(0xaa);
+                }
                 s.fail_at = Some(0);
                 power_cycles += 1;
+                unnoticed = true;
                 dirty = [true; 5]; // nothing the driver showed is on the controller any more
             }
             let zone = Zone::ALL[rand(5)];
@@ -2653,7 +2674,10 @@ mod tests {
                             checked_after_failure += 1;
                         }
                         let result = shows(&d, &s, z);
-                        if (written || !dirty[zi])
+                        // The zone this change edited must match too: the driver had every
+                        // reason to bring it up to date (unless a power cycle is unnoticed).
+                        let edited = !unnoticed && id.starts_with(&format!("{}.", ZONE_KEYS[zi]));
+                        if (written || edited || !dirty[zi])
                             && let Err(e) = &result
                         {
                             panic!("step {step}, after {id} = {value:?}: {e}");
@@ -2668,6 +2692,7 @@ mod tests {
                     failed += 1;
                     d.attach(Box::new(Sim(sim.clone())), Settings::new).unwrap();
                     dirty = [true; 5];
+                    unnoticed = false;
                 }
                 Err(_) => {} // a value the controls refused: nothing was sent
             }
@@ -2677,6 +2702,25 @@ mod tests {
             "exercised: {ok} ok, {failed} failed, {power_cycles} power cycles, \
              {checked_after_failure} checks of rewritten zones after a failure"
         );
+    }
+
+    #[test]
+    fn a_default_driver_keeps_the_real_waits() {
+        // The live harness is a #[test] too: only the model test may zero these.
+        let d = Fusion2::new(None);
+        assert_eq!(d.effect_interval, Duration::from_millis(100));
+        assert_eq!(d.switch_wait, Duration::from_millis(50));
+        assert!(d.save_calibration);
+    }
+
+    #[test]
+    fn led_count_on_an_untouched_header_leaves_the_class_alone() {
+        let mut d = driver();
+        let p = d.plan("d_led1.leds", &Value::LedCount(100)).unwrap();
+        assert_eq!(p, Vec::<Packet>::new(), "Unchanged: nothing sent");
+        // Once shown, the class follows the count.
+        let p = d.plan("d_led1.ruler", &Value::Bool(true)).unwrap();
+        expect(&p[0], "cc 34 02 00 00");
     }
 
     #[test]
