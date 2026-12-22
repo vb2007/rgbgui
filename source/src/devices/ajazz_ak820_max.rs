@@ -238,14 +238,16 @@ pub fn encode_debounce(value: u8) -> Option<Report> {
 /// `12 …` with four u16 LE seconds at bytes 8..16: light sleep BT, light sleep 2.4G, deep
 /// sleep BT, deep sleep 2.4G. Read back with 0x92 at bytes 1..9 (other offsets).
 pub fn encode_sleep(secs: [u16; 4]) -> Option<Report> {
-    if !secs.iter().all(|s| (60..=3600).contains(s)) {
-        return None;
-    }
     let mut r = packet(op::SET_SLEEP, &[]);
     for (i, s) in secs.iter().enumerate() {
         r[8 + 2 * i..10 + 2 * i].copy_from_slice(&s.to_le_bytes());
     }
-    Some(r)
+    payload_ok(&r).then_some(r)
+}
+
+/// The four sleep times from a 0x92 reply (bytes 1..9, u16 LE).
+fn decode_sleep(r: &Report) -> [u16; 4] {
+    [0, 1, 2, 3].map(|i| u16::from_le_bytes([r[1 + 2 * i], r[2 + 2 * i]]))
 }
 
 /// `05 layer`: the active key layer, 0 (UI layer 1) or 4 (UI layer 2).
@@ -253,13 +255,17 @@ pub fn encode_layer(profile: u8) -> Option<Report> {
     (profile == 0 || profile == 4).then(|| packet(op::SET_PROFILE, &[profile]))
 }
 
-/// The sleep controls: (id, label, index into `State::sleep`, allowed minutes). The vendor
-/// app offers the two light-sleep times 1..=60 min and keeps deep sleep 10..=60 min.
-const SLEEP: [(&str, &str, usize, (u16, u16)); 4] = [
+/// The light-sleep controls: (id, label, index into `State::sleep`, allowed minutes), the
+/// vendor app's 1..=60 min.
+const SLEEP: [(&str, &str, usize, (u16, u16)); 2] = [
     ("sleep_bt", "Light sleep (Bluetooth)", 0, (1, 60)),
     ("sleep_rf", "Light sleep (2.4 GHz)", 1, (1, 60)),
-    ("deep_bt", "Deep sleep (Bluetooth)", 2, (10, 60)),
-    ("deep_rf", "Deep sleep (2.4 GHz)", 3, (10, 60)),
+];
+/// Deep sleep (`State::sleep` 2 and 3): shown, never changed. The vendor app hides them on
+/// magnetic boards and no changed value was tried live; a sleep write re-sends them as read.
+const DEEP_SLEEP: [(&str, &str, usize); 2] = [
+    ("deep_bt", "Deep sleep (Bluetooth)", 2),
+    ("deep_rf", "Deep sleep (2.4 GHz)", 3),
 ];
 
 /// `1D preset 00 00`: 0 comfort, 1 sensitive, 2 gaming, 3 custom; keyboardDisable and
@@ -681,11 +687,17 @@ fn payload_ok(r: &Report) -> bool {
         op::SET_PROFILE => (r[1] == 0 || r[1] == 4) && r[2..7] == [0; 5],
         op::SET_DEBOUNCE => r[1] == 0 && (1..=10).contains(&r[2]) && r[3..7] == [0; 4],
         // four u16 LE seconds at 8..16, each 1..=60 min (0 would mean never: not offered)
+        // four u16 LE seconds, each 0 (never, re-sent as the board holds it) or 1..=60 min;
+        // all zero would turn every sleep off and is never sent
         op::SET_SLEEP => {
+            let secs: Vec<u16> = r[8..16]
+                .chunks(2)
+                .map(|b| u16::from_le_bytes([b[0], b[1]]))
+                .collect();
             r[1..7] == [0; 6]
-                && r[8..16]
-                    .chunks(2)
-                    .all(|b| (60..=3600).contains(&u16::from_le_bytes([b[0], b[1]])))
+                && secs.iter().all(|s| *s == 0 || (60..=3600).contains(s))
+                && secs.iter().any(|s| *s != 0)
+                && r[16..].iter().all(|b| *b == 0)
         }
         // macro pages: slot 0..49, page 0..4 (256 bytes), 56 bytes each, last-page flag 0/1
         op::SET_MACRO => {
@@ -767,8 +779,7 @@ pub fn read_state<T: Transport, C: Clock>(link: &mut Link<T, C>) -> io::Result<S
     let led = decode_ledparam(&get(link, op::GET_LEDPARAM)?).expect("echo checked");
     let o = get(link, op::GET_KBOPTION)?;
     let debounce = get(link, op::GET_DEBOUNCE)?[2];
-    let s = get(link, op::GET_SLEEP)?;
-    let sleep = [0, 1, 2, 3].map(|i| u16::from_le_bytes([s[1 + 2 * i], s[2 + 2 * i]]));
+    let sleep = decode_sleep(&get(link, op::GET_SLEEP)?);
     let auto_os = get(link, op::GET_AUTO_OS)?[1] == 1;
     let hall_preset = get(link, op::GET_HALL_PRESET)?[1];
     let report_rate = get(link, op::GET_REPORT_RATE)?[2];
@@ -873,6 +884,8 @@ pub struct Host {
     pub modes: Vec<Option<LedParam>>,
     /// Which stored picture `picture` belongs to (picture mode's flags high nibble).
     pub picture_number: Option<u8>,
+    /// Whether key layers 1 and 2 hold the same keymap (`None` until both are loaded).
+    pub layers_same: Option<bool>,
 }
 
 impl Default for Host {
@@ -884,6 +897,7 @@ impl Default for Host {
             hall: vec![None; 128],
             modes: vec![None; 32],
             picture_number: None,
+            layers_same: None,
         }
     }
 }
@@ -1091,19 +1105,6 @@ fn all_controls(revision: &str, state: &State, host: &Host) -> Vec<Control> {
         )
         .group("System"),
         readout("report_rate", "Report rate", rate, "System"),
-        Control::new(
-            "layer",
-            "Active key layer",
-            choice(
-                ["Layer 1", "Layer 2"],
-                match state.profile {
-                    0 => Some(0),
-                    4 => Some(1),
-                    _ => None,
-                },
-            ),
-        )
-        .group("Keys"),
         readout(
             "auto_os",
             "Automatic OS detection",
@@ -1130,14 +1131,46 @@ fn all_controls(revision: &str, state: &State, host: &Host) -> Vec<Control> {
             .group("System"),
         );
     }
-    if state.profile != 0 {
-        controls.push(readout(
-            "layer_note",
-            "Key layer note",
-            "Backlight, Win lock and switch settings are written on Layer 1 only".into(),
-            "Keys",
-        ));
+    for (id, label, i) in DEEP_SLEEP {
+        let secs = state.sleep[i];
+        let text = match secs {
+            0 => "Never".into(),
+            s if s.is_multiple_of(60) => format!("{} min", s / 60),
+            s => format!("{s} s"),
+        };
+        controls.push(readout(id, label, text, "System"));
     }
+    controls.push(
+        Control::new(
+            "layer",
+            "Active key layer",
+            choice(
+                ["Layer 1", "Layer 2"],
+                match state.profile {
+                    0 => Some(0),
+                    4 => Some(1),
+                    _ => None,
+                },
+            ),
+        )
+        .group("Keys"),
+    );
+    let keymap = match host.layers_same {
+        Some(true) => "the same as Layer 1's now",
+        Some(false) => "different from Layer 1's",
+        None => "not loaded yet",
+    };
+    let only = if state.profile != 0 {
+        " Backlight, Win lock and switch settings are written on Layer 1 only."
+    } else {
+        ""
+    };
+    controls.push(readout(
+        "layer_note",
+        "Layer 2",
+        format!("Types with its own keymap, {keymap}.{only}"),
+        "Keys",
+    ));
     controls
 }
 
@@ -1255,8 +1288,8 @@ pub fn encode_change(
         _ => return Err(bad()),
     }
     if options != state.options {
-        // shortcut: options and Hall records are written for layer 0; the vendor addresses them
-        // by the active layer, so refuse on layer 4 until a layer control exists
+        // shortcut: options and Hall records go to layer 0 only; writing them on layer 4 is
+        // unverified on the board: verify live, then pass state.profile (#45)
         layer_guard(state, "options")?;
         if options[0] & OPT_KEYBOARD_LOCK != 0 {
             return Err(io::Error::new(
@@ -1286,7 +1319,8 @@ const LAYER0_CONTROLS: &[&str] = &[
 ];
 
 /// Refuses a layer-0 write while the keyboard is on another layer.
-/// shortcut: until a layer control exists (#45), these writes only target layer 0.
+/// shortcut: these writes target layer 0 only; on layer 4 they're unverified on the board:
+/// verify live, then pass state.profile (#45).
 pub fn layer_guard(state: &State, what: &str) -> io::Result<()> {
     if state.profile == 0 {
         return Ok(());
@@ -1383,7 +1417,7 @@ pub fn encode_hall_change(
         .flatten()
         .unwrap_or(HALL_DEFAULT);
     let key = hall_change(key, control, v).ok_or_else(bad)?;
-    // shortcut: writes layer 0 (UI layer 1); layer 4 needs a layer control (#45)
+    // shortcut: writes layer 0 (UI layer 1) only; layer 4 is unverified on the board (#45)
     let report = encode_hall_key(0, slot, &key).ok_or_else(bad)?;
     Ok((slot, key, report))
 }
@@ -2213,6 +2247,31 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
         Ok(state.clone())
     }
 
+    /// The last state read, with the register a setting write depends on read fresh and kept:
+    /// 0x85 for the layer, 0x91 for debounce, 0x92 for the sleep times.
+    fn fresh_setting(&mut self, control: &str) -> io::Result<State> {
+        if control == "layer" {
+            return self.fresh_layer();
+        }
+        let opcode = if control == "debounce" {
+            op::GET_DEBOUNCE
+        } else {
+            op::GET_SLEEP
+        };
+        let (link, _) = self.link()?;
+        let reply = get(link, opcode).inspect_err(|_| self.drop_link())?;
+        let state = self
+            .state
+            .as_mut()
+            .ok_or_else(|| io::Error::other("state not read yet"))?;
+        if opcode == op::GET_DEBOUNCE {
+            state.debounce = reply[2];
+        } else {
+            state.sleep = decode_sleep(&reply);
+        }
+        Ok(state.clone())
+    }
+
     /// The last state read, with the lighting read fresh from 0x87 and kept.
     fn fresh_led(&mut self) -> io::Result<State> {
         let (link, _) = self.link()?;
@@ -2309,6 +2368,10 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
         let (link, _) = self.link.as_mut().expect("opened above");
         let loaded = load_some(link, &mut self.stored, LOAD_BUDGET, || clock.now());
         loaded.inspect_err(|_| self.drop_link())?;
+        let layers = &self.stored.layers;
+        self.host.layers_same = layers[Layer::Base1.index()]
+            .zip(layers[Layer::Base2.index()])
+            .map(|(a, b)| a == b);
         let mut controls = controls_for(&revision, &state, &self.host);
         controls.extend(keymap_controls(&self.stored, &mut self.actions));
         self.state = Some(state);
@@ -2437,11 +2500,18 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
                     }
                 })
             }
-            _ if unchanged_toggle(&state, control, value)
-                || unchanged_setting(&state, control, value) =>
-            {
-                Ok(())
+            ("debounce" | "layer", _) | ("sleep_bt" | "sleep_rf", _) => {
+                // the cache may be stale (a failed refresh, a change on the board), and a
+                // sleep write re-sends the other three timers
+                let state = self.fresh_setting(control)?;
+                if unchanged_setting(&state, control, value) {
+                    return Ok(());
+                }
+                let report = encode_change(&state, &self.host.modes, control, value)?;
+                let (link, _) = self.link()?;
+                link.write(&report).inspect_err(|_| self.drop_link())
             }
+            _ if unchanged_toggle(&state, control, value) => Ok(()),
             ("backlight" | "win_lock", _) => {
                 let state = self.fresh_layer()?;
                 let report = encode_change(&state, &self.host.modes, control, value)?;
@@ -2603,12 +2673,15 @@ mod tests {
     struct Fake {
         replies: Vec<Report>,
         log: Vec<(Duration, char, u8)>,
+        /// Every SET, whole.
+        frames: Vec<Report>,
         now: Now,
     }
 
     impl Transport for Fake {
         fn set(&mut self, report: &Report) -> io::Result<()> {
             self.log.push((self.now.get(), 'S', report[0]));
+            self.frames.push(*report);
             Ok(())
         }
         fn get(&mut self) -> io::Result<Report> {
@@ -2652,6 +2725,7 @@ mod tests {
         let fake = Fake {
             replies: replies.iter().map(|r| hex(r)).collect(),
             log: vec![],
+            frames: vec![],
             now: now.clone(),
         };
         Link::new(fake, FakeClock(now))
@@ -2754,16 +2828,16 @@ mod tests {
         assert!(matches!(kind("speed"), Kind::Slider { value, .. } if value.is_nan())); // wire 0 unsettled
         assert!(matches!(kind("brightness"), Kind::Slider { value, .. } if value == 3.0));
         assert_eq!(kind("colour"), Kind::Color(Some([1, 2, 3])));
-        // 0 (never), 90 s (not whole minutes) and 60 s deep sleep (below 10 min) show unknown
-        for id in ["sleep_bt", "sleep_rf", "deep_rf"] {
+        // 0 (never) and 90 s (not whole minutes) show unknown on the light-sleep sliders
+        for id in ["sleep_bt", "sleep_rf"] {
             assert!(
                 matches!(kind(id), Kind::Slider { value, .. } if value.is_nan()),
                 "{id}"
             );
         }
-        assert!(
-            matches!(kind("deep_bt"), Kind::Slider { value, unit, .. } if value == 28.0 && unit == "min")
-        );
+        // deep sleep is shown, never changed
+        assert_eq!(kind("deep_bt"), Kind::Readout("28 min".into()));
+        assert_eq!(kind("deep_rf"), Kind::Readout("1 min".into()));
         assert!(matches!(
             kind("hall_preset"),
             Kind::Choice { index: Some(0), .. }
@@ -3054,10 +3128,26 @@ mod tests {
         let c = controls_for("1.13", &layer2, &Host::default());
         let layer = &c.iter().find(|c| c.id == "layer").unwrap().kind;
         assert!(matches!(layer, Kind::Choice { index: Some(1), .. }));
-        let note = &c.iter().find(|c| c.id == "layer_note").unwrap().kind;
-        assert!(matches!(note, Kind::Readout(t) if t.contains("Layer 1 only")));
-        let c = controls_for("1.13", &state, &Host::default());
-        assert!(c.iter().all(|c| c.id != "layer_note"), "no note on layer 1");
+        let note = |c: &[Control]| {
+            let at = c.iter().position(|c| c.id == "layer").unwrap();
+            assert_eq!(
+                c[at + 1].id,
+                "layer_note",
+                "the note follows the layer choice"
+            );
+            match &c[at + 1].kind {
+                Kind::Readout(t) => t.clone(),
+                k => panic!("{k:?}"),
+            }
+        };
+        let text = note(&c);
+        assert!(text.contains("own keymap, not loaded yet") && text.contains("Layer 1 only"));
+        let differ = Host {
+            layers_same: Some(false),
+            ..Host::default()
+        };
+        let text = note(&controls_for("1.13", &state, &differ));
+        assert!(text.contains("different from Layer 1") && !text.contains("Layer 1 only"));
     }
 
     #[test]
@@ -3129,6 +3219,7 @@ mod tests {
         let fake = Fake {
             replies: all.iter().map(|r| hex(r)).collect(),
             log: vec![],
+            frames: vec![],
             now: now.clone(),
         };
         let mut once = Some(fake);
@@ -3151,10 +3242,21 @@ mod tests {
         let mut dev = sim(&["8701020402b4b4b4"]);
         dev.set("brightness", &Value::Number(4.0)).unwrap();
         assert!(sim_sets(&dev).is_empty());
-        // the board changed since the last refresh (brightness 3): re-encoded and sent
-        let mut dev = sim(&["8701020302b4b4b4"]);
+        // the board changed since the last refresh (speed 3, brightness 3): re-encoded from
+        // the fresh read, so the frame keeps the board's speed
+        let mut dev = sim(&["8701030302b4b4b4"]);
         dev.set("brightness", &Value::Number(4.0)).unwrap();
         assert_eq!(sim_sets(&dev), [op::SET_LEDPARAM]);
+        let frame = *dev
+            .link
+            .as_ref()
+            .unwrap()
+            .0
+            .transport
+            .frames
+            .last()
+            .unwrap();
+        assert_eq!(&frame[1..8], &[1, 3, 4, 2, 0xB4, 0xB4, 0xB4]);
         assert_eq!(
             dev.state.as_ref().unwrap().led.brightness,
             3,
@@ -3181,14 +3283,15 @@ mod tests {
         let state = captured_state(); // debounce 1, sleep 120/120/1680/1680, layer 0
         assert!(unchanged_setting(&state, "debounce", &Value::Number(1.0)));
         assert!(unchanged_setting(&state, "layer", &Value::Index(0)));
-        assert!(unchanged_setting(&state, "deep_rf", &Value::Number(28.0)));
         assert!(!unchanged_setting(&state, "sleep_bt", &Value::Number(3.0)));
-        let mut dev = sim(&[]);
+        // deep sleep is a readout: no write for it
+        assert!(encode_change(&state, &[], "deep_rf", &Value::Number(28.0)).is_err());
+        let mut dev = sim(&["910001", "8500", "927800780090069006"]);
         dev.set("debounce", &Value::Number(1.0)).unwrap();
         dev.set("layer", &Value::Index(0)).unwrap();
         dev.set("sleep_rf", &Value::Number(2.0)).unwrap();
-        assert!(dev.link.is_none(), "nothing opened, nothing sent");
-        let mut dev = sim(&[]);
+        assert!(sim_sets(&dev).is_empty(), "read fresh, nothing sent");
+        let mut dev = sim(&["910001"]);
         dev.set("debounce", &Value::Number(3.0)).unwrap();
         assert_eq!(sim_sets(&dev), [op::SET_DEBOUNCE]);
         let mut l = link(&[]);
@@ -3219,6 +3322,34 @@ mod tests {
             l.write(&encode_sleep([180, 120, 1680, 1680]).unwrap())
                 .is_ok()
         );
+        // a slot the board holds at 0 (never) is re-sent as 0; only the changed slot is limited
+        let never = State {
+            sleep: [120, 0, 1680, 1680],
+            ..state.clone()
+        };
+        let r = encode_change(&never, &[], "sleep_bt", &Value::Number(3.0)).unwrap();
+        assert_eq!(&r[8..16], &hex("b400000090069006")[..8]);
+        assert!(encode_change(&never, &[], "sleep_rf", &Value::Number(0.0)).is_err());
+    }
+
+    #[test]
+    fn settings_writes_read_their_register_fresh_first() {
+        // the board's 2.4 GHz light sleep is 5 min, not the cached 2: a Bluetooth change keeps it
+        let mut dev = sim(&["9278002c0190069006"]);
+        dev.set("sleep_bt", &Value::Number(3.0)).unwrap();
+        let link = &dev.link.as_ref().unwrap().0;
+        assert_eq!(
+            &link.transport.frames.last().unwrap()[..16],
+            &hex("12000000000000edb4002c0190069006")[..16]
+        );
+        // the cache says debounce 1, the board says 3: setting 3 sends nothing
+        let mut dev = sim(&["910003"]);
+        dev.set("debounce", &Value::Number(3.0)).unwrap();
+        assert!(sim_sets(&dev).is_empty());
+        // the cache says layer 1, the board is on layer 2: choosing Layer 1 is a real write
+        let mut dev = sim(&["8504"]);
+        dev.set("layer", &Value::Index(0)).unwrap();
+        assert_eq!(sim_sets(&dev), [op::SET_PROFILE]);
     }
 
     #[test]
@@ -3545,6 +3676,7 @@ mod tests {
         let fake = |replies: Vec<Report>| Fake {
             replies,
             log: vec![],
+            frames: vec![],
             now: now.clone(),
         };
         let mut first = Link::new(fake(vec![]), FakeClock(now.clone()));
@@ -5003,9 +5135,14 @@ mod tests {
             unchanged_setting(&after, control, &value),
             "the keyboard didn't take it"
         );
-        // nothing else moved
-        let rest = |s: &State| (s.led, s.options, s.hall_preset, s.auto_os);
-        assert_eq!(rest(&after), rest(&state));
+        // nothing but the written field moved
+        let mut rest = after.clone();
+        match control {
+            "debounce" => rest.debounce = state.debounce,
+            "layer" => rest.profile = state.profile,
+            _ => rest.sleep[0] = state.sleep[0], // the sleep steps write Bluetooth light sleep
+        }
+        assert_eq!(rest, state, "another setting moved");
     }
 
     #[test]
