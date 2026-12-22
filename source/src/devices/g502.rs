@@ -5046,6 +5046,26 @@ mod tests {
         assert_eq!(actions[buttons[8].1], "Browser back");
     }
 
+    /// The sector the live "Browser back" step writes, from the given profile 1.
+    fn browser_back_test_sector(p1: &[u8; SECTOR_SIZE]) -> [u8; SECTOR_SIZE] {
+        let mut p = Profile(*p1);
+        p.set_binding(8, Binding::Consumer(0x0224)); // G9: battery check -> Browser back
+        p.sealed()
+    }
+
+    #[test]
+    fn the_browser_back_test_writes_exactly_the_checked_bytes() {
+        let original: [u8; SECTOR_SIZE] = P1.try_into().unwrap();
+        let new = browser_back_test_sector(&original);
+        let diff: Vec<usize> = (0..SECTOR_SIZE)
+            .filter(|&i| new[i] != original[i])
+            .collect();
+        assert_eq!(diff, [64, 65, 66, 67, 253, 254]);
+        assert_eq!(new[64..68], [0x80, 0x03, 0x02, 0x24]);
+        assert_eq!(new[253..255], [0xFE, 0x08]);
+        assert!(crc_ok(&new));
+    }
+
     /// Read-only: the real detection and open path, then every control. Sends getters only.
     /// `cargo test devices::g502::tests::live_controls -- --ignored --nocapture`
     #[test]
@@ -5542,6 +5562,64 @@ mod tests {
             println!(
                 ">>> Restored: G9 is the battery check again, and the G-Shift bank is unused."
             );
+        }
+    }
+
+    /// Consumer bindings on the mouse, in two runs (#80). `RGBGUI_G502_ACTION_STEP=save`:
+    /// through the normal Save path, the battery-check button (G9) becomes "Browser back"
+    /// (AC Back, 0x0224); the user presses G9 in a browser and it goes back a page.
+    /// `restore`: puts the original profile 1 back, from the keyboard alone if need be.
+    #[test]
+    #[ignore = "writes G502 flash; needs RGBGUI_LIVE_WRITE=<this test>"]
+    fn live_browser_back() {
+        if !crate::devices::live_write_opt_in("devices::g502::tests::live_browser_back") {
+            return;
+        }
+        let step = std::env::var("RGBGUI_G502_ACTION_STEP").unwrap_or_default();
+        assert!(
+            ["save", "restore"].contains(&step.as_str()),
+            "set RGBGUI_G502_ACTION_STEP=save or restore"
+        );
+        let Some(mut s) = live_session("devices::g502::tests::live_browser_back") else {
+            return;
+        };
+        assert_eq!(s.active, 1, "profile 1 active");
+        assert!(s.read_only.is_none(), "{:?}", s.read_only);
+        let current = s.read_sector(1).unwrap();
+        let original: [u8; SECTOR_SIZE] = P1.try_into().unwrap();
+        if step == "save" {
+            assert_eq!(
+                current, original,
+                "profile 1 unchanged since the research dump"
+            );
+            s.staged = Profile(browser_back_test_sector(&original));
+            s.save().unwrap();
+            assert_eq!(
+                s.read_sector(1).unwrap(),
+                browser_back_test_sector(&original)
+            );
+            println!(">>> Saved. In a browser, press G9 (battery check): it goes back a page.");
+        } else {
+            if current == original {
+                println!(">>> Profile 1 is already the original; nothing to write.");
+                return;
+            }
+            assert_eq!(
+                current,
+                browser_back_test_sector(&original),
+                "only the test change; not restoring"
+            );
+            s.backup().unwrap();
+            s.check_writable().unwrap();
+            assert_eq!(
+                s.read_sector(1).unwrap(),
+                current,
+                "changed during the backup"
+            );
+            s.write_or_restore(1, &original, &current, "restoring profile 1")
+                .unwrap();
+            assert_eq!(s.read_sector(1).unwrap(), original);
+            println!(">>> Restored: G9 is the battery check again.");
         }
     }
 }
