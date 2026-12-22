@@ -116,15 +116,21 @@ fn receive<T>(rx: &Receiver<T>, wait: Option<Duration>) -> Result<T, RecvTimeout
 
 /// Starts each watcher on a thread of its own, and a thread that forwards the commands, all
 /// into one channel. None of them is joined: a watcher blocked in a read must never hold up
-/// the exit, and once the worker is gone its next send fails and it ends.
-fn merge(commands: Receiver<Command>, watchers: Vec<(usize, String, Watcher)>) -> Inbox {
+/// the exit, and once the worker is gone its next send fails and it ends. Returns each
+/// watcher's queued flag too, for the worker to clear when it ends (`unblock`).
+fn merge(
+    commands: Receiver<Command>,
+    watchers: Vec<(usize, String, Watcher)>,
+) -> (Inbox, Vec<Arc<AtomicBool>>) {
     if watchers.is_empty() {
-        return Inbox::Commands(commands);
+        return (Inbox::Commands(commands), Vec::new());
     }
     let (tx, rx) = mpsc::channel();
+    let mut flags = Vec::new();
     for (slot, id, mut watch) in watchers {
         let tx = tx.clone();
         let queued = Arc::new(AtomicBool::new(false));
+        flags.push(queued.clone());
         let watching = move || loop {
             match watch() {
                 // the wake already waiting reads this event too
@@ -150,7 +156,17 @@ fn merge(commands: Receiver<Command>, watchers: Vec<(usize, String, Watcher)>) -
         }
         let _ = tx.send(In::Closed);
     });
-    Inbox::Merged(rx)
+    (Inbox::Merged(rx), flags)
+}
+
+/// When the worker ends: a wake still queued (dropped at a stop, or after `Closed`) would keep
+/// its watcher from ever sending again, and so from finding the worker gone. Dropping the
+/// channel first, then clearing the flags, makes each watcher's next send fail, and it ends.
+fn unblock(inbox: Inbox, queued: &[Arc<AtomicBool>]) {
+    drop(inbox);
+    queued
+        .iter()
+        .for_each(|q| q.store(false, Ordering::Release));
 }
 
 /// The worker thread. It ends once every Sender is dropped and the queued commands are done,
@@ -262,7 +278,7 @@ fn serve(
         .enumerate()
         .filter_map(|(i, s)| Some((i, s.id.clone(), s.call(|d| Ok(d.watcher())).ok()??)))
         .collect();
-    let inbox = merge(commands, watchers);
+    let (inbox, queued) = merge(commands, watchers);
     send(refresh(&mut slots, 0));
     restore_reconnected(&mut slots, 0, &send, clock());
     let mut received = 0;
@@ -352,6 +368,7 @@ fn serve(
             break;
         }
     }
+    unblock(inbox, &queued);
     // shortcut: when the window's "Close anyway" stops waiting for the worker, the process can
     // exit before this save ends; the file stays whole (temp + rename) but the last changes are
     // lost. Fine while closing mid-write is rare; save from the UI thread if it isn't.
@@ -1455,8 +1472,18 @@ mod tests {
         worker.join().unwrap();
     }
 
-    /// A device whose watcher returns at once, every time: a broken driver, or a flood.
-    struct Spinning;
+    /// A device whose watcher returns at once, every time: a broken driver, or a flood. Its
+    /// flag is set once the watcher (and with it its thread) is gone.
+    struct Spinning(Arc<AtomicBool>);
+
+    /// Sets its flag when dropped.
+    struct Dropped(Arc<AtomicBool>);
+
+    impl Drop for Dropped {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
 
     impl Device for Spinning {
         fn id(&self) -> String {
@@ -1475,7 +1502,11 @@ mod tests {
             Ok(())
         }
         fn watcher(&mut self) -> Option<Watcher> {
-            Some(Box::new(|| Ok(())))
+            let dropped = Dropped(self.0.clone());
+            Some(Box::new(move || {
+                let _alive = &dropped;
+                Ok(())
+            }))
         }
     }
 
@@ -1484,8 +1515,10 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let (utx, updates) = mpsc::channel();
         let (done, finished) = mpsc::channel();
+        let gone = Arc::new(AtomicBool::new(false));
+        let device = Spinning(gone.clone());
         thread::spawn(move || {
-            run(vec![Box::new(Spinning)], rx, |u| utx.send(u).unwrap());
+            run(vec![Box::new(device)], rx, |u| utx.send(u).unwrap());
             done.send(()).unwrap();
         });
         let replied = |seq| {
@@ -1513,6 +1546,12 @@ mod tests {
             finished.recv_timeout(Duration::from_secs(5)).is_ok(),
             "and it ends"
         );
+        // and its watcher's thread with it, though a wake was likely still queued
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !gone.load(Ordering::Acquire) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(gone.load(Ordering::Acquire), "the watcher's thread ended");
     }
 
     #[test]
