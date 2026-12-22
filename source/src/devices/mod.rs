@@ -24,6 +24,7 @@ pub mod g733;
 pub mod gigabyte_fusion2;
 pub mod hyperx_dram;
 pub mod mock;
+pub mod steam_controller;
 
 type Probe = fn() -> io::Result<Vec<Box<dyn Device>>>;
 
@@ -40,6 +41,7 @@ drivers! {
     hyperx_dram,
     mock,
     gigabyte_fusion2,
+    steam_controller,
 }
 
 /// True only when `RGBGUI_LIVE_WRITE` names exactly this test (its full path, as
