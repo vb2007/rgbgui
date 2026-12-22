@@ -6,7 +6,7 @@
 //! live feature table are in the research dossier on issue #9.
 
 use crate::hidpp::{self, DEVICE_INDEX_WIRED, Hidpp};
-use crate::model::{Control, Device, DeviceKind, Kind, Scene, ScenePlan, Value};
+use crate::model::{Control, Device, DeviceKind, Kind, Scene, ScenePlan, Step, Value, valid_usage};
 use crate::transport::hidraw;
 use std::fs::File;
 use std::io::{self, Read, Write};
@@ -603,6 +603,184 @@ pub fn encode_macro(ops: &[MacroOp]) -> Vec<u8> {
     }
     MacroOp::End.encode(&mut out);
     out
+}
+
+// ---------------------------------------------------------------------------------------
+// Conversions to the device model's actions and macro steps (#41). Not wired to controls
+// until the key-map and macro editors exist (#58); macro writes stay off until verified.
+// ---------------------------------------------------------------------------------------
+
+const MODIFIER_BASE: u32 = 0x0007_00E0;
+const PAGE_KEYBOARD: u32 = 0x07 << 16;
+const PAGE_CONSUMER: u32 = 0x0C << 16;
+
+/// A key or consumer binding as HID usages: modifiers as page-7 E0..E7, then the key; or the
+/// one consumer usage. `None` for any other binding.
+pub fn binding_usages(b: Binding) -> Option<Vec<u32>> {
+    match b {
+        Binding::Key { modifiers, key } => {
+            let mut u: Vec<u32> = (0..8)
+                .filter(|n| modifiers & (1 << n) != 0)
+                .map(|n| MODIFIER_BASE + n)
+                .collect();
+            if key != 0 {
+                u.push(PAGE_KEYBOARD | key as u32);
+            }
+            Some(u)
+        }
+        Binding::Consumer(usage) => Some(vec![PAGE_CONSUMER | usage as u32]),
+        _ => None,
+    }
+}
+
+/// The binding for usages pressed together: page-7 modifiers plus at most one other page-7
+/// key, or exactly one consumer usage. `None` if the mouse can't store it.
+pub fn usages_binding(usages: &[u32]) -> Option<Binding> {
+    if !usages.iter().all(|&u| valid_usage(u)) || usages.is_empty() {
+        return None;
+    }
+    if let [u] = usages
+        && u >> 16 == 0x0C
+    {
+        return Some(Binding::Consumer((u & 0xFFFF) as u16));
+    }
+    let (mut modifiers, mut key) = (0u8, None);
+    for &u in usages {
+        match u {
+            _ if u >> 16 != 0x07 => return None,
+            MODIFIER_BASE..=0x0007_00E7 => modifiers |= 1 << (u - MODIFIER_BASE),
+            _ if key.is_none() => key = Some(u as u8),
+            _ => return None, // two keys
+        }
+    }
+    Some(Binding::Key {
+        modifiers,
+        key: key.unwrap_or(0),
+    })
+}
+
+/// Model steps as macro ops (without the End). `None` if a step can't be stored: an invalid
+/// usage, or a button outside 1..=16. Long delays are split into 65535 ms ops. Wheel signs
+/// follow HID (dy > 0 up, dx > 0 right), which the mouse is assumed to share (unverified).
+pub fn steps_to_ops(steps: &[Step]) -> Option<Vec<MacroOp>> {
+    let mut ops = Vec::new();
+    for &step in steps {
+        match step {
+            Step::Key { usage, .. } if !valid_usage(usage) => return None,
+            Step::Key { usage, down } if usage >> 16 == 0x0C => ops.push(MacroOp::Consumer {
+                down,
+                usage: (usage & 0xFFFF) as u16,
+            }),
+            Step::Key { usage, down } => match usage {
+                MODIFIER_BASE..=0x0007_00E7 => ops.push(MacroOp::Key {
+                    down,
+                    modifiers: 1 << (usage - MODIFIER_BASE),
+                    key: 0,
+                }),
+                _ => ops.push(MacroOp::Key {
+                    down,
+                    modifiers: 0,
+                    key: usage as u8,
+                }),
+            },
+            Step::Button { button, down } if (1..=16).contains(&button) => {
+                ops.push(MacroOp::Buttons {
+                    down,
+                    mask: 1 << (button - 1),
+                })
+            }
+            Step::Button { .. } => return None,
+            Step::Delay(ms) => {
+                let mut left = ms;
+                loop {
+                    let chunk = left.min(u16::MAX as u32);
+                    ops.push(MacroOp::Delay(chunk as u16));
+                    left -= chunk;
+                    if left == 0 {
+                        break;
+                    }
+                }
+            }
+            Step::Move { dx, dy } => ops.push(MacroOp::Move { dx, dy }),
+            Step::Scroll { dx, dy } => {
+                if dy != 0 {
+                    ops.push(MacroOp::Wheel {
+                        horizontal: false,
+                        delta: dy,
+                    });
+                }
+                if dx != 0 {
+                    ops.push(MacroOp::Wheel {
+                        horizontal: true,
+                        delta: dx,
+                    });
+                }
+            }
+        }
+    }
+    Some(ops)
+}
+
+/// Macro ops as model steps. A key op with modifiers becomes modifier steps around the key
+/// (pressed first, released last); a multi-button op one step per button. `None` for loop
+/// markers, no-ops and jumps, which the model can't show: such a macro is kept as it is.
+pub fn ops_to_steps(ops: &[MacroOp]) -> Option<Vec<Step>> {
+    let mut steps = Vec::new();
+    for &op in ops {
+        match op {
+            MacroOp::Key {
+                down,
+                modifiers,
+                key,
+            } => {
+                let mods = (0..8u32)
+                    .filter(|n| modifiers & (1 << n) != 0)
+                    .map(|n| Step::Key {
+                        usage: MODIFIER_BASE + n,
+                        down,
+                    });
+                let key = (key != 0).then_some(Step::Key {
+                    usage: PAGE_KEYBOARD | key as u32,
+                    down,
+                });
+                if down {
+                    steps.extend(mods.chain(key));
+                } else {
+                    steps.extend(key.into_iter().chain(mods));
+                }
+            }
+            MacroOp::Consumer { down, usage } => steps.push(Step::Key {
+                usage: PAGE_CONSUMER | usage as u32,
+                down,
+            }),
+            MacroOp::Buttons { down, mask } => steps.extend(
+                (0..16u8)
+                    .filter(|n| mask & (1 << n) != 0)
+                    .map(|n| Step::Button {
+                        button: n + 1,
+                        down,
+                    }),
+            ),
+            MacroOp::Delay(ms) => steps.push(Step::Delay(ms as u32)),
+            MacroOp::Move { dx, dy } => steps.push(Step::Move { dx, dy }),
+            MacroOp::Wheel {
+                horizontal: false,
+                delta,
+            } => steps.push(Step::Scroll { dx: 0, dy: delta }),
+            MacroOp::Wheel {
+                horizontal: true,
+                delta,
+            } => steps.push(Step::Scroll { dx: delta, dy: 0 }),
+            MacroOp::Noop | MacroOp::Flow(_) | MacroOp::Jump { .. } | MacroOp::End => return None,
+        }
+    }
+    Some(steps)
+}
+
+/// Encoded bytes of a macro, End included (the model's live size); `usize::MAX` if it can't
+/// be stored at all.
+pub fn macro_size(steps: &[Step]) -> usize {
+    steps_to_ops(steps).map_or(usize::MAX, |ops| encode_macro(&ops).len())
 }
 
 /// 0x1001 getBatteryVoltage: millivolts and, on external power, the charge state.
@@ -3688,6 +3866,192 @@ mod tests {
             },
         );
         assert!(s.save().is_err());
+    }
+
+    #[test]
+    fn bindings_convert_to_and_from_usages() {
+        const LCTRL: u32 = 0x0007_00E0;
+        const LSHIFT: u32 = 0x0007_00E1;
+        let ctrl_c = Binding::Key {
+            modifiers: 0x01,
+            key: 0x06,
+        };
+        assert_eq!(binding_usages(ctrl_c), Some(vec![LCTRL, 0x0007_0006]));
+        assert_eq!(usages_binding(&[LCTRL, 0x0007_0006]), Some(ctrl_c));
+        assert_eq!(
+            usages_binding(&[0x0007_0006, LCTRL]),
+            Some(ctrl_c),
+            "order doesn't matter"
+        );
+        let shift_only = Binding::Key {
+            modifiers: 0x02,
+            key: 0,
+        };
+        assert_eq!(binding_usages(shift_only), Some(vec![LSHIFT]));
+        assert_eq!(usages_binding(&[LSHIFT]), Some(shift_only));
+        assert_eq!(
+            usages_binding(&[0x000C_00E9]),
+            Some(Binding::Consumer(0x00E9))
+        );
+        assert_eq!(
+            binding_usages(Binding::Consumer(0x00E9)),
+            Some(vec![0x000C_00E9])
+        );
+        for bad in [
+            &[][..],
+            &[0x0007_0004, 0x0007_0005], // two keys
+            &[0x000C_00E9, 0x000C_00EA], // two consumer keys
+            &[LCTRL, 0x000C_00E9],       // a chord across pages
+            &[0x0007_0001],              // not a key (model::valid_usage)
+            &[0x0001_0001],              // another page
+        ] {
+            assert_eq!(usages_binding(bad), None, "{bad:x?}");
+        }
+        assert_eq!(binding_usages(Binding::Mouse(1)), None);
+    }
+
+    #[test]
+    fn macro_steps_convert_to_ops_byte_exact() {
+        let steps = [
+            Step::Key {
+                usage: 0x0007_00E1,
+                down: true,
+            }, // Shift
+            Step::Key {
+                usage: 0x0007_0004,
+                down: true,
+            }, // A
+            Step::Key {
+                usage: 0x0007_0004,
+                down: false,
+            },
+            Step::Key {
+                usage: 0x0007_00E1,
+                down: false,
+            },
+            Step::Key {
+                usage: 0x000C_00E9,
+                down: true,
+            }, // volume up
+            Step::Key {
+                usage: 0x000C_00E9,
+                down: false,
+            },
+            Step::Button {
+                button: 5,
+                down: true,
+            }, // forward
+            Step::Button {
+                button: 5,
+                down: false,
+            },
+            Step::Delay(70_000), // two ops: 65535 + 4465
+            Step::Move { dx: -10, dy: 300 },
+            Step::Scroll { dx: 0, dy: 2 },
+            Step::Scroll { dx: -1, dy: 0 },
+        ];
+        let ops = steps_to_ops(&steps).unwrap();
+        assert_eq!(
+            encode_macro(&ops),
+            [
+                0x43, 0x02, 0x00, 0x43, 0x00, 0x04, 0x44, 0x00, 0x04, 0x44, 0x02, 0x00, //
+                0x45, 0x00, 0xE9, 0x46, 0x00, 0xE9, 0x41, 0x00, 0x10, 0x42, 0x00, 0x10, //
+                0x40, 0xFF, 0xFF, 0x40, 0x11, 0x71, 0x61, 0xFF, 0xF6, 0x01, 0x2C, //
+                0x20, 0x02, 0x21, 0xFF, 0xFF,
+            ]
+        );
+        assert_eq!(macro_size(&steps), 40);
+        // Back to steps: the long delay comes back as two, everything else as it was.
+        let back = ops_to_steps(&ops).unwrap();
+        assert_eq!(back[..8], steps[..8]);
+        assert_eq!(back[8..10], [Step::Delay(65535), Step::Delay(4465)]);
+        assert_eq!(back[10..], steps[9..]);
+        assert_eq!(
+            steps_to_ops(&[Step::Button {
+                button: 0,
+                down: true
+            }]),
+            None
+        );
+        assert_eq!(
+            steps_to_ops(&[Step::Key {
+                usage: 0x0007_0002,
+                down: true
+            }]),
+            None
+        );
+        assert_eq!(
+            macro_size(&[Step::Button {
+                button: 17,
+                down: true
+            }]),
+            usize::MAX
+        );
+        assert_eq!(macro_size(&[]), 1, "just the End");
+    }
+
+    #[test]
+    fn device_ops_unfold_into_steps() {
+        // A combined Ctrl+Shift+A press and release, as other tools may store it.
+        let ops = [
+            MacroOp::Key {
+                down: true,
+                modifiers: 0x03,
+                key: 0x04,
+            },
+            MacroOp::Key {
+                down: false,
+                modifiers: 0x03,
+                key: 0x04,
+            },
+            MacroOp::Buttons {
+                down: true,
+                mask: 0x0003,
+            },
+        ];
+        assert_eq!(
+            ops_to_steps(&ops).unwrap(),
+            [
+                Step::Key {
+                    usage: 0x0007_00E0,
+                    down: true
+                },
+                Step::Key {
+                    usage: 0x0007_00E1,
+                    down: true
+                },
+                Step::Key {
+                    usage: 0x0007_0004,
+                    down: true
+                },
+                Step::Key {
+                    usage: 0x0007_0004,
+                    down: false
+                },
+                Step::Key {
+                    usage: 0x0007_00E0,
+                    down: false
+                },
+                Step::Key {
+                    usage: 0x0007_00E1,
+                    down: false
+                },
+                Step::Button {
+                    button: 1,
+                    down: true
+                },
+                Step::Button {
+                    button: 2,
+                    down: true
+                },
+            ]
+        );
+        assert_eq!(
+            ops_to_steps(&[MacroOp::Flow(0x02)]),
+            None,
+            "loops aren't shown"
+        );
+        assert_eq!(ops_to_steps(&[MacroOp::Noop]), None);
     }
 
     /// Read-only: the real detection and open path, then every control. Sends getters only.
