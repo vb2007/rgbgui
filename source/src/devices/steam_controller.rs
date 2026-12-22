@@ -37,9 +37,10 @@ const ID_SET_SETTINGS_VALUES: u8 = 0x87;
 const SETTING_LED_USER_BRIGHTNESS: u8 = 0x2d;
 pub const MAX_LED_BRIGHTNESS: u16 = 100;
 
-/// The first LED write waits for a byte check and the user's go (#12); until then the control
-/// stays disabled and `set` refuses it.
-pub const LED_WRITE_VERIFIED: bool = false;
+/// The LED frame was checked byte for byte and live with the user (2026-12-22): 0 turned the
+/// LED off and 100 back on. hid-steam resets it when it takes the controller back, unless its
+/// `lizard_mode` is off or we hold the node (see [`SteamController`]).
+pub const LED_WRITE_VERIFIED: bool = true;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Charge {
@@ -216,13 +217,39 @@ struct Status {
     steam: bool,
     connected: Option<bool>,
     battery: Option<Battery>,
+    /// hid-steam's `lizard_mode` parameter. When on, hid-steam resets the controller's
+    /// settings (LED included) whenever it takes the controller back.
+    lizard: Option<bool>,
 }
 
+/// What the user can run themselves to turn hid-steam's mouse mode off.
+pub const LIZARD_OFF_COMMANDS: &str = "Now: echo N | sudo tee /sys/module/hid_steam/parameters/lizard_mode\n\
+     For every boot: echo 'options hid_steam lizard_mode=N' | sudo tee /etc/modprobe.d/hid-steam.conf";
+
+/// hid-steam's `lizard_mode` module parameter (`Y`/`N`); root changes it, we only read it.
+fn lizard_mode(sys: &Path) -> Option<bool> {
+    match fs::read_to_string(sys.join("module/hid_steam/parameters/lizard_mode"))
+        .ok()?
+        .trim()
+    {
+        "Y" | "1" => Some(true),
+        "N" | "0" => Some(false),
+        _ => None,
+    }
+}
+
+/// While Steam isn't running, hid-steam owns the controller. Writing the LED means opening a
+/// slot node, and when it's closed hid-steam takes the controller back; with `lizard_mode` on
+/// that resets the LED. So the user chooses: hold the node (the LED keeps its setting, but
+/// hid-steam's gamepad and mouse input are off while held), or keep the controller usable
+/// outside Steam (set `lizard_mode=N` as root, or don't dim).
 pub struct SteamController {
     /// The slot nodes (interfaces 2–5).
     slots: Vec<HidrawNode>,
     status: Status,
     led: Option<u16>,
+    /// The slot node we hold open at the user's request, and which slot it is.
+    held: Option<(Hidraw, usize)>,
 }
 
 pub fn probe() -> io::Result<Vec<Box<dyn Device>>> {
@@ -237,7 +264,43 @@ pub fn probe() -> io::Result<Vec<Box<dyn Device>>> {
         slots,
         status: Status::default(),
         led: None,
+        held: None,
     })])
+}
+
+/// Reads reports with `read` (`Ok(0)` = nothing within the timeout) for up to `window`:
+/// returns whether the controller is connected (any traffic, or `0x79`) and a battery report
+/// if one came. A first wait of 100 ms decides whether there's traffic at all.
+fn watch(
+    mut read: impl FnMut(&mut [u8], Duration) -> io::Result<usize>,
+    window: Duration,
+) -> (Option<bool>, Option<Battery>) {
+    let mut buf = [0u8; 128];
+    let Ok(n) = read(&mut buf, Duration::from_millis(100)) else {
+        return (None, None);
+    };
+    if n == 0 {
+        return (Some(false), None); // nothing on this slot
+    }
+    let mut connected = Some(true);
+    let end = Instant::now() + window;
+    let mut report = buf[..n].to_vec();
+    loop {
+        if let Some(c) = parse_wireless(&report) {
+            connected = Some(c);
+        }
+        if let Some(b) = parse_battery(&report) {
+            return (connected, Some(b));
+        }
+        let left = end.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return (connected, None);
+        }
+        match read(&mut buf, left) {
+            Ok(0) | Err(_) => return (connected, None),
+            Ok(n) => report = buf[..n].to_vec(),
+        }
+    }
 }
 
 /// Listens on the slot nodes another process (Steam) holds: a slot with traffic has the
@@ -245,37 +308,15 @@ pub fn probe() -> io::Result<Vec<Box<dyn Device>>> {
 /// Opens read-only, writes nothing, and skips a node nobody else holds.
 fn listen(slots: &[HidrawNode], window: Duration) -> io::Result<(Option<bool>, Option<Battery>)> {
     let (proc, me) = (Path::new("/proc"), std::process::id());
-    let mut buf = [0u8; 128];
     for node in slots.iter().filter(|n| held_by_other(proc, &n.dev, me)) {
         let file = fs::File::open(&node.dev)?;
         hidraw::verify(&file, node)?;
         if !held_by_other(proc, &node.dev, me) {
             continue; // Steam let go meanwhile: close at once
         }
-        let Ok(n) = read_report(&file, &mut buf, Duration::from_millis(100)) else {
-            continue;
-        };
-        if n == 0 {
-            continue; // nothing on this slot
-        }
-        let mut connected = Some(true);
-        let end = Instant::now() + window;
-        let mut report = buf[..n].to_vec();
-        loop {
-            if let Some(c) = parse_wireless(&report) {
-                connected = Some(c);
-            }
-            if let Some(b) = parse_battery(&report) {
-                return Ok((connected, Some(b)));
-            }
-            let left = end.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                return Ok((connected, None));
-            }
-            match read_report(&file, &mut buf, left) {
-                Ok(0) | Err(_) => return Ok((connected, None)),
-                Ok(n) => report = buf[..n].to_vec(),
-            }
+        match watch(|buf, t| read_report(&file, buf, t), window) {
+            (Some(false), _) | (None, _) => continue,
+            found => return Ok(found),
         }
     }
     Ok((Some(false), None))
@@ -290,19 +331,45 @@ impl SteamController {
         let (proc, me) = (Path::new("/proc"), std::process::id());
         let held = self.slots.iter().any(|n| held_by_other(proc, &n.dev, me));
         let steam = held || steam_process(proc, me);
-        if held {
-            // Long enough to catch one battery report the first time, shorter afterwards.
-            let window = if self.status.battery.is_some() {
-                1500
-            } else {
-                4000
-            };
-            let (connected, battery) = listen(&self.slots, Duration::from_millis(window))?;
+        let lizard = lizard_mode(Path::new("/sys"));
+        if steam && self.held.is_some() {
+            // Steam owns the controller now: let go at once (it applies its own LED level).
+            self.held = None;
+            self.led = None;
+        }
+        // Long enough to catch one battery report the first time, shorter afterwards.
+        let window = Duration::from_millis(if self.status.battery.is_some() {
+            1500
+        } else {
+            4000
+        });
+        let keep = |s: &Status, connected: Option<bool>, battery: Option<Battery>| {
+            // A battery report may not arrive in every window: keep the last one.
+            battery.or(s.battery.filter(|_| connected == Some(true)))
+        };
+        if let Some((dev, _)) = &self.held {
+            // We hold the node, so hid-steam dropped its sysfs battery: read our own handle.
+            // Its queue keeps the oldest reports once full, so drain those first.
+            let mut buf = [0u8; 128];
+            for _ in 0..256 {
+                if !matches!(dev.read_timeout(&mut buf, Duration::ZERO), Ok(n) if n > 0) {
+                    break;
+                }
+            }
+            let (connected, battery) = watch(|b, t| dev.read_timeout(b, t), window);
             self.status = Status {
                 steam,
                 connected,
-                // A battery report may not arrive in every window: keep the last one.
-                battery: battery.or(self.status.battery.filter(|_| connected == Some(true))),
+                battery: keep(&self.status, connected, battery),
+                lizard,
+            };
+        } else if held {
+            let (connected, battery) = listen(&self.slots, window)?;
+            self.status = Status {
+                steam,
+                connected,
+                battery: keep(&self.status, connected, battery),
+                lizard,
             };
         } else {
             // Nobody holds the nodes, so hid-steam owns the controller: read its sysfs battery
@@ -312,6 +379,7 @@ impl SteamController {
                 steam,
                 connected: Some(psy.is_some()),
                 battery: psy.as_deref().and_then(read_power_supply),
+                lizard,
             };
         }
         Ok(())
@@ -325,6 +393,23 @@ impl SteamController {
             Some("the controller isn't connected")
         } else if !LED_WRITE_VERIFIED {
             Some("waiting for its first hardware check")
+        } else if self.held.is_none() && self.status.lizard != Some(false) {
+            Some(
+                "hid-steam would reset it at once; turn on \"Hold the controller\" below, or \
+                 keep the controller usable outside Steam by setting hid_steam lizard_mode=N \
+                 (as root)",
+            )
+        } else {
+            None
+        }
+    }
+
+    /// Why holding the controller isn't possible right now, if it isn't.
+    fn hold_blocked(&self) -> Option<&'static str> {
+        if self.status.steam {
+            Some("Steam is running")
+        } else if self.status.connected != Some(true) && self.held.is_none() {
+            Some("the controller isn't connected")
         } else {
             None
         }
@@ -372,19 +457,47 @@ impl SteamController {
             },
         );
         led.enabled = blocked.is_none();
-        vec![
+        let mut out = vec![
             Control::new("steam", "Steam client", Kind::Readout(steam.into())),
             Control::new("connection", "Controller", Kind::Readout(connection.into())),
             Control::new("battery", "Battery", Kind::Readout(battery)),
             led,
-        ]
+        ];
+        if s.lizard == Some(false) {
+            out.push(Control::new(
+                "led_note",
+                "LED setting",
+                Kind::Readout(
+                    "Kept until the controller powers off (hid_steam lizard_mode is off, so the \
+                     controller works as a gamepad outside Steam but not as a mouse)"
+                        .into(),
+                ),
+            ));
+        } else {
+            let mut hold = Control::new(
+                "hold",
+                "Hold the controller to keep the LED setting (while held it won't work as a \
+                 gamepad or mouse outside Steam; turning this off resets the LED)",
+                Kind::Toggle(Some(self.held.is_some())),
+            );
+            hold.enabled = self.hold_blocked().is_none();
+            out.push(hold);
+            // This app never asks for root: it shows the commands for the user to run.
+            out.push(Control::new(
+                "lizard_how",
+                "Or keep the LED setting without holding: turn off hid-steam's mouse mode \
+                 (the controller stays a gamepad outside Steam)",
+                Kind::Readout(LIZARD_OFF_COMMANDS.into()),
+            ));
+        }
+        out
     }
 
     /// The slot node that carries the connected controller, from the power supply's device.
-    fn connected_slot(&self) -> Option<&HidrawNode> {
+    fn connected_slot(&self) -> Option<(&HidrawNode, usize)> {
         let sys = Path::new("/sys");
         let psy = find_power_supply(sys)?;
-        slot_for_power_supply(sys, &psy, &self.node_paths()).map(|i| &self.slots[i])
+        slot_for_power_supply(sys, &psy, &self.node_paths()).map(|i| (&self.slots[i], i))
     }
 }
 
@@ -415,22 +528,49 @@ impl Device for SteamController {
         apply(&mut self.build_controls(), control, value)?;
         // Check again right before writing: Steam may have started since the last poll.
         self.poll()?;
-        if let Some(why) = self.led_blocked() {
-            return Err(io::Error::other(format!(
-                "LED brightness unavailable: {why}"
-            )));
+        match (control, value) {
+            ("hold", Value::Bool(on)) => {
+                if !*on {
+                    // Closing hands the controller back to hid-steam, which resets the LED.
+                    self.held = None;
+                    self.led = None;
+                    return Ok(());
+                }
+                if let Some(why) = self.hold_blocked() {
+                    return Err(io::Error::other(format!(
+                        "can't hold the controller: {why}"
+                    )));
+                }
+                if self.held.is_none() {
+                    let (node, i) = self.connected_slot().ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::NotFound, "no connected slot")
+                    })?;
+                    self.held = Some((Hidraw::open(node)?, i));
+                }
+                Ok(())
+            }
+            ("led_brightness", Value::Number(v)) => {
+                if let Some(why) = self.led_blocked() {
+                    return Err(io::Error::other(format!(
+                        "LED brightness unavailable: {why}"
+                    )));
+                }
+                let frame = encode_led_brightness(v.round() as u16);
+                match &self.held {
+                    Some((dev, _)) => dev.send_feature(&frame)?,
+                    None => {
+                        // lizard_mode is off: open, send, close, and the value sticks.
+                        let (node, _) = self.connected_slot().ok_or_else(|| {
+                            io::Error::new(io::ErrorKind::NotFound, "no connected slot")
+                        })?;
+                        Hidraw::open(node)?.send_feature(&frame)?;
+                    }
+                }
+                self.led = Some((v.round() as u16).min(MAX_LED_BRIGHTNESS));
+                Ok(())
+            }
+            _ => unreachable!("apply accepted {value:?} for {control}"),
         }
-        let Value::Number(v) = value else {
-            unreachable!("apply accepted {value:?} for {control}")
-        };
-        let node = self
-            .connected_slot()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no connected slot"))?;
-        let percent = v.round() as u16;
-        // Open, send, close: hid-steam steps back only while the node is open.
-        Hidraw::open(node)?.send_feature(&encode_led_brightness(percent))?;
-        self.led = Some(percent.min(MAX_LED_BRIGHTNESS));
-        Ok(())
     }
 }
 
@@ -575,20 +715,13 @@ mod tests {
     }
 
     #[test]
-    fn led_frames_are_pinned_and_set_refuses_until_verified() {
+    fn led_frames_are_pinned() {
         let mut zero = [0u8; 64];
         zero[..6].copy_from_slice(&[0x01, 0x87, 0x03, 0x2d, 0x00, 0x00]);
         assert_eq!(encode_led_brightness(0), zero);
         let mut full = [0u8; 64];
         full[..6].copy_from_slice(&[0x01, 0x87, 0x03, 0x2d, 0x64, 0x00]);
         assert_eq!(encode_led_brightness(100), full);
-        let mut d = device(Status {
-            steam: false,
-            connected: Some(true),
-            battery: None,
-        });
-        let e = d.set("led_brightness", &Value::Number(50.0)).unwrap_err();
-        assert!(LED_WRITE_VERIFIED || e.to_string().contains("first hardware check"));
     }
 
     fn device(status: Status) -> SteamController {
@@ -596,44 +729,101 @@ mod tests {
             slots: Vec::new(),
             status,
             led: None,
+            held: None,
         }
     }
 
     #[test]
     fn controls_show_status_and_grey_out_the_led_with_a_reason() {
+        let find = |c: &[Control], id: &str| c.iter().find(|c| c.id == id).cloned();
         let battery = Some(Battery {
             level: 87,
             charge: Charge::Charging,
             millivolts: None,
         });
-        let c = device(Status {
-            steam: true,
-            connected: Some(true),
+        let st = |steam, connected, lizard| Status {
+            steam,
+            connected,
             battery,
-        })
-        .build_controls();
-        assert_eq!(c[2].kind, Kind::Readout("87 %, charging".into()));
-        assert!(!c[3].enabled);
-        assert!(c[3].label.contains("Steam is running"));
-        assert!(matches!(c[3].kind, Kind::Slider { value, .. } if value.is_nan()));
-        let c = device(Status {
-            steam: false,
-            connected: Some(false),
-            battery: None,
-        })
-        .build_controls();
+            lizard,
+        };
+        // Steam running: everything that writes is greyed out.
+        let c = device(st(true, Some(true), Some(true))).build_controls();
         assert_eq!(
-            c[1].kind,
-            Kind::Readout("Not connected (off or out of range)".into())
+            find(&c, "battery").unwrap().kind,
+            Kind::Readout("87 %, charging".into())
         );
-        assert!(c[3].label.contains("isn't connected"));
-        let c = device(Status {
-            steam: false,
-            connected: Some(true),
-            battery,
-        })
-        .build_controls();
-        assert_eq!(c[3].enabled, LED_WRITE_VERIFIED);
+        let led = find(&c, "led_brightness").unwrap();
+        assert!(!led.enabled && led.label.contains("Steam is running"));
+        assert!(matches!(led.kind, Kind::Slider { value, .. } if value.is_nan()));
+        assert!(!find(&c, "hold").unwrap().enabled);
+        // Not connected.
+        let c = device(st(false, Some(false), Some(true))).build_controls();
+        assert!(
+            find(&c, "led_brightness")
+                .unwrap()
+                .label
+                .contains("isn't connected")
+        );
+        // lizard_mode on, not held: the LED needs the hold (off by default) or the command.
+        let c = device(st(false, Some(true), Some(true))).build_controls();
+        let led = find(&c, "led_brightness").unwrap();
+        assert!(!led.enabled && led.label.contains("Hold the controller"));
+        let hold = find(&c, "hold").unwrap();
+        assert!(hold.enabled && hold.kind == Kind::Toggle(Some(false)));
+        assert!(
+            hold.label
+                .contains("won't work as a gamepad or mouse outside Steam")
+        );
+        let how = find(&c, "lizard_how").unwrap();
+        assert!(
+            matches!(how.kind, Kind::Readout(t) if t.contains("lizard_mode") && t.contains("modprobe.d"))
+        );
+        // lizard_mode off: the LED works directly, no hold offered.
+        let c = device(st(false, Some(true), Some(false))).build_controls();
+        assert!(find(&c, "led_brightness").unwrap().enabled);
+        assert!(find(&c, "hold").is_none() && find(&c, "led_note").is_some());
+    }
+
+    #[test]
+    fn lizard_mode_parameter() {
+        let sys = tmp("lizard");
+        let p = sys.join("module/hid_steam/parameters");
+        fs::create_dir_all(&p).unwrap();
+        assert_eq!(lizard_mode(&sys), None);
+        fs::write(p.join("lizard_mode"), "Y\n").unwrap();
+        assert_eq!(lizard_mode(&sys), Some(true));
+        fs::write(p.join("lizard_mode"), "N\n").unwrap();
+        assert_eq!(lizard_mode(&sys), Some(false));
+        fs::remove_dir_all(&sys).unwrap();
+    }
+
+    #[test]
+    fn watch_reads_connection_and_the_next_battery_report() {
+        let script = |reports: Vec<Vec<u8>>| {
+            let mut it = reports.into_iter();
+            move |buf: &mut [u8], _t: Duration| -> io::Result<usize> {
+                Ok(it.next().map_or(0, |r| {
+                    buf[..r.len()].copy_from_slice(&r);
+                    r.len()
+                }))
+            }
+        };
+        let mut battery = vec![0x43, 1, 55, 0, 0];
+        battery.resize(15, 0);
+        let state = vec![0x42; 54];
+        let (c, b) = watch(
+            script(vec![state.clone(), state, battery]),
+            Duration::from_secs(1),
+        );
+        assert_eq!((c, b.map(|b| b.level)), (Some(true), Some(55)));
+        assert_eq!(
+            watch(script(vec![]), Duration::from_secs(1)),
+            (Some(false), None),
+            "silent slot"
+        );
+        let (c, _) = watch(script(vec![vec![0x79, 1]]), Duration::ZERO);
+        assert_eq!(c, Some(false), "a disconnect event wins over traffic");
     }
 
     /// Live, read-only: while Steam runs it only listens on the slot nodes; otherwise it reads
