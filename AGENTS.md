@@ -173,6 +173,11 @@ Use live preview only during development, and keep it out of the build files.
 
 ## Working on the UI
 
+- Load the Slint skill (`slint:slint`) every time the UI changes, before you read or edit a `.slint` file.
+  Follow its layout and polish references, and check each changed file with its `check_slint` preview, looking at the PNG.
+- Never cut text off unless all of it stays readable: wrap it or give it room.
+  Where it has to be cut, such as a key cap, show it whole elsewhere (a tooltip, a status line, the page it leads to) and give screen readers all of it.
+  Check at 960 px and with a larger desktop font; `source/tests/ui_text_fits.rs` enforces this, with an allowlist for text that has to be cut.
 - Check `.slint` changes without a full build with `slint-viewer --check .`.
 - Look at a render before you call UI work done:
   use the plugin's preview, or a screenshot of the live-preview application.
