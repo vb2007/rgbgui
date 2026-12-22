@@ -182,7 +182,8 @@ fn read(path: &Path) -> io::Result<Sections> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Sections::new()),
         Err(e) => return Err(e), // a non-UTF-8 file is InvalidData too
     };
-    parse(&text).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "not a calibration file"))
+    parse(&text)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "not an rgbgui settings file"))
 }
 
 fn parse(text: &str) -> Option<Sections> {
