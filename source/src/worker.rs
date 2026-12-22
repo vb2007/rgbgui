@@ -78,7 +78,7 @@ pub fn spawn(apply: impl Fn(Update) + Send + Clone + 'static) -> (Sender<Command
             // Fails only once the window has closed, while queued writes drain: nothing to show.
             let _ = slint::invoke_from_event_loop(move || apply(update));
         };
-        // Low-battery notifications, on this thread: D-Bus never blocks the UI.
+        // Low-battery checks; `show` sends each notification from a thread of its own.
         let send = with_battery_watch(send, crate::notify::show, std::time::Instant::now);
         run_until(devices::detect(), rx, send, &flag)
     });

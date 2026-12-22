@@ -46,7 +46,7 @@ pub fn battery(controls: &[Control]) -> Option<Battery> {
     Some(Battery { percent, charging })
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Notification {
     pub summary: String,
     pub body: String,
@@ -94,28 +94,33 @@ impl BatteryWatch {
     }
 }
 
-/// Shows a desktop notification: over D-Bus (org.freedesktop.Notifications), or with
-/// `notify-send` if that fails. Errors are only logged: a missed notification is harmless.
+/// Shows a desktop notification over D-Bus (org.freedesktop.Notifications), on a thread of
+/// its own: a hung notification daemon must never stall device I/O or quitting. Errors are
+/// only logged: a missed notification is harmless.
 pub fn show(n: &Notification) {
-    let Err(e) = show_dbus(n) else { return };
-    let spawned = std::process::Command::new("notify-send")
-        .args([
-            "--app-name=RGB GUI",
-            "--icon=battery-low",
-            &n.summary,
-            &n.body,
-        ])
-        .status();
-    if !matches!(spawned, Ok(s) if s.success()) {
-        eprintln!(
-            "notify: couldn't show \"{}\" (D-Bus: {e}; notify-send: {spawned:?})",
-            n.summary
-        );
+    let n = n.clone();
+    let summary = n.summary.clone();
+    // shortcut: TIMEOUT bounds the Notify call, not connecting; a bus that never finishes the
+    // handshake only parks this detached thread. Bound the connect if that ever shows up.
+    let spawned = std::thread::Builder::new()
+        .name("notify".into())
+        .spawn(move || {
+            if let Err(e) = show_dbus(&n) {
+                eprintln!("notify: couldn't show \"{}\": {e}", n.summary);
+            }
+        });
+    if let Err(e) = spawned {
+        eprintln!("notify: couldn't start a thread for \"{summary}\": {e}");
     }
 }
 
+/// How long to wait for the notification daemon before giving up.
+const TIMEOUT: Duration = Duration::from_secs(3);
+
 fn show_dbus(n: &Notification) -> zbus::Result<()> {
-    let conn = zbus::blocking::Connection::session()?;
+    let conn = zbus::blocking::connection::Builder::session()?
+        .method_timeout(TIMEOUT)
+        .build()?;
     let hints: HashMap<&str, zbus::zvariant::Value> = HashMap::new();
     conn.call_method(
         Some("org.freedesktop.Notifications"),
