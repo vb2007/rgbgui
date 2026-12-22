@@ -812,11 +812,10 @@ fn colour_index(led: &LedParam) -> Option<usize> {
     }
 }
 
-/// Speed shown 0 (slow) ..= 3 (fast) for wire 4 ..= 1 (the vendor app writes wire = 4 − speed).
-/// shortcut: wire 0 and 5 show as unknown and are never sent until a read-back settles the
-/// range; the board's own value still passes through unchanged.
+/// Speed shown 0 (slow) ..= 4 (fast) for wire 4 ..= 0, the range the vendor app writes
+/// (wire = 4 − speed). Wire 5 is another firmware family's scale and never sent.
 fn speed_from_wire(wire: u8) -> f32 {
-    if (1..=4).contains(&wire) {
+    if wire <= 4 {
         f32::from(4 - wire)
     } else {
         f32::NAN
@@ -831,6 +830,8 @@ pub fn direction_options(mode: u8) -> &'static [&'static str] {
         11 => &["Outwards", "Inwards"],
         12 => &["Right", "Left"],
         15 => &["Anticlockwise", "Clockwise"],
+        // the per-key picture effect: its option picks stored picture 1, 2 or 3
+        13 => &["Picture 1", "Picture 2", "Picture 3"],
         _ => &[],
     }
 }
@@ -980,7 +981,7 @@ fn all_controls(revision: &str, state: &State, host: &Host) -> Vec<Control> {
         .group("Lighting"),
         Control {
             enabled: !NO_SPEED.contains(&led.mode),
-            ..Control::new("speed", "Speed", slider(speed_from_wire(led.speed), 3.0))
+            ..Control::new("speed", "Speed", slider(speed_from_wire(led.speed), 4.0))
         }
         .group("Lighting"),
         Control {
@@ -1004,7 +1005,11 @@ fn all_controls(revision: &str, state: &State, host: &Host) -> Vec<Control> {
                 enabled: !options.is_empty(),
                 ..Control::new(
                     "direction",
-                    "Direction",
+                    if led.mode == 13 {
+                        "Picture"
+                    } else {
+                        "Direction"
+                    },
                     if options.is_empty() {
                         choice(["—"], None)
                     } else {
@@ -1274,10 +1279,13 @@ pub fn encode_change(
             ));
         }
         ("brightness", Value::Number(v)) if (0.0..=4.0).contains(v) => led.brightness = *v as u8,
-        // shortcut: wire 0 (speed 4) stays unsent until the speed range is settled on this board
-        ("speed", Value::Number(v)) if (0.0..=3.0).contains(v) => led.speed = 4 - *v as u8,
+        ("speed", Value::Number(v)) if (0.0..=4.0).contains(v) && v.fract() == 0.0 => {
+            led.speed = 4 - *v as u8
+        }
         ("direction", Value::Index(i)) if *i < direction_options(led.mode).len() => {
-            led.flags = ((*i as u8) << 4) | (led.flags & 0x0F)
+            // picture mode sends only the picture number, as the vendor app does
+            let low = if led.mode == 13 { 0 } else { led.flags & 0x0F };
+            led.flags = ((*i as u8) << 4) | low
         }
         ("colour_mode", Value::Index(i)) if *i < COLOUR_MODES.len() => {
             led.flags = (led.flags & 0xF0) | *i as u8
@@ -2829,7 +2837,9 @@ mod tests {
             kind("colour_mode"),
             Kind::Choice { index: Some(5), .. }
         )); // low nibble only
-        assert!(matches!(kind("speed"), Kind::Slider { value, .. } if value.is_nan())); // wire 0 unsettled
+        assert!(
+            matches!(kind("speed"), Kind::Slider { value, max, .. } if value == 4.0 && max == 4.0)
+        ); // wire 0
         assert!(matches!(kind("brightness"), Kind::Slider { value, .. } if value == 3.0));
         assert_eq!(kind("colour"), Kind::Color(Some([1, 2, 3])));
         // 0 (never) and 90 s (not whole minutes) show unknown on the light-sleep sliders
@@ -2912,7 +2922,9 @@ mod tests {
         };
         let speed = |v| encode_change(&breathing, &[], "speed", &Value::Number(v));
         assert_eq!(&speed(3.0).unwrap()[..3], &[7, 2, 1]);
-        assert!(speed(4.0).is_err(), "wire 0 unsent until settled");
+        // the vendor range: speed 4 is wire 0; wire 5 (another family's scale) is never sent
+        assert_eq!(&speed(4.0).unwrap()[..3], &[7, 2, 0]);
+        assert!(speed(5.0).is_err() && speed(2.5).is_err());
         // the board's own unsettled speed passes through other changes unchanged
         let fast = State {
             led: LedParam {
@@ -3392,6 +3404,32 @@ mod tests {
         let mut dev = sim(&["8504"]);
         dev.set("layer", &Value::Index(0)).unwrap();
         assert_eq!(sim_sets(&dev), [op::SET_PROFILE]);
+    }
+
+    #[test]
+    fn picture_mode_offers_its_three_pictures() {
+        let state = captured_state();
+        let picture = State {
+            led: LedParam {
+                mode: 13,
+                speed: 2,
+                brightness: 4,
+                flags: 0x00,
+                rgb: [0, 0xC8, 0xC8],
+            },
+            ..state.clone()
+        };
+        // picture 2 as the vendor sends it: the option nibble only, low nibble 0, Bit8
+        let r = encode_change(&picture, &[], "direction", &Value::Index(1)).unwrap();
+        assert_eq!(&r[..9], &[7, 0x0D, 2, 4, 0x10, 0, 0xC8, 0xC8, 0x45]);
+        assert!(encode_change(&picture, &[], "direction", &Value::Index(3)).is_err());
+        let c = controls_for("1.13", &picture, &Host::default());
+        let d = c.iter().find(|c| c.id == "direction").unwrap();
+        assert_eq!(d.label, "Picture");
+        assert!(
+            d.enabled
+                && matches!(&d.kind, Kind::Choice { options, index: Some(0) } if options.len() == 3)
+        );
     }
 
     #[test]
