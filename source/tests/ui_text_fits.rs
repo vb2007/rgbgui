@@ -1,11 +1,12 @@
 //! Every piece of text in the UI stays readable (#201): nothing is cut off unless the whole
 //! text can still be read somewhere. This scans `ui/**/*.slint` for the shapes that cut text:
 //!
-//! - `elide`: a Text with `overflow: elide`.
+//! - `elide`: a Text with `overflow: elide` (or `TextOverflow.elide`).
 //! - `fixed-width`: a Text with a fixed width and no wrap, which clips with no ellipsis.
 //! - `no-wrap`: a Text with no wrap whose text is data or a long sentence. It widens the page,
 //!   or runs past a popup's edge, instead of wrapping.
-//! - `fixed-height`: a wrapping Text inside a box of fixed px height, which cuts its last lines.
+//! - `fixed-height`: a wrapping Text with a fixed height (px, phx, rem, ...), or inside a box
+//!   of one, which cuts its last lines.
 //! - `combo-box`: a std ComboBox outside `widgets/fit-combobox.slint`. Its list is only as wide
 //!   as the closed box, and elides longer options.
 //! - `field-width`: a LineEdit with a px width: its placeholder doesn't grow with the font.
@@ -14,6 +15,9 @@
 //! - `scroll-height`: a scroll view whose content layout doesn't set
 //!   `min-height: self.preferred-height`. A scroll view lays its content out at the min height,
 //!   where Slint 1.19 measures a wrapped Text too short and cuts its last lines.
+//!
+//! A component that inherits Text, directly or through another, is a Text at each use, with
+//! its definition's bindings. Enum values count with or without their type (`TextWrap.no-wrap`).
 //!
 //! Text that has to be cut anyway goes in `ALLOWED`, with where its whole text can be read.
 //! An entry that matches nothing fails too, so the list stays true.
@@ -87,15 +91,21 @@ fn ui_text_is_never_cut_off() {
         "found the .slint files in {}",
         ui.display()
     );
+    let sources: Vec<(String, String)> = files
+        .iter()
+        .map(|path| {
+            let rel = path.strip_prefix(&ui).unwrap().to_string_lossy();
+            (
+                rel.replace('\\', "/"),
+                std::fs::read_to_string(path).unwrap(),
+            )
+        })
+        .collect();
+    // components inheriting Text, from every file: a use can be in another file
+    let texts = text_components(&sources.iter().map(|(_, s)| s.as_str()).collect::<Vec<_>>());
     let mut found = Vec::new();
-    for path in &files {
-        let rel = path
-            .strip_prefix(&ui)
-            .unwrap()
-            .to_string_lossy()
-            .replace('\\', "/");
-        let src = std::fs::read_to_string(path).unwrap();
-        found.extend(scan(&rel, &src));
+    for (rel, src) in &sources {
+        found.extend(scan(rel, src, &texts));
     }
     let allowed = |f: &Found| {
         ALLOWED
@@ -131,6 +141,20 @@ fn ui_text_is_never_cut_off() {
 fn scanner_catches_each_rule() {
     let cases = [
         ("Text { text: name; overflow: elide; }", "elide"),
+        (
+            "Text { text: t; wrap: word-wrap; overflow: TextOverflow.elide; }",
+            "elide",
+        ),
+        (
+            "component CutLabel inherits Text { overflow: elide; } \
+             component T inherits Rectangle { CutLabel { width: 80px; text: \"a\"; } }",
+            "elide",
+        ),
+        (
+            "component Base inherits Text { } component Cap inherits Base { width: 80px; } \
+             component T inherits Rectangle { if a: Cap { text: \"a\"; } }",
+            "fixed-width",
+        ),
         ("Text { width: 80px; text: \"a\"; }", "fixed-width"),
         (
             "Text { width: Theme.label-width; text: \"a\"; }",
@@ -138,11 +162,32 @@ fn scanner_catches_each_rule() {
         ),
         ("Text { text: device.name; }", "no-wrap"),
         (
+            "Text { text: device.name; wrap: TextWrap.no-wrap; }",
+            "no-wrap",
+        ),
+        (
             "Text { text: \"A sentence long enough to widen a page\"; }",
             "no-wrap",
         ),
         (
             "Rectangle { height: 58px; VerticalLayout { Text { text: n; wrap: word-wrap; } } }",
+            "fixed-height",
+        ),
+        (
+            "Rectangle { height: 2rem; Text { text: n; wrap: word-wrap; } }",
+            "fixed-height",
+        ),
+        (
+            "Rectangle { height: 40phx; Text { text: n; wrap: word-wrap; } }",
+            "fixed-height",
+        ),
+        (
+            "Text { text: n; wrap: word-wrap; height: 1.2rem; }",
+            "fixed-height",
+        ),
+        (
+            "component Note inherits Text { wrap: word-wrap; height: 20px; } \
+             component T inherits Rectangle { Note { text: n; } }",
             "fixed-height",
         ),
         ("if a: ComboBox { model: m; }", "combo-box"),
@@ -157,10 +202,7 @@ fn scanner_catches_each_rule() {
         ),
     ];
     for (src, rule) in cases {
-        let found = scan(
-            "t.slint",
-            &format!("component T inherits Rectangle {{ {src} }}"),
-        );
+        let found = scan_snippet(src);
         assert!(
             found.iter().any(|f| f.rule == rule),
             "{rule} on `{src}`: {found:?}"
@@ -179,14 +221,25 @@ fn scanner_catches_each_rule() {
         "TextInput { text: t; }",
         "// Text { text: commented; overflow: elide; }",
         "Text { text: \"a; b { c\"; wrap: word-wrap; }",
+        "Text { text: device.name; wrap: TextWrap.word-wrap; }",
+        "Rectangle { min-height: 2rem; Text { text: n; wrap: word-wrap; } }",
+        "component Body inherits Text { wrap: word-wrap; } \
+         component T inherits Rectangle { Body { text: device.name; } }",
     ];
     for src in fine {
-        let found = scan(
-            "t.slint",
-            &format!("component T inherits Rectangle {{ {src} }}"),
-        );
+        let found = scan_snippet(src);
         assert!(found.is_empty(), "nothing on `{src}`: {found:?}");
     }
+}
+
+/// `src` scanned as a file: whole when it defines its own components, else as the body of one.
+fn scan_snippet(src: &str) -> Vec<Found> {
+    let src = if src.starts_with("component ") {
+        src.to_string()
+    } else {
+        format!("component T inherits Rectangle {{ {src} }}")
+    };
+    scan("t.slint", &src, &text_components(&[&src]))
 }
 
 #[derive(Debug)]
@@ -212,15 +265,23 @@ fn collect(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
     }
 }
 
-fn scan(file: &str, src: &str) -> Vec<Found> {
+fn scan(file: &str, src: &str, texts: &[TextComponent]) -> Vec<Found> {
     let masked = mask(src);
     let m = masked.as_bytes();
     let line = |at: usize| src[..at].matches('\n').count() + 1;
     let mut found = Vec::new();
     let mut wrapping_texts = Vec::new(); // start offsets of Texts that wrap
-    for (name, start, open) in elements(m) {
+    for (name, start, open) in elements(m, texts) {
         let close = matching(m, open);
-        let props = properties(src, m, open, close);
+        let mut props = properties(src, m, open, close);
+        // a use of a component that inherits Text: its definition's bindings, then the use's
+        let name = match texts.iter().find(|(n, _)| n == name) {
+            Some((_, base)) => {
+                props = merged(base, props);
+                "Text"
+            }
+            None => name,
+        };
         let prop = |k: &str| props.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
         let text = prop("text").unwrap_or("");
         let has_text = !text.is_empty();
@@ -234,16 +295,20 @@ fn scan(file: &str, src: &str) -> Vec<Found> {
         };
         match name {
             "Text" => {
-                let wraps = prop("wrap").is_some_and(|w| w != "no-wrap");
+                let wraps = prop("wrap").is_some_and(|w| !has_word(w, "no-wrap"));
                 if wraps {
                     wrapping_texts.push(start);
                 }
-                if prop("overflow") == Some("elide") {
+                if prop("overflow").is_some_and(|o| has_word(o, "elide")) {
                     hit("elide", text);
                 } else if !wraps && prop("width").is_some_and(|w| !w.ends_with('%')) {
                     hit("fixed-width", text);
                 } else if !wraps && has_text && !short_literal(text, 20) {
                     hit("no-wrap", text);
+                }
+                // its own fixed height cuts its last lines, as a box's does (below)
+                if let Some(h) = prop("height").filter(|h| wraps && fixed_length(h)) {
+                    hit("fixed-height", &format!("height: {h}"));
                 }
             }
             "ComboBox" if file != "widgets/fit-combobox.slint" => {
@@ -269,17 +334,14 @@ fn scan(file: &str, src: &str) -> Vec<Found> {
             _ => {}
         }
     }
-    // a px `height` on a block that holds a wrapping Text
+    // a fixed `height` on a block that holds a wrapping Text
     for at in words(m, "height") {
         let rest = &masked[at + "height".len()..];
         let Some(value) = rest.trim_start().strip_prefix(':') else {
             continue;
         };
         let value = value[..value.find(';').unwrap_or(0)].trim();
-        let plain_px = value
-            .strip_suffix("px")
-            .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit() || c == '.'));
-        if !plain_px {
+        if !fixed_length(value) {
             continue;
         }
         let open = enclosing(m, at);
@@ -294,6 +356,75 @@ fn scan(file: &str, src: &str) -> Vec<Found> {
         }
     }
     found
+}
+
+/// A length that doesn't grow with a text's lines: a number of px, phx, rem, pt, mm, cm or in.
+fn fixed_length(v: &str) -> bool {
+    ["px", "phx", "rem", "pt", "mm", "cm", "in"]
+        .iter()
+        .any(|unit| {
+            v.strip_suffix(unit)
+                .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit() || c == '.'))
+        })
+}
+
+/// Whether `word` is one of the identifiers in `expr`: `elide` in `TextOverflow.elide`.
+fn has_word(expr: &str, word: &str) -> bool {
+    expr.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+        .any(|w| w == word)
+}
+
+/// A component that inherits Text, directly or through another one: its name, and the
+/// bindings its definitions set, which a use overrides.
+type TextComponent = (String, Vec<(String, String)>);
+
+/// Every `component Name inherits Text { .. }` in `srcs`, and every component that inherits
+/// one of those, in any order and any file.
+fn text_components(srcs: &[&str]) -> Vec<TextComponent> {
+    let mut out: Vec<TextComponent> = Vec::new();
+    loop {
+        let known = out.len();
+        for src in srcs {
+            let masked = mask(src);
+            let m = masked.as_bytes();
+            for at in words(m, "component") {
+                let Some(open) = masked[at..].find('{').map(|i| at + i) else {
+                    continue;
+                };
+                // `component Name inherits Base {`
+                let head: Vec<&str> = masked[at..open].split_whitespace().collect();
+                let [_, name, "inherits", base] = head[..] else {
+                    continue;
+                };
+                if out.iter().any(|(n, _)| n == name) {
+                    continue;
+                }
+                let base = match base {
+                    "Text" => Vec::new(),
+                    _ => match out.iter().find(|(n, _)| n == base) {
+                        Some((_, props)) => props.clone(),
+                        None => continue,
+                    },
+                };
+                let own = properties(src, m, open, matching(m, open));
+                out.push((name.to_string(), merged(&base, own)));
+            }
+        }
+        if out.len() == known {
+            return out;
+        }
+    }
+}
+
+/// `base`'s bindings that `own` doesn't set, then `own`'s.
+fn merged(base: &[(String, String)], own: Vec<(String, String)>) -> Vec<(String, String)> {
+    let mut out: Vec<_> = base
+        .iter()
+        .filter(|(n, _)| !own.iter().any(|(o, _)| o == n))
+        .cloned()
+        .collect();
+    out.extend(own);
+    out
 }
 
 /// The source with comments and string contents blanked, byte for byte, so braces and `;` in
@@ -347,18 +478,23 @@ fn words<'a>(m: &'a [u8], word: &'a str) -> impl Iterator<Item = usize> + 'a {
     })
 }
 
-/// Each element instance of the kinds the rules look at: (name, offset, offset of its `{`).
-fn elements(m: &[u8]) -> Vec<(&'static str, usize, usize)> {
+/// Each element instance of the kinds the rules look at, and of the components that inherit
+/// Text: (name, offset, offset of its `{`).
+fn elements<'a>(m: &[u8], texts: &'a [TextComponent]) -> Vec<(&'a str, usize, usize)> {
     let mut out = Vec::new();
     // ScrollPane: #189's wrapper around a ScrollView
-    for name in [
+    let kinds = [
         "Text",
         "ComboBox",
         "LineEdit",
         "Button",
         "ScrollView",
         "ScrollPane",
-    ] {
+    ];
+    for name in kinds
+        .into_iter()
+        .chain(texts.iter().map(|(n, _)| n.as_str()))
+    {
         for at in words(m, name) {
             let after = at + name.len();
             let Some(open) = (after..m.len()).find(|&i| !m[i].is_ascii_whitespace()) else {
