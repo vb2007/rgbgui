@@ -5,6 +5,7 @@
 use crate::model::{Device, Fit, Scene, ScenePlan, Value};
 use std::collections::BTreeMap;
 use std::io;
+use std::time::Duration;
 
 /// What a replay did: the indices of the changes `set` accepted, and every failure.
 #[derive(Debug, Default)]
@@ -56,11 +57,11 @@ pub struct SceneResult {
     pub error: Option<String>,
 }
 
-/// The order to apply plans in, from each plan's `slow` flag: devices that pace their writes
-/// last, so the scene shows on the fast ones first. Stable otherwise.
-pub fn order(slow: &[bool]) -> Vec<usize> {
-    let mut i: Vec<usize> = (0..slow.len()).collect();
-    i.sort_by_key(|&n| slow[n]);
+/// The order to apply plans in, cheapest first by each plan's `cost` (#198), so the scene shows
+/// on the quick devices first and none waits behind a slower one. Stable otherwise.
+pub fn order(cost: &[Duration]) -> Vec<usize> {
+    let mut i: Vec<usize> = (0..cost.len()).collect();
+    i.sort_by_key(|&n| cost[n]);
     i
 }
 
@@ -536,7 +537,10 @@ mod tests {
 
     #[test]
     fn slow_devices_go_last_and_run_names_the_failed_change() {
-        assert_eq!(order(&[true, false, false]), [1, 2, 0]);
+        let ms = Duration::from_millis;
+        assert_eq!(order(&[ms(2500), ms(0), ms(0)]), [1, 2, 0]);
+        // the cheap slow device (RAM, about 0.2 s) before the costly ones
+        assert_eq!(order(&[ms(5000), ms(1000), ms(200), ms(0)]), [3, 2, 1, 0]);
 
         let mut d = Fake::new("d", ScenePlan::unsupported(""));
         d.refuse = vec!["f1"];

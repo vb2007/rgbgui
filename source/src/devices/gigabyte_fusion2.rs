@@ -1431,8 +1431,8 @@ impl Device for Fusion2 {
 /// A scene on every zone, each zone's mode before its colour (the colour control exists only
 /// in a colour mode). A header with its calibration ruler or colour test on would stay in
 /// per-LED mode, so those go off first. Sends no save command; whether the controller keeps
-/// effect slots across a power-off is open (#74). Effect writes are paced 100 ms apart, so
-/// the plan is marked slow.
+/// effect slots across a power-off is open (#74). Effect writes are paced 100 ms apart
+/// (EFFECT_INTERVAL), which is the plan's cost.
 fn scene_plan(scene: &Scene, headers: &[HeaderState; 2]) -> ScenePlan {
     use EffectKind::*;
     let mut changes = Vec::new();
@@ -1480,7 +1480,7 @@ fn scene_plan(scene: &Scene, headers: &[HeaderState; 2]) -> ScenePlan {
             "zones alternate between the two colours, each pulsing",
         ),
     };
-    plan.slow = true;
+    plan.cost = EFFECT_INTERVAL * plan.changes.len() as u32;
     plan
 }
 
@@ -1912,7 +1912,7 @@ mod tests {
         ];
         for s in &scenes {
             let plan = scene_plan(s, &driver().headers);
-            assert!(plan.slow);
+            assert!(!plan.cost.is_zero());
             // `plan` re-renders the controls before each change, as `set` does, so a colour
             // before its mode or a value out of range fails here.
             let mut d = driver();

@@ -429,13 +429,13 @@ fn show_scene(
             false => Ok(ScenePlan::unsupported("no lights")),
         })
         .collect();
-    let slow: Vec<bool> = plans
+    let cost: Vec<Duration> = plans
         .iter()
-        .map(|p| p.as_ref().is_ok_and(|p| p.slow))
+        .map(|p| p.as_ref().map_or(Duration::ZERO, |p| p.cost))
         .collect();
     let mut timing = vec![format!("planned in {:?}", start.elapsed())];
     let mut results = Vec::new();
-    for i in scene::order(&slow).into_iter().filter(|&i| lit[i]) {
+    for i in scene::order(&cost).into_iter().filter(|&i| lit[i]) {
         let slot = &mut slots[i];
         let (at, mut wrote, mut read) = (start.elapsed(), Duration::ZERO, Duration::ZERO);
         // the list the plan was made from, and the changes that reached the device
@@ -1033,7 +1033,7 @@ mod tests {
     #[test]
     fn a_slow_device_listed_first_is_written_last() {
         let mut plan = one_change();
-        plan.slow = true;
+        plan.cost = Duration::from_secs(1);
         let updates = scene_updates(vec![Scripted::boxed("test:slow", plan)]);
         let (slow_at, _) = device_update(&updates, "test:slow");
         for id in ["mock:keyboard", "mock:mouse", "mock:motherboard"] {
