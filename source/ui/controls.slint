@@ -3,6 +3,7 @@ import { Theme } from "theme.slint";
 import { Backend, Control, ControlKind } from "model.slint";
 import { ColorSwatch } from "color-picker.slint";
 import { FocusRing } from "focus-ring.slint";
+import { ConfirmBody } from "confirm-popup.slint";
 import { KeyboardEditor } from "widgets/keyboard.slint";
 import { StripEditor } from "widgets/strip.slint";
 import { ButtonMapEditor } from "widgets/button-map.slint";
@@ -227,10 +228,6 @@ export component ControlRow inherits VerticalLayout {
 
             HorizontalLayout {
                 alignment: start;
-                // The popup opens over its own button (and is pushed up near the window's bottom
-                // edge), so the second click of a double-click could land on the confirm button.
-                // It ignores the pointer until a double-click is over; keys work at once.
-                property <bool> armed;
 
                 action := Button {
                     accessible-id: root.aid;
@@ -242,7 +239,6 @@ export component ControlRow inherits VerticalLayout {
                         if control.confirm == "" {
                             Backend.trigger(device, control.id);
                         } else {
-                            armed = false;
                             ask.show();
                         }
                     }
@@ -256,17 +252,7 @@ export component ControlRow inherits VerticalLayout {
                     close-policy: close-on-click-outside;
                     forward-focus: cancel;
 
-                    Rectangle {
-                        background: Theme.page;
-                        border-radius: Theme.radius;
-                        border-width: 1px;
-                        border-color: Theme.border;
-                    }
-
-                    ask-body := VerticalLayout {
-                        padding: 16px;
-                        spacing: Theme.gap;
-
+                    ask-body := ConfirmBody {
                         Text {
                             text: action.text + "?";
                             font-weight: 700;
@@ -309,17 +295,6 @@ export component ControlRow inherits VerticalLayout {
                             }
                         }
                     }
-
-                    Timer {
-                        interval: 500ms;
-                        running: !armed;
-                        triggered => {
-                            armed = true;
-                        }
-                    }
-
-                    // takes the pointer while unarmed, so the buttons under it don't get it
-                    if !armed: TouchArea { }
                 }
             }
         }
