@@ -372,9 +372,9 @@ impl<T: Read + Write> G733<T> {
             self.session = None;
             self.lights = Default::default();
             // A lost node, not a lone timeout: a flaky link mustn't count as a power cycle.
-            // shortcut: a power cycle seen only as a timeout raises no PoweredOn. The cycle
-            // check in read_controls catches it if a zone was written this session; otherwise
-            // nothing is restored until the next off read. #89's off event and #112's poll fix it.
+            // shortcut: a power cycle seen only as a timeout raises no PoweredOn, and the
+            // lights cleared above leave the cycle check nothing to compare: nothing is restored
+            // until the next off read. #89's off event and #112's poll fix it.
             self.on &= !matches!(result, Err(hidpp::Error::Io(_)));
         }
         result.map_err(to_io)
