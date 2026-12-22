@@ -68,7 +68,7 @@ component DeviceItem inherits Rectangle {
             Text {
                 text: device.detail;
                 color: Theme.muted;
-                font-size: 11px;
+                font-size: 0.92rem;
                 overflow: elide;
             }
         }
@@ -117,7 +117,7 @@ component DevicePage inherits VerticalLayout {
 
         Text {
             text: device.name;
-            font-size: 22px;
+            font-size: 1.85rem;
             font-weight: 700;
             color: Theme.text;
         }
@@ -141,7 +141,7 @@ component DevicePage inherits VerticalLayout {
                 spacing: 6px;
                 if c.group != "" && (i == 0 || device.controls[i - 1].group != c.group): Text {
                     text: c.group;
-                    font-size: 15px;
+                    font-size: 1.25rem;
                     font-weight: 700;
                     color: Theme.text;
                 }
@@ -181,7 +181,7 @@ export component AppWindow inherits Window {
 
                 Text {
                     text: "Devices";
-                    font-size: 13px;
+                    font-size: 1.1rem;
                     font-weight: 700;
                     color: Theme.muted;
                 }

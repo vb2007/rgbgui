@@ -1,7 +1,8 @@
 import { Palette } from "std-widgets.slint";
 import { DeviceState } from "model.slint";
 
-// Follows the system light/dark scheme through the std-widgets Palette.
+// Follows the system light/dark scheme through the std-widgets Palette. Font sizes are in rem,
+// so text follows the desktop's font size (1rem is 12px when the desktop gives none).
 export global Theme {
     out property <length> pad: 16px;
     out property <length> gap: 10px;
