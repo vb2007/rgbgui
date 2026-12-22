@@ -1,0 +1,234 @@
+import { Button, ComboBox, LineEdit } from "std-widgets.slint";
+import { Theme } from "../theme.slint";
+import { Backend } from "../model.slint";
+
+// A preview frame: the picture at a whole-pixel scale, or a note when there is none.
+component Preview inherits VerticalLayout {
+    in property <string> title;
+    in property <image> source;
+    in property <string> empty;
+    in property <length> side;
+    in property <string> description;
+    spacing: 4px;
+
+    Text {
+        text: root.title;
+        color: Theme.muted;
+    }
+
+    Rectangle {
+        width: root.side + 2px;
+        height: root.side + 2px;
+        border-width: 1px;
+        border-color: Theme.border;
+
+        if root.source.width > 0: Image {
+            width: root.side;
+            height: root.side;
+            source: root.source;
+            // each pixel as sent, enlarged without smoothing
+            image-rendering: pixelated;
+            image-fit: contain;
+            accessible-role: image;
+            accessible-label: root.description;
+        }
+        if root.source.width == 0: Text {
+            width: root.side - 16px;
+            text: root.empty;
+            wrap: word-wrap;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            color: Theme.muted;
+        }
+    }
+}
+
+// Picks a picture file for a screen slot, shows exactly what will be sent, and uploads it
+// after a confirmation. The glue scales the file to the control's size (see src/picture.rs).
+export component PicturePicker inherits VerticalLayout {
+    in property <string> device;
+    in property <string> control;
+    in property <string> label;
+    in property <[string]> slots;
+    in property <int> pic-width;
+    in property <int> pic-height;
+    in property <bool> enabled: true;
+    in property <string> aid;
+    private property <bool> mine: Backend.picture.device == root.device && Backend.picture.control == root.control;
+    private property <bool> loaded: mine && Backend.picture.loaded;
+    private property <bool> uploading: mine && Backend.picture.uploading;
+    // kept by the glue, so a rebuilt row still shows (and uploads to) the slot chosen
+    private property <int> slot: Backend.picture-slot(root.device, root.control, Backend.picture-generation);
+    private property <bool> loading: mine && Backend.picture.loading;
+    private property <string> slot-name: root.slot < root.slots.length ? root.slots[root.slot] : "";
+    // a whole-pixel scale that fits 256 px; the frame then fits the longer side
+    private property <length> side: max(root.pic-width, root.pic-height) * max(1, floor(256 / max(1, max(root.pic-width, root.pic-height)))) * 1px;
+    spacing: Theme.gap;
+    max-width: 640px;
+
+    HorizontalLayout {
+        spacing: Theme.gap;
+        alignment: start;
+
+        Text {
+            text: "Slot";
+            vertical-alignment: center;
+            color: Theme.muted;
+        }
+
+        ComboBox {
+            min-width: 160px;
+            accessible-id: root.aid;
+            // AT-SPI drops a ComboBox's value on Linux (Slint 1.19), so the choice goes in the description
+            accessible-label: root.label + " slot";
+            accessible-description: self.current-value;
+            enabled: root.enabled && !root.uploading;
+            model: root.slots;
+            current-index: root.slot;
+            // a user pick replaces the binding: follow the glue's choice again
+            property <int> chosen: root.slot;
+            changed chosen => {
+                self.current-index = self.chosen;
+            }
+            selected => {
+                Backend.picture-choose(root.device, root.control, self.current-index);
+            }
+        }
+
+        Text {
+            text: root.pic-width + " × " + root.pic-height + " pixels";
+            vertical-alignment: center;
+            color: Theme.muted;
+        }
+    }
+
+    HorizontalLayout {
+        spacing: Theme.gap;
+
+        path := LineEdit {
+            placeholder-text: "Path to a PNG or JPEG file";
+            accessible-label: root.label + " file path";
+            enabled: root.enabled && !root.uploading;
+            text: root.mine ? Backend.picture.path : "";
+            accepted(t) => {
+                // like the Load button: one decode at a time
+                if !root.loading && !root.uploading {
+                    Backend.picture-load(root.device, root.control, t);
+                }
+            }
+        }
+
+        Button {
+            text: "Load";
+            accessible-label: "Load the file for " + root.label;
+            enabled: root.enabled && !root.uploading && !root.loading && path.text != "";
+            clicked => {
+                Backend.picture-load(root.device, root.control, path.text);
+            }
+        }
+    }
+
+    if root.mine && Backend.picture.error != "": Text {
+        text: Backend.picture.error;
+        wrap: word-wrap;
+        color: Theme.danger;
+    }
+
+    HorizontalLayout {
+        spacing: 16px;
+        alignment: start;
+
+        Preview {
+            title: "To upload, as it will look";
+            source: root.loaded ? Backend.picture.preview : @image-url("");
+            empty: root.loading ? "Loading…" : "Load a file to see it here, cropped to fill the screen.";
+            side: root.side;
+            description: "The picture to upload, cropped and scaled to " + root.pic-width + " × " + root.pic-height;
+        }
+
+        Preview {
+            title: "Sent to " + root.slot-name + " this session";
+            source: Backend.picture-sent(root.device, root.control, root.slot, Backend.picture-generation);
+            empty: "Nothing sent here this session. The device can't show what it stores.";
+            side: root.side;
+            description: "The picture sent to " + root.slot-name + " this session";
+        }
+    }
+
+    if root.mine && Backend.picture.slot >= 0 && (root.uploading || Backend.picture.done): Text {
+        text: root.uploading ? "Uploading to " + root.slots[Backend.picture.slot] + "…" : "Sent to " + root.slots[Backend.picture.slot] + ".";
+        color: Theme.muted;
+    }
+
+    HorizontalLayout {
+        alignment: start;
+
+        // stays enabled while uploading (it does nothing then): disabling the focused button
+        // would send the focus away
+        upload := Button {
+            text: root.uploading ? "Uploading…" : "Upload…";
+            accessible-label: root.uploading ? "Uploading to " + root.slots[Backend.picture.slot] : "Upload the picture to " + root.slot-name;
+            enabled: root.enabled && root.loaded;
+            clicked => {
+                if !root.uploading {
+                    confirm.show();
+                }
+            }
+        }
+    }
+
+    // Cancel has the focus: an upload replaces what the slot holds, for good.
+    confirm := PopupWindow {
+        width: 380px;
+        height: confirm-body.preferred-height;
+        close-policy: close-on-click-outside;
+        forward-focus: cancel;
+
+        Rectangle {
+            background: Theme.page;
+            border-radius: Theme.radius;
+            border-width: 1px;
+            border-color: Theme.border;
+        }
+
+        confirm-body := VerticalLayout {
+            padding: 16px;
+            spacing: Theme.gap;
+
+            Text {
+                text: "Replace " + root.slot-name + " on the device?";
+                font-weight: 700;
+                color: Theme.text;
+            }
+
+            Text {
+                text: "The picture stored in " + root.slot-name + " is overwritten, and it can't be read back from the device.";
+                wrap: word-wrap;
+                color: Theme.text;
+            }
+
+            HorizontalLayout {
+                spacing: Theme.gap;
+                alignment: end;
+
+                cancel := Button {
+                    text: "Cancel";
+                    clicked => {
+                        confirm.close();
+                        upload.focus();
+                    }
+                }
+
+                Button {
+                    text: "Upload";
+                    accessible-label: "Upload and replace " + root.slot-name;
+                    clicked => {
+                        Backend.picture-upload(root.device, root.control);
+                        confirm.close();
+                        upload.focus();
+                    }
+                }
+            }
+        }
+    }
+}

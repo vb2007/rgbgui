@@ -1,0 +1,184 @@
+import { Button, ComboBox } from "std-widgets.slint";
+import { Theme } from "../theme.slint";
+import { Backend, Key } from "../model.slint";
+import { KeyboardEditor } from "keyboard.slint";
+
+// One cell: the options its column allows; "—" while the device can't tell. The choice also
+// goes in the description, since AT-SPI drops a ComboBox's value on Linux (Slint 1.19).
+component Cell inherits Rectangle {
+    in property <[int]> allowed; // option indices
+    in property <[string]> options;
+    in property <int> value; // option index, -1 for unknown
+    in property <bool> enabled;
+    in property <string> label;
+    in property <string> aid;
+    callback picked(int); // option index
+    private property <[string]> names: Backend.grid-names(root.options, root.allowed);
+    private property <int> at: Backend.position(root.allowed, root.value);
+    min-height: combo.min-height;
+    preferred-height: combo.preferred-height;
+    width: 130px; // equal columns, whatever the longest choice
+
+    combo := ComboBox {
+        width: parent.width;
+        height: parent.height;
+        enabled: root.enabled;
+        model: root.names;
+        current-index: root.at;
+        // a user pick replaces the binding: follow the staged value again
+        property <int> follow: root.at;
+        changed follow => {
+            self.current-index = self.follow;
+        }
+        accessible-label: root.label;
+        accessible-id: root.aid;
+        accessible-description: root.at < 0 ? "unknown" : self.current-value;
+        selected => {
+            root.picked(root.allowed[self.current-index]);
+        }
+    }
+
+    if root.at < 0: Text {
+        x: 12px;
+        text: "—";
+        vertical-alignment: center;
+        color: Theme.muted;
+        accessible-role: none;
+    }
+}
+
+// The editor for a key-grid control (DKS): pick a key on the layout, then set each cell of
+// its rows × columns grid. Edits stage in the glue (src/grid.rs); Apply writes the key.
+export component KeyGridEditor inherits VerticalLayout {
+    in property <string> device;
+    in property <string> control;
+    in property <string> label;
+    in property <string> aid;
+    in property <bool> enabled: true;
+    in-out property <[Key]> keys;
+    in property <float> cols;
+    in property <float> rows;
+    in property <[string]> grid-rows;
+    in property <[string]> grid-cols;
+    in property <[[int]]> grid-allowed;
+    in property <[string]> options;
+    private property <bool> editing: Backend.grid-edit.key >= 0 && Backend.grid-edit.device == root.device && Backend.grid-edit.control == root.control;
+    private property <int> key: editing ? Backend.grid-edit.key : -1;
+    private property <string> key-name: root.key >= 0 && root.key < root.keys.length ? root.keys[root.key].label : "";
+    private property <int> width-cols: root.grid-cols.length;
+    spacing: Theme.gap;
+
+    KeyboardEditor {
+        aid: root.aid;
+        enabled: root.enabled && !Backend.grid-edit.dirty && !Backend.grid-edit.applying;
+        keys <=> root.keys;
+        cols: root.cols;
+        rows: root.rows;
+        label: root.label;
+        pick-mode: true;
+        picked: root.key;
+        key-picked(i) => {
+            Backend.grid-pick(root.device, root.control, i);
+        }
+    }
+
+    if !root.enabled: Text {
+        text: "Not available in this mode.";
+        color: Theme.muted;
+    }
+    if root.enabled && !root.editing: Text {
+        text: "Pick a key to see or set what it does at each stage.";
+        color: Theme.muted;
+    }
+    if root.editing && Backend.grid-edit.applying: Text {
+        text: "Applying…";
+        color: Theme.muted;
+    }
+    if root.editing && Backend.grid-edit.dirty && !Backend.grid-edit.applying: Text {
+        text: "Apply or discard the changes to pick another key.";
+        color: Theme.muted;
+    }
+
+    if root.editing: VerticalLayout {
+        spacing: 6px;
+        max-width: 640px;
+
+        Text {
+            text: "Key " + root.key-name;
+            font-size: 1.08rem;
+            font-weight: 700;
+            color: Theme.text;
+        }
+
+        // stage names on top
+        HorizontalLayout {
+            spacing: 6px;
+
+            Rectangle {
+                width: 80px;
+            }
+
+            for name in root.grid-cols: Text {
+                width: 130px;
+                text: name;
+                wrap: word-wrap;
+                vertical-alignment: bottom;
+                color: Theme.muted;
+            }
+        }
+
+        for row-name[r] in root.grid-rows: HorizontalLayout {
+            spacing: 6px;
+
+            Text {
+                width: 80px;
+                text: row-name;
+                vertical-alignment: center;
+                color: Theme.text;
+            }
+
+            for col-name[c] in root.grid-cols: Cell {
+                allowed: c < root.grid-allowed.length ? root.grid-allowed[c] : [];
+                options: root.options;
+                value: Backend.grid-edit.cells[r * root.width-cols + c];
+                enabled: root.enabled && !Backend.grid-edit.applying;
+                label: row-name + ", " + col-name + ", key " + root.key-name;
+                aid: root.aid + "/" + root.key + "/" + r + "/" + c;
+                picked(option) => {
+                    Backend.grid-set(r * root.width-cols + c, option);
+                }
+            }
+        }
+
+        if Backend.position(Backend.grid-edit.cells, -1) >= 0: Text {
+            text: "Cells showing — are unknown; Apply writes them as the first choice their column allows.";
+            wrap: word-wrap;
+            color: Theme.muted;
+        }
+
+        HorizontalLayout {
+            spacing: Theme.gap;
+            alignment: start;
+
+            Button {
+                text: "Apply to key";
+                accessible-label: "Apply " + root.label + " to key " + root.key-name;
+                accessible-id: root.aid + "/apply";
+                enabled: root.enabled && !Backend.grid-edit.applying;
+                clicked => {
+                    Backend.grid-apply();
+                }
+            }
+
+            Button {
+                text: "Discard changes";
+                accessible-label: "Discard the " + root.label + " changes to key " + root.key-name;
+                accessible-id: root.aid + "/discard";
+                enabled: Backend.grid-edit.dirty && !Backend.grid-edit.applying;
+                clicked => {
+                    Backend.grid-discard();
+                }
+            }
+        }
+    }
+}

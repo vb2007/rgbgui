@@ -1,0 +1,857 @@
+//! One app instance per user, so two workers never drive the same devices at once (#105).
+//!
+//! The first instance holds an exclusive lock on `<name>.lock` in the runtime directory and
+//! listens on `<name>.sock` beside it. A later launch finds the lock taken and connects: the
+//! connection itself is the request to bring the window forward. The running instance answers
+//! one byte: `k` once its window was actually brought forward, or `c` once it is closing.
+//! On `c`, no answer, or no socket, the launch waits for the lock instead: it takes over when
+//! the old instance has gone, and gives up with an error if it never goes. It never starts a
+//! second worker while the lock is held.
+//!
+//! A connection may also carry one request line (#143), `<word>[ <arg>]\n` in ASCII, at most
+//! [`MAX_LINE`] bytes, after which the client half-closes; a line without the half-close
+//! within [`READ_WAIT`] is refused. Empty (EOF, or nothing within the wait, as from launches
+//! before #143) is the show request above. `scene <arg>` asks
+//! for a lighting scene and is answered `s` once queued. Anything else is answered `r`.
+
+use crate::model::Scene;
+use std::ffi::OsString;
+use std::fs::{self, File, TryLockError};
+use std::io::{self, ErrorKind, Read, Write};
+use std::net::Shutdown;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+/// The longest a later launch waits for a running instance that neither brings its window
+/// forward nor exits. Closing takes up to `Connection::finish`'s 15 s plus the command in flight,
+/// so this is generous; past it the instance counts as frozen and the launch reports an error.
+const WAIT: Duration = Duration::from_secs(60);
+/// How long a running instance has to bring its window forward and say so.
+const ACK_TIMEOUT: Duration = Duration::from_secs(2);
+const SHOWN: u8 = b'k';
+const CLOSING: u8 = b'c';
+const QUEUED: u8 = b's';
+const REFUSED: u8 = b'r';
+/// The longest request line, newline included.
+pub const MAX_LINE: usize = 64;
+/// How long a connection has to send its request line.
+pub const READ_WAIT: Duration = Duration::from_millis(500);
+
+/// Held by the first instance: the lock is released when it drops (or the process dies).
+pub struct Guard {
+    _lock: File,
+    listener: UnixListener,
+    closing: Arc<AtomicBool>,
+}
+
+pub enum Start {
+    /// No other instance: run, and keep the guard until the worker has finished.
+    First(Guard),
+    /// Another instance runs and brought its window forward: exit.
+    Shown,
+}
+
+/// The answer to one request. Dropping it unsent tells the client nothing: a launch then
+/// falls back to waiting for the lock, and `send` reports no answer.
+pub struct Ack(UnixStream);
+
+impl Ack {
+    /// The instance is quitting after all: a launch waits for the lock instead, and `send`
+    /// reports that rgbgui is closing.
+    pub fn closing(mut self) {
+        let _ = self.0.write_all(&[CLOSING]);
+    }
+
+    /// The window was brought forward.
+    pub fn shown(mut self) {
+        let _ = self.0.write_all(&[SHOWN]);
+    }
+
+    /// The request was queued (for a scene: sent to the worker, not yet shown).
+    pub fn queued(mut self) {
+        let _ = self.0.write_all(&[QUEUED]);
+    }
+}
+
+/// What a connection asks for.
+pub enum Request {
+    /// A later launch: bring the window forward, then [`Ack::shown`].
+    Show(Ack),
+    /// `rgbgui --scene`: queue the scene, then [`Ack::queued`].
+    Scene(Scene, Ack),
+}
+
+/// What a request line asks for, before it has its [`Ack`].
+#[derive(Debug, PartialEq)]
+enum Asked {
+    Show,
+    Scene(Scene),
+}
+
+/// One request line, without its newline. The word dispatch for every request.
+fn asked(line: &str) -> Option<Asked> {
+    let (word, arg) = match line.split_once(' ') {
+        Some((word, arg)) => (word, Some(arg)),
+        None => (line, None),
+    };
+    match (word, arg) {
+        ("scene", Some(arg)) => crate::scene::parse(arg).ok().map(Asked::Scene),
+        _ => None,
+    }
+}
+
+/// Reads a connection's request: nothing at all is a show, else one line that must parse,
+/// followed by the client's half-close. `None` means refused: too long, cut off, not UTF-8,
+/// anything after the newline, no half-close within the wait, or not a known request.
+fn read_request(stream: &UnixStream) -> Option<Asked> {
+    let buf = read_bytes(stream)?;
+    if buf.is_empty() {
+        // EOF from a newer launch, or the wait out for one from before #143
+        return Some(Asked::Show);
+    }
+    let line = buf.strip_suffix(b"\n")?;
+    asked(
+        std::str::from_utf8(line)
+            .ok()
+            .filter(|l| !l.contains('\n'))?,
+    )
+}
+
+/// What a client sent before its half-close: empty if nothing came within the wait, `None`
+/// if more than [`MAX_LINE`] bytes came, or bytes without the half-close.
+fn read_bytes(stream: &UnixStream) -> Option<Vec<u8>> {
+    let deadline = Instant::now() + READ_WAIT;
+    let mut buf = Vec::with_capacity(MAX_LINE + 1);
+    // one byte past the cap, so a line that is too long shows as too long
+    let mut chunk = [0u8; MAX_LINE + 1];
+    let eof = loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break false;
+        }
+        stream.set_read_timeout(Some(left)).ok()?;
+        match (&*stream).read(&mut chunk[..MAX_LINE + 1 - buf.len()]) {
+            Ok(0) => break true,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                break false;
+            }
+            Err(_) => return None,
+        }
+        if buf.len() > MAX_LINE {
+            return None;
+        }
+    };
+    (eof || buf.is_empty()).then_some(buf)
+}
+
+/// `$XDG_RUNTIME_DIR`, or else a private `/tmp/rgbgui-<uid>` directory.
+/// shortcut: a launch with XDG_RUNTIME_DIR set and one without get different locks; desktop
+/// sessions always set it, so both launches see the same one.
+pub fn runtime_dir() -> io::Result<PathBuf> {
+    // SAFETY: getuid has no preconditions and can't fail.
+    let uid = unsafe { libc::getuid() };
+    runtime_dir_from(std::env::var_os("XDG_RUNTIME_DIR"), Path::new("/tmp"), uid)
+}
+
+fn runtime_dir_from(xdg: Option<OsString>, base: &Path, uid: u32) -> io::Result<PathBuf> {
+    if let Some(dir) = xdg.map(PathBuf::from).filter(|p| p.is_absolute()) {
+        return Ok(dir);
+    }
+    let dir = base.join(format!("rgbgui-{uid}"));
+    match fs::DirBuilder::new().mode(0o700).create(&dir) {
+        Err(e) if e.kind() != ErrorKind::AlreadyExists => return Err(at(&dir, e)),
+        _ => {}
+    }
+    // /tmp is shared: refuse a directory (or link) someone else planted there
+    let meta = fs::symlink_metadata(&dir).map_err(|e| at(&dir, e))?;
+    if !meta.is_dir() || meta.uid() != uid || meta.mode() & 0o077 != 0 {
+        return Err(io::Error::other(format!(
+            "{} is not a private directory of this user; set XDG_RUNTIME_DIR",
+            dir.display()
+        )));
+    }
+    Ok(dir)
+}
+
+/// Takes `<name>.lock` in `dir`, or asks the instance that holds it to come forward.
+pub fn start(dir: &Path, name: &str) -> io::Result<Start> {
+    start_within(dir, name, WAIT)
+}
+
+fn start_within(dir: &Path, name: &str, wait: Duration) -> io::Result<Start> {
+    let path = dir.join(format!("{name}.lock"));
+    let lock = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        // flock needs no write access: a lock file someone made read-only still works
+        .or_else(|rw| {
+            File::open(&path)
+                .map_err(|ro| io::Error::new(ro.kind(), format!("{rw}; read-only: {ro}")))
+        })
+        .map_err(|e| at(&path, e))?;
+    let socket = dir.join(format!("{name}.sock"));
+    let deadline = Instant::now() + wait;
+    let mut told = false;
+    loop {
+        let why = match lock.try_lock() {
+            Ok(()) => {
+                // the lock is ours, so a socket file still here is left from a crashed run
+                match fs::remove_file(&socket) {
+                    Err(e) if e.kind() != ErrorKind::NotFound => return Err(at(&socket, e)),
+                    _ => {}
+                }
+                let listener = UnixListener::bind(&socket).map_err(|e| at(&socket, e))?;
+                return Ok(Start::First(Guard {
+                    _lock: lock,
+                    listener,
+                    closing: Arc::default(),
+                }));
+            }
+            Err(TryLockError::WouldBlock) => match ask(&socket) {
+                Ok(SHOWN) => return Ok(Start::Shown),
+                Ok(CLOSING) => Err("it is closing".to_string()),
+                Ok(other) => Ok(format!("it answered {other:#04x}")),
+                Err(e) => Ok(e.to_string()),
+            },
+            Err(TryLockError::Error(e)) => return Err(at(&path, e)),
+        };
+        if !told {
+            // plain words here; the technical reason goes into the error if it never exits
+            if why.is_err() {
+                eprintln!("rgbgui is closing; waiting for it to finish");
+            } else {
+                eprintln!(
+                    "rgbgui is already running but didn't answer; waiting up to {} s for it to close",
+                    wait.as_secs()
+                );
+            }
+            told = true;
+        }
+        let why = why.unwrap_or_else(|closing| closing);
+        if Instant::now() >= deadline {
+            return Err(io::Error::other(format!(
+                "rgbgui is already running, but it neither came forward nor exited within {} s \
+                 ({}: {why})",
+                wait.as_secs(),
+                socket.display()
+            )));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Connects (the connection is the request) and returns the running instance's one-byte answer.
+fn ask(socket: &Path) -> io::Result<u8> {
+    let mut stream = UnixStream::connect(socket)?;
+    // an empty request: newer instances read EOF and show at once; older ones never read.
+    // Not fatal: a closing instance may have answered already.
+    let _ = stream.shutdown(Shutdown::Write);
+    stream.set_read_timeout(Some(ACK_TIMEOUT))?;
+    let mut answer = [0u8; 1];
+    stream.read_exact(&mut answer)?;
+    Ok(answer[0])
+}
+
+/// Sends one request line (`line`, ending in its newline) to the running instance and waits for
+/// it to be queued. Never takes the lock: with no instance running, it says so. The error is a
+/// message for the user.
+pub fn send(dir: &Path, name: &str, line: &str) -> Result<(), String> {
+    let socket = dir.join(format!("{name}.sock"));
+    let mut stream = match UnixStream::connect(&socket) {
+        Ok(stream) => stream,
+        // a socket left by a crash refuses connections
+        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) => {
+            return Err("rgbgui isn't running; start it first".into());
+        }
+        Err(e) => return Err(format!("couldn't reach rgbgui: {}", at(&socket, e))),
+    };
+    // A closing instance answers without reading, so the write can fail with its answer
+    // already waiting: only the read decides.
+    let _ = stream.write_all(line.as_bytes());
+    let _ = stream.shutdown(Shutdown::Write);
+    let answer = (|| {
+        stream.set_read_timeout(Some(ACK_TIMEOUT))?;
+        let mut answer = [0u8; 1];
+        stream.read_exact(&mut answer)?;
+        io::Result::Ok(answer[0])
+    })();
+    match answer {
+        Ok(QUEUED) => Ok(()),
+        // an instance from before #143 took it for a show request
+        Ok(SHOWN) => Err("the running rgbgui is too old for this; restart it".into()),
+        Ok(CLOSING) => Err("rgbgui is closing".into()),
+        Ok(REFUSED) => Err(format!("rgbgui refused {:?}", line.trim_end())),
+        Ok(other) => Err(format!("rgbgui answered {other:#04x}")),
+        Err(e) => Err(format!("rgbgui didn't answer: {e}")),
+    }
+}
+
+/// Hands each accepted connection to `handle`. A failed accept (say EMFILE, out of file
+/// descriptors) calls `pause` first, so a lasting failure can't spin a core.
+fn serve<S>(
+    incoming: impl Iterator<Item = io::Result<S>>,
+    mut handle: impl FnMut(S),
+    mut pause: impl FnMut(),
+) {
+    for stream in incoming {
+        match stream {
+            Ok(stream) => handle(stream),
+            Err(_) => pause(),
+        }
+    }
+}
+
+fn at(path: &Path, e: io::Error) -> io::Error {
+    io::Error::new(e.kind(), format!("{}: {e}", path.display()))
+}
+
+impl Guard {
+    /// Calls `handle` for each request: a later launch, or a request line (see the module
+    /// docs). Each connection is read on a thread of its own, so a slow client can't hold up
+    /// the next launch. Once [`Guard::closing`] was called, clients get the closing answer
+    /// instead and `handle` isn't called; a refused line is answered without it.
+    pub fn on_request(&self, handle: impl Fn(Request) + Send + Sync + 'static) -> io::Result<()> {
+        let listener = self.listener.try_clone()?;
+        let closing = self.closing.clone();
+        let handle = Arc::new(handle);
+        std::thread::spawn(move || {
+            serve(
+                listener.incoming(),
+                |mut stream| {
+                    if closing.load(Ordering::Acquire) {
+                        let _ = stream.write_all(&[CLOSING]);
+                        return;
+                    }
+                    let handle = handle.clone();
+                    let spawned = std::thread::Builder::new()
+                        .name("instance request".into())
+                        .spawn(move || match read_request(&stream) {
+                            Some(Asked::Show) => handle(Request::Show(Ack(stream))),
+                            Some(Asked::Scene(scene)) => handle(Request::Scene(scene, Ack(stream))),
+                            None => {
+                                let _ = (&stream).write_all(&[REFUSED]);
+                            }
+                        });
+                    if let Err(e) = spawned {
+                        // unanswered: a launch waits for the lock, `send` reports no answer
+                        eprintln!("rgbgui: couldn't read a request: {e}");
+                    }
+                },
+                || std::thread::sleep(Duration::from_millis(100)),
+            )
+        });
+        Ok(())
+    }
+
+    /// The window is gone and the app is shutting down: later launches wait for the lock.
+    pub fn closing(&self) {
+        self.closing.store(true, Ordering::Release);
+    }
+
+    /// A handle to [`Guard::closing`] for code inside the event loop (the quit paths), and
+    /// to check it before acking a show that was already on its way.
+    pub fn closer(&self) -> Closer {
+        Closer(self.closing.clone())
+    }
+}
+
+/// See [`Guard::closer`].
+#[derive(Clone)]
+pub struct Closer(Arc<AtomicBool>);
+
+impl Closer {
+    pub fn close(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+    pub fn is_closing(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::mpsc;
+
+    #[test]
+    fn an_ack_answers_shown_closing_or_queued() {
+        for (send, want) in [
+            (Ack::shown as fn(Ack), SHOWN),
+            (Ack::closing, CLOSING),
+            (Ack::queued, QUEUED),
+        ] {
+            let (ours, theirs) = UnixStream::pair().unwrap();
+            send(Ack(ours));
+            let mut byte = [0];
+            (&theirs).read_exact(&mut byte).unwrap();
+            assert_eq!(byte[0], want);
+        }
+    }
+
+    #[test]
+    fn a_closer_marks_the_guard_closing() {
+        let Ok(Start::First(guard)) = start(&temp_dir(), "closer") else {
+            panic!("no first instance")
+        };
+        let closer = guard.closer();
+        assert!(!closer.is_closing());
+        closer.close();
+        assert!(closer.is_closing() && guard.closing.load(Ordering::Acquire));
+    }
+
+    fn temp_dir() -> PathBuf {
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("rgbgui-instance-test-{}-{n}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// A handler for show requests only.
+    fn show(f: impl Fn(Ack) + Send + Sync + 'static) -> impl Fn(Request) + Send + Sync + 'static {
+        move |request| match request {
+            Request::Show(ack) => f(ack),
+            Request::Scene(..) => panic!("a scene request where a show was expected"),
+        }
+    }
+
+    fn first(dir: &Path) -> Guard {
+        match start(dir, "t").unwrap() {
+            Start::First(guard) => guard,
+            Start::Shown => panic!("expected to be the first instance"),
+        }
+    }
+
+    #[test]
+    fn a_second_launch_is_shown_only_once_the_window_came_forward() {
+        let dir = temp_dir();
+        let guard = first(&dir);
+        let (tx, rx) = mpsc::channel();
+        guard
+            .on_request(show(move |ack| tx.send(ack).unwrap()))
+            .unwrap();
+        let launch = {
+            let dir = dir.clone();
+            std::thread::spawn(move || start(&dir, "t").map(|s| matches!(s, Start::Shown)))
+        };
+        // the request is pending until the window has come forward
+        let ack = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(
+            !launch.is_finished(),
+            "answered before the window came forward"
+        );
+        ack.shown();
+        assert!(launch.join().unwrap().unwrap());
+        drop(guard);
+        assert!(matches!(start(&dir, "t").unwrap(), Start::First(_)));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_show_that_never_runs_is_not_reported_as_shown() {
+        let dir = temp_dir();
+        let guard = first(&dir);
+        // like an event loop that has stopped: the request is dropped unanswered
+        guard.on_request(drop).unwrap();
+        let wait = Duration::from_millis(300);
+        let e = start_within(&dir, "t", wait)
+            .err()
+            .expect("must not report Shown");
+        assert!(e.to_string().contains("already running"), "{e}");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_closing_instance_is_waited_for_and_then_taken_over() {
+        let dir = temp_dir();
+        let guard = first(&dir);
+        let shows = Arc::new(AtomicUsize::new(0));
+        let counted = shows.clone();
+        guard
+            .on_request(move |_| {
+                counted.fetch_add(1, Ordering::SeqCst);
+            })
+            .unwrap();
+        guard.closing();
+        // still inside finish(): answers "closing", then exits
+        let closing = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            drop(guard);
+        });
+        let started = start_within(&dir, "t", Duration::from_secs(5)).unwrap();
+        assert!(matches!(started, Start::First(_)), "took over");
+        assert_eq!(shows.load(Ordering::SeqCst), 0, "no show while closing");
+        closing.join().unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_frozen_instance_is_an_error_not_a_second_instance() {
+        let dir = temp_dir();
+        // the lock is held by an instance whose socket is bound but never served
+        let lock = File::create(dir.join("t.lock")).unwrap();
+        lock.lock().unwrap();
+        let _deaf = UnixListener::bind(dir.join("t.sock")).unwrap();
+        let wait = Duration::from_millis(300);
+        let e = start_within(&dir, "t", wait).err().expect("must not start");
+        assert!(e.to_string().contains("already running"), "{e}");
+        // and with no socket at all
+        fs::remove_file(dir.join("t.sock")).unwrap();
+        assert!(start_within(&dir, "t", wait).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_stale_socket_from_a_crashed_run_does_not_block_startup() {
+        let dir = temp_dir();
+        // a bound-then-dropped listener leaves its socket file behind, like a crash
+        drop(UnixListener::bind(dir.join("t.sock")).unwrap());
+        assert!(dir.join("t.sock").exists());
+        let guard = first(&dir);
+        guard.on_request(show(Ack::shown)).unwrap();
+        assert!(matches!(start(&dir, "t").unwrap(), Start::Shown));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_read_only_lock_file_still_locks() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir();
+        let path = dir.join("t.lock");
+        File::create(&path).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o400)).unwrap();
+        let guard = first(&dir);
+        guard.on_request(show(Ack::shown)).unwrap();
+        assert!(matches!(start(&dir, "t").unwrap(), Start::Shown));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_failed_accept_pauses_before_the_next() {
+        let incoming = [
+            Err(io::Error::from_raw_os_error(libc::EMFILE)),
+            Err(io::Error::from_raw_os_error(libc::EMFILE)),
+            Ok(7),
+        ];
+        let log = std::cell::RefCell::new(Vec::<String>::new());
+        serve(
+            incoming.into_iter(),
+            |s| log.borrow_mut().push(format!("handle {s}")),
+            || log.borrow_mut().push("pause".into()),
+        );
+        assert_eq!(log.into_inner(), ["pause", "pause", "handle 7"]);
+    }
+
+    #[test]
+    fn an_unopenable_lock_file_reports_both_attempts_and_the_path() {
+        let dir = temp_dir();
+        let e = match start(&dir.join("missing"), "t") {
+            Err(e) => e,
+            Ok(_) => panic!("must fail"),
+        };
+        let text = e.to_string();
+        assert!(text.contains("missing/t.lock"), "{text}");
+        assert!(text.contains("read-only:"), "{text}");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_fallback_runtime_dir_must_be_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = temp_dir();
+        let uid = unsafe { libc::getuid() };
+        let xdg = Some(OsString::from("/run/user/x"));
+        assert_eq!(
+            runtime_dir_from(xdg, &base, uid).unwrap(),
+            PathBuf::from("/run/user/x")
+        );
+        // relative XDG_RUNTIME_DIR is ignored; the fallback is created 0700
+        let dir = runtime_dir_from(Some("rel".into()), &base, uid).unwrap();
+        assert_eq!(dir, base.join(format!("rgbgui-{uid}")));
+        assert_eq!(fs::metadata(&dir).unwrap().mode() & 0o777, 0o700);
+        // planted with group/other access: refused
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(runtime_dir_from(None, &base, uid).is_err());
+        fs::remove_dir(&dir).unwrap();
+        // a link to a private directory: refused too
+        let real = base.join("real");
+        fs::DirBuilder::new().mode(0o700).create(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &dir).unwrap();
+        assert!(runtime_dir_from(None, &base, uid).is_err());
+        // another user's uid: refused
+        fs::remove_file(&dir).unwrap();
+        runtime_dir_from(None, &base, uid).unwrap();
+        assert!(runtime_dir_from(None, &base, uid + 1).is_err());
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    /// Serves `dir` with a handler that queues scenes and reports them on the channel.
+    fn scenes(dir: &Path) -> (Guard, mpsc::Receiver<Scene>) {
+        let guard = first(dir);
+        let (tx, rx) = mpsc::channel();
+        guard
+            .on_request(move |request| match request {
+                Request::Scene(scene, ack) => {
+                    tx.send(scene).unwrap();
+                    ack.queued();
+                }
+                Request::Show(ack) => ack.shown(),
+            })
+            .unwrap();
+        (guard, rx)
+    }
+
+    /// Writes raw bytes, half-closes, and returns the one-byte answer.
+    fn raw(dir: &Path, bytes: &[u8]) -> u8 {
+        let mut stream = UnixStream::connect(dir.join("t.sock")).unwrap();
+        // a refusal may close the socket before an oversized request is fully written
+        let _ = stream.write_all(bytes);
+        let _ = stream.shutdown(Shutdown::Write);
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut answer = [0u8; 1];
+        stream.read_exact(&mut answer).unwrap();
+        answer[0]
+    }
+
+    #[test]
+    fn a_scene_request_is_answered_only_once_queued() {
+        let dir = temp_dir();
+        let guard = first(&dir);
+        let (tx, rx) = mpsc::channel();
+        guard
+            .on_request(move |request| match request {
+                Request::Scene(scene, ack) => tx.send((scene, ack)).unwrap(),
+                Request::Show(_) => panic!("a show where a scene was expected"),
+            })
+            .unwrap();
+        let client = {
+            let dir = dir.clone();
+            std::thread::spawn(move || send(&dir, "t", "scene static:ff8000\n"))
+        };
+        let (scene, ack) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(scene, Scene::Static([255, 128, 0]));
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!client.is_finished(), "answered before it was queued");
+        ack.queued();
+        assert_eq!(client.join().unwrap(), Ok(()));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn malformed_and_oversized_requests_are_refused_and_never_handled() {
+        let dir = temp_dir();
+        let (_guard, rx) = scenes(&dir);
+        let long = [b"scene off".as_slice(), &[b' '; 64 * 1024]].concat();
+        // well past the cap; `the_cap_is_exactly_max_line_bytes` pins the boundary
+        let padded = format!("scene static:ff0000{}\n", " ".repeat(MAX_LINE));
+        for bad in [
+            b"scene\n".as_slice(),
+            b"scene \n",
+            b"scene Off\n",
+            b"scene static:ff00\n",
+            b"scene static:ff0000 \n",
+            b"scene  off\n",
+            b"Scene off\n",
+            b"apply\n",
+            b"show\n",
+            b"\n",
+            b"scene off", // no newline
+            b"scene off\nscene off\n",
+            b"scene off\n\n",
+            b"scene \xff\xfe\n",
+            b"scene off\0\n",
+            &long,
+            padded.as_bytes(),
+        ] {
+            assert_eq!(
+                raw(&dir, bad),
+                REFUSED,
+                "{:?}",
+                String::from_utf8_lossy(bad)
+            );
+        }
+        assert!(
+            rx.try_recv().is_err(),
+            "a refused request reached the handler"
+        );
+        // still serving
+        assert_eq!(raw(&dir, b"scene off\n"), QUEUED);
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), Scene::Off);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_request_cut_off_mid_line_is_refused_after_the_wait() {
+        let dir = temp_dir();
+        let (_guard, rx) = scenes(&dir);
+        let mut stream = UnixStream::connect(dir.join("t.sock")).unwrap();
+        stream.write_all(b"scene of").unwrap();
+        // no newline and no half-close: the server gives up after READ_WAIT
+        stream.set_read_timeout(Some(READ_WAIT * 4)).unwrap();
+        let mut answer = [0u8; 1];
+        stream.read_exact(&mut answer).unwrap();
+        assert_eq!(answer[0], REFUSED);
+        assert!(rx.try_recv().is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_cap_is_exactly_max_line_bytes() {
+        let sent = |n: usize| {
+            let (ours, mut theirs) = UnixStream::pair().unwrap();
+            let line = [vec![b'x'; n - 1], vec![b'\n']].concat();
+            theirs.write_all(&line).unwrap();
+            theirs.shutdown(Shutdown::Write).unwrap();
+            read_bytes(&ours)
+        };
+        // a line of exactly MAX_LINE bytes is read whole, so only its content can refuse it
+        assert_eq!(sent(MAX_LINE).map(|b| b.len()), Some(MAX_LINE));
+        assert_eq!(sent(MAX_LINE + 1), None, "one byte past the cap");
+        // over the socket both are refused: the first by `asked`, the second by its length
+        let dir = temp_dir();
+        let (_guard, rx) = scenes(&dir);
+        for n in [MAX_LINE, MAX_LINE + 1] {
+            let line = format!("scene {}\n", "x".repeat(n - "scene \n".len()));
+            assert_eq!(line.len(), n);
+            assert_eq!(raw(&dir, line.as_bytes()), REFUSED, "{n} bytes");
+        }
+        assert!(rx.try_recv().is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_line_must_be_followed_by_the_half_close() {
+        let dir = temp_dir();
+        let (_guard, rx) = scenes(&dir);
+        let answer = |stream: &mut UnixStream| {
+            stream.set_read_timeout(Some(READ_WAIT * 4)).unwrap();
+            let mut answer = [0u8; 1];
+            stream.read_exact(&mut answer).unwrap();
+            answer[0]
+        };
+        // a whole line, but the client never half-closes: refused after the wait
+        let mut open = UnixStream::connect(dir.join("t.sock")).unwrap();
+        open.write_all(b"scene off\n").unwrap();
+        assert_eq!(answer(&mut open), REFUSED);
+        // a second segment after a pause, then the half-close: refused, not half-read
+        let mut later = UnixStream::connect(dir.join("t.sock")).unwrap();
+        later.write_all(b"scene off\n").unwrap();
+        std::thread::sleep(READ_WAIT / 5);
+        later.write_all(b"scene rainbow\n").unwrap();
+        later.shutdown(Shutdown::Write).unwrap();
+        assert_eq!(answer(&mut later), REFUSED);
+        assert!(
+            rx.try_recv().is_err(),
+            "a refused request reached the handler"
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn launches_old_and_new_are_shown_and_a_slow_client_holds_up_neither() {
+        let dir = temp_dir();
+        let (_guard, _rx) = scenes(&dir);
+        // a slow client that sends half a line and stalls
+        let mut slow = UnixStream::connect(dir.join("t.sock")).unwrap();
+        slow.write_all(b"sce").unwrap();
+        // a launch from before #143: connects, never writes or half-closes
+        let started = Instant::now();
+        let mut old = UnixStream::connect(dir.join("t.sock")).unwrap();
+        old.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut answer = [0u8; 1];
+        old.read_exact(&mut answer).unwrap();
+        assert_eq!(answer[0], SHOWN);
+        assert!(started.elapsed() < READ_WAIT * 2, "{:?}", started.elapsed());
+        // a new launch half-closes: shown at once, not after READ_WAIT
+        let started = Instant::now();
+        assert_eq!(ask(&dir.join("t.sock")).unwrap(), SHOWN);
+        assert!(started.elapsed() < READ_WAIT, "{:?}", started.elapsed());
+        drop(slow);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn send_reports_each_kind_of_failure() {
+        let dir = temp_dir();
+        let line = "scene off\n";
+        // nothing running: no socket, or one left by a crash
+        assert!(send(&dir, "t", line).unwrap_err().contains("isn't running"));
+        drop(UnixListener::bind(dir.join("t.sock")).unwrap());
+        assert!(send(&dir, "t", line).unwrap_err().contains("isn't running"));
+        fs::remove_file(dir.join("t.sock")).unwrap();
+        // an instance from before #143 answers any connection by showing its window
+        let guard = first(&dir);
+        guard
+            .on_request(|request| match request {
+                Request::Show(ack) | Request::Scene(_, ack) => ack.shown(),
+            })
+            .unwrap();
+        assert!(send(&dir, "t", line).unwrap_err().contains("too old"));
+        // refused, closing, and no answer
+        drop(guard);
+        let (guard, _rx) = scenes(&dir);
+        assert!(
+            send(&dir, "t", "scene Off\n")
+                .unwrap_err()
+                .contains("refused")
+        );
+        guard.closing();
+        assert!(send(&dir, "t", line).unwrap_err().contains("closing"));
+        drop(guard);
+        let guard = first(&dir);
+        guard.on_request(drop).unwrap();
+        assert!(send(&dir, "t", line).unwrap_err().contains("didn't answer"));
+        drop(guard);
+        // a socket this user may not open
+        use std::os::unix::fs::PermissionsExt;
+        let socket = dir.join("t.sock");
+        let _ = fs::remove_file(&socket);
+        let listener = UnixListener::bind(&socket).unwrap();
+        fs::set_permissions(&socket, fs::Permissions::from_mode(0o000)).unwrap();
+        // root ignores the mode; nothing to check there
+        if unsafe { libc::geteuid() } != 0 {
+            let e = send(&dir, "t", line).unwrap_err();
+            assert!(e.contains("couldn't reach") && e.contains("t.sock"), "{e}");
+        }
+        fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).unwrap();
+        // an answer that means nothing to this client
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.write_all(b"x").unwrap();
+        });
+        let e = send(&dir, "t", line).unwrap_err();
+        assert!(e.contains("answered 0x78"), "{e}");
+        server.join().unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn requests_are_dispatched_by_word() {
+        assert_eq!(asked("scene off"), Some(Asked::Scene(Scene::Off)));
+        assert_eq!(asked("scene rainbow"), Some(Asked::Scene(Scene::Rainbow)));
+        for bad in [
+            "",
+            "scene",
+            "scene ",
+            "off",
+            "scene off extra",
+            "apply x",
+            "SCENE off",
+        ] {
+            assert_eq!(asked(bad), None, "{bad:?}");
+        }
+    }
+}

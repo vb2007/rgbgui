@@ -4,8 +4,9 @@ import { Backend, Device, DeviceState } from "model.slint";
 import { ControlRow } from "controls.slint";
 import { AboutPanel } from "about.slint";
 import { Button } from "std-widgets.slint";
+import { Tray } from "tray.slint";
 
-export { Backend }
+export { Backend, Tray }
 component DeviceItem inherits Rectangle {
     in property <Device> device;
     in property <bool> selected;
@@ -30,6 +31,16 @@ component DeviceItem inherits Rectangle {
         clicked => {
             root.clicked();
         }
+    }
+
+    // The tint alone is under 3:1 against the sidebar; the accent bar marks the selection.
+    if selected: Rectangle {
+        x: 3px;
+        y: 10px;
+        width: 4px;
+        height: parent.height - 20px;
+        border-radius: 2px;
+        background: Theme.focus;
     }
 
     HorizontalLayout {
@@ -58,7 +69,7 @@ component DeviceItem inherits Rectangle {
             Text {
                 text: device.detail;
                 color: Theme.muted;
-                font-size: 11px;
+                font-size: 0.92rem;
                 overflow: elide;
             }
         }
@@ -107,7 +118,7 @@ component DevicePage inherits VerticalLayout {
 
         Text {
             text: device.name;
-            font-size: 22px;
+            font-size: 1.85rem;
             font-weight: 700;
             color: Theme.text;
         }
@@ -131,7 +142,7 @@ component DevicePage inherits VerticalLayout {
                 spacing: 6px;
                 if c.group != "" && (i == 0 || device.controls[i - 1].group != c.group): Text {
                     text: c.group;
-                    font-size: 15px;
+                    font-size: 1.25rem;
                     font-weight: 700;
                     color: Theme.text;
                 }
@@ -171,7 +182,7 @@ export component AppWindow inherits Window {
 
                 Text {
                     text: "Devices";
-                    font-size: 13px;
+                    font-size: 1.1rem;
                     font-weight: 700;
                     color: Theme.muted;
                 }
@@ -249,6 +260,56 @@ export component AppWindow inherits Window {
             close => {
                 about.close();
             }
+        }
+    }
+
+    // Shown while closing waits for queued device writes (see glue::on_close).
+    if Backend.finishing: Rectangle {
+        background: Theme.page.with-alpha(0.85);
+
+        TouchArea { } // swallows clicks on the page behind
+
+        Rectangle {
+            width: 360px;
+            height: finishing-body.preferred-height;
+            background: Theme.page;
+            border-radius: Theme.radius;
+            border-width: 1px;
+            border-color: Theme.border;
+
+            finishing-body := VerticalLayout {
+                padding: 20px;
+                spacing: Theme.gap;
+
+                Text {
+                    text: "Finishing device writes…";
+                    font-size: 1.25rem;
+                    font-weight: 700;
+                    color: Theme.text;
+                }
+
+                Text {
+                    text: "RGB GUI closes when the changes you made have reached the devices.";
+                    wrap: word-wrap;
+                    color: Theme.text;
+                }
+
+                HorizontalLayout {
+                    alignment: end;
+
+                    close-anyway := Button {
+                        text: "Close anyway";
+                        accessible-label: "Close anyway, dropping the device writes still queued";
+                        clicked => {
+                            Backend.close-now();
+                        }
+                    }
+                }
+            }
+        }
+
+        init => {
+            close-anyway.focus();
         }
     }
 }

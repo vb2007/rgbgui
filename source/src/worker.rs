@@ -2,7 +2,8 @@
 //! Slint event loop.
 
 use crate::devices;
-use crate::model::{Control, Device, DeviceKind, Value};
+use crate::model::{Control, Device, DeviceKind, Fit, Scene, ScenePlan, Value};
+use crate::scene::{self, SceneResult};
 use std::io;
 use std::mem::discriminant;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -20,6 +21,8 @@ pub enum Command {
         control: String,
         value: Value,
     },
+    /// Shows a lighting scene on every device (#76).
+    Scene(Scene),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -48,8 +51,11 @@ pub struct DeviceState {
 pub enum Update {
     /// After detection and after each `Refresh`.
     Devices(Vec<DeviceState>),
-    /// After each `Set`, whether it worked or not.
+    /// After each `Set`, whether it worked or not, and after a scene for each device it wrote.
     Device(DeviceState),
+    /// After a `Scene`, once every device's own update is out: what each device could show,
+    /// in the order they were written. `seq` numbers the scene like `DeviceState::seq`.
+    Scene { seq: u64, results: Vec<SceneResult> },
 }
 
 /// The worker thread. It ends once every Sender is dropped and the queued commands are done,
@@ -67,14 +73,36 @@ pub fn spawn(apply: impl Fn(Update) + Send + Clone + 'static) -> (Sender<Command
     let stop = Arc::new(AtomicBool::new(false));
     let flag = stop.clone();
     let handle = thread::spawn(move || {
-        let send = |update| {
+        let send = |update: Update| {
             let apply = apply.clone();
             // Fails only once the window has closed, while queued writes drain: nothing to show.
             let _ = slint::invoke_from_event_loop(move || apply(update));
         };
+        // Low-battery checks; `show` sends each notification from a thread of its own.
+        let send = with_battery_watch(send, crate::notify::show, std::time::Instant::now);
         run_until(devices::detect(), rx, send, &flag)
     });
     (tx, Worker { handle, stop })
+}
+
+/// Wraps `send` so every device-list update is checked for low batteries first; `show` gets
+/// each notification that is due at `clock()`.
+pub fn with_battery_watch(
+    send: impl Fn(Update),
+    show: impl Fn(&crate::notify::Notification),
+    clock: impl Fn() -> std::time::Instant,
+) -> impl Fn(Update) {
+    let watch = std::cell::RefCell::new(crate::notify::BatteryWatch::default());
+    move |update| {
+        if let Update::Devices(list) = &update {
+            watch
+                .borrow_mut()
+                .check(list, clock())
+                .iter()
+                .for_each(&show);
+        }
+        send(update)
+    }
 }
 
 /// The worker loop, separate from Slint so tests can drive it.
@@ -96,6 +124,7 @@ pub fn run_until(
             id: device.id(),
             name: device.name(),
             kind: device.kind(),
+            lighting: device.has_lighting(),
             device,
             cache: Vec::new(),
             panicked: None,
@@ -143,9 +172,89 @@ pub fn run_until(
                         ..slot.state(written)
                     }));
                 }
+                Command::Scene(scene) => {
+                    let results = show_scene(&mut slots, &scene, seq, &send);
+                    send(Update::Scene { seq, results });
+                }
             }
         }
     }
+}
+
+/// Plans `scene` on every device, applies the plans slow devices last, and sends each written
+/// device's new state, numbered `seq` like the scene. One device failing, or its driver
+/// panicking while planning or writing, doesn't stop the others: it reports the error and,
+/// like a failed write, sends its error state.
+fn show_scene(
+    slots: &mut [Slot],
+    scene: &Scene,
+    seq: u64,
+    send: &impl Fn(Update),
+) -> Vec<SceneResult> {
+    // a driver that already panicked (in an earlier call) isn't called again
+    let stopped: Vec<bool> = slots.iter().map(|s| s.panicked.is_some()).collect();
+    // devices without lights aren't part of a scene at all, nor asked for a plan
+    let lit: Vec<bool> = slots.iter().map(|s| s.lighting).collect();
+    let plans: Vec<io::Result<ScenePlan>> = slots
+        .iter_mut()
+        .map(|s| match s.lighting {
+            true => s.call(|d| Ok(d.scene(scene))),
+            false => Ok(ScenePlan::unsupported("no lights")),
+        })
+        .collect();
+    let slow: Vec<bool> = plans
+        .iter()
+        .map(|p| p.as_ref().is_ok_and(|p| p.slow))
+        .collect();
+    let mut results = Vec::new();
+    for i in scene::order(&slow).into_iter().filter(|&i| lit[i]) {
+        let slot = &mut slots[i];
+        // (fit, what reached the device and the report's error), None when nothing was sent
+        let (fit, outcome) = match &plans[i] {
+            Err(e) => {
+                let why = if stopped[i] {
+                    "the driver stopped after an earlier failure"
+                } else {
+                    "the driver failed while planning"
+                };
+                let fit = Fit::Unsupported(why.into());
+                (
+                    fit,
+                    Some((Err(io::Error::other(e.to_string())), Some(e.to_string()))),
+                )
+            }
+            Ok(plan) if plan.changes.is_empty() => (plan.fit.clone(), None),
+            Ok(plan) => {
+                let outcome = match slot.call(|d| Ok(scene::run(d, plan))) {
+                    Ok(Ok(())) => (Ok(()), None),
+                    // the state gets the device's own error, so it reads right (Disconnected)
+                    Ok(Err((control, e))) => {
+                        let error = format!("{control} failed: {e}");
+                        (Err(e), Some(error))
+                    }
+                    Err(e) => {
+                        let error = e.to_string();
+                        (Err(e), Some(error))
+                    }
+                };
+                (plan.fit.clone(), Some(outcome))
+            }
+        };
+        let mut error = None;
+        if let Some((written, e)) = outcome {
+            error = e;
+            send(Update::Device(DeviceState {
+                seq,
+                ..slot.state(written)
+            }));
+        }
+        results.push(SceneResult {
+            device: slot.id.clone(),
+            fit,
+            error,
+        });
+    }
+    results
 }
 
 /// One device and what the worker knows about it.
@@ -155,6 +264,8 @@ struct Slot {
     id: String,
     name: String,
     kind: DeviceKind,
+    /// `Device::has_lighting`: a scene leaves the device out when false.
+    lighting: bool,
     /// The last controls read from the device: kept when a read fails.
     cache: Vec<Control>,
     /// Set once the driver panicked. Its state may be torn mid-call, so it is never called
@@ -222,6 +333,8 @@ fn coalesce_by<T>(queued: Vec<T>, command: impl Fn(&T) -> &Command) -> Vec<T> {
             ..
         } => None,
         Command::Refresh => Some(Default::default()),
+        // a scene writes many targets; it never merges with a neighbour
+        Command::Scene(_) => None,
         Command::Set {
             device,
             control,
@@ -232,7 +345,9 @@ fn coalesce_by<T>(queued: Vec<T>, command: impl Fn(&T) -> &Command) -> Vec<T> {
                 | Value::Binding(i, _)
                 | Value::KeyValue(i, _)
                 | Value::Action(i, _)
-                | Value::Macro(i, _) => Some(*i),
+                | Value::Macro(i, _)
+                | Value::Picture(i, _)
+                | Value::KeyGrid(i, _) => Some(*i),
                 _ => None,
             };
             Some((
@@ -275,7 +390,84 @@ pub(crate) fn guarded<T>(call: impl FnOnce() -> io::Result<T>) -> io::Result<T> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::Kind;
+    use crate::model::{Fit, Kind};
+
+    /// A headset whose battery readout follows a script, one entry per read.
+    struct Draining(std::collections::VecDeque<&'static str>);
+
+    impl Device for Draining {
+        fn id(&self) -> String {
+            "test:headset".into()
+        }
+        fn name(&self) -> String {
+            "Test Headset".into()
+        }
+        fn kind(&self) -> DeviceKind {
+            DeviceKind::Headset
+        }
+        fn controls(&mut self) -> io::Result<Vec<Control>> {
+            let text = self.0.pop_front().unwrap_or("50%");
+            Ok(vec![Control::new(
+                "battery",
+                "Battery",
+                Kind::Readout(text.into()),
+            )])
+        }
+        fn set(&mut self, _: &str, _: &Value) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn poll_noise_gives_one_notification_through_the_worker() {
+        // 30 s refreshes of a voltage estimate wobbling around 15 %, then a charge, then low
+        // again: two episodes, so exactly two notifications.
+        let script = [
+            "16%",
+            "14%",
+            "15%",
+            "14%",
+            "13%",
+            "14%",
+            "16%",
+            "12%",
+            "13%", // first episode
+            "13% (estimate), charging",
+            "14%",
+            "14%",
+            "13%", // charged, then low again
+        ];
+        let reads = script.len();
+        let device = Draining(script.into_iter().collect());
+        let (tx, rx) = mpsc::channel();
+        for _ in 1..reads {
+            tx.send(Command::Refresh).unwrap();
+            // keeps the refreshes from being coalesced into one
+            tx.send(Command::Set {
+                device: "none".into(),
+                control: "x".into(),
+                value: Value::Trigger,
+            })
+            .unwrap();
+        }
+        drop(tx);
+        let start = std::time::Instant::now();
+        let tick = std::cell::Cell::new(0u64);
+        let clock = || {
+            let t = tick.get();
+            tick.set(t + 1);
+            start + std::time::Duration::from_secs(30 * t)
+        };
+        let shown = std::cell::RefCell::new(Vec::new());
+        let show = |n: &crate::notify::Notification| shown.borrow_mut().push(n.summary.clone());
+        run(
+            vec![Box::new(device)],
+            rx,
+            with_battery_watch(|_| {}, show, clock),
+        );
+        assert_eq!(tick.get(), reads as u64, "one check per refresh");
+        assert_eq!(*shown.borrow(), ["Test Headset: battery low"; 2]);
+    }
 
     fn set(control: &str, value: Value) -> Command {
         Command::Set {
@@ -318,6 +510,254 @@ mod tests {
     }
 
     #[test]
+    fn coalesce_keeps_every_scene_in_place() {
+        let scene = || Command::Scene(Scene::Rainbow);
+        for queued in [
+            vec![
+                set("dpi", Value::Number(800.0)),
+                scene(),
+                set("dpi", Value::Number(900.0)),
+            ],
+            vec![scene(), Command::Refresh],
+            vec![Command::Refresh, scene()],
+            vec![scene(), scene()],
+        ] {
+            let mut rest = queued.clone().into_iter();
+            let first = rest.next().unwrap();
+            assert_eq!(coalesce(first, rest), queued);
+        }
+    }
+
+    /// A device for scene tests: plans `plan` (or panics while planning) and fails every write
+    /// with `fail`, if set.
+    struct Scripted {
+        id: &'static str,
+        plan: ScenePlan,
+        panic_planning: bool,
+        fail: Option<fn() -> io::Error>,
+    }
+
+    impl Scripted {
+        fn boxed(id: &'static str, plan: ScenePlan) -> Box<dyn Device> {
+            Box::new(Self {
+                id,
+                plan,
+                panic_planning: false,
+                fail: None,
+            })
+        }
+    }
+
+    impl Device for Scripted {
+        fn id(&self) -> String {
+            self.id.into()
+        }
+        fn name(&self) -> String {
+            self.id.into()
+        }
+        fn kind(&self) -> DeviceKind {
+            DeviceKind::Other
+        }
+        fn controls(&mut self) -> io::Result<Vec<Control>> {
+            Ok(vec![Control::new("c", "Colour", Kind::Color(None))])
+        }
+        fn set(&mut self, _: &str, _: &Value) -> io::Result<()> {
+            self.fail.map_or(Ok(()), |f| Err(f()))
+        }
+        fn scene(&self, _: &Scene) -> ScenePlan {
+            assert!(!self.panic_planning, "planning bug");
+            self.plan.clone()
+        }
+    }
+
+    fn one_change() -> ScenePlan {
+        ScenePlan::exact(vec![("c".into(), Value::Color([1, 2, 3]))])
+    }
+
+    /// Runs one scene over `devices` plus the mocks and returns every update after detection.
+    fn scene_updates(mut devices: Vec<Box<dyn Device>>) -> Vec<Update> {
+        devices.extend(devices::mock::probe().unwrap());
+        let (tx, rx) = mpsc::channel();
+        let (utx, urx) = mpsc::channel();
+        tx.send(Command::Scene(Scene::Static([1, 2, 3]))).unwrap();
+        drop(tx);
+        run(devices, rx, |u| utx.send(u).unwrap());
+        urx.try_iter().skip(1).collect()
+    }
+
+    fn device_update<'a>(updates: &'a [Update], id: &str) -> (usize, &'a DeviceState) {
+        updates
+            .iter()
+            .enumerate()
+            .find_map(|(i, u)| match u {
+                Update::Device(d) if d.id == id => Some((i, d)),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("no update for {id}"))
+    }
+
+    fn report(updates: &[Update]) -> &[SceneResult] {
+        match updates.last() {
+            Some(Update::Scene { results, .. }) => results,
+            u => panic!("{u:?}"),
+        }
+    }
+
+    #[test]
+    fn a_lost_device_in_a_scene_shows_disconnected() {
+        let gone = Scripted {
+            id: "test:gone",
+            plan: one_change(),
+            panic_planning: false,
+            fail: Some(|| io::Error::from_raw_os_error(libc::ENODEV)),
+        };
+        let updates = scene_updates(vec![Box::new(gone)]);
+        let (_, d) = device_update(&updates, "test:gone");
+        assert_eq!((d.status.clone(), d.seq), (Status::Disconnected, 1));
+        let r = report(&updates)
+            .iter()
+            .find(|r| r.device == "test:gone")
+            .unwrap();
+        assert!(
+            r.error
+                .as_deref()
+                .is_some_and(|e| e.starts_with("c failed: ")),
+            "{r:?}"
+        );
+    }
+
+    #[test]
+    fn a_panic_while_planning_reports_an_error_and_the_rest_still_runs() {
+        let bad = Scripted {
+            id: "test:bad",
+            plan: one_change(),
+            panic_planning: true,
+            fail: None,
+        };
+        let updates = scene_updates(vec![Box::new(bad)]);
+        let (_, d) = device_update(&updates, "test:bad");
+        assert_eq!(d.seq, 1);
+        assert!(
+            matches!(&d.status, Status::Error(m) if m.contains("planning bug")),
+            "{:?}",
+            d.status
+        );
+        let r = report(&updates)
+            .iter()
+            .find(|r| r.device == "test:bad")
+            .unwrap();
+        assert_eq!(
+            r.fit,
+            Fit::Unsupported("the driver failed while planning".into())
+        );
+        assert!(r.error.is_some(), "{r:?}");
+        for id in ["mock:keyboard", "mock:mouse", "mock:motherboard"] {
+            assert_eq!(device_update(&updates, id).1.status, Status::Ok, "{id}");
+        }
+    }
+
+    #[test]
+    fn a_driver_that_panicked_earlier_reports_that_in_a_scene() {
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let devices: Vec<Box<dyn Device>> = vec![Box::new(Panicky {
+            set_calls: calls.clone(),
+        })];
+        let (tx, rx) = mpsc::channel();
+        let (utx, urx) = mpsc::channel();
+        tx.send(Command::Set {
+            device: "test:panicky".into(),
+            control: "c".into(),
+            value: Value::Color([1, 1, 1]),
+        })
+        .unwrap();
+        tx.send(Command::Scene(Scene::Rainbow)).unwrap();
+        drop(tx);
+        run(devices, rx, |u| utx.send(u).unwrap());
+        let updates: Vec<Update> = urx.try_iter().collect();
+        let r = &report(&updates)[0];
+        assert_eq!(
+            r.fit,
+            Fit::Unsupported("the driver stopped after an earlier failure".into())
+        );
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1); // not called again
+    }
+
+    /// A device with no lights, for the scene tests.
+    struct Dark;
+
+    impl Device for Dark {
+        fn id(&self) -> String {
+            "test:dark".into()
+        }
+        fn name(&self) -> String {
+            "Sensors".into()
+        }
+        fn kind(&self) -> DeviceKind {
+            DeviceKind::Other
+        }
+        fn controls(&mut self) -> io::Result<Vec<Control>> {
+            Ok(Vec::new())
+        }
+        fn set(&mut self, _: &str, _: &Value) -> io::Result<()> {
+            panic!("a scene must not write to a device without lights")
+        }
+        fn has_lighting(&self) -> bool {
+            false
+        }
+        // a plan that would write, so only the lighting filter keeps set() from running
+        fn scene(&self, _: &Scene) -> ScenePlan {
+            ScenePlan::exact(vec![("c".into(), Value::Color([1, 2, 3]))])
+        }
+    }
+
+    #[test]
+    fn a_device_without_lights_is_left_out_of_a_scene() {
+        let updates = scene_updates(vec![Box::new(Dark)]);
+        assert!(
+            !updates
+                .iter()
+                .any(|u| matches!(u, Update::Device(d) if d.id == "test:dark"))
+        );
+        assert!(report(&updates).iter().all(|r| r.device != "test:dark"));
+        assert_eq!(report(&updates).len(), 4); // the four mocks
+    }
+
+    #[test]
+    fn a_failing_device_listed_first_does_not_stop_the_others() {
+        let failing = Scripted {
+            id: "test:failing",
+            plan: one_change(),
+            panic_planning: false,
+            fail: Some(|| io::Error::new(io::ErrorKind::InvalidInput, "refused")),
+        };
+        let updates = scene_updates(vec![Box::new(failing)]);
+        assert!(matches!(
+            device_update(&updates, "test:failing").1.status,
+            Status::Error(_)
+        ));
+        for id in ["mock:keyboard", "mock:mouse", "mock:motherboard"] {
+            assert_eq!(device_update(&updates, id).1.status, Status::Ok, "{id}");
+        }
+        assert_eq!(report(&updates).len(), 5);
+    }
+
+    #[test]
+    fn a_slow_device_listed_first_is_written_last() {
+        let mut plan = one_change();
+        plan.slow = true;
+        let updates = scene_updates(vec![Scripted::boxed("test:slow", plan)]);
+        let (slow_at, _) = device_update(&updates, "test:slow");
+        for id in ["mock:keyboard", "mock:mouse", "mock:motherboard"] {
+            assert!(
+                device_update(&updates, id).0 < slow_at,
+                "{id} after the slow device"
+            );
+        }
+        let ids: Vec<&str> = report(&updates).iter().map(|r| &*r.device).collect();
+        assert_eq!(ids.last(), Some(&"test:slow"));
+    }
+
+    #[test]
     fn coalesce_does_not_merge_across_a_press() {
         let queued = vec![
             set("color", Value::Color([1, 0, 0])),
@@ -327,6 +767,49 @@ mod tests {
         assert_eq!(
             coalesce(queued[0].clone(), queued[1..].iter().cloned()),
             queued
+        );
+    }
+
+    #[test]
+    fn a_scene_writes_each_planned_device_and_reports_all() {
+        let (tx, rx) = mpsc::channel();
+        let (utx, urx) = mpsc::channel();
+        tx.send(Command::Scene(Scene::Static([1, 2, 3]))).unwrap();
+        drop(tx);
+        run(devices::mock::probe().unwrap(), rx, |u| {
+            utx.send(u).unwrap()
+        });
+        let updates: Vec<_> = urx.try_iter().collect();
+        // Devices, then one Device per written device (keyboard, mouse, motherboard), then Scene.
+        let written: Vec<&str> = updates[1..4]
+            .iter()
+            .map(|u| match u {
+                Update::Device(d) => {
+                    assert_eq!(d.status, Status::Ok, "{}", d.id);
+                    &*d.id
+                }
+                u => panic!("{u:?}"),
+            })
+            .collect();
+        assert_eq!(written, ["mock:keyboard", "mock:mouse", "mock:motherboard"]);
+        let Update::Scene {
+            seq: 1,
+            results: report,
+        } = &updates[4]
+        else {
+            panic!("{:?}", updates[4])
+        };
+        assert_eq!(report.len(), 4);
+        assert!(report.iter().all(|r| r.error.is_none()));
+        assert!(matches!(report[3].fit, Fit::Unsupported(_))); // the RAM mock has no lighting
+        let Update::Device(keyboard) = &updates[1] else {
+            panic!()
+        };
+        assert!(
+            keyboard
+                .controls
+                .iter()
+                .any(|c| c.id == "color" && c.kind == Kind::Color(Some([1, 2, 3])))
         );
     }
 
@@ -429,6 +912,7 @@ mod tests {
         let panicky_state = |u: &Update| match u {
             Update::Device(d) => d.clone(),
             Update::Devices(all) => all.iter().find(|d| d.id == "test:panicky").unwrap().clone(),
+            Update::Scene { .. } => panic!("no scene was sent"),
         };
         let error = |d: &DeviceState| match &d.status {
             Status::Error(m) => m.clone(),
@@ -606,8 +1090,23 @@ mod tests {
             .map(|u| match u {
                 Update::Devices(all) => all[0].seq,
                 Update::Device(d) => d.seq,
+                Update::Scene { seq, .. } => seq,
             })
             .collect();
         assert_eq!(seqs, vec![0, 2, 3, 4]);
+    }
+
+    #[test]
+    fn coalesce_keeps_the_last_upload_per_picture_slot() {
+        let pic = |slot, v| set("screen", Value::Picture(slot, vec![[v; 3]; 4]));
+        let out = coalesce(pic(0, 1), [pic(1, 2), pic(1, 3)].into_iter());
+        assert_eq!(out, vec![pic(0, 1), pic(1, 3)]);
+    }
+
+    #[test]
+    fn coalesce_keeps_the_last_grid_per_key() {
+        let grid = |key, v| set("dks", Value::KeyGrid(key, vec![v; 16]));
+        let out = coalesce(grid(0, 1), [grid(1, 2), grid(1, 3), grid(0, 0)].into_iter());
+        assert_eq!(out, vec![grid(0, 1), grid(1, 3), grid(0, 0)]);
     }
 }

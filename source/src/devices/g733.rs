@@ -5,7 +5,7 @@
 //! Layouts and evidence are in issue #10's research dossier.
 
 use crate::hidpp::{self, Hidpp};
-use crate::model::{Control, Device, DeviceKind, Kind, Rgb, Value};
+use crate::model::{Control, Device, DeviceKind, Kind, Rgb, Scene, ScenePlan, Value};
 use crate::transport::hidraw;
 use std::io::{self, Read, Write};
 
@@ -623,6 +623,49 @@ impl<T: Read + Write + Send> Device for G733<T> {
     fn set(&mut self, control: &str, value: &Value) -> io::Result<()> {
         self.with(|d| d.write(control, value))
     }
+    fn scene(&self, scene: &Scene) -> ScenePlan {
+        scene_plan(scene)
+    }
+}
+
+/// A scene on both zones, bottom then top: a write to one zone can take the other off its
+/// effect (#38), so a scene never writes only one. Each zone's effect goes first, then its
+/// colour: a colour needs a known effect, which after a reconnect only the effect write gives
+/// (the zone flashes briefly in between). RAM-intent, like every write here.
+fn scene_plan(scene: &Scene) -> ScenePlan {
+    let mut changes = Vec::new();
+    let mut zone = |id: &str, effect: usize, color: Option<Rgb>| {
+        changes.push((format!("{id}.effect"), Value::Index(effect)));
+        if let Some(c) = color {
+            changes.push((format!("{id}.color"), Value::Color(c)));
+        }
+    };
+    let [(_, bottom, _), (_, top, _)] = ZONES;
+    match *scene {
+        Scene::Off => {
+            zone(bottom, 0, None);
+            zone(top, 0, None);
+            ScenePlan::exact(changes)
+        }
+        Scene::Static(c) => {
+            zone(bottom, 1, Some(c));
+            zone(top, 1, Some(c));
+            ScenePlan::exact(changes)
+        }
+        Scene::Rainbow => {
+            zone(bottom, 3, None);
+            zone(top, 3, None);
+            ScenePlan::close(changes, "all LEDs cycle through the colours together")
+        }
+        Scene::TwoColour(a, b) => {
+            zone(bottom, 2, Some(a));
+            zone(top, 2, Some(b));
+            ScenePlan::close(
+                changes,
+                "the bottom LEDs breathe in the first colour, the top LEDs in the second",
+            )
+        }
+    }
 }
 
 /// Effect choice plus the parameters the effect uses, for one zone.
@@ -742,6 +785,47 @@ fn to_io(e: hidpp::Error) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scene_plans_fit_both_zones() {
+        // Breathing shows every control a plan can touch (effect, colour, period, brightness).
+        let light = Light::default();
+        let controls: Vec<Control> = ZONES
+            .iter()
+            .flat_map(|&(_, id, label)| light_controls(id, label, Some(2), &light))
+            .collect();
+        let scenes = [
+            Scene::Off,
+            Scene::Static([1, 2, 3]),
+            Scene::Rainbow,
+            Scene::TwoColour([255, 0, 0], [0, 0, 255]),
+        ];
+        for s in &scenes {
+            crate::scene::check_plan(&controls, &scene_plan(s))
+                .unwrap_or_else(|e| panic!("{s:?}: {e}"));
+        }
+        let two = scene_plan(&Scene::TwoColour([1, 1, 1], [2, 2, 2])).changes;
+        assert_eq!(
+            two,
+            [
+                ("logo.effect".into(), Value::Index(2)),
+                ("logo.color".into(), Value::Color([1, 1, 1])),
+                ("primary.effect".into(), Value::Index(2)),
+                ("primary.color".into(), Value::Color([2, 2, 2])),
+            ]
+        );
+        let one = scene_plan(&Scene::Static([3, 3, 3])).changes;
+        assert_eq!(one[0], ("logo.effect".into(), Value::Index(1)));
+        assert_eq!(one[1], ("logo.color".into(), Value::Color([3, 3, 3])));
+        for s in &scenes {
+            let plan = scene_plan(s);
+            let ids: Vec<&str> = plan.changes.iter().map(|c| &*c.0).collect();
+            assert!(ids.iter().any(|i| i.starts_with("logo.")), "{s:?}");
+            assert!(ids.iter().any(|i| i.starts_with("primary.")), "{s:?}");
+        }
+        assert_eq!(EFFECTS[2], "Breathing");
+        assert_eq!(EFFECTS[3], "Colour cycle");
+    }
 
     /// Pads a reply's parameter bytes to the 16 the HID++ core returns.
     fn reply(bytes: &[u8]) -> [u8; 16] {

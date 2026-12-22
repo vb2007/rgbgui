@@ -1,12 +1,21 @@
 [package]
 name = "rgbgui"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
 license = "MIT"
+publish = false
 
 [dependencies]
 libc = "0.2"
-slint = "1.19.0"
+# unstable-winit-030 brings a running window forward on Wayland (#105); its API may change in
+# a minor release, hence the ~1.19 pin
+slint = { version = "~1.19", features = ["unstable-winit-030"] }
+# Already in the graph through Slint (same version and features): picture files for screens,
+# decoded with size limits and EXIF orientation.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+# Already in the graph through accesskit, atspi and ksni: desktop notifications over D-Bus,
+# and the tray-host check before Slint registers the tray.
+zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
 
 [dev-dependencies]
 # internal crate: must match the slint version exactly

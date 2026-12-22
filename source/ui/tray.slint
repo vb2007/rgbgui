@@ -1,0 +1,50 @@
+// The tray icon (#81): quick lighting scenes, Show window and Quit. Shown only where a
+// StatusNotifierItem host runs (KDE, waybar's tray, a GNOME extension); elsewhere Slint skips
+// it without an error.
+export component Tray inherits SystemTrayIcon {
+    icon: @image-url("../../packaging/rgbgui-48.png");
+    // The app's status and the last scene's summary, set from Rust.
+    in property <string> status: "RGB GUI";
+    tooltip: root.status;
+    title: "RGB GUI";
+    // Names of the quick scenes, in the order `scene` reports them.
+    in property <[string]> scenes;
+    // Opt-in, off on every start: closing the window then leaves the app running in the tray.
+    in-out property <bool> close-to-tray: false;
+    callback scene(int);
+    callback show-window();
+    callback quit();
+    clicked => {
+        root.show-window();
+    }
+
+    Menu {
+        for name[i] in root.scenes: MenuItem {
+            title: name;
+            activated => {
+                root.scene(i);
+            }
+        }
+        MenuSeparator { }
+
+        MenuItem {
+            title: "Show window";
+            activated => {
+                root.show-window();
+            }
+        }
+
+        MenuItem {
+            title: "Keep running when the window closes";
+            checkable: true;
+            checked <=> root.close-to-tray;
+        }
+
+        MenuItem {
+            title: "Quit";
+            activated => {
+                root.quit();
+            }
+        }
+    }
+}
