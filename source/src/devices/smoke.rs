@@ -8,11 +8,14 @@
 //! Dry run, which opens no device and prints every planned write and its frames:
 //! `cargo test devices::smoke::tests::smoke_dry_run -- --exact --ignored --nocapture`
 //!
+//! Ctrl-C at a prompt stops and restores. Under `cargo test`, cargo itself exits at once and
+//! the shell prompt comes back; the test restores the devices and prints its report after that.
+//!
 //! Live, run by the user (one test, stdin for the answers):
 //! `RGBGUI_LIVE_WRITE=devices::smoke::tests::smoke_live cargo test devices::smoke::tests::smoke_live -- --exact --ignored --nocapture`
 
 use crate::model::{Control, Device, Kind, Value};
-use std::io::{self, BufRead, Write};
+use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 type Rgb = [u8; 3];
@@ -570,24 +573,54 @@ enum Answer {
     Stop,
 }
 
+/// One y/n question. Stdin is polled every 200 ms and read raw, so a Ctrl-C (which can't
+/// interrupt a read on libtest's test thread, and which `read_line` would retry anyway) is
+/// seen within 200 ms.
 fn ask(text: &str) -> Answer {
+    let prompt = || {
+        print!("{text} [y/n, q to stop] ");
+        let _ = io::stdout().flush();
+    };
+    prompt();
+    let mut line = Vec::new();
     loop {
         if INTERRUPTED.load(Ordering::SeqCst) {
             return Answer::Stop;
         }
-        print!("{text} [y/n, q to stop] ");
-        let _ = io::stdout().flush();
-        let mut line = String::new();
-        match io::stdin().lock().read_line(&mut line) {
-            Ok(0) => return Answer::Stop,
-            Ok(_) => match line.trim().to_lowercase().as_str() {
+        let mut pfd = libc::pollfd {
+            fd: 0,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one valid pollfd on stdin.
+        if unsafe { libc::poll(&mut pfd, 1, 200) } <= 0 {
+            continue; // timeout, or EINTR from Ctrl-C: check the flag again
+        }
+        let mut buf = [0u8; 256];
+        // SAFETY: a valid buffer of its own length; poll said stdin is readable.
+        let n = unsafe { libc::read(0, buf.as_mut_ptr().cast(), buf.len()) };
+        if n < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        if n <= 0 {
+            return Answer::Stop; // end of input, or an error
+        }
+        line.extend_from_slice(&buf[..n as usize]);
+        while let Some(end) = line.iter().position(|b| *b == b'\n') {
+            let entry: Vec<u8> = line.drain(..=end).collect();
+            if INTERRUPTED.load(Ordering::SeqCst) {
+                return Answer::Stop;
+            }
+            match String::from_utf8_lossy(&entry)
+                .trim()
+                .to_lowercase()
+                .as_str()
+            {
                 "y" | "yes" => return Answer::Yes,
                 "n" | "no" => return Answer::No,
                 "q" | "quit" => return Answer::Stop,
-                _ => continue,
-            },
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => return Answer::Stop,
-            Err(_) => return Answer::Stop,
+                _ => prompt(),
+            }
         }
     }
 }
