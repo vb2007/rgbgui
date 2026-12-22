@@ -3276,7 +3276,13 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
             }
             ("hall_dks", Value::KeyGrid(i, cells)) => {
                 let slot = KEYS.get(*i).ok_or_else(invalid)?.led_index;
-                let maps = dks_maps(cells).ok_or_else(invalid)?;
+                let maps = dks_maps(cells).ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "a hold must end: put Hold to next or Keep holding after a Keep holding, \
+                         and only None or Tap at Release past start",
+                    )
+                })?;
                 let state = self.fresh_switches()?;
                 layer_guard(&state, "switch settings")?;
                 let dks = self.host.hall[usize::from(slot)].filter(|k| k.mode == DKS);
@@ -4848,6 +4854,36 @@ mod tests {
         assert_eq!(load_marks(&key).unwrap()[60], MOD_TAP);
         assert!(fn_remap_refused(&mut restarted(&key, &[])));
         let _ = std::fs::remove_file(blocker);
+    }
+
+    #[test]
+    fn a_dks_key_from_an_earlier_run_blocks_fn_and_takes_its_rows() {
+        let key = format!("dks-restart-{}", std::process::id());
+        let mut replies = vec!["8500", "9d03"];
+        for _ in 0..=3 {
+            replies.extend(page_reads(""));
+        }
+        let mut run1 = restarted(&key, &replies);
+        run1.set("hall_mode", &Value::KeyValue(60, 5.0)).unwrap();
+        assert_eq!(load_marks(&key).unwrap()[60], DKS);
+        assert!(fn_remap_refused(&mut restarted(&key, &[])));
+        // DKS action 3 (layer 2) on that key, known from the mark alone
+        let written = format!("{}00002c00", "0".repeat(96));
+        let mut replies = Vec::new();
+        replies.extend(page_reads("")); // pre-read
+        replies.extend(page_reads(&written)); // read-back
+        let mut run2 = restarted(&key, &replies);
+        assert_eq!(run2.host.hall[60], None);
+        run2.stored.layers[Layer::Dks3.index()] = Some([[0; 4]; 128]);
+        std::fs::create_dir_all(run2.backup_dir.as_ref().unwrap()).unwrap();
+        let i = keymap_keys().iter().position(|(_, s)| *s == 60).unwrap();
+        run2.set(
+            "keymap_1_dks3",
+            &Value::Action(i, Action::Keys(vec![0x0007_002C])),
+        )
+        .unwrap();
+        assert_eq!(sim_sets(&run2), [op::SET_KEY_SLOT]);
+        let _ = std::fs::remove_dir_all(run2.backup_dir.clone().unwrap());
     }
 
     #[test]
