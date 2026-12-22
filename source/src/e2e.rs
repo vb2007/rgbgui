@@ -226,6 +226,12 @@ async fn scenario() {
         }
         assert!(!asking(), "{close:?} left it open");
     }
+    sleep(Duration::from_millis(400)).await;
+    assert_eq!(
+        control(&ui, "mock:keyboard", "presses").text,
+        "3",
+        "a cancelled reset was sent"
+    );
     press(&ui, "mock:keyboard/reset");
     press(&ui, "mock:keyboard/reset/confirm");
     assert!(!asking(), "confirm left it open");
