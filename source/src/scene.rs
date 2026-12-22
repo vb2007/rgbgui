@@ -126,7 +126,7 @@ pub fn to_text(scene: &Scene) -> String {
     }
 }
 
-/// At most this many saved scenes, so the settings section and the page stay small.
+/// At most this many saved scenes, so scenes.conf and the page stay small.
 pub const MAX_SAVED: usize = 20;
 /// At most this many saved scenes in the tray menu; the rest are on the page.
 pub const TRAY_SAVED: usize = 10;
@@ -167,7 +167,7 @@ pub fn parse_arg(arg: &str) -> Result<SceneArg, String> {
     }
 }
 
-/// The saved scenes from their settings section (name → text), in name order, and one
+/// The saved scenes from scenes.conf's section (name → text), in name order, and one
 /// message for each entry dropped as invalid (a file edited by hand can hold anything).
 /// Entries past `MAX_SAVED` are dropped too.
 pub fn saved_from(section: &BTreeMap<String, String>) -> (Vec<(String, Scene)>, Vec<String>) {
@@ -212,7 +212,7 @@ pub fn store_saved(saved: &[(String, Scene)]) -> io::Result<()> {
     crate::config::save_in(crate::config::SCENES, SAVED_SECTION, &saved_to(saved))
 }
 
-/// The settings section for `saved`.
+/// scenes.conf's section for `saved`.
 pub fn saved_to(saved: &[(String, Scene)]) -> BTreeMap<String, String> {
     saved.iter().map(|(n, s)| (n.clone(), to_text(s))).collect()
 }
@@ -366,8 +366,10 @@ mod tests {
         assert_eq!((saved.len(), dropped.len()), (MAX_SAVED, 5));
     }
 
+    // One test for everything that touches this process's scenes.conf: two would race on it
+    // (tests run in parallel and a hand-written file bypasses config's save lock).
     #[test]
-    fn saved_scenes_round_trip_through_scenes_conf() {
+    fn saved_scenes_round_trip_through_scenes_conf_and_a_broken_file_is_an_error() {
         // under test, config writes to a private directory of this process
         let saved = vec![
             ("day".to_string(), Scene::Rainbow),
@@ -377,15 +379,11 @@ mod tests {
         assert_eq!(load_saved(), saved);
         let raw = crate::config::load_in(crate::config::SCENES, SAVED_SECTION);
         assert_eq!(raw["night"], "two:010203,040506");
-        store_saved(&[]).unwrap();
-        assert!(load_saved().is_empty());
-    }
 
-    #[test]
-    fn a_broken_scenes_file_is_an_error_and_leaves_settings_alone() {
+        // a hand edit with a line that isn't `name=scene`: an error, and settings.conf is
+        // untouched
         let settings = crate::config::Settings::from([("x".to_string(), "1".to_string())]);
         crate::config::save_in(crate::config::SETTINGS, "dev:1", &settings).unwrap();
-        // a hand edit with a line that isn't `name=scene`
         std::fs::write(
             crate::config::file_path(crate::config::SCENES).unwrap(),
             "[scenes]\njust words\n",
@@ -398,6 +396,7 @@ mod tests {
             settings
         );
         store_saved(&[]).unwrap();
+        assert!(load_saved().is_empty());
     }
 
     #[test]

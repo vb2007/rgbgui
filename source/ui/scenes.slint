@@ -355,8 +355,9 @@ export component ScenesPage inherits Rectangle {
                 alignment: end;
 
                 // Focus goes back where it came from: the row's Delete, or Save for a replace.
-                // shortcut: Escape closes the popup without these handlers, so focus falls back
-                // to the device list; Slint 1.19 has no close callback to hook.
+                // Escape closes the popup without these handlers, and Slint then gives focus
+                // back to the item focused before it opened: the same button when the confirm
+                // was opened from the keyboard. Opened with the mouse, that's whatever had focus.
                 cancel := Button {
                     text: "Cancel";
                     accessible-id: "scenes/cancel";

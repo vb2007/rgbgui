@@ -96,7 +96,8 @@ pub enum Request {
     /// A later launch: bring the window forward, then [`Ack::shown`].
     Show(Ack),
     /// `rgbgui --scene`: queue the scene, or the saved scene of that name, then
-    /// [`Ack::queued`]; [`Ack::unknown`] for a name nothing is saved under.
+    /// [`Ack::queued`]; [`Ack::unknown`] for a name nothing is saved under, and
+    /// [`Ack::refused`] when the saved scenes can't be read.
     Scene(SceneArg, Ack),
 }
 

@@ -370,7 +370,7 @@ fn result_row(r: &SceneResult) -> (DeviceState, String) {
 }
 
 /// Wires the Scenes page (#76): applying the scene it describes, and saving, showing and
-/// deleting named scenes. Saved scenes are loaded here, from settings.conf.
+/// deleting named scenes. Saved scenes are loaded here, from scenes.conf.
 fn scenes_page(ui: &AppWindow, link: &Arc<Mutex<Link>>, state: &Arc<Mutex<TrayState>>) {
     let backend = ui.global::<Backend>();
     state.lock().unwrap().saved = rgbgui::scene::load_saved();
@@ -487,7 +487,7 @@ fn scenes_page(ui: &AppWindow, link: &Arc<Mutex<Link>>, state: &Arc<Mutex<TraySt
             }
             Err(e) => ui
                 .global::<Backend>()
-                .set_scene_save_error(format!("Still saved: {e}").into()),
+                .set_scene_save_error(format!("Couldn't delete it: {e}").into()),
         }
     });
     let st = state.clone();
