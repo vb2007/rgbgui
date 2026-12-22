@@ -647,4 +647,74 @@ mod tests {
             }
         }
     }
+
+    /// LED step with the user (#12): a long-running harness fed one command per line from the
+    /// FIFO in `STEAM_LED_FIFO` (`open`, `led <0-100>`, `close`, `quit`), so the slot can stay
+    /// open across questions. Needs the opt-in, and refuses while Steam runs or holds a node.
+    /// `STEAM_LED_DRY=1` prints the frames and opens nothing.
+    #[test]
+    #[ignore]
+    fn steam_led_session() {
+        use std::io::{BufRead, Write};
+        let dry = std::env::var_os("STEAM_LED_DRY").is_some();
+        if !dry
+            && !crate::devices::live_write_opt_in(
+                "devices::steam_controller::tests::steam_led_session",
+            )
+        {
+            return;
+        }
+        let show = |p: &[u8; FEATURE_LEN]| {
+            let n = FEATURE_LEN - p.iter().rev().take_while(|&&b| b == 0).count();
+            let hex: Vec<String> = p[..n].iter().map(|b| format!("{b:02x}")).collect();
+            println!("frame: {} (rest zero, {} bytes)", hex.join(" "), p.len());
+        };
+        if dry {
+            for v in [0, 100, 0] {
+                show(&encode_led_brightness(v));
+            }
+            return;
+        }
+        let slots: Vec<HidrawNode> = hidraw::find(VENDOR_ID, PUCK_PRODUCT_ID)
+            .into_iter()
+            .filter(|n| n.interface.is_some_and(|i| SLOT_INTERFACES.contains(&i)))
+            .collect();
+        let (proc, me) = (Path::new("/proc"), std::process::id());
+        let paths: Vec<PathBuf> = slots.iter().map(|n| n.dev.clone()).collect();
+        let fifo = std::env::var("STEAM_LED_FIFO").expect("STEAM_LED_FIFO");
+        let mut dev: Option<Hidraw> = None;
+        let mut out = std::io::stdout();
+        for line in io::BufReader::new(fs::File::open(&fifo).unwrap()).lines() {
+            let line = line.unwrap();
+            let words: Vec<&str> = line.split_whitespace().collect();
+            match words.as_slice() {
+                ["open"] => {
+                    assert!(!steam_process(proc, me), "Steam is running: refusing");
+                    assert!(
+                        !paths.iter().any(|n| held_by_other(proc, n, me)),
+                        "a slot node is held: refusing"
+                    );
+                    let psy =
+                        find_power_supply(Path::new("/sys")).expect("controller not connected");
+                    let i =
+                        slot_for_power_supply(Path::new("/sys"), &psy, &paths).expect("no slot");
+                    dev = Some(Hidraw::open(&slots[i]).unwrap());
+                    println!("opened {}", slots[i].dev.display());
+                }
+                ["led", v] => {
+                    let p = encode_led_brightness(v.parse().unwrap());
+                    show(&p);
+                    dev.as_ref().expect("open first").send_feature(&p).unwrap();
+                    println!("sent led {v}");
+                }
+                ["close"] => {
+                    dev = None;
+                    println!("closed");
+                }
+                ["quit"] => break,
+                other => println!("ignored {other:?}"),
+            }
+            out.flush().unwrap();
+        }
+    }
 }
