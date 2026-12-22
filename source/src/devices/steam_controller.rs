@@ -130,16 +130,17 @@ pub fn parse_setting_reply(reply: &[u8], setting: u8) -> Option<u16> {
 /// over the air; the kernel retries those up to 50 times, 20 ms apart. Retries EPIPE only and
 /// counts the retries.
 fn retry_epipe<T>(retries: &mut u32, mut f: impl FnMut() -> io::Result<T>) -> io::Result<T> {
-    for _ in 0..50 {
+    // 50 attempts in all, like the kernel's do/while(--retries) starting at 50.
+    for attempt in 1..=50 {
         match f() {
-            Err(e) if e.raw_os_error() == Some(libc::EPIPE) => {
+            Err(e) if e.raw_os_error() == Some(libc::EPIPE) && attempt < 50 => {
                 *retries += 1;
                 std::thread::sleep(Duration::from_millis(20));
             }
             r => return r,
         }
     }
-    f()
+    unreachable!("the 50th attempt returns")
 }
 
 /// The puck relays the query over the air, so the reply may take a moment: a reply that
@@ -340,6 +341,10 @@ struct Env {
     open_rw: Opener,
     /// Opens slot `i` read-only (to listen while Steam holds it).
     open_ro: Opener,
+    /// Called with a running count before every Steam check; a no-op except in tests, which
+    /// use it to make Steam appear at one exact check.
+    on_check: Box<dyn Fn(usize) + Send>,
+    checks: std::cell::Cell<usize>,
 }
 
 /// What the last poll found.
@@ -463,6 +468,8 @@ impl SteamController {
                     hidraw::verify(&file, &ro[i])?;
                     Ok(Box::new(file) as Box<dyn SlotIo>)
                 }),
+                on_check: Box::new(|_| {}),
+                checks: std::cell::Cell::new(0),
             },
         }
     }
@@ -475,6 +482,9 @@ impl SteamController {
     /// Steam (or anything else) has the controller: a `steam` process, or a slot held by
     /// another process.
     fn steam_now(&self) -> bool {
+        let n = self.env.checks.get() + 1;
+        self.env.checks.set(n);
+        (self.env.on_check)(n);
         steam_process(&self.env.proc, self.env.me)
             || (0..self.slots.len()).any(|i| self.slot_held(i))
     }
@@ -543,12 +553,14 @@ impl SteamController {
                 // Unplugged or the node went away: let go, nothing is known.
                 self.release();
                 self.led = None;
-            } else {
+            } else if connected == Some(true) {
+                // Ask only a controller that answers; a failed or unreadable reply makes the
+                // level unknown rather than keeping a stale one.
                 let mut retries = 0;
-                self.led = read_led(dev.as_ref(), &mut retries)
-                    .ok()
-                    .and_then(|(v, _)| v)
-                    .or(self.led);
+                self.led = match read_led(dev.as_ref(), &mut retries) {
+                    Ok((Some(v), _)) => Some(v),
+                    _ => None,
+                };
             }
             (connected, keep(connected, battery))
         } else if let Some(i) = (0..self.slots.len()).find(|&i| self.slot_held(i)) {
@@ -602,7 +614,7 @@ impl SteamController {
     fn led_blocked(&self) -> Option<&'static str> {
         if self.status.steam {
             Some("Steam is running and owns the controller")
-        } else if self.status.connected != Some(true) && self.held.is_none() {
+        } else if self.status.connected != Some(true) {
             Some("the controller isn't connected")
         } else if self.held.is_none() && self.status.lizard != Some(false) {
             Some(
@@ -618,8 +630,12 @@ impl SteamController {
     fn hold_blocked(&self) -> Option<&'static str> {
         if self.status.steam {
             Some("Steam is running")
-        } else if self.status.connected != Some(true) && self.held.is_none() {
+        } else if self.held.is_some() {
+            None // always possible to let go
+        } else if self.status.connected != Some(true) {
             Some("the controller isn't connected")
+        } else if self.status.lizard == Some(false) {
+            Some("not needed: hid_steam lizard_mode is off, so the LED setting sticks")
         } else {
             None
         }
@@ -688,7 +704,7 @@ impl SteamController {
                 "hold",
                 "Hold the controller to keep the LED setting (while held, its gamepad is off \
                  outside Steam; the desktop mouse mode keeps working. Released automatically \
-                 when Steam starts, at the next refresh. Turning this off resets the LED to 50)",
+                 when Steam starts, at the next refresh. Turning this off normally resets the LED to 50)",
                 Kind::Toggle(Some(self.held.is_some())),
             );
             hold.enabled = self.hold_blocked().is_none();
@@ -750,14 +766,13 @@ impl Device for SteamController {
         self.refresh_guards();
         match (control, value) {
             ("hold", Value::Bool(false)) => {
-                // Closing hands the controller back to hid-steam; with lizard_mode on it resets
-                // the LED to its default.
+                // Closing hands the controller back to hid-steam, which normally resets the LED
+                // to its default (50). Not always (hid-steam's gamepad mode skips the reset), and
+                // it can't be read back without opening the node again: unknown.
                 self.release();
-                self.led = if self.status.lizard == Some(false) {
-                    self.led
-                } else {
-                    Some(DEFAULT_LED_BRIGHTNESS)
-                };
+                if self.status.lizard != Some(false) {
+                    self.led = None;
+                }
                 Ok(())
             }
             ("hold", Value::Bool(true)) => {
@@ -1022,8 +1037,8 @@ mod tests {
             Err(epipe())
         });
         assert!(
-            r.is_err() && n == 50 && calls == 51,
-            "50 retries, then give up"
+            r.is_err() && n == 49 && calls == 50,
+            "50 attempts in all, like the kernel"
         );
     }
 
@@ -1039,6 +1054,12 @@ mod tests {
         led: u16,
         reads: std::collections::VecDeque<Vec<u8>>,
         dead: bool,
+        /// No input reports at all (the controller is off).
+        silent: bool,
+        /// get-feature fails (the reply read breaks).
+        get_fails: bool,
+        /// How often the read-write opener ran.
+        opens: usize,
     }
 
     #[derive(Clone, Default)]
@@ -1058,6 +1079,9 @@ mod tests {
         }
         fn get_feature(&self, buf: &mut [u8]) -> io::Result<usize> {
             let s = self.0.lock().unwrap();
+            if s.get_fails {
+                return Err(io::Error::from_raw_os_error(libc::EIO));
+            }
             let [lo, hi] = s.led.to_le_bytes();
             buf[..6].copy_from_slice(&[0x01, 0x89, 0x03, 0x2d, lo, hi]);
             Ok(64)
@@ -1066,6 +1090,9 @@ mod tests {
             let mut s = self.0.lock().unwrap();
             if s.dead {
                 return Err(io::Error::from_raw_os_error(libc::ENODEV));
+            }
+            if s.silent {
+                return Ok(0);
             }
             // Always some traffic (the controller is on), with the scripted reports first.
             let r = s.reads.pop_front().unwrap_or_else(|| vec![0x42; 54]);
@@ -1111,8 +1138,13 @@ mod tests {
                 proc,
                 sys,
                 me: 1,
-                open_rw: Box::new(move |_| Ok(Box::new(rw.clone()) as Box<dyn SlotIo>)),
+                open_rw: Box::new(move |_| {
+                    rw.0.lock().unwrap().opens += 1;
+                    Ok(Box::new(rw.clone()) as Box<dyn SlotIo>)
+                }),
                 open_ro: Box::new(move |_| Ok(Box::new(ro.clone()) as Box<dyn SlotIo>)),
+                on_check: Box::new(|_| {}),
+                checks: std::cell::Cell::new(0),
             };
             rig
         }
@@ -1173,6 +1205,138 @@ mod tests {
         }
     }
 
+    impl Rig {
+        /// Makes Steam appear just before the driver's `n`th Steam check from now.
+        fn steam_at_check(&mut self, n: usize) {
+            let at = self.d.env.checks.get() + n;
+            let proc = self.d.env.proc.clone();
+            self.d.env.on_check = Box::new(move |k| {
+                if k == at {
+                    let p = proc.join("4244");
+                    fs::create_dir_all(p.join("fd")).unwrap();
+                    fs::write(p.join("comm"), "steam\n").unwrap();
+                }
+            });
+        }
+
+        fn opens(&self) -> usize {
+            self.fake.0.lock().unwrap().opens
+        }
+
+        fn queries(&self) -> usize {
+            self.fake
+                .0
+                .lock()
+                .unwrap()
+                .sent
+                .iter()
+                .filter(|r| r[1] == 0x89)
+                .count()
+        }
+    }
+
+    #[test]
+    fn set_checks_for_steam_before_opening_anything() {
+        let mut r = Rig::new("rig-preopen", "Y");
+        r.d.poll().unwrap(); // Steam absent at this poll
+        r.steam_at_check(1); // ...and present by set()'s own check
+        assert!(r.d.set("hold", &Value::Bool(true)).is_err());
+        assert_eq!(r.opens(), 0, "refused before opening the slot");
+    }
+
+    #[test]
+    fn a_held_send_re_checks_steam_right_before_writing() {
+        let mut r = Rig::new("rig-presend", "Y");
+        r.d.poll().unwrap();
+        r.d.set("hold", &Value::Bool(true)).unwrap();
+        r.steam_at_check(2); // after set()'s refresh, at the check right before the send
+        assert!(r.d.set("led_brightness", &Value::Number(10.0)).is_err());
+        assert_eq!(r.led_sent(), 0, "no frame went out");
+        assert!(r.d.held.is_none());
+    }
+
+    #[test]
+    fn an_open_send_close_re_checks_steam_after_opening() {
+        let mut r = Rig::new("rig-postopen", "N");
+        r.d.poll().unwrap();
+        r.steam_at_check(2); // after set()'s refresh, at the check after opening
+        assert!(r.d.set("led_brightness", &Value::Number(10.0)).is_err());
+        assert_eq!(
+            (r.opens(), r.led_sent()),
+            (1, 0),
+            "opened, then refused before the frame"
+        );
+    }
+
+    #[test]
+    fn hold_is_refused_when_not_connected_or_not_needed() {
+        let mut r = Rig::new("rig-holdblock", "Y");
+        r.battery(false);
+        r.d.poll().unwrap();
+        let e = r.d.set("hold", &Value::Bool(true)).unwrap_err();
+        assert!(e.to_string().contains("isn't connected"), "{e}");
+        assert_eq!(r.opens(), 0);
+        // lizard_mode turned N since the last poll: set()'s fresh read says no hold is needed.
+        let mut r = Rig::new("rig-holdlizard", "Y");
+        r.d.poll().unwrap();
+        r.lizard("N");
+        assert!(r.d.set("hold", &Value::Bool(true)).is_err());
+        assert_eq!(r.opens(), 0, "no needless unregister and re-register");
+    }
+
+    #[test]
+    fn held_but_silent_greys_the_led_out_and_asks_nothing() {
+        let mut r = Rig::new("rig-silent", "Y");
+        r.d.poll().unwrap();
+        r.d.set("hold", &Value::Bool(true)).unwrap();
+        r.fake.0.lock().unwrap().silent = true; // the controller went off
+        let before = r.queries();
+        r.d.poll().unwrap();
+        assert_eq!(r.d.status.connected, Some(false));
+        assert_eq!(
+            r.queries(),
+            before,
+            "no 0x89 to a controller that doesn't answer"
+        );
+        assert!(!r.control("led_brightness").unwrap().enabled);
+        assert!(
+            r.control("hold").unwrap().enabled,
+            "letting go is still possible"
+        );
+        assert_eq!(r.d.led, None);
+    }
+
+    #[test]
+    fn the_held_led_is_read_back_and_unknown_when_the_read_fails() {
+        let mut r = Rig::new("rig-readback", "Y");
+        r.d.poll().unwrap();
+        r.d.set("hold", &Value::Bool(true)).unwrap();
+        r.d.set("led_brightness", &Value::Number(20.0)).unwrap();
+        r.fake.0.lock().unwrap().led = 33; // changed behind our back
+        r.d.poll().unwrap();
+        assert_eq!(r.d.led, Some(33), "shown as the controller reports it");
+        r.fake.0.lock().unwrap().get_fails = true;
+        r.d.poll().unwrap();
+        assert_eq!(r.d.led, None, "a failed read-back isn't a stale value");
+    }
+
+    #[test]
+    fn the_battery_stands_during_the_grace_and_the_led_clears_when_disconnected() {
+        let mut r = Rig::new("rig-grace2", "N");
+        r.d.poll().unwrap();
+        let battery = r.d.status.battery;
+        assert!(battery.is_some());
+        r.d.set("led_brightness", &Value::Number(40.0)).unwrap(); // open, send, close
+        r.battery(false); // hid-steam re-registering after our close
+        r.d.poll().unwrap();
+        assert_eq!(r.d.status.battery, battery, "kept during the grace");
+        assert_eq!(r.d.led, Some(40));
+        r.d.released_at = Some(Instant::now() - REREGISTER_GRACE);
+        r.d.poll().unwrap();
+        assert_eq!(r.d.status.connected, Some(false));
+        assert_eq!(r.d.led, None, "not connected: unknown");
+    }
+
     #[test]
     fn hold_then_dim_reads_the_value_back() {
         let mut r = Rig::new("rig-hold", "Y");
@@ -1195,7 +1359,10 @@ mod tests {
         assert_eq!(r.d.status.connected, Some(true));
         r.d.set("hold", &Value::Bool(false)).unwrap();
         assert!(r.d.held.is_none());
-        assert_eq!(r.d.led, Some(DEFAULT_LED_BRIGHTNESS), "hid-steam's reset");
+        assert_eq!(
+            r.d.led, None,
+            "hid-steam normally resets it, but that can't be read back"
+        );
     }
 
     #[test]
@@ -1325,6 +1492,8 @@ mod tests {
                 me: 1,
                 open_rw: no_open(),
                 open_ro: no_open(),
+                on_check: Box::new(|_| {}),
+                checks: std::cell::Cell::new(0),
             },
         }
     }
