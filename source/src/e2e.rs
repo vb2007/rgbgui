@@ -310,19 +310,23 @@ async fn scenario() {
     // The element that takes focus carries the name: the ComboBox itself, and the unknown
     // Switch as a button (a role-none wrapper would be announced as an unnamed object).
     use i_slint_backend_testing::AccessibleRole;
-    for (id, role, label) in [
+    for (id, widget, role, label) in [
         (
             "mock:motherboard/effect",
+            "ComboBox",
             AccessibleRole::Combobox,
             "Effect",
         ),
         (
             "mock:motherboard/enabled",
+            "Switch",
             AccessibleRole::Button,
             "Lighting on",
         ),
     ] {
         let e = element(&ui, id);
+        // the widget itself, not a wrapper around it, so it is what takes focus
+        assert_eq!(e.type_name().as_deref(), Some(widget), "{id}");
         assert_eq!(e.accessible_role(), Some(role), "{id}");
         assert_eq!(e.accessible_label().unwrap_or_default(), label, "{id}");
     }
@@ -534,8 +538,12 @@ fn set_by_label(ui: &AppWindow, label: &str, value: &str) {
 /// says so in the description; every other control says it in the value.
 fn reads_unknown(ui: &AppWindow, id: &str) -> bool {
     let e = element(ui, id);
-    e.accessible_value().is_some_and(|v| v == "unknown")
-        || e.accessible_description().is_some_and(|d| d == "unknown")
+    if e.type_name().as_deref() == Some("ComboBox") {
+        e.accessible_value().unwrap_or_default().is_empty()
+            && e.accessible_description().is_some_and(|d| d == "unknown")
+    } else {
+        e.accessible_value().is_some_and(|v| v == "unknown")
+    }
 }
 
 fn value(ui: &AppWindow, id: &str) -> String {
