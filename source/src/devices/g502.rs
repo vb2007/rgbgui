@@ -558,6 +558,9 @@ pub struct Session<T: Read + Write> {
     /// Why the mouse is read-only right now, if it is: a bad CRC, a failed read, host mode,
     /// or no current user profile.
     read_only: Option<String>,
+    /// The shown state may be stale (host mode, or no user profile, was seen since the last
+    /// reload): reload once onboard mode is back with a user profile and nothing is staged.
+    reload_pending: bool,
     backup_root: PathBuf,
     backed_up: bool,
 }
@@ -600,6 +603,7 @@ impl<T: Read + Write> Session<T> {
             flash: blank.clone(),
             staged: blank,
             read_only: None,
+            reload_pending: false,
             backup_root,
             backed_up: false,
         };
@@ -650,21 +654,24 @@ impl<T: Read + Write> Session<T> {
         self.active = active;
         self.staged = flash.clone();
         self.flash = flash;
+        self.reload_pending = matches!(self.read_only.as_deref(), Some(HOST_MODE | NO_PROFILE));
         Ok(())
     }
 
-    /// Refuses unless writes are allowed and the mouse is still in onboard mode (another
-    /// tool can switch it to host mode at any time).
+    /// Refuses unless writes are allowed, after rereading the onboard mode (fn2) and the
+    /// current profile (fn4): another tool can switch to host mode, or the mouse can report no
+    /// user profile, at any time.
     fn check_writable(&mut self) -> io::Result<()> {
         self.refresh_mode()?;
         self.writable()
     }
 
-    /// Follows the onboard mode (fn2) and the current profile (fn4): host mode gives the
-    /// host-mode reason, onboard mode with no user profile the no-profile reason, and the
-    /// host-mode reason clears once onboard mode is back with a user profile. A no-profile
-    /// reason clears only through `controls()` (a reload, or keeping staged edits). The bad-CRC
-    /// and failed-read reasons are never touched here. Returns (onboard, current profile).
+    /// Reads the onboard mode (fn2) and the current profile (fn4) and follows them: host mode
+    /// sets the host-mode reason, onboard mode with no user profile the no-profile reason
+    /// (either way a reload becomes pending), and the host-mode reason clears once onboard
+    /// mode is back with a user profile. A no-profile reason clears only in `controls()`: by
+    /// the pending reload, or, with staged edits, by keeping them. The bad-CRC and failed-read
+    /// reasons are never touched here. Returns (onboard, current profile).
     fn refresh_mode(&mut self) -> io::Result<(bool, u16)> {
         let onboard = self.call(F_ONBOARD_PROFILES, 2, &[])?[0] == 1;
         let c = self.call(F_ONBOARD_PROFILES, 4, &[])?;
@@ -674,8 +681,10 @@ impl<T: Read + Write> Session<T> {
         if matches!(reason, None | Some(HOST_MODE) | Some(NO_PROFILE)) {
             if !onboard {
                 self.read_only = Some(HOST_MODE.into());
+                self.reload_pending = true;
             } else if !in_range {
                 self.read_only = Some(NO_PROFILE.into());
+                self.reload_pending = true;
             } else if reason == Some(HOST_MODE) {
                 self.read_only = None;
             }
@@ -955,8 +964,9 @@ impl<T: Read + Write> Session<T> {
         let in_range = (1..=self.profiles).contains(&current);
         let reason = self.read_only.as_deref();
         if !self.dirty() {
-            // Reload on a profile switch, to retry a failed read, or once a profile is back.
-            let retry = reason == Some(READ_FAILED) || (in_range && reason == Some(NO_PROFILE));
+            // Reload on a profile switch, to retry a failed read, or once onboard mode is back
+            // with a user profile after host mode or no profile (the reload pending then).
+            let retry = reason == Some(READ_FAILED) || (onboard && in_range && self.reload_pending);
             if (in_range && current != self.active) || retry {
                 self.reload()?;
             }
@@ -2815,6 +2825,33 @@ mod tests {
         st.borrow_mut().onboard_mode = 2;
         s.controls().unwrap();
         assert_eq!(s.read_only.as_deref(), Some(HOST_MODE));
+    }
+
+    #[test]
+    fn a_reload_stays_pending_across_host_mode() {
+        let (mut s, st, _tmp) = session("pending-host");
+        st.borrow_mut().current = 0;
+        s.controls().unwrap();
+        assert_eq!(s.read_only.as_deref(), Some(NO_PROFILE));
+        st.borrow_mut().onboard_mode = 2;
+        s.controls().unwrap();
+        assert_eq!(s.read_only.as_deref(), Some(HOST_MODE));
+        // Another tool wrote profile 1 in host mode; then the mouse leaves host mode on it.
+        let mut p = Profile(st.borrow().sectors[&1]);
+        p.set_dpi(4, 6450);
+        st.borrow_mut().sectors.insert(1, p.sealed());
+        {
+            let mut f = st.borrow_mut();
+            f.onboard_mode = 1;
+            f.current = 1;
+        }
+        let before = memory_reads(&st);
+        s.controls().unwrap();
+        assert_eq!(memory_reads(&st) - before, 32, "one reload");
+        assert_eq!((s.read_only.as_deref(), s.flash.dpi(4)), (None, 6450));
+        let after = memory_reads(&st);
+        s.controls().unwrap();
+        assert_eq!(memory_reads(&st), after, "and only one");
     }
 
     /// Read-only: the real detection and open path, then every control. Sends getters only.
