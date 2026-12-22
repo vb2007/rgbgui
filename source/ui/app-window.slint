@@ -32,6 +32,16 @@ component DeviceItem inherits Rectangle {
         }
     }
 
+    // The tint alone is under 3:1 against the sidebar; the accent bar marks the selection.
+    if selected: Rectangle {
+        x: 3px;
+        y: 10px;
+        width: 4px;
+        height: parent.height - 20px;
+        border-radius: 2px;
+        background: Theme.focus;
+    }
+
     HorizontalLayout {
         padding-left: 12px;
         padding-right: 12px;
