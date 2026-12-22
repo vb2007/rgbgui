@@ -1529,19 +1529,31 @@ fn scene_plan(scene: &Scene, headers: &[HeaderState; 2]) -> ScenePlan {
             let i = modes(zone).iter().position(|m| *m == Mode::Effect(k));
             Value::Index(i.expect("every zone has the effect modes"))
         };
+        // Full brightness with every lit scene: a zone keeps its last brightness otherwise,
+        // and white below 255 looks orange on this board (#6, #200). Pulse's own cap is 100.
+        let full = |k| {
+            Value::Number(f32::from(if k == Pulse {
+                MAX_PULSE_BRIGHTNESS
+            } else {
+                MAX_BRIGHTNESS
+            }))
+        };
         match *scene {
             Scene::Off => set("mode", mode(Off)),
             Scene::Static(c) => {
                 set("mode", mode(Static));
+                set("brightness", full(Static));
                 set("color", Value::Color(c));
             }
             Scene::Rainbow => {
                 set("mode", mode(ColorCycle));
+                set("brightness", full(ColorCycle));
                 set("fade", Value::Bool(true));
             }
             // Pulse's palette is the board's own, so each zone pulses in one of the two colours.
             Scene::TwoColour(a, b) => {
                 set("mode", mode(Pulse));
+                set("brightness", full(Pulse));
                 set("color", Value::Color(if zi % 2 == 0 { a } else { b }));
             }
         }
@@ -2138,8 +2150,41 @@ mod tests {
                 mode_index(Zone::LedC1, Mode::Effect(EffectKind::Pulse))
             )
         );
-        assert_eq!(two[1], ("led_c1.color".into(), Value::Color([1, 1, 1])));
-        assert_eq!(two[3], ("accent.color".into(), Value::Color([2, 2, 2])));
+        assert_eq!(
+            two[1],
+            ("led_c1.brightness".into(), Value::Number(100.0)),
+            "pulse's cap"
+        );
+        assert_eq!(two[2], ("led_c1.color".into(), Value::Color([1, 1, 1])));
+        assert_eq!(two[5], ("accent.color".into(), Value::Color([2, 2, 2])));
+    }
+
+    #[test]
+    fn all_white_shows_at_full_brightness_whatever_a_zone_was_set_to() {
+        // #200: a zone left at a lower brightness made "All white" look orange.
+        let mut d = driver();
+        d.plan(
+            "accent.mode",
+            &mode_index(Zone::ChipsetAccent, Mode::Effect(EffectKind::Static)),
+        )
+        .unwrap();
+        d.plan("accent.brightness", &Value::Number(50.0)).unwrap();
+        let mut last = std::collections::BTreeMap::new();
+        for (id, v) in d.scene(&Scene::Static([255, 255, 255])).changes {
+            for p in d.plan(&id, &v).unwrap() {
+                if (CMD_EFFECT_BASE..CMD_APPLY).contains(&p[1]) {
+                    last.insert(p[1], p);
+                }
+            }
+        }
+        assert_eq!(last.len(), 5, "every zone's slot");
+        for (cmd, p) in last {
+            assert_eq!(
+                (p[11], p[12], &p[14..17]),
+                (1, 0xff, &[0xff, 0xff, 0xff][..]),
+                "slot {cmd:#04x}: static white at 255"
+            );
+        }
     }
 
     #[test]
