@@ -10,12 +10,16 @@
 use crate::model::{Control, Device, DeviceKind, Kind, Value};
 use std::{
     fs, io,
+    io::Read,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
+    thread,
+    time::{Duration, Instant},
 };
 
 const HWMON: &str = "/sys/class/hwmon";
 const NVIDIA_GPUS: &str = "/proc/driver/nvidia/gpus";
+const NVIDIA_SMI_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// One device for every hwmon chip and NVIDIA GPU on the machine. Probing only lists sysfs.
 pub fn probe() -> io::Result<Vec<Box<dyn Device>>> {
@@ -52,7 +56,7 @@ impl Device for Fans {
                 Control::new(
                     "no_fans",
                     "Fan headers",
-                    Kind::Readout("no fan sensors: the Super I/O driver isn't loaded".into()),
+                    Kind::Readout("no fan sensors in hwmon".into()),
                 )
                 .group("Motherboard fans"),
             );
@@ -196,18 +200,38 @@ fn read_chip(dir: &Path) -> Vec<Control> {
         .collect()
 }
 
-/// `nvidia-smi`'s CSV, one line per GPU, or empty when it can't run.
+/// `nvidia-smi`'s CSV, one line per GPU, or empty when it fails or takes longer than
+/// [`NVIDIA_SMI_TIMEOUT`]: it runs on the device worker, so a hang would hold up every device.
 fn nvidia_smi() -> String {
-    Command::new("nvidia-smi")
-        .args([
-            "--query-gpu=index,name,temperature.gpu,fan.speed",
-            "--format=csv,noheader,nounits",
-        ])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-        .unwrap_or_default()
+    let mut cmd = Command::new("nvidia-smi");
+    cmd.args([
+        "--query-gpu=index,name,temperature.gpu,fan.speed",
+        "--format=csv,noheader,nounits",
+    ]);
+    output_within(cmd, NVIDIA_SMI_TIMEOUT)
+}
+
+/// The command's stdout if it succeeds within `timeout`; otherwise it is killed and this is empty.
+fn output_within(mut cmd: Command, timeout: Duration) -> String {
+    let Ok(mut child) = cmd.stdout(Stdio::piped()).stderr(Stdio::null()).spawn() else {
+        return String::new();
+    };
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => break,
+            Ok(None) if start.elapsed() < timeout => thread::sleep(Duration::from_millis(20)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return String::new();
+            }
+        }
+    }
+    // The output is a few lines, well under the pipe buffer, so it can't block the child.
+    let mut out = String::new();
+    let _ = child.stdout.take().map(|mut o| o.read_to_string(&mut out));
+    out
 }
 
 /// Readouts from `nvidia-smi` CSV lines: `index, name, temperature, fan %`.
@@ -365,6 +389,25 @@ mod tests {
         assert_eq!(
             readout(&gpu_controls(String::new())[0]),
             "nvidia-smi gave no reading"
+        );
+    }
+
+    #[test]
+    fn a_hung_command_is_killed_at_the_timeout() {
+        let t = Instant::now();
+        let mut sleep = Command::new("sleep");
+        sleep.arg("5");
+        assert_eq!(output_within(sleep, Duration::from_millis(100)), "");
+        assert!(t.elapsed() < Duration::from_secs(2));
+        let mut echo = Command::new("echo");
+        echo.arg("0, GPU, 40, 0");
+        assert_eq!(
+            output_within(echo, Duration::from_secs(2)),
+            "0, GPU, 40, 0\n"
+        );
+        assert_eq!(
+            output_within(Command::new("false"), Duration::from_secs(2)),
+            ""
         );
     }
 
