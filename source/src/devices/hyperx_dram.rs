@@ -869,11 +869,17 @@ fn update(
     if index(&next, "mode") != index(state, "mode") {
         forget_timers(&mut next);
     }
-    // A strip's LED colours show only in the per-LED modes: elsewhere a change is kept for
-    // later with nothing to send (a scene sets them before it switches the mode).
-    let per_led = matches!(index(&next, "mode"), Some(PER_LED | PER_LED_BLINK));
-    if control.starts_with("slot") && !per_led {
-        return Ok((next, None));
+    // A change to a control the current mode doesn't use (a strip's LED colours outside the
+    // per-LED modes, a colour in Rainbow) is kept for later with nothing to send: a scene sets
+    // these before it switches the mode, so the mode write carries them.
+    if let Some(mode) = index(&next, "mode") {
+        let per_led = matches!(mode, PER_LED | PER_LED_BLINK);
+        let used = control == "mode"
+            || params(mode).contains(&control)
+            || (control.starts_with("slot") && per_led);
+        if !used {
+            return Ok((next, None));
+        }
     }
     fill_defaults(&mut next);
     let writes = plan(&next, blocks);
@@ -883,7 +889,9 @@ fn update(
 /// A scene on every detected DIMM, brightness first (a scene is meant to be seen) and the
 /// mode last, so the final write carries the whole look. Off is the Off mode (E3←01, dark on
 /// both DIMMs by eye in #8). Every change goes out twice (`send_repeated`), so the plan is slow.
-fn scene_plan(scene: &Scene, blocks: &[u8]) -> ScenePlan {
+/// From a per-LED mode (`current`), the scene starts with Off: there every LED colour and the
+/// brightness would each resend the whole per-LED frame, and in Off they're only kept.
+fn scene_plan(scene: &Scene, blocks: &[u8], current: Option<usize>) -> ScenePlan {
     let set = |id: &str, v: Value| (id.to_string(), v);
     let bright = set("brightness", Value::Number(MAX_BRIGHTNESS as f32));
     let mode = |m: usize| set("mode", Value::Index(m));
@@ -892,7 +900,12 @@ fn scene_plan(scene: &Scene, blocks: &[u8]) -> ScenePlan {
         Scene::Static(c) => {
             ScenePlan::exact(vec![bright, set("color", Value::Color(c)), mode(STATIC)])
         }
-        Scene::Rainbow => ScenePlan::exact(vec![bright, mode(RAINBOW)]),
+        // the fast rainbow the user picked (#44), also when the DIMMs already show a slower one
+        Scene::Rainbow => ScenePlan::exact(vec![
+            bright,
+            set("timer", Value::Number(Effect::RAINBOW_TIMER.1 as f32)),
+            mode(RAINBOW),
+        ]),
         Scene::TwoColour(a, b) => {
             let mut changes = vec![bright];
             for &block in blocks {
@@ -908,6 +921,9 @@ fn scene_plan(scene: &Scene, blocks: &[u8]) -> ScenePlan {
             )
         }
     };
+    if *scene != Scene::Off && matches!(current, Some(PER_LED | PER_LED_BLINK)) {
+        plan.changes.insert(0, mode(OFF));
+    }
     plan.slow = true;
     plan
 }
@@ -980,7 +996,7 @@ fn forget_written(state: &mut [Control], blocks: &[u8], writes: &[Write]) {
 
 impl Device for HyperxDram {
     fn scene(&self, scene: &Scene) -> ScenePlan {
-        scene_plan(scene, &self.blocks)
+        scene_plan(scene, &self.blocks, index(&self.state, "mode"))
     }
     fn id(&self) -> String {
         format!("hyperx_dram:{}", self.adapter.name)
@@ -1740,7 +1756,7 @@ mod tests {
     fn scene_plans_fit_the_controls() {
         assert_eq!(MODES[OFF], "Off");
         assert_eq!(
-            scene_plan(&Scene::Off, &[1, 3]).changes,
+            scene_plan(&Scene::Off, &[1, 3], Some(PER_LED)).changes,
             [("mode".to_string(), Value::Index(OFF))]
         );
         for sc in [
@@ -1749,28 +1765,37 @@ mod tests {
             Scene::Rainbow,
             Scene::TwoColour([255, 0, 0], [0, 0, 255]),
         ] {
-            let plan = scene_plan(&sc, &[1, 3]);
-            assert!(plan.slow, "{sc:?}");
-            crate::scene::check_plan(&state(), &plan).unwrap_or_else(|e| panic!("{sc:?}: {e}"));
-            assert_eq!(plan.changes.last().unwrap().0, "mode", "{sc:?}: mode last");
+            for current in [None, Some(STATIC), Some(PER_LED), Some(PER_LED_BLINK)] {
+                let plan = scene_plan(&sc, &[1, 3], current);
+                assert!(plan.slow, "{sc:?}");
+                crate::scene::check_plan(&state(), &plan).unwrap_or_else(|e| panic!("{sc:?}: {e}"));
+                assert_eq!(plan.changes.last().unwrap().0, "mode", "{sc:?}: mode last");
+                let off_first = plan.changes[0] == ("mode".to_string(), Value::Index(OFF));
+                let per_led = matches!(current, Some(PER_LED | PER_LED_BLINK));
+                assert_eq!(
+                    off_first,
+                    per_led || sc == Scene::Off,
+                    "{sc:?} from {current:?}"
+                );
+            }
         }
     }
 
-    #[test]
-    fn a_scene_goes_out_as_one_final_write_of_the_whole_look() {
+    /// What a two-colour scene sends, starting in `start`.
+    fn two_colour_scene_from(start: usize) -> Vec<Write> {
         let bus = FakeBus::default();
         let mut d = dram_on(&bus);
-        d.set("mode", &Value::Index(STATIC)).unwrap(); // a known mode, as after any use
+        d.set("mode", &Value::Index(start)).unwrap(); // a known mode, as after any use
         bus.log.lock().unwrap().clear();
         let plan = d.scene(&Scene::TwoColour([255, 0, 0], [0, 0, 255]));
         for (id, v) in &plan.changes {
-            if id == "mode" {
-                bus.log.lock().unwrap().clear(); // only the final write is checked here
-            }
             d.set(id, v).unwrap();
         }
-        // the LED colours were kept, not sent, while the mode was Static; the mode write
-        // carries all ten LEDs, twice
+        bus.log.lock().unwrap().clone()
+    }
+
+    /// The final write of a two-colour scene: all ten LEDs, twice.
+    fn two_colour_look() -> Vec<Write> {
         let led = |c: Rgb| Led {
             color: c,
             brightness: 100,
@@ -1778,7 +1803,68 @@ mod tests {
         let (red, blue) = (led([255, 0, 0]), led([0, 0, 255]));
         let leds = [red, blue, red, blue, red];
         let w = encode_independent(Independent::Static, &[(1, leds), (3, leds)]);
-        assert_eq!(*bus.log.lock().unwrap(), [w.clone(), w].concat());
+        [w.clone(), w].concat()
+    }
+
+    #[test]
+    fn a_scene_goes_out_as_one_final_write_of_the_whole_look() {
+        // From Static: the brightness resends Static, the LED colours are kept, not sent, and
+        // the mode write carries all ten LEDs.
+        let b = without(
+            &encode(Effect::Static {
+                color: [0; 3],
+                brightness: 100,
+            }),
+            |r| (0xEC..=0xEE).contains(&r),
+        );
+        assert_eq!(
+            two_colour_scene_from(STATIC),
+            [b.clone(), b, two_colour_look()].concat()
+        );
+        // From a per-LED mode: Off first, then nothing until the mode write.
+        for start in [PER_LED, PER_LED_BLINK] {
+            let off = encode(Effect::Off);
+            assert_eq!(
+                two_colour_scene_from(start),
+                [off.clone(), off, two_colour_look()].concat(),
+                "from {start}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_colour_rainbow_does_not_use_is_kept_not_sent() {
+        let bus = FakeBus::default();
+        let mut d = dram_on(&bus);
+        d.set("mode", &Value::Index(RAINBOW)).unwrap();
+        bus.log.lock().unwrap().clear();
+        d.set("color", &Value::Color(RED)).unwrap();
+        assert!(bus.log.lock().unwrap().is_empty());
+        // and shows once a mode uses it
+        d.set("mode", &Value::Index(STATIC)).unwrap();
+        assert!(bus.log.lock().unwrap().contains(&(0xEC, 0xFF)));
+    }
+
+    #[test]
+    fn the_rainbow_scene_is_the_fast_rainbow_also_from_a_slow_one() {
+        let bus = FakeBus::default();
+        let mut d = dram_on(&bus);
+        d.set("reset", &Value::Trigger).unwrap(); // Rainbow at its slow timer, 0x07D0
+        let plan = d.scene(&Scene::Rainbow);
+        bus.log.lock().unwrap().clear();
+        for (id, v) in &plan.changes {
+            d.set(id, v).unwrap();
+        }
+        let fast = encode(Effect::Rainbow {
+            brightness: 100,
+            timer: Effect::RAINBOW_TIMER.1,
+        });
+        assert!(
+            bus.log
+                .lock()
+                .unwrap()
+                .ends_with(&[fast.clone(), fast].concat())
+        );
     }
 
     #[test]
