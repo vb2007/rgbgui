@@ -34,7 +34,9 @@ export component KeyboardEditor inherits VerticalLayout {
     callback set-selected(float); // value for every selected key
     callback select-all(bool);
     private property <color> brush: #00c8ff;
-    private property <length> unit-size: 44px;
+    // keys shrink with the page so the layout fits a narrow window, but not below two lines
+    // of cap text (2.4rem; 28 px at least): past that the page scrolls sideways instead
+    private property <length> unit-size: Math.min(44px, grid.width / Math.max(1, root.cols));
     private property <int> cursor; // the key the keyboard cursor is on (index into keys)
     // The staged value: an option index, or a number in the range.
     private property <float> pending: options.length > 0 ? 0 : snap((min + max) / 2);
@@ -131,95 +133,105 @@ export component KeyboardEditor inherits VerticalLayout {
             }
         }
     }
-    if value-mode: HorizontalLayout {
+    // two rows, so the buttons stay in view at narrow widths
+    if value-mode: VerticalLayout {
         spacing: Theme.gap;
-        alignment: start;
 
-        Text {
-            text: "Selected keys";
-            vertical-alignment: center;
-            color: Theme.muted;
-        }
-
-        // Picking a value only stages it; "Apply to selected keys" writes it. Arrow keys on a
-        // ComboBox or Slider would otherwise write every step to the device.
-        if options.length > 0: ComboBox {
-            width: 200px;
-            enabled: root.enabled;
-            model: root.options;
-            accessible-label: root.label + " for selected keys";
-            accessible-description: self.current-value; // AT-SPI drops string values
-            selected => {
-                root.pending = self.current-index;
-            }
-        }
-        if options.length == 0: HorizontalLayout {
+        HorizontalLayout {
             spacing: Theme.gap;
-
-            // The std Slider shows focus only as a slightly smaller thumb dot; ring it. Narrow
-            // enough that the row, with its three buttons, fits the 1100 px default window.
-            Rectangle {
-                width: 200px;
-                min-height: value-slider.min-height;
-                preferred-height: value-slider.preferred-height;
-
-                value-slider := Slider {
-                    width: parent.width;
-                    height: parent.height;
-                    enabled: root.enabled;
-                    minimum: root.min;
-                    maximum: root.max;
-                    step: root.step;
-                    value <=> root.pending;
-                    accessible-label: root.label + " for selected keys";
-                    // a bare number: AT-SPI drops a non-numeric value, so the unit is described
-                    accessible-value: root.fixed(self.value);
-                    accessible-description: root.unit;
-                    released(v) => {
-                        root.pending = root.snap(v);
-                    }
-                }
-
-                if value-slider.has-focus: FocusRing {
-                    x: -2px;
-                    y: -2px;
-                    width: parent.width + 4px;
-                    height: parent.height + 4px;
-                    border-radius: 6px;
-                }
-            }
+            alignment: start;
 
             Text {
-                width: 70px;
-                text: root.fixed(root.pending) + (root.unit == "" ? "" : " " + root.unit);
+                text: "Selected keys";
                 vertical-alignment: center;
                 color: Theme.muted;
             }
-        }
-        Button {
-            text: "Apply to selected keys";
-            accessible-label: "Apply " + root.label + " to selected keys";
-            enabled: root.enabled;
-            clicked => {
-                root.set-selected(root.options.length > 0 ? root.pending : root.snap(root.pending));
+
+            // Picking a value only stages it; "Apply to selected keys" writes it. Arrow keys on a
+        // ComboBox or Slider would otherwise write every step to the device.
+        if options.length > 0: ComboBox {
+                width: 200px;
+                enabled: root.enabled;
+                model: root.options;
+                accessible-label: root.label + " for selected keys";
+                accessible-description: self.current-value; // AT-SPI drops string values
+            selected => {
+                    root.pending = self.current-index;
+                }
+            }
+            if options.length == 0: HorizontalLayout {
+                spacing: Theme.gap;
+
+                // The std Slider shows focus only as a slightly smaller thumb dot; ring it.
+            Rectangle {
+                    width: 260px;
+                    min-height: value-slider.min-height;
+                    preferred-height: value-slider.preferred-height;
+
+                    value-slider := Slider {
+                        width: parent.width;
+                        height: parent.height;
+                        enabled: root.enabled;
+                        minimum: root.min;
+                        maximum: root.max;
+                        step: root.step;
+                        value <=> root.pending;
+                        accessible-label: root.label + " for selected keys";
+                    // a bare number: AT-SPI drops a non-numeric value, so the unit is described
+                    accessible-value: root.fixed(self.value);
+                        accessible-description: root.unit;
+                        released(v) => {
+                            root.pending = root.snap(v);
+                        }
+                    }
+
+                    if value-slider.has-focus: FocusRing {
+                        x: -2px;
+                        y: -2px;
+                        width: parent.width + 4px;
+                        height: parent.height + 4px;
+                        border-radius: 6px;
+                    }
+                }
+
+                Text {
+                    width: 70px;
+                    text: root.fixed(root.pending) + (root.unit == "" ? "" : " " + root.unit);
+                    vertical-alignment: center;
+                    color: Theme.muted;
+                }
             }
         }
 
-        Button {
-            text: "Select all";
-            accessible-label: "Select all keys for " + root.label;
-            enabled: root.enabled;
-            clicked => {
-                root.select-all(true);
-            }
-        }
+        HorizontalLayout {
+            spacing: Theme.gap;
+            alignment: start;
 
-        Button {
-            text: "Clear selection";
-            accessible-label: "Clear the key selection for " + root.label;
-            enabled: root.enabled;
-            clicked => {
-                root.select-all(false);
+            Button {
+                text: "Apply to selected keys";
+                accessible-label: "Apply " + root.label + " to selected keys";
+                enabled: root.enabled;
+                clicked => {
+                    root.set-selected(root.options.length > 0 ? root.pending : root.snap(root.pending));
+                }
+            }
+
+            Button {
+                text: "Select all";
+                accessible-label: "Select all keys for " + root.label;
+                enabled: root.enabled;
+                clicked => {
+                    root.select-all(true);
+                }
+            }
+
+            Button {
+                text: "Clear selection";
+                accessible-label: "Clear the key selection for " + root.label;
+                enabled: root.enabled;
+                clicked => {
+                    root.select-all(false);
+                }
             }
         }
     }
@@ -227,7 +239,9 @@ export component KeyboardEditor inherits VerticalLayout {
     // One tab stop for the whole layout: arrows move a cursor between keys, Space or Enter
     // paints the key (colours) or toggles its selection (values).
     grid := FocusScope {
-        width: root.cols * root.unit-size;
+        min-width: root.cols * Math.max(28px, 2.4rem);
+        preferred-width: root.cols * 44px;
+        max-width: root.cols * 44px;
         height: root.rows * root.unit-size;
         accessible-role: list;
         accessible-label: root.label;
