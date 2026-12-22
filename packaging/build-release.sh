@@ -41,7 +41,8 @@ slint=$(awk '/^name = "slint"$/ { getline; gsub(/"/, "", $3); print $3 }' source
 } >>"$out/THIRD-PARTY-LICENSES"
 
 # Fixed owner, order and dates, so the same commit packs to the same bytes.
-mtime=$(git log -1 --format=%cI 2>/dev/null || date -u +%FT%TZ)
+# safe.directory: in release.yml's container the checkout belongs to another user.
+mtime=$(git -c safe.directory='*' log -1 --format=%cI 2>/dev/null || date -u +%FT%TZ)
 tar -C dist --sort=name --owner=0 --group=0 --numeric-owner --mtime="$mtime" -cf - "$name" | gzip -n >"$out.tar.gz"
 rm -r "$out"
 (cd dist && sha256sum "$name.tar.gz" >SHA256SUMS)
