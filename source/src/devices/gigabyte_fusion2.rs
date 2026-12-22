@@ -793,6 +793,8 @@ pub struct Fusion2 {
     /// Save LED counts and orders to the calibration store after a change. Only the model
     /// test turns this (and the waits above) off; the live harness keeps the real values.
     save_calibration: bool,
+    /// How waits happen; a test swaps in a recorder to prove the waits above are kept.
+    sleep: fn(Duration),
 }
 
 const EFFECT_INTERVAL: Duration = Duration::from_millis(100);
@@ -836,6 +838,7 @@ impl Fusion2 {
             effect_interval: EFFECT_INTERVAL,
             switch_wait: DIRECT_SWITCH_WAIT,
             save_calibration: true,
+            sleep: std::thread::sleep,
         }
     }
 
@@ -1430,13 +1433,13 @@ impl Fusion2 {
                     .last_effect
                     .map(|t| self.effect_interval.saturating_sub(t.elapsed()))
                 {
-                    std::thread::sleep(wait);
+                    (self.sleep)(wait);
                 }
                 self.last_effect = Some(Instant::now());
             }
             self.dev.as_deref().unwrap().send_feature(p)?;
             if p[1] == CMD_DIRECT_MASK {
-                std::thread::sleep(self.switch_wait);
+                (self.sleep)(self.switch_wait);
             }
         }
         Ok(())
@@ -1681,10 +1684,16 @@ mod tests {
         let p = encode_effect(Zone::LedC1, &e);
         assert_eq!((p[30], &p[24..26]), (7, &[0, 0][..]));
         let e = Effect {
-            colors: 3,
+            colors: 9,
             fade: true,
             ..e
         };
+        assert_eq!(
+            encode_effect(Zone::LedC1, &e)[30],
+            7,
+            "cycle palette clamped too"
+        );
+        let e = Effect { colors: 3, ..e };
         assert_eq!(encode_effect(Zone::LedC1, &e)[30], 3);
     }
 
@@ -2723,6 +2732,40 @@ mod tests {
         expect(&p[0], "cc 34 02 00 00");
     }
 
+    thread_local! {
+        static SLEEPS: std::cell::RefCell<Vec<Duration>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    fn record_sleep(d: Duration) {
+        SLEEPS.with(|s| s.borrow_mut().push(d));
+    }
+
+    #[test]
+    fn sends_keep_the_switch_wait_and_effect_pacing() {
+        let mut d = driver();
+        d.calibration_loaded = true;
+        d.save_calibration = false;
+        d.sleep = record_sleep;
+        d.dev = Some(Box::new(FakeIo {
+            reply_len: 64,
+            fail_cmd: None,
+        }));
+        let stat = mode_index(Zone::DLed1, Mode::Effect(EffectKind::Static));
+        d.set("d_led1.mode", &stat).unwrap(); // cc 32 00, effect, apply
+        d.set("d_led1.color", &Value::Color([1, 2, 3])).unwrap(); // a second effect at once
+        let sleeps = SLEEPS.with(|s| s.borrow().clone());
+        assert!(
+            sleeps.contains(&Duration::from_millis(50)),
+            "the wait after cc 32: {sleeps:?}"
+        );
+        assert!(
+            sleeps.iter().any(|w| *w > Duration::ZERO
+                && *w <= Duration::from_millis(100)
+                && *w != Duration::from_millis(50)),
+            "the second effect write waits out the 100 ms limit: {sleeps:?}"
+        );
+    }
+
     #[test]
     fn leaving_per_led_restores_the_effect_slot() {
         let mut d = driver();
@@ -2776,6 +2819,8 @@ mod tests {
     /// Without the opt-in it opens nothing, so a bare `cargo test -- --ignored` stays read-only (#35).
     /// Raw steps: `raw_slot=<s>:on|off`, `raw_static=<zone key>:<rrggbb>:<0..255>`, `cal_dled2=<ORDER>`.
     /// Add `FUSION2_DRY=1` to print the packets instead of sending them.
+    /// As a unit-test build it loads no saved calibration and saves only to the private test
+    /// store (#50), so counts set here don't reach the user's calibration file.
     #[test]
     #[ignore]
     fn fusion2_session() {
@@ -2814,13 +2859,12 @@ mod tests {
             .filter(|s| !s.is_empty())
         {
             let (id, v) = step.split_once('=').unwrap();
-            let send = |d: &Fusion2, packets: &[Packet]| {
-                for p in packets {
-                    if dry {
-                        show(p);
-                    } else {
-                        d.dev.as_ref().unwrap().send_feature(p).unwrap();
-                    }
+            // Raw steps go through send_all too, so they keep the effect pacing and 0x32 wait.
+            let send = |d: &mut Fusion2, packets: &[Packet]| {
+                if dry {
+                    packets.iter().for_each(show);
+                } else {
+                    d.send_all(packets).unwrap();
                 }
             };
             if id == "raw_slot" {
@@ -2838,7 +2882,7 @@ mod tests {
                     p[12] = MAX_BRIGHTNESS;
                     p[14..17].copy_from_slice(&[255, 255, 255]);
                 }
-                send(&d, &[p, apply(1 << slot)]);
+                send(&mut d, &[p, apply(1 << slot)]);
             } else if id == "raw_static" {
                 // `<zone key>:<rrggbb>:<brightness byte>`: static colour with a raw brightness byte, for the
                 // brightness-scale check and restoring OpenRGB's 255.
@@ -2857,7 +2901,7 @@ mod tests {
                     },
                 );
                 p[12] = b.parse().unwrap();
-                send(&d, &[p, apply(zone.mask())]);
+                send(&mut d, &[p, apply(zone.mask())]);
             } else if id == "cal_dled2" {
                 // `0x33` field-order check: change only D_LED2's word, then compare `0x60` bytes 40..64.
                 let dump = |d: &Fusion2| {
