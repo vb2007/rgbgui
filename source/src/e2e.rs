@@ -209,8 +209,10 @@ async fn scenario() {
     .await;
     // An action that can't be undone asks first (#190). A click on Cancel, Return (Cancel has
     // the focus) and Escape each close it and send nothing; Confirm sends exactly one trigger.
-    // Presses are never merged, so a stray trigger would show as a count above 4.
+    // Presses are never merged, and the barrier waits out anything sent before it, so the
+    // counts are exact.
     let asking = || find(&ui, "mock:keyboard/reset/confirm").is_some();
+    let presses = || control(&ui, "mock:keyboard", "presses").text.to_string();
     for close in [None, Some("\n"), Some("\u{1b}")] {
         press(&ui, "mock:keyboard/reset");
         assert!(asking(), "no confirmation");
@@ -218,7 +220,10 @@ async fn scenario() {
             find(&ui, "mock:keyboard/reset/cancel")
                 .and_then(|e| e.accessible_description())
                 .as_deref(),
-            Some("Every setting on the keyboard goes back to its default. This can't be undone."),
+            Some(
+                "Factory reset? Every setting on the keyboard goes back to its default. \
+                 This can't be undone."
+            ),
         );
         match close {
             None => press(&ui, "mock:keyboard/reset/cancel"),
@@ -226,21 +231,28 @@ async fn scenario() {
         }
         assert!(!asking(), "{close:?} left it open");
     }
-    sleep(Duration::from_millis(400)).await;
-    assert_eq!(
-        control(&ui, "mock:keyboard", "presses").text,
-        "3",
-        "a cancelled reset was sent"
-    );
-    press(&ui, "mock:keyboard/reset");
-    press(&ui, "mock:keyboard/reset/confirm");
+    barrier(&ui).await;
+    assert_eq!(presses(), "3", "a cancelled reset was sent");
+    // The popup opens over its button, so a quick second click (of a double-click) may land
+    // on Confirm: the pointer does nothing there until 500 ms have passed. Keys and assistive
+    // tech work at once (above).
+    element(&ui, "mock:keyboard/reset")
+        .single_click(PointerEventButton::Left)
+        .await;
+    assert!(asking(), "no confirmation from a click");
+    element(&ui, "mock:keyboard/reset/confirm")
+        .single_click(PointerEventButton::Left)
+        .await;
+    assert!(asking(), "a click right after opening closed it");
+    barrier(&ui).await;
+    assert_eq!(presses(), "3", "a click right after opening confirmed");
+    sleep(Duration::from_millis(500)).await;
+    element(&ui, "mock:keyboard/reset/confirm")
+        .single_click(PointerEventButton::Left)
+        .await;
     assert!(!asking(), "confirm left it open");
-    until("the reset", || {
-        control(&ui, "mock:keyboard", "presses").text == "4"
-    })
-    .await;
-    sleep(Duration::from_millis(400)).await;
-    assert_eq!(control(&ui, "mock:keyboard", "presses").text, "4");
+    barrier(&ui).await;
+    assert_eq!(presses(), "4", "one confirm, one reset");
 
     // Key map: select two keys, pick an action, Apply; exactly those keys change. A save in
     // front (100 ms on the mock) keeps the writes queued, so the keys show as pending first.
@@ -1150,6 +1162,14 @@ async fn select(ui: &AppWindow, device: &str) {
         Some(id) => until(&format!("{device} page"), || find(ui, &id).is_some()).await,
         None => sleep(Duration::from_millis(50)).await,
     }
+}
+
+/// Waits until the worker has run every command sent before this: commands run in order, so
+/// the reply to a toggle of the mock keyboard's N-key rollover comes after theirs.
+async fn barrier(ui: &AppWindow) {
+    let on = control(ui, "mock:keyboard", "nkro").on;
+    press(ui, "mock:keyboard/nkro");
+    until("barrier", || control(ui, "mock:keyboard", "nkro").on != on).await;
 }
 
 /// Waits up to 3 s for `cond`, letting the event loop deliver worker updates meanwhile.
