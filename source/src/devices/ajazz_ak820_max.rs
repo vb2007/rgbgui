@@ -1852,31 +1852,55 @@ const DKS_EVENTS: [&str; 4] = ["None", "Tap", "Hold to next", "Keep holding"];
 const DKS_SEED: [u8; 4] = [0x2F, 0, 0, 0];
 /// The DKS start point in mm, the vendor's range.
 const DKS_START: (f32, f32) = (0.5, 2.5);
-/// The keys this app put in an `ADVANCED` mode, kept across runs (`slot=mode`, hex): modes
-/// can't be read back on 1.13, and the Fn guard must still know them after a restart. Marked
-/// before the first SET of a change into such a mode, cleared once a Normal or rapid-trigger
-/// record has landed.
+/// The keys this app put in an `ADVANCED` mode, kept across runs: modes can't be read back on
+/// 1.13, and the Fn guard must still know them after a restart. `slot=mode` (hex) once the
+/// record has landed; `slot=mode?` from before the first SET of the change until then, so a
+/// change that fails halfway still blocks Fn but proves nothing else. Cleared once a Normal or
+/// rapid-trigger record has landed.
 /// shortcut: a key with no mark counts as Normal, so a mode set by the vendor app (or before
 /// this file existed) is invisible; there is no way to read it.
 const KEY_MODES: &str = "key-modes.conf";
 /// The section in `KEY_MODES`: the model, not the port, so a cable moved to another port keeps
 /// its marks.
-/// shortcut: two AK820 MAX boards would share it (the last write per key wins); key it by a
-/// board id if anyone has two.
+/// shortcut: two AK820 MAX boards share it per key (each save re-reads the file, so the last
+/// write per key wins); key it by a board id if anyone has two.
 const KEY_MODES_ID: &str = "ajazz_ak820_max:3151:4015";
 
-/// The marks in `KEY_MODES` under `id`, per slot (0 = none). `None` when the file exists but
-/// can't be read or holds something else: then every key counts as maybe advanced.
-fn load_marks(id: &str) -> Option<[u8; 128]> {
+/// One key's mark in `KEY_MODES`: its advanced mode (0 = none), and whether that record is
+/// known to have landed.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Mark {
+    mode: u8,
+    landed: bool,
+}
+
+/// The marks in `KEY_MODES` under `id`, per slot. `None` when the file exists but can't be
+/// read or holds something else: then every key counts as maybe advanced.
+fn load_marks(id: &str) -> Option<[Mark; 128]> {
     let saved = crate::config::try_load_in(KEY_MODES, id).ok()?;
-    let mut marks = [0; 128];
+    let mut marks = [Mark::default(); 128];
     for (slot, mode) in saved {
         let slot: usize = slot.parse().ok().filter(|s| *s < marks.len())?;
-        marks[slot] = u8::from_str_radix(&mode, 16)
+        let (mode, landed) = match mode.strip_suffix('?') {
+            Some(m) => (m, false),
+            None => (mode.as_str(), true),
+        };
+        let mode = u8::from_str_radix(mode, 16)
             .ok()
             .filter(|m| ADVANCED.contains(m))?;
+        marks[slot] = Mark { mode, landed };
     }
     Some(marks)
+}
+
+fn unreadable_marks() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Unsupported,
+        format!(
+            "{KEY_MODES} can't be read, so any key may be in toggle, mod-tap or DKS: fix it or \
+             restore {KEY_MODES}.bak (removing it forgets which keys are)"
+        ),
+    )
 }
 
 /// One key's Hall settings after a per-key control change, or `None` if the value is out of range.
@@ -2843,7 +2867,7 @@ struct Ak820Max<T: Transport, C: Clock> {
     backed_up: Vec<String>,
     /// This board's section in `KEY_MODES`, and its marks (`load_marks`).
     modes_key: String,
-    marks: Option<[u8; 128]>,
+    marks: Option<[Mark; 128]>,
 }
 
 impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
@@ -2872,35 +2896,43 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
     fn maybe_advanced(&self, slot: u8) -> bool {
         let slot = usize::from(slot);
         self.host.hall[slot].is_some_and(|k| ADVANCED.contains(&k.mode))
-            || self.marks.is_none_or(|m| m[slot] != 0)
+            || self.marks.is_none_or(|m| m[slot].mode != 0)
     }
 
-    /// The key's mode as far as this app knows: this session's, else its mark, else Normal.
+    /// The key's mode as far as this app knows: this session's, else its landed mark, else
+    /// Normal. `None` for a tentative mark or unreadable marks.
     fn known_mode(&self, slot: u8) -> Option<u8> {
         let slot = usize::from(slot);
-        match self.host.hall[slot] {
-            Some(k) => Some(k.mode),
-            None => self.marks.map(|m| m[slot]),
+        match (self.host.hall[slot], self.marks.map(|m| m[slot])) {
+            (Some(k), _) => Some(k.mode),
+            (None, Some(Mark { mode, landed })) if landed || mode == 0 => Some(mode),
+            _ => None,
         }
     }
 
-    /// Saves `mode` (0 clears) as the key's mark, unless it already is. A failed save keeps
-    /// the old marks.
-    fn mark(&mut self, slot: u8, mode: u8) -> io::Result<()> {
-        if self.marks.is_some_and(|m| m[usize::from(slot)] == mode) {
+    /// Saves the key's mark, re-reading the file first so other keys' marks (another board's,
+    /// in this model's section) stay. Nothing is written if the mark is already so; a failed
+    /// save keeps the old marks.
+    fn mark(&mut self, slot: u8, mark: Mark) -> io::Result<()> {
+        let mark = if mark.mode == 0 {
+            Mark::default()
+        } else {
+            mark
+        };
+        let mut marks = load_marks(&self.modes_key).ok_or_else(unreadable_marks)?;
+        self.marks = Some(marks);
+        if marks[usize::from(slot)] == mark {
             return Ok(());
         }
-        let mut marks = self.marks.ok_or_else(|| {
-            io::Error::other(format!(
-                "{KEY_MODES} can't be read: fix or remove it to change key modes"
-            ))
-        })?;
-        marks[usize::from(slot)] = mode;
+        marks[usize::from(slot)] = mark;
         let saved = marks
             .iter()
             .enumerate()
-            .filter(|(_, m)| **m != 0)
-            .map(|(slot, m)| (slot.to_string(), format!("{m:02x}")))
+            .filter(|(_, m)| m.mode != 0)
+            .map(|(slot, m)| {
+                let tentative = if m.landed { "" } else { "?" };
+                (slot.to_string(), format!("{:02x}{tentative}", m.mode))
+            })
             .collect();
         crate::config::save_in(KEY_MODES, &self.modes_key, &saved)?;
         self.marks = Some(marks);
@@ -3217,6 +3249,10 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
     }
 
     fn set(&mut self, control: &str, value: &Value) -> io::Result<()> {
+        if self.marks.is_none() {
+            // a fixed or restored file counts without a restart
+            self.marks = load_marks(&self.modes_key);
+        }
         let state = self
             .state
             .clone()
@@ -3312,6 +3348,25 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
                 link.write(&report).inspect_err(|_| self.drop_link())
             }
             (c, Value::KeyValue(slot, v)) if c.starts_with("hall_") => {
+                // a key known only by its mark keeps that mode only through Key mode: a record
+                // built here would send defaults for its hold time or grid, unknown since then
+                let marked = self.marks.and_then(|m| m.get(*slot).copied());
+                let unknown = self.host.hall.get(*slot) == Some(&None);
+                if let Some(Mark { mode, .. }) = marked.filter(|m| m.mode != 0 && unknown)
+                    && c != "hall_mode"
+                {
+                    let name = MODE_BYTES
+                        .iter()
+                        .position(|m| *m == mode)
+                        .map_or("an advanced mode", |n| HALL_MODES[n]);
+                    return Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        format!(
+                            "this key was set to {name} before, and its hold time or grid isn't \
+                             known since the restart: pick its Key mode again first"
+                        ),
+                    ));
+                }
                 let state = self.fresh_switches()?;
                 let (slot, key, report) =
                     encode_hall_change(&state, &self.host.hall, c, *slot, *v)?;
@@ -3319,9 +3374,13 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
                     "hall_mode" => self.plan_bindings(slot, key.mode)?,
                     _ => Vec::new(),
                 };
-                // marked before the first SET, so a change that fails halfway still counts
+                // marked before the first SET, so a change that fails halfway still blocks Fn
                 if ADVANCED.contains(&key.mode) {
-                    self.mark(slot, key.mode)?;
+                    let tentative = Mark {
+                        mode: key.mode,
+                        landed: false,
+                    };
+                    self.mark(slot, tentative)?;
                 }
                 // the key's mode is unknown from the first SET until its record lands
                 for (layer, want) in needed {
@@ -3333,21 +3392,26 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
                 let (link, _) = self.link()?;
                 link.write(&report).inspect_err(|_| self.drop_link())?;
                 self.host.hall[usize::from(slot)] = Some(key); // the board switches to custom (3)
-                if !ADVANCED.contains(&key.mode)
-                    && self.marks.is_some_and(|m| m[usize::from(slot)] != 0)
-                {
-                    // the record landed: a failed save only keeps refusing Fn on this key
-                    // shortcut: a change other than Key mode on a key known only by its mark
-                    // sends Normal without plan_bindings, so a DKS key's rows stay in layers
-                    // 1..3 (idle in Normal); plan them here too if that ever matters
-                    let _ = self.mark(slot, 0);
-                }
+                // the record landed: the mark says so, or goes for Normal and rapid trigger; a
+                // failed save leaves the key counted as maybe advanced, which only blocks Fn
+                let landed = Mark {
+                    mode: if ADVANCED.contains(&key.mode) {
+                        key.mode
+                    } else {
+                        0
+                    },
+                    landed: true,
+                };
+                let _ = self.mark(slot, landed);
                 Ok(())
             }
             (id, Value::Action(i, action)) if Layer::from_id(id).is_some() => {
                 let layer = Layer::from_id(id).expect("matched");
                 let slot = keymap_keys().get(*i).ok_or_else(invalid)?.1;
                 let code = self.actions.encode(action, layer, slot)?;
+                if layer == Layer::Base1 && fn_action(code) && self.marks.is_none() {
+                    return Err(unreadable_marks());
+                }
                 if layer == Layer::Base1 && fn_action(code) && self.maybe_advanced(slot) {
                     return Err(io::Error::new(
                         io::ErrorKind::Unsupported,
@@ -4814,10 +4878,12 @@ mod tests {
         let fn_named = dev.actions.decode([0x0A, 0x01, 0, 0], Layer::Base1, 60);
         let r = dev.set("keymap_1", &Value::Action(k, fn_named));
         let frames = &dev.link.as_ref().unwrap().0.transport.frames;
-        r.is_err_and(|e| e.to_string().contains("set its Key mode to Normal"))
-            && frames
-                .iter()
-                .all(|f| f[0] != op::SET_KEY_SLOT && f[0] != op::GET_KEYMATRIX)
+        r.is_err_and(|e| {
+            let e = e.to_string();
+            e.contains("set its Key mode to Normal") || e.contains("can't be read")
+        }) && frames
+            .iter()
+            .all(|f| f[0] != op::SET_KEY_SLOT && f[0] != op::GET_KEYMATRIX)
     }
 
     #[test]
@@ -4830,7 +4896,11 @@ mod tests {
         }
         let mut run1 = restarted(&key, &replies);
         run1.set("hall_mode", &Value::KeyValue(60, 2.0)).unwrap();
-        assert_eq!(load_marks(&key).unwrap()[60], 0x04);
+        let toggle = Mark {
+            mode: 0x04,
+            landed: true,
+        };
+        assert_eq!(load_marks(&key).unwrap()[60], toggle);
         let mut run2 = restarted(&key, &[]);
         assert_eq!(run2.host.hall[60], None, "nothing known this session");
         assert!(fn_remap_refused(&mut run2));
@@ -4838,14 +4908,37 @@ mod tests {
         let mut run3 = restarted(&key, &replies);
         run3.set("hall_mode", &Value::KeyValue(60, 0.0)).unwrap();
         assert_eq!(sim_sets(&run3), [op::SET_HALL_KEY]);
-        assert_eq!(load_marks(&key), Some([0; 128]));
-        // and any 0x1A that lands as Normal (an actuation change on an unknown key) does too
+        assert_eq!(load_marks(&key), Some([Mark::default(); 128]));
+        // a change other than Key mode on a key known only by its mark: refused, as its hold
+        // time (or grid) would go out as defaults; nothing read or sent, the mark stays
+        let tapped = Mark {
+            mode: MOD_TAP,
+            landed: true,
+        };
+        restarted(&key, &[]).mark(60, tapped).unwrap();
         let mut run4 = restarted(&key, &[]);
-        run4.mark(60, MOD_TAP).unwrap();
-        let mut run5 = restarted(&key, &["8500", "9d03"]);
-        run5.set("hall_actuation", &Value::KeyValue(60, 1.5))
-            .unwrap();
-        assert_eq!(load_marks(&key), Some([0; 128]));
+        let e = run4
+            .set("hall_actuation", &Value::KeyValue(60, 1.5))
+            .unwrap_err();
+        assert!(e.to_string().contains("pick its Key mode again"), "{e}");
+        assert!(
+            run4.link.as_ref().unwrap().0.transport.frames.len() <= 2,
+            "only identify"
+        );
+        assert_eq!(load_marks(&key).unwrap()[60], tapped);
+        // a landed mod-tap mark lets a tap through after a restart
+        let written = format!("{}00002c00", "0".repeat(96));
+        let mut replies = Vec::new();
+        replies.extend(page_reads("")); // pre-read
+        replies.extend(page_reads(&written)); // read-back
+        let mut run5 = restarted(&key, &replies);
+        std::fs::create_dir_all(run5.backup_dir.as_ref().unwrap()).unwrap();
+        let i = keymap_keys().iter().position(|(_, s)| *s == 60).unwrap();
+        let space = Value::Action(i, Action::Keys(vec![0x0007_002C]));
+        run5.set("keymap_1_tap", &space).unwrap();
+        assert_eq!(sim_sets(&run5), [op::SET_KEY_SLOT]);
+        let _ = std::fs::remove_dir_all(run5.backup_dir.clone().unwrap());
+        restarted(&key, &[]).mark(60, Mark::default()).unwrap();
         // the mark goes out before the first SET: a change that fails before its record still
         // counts (here the tap write's backup can't be written)
         let f10 = format!("{}00004300", "0".repeat(96));
@@ -4860,8 +4953,17 @@ mod tests {
         dev.backup_dir = Some(blocker.join("inside-a-file"));
         assert!(dev.set("hall_mode", &Value::KeyValue(60, 4.0)).is_err());
         assert!(sim_sets(&dev).is_empty());
-        assert_eq!(load_marks(&key).unwrap()[60], MOD_TAP);
+        let tentative = Mark {
+            mode: MOD_TAP,
+            landed: false,
+        };
+        assert_eq!(load_marks(&key).unwrap()[60], tentative);
         assert!(fn_remap_refused(&mut restarted(&key, &[])));
+        // but it proves nothing: a tap there is refused, as the board may still be Normal
+        let e = restarted(&key, &[])
+            .set("keymap_1_tap", &space)
+            .unwrap_err();
+        assert!(e.to_string().contains("needs the key in Mod-tap"), "{e}");
         let _ = std::fs::remove_file(blocker);
     }
 
@@ -4874,7 +4976,13 @@ mod tests {
         }
         let mut run1 = restarted(&key, &replies);
         run1.set("hall_mode", &Value::KeyValue(60, 5.0)).unwrap();
-        assert_eq!(load_marks(&key).unwrap()[60], DKS);
+        assert_eq!(
+            load_marks(&key).unwrap()[60],
+            Mark {
+                mode: DKS,
+                landed: true
+            }
+        );
         assert!(fn_remap_refused(&mut restarted(&key, &[])));
         // DKS action 3 (layer 2) on that key, known from the mark alone
         let written = format!("{}00002c00", "0".repeat(96));
@@ -4906,11 +5014,38 @@ mod tests {
         let mut dev = restarted(&key, &[]);
         assert!(fn_remap_refused(&mut dev));
         assert!(
-            dev.mark(60, 0).is_err(),
+            dev.mark(60, Mark::default()).is_err(),
             "no save over a record it can't read"
         );
+        // through set(): a mode change is refused when its mark can't be saved, nothing sent
+        let mut replies = vec!["8500", "9d03"];
+        for _ in 0..=3 {
+            replies.extend(page_reads(""));
+        }
+        let mut dev = restarted(&key, &replies);
+        let e = dev.set("hall_mode", &Value::KeyValue(60, 2.0)).unwrap_err();
+        assert!(e.to_string().contains(".bak"), "{e}");
+        assert!(sim_sets(&dev).is_empty());
+        // fixed: the next set() reads it again, no restart needed
+        crate::config::save_in(KEY_MODES, &key, &Default::default()).unwrap();
+        let mut dev = restarted(&key, &["8500", "9d03"]);
+        dev.marks = None;
+        dev.set("hall_actuation", &Value::KeyValue(60, 1.5))
+            .unwrap();
+        assert_eq!(dev.marks, Some([Mark::default(); 128]));
+        // two boards (or two runs) on one section keep each other's marks
+        let shared = format!("two-boards-{}", std::process::id());
+        let (mut a, mut b) = (restarted(&shared, &[]), restarted(&shared, &[]));
+        let m = Mark {
+            mode: 0x04,
+            landed: true,
+        };
+        a.mark(60, m).unwrap();
+        b.mark(61, m).unwrap();
+        let both = load_marks(&shared).unwrap();
+        assert_eq!((both[60], both[61]), (m, m));
         // a missing section: never set
-        assert_eq!(load_marks("never-saved"), Some([0; 128]));
+        assert_eq!(load_marks("never-saved"), Some([Mark::default(); 128]));
         // the section is the model's, whatever the port
         let open = || Box::new(|| Err(io::Error::other("no device"))) as _;
         let now = Now::default();
