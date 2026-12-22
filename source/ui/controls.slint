@@ -232,6 +232,10 @@ export component ControlRow inherits VerticalLayout {
         }
         if control.kind == ControlKind.action: HorizontalLayout {
             alignment: start;
+            // The popup opens over its own button (and is pushed up near the window's bottom
+            // edge), so the second click of a double-click could land on the confirm button.
+            // It ignores the pointer until a double-click is over; keys work at once.
+            property <bool> armed;
 
             action := Button {
                 accessible-id: root.aid;
@@ -241,6 +245,7 @@ export component ControlRow inherits VerticalLayout {
                     if control.confirm == "" {
                         Backend.trigger(device, control.id);
                     } else {
+                        armed = false;
                         ask.show();
                     }
                 }
@@ -249,7 +254,7 @@ export component ControlRow inherits VerticalLayout {
             // An action that can't be undone asks first. Cancel has the focus, so Return or a
             // stray Space cancels, and so does Escape or a click outside.
             ask := PopupWindow {
-                width: 380px;
+                width: max(26rem, ask-body.min-width);
                 height: ask-body.preferred-height;
                 close-policy: close-on-click-outside;
                 forward-focus: cancel;
@@ -268,6 +273,7 @@ export component ControlRow inherits VerticalLayout {
                     Text {
                         text: action.text + "?";
                         font-weight: 700;
+                        wrap: word-wrap;
                         color: Theme.text;
                     }
 
@@ -281,11 +287,12 @@ export component ControlRow inherits VerticalLayout {
                         spacing: Theme.gap;
                         alignment: end;
 
-                        // the consequence again, so a screen reader says it with the focus
+                        // the question and the consequence again, so a screen reader says them
+                        // with the focus
                         cancel := Button {
                             text: "Cancel";
                             accessible-id: root.aid + "/cancel";
-                            accessible-description: control.confirm;
+                            accessible-description: action.text + "? " + control.confirm;
                             clicked => {
                                 ask.close();
                                 action.focus();
@@ -305,6 +312,17 @@ export component ControlRow inherits VerticalLayout {
                         }
                     }
                 }
+
+                Timer {
+                    interval: 500ms;
+                    running: !armed;
+                    triggered => {
+                        armed = true;
+                    }
+                }
+
+                // takes the pointer while unarmed, so the buttons under it don't get it
+                if !armed: TouchArea { }
             }
         }
         if control.kind == ControlKind.readout: Text {
