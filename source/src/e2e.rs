@@ -233,9 +233,14 @@ async fn scenario() {
     }
     barrier(&ui).await;
     assert_eq!(presses(), "3", "a cancelled reset was sent");
+    // Keys and assistive tech confirm at once, with no wait.
+    press(&ui, "mock:keyboard/reset");
+    press(&ui, "mock:keyboard/reset/confirm");
+    assert!(!asking(), "an immediate confirm left it open");
+    barrier(&ui).await;
+    assert_eq!(presses(), "4", "an immediate confirm sent no reset");
     // The popup opens over its button, so a quick second click (of a double-click) may land
-    // on Confirm: the pointer does nothing there until 500 ms have passed. Keys and assistive
-    // tech work at once (above).
+    // on Confirm: the pointer does nothing there until 500 ms have passed.
     element(&ui, "mock:keyboard/reset")
         .single_click(PointerEventButton::Left)
         .await;
@@ -245,14 +250,14 @@ async fn scenario() {
         .await;
     assert!(asking(), "a click right after opening closed it");
     barrier(&ui).await;
-    assert_eq!(presses(), "3", "a click right after opening confirmed");
+    assert_eq!(presses(), "4", "a click right after opening confirmed");
     sleep(Duration::from_millis(500)).await;
     element(&ui, "mock:keyboard/reset/confirm")
         .single_click(PointerEventButton::Left)
         .await;
     assert!(!asking(), "confirm left it open");
     barrier(&ui).await;
-    assert_eq!(presses(), "4", "one confirm, one reset");
+    assert_eq!(presses(), "5", "one confirm, one reset");
 
     // Key map: select two keys, pick an action, Apply; exactly those keys change. A save in
     // front (100 ms on the mock) keeps the writes queued, so the keys show as pending first.
