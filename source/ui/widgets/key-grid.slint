@@ -93,9 +93,8 @@ export component KeyGridEditor inherits VerticalLayout {
             wrap: word-wrap;
         }
 
-        // A row's name above its cells, and each cell's stage above its box: the cells wrap
-        // onto a second line when they don't fit (a narrow window, a large font), and each
-        // still says which stage it is.
+        // A row's name above its cells, two cells to a line, each with its stage above its
+        // box: they fit at 960 px at any font size, and each cell says which stage it is.
         for row-name[r] in root.grid-rows: VerticalLayout {
             spacing: 4px;
 
@@ -106,28 +105,31 @@ export component KeyGridEditor inherits VerticalLayout {
                 wrap: word-wrap;
             }
 
-            FlexboxLayout {
-                spacing: 6px;
+            for line in ceil(root.width-cols / 2): HorizontalLayout {
+                spacing: Theme.gap;
+                alignment: start;
 
-                for col-name[c] in root.grid-cols: VerticalLayout {
+                for k in min(2, root.width-cols - line * 2): cell := VerticalLayout {
+                    property <int> c: line * 2 + k;
+                    min-width: 10.5rem; // the two lines' columns line up
                     alignment: end; // boxes line up under labels of one or two lines
                     spacing: 2px;
 
                     Text {
-                        text: col-name;
+                        text: root.grid-cols[cell.c];
                         color: Theme.muted;
                         wrap: word-wrap;
                     }
 
                     Cell {
-                        allowed: c < root.grid-allowed.length ? root.grid-allowed[c] : [];
+                        allowed: cell.c < root.grid-allowed.length ? root.grid-allowed[cell.c] : [];
                         options: root.options;
-                        value: Backend.grid-edit.cells[r * root.width-cols + c];
+                        value: Backend.grid-edit.cells[r * root.width-cols + cell.c];
                         enabled: root.enabled && !Backend.grid-edit.applying;
-                        label: row-name + ", " + col-name + ", key " + root.key-name;
-                        aid: root.aid + "/" + root.key + "/" + r + "/" + c;
+                        label: row-name + ", " + root.grid-cols[cell.c] + ", key " + root.key-name;
+                        aid: root.aid + "/" + root.key + "/" + r + "/" + cell.c;
                         picked(option) => {
-                            Backend.grid-set(r * root.width-cols + c, option);
+                            Backend.grid-set(r * root.width-cols + cell.c, option);
                         }
                     }
                 }
