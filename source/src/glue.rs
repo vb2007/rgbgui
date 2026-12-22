@@ -128,13 +128,13 @@ pub fn connect(ui: &AppWindow) -> Connection {
         keymap::chord_text(&chord.iter().map(|u| u as u32).collect::<Vec<_>>()).into()
     });
     backend.on_chord_add(|chord, usage, max| {
-        let mut keys: Vec<i32> = chord.iter().collect();
-        if !keys.contains(&usage) && (keys.len() as i32) < max {
-            keys.push(usage);
-        }
-        model(keys)
+        model(keymap::chord_add(
+            &chord.iter().collect::<Vec<_>>(),
+            usage,
+            max,
+        ))
     });
-    backend.on_chord_pop(|chord| model(chord.iter().take(chord.row_count().saturating_sub(1))));
+    backend.on_chord_pop(|chord| model(keymap::chord_pop(&chord.iter().collect::<Vec<_>>())));
     backend.on_neighbour(|keys, i, dx, dy| neighbour(&keys.iter().collect::<Vec<_>>(), i, dx, dy));
 
     // The callbacks below act on what the UI currently shows, so they look the control up.
@@ -204,17 +204,20 @@ pub fn connect(ui: &AppWindow) -> Connection {
             }
         }
     });
-    let l = link.clone();
+    let (l, weak) = (link.clone(), ui.as_weak());
     backend.on_set_text(move |d, c, i, text| {
         // A control the driver disabled takes no writes, from assistive tech either.
         let value = found(&d, &c).filter(|c| !c.disabled);
         let Some(control) = value else { return };
+        let mut link = l.lock().unwrap();
         match from_text(&control, index(i), &text) {
-            Some(Value::LedColor(led, rgb)) => {
-                l.lock().unwrap().led(&d, &c, led, rgb, shown(&control))
-            }
-            Some(value) => send(d, c, value),
-            None => {}
+            Some(Value::LedColor(led, rgb)) => link.led(&d, &c, led, rgb, shown(&control)),
+            Some(value) => link.set(&d, &c, value),
+            None => return,
+        }
+        // a key-map key set this way shows as pending too
+        if let Some(ui) = weak.upgrade() {
+            mark_pending(&ui.global::<Backend>().get_devices(), &link);
         }
     });
     Connection {
@@ -552,7 +555,12 @@ fn sync_device(devices: &VecModel<Device>, row: usize, mut new: Device, after_wr
                 c.options = old.options;
                 c.bindings = update_rows(&old.bindings, c.bindings, |_, _| {});
                 // Key selection lives only in the UI.
-                c.keys = update_rows(&old.keys, c.keys, |o, n| n.selected = o.selected);
+                // Selection and the pending mark live only in the UI; mark_pending recalculates the latter
+                // after the sync.
+                c.keys = update_rows(&old.keys, c.keys, |o, n| {
+                    n.selected = o.selected;
+                    n.pending = o.pending;
+                });
                 controls.set_row_data(i, c);
             }
             new.controls = old.controls.clone();

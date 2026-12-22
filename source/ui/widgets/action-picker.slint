@@ -21,6 +21,7 @@ export component ActionPicker inherits VerticalLayout {
     RadioGroup {
         orientation: horizontal;
         enabled: root.enabled;
+        title: root.label + ": set the selected keys to";
 
         RadioButton {
             text: "An action";
@@ -51,43 +52,42 @@ export component ActionPicker inherits VerticalLayout {
             wrap: word-wrap;
         }
 
-        HorizontalLayout {
-            spacing: Theme.gap;
+        SearchList {
+            enabled: root.enabled;
+            items: Backend.usage-names;
+            label: root.label + " keys";
+            picked <=> root.usage;
+        }
 
-            SearchList {
-                enabled: root.enabled;
-                items: Backend.usage-names;
-                label: root.label + " keys";
-                picked <=> root.usage;
+        // left-aligned under the list, so they stay in view at narrow widths
+        HorizontalLayout {
+            spacing: 6px;
+            alignment: start;
+
+            Button {
+                text: "Add key";
+                accessible-label: "Add the picked key to the " + root.label + " key combination";
+                enabled: root.enabled && root.usage >= 0 && root.chord.length < root.max-keys;
+                clicked => {
+                    root.chord = Backend.chord-add(root.chord, Backend.usages[root.usage].code, root.max-keys);
+                }
             }
 
-            VerticalLayout {
-                alignment: start;
-                spacing: 6px;
-
-                Button {
-                    text: "Add key";
-                    enabled: root.enabled && root.usage >= 0 && root.chord.length < root.max-keys;
-                    clicked => {
-                        root.chord = Backend.chord-add(root.chord, Backend.usages[root.usage].code, root.max-keys);
-                    }
+            Button {
+                text: "Remove last";
+                accessible-label: "Remove the last key from the " + root.label + " key combination";
+                enabled: root.enabled && root.chord.length > 0;
+                clicked => {
+                    root.chord = Backend.chord-pop(root.chord);
                 }
+            }
 
-                Button {
-                    text: "Remove last";
-                    enabled: root.enabled && root.chord.length > 0;
-                    clicked => {
-                        root.chord = Backend.chord-pop(root.chord);
-                    }
-                }
-
-                Button {
-                    text: "Clear";
-                    accessible-label: "Clear the key combination";
-                    enabled: root.enabled && root.chord.length > 0;
-                    clicked => {
-                        root.chord = [];
-                    }
+            Button {
+                text: "Clear";
+                accessible-label: "Clear the " + root.label + " key combination";
+                enabled: root.enabled && root.chord.length > 0;
+                clicked => {
+                    root.chord = [];
                 }
             }
         }

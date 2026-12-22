@@ -2,7 +2,8 @@ import { LineEdit, ListView, Palette } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
 import { Backend } from "../model.slint";
 
-// A filterable list: type to narrow it, Up and Down to move, Enter or a click to pick.
+// A filterable list: type to narrow it; Up and Down (or a click) pick, as in a list box, so the
+// pick is what screen readers announce and what the accent fill shows. Picking only stages.
 export component SearchList inherits VerticalLayout {
     in property <[string]> items;
     in property <string> label; // what is being picked, for accessible names
@@ -21,9 +22,9 @@ export component SearchList inherits VerticalLayout {
         }
     }
 
-    // keep the cursor's row in view while arrowing through the list
+    // keep the picked row in view while arrowing through the list
     changed cursor => {
-        entries.content-y = clamp(entries.content-y, entries.visible-height - (root.cursor + 1) * root.row-height, -root.cursor * root.row-height);
+        entries.ensure-row-visible(root.cursor, ScrollBehavior.instant);
     }
 
     search := LineEdit {
@@ -36,11 +37,11 @@ export component SearchList inherits VerticalLayout {
         }
         key-pressed(e) => {
             if e.text == Key.DownArrow {
-                root.cursor = min(root.cursor + 1, root.shown.length - 1);
+                root.pick(min(root.cursor + 1, root.shown.length - 1));
                 return accept;
             }
             if e.text == Key.UpArrow {
-                root.cursor = max(root.cursor - 1, 0);
+                root.pick(max(root.cursor - 1, 0));
                 return accept;
             }
             if e.text == "\n" {
@@ -57,11 +58,11 @@ export component SearchList inherits VerticalLayout {
         accessible-label: root.label;
         for idx[i] in root.shown: Rectangle {
             height: root.row-height;
-            // The picked item is filled with the accent colour (at least 3:1 against the list);
-            // the cursor, which Up and Down move while the search has focus, is outlined.
+            // the pick is filled with the accent colour, at least 3:1 against the list
             background: idx == root.picked ? Palette.accent-background : transparent;
-            border-width: search.has-focus && i == root.cursor ? 2px : 0;
-            border-color: Theme.focus;
+            // and gets a ring while the search has focus, since that's where Up and Down act
+            border-width: search.has-focus && idx == root.picked ? 2px : 0;
+            border-color: Theme.page;
             accessible-role: list-item;
             accessible-label: root.items[idx];
             accessible-item-selected: idx == root.picked;

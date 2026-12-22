@@ -23,25 +23,59 @@ pub fn chord_text(usages: &[u32]) -> String {
     usages.iter().map(name).collect::<Vec<_>>().join(JOIN)
 }
 
-/// The action that `text` names: an option, by its exact name, or a chord of usage names
-/// joined with " + ", of at most `max_keys` usages a key map accepts.
+/// The action that `text` names: an option, by its exact name, or a chord of usage names (or
+/// "0x00070073" for a usage without one) joined with " + ", of at most `max_keys` usages a key
+/// map accepts. Options win when a text is both: an option and a chord of the same name do the
+/// same thing on the devices that have both.
 pub fn parse_action(text: &str, options: &[String], max_keys: usize) -> Option<Action> {
     let text = text.trim();
     if let Some(i) = options.iter().position(|o| o == text) {
         return Some(Action::Named(i));
     }
-    let usages = text
-        .split(JOIN)
-        .map(|name| {
-            let name = name.trim();
-            model::USAGES
-                .iter()
-                .find(|(_, n)| *n == name)
-                .map(|(u, _)| *u)
-        })
-        .collect::<Option<Vec<_>>>()?;
+    let usages = parse_chord(text)?;
     ((1..=max_keys).contains(&usages.len()) && usages.iter().all(|u| model::valid_usage(*u)))
         .then_some(Action::Keys(usages))
+}
+
+/// Splits a chord's text into usages, taking the longest known name at each step, since some
+/// names contain " + " themselves ("Vol +" followed by " + C" reads "Vol + + C").
+fn parse_chord(text: &str) -> Option<Vec<u32>> {
+    let mut usages = Vec::new();
+    let mut rest = text;
+    loop {
+        let (usage, len) = model::USAGES
+            .iter()
+            .filter(|(_, n)| {
+                rest.starts_with(n) && (rest.len() == n.len() || rest[n.len()..].starts_with(JOIN))
+            })
+            .max_by_key(|(_, n)| n.len())
+            .map(|(u, n)| (*u, n.len()))
+            .or_else(|| {
+                let token = rest.split(JOIN).next()?;
+                let usage = u32::from_str_radix(token.strip_prefix("0x")?, 16).ok()?;
+                Some((usage, token.len()))
+            })?;
+        usages.push(usage);
+        rest = &rest[len..];
+        if rest.is_empty() {
+            return Some(usages);
+        }
+        rest = rest.strip_prefix(JOIN)?;
+    }
+}
+
+/// `chord` with `usage` added at the end, unless it's already in it or the chord is full.
+pub fn chord_add(chord: &[i32], usage: i32, max_keys: i32) -> Vec<i32> {
+    let mut keys = chord.to_vec();
+    if !keys.contains(&usage) && (keys.len() as i32) < max_keys {
+        keys.push(usage);
+    }
+    keys
+}
+
+/// `chord` without its last usage.
+pub fn chord_pop(chord: &[i32]) -> Vec<i32> {
+    chord[..chord.len().saturating_sub(1)].to_vec()
 }
 
 /// The indices of `items` that contain `query`, ignoring case; all of them for an empty query.
@@ -100,6 +134,31 @@ mod tests {
     }
 
     #[test]
+    fn chords_with_plus_names_and_hex_usages_round_trip() {
+        for usages in [
+            vec![0x000C_00E9, 0x0007_0006],              // "Vol +" first, then "C"
+            vec![0x0007_00E0, 0x0007_0057, 0x0007_0006], // "KP +" in the middle
+            vec![0x0007_0073],                           // no short name: shown and parsed as hex
+        ] {
+            let text = chord_text(&usages);
+            assert_eq!(parse_chord(&text), Some(usages), "{text}");
+        }
+        assert_eq!(parse_chord("C + Nope"), None);
+        assert_eq!(parse_chord("C +"), None);
+    }
+
+    #[test]
+    fn chord_add_skips_duplicates_and_stops_when_full_and_pop_drops_the_last() {
+        let c = chord_add(&[], 1, 2);
+        let c = chord_add(&c, 1, 2);
+        assert_eq!(c, vec![1], "no duplicate");
+        let c = chord_add(&c, 2, 2);
+        assert_eq!(chord_add(&c, 3, 2), vec![1, 2], "full at max");
+        assert_eq!(chord_pop(&c), vec![1]);
+        assert_eq!(chord_pop(&[]), Vec::<i32>::new());
+    }
+
+    #[test]
     fn filter_ignores_case_and_keeps_order() {
         let items: Vec<SharedString> = ["Default", "Vol +", "Vol -", "Macro 1"]
             .map(Into::into)
@@ -109,9 +168,19 @@ mod tests {
     }
 
     #[test]
-    fn every_usage_offered_is_one_a_key_map_accepts() {
+    fn the_usages_offered_are_exactly_the_valid_ones() {
         let all = usages();
-        assert!(!all.is_empty());
+        let valid = model::USAGES
+            .iter()
+            .filter(|(u, _)| model::valid_usage(*u))
+            .count();
+        assert_eq!(all.len(), valid);
         assert!(all.iter().all(|u| model::valid_usage(u.code as u32)));
+        // one of each page is offered
+        assert!(
+            all.iter()
+                .any(|u| u.code as u32 == 0x0007_00E0 && u.name == "L Ctrl")
+        );
+        assert!(all.iter().any(|u| u.code as u32 >> 16 == 0x0C));
     }
 }

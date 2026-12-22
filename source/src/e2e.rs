@@ -88,6 +88,7 @@ async fn scenario() {
         ControlKind::Strip,
         ControlKind::PerKeyValue,
         ControlKind::ButtonMap,
+        ControlKind::KeyMap,
     ] {
         assert!(kinds.contains(&kind), "mock covers {kind:?}");
     }
@@ -169,6 +170,50 @@ async fn scenario() {
     }
     until("three saves", || {
         control(&ui, "mock:keyboard", "presses").text == "3"
+    })
+    .await;
+
+    // Key map: select two keys, pick an action, Apply; exactly those keys change. A save in
+    // front (100 ms on the mock) keeps the writes queued, so the keys show as pending first.
+    let action = |pos: usize| {
+        control(&ui, "mock:keyboard", "layer1")
+            .keys
+            .row_data(pos)
+            .unwrap()
+            .text
+            .to_string()
+    };
+    let pending = |pos: usize| {
+        element(&ui, &format!("mock:keyboard/layer1/{pos}"))
+            .accessible_description()
+            .is_some_and(|d| d == "being written")
+    };
+    let before: Vec<String> = (0..6).map(action).collect();
+    press(&ui, "mock:keyboard/layer1/2");
+    press(&ui, "mock:keyboard/layer1/4");
+    by_label(&ui, "Vol -").invoke_accessible_default_action();
+    press(&ui, "mock:keyboard/save");
+    by_label(
+        &ui,
+        "Apply the picked action to the keys selected in Layer 1",
+    )
+    .invoke_accessible_default_action();
+    assert!(
+        pending(2) && pending(4),
+        "the applied keys show as pending at once"
+    );
+    assert!(!pending(3), "a key not applied isn't pending");
+    until("two keys set and settled", || {
+        action(2) == "Vol -" && action(4) == "Vol -" && !pending(2) && !pending(4)
+    })
+    .await;
+    for pos in [0, 1, 3, 5] {
+        assert_eq!(action(pos), before[pos], "key {pos} changed");
+    }
+    // A key set by text: a chord.
+    set(&ui, "mock:keyboard/layer1/5", "L Ctrl + C");
+    until("chord on key 5", || {
+        value(&ui, "mock:keyboard/layer1/5") == "L Ctrl + C"
     })
     .await;
 
