@@ -31,7 +31,9 @@ component StepRow inherits HorizontalLayout {
     ComboBox {
         width: 125px;
         enabled: root.enabled;
+        // AT-SPI drops a ComboBox's value on Linux (Slint 1.19), so the choice goes in the description
         accessible-label: root.label + " " + root.name + " kind";
+        accessible-description: self.current-value;
         // only the kinds the device stores
         model: Backend.kind-names(root.kinds);
         current-index: Backend.position(root.kinds, root.step.kind);
@@ -117,6 +119,7 @@ component StepRow inherits HorizontalLayout {
         width: 95px;
         enabled: root.enabled;
         accessible-label: root.label + " " + root.name + " press or release";
+        accessible-description: self.current-value;
         model: ["Press", "Release"];
         current-index: root.step.down ? 0 : 1;
         selected => {
@@ -267,7 +270,9 @@ export component MacroEditor inherits VerticalLayout {
         ComboBox {
             min-width: 280px;
             accessible-id: root.aid;
+            // AT-SPI drops a ComboBox's value on Linux (Slint 1.19), so the choice goes in the description
             accessible-label: root.label + " slot";
+            accessible-description: self.current-index < 0 ? "none picked" : self.current-value;
             model: root.slots;
             // opening another slot would drop the staged edits
             enabled: !root.dirty;
@@ -336,6 +341,7 @@ export component MacroEditor inherits VerticalLayout {
                 width: 150px;
                 enabled: root.can-edit;
                 accessible-label: "Kind of step to add to " + Backend.macro-edit.name;
+                accessible-description: self.current-value;
                 model: Backend.kind-names(root.kinds);
                 current-index: 0;
             }
