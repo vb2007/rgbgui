@@ -628,9 +628,10 @@ impl<T: Read + Write + Send> Device for G733<T> {
     }
 }
 
-/// A scene on both zones. Each zone's effect goes first, then its colour: a colour needs a
-/// known effect, which after a reconnect only the effect write gives. RAM-intent, like every
-/// write here.
+/// A scene on both zones, bottom then top: a write to one zone can take the other off its
+/// effect (#38), so a scene never writes only one. Each zone's effect goes first, then its
+/// colour: a colour needs a known effect, which after a reconnect only the effect write gives
+/// (the zone flashes briefly in between). RAM-intent, like every write here.
 fn scene_plan(scene: &Scene) -> ScenePlan {
     let mut changes = Vec::new();
     let mut zone = |id: &str, effect: usize, color: Option<Rgb>| {
@@ -813,6 +814,15 @@ mod tests {
                 ("primary.color".into(), Value::Color([2, 2, 2])),
             ]
         );
+        let one = scene_plan(&Scene::Static([3, 3, 3])).changes;
+        assert_eq!(one[0], ("logo.effect".into(), Value::Index(1)));
+        assert_eq!(one[1], ("logo.color".into(), Value::Color([3, 3, 3])));
+        for s in &scenes {
+            let plan = scene_plan(s);
+            let ids: Vec<&str> = plan.changes.iter().map(|c| &*c.0).collect();
+            assert!(ids.iter().any(|i| i.starts_with("logo.")), "{s:?}");
+            assert!(ids.iter().any(|i| i.starts_with("primary.")), "{s:?}");
+        }
         assert_eq!(EFFECTS[2], "Breathing");
         assert_eq!(EFFECTS[3], "Colour cycle");
     }
