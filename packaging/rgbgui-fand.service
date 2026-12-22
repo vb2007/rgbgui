@@ -12,7 +12,9 @@ ExecStart=/usr/lib/rgbgui/rgbgui-fand
 # Runs after every stop, SIGKILL and watchdog kills included: hands back each fan in the
 # state file.
 ExecStopPost=/usr/lib/rgbgui/rgbgui-fand --restore
-# The loop pings after every whole cycle (1 s); a hung helper is killed within 5 s.
+# The loop pings after every whole cycle (1 s); a hung loop is killed within 5 s. Temperatures
+# are read on a thread per chip, so a read stuck in the kernel (an NVMe SMART fetch can wait
+# 60 s) only makes those values stale. Fan reads and NVML calls still run on the loop (#195).
 WatchdogSec=5s
 Restart=on-failure
 RuntimeDirectory=rgbgui-fand

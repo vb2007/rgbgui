@@ -7,14 +7,44 @@
 use super::Backend;
 use super::control::{FanKind, FanReading, Sensor, SensorClass};
 use crate::devices::fans::{channels, chips, device_name, read};
+use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// A chip's temperatures older than this are unreadable: its reader is stuck.
+const MAX_AGE: Duration = Duration::from_secs(2);
+const READ_EVERY: Duration = Duration::from_millis(500);
+/// How often the threaded backend looks for chips that appeared (a late module, a renumbering).
+const SCAN_EVERY: Duration = Duration::from_secs(10);
+
+type Slot = Arc<Mutex<Option<(Instant, Vec<Sensor>)>>>;
+
+/// One reader thread per chip, publishing timestamped temperatures. A read can block for a
+/// long time (an NVMe temperature is a SMART log fetch that can wait out
+/// nvme_core.admin_timeout, 60 s), and a thread stuck in the kernel can't be killed; on its
+/// own thread it only makes that chip's values stale, never the control loop.
+struct Sampler {
+    stop: Arc<AtomicBool>,
+    chips: BTreeMap<PathBuf, Slot>,
+    scanned: Option<Instant>,
+}
+
+impl Drop for Sampler {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+    }
+}
 
 pub struct Hwmon {
     root: PathBuf,
     /// Offer the PWM channels for control. False until the user decides on it87.
     headers: bool,
+    /// None: read on the caller's thread (tests).
+    sampler: Option<Sampler>,
 }
 
 impl Hwmon {
@@ -22,6 +52,55 @@ impl Hwmon {
         Hwmon {
             root: root.into(),
             headers,
+            sampler: None,
+        }
+    }
+
+    /// Temperatures read on a thread per chip: for the helper itself.
+    pub fn threaded(root: &Path, headers: bool) -> Hwmon {
+        let sampler = Sampler {
+            stop: Arc::default(),
+            chips: BTreeMap::new(),
+            scanned: None,
+        };
+        Hwmon {
+            sampler: Some(sampler),
+            ..Hwmon::new(root, headers)
+        }
+    }
+
+    /// Starts a reader for each chip that has none yet.
+    fn scan(&mut self) {
+        let named = self.named();
+        let Some(s) = self.sampler.as_mut() else {
+            return;
+        };
+        if s.scanned.is_some_and(|t| t.elapsed() < SCAN_EVERY) {
+            return;
+        }
+        s.scanned = Some(Instant::now());
+        for (dir, chip) in named {
+            if s.chips.contains_key(&dir) {
+                continue;
+            }
+            let slot = Slot::default();
+            let key = dir.clone();
+            s.chips.insert(key.clone(), slot.clone());
+            let stop = s.stop.clone();
+            let spawned = std::thread::Builder::new()
+                .name(format!("hwmon {chip}"))
+                .spawn(move || {
+                    while !stop.load(Ordering::SeqCst) {
+                        let values = chip_sensors(&dir, &chip);
+                        *slot.lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some((Instant::now(), values));
+                        std::thread::sleep(READ_EVERY);
+                    }
+                });
+            // that chip reads as missing, and is tried again at the next scan
+            if spawned.is_err() {
+                s.chips.remove(&key);
+            }
         }
     }
 
@@ -51,6 +130,26 @@ impl Hwmon {
             _ => Err(not_found(id)),
         }
     }
+}
+
+/// The temperatures of one chip, `chip` being its stable name.
+fn chip_sensors(dir: &Path, chip: &str) -> Vec<Sensor> {
+    let name = chip.split('@').next().unwrap_or_default();
+    channels(dir)
+        .into_iter()
+        .filter(|(kind, _)| *kind == "temp")
+        .map(|(_, n)| {
+            let label = read(dir, &format!("temp{n}_label"));
+            let celsius = read(dir, &format!("temp{n}_input"))
+                .and_then(|v| v.parse::<f32>().ok())
+                .map(|m| m / 1000.0);
+            Sensor {
+                id: format!("{chip}/temp{n}"),
+                class: class(name, label.as_deref()),
+                celsius,
+            }
+        })
+        .collect()
 }
 
 fn not_found(id: &str) -> io::Error {
@@ -127,27 +226,27 @@ impl Backend for Hwmon {
             .collect()
     }
 
+    /// Threaded: the readers' latest values, unreadable once older than `MAX_AGE`; a chip
+    /// whose reader never got a value through isn't listed.
     fn sensors(&mut self) -> Vec<Sensor> {
-        self.named()
-            .into_iter()
-            .flat_map(|(dir, chip)| {
-                let name = chip.split('@').next().unwrap_or_default().to_string();
-                channels(&dir)
-                    .into_iter()
-                    .filter(|(kind, _)| *kind == "temp")
-                    .map(move |(_, n)| {
-                        let label = read(&dir, &format!("temp{n}_label"));
-                        let celsius = read(&dir, &format!("temp{n}_input"))
-                            .and_then(|v| v.parse::<f32>().ok())
-                            .map(|m| m / 1000.0);
-                        Sensor {
-                            id: format!("{chip}/temp{n}"),
-                            class: class(&name, label.as_deref()),
-                            celsius,
-                        }
-                    })
-            })
-            .collect()
+        self.scan();
+        let Some(s) = &self.sampler else {
+            return (self.named().iter())
+                .flat_map(|(dir, chip)| chip_sensors(dir, chip))
+                .collect();
+        };
+        let mut out = Vec::new();
+        for slot in s.chips.values() {
+            let guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((at, values)) = guard.as_ref() {
+                let fresh = at.elapsed() <= MAX_AGE;
+                out.extend(values.iter().map(|v| Sensor {
+                    celsius: v.celsius.filter(|_| fresh),
+                    ..v.clone()
+                }));
+            }
+        }
+        out
     }
 
     /// The mode must still be manual (1) and the duty ours (within the chip's rounding).
@@ -397,6 +496,42 @@ pub(crate) mod tests {
             (file(&root, "pwm2_enable"), file(&root, "pwm2")),
             ("1".into(), "120".into())
         );
+    }
+
+    /// A read that blocks (here a FIFO with no writer, as an NVMe read waiting out its
+    /// timeout) holds up neither the caller nor the other chips; its values go stale.
+    #[test]
+    fn a_blocked_chip_read_goes_stale_without_holding_up_the_loop() {
+        let root = fake("blocked");
+        let nvme = root.join("hwmon2/temp1_input");
+        let mut h = Hwmon::threaded(&root, false);
+        let start = Instant::now();
+        let fresh = |s: &[Sensor], id: &str| s.iter().any(|s| s.id == id && s.celsius.is_some());
+        while !fresh(&h.sensors(), "nvme@nvme0/temp1") {
+            assert!(start.elapsed() < Duration::from_secs(3), "no first values");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        fs::remove_file(&nvme).unwrap();
+        let fifo = std::ffi::CString::new(nvme.to_str().unwrap()).unwrap();
+        // SAFETY: a valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o644) }, 0);
+        std::thread::sleep(MAX_AGE + READ_EVERY * 2);
+        let t = Instant::now();
+        let s = h.sensors();
+        assert!(
+            t.elapsed() < Duration::from_millis(100),
+            "{:?}",
+            t.elapsed()
+        );
+        assert!(
+            s.iter()
+                .any(|s| s.id == "nvme@nvme0/temp1" && s.celsius.is_none()),
+            "{s:?}"
+        );
+        assert!(fresh(&s, "coretemp@coretemp.0/temp1"), "{s:?}");
+        drop(h);
+        // let the stuck reader go: a writer opens and closes the FIFO
+        drop(fs::OpenOptions::new().write(true).open(&nvme));
     }
 
     #[test]

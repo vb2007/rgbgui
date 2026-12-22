@@ -47,7 +47,7 @@ fn arg(args: &[String], name: &str) -> Option<PathBuf> {
 fn backends(hwmon: &Path) -> Vec<Box<dyn Backend>> {
     // headers stay off until the user decides on it87 (#75 §1); temperatures only.
     // shortcut: no GPU backend until the shared NVML loader and its write calls are reviewed
-    vec![Box::new(Hwmon::new(hwmon, false))]
+    vec![Box::new(Hwmon::threaded(hwmon, false))]
 }
 
 fn run() -> io::Result<()> {
