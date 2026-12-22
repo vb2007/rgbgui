@@ -23,6 +23,11 @@ case $prefix in
     /*) ;;
     *) echo "--prefix must be an absolute path" >&2; exit 2 ;;
 esac
+# One spelling per folder (/usr/, //usr and /usr/. are /usr), and nothing sed or Exec= would misread.
+prefix=$(realpath -ms -- "$prefix")
+case $prefix in
+    *[!A-Za-z0-9._/-]*) echo "--prefix may hold only letters, digits and . _ / -" >&2; exit 2 ;;
+esac
 if [ "$(id -u)" -ne 0 ]; then
     echo "Run it as root: sudo $0" >&2
     exit 1
@@ -66,4 +71,5 @@ if [ -n "$purge" ]; then
 elif [ -n "$home" ] && [ -d "$config" ]; then
     echo "Kept your settings in $config; run with --purge to delete them."
 fi
-echo "RGB GUI is uninstalled. i2c-dev stays loaded until the next reboot."
+echo "RGB GUI is uninstalled. The device access it gave lasts until a reboot (or a replug, for USB"
+echo "devices), and i2c-dev stays loaded until the next reboot."

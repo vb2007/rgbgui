@@ -26,5 +26,5 @@ echo "== left behind vs before"; comm -3 /tmp/before /tmp/after3
 test -f /home/tester/.config/rgbgui/calibration.conf && echo "settings kept"
 echo "== uninstall --purge"; SUDO_USER=tester ./uninstall.sh --purge 2>&1
 test -e /home/tester/.config/rgbgui && echo "SETTINGS STILL THERE" || echo "settings purged"
-echo "== --prefix /usr"; ./install.sh --prefix /usr >/dev/null 2>&1; ls /usr/bin/rgbgui /usr/lib/udev/rules.d/70-rgbgui.rules /usr/lib/modules-load.d/rgbgui-i2c.conf; ./uninstall.sh --prefix /usr >/dev/null 2>&1; snap >/tmp/after4; echo "left behind after prefix round:"; comm -3 /tmp/after3 /tmp/after4 | grep -v '/home/tester/.config' || true
+echo "== --prefix /usr/ (normalised to /usr)"; ./install.sh --prefix /usr/ >/dev/null 2>&1; ls /usr/bin/rgbgui /usr/lib/udev/rules.d/70-rgbgui.rules /usr/lib/modules-load.d/rgbgui-i2c.conf; ./uninstall.sh --prefix /usr/ >/dev/null 2>&1; snap >/tmp/after4; echo "left behind after prefix round:"; comm -3 /tmp/after3 /tmp/after4 | grep -v '/home/tester/.config' || true
 echo "== bad args"; ./install.sh --prefix relative || echo "rc=$?"

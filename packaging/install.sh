@@ -21,6 +21,11 @@ case $prefix in
     /*) ;;
     *) echo "--prefix must be an absolute path" >&2; exit 2 ;;
 esac
+# One spelling per folder (/usr/, //usr and /usr/. are /usr), and nothing sed or Exec= would misread.
+prefix=$(realpath -ms -- "$prefix")
+case $prefix in
+    *[!A-Za-z0-9._/-]*) echo "--prefix may hold only letters, digits and . _ / -" >&2; exit 2 ;;
+esac
 if [ "$(id -u)" -ne 0 ]; then
     echo "Run it as root: sudo $0" >&2
     exit 1
