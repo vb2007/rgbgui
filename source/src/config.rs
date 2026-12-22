@@ -8,6 +8,8 @@
 //! - `scenes.conf` (`SCENES`): the named scenes saved on the Scenes page (#172), in one
 //!   `[scenes]` section of `name=scene` lines, through `try_load_in` and `save_in`, with the same
 //!   `.bak`. A file of its own, so a bad hand edit there can't void the restore settings.
+//! - `key-modes.conf`: the AK820 MAX keys this app put in a toggle or mod-tap mode, which the
+//!   board can't report back (`devices::ajazz_ak820_max`), through `try_load_in` and `save_in`.
 //!
 //! Run one instance at a time: with two, the last save wins.
 //! Each file is one section per device id:
