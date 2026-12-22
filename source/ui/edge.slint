@@ -69,6 +69,9 @@ export component ScrollThumb {
         y: root.end + (root.track - root.length) * (-root.content-y / root.scrollable);
         border-radius: 3px;
         background: Theme.border;
+        // in the page colour, so the thumb stands out from a list's accent-filled pick too
+        border-width: 1px;
+        border-color: Theme.page;
     }
 }
 
