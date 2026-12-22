@@ -52,7 +52,8 @@ pub fn load_in(file: &str, device_id: &str) -> Settings {
         .unwrap_or_default()
 }
 
-/// `save` to `file` in the config directory, after copying the old file to `<file>.bak`.
+/// `save` to `file` in the config directory, after copying the old file to `<file>.bak`
+/// (one generation: the file as it was before this save). A failed copy fails the save.
 pub fn save_in(file: &str, device_id: &str, settings: &Settings) -> io::Result<()> {
     save_with(&file_path(file)?, device_id, settings, true)
 }
@@ -141,8 +142,8 @@ fn write_section(
     let dir = path.parent().unwrap_or(Path::new("."));
     fs::create_dir_all(dir)?;
     if backup && path.exists() {
-        // the last good file (a corrupt one went to .bad above), for undoing a bad save by hand
-        fs::copy(path, path.with_extension("conf.bak"))?;
+        // the file before this save (a corrupt one went to .bad above), one generation only
+        fs::copy(path, backup_path(path))?;
     }
     // Write a temp file beside it and rename over it, so a crash leaves the old file or the new one.
     let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -161,6 +162,12 @@ fn write_section(
     // file is already replaced, and a failed directory fsync can't be undone here.
     let _ = fs::File::open(dir).and_then(|d| d.sync_all());
     Ok(())
+}
+
+fn backup_path(path: &Path) -> PathBuf {
+    let mut bak = path.as_os_str().to_owned();
+    bak.push(".bak");
+    bak.into()
 }
 
 /// The whole file: empty when it doesn't exist, InvalidData when it isn't ours to parse.
@@ -379,17 +386,28 @@ mod tests {
 
     #[test]
     fn settings_saves_keep_a_backup_of_the_last_file_and_stay_in_the_test_dir() {
-        let path = super::dir().unwrap().join(SETTINGS);
-        assert!(path.starts_with(std::env::temp_dir()), "{}", path.display());
-        let bak = path.with_extension("conf.bak");
+        let shared = super::dir().unwrap().join(SETTINGS);
+        assert!(
+            shared.starts_with(std::env::temp_dir()),
+            "{}",
+            shared.display()
+        );
+        // a private file: other tests save to the shared settings.conf in parallel
+        let d = dir("backup");
+        let path = d.join("settings.conf");
         let one = settings(&[("logo.effect", "choice:Static")]);
         let two = settings(&[("logo.effect", "choice:Off")]);
-        save_in(SETTINGS, "test:backup", &one).unwrap();
-        save_in(SETTINGS, "test:backup", &two).unwrap();
-        assert_eq!(load_in(SETTINGS, "test:backup"), two);
-        assert_eq!(load_from(&bak, "test:backup"), one);
-        save_in(SETTINGS, "test:backup", &Settings::new()).unwrap();
-        assert_eq!(load_in(SETTINGS, "test:backup"), Settings::new());
+        save_with(&path, "dev", &one, true).unwrap();
+        assert!(
+            !d.join("settings.conf.bak").exists(),
+            "nothing to back up yet"
+        );
+        save_with(&path, "dev", &two, true).unwrap();
+        assert_eq!(load_from(&path, "dev"), two);
+        assert_eq!(load_from(&d.join("settings.conf.bak"), "dev"), one);
+        // appended, whatever the extension
+        assert_eq!(backup_path(Path::new("a/b.txt")), Path::new("a/b.txt.bak"));
+        fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]
