@@ -91,10 +91,11 @@ pub const SETTINGS: [SettingSpec; 3] = [
     },
     SettingSpec {
         id: "haptic_intensity",
+        // The firmware clamps 0 to 1 (read back live), so 1 is the real minimum.
         label: "Haptic intensity (approximate scale; default 2)",
         setting: 0x4f,
         toggle: false,
-        min: 0,
+        min: 1,
         max: 4,
         step: 1,
         unit: "",
@@ -1799,6 +1800,11 @@ mod tests {
         assert_eq!(timeout.value_of(&Value::Number(179.0)), Some(120));
         assert_eq!(SETTINGS[1].value_of(&Value::Bool(true)), Some(1));
         assert_eq!(SETTINGS[2].value_of(&Value::Number(7.0)), Some(4));
+        assert_eq!(
+            SETTINGS[2].value_of(&Value::Number(0.0)),
+            Some(1),
+            "the firmware's minimum"
+        );
         assert_eq!(SETTINGS[2].value_of(&Value::Bool(true)), None);
     }
 
