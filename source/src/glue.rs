@@ -533,12 +533,9 @@ pub fn connect(ui: &AppWindow) -> Connection {
         };
         match update {
             Update::Devices(list) => sync_devices(devices, list.into_iter().map(device).collect()),
-            Update::Device(state) => {
-                let new = device(state);
-                if let Some(i) = devices.iter().position(|d| d.id == new.id) {
-                    sync_device(devices, i, new, true);
-                }
-            }
+            Update::Device(state) => sync_one(devices, state, true),
+            // a pushed event syncs like a refresh: a failed read in it is no refused write
+            Update::Pushed(state) => sync_one(devices, state, false),
             // The rows go to the Scenes page, the summary to the tray tooltip and stderr; each
             // written device already updated above.
             Update::Scene { results, .. } => {
@@ -1014,6 +1011,8 @@ impl Link {
             Update::Devices(all) => all.first().map_or(self.sent, |d| d.seq),
             Update::Device(d) => d.seq,
             Update::Scene { seq, .. } => *seq,
+            // answers no command: its number is one already answered
+            Update::Pushed(_) => return,
         };
         self.answered = self.answered.max(seq);
         // a batch's refusal holds until something after the batch has replied
@@ -1036,11 +1035,12 @@ impl Link {
                     }
                 }
             }
+            Update::Pushed(_) => {}
         }
         let ran = match update {
             Update::Device(d) => d.seq,
             Update::Scene { seq, .. } => *seq,
-            Update::Devices(_) => return,
+            Update::Devices(_) | Update::Pushed(_) => return,
         };
         for pending in self.counts.values_mut() {
             pending.retain(|&(seq, _)| seq > ran);
@@ -1374,6 +1374,13 @@ fn sync_devices(devices: &VecModel<Device>, new: Vec<Device>) {
     }
     for (i, d) in new.into_iter().enumerate() {
         sync_device(devices, i, d, false);
+    }
+}
+
+fn sync_one(devices: &VecModel<Device>, state: worker::DeviceState, after_write: bool) {
+    let new = device(state);
+    if let Some(i) = devices.iter().position(|d| d.id == new.id) {
+        sync_device(devices, i, new, after_write);
     }
 }
 
@@ -2304,7 +2311,7 @@ mod tests {
             self.link.replied(&update);
             let states = match &update {
                 Update::Devices(all) => all.clone(),
-                Update::Device(d) => vec![d.clone()],
+                Update::Device(d) | Update::Pushed(d) => vec![d.clone()],
                 Update::Scene { .. } => vec![],
             };
             for d in states.iter().filter(|d| d.id == MB) {
@@ -2430,7 +2437,7 @@ mod tests {
             .try_iter()
             .map(|u| match u {
                 Update::Devices(all) => all[0].seq,
-                Update::Device(d) => d.seq,
+                Update::Device(d) | Update::Pushed(d) => d.seq,
                 Update::Scene { seq, .. } => seq,
             })
             .collect();
@@ -2495,7 +2502,7 @@ mod tests {
                     assert_eq!(results.len(), 4);
                     break;
                 }
-                Update::Devices(_) => panic!("no refresh was sent"),
+                Update::Devices(_) | Update::Pushed(_) => panic!("no refresh was sent"),
             }
         }
         assert_eq!(device_replies, 3); // keyboard, mouse, motherboard; the RAM has no plan

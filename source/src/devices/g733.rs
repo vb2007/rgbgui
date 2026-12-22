@@ -1527,7 +1527,7 @@ mod driver_tests {
             loop {
                 let seq = match urx.recv_timeout(std::time::Duration::from_secs(5)).unwrap() {
                     Update::Devices(all) => all[0].seq,
-                    Update::Device(d) => d.seq,
+                    Update::Device(d) | Update::Pushed(d) => d.seq,
                     Update::Scene { seq, .. } => seq,
                 };
                 if seq == sent {

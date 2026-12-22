@@ -725,7 +725,19 @@ pub trait Device: Send {
     fn take_reconnected(&mut self) -> Option<Reconnect> {
         None
     }
+    /// A blocking wait for the device's next pushed event, such as a headset coming back on
+    /// (#98). The worker calls it over and over on a thread of its own and reads the device
+    /// after each `Ok`, so it must use its own handle, never the one the worker reads through,
+    /// and return only for an event that changes what a read shows. An error ends the
+    /// watching: the device is then read only at the UI's timed refresh. Most devices push
+    /// nothing, and have no watcher.
+    fn watcher(&mut self) -> Option<Watcher> {
+        None
+    }
 }
+
+/// See `Device::watcher`.
+pub type Watcher = Box<dyn FnMut() -> io::Result<()> + Send>;
 
 /// Why a device may need its saved settings back.
 #[derive(Clone, Copy, Debug, PartialEq)]
