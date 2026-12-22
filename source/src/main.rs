@@ -2,6 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use rgbgui::instance::{self, Request};
+use rgbgui::scene::SceneArg;
 use rgbgui::worker::Command;
 use std::error::Error;
 use std::rc::Rc;
@@ -17,6 +18,25 @@ mod macros;
 mod picture;
 
 slint::include_modules!();
+
+/// For tests in this binary, run once before any worker starts: demo mode, and a private
+/// config directory. The library isn't built with cfg(test) here, so a worker reading the
+/// mock devices' restore settings would otherwise read and write the user's real files.
+#[cfg(test)]
+pub(crate) fn private_test_env() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let pid = std::process::id();
+        let config = std::env::temp_dir().join(format!("rgbgui-e2e-config-{pid}"));
+        // SAFETY: every test here that starts a worker or a Slint backend calls this first,
+        // and call_once holds the others until it returns, so nothing reads the environment
+        // while it changes. std's own env access is locked.
+        unsafe {
+            std::env::set_var("RGBGUI_MOCK", "1");
+            std::env::set_var("XDG_CONFIG_HOME", &config);
+        }
+    });
+}
 
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
@@ -106,7 +126,7 @@ fn request_handler(
             Request::Show(ack) => ack,
             // quitting already: like a show, the client hears that rgbgui is closing
             Request::Scene(_, ack) if closer.is_closing() => return ack.closing(),
-            Request::Scene(scene, ack) => return queue_scene(&send, scene, ack),
+            Request::Scene(arg, ack) => return handle_scene(&send, arg, ack),
         };
         let window = window.clone();
         let closer = closer.clone();
@@ -131,6 +151,29 @@ fn request_handler(
     }
 }
 
+/// A `rgbgui --scene` request: a saved scene's name is looked up now, so one saved a moment
+/// ago works; an unknown name is answered as such.
+fn handle_scene(send: &impl Fn(Command) -> bool, arg: SceneArg, ack: instance::Ack) {
+    let scene = match arg {
+        SceneArg::Scene(scene) => Some(scene),
+        SceneArg::Name(name) => match rgbgui::scene::try_load_saved() {
+            Ok(saved) => saved
+                .into_iter()
+                .find(|(n, _)| *n == name)
+                .map(|(_, scene)| scene),
+            // not "no such scene": the file is the problem, and the reason goes on stderr
+            Err(e) => {
+                eprintln!("rgbgui: saved scenes not read: {e}");
+                return ack.refused();
+            }
+        },
+    };
+    match scene {
+        Some(scene) => queue_scene(send, scene, ack),
+        None => ack.unknown(),
+    }
+}
+
 /// Queues a `rgbgui --scene` request through the Link, like the tray's scenes, and answers
 /// once it is queued. Once `finish` has closed the channel nothing is queued or answered, so
 /// the client reports no answer instead of success.
@@ -151,10 +194,14 @@ fn scene_command(
         _ => None,
     };
     let Some(arg) = arg else {
-        eprintln!("usage: rgbgui --scene <{}>", rgbgui::scene::FORMS);
+        eprintln!(
+            "usage: rgbgui --scene <scene>, where <scene> is one of {}, or {}",
+            rgbgui::scene::FORMS,
+            rgbgui::scene::NAME_RULE
+        );
         return 2;
     };
-    if let Err(e) = rgbgui::scene::parse(arg) {
+    if let Err(e) = rgbgui::scene::parse_arg(arg) {
         eprintln!("rgbgui: {e}");
         return 2;
     }
@@ -219,7 +266,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         guard
             .on_request(move |request| match request {
-                Request::Scene(scene, ack) => queue_scene(&|c| tx.send(c).is_ok(), scene, ack),
+                Request::Scene(arg, ack) => handle_scene(&|c| tx.send(c).is_ok(), arg, ack),
                 Request::Show(_) => panic!("a show where a scene was expected"),
             })
             .unwrap();

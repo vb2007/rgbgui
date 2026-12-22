@@ -2,7 +2,8 @@
 //! Slint event loop.
 
 use crate::devices;
-use crate::model::{Control, Device, DeviceKind, Fit, Scene, ScenePlan, Value};
+use crate::model::{Control, Device, DeviceKind, Fit, Kind, Scene, ScenePlan, Value};
+use crate::restore::{self, Restore};
 use crate::scene::{self, SceneResult};
 use std::io;
 use std::mem::discriminant;
@@ -11,6 +12,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+/// How long the queue stays empty before changed settings are saved, so a colour drag ends
+/// in one save.
+const SAVE_AFTER: Duration = Duration::from_millis(500);
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
@@ -118,16 +124,37 @@ pub fn run_until(
     send: impl Fn(Update),
     stop: &AtomicBool,
 ) {
+    serve(devices, commands, send, stop, Instant::now);
+}
+
+/// `run_until` with the clock the restore's 10 s gap is measured on, so tests can step it.
+fn serve(
+    devices: Vec<Box<dyn Device>>,
+    commands: Receiver<Command>,
+    send: impl Fn(Update),
+    stop: &AtomicBool,
+    clock: impl Fn() -> Instant,
+) {
     let mut slots: Vec<_> = devices
         .into_iter()
-        .map(|device| Slot {
-            id: device.id(),
-            name: device.name(),
-            kind: device.kind(),
-            lighting: device.has_lighting(),
-            device,
-            cache: Vec::new(),
-            panicked: None,
+        .map(|device| {
+            let id = device.id();
+            let volatile = device.volatile_controls();
+            debug_assert!(!volatile.contains(&restore::TOGGLE), "{id}: reserved id");
+            Slot {
+                restore: match volatile.is_empty() {
+                    true => Restore::default(),
+                    false => Restore::load(&id),
+                },
+                id,
+                name: device.name(),
+                kind: device.kind(),
+                lighting: device.has_lighting(),
+                volatile,
+                device,
+                cache: Vec::new(),
+                panicked: None,
+            }
         })
         .collect();
     let refresh = |slots: &mut Vec<Slot>, seq| {
@@ -142,8 +169,24 @@ pub fn run_until(
         )
     };
     send(refresh(&mut slots, 0));
+    restore_reconnected(&mut slots, 0, &send, clock());
     let mut received = 0;
-    while let Ok(first) = commands.recv() {
+    'run: loop {
+        let first = if slots.iter().any(|s| s.restore.wants_save()) {
+            match commands.recv_timeout(SAVE_AFTER) {
+                Ok(c) => c,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    slots.iter_mut().for_each(|s| s.restore.save(&s.id));
+                    continue;
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        } else {
+            match commands.recv() {
+                Ok(c) => c,
+                Err(_) => break,
+            }
+        };
         let batch: Vec<_> = std::iter::once(first)
             .chain(commands.try_iter())
             .map(|c| {
@@ -151,9 +194,10 @@ pub fn run_until(
                 (received, c)
             })
             .collect();
+        slots.iter_mut().for_each(|s| s.restore.retry());
         for (seq, command) in coalesce_by(batch, |(_, c)| c) {
             if stop.load(Ordering::Acquire) {
-                return;
+                break 'run;
             }
             match command {
                 Command::Refresh => send(refresh(&mut slots, seq)),
@@ -166,18 +210,75 @@ pub fn run_until(
                         eprintln!("worker: no device {device}");
                         continue;
                     };
-                    let written = slot.call(|d| d.set(&control, &value));
-                    send(Update::Device(DeviceState {
-                        seq,
-                        ..slot.state(written)
-                    }));
+                    let before = slot.cache.clone();
+                    let (written, accepted) = if control == restore::TOGGLE
+                        && !slot.volatile.is_empty()
+                    {
+                        match value {
+                            Value::Bool(on) => {
+                                slot.restore.set_on(on);
+                                (Ok(()), false)
+                            }
+                            _ => {
+                                let e = io::Error::new(io::ErrorKind::InvalidInput, "not a toggle");
+                                (Err(e), false)
+                            }
+                        }
+                    } else {
+                        let written = slot.call(|d| d.set(&control, &value));
+                        let accepted = written.is_ok();
+                        (written, accepted)
+                    };
+                    let state = slot.state(written);
+                    if accepted {
+                        slot.record(&control, &value, &before);
+                    }
+                    send(Update::Device(DeviceState { seq, ..state }));
                 }
                 Command::Scene(scene) => {
                     let results = show_scene(&mut slots, &scene, seq, &send);
                     send(Update::Scene { seq, results });
                 }
             }
+            // after the command, so a reconnect its read saw replays what it just wrote
+            restore_reconnected(&mut slots, seq, &send, clock());
         }
+    }
+    // shortcut: when the window's "Close anyway" stops waiting for the worker, the process can
+    // exit before this save ends; the file stays whole (temp + rename) but the last changes are
+    // lost. Fine while closing mid-write is rare; save from the UI thread if it isn't.
+    slots.iter_mut().for_each(|s| s.restore.save(&s.id));
+}
+
+/// Restores the saved settings of each device that reported a reconnect since the last read
+/// (#82), and sends its new state. `done` is the last command that finished: a restore isn't
+/// a command and takes no number of its own.
+fn restore_reconnected(slots: &mut [Slot], done: u64, send: &impl Fn(Update), now: Instant) {
+    for slot in slots.iter_mut().filter(|s| !s.volatile.is_empty()) {
+        // none now may still find a reconnect held back by the 10 s gap
+        let why = slot.call(|d| Ok(d.take_reconnected())).ok().flatten();
+        if !slot.restore.due(why, now) {
+            continue;
+        }
+        let changes = slot.restore.changes(slot.volatile, &slot.cache);
+        let replay = slot.call(|d| Ok(scene::replay(d, &changes, restore::keep_going)));
+        let written = replay.map(|r| {
+            for (i, e) in &r.failed {
+                eprintln!("{}: not restored: {}: {e}", slot.id, changes[*i].0);
+            }
+            // the device's own error when it stopped the restore, so a lost one reads as such
+            match r.failed.into_iter().last() {
+                Some((_, e)) if !restore::keep_going(&e) => Err(e),
+                _ => Ok(()),
+            }
+        });
+        send(Update::Device(DeviceState {
+            seq: done,
+            ..slot.state(written.and_then(|w| w))
+        }));
+        // what the read in state() saw: whether the restore stuck
+        let after = slot.call(|d| Ok(d.take_reconnected())).ok().flatten();
+        slot.restore.restored(after);
     }
 }
 
@@ -209,6 +310,8 @@ fn show_scene(
     let mut results = Vec::new();
     for i in scene::order(&slow).into_iter().filter(|&i| lit[i]) {
         let slot = &mut slots[i];
+        // the list the plan was made from, and the changes that reached the device
+        let (mut before, mut accepted) = (Vec::new(), Vec::new());
         // (fit, what reached the device and the report's error), None when nothing was sent
         let (fit, outcome) = match &plans[i] {
             Err(e) => {
@@ -225,11 +328,29 @@ fn show_scene(
             }
             Ok(plan) if plan.changes.is_empty() => (plan.fit.clone(), None),
             Ok(plan) => {
-                let outcome = match slot.call(|d| Ok(scene::run(d, plan))) {
+                before = slot.cache.clone();
+                let ran = slot.call(|d| Ok(scene::run(d, plan)));
+                // the changes before the one that failed reached the device; none when the
+                // plan was refused for a press
+                let press = plan.changes.iter().any(|(_, v)| *v == Value::Trigger);
+                let applied = match &ran {
+                    _ if press => 0,
+                    Ok(Ok(())) => plan.changes.len(),
+                    Ok(Err((i, _))) => *i,
+                    Err(_) => 0,
+                };
+                accepted = plan.changes[..applied].to_vec();
+                let outcome = match ran {
                     Ok(Ok(())) => (Ok(()), None),
                     // the state gets the device's own error, so it reads right (Disconnected)
-                    Ok(Err((control, e))) => {
-                        let error = format!("{control} failed: {e}");
+                    // the report names the control as the app shows it, not by its id
+                    Ok(Err((i, e))) => {
+                        let id = &plan.changes[i].0;
+                        let label = before.iter().find(|c| c.id == *id).map(|c| &c.label);
+                        let error = match label {
+                            Some(l) => format!("{l} failed: {e}"),
+                            None => e.to_string(),
+                        };
                         (Err(e), Some(error))
                     }
                     Err(e) => {
@@ -243,10 +364,11 @@ fn show_scene(
         let mut error = None;
         if let Some((written, e)) = outcome {
             error = e;
-            send(Update::Device(DeviceState {
-                seq,
-                ..slot.state(written)
-            }));
+            let state = slot.state(written);
+            for (control, value) in &accepted {
+                slot.record(control, value, &before);
+            }
+            send(Update::Device(DeviceState { seq, ..state }));
         }
         results.push(SceneResult {
             device: slot.id.clone(),
@@ -271,6 +393,9 @@ struct Slot {
     /// Set once the driver panicked. Its state may be torn mid-call, so it is never called
     /// again and the device reports this error until the app restarts.
     panicked: Option<String>,
+    /// `Device::volatile_controls`: empty for a device that doesn't restore.
+    volatile: &'static [&'static str],
+    restore: Restore,
 }
 
 impl Slot {
@@ -284,6 +409,18 @@ impl Slot {
             self.panicked = Some(message.clone());
             Err(io::Error::other(message))
         })
+    }
+
+    /// Remembers a value the device accepted, for restoring it later. Call it after the read
+    /// that follows the write: a control the list before the write (`before`) didn't show,
+    /// such as a G733 effect read while the headset was off, is found in the new one, so a
+    /// restore that read raised replays this value, not an older one.
+    fn record(&mut self, control: &str, value: &Value, before: &[Control]) {
+        let shown: &[Control] = match before.iter().any(|c| c.id == control) {
+            true => before,
+            false => &self.cache,
+        };
+        self.restore.record(self.volatile, control, value, shown);
     }
 
     fn state(&mut self, written: io::Result<()>) -> DeviceState {
@@ -305,12 +442,23 @@ impl Slot {
             }
             Err(e) => Status::Error(e.to_string()),
         };
+        let mut controls = self.cache.clone();
+        debug_assert!(
+            !controls.iter().any(|c| c.id == restore::TOGGLE),
+            "{}: reserved control id",
+            self.id
+        );
+        if !self.volatile.is_empty() {
+            let label = "Restore on reconnect";
+            let toggle = Control::new(restore::TOGGLE, label, Kind::Toggle(Some(self.restore.on)));
+            controls.push(toggle.group("Restore"));
+        }
         DeviceState {
             id: self.id.clone(),
             name: self.name.clone(),
             kind: self.kind,
             status,
-            controls: self.cache.clone(),
+            controls,
             seq: 0,
         }
     }
@@ -621,7 +769,7 @@ mod tests {
         assert!(
             r.error
                 .as_deref()
-                .is_some_and(|e| e.starts_with("c failed: ")),
+                .is_some_and(|e| e.starts_with("Colour failed: ")),
             "{r:?}"
         );
     }
@@ -1108,5 +1256,373 @@ mod tests {
         let grid = |key, v| set("dks", Value::KeyGrid(key, vec![v; 16]));
         let out = coalesce(grid(0, 1), [grid(1, 2), grid(1, 3), grid(0, 0)].into_iter());
         assert_eq!(out, vec![grid(0, 1), grid(1, 3), grid(0, 0)]);
+    }
+
+    /// A device that forgets `fx` and `color` on power-off. Each read takes the next entry of
+    /// `reads` as what it reports to `take_reconnected`; every write goes into `writes`.
+    struct Forgetful {
+        id: &'static str,
+        reads: std::collections::VecDeque<Option<crate::model::Reconnect>>,
+        reconnected: Option<crate::model::Reconnect>,
+        writes: Arc<std::sync::Mutex<Vec<(String, Value)>>>,
+        /// Refuses every write to this control with this error.
+        refuse: Option<(&'static str, io::ErrorKind)>,
+        /// Reads that show nothing, like a headset that is off.
+        off_reads: usize,
+    }
+
+    impl Device for Forgetful {
+        fn id(&self) -> String {
+            self.id.into()
+        }
+        fn name(&self) -> String {
+            "Forgetful".into()
+        }
+        fn kind(&self) -> DeviceKind {
+            DeviceKind::Headset
+        }
+        fn controls(&mut self) -> io::Result<Vec<Control>> {
+            self.reconnected = self.reads.pop_front().flatten();
+            if self.off_reads > 0 {
+                self.off_reads -= 1;
+                return Ok(Vec::new());
+            }
+            let options = vec!["Off".into(), "Static".into()];
+            Ok(vec![
+                Control::new(
+                    "fx",
+                    "Effect",
+                    Kind::Choice {
+                        options,
+                        index: None,
+                    },
+                ),
+                Control::new("color", "Colour", Kind::Color(None)),
+            ])
+        }
+        fn set(&mut self, control: &str, value: &Value) -> io::Result<()> {
+            self.writes
+                .lock()
+                .unwrap()
+                .push((control.into(), value.clone()));
+            match self.refuse {
+                Some((c, kind)) if c == control => Err(io::Error::new(kind, "refused")),
+                _ => Ok(()),
+            }
+        }
+        fn volatile_controls(&self) -> &'static [&'static str] {
+            &["fx", "color"]
+        }
+        fn take_reconnected(&mut self) -> Option<crate::model::Reconnect> {
+            self.reconnected.take()
+        }
+        fn scene(&self, _: &Scene) -> ScenePlan {
+            ScenePlan::exact(vec![
+                ("fx".into(), Value::Index(1)),
+                ("color".into(), Value::Color([9, 9, 9])),
+            ])
+        }
+    }
+
+    /// Runs `commands` on a `Forgetful` with id `id` and read script `reads`: its writes and
+    /// the updates.
+    fn run_forgetful(
+        id: &'static str,
+        reads: &[Option<crate::model::Reconnect>],
+        commands: Vec<Command>,
+    ) -> (Vec<(String, Value)>, Vec<Update>) {
+        run_refusing(id, reads, commands, None)
+    }
+
+    fn run_refusing(
+        id: &'static str,
+        reads: &[Option<crate::model::Reconnect>],
+        commands: Vec<Command>,
+        refuse: Option<(&'static str, io::ErrorKind)>,
+    ) -> (Vec<(String, Value)>, Vec<Update>) {
+        run_device(id, reads, commands, refuse, 0)
+    }
+
+    /// Runs the worker on a `Forgetful` whose first `off_reads` reads show nothing. Its clock
+    /// steps 30 s per restore check, as the refresh does, so the 10 s gap never decides a test.
+    fn run_device(
+        id: &'static str,
+        reads: &[Option<crate::model::Reconnect>],
+        commands: Vec<Command>,
+        refuse: Option<(&'static str, io::ErrorKind)>,
+        off_reads: usize,
+    ) -> (Vec<(String, Value)>, Vec<Update>) {
+        let writes = Arc::default();
+        let device = Forgetful {
+            id,
+            reads: reads.iter().copied().collect(),
+            reconnected: None,
+            writes: Arc::clone(&writes),
+            refuse,
+            off_reads,
+        };
+        let (tx, rx) = mpsc::channel();
+        commands.into_iter().for_each(|c| tx.send(c).unwrap());
+        drop(tx);
+        let updates = std::cell::RefCell::new(Vec::new());
+        let start = Instant::now();
+        let checks = std::cell::Cell::new(0);
+        let clock = || {
+            checks.set(checks.get() + 1);
+            start + Duration::from_secs(30 * checks.get())
+        };
+        let stop = AtomicBool::new(false);
+        serve(
+            vec![Box::new(device)],
+            rx,
+            |u| updates.borrow_mut().push(u),
+            &stop,
+            clock,
+        );
+        let writes = std::mem::take(&mut *writes.lock().unwrap());
+        (writes, updates.into_inner())
+    }
+
+    fn set_on(id: &str, control: &str, value: Value) -> Command {
+        Command::Set {
+            device: id.into(),
+            control: control.into(),
+            value,
+        }
+    }
+
+    #[test]
+    fn a_reconnect_restores_the_saved_values_in_order_without_a_number_of_its_own() {
+        use crate::model::Reconnect::PoweredOn;
+        let id = "test:restore-order";
+        let blue = Value::Color([0, 0, 255]);
+        let (writes, updates) = run_forgetful(
+            id,
+            // detection, after each of the three sets, the Refresh: it came back on
+            &[None, None, None, None, Some(PoweredOn)],
+            vec![
+                set_on(id, "color", blue.clone()),
+                set_on(id, "fx", Value::Index(1)),
+                set_on(id, restore::TOGGLE, Value::Bool(true)),
+                Command::Refresh,
+            ],
+        );
+        let restored = [
+            ("fx".into(), Value::Index(1)),
+            ("color".into(), blue.clone()),
+        ];
+        assert_eq!(
+            writes[2..],
+            restored,
+            "in volatile_controls order: {writes:?}"
+        );
+        let Some(Update::Device(last)) = updates.last() else {
+            panic!("{updates:?}")
+        };
+        assert_eq!(last.seq, 4, "the Refresh's number, the last command done");
+        let toggle = last
+            .controls
+            .iter()
+            .find(|c| c.id == restore::TOGGLE)
+            .unwrap();
+        assert_eq!(toggle.kind, Kind::Toggle(Some(true)));
+        // saved when the queue ran dry
+        let saved = crate::config::load_in(crate::config::SETTINGS, id);
+        assert_eq!(saved["fx"], "choice:Static");
+        assert_eq!(saved["color"], "color:0000ff");
+        assert_eq!(saved[restore::TOGGLE], "on");
+        crate::config::save_in(crate::config::SETTINGS, id, &Default::default()).unwrap();
+    }
+
+    #[test]
+    fn a_reconnect_seen_right_after_a_write_restores_that_write() {
+        use crate::model::Reconnect::PoweredOn;
+        let id = "test:restore-latest";
+        let (writes, _) = run_forgetful(
+            id,
+            &[None, None, None, None, Some(PoweredOn)],
+            vec![
+                set_on(id, restore::TOGGLE, Value::Bool(true)),
+                set_on(id, "fx", Value::Index(0)),
+                set_on(id, "color", Value::Color([1, 2, 3])),
+                set_on(id, "fx", Value::Index(1)),
+            ],
+        );
+        assert_eq!(writes[3], ("fx".into(), Value::Index(1)), "{writes:?}");
+        crate::config::save_in(crate::config::SETTINGS, id, &Default::default()).unwrap();
+    }
+
+    #[test]
+    fn nothing_is_restored_or_saved_while_the_toggle_is_off() {
+        use crate::model::Reconnect::PoweredOn;
+        let id = "test:restore-off";
+        let (writes, _) = run_forgetful(
+            id,
+            &[None, Some(PoweredOn)],
+            vec![set_on(id, "fx", Value::Index(1)), Command::Refresh],
+        );
+        assert_eq!(writes, [("fx".into(), Value::Index(1))]);
+        assert!(crate::config::load_in(crate::config::SETTINGS, id).is_empty());
+    }
+
+    /// Saved settings for a `Forgetful` with id `id`: fx Static, colour blue, toggle on.
+    fn save_forgetful(id: &str) {
+        let section = [
+            ("fx", "choice:Static"),
+            ("color", "color:0000ff"),
+            (restore::TOGGLE, "on"),
+        ];
+        let section = section.map(|(k, v)| (k.to_string(), v.to_string())).into();
+        crate::config::save_in(crate::config::SETTINGS, id, &section).unwrap();
+    }
+
+    #[test]
+    fn a_restore_goes_past_a_refused_value_but_stops_at_a_lost_device() {
+        use crate::model::Reconnect::PoweredOn;
+        let refused = "test:restore-refused";
+        save_forgetful(refused);
+        let (writes, updates) = run_refusing(
+            refused,
+            &[Some(PoweredOn)],
+            vec![],
+            Some(("fx", io::ErrorKind::InvalidInput)),
+        );
+        assert_eq!(writes.len(), 2, "colour still written: {writes:?}");
+        let Some(Update::Device(d)) = updates.last() else {
+            panic!()
+        };
+        assert_eq!(d.status, Status::Ok);
+
+        let gone = "test:restore-gone";
+        save_forgetful(gone);
+        let (writes, updates) = run_refusing(
+            gone,
+            &[Some(PoweredOn)],
+            vec![],
+            Some(("fx", io::ErrorKind::NotFound)),
+        );
+        assert_eq!(writes.len(), 1, "stopped: {writes:?}");
+        let Some(Update::Device(d)) = updates.last() else {
+            panic!()
+        };
+        assert_eq!(d.status, Status::Disconnected);
+        for id in [refused, gone] {
+            crate::config::save_in(crate::config::SETTINGS, id, &Default::default()).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_device_that_never_reads_back_what_was_written_is_restored_once() {
+        use crate::model::Reconnect::Diverged;
+        let id = "test:restore-never-matches";
+        save_forgetful(id);
+        // diverged on every read: no restore until a write arms it, then one
+        let mut commands = vec![Command::Refresh, set_on(id, "fx", Value::Index(1))];
+        for _ in 0..4 {
+            commands.push(Command::Refresh);
+            // keeps the refreshes from being merged into one
+            commands.push(set_on("none", "x", Value::Trigger));
+        }
+        let (writes, _) = run_forgetful(id, &[Some(Diverged); 12], commands);
+        assert_eq!(
+            writes.len(),
+            3,
+            "the write, then fx and colour once: {writes:?}"
+        );
+        crate::config::save_in(crate::config::SETTINGS, id, &Default::default()).unwrap();
+    }
+
+    /// The keys `id`'s saved section holds, then removes it.
+    fn saved_keys(id: &str) -> Vec<String> {
+        let saved = crate::config::load_in(crate::config::SETTINGS, id);
+        crate::config::save_in(crate::config::SETTINGS, id, &Default::default()).unwrap();
+        saved.into_keys().collect()
+    }
+
+    #[test]
+    fn only_what_reached_the_device_is_recorded() {
+        let on = |id| set_on(id, restore::TOGGLE, Value::Bool(true));
+        let refused = Some(("fx", io::ErrorKind::InvalidInput));
+        // a refused Set
+        let id = "test:record-refused-set";
+        let commands = vec![
+            set_on(id, "fx", Value::Index(1)),
+            set_on(id, "color", Value::Color([1, 1, 1])),
+            on(id),
+        ];
+        run_refusing(id, &[], commands, refused);
+        assert_eq!(saved_keys(id), ["color", restore::TOGGLE]);
+        // a scene whose first change fails: the second was never sent
+        let id = "test:record-scene-unsent";
+        run_refusing(
+            id,
+            &[],
+            vec![Command::Scene(Scene::Rainbow), on(id)],
+            refused,
+        );
+        assert_eq!(saved_keys(id), [restore::TOGGLE]);
+        // a scene whose second change fails: only the first is kept
+        let id = "test:record-scene-failed";
+        let lost = Some(("color", io::ErrorKind::NotFound));
+        run_refusing(id, &[], vec![Command::Scene(Scene::Rainbow), on(id)], lost);
+        assert_eq!(saved_keys(id), ["fx", restore::TOGGLE]);
+    }
+
+    /// Saves `pairs` with the switch on as `id`'s section.
+    fn save_section(id: &str, pairs: &[(&str, &str)]) {
+        let mut section: crate::config::Settings = pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        section.insert(restore::TOGGLE.into(), "on".into());
+        crate::config::save_in(crate::config::SETTINGS, id, &section).unwrap();
+    }
+
+    #[test]
+    fn a_scene_on_a_device_first_read_off_is_what_its_own_power_on_restores() {
+        use crate::model::Reconnect::PoweredOn;
+        let id = "test:restore-scene-after-off";
+        save_section(id, &[("fx", "choice:Off"), ("color", "color:000000")]);
+        // read off at detection; the scene's own read finds it on
+        let reads = [None, Some(PoweredOn)];
+        let (writes, _) = run_device(id, &reads, vec![Command::Scene(Scene::Rainbow)], None, 1);
+        let scene = [
+            ("fx".into(), Value::Index(1)),
+            ("color".into(), Value::Color([9, 9, 9])),
+        ];
+        assert_eq!(writes[..2], scene);
+        assert_eq!(writes[2..], scene, "the scene, not the older saved effect");
+        saved_keys(id);
+    }
+
+    #[test]
+    fn a_restore_that_stuck_rearms_and_one_that_did_not_stays_disarmed() {
+        use crate::model::Reconnect::{Diverged, PoweredOn};
+        let refresh = || {
+            vec![
+                Command::Refresh,
+                set_on("none", "x", Value::Trigger),
+                Command::Refresh,
+            ]
+        };
+        // power-on restore; the read after it diverges (didn't stick); two more divergences
+        let id = "test:restore-did-not-stick";
+        save_forgetful(id);
+        let reads = [
+            Some(PoweredOn),
+            Some(Diverged),
+            Some(Diverged),
+            Some(Diverged),
+        ];
+        let (writes, _) = run_device(id, &reads, refresh(), None, 0);
+        assert_eq!(writes.len(), 2, "one restore: {writes:?}");
+        saved_keys(id);
+        // the read after it is clean (stuck): a later unseen reboot is restored again
+        let id = "test:restore-stuck";
+        save_forgetful(id);
+        let reads = [Some(PoweredOn), None, Some(Diverged), None];
+        let (writes, _) = run_device(id, &reads, refresh(), None, 0);
+        assert_eq!(writes.len(), 4, "two restores: {writes:?}");
+        saved_keys(id);
     }
 }

@@ -16,14 +16,8 @@ use std::time::Duration;
 
 #[test]
 fn ui_on_mock_backend() {
-    // The library in a bin test isn't cfg(test), so config::save would reach the real
-    // ~/.config: point it at a private directory first, in case a future step saves.
-    let config = std::env::temp_dir().join(format!("rgbgui-e2e-config-{}", std::process::id()));
-    // SAFETY: set before the worker thread starts, and nothing else in this binary reads the env.
-    unsafe {
-        std::env::set_var("RGBGUI_MOCK", "1");
-        std::env::set_var("XDG_CONFIG_HOME", &config);
-    }
+    // demo mode, and the config away from the user's, before the worker starts
+    crate::private_test_env();
     i_slint_backend_testing::init_integration_test_with_system_time();
     slint::spawn_local(async {
         scenario().await;
@@ -125,6 +119,21 @@ async fn scenario() {
     set(&ui, "mock:mouse/color", "#ff8000");
     until("logo colour", || {
         control(&ui, "mock:mouse", "color").color == Color::from_rgb_u8(255, 128, 0)
+    })
+    .await;
+    // The restore switch (#82): turning it on saves that colour once the queue is idle.
+    press(&ui, "mock:mouse/rgbgui:restore");
+    until("restore on", || {
+        control(&ui, "mock:mouse", "rgbgui:restore").on
+    })
+    .await;
+    // demo mode keeps its settings in a private directory, never the user's
+    let settings = std::env::temp_dir()
+        .join(format!("rgbgui-demo-config-{}", std::process::id()))
+        .join("rgbgui/settings.conf");
+    until("settings saved", || {
+        std::fs::read_to_string(&settings)
+            .is_ok_and(|s| s.contains("[mock:mouse]\ncolor=color:ff8000\nrgbgui:restore=on\n"))
     })
     .await;
     set(&ui, "mock:mouse/buttons/5", "Disabled");
@@ -767,6 +776,29 @@ async fn scenario() {
     let client = request("");
     until("show answered", || client.is_finished()).await;
     assert!(client.join().unwrap().unwrap_err().contains("too old"));
+    // a saved scene by name (#172), looked up when the request arrives; this mock run's
+    // settings live in a private demo directory, never the user's. Its own colour, so the
+    // closing check below can't mistake it.
+    rgbgui::scene::store_saved(&[(
+        "e2e-evening".to_string(),
+        rgbgui::model::Scene::Static([7, 8, 10]),
+    )])
+    .unwrap();
+    let client = request("scene e2e-evening\n");
+    until("saved scene on the keyboard", || {
+        controls(&ui, "mock:keyboard")
+            .iter()
+            .any(|c| c.id == "color" && c.color == rgb(7, 8, 10))
+    })
+    .await;
+    assert_eq!(client.join().unwrap(), Ok(()));
+    let unknown = request("scene nosuch\n");
+    until("unknown answered", || unknown.is_finished()).await;
+    assert_eq!(
+        unknown.join().unwrap(),
+        Err("rgbgui has no saved scene \"nosuch\"".into())
+    );
+    rgbgui::scene::store_saved(&[]).unwrap();
     // quitting: a show and a scene both hear that rgbgui is closing, and the scene isn't sent
     closer.close();
     for line in ["", "scene static:070809\n"] {
@@ -784,6 +816,84 @@ async fn scenario() {
     );
     drop(guard);
     std::fs::remove_dir_all(&base).unwrap();
+
+    // The Scenes page (#172): pick a scene and a colour, show it, read each device's result;
+    // save it by name, refuse a bad name, then delete it after the confirm. This mock run's
+    // settings live in a private demo directory.
+    press(&ui, "scenes");
+    until("scenes page", || find(&ui, "scenes/kind").is_some()).await;
+    set(&ui, "scenes/kind", "One colour");
+    until("one colour", || find(&ui, "scenes/color/0").is_some()).await;
+    set(&ui, "scenes/color/0", "#0a0b0c");
+    until("colour set", || value(&ui, "scenes/color/0") == "#0a0b0c").await;
+    press(&ui, "scenes/apply");
+    let description = |id: &str| {
+        find(&ui, id)
+            .and_then(|e| e.accessible_description())
+            .map(|d| d.to_string())
+    };
+    until("result rows", || {
+        description("scenes/result/mock:keyboard").as_deref() == Some("Shown")
+    })
+    .await;
+    assert!(
+        description("scenes/result/mock:ram").is_some_and(|d| d.starts_with("Not shown")),
+        "{:?}",
+        description("scenes/result/mock:ram")
+    );
+    set(&ui, "scenes/save-name", "Bad Name");
+    until("name refused", || {
+        description("scenes/save-name").is_some_and(|d| d.contains("isn't a scene name"))
+    })
+    .await;
+    set(&ui, "scenes/save-name", "e2e-dark");
+    until("name accepted", || {
+        description("scenes/save-name").as_deref() == Some("")
+    })
+    .await;
+    press(&ui, "scenes/save");
+    until("saved row", || find(&ui, "scenes/saved/0/apply").is_some()).await;
+    assert_eq!(
+        rgbgui::scene::load_saved(),
+        [(
+            "e2e-dark".to_string(),
+            rgbgui::model::Scene::Static([10, 11, 12])
+        )]
+    );
+    press(&ui, "scenes/saved/0/delete");
+    until("confirm", || find(&ui, "scenes/confirm").is_some()).await;
+    press(&ui, "scenes/confirm");
+    until("deleted", || find(&ui, "scenes/saved/0/apply").is_none()).await;
+    assert!(rgbgui::scene::load_saved().is_empty());
+    // at the cap a new name is refused; a delete frees a place, and the message goes away
+    for i in 0..rgbgui::scene::MAX_SAVED {
+        set(&ui, "scenes/save-name", &format!("s{i:02}"));
+        until("name ok", || {
+            description("scenes/save-name").as_deref() == Some("")
+        })
+        .await;
+        press(&ui, "scenes/save");
+        until("saved", || {
+            find(&ui, &format!("scenes/saved/{i}/apply")).is_some()
+        })
+        .await;
+    }
+    set(&ui, "scenes/save-name", "one-more");
+    until("cap refused", || {
+        description("scenes/save-name").is_some_and(|d| d.contains("saved already"))
+    })
+    .await;
+    press(&ui, "scenes/saved/0/delete");
+    until("confirm", || find(&ui, "scenes/confirm").is_some()).await;
+    press(&ui, "scenes/confirm");
+    until("cap freed", || {
+        description("scenes/save-name").as_deref() == Some("")
+    })
+    .await;
+    rgbgui::scene::store_saved(&[]).unwrap();
+    // back to a device page, as the rest of the run expects
+    press(&ui, "device:mock:keyboard");
+    until("device page", || find(&ui, "scenes/kind").is_none()).await;
 
     // Closing (#81, #68). The tray itself isn't created here: it would register on the real
     // session bus. With keep-running on, the window hides and nothing quits; otherwise it

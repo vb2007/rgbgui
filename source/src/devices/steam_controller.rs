@@ -1,9 +1,12 @@
 //! Valve Steam Controller (2026) through its wireless puck, `28de:1304` (#12).
 //!
-//! Read-only battery and connection display, plus Steam-button LED dimming that is offered
-//! only while the Steam client isn't running. The protocol facts come from SDL's (zlib)
-//! `SDL_hidapi_steam_triton.c` / `controller_structs.h` and the feasibility notes on #12;
-//! the kernel's `hid-steam` (GPL) was read only to learn how it shares the nodes.
+//! Read-only battery and connection display, plus Steam-button LED dimming, auto power-off,
+//! haptics settings and a test buzz, all offered only while the Steam client isn't running. The protocol facts come from SDL's (zlib)
+//! `SDL_hidapi_steam_triton.c` / `controller_structs.h` (including the haptic-pulse layout,
+//! `MsgHapticPulse`, output report `0x81`) and the feasibility notes on #12 and #77. The kernel's
+//! `hid-steam` (GPL) was read for behaviour facts only, no code: how it shares the nodes, its
+//! EPIPE retry policy, the left/right swap of the pulse's side on the wire, and the pulses it
+//! sends itself (values and limits).
 //!
 //! How the nodes are shared (kernel 7.3.8 `hid-steam`):
 //! - The puck has one HID interface per controller slot (interfaces 2–5). `hid-steam` puts a
@@ -36,12 +39,80 @@ const ID_SET_SETTINGS_VALUES: u8 = 0x87;
 /// Pinned on purpose: one bit away are 0xA9 (set serial number), 0x88 (clear settings),
 /// 0x81 (clear digital mappings) and 0x8B.
 const ID_GET_SETTINGS_VALUES: u8 = 0x89;
+/// The only feature commands this driver can build; [`feature_frame`] refuses all others.
+/// (`GET_SETTINGS_MAXS` 0x8B and `GET_SETTINGS_DEFAULTS` 0x8C stall on this firmware through
+/// the puck, so they aren't here.)
+const FEATURE_COMMANDS: [u8; 2] = [ID_SET_SETTINGS_VALUES, ID_GET_SETTINGS_VALUES];
+/// Output report `HAPTIC_PULSE` (a different id space from the feature commands).
+const REPORT_HAPTIC_PULSE: u8 = 0x81;
+/// `side` on the wire: hid-steam swaps left and right "for legacy reasons", so 0 is the right
+/// pad, 1 the left and 2 both.
+pub const PAD_RIGHT: u8 = 0;
+pub const PAD_LEFT: u8 = 1;
+pub const PAD_BOTH: u8 = 2;
 /// `SETTING_LED_USER_BRIGHTNESS`, entry 45 of the controller's settings enum.
 const SETTING_LED_USER_BRIGHTNESS: u8 = 0x2d;
 pub const MAX_LED_BRIGHTNESS: u16 = 100;
 
-/// What hid-steam's settings reset leaves the LED at (read back live, 2026-12-22).
-pub const DEFAULT_LED_BRIGHTNESS: u16 = 50;
+/// A controller setting the user can change, besides the LED: same rules as the LED (kept
+/// while held, or with hid_steam lizard_mode=N; read back with 0x89).
+pub struct SettingSpec {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub setting: u8,
+    /// A toggle stores 0/1; otherwise a slider over `min..=max` in steps of `step`.
+    pub toggle: bool,
+    pub min: u16,
+    pub max: u16,
+    pub step: u16,
+    pub unit: &'static str,
+}
+
+/// Values written and read back live, and each effect confirmed by the user, on 2026-12-22
+/// (#77). Ranges aren't readable from the controller (0x8B/0x8C stall), so the timeout's range
+/// stays around its default (900). Haptic intensity (`0x4f`, 1–4, read back exactly) isn't
+/// offered: the user felt no difference between 1 and 4, neither in the test buzz nor in the
+/// trackpads' own movement ticks.
+pub const SETTINGS: [SettingSpec; 2] = [
+    SettingSpec {
+        id: "sleep_timeout",
+        // The unit is seconds: 60 switched the controller off after exactly 60 s idle (#77).
+        label: "Auto power-off",
+        setting: 0x32,
+        toggle: false,
+        min: 60,
+        max: 3600,
+        step: 60,
+        unit: "s",
+    },
+    SettingSpec {
+        id: "haptics",
+        // Verified by touch: off stops the trackpads' movement ticks; the test pulse still plays.
+        label: "Trackpad haptics",
+        setting: 0x46,
+        toggle: true,
+        min: 0,
+        max: 1,
+        step: 1,
+        unit: "",
+    },
+];
+
+impl SettingSpec {
+    /// The value a UI change maps to: 0/1 for a toggle; clamped and rounded to the nearest step,
+    /// like `model::snap`.
+    fn value_of(&self, v: &Value) -> Option<u16> {
+        match (self.toggle, v) {
+            (true, Value::Bool(b)) => Some(u16::from(*b)),
+            (false, Value::Number(n)) => {
+                let n = (n.round() as i64).clamp(self.min as i64, self.max as i64) as u16;
+                let k = (n - self.min + self.step / 2) / self.step;
+                Some((self.min + k * self.step).min(self.max))
+            }
+            _ => None,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Charge {
@@ -89,16 +160,42 @@ pub fn parse_wireless(report: &[u8]) -> Option<bool> {
 /// Feature report `0x01`, `SET_SETTINGS_VALUES` with one setting:
 /// `[01, 87, 03 (payload length), 2d, value u16 LE, 0…]`, 64 bytes.
 pub fn encode_led_brightness(percent: u16) -> [u8; FEATURE_LEN] {
-    let mut p = [0; FEATURE_LEN];
-    let [lo, hi] = percent.min(MAX_LED_BRIGHTNESS).to_le_bytes();
-    p[..6].copy_from_slice(&[
-        FEATURE_REPORT_ID,
+    feature_frame(
         ID_SET_SETTINGS_VALUES,
-        3,
         SETTING_LED_USER_BRIGHTNESS,
-        lo,
-        hi,
-    ]);
+        percent.min(MAX_LED_BRIGHTNESS),
+    )
+}
+
+/// The one constructor of feature reports: `[01, cmd, 03, setting, value u16 LE, 0…]`,
+/// 64 bytes, for the pinned commands in [`FEATURE_COMMANDS`] only.
+fn feature_frame(cmd: u8, setting: u8, value: u16) -> [u8; FEATURE_LEN] {
+    assert!(
+        FEATURE_COMMANDS.contains(&cmd),
+        "feature command {cmd:#04x} is not allowed"
+    );
+    let mut p = [0; FEATURE_LEN];
+    let [lo, hi] = value.to_le_bytes();
+    p[..6].copy_from_slice(&[FEATURE_REPORT_ID, cmd, 3, setting, lo, hi]);
+    p
+}
+
+/// Output report `0x81`, one haptic pulse train on a trackpad:
+/// `[81, side, on_us u16 LE, off_us u16 LE, repeat u16 LE]`, 8 bytes (SDL's `MsgHapticPulse`).
+/// hid-steam's own mode-switch feedback is `(PAD_RIGHT, 400, 0, 1)`.
+pub fn encode_haptic_pulse(side: u8, on_us: u16, off_us: u16, repeat: u16) -> [u8; 8] {
+    assert!(side <= PAD_BOTH, "haptic side {side} doesn't exist");
+    // Only within what hid-steam itself sends: up to 500 µs on and off, up to 45 repeats.
+    assert!(
+        on_us <= 500 && off_us <= 500 && repeat <= 45,
+        "pulse {on_us}/{off_us} µs × {repeat} is outside the kernel's own use"
+    );
+    let mut p = [0; 8];
+    p[0] = REPORT_HAPTIC_PULSE;
+    p[1] = side;
+    p[2..4].copy_from_slice(&on_us.to_le_bytes());
+    p[4..6].copy_from_slice(&off_us.to_le_bytes());
+    p[6..8].copy_from_slice(&repeat.to_le_bytes());
     p
 }
 
@@ -106,13 +203,12 @@ pub fn encode_led_brightness(percent: u16) -> [u8; FEATURE_LEN] {
 /// `[01, 89, 03, setting, 0, 0, 0…]`, 64 bytes. SDL types the request and the reply as the same
 /// `{setting, u16 value}` list as `SET_SETTINGS_VALUES`; the controller fills in the values.
 pub fn encode_get_setting(setting: u8) -> [u8; FEATURE_LEN] {
-    let mut p = [0; FEATURE_LEN];
-    p[..4].copy_from_slice(&[FEATURE_REPORT_ID, ID_GET_SETTINGS_VALUES, 3, setting]);
-    p
+    feature_frame(ID_GET_SETTINGS_VALUES, setting, 0)
 }
 
 /// The reply to [`encode_get_setting`], read with a get-feature of report `0x01`:
-/// `[01, 89, len, (setting, value u16 LE)…]`. Returns the value of `setting` if it's there.
+/// `[01, 89, len, (setting, value u16 LE)…]`. Returns the value of `setting` if the reply
+/// echoes `0x89` and contains it.
 pub fn parse_setting_reply(reply: &[u8], setting: u8) -> Option<u16> {
     let [FEATURE_REPORT_ID, ID_GET_SETTINGS_VALUES, len, rest @ ..] = reply else {
         return None;
@@ -127,7 +223,7 @@ pub fn parse_setting_reply(reply: &[u8], setting: u8) -> Option<u16> {
 
 /// Asks the controller for its LED brightness through an open slot node.
 /// The wireless controller sometimes stalls a feature report (EPIPE) while the puck relays it
-/// over the air; the kernel retries those up to 50 times, 20 ms apart. Retries EPIPE only and
+/// over the air; the kernel makes up to 50 attempts, 20 ms apart. Retries EPIPE only and
 /// counts the retries.
 fn retry_epipe<T>(retries: &mut u32, mut f: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     // 50 attempts in all, like the kernel's do/while(--retries) starting at 50.
@@ -147,17 +243,29 @@ fn retry_epipe<T>(retries: &mut u32, mut f: impl FnMut() -> io::Result<T>) -> io
 /// doesn't parse is asked for again, at most 5 times. Verified live (2026-12-22): the reply
 /// echoes `01 89 03 2d <value u16 LE>`.
 fn read_led(dev: &dyn SlotIo, retries: &mut u32) -> io::Result<(Option<u16>, Vec<u8>)> {
-    let query = encode_get_setting(SETTING_LED_USER_BRIGHTNESS);
-    retry_epipe(retries, || dev.send_feature(&query))?;
+    query(dev, SETTING_LED_USER_BRIGHTNESS, retries)
+}
+
+/// One read-only settings query (`0x89`, current values) through an open slot:
+/// set-feature, then get-feature until the reply echoes `0x89` and `setting` (at most 5 tries),
+/// with the kernel's EPIPE retries. Returns the value if it came, and the last raw reply.
+fn query(dev: &dyn SlotIo, setting: u8, retries: &mut u32) -> io::Result<(Option<u16>, Vec<u8>)> {
+    let request = encode_get_setting(setting);
+    let stage = |what: &'static str| {
+        // The kind survives (EPIPE stays BrokenPipe), so callers can still tell a stall apart.
+        move |e: io::Error| io::Error::new(e.kind(), format!("{what}: {e}"))
+    };
+    retry_epipe(retries, || dev.send_feature(&request)).map_err(stage("send"))?;
     let mut last = Vec::new();
     for _ in 0..5 {
         let mut buf = [0u8; FEATURE_LEN];
         let n = retry_epipe(retries, || {
             buf[0] = FEATURE_REPORT_ID;
             dev.get_feature(&mut buf)
-        })?;
+        })
+        .map_err(stage("reply"))?;
         last = buf[..n].to_vec();
-        if let Some(v) = parse_setting_reply(&last, SETTING_LED_USER_BRIGHTNESS) {
+        if let Some(v) = parse_setting_reply(&last, setting) {
             return Ok((Some(v), last));
         }
         std::thread::sleep(Duration::from_millis(20));
@@ -297,6 +405,8 @@ trait SlotIo: Send {
     fn get_feature(&self, buf: &mut [u8]) -> io::Result<usize>;
     /// One input report within `timeout`; `Ok(0)` if none came.
     fn read_timeout(&self, buf: &mut [u8], timeout: Duration) -> io::Result<usize>;
+    /// One output report (haptics).
+    fn write_output(&self, report: &[u8]) -> io::Result<()>;
 }
 
 impl SlotIo for Hidraw {
@@ -308,6 +418,9 @@ impl SlotIo for Hidraw {
     }
     fn read_timeout(&self, buf: &mut [u8], timeout: Duration) -> io::Result<usize> {
         Hidraw::read_timeout(self, buf, timeout)
+    }
+    fn write_output(&self, report: &[u8]) -> io::Result<()> {
+        Hidraw::write(self, report)
     }
 }
 
@@ -327,6 +440,12 @@ impl SlotIo for fs::File {
     }
     fn read_timeout(&self, buf: &mut [u8], timeout: Duration) -> io::Result<usize> {
         read_report(self, buf, timeout)
+    }
+    fn write_output(&self, _: &[u8]) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "read-only slot",
+        ))
     }
 }
 
@@ -353,8 +472,9 @@ struct Status {
     steam: bool,
     connected: Option<bool>,
     battery: Option<Battery>,
-    /// hid-steam's `lizard_mode` parameter. When on, hid-steam resets the controller's
-    /// settings (LED included) whenever it takes the controller back.
+    /// hid-steam's `lizard_mode` parameter. When on, hid-steam normally resets the
+    /// controller's settings (LED included) when it takes the controller back (not in its
+    /// gamepad mode).
     lizard: Option<bool>,
 }
 
@@ -378,18 +498,20 @@ fn lizard_mode(sys: &Path) -> Option<bool> {
 /// a placeholder; the previous connection state stands meanwhile.
 const REREGISTER_GRACE: Duration = Duration::from_secs(5);
 
-/// While Steam isn't running, hid-steam owns the controller. Writing the LED means opening a
-/// slot node; when it's closed hid-steam takes the controller back, and with `lizard_mode` on
-/// that resets the LED to 50. So the user chooses: hold the node (the LED keeps its setting,
-/// while hid-steam's gamepad is off outside Steam; the desktop mouse mode keeps working), or
-/// set `lizard_mode=N` themselves (the LED setting sticks, the gamepad works, the mouse mode
-/// goes).
+/// While Steam isn't running, hid-steam owns the controller. Writing the LED or a setting means
+/// opening a slot node; when it's closed hid-steam takes the controller back, and with
+/// `lizard_mode` on that normally resets the LED to 50 and the settings to their defaults (not in
+/// hid-steam's gamepad mode). So the user chooses: hold the node (the LED and settings keep their
+/// values, while hid-steam's gamepad is off outside Steam; the desktop mouse mode keeps working),
+/// or set `lizard_mode=N` themselves (they stick, the gamepad works, the mouse mode goes).
 pub struct SteamController {
     /// The slot nodes (interfaces 2–5).
     slots: Vec<PathBuf>,
     status: Status,
     /// The LED level as last set or read back; `None` when unknown.
     led: Option<u16>,
+    /// The [`SETTINGS`] values as last read back (or written); absent when unknown.
+    values: std::collections::BTreeMap<u8, u16>,
     /// The slot we hold open at the user's request, and which slot it is.
     held: Option<(Box<dyn SlotIo>, usize)>,
     /// When we last let go of a slot (hid-steam then re-registers in the background).
@@ -455,6 +577,7 @@ impl SteamController {
             slots,
             status: Status::default(),
             led: None,
+            values: Default::default(),
             held: None,
             released_at: None,
             epipe_retries: 0,
@@ -489,6 +612,12 @@ impl SteamController {
             || (0..self.slots.len()).any(|i| self.slot_held(i))
     }
 
+    /// The LED and the other settings are no longer known.
+    fn forget_levels(&mut self) {
+        self.led = None;
+        self.values.clear();
+    }
+
     fn release(&mut self) {
         if self.held.take().is_some() {
             self.released_at = Some(Instant::now());
@@ -503,14 +632,14 @@ impl SteamController {
         if steam {
             // Steam owns the controller now: let go at once (it applies its own LED level).
             self.release();
-            self.led = None;
+            self.forget_levels();
         } else if lizard == Some(false) && self.held.is_some() {
             // With lizard_mode off, hid-steam's re-register doesn't reset the LED, so the hold
             // isn't needed any more, and the toggle goes away: let go, the LED keeps its value.
             self.release();
         }
         if self.status.lizard == Some(false) && lizard != Some(false) && self.held.is_none() {
-            self.led = None; // the next re-register may reset it
+            self.forget_levels(); // the next re-register may reset it
         }
         self.status.steam = steam;
         self.status.lizard = lizard;
@@ -552,7 +681,12 @@ impl SteamController {
             if connected.is_none() {
                 // Unplugged or the node went away: let go, nothing is known.
                 self.release();
-                self.led = None;
+                self.forget_levels();
+            } else if connected == Some(true) && self.steam_now() {
+                // Steam started during the listening window: ask nothing, let go.
+                self.release();
+                self.forget_levels();
+                self.status.steam = true;
             } else if connected == Some(true) {
                 // Ask only a controller that answers; a failed or unreadable reply makes the
                 // level unknown rather than keeping a stale one.
@@ -561,6 +695,12 @@ impl SteamController {
                     Ok((Some(v), _)) => Some(v),
                     _ => None,
                 };
+                for spec in &SETTINGS {
+                    match query(dev.as_ref(), spec.setting, &mut retries) {
+                        Ok((Some(v), _)) => self.values.insert(spec.setting, v),
+                        _ => self.values.remove(&spec.setting),
+                    };
+                }
             }
             (connected, keep(connected, battery))
         } else if let Some(i) = (0..self.slots.len()).find(|&i| self.slot_held(i)) {
@@ -603,7 +743,7 @@ impl SteamController {
             )
         };
         if connected != Some(true) {
-            self.led = None;
+            self.forget_levels();
         }
         self.status.connected = connected;
         self.status.battery = battery;
@@ -635,7 +775,7 @@ impl SteamController {
         } else if self.status.connected != Some(true) {
             Some("the controller isn't connected")
         } else if self.status.lizard == Some(false) {
-            Some("not needed: hid_steam lizard_mode is off, so the LED setting sticks")
+            Some("not needed: hid_steam lizard_mode is off, so the LED and settings stick")
         } else {
             None
         }
@@ -683,16 +823,48 @@ impl SteamController {
             },
         );
         led.enabled = blocked.is_none();
+        let mut buzz = Control::new("buzz", "Test buzz (right pad)", Kind::Action);
+        buzz.enabled = !s.steam && s.connected == Some(true);
         let mut out = vec![
             Control::new("steam", "Steam client", Kind::Readout(steam.into())),
             Control::new("connection", "Controller", Kind::Readout(connection.into())),
             Control::new("battery", "Battery", Kind::Readout(battery)),
             led,
+            buzz,
         ];
+        for spec in &SETTINGS {
+            let known = self.values.get(&spec.setting).copied();
+            let kind = if spec.toggle {
+                Kind::Toggle(known.map(|v| v != 0))
+            } else {
+                Kind::Slider {
+                    value: known.map_or(f32::NAN, f32::from),
+                    min: spec.min as f32,
+                    max: spec.max as f32,
+                    step: spec.step as f32,
+                    unit: spec.unit.into(),
+                }
+            };
+            let label = match blocked {
+                Some(why) => format!("{} (unavailable: {why})", spec.label),
+                None => spec.label.into(),
+            };
+            let mut c = Control::new(spec.id, &label, kind);
+            c.enabled = blocked.is_none();
+            out.push(c);
+            if spec.id == "haptics" {
+                // Labels elide at about 180 px, so what the toggle does goes in a short note.
+                out.push(Control::new(
+                    "haptics_note",
+                    "Haptics",
+                    Kind::Readout("Ticks while you move on a pad; the buzz always plays".into()),
+                ));
+            }
+        }
         if s.lizard == Some(false) && self.held.is_none() {
             out.push(Control::new(
                 "led_note",
-                "LED setting",
+                "LED and settings",
                 Kind::Readout(
                     "Kept until the controller powers off (hid_steam lizard_mode is off, so the \
                      controller works as a gamepad outside Steam but not as a mouse)"
@@ -702,9 +874,10 @@ impl SteamController {
         } else {
             let mut hold = Control::new(
                 "hold",
-                "Hold the controller to keep the LED setting (while held, its gamepad is off \
+                "Hold the controller to keep the LED and the settings above (while held, its gamepad is off \
                  outside Steam; the desktop mouse mode keeps working. Released automatically \
-                 when Steam starts, at the next refresh. Turning this off normally resets the LED to 50)",
+                 when Steam starts, at the next refresh. Turning this off normally resets the LED \
+                 to 50 and these settings to their defaults)",
                 Kind::Toggle(Some(self.held.is_some())),
             );
             hold.enabled = self.hold_blocked().is_none();
@@ -712,7 +885,7 @@ impl SteamController {
             // This app never asks for root: it shows the commands for the user to run.
             out.push(Control::new(
                 "lizard_how",
-                "Or keep the LED setting without holding: turn off hid-steam's mouse mode \
+                "Or keep the LED and settings without holding: turn off hid-steam's mouse mode \
                  (the controller stays a gamepad outside Steam)",
                 Kind::Readout(LIZARD_OFF_COMMANDS.into()),
             ));
@@ -730,11 +903,29 @@ impl SteamController {
         slot_for_power_supply(&self.env.sys, &psy, &self.slots)
     }
 
+    /// The slot to open for a write. Right after our own open and close, hid-steam may still be
+    /// re-registering the controller (its battery isn't back yet): say so instead of reporting
+    /// it as gone, which would show the device as disconnected.
+    fn slot_to_open(&self) -> io::Result<usize> {
+        self.connected_slot().ok_or_else(|| {
+            let settling = self
+                .released_at
+                .is_some_and(|t| t.elapsed() < REREGISTER_GRACE);
+            if settling {
+                io::Error::other(
+                    "the controller is re-registering after the last write; try again in a moment",
+                )
+            } else {
+                io::Error::new(io::ErrorKind::NotFound, "no connected slot")
+            }
+        })
+    }
+
     /// Fails if Steam took the controller since the last check; run right before a write.
     fn ensure_steam_absent(&mut self) -> io::Result<()> {
         if self.steam_now() {
             self.release();
-            self.led = None;
+            self.forget_levels();
             self.status.steam = true;
             return Err(io::Error::other("Steam started: not writing"));
         }
@@ -771,7 +962,7 @@ impl Device for SteamController {
                 // it can't be read back without opening the node again: unknown.
                 self.release();
                 if self.status.lizard != Some(false) {
-                    self.led = None;
+                    self.forget_levels();
                 }
                 Ok(())
             }
@@ -782,9 +973,7 @@ impl Device for SteamController {
                     )));
                 }
                 if self.held.is_none() {
-                    let i = self.connected_slot().ok_or_else(|| {
-                        io::Error::new(io::ErrorKind::NotFound, "no connected slot")
-                    })?;
+                    let i = self.slot_to_open()?;
                     let dev = (self.env.open_rw)(i)?;
                     self.held = Some((dev, i));
                     // Opening raced with Steam starting? Then let go at once.
@@ -806,14 +995,12 @@ impl Device for SteamController {
                     let (dev, _) = self.held.as_ref().unwrap();
                     if let Err(e) = retry_epipe(&mut retries, || dev.send_feature(&frame)) {
                         self.release();
-                        self.led = None;
+                        self.forget_levels();
                         return Err(e);
                     }
                 } else {
                     // lizard_mode is off: open, send, close, and the value sticks.
-                    let i = self.connected_slot().ok_or_else(|| {
-                        io::Error::new(io::ErrorKind::NotFound, "no connected slot")
-                    })?;
+                    let i = self.slot_to_open()?;
                     let dev = (self.env.open_rw)(i)?;
                     self.ensure_steam_absent()?;
                     retry_epipe(&mut retries, || dev.send_feature(&frame))?;
@@ -822,6 +1009,75 @@ impl Device for SteamController {
                 self.epipe_retries = retries;
                 self.led = Some(percent);
                 Ok(())
+            }
+            (id, v) if SETTINGS.iter().any(|spec| spec.id == id) => {
+                let spec = SETTINGS.iter().find(|spec| spec.id == id).unwrap();
+                if let Some(why) = self.led_blocked() {
+                    return Err(io::Error::other(format!(
+                        "{} unavailable: {why}",
+                        spec.label
+                    )));
+                }
+                let value = spec
+                    .value_of(v)
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "wrong value"))?;
+                let frame = feature_frame(ID_SET_SETTINGS_VALUES, spec.setting, value);
+                let mut retries = 0;
+                // Write, then read back through the same handle: the controller's answer is
+                // what's shown, even if it differs (a clamp isn't an error).
+                let mut write_and_read = |dev: &dyn SlotIo| -> io::Result<Option<u16>> {
+                    retry_epipe(&mut retries, || dev.send_feature(&frame))?;
+                    Ok(query(dev, spec.setting, &mut retries)
+                        .ok()
+                        .and_then(|(v, _)| v))
+                };
+                let read = if self.held.is_some() {
+                    self.ensure_steam_absent()?;
+                    let (dev, _) = self.held.as_ref().unwrap();
+                    match write_and_read(dev.as_ref()) {
+                        Ok(read) => read,
+                        Err(e) => {
+                            self.release();
+                            self.forget_levels();
+                            return Err(e);
+                        }
+                    }
+                } else {
+                    // lizard_mode is off: open, write, read back, close; the value sticks.
+                    let i = self.slot_to_open()?;
+                    let dev = (self.env.open_rw)(i)?;
+                    self.ensure_steam_absent()?;
+                    let read = write_and_read(dev.as_ref())?;
+                    self.released_at = Some(Instant::now());
+                    read
+                };
+                self.epipe_retries = retries;
+                match read {
+                    Some(v) => self.values.insert(spec.setting, v),
+                    None => self.values.remove(&spec.setting),
+                };
+                Ok(())
+            }
+            ("buzz", Value::Trigger) => {
+                if self.status.steam || self.status.connected != Some(true) {
+                    return Err(io::Error::other(
+                        "test buzz unavailable: Steam runs or the controller isn't connected",
+                    ));
+                }
+                // hid-steam's own mode-switch feedback, the byte-checked pulse.
+                let frame = encode_haptic_pulse(PAD_RIGHT, 400, 0, 1);
+                if self.held.is_some() {
+                    self.ensure_steam_absent()?;
+                    let (dev, _) = self.held.as_ref().unwrap();
+                    dev.write_output(&frame)
+                } else {
+                    let i = self.slot_to_open()?;
+                    let dev = (self.env.open_rw)(i)?;
+                    self.ensure_steam_absent()?;
+                    dev.write_output(&frame)?;
+                    self.released_at = Some(Instant::now());
+                    Ok(())
+                }
             }
             _ => unreachable!("apply accepted {value:?} for {control}"),
         }
@@ -1058,21 +1314,44 @@ mod tests {
         silent: bool,
         /// get-feature fails (the reply read breaks).
         get_fails: bool,
+        /// get-feature answers with a reply to another command.
+        bad_reply: bool,
         /// How often the read-write opener ran.
         opens: usize,
+        /// Other settings the controller holds, and the setting the last query asked for.
+        values: std::collections::BTreeMap<u8, u16>,
+        asked: u8,
+        /// Output reports (haptics), kept apart from the feature reports in `sent`.
+        outputs: Vec<Vec<u8>>,
+        /// The firmware clamps this setting to this maximum, if set.
+        clamp: Option<(u8, u16)>,
     }
 
     #[derive(Clone, Default)]
     struct Fake(std::sync::Arc<std::sync::Mutex<FakeState>>);
 
     impl SlotIo for Fake {
+        fn write_output(&self, report: &[u8]) -> io::Result<()> {
+            self.0.lock().unwrap().outputs.push(report.to_vec());
+            Ok(())
+        }
         fn send_feature(&self, report: &[u8]) -> io::Result<()> {
             let mut s = self.0.lock().unwrap();
             if s.dead {
                 return Err(io::Error::from_raw_os_error(libc::ENODEV));
             }
-            if report[1] == ID_SET_SETTINGS_VALUES {
-                s.led = u16::from_le_bytes([report[4], report[5]]);
+            let value = u16::from_le_bytes([report[4], report[5]]);
+            match (report[1], report[3]) {
+                (ID_SET_SETTINGS_VALUES, SETTING_LED_USER_BRIGHTNESS) => s.led = value,
+                (ID_SET_SETTINGS_VALUES, setting) => {
+                    let v = match s.clamp {
+                        Some((at, max)) if at == setting => value.min(max),
+                        _ => value,
+                    };
+                    s.values.insert(setting, v);
+                }
+                (ID_GET_SETTINGS_VALUES, setting) => s.asked = setting,
+                _ => {}
             }
             s.sent.push(report.to_vec());
             Ok(())
@@ -1082,8 +1361,22 @@ mod tests {
             if s.get_fails {
                 return Err(io::Error::from_raw_os_error(libc::EIO));
             }
-            let [lo, hi] = s.led.to_le_bytes();
-            buf[..6].copy_from_slice(&[0x01, 0x89, 0x03, 0x2d, lo, hi]);
+            if s.bad_reply {
+                buf[..6].copy_from_slice(&[0x01, 0x87, 0x03, 0x2d, 0x07, 0x00]);
+                return Ok(64);
+            }
+            let value = if s.asked == SETTING_LED_USER_BRIGHTNESS || s.asked == 0 {
+                s.led
+            } else {
+                s.values.get(&s.asked).copied().unwrap_or(0)
+            };
+            let asked = if s.asked == 0 {
+                SETTING_LED_USER_BRIGHTNESS
+            } else {
+                s.asked
+            };
+            let [lo, hi] = value.to_le_bytes();
+            buf[..6].copy_from_slice(&[0x01, 0x89, 0x03, asked, lo, hi]);
             Ok(64)
         }
         fn read_timeout(&self, buf: &mut [u8], _: Duration) -> io::Result<usize> {
@@ -1289,6 +1582,9 @@ mod tests {
         let mut r = Rig::new("rig-silent", "Y");
         r.d.poll().unwrap();
         r.d.set("hold", &Value::Bool(true)).unwrap();
+        r.d.set("led_brightness", &Value::Number(20.0)).unwrap();
+        r.d.poll().unwrap();
+        assert_eq!(r.d.led, Some(20), "known before the controller goes off");
         r.fake.0.lock().unwrap().silent = true; // the controller went off
         let before = r.queries();
         r.d.poll().unwrap();
@@ -1335,6 +1631,313 @@ mod tests {
         r.d.poll().unwrap();
         assert_eq!(r.d.status.connected, Some(false));
         assert_eq!(r.d.led, None, "not connected: unknown");
+    }
+
+    #[test]
+    fn query_frames_are_pinned() {
+        let frame = |b: &[u8]| {
+            let mut f = [0u8; 64];
+            f[..b.len()].copy_from_slice(b);
+            f
+        };
+        assert_eq!(encode_get_setting(0x32), frame(&[0x01, 0x89, 0x03, 0x32]));
+        assert_eq!(encode_get_setting(0x00), frame(&[0x01, 0x89, 0x03, 0x00]));
+        assert_eq!(
+            feature_frame(0x87, 0x32, 1800),
+            frame(&[0x01, 0x87, 0x03, 0x32, 0x08, 0x07]),
+            "the byte-checked sleep-timeout write"
+        );
+        assert_eq!(
+            feature_frame(0x87, 0x4f, 1),
+            frame(&[0x01, 0x87, 0x03, 0x4f, 0x01, 0x00])
+        );
+        let mut reply = frame(&[0x01, 0x89, 0x03, 0x32, 0x84, 0x03]);
+        assert_eq!(parse_setting_reply(&reply, 0x32), Some(900));
+        reply[1] = 0x87;
+        assert_eq!(
+            parse_setting_reply(&reply, 0x32),
+            None,
+            "a reply to another command"
+        );
+        reply[1] = 0x89;
+        reply[3] = 0x33;
+        assert_eq!(parse_setting_reply(&reply, 0x32), None, "another setting");
+    }
+
+    #[test]
+    fn haptic_pulse_frame_is_pinned() {
+        // hid-steam's own mode-switch feedback: right pad (wire 0), 400 µs on, 0 off, once.
+        assert_eq!(
+            encode_haptic_pulse(PAD_RIGHT, 400, 0, 1),
+            [0x81, 0x00, 0x90, 0x01, 0x00, 0x00, 0x01, 0x00]
+        );
+        assert_eq!(
+            encode_haptic_pulse(PAD_BOTH, 1, 2, 3),
+            [0x81, 2, 1, 0, 2, 0, 3, 0]
+        );
+        assert!(
+            std::panic::catch_unwind(|| encode_haptic_pulse(3, 400, 0, 1)).is_err(),
+            "no side 3"
+        );
+        for (on, off, rep) in [(501, 0, 1), (400, 501, 1), (400, 0, 46)] {
+            assert!(
+                std::panic::catch_unwind(|| encode_haptic_pulse(PAD_RIGHT, on, off, rep)).is_err(),
+                "{on}/{off}×{rep} is beyond the kernel's own use"
+            );
+        }
+    }
+
+    #[test]
+    fn only_the_two_pinned_feature_commands_can_ever_be_built() {
+        // Adding a command (e.g. 0x9F turn-off, one bit from 0xBF calibrate joystick) takes a
+        // deliberate edit here. Everything else, including the one-bit neighbours 0x81, 0x85,
+        // 0x86, 0x88, 0xA7, 0xA9 and #77's never-send 0xB0–0xB9 and 0xBF–0xC3, is refused.
+        assert_eq!(FEATURE_COMMANDS, [0x87, 0x89]);
+        for cmd in 0..=u8::MAX {
+            let built = std::panic::catch_unwind(|| feature_frame(cmd, 0, 0)).is_ok();
+            assert_eq!(built, FEATURE_COMMANDS.contains(&cmd), "{cmd:#04x}");
+        }
+    }
+
+    #[test]
+    fn an_unparsable_read_back_while_held_makes_the_led_unknown() {
+        let mut r = Rig::new("rig-badreply", "Y");
+        r.d.poll().unwrap();
+        r.d.set("hold", &Value::Bool(true)).unwrap();
+        r.d.set("led_brightness", &Value::Number(20.0)).unwrap();
+        r.d.poll().unwrap();
+        assert_eq!(r.d.led, Some(20));
+        r.fake.0.lock().unwrap().bad_reply = true;
+        r.d.poll().unwrap();
+        assert_eq!(r.d.led, None, "not a stale 20");
+    }
+
+    const PULSE: [u8; 8] = [0x81, 0x00, 0x90, 0x01, 0x00, 0x00, 0x01, 0x00];
+
+    impl Rig {
+        fn outputs(&self) -> Vec<Vec<u8>> {
+            self.fake.0.lock().unwrap().outputs.clone()
+        }
+    }
+
+    #[test]
+    fn test_buzz_sends_the_pinned_pulse_only_when_allowed() {
+        let mut r = Rig::new("rig-buzz", "Y");
+        r.d.poll().unwrap();
+        assert!(r.control("buzz").unwrap().enabled);
+        r.d.set("hold", &Value::Bool(true)).unwrap();
+        let features = r.sent();
+        r.d.set("buzz", &Value::Trigger).unwrap();
+        assert_eq!(r.outputs(), vec![PULSE.to_vec()], "one output report");
+        assert_eq!(r.sent(), features, "no feature report for the buzz");
+        r.steam();
+        r.d.poll().unwrap();
+        assert!(!r.control("buzz").unwrap().enabled);
+        assert!(r.d.set("buzz", &Value::Trigger).is_err());
+        assert_eq!(r.outputs().len(), 1, "nothing while Steam runs");
+        assert_eq!(
+            r.opens(),
+            1,
+            "only the hold's open: refused before opening anything"
+        );
+    }
+
+    #[test]
+    fn test_buzz_is_refused_while_the_controller_is_off() {
+        let mut r = Rig::new("rig-buzz-off", "Y");
+        r.d.poll().unwrap();
+        r.d.set("hold", &Value::Bool(true)).unwrap();
+        r.fake.0.lock().unwrap().silent = true; // held, but the controller sends nothing
+        r.d.poll().unwrap();
+        assert_eq!(r.d.status.connected, Some(false));
+        assert!(r.d.held.is_some(), "the hold is kept");
+        assert!(!r.control("buzz").unwrap().enabled);
+        let e = r.d.set("buzz", &Value::Trigger).unwrap_err();
+        assert!(e.to_string().contains("isn't connected"), "{e}");
+        assert!(r.outputs().is_empty());
+    }
+
+    #[test]
+    fn a_held_buzz_re_checks_steam_right_before_writing() {
+        let mut r = Rig::new("rig-buzz-presend", "Y");
+        r.d.poll().unwrap();
+        r.d.set("hold", &Value::Bool(true)).unwrap();
+        r.steam_at_check(2); // after set()'s refresh, at the check right before the pulse
+        assert!(r.d.set("buzz", &Value::Trigger).is_err());
+        assert!(r.outputs().is_empty());
+        assert!(r.d.held.is_none());
+    }
+
+    #[test]
+    fn an_unheld_buzz_opens_sends_and_closes_with_either_lizard_mode() {
+        for lizard in ["Y", "N"] {
+            let mut r = Rig::new(&format!("rig-buzz-open-{lizard}"), lizard);
+            r.d.poll().unwrap();
+            r.d.set("buzz", &Value::Trigger).unwrap();
+            assert_eq!(r.opens(), 1, "{lizard}");
+            assert_eq!(r.outputs(), vec![PULSE.to_vec()], "{lizard}");
+            assert_eq!(r.sent(), 0, "{lizard}: no feature report");
+            assert!(r.d.held.is_none() && r.d.released_at.is_some(), "{lizard}");
+        }
+    }
+
+    #[test]
+    fn an_unheld_buzz_re_checks_steam_after_opening() {
+        let mut r = Rig::new("rig-buzz-postopen", "Y");
+        r.d.poll().unwrap();
+        r.steam_at_check(2); // after set()'s refresh, at the check after opening
+        assert!(r.d.set("buzz", &Value::Trigger).is_err());
+        assert_eq!(r.opens(), 1);
+        assert!(
+            r.outputs().is_empty(),
+            "opened, then refused before the pulse"
+        );
+    }
+
+    #[test]
+    fn a_second_unheld_buzz_while_hid_steam_re_registers_isnt_a_disconnect() {
+        let mut r = Rig::new("rig-buzz-twice", "Y");
+        r.d.poll().unwrap();
+        r.d.set("buzz", &Value::Trigger).unwrap();
+        r.battery(false); // hid-steam is re-registering after our open and close
+        r.d.poll().unwrap();
+        assert_eq!(
+            r.d.status.connected,
+            Some(true),
+            "the grace keeps it connected"
+        );
+        let e = r.d.set("buzz", &Value::Trigger).unwrap_err();
+        assert_ne!(
+            e.kind(),
+            io::ErrorKind::NotFound,
+            "NotFound shows as disconnected"
+        );
+        assert!(e.to_string().contains("re-registering"), "{e}");
+        assert_eq!(r.outputs().len(), 1);
+    }
+
+    #[test]
+    fn a_held_setting_write_re_checks_steam_right_before_writing() {
+        let mut r = Rig::new("rig-set-presend", "Y");
+        r.d.poll().unwrap();
+        r.d.set("hold", &Value::Bool(true)).unwrap();
+        r.steam_at_check(2);
+        assert!(r.d.set("sleep_timeout", &Value::Number(120.0)).is_err());
+        assert_eq!(r.led_sent(), 0, "no 0x87 frame went out");
+        assert!(r.d.held.is_none());
+    }
+
+    #[test]
+    fn a_setting_without_the_hold_needs_lizard_off_and_opens_writes_reads_closes() {
+        let mut r = Rig::new("rig-set-n", "N");
+        r.d.poll().unwrap();
+        r.d.set("sleep_timeout", &Value::Number(120.0)).unwrap();
+        assert_eq!(r.opens(), 1);
+        let sent = r.fake.0.lock().unwrap().sent.clone();
+        assert_eq!(
+            sent,
+            vec![
+                feature_frame(0x87, 0x32, 120).to_vec(),
+                encode_get_setting(0x32).to_vec()
+            ],
+            "the write, then its read-back"
+        );
+        assert_eq!(r.d.values.get(&0x32), Some(&120));
+        assert!(r.d.held.is_none() && r.d.released_at.is_some());
+    }
+
+    #[test]
+    fn a_setting_without_the_hold_re_checks_steam_after_opening() {
+        let mut r = Rig::new("rig-set-postopen", "N");
+        r.d.poll().unwrap();
+        r.steam_at_check(2);
+        assert!(r.d.set("sleep_timeout", &Value::Number(120.0)).is_err());
+        assert_eq!(
+            (r.opens(), r.sent()),
+            (1, 0),
+            "opened, then refused before the frame"
+        );
+    }
+
+    #[test]
+    fn a_held_poll_re_checks_steam_before_asking_anything() {
+        let mut r = Rig::new("rig-poll-steam", "Y");
+        r.d.poll().unwrap();
+        r.d.set("hold", &Value::Bool(true)).unwrap();
+        let before = r.queries();
+        r.steam_at_check(2); // after poll()'s refresh, at the check after the listening window
+        r.d.poll().unwrap();
+        assert_eq!(r.queries(), before, "no 0x89 query went out");
+        assert!(r.d.held.is_none());
+        assert!(r.d.status.steam);
+    }
+
+    #[test]
+    fn settings_follow_the_led_rules_and_show_the_read_back() {
+        let mut r = Rig::new("rig-settings", "Y");
+        r.d.poll().unwrap();
+        assert!(r.control("haptic_intensity").is_none(), "not offered");
+        for id in ["sleep_timeout", "haptics"] {
+            let c = r.control(id).unwrap();
+            assert!(
+                !c.enabled && c.label.contains("Hold the controller"),
+                "{id}: needs the hold"
+            );
+        }
+        assert!(r.d.set("sleep_timeout", &Value::Number(1800.0)).is_err());
+        r.d.set("hold", &Value::Bool(true)).unwrap();
+        // 125 rounds to the step: 120 = 0x78.
+        r.d.set("sleep_timeout", &Value::Number(125.0)).unwrap();
+        let sent = r.fake.0.lock().unwrap().sent.clone();
+        assert!(sent.contains(&feature_frame(0x87, 0x32, 120).to_vec()));
+        assert_eq!(r.d.values.get(&0x32), Some(&120));
+        r.d.set("haptics", &Value::Bool(false)).unwrap();
+        assert_eq!(
+            r.control("haptics").unwrap().kind,
+            Kind::Toggle(Some(false))
+        );
+        // The firmware clamps 3600 to 1800: shown as 1800, not an error.
+        r.fake.0.lock().unwrap().clamp = Some((0x32, 1800));
+        r.d.set("sleep_timeout", &Value::Number(3600.0)).unwrap();
+        assert_eq!(r.d.values.get(&0x32), Some(&1800));
+        // A poll reads them all back through the held slot.
+        {
+            let mut f = r.fake.0.lock().unwrap();
+            f.values.insert(0x32, 600);
+            f.values.insert(0x46, 1);
+        }
+        r.d.poll().unwrap();
+        assert_eq!(
+            [0x32, 0x46].map(|s| r.d.values.get(&s).copied()),
+            [Some(600), Some(1)]
+        );
+        // Release: hid-steam resets them, so they're unknown.
+        r.d.set("hold", &Value::Bool(false)).unwrap();
+        assert!(r.d.values.is_empty());
+        assert!(
+            matches!(r.control("sleep_timeout").unwrap().kind, Kind::Slider { value, .. } if value.is_nan())
+        );
+    }
+
+    #[test]
+    fn setting_values_are_stepped_and_clamped() {
+        let timeout = &SETTINGS[0];
+        assert_eq!(timeout.value_of(&Value::Number(10.0)), Some(60));
+        assert_eq!(timeout.value_of(&Value::Number(9999.0)), Some(3600));
+        assert_eq!(
+            timeout.value_of(&Value::Number(179.0)),
+            Some(180),
+            "nearest, like model::snap"
+        );
+        assert_eq!(timeout.value_of(&Value::Number(149.0)), Some(120));
+        assert_eq!(timeout.value_of(&Value::Number(3599.0)), Some(3600));
+        assert_eq!(SETTINGS[1].value_of(&Value::Bool(true)), Some(1));
+        assert_eq!(
+            SETTINGS[1].value_of(&Value::Number(1.0)),
+            None,
+            "a toggle takes a bool"
+        );
+        assert_eq!(timeout.value_of(&Value::Bool(true)), None);
     }
 
     #[test]
@@ -1483,6 +2086,7 @@ mod tests {
             slots: Vec::new(),
             status,
             led: None,
+            values: Default::default(),
             held: None,
             released_at: None,
             epipe_retries: 0,
@@ -1599,8 +2203,19 @@ mod tests {
         }
     }
 
+    /// The settings surveyed read-only for #77: mouse sensitivity and acceleration, Steam-button
+    /// power-off time, sleep inactivity timeout, haptics enabled, haptic master gain, haptic
+    /// intensity.
+    const SURVEY_SETTINGS: [u8; 7] = [0x00, 0x01, 0x19, 0x32, 0x46, 0x4c, 0x4f];
+    /// Settings the harness may write, each byte-checked first: sleep inactivity timeout,
+    /// haptic intensity and haptics enabled.
+    const EXPERIMENT_SETTINGS: [u8; 3] = [0x32, 0x4f, 0x46];
+
     /// LED session through the real driver (#12), fed one command per line from the FIFO in
     /// `STEAM_LED_FIFO`, so the hold can last across commands:
+    /// `survey` (read-only current values of [`SURVEY_SETTINGS`], #77), `write <hex setting>
+    /// <value>` (byte-checked [`EXPERIMENT_SETTINGS`] only, read back), `set <id> <value>` (one of
+    /// [`SETTINGS`] through the driver), `buzz` (the pinned test pulse through the driver),
     /// `hold`, `led <0-100>` (set() on the driver), `get` (read setting 0x2d back through the
     /// held node), `release`, `peek` (open, read 0x2d, close; only while nothing is held),
     /// `status`, `quit`. Needs the opt-in; the driver refuses while Steam runs.
@@ -1624,6 +2239,25 @@ mod tests {
         };
         if dry {
             show("get", &encode_get_setting(SETTING_LED_USER_BRIGHTNESS));
+            for setting in SURVEY_SETTINGS {
+                show(
+                    &format!("survey 89 {setting:02x}"),
+                    &encode_get_setting(setting),
+                );
+            }
+            for (setting, value) in [
+                (0x32, 1800),
+                (0x32, 900),
+                (0x4f, 1),
+                (0x4f, 2),
+                (0x46, 0),
+                (0x46, 1),
+            ] {
+                show(
+                    &format!("write {setting:02x} {value}"),
+                    &feature_frame(ID_SET_SETTINGS_VALUES, setting, value),
+                );
+            }
             for v in [0, 100] {
                 show(&format!("led {v}"), &encode_led_brightness(v));
             }
@@ -1677,6 +2311,117 @@ mod tests {
                         .collect::<Vec<_>>()
                         .join("; ")
                 }),
+                ["survey"] => match &d.held {
+                    // Read-only: current values of the candidate settings (#77).
+                    Some((dev, _)) => (|| {
+                        let mut lines = Vec::new();
+                        for setting in SURVEY_SETTINGS {
+                            let mut retries = 0;
+                            let (v, raw) = match query(dev.as_ref(), setting, &mut retries) {
+                                // A stall after all 50 attempts means this payload shape
+                                // doesn't work for that command: drop it, don't probe.
+                                Err(e) if e.kind() == io::ErrorKind::BrokenPipe => {
+                                    lines.push(format!("89 {setting:02x}: stalled, dropped ({e})"));
+                                    continue;
+                                }
+                                other => other?,
+                            };
+                            let hex: Vec<String> = raw.iter().map(|b| format!("{b:02x}")).collect();
+                            match v {
+                                Some(v) => lines.push(format!(
+                                    "89 {setting:02x} = {v} ({:#06x}; reply {}; {retries} EPIPE)",
+                                    v,
+                                    hex[..6.min(hex.len())].join(" ")
+                                )),
+                                None => {
+                                    println!("{}", lines.join("\n"));
+                                    return Err(io::Error::other(format!(
+                                        "89 {setting:02x}: reply doesn't echo 89 03 {setting:02x}: {}",
+                                        hex.join(" ")
+                                    )));
+                                }
+                            }
+                        }
+                        Ok(format!("\n{}", lines.join("\n")))
+                    })(),
+                    None => Ok("not held".into()),
+                },
+                ["write", setting, value] => match &d.held {
+                    // Byte-checked experiment writes only (#77), each read back with 0x89.
+                    Some((dev, _)) => (|| {
+                        let setting = u8::from_str_radix(setting, 16).unwrap();
+                        let value: u16 = value.parse().unwrap();
+                        assert!(
+                            EXPERIMENT_SETTINGS.contains(&setting),
+                            "setting {setting:#04x} is not approved"
+                        );
+                        let frame = feature_frame(ID_SET_SETTINGS_VALUES, setting, value);
+                        show("write", &frame);
+                        let mut retries = 0;
+                        match retry_epipe(&mut retries, || dev.send_feature(&frame)) {
+                            Err(e) if e.kind() == io::ErrorKind::BrokenPipe => {
+                                return Ok(format!("send stalled, dropped ({e})"));
+                            }
+                            other => other?,
+                        }
+                        let sent_retries = retries;
+                        let (v, raw) = match query(dev.as_ref(), setting, &mut retries) {
+                            Err(e) if e.kind() == io::ErrorKind::BrokenPipe => {
+                                return Ok(format!("sent; read-back stalled, dropped ({e})"));
+                            }
+                            other => other?,
+                        };
+                        let hex: Vec<String> = raw.iter().map(|b| format!("{b:02x}")).collect();
+                        match v {
+                            Some(v) => Ok(format!(
+                                "{setting:02x} reads {v} (reply {}; EPIPE {sent_retries} on send, {} on read)",
+                                hex[..6.min(hex.len())].join(" "),
+                                retries - sent_retries
+                            )),
+                            None => Err(io::Error::other(format!(
+                                "reply doesn't echo 89 03 {setting:02x}: {}",
+                                hex.join(" ")
+                            ))),
+                        }
+                    })(),
+                    None => Ok("not held".into()),
+                },
+                ["buzz"] => match &d.held {
+                    // The byte-checked first pulse only: hid-steam's own mode-switch feedback.
+                    Some(_) => {
+                        let frame = encode_haptic_pulse(PAD_RIGHT, 400, 0, 1);
+                        let hex: Vec<String> = frame.iter().map(|b| format!("{b:02x}")).collect();
+                        println!("output: {}", hex.join(" "));
+                        d.set("buzz", &Value::Trigger).map(|_| {
+                            "pulse written through the driver (no read-back for output reports)"
+                                .into()
+                        })
+                    }
+                    None => Ok("not held".into()),
+                },
+                ["set", id, v] if SETTINGS.iter().any(|spec| spec.id == *id) => {
+                    // Through the driver's own control, then show what it read back.
+                    let spec = SETTINGS.iter().find(|spec| spec.id == *id).unwrap();
+                    let value = match *v {
+                        "true" => Value::Bool(true),
+                        "false" => Value::Bool(false),
+                        n => Value::Number(n.parse().unwrap()),
+                    };
+                    let frame = feature_frame(
+                        ID_SET_SETTINGS_VALUES,
+                        spec.setting,
+                        spec.value_of(&value).unwrap(),
+                    );
+                    show("write", &frame);
+                    d.set(id, &value).map(|_| {
+                        format!(
+                            "{id}: wrote {}, reads {:?} ({} EPIPE retries)",
+                            spec.value_of(&value).unwrap(),
+                            d.values.get(&spec.setting),
+                            d.epipe_retries
+                        )
+                    })
+                }
                 ["quit"] => break,
                 other => Ok(format!("ignored {other:?}")),
             };

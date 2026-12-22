@@ -11,10 +11,12 @@
 //! A connection may also carry one request line (#143), `<word>[ <arg>]\n` in ASCII, at most
 //! [`MAX_LINE`] bytes, after which the client half-closes; a line without the half-close
 //! within [`READ_WAIT`] is refused. Empty (EOF, or nothing within the wait, as from launches
-//! before #143) is the show request above. `scene <arg>` asks
-//! for a lighting scene and is answered `s` once queued. Anything else is answered `r`.
+//! before #143) is the show request above. `scene <arg>` asks for a lighting scene: a scene
+//! written out, or the name of a saved one (#172). It is answered `s` once queued, `n` for a
+//! name with no saved scene behind it, and `r` when the saved scenes can't be read. Anything
+//! else is answered `r`.
 
-use crate::model::Scene;
+use crate::scene::SceneArg;
 use std::ffi::OsString;
 use std::fs::{self, File, TryLockError};
 use std::io::{self, ErrorKind, Read, Write};
@@ -36,6 +38,8 @@ const SHOWN: u8 = b'k';
 const CLOSING: u8 = b'c';
 const QUEUED: u8 = b's';
 const REFUSED: u8 = b'r';
+/// A scene name with no saved scene behind it.
+const UNKNOWN: u8 = b'n';
 /// The longest request line, newline included.
 pub const MAX_LINE: usize = 64;
 /// How long a connection has to send its request line.
@@ -75,21 +79,33 @@ impl Ack {
     pub fn queued(mut self) {
         let _ = self.0.write_all(&[QUEUED]);
     }
+
+    /// The scene name isn't one of the saved scenes.
+    pub fn unknown(mut self) {
+        let _ = self.0.write_all(&[UNKNOWN]);
+    }
+
+    /// The request can't be served (the saved scenes can't be read): `send` says it was refused.
+    pub fn refused(mut self) {
+        let _ = self.0.write_all(&[REFUSED]);
+    }
 }
 
 /// What a connection asks for.
 pub enum Request {
     /// A later launch: bring the window forward, then [`Ack::shown`].
     Show(Ack),
-    /// `rgbgui --scene`: queue the scene, then [`Ack::queued`].
-    Scene(Scene, Ack),
+    /// `rgbgui --scene`: queue the scene, or the saved scene of that name, then
+    /// [`Ack::queued`]; [`Ack::unknown`] for a name nothing is saved under, and
+    /// [`Ack::refused`] when the saved scenes can't be read.
+    Scene(SceneArg, Ack),
 }
 
 /// What a request line asks for, before it has its [`Ack`].
 #[derive(Debug, PartialEq)]
 enum Asked {
     Show,
-    Scene(Scene),
+    Scene(SceneArg),
 }
 
 /// One request line, without its newline. The word dispatch for every request.
@@ -99,7 +115,7 @@ fn asked(line: &str) -> Option<Asked> {
         None => (line, None),
     };
     match (word, arg) {
-        ("scene", Some(arg)) => crate::scene::parse(arg).ok().map(Asked::Scene),
+        ("scene", Some(arg)) => crate::scene::parse_arg(arg).ok().map(Asked::Scene),
         _ => None,
     }
 }
@@ -289,6 +305,13 @@ pub fn send(dir: &Path, name: &str, line: &str) -> Result<(), String> {
         Ok(SHOWN) => Err("the running rgbgui is too old for this; restart it".into()),
         Ok(CLOSING) => Err("rgbgui is closing".into()),
         Ok(REFUSED) => Err(format!("rgbgui refused {:?}", line.trim_end())),
+        Ok(UNKNOWN) => {
+            let name = line
+                .trim_end()
+                .strip_prefix("scene ")
+                .unwrap_or(line.trim_end());
+            Err(format!("rgbgui has no saved scene {name:?}"))
+        }
         Ok(other) => Err(format!("rgbgui answered {other:#04x}")),
         Err(e) => Err(format!("rgbgui didn't answer: {e}")),
     }
@@ -379,15 +402,18 @@ impl Closer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::Scene;
     use std::sync::atomic::AtomicUsize;
     use std::sync::mpsc;
 
     #[test]
-    fn an_ack_answers_shown_closing_or_queued() {
+    fn an_ack_answers_with_its_byte() {
         for (send, want) in [
             (Ack::shown as fn(Ack), SHOWN),
             (Ack::closing, CLOSING),
             (Ack::queued, QUEUED),
+            (Ack::unknown, UNKNOWN),
+            (Ack::refused, REFUSED),
         ] {
             let (ours, theirs) = UnixStream::pair().unwrap();
             send(Ack(ours));
@@ -597,7 +623,7 @@ mod tests {
     }
 
     /// Serves `dir` with a handler that queues scenes and reports them on the channel.
-    fn scenes(dir: &Path) -> (Guard, mpsc::Receiver<Scene>) {
+    fn scenes(dir: &Path) -> (Guard, mpsc::Receiver<SceneArg>) {
         let guard = first(dir);
         let (tx, rx) = mpsc::channel();
         guard
@@ -642,7 +668,7 @@ mod tests {
             std::thread::spawn(move || send(&dir, "t", "scene static:ff8000\n"))
         };
         let (scene, ack) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        assert_eq!(scene, Scene::Static([255, 128, 0]));
+        assert_eq!(scene, SceneArg::Scene(Scene::Static([255, 128, 0])));
         std::thread::sleep(Duration::from_millis(100));
         assert!(!client.is_finished(), "answered before it was queued");
         ack.queued();
@@ -689,7 +715,10 @@ mod tests {
         );
         // still serving
         assert_eq!(raw(&dir, b"scene off\n"), QUEUED);
-        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), Scene::Off);
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            SceneArg::Scene(Scene::Off)
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -839,9 +868,34 @@ mod tests {
     }
 
     #[test]
+    fn an_unknown_scene_name_is_reported_by_name() {
+        let dir = temp_dir();
+        let guard = first(&dir);
+        guard
+            .on_request(|request| match request {
+                Request::Scene(SceneArg::Name(_), ack) => ack.unknown(),
+                Request::Scene(_, ack) => ack.queued(),
+                Request::Show(ack) => ack.shown(),
+            })
+            .unwrap();
+        assert_eq!(
+            send(&dir, "t", "scene evening\n"),
+            Err("rgbgui has no saved scene \"evening\"".into())
+        );
+        assert_eq!(send(&dir, "t", "scene off\n"), Ok(()));
+        drop(guard);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn requests_are_dispatched_by_word() {
-        assert_eq!(asked("scene off"), Some(Asked::Scene(Scene::Off)));
-        assert_eq!(asked("scene rainbow"), Some(Asked::Scene(Scene::Rainbow)));
+        let scene = |s| Some(Asked::Scene(SceneArg::Scene(s)));
+        assert_eq!(asked("scene off"), scene(Scene::Off));
+        assert_eq!(asked("scene rainbow"), scene(Scene::Rainbow));
+        assert_eq!(
+            asked("scene evening"),
+            Some(Asked::Scene(SceneArg::Name("evening".into())))
+        );
         for bad in [
             "",
             "scene",
@@ -850,6 +904,9 @@ mod tests {
             "scene off extra",
             "apply x",
             "SCENE off",
+            "scene Evening",
+            "scene a:b",
+            "scene -x",
         ] {
             assert_eq!(asked(bad), None, "{bad:?}");
         }
