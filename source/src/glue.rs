@@ -357,7 +357,15 @@ pub fn connect(ui: &AppWindow) -> Connection {
     backend.on_ink(|c| ink(rgb(c)));
     let usages = keymap::usages();
     backend.set_usage_names(model(usages.iter().map(|u| u.name.clone())));
-    let codes: Vec<i32> = usages.iter().map(|u| u.code).collect();
+    let page = |p: i32| usages.iter().filter(move |u| u.code >> 16 == p);
+    backend.set_keyboard_names(model(page(0x07).map(|u| u.name.clone())));
+    backend.set_consumer_names(model(page(0x0C).map(|u| u.name.clone())));
+    let (keyboard, consumer): (Vec<i32>, Vec<i32>) = (
+        page(0x07).map(|u| u.code).collect(),
+        page(0x0C).map(|u| u.code).collect(),
+    );
+    backend.set_keyboard_codes(model(keyboard.clone()));
+    backend.set_consumer_codes(model(consumer.clone()));
     backend.set_usages(model(usages));
     backend
         .on_filter(|items, query| model(keymap::filter(&items.iter().collect::<Vec<_>>(), &query)));
@@ -372,11 +380,25 @@ pub fn connect(ui: &AppWindow) -> Connection {
         ))
     });
     backend.on_chord_pop(|chord| model(keymap::chord_pop(&chord.iter().collect::<Vec<_>>())));
+    let position =
+        |list: &[i32], v: i32| list.iter().position(|c| *c == v).map_or(-1, |i| i as i32);
     backend.on_usage_index(move |code| {
-        codes
-            .iter()
-            .position(|c| *c == code)
-            .map_or(-1, |i| i as i32)
+        position(
+            if code >> 16 == 0x0C {
+                &consumer
+            } else {
+                &keyboard
+            },
+            code,
+        )
+    });
+    backend.on_position(move |list, v| position(&list.iter().collect::<Vec<_>>(), v));
+    backend.on_kind_names(|kinds| {
+        model(
+            kinds
+                .iter()
+                .map(|k| SharedString::from(macros::kind_name(k))),
+        )
     });
     macro_callbacks(ui, &link, &macro_state);
     backend.on_neighbour(|keys, i, dx, dy| neighbour(&keys.iter().collect::<Vec<_>>(), i, dx, dy));

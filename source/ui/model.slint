@@ -187,7 +187,15 @@ export global Backend {
         callback macro-save();
         callback macro-discard();
     // a key step picks from `usages` above
-        pure callback usage-index(int) -> int; // index of a usage code in usages, or -1
+        // A macro key step lists only its own page: keyboard keys (Key) or media keys (Consumer).
+    in property <[string]> keyboard-names;
+        in property <[int]> keyboard-codes;
+        in property <[string]> consumer-names;
+        in property <[int]> consumer-codes;
+        pure callback usage-index(int) -> int; // index of a usage code in its page's list, or -1
+    // The names of step kinds, by MacroStep.kind, and where a value sits in a list (or -1).
+    pure callback kind-names([int]) -> [string];
+        pure callback position([int], int) -> int;
     // Closing: device writes are still running; "Close anyway" calls close-now.
     in property <bool> finishing;
         callback close-now();

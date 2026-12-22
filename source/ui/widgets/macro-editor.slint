@@ -3,11 +3,6 @@ import { Theme } from "../theme.slint";
 import { Backend, MacroStep } from "../model.slint";
 import { SearchList } from "search-list.slint";
 
-// Step kind names, by MacroStep.kind.
-export global StepNames {
-    out property <[string]> all: ["Key", "Consumer key", "Mouse button", "Delay", "Move", "Scroll"];
-}
-
 // One step: its kind, its fields, and move/delete. Each field follows the step again after
 // an edit (a SpinBox's own binding is replaced when the user types into it).
 component StepRow inherits HorizontalLayout {
@@ -37,12 +32,13 @@ component StepRow inherits HorizontalLayout {
         width: 125px;
         enabled: root.enabled;
         accessible-label: root.label + " " + root.name + " kind";
-        model: StepNames.all;
-        current-index: root.step.kind;
+        // only the kinds the device stores
+        model: Backend.kind-names(root.kinds);
+        current-index: Backend.position(root.kinds, root.step.kind);
         selected => {
-            if self.current-index != root.step.kind {
+            if root.kinds[self.current-index] != root.step.kind {
                 Backend.macro-remove(root.index);
-                Backend.macro-insert(root.index, self.current-index);
+                Backend.macro-insert(root.index, root.kinds[self.current-index]);
             }
         }
     }
@@ -52,9 +48,12 @@ component StepRow inherits HorizontalLayout {
         width: 140px;
         property <int> at: Backend.usage-index(root.step.usage);
 
+        property <[string]> names: root.step.kind == 0 ? Backend.keyboard-names : Backend.consumer-names;
+        property <[int]> codes: root.step.kind == 0 ? Backend.keyboard-codes : Backend.consumer-codes;
+
         Button {
             enabled: root.enabled;
-            text: (at >= 0 ? Backend.usage-names[at] : "Pick a key") + "  ▾";
+            text: (at >= 0 ? names[at] : "Pick a key") + "  ▾";
             accessible-label: root.label + " " + root.name + " key";
             clicked => {
                 keys.show();
@@ -79,14 +78,14 @@ component StepRow inherits HorizontalLayout {
                 padding: 8px;
 
                 search := SearchList {
-                    items: Backend.usage-names;
+                    items: names;
                     label: root.label + " " + root.name + " keys";
                     picked: at;
                     changed picked => {
                         if self.picked >= 0 && self.picked != at {
                             root.set({
                                 kind: root.step.kind,
-                                usage: Backend.usages[self.picked].code,
+                                usage: codes[self.picked],
                                 down: root.step.down,
                             });
                         }
@@ -249,7 +248,9 @@ export component MacroEditor inherits VerticalLayout {
     in property <bool> enabled: true;
     in property <string> aid;
     private property <bool> editing: Backend.macro-edit.open && Backend.macro-edit.device == root.device && Backend.macro-edit.control == root.control;
-    private property <int> add-kind: kinds.length > 0 ? kinds[0] : 3;
+    private property <bool> dirty: editing && Backend.macro-edit.dirty;
+    // keeps ↑ ↓ ✕ near the steps, and in view at the 960 px minimum window
+    max-width: 640px;
     private property <bool> can-edit: enabled && !Backend.macro-edit.saving;
     spacing: Theme.gap;
 
@@ -268,6 +269,8 @@ export component MacroEditor inherits VerticalLayout {
             accessible-id: root.aid;
             accessible-label: root.label + " slot";
             model: root.slots;
+            // opening another slot would drop the staged edits
+            enabled: !root.dirty;
             property <int> current: root.editing ? Backend.macro-edit.slot : -1;
             changed current => {
                 self.current-index = current;
@@ -277,13 +280,12 @@ export component MacroEditor inherits VerticalLayout {
                 Backend.macro-open(root.device, root.control, self.current-index);
             }
         }
-    }
 
-    // promised to rgbgui-92: a device that disables macros still shows them, read-only
-    if !root.enabled: Text {
-        text: "Read-only: the device doesn't take macro changes right now.";
-        color: Theme.muted;
-        wrap: word-wrap;
+        if root.dirty: Text {
+            text: "Save or discard the changes to pick another slot.";
+            vertical-alignment: center;
+            color: Theme.muted;
+        }
     }
 
     if !editing: Text {
@@ -300,7 +302,7 @@ export component MacroEditor inherits VerticalLayout {
 
         Text {
             text: Backend.macro-edit.name;
-            font-size: 15px;
+            font-size: 1.25rem;
             font-weight: 700;
             color: Theme.text;
         }
@@ -334,8 +336,8 @@ export component MacroEditor inherits VerticalLayout {
                 width: 150px;
                 enabled: root.can-edit;
                 accessible-label: "Kind of step to add to " + Backend.macro-edit.name;
-                model: StepNames.all;
-                current-index: root.add-kind;
+                model: Backend.kind-names(root.kinds);
+                current-index: 0;
             }
 
             Button {
@@ -343,7 +345,7 @@ export component MacroEditor inherits VerticalLayout {
                 accessible-label: "Add a step to " + Backend.macro-edit.name;
                 enabled: root.can-edit;
                 clicked => {
-                    Backend.macro-insert(Backend.macro-edit.steps.length, add.current-index);
+                    Backend.macro-insert(Backend.macro-edit.steps.length, root.kinds[add.current-index]);
                 }
             }
 

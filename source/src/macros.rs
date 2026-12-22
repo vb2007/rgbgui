@@ -87,6 +87,21 @@ pub fn from_ui(s: &MacroStep) -> Step {
 
 /// A new step of `kind`: a key press of the first usage the kind takes, the left button,
 /// 50 ms, or no movement.
+/// A step kind's name, by its index in KINDS.
+pub fn kind_name(kind: i32) -> &'static str {
+    [
+        "Key",
+        "Consumer key",
+        "Mouse button",
+        "Delay",
+        "Move",
+        "Scroll",
+    ]
+    .get(kind as usize)
+    .copied()
+    .unwrap_or("")
+}
+
 pub fn new_step(kind: StepKind) -> Step {
     let first = |page: u32| {
         model::USAGES
@@ -202,8 +217,12 @@ impl Editor {
                 // just the reason: "macro 0 for control macros: " counts from 0 and names an id
                 .map(|e| {
                     let e = e.to_string();
-                    e.split_once(": ")
-                        .map_or(e.clone(), |(_, why)| why.to_string())
+                    // only that prefix: other messages carry values that contain ": "
+                    let why = e
+                        .find(" for control ")
+                        .filter(|_| e.starts_with("macro "))
+                        .and_then(|i| e[i..].find(": ").map(|j| e[i + j + 2..].to_string()));
+                    why.unwrap_or(e)
                 })
         });
         MacroEdit {
