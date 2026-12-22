@@ -136,8 +136,8 @@ pub struct Macro {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Step {
-    /// A HID usage, `page << 16 | id`: page 7 (id <= 0xFF) for keys, page 0x0C for consumer
-    /// keys. Other pages are refused.
+    /// A HID usage, `page << 16 | id`: page 7 (0x04..=0xE7) for keys, page 0x0C for consumer
+    /// keys. Anything else is refused (`valid_usage`).
     Key { usage: u32, down: bool },
     /// HID Button page numbering: 1 = primary (left), 2 = secondary (right), 3 = middle,
     /// 4 = back, 5 = forward.
@@ -150,9 +150,15 @@ pub enum Step {
     Scroll { dx: i8, dy: i8 },
 }
 
-/// Whether a HID usage is one this model handles: a page-7 key or a page-0x0C consumer key.
+/// Whether a HID usage is one this model handles: a page-7 key (0x04 A ..= 0xE7 R Win, the
+/// range keyboards encode) or a page-0x0C consumer key. Drivers write page-7 ids as raw code
+/// bytes, where 0x00..=0x03 and 0xE8.. mean other records (delays, mouse events).
 pub fn valid_usage(usage: u32) -> bool {
-    matches!(usage >> 16, 0x07 if usage & 0xFFFF <= 0xFF) || usage >> 16 == 0x0C
+    match usage >> 16 {
+        0x07 => (0x04..=0xE7).contains(&(usage & 0xFFFF)),
+        0x0C => true,
+        _ => false,
+    }
 }
 
 /// The step types a device supports. `Consumer` is a `Step::Key` on page 0x0C.
@@ -346,13 +352,14 @@ impl Control {
                             .enumerate()
                             .filter(|(j, _)| j != i)
                             .filter_map(|(_, m)| m.steps.as_deref().map(size.0))
-                            .sum();
+                            .fold(0usize, usize::saturating_add);
+                        // saturating: a driver's size fn must not be able to panic apply
+                        let total = others.saturating_add(bytes);
                         if bytes > *max_bytes {
                             Some(format!("{bytes} bytes, the limit is {max_bytes}"))
-                        } else if others + bytes > *max_total {
+                        } else if total > *max_total {
                             Some(format!(
-                                "{} bytes in all macros, the limit is {max_total}",
-                                others + bytes
+                                "{total} bytes in all macros, the limit is {max_total}"
                             ))
                         } else {
                             None
@@ -754,6 +761,8 @@ mod tests {
             Value::Action(0, Action::Named(2)),
             Value::Action(0, Action::Keys(vec![])),
             Value::Action(0, Action::Keys(vec![0x0007_0004; 4])),
+            Value::Action(0, Action::Keys(vec![0x0007_00F0])), // raw F0 is a mouse record
+            Value::Action(0, Action::Keys(vec![0x0007_0000])), // raw 00 starts a delay
         ] {
             assert!(c.apply(&bad).is_err(), "{bad:?}");
         }
@@ -950,5 +959,75 @@ mod tests {
         let missing = c.apply(&Value::Macro(0, m(None))).unwrap_err().to_string();
         assert!(extra.contains("doesn't have"), "{extra}");
         assert!(missing.contains("needs"), "{missing}");
+    }
+
+    #[test]
+    fn usage_range_edges_and_consumer_keys() {
+        assert!(valid_usage(0x0007_0004) && valid_usage(0x0007_00E7) && valid_usage(0x000C_00E9));
+        for bad in [
+            0x0007_0000,
+            0x0007_0003,
+            0x0007_00E8,
+            0x0007_00F0,
+            0x0007_00FF,
+            0x0001_0030,
+        ] {
+            assert!(!valid_usage(bad), "{bad:#x}");
+        }
+        // a single consumer usage is a valid binding
+        let mut c = keymap(1);
+        c.apply(&Value::Action(0, Action::Keys(vec![0x000C_00E9])))
+            .unwrap();
+    }
+
+    #[test]
+    fn a_macro_of_exactly_max_bytes_fits() {
+        let mut c = macro_slots();
+        let m = Macro {
+            name: String::new(),
+            repeat: Some(1),
+            steps: Some(vec![Step::Delay(1); 4]),
+            bound: false,
+        };
+        c.apply(&Value::Macro(0, m)).unwrap(); // 16 = max_bytes, 16 in all <= 20
+    }
+
+    /// Panics on a step `apply` must refuse first, and reports a huge size otherwise.
+    fn hostile_size(steps: &[Step]) -> usize {
+        assert!(
+            !steps
+                .iter()
+                .any(|s| matches!(s, Step::Button { button: 9, .. })),
+            "size fn saw an invalid step"
+        );
+        usize::MAX
+    }
+
+    #[test]
+    fn steps_are_validated_before_the_size_fn_and_sizes_cannot_overflow() {
+        let mut c = macro_slots();
+        let Kind::Macros { size, .. } = &mut c.kind else {
+            panic!()
+        };
+        *size = MacroSize(hostile_size);
+        let m = |steps| Macro {
+            name: String::new(),
+            repeat: Some(1),
+            steps: Some(steps),
+            bound: false,
+        };
+        // invalid: refused before the size fn runs (it would panic)
+        assert!(
+            c.apply(&Value::Macro(
+                1,
+                m(vec![Step::Button {
+                    button: 9,
+                    down: true
+                }])
+            ))
+            .is_err()
+        );
+        // valid but usize::MAX bytes, with another slot also usize::MAX: an error, not an overflow
+        assert!(c.apply(&Value::Macro(1, m(vec![Step::Delay(1)]))).is_err());
     }
 }
