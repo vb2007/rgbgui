@@ -27,10 +27,10 @@ Planned per device: the G502's macros ([#24](https://github.com/vb2007/rgbgui/is
 
 ## Install from a release
 
-Each [release](https://github.com/vb2007/rgbgui/releases) has a prebuilt package for x86_64 Linux with glibc 2.35 or newer (Ubuntu 22.04, Debian 12, Fedora 36, Arch and later). It needs fontconfig and the usual desktop libraries (Wayland or X11, xkbcommon, OpenGL), which any desktop already has. The latest release is [v1.0.0](https://github.com/vb2007/rgbgui/releases/tag/v1.0.0). To download, check and install it, run:
+Each [release](https://github.com/vb2007/rgbgui/releases) has a prebuilt package for x86_64 Linux with glibc 2.35 or newer (Ubuntu 22.04, Debian 12, Fedora 36, Arch and later). It needs fontconfig and the usual desktop libraries (Wayland or X11, xkbcommon, OpenGL), which any desktop already has. The latest release is [v1.1.0](https://github.com/vb2007/rgbgui/releases/tag/v1.1.0). To download, check and install it, run:
 
 ```sh
-v=1.0.0
+v=1.1.0
 curl -LO "https://github.com/vb2007/rgbgui/releases/download/v$v/rgbgui-$v-x86_64-linux.tar.gz"
 curl -LO "https://github.com/vb2007/rgbgui/releases/download/v$v/SHA256SUMS"
 sha256sum -c SHA256SUMS
