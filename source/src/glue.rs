@@ -1050,7 +1050,8 @@ impl Link {
     }
 }
 
-/// With nothing staged, the grid editor shows what the device now holds for its key.
+/// The grid editor follows what the device now holds for its key: staged cells stay, unknown
+/// ones fill in (`GridState::follow`).
 fn follow_grid(ui: &AppWindow, state: &mut GridState) {
     let backend = ui.global::<Backend>();
     let view = state.view();
