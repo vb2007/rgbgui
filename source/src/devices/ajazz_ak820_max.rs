@@ -3845,6 +3845,32 @@ mod tests {
         );
     }
 
+    /// The #229 look-check frames, byte for byte: Wave with the Rainbow colour at wire speed 2,
+    /// and the static-yellow restore.
+    #[test]
+    fn the_wave_rainbow_check_frames() {
+        let baseline = LedParam {
+            mode: 1,
+            speed: 2,
+            brightness: 4,
+            flags: 2,
+            rgb: [0xb4; 3],
+        };
+        let wave = LedParam {
+            mode: 4,
+            flags: RAINBOW as u8,
+            ..baseline
+        };
+        let frame = encode_ledparam(&wave).unwrap();
+        assert_eq!(
+            frame[..9],
+            hex("07040204 08b4b4b4ca".replace(' ', "").as_str())[..9]
+        );
+        assert!(frame[9..].iter().all(|b| *b == 0));
+        let restore = encode_ledparam(&baseline).unwrap();
+        assert_eq!(restore[..9], hex("0701020402b4b4b4d3")[..9]);
+    }
+
     #[test]
     fn scene_backlight_follows_the_last_state_on_either_key_layer() {
         let mut st = captured_state(); // backlight on, layer 0
@@ -6825,7 +6851,8 @@ mod tests {
     }
 
     /// Live look check, one lighting SET per run, chosen by `RGBGUI_AK820_STEP`: `red`, `blue`,
-    /// `rainbow`, `breathing`, `spectrum`, `wave`, `ripple`, `restore` (static yellow).
+    /// `rainbow`, `breathing`, `spectrum`, `wave`, `ripple`, `restore` (static yellow), and
+    /// `wave_rainbow` (#229: Wave with the Rainbow colour at wire speed 2, fixed bytes).
     /// Each is read back. Runs only when `RGBGUI_LIVE_WRITE` names it.
     #[test]
     #[ignore = "writes to the keyboard"]
@@ -6854,6 +6881,18 @@ mod tests {
             "wave" => encode_change(&state, &[], "effect", &Value::Index(3)),
             "ripple" => encode_change(&state, &[], "effect", &Value::Index(4)),
             "restore" => Ok(encode_ledparam(&baseline).unwrap()),
+            "wave_rainbow" => {
+                assert!(
+                    state.options[0] & OPT_BACKLIGHT_OFF == 0,
+                    "the backlight is off: nothing to see, not writing"
+                );
+                let wave = LedParam {
+                    mode: 4,
+                    flags: RAINBOW as u8,
+                    ..baseline
+                };
+                Ok(encode_ledparam(&wave).unwrap())
+            }
             other => panic!("unknown step {other}"),
         }
         .unwrap();
