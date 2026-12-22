@@ -171,7 +171,9 @@ export component KeyboardEditor inherits VerticalLayout {
                     step: root.step;
                     value <=> root.pending;
                     accessible-label: root.label + " for selected keys";
-                    accessible-value: root.fixed(self.value) + (root.unit == "" ? "" : " " + root.unit);
+                    // a bare number: AT-SPI drops a non-numeric value, so the unit is described
+                    accessible-value: root.fixed(self.value);
+                    accessible-description: root.unit;
                     released(v) => {
                         root.pending = root.snap(v);
                     }
