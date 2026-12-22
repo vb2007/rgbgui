@@ -58,9 +58,12 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     let connection = glue::connect(&ui);
     let run = ui.run();
-    // shortcut: a launch in the few ms between the loop's exit and this call gets a show that
-    // never runs; it waits out the 2 s ack timeout, then the lock, so it's only slower. A hook
-    // inside the loop (on_close_requested) would fix it but clash with #104's close-to-tray.
+    // shortcut: a launch in the few ms around the loop's exit can go two ways. If its show
+    // never runs, it waits out the 2 s ack timeout and then the lock: only slower. If its
+    // show runs after the window closed but before the loop exits, it acks, then run() hides
+    // the window and this instance exits: the launch believes it worked and no app is left.
+    // Both are rare; launching again recovers. A hook inside the loop (on_close_requested)
+    // would fix it but clash with #104's close-to-tray.
     if let Some(guard) = &guard {
         guard.closing();
     }
