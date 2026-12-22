@@ -2,8 +2,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use rgbgui::instance;
-use slint::winit_030::{WinitWindowAccessor, winit::window::UserAttentionType};
 use std::error::Error;
+use std::rc::Rc;
 use std::time::Duration;
 
 // needs Slint debug info, which only debug builds carry (build.rs)
@@ -31,50 +31,62 @@ fn main() -> Result<(), Box<dyn Error>> {
     let ui = AppWindow::new()?;
     // Matches the installed .desktop file, so desktops show its name and icon for the window.
     slint::set_xdg_app_id("io.github.vb2007.rgbgui")?;
+    let closer = guard.as_ref().map(|g| g.closer());
     if let Some(guard) = &guard {
         let window = ui.as_weak();
+        let closer = guard.closer();
         guard.on_show(move |ack| {
             let window = window.clone();
+            let closer = closer.clone();
             // If the event loop has stopped, this never runs and the ack goes unsent: the
             // launch then waits for this instance to exit instead of being told it worked.
             let _ = slint::invoke_from_event_loop(move || {
+                // quitting already (see `quit`): no ack, so the launch waits for the lock
+                if closer.is_closing() {
+                    return;
+                }
                 if let Some(ui) = window.upgrade() {
                     eprintln!("rgbgui: another launch asked for the window");
-                    ui.window().set_minimized(false);
-                    if let Err(e) = ui.show() {
+                    if let Err(e) = glue::bring_forward(&ui) {
                         // no ack: the launch waits for this instance instead of trusting it
                         eprintln!("rgbgui: couldn't show the window: {e}");
                         return;
                     }
-                    // Wayland ignores the above: xdg-activation lets the compositor focus the
-                    // window or mark it urgent (Hyprland: misc:focus_on_activate)
-                    ui.window().with_winit_window(|w| {
-                        w.focus_window();
-                        w.request_user_attention(Some(UserAttentionType::Informational));
-                    });
                     ack.shown();
                 }
             });
         })?;
     }
     let connection = glue::connect(&ui);
-    // A visible tray icon keeps the event loop running: `tray` decides what closing the
-    // window does (quit, unless the user opted into close-to-tray), so the loop runs here
-    // instead of through `ui.run()`.
-    let _tray = glue::tray(&ui, &connection);
-    let run = ui
-        .show()
-        .and_then(|()| slint::run_event_loop())
-        .and_then(|()| ui.hide());
-    // shortcut: a launch in the few ms around the loop's exit can go two ways. If its show
-    // never runs, it waits out the 2 s ack timeout and then the lock: only slower. If its
-    // show runs after the window closed but before the loop exits, it acks, then run() hides
-    // the window and this instance exits: the launch believes it worked and no app is left.
-    // Both are rare; launching again recovers. A hook inside the loop (on_close_requested)
-    // would fix it, but #104's close-to-tray owns that hook.
+    // The one way the app quits (closing the window, the tray's Quit): it marks the instance
+    // closing inside the loop, before the loop stops, so a launch whose show arrives
+    // meanwhile gets no ack and waits for the lock instead of trusting a vanishing window.
+    // A visible tray icon keeps the loop running, so closing the window must quit explicitly.
+    let quit: Rc<dyn Fn()> = Rc::new(move || {
+        if let Some(closer) = &closer {
+            closer.close();
+        }
+        let _ = slint::quit_event_loop();
+    });
+    let tray = glue::tray(&ui, &connection, quit.clone());
+    let close_to_tray = tray.as_ref().map(|t| t.as_weak());
+    glue::on_close(
+        &ui,
+        move || {
+            let tray = close_to_tray.as_ref().and_then(|t| t.upgrade());
+            tray.is_some_and(|t| t.get_close_to_tray())
+        },
+        move || quit(),
+    );
+    let run = ui.run();
+    // shortcut: a launch whose show is already queued when the loop stops some other way (the
+    // last window closed by something other than the close button) waits out the 2 s ack
+    // timeout and then the lock: only slower.
     if let Some(guard) = &guard {
         guard.closing();
     }
+    // no live menu while the queued writes drain
+    drop(tray);
     run?;
     connection.finish(Duration::from_secs(15));
     // released only now, after the worker has finished with the devices

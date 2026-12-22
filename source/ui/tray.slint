@@ -2,8 +2,10 @@
 // StatusNotifierItem host runs (KDE, waybar's tray, a GNOME extension); elsewhere Slint skips
 // it without an error.
 export component Tray inherits SystemTrayIcon {
-    icon: @image-url("tray-icon.png");
-    tooltip: "RGB GUI";
+    icon: @image-url("../../packaging/rgbgui-48.png");
+    // The app's status and the last scene's summary, set from Rust.
+    in property <string> status: "RGB GUI";
+    tooltip: root.status;
     title: "RGB GUI";
     // Names of the quick scenes, in the order `scene` reports them.
     in property <[string]> scenes;

@@ -204,6 +204,25 @@ impl Guard {
     pub fn closing(&self) {
         self.closing.store(true, Ordering::Release);
     }
+
+    /// A handle to [`Guard::closing`] for code inside the event loop (the quit paths), and
+    /// to check it before acking a show that was already on its way.
+    pub fn closer(&self) -> Closer {
+        Closer(self.closing.clone())
+    }
+}
+
+/// See [`Guard::closer`].
+#[derive(Clone)]
+pub struct Closer(Arc<AtomicBool>);
+
+impl Closer {
+    pub fn close(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+    pub fn is_closing(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
 }
 
 #[cfg(test)]
@@ -211,6 +230,17 @@ mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
     use std::sync::mpsc;
+
+    #[test]
+    fn a_closer_marks_the_guard_closing() {
+        let Ok(Start::First(guard)) = start(&temp_dir(), "closer") else {
+            panic!("no first instance")
+        };
+        let closer = guard.closer();
+        assert!(!closer.is_closing());
+        closer.close();
+        assert!(closer.is_closing() && guard.closing.load(Ordering::Acquire));
+    }
 
     fn temp_dir() -> PathBuf {
         static SEQ: AtomicUsize = AtomicUsize::new(0);

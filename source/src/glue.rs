@@ -3,8 +3,11 @@
 
 use crate::keymap;
 use crate::{AppWindow, Backend, Binding, Control, ControlKind, Device, DeviceState, Key, Tray};
+use rgbgui::model::Fit;
 use rgbgui::model::{self, Kind, Rgb, Scene, Value};
+use rgbgui::scene::SceneResult;
 use rgbgui::worker::{self, Command, Status, Update};
+use slint::winit_030::{WinitWindowAccessor, winit::window::UserAttentionType};
 use slint::{Color, ComponentHandle, Model, ModelRc, SharedString, Timer, TimerMode, VecModel};
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -23,6 +26,15 @@ pub struct Connection {
     _refresh: Timer,
     /// Taken by `finish`.
     worker: Option<worker::Worker>,
+    /// What the tray shows; Arc/Mutex because the worker's reply closure updates it.
+    tray: Arc<Mutex<TrayState>>,
+}
+
+/// The tray icon, once created, and the last scene's summary for its tooltip.
+#[derive(Default)]
+struct TrayState {
+    tray: Option<slint::Weak<Tray>>,
+    scene: Option<String>,
 }
 
 /// Dropping a Connection without `finish` (tests do) still closes the channel, so the worker
@@ -37,7 +49,6 @@ impl Drop for Connection {
 }
 
 impl Connection {
-    /// Sends a command to the worker; does nothing once `finish` has closed the channel.
     /// Sends a command through the Link, numbered like every other command, so its replies
     /// settle what was sent before it; does nothing once `finish` has closed the channel.
     pub fn sender(&self) -> impl Fn(Command) + 'static {
@@ -78,57 +89,157 @@ pub const QUICK_SCENES: [(&str, Scene); 3] = [
     ("All off", Scene::Off),
 ];
 
-/// What closing the window does: quit, unless the user turned on "Keep running when the
-/// window closes" in the tray menu (opt-in, off on every start).
-fn quit_on_close(close_to_tray: bool) -> bool {
-    !close_to_tray
+/// The quick scene at tray menu index `i`, if any.
+fn quick_scene(i: i32) -> Option<Scene> {
+    let i = usize::try_from(i).ok()?;
+    QUICK_SCENES.get(i).map(|q| q.1)
 }
 
-/// Creates the tray icon and wires it to the window and the worker. `None` when it can't be
-/// created; with no tray host running, Slint skips the icon quietly and the app runs as usual.
-pub fn tray(ui: &AppWindow, connection: &Connection) -> Option<Tray> {
+/// How long the tray-host check may take.
+const TRAY_HOST_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Whether the StatusNotifierItem watcher answers on the session bus within
+/// `TRAY_HOST_TIMEOUT`. Slint registers the tray on the UI thread with blocking D-Bus calls
+/// and no timeout, so a watcher that's running but frozen (a hung waybar) would hang startup
+/// before the first frame, with the instance lock held. No watcher at all fails fast.
+// shortcut: a watcher that freezes between this check and Slint's registration still hangs
+// startup; closing that needs Slint to register off the UI thread or with a timeout.
+fn tray_host_ready() -> bool {
+    let answer = || -> zbus::Result<()> {
+        let bus = zbus::blocking::connection::Builder::session()?
+            .method_timeout(TRAY_HOST_TIMEOUT)
+            .build()?;
+        bus.call_method(
+            Some("org.kde.StatusNotifierWatcher"),
+            "/StatusNotifierWatcher",
+            Some("org.freedesktop.DBus.Properties"),
+            "Get",
+            &(
+                "org.kde.StatusNotifierWatcher",
+                "IsStatusNotifierHostRegistered",
+            ),
+        )?;
+        Ok(())
+    };
+    answer().is_ok()
+}
+
+/// Brings the window forward from minimized, hidden or another workspace: un-minimize, show,
+/// then ask the compositor for focus (on Wayland only that works: xdg-activation focuses the
+/// window or marks it urgent; Hyprland: misc:focus_on_activate). A window shown from hidden
+/// has no platform window until the loop has run, so the focus request then waits a moment.
+/// For a second launch (#107) and the tray.
+pub fn bring_forward(ui: &AppWindow) -> Result<(), slint::PlatformError> {
+    ui.window().set_minimized(false);
+    ui.show()?;
+    if focus(ui).is_none() {
+        let weak = ui.as_weak();
+        Timer::single_shot(Duration::from_millis(50), move || {
+            if let Some(ui) = weak.upgrade() {
+                focus(&ui);
+            }
+        });
+    }
+    Ok(())
+}
+
+fn focus(ui: &AppWindow) -> Option<()> {
+    ui.window().with_winit_window(|w| {
+        w.focus_window();
+        w.request_user_attention(Some(UserAttentionType::Informational));
+    })
+}
+
+/// Creates the tray icon and wires it to the window and the worker. `None` when no tray host
+/// answers in time (see `tray_host_ready`) or the icon can't be made: the app then runs as
+/// usual. `quit` is the app's one quit path (it marks the instance closing first).
+pub fn tray(ui: &AppWindow, connection: &Connection, quit: Rc<dyn Fn()>) -> Option<Tray> {
+    if !tray_host_ready() {
+        eprintln!("rgbgui: no tray host answered within {TRAY_HOST_TIMEOUT:?}; no tray icon");
+        return None;
+    }
     let tray = Tray::new().ok()?;
     let names: Vec<SharedString> = QUICK_SCENES.iter().map(|(n, _)| (*n).into()).collect();
     tray.set_scenes(ModelRc::new(VecModel::from(names)));
     let send = connection.sender();
     tray.on_scene(move |i| {
-        if let Some((_, scene)) = usize::try_from(i).ok().and_then(|i| QUICK_SCENES.get(i)) {
-            send(Command::Scene(*scene));
+        if let Some(scene) = quick_scene(i) {
+            send(Command::Scene(scene));
         }
     });
     let window = ui.as_weak();
     tray.on_show_window(move || {
-        if let Some(w) = window.upgrade() {
-            let _ = w.show();
+        if let Some(ui) = window.upgrade() {
+            let _ = bring_forward(&ui);
         }
     });
-    tray.on_quit(|| {
-        let _ = slint::quit_event_loop();
-    });
-    let weak = tray.as_weak();
-    on_close(
-        ui,
-        move || weak.upgrade().is_some_and(|t| t.get_close_to_tray()),
-        || {
-            let _ = slint::quit_event_loop();
-        },
-    );
+    tray.on_quit(move || quit());
+    connection.tray.lock().unwrap().tray = Some(tray.as_weak());
     tray.show().ok()?;
     Some(tray)
 }
 
-/// Closing the window hides it and calls `quit`, unless `close_to_tray` says the user opted in.
+/// Closing the window hides it and calls `quit`, unless `close_to_tray` says the user opted
+/// in (the tray menu's "Keep running when the window closes", off on every start).
 pub fn on_close(
     ui: &AppWindow,
     close_to_tray: impl Fn() -> bool + 'static,
     quit: impl Fn() + 'static,
 ) {
     ui.window().on_close_requested(move || {
-        if quit_on_close(close_to_tray()) {
+        if !close_to_tray() {
             quit();
         }
         slint::CloseRequestResponse::HideWindow
     });
+}
+
+/// One line on what a scene did, for the tray tooltip and stderr until #76's page exists:
+/// how many devices show it, which only approximately, and which don't and why.
+fn scene_summary(results: &[SceneResult], name: impl Fn(&str) -> String) -> String {
+    let shown: Vec<&SceneResult> = results
+        .iter()
+        .filter(|r| r.error.is_none() && !matches!(r.fit, Fit::Unsupported(_)))
+        .collect();
+    let mut line = format!(
+        "Last scene: shown on {} of {} devices",
+        shown.len(),
+        results.len()
+    );
+    let close: Vec<String> = shown
+        .iter()
+        .filter(|r| matches!(r.fit, Fit::Close(_)))
+        .map(|r| name(&r.device))
+        .collect();
+    if !close.is_empty() {
+        line += &format!(" (approximately on {})", close.join(", "));
+    }
+    let missed: Vec<String> = results
+        .iter()
+        .filter_map(|r| match (&r.error, &r.fit) {
+            (Some(e), _) => Some(format!("{} ({e})", name(&r.device))),
+            (None, Fit::Unsupported(why)) => Some(format!("{} ({why})", name(&r.device))),
+            _ => None,
+        })
+        .collect();
+    if !missed.is_empty() {
+        line += &format!(". Not shown: {}", missed.join("; "));
+    }
+    line
+}
+
+/// The tray tooltip: the app's status (devices, and how many need attention) and the last
+/// scene's summary.
+fn tray_status(devices: &[(SharedString, DeviceState)], scene: Option<&str>) -> String {
+    let attention = devices.iter().filter(|d| d.1 != DeviceState::Ok).count();
+    let mut s = format!("RGB GUI · {} devices", devices.len());
+    if attention > 0 {
+        s += &format!(" · {attention} need attention");
+    }
+    if let Some(scene) = scene {
+        s += &format!("\n{scene}");
+    }
+    s
 }
 
 pub fn connect(ui: &AppWindow) -> Connection {
@@ -139,6 +250,8 @@ pub fn connect(ui: &AppWindow) -> Connection {
 
     // Arc/Mutex only because the worker's closure must be Send; it runs on the event loop.
     let link = Arc::new(Mutex::new(Link::default()));
+    let tray_state = Arc::new(Mutex::new(TrayState::default()));
+    let t = tray_state.clone();
     let weak = ui.as_weak();
     let l = link.clone();
     let (tx, worker) = worker::spawn(move |update| {
@@ -156,9 +269,26 @@ pub fn connect(ui: &AppWindow) -> Connection {
                     sync_device(devices, i, new, true);
                 }
             }
-            // shortcut: no scene page yet (#76's UI); each written device already updated above.
-            Update::Scene { .. } => {}
+            // shortcut: no scene page yet (#76's UI): the summary goes to the tray tooltip and
+            // stderr; each written device already updated above.
+            Update::Scene { results, .. } => {
+                let name = |id: &str| {
+                    devices
+                        .iter()
+                        .find(|d| d.id == id)
+                        .map_or(id.to_string(), |d| d.name.to_string())
+                };
+                let line = scene_summary(&results, name);
+                eprintln!("rgbgui: {line}");
+                t.lock().unwrap().scene = Some(line);
+            }
         }
+        let state = t.lock().unwrap();
+        if let Some(tray) = state.tray.as_ref().and_then(|w| w.upgrade()) {
+            let list: Vec<_> = devices.iter().map(|d| (d.name, d.state)).collect();
+            tray.set_status(tray_status(&list, state.scene.as_deref()).into());
+        }
+        drop(state);
         let link = l.lock().unwrap();
         mark_pending(&model, &link);
         hold_batch_errors(devices, &link);
@@ -297,6 +427,7 @@ pub fn connect(ui: &AppWindow) -> Connection {
         link,
         _refresh: refresh,
         worker: Some(worker),
+        tray: tray_state,
     }
 }
 
@@ -848,19 +979,74 @@ mod tests {
     use super::*;
 
     #[test]
-    fn closing_the_window_quits_unless_the_user_opted_in() {
-        assert!(quit_on_close(false));
-        assert!(!quit_on_close(true));
+    fn quick_scenes_by_menu_index() {
+        assert_eq!(quick_scene(0), Some(Scene::Rainbow));
+        assert_eq!(quick_scene(1), Some(Scene::Static([255, 255, 255])));
+        assert_eq!(quick_scene(2), Some(Scene::Off));
+        assert_eq!(quick_scene(3), None);
+        assert_eq!(quick_scene(-1), None);
     }
 
     #[test]
-    fn quick_scenes_are_named_and_never_two_colour() {
-        let names: Vec<&str> = QUICK_SCENES.iter().map(|q| q.0).collect();
-        assert_eq!(names, ["Rainbow", "All white", "All off"]);
-        assert!(
-            QUICK_SCENES
-                .iter()
-                .all(|q| !matches!(q.1, Scene::TwoColour(..)))
+    fn the_trays_sender_numbers_its_commands_through_the_link() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let link = Arc::new(Mutex::new(Link {
+            tx: Some(tx),
+            ..Default::default()
+        }));
+        link.lock().unwrap().send(Command::Refresh); // #1
+        let connection = Connection {
+            link: link.clone(),
+            _refresh: Timer::default(),
+            worker: None,
+            tray: Default::default(),
+        };
+        (connection.sender())(Command::Scene(Scene::Off));
+        assert_eq!(link.lock().unwrap().sent, 2);
+        let got: Vec<Command> = rx.try_iter().collect();
+        assert_eq!(got, [Command::Refresh, Command::Scene(Scene::Off)]);
+    }
+
+    #[test]
+    fn a_scene_summary_names_what_changed_and_what_did_not() {
+        let r = |device: &str, fit: Fit, error: Option<&str>| SceneResult {
+            device: device.into(),
+            fit,
+            error: error.map(String::from),
+        };
+        let results = [
+            r("kb", Fit::Exact, None),
+            r("hs", Fit::Close("cycles together".into()), None),
+            r("ram", Fit::Unsupported("no scene support yet".into()), None),
+            r("mouse", Fit::Exact, Some("led0_effect failed: gone")),
+        ];
+        let name = |id: &str| id.to_uppercase();
+        assert_eq!(
+            scene_summary(&results, name),
+            "Last scene: shown on 2 of 4 devices (approximately on HS). \
+             Not shown: RAM (no scene support yet); MOUSE (led0_effect failed: gone)"
+        );
+        assert_eq!(
+            scene_summary(&[r("kb", Fit::Exact, None)], name),
+            "Last scene: shown on 1 of 1 devices"
+        );
+    }
+
+    #[test]
+    fn the_tray_status_counts_devices_needing_attention() {
+        let d = |n: &str, s: DeviceState| (SharedString::from(n), s);
+        let all = [
+            d("kb", DeviceState::Ok),
+            d("ram", DeviceState::Permission),
+            d("mouse", DeviceState::Disconnected),
+        ];
+        assert_eq!(
+            tray_status(&all, None),
+            "RGB GUI · 3 devices · 2 need attention"
+        );
+        assert_eq!(
+            tray_status(&all[..1], Some("Last scene: shown on 1 of 1 devices")),
+            "RGB GUI · 1 devices\nLast scene: shown on 1 of 1 devices"
         );
     }
 
@@ -1142,6 +1328,7 @@ mod tests {
             link: link.clone(),
             _refresh: Timer::default(),
             worker: Some(worker::Worker { handle, stop }),
+            tray: Default::default(),
         };
         (connection, link, counts)
     }
