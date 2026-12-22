@@ -437,7 +437,8 @@ impl Device for Gpu {
 
 /// A scene on the logo, its one zone: full brightness first (a scene is meant to be seen, as on
 /// the RAM; Pulse always sends it), then the effect, then its colour through the usual scaling.
-/// Only effects verified on the card (#26); never Save to card, so a power-off reverts it.
+/// Only effects verified on the card (#26); never Save to card. Whether a power-off without Save
+/// reverts it is open (sitting 7 on #84).
 fn scene_plan(scene: &Scene) -> ScenePlan {
     let bright = (
         "brightness".to_string(),
