@@ -102,8 +102,8 @@ All screenshots are of demo mode.
 | Mouse: DPI, report rate, lighting and button bindings | Per-key switch settings: select keys, then apply a value |
 | ![ARGB strip](docs/screenshots/strip.png) | ![Unknown values](docs/screenshots/unknown-values.png) |
 | An ARGB header: LED count and per-LED colours | Values the device can't report show as "—" |
-| ![About dialog](docs/screenshots/about.png) | |
-| The About dialog, with the Slint attribution | |
+| ![About dialog](docs/screenshots/about.png) | ![Key map](docs/screenshots/key-map.png) |
+| The About dialog, with the Slint attribution | A key map: select keys, pick an action or a key combination, apply |
 
 ## Development
 

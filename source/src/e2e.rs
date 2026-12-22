@@ -88,6 +88,7 @@ async fn scenario() {
         ControlKind::Strip,
         ControlKind::PerKeyValue,
         ControlKind::ButtonMap,
+        ControlKind::KeyMap,
     ] {
         assert!(kinds.contains(&kind), "mock covers {kind:?}");
     }
@@ -171,6 +172,84 @@ async fn scenario() {
         control(&ui, "mock:keyboard", "presses").text == "3"
     })
     .await;
+
+    // Key map: select two keys, pick an action, Apply; exactly those keys change. A save in
+    // front (100 ms on the mock) keeps the writes queued, so the keys show as pending first.
+    let action = |pos: usize| {
+        control(&ui, "mock:keyboard", "layer1")
+            .keys
+            .row_data(pos)
+            .unwrap()
+            .text
+            .to_string()
+    };
+    let pending = |pos: usize| {
+        element(&ui, &format!("mock:keyboard/layer1/{pos}"))
+            .accessible_description()
+            .is_some_and(|d| d == "being written")
+    };
+    let before: Vec<String> = (0..6).map(action).collect();
+    press(&ui, "mock:keyboard/layer1/2");
+    press(&ui, "mock:keyboard/layer1/4");
+    by_label(&ui, "Vol -").invoke_accessible_default_action();
+    press(&ui, "mock:keyboard/save");
+    by_label(
+        &ui,
+        "Apply the picked action to the keys selected in Layer 1",
+    )
+    .invoke_accessible_default_action();
+    assert!(
+        pending(2) && pending(4),
+        "the applied keys show as pending at once"
+    );
+    assert!(!pending(3), "a key not applied isn't pending");
+    until("two keys set and settled", || {
+        action(2) == "Vol -" && action(4) == "Vol -" && !pending(2) && !pending(4)
+    })
+    .await;
+    for pos in [0, 1, 3, 5] {
+        assert_eq!(action(pos), before[pos], "key {pos} changed");
+    }
+    // A key set by text: a chord.
+    set(&ui, "mock:keyboard/layer1/5", "L Ctrl + C");
+    until("chord on key 5", || {
+        value(&ui, "mock:keyboard/layer1/5") == "L Ctrl + C"
+    })
+    .await;
+    // A key set by text shows as pending while it waits behind a save.
+    press(&ui, "mock:keyboard/save");
+    set(&ui, "mock:keyboard/layer1/6", "Vol +");
+    assert!(pending(6), "a set-value write shows as pending at once");
+    until("key 6 set and settled", || {
+        action(6) == "Vol +" && !pending(6)
+    })
+    .await;
+    // The mock refuses to remap Fn. In a batch of Fn and Menu after it, Menu's success
+    // doesn't hide Fn's refusal: the banner keeps it while the batch runs.
+    let keys = control(&ui, "mock:keyboard", "layer1").keys.row_count();
+    let (fn_key, menu) = (keys - 3, keys - 2);
+    let fn_before = action(fn_key);
+    by_label(&ui, "Clear the key selection for Layer 1").invoke_accessible_default_action();
+    press(&ui, &format!("mock:keyboard/layer1/{fn_key}"));
+    press(&ui, &format!("mock:keyboard/layer1/{menu}"));
+    by_label(&ui, "Vol -").invoke_accessible_default_action();
+    by_label(
+        &ui,
+        "Apply the picked action to the keys selected in Layer 1",
+    )
+    .invoke_accessible_default_action();
+    until("Menu set", || action(menu) == "Vol -" && !pending(menu)).await;
+    let kb = devices(&ui)
+        .into_iter()
+        .find(|d| d.id == "mock:keyboard")
+        .unwrap();
+    assert_eq!(
+        kb.state,
+        crate::DeviceState::Error,
+        "Fn's refusal left the banner"
+    );
+    assert!(kb.message.contains("Fn"), "banner says {}", kb.message);
+    assert_eq!(action(fn_key), fn_before);
 
     // A write-only controller: everything reads "unknown" until the user sets it, and one
     // write never makes up values for the others.

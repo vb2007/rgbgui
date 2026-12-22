@@ -12,11 +12,14 @@ export enum ControlKind {
     per-key,
     per-key-value,
     strip,
-    button-map }
+    button-map,
+    key-map }
 
 // Geometry in key units (1 = one standard key); led is the index the driver writes.
 // value/known: the key's value in a per-key-value control (known is false while the device can't tell).
 // selected: UI-only selection for editing values; the glue keeps it across updates.
+// text: in a key-map, the key's action ("—" when unknown); pending: its write hasn't run yet.
+// In a key-map, led is the key's position: the model indexes key maps by position.
 export struct Key {
         label: string,
         led: int,
@@ -27,8 +30,13 @@ export struct Key {
         color: color,
         value: float,
         known: bool,
-        selected: bool
+        selected: bool,
+        text: string,
+        pending: bool
     }
+
+// A HID usage a key-map chord may use (page << 16 | id), with its short name.
+export struct Usage { code: int, name: string }
 
 export struct Binding { button: string, action: int }
 
@@ -99,6 +107,17 @@ export global Backend {
     // Black or white, whichever contrasts more with a colour (WCAG relative luminance, in the
     // glue). The body here is only a fallback for previews without the Rust side.
     pure callback ink(color) -> color;
+    // Key maps: the usages a chord may use, set once by the glue.
+    in property <[Usage]> usages;
+        in property <[string]> usage-names; // the same, as names, for the search list
+    // The indices of `items` that contain the query, ignoring case.
+    pure callback filter([string], string) -> [int];
+    // A chord of usages as text ("L Ctrl + C"), and edits that return a new chord.
+    pure callback chord-text([int]) -> string;
+        pure callback chord-add([int], int, int) -> [int]; // (chord, usage, most keys)
+    pure callback chord-pop([int]) -> [int];
+    // Every selected key of a key-map gets the named option (>= 0) or else the chord.
+    callback apply-action(string, string, int, [int]);
         ink(c) => {
             c.to-oklch().lightness > 0.56 ? black : white
         }

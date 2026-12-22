@@ -1,6 +1,7 @@
 //! Connects the Slint UI to the I/O worker: converts the device model into the UI's
 //! structs and turns UI callbacks into worker commands.
 
+use crate::keymap;
 use crate::{AppWindow, Backend, Binding, Control, ControlKind, Device, DeviceState, Key};
 use rgbgui::model::{self, Kind, Rgb, Value};
 use rgbgui::worker::{self, Command, Status, Update};
@@ -85,6 +86,9 @@ pub fn connect(ui: &AppWindow) -> Connection {
                 }
             }
         }
+        let link = l.lock().unwrap();
+        mark_pending(&model, &link);
+        hold_batch_errors(devices, &link);
     });
 
     link.lock().unwrap().tx = Some(tx);
@@ -115,6 +119,22 @@ pub fn connect(ui: &AppWindow) -> Connection {
     backend.on_color_hex(|c| hex(c).into());
     backend.set_version(env!("CARGO_PKG_VERSION").into());
     backend.on_ink(|c| ink(rgb(c)));
+    let usages = keymap::usages();
+    backend.set_usage_names(model(usages.iter().map(|u| u.name.clone())));
+    backend.set_usages(model(usages));
+    backend
+        .on_filter(|items, query| model(keymap::filter(&items.iter().collect::<Vec<_>>(), &query)));
+    backend.on_chord_text(|chord| {
+        keymap::chord_text(&chord.iter().map(|u| u as u32).collect::<Vec<_>>()).into()
+    });
+    backend.on_chord_add(|chord, usage, max| {
+        model(keymap::chord_add(
+            &chord.iter().collect::<Vec<_>>(),
+            usage,
+            max,
+        ))
+    });
+    backend.on_chord_pop(|chord| model(keymap::chord_pop(&chord.iter().collect::<Vec<_>>())));
     backend.on_neighbour(|keys, i, dx, dy| neighbour(&keys.iter().collect::<Vec<_>>(), i, dx, dy));
 
     // The callbacks below act on what the UI currently shows, so they look the control up.
@@ -156,6 +176,24 @@ pub fn connect(ui: &AppWindow) -> Connection {
             s(d.clone(), c.clone(), Value::KeyValue(index(k.led), v));
         }
     });
+    let (l, weak) = (link.clone(), ui.as_weak());
+    backend.on_apply_action(move |d, c, named, chord| {
+        let Some(ui) = weak.upgrade() else { return };
+        let devices = ui.global::<Backend>().get_devices();
+        let Some(control) = find(&devices, &d, &c) else {
+            return;
+        };
+        let action = match usize::try_from(named) {
+            Ok(i) => model::Action::Named(i),
+            Err(_) => model::Action::Keys(chord.iter().map(|u| u as u32).collect()),
+        };
+        let mut link = l.lock().unwrap();
+        for k in control.keys.iter().filter(|k| k.selected) {
+            link.set(&d, &c, Value::Action(index(k.led), action.clone()));
+        }
+        link.batch(&d);
+        mark_pending(&devices, &link);
+    });
     let f = found.clone();
     backend.on_select_all_keys(move |d, c, on| {
         if let Some(c) = f(&d, &c) {
@@ -166,17 +204,20 @@ pub fn connect(ui: &AppWindow) -> Connection {
             }
         }
     });
-    let l = link.clone();
+    let (l, weak) = (link.clone(), ui.as_weak());
     backend.on_set_text(move |d, c, i, text| {
         // A control the driver disabled takes no writes, from assistive tech either.
         let value = found(&d, &c).filter(|c| !c.disabled);
         let Some(control) = value else { return };
+        let mut link = l.lock().unwrap();
         match from_text(&control, index(i), &text) {
-            Some(Value::LedColor(led, rgb)) => {
-                l.lock().unwrap().led(&d, &c, led, rgb, shown(&control))
-            }
-            Some(value) => send(d, c, value),
-            None => {}
+            Some(Value::LedColor(led, rgb)) => link.led(&d, &c, led, rgb, shown(&control)),
+            Some(value) => link.set(&d, &c, value),
+            None => return,
+        }
+        // a key-map key set this way shows as pending too
+        if let Some(ui) = weak.upgrade() {
+            mark_pending(&ui.global::<Backend>().get_devices(), &link);
         }
     });
     Connection {
@@ -206,6 +247,21 @@ struct Link {
     sent: u64,
     /// (device, control) → the LedCounts sent and not run yet: (number, count)
     counts: HashMap<(String, String), Vec<(u64, usize)>>,
+    /// (device, control, key position) → the number of the last key-map action sent to that
+    /// key, until it has run: the key shows as pending meanwhile.
+    actions: HashMap<(String, String, usize), u64>,
+    /// device → the key-map batch last applied to it: its last command's number, and the
+    /// first refusal among its replies, which the banner keeps (see `Batch`).
+    batches: HashMap<String, Batch>,
+}
+
+/// One "Apply to selected keys": a run of key-map writes to one device. A refusal in it stays
+/// on the banner while the rest of the batch runs, and until a later command or refresh after
+/// the batch replies, so the next key's success doesn't hide it.
+#[derive(Default)]
+struct Batch {
+    last: u64,
+    error: Option<(DeviceState, String)>,
 }
 
 impl Link {
@@ -220,15 +276,41 @@ impl Link {
             Value::LedCount(n) => Some(n),
             _ => None,
         };
+        let action_key = match value {
+            Value::Action(i, _) => Some(i),
+            _ => None,
+        };
         let command = Command::Set {
             device: device.into(),
             control: control.into(),
             value,
         };
-        if let (Some(seq), Some(n)) = (self.send(command), count) {
+        let Some(seq) = self.send(command) else {
+            return;
+        };
+        if let Some(n) = count {
             let key = (device.into(), control.into());
             self.counts.entry(key).or_default().push((seq, n));
         }
+        if let Some(i) = action_key {
+            self.actions.insert((device.into(), control.into(), i), seq);
+        }
+    }
+
+    /// Starts a batch on `device`, ending at the last command sent so far.
+    fn batch(&mut self, device: &str) {
+        self.batches.insert(
+            device.into(),
+            Batch {
+                last: self.sent,
+                error: None,
+            },
+        );
+    }
+
+    fn action_pending(&self, device: &str, control: &str, key: usize) -> bool {
+        self.actions
+            .contains_key(&(device.into(), control.into(), key))
     }
 
     /// Writes one LED, unless it lies past the strip's count as the device will have it when
@@ -250,11 +332,65 @@ impl Link {
     /// error, so every count sent up to n is settled. A Refresh's list is not taken as one: the
     /// count's own reply follows anyway.
     fn replied(&mut self, update: &Update) {
+        // a batch's refusal holds until something after the batch has replied
+        let after = |b: &Batch, seq: u64| seq > b.last;
+        match update {
+            Update::Devices(all) => {
+                let seq = all.first().map_or(0, |d| d.seq);
+                self.batches.retain(|_, b| !after(b, seq));
+            }
+            Update::Device(d) => {
+                if let Some(b) = self.batches.get_mut(&d.id) {
+                    if after(b, d.seq) {
+                        self.batches.remove(&d.id);
+                    } else if b.error.is_none() {
+                        let (state, message) = status(&d.status);
+                        if state != DeviceState::Ok {
+                            b.error = Some((state, message));
+                        }
+                    }
+                }
+            }
+        }
         if let Update::Device(d) = update {
             for pending in self.counts.values_mut() {
                 pending.retain(|&(seq, _)| seq > d.seq);
             }
             self.counts.retain(|_, pending| !pending.is_empty());
+            self.actions.retain(|_, &mut seq| seq > d.seq);
+        }
+    }
+}
+
+/// Shows a running batch's first refusal on its device's banner (see `Batch`). Only the status
+/// and message change, so nothing is rebuilt.
+fn hold_batch_errors(devices: &VecModel<Device>, link: &Link) {
+    for (row, mut d) in devices.iter().enumerate() {
+        let held = link
+            .batches
+            .get(d.id.as_str())
+            .and_then(|b| b.error.clone());
+        if let Some((state, message)) = held
+            && (d.state != state || d.message != message.as_str())
+        {
+            (d.state, d.message) = (state, message.into());
+            devices.set_row_data(row, d);
+        }
+    }
+}
+
+/// Marks each key-map key whose action the worker hasn't run yet (see `Link::actions`).
+fn mark_pending(devices: &ModelRc<Device>, link: &Link) {
+    for d in devices.iter() {
+        for c in d.controls.iter().filter(|c| c.kind == ControlKind::KeyMap) {
+            for row in 0..c.keys.row_count() {
+                let mut k = c.keys.row_data(row).unwrap();
+                let pending = link.action_pending(&d.id, &c.id, index(k.led));
+                if k.pending != pending {
+                    k.pending = pending;
+                    c.keys.set_row_data(row, k);
+                }
+            }
         }
     }
 }
@@ -282,6 +418,10 @@ fn from_text(c: &Control, i: usize, text: &str) -> Option<Value> {
         }
         ControlKind::PerKeyValue => Value::KeyValue(i, text.trim().parse().ok()?),
         ControlKind::ButtonMap => Value::Binding(i, option(&c.options)?),
+        ControlKind::KeyMap => {
+            let options: Vec<String> = c.options.iter().map(|o| o.to_string()).collect();
+            Value::Action(i, keymap::parse_action(text, &options, c.max as usize)?)
+        }
         _ => return None,
     })
 }
@@ -415,7 +555,12 @@ fn sync_device(devices: &VecModel<Device>, row: usize, mut new: Device, after_wr
                 c.options = old.options;
                 c.bindings = update_rows(&old.bindings, c.bindings, |_, _| {});
                 // Key selection lives only in the UI.
-                c.keys = update_rows(&old.keys, c.keys, |o, n| n.selected = o.selected);
+                // Selection and the pending mark live only in the UI; mark_pending recalculates the latter
+                // after the sync.
+                c.keys = update_rows(&old.keys, c.keys, |o, n| {
+                    n.selected = o.selected;
+                    n.pending = o.pending;
+                });
                 controls.set_row_data(i, c);
             }
             new.controls = old.controls.clone();
@@ -450,13 +595,17 @@ fn update_rows<T: Clone + PartialEq + 'static>(
     old.clone()
 }
 
-fn device(d: worker::DeviceState) -> Device {
-    let (state, message) = match d.status {
+fn status(s: &Status) -> (DeviceState, String) {
+    match s {
         Status::Ok => (DeviceState::Ok, String::new()),
-        Status::Error(m) => (DeviceState::Error, m),
-        Status::PermissionDenied(m) => (DeviceState::Permission, m),
+        Status::Error(m) => (DeviceState::Error, m.clone()),
+        Status::PermissionDenied(m) => (DeviceState::Permission, m.clone()),
         Status::Disconnected => (DeviceState::Disconnected, String::new()),
-    };
+    }
+}
+
+fn device(d: worker::DeviceState) -> Device {
+    let (state, message) = status(&d.status);
     Device {
         detail: d.id.clone().into(),
         id: d.id.into(),
@@ -558,11 +707,24 @@ fn control(c: model::Control) -> Control {
             }));
             out.options = model(actions.into_iter().map(SharedString::from));
         }
-        // shortcut: shown as text until the key-map and macro editors land (#41, rgbgui-9e)
-        Kind::KeyMap { keys, .. } => {
-            out.kind = ControlKind::Readout;
-            out.text = format!("{} keys; editor not available yet", keys.len()).into();
+        Kind::KeyMap {
+            keys,
+            actions,
+            options,
+            max_keys,
+        } => {
+            out.kind = ControlKind::KeyMap;
+            (out.cols, out.rows) = extent(&keys);
+            out.max = max_keys as f32;
+            out.keys = model(keys.into_iter().enumerate().map(|(i, k)| Key {
+                text: keymap::action_text(actions.get(i).and_then(Option::as_ref), &options).into(),
+                // key maps are indexed by position; led_index may repeat (the knob)
+                led: i as i32,
+                ..key(k)
+            }));
+            out.options = model(options.into_iter().map(SharedString::from));
         }
+        // shortcut: shown as text until the macro editor lands (#68, rgbgui-9e)
         Kind::Macros { macros, .. } => {
             out.kind = ControlKind::Readout;
             out.text = format!("{} macros; editor not available yet", macros.len()).into();
@@ -998,8 +1160,13 @@ mod tests {
 
     impl Harness {
         fn new() -> Self {
+            Self::gating(MB)
+        }
+
+        /// The mock devices, with `id`'s writes gated.
+        fn gating(id: &str) -> Self {
             let mut devices = rgbgui::devices::mock::probe().unwrap();
-            let at = devices.iter().position(|d| d.id() == MB).unwrap();
+            let at = devices.iter().position(|d| d.id() == id).unwrap();
             let (etx, entered) = std::sync::mpsc::channel();
             let (gtx, gate) = std::sync::mpsc::channel();
             let inner = devices.remove(at);
@@ -1043,7 +1210,9 @@ mod tests {
 
         /// Waits until the motherboard is inside a write (so later commands queue behind it).
         fn busy(&self) {
-            self.entered.recv().unwrap();
+            // a wrong step order fails here instead of hanging the test run
+            (self.entered.recv_timeout(Duration::from_secs(10)))
+                .expect("the device never started a write");
         }
 
         /// Lets one write finish and handles its reply as the UI would.
@@ -1053,7 +1222,8 @@ mod tests {
         }
 
         fn reply(&mut self) {
-            let update = self.updates.recv().unwrap();
+            let update = (self.updates.recv_timeout(Duration::from_secs(10)))
+                .expect("no reply within 10 s: is the write still gated?");
             self.link.replied(&update);
             let states = match &update {
                 Update::Devices(all) => all.clone(),
@@ -1233,5 +1403,162 @@ mod tests {
             "queued commands not drained"
         );
         drop(link);
+    }
+
+    fn key_map() -> Control {
+        let key = |label: &str, x: f32, led| model::Key {
+            label: label.into(),
+            x,
+            y: 0.0,
+            w: 1.0,
+            h: 1.0,
+            led_index: led,
+        };
+        control(model::Control::new(
+            "layer1",
+            "Layer 1",
+            Kind::KeyMap {
+                // the knob's led_index repeats another key's; key maps index by position
+                keys: vec![key("A", 0.0, 7), key("Knob", 1.0, 7), key("C", 2.0, 3)],
+                actions: vec![
+                    Some(model::Action::Named(1)),
+                    None,
+                    Some(model::Action::Keys(vec![0x0007_00E0, 0x0007_0006])),
+                ],
+                options: vec!["Default".into(), "Vol +".into()],
+                max_keys: 3,
+            },
+        ))
+    }
+
+    #[test]
+    fn key_maps_number_keys_by_position_and_show_their_actions() {
+        let c = key_map();
+        assert_eq!(c.kind, ControlKind::KeyMap);
+        let keys: Vec<Key> = c.keys.iter().collect();
+        assert_eq!(
+            keys.iter().map(|k| k.led).collect::<Vec<_>>(),
+            vec![0, 1, 2]
+        );
+        let texts: Vec<String> = keys.iter().map(|k| k.text.to_string()).collect();
+        assert_eq!(texts, vec!["Vol +", "—", "L Ctrl + C"]);
+        assert_eq!(c.max, 3.0);
+    }
+
+    #[test]
+    fn key_map_text_input_names_an_option_or_a_chord() {
+        let c = key_map();
+        assert_eq!(
+            from_text(&c, 1, "Vol +"),
+            Some(Value::Action(1, model::Action::Named(1)))
+        );
+        assert_eq!(
+            from_text(&c, 2, "L Shift + F13"),
+            Some(Value::Action(
+                2,
+                model::Action::Keys(vec![0x0007_00E1, 0x0007_0068])
+            ))
+        );
+        assert_eq!(from_text(&c, 0, "Nonsense"), None);
+    }
+
+    /// A key-map key is pending from the moment its action is sent until the worker has run
+    /// it: an older reply (here another device's) doesn't settle it, its own reply does, and
+    /// the marking pass reflects that on the UI's keys.
+    #[test]
+    fn a_key_map_key_is_pending_until_its_action_has_run() {
+        const KB: &str = "mock:keyboard";
+        let mut h = Harness::gating(KB);
+        h.link.set(KB, "nkro", Value::Bool(false)); // #1, held in the gate
+        h.busy();
+        h.link.set("mock:mouse", "dpi", Value::Number(800.0)); // #2, not gated
+        h.link
+            .set(KB, "layer1", Value::Action(3, model::Action::Named(4))); // #3
+        assert!(h.link.action_pending(KB, "layer1", 3));
+        h.step(); // #1 runs: an older reply
+        h.reply(); // #2, another device's, older still than #3
+        assert!(
+            h.link.action_pending(KB, "layer1", 3),
+            "settled by an older reply"
+        );
+
+        // the UI's keys follow the Link
+        let keys = model(vec![
+            Key {
+                led: 3,
+                ..Default::default()
+            },
+            Key {
+                led: 4,
+                ..Default::default()
+            },
+        ]);
+        let controls = model([Control {
+            id: "layer1".into(),
+            kind: ControlKind::KeyMap,
+            keys: keys.clone(),
+            ..Default::default()
+        }]);
+        let devices = model([Device {
+            id: KB.into(),
+            controls,
+            ..Default::default()
+        }]);
+        mark_pending(&devices, &h.link);
+        assert!(keys.row_data(0).unwrap().pending && !keys.row_data(1).unwrap().pending);
+
+        h.gate = None; // let #3 run
+        h.reply(); // #3
+        assert!(!h.link.action_pending(KB, "layer1", 3));
+        mark_pending(&devices, &h.link);
+        assert!(!keys.row_data(0).unwrap().pending);
+        h.link.tx = None;
+        h.worker.join().unwrap();
+    }
+
+    /// From rgbgui-92: a refusal in the middle of an "Apply to selected keys" stays on the
+    /// banner after the next key's success, until something after the batch replies.
+    #[test]
+    fn a_batch_keeps_its_first_refusal_on_the_banner_until_it_has_run() {
+        const KB: &str = "mock:keyboard";
+        let mut h = Harness::gating("mock:mouse"); // the keyboard runs freely
+        let action = |n| Value::Action(0, model::Action::Named(n));
+        h.link.set(KB, "layer1", action(1)); // #1 ok
+        h.link
+            .set(KB, "layer1", Value::Action(1, model::Action::Named(99))); // #2 refused
+        h.link
+            .set(KB, "layer1", Value::Action(2, model::Action::Named(1))); // #3 ok
+        let fn_key = 58; // the mock refuses to remap Fn, with its own message
+        h.link.set(KB, "layer1", action(1)); // #4 ok
+        h.link
+            .set(KB, "layer1", Value::Action(fn_key, model::Action::Named(1))); // #5 refused
+        h.link.batch(KB);
+        for _ in 0..5 {
+            h.reply();
+        }
+        let held = h.link.batches.get(KB).and_then(|b| b.error.clone());
+        let Some((DeviceState::Error, first)) = held else {
+            panic!("the refusal wasn't kept")
+        };
+        assert!(
+            !first.contains("Fn"),
+            "a later refusal replaced the first: {first}"
+        );
+
+        // the banner shows it, though the last reply was Ok
+        let devices = VecModel::from(vec![Device {
+            id: KB.into(),
+            ..Default::default()
+        }]);
+        hold_batch_errors(&devices, &h.link);
+        assert_eq!(devices.row_data(0).unwrap().state, DeviceState::Error);
+
+        // a later command's reply ends the batch
+        h.link.set(KB, "nkro", Value::Bool(false));
+        h.reply();
+        assert!(h.link.batches.is_empty());
+        h.gate = None;
+        h.link.tx = None;
+        h.worker.join().unwrap();
     }
 }
