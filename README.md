@@ -66,7 +66,7 @@ sudo udevadm control --reload
 sudo udevadm trigger --subsystem-match=hidraw --subsystem-match=i2c-dev
 ```
 
-Then reboot. Replugging refreshes only the USB devices, and permissions set by other tools' rules stay until a node is recreated. To check, run `getfacl /dev/hidrawN /dev/i2c-N`: your user should be listed. A device the app can't open shows "No permission" with the reason.
+Then reboot. Replugging refreshes only the USB devices, and permissions set by other tools' rules stay until a node is recreated. To check, run `getfacl /dev/hidrawN /dev/i2c-N`: your user should be listed. A device the app can't open shows "No permission" with the reason. If you later install a release, delete the two files from `/etc` first, because files there override the installer's copies.
 
 ![A device without permission](docs/screenshots/permission.png)
 

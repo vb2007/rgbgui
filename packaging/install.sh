@@ -47,6 +47,12 @@ try modprobe i2c-dev
 try udevadm control --reload
 try udevadm trigger --subsystem-match=hidraw --subsystem-match=i2c-dev
 
+for f in /etc/udev/rules.d/70-rgbgui.rules /etc/modules-load.d/rgbgui-i2c.conf; do
+    if [ -e "$f" ]; then
+        echo "warning: $f, from an earlier setup by hand, overrides the installed copy; delete it to use this release's." >&2
+    fi
+done
+
 cat <<MSG
 
 RGB GUI is installed in $prefix/bin/rgbgui.

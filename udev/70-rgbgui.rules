@@ -2,7 +2,8 @@
 # to exactly the devices the app drives, and nothing else.
 # The 70- prefix runs these before 73-seat-late.rules, which applies uaccess.
 #
-# Install (as root), together with rgbgui-i2c.conf:
+# The release installer (install.sh) puts both files in /usr/local/lib; copies in /etc override those.
+# Install by hand (as root), together with rgbgui-i2c.conf:
 #   install -m 644 udev/70-rgbgui.rules /etc/udev/rules.d/
 #   install -m 644 udev/rgbgui-i2c.conf /etc/modules-load.d/
 #   modprobe i2c-dev
