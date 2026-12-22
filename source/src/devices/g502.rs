@@ -5409,6 +5409,37 @@ mod tests {
         (sealed_macro(&steps_to_ops(&steps).unwrap()), p.sealed())
     }
 
+    /// The sign check's sectors (#24): in sector 7, scroll up 3, 2 s, move 400 px left, 2 s,
+    /// move 300 px up; G9 on profile 1 points at it. Both move fields negative, which
+    /// `set_macro` refuses until this has run.
+    fn signs_test_sectors(p1: &[u8; SECTOR_SIZE]) -> ([u8; SECTOR_SIZE], [u8; SECTOR_SIZE]) {
+        let steps = [
+            Step::Scroll { dx: 0, dy: 3 },
+            Step::Delay(2000),
+            Step::Move { dx: -400, dy: 0 },
+            Step::Delay(2000),
+            Step::Move { dx: 0, dy: -300 },
+        ];
+        let (_, bound) = mixed_test_sectors(p1, "none"); // the same binding, 7:0
+        (sealed_macro(&steps_to_ops(&steps).unwrap()), bound)
+    }
+
+    #[test]
+    fn the_sign_check_writes_exactly_the_checked_bytes() {
+        let original: [u8; SECTOR_SIZE] = P1.try_into().unwrap();
+        let (s7, bound) = signs_test_sectors(&original);
+        let ops = [
+            0x20, 0x03, 0x40, 0x07, 0xD0, 0x61, 0xFE, 0x70, 0x00, 0x00, 0x40, 0x07, 0xD0, 0x61,
+            0x00, 0x00, 0xFE, 0xD4, 0xFF,
+        ];
+        assert_eq!(s7[..ops.len()], ops);
+        assert!(s7[ops.len()..253].iter().all(|&b| b == 0xFF));
+        assert_eq!(s7[253..255], [0x2A, 0x40]);
+        assert!(crc_ok(&s7));
+        assert_eq!(bound[64..68], [0x00, 0x07, 0x00, 0x00]);
+        assert_eq!(bound[253..255], [0x45, 0xA0]);
+    }
+
     #[test]
     fn the_mixed_macro_test_writes_exactly_the_checked_bytes() {
         let original: [u8; SECTOR_SIZE] = P1.try_into().unwrap();
@@ -6166,6 +6197,8 @@ mod tests {
             };
             v.push((name, 7, m, bound));
         }
+        let (m, bound) = signs_test_sectors(p1);
+        v.push(("signs-left-up", 7, m, bound));
         v
     }
 
