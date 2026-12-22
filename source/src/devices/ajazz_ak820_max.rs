@@ -1201,7 +1201,8 @@ pub struct Host {
     pub upload_ready: bool,
     /// Hall settings written per slot this session (write-only on firmware 1.13).
     pub hall: Vec<Option<HallKey>>,
-    /// The last state read for each effect, by mode number (the board keeps one per effect).
+    /// Each effect's settings as last read or last written (`remember`), by mode number: the
+    /// board keeps one set per effect.
     pub modes: Vec<Option<LedParam>>,
     /// Which stored picture `picture` belongs to (picture mode's flags high nibble).
     pub picture_number: Option<u8>,
@@ -3036,7 +3037,6 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
         Ok(state.clone())
     }
 
-    /// The last state read, with the lighting read fresh from 0x87 and kept.
     /// Keeps the cached state in step with a lighting or options SET that landed, so the next
     /// change builds on it: a scene sends its changes with no read between (#234).
     fn remember(&mut self, r: &Report) {
@@ -3062,6 +3062,7 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
         }
     }
 
+    /// The last state read, with the lighting read fresh from 0x87 and kept.
     fn fresh_led(&mut self) -> io::Result<State> {
         let (link, _) = self.link()?;
         let reply = get(link, op::GET_LEDPARAM).inspect_err(|_| self.drop_link())?;
@@ -3213,9 +3214,12 @@ fn effect_index(name: &str) -> usize {
         .expect("a known effect name")
 }
 
-/// A scene in at most three SETs, back to back POST_SET (2 s) apart, plus PRE_SET after a read;
-/// its cost is the upper bound, 2.5 s per SET: the
-/// backlight if it must change, then the effect, then its colour. Only the writes the lighting
+/// A scene in at most four SETs, back to back POST_SET (2 s) apart, plus PRE_SET after a read;
+/// its cost is the upper bound, 2.5 s per SET: the backlight if it must change, then the
+/// effect, then its colour (and Rainbow's speed). Each builds on the one before, as every SET
+/// that lands updates the cached state (#234).
+/// shortcut: one SET per change; `Device::apply_scene` (#225) could fold a lit scene into one
+/// LEDPARAM frame if its seconds ever matter. Only the writes the lighting
 /// controls use (LEDPARAM 0x07, the backlight option), never the per-key picture upload; the
 /// board may keep LEDPARAM across a power-off (unverified). `state` is the last read, if any.
 /// The backlight option is global, so the plan is the same on either key layer.
@@ -3233,11 +3237,16 @@ fn scene_plan(scene: &Scene, state: Option<&State>) -> ScenePlan {
     let (rest, fit): (Vec<(String, Value)>, Option<&str>) = match *scene {
         Scene::Off => (vec![], None),
         Scene::Static(c) => (vec![effect("Static"), set("colour", Value::Color(c))], None),
-        // Wave with the Rainbow colour shows a still rainbow on this board (#229); Spectrum
-        // cycle at speed 2 was seen moving in the live look check
+        // Wave with the Rainbow colour, seen moving on this board (#45's direction look and
+        // #229's live check); the speed is set, so it never inherits a slow one. #229's still
+        // rainbow was a later SET re-sending the old effect, fixed in `remember` (#234)
         Scene::Rainbow => (
-            vec![effect("Spectrum cycle"), set("speed", Value::Number(2.0))],
-            Some("every key cycles through the rainbow together; the colours don't travel"),
+            vec![
+                effect("Wave"),
+                set("colour_mode", Value::Index(RAINBOW)),
+                set("speed", Value::Number(2.0)),
+            ],
+            None,
         ),
         Scene::TwoColour(a, _) => (
             vec![effect("Breathing"), set("colour", Value::Color(a))],
@@ -3833,7 +3842,7 @@ mod tests {
     }
 
     #[test]
-    fn scene_plans_encode_step_by_step() {
+    fn scene_plans_stay_small_and_rainbow_is_exact() {
         let scenes = [
             Scene::Off,
             Scene::Static([1, 2, 3]),
@@ -3845,44 +3854,114 @@ mod tests {
             // at least one POST_SET per change, so the keyboard goes after the board (#198)
             assert!(plan.cost >= POST_SET * plan.changes.len() as u32, "{sc:?}");
             assert!(
-                !plan.changes.is_empty() && plan.changes.len() <= 3,
+                !plan.changes.is_empty() && plan.changes.len() <= 4,
                 "{sc:?}"
             );
-            let mut state = captured_state();
-            let modes = vec![None; usize::from(MAX_MODE) + 1];
-            for (id, v) in &plan.changes {
-                assert!(!id.starts_with("keys"), "{sc:?}: {id}");
-                let r = encode_change(&state, &modes, id, v)
-                    .unwrap_or_else(|e| panic!("{sc:?} {id}: {e}"));
-                assert_ne!(r[0], op::SET_USERPIC, "{sc:?}: no picture upload");
-                // track what the next change depends on: the effect, and the backlight bit
-                match (id.as_str(), v) {
-                    ("effect", Value::Index(i)) => state.led.mode = EFFECTS[*i].0,
-                    ("backlight", Value::Bool(on)) => {
-                        set_bit(&mut state.options[0], OPT_BACKLIGHT_OFF, !on)
-                    }
-                    _ => {}
-                }
-            }
         }
-        // Rainbow: Spectrum cycle at speed 2 (wire 2), as seen moving live; approximate
+        // Rainbow: Wave with the Rainbow colour at wire speed 2, seen moving live; exact
         let plan = scene_plan(&Scene::Rainbow, None);
-        assert!(
-            matches!(plan.fit, crate::model::Fit::Close(_)),
-            "the colours don't travel across the keys"
-        );
+        assert_eq!(plan.fit, crate::model::Fit::Exact);
         let rainbow = plan.changes;
-        assert_eq!(rainbow[1], ("effect".into(), Value::Index(2)));
-        assert_eq!(EFFECTS[2], (3, "Spectrum cycle"));
-        assert_eq!(rainbow[2], ("speed".into(), Value::Number(2.0)));
-        let mut state = captured_state();
-        state.led.mode = 3;
-        let speed = encode_change(&state, &[], "speed", &Value::Number(2.0)).unwrap();
-        assert_eq!(
-            (speed[1], speed[2]),
-            (3, 2),
-            "Spectrum cycle at wire speed 2"
-        );
+        assert_eq!(rainbow[1], ("effect".into(), Value::Index(3)));
+        assert_eq!(EFFECTS[3], (4, "Wave"));
+        assert_eq!(rainbow[2], ("colour_mode".into(), Value::Index(RAINBOW)));
+        assert_eq!(rainbow[3], ("speed".into(), Value::Number(2.0)));
+    }
+
+    /// The frames each scene sends from Static, Spectrum cycle, Wave and the per-key picture (at
+    /// wire speed 2), and Rainbow from a slow inherited speed, byte for byte, on a board that
+    /// keeps its lighting. (From the picture, the colour is the code's FA FF FA.)
+    /// A step whose frame the board already holds is read fresh and skipped. On main before
+    /// #234 these ended on the old effect.
+    #[test]
+    fn scene_frames_are_pinned() {
+        let run = |start: u8, speed: u8, scene: &Scene| -> Vec<String> {
+            let mut dev = sim(&[]);
+            dev.link().unwrap();
+            let board = hex(&format!("87{start:02x}{speed:02x}0402b4b4b4"));
+            dev.link.as_mut().unwrap().0.transport.board_led = Some(board);
+            let st = dev.state.as_mut().unwrap();
+            (st.led.mode, st.led.speed) = (start, speed);
+            let plan = scene_plan(scene, dev.state.as_ref());
+            crate::scene::run(&mut dev, &plan).unwrap();
+            let frames = &dev.link.as_ref().unwrap().0.transport.frames;
+            let sets = frames.iter().filter(|f| f[0] & 0x80 == 0);
+            let hex9 = |f: &Report| f[..9].iter().map(|b| format!("{b:02x}")).collect();
+            sets.map(hex9).collect()
+        };
+        let (red, blue) = ([255, 0, 0], [0, 0, 255]);
+        let want: [(u8, u8, Scene, &[&str]); 14] = [
+            (1, 2, Scene::Off, &["06001000000000e900"]),
+            (1, 2, Scene::Static([1, 2, 3]), &["0701020407010203e4"]),
+            (
+                1,
+                2,
+                Scene::Rainbow,
+                &["0704020402b4b4b4d0", "0704020408b4b4b4ca"],
+            ),
+            (
+                1,
+                2,
+                Scene::TwoColour(red, blue),
+                &["0702020402b4b4b4d2", "0702020407ff0000ea"],
+            ),
+            (
+                3,
+                2,
+                Scene::Static([1, 2, 3]),
+                &["0701020408b4b4b4cd", "0701020407010203e4"],
+            ),
+            (3, 2, Scene::Rainbow, &["0704020408b4b4b4ca"]),
+            (
+                3,
+                2,
+                Scene::TwoColour(red, blue),
+                &["0702020408b4b4b4cc", "0702020407ff0000ea"],
+            ),
+            (
+                4,
+                2,
+                Scene::Static([1, 2, 3]),
+                &["0701020402b4b4b4d3", "0701020407010203e4"],
+            ),
+            (4, 2, Scene::Rainbow, &["0704020408b4b4b4ca"]),
+            (
+                4,
+                2,
+                Scene::TwoColour(red, blue),
+                &["0702020402b4b4b4d2", "0702020407ff0000ea"],
+            ),
+            (
+                13,
+                2,
+                Scene::Static([1, 2, 3]),
+                &["0701020408fafffaf6", "0701020407010203e4"],
+            ),
+            (13, 2, Scene::Rainbow, &["0704020408fafffaf3"]),
+            (
+                13,
+                2,
+                Scene::TwoColour(red, blue),
+                &["0702020408fafffaf5", "0702020407ff0000ea"],
+            ),
+            (
+                1,
+                4,
+                Scene::Rainbow,
+                &[
+                    "0704040402b4b4b4ce",
+                    "0704040408b4b4b4c8",
+                    "0704020408b4b4b4ca",
+                ],
+            ),
+        ];
+        for (start, speed, scene, frames) in want {
+            assert_eq!(
+                run(start, speed, &scene),
+                frames,
+                "{scene:?} from {start}/{speed}"
+            );
+        }
     }
 
     /// #234: every scene, from several starting effects, ends on its planned effect: each SET
@@ -3939,7 +4018,7 @@ mod tests {
         st.profile = 4;
         assert_eq!(
             ids(scene_plan(&Scene::Rainbow, Some(&st))),
-            ["effect", "speed"]
+            ["effect", "colour_mode", "speed"]
         );
         // and switching the backlight there works too: the option is global
         assert_eq!(ids(scene_plan(&Scene::Off, Some(&st))), ["backlight"]);
