@@ -1,0 +1,59 @@
+#!/bin/sh
+# Removes what install.sh installed. Keeps your settings unless you pass --purge.
+set -eu
+
+usage() {
+    echo "Usage: sudo ./uninstall.sh [--prefix DIR] [--purge]"
+    echo "Use the same --prefix as for install.sh (default /usr/local)."
+    echo "--purge also deletes your settings in ~/.config/rgbgui."
+}
+
+prefix=/usr/local
+purge=
+while [ $# -gt 0 ]; do
+    case $1 in
+        --prefix) prefix=${2:?--prefix needs a directory}; shift 2 ;;
+        --prefix=*) prefix=${1#--prefix=}; shift ;;
+        --purge) purge=1; shift ;;
+        -h | --help) usage; exit 0 ;;
+        *) usage >&2; exit 2 ;;
+    esac
+done
+case $prefix in
+    /*) ;;
+    *) echo "--prefix must be an absolute path" >&2; exit 2 ;;
+esac
+if [ "$(id -u)" -ne 0 ]; then
+    echo "Run it as root: sudo $0" >&2
+    exit 1
+fi
+
+app=io.github.vb2007.rgbgui
+rm -f "$prefix/bin/rgbgui" \
+    "$prefix/share/applications/$app.desktop" \
+    "$prefix/share/icons/hicolor/scalable/apps/$app.svg" \
+    "$prefix/share/icons/hicolor/48x48/apps/$app.png" \
+    "$prefix/share/doc/rgbgui/LICENSE" \
+    "$prefix/share/doc/rgbgui/THIRD-PARTY-LICENSES" \
+    "$prefix/share/doc/rgbgui/README.md" \
+    "$prefix/lib/udev/rules.d/70-rgbgui.rules" \
+    "$prefix/lib/modules-load.d/rgbgui-i2c.conf"
+rmdir "$prefix/share/doc/rgbgui" 2>/dev/null || true
+
+try() { "$@" || echo "warning: '$*' failed; reboot to drop the device access" >&2; }
+try udevadm control --reload
+try udevadm trigger --subsystem-match=hidraw --subsystem-match=i2c-dev
+
+# Under sudo, ~ is root's home: the settings belong to the user who ran sudo.
+user=${SUDO_USER:-root}
+home=$(getent passwd "$user" | cut -d: -f6)
+config=$home/.config/rgbgui
+if [ -n "$purge" ]; then
+    if [ -n "$home" ] && [ -d "$config" ]; then
+        rm -rf -- "$config"
+        echo "Deleted your settings in $config."
+    fi
+elif [ -n "$home" ] && [ -d "$config" ]; then
+    echo "Kept your settings in $config; run with --purge to delete them."
+fi
+echo "RGB GUI is uninstalled. i2c-dev stays loaded until the next reboot."
