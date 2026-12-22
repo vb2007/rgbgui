@@ -1586,7 +1586,7 @@ mod driver_tests {
     }
 
     #[test]
-    fn an_effect_that_wont_stick_is_restored_once_through_the_worker() {
+    fn an_effect_that_wont_stick_is_restored_once_and_retried_once_through_the_worker() {
         use crate::worker::{self, Command, Update};
         let (d, sim) = g733(baseline());
         let id = d.id();
@@ -1628,10 +1628,26 @@ mod driver_tests {
         for _ in 0..4 {
             send(Command::Refresh);
         }
+        assert_eq!(sim.lock().unwrap().writes().len(), 1, "one restore");
+        // the worker wakes on its own for the retry, 3 s on
+        std::thread::sleep(std::time::Duration::from_millis(3500));
+        assert_eq!(
+            sim.lock().unwrap().writes().len(),
+            2,
+            "retried with no command"
+        );
+        for _ in 0..4 {
+            send(Command::Refresh);
+        }
         drop(send);
         worker.join().unwrap();
         let s = sim.lock().unwrap();
-        assert_eq!(s.writes().len(), 1, "one restore: {:?}", s.writes());
+        assert_eq!(
+            s.writes().len(),
+            2,
+            "and one retry, never more: {:?}",
+            s.writes()
+        );
         crate::config::save_in(crate::config::SETTINGS, &id, &Default::default()).unwrap();
     }
 

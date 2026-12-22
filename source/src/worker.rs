@@ -283,9 +283,17 @@ fn serve(
     restore_reconnected(&mut slots, 0, &send, clock());
     let mut received = 0;
     'run: loop {
-        let wait = slots.iter().any(|s| s.restore.wants_save());
-        let Some(first) = inbox.next(wait.then_some(SAVE_AFTER)) else {
+        let save = slots.iter().any(|s| s.restore.wants_save());
+        let retry = slots.iter().filter_map(|s| s.restore.second_try()).min();
+        let retry = retry.map(|t| t.saturating_duration_since(clock()));
+        let wait = [save.then_some(SAVE_AFTER), retry]
+            .into_iter()
+            .flatten()
+            .min();
+        let Some(first) = inbox.next(wait) else {
             slots.iter_mut().for_each(|s| s.restore.save(&s.id));
+            // a retry that came due; numbered like the last command, as after it
+            restore_reconnected(&mut slots, received, &send, clock());
             continue;
         };
         let (mut batch, mut pushed, mut closed) = (Vec::new(), Vec::new(), false);
@@ -403,7 +411,7 @@ fn restore_reconnected(slots: &mut [Slot], done: u64, send: &impl Fn(Update), no
         }));
         // what the read in state() saw: whether the restore stuck
         let after = slot.call(|d| Ok(d.take_reconnected())).ok().flatten();
-        slot.restore.restored(after);
+        slot.restore.restored(after, now);
     }
 }
 
@@ -1840,11 +1848,11 @@ mod tests {
     }
 
     #[test]
-    fn a_device_that_never_reads_back_what_was_written_is_restored_once() {
+    fn a_device_that_never_reads_back_what_was_written_is_restored_once_and_retried_once() {
         use crate::model::Reconnect::Diverged;
         let id = "test:restore-never-matches";
         save_forgetful(id);
-        // diverged on every read: no restore until a write arms it, then one
+        // diverged on every read: no restore until a write arms it, then one and its retry
         let mut commands = vec![Command::Refresh, set_on(id, "fx", Value::Index(1))];
         for _ in 0..4 {
             commands.push(Command::Refresh);
@@ -1854,8 +1862,8 @@ mod tests {
         let (writes, _) = run_forgetful(id, &[Some(Diverged); 12], commands);
         assert_eq!(
             writes.len(),
-            3,
-            "the write, then fx and colour once: {writes:?}"
+            5,
+            "the write, then fx and colour, once more for the retry, never again: {writes:?}"
         );
         crate::config::save_in(crate::config::SETTINGS, id, &Default::default()).unwrap();
     }
@@ -1943,7 +1951,7 @@ mod tests {
             Some(Diverged),
         ];
         let (writes, _) = run_device(id, &reads, refresh(), None, 0);
-        assert_eq!(writes.len(), 2, "one restore: {writes:?}");
+        assert_eq!(writes.len(), 4, "one restore and its one retry: {writes:?}");
         saved_keys(id);
         // the read after it is clean (stuck): a later unseen reboot is restored again
         let id = "test:restore-stuck";
