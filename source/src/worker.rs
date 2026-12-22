@@ -232,7 +232,8 @@ fn coalesce_by<T>(queued: Vec<T>, command: impl Fn(&T) -> &Command) -> Vec<T> {
                 | Value::Binding(i, _)
                 | Value::KeyValue(i, _)
                 | Value::Action(i, _)
-                | Value::Macro(i, _) => Some(*i),
+                | Value::Macro(i, _)
+                | Value::Picture(i, _) => Some(*i),
                 _ => None,
             };
             Some((
@@ -609,5 +610,12 @@ mod tests {
             })
             .collect();
         assert_eq!(seqs, vec![0, 2, 3, 4]);
+    }
+
+    #[test]
+    fn coalesce_keeps_the_last_upload_per_picture_slot() {
+        let pic = |slot, v| set("screen", Value::Picture(slot, vec![[v; 3]; 4]));
+        let out = coalesce(pic(0, 1), [pic(1, 2), pic(1, 3)].into_iter());
+        assert_eq!(out, vec![pic(0, 1), pic(1, 3)]);
     }
 }

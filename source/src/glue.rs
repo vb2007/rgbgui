@@ -567,6 +567,19 @@ fn control(c: model::Control) -> Control {
             out.kind = ControlKind::Readout;
             out.text = format!("{} macros; editor not available yet", macros.len()).into();
         }
+        // shortcut: shown as text until the picture picker lands (#42, rgbgui-9e)
+        Kind::Picture {
+            width,
+            height,
+            slots,
+        } => {
+            out.kind = ControlKind::Readout;
+            out.text = format!(
+                "{} slots of {width}×{height}; picker not available yet",
+                slots.len()
+            )
+            .into();
+        }
     }
     out
 }

@@ -107,6 +107,14 @@ pub enum Kind {
         /// The driver's encoder size, for a live "N of M bytes" while editing.
         size: MacroSize,
     },
+    /// A screen's stored picture slots. Uploads can't be read back, so there is no current
+    /// value; `enabled` is false while the device cools down after an upload.
+    Picture {
+        width: u16,
+        height: u16,
+        /// One name per stored slot ("Picture 1").
+        slots: Vec<String>,
+    },
 }
 
 /// What a key or button does.
@@ -378,6 +386,15 @@ impl Control {
                     ..new.clone()
                 };
             }
+            // write-only: checked here, stored only on the device
+            (
+                Kind::Picture {
+                    width,
+                    height,
+                    slots,
+                },
+                Value::Picture(slot, pixels),
+            ) if *slot < slots.len() && pixels.len() == *width as usize * *height as usize => {}
             _ => {
                 return Err(invalid(format!(
                     "{value:?} is not valid for control {}",
@@ -408,6 +425,8 @@ pub enum Value {
     Action(usize, Action),
     /// Replaces one macro slot.
     Macro(usize, Macro),
+    /// (slot, width × height pixels, row-major `y * width + x`, already scaled) for `Picture`.
+    Picture(usize, Vec<Rgb>),
 }
 
 /// A finite value in `min..=max`, snapped to `step` from `min`.
@@ -1029,5 +1048,20 @@ mod tests {
         );
         // valid but usize::MAX bytes, with another slot also usize::MAX: an error, not an overflow
         assert!(c.apply(&Value::Macro(1, m(vec![Step::Delay(1)]))).is_err());
+    }
+
+    #[test]
+    fn a_picture_needs_a_real_slot_and_exactly_width_times_height_pixels() {
+        let kind = Kind::Picture {
+            width: 4,
+            height: 2,
+            slots: vec!["Picture 1".into(), "Picture 2".into()],
+        };
+        let mut c = Control::new("screen", "Screen", kind.clone());
+        c.apply(&Value::Picture(1, vec![[1, 2, 3]; 8])).unwrap();
+        assert_eq!(c.kind, kind, "write-only: nothing is stored");
+        assert!(c.apply(&Value::Picture(2, vec![[0; 3]; 8])).is_err());
+        assert!(c.apply(&Value::Picture(0, vec![[0; 3]; 7])).is_err());
+        assert!(c.apply(&Value::Picture(0, vec![[0; 3]; 9])).is_err());
     }
 }
