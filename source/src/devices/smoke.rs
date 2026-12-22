@@ -2,11 +2,12 @@
 //!
 //! Every device steps through solid red, green, blue, white, then off, one y/n question per
 //! step, and is restored at the end (also on Ctrl-C). The RAM's white step asks only whether
-//! both sticks are lit: they show full white as yellow-green. Only solid colours and on/off, written
+//! both sticks are lit: they show full white as yellow-green. The GPU logo shows only red (the
+//! frames of the #26 sitting), then off. Only solid colours and on/off, written
 //! through each driver's own `set()`. Nothing persistent: no G502 save, no keymap, macro or
 //! picture writes. It refuses to start while OpenRGB, Piper, ratbagd, Solaar, the rgbgui app
 //! or another rgbgui test run. Devices whose earlier lighting can't be read back (headset,
-//! motherboard, RAM) end turned off.
+//! motherboard, RAM, GPU) end turned off.
 //!
 //! Known: the first Static step can flash white for a moment on the G733 and the G502 (their
 //! drivers start Static from white). The AK820 keeps the last colour written as its stored
@@ -151,21 +152,41 @@ fn hyperx_writes(look: Look) -> Vec<(String, Value)> {
     ]
 }
 
+/// Every `set` of the step, as the driver sends it: its own `update` from the state the run
+/// has reached (each step replays the ones before it, from a fresh probe), then
+/// `hyperx_dram::schedule`, which sends it `PASSES` times with its pauses. The DIMM slots
+/// (1 and 3) don't change the Static frames.
 fn hyperx_frames(look: Look) -> Vec<String> {
-    use super::hyperx_dram::{Effect, encode};
-    let color = match look {
-        Look::Solid(_, rgb) => rgb,
-        Look::Off => [0, 0, 0],
-    };
-    let writes = encode(Effect::Static {
-        color,
-        brightness: 100,
-    });
-    let pairs: Vec<_> = writes
-        .iter()
-        .map(|(r, v)| format!("{r:02x}<-{v:02x}"))
-        .collect();
-    vec![format!("SMBus 0x27 byte writes: {}", pairs.join(" "))]
+    use super::hyperx_dram::{Planner, schedule};
+    let mut planner = Planner::new(&[1, 3]);
+    let upto = LOOKS.iter().position(|l| *l == look).expect("a step");
+    let mut out = Vec::new();
+    for (i, step) in LOOKS[..=upto].iter().enumerate() {
+        for (id, value) in hyperx_writes(*step) {
+            let writes = planner.set(&id, &value);
+            if i < upto {
+                continue;
+            }
+            out.push(match writes {
+                Ok(Some(w)) => {
+                    let sent: Vec<String> = schedule(&w)
+                        .iter()
+                        .map(|&((r, v), pause)| match pause.as_millis() {
+                            0 => format!("{r:02x}<-{v:02x}"),
+                            ms => format!("{r:02x}<-{v:02x} (+{ms} ms)"),
+                        })
+                        .collect();
+                    format!(
+                        "set {id}: SMBus 0x27 byte writes, as sent: {}",
+                        sent.join(" ")
+                    )
+                }
+                Ok(None) => format!("set {id}: nothing sent"),
+                Err(e) => format!("set {id}: refused: {e}"),
+            });
+        }
+    }
+    out
 }
 
 /// Nothing can be read back, so the test ends at static black (the factory reset would be a
@@ -293,6 +314,52 @@ fn steam_restore(c: &[Control]) -> Vec<(String, Value)> {
 fn steam_ready(c: &[Control]) -> Result<(), String> {
     writable(c, "led_brightness")
         .map_err(|e| format!("{e}: Steam running, controller off, or hold refused"))
+}
+
+// --- GPU logo: only red_live's frames (the #26 sitting), then Off; no save ------------------
+
+/// Red only: the frames the user has seen. Off is the driver's "Off" (static black).
+fn gpu_writes(look: Look) -> Vec<(String, Value)> {
+    match look {
+        Look::Solid("red", rgb) => vec![("color".into(), Value::Color(rgb))],
+        Look::Solid(..) => Vec::new(),
+        Look::Off => vec![("mode".into(), Value::Index(5))], // Off
+    }
+}
+
+fn gpu_frames(look: Look) -> Vec<String> {
+    use super::gigabyte_rtx4060ti::{BRIGHTNESS_MAX, Mode, apply, gcc_scale, off};
+    let frames = match look {
+        // a fresh probe knows nothing: the colour write fills Static, speed 6, brightness 0x63
+        Look::Solid("red", rgb) => apply(Mode::Static, 6, BRIGHTNESS_MAX, gcc_scale(rgb)).unwrap(),
+        Look::Solid(..) => return Vec::new(),
+        Look::Off => off(),
+    };
+    let mut out: Vec<String> = frames
+        .iter()
+        // every byte spelled out, for the byte check
+        .map(|f| {
+            format!(
+                "I2C 0x71 write {:02x} {:02x} {:02x} {:02x}",
+                f[0], f[1], f[2], f[3]
+            )
+        })
+        .collect();
+    if look != Look::Off {
+        out.insert(
+            0,
+            "I2C 0x71 identify first (write ab 00 00 00 00 00 00 00, read 4), once per open".into(),
+        );
+    }
+    out
+}
+
+fn gpu_restore(_: &[Control]) -> Vec<(String, Value)> {
+    gpu_writes(Look::Off)
+}
+
+fn gpu_ready(c: &[Control]) -> Result<(), String> {
+    writable(c, "mode")
 }
 
 fn no_prepare(_: &[Control]) -> Vec<(String, Value)> {
@@ -424,7 +491,7 @@ fn ak820_ready(c: &[Control]) -> Result<(), String> {
     writable(c, "backlight")
 }
 
-const PLANS: [Plan; 6] = [
+const PLANS: [Plan; 7] = [
     Plan {
         prefix: "g733:",
         what: "the headset's lights (top and bottom)",
@@ -491,6 +558,17 @@ const PLANS: [Plan; 6] = [
         restored: "restored",
         left: "",
     },
+    Plan {
+        prefix: "gigabyte_rtx4060ti:",
+        what: "the GPU logo",
+        writes: gpu_writes,
+        frames: gpu_frames,
+        restore: gpu_restore,
+        ready: gpu_ready,
+        prepare: no_prepare,
+        restored: "turned off (its earlier lighting can't be read back; nothing saved to the card)",
+        left: "",
+    },
 ];
 
 fn question(plan: &Plan, look: Look) -> String {
@@ -508,6 +586,8 @@ fn question(plan: &Plan, look: Look) -> String {
                 plan.what
             )
         }
+        ("gigabyte_rtx4060ti:", Look::Solid(name, _)) => format!("Is the GPU logo {name}?"),
+        ("gigabyte_rtx4060ti:", Look::Off) => "Is the GPU logo dark?".into(),
         (_, Look::Solid(name, _)) => format!("Are {} all solid {name}?", plan.what),
         (_, Look::Off) => format!("Are {} all dark?", plan.what),
     }
@@ -523,8 +603,9 @@ fn restore_note(plan: &Plan) -> String {
     }
 }
 
-/// The dry run's output: every planned write and its frames. Frames are the final ones each
-/// zone gets; a step's earlier writes (the mode before the colour) send their own frames too.
+/// The dry run's output: every planned write and its frames. The RAM's frames are every write
+/// of every `set`, as sent. Elsewhere they are the final ones each zone gets; a step's earlier
+/// writes (the mode before the colour) send their own frames too.
 fn dry_run_text() -> String {
     let mut out = String::new();
     for plan in &PLANS {
@@ -801,6 +882,7 @@ mod tests {
             "hyperx_dram:" => matches!(id, "brightness" | "color" | "mode"),
             "gigabyte_fusion2:" => matches!(tail, "mode" | "color"),
             "steam_controller:" => matches!(id, "led_brightness" | "hold"),
+            "gigabyte_rtx4060ti:" => matches!(id, "mode" | "color"),
             "g502:" => matches!(tail, "effect" | "color") || id == "discard",
             "ajazz_ak820_max:" => matches!(
                 id,
@@ -860,6 +942,48 @@ mod tests {
             .unwrap();
         assert!(question(steam, LOOKS[0]).ends_with("light on?"));
         assert!(question(steam, Look::Off).ends_with("light off?"));
+    }
+
+    /// The GPU step sends exactly red_live's frames (#26 sitting), then the driver's Off.
+    #[test]
+    fn the_gpu_shows_only_red_lives_frames_then_off() {
+        let gpu = PLANS
+            .iter()
+            .find(|p| p.prefix == "gigabyte_rtx4060ti:")
+            .unwrap();
+        let shown: Vec<Look> = LOOKS
+            .into_iter()
+            .filter(|l| !(gpu.writes)(*l).is_empty())
+            .collect();
+        assert_eq!(shown, [LOOKS[0], Look::Off]);
+        let red: Vec<String> = (gpu.frames)(LOOKS[0]).into_iter().skip(1).collect();
+        assert_eq!(
+            red,
+            [
+                "I2C 0x71 write ac 01 00 00",
+                "I2C 0x71 write 88 01 06 63",
+                "I2C 0x71 write 40 99 00 00"
+            ]
+        );
+        assert_eq!((gpu.frames)(Look::Off)[2], "I2C 0x71 write 40 00 00 00");
+        assert_eq!(question(gpu, LOOKS[0]), "Is the GPU logo red?");
+    }
+
+    /// Each RAM `set` is printed as the driver sends it: twice, with the pauses.
+    #[test]
+    fn the_ram_frames_are_the_drivers_schedule() {
+        use super::super::hyperx_dram::PASSES;
+        let ram = PLANS.iter().find(|p| p.prefix == "hyperx_dram:").unwrap();
+        for look in LOOKS {
+            let frames = (ram.frames)(look);
+            assert_eq!(frames.len(), (ram.writes)(look).len(), "{look:?}");
+            // the last set of every step sends; before the mode is known the others don't
+            assert!(frames.last().unwrap().contains("as sent"), "{look:?}");
+            for f in frames.iter().filter(|f| !f.ends_with("nothing sent")) {
+                assert_eq!(f.matches("e1<-03").count(), 2 * PASSES, "{f}");
+                assert_eq!(f.matches("(+50 ms)").count(), PASSES - 1, "{f}");
+            }
+        }
     }
 
     #[test]
