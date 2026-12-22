@@ -5,9 +5,22 @@
 //! Layouts and evidence are in issue #10's research dossier.
 
 use crate::hidpp::{self, Hidpp};
-use crate::model::{Control, Device, DeviceKind, Kind, Reconnect, Rgb, Scene, ScenePlan, Value};
+use crate::model::{
+    Control, Device, DeviceKind, Kind, Reconnect, Rgb, Scene, ScenePlan, Value, Watcher,
+};
 use crate::transport::hidraw;
 use std::io::{self, Read, Write};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+/// How long the watcher waits after the headset's event before the worker reads it, so a
+/// headset that has just powered on is ready for the restore's writes.
+const SETTLE: Duration = if cfg!(test) {
+    Duration::ZERO
+} else {
+    Duration::from_secs(1)
+};
 
 /// The HID++ features this driver uses.
 pub mod feature {
@@ -252,12 +265,20 @@ pub fn probe() -> io::Result<Vec<Box<dyn Device>>> {
                 .is_ok_and(|d| d.windows(3).any(|w| w == [0x06, 0x43, 0xFF]))
         })
         .map(|node| {
+            let watched = node.clone();
             let open = move || {
                 let file = hidpp::open_hidraw(&node.dev)?;
                 hidraw::verify(&file, &node)?;
                 Ok(file)
             };
-            Box::new(G733::new(open)) as Box<dyn Device>
+            // a handle of its own, read-only and blocking: hidraw gives every open handle its
+            // own copy of each report, so the worker's replies stay where they are
+            let watch = move || {
+                let file = std::fs::File::open(&watched.dev)?;
+                hidraw::verify(&file, &watched)?;
+                Ok(Box::new(file) as Box<dyn Read + Send>)
+            };
+            Box::new(G733::new(open).watching(watch)) as Box<dyn Device>
         })
         .collect())
 }
@@ -344,7 +365,13 @@ pub struct G733<T: Read + Write> {
     on: bool,
     /// For `take_reconnected`.
     reconnected: Option<Reconnect>,
+    /// Opens the watcher's handle; taken when the worker asks for the watcher.
+    watch: Option<WatchOpen>,
+    /// The watcher saw a 1F20 event since the last read.
+    pushed: Arc<AtomicBool>,
 }
+
+type WatchOpen = Box<dyn FnOnce() -> io::Result<Box<dyn Read + Send>> + Send>;
 
 impl<T: Read + Write> G733<T> {
     pub fn new(open: impl FnMut() -> io::Result<T> + Send + 'static) -> Self {
@@ -354,7 +381,18 @@ impl<T: Read + Write> G733<T> {
             lights: [Light::default(); 2],
             on: false,
             reconnected: None,
+            watch: None,
+            pushed: Arc::default(),
         }
+    }
+
+    /// With a watcher that reads the headset's events through the handle `open` gives.
+    pub fn watching(
+        mut self,
+        open: impl FnOnce() -> io::Result<Box<dyn Read + Send>> + Send + 'static,
+    ) -> Self {
+        self.watch = Some(Box::new(open));
+        self
     }
 
     /// Runs `f` on an open session. An I/O error or timeout drops the session, so the next
@@ -372,15 +410,24 @@ impl<T: Read + Write> G733<T> {
             self.session = None;
             self.lights = Default::default();
             // A lost node, not a lone timeout: a flaky link mustn't count as a power cycle.
-            // shortcut: a power cycle seen only as a timeout raises no PoweredOn, and the
-            // lights cleared above leave the cycle check nothing to compare: nothing is restored
-            // until the next off read. #89's G733 watcher (its power-on event) fixes it.
+            // The lights cleared above leave the cycle check nothing to compare, so the next
+            // power-on event the watcher sees counts as a power cycle (`read_controls`).
+            // shortcut: without a watcher (its 1F20 lookup failed) a power cycle seen only as
+            // a timeout is restored at the next off read; fine while the receiver answers.
             self.on &= !matches!(result, Err(hidpp::Error::Io(_)));
         }
         result.map_err(to_io)
     }
 
     fn read_controls(&mut self) -> hidpp::Result<Vec<Control>> {
+        // A power-on event looks the same as a battery update (#39). With the lights known,
+        // the cycle check below tells a reboot apart; with them cleared it can't, so the
+        // event then counts as a power-on.
+        if self.pushed.swap(false, Ordering::AcqRel)
+            && self.lights.iter().all(|l| l.effect.is_none())
+        {
+            self.on = false;
+        }
         let s = self.session.as_mut().expect("open session");
         let battery = match s.hidpp.call(feature::ADC_MEASUREMENT, func::ADC_GET, &[]) {
             Ok(p) => Some(parse_battery(&p)),
@@ -687,6 +734,35 @@ impl<T: Read + Write + Send> Device for G733<T> {
     }
     fn take_reconnected(&mut self) -> Option<Reconnect> {
         self.reconnected.take()
+    }
+    /// Returns, after `SETTLE`, for each 1F20 event (battery, and power-on: the headset sends
+    /// nothing when it goes off). Any other report is skipped.
+    fn watcher(&mut self) -> Option<Watcher> {
+        let open = self.watch.take()?;
+        let adc = self.with(|d| {
+            let s = d.session.as_mut().expect("open session");
+            s.hidpp.feature_index(feature::ADC_MEASUREMENT)
+        });
+        // without a watcher the timed refresh still reads the headset
+        let not_watching = |e: io::Error| eprintln!("G733: not watching for events: {e}");
+        let adc = adc.map_err(not_watching).ok()??;
+        let mut port = open().map_err(not_watching).ok()?;
+        let pushed = self.pushed.clone();
+        Some(Box::new(move || {
+            let mut report = [0u8; 64];
+            loop {
+                let len = port.read(&mut report)?;
+                if len == 0 {
+                    return Err(io::ErrorKind::UnexpectedEof.into());
+                }
+                let event = hidpp::decode_notification(&report[..len], hidpp::DEVICE_INDEX_WIRED);
+                if event.is_some_and(|n| n.feature_index == adc && n.event == 0) {
+                    pushed.store(true, Ordering::Release);
+                    std::thread::sleep(SETTLE);
+                    return Ok(());
+                }
+            }
+        }))
     }
 }
 
@@ -1625,6 +1701,159 @@ mod driver_tests {
         sim.lock().unwrap().mute_after = None;
         d.controls().unwrap();
         assert_eq!(d.take_reconnected(), None);
+    }
+
+    /// The watcher's handle: each report sent is one read; a dropped sender ends it.
+    struct Port(std::sync::mpsc::Receiver<Vec<u8>>);
+
+    impl Read for Port {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let Ok(report) = self.0.recv() else {
+                return Ok(0);
+            };
+            buf[..report.len()].copy_from_slice(&report);
+            Ok(report.len())
+        }
+    }
+
+    /// A G733 with a watcher handle, and the sender that feeds it reports.
+    fn watched(
+        sim: Sim,
+    ) -> (
+        G733<Link>,
+        Arc<Mutex<Sim>>,
+        std::sync::mpsc::Sender<Vec<u8>>,
+    ) {
+        let (d, sim) = g733(sim);
+        let (reports, rx) = std::sync::mpsc::channel();
+        let d = d.watching(move || Ok(Box::new(Port(rx)) as Box<dyn Read + Send>));
+        (d, sim, reports)
+    }
+
+    /// A report the headset pushes on its own: 1F20 (index 8) event 0, as captured (#39).
+    fn event(params: &[u8]) -> Vec<u8> {
+        [&[0x11, 0xFF, 0x08, 0x00][..], params, &[0; 13]].concat()
+    }
+
+    #[test]
+    fn the_watcher_wakes_only_for_1f20_events() {
+        let (mut d, _, reports) = watched(baseline());
+        let mut watch = d.watcher().expect("a watcher");
+        for skipped in [
+            [&[0x11, 0xFF, 0x08, 0x02][..], &[0; 16]].concat(), // a reply to us
+            [&[0x11, 0xFF, 0x04, 0x00][..], &[0; 16]].concat(), // another feature's event
+            [&[0x11, 0xFF, 0x08, 0x10][..], &[0; 16]].concat(), // 1F20, event 1
+            vec![0x02, 0xE9, 0x00],                             // a volume key
+        ] {
+            reports.send(skipped).unwrap();
+        }
+        // the power-on event as captured: on, 3929 mV
+        reports.send(event(&[0x0F, 0x59, 0x01])).unwrap();
+        watch().unwrap();
+        assert!(d.pushed.load(Ordering::Acquire));
+        reports.send(vec![0x02, 0xE9, 0x00]).unwrap();
+        drop(reports);
+        assert!(
+            watch().is_err(),
+            "only the event woke it, and a closed handle ends it"
+        );
+        assert!(d.watcher().is_none(), "one watcher");
+    }
+
+    #[test]
+    fn a_power_on_event_after_a_timeout_reports_power_on() {
+        let (mut d, sim, reports) = watched(baseline());
+        let mut watch = d.watcher().unwrap();
+        d.controls().unwrap();
+        assert_eq!(d.take_reconnected(), Some(Reconnect::PoweredOn));
+        d.set("primary.effect", &Value::Index(1)).unwrap();
+        // the headset goes off while a read waits: a timeout, which clears the lights
+        let mut s = sim.lock().unwrap();
+        s.mute_after = Some(s.log.len());
+        drop(s);
+        assert!(d.controls().is_err());
+        // it comes back on in the factory cycle
+        let mut s = sim.lock().unwrap();
+        (s.mute_after, s.effects) = (None, [3, 3]);
+        drop(s);
+        reports.send(event(&[0x0F, 0x59, 0x01])).unwrap();
+        watch().unwrap();
+        d.controls().unwrap();
+        assert_eq!(d.take_reconnected(), Some(Reconnect::PoweredOn));
+        // and without the event, as before: nothing to compare, so nothing seen
+        let mut s = sim.lock().unwrap();
+        s.mute_after = Some(s.log.len());
+        drop(s);
+        assert!(d.controls().is_err());
+        sim.lock().unwrap().mute_after = None;
+        d.controls().unwrap();
+        assert_eq!(d.take_reconnected(), None);
+    }
+
+    #[test]
+    fn a_battery_event_with_known_lights_is_no_reconnect() {
+        let (mut d, _, reports) = watched(baseline());
+        let mut watch = d.watcher().unwrap();
+        d.controls().unwrap();
+        d.take_reconnected();
+        d.set("primary.effect", &Value::Index(1)).unwrap();
+        // a battery update, captured while charging
+        reports.send(event(&[0x0E, 0xF3, 0x03])).unwrap();
+        watch().unwrap();
+        d.controls().unwrap();
+        assert_eq!(d.take_reconnected(), None);
+    }
+
+    #[test]
+    fn a_power_on_event_restores_once_through_the_worker() {
+        use crate::worker::{self, Command, Update};
+        let (d, sim, reports) = watched(baseline());
+        let id = d.id();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (utx, updates) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            worker::run(vec![Box::new(d)], rx, move |u| utx.send(u).unwrap())
+        });
+        let next = || {
+            updates
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap()
+        };
+        let set = |control: &str, value| Command::Set {
+            device: id.clone(),
+            control: control.into(),
+            value,
+        };
+        assert!(matches!(next(), Update::Devices(_)), "detection");
+        tx.send(set("primary.effect", Value::Index(1))).unwrap();
+        tx.send(set(crate::restore::TOGGLE, Value::Bool(true)))
+            .unwrap();
+        for _ in 0..2 {
+            assert!(matches!(next(), Update::Device(_)));
+        }
+        {
+            // switched off and on between two reads: the factory cycle, and its event
+            let mut s = sim.lock().unwrap();
+            s.effects = [3, 3];
+            s.log.clear();
+        }
+        reports.send(event(&[0x0F, 0x59, 0x01])).unwrap();
+        let Update::Pushed(d) = next() else {
+            panic!("a pushed read")
+        };
+        assert_eq!(d.seq, 2);
+        let Update::Device(d) = next() else {
+            panic!("the restore")
+        };
+        assert_eq!(d.seq, 2);
+        tx.send(Command::Refresh).unwrap();
+        assert!(matches!(next(), Update::Devices(_)));
+        drop(tx);
+        worker.join().unwrap();
+        let s = sim.lock().unwrap();
+        assert_eq!(s.writes().len(), 1, "one restore: {:?}", s.writes());
+        assert_eq!(s.effects[1], 1, "back to Static");
+        crate::config::save_in(crate::config::SETTINGS, &id, &Default::default()).unwrap();
     }
 
     #[test]
