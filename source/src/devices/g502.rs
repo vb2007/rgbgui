@@ -1854,9 +1854,10 @@ impl<T: Read + Write> Session<T> {
         v.push(
             Control::new("factory", "Load factory settings", Kind::Action)
                 .confirm(
-                    "This replaces the shown profile's DPI levels, buttons and lighting with the \
-                     factory settings. Nothing is written to the mouse until Save to mouse; \
-                     Discard changes undoes it.",
+                    "This replaces the shown profile's settings (report rate, DPI levels, \
+                     buttons, G-Shift buttons, lighting and name) with the factory settings. \
+                     Nothing is written to the mouse until Save to mouse; Discard changes \
+                     undoes it.",
                 )
                 .group("Profile"),
         );
@@ -3124,7 +3125,16 @@ mod tests {
             .confirm
             .clone();
         let ask = ask.expect("a confirm");
-        assert!(ask.contains("DPI levels, buttons and lighting"), "{ask}");
+        // The whole ROM sector is staged: rate (byte 0), DPI, both banks, name, lighting.
+        for what in [
+            "report rate",
+            "DPI levels",
+            "G-Shift buttons",
+            "lighting",
+            "name",
+        ] {
+            assert!(ask.contains(what), "{what}: {ask}");
+        }
         assert!(
             ask.contains("Save to mouse") && ask.contains("Discard"),
             "{ask}"
