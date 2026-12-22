@@ -39,6 +39,9 @@ const ID_SET_SETTINGS_VALUES: u8 = 0x87;
 /// Pinned on purpose: one bit away are 0xA9 (set serial number), 0x88 (clear settings),
 /// 0x81 (clear digital mappings) and 0x8B.
 const ID_GET_SETTINGS_VALUES: u8 = 0x89;
+/// `TURN_OFF_CONTROLLER`. Only [`encode_turn_off`] builds it, as one fixed frame; one bit away
+/// is 0xBF (calibrate joystick), which nothing here can build.
+const ID_TURN_OFF_CONTROLLER: u8 = 0x9F;
 /// The only feature commands this driver can build; [`feature_frame`] refuses all others.
 /// (`GET_SETTINGS_MAXS` 0x8B and `GET_SETTINGS_DEFAULTS` 0x8C stall on this firmware through
 /// the puck, so they aren't here.)
@@ -183,6 +186,24 @@ fn feature_frame(cmd: u8, setting: u8, value: u16) -> [u8; FEATURE_LEN] {
 /// Output report `0x81`, one haptic pulse train on a trackpad:
 /// `[81, side, on_us u16 LE, off_us u16 LE, repeat u16 LE]`, 8 bytes (SDL's `MsgHapticPulse`).
 /// hid-steam's own mode-switch feedback is `(PAD_RIGHT, 400, 0, 1)`.
+/// Feature report `0x01`, `TURN_OFF_CONTROLLER` with its fixed `"off!"` payload:
+/// `[01, 9F, 04, 6F 66 66 21, 0…]`, 64 bytes. The same command and payload OpenPuck captured on
+/// the air (`E3 06 01 9F 04 6F 66 66 21`, the relay of this feature report). The controller
+/// stays off until its Steam button is pressed.
+pub fn encode_turn_off() -> [u8; FEATURE_LEN] {
+    let mut p = [0; FEATURE_LEN];
+    p[..7].copy_from_slice(&[
+        FEATURE_REPORT_ID,
+        ID_TURN_OFF_CONTROLLER,
+        4,
+        b'o',
+        b'f',
+        b'f',
+        b'!',
+    ]);
+    p
+}
+
 pub fn encode_haptic_pulse(side: u8, on_us: u16, off_us: u16, repeat: u16) -> [u8; 8] {
     assert!(side <= PAD_BOTH, "haptic side {side} doesn't exist");
     // Only within what hid-steam itself sends: up to 500 µs on and off, up to 45 repeats.
@@ -825,12 +846,15 @@ impl SteamController {
         led.enabled = blocked.is_none();
         let mut buzz = Control::new("buzz", "Test buzz (right pad)", Kind::Action);
         buzz.enabled = !s.steam && s.connected == Some(true);
+        let mut turn_off = Control::new("turn_off", "Turn off", Kind::Action);
+        turn_off.enabled = buzz.enabled;
         let mut out = vec![
             Control::new("steam", "Steam client", Kind::Readout(steam.into())),
             Control::new("connection", "Controller", Kind::Readout(connection.into())),
             Control::new("battery", "Battery", Kind::Readout(battery)),
             led,
             buzz,
+            turn_off,
         ];
         for spec in &SETTINGS {
             let known = self.values.get(&spec.setting).copied();
@@ -919,6 +943,32 @@ impl SteamController {
                 io::Error::new(io::ErrorKind::NotFound, "no connected slot")
             }
         })
+    }
+
+    /// One send that keeps nothing (the buzz, turning off): only while Steam is absent and the
+    /// controller connected, through the held slot, or else by open, send, close.
+    fn send_once(
+        &mut self,
+        what: &str,
+        mut send: impl FnMut(&dyn SlotIo) -> io::Result<()>,
+    ) -> io::Result<()> {
+        if self.status.steam || self.status.connected != Some(true) {
+            return Err(io::Error::other(format!(
+                "{what} unavailable: Steam runs or the controller isn't connected"
+            )));
+        }
+        if self.held.is_some() {
+            self.ensure_steam_absent()?;
+            let (dev, _) = self.held.as_ref().unwrap();
+            send(dev.as_ref())
+        } else {
+            let i = self.slot_to_open()?;
+            let dev = (self.env.open_rw)(i)?;
+            self.ensure_steam_absent()?;
+            send(dev.as_ref())?;
+            self.released_at = Some(Instant::now());
+            Ok(())
+        }
     }
 
     /// Fails if Steam took the controller since the last check; run right before a write.
@@ -1059,25 +1109,19 @@ impl Device for SteamController {
                 Ok(())
             }
             ("buzz", Value::Trigger) => {
-                if self.status.steam || self.status.connected != Some(true) {
-                    return Err(io::Error::other(
-                        "test buzz unavailable: Steam runs or the controller isn't connected",
-                    ));
-                }
                 // hid-steam's own mode-switch feedback, the byte-checked pulse.
                 let frame = encode_haptic_pulse(PAD_RIGHT, 400, 0, 1);
-                if self.held.is_some() {
-                    self.ensure_steam_absent()?;
-                    let (dev, _) = self.held.as_ref().unwrap();
-                    dev.write_output(&frame)
-                } else {
-                    let i = self.slot_to_open()?;
-                    let dev = (self.env.open_rw)(i)?;
-                    self.ensure_steam_absent()?;
-                    dev.write_output(&frame)?;
-                    self.released_at = Some(Instant::now());
-                    Ok(())
-                }
+                self.send_once("test buzz", |dev| dev.write_output(&frame))
+            }
+            ("turn_off", Value::Trigger) => {
+                let frame = encode_turn_off();
+                let mut retries = 0;
+                self.send_once("turn off", |dev| {
+                    retry_epipe(&mut retries, || dev.send_feature(&frame))
+                })?;
+                // Off, so nothing it held is known; the next poll sees it gone.
+                self.forget_levels();
+                Ok(())
             }
             _ => unreachable!("apply accepted {value:?} for {control}"),
         }
@@ -1665,6 +1709,99 @@ mod tests {
     }
 
     #[test]
+    fn turn_off_frame_is_pinned_and_only_built_by_its_own_encoder() {
+        let mut want = [0u8; 64];
+        want[..7].copy_from_slice(&[0x01, 0x9f, 0x04, 0x6f, 0x66, 0x66, 0x21]);
+        assert_eq!(encode_turn_off(), want, "01 9F 04 'off!', the rest zero");
+        assert!(
+            std::panic::catch_unwind(|| feature_frame(0x9f, 0, 0)).is_err(),
+            "0x9F stays off the general allowlist"
+        );
+    }
+
+    impl Rig {
+        fn turn_offs(&self) -> usize {
+            let s = self.fake.0.lock().unwrap();
+            s.sent.iter().filter(|r| r[1] == 0x9f).count()
+        }
+    }
+
+    #[test]
+    fn turn_off_sends_the_pinned_frame_through_the_held_slot_and_forgets_levels() {
+        let mut r = Rig::new("rig-off-held", "Y");
+        r.d.poll().unwrap();
+        r.d.set("hold", &Value::Bool(true)).unwrap();
+        r.d.set("led_brightness", &Value::Number(20.0)).unwrap();
+        assert!(r.control("turn_off").unwrap().enabled);
+        r.d.set("turn_off", &Value::Trigger).unwrap();
+        let sent = r.fake.0.lock().unwrap().sent.clone();
+        assert_eq!(sent.last().unwrap(), &encode_turn_off().to_vec());
+        assert_eq!(
+            (r.turn_offs(), r.opens()),
+            (1, 1),
+            "one frame, no extra open"
+        );
+        assert_eq!(r.d.led, None, "off: the LED level isn't known any more");
+    }
+
+    #[test]
+    fn turn_off_without_the_hold_opens_sends_and_closes() {
+        let mut r = Rig::new("rig-off-open", "Y");
+        r.d.poll().unwrap();
+        r.d.set("turn_off", &Value::Trigger).unwrap();
+        assert_eq!((r.opens(), r.turn_offs()), (1, 1));
+        assert!(r.d.held.is_none() && r.d.released_at.is_some());
+    }
+
+    #[test]
+    fn a_held_turn_off_re_checks_steam_right_before_sending() {
+        let mut r = Rig::new("rig-off-presend", "Y");
+        r.d.poll().unwrap();
+        r.d.set("hold", &Value::Bool(true)).unwrap();
+        r.steam_at_check(2);
+        assert!(r.d.set("turn_off", &Value::Trigger).is_err());
+        assert_eq!(r.turn_offs(), 0);
+        assert!(r.d.held.is_none());
+    }
+
+    #[test]
+    fn an_unheld_turn_off_re_checks_steam_after_opening() {
+        let mut r = Rig::new("rig-off-postopen", "Y");
+        r.d.poll().unwrap();
+        r.steam_at_check(2);
+        assert!(r.d.set("turn_off", &Value::Trigger).is_err());
+        assert_eq!(
+            (r.opens(), r.turn_offs()),
+            (1, 0),
+            "opened, then refused before the frame"
+        );
+    }
+
+    #[test]
+    fn turn_off_is_refused_while_steam_runs_or_the_controller_is_off() {
+        let mut r = Rig::new("rig-off-steam", "Y");
+        r.steam();
+        r.d.poll().unwrap();
+        assert!(!r.control("turn_off").unwrap().enabled);
+        assert!(r.d.set("turn_off", &Value::Trigger).is_err());
+        assert_eq!(
+            (r.opens(), r.turn_offs()),
+            (0, 0),
+            "nothing opened while Steam runs"
+        );
+
+        let mut r = Rig::new("rig-off-silent", "Y");
+        r.d.poll().unwrap();
+        r.d.set("hold", &Value::Bool(true)).unwrap();
+        r.fake.0.lock().unwrap().silent = true;
+        r.d.poll().unwrap();
+        assert!(!r.control("turn_off").unwrap().enabled);
+        let e = r.d.set("turn_off", &Value::Trigger).unwrap_err();
+        assert!(e.to_string().contains("isn't connected"), "{e}");
+        assert_eq!(r.turn_offs(), 0);
+    }
+
+    #[test]
     fn haptic_pulse_frame_is_pinned() {
         // hid-steam's own mode-switch feedback: right pad (wire 0), 400 µs on, 0 off, once.
         assert_eq!(
@@ -2215,7 +2352,8 @@ mod tests {
     /// `STEAM_LED_FIFO`, so the hold can last across commands:
     /// `survey` (read-only current values of [`SURVEY_SETTINGS`], #77), `write <hex setting>
     /// <value>` (byte-checked [`EXPERIMENT_SETTINGS`] only, read back), `set <id> <value>` (one of
-    /// [`SETTINGS`] through the driver), `buzz` (the pinned test pulse through the driver),
+    /// [`SETTINGS`] through the driver), `buzz` (the pinned test pulse through the driver), `off`
+    /// (turn the controller off through the driver),
     /// `hold`, `led <0-100>` (set() on the driver), `get` (read setting 0x2d back through the
     /// held node), `release`, `peek` (open, read 0x2d, close; only while nothing is held),
     /// `status`, `quit`. Needs the opt-in; the driver refuses while Steam runs.
@@ -2238,6 +2376,7 @@ mod tests {
             println!("{what}: {} (rest zero, {} bytes)", hex.join(" "), p.len());
         };
         if dry {
+            show("off", &encode_turn_off());
             show("get", &encode_get_setting(SETTING_LED_USER_BRIGHTNESS));
             for setting in SURVEY_SETTINGS {
                 show(
@@ -2420,6 +2559,13 @@ mod tests {
                             d.values.get(&spec.setting),
                             d.epipe_retries
                         )
+                    })
+                }
+                ["off"] => {
+                    // The byte-checked turn-off, through the driver's own action.
+                    show("off", &encode_turn_off());
+                    d.set("turn_off", &Value::Trigger).map(|_| {
+                        "turn-off sent; the controller stays off until its Steam button".into()
                     })
                 }
                 ["quit"] => break,
