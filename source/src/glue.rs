@@ -433,10 +433,11 @@ pub fn connect(ui: &AppWindow) -> Connection {
             Err(_) => model::Action::Keys(chord.iter().map(|u| u as u32).collect()),
         };
         let mut link = l.lock().unwrap();
+        let first = link.sent + 1;
         for k in control.keys.iter().filter(|k| k.selected) {
             link.set(&d, &c, Value::Action(index(k.led), action.clone()));
         }
-        link.batch(&d);
+        link.batch(&d, first);
         mark_pending(&devices, &link);
     });
     let f = found.clone();
@@ -629,6 +630,8 @@ struct Link {
 /// the batch replies, so the next key's success doesn't hide it.
 #[derive(Default)]
 struct Batch {
+    /// The batch's first and last command numbers: a refusal from before it isn't its own.
+    first: u64,
     last: u64,
     error: Option<(DeviceState, String)>,
 }
@@ -667,10 +670,12 @@ impl Link {
     }
 
     /// Starts a batch on `device`, ending at the last command sent so far.
-    fn batch(&mut self, device: &str) {
+    /// The commands `first..=sent` to `device` are one batch.
+    fn batch(&mut self, device: &str, first: u64) {
         self.batches.insert(
             device.into(),
             Batch {
+                first,
                 last: self.sent,
                 error: None,
             },
@@ -732,7 +737,7 @@ impl Link {
                 if let Some(b) = self.batches.get_mut(&d.id) {
                     if after(b, d.seq) {
                         self.batches.remove(&d.id);
-                    } else if b.error.is_none() {
+                    } else if b.error.is_none() && d.seq >= b.first {
                         let (state, message) = status(&d.status);
                         if state != DeviceState::Ok {
                             b.error = Some((state, message));
@@ -1991,6 +1996,7 @@ mod tests {
         link.batches.insert(
             "kb".into(),
             Batch {
+                first: 1,
                 last: 1,
                 error: None,
             },
@@ -1998,6 +2004,7 @@ mod tests {
         link.batches.insert(
             "mouse".into(),
             Batch {
+                first: 3,
                 last: 3,
                 error: None,
             },
@@ -2190,7 +2197,7 @@ mod tests {
         h.link.set(KB, "layer1", action(1)); // #4 ok
         h.link
             .set(KB, "layer1", Value::Action(fn_key, model::Action::Named(1))); // #5 refused
-        h.link.batch(KB);
+        h.link.batch(KB, 1);
         for _ in 0..5 {
             h.reply();
         }
@@ -2237,6 +2244,39 @@ mod tests {
         h.reply(); // the barrier's list
         assert!(h.link.drained());
         assert!(h.link.idle());
+        h.gate = None;
+        h.link.tx = None;
+        h.worker.join().unwrap();
+    }
+
+    /// From the orchestrator: a refusal still in flight from before a batch (a scene's, say)
+    /// isn't the batch's, so the banner doesn't hold it.
+    #[test]
+    fn a_refusal_from_before_the_batch_isnt_held() {
+        const KB: &str = "mock:keyboard";
+        let mut h = Harness::gating("mock:mouse");
+        let fn_key = 58; // the mock refuses to remap Fn
+        h.link
+            .set(KB, "layer1", Value::Action(fn_key, model::Action::Named(1))); // #1 refused
+        h.link
+            .set(KB, "layer1", Value::Action(0, model::Action::Named(1))); // #2, the batch
+        h.link.batch(KB, 2);
+        h.reply();
+        h.reply();
+        assert!(h.link.batches.get(KB).is_some_and(|b| b.error.is_none()));
+        h.gate = None;
+        h.link.tx = None;
+        h.worker.join().unwrap();
+    }
+
+    /// With no devices, a Refresh's list is empty; it still answers what was sent, or the
+    /// close guard would wait for ever.
+    #[test]
+    fn an_empty_device_list_answers_everything_sent() {
+        let mut h = Harness::new();
+        h.link.closing = h.link.send(Command::Refresh);
+        h.link.replied(&Update::Devices(vec![]));
+        assert!(h.link.idle() && h.link.drained());
         h.gate = None;
         h.link.tx = None;
         h.worker.join().unwrap();
