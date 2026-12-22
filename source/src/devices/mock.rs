@@ -1,35 +1,38 @@
 //! Fake devices covering every control type, for UI work, CI and e2e tests (`RGBGUI_MOCK=1`).
 
 use crate::model::{
-    Action, Control, Device, DeviceKind, Key, Kind, Macro, MacroSize, Step, StepKind, Value, apply,
+    Action, Control, Device, DeviceKind, Key, Kind, Macro, MacroSize, Rgb, Scene, ScenePlan, Step,
+    StepKind, Value, apply,
 };
 use std::io;
 
 pub fn probe() -> io::Result<Vec<Box<dyn Device>>> {
-    Ok(vec![
-        Box::new(Mock::new(
+    Ok(mocks()
+        .into_iter()
+        .map(|m| Box::new(m) as Box<dyn Device>)
+        .collect())
+}
+
+fn mocks() -> Vec<Mock> {
+    vec![
+        Mock::new(
             "mock:keyboard",
             "Mock Keyboard",
             DeviceKind::Keyboard,
             keyboard(),
-        )),
-        Box::new(Mock::new(
-            "mock:mouse",
-            "Mock Mouse",
-            DeviceKind::Mouse,
-            mouse(),
-        )),
-        Box::new(Mock::new(
+        ),
+        Mock::new("mock:mouse", "Mock Mouse", DeviceKind::Mouse, mouse()),
+        Mock::new(
             "mock:motherboard",
             "Mock Motherboard",
             DeviceKind::Motherboard,
             motherboard(),
-        )),
-        Box::new(Mock {
+        ),
+        Mock {
             denied: true,
             ..Mock::new("mock:ram", "Mock RAM (no access)", DeviceKind::Ram, vec![])
-        }),
-    ])
+        },
+    ]
 }
 
 struct Mock {
@@ -39,7 +42,12 @@ struct Mock {
     state: Vec<Control>,
     /// Fails every call like a node without read/write permission.
     denied: bool,
+    /// When the last picture upload went out: like the AK820, the screen takes no other for a
+    /// while (`COOLDOWN`), and its control reads as disabled meanwhile.
+    uploaded: Option<std::time::Instant>,
 }
+
+const COOLDOWN: std::time::Duration = std::time::Duration::from_secs(1);
 
 impl Mock {
     fn new(id: &'static str, name: &'static str, kind: DeviceKind, state: Vec<Control>) -> Self {
@@ -49,6 +57,7 @@ impl Mock {
             kind,
             state,
             denied: false,
+            uploaded: None,
         }
     }
 
@@ -87,11 +96,40 @@ impl Device for Mock {
                 ("color", Some(2 | 3)) | ("speed", Some(0 | 3))
             )
         };
-        Ok(self.state.iter().filter(shown).cloned().collect())
+        let cooling = self.uploaded.is_some_and(|t| t.elapsed() < COOLDOWN);
+        let mut controls: Vec<Control> = self.state.iter().filter(shown).cloned().collect();
+        for c in controls
+            .iter_mut()
+            .filter(|c| matches!(c.kind, Kind::Picture { .. }))
+        {
+            c.enabled = !cooling;
+        }
+        Ok(controls)
     }
 
     fn set(&mut self, control: &str, value: &Value) -> io::Result<()> {
         self.check()?;
+        if let Value::Picture(..) = value {
+            if self.uploaded.is_some_and(|t| t.elapsed() < COOLDOWN) {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "wait a second between uploads",
+                ));
+            }
+            self.uploaded = Some(std::time::Instant::now());
+        }
+        // Fn stays Fn, as on many real boards: a refusal for one key of a key-map batch.
+        if let Value::Action(i, _) = value
+            && self.state.iter().any(|c| {
+                c.id == control
+                    && matches!(&c.kind, Kind::KeyMap { keys, .. } if keys.get(*i).is_some_and(|k| k.label == "Fn"))
+            })
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Fn can't be remapped on this keyboard",
+            ));
+        }
         apply(&mut self.state, control, value)?;
         // Count presses in a readout, so tests can see that no press was lost.
         if *value == Value::Trigger {
@@ -104,6 +142,97 @@ impl Device for Mock {
             }
         }
         Ok(())
+    }
+
+    /// Scene plans like a real driver's: native modes first, per-LED colours for the strip.
+    fn scene(&self, scene: &Scene) -> ScenePlan {
+        let set = |id: &str, v: Value| (id.to_string(), v);
+        match (self.id, *scene) {
+            ("mock:keyboard", Scene::Off) => ScenePlan::exact(vec![set("mode", Value::Index(3))]),
+            ("mock:keyboard", Scene::Static(c)) => ScenePlan::exact(vec![
+                set("mode", Value::Index(0)),
+                set("color", Value::Color(c)),
+            ]),
+            ("mock:keyboard", Scene::Rainbow) => ScenePlan::close(
+                vec![set("mode", Value::Index(2))],
+                "a wave in the keyboard's own colours",
+            ),
+            ("mock:keyboard", Scene::TwoColour(a, _)) => ScenePlan::close(
+                vec![set("mode", Value::Index(1)), set("color", Value::Color(a))],
+                "breathing in the first colour",
+            ),
+            ("mock:mouse", Scene::Static(c)) => {
+                ScenePlan::exact(vec![set("color", Value::Color(c))])
+            }
+            ("mock:mouse", Scene::Off) => ScenePlan::close(
+                vec![set("color", Value::Color([0, 0, 0]))],
+                "no off switch: the logo is set to black",
+            ),
+            ("mock:mouse", _) => {
+                ScenePlan::unsupported("the logo has a single colour and no effects")
+            }
+            ("mock:motherboard", Scene::Off) => {
+                ScenePlan::exact(vec![set("enabled", Value::Bool(false))])
+            }
+            ("mock:motherboard", scene) => {
+                let leds = self.strip_len("dled1");
+                let (effect, chipset, strip): (usize, Rgb, Box<dyn Fn(usize) -> Rgb>) = match scene
+                {
+                    Scene::Static(c) => (0, c, Box::new(move |_| c)),
+                    Scene::Rainbow => (
+                        2,
+                        [255, 0, 0],
+                        Box::new(move |i| hue(i * 360 / leds.max(1))),
+                    ),
+                    Scene::TwoColour(a, b) => {
+                        (1, a, Box::new(move |i| if i % 2 == 0 { a } else { b }))
+                    }
+                    Scene::Off => unreachable!(),
+                };
+                let mut changes = vec![
+                    set("enabled", Value::Bool(true)),
+                    set("effect", Value::Index(effect)),
+                    set("chipset", Value::Color(chipset)),
+                ];
+                changes.extend((0..leds).map(|i| set("dled1", Value::LedColor(i, strip(i)))));
+                match scene {
+                    Scene::Static(_) => ScenePlan::exact(changes),
+                    Scene::Rainbow => ScenePlan::close(
+                        changes,
+                        "the chipset cycles; the strip shows a still rainbow",
+                    ),
+                    _ => {
+                        ScenePlan::close(changes, "the chipset pulses; the strip alternates, still")
+                    }
+                }
+            }
+            _ => ScenePlan::unsupported("no lighting controls"),
+        }
+    }
+}
+
+impl Mock {
+    fn strip_len(&self, id: &str) -> usize {
+        self.state
+            .iter()
+            .find_map(|c| match &c.kind {
+                Kind::Strip { led_count, .. } if c.id == id => Some(*led_count),
+                _ => None,
+            })
+            .unwrap_or(0)
+    }
+}
+
+/// Full-saturation colour at `deg` degrees of hue.
+fn hue(deg: usize) -> Rgb {
+    let x = ((deg % 60) * 255 / 60) as u8;
+    match (deg % 360) / 60 {
+        0 => [255, x, 0],
+        1 => [255 - x, 255, 0],
+        2 => [0, 255, x],
+        3 => [0, 255 - x, 255],
+        4 => [x, 0, 255],
+        _ => [255, 0, 255 - x],
     }
 }
 
@@ -188,7 +317,18 @@ fn keyboard() -> Vec<Control> {
         Control::new("presses", "Saves", Kind::Readout("0".into())).group("Info"),
         Control::new("firmware", "Firmware", Kind::Readout("1.0.4".into())).group("Info"),
         Control::new("layer1", "Layer 1", keymap()).group("Keymap"),
+        Control::new("dks", "Dynamic keystroke", key_grid()).group("Keymap"),
         Control::new("macros", "Macros", macros()).group("Keymap"),
+        Control::new(
+            "screen",
+            "Screen picture",
+            Kind::Picture {
+                width: 128,
+                height: 128,
+                slots: (1..=5).map(|n| format!("Picture {n}")).collect(),
+            },
+        )
+        .group("Screen"),
     ]
 }
 
@@ -269,7 +409,24 @@ fn motherboard() -> Vec<Control> {
         )
         .group("Zones"),
         Control::new("save", "Save to device", Kind::Action),
+        // last, so the e2e focus walks above it keep their Tab order
+        Control::new("aux", "Aux LED", Kind::Toggle(None)),
     ]
+}
+
+/// Write-only like the AK820's DKS map: every key starts unknown.
+fn key_grid() -> Kind {
+    let keys = layout_60();
+    let strings = |s: &[&str]| s.iter().map(|s| s.to_string()).collect();
+    Kind::KeyGrid {
+        values: vec![None; keys.len()],
+        keys,
+        rows: strings(&["Row 1", "Row 2", "Row 3", "Row 4"]),
+        cols: strings(&["Press", "Bottom out", "Release from bottom", "Release"]),
+        options: strings(&["None", "Tap", "End of hold", "Hold through"]),
+        // as on the AK820: a hold that starts at the last stage has nothing to end it
+        allowed: vec![vec![], vec![], vec![], vec![0, 1]],
+    }
 }
 
 /// One keymap layer: every key does its default, the first key runs Macro 1, and the last
@@ -363,6 +520,44 @@ fn layout_60() -> Vec<Key> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn every_scene_plan_fits_its_mock_device() {
+        use crate::model::Fit;
+        use crate::scene::check_plan;
+        let scenes = [
+            Scene::Off,
+            Scene::Static([1, 2, 3]),
+            Scene::Rainbow,
+            Scene::TwoColour([255, 0, 0], [0, 0, 255]),
+        ];
+        let mut supported = 0;
+        for d in mocks() {
+            for s in &scenes {
+                let plan = d.scene(s);
+                check_plan(&d.state, &plan).unwrap_or_else(|e| panic!("{} {s:?}: {e}", d.id));
+                supported += usize::from(!matches!(plan.fit, Fit::Unsupported(_)));
+            }
+        }
+        assert_eq!(supported, 4 + 2 + 4); // keyboard, mouse (static, off), motherboard
+    }
+
+    #[test]
+    fn the_motherboard_strip_gets_every_led() {
+        let d = &mocks()[2];
+        let plan = d.scene(&Scene::TwoColour([9, 9, 9], [7, 7, 7]));
+        let strip: Vec<&Value> = plan
+            .changes
+            .iter()
+            .filter(|(id, _)| id == "dled1")
+            .map(|(_, v)| v)
+            .collect();
+        assert_eq!(strip.len(), 30);
+        assert_eq!(*strip[1], Value::LedColor(1, [7, 7, 7]));
+        assert_eq!(hue(0), [255, 0, 0]);
+        assert_eq!(hue(120), [0, 255, 0]);
+        assert_eq!(hue(240), [0, 0, 255]);
+    }
+
     use super::*;
 
     #[test]
@@ -405,6 +600,12 @@ mod tests {
             },
             keymap(),
             macros(),
+            Kind::Picture {
+                width: 0,
+                height: 0,
+                slots: vec![],
+            },
+            key_grid(),
         ] {
             assert!(kinds.contains(&std::mem::discriminant(&k)), "{k:?} missing");
         }

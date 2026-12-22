@@ -16,7 +16,12 @@ pub const REPORT_LEN: usize = 64;
 pub type Report = [u8; REPORT_LEN];
 
 pub mod op {
+    pub const SET_PROFILE: u8 = 0x05;
     pub const SET_KBOPTION: u8 = 0x06;
+    pub const SET_DEBOUNCE: u8 = 0x11;
+    pub const SET_SLEEP: u8 = 0x12;
+    pub const SET_CLOCK: u8 = 0x28;
+
     pub const SET_LEDPARAM: u8 = 0x07;
     pub const SET_USERPIC: u8 = 0x0C;
     pub const SET_KEY_SLOT: u8 = 0x13;
@@ -87,7 +92,7 @@ pub const MAX_MODE: u8 = 19;
 /// `None` for a field the board does not take, so a restore never sends something else.
 pub fn encode_ledparam(p: &LedParam) -> Option<Report> {
     // speed up to 5 covers every scale reported for this family, so the board's own value
-    // passes through; the speed control itself only sends 1..=4
+    // passes through; the speed control sends wire 0..=4
     if p.mode > MAX_MODE || p.speed > 5 || p.brightness > 4 {
         return None;
     }
@@ -221,8 +226,75 @@ pub fn encode_hall_key(layer: u8, slot: u8, k: &HallKey) -> Option<Report> {
     r[10] = k.rt_release;
     r[16] = k.mod_tap;
     r[25] = k.dead_zone;
-    Some(r)
+    payload_ok(&r).then_some(r)
 }
+
+/// `11 00 value`: debounce ("key sensitivity" in the vendor app), 1 fast ..= 10 slow.
+pub fn encode_debounce(value: u8) -> Option<Report> {
+    (1..=10)
+        .contains(&value)
+        .then(|| packet(op::SET_DEBOUNCE, &[0, value]))
+}
+
+/// `12 …` with four u16 LE seconds at bytes 8..16: light sleep BT, light sleep 2.4G, deep
+/// sleep BT, deep sleep 2.4G. Read back with 0x92 at bytes 1..9 (other offsets).
+pub fn encode_sleep(secs: [u16; 4]) -> Option<Report> {
+    let mut r = packet(op::SET_SLEEP, &[]);
+    for (i, s) in secs.iter().enumerate() {
+        r[8 + 2 * i..10 + 2 * i].copy_from_slice(&s.to_le_bytes());
+    }
+    payload_ok(&r).then_some(r)
+}
+
+/// The four sleep times from a 0x92 reply (bytes 1..9, u16 LE).
+fn decode_sleep(r: &Report) -> [u16; 4] {
+    [0, 1, 2, 3].map(|i| u16::from_le_bytes([r[1 + 2 * i], r[2 + 2 * i]]))
+}
+
+/// `28 … YH YL MO DD HH MI SS` at bytes 8..15: the screen clock, year big-endian, local time.
+/// The board can't be asked the time, so this is write-only.
+pub fn encode_clock(year: u16, [month, day, hour, minute, second]: [u8; 5]) -> Option<Report> {
+    let mut r = packet(op::SET_CLOCK, &[]);
+    r[8..10].copy_from_slice(&year.to_be_bytes());
+    let second = if second == 60 { 59 } else { second }; // a leap second; 255 stays refused
+    r[10..15].copy_from_slice(&[month, day, hour, minute, second]);
+    payload_ok(&r).then_some(r)
+}
+
+/// The local wall-clock time, as the screen clock wants it.
+fn local_time() -> io::Result<(u16, [u8; 5])> {
+    // SAFETY: time(NULL) only returns; localtime_r writes into the zeroed tm we own
+    let tm = unsafe {
+        let now = libc::time(std::ptr::null_mut());
+        let mut tm: libc::tm = std::mem::zeroed();
+        if libc::localtime_r(&now, &mut tm).is_null() {
+            return Err(io::Error::other("local time unavailable"));
+        }
+        tm
+    };
+    // out-of-range values become 0 or 255, which `encode_clock` refuses
+    let year = u16::try_from(tm.tm_year + 1900).unwrap_or(0);
+    let rest = [tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec];
+    Ok((year, rest.map(|v| u8::try_from(v).unwrap_or(u8::MAX))))
+}
+
+/// `05 layer`: the active key layer, 0 (UI layer 1) or 4 (UI layer 2).
+pub fn encode_layer(profile: u8) -> Option<Report> {
+    (profile == 0 || profile == 4).then(|| packet(op::SET_PROFILE, &[profile]))
+}
+
+/// The light-sleep controls: (id, label, index into `State::sleep`, allowed minutes), the
+/// vendor app's 1..=60 min.
+const SLEEP: [(&str, &str, usize, (u16, u16)); 2] = [
+    ("sleep_bt", "Light sleep (Bluetooth)", 0, (1, 60)),
+    ("sleep_rf", "Light sleep (2.4 GHz)", 1, (1, 60)),
+];
+/// Deep sleep (`State::sleep` 2 and 3): shown, never changed. The vendor app hides them on
+/// magnetic boards and no changed value was tried live; a sleep write re-sends them as read.
+const DEEP_SLEEP: [(&str, &str, usize); 2] = [
+    ("deep_bt", "Deep sleep (Bluetooth)", 2),
+    ("deep_rf", "Deep sleep (2.4 GHz)", 3),
+];
 
 /// `1D preset 00 00`: 0 comfort, 1 sensitive, 2 gaming, 3 custom; keyboardDisable and
 /// gamepadEnable always off.
@@ -363,9 +435,10 @@ pub const KEYS: &[KeyCap] = &[
 // ---- Driver ----------------------------------------------------------------------------
 
 use crate::model::{
-    Action, Control, Device, DeviceKind, Key, Kind, Macro, MacroSize, Rgb, Step, StepKind, Value,
+    Action, Control, Device, DeviceKind, Key, Kind, Macro, MacroSize, Rgb, Scene, ScenePlan, Step,
+    StepKind, Value,
 };
-use crate::transport::hidraw::{self, Hidraw, HidrawNode};
+use crate::transport::hidraw::{self, Hidraw};
 use std::io;
 use std::time::{Duration, Instant};
 
@@ -392,8 +465,9 @@ const READS: &[u8] = &[
 ];
 /// Writes this driver may send: lighting (read back by 0x87), options (0x86), single keymap
 /// slots of the two user layers (0x13) and the Fn layer (0x15, both read back by 0x89/0x90),
-/// macros (0x16, read back by 0x8B), and the Hall key record and preset (0x9D; values
-/// write-only).
+/// macros (0x16, read back by 0x8B), the Hall key record and preset (0x9D; values
+/// write-only), the active key layer (0x05, read back by 0x85), debounce (0x11, by 0x91) and
+/// the sleep times (0x12, by 0x92).
 /// `payload_ok` refuses the dangerous variants of each.
 const WRITES: &[u8] = &[
     op::SET_LEDPARAM,
@@ -403,6 +477,10 @@ const WRITES: &[u8] = &[
     op::SET_MACRO,
     op::SET_HALL_KEY,
     op::SET_HALL_PRESET,
+    op::SET_PROFILE,
+    op::SET_DEBOUNCE,
+    op::SET_SLEEP,
+    op::SET_CLOCK,
 ];
 /// Multi-page uploads, sent only through `Link::write_pages` (per-key picture, flash).
 const UPLOADS: &[u8] = &[op::SET_USERPIC];
@@ -472,6 +550,7 @@ pub trait Clock {
     fn sleep(&mut self, d: Duration);
 }
 
+#[derive(Clone, Copy)]
 pub struct SystemClock(Instant);
 
 impl Clock for SystemClock {
@@ -608,9 +687,25 @@ fn payload_ok(r: &Report) -> bool {
         op::SET_LEDPARAM => r[1] <= 31,
         op::SET_KBOPTION => r[2] & OPT_KEYBOARD_LOCK == 0,
         // keyboardDisable and gamepadEnable may stop typing
-        op::SET_HALL_PRESET => r[1] <= 3 && r[2] == 0 && r[3] == 0,
-        // a bottom dead zone of 0 may read every key as bottomed out
-        op::SET_HALL_KEY => r[25] != 0,
+        op::SET_HALL_PRESET => r[1] <= 3 && r[2..7] == [0; 5],
+        // one key's normal record on layer 0 (layer 4 waits for a live check; byte 5 = 0, never
+        // apply-to-all), mode bit 7 only, travel and RT in the vendor ranges, a dead zone of 1..
+        // (0 may read every key as bottomed out), nothing in the DKS bytes (11..16) or the
+        // gamepad pairs (17..25)
+        op::SET_HALL_KEY => {
+            r[1..3] == [0, 1]
+                && r[3] & 0x7F == 0
+                && r[4] <= 39
+                && r[5] == 0
+                && KEYS.iter().any(|k| k.led_index == r[6])
+                && r[8] <= 39
+                && (2..=25).contains(&r[9])
+                && (2..=25).contains(&r[10])
+                && r[11..16] == [0; 5]
+                && r[17..25] == [0; 8]
+                && (1..=39).contains(&r[25])
+                && r[26..].iter().all(|b| *b == 0)
+        }
         // shortcut: Esc and Fn keep their actions until the remap editor (#58) has a recovery
         // path; losing Fn loses the Fn layer
         // only the user layers (0 and 4); 1..3 and 5..7 hold DKS, mod-tap and toggle bindings
@@ -634,6 +729,33 @@ fn payload_ok(r: &Report) -> bool {
                 && r[2] != 90
                 && r[2] != 91
                 && knob_ok(r)
+        }
+        // the two user layers only
+        op::SET_PROFILE => (r[1] == 0 || r[1] == 4) && r[2..7] == [0; 5],
+        op::SET_CLOCK => {
+            let year = u16::from_be_bytes([r[8], r[9]]);
+            r[1..7] == [0; 6]
+                && (2000..=2099).contains(&year)
+                && (1..=12).contains(&r[10])
+                && (1..=31).contains(&r[11])
+                && r[12] < 24
+                && r[13] < 60
+                && r[14] < 60
+                && r[15..].iter().all(|b| *b == 0)
+        }
+        op::SET_DEBOUNCE => r[1] == 0 && (1..=10).contains(&r[2]) && r[3..7] == [0; 4],
+        // four u16 LE seconds at 8..16, each 0 (never, re-sent as the board holds it) or
+        // 1..=60 min;
+        // all zero would turn every sleep off and is never sent
+        op::SET_SLEEP => {
+            let secs: Vec<u16> = r[8..16]
+                .chunks(2)
+                .map(|b| u16::from_le_bytes([b[0], b[1]]))
+                .collect();
+            r[1..7] == [0; 6]
+                && secs.iter().all(|s| *s == 0 || (60..=3600).contains(s))
+                && secs.iter().any(|s| *s != 0)
+                && r[16..].iter().all(|b| *b == 0)
         }
         // macro pages: slot 0..49, page 0..4 (256 bytes), 56 bytes each, last-page flag 0/1
         op::SET_MACRO => {
@@ -715,8 +837,7 @@ pub fn read_state<T: Transport, C: Clock>(link: &mut Link<T, C>) -> io::Result<S
     let led = decode_ledparam(&get(link, op::GET_LEDPARAM)?).expect("echo checked");
     let o = get(link, op::GET_KBOPTION)?;
     let debounce = get(link, op::GET_DEBOUNCE)?[2];
-    let s = get(link, op::GET_SLEEP)?;
-    let sleep = [0, 1, 2, 3].map(|i| u16::from_le_bytes([s[1 + 2 * i], s[2 + 2 * i]]));
+    let sleep = decode_sleep(&get(link, op::GET_SLEEP)?);
     let auto_os = get(link, op::GET_AUTO_OS)?[1] == 1;
     let hall_preset = get(link, op::GET_HALL_PRESET)?[1];
     let report_rate = get(link, op::GET_REPORT_RATE)?[2];
@@ -748,11 +869,11 @@ fn colour_index(led: &LedParam) -> Option<usize> {
     }
 }
 
-/// Speed shown 0 (slow) ..= 3 (fast) for wire 4 ..= 1 (the vendor app writes wire = 4 − speed).
-/// shortcut: wire 0 and 5 show as unknown and are never sent until a read-back settles the
-/// range; the board's own value still passes through unchanged.
+/// Speed shown 0 (slow) ..= 4 (fast) for wire 4 ..= 0, the range the vendor app writes
+/// (wire = 4 − speed). Wire 5, another firmware family's scale, shows as unknown; the control
+/// never sends it, and the board's own value passes through other changes.
 fn speed_from_wire(wire: u8) -> f32 {
-    if (1..=4).contains(&wire) {
+    if wire <= 4 {
         f32::from(4 - wire)
     } else {
         f32::NAN
@@ -767,6 +888,8 @@ pub fn direction_options(mode: u8) -> &'static [&'static str] {
         11 => &["Outwards", "Inwards"],
         12 => &["Right", "Left"],
         15 => &["Anticlockwise", "Clockwise"],
+        // the per-key picture effect: its option picks stored picture 1, 2 or 3
+        13 => &["Picture 1", "Picture 2", "Picture 3"],
         _ => &[],
     }
 }
@@ -805,14 +928,6 @@ fn choice(options: impl IntoIterator<Item = impl Into<String>>, index: Option<us
     }
 }
 
-fn duration(s: u16) -> String {
-    match s {
-        0 => "Never".into(),
-        s if s % 60 == 0 => format!("{} min", s / 60),
-        s => format!("{} min {} s", s / 60, s % 60),
-    }
-}
-
 /// What the host keeps for state the board can't report back.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Host {
@@ -829,6 +944,8 @@ pub struct Host {
     pub modes: Vec<Option<LedParam>>,
     /// Which stored picture `picture` belongs to (picture mode's flags high nibble).
     pub picture_number: Option<u8>,
+    /// Whether key layers 1 and 2 hold the same keymap (`None` until both are loaded).
+    pub layers_same: Option<bool>,
 }
 
 impl Default for Host {
@@ -840,6 +957,7 @@ impl Default for Host {
             hall: vec![None; 128],
             modes: vec![None; 32],
             picture_number: None,
+            layers_same: None,
         }
     }
 }
@@ -873,6 +991,25 @@ fn per_key_value(
 /// while the keyboard is on another layer.
 pub fn controls_for(revision: &str, state: &State, host: &Host) -> Vec<Control> {
     let mut controls = all_controls(revision, state, host);
+    if state.hall_preset != CUSTOM_PRESET {
+        // a per-key write switches the whole board to Custom, whose other keys are unknown
+        for c in controls
+            .iter_mut()
+            .filter(|c| HALL_PER_KEY.contains(&c.id.as_str()))
+        {
+            c.enabled = false;
+        }
+    }
+    // always present, so the row keeps its controls (and open popups) across preset changes
+    if let Some(at) = controls.iter().position(|c| c.id == "hall_preset") {
+        let text = if state.hall_preset == CUSTOM_PRESET {
+            "Known once set here (write-only)"
+        } else {
+            "Apply in the Custom preset only"
+        };
+        let note = Control::new("hall_note", "Per-key values", Kind::Readout(text.into()));
+        controls.insert(at + 1, note.group("Switches"));
+    }
     if state.profile != 0 {
         for c in controls
             .iter_mut()
@@ -888,7 +1025,7 @@ fn all_controls(revision: &str, state: &State, host: &Host) -> Vec<Control> {
     let led = &state.led;
     let effect = EFFECTS.iter().position(|(n, _)| *n == led.mode);
     let flags = state.options[0];
-    let [ls_bt, ls_rf, ds_bt, ds_rf] = state.sleep.map(duration);
+
     let preset = (state.hall_preset <= 3).then_some(usize::from(state.hall_preset));
     let rate = match state.report_rate {
         1 => "1000 Hz".into(),
@@ -899,8 +1036,9 @@ fn all_controls(revision: &str, state: &State, host: &Host) -> Vec<Control> {
     };
     let readout =
         |id, label, text: String, group| Control::new(id, label, Kind::Readout(text)).group(group);
-    vec![
+    let mut controls = vec![
         readout("firmware", "Firmware", revision.into(), "Device"),
+        Control::new("screen_clock", "Sync screen clock", Kind::Action).group("Screen"),
         Control::new(
             "backlight",
             "Backlight on",
@@ -921,7 +1059,7 @@ fn all_controls(revision: &str, state: &State, host: &Host) -> Vec<Control> {
         .group("Lighting"),
         Control {
             enabled: !NO_SPEED.contains(&led.mode),
-            ..Control::new("speed", "Speed", slider(speed_from_wire(led.speed), 3.0))
+            ..Control::new("speed", "Speed", slider(speed_from_wire(led.speed), 4.0))
         }
         .group("Lighting"),
         Control {
@@ -942,10 +1080,15 @@ fn all_controls(revision: &str, state: &State, host: &Host) -> Vec<Control> {
             let options = direction_options(led.mode);
             let index = usize::from(led.flags >> 4);
             Control {
-                enabled: !options.is_empty(),
+                // another picture would drop unsaved per-key colour edits
+                enabled: !options.is_empty() && !(led.mode == 13 && host.unsaved),
                 ..Control::new(
                     "direction",
-                    "Direction",
+                    if led.mode == 13 {
+                        "Picture"
+                    } else {
+                        "Direction"
+                    },
                     if options.is_empty() {
                         choice(["—"], None)
                     } else {
@@ -990,6 +1133,36 @@ fn all_controls(revision: &str, state: &State, host: &Host) -> Vec<Control> {
         )
         .group("Keys"),
         Control::new(
+            "layer",
+            "Active key layer",
+            choice(
+                ["Layer 1", "Layer 2"],
+                match state.profile {
+                    0 => Some(0),
+                    4 => Some(1),
+                    _ => None,
+                },
+            ),
+        )
+        .group("Keys"),
+        readout(
+            "layer_keymap",
+            "Layer 2 keymap",
+            match host.layers_same {
+                Some(true) => "Same as Layer 1",
+                Some(false) => "Different from Layer 1",
+                None => "Not loaded yet",
+            }
+            .into(),
+            "Keys",
+        ),
+        readout(
+            "layer_settings",
+            "Layer 2 settings",
+            "Switches: set on Layer 1".into(),
+            "Keys",
+        ),
+        Control::new(
             "hall_preset",
             "Switch preset",
             choice(["Comfort", "Sensitive", "Gaming", "Custom"], preset),
@@ -1030,32 +1203,66 @@ fn all_controls(revision: &str, state: &State, host: &Host) -> Vec<Control> {
             per_key_value(host, |k| f32::from(k.rt_release) / 10.0, RT_STEP, &[]),
         )
         .group("Switches"),
-        readout("debounce", "Debounce", state.debounce.to_string(), "System"),
-        readout("sleep_bt", "Light sleep (Bluetooth)", ls_bt, "System"),
-        readout("sleep_rf", "Light sleep (2.4 GHz)", ls_rf, "System"),
-        readout("deep_bt", "Deep sleep (Bluetooth)", ds_bt, "System"),
-        readout("deep_rf", "Deep sleep (2.4 GHz)", ds_rf, "System"),
-        readout("report_rate", "Report rate", rate, "System"),
-        readout(
-            "layer",
-            "Active key layer",
-            match state.profile {
-                0 => "Layer 1".into(),
-                4 => "Layer 2: backlight, Win lock and switch settings are written on Layer 1 only"
-                    .into(),
-                n => format!(
-                    "unknown ({n}): backlight, Win lock and switch settings are written on Layer 1 only"
-                ),
+        Control::new(
+            "debounce",
+            "Debounce (1 fast, 10 slow)",
+            Kind::Slider {
+                value: if (1..=10).contains(&state.debounce) {
+                    f32::from(state.debounce)
+                } else {
+                    f32::NAN
+                },
+                min: 1.0,
+                max: 10.0,
+                step: 1.0,
+                unit: String::new(),
             },
-            "Keys",
-        ),
+        )
+        .group("System"),
+        readout("report_rate", "Report rate", rate, "System"),
         readout(
             "auto_os",
             "Automatic OS detection",
             if state.auto_os { "On" } else { "Off" }.into(),
             "System",
         ),
-    ]
+    ];
+    for (id, label, i, (lo, hi)) in SLEEP {
+        let secs = state.sleep[i];
+        let min = secs / 60;
+        let known = secs.is_multiple_of(60) && (lo..=hi).contains(&min);
+        controls.push(
+            Control::new(
+                id,
+                label,
+                Kind::Slider {
+                    value: if known { f32::from(min) } else { f32::NAN },
+                    min: f32::from(lo),
+                    max: f32::from(hi),
+                    step: 1.0,
+                    unit: "min".into(),
+                },
+            )
+            .group("System"),
+        );
+    }
+    for (id, label, i) in DEEP_SLEEP {
+        let secs = state.sleep[i];
+        let text = match secs {
+            0 => "Never".into(),
+            s if s.is_multiple_of(60) => format!("{} min", s / 60),
+            s => format!("{s} s"),
+        };
+        controls.push(readout(id, label, text, "System"));
+    }
+    controls
+}
+
+/// Whether key layers 1 and 2 hold the same keymap, once both are loaded.
+fn layers_same(stored: &Stored) -> Option<bool> {
+    stored.layers[Layer::Base1.index()]
+        .zip(stored.layers[Layer::Base2.index()])
+        .map(|(a, b)| a == b)
 }
 
 /// One SET for a control change, from the last state read. `modes` holds the last state read
@@ -1074,6 +1281,24 @@ pub fn encode_change(
     };
     let mut led = state.led;
     let mut options = state.options;
+    match (control, value) {
+        ("debounce", Value::Number(v)) if v.fract() == 0.0 && *v >= 0.0 => {
+            return encode_debounce(*v as u8).ok_or_else(bad);
+        }
+        ("layer", Value::Index(i)) if *i < 2 => {
+            return encode_layer(if *i == 0 { 0 } else { 4 }).ok_or_else(bad);
+        }
+        (id, Value::Number(min)) if SLEEP.iter().any(|(s, ..)| *s == id) => {
+            let (_, _, i, (lo, hi)) = *SLEEP.iter().find(|(s, ..)| *s == id).expect("matched");
+            if min.fract() != 0.0 || *min < f32::from(lo) || *min > f32::from(hi) {
+                return Err(bad());
+            }
+            let mut secs = state.sleep;
+            secs[i] = *min as u16 * 60;
+            return encode_sleep(secs).ok_or_else(bad);
+        }
+        _ => {}
+    }
     if let ("hall_preset", Value::Index(i)) = (control, value) {
         // 0x1D has no layer byte, but the switch settings live per layer (#65)
         layer_guard(state, "switch settings")?;
@@ -1093,11 +1318,7 @@ pub fn encode_change(
                 // that has one, and start with no direction option
                 None => LedParam {
                     mode,
-                    speed: if (1..=4).contains(&led.speed) {
-                        led.speed
-                    } else {
-                        2
-                    },
+                    speed: if led.speed <= 4 { led.speed } else { 2 },
                     brightness: led.brightness,
                     flags: colour_index(&led).unwrap_or(RAINBOW) as u8,
                     rgb: if led.mode == 13 {
@@ -1133,10 +1354,13 @@ pub fn encode_change(
             ));
         }
         ("brightness", Value::Number(v)) if (0.0..=4.0).contains(v) => led.brightness = *v as u8,
-        // shortcut: wire 0 (speed 4) stays unsent until the speed range is settled on this board
-        ("speed", Value::Number(v)) if (0.0..=3.0).contains(v) => led.speed = 4 - *v as u8,
+        ("speed", Value::Number(v)) if (0.0..=4.0).contains(v) && v.fract() == 0.0 => {
+            led.speed = 4 - *v as u8
+        }
         ("direction", Value::Index(i)) if *i < direction_options(led.mode).len() => {
-            led.flags = ((*i as u8) << 4) | (led.flags & 0x0F)
+            // picture mode: the option nibble as the vendor sends it, with a zero low nibble
+            let low = if led.mode == 13 { 0 } else { led.flags & 0x0F };
+            led.flags = ((*i as u8) << 4) | low
         }
         ("colour_mode", Value::Index(i)) if *i < COLOUR_MODES.len() => {
             led.flags = (led.flags & 0xF0) | *i as u8
@@ -1154,9 +1378,8 @@ pub fn encode_change(
         _ => return Err(bad()),
     }
     if options != state.options {
-        // shortcut: options and Hall records are written for layer 0; the vendor addresses them
-        // by the active layer, so refuse on layer 4 until a layer control exists
-        layer_guard(state, "options")?;
+        // the options (0x06/0x86) are one set for both key layers, so they work on either
+        // (verified live 2026-12-22, ak820_live_layer2_options)
         if options[0] & OPT_KEYBOARD_LOCK != 0 {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -1172,10 +1395,20 @@ pub fn encode_change(
     encode_ledparam(&led).ok_or_else(bad)
 }
 
-/// Controls written for key layer 0 only: options and the switch settings.
+/// The preset whose per-key values the per-key controls write (0x9D 3).
+const CUSTOM_PRESET: u8 = 3;
+/// Per-key switch controls: enabled in the Custom preset only, as in the vendor app.
+const HALL_PER_KEY: &[&str] = &[
+    "hall_mode",
+    "hall_actuation",
+    "hall_release",
+    "hall_rt_press",
+    "hall_rt_release",
+];
+
+/// Controls written for key layer 0 only: the switch settings (0x1A carries a layer byte and
+/// is write-only, so layer 4 stays unverified). The options are global and work on either layer.
 const LAYER0_CONTROLS: &[&str] = &[
-    "backlight",
-    "win_lock",
     "hall_preset",
     "hall_mode",
     "hall_actuation",
@@ -1185,7 +1418,8 @@ const LAYER0_CONTROLS: &[&str] = &[
 ];
 
 /// Refuses a layer-0 write while the keyboard is on another layer.
-/// shortcut: until a layer control exists (#45), these writes only target layer 0.
+/// shortcut: these writes target layer 0 only; on layer 4 they're unverified on the board:
+/// verify live, then pass state.profile (#45).
 pub fn layer_guard(state: &State, what: &str) -> io::Result<()> {
     if state.profile == 0 {
         return Ok(());
@@ -1197,6 +1431,19 @@ pub fn layer_guard(state: &State, what: &str) -> io::Result<()> {
             state.profile
         ),
     ))
+}
+
+/// True for a debounce, sleep or layer value the board already has: nothing to send.
+pub fn unchanged_setting(state: &State, control: &str, value: &Value) -> bool {
+    match (control, value) {
+        ("debounce", Value::Number(v)) => f32::from(state.debounce) == *v,
+        ("layer", Value::Index(i)) => state.profile == if *i == 0 { 0 } else { 4 },
+        (id, Value::Number(min)) => SLEEP
+            .iter()
+            .find(|(s, ..)| *s == id)
+            .is_some_and(|(_, _, i, _)| f32::from(state.sleep[*i]) == min * 60.0),
+        _ => false,
+    }
 }
 
 /// True for a toggle set to the value it already has: nothing to send.
@@ -1258,6 +1505,12 @@ pub fn encode_hall_change(
         )
     };
     layer_guard(state, "switch settings")?;
+    if state.hall_preset != CUSTOM_PRESET {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "per-key switch values apply in the Custom preset only: choose Custom first",
+        ));
+    }
     let slot = KEYS
         .iter()
         .find(|k| usize::from(k.led_index) == slot)
@@ -1269,7 +1522,7 @@ pub fn encode_hall_change(
         .flatten()
         .unwrap_or(HALL_DEFAULT);
     let key = hall_change(key, control, v).ok_or_else(bad)?;
-    // shortcut: writes layer 0 (UI layer 1); layer 4 needs a layer control (#45)
+    // shortcut: writes layer 0 (UI layer 1) only; layer 4 is unverified on the board (#45)
     let report = encode_hall_key(0, slot, &key).ok_or_else(bad)?;
     Ok((slot, key, report))
 }
@@ -2017,33 +2270,34 @@ pub fn probe() -> io::Result<Vec<Box<dyn Device>>> {
                 .is_ok_and(|d| is_vendor_node(n.interface, &d))
         })
         .map(|node| {
-            Box::new(Ak820Max {
-                name: "ROYUAN keyboard".into(),
-                node,
-                link: None,
-                state: None,
-                host: Host::default(),
-                epoch: Instant::now(),
-                pacing: Pacing::default(),
-                picture_read: false,
-                stored: Stored::new(),
-                actions: Actions::default(),
-                backup_dir: None,
-                backed_up: Vec::new(),
-            }) as Box<dyn Device>
+            let id = format!("ajazz_ak820_max:{VID:04x}:{PID:04x}:{}", node.phys);
+            let open = Box::new(move || Hidraw::open(&node));
+            Box::new(Ak820Max::new(id, open, SystemClock(Instant::now()))) as Box<dyn Device>
         })
         .collect())
 }
 
-struct Ak820Max {
+/// Another picture would drop the unsaved per-key colour edits.
+fn picture_waits() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::WouldBlock,
+        "apply the key colours before choosing another picture",
+    )
+}
+
+/// One AK820 MAX. Generic over the transport and the clock, so tests drive `set()` and
+/// `controls()` against a simulated keyboard (the G733 driver does the same).
+struct Ak820Max<T: Transport, C: Clock> {
+    id: String,
     name: String,
-    node: HidrawNode,
+    /// Opens the vendor interface; called again after a link drops.
+    open: Box<dyn FnMut() -> io::Result<T> + Send>,
+    /// The clock every link of this device shares, so `pacing` stays comparable.
+    clock: C,
     /// The open link and the firmware revision it identified.
-    link: Option<(Link<Hidraw, SystemClock>, String)>,
+    link: Option<(Link<T, C>, String)>,
     state: Option<State>,
     host: Host,
-    /// The clock epoch every link of this device shares, so `pacing` stays comparable.
-    epoch: Instant,
     /// Pacing kept across links (see `Pacing`).
     pacing: Pacing,
     /// The picture was read back (or tried) on this link.
@@ -2058,14 +2312,28 @@ struct Ak820Max {
     backed_up: Vec<String>,
 }
 
-impl Ak820Max {
-    fn link(&mut self) -> io::Result<&mut (Link<Hidraw, SystemClock>, String)> {
+impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
+    fn new(id: String, open: Box<dyn FnMut() -> io::Result<T> + Send>, clock: C) -> Self {
+        Self {
+            id,
+            name: "ROYUAN keyboard".into(),
+            open,
+            clock,
+            link: None,
+            state: None,
+            host: Host::default(),
+            pacing: Pacing::default(),
+            picture_read: false,
+            stored: Stored::new(),
+            actions: Actions::default(),
+            backup_dir: None,
+            backed_up: Vec::new(),
+        }
+    }
+
+    fn link(&mut self) -> io::Result<&mut (Link<T, C>, String)> {
         if self.link.is_none() {
-            let mut link = Link::resume(
-                Hidraw::open(&self.node)?,
-                SystemClock(self.epoch),
-                self.pacing,
-            );
+            let mut link = Link::resume((self.open)()?, self.clock.clone(), self.pacing);
             let revision = identify(&mut link)?;
             self.name = "AJAZZ AK820 MAX".into();
             self.link = Some((link, revision));
@@ -2089,6 +2357,44 @@ impl Ak820Max {
             .as_mut()
             .ok_or_else(|| io::Error::other("state not read yet"))?;
         state.profile = profile;
+        Ok(state.clone())
+    }
+
+    /// The last state read, with the register a setting write depends on read fresh and kept:
+    /// 0x85 for the layer, 0x91 for debounce, 0x92 for the sleep times.
+    fn fresh_setting(&mut self, control: &str) -> io::Result<State> {
+        if control == "layer" {
+            return self.fresh_layer();
+        }
+        let opcode = if control == "debounce" {
+            op::GET_DEBOUNCE
+        } else {
+            op::GET_SLEEP
+        };
+        let (link, _) = self.link()?;
+        let reply = get(link, opcode).inspect_err(|_| self.drop_link())?;
+        let state = self
+            .state
+            .as_mut()
+            .ok_or_else(|| io::Error::other("state not read yet"))?;
+        if opcode == op::GET_DEBOUNCE {
+            state.debounce = reply[2];
+        } else {
+            state.sleep = decode_sleep(&reply);
+        }
+        Ok(state.clone())
+    }
+
+    /// The last state read, with the layer (0x85) and switch preset (0x9D) read fresh and kept.
+    fn fresh_switches(&mut self) -> io::Result<State> {
+        self.fresh_layer()?;
+        let (link, _) = self.link()?;
+        let preset = get(link, op::GET_HALL_PRESET).inspect_err(|_| self.drop_link())?[1];
+        let state = self
+            .state
+            .as_mut()
+            .ok_or_else(|| io::Error::other("state not read yet"))?;
+        state.hall_preset = preset;
         Ok(state.clone())
     }
 
@@ -2138,16 +2444,64 @@ impl Ak820Max {
 
     fn upload_ready(&self) -> bool {
         let pacing = self.link.as_ref().map_or(self.pacing, |(l, _)| l.pacing());
-        let now = self.epoch.elapsed();
+        let now = self.clock.now();
         pacing
             .last_upload
             .is_none_or(|t| now >= t + UPLOAD_INTERVAL)
     }
 }
 
-impl Device for Ak820Max {
+/// The Effect choice's index of the effect named `name`.
+fn effect_index(name: &str) -> usize {
+    EFFECTS
+        .iter()
+        .position(|e| e.1 == name)
+        .expect("a known effect name")
+}
+
+/// A scene in at most three SETs, each paced 2 s apart, so the plan is marked slow: the
+/// backlight if it must change, then the effect, then its colour. Only the writes the lighting
+/// controls use (LEDPARAM 0x07, the backlight option), never the per-key picture upload; the
+/// board may keep LEDPARAM across a power-off (unverified). `state` is the last read, if any.
+/// The backlight option is global, so the plan is the same on either key layer.
+fn scene_plan(scene: &Scene, state: Option<&State>) -> ScenePlan {
+    let set = |id: &str, v: Value| (id.to_string(), v);
+    let light = |on: bool| set("backlight", Value::Bool(on));
+    let backlight = match state {
+        Some(st) if unchanged_toggle(st, "backlight", &light(!matches!(scene, Scene::Off)).1) => {
+            None
+        }
+
+        _ => Some(light(!matches!(scene, Scene::Off))),
+    };
+    let effect = |name| set("effect", Value::Index(effect_index(name)));
+    let (rest, fit): (Vec<(String, Value)>, Option<&str>) = match *scene {
+        Scene::Off => (vec![], None),
+        Scene::Static(c) => (vec![effect("Static"), set("colour", Value::Color(c))], None),
+        Scene::Rainbow => (
+            vec![effect("Wave"), set("colour_mode", Value::Index(RAINBOW))],
+            None,
+        ),
+        Scene::TwoColour(a, _) => (
+            vec![effect("Breathing"), set("colour", Value::Color(a))],
+            Some("breathes in the first colour; the keyboard has no two-colour effect"),
+        ),
+    };
+    let changes: Vec<_> = backlight.into_iter().chain(rest).collect();
+    let mut plan = match fit {
+        None => ScenePlan::exact(changes),
+        Some(why) => ScenePlan::close(changes, why),
+    };
+    plan.slow = true;
+    plan
+}
+
+impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
+    fn scene(&self, scene: &Scene) -> ScenePlan {
+        scene_plan(scene, self.state.as_ref())
+    }
     fn id(&self) -> String {
-        format!("ajazz_ak820_max:{VID:04x}:{PID:04x}:{}", self.node.phys)
+        self.id.clone()
     }
     fn name(&self) -> String {
         self.name.clone()
@@ -2183,11 +2537,12 @@ impl Device for Ak820Max {
             }
         }
         self.host.upload_ready = self.upload_ready();
-        let epoch = self.epoch;
+        let clock = self.clock.clone();
         self.link()?;
         let (link, _) = self.link.as_mut().expect("opened above");
-        let loaded = load_some(link, &mut self.stored, LOAD_BUDGET, || epoch.elapsed());
+        let loaded = load_some(link, &mut self.stored, LOAD_BUDGET, || clock.now());
         loaded.inspect_err(|_| self.drop_link())?;
+        self.host.layers_same = layers_same(&self.stored);
         let mut controls = controls_for(&revision, &state, &self.host);
         controls.extend(keymap_controls(&self.stored, &mut self.actions));
         self.state = Some(state);
@@ -2239,6 +2594,13 @@ impl Device for Ak820Max {
                 self.host.unsaved = false;
                 Ok(())
             }
+            ("direction", _) if state.led.mode == 13 && self.host.unsaved => Err(picture_waits()),
+            ("screen_clock", Value::Trigger) => {
+                let (year, rest) = local_time()?;
+                let report = encode_clock(year, rest).ok_or_else(invalid)?;
+                let (link, _) = self.link()?;
+                link.write(&report).inspect_err(|_| self.drop_link())
+            }
             ("hall_preset", Value::Index(_)) => {
                 let state = self.fresh_layer()?;
                 let report = encode_change(&state, &self.host.modes, control, value)?;
@@ -2246,7 +2608,7 @@ impl Device for Ak820Max {
                 link.write(&report).inspect_err(|_| self.drop_link())
             }
             (c, Value::KeyValue(slot, v)) if c.starts_with("hall_") => {
-                let state = self.fresh_layer()?;
+                let state = self.fresh_switches()?;
                 let (slot, key, report) =
                     encode_hall_change(&state, &self.host.hall, c, *slot, *v)?;
                 // unknown until the write is known to have landed; a failed write may have
@@ -2316,19 +2678,28 @@ impl Device for Ak820Max {
                     }
                 })
             }
-            _ if unchanged_toggle(&state, control, value) => Ok(()),
-            ("backlight" | "win_lock", _) => {
-                let state = self.fresh_layer()?;
+            ("debounce" | "layer", _) | ("sleep_bt" | "sleep_rf", _) => {
+                // the cache may be stale (a failed refresh, a change on the board), and a
+                // sleep write re-sends the other three timers
+                let state = self.fresh_setting(control)?;
+                if unchanged_setting(&state, control, value) {
+                    return Ok(());
+                }
                 let report = encode_change(&state, &self.host.modes, control, value)?;
                 let (link, _) = self.link()?;
                 link.write(&report).inspect_err(|_| self.drop_link())
             }
+            _ if unchanged_toggle(&state, control, value) => Ok(()),
+
             _ => {
                 let mut report = encode_change(&state, &self.host.modes, control, value)?;
                 if unchanged_ledparam(&state, &report) {
                     // the cached state may be stale (an Fn shortcut since the last refresh):
                     // a read costs far less than a SET, its 2 s silence and a likely flash commit
                     let state = self.fresh_led()?;
+                    if control == "direction" && state.led.mode == 13 && self.host.unsaved {
+                        return Err(picture_waits()); // the cache was stale: it is picture mode
+                    }
                     if unchanged_ledparam(&state, &report) {
                         return Ok(());
                     }
@@ -2478,21 +2849,43 @@ mod tests {
     struct Fake {
         replies: Vec<Report>,
         log: Vec<(Duration, char, u8)>,
-        now: std::rc::Rc<std::cell::Cell<Duration>>,
+        /// Every SET, whole.
+        frames: Vec<Report>,
+        now: Now,
     }
 
     impl Transport for Fake {
         fn set(&mut self, report: &Report) -> io::Result<()> {
             self.log.push((self.now.get(), 'S', report[0]));
+            self.frames.push(*report);
             Ok(())
         }
         fn get(&mut self) -> io::Result<Report> {
             self.log.push((self.now.get(), 'G', 0));
+            if self.replies.is_empty() {
+                return Err(io::Error::other(
+                    "the simulated keyboard has no more replies",
+                ));
+            }
             Ok(self.replies.remove(0))
         }
     }
 
-    struct FakeClock(std::rc::Rc<std::cell::Cell<Duration>>);
+    #[derive(Clone)]
+    struct FakeClock(Now);
+
+    /// A shared fake time, `Send` so a simulated device can be a `Device`.
+    #[derive(Clone, Default)]
+    struct Now(std::sync::Arc<std::sync::Mutex<Duration>>);
+
+    impl Now {
+        fn get(&self) -> Duration {
+            *self.0.lock().unwrap()
+        }
+        fn set(&self, d: Duration) {
+            *self.0.lock().unwrap() = d
+        }
+    }
 
     impl Clock for FakeClock {
         fn now(&self) -> Duration {
@@ -2504,10 +2897,11 @@ mod tests {
     }
 
     fn link(replies: &[&str]) -> Link<Fake, FakeClock> {
-        let now = std::rc::Rc::new(std::cell::Cell::new(Duration::ZERO));
+        let now = Now::default();
         let fake = Fake {
             replies: replies.iter().map(|r| hex(r)).collect(),
             log: vec![],
+            frames: vec![],
             now: now.clone(),
         };
         Link::new(fake, FakeClock(now))
@@ -2537,6 +2931,65 @@ mod tests {
 
     fn captured_state() -> State {
         read_state(&mut link(&PASS)).unwrap()
+    }
+
+    #[test]
+    fn scene_plans_encode_step_by_step() {
+        let scenes = [
+            Scene::Off,
+            Scene::Static([1, 2, 3]),
+            Scene::Rainbow,
+            Scene::TwoColour([255, 0, 0], [0, 0, 255]),
+        ];
+        for sc in &scenes {
+            let plan = scene_plan(sc, None);
+            assert!(plan.slow && plan.changes.len() <= 3, "{sc:?}");
+            let mut state = captured_state();
+            let modes = vec![None; usize::from(MAX_MODE) + 1];
+            for (id, v) in &plan.changes {
+                assert!(!id.starts_with("keys"), "{sc:?}: {id}");
+                let r = encode_change(&state, &modes, id, v)
+                    .unwrap_or_else(|e| panic!("{sc:?} {id}: {e}"));
+                assert_ne!(r[0], op::SET_USERPIC, "{sc:?}: no picture upload");
+                // track what the next change depends on: the effect, and the backlight bit
+                match (id.as_str(), v) {
+                    ("effect", Value::Index(i)) => state.led.mode = EFFECTS[*i].0,
+                    ("backlight", Value::Bool(on)) => {
+                        set_bit(&mut state.options[0], OPT_BACKLIGHT_OFF, !on)
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let rainbow = scene_plan(&Scene::Rainbow, None).changes;
+        assert_eq!(rainbow[1], ("effect".into(), Value::Index(3)));
+        assert_eq!(EFFECTS[3].1, "Wave");
+        assert_eq!(rainbow[2], ("colour_mode".into(), Value::Index(RAINBOW)));
+    }
+
+    #[test]
+    fn scene_backlight_follows_the_last_state_on_either_key_layer() {
+        let mut st = captured_state(); // backlight on, layer 0
+        let ids = |p: ScenePlan| p.changes.into_iter().map(|c| c.0).collect::<Vec<_>>();
+        // already on: no backlight write
+        assert_eq!(
+            ids(scene_plan(&Scene::Static([1, 1, 1]), Some(&st))),
+            ["effect", "colour"]
+        );
+        assert_eq!(ids(scene_plan(&Scene::Off, Some(&st))), ["backlight"]);
+        // on key layer 2 with the backlight on, a lit scene needs no option write and works
+        st.profile = 4;
+        assert_eq!(
+            ids(scene_plan(&Scene::Rainbow, Some(&st))),
+            ["effect", "colour_mode"]
+        );
+        // and switching the backlight there works too: the option is global
+        assert_eq!(ids(scene_plan(&Scene::Off, Some(&st))), ["backlight"]);
+        set_bit(&mut st.options[0], OPT_BACKLIGHT_OFF, true);
+        assert_eq!(
+            ids(scene_plan(&Scene::Static([1, 1, 1]), Some(&st))),
+            ["backlight", "effect", "colour"]
+        );
     }
 
     #[test]
@@ -2607,11 +3060,20 @@ mod tests {
             kind("colour_mode"),
             Kind::Choice { index: Some(5), .. }
         )); // low nibble only
-        assert!(matches!(kind("speed"), Kind::Slider { value, .. } if value.is_nan())); // wire 0 unsettled
+        assert!(
+            matches!(kind("speed"), Kind::Slider { value, max, .. } if value == 4.0 && max == 4.0)
+        ); // wire 0
         assert!(matches!(kind("brightness"), Kind::Slider { value, .. } if value == 3.0));
         assert_eq!(kind("colour"), Kind::Color(Some([1, 2, 3])));
-        assert_eq!(kind("sleep_bt"), Kind::Readout("Never".into()));
-        assert_eq!(kind("sleep_rf"), Kind::Readout("1 min 30 s".into()));
+        // 0 (never) and 90 s (not whole minutes) show unknown on the light-sleep sliders
+        for id in ["sleep_bt", "sleep_rf"] {
+            assert!(
+                matches!(kind(id), Kind::Slider { value, .. } if value.is_nan()),
+                "{id}"
+            );
+        }
+        // deep sleep is shown, never changed
+        assert_eq!(kind("deep_bt"), Kind::Readout("28 min".into()));
         assert_eq!(kind("deep_rf"), Kind::Readout("1 min".into()));
         assert!(matches!(
             kind("hall_preset"),
@@ -2683,18 +3145,20 @@ mod tests {
         };
         let speed = |v| encode_change(&breathing, &[], "speed", &Value::Number(v));
         assert_eq!(&speed(3.0).unwrap()[..3], &[7, 2, 1]);
-        assert!(speed(4.0).is_err(), "wire 0 unsent until settled");
-        // the board's own unsettled speed passes through other changes unchanged
+        // the vendor range: speed 4 is wire 0; wire 5 (another family's scale) is never sent
+        assert_eq!(&speed(4.0).unwrap()[..3], &[7, 2, 0]);
+        assert!(speed(5.0).is_err() && speed(2.5).is_err());
+        // the board's own wire 5, outside the control's range, passes through other changes
         let fast = State {
             led: LedParam {
-                speed: 0,
+                speed: 5,
                 ..state.led
             },
             ..state.clone()
         };
         assert_eq!(
             &encode_change(&fast, &[], "brightness", &Value::Number(3.0)).unwrap()[..4],
-            &[7, 1, 0, 3]
+            &[7, 1, 5, 3]
         );
         assert_eq!(
             &enc("colour", Value::Color([0xFF; 3])).unwrap()[..8],
@@ -2726,11 +3190,10 @@ mod tests {
             profile: 4,
             ..state.clone()
         };
+        // the options are global: Win lock goes out on key layer 2 as on layer 1
         assert_eq!(
-            encode_change(&layer2, &[], "win_lock", &Value::Bool(true))
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::Unsupported
+            encode_change(&layer2, &[], "win_lock", &Value::Bool(true)).unwrap(),
+            encode_change(&state, &[], "win_lock", &Value::Bool(true)).unwrap()
         );
         assert!(
             encode_change(&layer2, &[], "brightness", &Value::Number(3.0)).is_ok(),
@@ -2741,10 +3204,35 @@ mod tests {
             ..state.clone()
         };
         assert!(encode_change(&locked, &[], "win_lock", &Value::Bool(true)).is_err());
-        assert!(
-            enc("debounce", Value::Number(2.0)).is_err(),
-            "not a writable control yet"
+        // debounce, layer and sleep: 11 00 vv / 05 ll / 12 … with four u16 at 8..16, Bit7
+        assert_eq!(
+            &enc("debounce", Value::Number(2.0)).unwrap()[..8],
+            &[0x11, 0, 2, 0, 0, 0, 0, 0xEC]
         );
+        assert!(
+            enc("debounce", Value::Number(11.0)).is_err()
+                && enc("debounce", Value::Number(1.5)).is_err()
+        );
+        assert_eq!(
+            &enc("layer", Value::Index(1)).unwrap()[..8],
+            &[0x05, 4, 0, 0, 0, 0, 0, 0xF6]
+        );
+        assert_eq!(
+            &enc("layer", Value::Index(0)).unwrap()[..8],
+            &[0x05, 0, 0, 0, 0, 0, 0, 0xFA]
+        );
+        let sleep = enc("sleep_bt", Value::Number(3.0)).unwrap();
+        assert_eq!(
+            &sleep[..16],
+            &hex("12000000000000ed b400 7800 9006 9006"
+                .replace(' ', "")
+                .as_str())[..16]
+        );
+        assert!(
+            enc("deep_rf", Value::Number(5.0)).is_err(),
+            "deep sleep is 10..=60 min"
+        );
+        assert!(enc("sleep_rf", Value::Number(61.0)).is_err());
     }
 
     #[test]
@@ -2856,6 +3344,41 @@ mod tests {
             assert_eq!(&r[..8], &[0x1D, n, 0, 0, 0, 0, 0, 0xE2 - n]);
         }
         assert!(encode_change(&state, &[], "hall_preset", &Value::Index(4)).is_err());
+        // per-key values only in Custom: elsewhere a write would flip the board to Custom
+        let refused = encode_hall_change(&state, &[None; 128], "hall_actuation", 60, 1.5);
+        assert_eq!(refused.unwrap_err().kind(), io::ErrorKind::Unsupported);
+        let c = controls_for("1.13", &state, &Host::default());
+        let at = c.iter().position(|c| c.id == "hall_preset").unwrap();
+        assert_eq!(c[at + 1].id, "hall_note");
+        assert!(
+            HALL_PER_KEY
+                .iter()
+                .all(|id| !c.iter().find(|c| c.id == *id).unwrap().enabled)
+        );
+        let state = State {
+            hall_preset: CUSTOM_PRESET,
+            ..state
+        };
+        let c = controls_for("1.13", &state, &Host::default());
+        let note = &c.iter().find(|c| c.id == "hall_note").unwrap().kind;
+        assert_eq!(
+            note,
+            &Kind::Readout("Known once set here (write-only)".into())
+        );
+        let comfort = State {
+            hall_preset: 0,
+            ..state.clone()
+        };
+        assert_eq!(
+            c.len(),
+            controls_for("1.13", &comfort, &Host::default()).len(),
+            "same row"
+        );
+        assert!(
+            HALL_PER_KEY
+                .iter()
+                .all(|id| c.iter().find(|c| c.id == *id).unwrap().enabled)
+        );
         let (slot, key, r) =
             encode_hall_change(&state, &[None; 128], "hall_actuation", 60, 1.5).unwrap();
         assert_eq!(
@@ -2877,9 +3400,59 @@ mod tests {
         assert_eq!(per_key.unwrap_err().kind(), io::ErrorKind::Unsupported);
         let c = controls_for("1.13", &layer2, &Host::default());
         let layer = &c.iter().find(|c| c.id == "layer").unwrap().kind;
-        assert!(
-            matches!(layer, Kind::Readout(t) if t.starts_with("Layer 2:") && t.contains("Layer 1 only"))
+        assert!(matches!(layer, Kind::Choice { index: Some(1), .. }));
+        // Win key lock, the layer choice and its two readouts in one run: one "Keys" heading
+        let at = c.iter().position(|c| c.id == "win_lock").unwrap();
+        let ids: Vec<_> = c[at..at + 4].iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, ["win_lock", "layer", "layer_keymap", "layer_settings"]);
+        assert_eq!(
+            c.iter()
+                .filter(|c| c.group.as_deref() == Some("Keys"))
+                .count(),
+            4
         );
+        let keymap = |host: &Host| match &controls_for("1.13", &state, host)
+            .iter()
+            .find(|c| c.id == "layer_keymap")
+            .unwrap()
+            .kind
+        {
+            Kind::Readout(t) => t.clone(),
+            k => panic!("{k:?}"),
+        };
+        assert_eq!(keymap(&Host::default()), "Not loaded yet");
+        assert_eq!(
+            keymap(&Host {
+                layers_same: Some(true),
+                ..Host::default()
+            }),
+            "Same as Layer 1"
+        );
+        assert_eq!(
+            keymap(&Host {
+                layers_same: Some(false),
+                ..Host::default()
+            }),
+            "Different from Layer 1"
+        );
+        // short enough for one readout line at 960 px
+        assert!(
+            c.iter()
+                .filter_map(|c| match &c.kind {
+                    Kind::Readout(t) => Some(t.len()),
+                    _ => None,
+                })
+                .all(|n| n <= 52)
+        );
+        // how controls() fills it: unknown until both layers are loaded, then compared
+        let mut stored = Stored::default();
+        assert_eq!(layers_same(&stored), None);
+        stored.layers[Layer::Base1.index()] = Some([[0, 0, 4, 0]; 128]);
+        assert_eq!(layers_same(&stored), None);
+        stored.layers[Layer::Base2.index()] = Some([[0, 0, 4, 0]; 128]);
+        assert_eq!(layers_same(&stored), Some(true));
+        stored.layers[Layer::Base2.index()].as_mut().unwrap()[60] = [0, 0, 5, 0];
+        assert_eq!(layers_same(&stored), Some(false));
     }
 
     #[test]
@@ -2902,7 +3475,11 @@ mod tests {
             enabled("brightness") && enabled("effect"),
             "lighting has no layer"
         );
-        let c = controls_for("1.13", &state, &Host::default());
+        let custom = State {
+            hall_preset: CUSTOM_PRESET,
+            ..state.clone()
+        };
+        let c = controls_for("1.13", &custom, &Host::default());
         assert!(
             LAYER0_CONTROLS
                 .iter()
@@ -2941,6 +3518,304 @@ mod tests {
         // only lighting frames: an options frame is never "unchanged" here
         let opt = encode_change(&state, &[], "win_lock", &Value::Bool(true)).unwrap();
         assert!(!unchanged_ledparam(&state, &opt));
+    }
+
+    /// A simulated keyboard behind a real `Ak820Max`, with the state of the 2026-12-21 pass.
+    fn sim(replies: &[&str]) -> Ak820Max<Fake, FakeClock> {
+        let now = Now::default();
+        let mut all: Vec<&str> = IDENTIFY.to_vec();
+        all.extend_from_slice(replies);
+        let fake = Fake {
+            replies: all.iter().map(|r| hex(r)).collect(),
+            log: vec![],
+            frames: vec![],
+            now: now.clone(),
+        };
+        let mut once = Some(fake);
+        let open = Box::new(move || once.take().ok_or_else(|| io::Error::other("reopened")));
+        let mut dev = Ak820Max::new("sim".into(), open, FakeClock(now));
+        dev.state = Some(captured_state());
+        dev
+    }
+
+    fn sim_sets(dev: &Ak820Max<Fake, FakeClock>) -> Vec<u8> {
+        sent(&dev.link.as_ref().expect("link open").0)
+            .into_iter()
+            .filter(|op| op & 0x80 == 0)
+            .collect()
+    }
+
+    #[test]
+    fn per_key_switch_writes_read_the_preset_fresh_and_need_custom() {
+        // fresh 0x85 layer 0, 0x9D Comfort: refused, nothing sent
+        let mut dev = sim(&["8500", "9d00"]);
+        let r = dev.set("hall_actuation", &Value::KeyValue(60, 1.5));
+        assert_eq!(r.unwrap_err().kind(), io::ErrorKind::Unsupported);
+        assert!(sim_sets(&dev).is_empty());
+        // the board is in Custom although the cache says Comfort: the record goes out
+        let mut dev = sim(&["8500", "9d03"]);
+        dev.set("hall_actuation", &Value::KeyValue(60, 1.5))
+            .unwrap();
+        assert_eq!(sim_sets(&dev), [op::SET_HALL_KEY]);
+    }
+
+    #[test]
+    fn the_picture_choice_waits_for_unsaved_key_colours() {
+        let mut dev = sim(&[]);
+        dev.state = Some(State {
+            led: LedParam {
+                mode: 13,
+                speed: 2,
+                brightness: 4,
+                flags: 0,
+                rgb: [0, 0xC8, 0xC8],
+            },
+            ..captured_state()
+        });
+        dev.set("keys", &Value::LedColor(5, [255, 0, 0])).unwrap();
+        let r = dev.set("direction", &Value::Index(1));
+        assert_eq!(r.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        assert!(dev.link.is_none(), "nothing sent");
+        let c = controls_for("1.13", dev.state.as_ref().unwrap(), &dev.host);
+        assert!(!c.iter().find(|c| c.id == "direction").unwrap().enabled);
+    }
+
+    #[test]
+    fn the_picture_guard_holds_when_the_cache_is_stale() {
+        // the cache says Wave with direction 2; the board is in picture mode (fresh 0x87)
+        let mut dev = sim(&["870d02040000c8c8"]);
+        dev.state = Some(State {
+            led: LedParam {
+                mode: 4,
+                speed: 2,
+                brightness: 4,
+                flags: 0x10,
+                rgb: [0; 3],
+            },
+            ..captured_state()
+        });
+        dev.set("keys", &Value::LedColor(5, [255, 0, 0])).unwrap();
+        let r = dev.set("direction", &Value::Index(1));
+        assert_eq!(r.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        assert!(sim_sets(&dev).is_empty());
+    }
+
+    #[test]
+    fn wire_0_carries_into_an_effect_not_read_yet() {
+        let fast = State {
+            led: LedParam {
+                speed: 0,
+                ..captured_state().led
+            },
+            ..captured_state()
+        };
+        let r = encode_change(&fast, &[], "effect", &Value::Index(1)).unwrap();
+        assert_eq!(r[2], 0, "speed 4 (wire 0) kept");
+    }
+
+    #[test]
+    fn clock_frames_are_exact_and_checked() {
+        // 2026-12-22 04:31:07: year big-endian, Bit7 at byte 7 over the opcode alone
+        let r = encode_clock(2026, [12, 22, 4, 31, 7]).unwrap();
+        assert_eq!(&r[..15], &hex("28000000000000d707ea0c16041f07")[..15]);
+        assert!(r[15..].iter().all(|b| *b == 0));
+        assert_eq!(encode_clock(2026, [12, 31, 23, 59, 60]).unwrap()[14], 59); // leap second
+        for bad in [
+            [0, 1, 0, 0, 0],
+            [13, 1, 0, 0, 0],
+            [1, 0, 0, 0, 0],
+            [1, 32, 0, 0, 0],
+            [1, 1, 24, 0, 0],
+            [1, 1, 0, 60, 0],
+        ] {
+            assert!(encode_clock(2026, bad).is_none(), "{bad:?}");
+        }
+        assert!(encode_clock(1999, [1, 1, 0, 0, 0]).is_none());
+        assert!(
+            encode_clock(2026, [1, 1, 0, 0, 255]).is_none(),
+            "the out-of-range sentinel"
+        );
+        let (year, [month, day, hour, minute, second]) = local_time().unwrap();
+        eprintln!("local_time {year}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}");
+        assert!(year >= 2026 && (1..=12).contains(&month) && (1..=31).contains(&day));
+    }
+
+    #[test]
+    fn set_syncs_the_screen_clock_with_one_write() {
+        let mut dev = sim(&[]);
+        dev.set("screen_clock", &Value::Trigger).unwrap();
+        assert_eq!(sim_sets(&dev), [op::SET_CLOCK]);
+    }
+
+    #[test]
+    fn set_skips_an_unchanged_lighting_write_after_a_fresh_read() {
+        // brightness 4 again: one fresh 0x87 that still says brightness 4, then nothing sent
+        let mut dev = sim(&["8701020402b4b4b4"]);
+        dev.set("brightness", &Value::Number(4.0)).unwrap();
+        assert!(sim_sets(&dev).is_empty());
+        // the board changed since the last refresh (speed 3, brightness 3): re-encoded from
+        // the fresh read, so the frame keeps the board's speed
+        let mut dev = sim(&["8701030302b4b4b4"]);
+        dev.set("brightness", &Value::Number(4.0)).unwrap();
+        assert_eq!(sim_sets(&dev), [op::SET_LEDPARAM]);
+        let frame = *dev
+            .link
+            .as_ref()
+            .unwrap()
+            .0
+            .transport
+            .frames
+            .last()
+            .unwrap();
+        assert_eq!(&frame[1..8], &[1, 3, 4, 2, 0xB4, 0xB4, 0xB4]);
+        assert_eq!(
+            dev.state.as_ref().unwrap().led.brightness,
+            3,
+            "the fresh read is kept"
+        );
+    }
+
+    #[test]
+    fn set_reads_the_layer_fresh_before_a_layer_0_write() {
+        // the keyboard went to layer 2 since the last refresh: a switch write is refused, and
+        // the layer remembered
+        let mut dev = sim(&["850400000000007a"]);
+        let err = dev.set("hall_preset", &Value::Index(1)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+        assert!(sim_sets(&dev).is_empty());
+        assert_eq!(dev.state.as_ref().unwrap().profile, 4);
+        // still on layer 1: the preset goes out
+        let mut dev = sim(&["850000000000007a"]);
+        dev.set("hall_preset", &Value::Index(1)).unwrap();
+        assert_eq!(sim_sets(&dev), [op::SET_HALL_PRESET]);
+    }
+
+    #[test]
+    fn the_global_options_work_on_either_key_layer() {
+        // on key layer 2: the backlight and Win lock go out as on layer 1, with no layer read
+        let layer2 = State {
+            profile: 4,
+            ..captured_state()
+        };
+        for (control, on) in [("backlight", false), ("win_lock", true)] {
+            let r = encode_change(&layer2, &[], control, &Value::Bool(on)).unwrap();
+            assert_eq!(r[0], op::SET_KBOPTION, "{control}");
+            let mut dev = sim(&[]);
+            dev.state = Some(layer2.clone());
+            dev.set(control, &Value::Bool(on)).unwrap();
+            assert_eq!(sim_sets(&dev), [op::SET_KBOPTION], "{control}");
+        }
+        let c = controls_for("1.13", &layer2, &Host::default());
+        let enabled = |id: &str| c.iter().find(|c| c.id == id).expect(id).enabled;
+        assert!(enabled("backlight") && enabled("win_lock") && !enabled("hall_preset"));
+        let note = &c.iter().find(|c| c.id == "layer_settings").unwrap().kind;
+        assert_eq!(note, &Kind::Readout("Switches: set on Layer 1".into()));
+    }
+
+    #[test]
+    fn settings_writes_are_checked_and_skipped_when_unchanged() {
+        let state = captured_state(); // debounce 1, sleep 120/120/1680/1680, layer 0
+        assert!(unchanged_setting(&state, "debounce", &Value::Number(1.0)));
+        assert!(unchanged_setting(&state, "layer", &Value::Index(0)));
+        assert!(!unchanged_setting(&state, "sleep_bt", &Value::Number(3.0)));
+        // deep sleep is a readout: no write for it
+        assert!(encode_change(&state, &[], "deep_rf", &Value::Number(28.0)).is_err());
+        let mut dev = sim(&["910001", "8500", "927800780090069006"]);
+        dev.set("debounce", &Value::Number(1.0)).unwrap();
+        dev.set("layer", &Value::Index(0)).unwrap();
+        dev.set("sleep_rf", &Value::Number(2.0)).unwrap();
+        assert!(sim_sets(&dev).is_empty(), "read fresh, nothing sent");
+        let mut dev = sim(&["910001"]);
+        dev.set("debounce", &Value::Number(3.0)).unwrap();
+        assert_eq!(sim_sets(&dev), [op::SET_DEBOUNCE]);
+        let mut l = link(&[]);
+        let refused = [
+            packet(op::SET_DEBOUNCE, &[0, 0]),
+            packet(op::SET_DEBOUNCE, &[0, 11]),
+            packet(op::SET_DEBOUNCE, &[1, 2]),
+            packet(op::SET_PROFILE, &[1]),
+            packet(op::SET_PROFILE, &[8]),
+            packet(op::SET_SLEEP, &[]), // all four zero: never
+            {
+                let mut r = encode_sleep([120, 120, 1680, 1680]).unwrap();
+                r[14] = 0x20; // 3616 s
+                r[15] = 0x0E;
+                r
+            },
+        ];
+        for r in refused {
+            assert_eq!(
+                l.write(&r).unwrap_err().kind(),
+                io::ErrorKind::PermissionDenied,
+                "{:02x?}",
+                &r[..16]
+            );
+        }
+        assert!(l.transport.log.is_empty());
+        assert!(
+            l.write(&encode_sleep([180, 120, 1680, 1680]).unwrap())
+                .is_ok()
+        );
+        // a slot the board holds at 0 (never) is re-sent as 0; only the changed slot is limited
+        let never = State {
+            sleep: [120, 0, 1680, 1680],
+            ..state.clone()
+        };
+        let r = encode_change(&never, &[], "sleep_bt", &Value::Number(3.0)).unwrap();
+        assert_eq!(&r[8..16], &hex("b400000090069006")[..8]);
+        assert!(encode_change(&never, &[], "sleep_rf", &Value::Number(0.0)).is_err());
+    }
+
+    #[test]
+    fn settings_writes_read_their_register_fresh_first() {
+        // the board's 2.4 GHz light sleep is 5 min, not the cached 2: a Bluetooth change keeps it
+        let mut dev = sim(&["9278002c0190069006"]);
+        dev.set("sleep_bt", &Value::Number(3.0)).unwrap();
+        let link = &dev.link.as_ref().unwrap().0;
+        assert_eq!(
+            &link.transport.frames.last().unwrap()[..16],
+            &hex("12000000000000edb4002c0190069006")[..16]
+        );
+        // the cache says debounce 1, the board says 3: setting 3 sends nothing
+        assert_eq!(
+            dev.state.as_ref().unwrap().sleep,
+            [120, 300, 1680, 1680],
+            "kept"
+        );
+        let mut dev = sim(&["910003"]);
+        dev.set("debounce", &Value::Number(3.0)).unwrap();
+        assert!(sim_sets(&dev).is_empty());
+        assert_eq!(dev.state.as_ref().unwrap().debounce, 3, "kept");
+        // the cache says layer 1, the board is on layer 2: choosing Layer 1 is a real write
+        let mut dev = sim(&["8504"]);
+        dev.set("layer", &Value::Index(0)).unwrap();
+        assert_eq!(sim_sets(&dev), [op::SET_PROFILE]);
+    }
+
+    #[test]
+    fn picture_mode_offers_its_three_pictures() {
+        let state = captured_state();
+        let picture = State {
+            led: LedParam {
+                mode: 13,
+                speed: 2,
+                brightness: 4,
+                flags: 0x27, // a low nibble the picture frame must drop
+                rgb: [0, 0xC8, 0xC8],
+            },
+            ..state.clone()
+        };
+        // picture 2: the option nibble as the vendor sends it, low nibble 0
+        let r = encode_change(&picture, &[], "direction", &Value::Index(1)).unwrap();
+        assert_eq!(&r[..9], &[7, 0x0D, 2, 4, 0x10, 0, 0xC8, 0xC8, 0x45]);
+        assert!(encode_change(&picture, &[], "direction", &Value::Index(3)).is_err());
+        let c = controls_for("1.13", &picture, &Host::default());
+        let d = c.iter().find(|c| c.id == "direction").unwrap();
+        assert_eq!(d.label, "Picture");
+        assert!(
+            d.enabled
+                && matches!(&d.kind, Kind::Choice { options, index: Some(2) } if options.len() == 3) // flags 0x2_: picture 3
+        );
     }
 
     #[test]
@@ -2984,8 +3859,8 @@ mod tests {
         const NEVER: &[u8] = &[
             0x7F, 0x30, 0x31, 0x40, 0x41, 0xBA, 0xB0, 0xB1, 0xB2, 0x32, 0xC0, 0xC1, 0xAC, 0x2C,
             0x7A, 0x7B, 0x7C, 0x7D, 0x7E, 0x0A, 0x02, 0x1B, 0x1C, 0x1E, 0xF8, 0xAA, 0x0C, 0x09,
-            0x10, 0x04, 0x05, 0x11, 0x12, 0x0D, 0x0E, 0x14, 0x18, 0x19, 0x25, 0xA5, 0x28, 0x27,
-            0x65, 0xE5, 0xF1, 0xF6, 0xF7, 0xFB, 0xFC, 0xFD, 0xFE, 0x01, 0x03,
+            0x10, 0x04, 0x0D, 0x0E, 0x14, 0x18, 0x19, 0x25, 0xA5, 0x27, 0x65, 0xE5, 0xF1, 0xF6,
+            0xF7, 0xFB, 0xFC, 0xFD, 0xFE, 0x01, 0x03,
         ];
         let mut l = link(&[]);
         for &op in NEVER {
@@ -3101,7 +3976,37 @@ mod tests {
             );
         }
         let mut hall = packet(op::SET_HALL_KEY, &[0, 1, 0, 14, 0, 60]);
+        (hall[9], hall[10]) = (2, 2);
         assert!(l.write(&hall).is_err(), "dead zone 0");
+        assert!(l.write(&preset(0, 0, 0)).is_ok() && l.transport.frames.len() == 1);
+        let mut deep = preset(0, 0, 0);
+        deep[5] = 1;
+        assert!(l.write(&deep).is_err(), "0x1D bytes 4..7");
+        assert!(!KEYS.iter().any(|k| k.led_index == 127));
+        let mut good = hall;
+        good[25] = 36;
+        assert!(payload_ok(&good));
+        for (i, v, why) in [
+            (1, 4, "layer 4"),
+            (2, 2, "another record type"),
+            (3, 0x81, "mode bits beyond rapid trigger"),
+            (4, 40, "actuation"),
+            (5, 1, "apply to all keys"),
+            (6, 127, "not a key"),
+            (8, 40, "release"),
+            (9, 1, "rapid trigger press"),
+            (10, 26, "rapid trigger release"),
+            (12, 1, "DKS field"),
+            (18, 1, "gamepad pair"),
+            (25, 40, "dead zone"),
+            (30, 1, "padding"),
+        ] {
+            let mut bad = good;
+            bad[i] = v;
+            assert!(!payload_ok(&bad), "{why}");
+        }
+        l.transport.frames.clear();
+        l.transport.log.clear();
         let mut mode = packet(op::SET_LEDPARAM, &[66]);
         mode[8] = 0;
         assert!(l.write(&mode).is_err(), "mode 66");
@@ -3263,10 +4168,11 @@ mod tests {
 
     #[test]
     fn a_resumed_link_keeps_the_pacing() {
-        let now = std::rc::Rc::new(std::cell::Cell::new(Duration::ZERO));
+        let now = Now::default();
         let fake = |replies: Vec<Report>| Fake {
             replies,
             log: vec![],
+            frames: vec![],
             now: now.clone(),
         };
         let mut first = Link::new(fake(vec![]), FakeClock(now.clone()));
@@ -4671,5 +5577,465 @@ mod tests {
             "read back {:02x?}",
             stored.layers[layer.index()].unwrap()[60]
         );
+    }
+
+    /// Live settings writes, one step per run, named by `RGBGUI_AK820_STEP`: `debounce` (1 → 2),
+    /// `debounce_restore` (→ 1), `sleep` (Bluetooth light sleep 2 → 3 min), `sleep_restore`
+    /// (→ 2 min), `layer2` (key layer 1 → 2), `layer1` (→ 1). Forward steps need the starting
+    /// value; restores run from any other value. Each is read back. Runs only when
+    /// `RGBGUI_LIVE_WRITE` names this test.
+    #[test]
+    #[ignore = "writes to the keyboard"]
+    fn ak820_live_settings_step() {
+        if !crate::devices::live_write_opt_in(
+            "devices::ajazz_ak820_max::tests::ak820_live_settings_step",
+        ) {
+            return;
+        }
+        let step = std::env::var("RGBGUI_AK820_STEP").expect("set RGBGUI_AK820_STEP");
+        type Start = Option<fn(&State) -> bool>;
+        let (control, value, from): (&str, Value, Start) = match step.as_str() {
+            "debounce" => ("debounce", Value::Number(2.0), Some(|s| s.debounce == 1)),
+            "debounce_restore" => ("debounce", Value::Number(1.0), None),
+            "sleep" => ("sleep_bt", Value::Number(3.0), Some(|s| s.sleep[0] == 120)),
+            "sleep_restore" => ("sleep_bt", Value::Number(2.0), None),
+            "layer2" => ("layer", Value::Index(1), Some(|s| s.profile == 0)),
+            "layer1" => ("layer", Value::Index(0), None),
+            other => panic!("unknown step {other}"), // before opening anything
+        };
+        let mut link = live_link();
+        let state = read_state(&mut link).unwrap();
+        eprintln!(
+            "before: debounce {} sleep {:?} layer {}",
+            state.debounce, state.sleep, state.profile
+        );
+        if let Some(from) = from {
+            assert!(
+                from(&state),
+                "not at the expected starting value: not writing"
+            );
+        } else if unchanged_setting(&state, control, &value) {
+            eprintln!("already there: nothing to restore");
+            return;
+        }
+        let report = encode_change(&state, &[], control, &value).unwrap();
+        eprintln!("SET {:02x?}", &report[..16]);
+        link.write(&report)
+            .expect("SET failed: stop, the endpoint may have stalled");
+        let after = read_state(&mut link).expect("read-back failed: stop");
+        eprintln!(
+            "after: debounce {} sleep {:?} layer {}",
+            after.debounce, after.sleep, after.profile
+        );
+        assert!(
+            unchanged_setting(&after, control, &value),
+            "the keyboard didn't take it"
+        );
+        // nothing but the written field moved
+        let mut rest = after.clone();
+        match control {
+            "debounce" => rest.debounce = state.debounce,
+            "layer" => rest.profile = state.profile,
+            _ => rest.sleep[0] = state.sleep[0], // the sleep steps write Bluetooth light sleep
+        }
+        assert_eq!(rest, state, "another setting moved");
+    }
+
+    #[test]
+    fn live_settings_frames_are_the_reviewed_bytes() {
+        let state = captured_state();
+        let frame = |c: &str, v: Value| encode_change(&state, &[], c, &v).unwrap();
+        assert_eq!(
+            &frame("debounce", Value::Number(2.0))[..8],
+            &hex("11000200000000ec")[..8]
+        );
+        assert_eq!(
+            &frame("debounce", Value::Number(1.0))[..8],
+            &hex("11000100000000ed")[..8]
+        );
+        let three = frame("sleep_bt", Value::Number(3.0));
+        assert_eq!(&three[..16], &hex("12000000000000edb400780090069006")[..16]);
+        let two = frame("sleep_bt", Value::Number(2.0));
+        assert_eq!(&two[..16], &hex("12000000000000ed7800780090069006")[..16]);
+        assert_eq!(
+            &frame("layer", Value::Index(1))[..8],
+            &hex("05040000000000f6")[..8]
+        );
+        assert_eq!(
+            &frame("layer", Value::Index(0))[..8],
+            &hex("05000000000000fa")[..8]
+        );
+        for f in [three, two] {
+            assert!(f[16..].iter().all(|b| *b == 0));
+        }
+    }
+
+    /// The part-2 live frames, each fully fixed (no fields carried from the board).
+    fn part2_frame(step: &str) -> Option<Report> {
+        let led = |mode, speed, flags, rgb| {
+            encode_ledparam(&LedParam {
+                mode,
+                speed,
+                brightness: 4,
+                flags,
+                rgb,
+            })
+        };
+        let orange = [0xB4; 3];
+        let cyan = [0x00, 0xC8, 0xC8];
+        match step {
+            "preset_sensitive" => encode_hall_preset(1),
+            "preset_gaming" => encode_hall_preset(2),
+            "preset_custom" => encode_hall_preset(3),
+            "preset_comfort" => encode_hall_preset(0),
+            "rt_on" => encode_hall_key(
+                0,
+                60,
+                &HallKey {
+                    mode: 0x80,
+                    ..HALL_DEFAULT
+                },
+            ),
+            "rt_off" => encode_hall_key(0, 60, &HALL_DEFAULT),
+            "speed_fast" => led(0x13, 0, 0x01, orange),
+            "speed_restore" => led(0x13, 2, 0x01, orange),
+            "picture_mode" => led(0x0D, 2, 0x00, cyan),
+            "picture_2" => led(0x0D, 2, 0x10, cyan),
+            "picture_1" => led(0x0D, 2, 0x00, cyan),
+            "lighting_restore" => led(0x13, 2, 0x01, orange),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn part2_frames_are_the_reviewed_bytes() {
+        let want = [
+            ("preset_sensitive", "1d010000000000e1"),
+            ("preset_gaming", "1d020000000000e0"),
+            ("preset_custom", "1d030000000000df"),
+            ("preset_comfort", "1d000000000000e2"),
+            ("speed_fast", "071300040 1b4b4b4c4"),
+            ("speed_restore", "0713020401b4b4b4c2"),
+            ("picture_mode", "070d02040000c8c855"),
+            ("picture_2", "070d02041000c8c845"),
+            ("picture_1", "070d02040000c8c855"),
+            ("lighting_restore", "0713020401b4b4b4c2"),
+        ];
+        for (step, bytes) in want {
+            let bytes = bytes.replace(' ', "");
+            let f = part2_frame(step).unwrap();
+            assert_eq!(
+                &f[..bytes.len() / 2],
+                &hex(&bytes)[..bytes.len() / 2],
+                "{step}"
+            );
+            assert!(
+                f[bytes.len() / 2..].iter().all(|b| *b == 0),
+                "{step} padding"
+            );
+        }
+        let rt = part2_frame("rt_on").unwrap();
+        assert_eq!(
+            &rt[..26],
+            &hex("1a000180 12003c16 1c020200 00000000 14000000 00000000 0024"
+                .replace(' ', "")
+                .as_str())[..26]
+        );
+        let off = part2_frame("rt_off").unwrap();
+        assert_eq!(
+            &off[..26],
+            &hex("1a000100 12003c96 1c020200 00000000 14000000 00000000 0024"
+                .replace(' ', "")
+                .as_str())[..26]
+        );
+    }
+
+    /// Live #45 part 2, one fixed frame per run, named by `RGBGUI_AK820_STEP` (see
+    /// `part2_frame`). Presets and rapid trigger read 0x9D after; lighting steps read 0x87 and
+    /// require the exact frame. Lighting steps need the state the previous step leaves; the
+    /// restores (`preset_comfort`, `speed_restore`, `lighting_restore`) run from the effect they
+    /// belong to. Runs only when `RGBGUI_LIVE_WRITE` names this test.
+    #[test]
+    #[ignore = "writes to the keyboard"]
+    fn ak820_live_part2_step() {
+        if !crate::devices::live_write_opt_in(
+            "devices::ajazz_ak820_max::tests::ak820_live_part2_step",
+        ) {
+            return;
+        }
+        let step = std::env::var("RGBGUI_AK820_STEP").expect("set RGBGUI_AK820_STEP");
+        let frame = part2_frame(&step).unwrap_or_else(|| panic!("unknown step {step}")); // before opening
+        let mut link = live_link();
+        let state = read_state(&mut link).unwrap();
+        eprintln!(
+            "before: led {:02x?} preset {} layer {}",
+            state.led, state.hall_preset, state.profile
+        );
+        let mode19 = |m: u8| m == 0x13;
+        let ok = match step.as_str() {
+            s if s.starts_with("preset") || s.starts_with("rt") => state.profile == 0,
+            "speed_fast" => {
+                state.led
+                    == LedParam {
+                        mode: 0x13,
+                        speed: 2,
+                        brightness: 4,
+                        flags: 1,
+                        rgb: [0xB4; 3],
+                    }
+            }
+            "speed_restore" => mode19(state.led.mode),
+            "picture_mode" => mode19(state.led.mode) && state.led.speed == 2,
+            "picture_2" | "picture_1" | "lighting_restore" => state.led.mode == 0x0D,
+            _ => false,
+        };
+        assert!(ok, "not in the state this step expects: not writing");
+        eprintln!(
+            "SET {:02x?}",
+            &frame[..if frame[0] == op::SET_HALL_KEY { 26 } else { 9 }]
+        );
+        link.write(&frame)
+            .expect("SET failed: stop, the endpoint may have stalled");
+        let after = read_state(&mut link).expect("read-back failed: stop");
+        eprintln!("after: led {:02x?} preset {}", after.led, after.hall_preset);
+        if frame[0] == op::SET_LEDPARAM {
+            assert_eq!(
+                encode_ledparam(&after.led).unwrap(),
+                frame,
+                "lighting read back differently"
+            );
+        } else if frame[0] == op::SET_HALL_PRESET {
+            assert_eq!(after.hall_preset, frame[1], "preset read back differently");
+        } else {
+            assert_eq!(after.hall_preset, 3, "a switch record should select custom");
+        }
+
+        assert_eq!(
+            (after.options, after.debounce, after.sleep),
+            (state.options, state.debounce, state.sleep)
+        );
+        if after.led.mode == 0x0D {
+            // what 0x8C reports under this picture: does each picture hold its own colours?
+            let colors = read_picture(&mut link).expect("0x8C read failed");
+            let sum: u64 = colors.iter().flatten().map(|b| u64::from(*b)).sum();
+            let distinct: std::collections::BTreeSet<_> = colors.iter().collect();
+            eprintln!(
+                "0x8C picture {}: byte sum {sum}, {} distinct colours, keys 0..4 {:02x?}",
+                (after.led.flags >> 4) + 1,
+                distinct.len(),
+                &colors[..4]
+            );
+        }
+    }
+
+    /// Live #42: sets the screen clock to the local time, once. The board can't report the
+    /// time, so this checks the write is taken and nothing else moved; the screen shows the
+    /// rest. Runs only when `RGBGUI_LIVE_WRITE` names this test.
+    #[test]
+    #[ignore = "writes to the keyboard"]
+    fn ak820_live_clock() {
+        if !crate::devices::live_write_opt_in("devices::ajazz_ak820_max::tests::ak820_live_clock") {
+            return;
+        }
+        let mut link = live_link();
+        let state = read_state(&mut link).unwrap();
+        let (year, rest) = local_time().unwrap();
+        let frame = encode_clock(year, rest).expect("local time out of range: not writing");
+        eprintln!("SET {:02x?}", &frame[..15]);
+        link.write(&frame)
+            .expect("SET failed: stop, the endpoint may have stalled");
+        let after = read_state(&mut link).expect("read-back failed: stop");
+        assert_eq!(after, state, "the clock write moved another setting");
+    }
+
+    fn live_options<T: Transport, C: Clock>(link: &mut Link<T, C>) -> io::Result<[u8; 3]> {
+        let r = get(link, op::GET_KBOPTION)?;
+        Ok([r[2], r[3], r[4]])
+    }
+
+    fn options_frame(o: [u8; 3]) -> Report {
+        packet(op::SET_KBOPTION, &[0, o[0], o[1], o[2]])
+    }
+
+    /// The probe proper: Win lock on, on layer 2, then layer 1's options read. Returns whether
+    /// the layers share options, and layer 2's own options before the flip.
+    fn layer2_probe<T: Transport, C: Clock>(
+        link: &mut Link<T, C>,
+        o1: [u8; 3],
+        o2: &mut Option<[u8; 3]>,
+    ) -> Result<bool, String> {
+        let fail = |e: io::Error| e.to_string();
+        let ensure = |ok: bool, what: String| if ok { Ok(()) } else { Err(what) };
+        eprintln!("SET {:02x?}", &encode_layer(4).unwrap()[..8]);
+        link.write(&encode_layer(4).unwrap()).map_err(fail)?;
+        let layer = get(link, op::GET_PROFILE).map_err(fail)?[1];
+        ensure(layer == 4, format!("0x85 reads {layer}, not 4"))?;
+        let before = live_options(link).map_err(fail)?;
+        eprintln!("layer 2 options: {before:02x?}");
+        ensure(
+            before[0] & OPT_KEYBOARD_LOCK == 0,
+            "keyboard lock set on layer 2".into(),
+        )?;
+        *o2 = Some(before);
+        let on = [before[0] | OPT_WIN_LOCK, before[1], before[2]];
+        eprintln!("SET {:02x?}", &options_frame(on)[..8]);
+        link.write(&options_frame(on)).map_err(fail)?;
+        let read = live_options(link).map_err(fail)?;
+        ensure(
+            read == on,
+            format!("layer 2 options read {read:02x?}, not {on:02x?}"),
+        )?;
+        eprintln!("SET {:02x?}", &encode_layer(0).unwrap()[..8]);
+        link.write(&encode_layer(0).unwrap()).map_err(fail)?;
+        let layer = get(link, op::GET_PROFILE).map_err(fail)?[1];
+        ensure(layer == 0, format!("0x85 reads {layer}, not 0"))?;
+        let l1 = live_options(link).map_err(fail)?;
+        eprintln!("layer 1 options while layer 2 has Win lock on: {l1:02x?}");
+        let shared = [o1[0] | OPT_WIN_LOCK, o1[1], o1[2]];
+        ensure(
+            l1 == o1 || l1 == shared,
+            format!("layer 1 options read {l1:02x?}: neither"),
+        )?;
+        Ok(l1 == shared && shared != o1)
+    }
+
+    /// Back to the start: layer 2's options as they were (when known), then layer 1 with its own.
+    fn layer2_restore<T: Transport, C: Clock>(
+        link: &mut Link<T, C>,
+        o1: [u8; 3],
+        o2: Option<[u8; 3]>,
+        shared: bool,
+    ) {
+        if let (Some(o2), false) = (o2, shared) {
+            link.write(&encode_layer(4).unwrap())
+                .expect("restore: layer 2");
+            if live_options(link).expect("restore: read layer 2") != o2 {
+                eprintln!("SET {:02x?}", &options_frame(o2)[..8]);
+                link.write(&options_frame(o2))
+                    .expect("restore: layer 2 options");
+            }
+            assert_eq!(
+                live_options(link).unwrap(),
+                o2,
+                "layer 2 options not restored"
+            );
+        }
+        link.write(&encode_layer(0).unwrap())
+            .expect("restore: layer 1");
+        if live_options(link).expect("restore: read layer 1") != o1 {
+            eprintln!("SET {:02x?}", &options_frame(o1)[..8]);
+            link.write(&options_frame(o1))
+                .expect("restore: layer 1 options");
+        }
+    }
+
+    /// Live #45: does key layer 2 keep its own backlight and Win-lock options? Turns Win lock on
+    /// while on layer 2, reads layer 1's options, then restores both layers. Read back at every
+    /// step; on any surprise it restores before failing. Runs only when `RGBGUI_LIVE_WRITE`
+    /// names this test.
+    #[test]
+    #[ignore = "writes to the keyboard"]
+    fn ak820_live_layer2_options() {
+        if !crate::devices::live_write_opt_in(
+            "devices::ajazz_ak820_max::tests::ak820_live_layer2_options",
+        ) {
+            return;
+        }
+        let mut link = live_link();
+        let start = read_state(&mut link).unwrap();
+        eprintln!(
+            "start: layer {} options {:02x?}",
+            start.profile, start.options
+        );
+        assert!(
+            start.profile == 0 && start.options[0] & OPT_KEYBOARD_LOCK == 0,
+            "needs layer 1 and no keyboard lock: not writing"
+        );
+        let o1 = start.options;
+        let mut o2 = None;
+        let outcome = layer2_probe(&mut link, o1, &mut o2);
+        let shared = outcome.as_ref().is_ok_and(|s| *s);
+        layer2_restore(&mut link, o1, o2, shared);
+        let end = read_state(&mut link).expect("final read failed: stop");
+        assert_eq!(end, start, "not back at the start");
+        match outcome {
+            Ok(true) => eprintln!("RESULT: layers 1 and 2 SHARE the options"),
+            Ok(false) => eprintln!("RESULT: layer 2 keeps its OWN options"),
+            Err(e) => panic!("probe stopped and restored: {e}"),
+        }
+    }
+
+    /// The layer-2 probe and its restore on the simulated keyboard: the frames each outcome
+    /// sends, and that a failure partway still turns Win lock off on both layers.
+    #[test]
+    fn the_layer2_probe_restores_whatever_happens() {
+        let o1 = [0, 0, 0];
+        let sets = |l: &Link<Fake, FakeClock>| -> Vec<Vec<u8>> {
+            l.transport
+                .frames
+                .iter()
+                .filter(|f| f[0] & 0x80 == 0)
+                .map(|f| f[..3].to_vec())
+                .collect()
+        };
+        let (to4, to0, on, off) = (vec![5, 4, 0], vec![5, 0, 0], vec![6, 0, 1], vec![6, 0, 0]);
+        // per-layer: layer 1 still reads 00 while layer 2 has Win lock on
+        let mut l = link(&[
+            "8504", "86000000", "86000100", "8500", "86000000", "86000100", "86000000", "86000000",
+        ]);
+        let mut o2 = None;
+        assert_eq!(layer2_probe(&mut l, o1, &mut o2), Ok(false));
+        layer2_restore(&mut l, o1, o2, false);
+        assert_eq!(
+            sets(&l),
+            [
+                to4.clone(),
+                on.clone(),
+                to0.clone(),
+                to4.clone(),
+                off.clone(),
+                to0.clone()
+            ]
+        );
+        // shared: layer 1 reads Win lock on too; restored on layer 1 alone
+        let mut l = link(&[
+            "8504", "86000000", "86000100", "8500", "86000100", "86000100",
+        ]);
+        let mut o2 = None;
+        assert_eq!(layer2_probe(&mut l, o1, &mut o2), Ok(true));
+        layer2_restore(&mut l, o1, o2, true);
+        assert_eq!(
+            sets(&l),
+            [
+                to4.clone(),
+                on.clone(),
+                to0.clone(),
+                to0.clone(),
+                off.clone()
+            ]
+        );
+        // the flip doesn't read back: stopped, and layer 2's options and layer 1 restored
+        let mut l = link(&[
+            "8504", "86000000", "86000000", "86000100", "86000000", "86000000",
+        ]);
+        let mut o2 = None;
+        assert!(layer2_probe(&mut l, o1, &mut o2).is_err());
+        layer2_restore(&mut l, o1, o2, false);
+        assert_eq!(
+            sets(&l),
+            [
+                to4.clone(),
+                on.clone(),
+                to4.clone(),
+                off.clone(),
+                to0.clone()
+            ]
+        );
+        // the layer switch doesn't land: nothing flipped, back to layer 1, nothing else written
+        let mut l = link(&["8500", "86000000"]);
+        let mut o2 = None;
+        assert!(layer2_probe(&mut l, o1, &mut o2).is_err() && o2.is_none());
+        layer2_restore(&mut l, o1, o2, false);
+        assert_eq!(sets(&l), [to4, to0]);
     }
 }

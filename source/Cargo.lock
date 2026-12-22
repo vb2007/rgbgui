@@ -3638,12 +3638,14 @@ dependencies = [
 
 [[package]]
 name = "rgbgui"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "i-slint-backend-testing",
+ "image",
  "libc",
  "slint",
  "slint-build",
+ "zbus",
 ]
 
 [[package]]
@@ -3952,6 +3954,7 @@ dependencies = [
  "const-field-offset",
  "i-slint-backend-linuxkms",
  "i-slint-backend-selector",
+ "i-slint-backend-winit",
  "i-slint-common",
  "i-slint-core",
  "i-slint-core-macros",

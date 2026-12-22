@@ -107,6 +107,28 @@ pub enum Kind {
         /// The driver's encoder size, for a live "N of M bytes" while editing.
         size: MacroSize,
     },
+    /// A screen's stored picture slots. Uploads can't be read back, so there is no current
+    /// value; `enabled` is false while the device cools down after an upload.
+    Picture {
+        width: u16,
+        height: u16,
+        /// One name per stored slot ("Picture 1").
+        slots: Vec<String>,
+    },
+    /// A grid of choices per key, such as a DKS trigger map (rows: actions, columns: stages).
+    /// Indexed by position in `keys`; `led_index` is ignored here.
+    KeyGrid {
+        keys: Vec<Key>,
+        rows: Vec<String>,
+        cols: Vec<String>,
+        /// What a cell can be; cells hold indices into this.
+        options: Vec<String>,
+        /// Parallel to `cols`: the option indices each column accepts; empty (or missing) = all.
+        allowed: Vec<Vec<usize>>,
+        /// Parallel to `keys`: `rows × cols` option indices, row-major (`r * cols.len() + c`).
+        /// `None` = unknown (write-only firmware).
+        values: Vec<Option<Vec<u8>>>,
+    },
 }
 
 /// What a key or button does.
@@ -378,6 +400,36 @@ impl Control {
                     ..new.clone()
                 };
             }
+            // write-only: checked here, stored only on the device
+            (
+                Kind::Picture {
+                    width,
+                    height,
+                    slots,
+                },
+                Value::Picture(slot, pixels),
+            ) if *slot < slots.len() && pixels.len() == *width as usize * *height as usize => {}
+            (
+                Kind::KeyGrid {
+                    keys,
+                    rows,
+                    cols,
+                    options,
+                    allowed,
+                    values,
+                },
+                Value::KeyGrid(i, cells),
+            ) if *i < keys.len()
+                && *i < values.len()
+                && cells.len() == rows.len() * cols.len()
+                && cells.iter().enumerate().all(|(n, &c)| {
+                    let c = usize::from(c);
+                    let column = allowed.get(n % cols.len()).map_or(&[][..], Vec::as_slice);
+                    c < options.len() && (column.is_empty() || column.contains(&c))
+                }) =>
+            {
+                values[*i] = Some(cells.clone())
+            }
             _ => {
                 return Err(invalid(format!(
                     "{value:?} is not valid for control {}",
@@ -408,6 +460,10 @@ pub enum Value {
     Action(usize, Action),
     /// Replaces one macro slot.
     Macro(usize, Macro),
+    /// (slot, width × height pixels, row-major `y * width + x`, already scaled) for `Picture`.
+    Picture(usize, Vec<Rgb>),
+    /// (key index in `KeyGrid::keys`, `rows × cols` option indices, row-major)
+    KeyGrid(usize, Vec<u8>),
 }
 
 /// A finite value in `min..=max`, snapped to `step` from `min`.
@@ -584,6 +640,57 @@ fn invalid(msg: String) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, msg)
 }
 
+/// A lighting scene shown on every device at once (#76). `TwoColour` is a loop between two
+/// colours.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Scene {
+    Off,
+    Static(Rgb),
+    Rainbow,
+    TwoColour(Rgb, Rgb),
+}
+
+/// How close a device's plan comes to a scene.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Fit {
+    Exact,
+    /// What differs and why, for the user.
+    Close(String),
+    /// Why the device can't show it.
+    Unsupported(String),
+}
+
+/// The control changes that show a scene on one device, in order.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScenePlan {
+    pub changes: Vec<(String, Value)>,
+    pub fit: Fit,
+    /// The device paces its writes (seconds apart), so scenes apply it after the others.
+    pub slow: bool,
+}
+
+impl ScenePlan {
+    pub fn exact(changes: Vec<(String, Value)>) -> Self {
+        Self {
+            changes,
+            fit: Fit::Exact,
+            slow: false,
+        }
+    }
+    pub fn close(changes: Vec<(String, Value)>, why: &str) -> Self {
+        Self {
+            fit: Fit::Close(why.into()),
+            ..Self::exact(changes)
+        }
+    }
+    pub fn unsupported(why: &str) -> Self {
+        Self {
+            fit: Fit::Unsupported(why.into()),
+            ..Self::exact(Vec::new())
+        }
+    }
+}
+
 /// One connected device. Drivers are created by `devices::detect` and then used only
 /// from the I/O worker thread.
 pub trait Device: Send {
@@ -597,6 +704,16 @@ pub trait Device: Send {
     fn controls(&mut self) -> io::Result<Vec<Control>>;
     /// Writes one change. The worker calls `controls` afterwards.
     fn set(&mut self, control: &str, value: &Value) -> io::Result<()>;
+    /// The changes that show `scene` here, through `set`. Never an `Action` control (save,
+    /// apply, reset) and never a write to flash: a scene is a look, not a saved setting.
+    fn scene(&self, _scene: &Scene) -> ScenePlan {
+        ScenePlan::unsupported("no scene support yet")
+    }
+    /// Whether the device has lights at all. Scenes leave out a device without them (the
+    /// sensors), rather than listing it as "not shown".
+    fn has_lighting(&self) -> bool {
+        true
+    }
 }
 
 #[cfg(test)]
@@ -1029,5 +1146,66 @@ mod tests {
         );
         // valid but usize::MAX bytes, with another slot also usize::MAX: an error, not an overflow
         assert!(c.apply(&Value::Macro(1, m(vec![Step::Delay(1)]))).is_err());
+    }
+
+    #[test]
+    fn a_picture_needs_a_real_slot_and_exactly_width_times_height_pixels() {
+        let kind = Kind::Picture {
+            width: 4,
+            height: 2,
+            slots: vec!["Picture 1".into(), "Picture 2".into()],
+        };
+        let mut c = Control::new("screen", "Screen", kind.clone());
+        c.apply(&Value::Picture(1, vec![[1, 2, 3]; 8])).unwrap();
+        assert_eq!(c.kind, kind, "write-only: nothing is stored");
+        assert!(c.apply(&Value::Picture(2, vec![[0; 3]; 8])).is_err());
+        assert!(c.apply(&Value::Picture(0, vec![[0; 3]; 7])).is_err());
+        assert!(c.apply(&Value::Picture(0, vec![[0; 3]; 9])).is_err());
+    }
+
+    #[test]
+    fn a_key_grid_takes_rows_times_cols_valid_cells_for_a_real_key() {
+        let key = |label: &str| Key {
+            label: label.into(),
+            led_index: 0,
+            x: 0.0,
+            y: 0.0,
+            w: 1.0,
+            h: 1.0,
+        };
+        let mut c = Control::new(
+            "dks",
+            "DKS",
+            Kind::KeyGrid {
+                keys: vec![key("A"), key("B")],
+                rows: vec!["Row 1".into(), "Row 2".into()],
+                cols: vec!["Press".into(), "Bottom".into(), "Release".into()],
+                options: vec!["None".into(), "Tap".into(), "Hold".into()],
+                // "Release" takes only None or Tap
+                allowed: vec![vec![], vec![], vec![0, 1]],
+                values: vec![None, None],
+            },
+        );
+        c.apply(&Value::KeyGrid(1, vec![2, 1, 1, 0, 2, 1])).unwrap();
+        let Kind::KeyGrid { values, .. } = &c.kind else {
+            unreachable!()
+        };
+        assert_eq!(values, &[None, Some(vec![2, 1, 1, 0, 2, 1])]);
+        for bad in [
+            Value::KeyGrid(2, vec![0; 6]),             // no such key
+            Value::KeyGrid(0, vec![0; 5]),             // too few cells
+            Value::KeyGrid(0, vec![0; 7]),             // too many
+            Value::KeyGrid(0, vec![0, 0, 0, 0, 0, 3]), // no option 3
+            Value::KeyGrid(0, vec![0, 0, 2, 0, 0, 0]), // Hold in "Release", row 1
+            Value::KeyGrid(0, vec![0, 0, 0, 0, 0, 2]), // and row 2
+        ] {
+            assert!(c.apply(&bad).is_err(), "{bad:?}");
+        }
+        // a driver's values shorter than its keys: refused, not a panic
+        let Kind::KeyGrid { values, .. } = &mut c.kind else {
+            unreachable!()
+        };
+        values.pop();
+        assert!(c.apply(&Value::KeyGrid(1, vec![0; 6])).is_err());
     }
 }

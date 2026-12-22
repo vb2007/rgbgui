@@ -1,0 +1,124 @@
+import { LineEdit, ListView, Palette } from "std-widgets.slint";
+import { Theme } from "../theme.slint";
+import { Backend } from "../model.slint";
+
+// A filterable list: type to narrow it; Up and Down (or a click) pick, as in a list box, so the
+// pick is what screen readers announce and what the accent fill shows. Picking only stages.
+export component SearchList inherits VerticalLayout {
+    in property <[string]> items;
+    in property <string> label; // what is being picked, for accessible names
+    in property <bool> enabled: true;
+    in-out property <int> picked: -1; // index into items
+    // Enter or a click on an item, with its index into items: for a list in a popup, which
+    // closes then. It carries the item because a closing popup drops the queued `changed
+    // picked` (Slint runs change callbacks later), so the pick must be taken from here.
+    callback activated(int);
+    private property <string> query;
+    private property <[int]> shown: Backend.filter(root.items, root.query);
+    private property <int> cursor: -1; // index into shown; -1 before the first pick
+    private property <length> row-height: 26px;
+    spacing: 4px;
+    forward-focus: search;
+
+    function pick(i: int) {
+        if root.enabled && i >= 0 && i < root.shown.length {
+            root.cursor = i;
+            root.picked = root.shown[i];
+        }
+    }
+
+    // keep the picked row in view while arrowing through the list
+    changed cursor => {
+        if root.cursor >= 0 {
+            entries.ensure-row-visible(root.cursor, ScrollBehavior.instant);
+        }
+    }
+
+    // a pick reset from outside (the picker resets after Apply) starts the arrows at the top
+    changed picked => {
+        if root.picked < 0 {
+            root.cursor = -1;
+        }
+    }
+
+    search := LineEdit {
+        enabled: root.enabled;
+        placeholder-text: "Search";
+        accessible-label: "Search " + root.label;
+        edited(t) => {
+            root.query = t;
+            // the first Down picks the first match
+            root.cursor = -1;
+        }
+        key-pressed(e) => {
+            if e.text == Key.DownArrow {
+                root.pick(min(root.cursor + 1, root.shown.length - 1));
+                return accept;
+            }
+            if e.text == Key.UpArrow {
+                root.pick(max(root.cursor - 1, 0));
+                return accept;
+            }
+            if e.text == "\n" {
+                root.pick(root.cursor);
+                if root.cursor >= 0 {
+                    root.activated(root.shown[root.cursor]);
+                }
+                return accept;
+            }
+            reject
+        }
+    }
+
+    entries := ListView {
+        height: 6 * root.row-height;
+        accessible-role: list;
+        accessible-label: root.label;
+        for idx[i] in root.shown: Rectangle {
+            height: root.row-height;
+            // the pick is filled with the accent colour, at least 3:1 against the list
+            background: idx == root.picked ? Palette.accent-background : transparent;
+            accessible-role: list-item;
+            accessible-label: root.items[idx];
+            accessible-item-selected: idx == root.picked;
+            accessible-action-default => {
+                root.pick(i);
+            }
+
+            // while the search has focus (where Up and Down act), an inner ring in the pick's
+            // text colour, which contrasts with the fill in both themes
+            if search.has-focus && idx == root.picked: Rectangle {
+                x: 2px;
+                y: 2px;
+                width: parent.width - 4px;
+                height: parent.height - 4px;
+                border-width: 1.5px;
+                border-color: Palette.accent-foreground;
+            }
+
+            HorizontalLayout {
+                padding-left: 8px;
+
+                Text {
+                    text: root.items[idx];
+                    vertical-alignment: center;
+                    color: idx == root.picked ? Palette.accent-foreground : Theme.text;
+                    overflow: elide;
+                }
+            }
+
+            TouchArea {
+                enabled: root.enabled;
+                clicked => {
+                    root.pick(i);
+                    root.activated(idx);
+                }
+            }
+        }
+    }
+
+    if root.shown.length == 0: Text {
+        text: "No match";
+        color: Theme.muted;
+    }
+}
