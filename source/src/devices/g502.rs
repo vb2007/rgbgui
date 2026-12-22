@@ -609,6 +609,18 @@ pub fn decode_macro(
     }
 }
 
+/// A macro sector holding `ops` at offset 0, then FF, sealed. With no ops it's the empty
+/// macro (End, CRC B9 2A), which stands in for an erased sector: the mouse stores a sector
+/// without a CRC but reports a failure at memoryWriteEnd (#202's sitting), so the app never
+/// writes one. `ops` must fit (253 bytes encoded).
+pub fn sealed_macro(ops: &[MacroOp]) -> [u8; SECTOR_SIZE] {
+    let mut d = [0xFFu8; SECTOR_SIZE];
+    let m = encode_macro(ops);
+    d[..m.len()].copy_from_slice(&m);
+    seal(&mut d);
+    d
+}
+
 /// Encodes ops as one stream ending in End (no jumps; placing it in flash is separate).
 pub fn encode_macro(ops: &[MacroOp]) -> Vec<u8> {
     let mut out = Vec::new();
@@ -1269,9 +1281,10 @@ impl<T: Read + Write> Session<T> {
     }
 
     /// Writes one macro sector, sealed, over `original` (the bytes read from the mouse just
-    /// before). Backs up first, refuses if the sector changed on the mouse or in host mode,
-    /// and writes `original` back byte for byte if the write fails; `original` may be an
-    /// erased sector (all FF, no valid CRC), which only this restore may write.
+    /// before). Backs up first, and refuses if the sector changed on the mouse, in host mode,
+    /// or when `original` is neither sealed nor erased. If the write fails it writes `original`
+    /// back, an erased one as the sealed empty macro: nothing here writes a sector without a
+    /// CRC (#24 caution 5). If that fails too, the error says what the sector holds now.
     /// `set_macro` calls it, after its own checks.
     pub fn write_macro_sector(
         &mut self,
@@ -1293,6 +1306,12 @@ impl<T: Read + Write> Session<T> {
         if !crc_ok(data) {
             return Err(refuse("macro sectors are written sealed (CRC)"));
         }
+        let erased = original.iter().all(|&b| b == 0xFF);
+        if !crc_ok(original) && !erased {
+            return Err(refuse(format!(
+                "macro sector {sector}'s CRC is wrong; it stays as it is"
+            )));
+        }
         self.check_writable()?;
         self.backup()?;
         self.check_writable()?;
@@ -1304,12 +1323,23 @@ impl<T: Read + Write> Session<T> {
         let Err(e) = self.write_raw(sector, data) else {
             return Ok(());
         };
-        let restore = match self.write_raw(sector, original) {
+        let back = if erased { sealed_macro(&[]) } else { *original };
+        let restore = match self.write_raw(sector, &back) {
+            Ok(()) if erased => "it holds an empty macro again".to_string(),
             Ok(()) => "the old contents were written back".to_string(),
-            Err(r) => format!(
-                "writing the old contents back failed too ({r}); a backup is in {}",
-                self.backup_root.display()
-            ),
+            Err(r) => {
+                let now = match self.read_sector(sector) {
+                    Ok(d) if d == *original => "its old contents",
+                    Ok(d) if d == back => "an empty macro",
+                    Ok(_) => "something else",
+                    Err(_) => "something unreadable",
+                };
+                format!(
+                    "writing the old contents back failed too ({r}); it holds {now} now; a \
+                     backup is in {}",
+                    self.backup_root.display()
+                )
+            }
         };
         Err(io::Error::other(format!(
             "writing macro sector {sector} failed: {e}; {restore}"
@@ -2723,6 +2753,8 @@ mod tests {
         trigger: Option<(u16, Trigger)>,
         pending: Option<(u16, Vec<u8>)>,
         corrupt_next_write: bool,
+        /// Refuses every memoryAddrWrite (error 5), so nothing gets written.
+        fail_writes: bool,
         /// (feature, function, params) of every request.
         log: Vec<(u16, u8, Vec<u8>)>,
         out: VecDeque<Vec<u8>>,
@@ -2756,6 +2788,7 @@ mod tests {
             trigger: None,
             pending: None,
             corrupt_next_write: false,
+            fail_writes: false,
             log: vec![],
             out: VecDeque::new(),
         })))
@@ -2826,6 +2859,7 @@ mod tests {
                         _ => return Err(0x02),
                     }
                 }
+                (F_ONBOARD_PROFILES, 6) if self.fail_writes => return Err(0x05),
                 (F_ONBOARD_PROFILES, 6) => {
                     assert_eq!(&p[2..6], &[0, 0, 0x00, 0xFF], "offset 0, length 255");
                     self.pending = Some((u16::from_be_bytes([p[0], p[1]]), vec![]));
@@ -2842,10 +2876,15 @@ mod tests {
                 (F_ONBOARD_PROFILES, 8) => {
                     let (s, data) = self.pending.take().ok_or(0x05)?;
                     let mut d: [u8; SECTOR_SIZE] = data[..SECTOR_SIZE].try_into().unwrap();
+                    // Like the mouse: a sector without a valid CRC is stored, then refused.
+                    let sealed = crc_ok(&d);
                     if std::mem::take(&mut self.corrupt_next_write) {
                         d[100] ^= 0xFF;
                     }
                     self.sectors.insert(s, d);
+                    if !sealed {
+                        return Err(0x04);
+                    }
                     vec![]
                 }
                 (F_ONBOARD_PROFILES, 0xB) => vec![self.dpi_index],
@@ -4276,14 +4315,6 @@ mod tests {
         assert_eq!(decode_macro(|_| Some(lp), 6, 0), Err(MacroError::TooLong));
     }
 
-    fn sealed_macro(ops: &[MacroOp]) -> [u8; SECTOR_SIZE] {
-        let mut d = [0xFFu8; SECTOR_SIZE];
-        let m = encode_macro(ops);
-        d[..m.len()].copy_from_slice(&m);
-        seal(&mut d);
-        d
-    }
-
     const TYPE_A: [MacroOp; 2] = [
         MacroOp::Key {
             down: true,
@@ -4339,6 +4370,13 @@ mod tests {
             s.write_macro_sector(6, &data, &other)
                 .unwrap_err()
                 .to_string()
+                .contains("CRC is wrong"),
+            "an original that is neither sealed nor erased"
+        );
+        assert!(
+            s.write_macro_sector(6, &data, &sealed_macro(&[]))
+                .unwrap_err()
+                .to_string()
                 .contains("changed")
         );
         st.borrow_mut().onboard_mode = 2;
@@ -4352,16 +4390,44 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_macro_write_restores_the_erased_sector_exactly() {
+    fn a_failed_macro_write_leaves_a_sealed_sector() {
+        // An erased sector goes back as the sealed empty macro, never as raw FF (caution 5).
         let (mut s, st, _tmp) = session("macro-restore");
         st.borrow_mut().corrupt_next_write = true;
         let e = s.write_macro_sector(6, &sealed_macro(&TYPE_A), &[0xFF; SECTOR_SIZE]);
-        assert!(e.unwrap_err().to_string().contains("written back"));
+        assert!(e.unwrap_err().to_string().contains("empty macro again"));
+        assert_eq!(st.borrow().sectors[&6], sealed_macro(&[]));
+        // A sealed sector goes back byte for byte.
+        let old = sealed_macro(&TYPE_A[..1]);
+        st.borrow_mut().sectors.insert(7, old);
+        st.borrow_mut().corrupt_next_write = true;
+        let e = s.write_macro_sector(7, &sealed_macro(&TYPE_A), &old);
+        assert!(
+            e.unwrap_err()
+                .to_string()
+                .contains("old contents were written back")
+        );
+        assert_eq!(st.borrow().sectors[&7], old);
+        // Both writes failing: the error says what the sector holds now.
+        st.borrow_mut().fail_writes = true;
+        let e = s
+            .write_macro_sector(7, &sealed_macro(&TYPE_A), &old)
+            .unwrap_err();
+        assert!(e.to_string().contains("holds its old contents now"), "{e}");
+    }
+
+    /// The fake mouse, like the real one (#202's sitting), stores a sector without a CRC but
+    /// refuses it at memoryWriteEnd.
+    #[test]
+    fn the_fake_refuses_a_crc_less_sector_at_write_end() {
+        let (mut s, st, _tmp) = session("crc-less");
+        assert!(s.write_raw(6, &[0xFF; SECTOR_SIZE]).is_err());
         assert_eq!(
             st.borrow().sectors[&6],
             [0xFF; SECTOR_SIZE],
-            "erased again, CRC bytes too"
+            "stored anyway"
         );
+        s.write_raw(6, &sealed_macro(&[])).unwrap();
     }
 
     #[test]
@@ -5276,6 +5342,57 @@ mod tests {
         (sealed_macro(&ops), p.sealed())
     }
 
+    /// The editor's path writes the same bytes the live test ran (#202): Macro 1 = key a down
+    /// and up in sector 6 (CRC D9 1D), and G9 bound to it, saved (CRC 3B 25).
+    #[test]
+    fn macro_editing_writes_the_bytes_run_live() {
+        let (mut s, st, _tmp) = session("macro-live-bytes");
+        let original: [u8; SECTOR_SIZE] = P1.try_into().unwrap();
+        let (live_s6, live_p1) = macro_test_sectors(&original, false);
+        let key = |down| Step::Key {
+            usage: 0x0007_0004,
+            down,
+        };
+        let m = |steps| Macro {
+            name: "Macro 1".into(),
+            repeat: None,
+            steps: Some(steps),
+            bound: false,
+        };
+        s.set("macros", &Value::Macro(0, m(vec![key(true), key(false)])))
+            .unwrap();
+        assert_eq!(st.borrow().sectors[&6], live_s6);
+        let writes = flash_frames(&st);
+        s.set("macros", &Value::Macro(0, m(vec![key(true), key(false)])))
+            .unwrap();
+        assert_eq!(flash_frames(&st), writes, "unchanged: nothing written");
+        let macro_1 = actions_names().len();
+        s.set("buttons", &Value::Action(8, Action::Named(macro_1)))
+            .unwrap();
+        s.set("save", &Value::Trigger).unwrap();
+        assert_eq!(st.borrow().sectors[&1], live_p1);
+        // Steps not run live yet, and a macro over one sector, are refused before any write.
+        let writes = flash_frames(&st);
+        for steps in [
+            vec![key(true), Step::Delay(50), key(false)],
+            vec![Step::Key {
+                usage: 0x000C_00E9,
+                down: true,
+            }],
+            vec![Step::Button {
+                button: 1,
+                down: true,
+            }],
+            vec![key(true); 90], // 270 bytes
+        ] {
+            assert!(s.set("macros", &Value::Macro(1, m(steps))).is_err());
+        }
+        assert_eq!(flash_frames(&st), writes);
+        // Emptying a macro writes the sealed empty one (CRC B9 2A), never raw FF.
+        s.set("macros", &Value::Macro(0, m(vec![]))).unwrap();
+        assert_eq!(st.borrow().sectors[&6], sealed_macro(&[]));
+    }
+
     #[test]
     fn the_macro_test_writes_exactly_the_checked_bytes() {
         let original: [u8; SECTOR_SIZE] = P1.try_into().unwrap();
@@ -5916,8 +6033,8 @@ mod tests {
     /// sector 6 overwritten with a sealed empty macro (End, then FF, CRC B9 2A), each read back
     /// byte for byte, from either save or half of one; anything else is refused. Not a raw
     /// all-FF erase: in the first sitting that one landed but reported a failure, most likely
-    /// memoryWriteEnd refusing a sector without a CRC (#202). Both go through the guarded write primitives, not Save, because
-    /// `validate` refuses macro bindings until this test has passed.
+    /// memoryWriteEnd refusing a sector without a CRC (#202). Both use the guarded write
+    /// primitives directly, as they did when this test gated macro editing.
     #[test]
     #[ignore = "writes G502 flash; needs RGBGUI_LIVE_WRITE=<this test>"]
     fn live_macro() {
