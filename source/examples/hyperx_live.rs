@@ -23,7 +23,10 @@ const STEPS: &[&str] = &[
     "static-red",
     "per-led-green",
     "per-led-blink",
+    "per-led-blink-fast",
     "rainbow",
+    "heartbeat",
+    "bounce",
     "random-comet",
 ];
 
@@ -56,8 +59,23 @@ fn plan(which: &str) -> Vec<Write> {
         "per-led-green" => ram::encode_independent(ram::Independent::Static, &all(GREEN)),
         // Per-LED blink at the GUI's defaults (Blink's on/off, 2 s each).
         "per-led-blink" => {
-            ram::encode_per_led_blink(Effect::BLINK_ON, Effect::BLINK_OFF.0, &all(RED))
+            ram::encode_per_led_blink(Effect::BLINK_ON, Effect::BLINK_OFF.0, 100, &all(RED))
         }
+        // Per-LED blink with on/off at 0.5 s: does the pace change? (Which timers drive E5=25.)
+        "per-led-blink-fast" => ram::encode_per_led_blink(0x01F4, 0x01F4, 100, &all(RED)),
+        // Heartbeat and Bounce at the values #28's evening check used on the near stick.
+        "heartbeat" => ram::encode(Heartbeat {
+            color: RED,
+            brightness: 100,
+            on: 0x01F4,
+            off: 0x07D0,
+            delay: 0x03E8,
+        }),
+        "bounce" => ram::encode(Bounce {
+            color: RED,
+            brightness: 100,
+            timer: 0x01F4,
+        }),
         // Rainbow at the GUI's new default timer.
         "rainbow" => ram::encode(Rainbow {
             brightness: 100,
@@ -222,14 +240,34 @@ mod tests {
                 leds.extend([(r, 0xFF), (r + 1, 0x00), (r + 2, 0x00), (r + 0x10, 0x64)]);
             }
         }
-        let mode = [
-            (0xE5, 0x25),
-            (0xD3, 0x07),
-            (0xD4, 0xD0),
-            (0xDB, 0x07),
-            (0xDC, 0xD0),
-        ];
-        assert_eq!(plan("per-led-blink"), [f(&mode), f(&leds)].concat());
+        let mode = |t: [u8; 2]| {
+            vec![
+                (0xE5, 0x25),
+                (0xD1, 0x01),
+                (0xD2, 0xF4),
+                (0xD3, t[0]),
+                (0xD4, t[1]),
+                (0xD5, 0x03),
+                (0xD6, 0xE8),
+                (0xD7, 0x00),
+                (0xD8, 0x00),
+                (0xD9, 0x00),
+                (0xDA, 0x00),
+                (0xDB, t[0]),
+                (0xDC, t[1]),
+                (0xEA, 0x00),
+                (0xEB, 0x00),
+            ]
+        };
+        let dd = f(&[(0xDD, 0x64)]);
+        assert_eq!(
+            plan("per-led-blink"),
+            [f(&mode([0x07, 0xD0])), f(&leds), dd.clone()].concat()
+        );
+        assert_eq!(
+            plan("per-led-blink-fast"),
+            [f(&mode([0x01, 0xF4])), f(&leds), dd].concat()
+        );
         assert_eq!(
             plan("rainbow"),
             [
