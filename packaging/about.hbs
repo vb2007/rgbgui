@@ -1,0 +1,16 @@
+Third-party licences for RGB GUI
+
+RGB GUI is MIT-licensed (see LICENSE). The binary bundles the Rust crates below,
+each under the licence it is listed with, and the Cantarell font (at the end).
+{{#each licenses}}
+
+================================================================================
+{{{name}}} ({{id}})
+
+Used by:
+{{#each used_by}}
+- {{crate.name}} {{crate.version}}{{#if crate.repository}} ({{{crate.repository}}}){{/if}}
+{{/each}}
+
+{{{text}}}
+{{/each}}
