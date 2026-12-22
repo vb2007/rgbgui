@@ -2417,7 +2417,8 @@ pub fn keymap_controls(stored: &Stored, actions: &mut Actions) -> Vec<Control> {
 }
 
 /// The vendor interface: `0xFFFF:2`, no report id, 64-byte feature report. Interfaces 0 and 1
-/// carry the keystrokes and are never opened.
+/// carry the keystrokes and are never opened. Wired only: a Bluetooth node has no USB interface
+/// number, and the board refuses screen uploads over Bluetooth and 2.4 GHz.
 fn is_vendor_node(interface: Option<u8>, descriptor: &[u8]) -> bool {
     interface == Some(2) && descriptor.starts_with(&[0x06, 0xFF, 0xFF, 0x09, 0x02])
 }
@@ -2436,9 +2437,6 @@ fn backup_root() -> std::path::PathBuf {
 pub fn probe() -> io::Result<Vec<Box<dyn Device>>> {
     Ok(hidraw::find(VID, PID)
         .into_iter()
-        // wired only (PID 4015, a USB bus path): Bluetooth writes are other reports, and the
-        // board refuses screen uploads over 2.4 GHz and Bluetooth
-        .filter(|n| n.phys.starts_with("usb-"))
         .filter(|n| {
             n.report_descriptor()
                 .is_ok_and(|d| is_vendor_node(n.interface, &d))
