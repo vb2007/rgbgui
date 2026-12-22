@@ -36,12 +36,21 @@ const ID_SET_SETTINGS_VALUES: u8 = 0x87;
 /// Pinned on purpose: one bit away are 0xA9 (set serial number), 0x88 (clear settings),
 /// 0x81 (clear digital mappings) and 0x8B.
 const ID_GET_SETTINGS_VALUES: u8 = 0x89;
+/// Pinned on purpose: one bit away are 0x8F (trigger haptic pulse), 0x8A, 0x89, 0x83, 0xAB.
+const ID_GET_SETTINGS_MAXS: u8 = 0x8B;
+/// Pinned on purpose: one bit away are 0x8D (set controller mode), 0x8E (load default
+/// settings), 0x88 (clear settings), 0x84, 0xAC.
+const ID_GET_SETTINGS_DEFAULTS: u8 = 0x8C;
+/// The only feature commands this driver can build; [`feature_frame`] refuses all others.
+const FEATURE_COMMANDS: [u8; 4] = [
+    ID_SET_SETTINGS_VALUES,
+    ID_GET_SETTINGS_VALUES,
+    ID_GET_SETTINGS_MAXS,
+    ID_GET_SETTINGS_DEFAULTS,
+];
 /// `SETTING_LED_USER_BRIGHTNESS`, entry 45 of the controller's settings enum.
 const SETTING_LED_USER_BRIGHTNESS: u8 = 0x2d;
 pub const MAX_LED_BRIGHTNESS: u16 = 100;
-
-/// What hid-steam's settings reset leaves the LED at (read back live, 2026-12-22).
-pub const DEFAULT_LED_BRIGHTNESS: u16 = 50;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Charge {
@@ -89,34 +98,63 @@ pub fn parse_wireless(report: &[u8]) -> Option<bool> {
 /// Feature report `0x01`, `SET_SETTINGS_VALUES` with one setting:
 /// `[01, 87, 03 (payload length), 2d, value u16 LE, 0…]`, 64 bytes.
 pub fn encode_led_brightness(percent: u16) -> [u8; FEATURE_LEN] {
-    let mut p = [0; FEATURE_LEN];
-    let [lo, hi] = percent.min(MAX_LED_BRIGHTNESS).to_le_bytes();
-    p[..6].copy_from_slice(&[
-        FEATURE_REPORT_ID,
+    feature_frame(
         ID_SET_SETTINGS_VALUES,
-        3,
         SETTING_LED_USER_BRIGHTNESS,
-        lo,
-        hi,
-    ]);
+        percent.min(MAX_LED_BRIGHTNESS),
+    )
+}
+
+/// The one constructor of feature reports: `[01, cmd, 03, setting, value u16 LE, 0…]`,
+/// 64 bytes, for the pinned commands in [`FEATURE_COMMANDS`] only.
+fn feature_frame(cmd: u8, setting: u8, value: u16) -> [u8; FEATURE_LEN] {
+    assert!(
+        FEATURE_COMMANDS.contains(&cmd),
+        "feature command {cmd:#04x} is not allowed"
+    );
+    let mut p = [0; FEATURE_LEN];
+    let [lo, hi] = value.to_le_bytes();
+    p[..6].copy_from_slice(&[FEATURE_REPORT_ID, cmd, 3, setting, lo, hi]);
     p
+}
+
+/// A read-only query for one setting: its current value (`0x89`), maximum (`0x8B`) or
+/// default (`0x8C`), as `[01, cmd, 03, setting, 0, 0, 0…]`.
+pub fn encode_query(cmd: u8, setting: u8) -> [u8; FEATURE_LEN] {
+    assert!(
+        [
+            ID_GET_SETTINGS_VALUES,
+            ID_GET_SETTINGS_MAXS,
+            ID_GET_SETTINGS_DEFAULTS
+        ]
+        .contains(&cmd),
+        "{cmd:#04x} is not a settings query"
+    );
+    feature_frame(cmd, setting, 0)
 }
 
 /// Feature report `0x01`, `GET_SETTINGS_VALUES` asking for one setting:
 /// `[01, 89, 03, setting, 0, 0, 0…]`, 64 bytes. SDL types the request and the reply as the same
 /// `{setting, u16 value}` list as `SET_SETTINGS_VALUES`; the controller fills in the values.
 pub fn encode_get_setting(setting: u8) -> [u8; FEATURE_LEN] {
-    let mut p = [0; FEATURE_LEN];
-    p[..4].copy_from_slice(&[FEATURE_REPORT_ID, ID_GET_SETTINGS_VALUES, 3, setting]);
-    p
+    encode_query(ID_GET_SETTINGS_VALUES, setting)
 }
 
 /// The reply to [`encode_get_setting`], read with a get-feature of report `0x01`:
 /// `[01, 89, len, (setting, value u16 LE)…]`. Returns the value of `setting` if it's there.
 pub fn parse_setting_reply(reply: &[u8], setting: u8) -> Option<u16> {
-    let [FEATURE_REPORT_ID, ID_GET_SETTINGS_VALUES, len, rest @ ..] = reply else {
+    parse_reply(reply, ID_GET_SETTINGS_VALUES, setting)
+}
+
+/// The reply to [`encode_query`]: `[01, cmd, len, (setting, value u16 LE)…]`; the value of
+/// `setting` if the reply echoes `cmd` and contains it.
+pub fn parse_reply(reply: &[u8], cmd: u8, setting: u8) -> Option<u16> {
+    let [FEATURE_REPORT_ID, echoed, len, rest @ ..] = reply else {
         return None;
     };
+    if *echoed != cmd {
+        return None;
+    }
     rest.get(..(*len as usize).min(rest.len()))?
         .as_chunks::<3>()
         .0
@@ -127,7 +165,7 @@ pub fn parse_setting_reply(reply: &[u8], setting: u8) -> Option<u16> {
 
 /// Asks the controller for its LED brightness through an open slot node.
 /// The wireless controller sometimes stalls a feature report (EPIPE) while the puck relays it
-/// over the air; the kernel retries those up to 50 times, 20 ms apart. Retries EPIPE only and
+/// over the air; the kernel makes up to 50 attempts, 20 ms apart. Retries EPIPE only and
 /// counts the retries.
 fn retry_epipe<T>(retries: &mut u32, mut f: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     // 50 attempts in all, like the kernel's do/while(--retries) starting at 50.
@@ -147,8 +185,25 @@ fn retry_epipe<T>(retries: &mut u32, mut f: impl FnMut() -> io::Result<T>) -> io
 /// doesn't parse is asked for again, at most 5 times. Verified live (2026-12-22): the reply
 /// echoes `01 89 03 2d <value u16 LE>`.
 fn read_led(dev: &dyn SlotIo, retries: &mut u32) -> io::Result<(Option<u16>, Vec<u8>)> {
-    let query = encode_get_setting(SETTING_LED_USER_BRIGHTNESS);
-    retry_epipe(retries, || dev.send_feature(&query))?;
+    query(
+        dev,
+        ID_GET_SETTINGS_VALUES,
+        SETTING_LED_USER_BRIGHTNESS,
+        retries,
+    )
+}
+
+/// One read-only settings query (`cmd` = values, maximums or defaults) through an open slot:
+/// set-feature, then get-feature until the reply echoes `cmd` and `setting` (at most 5 tries),
+/// with the kernel's EPIPE retries. Returns the value if it came, and the last raw reply.
+fn query(
+    dev: &dyn SlotIo,
+    cmd: u8,
+    setting: u8,
+    retries: &mut u32,
+) -> io::Result<(Option<u16>, Vec<u8>)> {
+    let request = encode_query(cmd, setting);
+    retry_epipe(retries, || dev.send_feature(&request))?;
     let mut last = Vec::new();
     for _ in 0..5 {
         let mut buf = [0u8; FEATURE_LEN];
@@ -157,7 +212,7 @@ fn read_led(dev: &dyn SlotIo, retries: &mut u32) -> io::Result<(Option<u16>, Vec
             dev.get_feature(&mut buf)
         })?;
         last = buf[..n].to_vec();
-        if let Some(v) = parse_setting_reply(&last, SETTING_LED_USER_BRIGHTNESS) {
+        if let Some(v) = parse_reply(&last, cmd, setting) {
             return Ok((Some(v), last));
         }
         std::thread::sleep(Duration::from_millis(20));
@@ -353,8 +408,9 @@ struct Status {
     steam: bool,
     connected: Option<bool>,
     battery: Option<Battery>,
-    /// hid-steam's `lizard_mode` parameter. When on, hid-steam resets the controller's
-    /// settings (LED included) whenever it takes the controller back.
+    /// hid-steam's `lizard_mode` parameter. When on, hid-steam normally resets the
+    /// controller's settings (LED included) when it takes the controller back (not in its
+    /// gamepad mode).
     lizard: Option<bool>,
 }
 
@@ -380,7 +436,7 @@ const REREGISTER_GRACE: Duration = Duration::from_secs(5);
 
 /// While Steam isn't running, hid-steam owns the controller. Writing the LED means opening a
 /// slot node; when it's closed hid-steam takes the controller back, and with `lizard_mode` on
-/// that resets the LED to 50. So the user chooses: hold the node (the LED keeps its setting,
+/// that normally resets the LED to 50 (not in hid-steam's gamepad mode). So the user chooses: hold the node (the LED keeps its setting,
 /// while hid-steam's gamepad is off outside Steam; the desktop mouse mode keeps working), or
 /// set `lizard_mode=N` themselves (the LED setting sticks, the gamepad works, the mouse mode
 /// goes).
@@ -1058,6 +1114,8 @@ mod tests {
         silent: bool,
         /// get-feature fails (the reply read breaks).
         get_fails: bool,
+        /// get-feature answers with a reply to another command.
+        bad_reply: bool,
         /// How often the read-write opener ran.
         opens: usize,
     }
@@ -1081,6 +1139,10 @@ mod tests {
             let s = self.0.lock().unwrap();
             if s.get_fails {
                 return Err(io::Error::from_raw_os_error(libc::EIO));
+            }
+            if s.bad_reply {
+                buf[..6].copy_from_slice(&[0x01, 0x87, 0x03, 0x2d, 0x07, 0x00]);
+                return Ok(64);
             }
             let [lo, hi] = s.led.to_le_bytes();
             buf[..6].copy_from_slice(&[0x01, 0x89, 0x03, 0x2d, lo, hi]);
@@ -1289,6 +1351,9 @@ mod tests {
         let mut r = Rig::new("rig-silent", "Y");
         r.d.poll().unwrap();
         r.d.set("hold", &Value::Bool(true)).unwrap();
+        r.d.set("led_brightness", &Value::Number(20.0)).unwrap();
+        r.d.poll().unwrap();
+        assert_eq!(r.d.led, Some(20), "known before the controller goes off");
         r.fake.0.lock().unwrap().silent = true; // the controller went off
         let before = r.queries();
         r.d.poll().unwrap();
@@ -1335,6 +1400,58 @@ mod tests {
         r.d.poll().unwrap();
         assert_eq!(r.d.status.connected, Some(false));
         assert_eq!(r.d.led, None, "not connected: unknown");
+    }
+
+    #[test]
+    fn query_frames_are_pinned() {
+        let frame = |b: &[u8]| {
+            let mut f = [0u8; 64];
+            f[..b.len()].copy_from_slice(b);
+            f
+        };
+        assert_eq!(encode_query(0x8b, 0x32), frame(&[0x01, 0x8b, 0x03, 0x32]));
+        assert_eq!(encode_query(0x8c, 0x4f), frame(&[0x01, 0x8c, 0x03, 0x4f]));
+        assert_eq!(encode_query(0x89, 0x00), frame(&[0x01, 0x89, 0x03, 0x00]));
+        assert_eq!(
+            (ID_GET_SETTINGS_MAXS, ID_GET_SETTINGS_DEFAULTS),
+            (0x8b, 0x8c)
+        );
+        let mut reply = frame(&[0x01, 0x8b, 0x03, 0x32, 0x10, 0x0e]);
+        assert_eq!(parse_reply(&reply, 0x8b, 0x32), Some(0x0e10));
+        assert_eq!(
+            parse_reply(&reply, 0x8c, 0x32),
+            None,
+            "a reply to another query"
+        );
+        reply[3] = 0x33;
+        assert_eq!(parse_reply(&reply, 0x8b, 0x32), None, "another setting");
+    }
+
+    #[test]
+    fn commands_near_the_pinned_ones_can_never_be_built() {
+        // Clear settings, factory reset, set controller mode, load defaults, set serial number,
+        // radio erase records, calibrate trackpads, trigger haptic pulse.
+        for cmd in [0x88u8, 0x86, 0x8d, 0x8e, 0xa9, 0xaf, 0xa7, 0x8f] {
+            assert!(
+                std::panic::catch_unwind(|| feature_frame(cmd, 0, 0)).is_err(),
+                "{cmd:#04x} must not be buildable"
+            );
+        }
+        // And a query can't smuggle in the write command.
+        assert!(std::panic::catch_unwind(|| encode_query(ID_SET_SETTINGS_VALUES, 0x2d)).is_err());
+    }
+
+    #[test]
+    fn an_unparsable_read_back_while_held_makes_the_led_unknown() {
+        let mut r = Rig::new("rig-badreply", "Y");
+        r.d.poll().unwrap();
+        r.d.set("hold", &Value::Bool(true)).unwrap();
+        r.d.set("led_brightness", &Value::Number(20.0)).unwrap();
+        r.d.poll().unwrap();
+        assert_eq!(r.d.led, Some(20));
+        r.fake.0.lock().unwrap().bad_reply = true;
+        r.d.poll().unwrap();
+        assert_eq!(r.d.led, None, "not a stale 20");
     }
 
     #[test]
@@ -1599,8 +1716,14 @@ mod tests {
         }
     }
 
+    /// The settings surveyed read-only for #77: mouse sensitivity and acceleration, Steam-button
+    /// power-off time, sleep inactivity timeout, haptics enabled, haptic master gain, haptic
+    /// intensity.
+    const SURVEY_SETTINGS: [u8; 7] = [0x00, 0x01, 0x19, 0x32, 0x46, 0x4c, 0x4f];
+
     /// LED session through the real driver (#12), fed one command per line from the FIFO in
     /// `STEAM_LED_FIFO`, so the hold can last across commands:
+    /// `survey` (read-only values, maximums and defaults of [`SURVEY_SETTINGS`], #77),
     /// `hold`, `led <0-100>` (set() on the driver), `get` (read setting 0x2d back through the
     /// held node), `release`, `peek` (open, read 0x2d, close; only while nothing is held),
     /// `status`, `quit`. Needs the opt-in; the driver refuses while Steam runs.
@@ -1624,6 +1747,18 @@ mod tests {
         };
         if dry {
             show("get", &encode_get_setting(SETTING_LED_USER_BRIGHTNESS));
+            for cmd in [
+                ID_GET_SETTINGS_VALUES,
+                ID_GET_SETTINGS_MAXS,
+                ID_GET_SETTINGS_DEFAULTS,
+            ] {
+                for setting in SURVEY_SETTINGS {
+                    show(
+                        &format!("survey {cmd:02x} {setting:02x}"),
+                        &encode_query(cmd, setting),
+                    );
+                }
+            }
             for v in [0, 100] {
                 show(&format!("led {v}"), &encode_led_brightness(v));
             }
@@ -1677,6 +1812,40 @@ mod tests {
                         .collect::<Vec<_>>()
                         .join("; ")
                 }),
+                ["survey"] => match &d.held {
+                    // Read-only: values, maximums and defaults of the candidate settings (#77).
+                    Some((dev, _)) => (|| {
+                        let mut lines = Vec::new();
+                        for cmd in [
+                            ID_GET_SETTINGS_VALUES,
+                            ID_GET_SETTINGS_MAXS,
+                            ID_GET_SETTINGS_DEFAULTS,
+                        ] {
+                            for setting in SURVEY_SETTINGS {
+                                let mut retries = 0;
+                                let (v, raw) = query(dev.as_ref(), cmd, setting, &mut retries)?;
+                                let hex: Vec<String> =
+                                    raw.iter().map(|b| format!("{b:02x}")).collect();
+                                match v {
+                                    Some(v) => lines.push(format!(
+                                        "{cmd:02x} {setting:02x} = {v} ({:#06x}; reply {}; {retries} EPIPE)",
+                                        v,
+                                        hex[..6.min(hex.len())].join(" ")
+                                    )),
+                                    None => {
+                                        println!("{}", lines.join("\n"));
+                                        return Err(io::Error::other(format!(
+                                            "{cmd:02x} {setting:02x}: reply doesn't echo {cmd:02x} 03 {setting:02x}: {}",
+                                            hex.join(" ")
+                                        )));
+                                    }
+                                }
+                            }
+                        }
+                        Ok(format!("\n{}", lines.join("\n")))
+                    })(),
+                    None => Ok("not held".into()),
+                },
                 ["quit"] => break,
                 other => Ok(format!("ignored {other:?}")),
             };
