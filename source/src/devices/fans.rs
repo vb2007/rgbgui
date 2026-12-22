@@ -6,7 +6,8 @@
 //!
 //! The NVIDIA proprietary driver exposes no hwmon chip. An NVIDIA GPU (`/proc/driver/nvidia/gpus`)
 //! is read through the driver's own NVML instead (#185), the app's one optional vendor library,
-//! loaded on the first read; without it the GPU gets a readout saying what to install.
+//! loaded on the first read while no GPU is asleep (runtime-suspended, which NVML would wake);
+//! without it the GPU gets a readout saying what to install.
 
 use crate::model::{Control, Device, DeviceKind, Kind, Value};
 use crate::nvml;
