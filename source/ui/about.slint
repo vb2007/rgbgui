@@ -1,0 +1,83 @@
+import { AboutSlint, Button } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { Backend } from "model.slint";
+
+// The About dialog's content: the app, its licence, and the "Made with Slint" badge that the
+// Slint Royalty-free License asks published builds to show (#60).
+export component AboutPanel inherits Rectangle {
+    callback close();
+    forward-focus: close-button;
+    width: 420px;
+    height: layout.preferred-height;
+    background: Theme.page;
+    border-radius: Theme.radius;
+    border-width: 1px;
+    border-color: Theme.border;
+
+    FocusScope {
+        // Escape closes, wherever focus is inside the dialog.
+        capture-key-pressed(e) => {
+            if e.text == Key.Escape {
+                root.close();
+                return accept;
+            }
+            reject
+        }
+
+        layout := VerticalLayout {
+            padding: 20px;
+            spacing: 10px;
+
+            Text {
+                text: "RGB GUI";
+                font-size: 20px;
+                font-weight: 700;
+                color: Theme.text;
+            }
+
+            Text {
+                text: "Version " + Backend.version;
+                color: Theme.muted;
+            }
+
+            Text {
+                text: "Controls the lighting and settings of this PC's devices with its own drivers. Its own code is MIT-licensed.";
+                wrap: word-wrap;
+                color: Theme.text;
+            }
+
+            HorizontalLayout {
+                spacing: Theme.gap;
+
+                Text {
+                    text: Backend.repository;
+                    vertical-alignment: center;
+                    color: Theme.text;
+                    overflow: elide;
+                }
+
+                Button {
+                    text: "Open repository";
+                    clicked => {
+                        Backend.open-url(Backend.repository);
+                    }
+                }
+            }
+
+            AboutSlint {
+                height: 150px;
+            }
+
+            HorizontalLayout {
+                alignment: end;
+
+                close-button := Button {
+                    text: "Close";
+                    clicked => {
+                        root.close();
+                    }
+                }
+            }
+        }
+    }
+}
