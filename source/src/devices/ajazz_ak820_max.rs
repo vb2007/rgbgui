@@ -1208,6 +1208,12 @@ pub fn unchanged_toggle(state: &State, control: &str, value: &Value) -> bool {
     }
 }
 
+/// True when a lighting frame would store exactly what the board last reported: nothing to
+/// send (#101). White already reads back as the `FA FF FA` the encoder sends.
+pub fn unchanged_ledparam(state: &State, report: &Report) -> bool {
+    report[0] == op::SET_LEDPARAM && encode_ledparam(&state.led).is_some_and(|now| now == *report)
+}
+
 fn set_bit(byte: &mut u8, bit: u8, on: bool) {
     if on { *byte |= bit } else { *byte &= !bit }
 }
@@ -2086,6 +2092,19 @@ impl Ak820Max {
         Ok(state.clone())
     }
 
+    /// The last state read, with the lighting read fresh from 0x87 and kept.
+    fn fresh_led(&mut self) -> io::Result<State> {
+        let (link, _) = self.link()?;
+        let reply = get(link, op::GET_LEDPARAM).inspect_err(|_| self.drop_link())?;
+        let led = decode_ledparam(&reply).ok_or_else(|| io::Error::other("no reply to 0x87"))?;
+        let state = self
+            .state
+            .as_mut()
+            .ok_or_else(|| io::Error::other("state not read yet"))?;
+        state.led = led;
+        Ok(state.clone())
+    }
+
     /// Closes the link after an error, keeping its pacing for the next one.
     fn drop_link(&mut self) {
         if let Some((link, _)) = self.link.take() {
@@ -2305,7 +2324,16 @@ impl Device for Ak820Max {
                 link.write(&report).inspect_err(|_| self.drop_link())
             }
             _ => {
-                let report = encode_change(&state, &self.host.modes, control, value)?;
+                let mut report = encode_change(&state, &self.host.modes, control, value)?;
+                if unchanged_ledparam(&state, &report) {
+                    // the cached state may be stale (an Fn shortcut since the last refresh):
+                    // a read costs far less than a SET, its 2 s silence and a likely flash commit
+                    let state = self.fresh_led()?;
+                    if unchanged_ledparam(&state, &report) {
+                        return Ok(());
+                    }
+                    report = encode_change(&state, &self.host.modes, control, value)?;
+                }
                 let (link, _) = self.link()?;
                 link.write(&report).inspect_err(|_| self.drop_link())
             }
@@ -2880,6 +2908,39 @@ mod tests {
                 .iter()
                 .all(|id| c.iter().find(|c| c.id == *id).unwrap().enabled)
         );
+    }
+
+    #[test]
+    fn lighting_changes_that_change_nothing_are_skipped() {
+        let state = captured_state(); // static, speed 2, brightness 4, preset yellow, b4b4b4
+        let same = |c: &str, v: Value| {
+            unchanged_ledparam(&state, &encode_change(&state, &[], c, &v).unwrap())
+        };
+        assert!(same("brightness", Value::Number(4.0)));
+        assert!(same("colour_mode", Value::Index(2)));
+        assert!(
+            same("effect", Value::Index(0)),
+            "re-selecting the current effect"
+        );
+        assert!(!same("brightness", Value::Number(3.0)));
+        assert!(!same("colour_mode", Value::Index(RAINBOW)));
+        assert!(!same("effect", Value::Index(1)));
+        // white is stored as FA FF FA, so picking white again is unchanged too
+        let white = State {
+            led: LedParam {
+                flags: 7,
+                rgb: [0xFA, 0xFF, 0xFA],
+                ..state.led
+            },
+            ..state.clone()
+        };
+        assert!(unchanged_ledparam(
+            &white,
+            &encode_change(&white, &[], "colour", &Value::Color([0xFF; 3])).unwrap()
+        ));
+        // only lighting frames: an options frame is never "unchanged" here
+        let opt = encode_change(&state, &[], "win_lock", &Value::Bool(true)).unwrap();
+        assert!(!unchanged_ledparam(&state, &opt));
     }
 
     #[test]
