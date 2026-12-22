@@ -2,7 +2,7 @@
 //!
 //! Every device steps through solid red, green, blue, white, then off, one y/n question per
 //! step, and is restored at the end (also on Ctrl-C). The RAM's white step asks only whether
-//! both sticks are lit: they show full white as yellow-green. The GPU logo shows only red (the
+//! both sticks are lit: full white looks cream on them. The GPU logo shows only red (the
 //! frames of the #26 sitting), then off. Only solid colours and on/off, written
 //! through each driver's own `set()`. Nothing persistent: no G502 save, no keymap, macro or
 //! picture writes. It refuses to start while OpenRGB, Piper, ratbagd, Solaar, the rgbgui app
@@ -18,6 +18,10 @@
 //!
 //! Ctrl-C at a prompt stops and restores. Under `cargo test`, cargo itself exits at once and
 //! the shell prompt comes back; the test restores the devices and prints its report after that.
+//!
+//! Before: Steam closed, the headset and the Steam Controller switched on, the mouse on its
+//! cable. After: the headset, RAM, board and GPU are dark, the Steam Controller's light is on,
+//! the mouse is back on its profile lighting and the keyboard is restored.
 //!
 //! Live, run by the user (one test, stdin for the answers):
 //! `RGBGUI_LIVE_WRITE=devices::smoke::tests::smoke_live cargo test devices::smoke::tests::smoke_live -- --exact --ignored --nocapture`
@@ -303,12 +307,15 @@ fn steam_prepare(c: &[Control]) -> Vec<(String, Value)> {
     }
 }
 
-/// Releasing the hold hands the controller back (hid-steam resets the LED to its default).
+/// The old level can't be read back, so the light ends on, at 100; then the hold (if this
+/// run took it) is released, which hands the controller back. With lizard_mode=Y hid-steam
+/// may then reset the LED to its default 50: still on.
 fn steam_restore(c: &[Control]) -> Vec<(String, Value)> {
-    match steam_takes_hold(c) {
-        true => vec![("hold".into(), Value::Bool(false))],
-        false => Vec::new(),
+    let mut w = vec![("led_brightness".into(), Value::Number(100.0))];
+    if steam_takes_hold(c) {
+        w.push(("hold".into(), Value::Bool(false)));
     }
+    w
 }
 
 fn steam_ready(c: &[Control]) -> Result<(), String> {
@@ -533,8 +540,8 @@ const PLANS: [Plan; 7] = [
         restore: steam_restore,
         ready: steam_ready,
         prepare: steam_prepare,
-        restored: "hold released; the LED goes back to its default",
-        left: "Steam button LED left at its last level (lizard mode off, no hold to release)",
+        restored: "light on at 100 (its old level can't be read back); hold released if taken",
+        left: "",
     },
     Plan {
         prefix: "g502:",
@@ -576,9 +583,9 @@ fn question(plan: &Plan, look: Look) -> String {
         // on/off only: 100 looks on and 0 looks off; levels in between aren't asked about
         ("steam_controller:", Look::Solid(..)) => "Is the Steam Controller's light on?".into(),
         ("steam_controller:", Look::Off) => "Is the Steam Controller's light off?".into(),
-        // these sticks show full white (FF FF FF) as yellow-green, so white only asks "lit?"
+        // full white (FF FF FF) looks cream on these sticks, so white only asks "lit?"
         ("hyperx_dram:", Look::Solid("white", _)) => {
-            "Are both RAM sticks lit? (any colour: white shows yellow-green on these sticks)".into()
+            "Are both RAM sticks lit? (any colour: white looks cream on these sticks)".into()
         }
         ("hyperx_dram:", Look::Solid(name, _)) => {
             format!(
@@ -595,7 +602,6 @@ fn question(plan: &Plan, look: Look) -> String {
 
 fn restore_note(plan: &Plan) -> String {
     match plan.prefix {
-        "steam_controller:" => "set hold = Bool(false) if this run took the hold".into(),
         "ajazz_ak820_max:" => {
             "writes back effect, colour_mode or colour, brightness and backlight as read before step 1".into()
         }
@@ -632,6 +638,9 @@ fn dry_run_text() -> String {
         } else {
             for (id, value) in fixed {
                 out += &format!("  restore: set {id} = {value:?}\n");
+            }
+            if plan.prefix == "steam_controller:" {
+                out += "  restore: then set hold = Bool(false) if this run took the hold\n";
             }
         }
     }
@@ -942,6 +951,10 @@ mod tests {
             .unwrap();
         assert!(question(steam, LOOKS[0]).ends_with("light on?"));
         assert!(question(steam, Look::Off).ends_with("light off?"));
+        // it ends on: 100 first, then the hold (if taken) is released
+        let ends = (steam.restore)(&[]);
+        assert_eq!(ends, [("led_brightness".to_string(), Value::Number(100.0))]);
+        assert!(question(ram, LOOKS[3]).contains("looks cream"));
     }
 
     /// The GPU step sends exactly red_live's frames (#26 sitting), then the driver's Off.
@@ -1201,7 +1214,7 @@ mod tests {
     }
 
     #[test]
-    fn the_steam_led_is_written_only_while_held_and_the_hold_is_released() {
+    fn the_steam_led_is_written_only_while_held_ends_on_and_the_hold_is_released() {
         let writes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let device = Box::new(FakeSteam {
             writes: writes.clone(),
@@ -1214,6 +1227,8 @@ mod tests {
                 "hold=Bool(true)",
                 "led_brightness=Number(100.0)",
                 "led_brightness=Number(0.0)",
+                // ends on, still held, then lets go
+                "led_brightness=Number(100.0)",
                 "hold=Bool(false)"
             ],
             "{report:?}"
