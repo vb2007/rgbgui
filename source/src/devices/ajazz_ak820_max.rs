@@ -5561,9 +5561,22 @@ mod tests {
         } else {
             assert_eq!(after.hall_preset, 3, "a switch record should select custom");
         }
+
         assert_eq!(
             (after.options, after.debounce, after.sleep),
             (state.options, state.debounce, state.sleep)
         );
+        if after.led.mode == 0x0D {
+            // what 0x8C reports under this picture: does each picture hold its own colours?
+            let colors = read_picture(&mut link).expect("0x8C read failed");
+            let sum: u64 = colors.iter().flatten().map(|b| u64::from(*b)).sum();
+            let distinct: std::collections::BTreeSet<_> = colors.iter().collect();
+            eprintln!(
+                "0x8C picture {}: byte sum {sum}, {} distinct colours, keys 0..4 {:02x?}",
+                (after.led.flags >> 4) + 1,
+                distinct.len(),
+                &colors[..4]
+            );
+        }
     }
 }
