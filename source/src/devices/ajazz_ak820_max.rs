@@ -365,7 +365,7 @@ pub const KEYS: &[KeyCap] = &[
 use crate::model::{
     Action, Control, Device, DeviceKind, Key, Kind, Macro, MacroSize, Rgb, Step, StepKind, Value,
 };
-use crate::transport::hidraw::{self, Hidraw, HidrawNode};
+use crate::transport::hidraw::{self, Hidraw};
 use std::io;
 use std::time::{Duration, Instant};
 
@@ -472,6 +472,7 @@ pub trait Clock {
     fn sleep(&mut self, d: Duration);
 }
 
+#[derive(Clone, Copy)]
 pub struct SystemClock(Instant);
 
 impl Clock for SystemClock {
@@ -2017,33 +2018,26 @@ pub fn probe() -> io::Result<Vec<Box<dyn Device>>> {
                 .is_ok_and(|d| is_vendor_node(n.interface, &d))
         })
         .map(|node| {
-            Box::new(Ak820Max {
-                name: "ROYUAN keyboard".into(),
-                node,
-                link: None,
-                state: None,
-                host: Host::default(),
-                epoch: Instant::now(),
-                pacing: Pacing::default(),
-                picture_read: false,
-                stored: Stored::new(),
-                actions: Actions::default(),
-                backup_dir: None,
-                backed_up: Vec::new(),
-            }) as Box<dyn Device>
+            let id = format!("ajazz_ak820_max:{VID:04x}:{PID:04x}:{}", node.phys);
+            let open = Box::new(move || Hidraw::open(&node));
+            Box::new(Ak820Max::new(id, open, SystemClock(Instant::now()))) as Box<dyn Device>
         })
         .collect())
 }
 
-struct Ak820Max {
+/// One AK820 MAX. Generic over the transport and the clock, so tests drive `set()` and
+/// `controls()` against a simulated keyboard (the G733 driver does the same).
+struct Ak820Max<T: Transport, C: Clock> {
+    id: String,
     name: String,
-    node: HidrawNode,
+    /// Opens the vendor interface; called again after a link drops.
+    open: Box<dyn FnMut() -> io::Result<T> + Send>,
+    /// The clock every link of this device shares, so `pacing` stays comparable.
+    clock: C,
     /// The open link and the firmware revision it identified.
-    link: Option<(Link<Hidraw, SystemClock>, String)>,
+    link: Option<(Link<T, C>, String)>,
     state: Option<State>,
     host: Host,
-    /// The clock epoch every link of this device shares, so `pacing` stays comparable.
-    epoch: Instant,
     /// Pacing kept across links (see `Pacing`).
     pacing: Pacing,
     /// The picture was read back (or tried) on this link.
@@ -2058,14 +2052,28 @@ struct Ak820Max {
     backed_up: Vec<String>,
 }
 
-impl Ak820Max {
-    fn link(&mut self) -> io::Result<&mut (Link<Hidraw, SystemClock>, String)> {
+impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
+    fn new(id: String, open: Box<dyn FnMut() -> io::Result<T> + Send>, clock: C) -> Self {
+        Self {
+            id,
+            name: "ROYUAN keyboard".into(),
+            open,
+            clock,
+            link: None,
+            state: None,
+            host: Host::default(),
+            pacing: Pacing::default(),
+            picture_read: false,
+            stored: Stored::new(),
+            actions: Actions::default(),
+            backup_dir: None,
+            backed_up: Vec::new(),
+        }
+    }
+
+    fn link(&mut self) -> io::Result<&mut (Link<T, C>, String)> {
         if self.link.is_none() {
-            let mut link = Link::resume(
-                Hidraw::open(&self.node)?,
-                SystemClock(self.epoch),
-                self.pacing,
-            );
+            let mut link = Link::resume((self.open)()?, self.clock.clone(), self.pacing);
             let revision = identify(&mut link)?;
             self.name = "AJAZZ AK820 MAX".into();
             self.link = Some((link, revision));
@@ -2138,16 +2146,16 @@ impl Ak820Max {
 
     fn upload_ready(&self) -> bool {
         let pacing = self.link.as_ref().map_or(self.pacing, |(l, _)| l.pacing());
-        let now = self.epoch.elapsed();
+        let now = self.clock.now();
         pacing
             .last_upload
             .is_none_or(|t| now >= t + UPLOAD_INTERVAL)
     }
 }
 
-impl Device for Ak820Max {
+impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
     fn id(&self) -> String {
-        format!("ajazz_ak820_max:{VID:04x}:{PID:04x}:{}", self.node.phys)
+        self.id.clone()
     }
     fn name(&self) -> String {
         self.name.clone()
@@ -2183,10 +2191,10 @@ impl Device for Ak820Max {
             }
         }
         self.host.upload_ready = self.upload_ready();
-        let epoch = self.epoch;
+        let clock = self.clock.clone();
         self.link()?;
         let (link, _) = self.link.as_mut().expect("opened above");
-        let loaded = load_some(link, &mut self.stored, LOAD_BUDGET, || epoch.elapsed());
+        let loaded = load_some(link, &mut self.stored, LOAD_BUDGET, || clock.now());
         loaded.inspect_err(|_| self.drop_link())?;
         let mut controls = controls_for(&revision, &state, &self.host);
         controls.extend(keymap_controls(&self.stored, &mut self.actions));
@@ -2478,7 +2486,7 @@ mod tests {
     struct Fake {
         replies: Vec<Report>,
         log: Vec<(Duration, char, u8)>,
-        now: std::rc::Rc<std::cell::Cell<Duration>>,
+        now: Now,
     }
 
     impl Transport for Fake {
@@ -2492,7 +2500,21 @@ mod tests {
         }
     }
 
-    struct FakeClock(std::rc::Rc<std::cell::Cell<Duration>>);
+    #[derive(Clone)]
+    struct FakeClock(Now);
+
+    /// A shared fake time, `Send` so a simulated device can be a `Device`.
+    #[derive(Clone, Default)]
+    struct Now(std::sync::Arc<std::sync::Mutex<Duration>>);
+
+    impl Now {
+        fn get(&self) -> Duration {
+            *self.0.lock().unwrap()
+        }
+        fn set(&self, d: Duration) {
+            *self.0.lock().unwrap() = d
+        }
+    }
 
     impl Clock for FakeClock {
         fn now(&self) -> Duration {
@@ -2504,7 +2526,7 @@ mod tests {
     }
 
     fn link(replies: &[&str]) -> Link<Fake, FakeClock> {
-        let now = std::rc::Rc::new(std::cell::Cell::new(Duration::ZERO));
+        let now = Now::default();
         let fake = Fake {
             replies: replies.iter().map(|r| hex(r)).collect(),
             log: vec![],
@@ -3263,7 +3285,7 @@ mod tests {
 
     #[test]
     fn a_resumed_link_keeps_the_pacing() {
-        let now = std::rc::Rc::new(std::cell::Cell::new(Duration::ZERO));
+        let now = Now::default();
         let fake = |replies: Vec<Report>| Fake {
             replies,
             log: vec![],
