@@ -13,7 +13,7 @@ use slint::{Color, ComponentHandle, Model};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::task::{Poll, Waker};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[test]
 fn ui_on_mock_backend() {
@@ -1305,15 +1305,16 @@ async fn barrier(ui: &AppWindow) {
     until("barrier", || control(ui, "mock:keyboard", "nkro").on != on).await;
 }
 
-/// Waits up to 3 s for `cond`, letting the event loop deliver worker updates meanwhile.
+/// Waits up to 10 s of wall-clock time for `cond`, letting the event loop deliver worker
+/// updates meanwhile. Counted in time, not polls: on a loaded machine each poll takes longer.
 async fn until(what: &str, mut cond: impl FnMut() -> bool) {
-    for _ in 0..300 {
-        if cond() {
-            return;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !cond() {
+        if Instant::now() > deadline {
+            panic!("timed out waiting for {what}");
         }
         sleep(Duration::from_millis(10)).await;
     }
-    panic!("timed out waiting for {what}");
 }
 
 fn sleep(duration: Duration) -> impl Future<Output = ()> {
