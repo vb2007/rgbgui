@@ -824,7 +824,7 @@ fn payload_ok(r: &Report) -> bool {
         // gamepad pairs (17..25)
         op::SET_HALL_KEY => {
             r[1..3] == [0, 1]
-                && r[3] & 0x7F == 0
+                && MODE_BYTES.contains(&r[3])
                 && r[4] <= 39
                 && r[5] == 0
                 && KEYS.iter().any(|k| k.led_index == r[6])
@@ -1344,8 +1344,13 @@ fn all_controls(revision: &str, state: &State, host: &Host) -> Vec<Control> {
             "Key mode",
             per_key_value(
                 host,
-                |k| f32::from(u8::from(k.mode & 0x80 != 0)),
-                (0.0, 1.0),
+                |k| {
+                    MODE_BYTES
+                        .iter()
+                        .position(|m| *m == k.mode)
+                        .map_or(f32::NAN, |i| i as f32)
+                },
+                (0.0, 3.0),
                 &HALL_MODES,
             ),
         )
@@ -1641,8 +1646,17 @@ fn set_bit(byte: &mut u8, bit: u8, on: bool) {
 const TRAVEL: (f32, f32) = (0.1, 3.7);
 /// Rapid-trigger steps in mm.
 const RT_STEP: (f32, f32) = (0.2, 2.5);
-/// shortcut: DKS, mod-tap and toggle need their own editor (they bind actions in layers 1..3).
-const HALL_MODES: [&str; 2] = ["Normal", "Rapid trigger"];
+/// The per-key modes offered, and their 0x1A byte 3 (#137). Toggle repeats or holds the key's
+/// layer-1 action and needs its auxiliary slots (layers 1..3) disabled.
+/// shortcut: mod-tap and DKS bind actions in layers 1..3 and come next (#137).
+const HALL_MODES: [&str; 4] = [
+    "Normal",
+    "Rapid trigger",
+    "Toggle (hold)",
+    "Toggle (connect the dots)",
+];
+const MODE_BYTES: [u8; 4] = [0x00, 0x80, 0x04, 0x05];
+const TOGGLE_MODES: [u8; 2] = [0x04, 0x05];
 
 /// One key's Hall settings after a per-key control change, or `None` if the value is out of range.
 pub fn hall_change(key: HallKey, control: &str, v: f32) -> Option<HallKey> {
@@ -1650,7 +1664,9 @@ pub fn hall_change(key: HallKey, control: &str, v: f32) -> Option<HallKey> {
     let in_range = |(min, max): (f32, f32)| v >= min - 1e-4 && v <= max + 1e-4;
     let mut k = key;
     match control {
-        "hall_mode" if v == 0.0 || v == 1.0 => k.mode = if v == 1.0 { 0x80 } else { 0 },
+        "hall_mode" if v.fract() == 0.0 && (0.0..4.0).contains(&v) => {
+            k.mode = MODE_BYTES[v as usize]
+        }
         "hall_actuation" if in_range(TRAVEL) => k.actuation = tenths as u8 - 1,
         "hall_release" if in_range(TRAVEL) => k.release = tenths as u8 - 1,
         "hall_rt_press" if in_range(RT_STEP) => k.rt_press = tenths as u8,
@@ -2457,6 +2473,20 @@ fn picture_waits() -> io::Error {
     )
 }
 
+/// The key's entries in auxiliary layers 1..3 (DKS rows, the mod-tap tap action), read fresh.
+pub fn aux_slots<T: Transport, C: Clock>(
+    link: &mut Link<T, C>,
+    slot: u8,
+) -> io::Result<[[u8; 4]; 3]> {
+    let (page, at) = (slot / 16, usize::from(slot % 16) * 4);
+    let mut out = [[0; 4]; 3];
+    for (i, layer) in (1..=3).enumerate() {
+        let r = read_page(link, op::GET_KEYMATRIX, layer, page)?;
+        out[i].copy_from_slice(&r[at..at + 4]);
+    }
+    Ok(out)
+}
+
 /// One AK820 MAX. Generic over the transport and the clock, so tests drive `set()` and
 /// `controls()` against a simulated keyboard (the G733 driver does the same).
 struct Ak820Max<T: Transport, C: Clock> {
@@ -2796,6 +2826,17 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
                 let state = self.fresh_switches()?;
                 let (slot, key, report) =
                     encode_hall_change(&state, &self.host.hall, c, *slot, *v)?;
+                if TOGGLE_MODES.contains(&key.mode) {
+                    let (link, _) = self.link()?;
+                    let aux = aux_slots(link, slot).inspect_err(|_| self.drop_link())?;
+                    if aux.iter().any(|a| *a != [0; 4]) {
+                        // shortcut: clearing them is the auxiliary write path, with mod-tap (#137)
+                        return Err(io::Error::new(
+                            io::ErrorKind::Unsupported,
+                            "this key has bindings in layers 1..3: toggle needs them disabled",
+                        ));
+                    }
+                }
                 // unknown until the write is known to have landed; a failed write may have
                 // landed partly, so the key goes back to unknown
                 self.host.hall[usize::from(slot)] = None;
@@ -4028,6 +4069,79 @@ mod tests {
     }
 
     #[test]
+    fn toggle_modes_encode_the_reviewed_records() {
+        let toggle = |mode| {
+            encode_hall_key(
+                0,
+                60,
+                &HallKey {
+                    mode,
+                    ..HALL_DEFAULT
+                },
+            )
+            .unwrap()
+        };
+        let tail = "1c0202000000000014000000000000000024";
+        assert_eq!(
+            &toggle(0x04)[..26],
+            &hex(&format!("1a000104120 03c92{tail}").replace(' ', ""))[..26]
+        );
+        assert_eq!(
+            &toggle(0x05)[..26],
+            &hex(&format!("1a00010512003c91{tail}"))[..26]
+        );
+        // the per-key control: options 2 and 3, nothing else new
+        let k = |v| hall_change(HALL_DEFAULT, "hall_mode", v).map(|k| k.mode);
+        assert_eq!((k(2.0), k(3.0)), (Some(0x04), Some(0x05)));
+        assert!(k(4.0).is_none() && k(2.5).is_none());
+        // no DKS, mod-tap, gamepad or snap yet, and never rapid trigger with a toggle
+        let mut r = toggle(0x04);
+        for mode in [0x01, 0x02, 0x03, 0x06, 0x07, 0x84, 0x85] {
+            r[3] = mode;
+            assert!(!payload_ok(&r), "{mode:#04x}");
+        }
+    }
+
+    /// A raw keymap page read: the 0x80 sentinel, then the page twice.
+    fn page_reads(page: &str) -> [&str; 3] {
+        ["80010d", page, page]
+    }
+
+    #[test]
+    fn toggle_reads_the_auxiliary_slots_first() {
+        // Custom on layer 0, layers 1..3 empty at F10: the toggle record goes out
+        let mut replies = vec!["8500", "9d03"];
+        for _ in 1..=3 {
+            replies.extend(page_reads(""));
+        }
+        let mut dev = sim(&replies);
+        dev.set("hall_mode", &Value::KeyValue(60, 2.0)).unwrap();
+        assert_eq!(sim_sets(&dev), [op::SET_HALL_KEY]);
+        assert_eq!(
+            dev.link
+                .as_ref()
+                .unwrap()
+                .0
+                .transport
+                .frames
+                .last()
+                .unwrap()[3],
+            0x04
+        );
+        assert_eq!(dev.host.hall[60].map(|k| k.mode), Some(0x04));
+        // layer 2 holds a binding at F10 (slot 60 = page 3, offset 48): refused, nothing sent
+        let bound = format!("{}00004300", "0".repeat(96));
+        let mut replies = vec!["8500", "9d03"];
+        replies.extend(page_reads(""));
+        replies.extend(page_reads(&bound));
+        replies.extend(page_reads(""));
+        let mut dev = sim(&replies);
+        let r = dev.set("hall_mode", &Value::KeyValue(60, 3.0));
+        assert_eq!(r.unwrap_err().kind(), io::ErrorKind::Unsupported);
+        assert!(sim_sets(&dev).is_empty());
+    }
+
+    #[test]
     fn set_skips_an_unchanged_lighting_write_after_a_fresh_read() {
         // brightness 4 again: one fresh 0x87 that still says brightness 4, then nothing sent
         let mut dev = sim(&["8701020402b4b4b4"]);
@@ -4525,7 +4639,7 @@ mod tests {
             ("hall_actuation", 3.8),
             ("hall_actuation", 0.0),
             ("hall_rt_press", 0.1),
-            ("hall_mode", 2.0),
+            ("hall_mode", 4.0), // 2 and 3 are the toggles (#137)
             ("hall_dks", 1.0),
         ] {
             assert_eq!(hall_change(d, c, v), None, "{c} {v}");
@@ -6481,5 +6595,64 @@ mod tests {
         eprintln!(
             "uploaded picture {picture}: red top left, green top right, blue bottom left, white bottom right"
         );
+    }
+
+    /// Live #137: one toggle step on the key named by `RGBGUI_AK820_KEY` (a slot), with
+    /// `RGBGUI_AK820_STEP` = `toggle_hold`, `toggle_dots` or `normal`. Needs layer 0, the
+    /// Custom preset and, for the toggle steps, empty layers 1..3 at that slot; the user's
+    /// eyes confirm the result. Restore the starting preset afterwards. Runs only when
+    /// `RGBGUI_LIVE_WRITE` names this test.
+    #[test]
+    #[ignore = "writes to the keyboard"]
+    fn ak820_live_toggle_step() {
+        if !crate::devices::live_write_opt_in(
+            "devices::ajazz_ak820_max::tests::ak820_live_toggle_step",
+        ) {
+            return;
+        }
+        let slot: u8 = std::env::var("RGBGUI_AK820_KEY")
+            .expect("set RGBGUI_AK820_KEY to the slot the user chose")
+            .parse()
+            .expect("a slot number");
+        assert!(
+            KEYS.iter().any(|k| k.led_index == slot) && ![0, 65, 53].contains(&slot),
+            "not a usable key"
+        );
+        let mode = match std::env::var("RGBGUI_AK820_STEP")
+            .expect("set RGBGUI_AK820_STEP")
+            .as_str()
+        {
+            "toggle_hold" => 0x04,
+            "toggle_dots" => 0x05,
+            "normal" => 0x00,
+            other => panic!("unknown step {other}"),
+        };
+        let frame = encode_hall_key(
+            0,
+            slot,
+            &HallKey {
+                mode,
+                ..HALL_DEFAULT
+            },
+        )
+        .expect("refused"); // before opening
+        let mut link = live_link();
+        let state = read_state(&mut link).unwrap();
+        assert!(
+            state.profile == 0 && state.hall_preset == CUSTOM_PRESET,
+            "needs layer 1 and Custom: not writing"
+        );
+        if mode != 0 {
+            let aux = aux_slots(&mut link, slot).unwrap();
+            assert!(
+                aux.iter().all(|a| *a == [0; 4]),
+                "layers 1..3 hold {aux:02x?}: not writing"
+            );
+        }
+        eprintln!("SET {:02x?}", &frame[..26]);
+        link.write(&frame)
+            .expect("SET failed: stop, the endpoint may have stalled");
+        let after = read_state(&mut link).expect("read-back failed: stop");
+        assert_eq!(after, state, "another setting moved");
     }
 }
