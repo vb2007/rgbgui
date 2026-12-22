@@ -6961,6 +6961,17 @@ mod tests {
             "after: layers 1..3 at slot {slot}: {:02x?}",
             aux_slots(&mut link, slot).unwrap()
         );
+        // the spec body says tap = L, hold = L+1; its conflict 4 says hold = L, tap = L+1
+        match step.as_str() {
+            "mod_tap" => eprintln!(
+                "expect: a tap and a hold both type the key, as before (both slots hold its own action)"
+            ),
+            "hold_shift" => eprintln!(
+                "expect, if hold = layer 0 (this driver, conflict 4): a tap types the key, holding it with another key gives Shift+that key\n\
+                 expect, if hold = layer 1 (the spec body): a tap gives Shift alone (nothing typed), holding it types the key repeatedly"
+            ),
+            _ => {}
+        }
     }
 
     fn layer_write(layer: Layer, slot: u8, code: [u8; 4]) -> Report {
