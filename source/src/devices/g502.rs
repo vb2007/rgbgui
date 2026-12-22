@@ -5257,7 +5257,11 @@ mod tests {
     #[test]
     #[ignore = "writes G502 flash; needs RGBGUI_LIVE_WRITE=<this test>"]
     fn live_gshift() {
-        // The step first: a missing or wrong one never opens the mouse.
+        // The opt-in first, so a blanket `--ignored` run skips; then the step, so a missing
+        // or wrong one never opens the mouse.
+        if !crate::devices::live_write_opt_in("devices::g502::tests::live_gshift") {
+            return;
+        }
         let step = std::env::var("RGBGUI_G502_GSHIFT_STEP").unwrap_or_default();
         assert!(
             ["save", "restore"].contains(&step.as_str()),
