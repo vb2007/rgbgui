@@ -132,7 +132,7 @@ All screenshots are of demo mode.
 | | |
 |---|---|
 | ![Mouse page](docs/screenshots/mouse.png) | ![Per-key values](docs/screenshots/per-key-values.png) |
-| Mouse: DPI, report rate, lighting and button bindings | Per-key switch settings: select keys, then apply a value |
+| Mouse: DPI, report rate, lighting, button bindings and "Restore on reconnect" | Per-key switch settings: select keys, then apply a value |
 | ![ARGB strip](docs/screenshots/strip.png) | ![Unknown values](docs/screenshots/unknown-values.png) |
 | An ARGB header: LED count and per-LED colours | Values the device can't report show as "—" |
 | ![About dialog](docs/screenshots/about.png) | ![Key map](docs/screenshots/key-map.png) |
