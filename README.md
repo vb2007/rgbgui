@@ -131,7 +131,7 @@ docker run --rm -e PREP='apt-get update && apt-get install -y libfontconfig1 des
   -v "$PWD/dist:/pkg:ro" -v "$PWD/packaging/check/install-test.sh:/t.sh:ro" ubuntu:22.04 sh /t.sh
 ```
 
-The last command installs, reinstalls, uninstalls and purges inside a throwaway container, and lists the files each step adds or leaves behind.
+The last command installs, reinstalls, uninstalls and purges inside a throwaway container, and lists the files each step adds or leaves behind. For Arch, whose base image lacks `cmp` and `diff`, use `-e PREP='pacman -Sy --noconfirm fontconfig desktop-file-utils diffutils'` and `archlinux:latest`.
 
 Each driver's research, protocol notes and live test results are in its device issue. The development workflow (issues, branches, pull requests) is in [AGENTS.md](AGENTS.md).
 
