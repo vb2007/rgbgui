@@ -168,6 +168,8 @@ fn show_scene(
     seq: u64,
     send: &impl Fn(Update),
 ) -> Vec<SceneResult> {
+    // a driver that already panicked (in an earlier call) isn't called again
+    let stopped: Vec<bool> = slots.iter().map(|s| s.panicked.is_some()).collect();
     let plans: Vec<io::Result<ScenePlan>> = slots
         .iter_mut()
         .map(|s| s.call(|d| Ok(d.scene(scene))))
@@ -182,7 +184,12 @@ fn show_scene(
         // (fit, what reached the device and the report's error), None when nothing was sent
         let (fit, outcome) = match &plans[i] {
             Err(e) => {
-                let fit = Fit::Unsupported("the driver failed while planning".into());
+                let why = if stopped[i] {
+                    "the driver stopped after an earlier failure"
+                } else {
+                    "the driver failed while planning"
+                };
+                let fit = Fit::Unsupported(why.into());
                 (
                     fit,
                     Some((Err(io::Error::other(e.to_string())), Some(e.to_string()))),
@@ -531,13 +538,40 @@ mod tests {
             .iter()
             .find(|r| r.device == "test:bad")
             .unwrap();
-        assert!(
-            matches!(r.fit, Fit::Unsupported(_)) && r.error.is_some(),
-            "{r:?}"
+        assert_eq!(
+            r.fit,
+            Fit::Unsupported("the driver failed while planning".into())
         );
+        assert!(r.error.is_some(), "{r:?}");
         for id in ["mock:keyboard", "mock:mouse", "mock:motherboard"] {
             assert_eq!(device_update(&updates, id).1.status, Status::Ok, "{id}");
         }
+    }
+
+    #[test]
+    fn a_driver_that_panicked_earlier_reports_that_in_a_scene() {
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let devices: Vec<Box<dyn Device>> = vec![Box::new(Panicky {
+            set_calls: calls.clone(),
+        })];
+        let (tx, rx) = mpsc::channel();
+        let (utx, urx) = mpsc::channel();
+        tx.send(Command::Set {
+            device: "test:panicky".into(),
+            control: "c".into(),
+            value: Value::Color([1, 1, 1]),
+        })
+        .unwrap();
+        tx.send(Command::Scene(Scene::Rainbow)).unwrap();
+        drop(tx);
+        run(devices, rx, |u| utx.send(u).unwrap());
+        let updates: Vec<Update> = urx.try_iter().collect();
+        let r = &report(&updates)[0];
+        assert_eq!(
+            r.fit,
+            Fit::Unsupported("the driver stopped after an earlier failure".into())
+        );
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1); // not called again
     }
 
     #[test]

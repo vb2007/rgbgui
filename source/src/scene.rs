@@ -222,6 +222,10 @@ mod tests {
         let controls = [Control::new("save", "Save", Kind::Action)];
         let press = ScenePlan::exact(vec![("save".into(), Value::Trigger)]);
         assert!(check_plan(&controls, &press).is_err());
+        // a press on a control that isn't an Action is refused as a press, too
+        let colour = [Control::new("c", "Colour", Kind::Color(None))];
+        let press = ScenePlan::exact(vec![("c".into(), Value::Trigger)]);
+        assert_eq!(check_plan(&colour, &press), Err("c: a press".into()));
     }
 
     #[test]
