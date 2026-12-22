@@ -436,8 +436,9 @@ const READS: &[u8] = &[
 ];
 /// Writes this driver may send: lighting (read back by 0x87), options (0x86), single keymap
 /// slots of the two user layers (0x13) and the Fn layer (0x15, both read back by 0x89/0x90),
-/// macros (0x16, read back by 0x8B), and the Hall key record and preset (0x9D; values
-/// write-only).
+/// macros (0x16, read back by 0x8B), the Hall key record and preset (0x9D; values
+/// write-only), the active key layer (0x05, read back by 0x85), debounce (0x11, by 0x91) and
+/// the sleep times (0x12, by 0x92).
 /// `payload_ok` refuses the dangerous variants of each.
 const WRITES: &[u8] = &[
     op::SET_LEDPARAM,
@@ -686,8 +687,8 @@ fn payload_ok(r: &Report) -> bool {
         // the two user layers only
         op::SET_PROFILE => (r[1] == 0 || r[1] == 4) && r[2..7] == [0; 5],
         op::SET_DEBOUNCE => r[1] == 0 && (1..=10).contains(&r[2]) && r[3..7] == [0; 4],
-        // four u16 LE seconds at 8..16, each 1..=60 min (0 would mean never: not offered)
-        // four u16 LE seconds, each 0 (never, re-sent as the board holds it) or 1..=60 min;
+        // four u16 LE seconds at 8..16, each 0 (never, re-sent as the board holds it) or
+        // 1..=60 min;
         // all zero would turn every sleep off and is never sent
         op::SET_SLEEP => {
             let secs: Vec<u16> = r[8..16]
@@ -1048,6 +1049,36 @@ fn all_controls(revision: &str, state: &State, host: &Host) -> Vec<Control> {
         )
         .group("Keys"),
         Control::new(
+            "layer",
+            "Active key layer",
+            choice(
+                ["Layer 1", "Layer 2"],
+                match state.profile {
+                    0 => Some(0),
+                    4 => Some(1),
+                    _ => None,
+                },
+            ),
+        )
+        .group("Keys"),
+        readout(
+            "layer_keymap",
+            "Layer 2 keymap",
+            match host.layers_same {
+                Some(true) => "Same as Layer 1",
+                Some(false) => "Different from Layer 1",
+                None => "Not loaded yet",
+            }
+            .into(),
+            "Keys",
+        ),
+        readout(
+            "layer_settings",
+            "Layer 2 settings",
+            "Backlight, Win lock and switches: set on Layer 1".into(),
+            "Keys",
+        ),
+        Control::new(
             "hall_preset",
             "Switch preset",
             choice(["Comfort", "Sensitive", "Gaming", "Custom"], preset),
@@ -1140,38 +1171,14 @@ fn all_controls(revision: &str, state: &State, host: &Host) -> Vec<Control> {
         };
         controls.push(readout(id, label, text, "System"));
     }
-    controls.push(
-        Control::new(
-            "layer",
-            "Active key layer",
-            choice(
-                ["Layer 1", "Layer 2"],
-                match state.profile {
-                    0 => Some(0),
-                    4 => Some(1),
-                    _ => None,
-                },
-            ),
-        )
-        .group("Keys"),
-    );
-    let keymap = match host.layers_same {
-        Some(true) => "the same as Layer 1's now",
-        Some(false) => "different from Layer 1's",
-        None => "not loaded yet",
-    };
-    let only = if state.profile != 0 {
-        " Backlight, Win lock and switch settings are written on Layer 1 only."
-    } else {
-        ""
-    };
-    controls.push(readout(
-        "layer_note",
-        "Layer 2",
-        format!("Types with its own keymap, {keymap}.{only}"),
-        "Keys",
-    ));
     controls
+}
+
+/// Whether key layers 1 and 2 hold the same keymap, once both are loaded.
+fn layers_same(stored: &Stored) -> Option<bool> {
+    stored.layers[Layer::Base1.index()]
+        .zip(stored.layers[Layer::Base2.index()])
+        .map(|(a, b)| a == b)
 }
 
 /// One SET for a control change, from the last state read. `modes` holds the last state read
@@ -2368,10 +2375,7 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
         let (link, _) = self.link.as_mut().expect("opened above");
         let loaded = load_some(link, &mut self.stored, LOAD_BUDGET, || clock.now());
         loaded.inspect_err(|_| self.drop_link())?;
-        let layers = &self.stored.layers;
-        self.host.layers_same = layers[Layer::Base1.index()]
-            .zip(layers[Layer::Base2.index()])
-            .map(|(a, b)| a == b);
+        self.host.layers_same = layers_same(&self.stored);
         let mut controls = controls_for(&revision, &state, &self.host);
         controls.extend(keymap_controls(&self.stored, &mut self.actions));
         self.state = Some(state);
@@ -3128,26 +3132,58 @@ mod tests {
         let c = controls_for("1.13", &layer2, &Host::default());
         let layer = &c.iter().find(|c| c.id == "layer").unwrap().kind;
         assert!(matches!(layer, Kind::Choice { index: Some(1), .. }));
-        let note = |c: &[Control]| {
-            let at = c.iter().position(|c| c.id == "layer").unwrap();
-            assert_eq!(
-                c[at + 1].id,
-                "layer_note",
-                "the note follows the layer choice"
-            );
-            match &c[at + 1].kind {
-                Kind::Readout(t) => t.clone(),
-                k => panic!("{k:?}"),
-            }
+        // Win key lock, the layer choice and its two readouts in one run: one "Keys" heading
+        let at = c.iter().position(|c| c.id == "win_lock").unwrap();
+        let ids: Vec<_> = c[at..at + 4].iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, ["win_lock", "layer", "layer_keymap", "layer_settings"]);
+        assert_eq!(
+            c.iter()
+                .filter(|c| c.group.as_deref() == Some("Keys"))
+                .count(),
+            4
+        );
+        let keymap = |host: &Host| match &controls_for("1.13", &state, host)
+            .iter()
+            .find(|c| c.id == "layer_keymap")
+            .unwrap()
+            .kind
+        {
+            Kind::Readout(t) => t.clone(),
+            k => panic!("{k:?}"),
         };
-        let text = note(&c);
-        assert!(text.contains("own keymap, not loaded yet") && text.contains("Layer 1 only"));
-        let differ = Host {
-            layers_same: Some(false),
-            ..Host::default()
-        };
-        let text = note(&controls_for("1.13", &state, &differ));
-        assert!(text.contains("different from Layer 1") && !text.contains("Layer 1 only"));
+        assert_eq!(keymap(&Host::default()), "Not loaded yet");
+        assert_eq!(
+            keymap(&Host {
+                layers_same: Some(true),
+                ..Host::default()
+            }),
+            "Same as Layer 1"
+        );
+        assert_eq!(
+            keymap(&Host {
+                layers_same: Some(false),
+                ..Host::default()
+            }),
+            "Different from Layer 1"
+        );
+        // short enough for one readout line at 960 px
+        assert!(
+            c.iter()
+                .filter_map(|c| match &c.kind {
+                    Kind::Readout(t) => Some(t.len()),
+                    _ => None,
+                })
+                .all(|n| n <= 52)
+        );
+        // how controls() fills it: unknown until both layers are loaded, then compared
+        let mut stored = Stored::default();
+        assert_eq!(layers_same(&stored), None);
+        stored.layers[Layer::Base1.index()] = Some([[0, 0, 4, 0]; 128]);
+        assert_eq!(layers_same(&stored), None);
+        stored.layers[Layer::Base2.index()] = Some([[0, 0, 4, 0]; 128]);
+        assert_eq!(layers_same(&stored), Some(true));
+        stored.layers[Layer::Base2.index()].as_mut().unwrap()[60] = [0, 0, 5, 0];
+        assert_eq!(layers_same(&stored), Some(false));
     }
 
     #[test]
@@ -3343,9 +3379,15 @@ mod tests {
             &hex("12000000000000edb4002c0190069006")[..16]
         );
         // the cache says debounce 1, the board says 3: setting 3 sends nothing
+        assert_eq!(
+            dev.state.as_ref().unwrap().sleep,
+            [120, 300, 1680, 1680],
+            "kept"
+        );
         let mut dev = sim(&["910003"]);
         dev.set("debounce", &Value::Number(3.0)).unwrap();
         assert!(sim_sets(&dev).is_empty());
+        assert_eq!(dev.state.as_ref().unwrap().debounce, 3, "kept");
         // the cache says layer 1, the board is on layer 2: choosing Layer 1 is a real write
         let mut dev = sim(&["8504"]);
         dev.set("layer", &Value::Index(0)).unwrap();
