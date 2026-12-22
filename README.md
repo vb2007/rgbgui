@@ -63,7 +63,7 @@ Before 0.55, `hyprland.conf` takes the same binds as `bind = SUPER, F9, exec, rg
 
 ## Tray and notifications
 
-On a desktop with a tray (a StatusNotifierItem host, such as KDE's or waybar's), RGB GUI shows an icon. Its tooltip counts the devices and those that need attention, and says what the last scene did. Its menu has three quick scenes (Rainbow, All white and All off), the first 10 saved scenes, Show window, "Keep running when the window closes" and Quit. A click on the icon also shows the window. Closing the window quits the app unless "Keep running when the window closes" is ticked, and it starts unticked on every launch. With no tray, the app runs as usual.
+On a desktop with a tray (a StatusNotifierItem host, such as KDE's or waybar's), RGB GUI shows an icon. Its tooltip counts the devices and those that need attention, and says what the last scene did. Its menu has three quick scenes (Rainbow, All white and All off), the first 10 saved scenes, Show window, "Keep running when the window closes: on" (or off) and Quit. A click on the icon also shows the window. Closing the window leaves the app running in the tray; choose that menu item to switch it off, and closing the window then quits. It's on again at every launch. With no tray, the app runs as usual.
 
 When closing quits the app while device writes are still queued, the window stays open with "Finishing device writes…" until they're sent; "Close anyway" drops them.
 

@@ -202,8 +202,8 @@ pub fn tray(ui: &AppWindow, connection: &Connection, quit: Rc<dyn Fn()>) -> Opti
     Some(tray)
 }
 
-/// Closing the window hides it and calls `quit`, unless `close_to_tray` says the user opted
-/// in (the tray menu's "Keep running when the window closes", off on every start).
+/// Closing the window hides it and calls `quit`, unless `close_to_tray` says to keep running
+/// (the tray menu's "Keep running when the window closes", on at every start; #231).
 ///
 /// Without the tray's keep-running, closing waits for device writes still queued (slow flash
 /// writes take seconds each): the window stays with "Finishing device writes…" until a Refresh
