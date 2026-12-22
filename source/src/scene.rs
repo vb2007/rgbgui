@@ -181,6 +181,26 @@ pub fn saved_from(section: &BTreeMap<String, String>) -> (Vec<(String, Scene)>, 
     (saved, dropped)
 }
 
+/// The settings section (in `settings.conf`) that holds the saved scenes; never a device id,
+/// since those all look like `driver:…`.
+pub const SAVED_SECTION: &str = "@scenes";
+
+/// The saved scenes from `settings.conf`. Each invalid entry (a file edited by hand) is
+/// dropped with one line on stderr; the valid ones are kept.
+pub fn load_saved() -> Vec<(String, Scene)> {
+    let section = crate::config::load_in(crate::config::SETTINGS, SAVED_SECTION);
+    let (saved, dropped) = saved_from(&section);
+    for d in dropped {
+        eprintln!("rgbgui: {d}");
+    }
+    saved
+}
+
+/// Writes the saved scenes to `settings.conf` (with its `.bak` of the file before).
+pub fn store_saved(saved: &[(String, Scene)]) -> io::Result<()> {
+    crate::config::save_in(crate::config::SETTINGS, SAVED_SECTION, &saved_to(saved))
+}
+
 /// The settings section for `saved`.
 pub fn saved_to(saved: &[(String, Scene)]) -> BTreeMap<String, String> {
     saved.iter().map(|(n, s)| (n.clone(), to_text(s))).collect()
@@ -331,6 +351,21 @@ mod tests {
             .collect();
         let (saved, dropped) = saved_from(&many);
         assert_eq!((saved.len(), dropped.len()), (MAX_SAVED, 5));
+    }
+
+    #[test]
+    fn saved_scenes_round_trip_through_settings_conf() {
+        // under test, config writes to a private directory of this process
+        let saved = vec![
+            ("day".to_string(), Scene::Rainbow),
+            ("night".to_string(), Scene::TwoColour([1, 2, 3], [4, 5, 6])),
+        ];
+        store_saved(&saved).unwrap();
+        assert_eq!(load_saved(), saved);
+        let raw = crate::config::load_in(crate::config::SETTINGS, SAVED_SECTION);
+        assert_eq!(raw["night"], "two:010203,040506");
+        store_saved(&[]).unwrap();
+        assert!(load_saved().is_empty());
     }
 
     #[test]

@@ -776,6 +776,29 @@ async fn scenario() {
     let client = request("");
     until("show answered", || client.is_finished()).await;
     assert!(client.join().unwrap().unwrap_err().contains("too old"));
+    // a saved scene by name (#172), looked up when the request arrives; this mock run's
+    // settings live in a private demo directory, never the user's. Its own colour, so the
+    // closing check below can't mistake it.
+    rgbgui::scene::store_saved(&[(
+        "e2e-evening".to_string(),
+        rgbgui::model::Scene::Static([7, 8, 10]),
+    )])
+    .unwrap();
+    let client = request("scene e2e-evening\n");
+    until("saved scene on the keyboard", || {
+        controls(&ui, "mock:keyboard")
+            .iter()
+            .any(|c| c.id == "color" && c.color == rgb(7, 8, 10))
+    })
+    .await;
+    assert_eq!(client.join().unwrap(), Ok(()));
+    let unknown = request("scene nosuch\n");
+    until("unknown answered", || unknown.is_finished()).await;
+    assert_eq!(
+        unknown.join().unwrap(),
+        Err("rgbgui has no saved scene \"nosuch\"".into())
+    );
+    rgbgui::scene::store_saved(&[]).unwrap();
     // quitting: a show and a scene both hear that rgbgui is closing, and the scene isn't sent
     closer.close();
     for line in ["", "scene static:070809\n"] {
