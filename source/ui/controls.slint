@@ -5,13 +5,14 @@ import { ColorSwatch } from "color-picker.slint";
 import { KeyboardEditor } from "widgets/keyboard.slint";
 import { StripEditor } from "widgets/strip.slint";
 import { ButtonMapEditor } from "widgets/button-map.slint";
+import { PicturePicker } from "widgets/picture-picker.slint";
 
 // Renders any driver control: a label on the left, the matching widget on the right.
 // The large widgets (per-key, strip, button map) take the full width under their label.
 export component ControlRow inherits VerticalLayout {
     in property <string> device;
     in property <Control> control;
-    private property <bool> wide: control.kind == ControlKind.per-key || control.kind == ControlKind.per-key-value || control.kind == ControlKind.key-map || control.kind == ControlKind.strip || control.kind == ControlKind.button-map;
+    private property <bool> wide: control.kind == ControlKind.per-key || control.kind == ControlKind.per-key-value || control.kind == ControlKind.key-map || control.kind == ControlKind.strip || control.kind == ControlKind.button-map || control.kind == ControlKind.picture;
     private property <bool> enabled: !control.disabled;
     private property <string> aid: device + "/" + control.id; // accessible-id, used by e2e tests
     // Widgets below mirror their control value in `current`: a user edit replaces the widget's
@@ -288,6 +289,16 @@ export component ControlRow inherits VerticalLayout {
         fill(c) => {
             Backend.fill-leds(device, control.id, c);
         }
+    }
+    if control.kind == ControlKind.picture: PicturePicker {
+        aid: root.aid;
+        enabled: root.enabled;
+        device: root.device;
+        control: control.id;
+        label: control.label;
+        slots: control.options;
+        pic-width: control.cols;
+        pic-height: control.rows;
     }
     if control.kind == ControlKind.button-map: ButtonMapEditor {
         aid: root.aid;

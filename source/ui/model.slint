@@ -13,7 +13,8 @@ export enum ControlKind {
     per-key-value,
     strip,
     button-map,
-    key-map }
+    key-map,
+    picture }
 
 // Geometry in key units (1 = one standard key); led is the index the driver writes.
 // value/known: the key's value in a per-key-value control (known is false while the device can't tell).
@@ -70,6 +71,20 @@ export struct Control {
         bindings: [Binding],
     }
 
+// The screen picture staged for upload (see src/picture.rs): preview holds the exact pixels
+// that are sent; slot is the slot being uploaded or last reached (-1 for none).
+export struct PictureEdit {
+        device: string,
+        control: string,
+        path: string,
+        preview: image,
+        loaded: bool,
+        error: string,
+        uploading: bool,
+        slot: int,
+        done: bool,
+    }
+
 export struct Device {
         id: string,
         name: string,
@@ -118,6 +133,14 @@ export global Backend {
     pure callback chord-pop([int]) -> [int];
     // Every selected key of a key-map gets the named option (>= 0) or else the chord.
     callback apply-action(string, string, int, [int]);
+    // Screen pictures (a picture control's options are its slots, cols × rows its size):
+    // load a file for a control, upload it to a slot, and what was sent to a slot this session
+    // (the generation changes whenever a new one is recorded).
+    in property <PictureEdit> picture;
+        in property <int> picture-generation;
+        callback picture-load(string, string, string);
+        callback picture-upload(string, string, int);
+        pure callback picture-sent(string, string, int, int) -> image;
         ink(c) => {
             c.to-oklch().lightness > 0.56 ? black : white
         }
