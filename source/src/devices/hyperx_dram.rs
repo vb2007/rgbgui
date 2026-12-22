@@ -509,17 +509,17 @@ pub fn identify(spd: &[u8]) -> Option<Dimm> {
 
 // ---- Device: one per adapter, covering every HyperX DIMM on it (they share 0x27). ----
 
-// Breathing is left out: on these DIMMs it stays dark, even with every timer set (#44). The far
-// DIMM has run the animated colour effects in #44, but always with the colour and DD it already
-// had. In #8 it ignored DD←64 sent after an animated mode frame, 4 times in a row, and why is
-// open (#64), so those effects keep a caveat until a new value inside them is seen on it.
+// Breathing is left out: on these DIMMs it stays dark, even with every timer set (#44). Both
+// DIMMs run the animated colour effects and take a new colour and DD inside them: from dark to
+// red to blue in Blink, Heartbeat, Comet and Bounce, live on 2026-12-22 (#69). The far DIMM's
+// dark run in #8 (DD←64 ignored after an animated mode frame) didn't come back; #64 tracks it.
 const MODES: [&str; 11] = [
     "Static",
-    "Blink (may miss a DIMM, #64)",
-    "Heartbeat (may miss a DIMM, #64)",
-    "Comet (may miss a DIMM, #64)",
+    "Blink",
+    "Heartbeat",
+    "Comet",
     "Comet (random colours)",
-    "Bounce (may miss a DIMM, #64)",
+    "Bounce",
     "Cycle",
     "Rainbow",
     "Per-LED",
@@ -1526,11 +1526,8 @@ mod tests {
     }
 
     #[test]
-    fn only_the_animated_colour_effects_carry_the_far_dimm_caveat() {
-        let caveat: Vec<usize> = (0..MODES.len())
-            .filter(|&i| MODES[i].contains("#64"))
-            .collect();
-        assert_eq!(caveat, [BLINK, HEARTBEAT, COMET, BOUNCE]);
+    fn mode_labels_carry_no_dimm_caveat_and_no_breathing() {
+        assert!(!MODES.iter().any(|m| m.contains("DIMM") || m.contains('#')));
         assert!(!MODES.iter().any(|m| m.contains("Breathing")));
     }
 
