@@ -1388,7 +1388,7 @@ impl Device for Fusion2 {
     }
 
     fn scene(&self, scene: &Scene) -> ScenePlan {
-        scene_plan(scene)
+        scene_plan(scene, &self.headers)
     }
 
     fn controls(&mut self) -> io::Result<Vec<Control>> {
@@ -1429,14 +1429,25 @@ impl Device for Fusion2 {
 }
 
 /// A scene on every zone, each zone's mode before its colour (the colour control exists only
-/// in a colour mode). The board has no save-to-flash, so this changes nothing persistent.
-/// Effect writes are paced 100 ms apart, so the plan is marked slow.
-fn scene_plan(scene: &Scene) -> ScenePlan {
+/// in a colour mode). A header with its calibration ruler or colour test on would stay in
+/// per-LED mode, so those go off first. Sends no save command; whether the controller keeps
+/// effect slots across a power-off is open (#74). Effect writes are paced 100 ms apart, so
+/// the plan is marked slow.
+fn scene_plan(scene: &Scene, headers: &[HeaderState; 2]) -> ScenePlan {
     use EffectKind::*;
     let mut changes = Vec::new();
     for (zi, zone) in Zone::ALL.into_iter().enumerate() {
         let key = ZONE_KEYS[zi];
         let mut set = |f: &str, v: Value| changes.push((format!("{key}.{f}"), v));
+        if let Some(h) = header_of(zone) {
+            let hs = &headers[h as usize];
+            if hs.ruler {
+                set("ruler", Value::Bool(false));
+            }
+            if hs.order_test {
+                set("order_test", Value::Bool(false));
+            }
+        }
         let mode = |k| {
             let i = modes(zone).iter().position(|m| *m == Mode::Effect(k));
             Value::Index(i.expect("every zone has the effect modes"))
@@ -1900,7 +1911,7 @@ mod tests {
             Scene::TwoColour([255, 0, 0], [0, 0, 255]),
         ];
         for s in &scenes {
-            let plan = scene_plan(s);
+            let plan = scene_plan(s, &driver().headers);
             assert!(plan.slow);
             // `plan` re-renders the controls before each change, as `set` does, so a colour
             // before its mode or a value out of range fails here.
@@ -1916,7 +1927,7 @@ mod tests {
                 );
             }
         }
-        let two = scene_plan(&Scene::TwoColour([1, 1, 1], [2, 2, 2])).changes;
+        let two = scene_plan(&Scene::TwoColour([1, 1, 1], [2, 2, 2]), &driver().headers).changes;
         assert_eq!(
             two[0],
             (
@@ -1926,6 +1937,32 @@ mod tests {
         );
         assert_eq!(two[1], ("led_c1.color".into(), Value::Color([1, 1, 1])));
         assert_eq!(two[3], ("accent.color".into(), Value::Color([2, 2, 2])));
+    }
+
+    #[test]
+    fn a_scene_turns_a_headers_calibration_off_first() {
+        let mut d = driver();
+        d.plan("d_led1.leds", &Value::LedCount(3)).unwrap();
+        d.plan("d_led1.ruler", &Value::Bool(true)).unwrap();
+        d.plan("d_led2.order_test", &Value::Bool(true)).unwrap();
+        let plan = d.scene(&Scene::Static([9, 9, 9]));
+        let ids: Vec<&str> = plan.changes.iter().map(|c| &*c.0).collect();
+        let pos = |id: &str| ids.iter().position(|i| *i == id).unwrap();
+        assert!(pos("d_led1.ruler") < pos("d_led1.mode"));
+        assert!(pos("d_led2.order_test") < pos("d_led2.mode"));
+        for (id, v) in &plan.changes {
+            d.plan(id, v).unwrap();
+        }
+        assert!(!d.headers[0].ruler && !d.headers[1].order_test);
+        assert_eq!(d.zones[3].mode, Mode::Effect(EffectKind::Static));
+        // Off calibration stays untouched.
+        assert!(
+            !driver()
+                .scene(&Scene::Off)
+                .changes
+                .iter()
+                .any(|c| c.0.contains("ruler"))
+        );
     }
 
     #[test]
