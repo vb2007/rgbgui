@@ -4083,4 +4083,120 @@ mod tests {
             Kind::Readout("Loading: 1 of 3 layers, 1 of 50 macros".into())
         );
     }
+
+    /// The two-page test macro for the live check: 15 × (A down 10 ms, A up 10 ms), repeat 1.
+    fn live_macro() -> Vec<Step> {
+        (0..15)
+            .flat_map(|_| {
+                [
+                    Step::Key {
+                        usage: 0x0007_0004,
+                        down: true,
+                    },
+                    Step::Delay(10),
+                    Step::Key {
+                        usage: 0x0007_0004,
+                        down: false,
+                    },
+                    Step::Delay(10),
+                ]
+            })
+            .collect()
+    }
+
+    #[test]
+    fn live_keymap_frames_are_the_reviewed_bytes() {
+        let f24 = encode_key_slot(0, 60, [0, 0, 0x73, 0]).unwrap();
+        assert_eq!(
+            &f24[..12],
+            &hex("1300 3c00 0000 00b0 0000 7300".replace(' ', "").as_str())[..12]
+        );
+        let mute = encode_fn_slot(60, [3, 0, 0xE2, 0]).unwrap();
+        assert_eq!(
+            &mute[..12],
+            &hex("1500 3c00 0000 00ae 0300 e200".replace(' ', "").as_str())[..12]
+        );
+        let blob = encode_macro_steps(1, &live_macro()).unwrap();
+        assert_eq!(blob.len(), 66, "two pages");
+        let pages = encode_macro(49, &blob).unwrap();
+        assert_eq!(pages.len(), 2);
+        assert_eq!(&pages[0][..8], &hex("1631003800000080")[..8]);
+        assert_eq!(&pages[1][..8], &hex("163101380100007e")[..8]);
+        let clear = encode_macro(49, &encode_macro_steps(0, &[]).unwrap()).unwrap();
+        assert_eq!(clear.len(), 1);
+        assert_eq!(&clear[0][..8], &hex("163100380100007f")[..8]);
+        assert!(
+            clear[0][8..].iter().all(|b| *b == 0),
+            "the clear verified live in #11"
+        );
+    }
+
+    /// Live keymap and macro writes, one step per run, named by `RGBGUI_AK820_STEP`:
+    /// `remap` (layer 1 F10 → F24), `restore` (F10 back), `fn_remap` (Fn layer F10 → Mute),
+    /// `fn_restore` (back to WWW Home), `macro_write` (two pages into empty slot 50),
+    /// `macro_clear`. Each checks the slot's current value first and reads back after.
+    /// Runs only when `RGBGUI_LIVE_WRITE` names this test.
+    #[test]
+    #[ignore = "writes to the keyboard"]
+    fn ak820_live_keymap_step() {
+        if !crate::devices::live_write_opt_in(
+            "devices::ajazz_ak820_max::tests::ak820_live_keymap_step",
+        ) {
+            return;
+        }
+        let step = std::env::var("RGBGUI_AK820_STEP").expect("set RGBGUI_AK820_STEP");
+        let mut link = live_link();
+        let mut stored = Stored::new();
+        let mut load = |link: &mut Link<Hidraw, SystemClock>, layer: Layer| {
+            let (opcode, a) = layer.read();
+            stored.layers[layer.index()] =
+                decode_keymap(&read_pages(link, opcode, a, 0..KEYMAP_PAGES).unwrap());
+            stored.layers[layer.index()].unwrap()
+        };
+        let (layer, from, to) = match step.as_str() {
+            "remap" => (Layer::Base1, [0, 0, 0x43, 0], [0, 0, 0x73, 0]),
+            "restore" => (Layer::Base1, [0, 0, 0x73, 0], [0, 0, 0x43, 0]),
+            "fn_remap" => (Layer::Fn, [3, 0, 0x23, 2], [3, 0, 0xE2, 0]),
+            "fn_restore" => (Layer::Fn, [3, 0, 0xE2, 0], [3, 0, 0x23, 2]),
+            "macro_write" | "macro_clear" => {
+                let mut stored = Stored::new();
+                let now = read_macro(&mut link, 49).unwrap();
+                let (steps, want_now) = if step == "macro_write" {
+                    (live_macro(), Some((0, vec![])))
+                } else {
+                    (vec![], Some((1, live_macro())))
+                };
+                assert_eq!(
+                    decode_macro_steps(&now),
+                    want_now,
+                    "slot 50 isn't as expected: not writing"
+                );
+                let repeat = if step == "macro_write" { 1 } else { 0 };
+                eprintln!("macro slot 50 <- repeat {repeat}, {} steps", steps.len());
+                write_macro(&mut link, &mut stored, 49, repeat, &steps)
+                    .expect("macro write failed: stop");
+                eprintln!(
+                    "read back {:?}",
+                    stored.macros[49]
+                        .as_deref()
+                        .and_then(decode_macro_steps)
+                        .map(|(r, s)| (r, s.len()))
+                );
+                return;
+            }
+            other => panic!("unknown step {other}"),
+        };
+        let map = load(&mut link, layer);
+        assert_eq!(
+            map[60], from,
+            "{layer:?} slot 60 isn't as expected: not writing"
+        );
+        eprintln!("SET {:02x?}", &layer.write(60, to).unwrap()[..12]);
+        write_key_slot(&mut link, &mut stored, layer, 60, to)
+            .expect("write failed or didn't land: stop");
+        eprintln!(
+            "read back {:02x?}",
+            stored.layers[layer.index()].unwrap()[60]
+        );
+    }
 }
