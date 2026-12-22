@@ -402,8 +402,23 @@ pub fn check(writes: &[Write]) -> io::Result<()> {
     }
 }
 
+/// The SMBus access the driver needs: the real [`I2c`] handle, or a fake in tests.
+pub trait Bus: Send {
+    fn read_byte_data(&self, reg: u8) -> io::Result<u8>;
+    fn write_byte_data(&self, reg: u8, value: u8) -> io::Result<()>;
+}
+
+impl Bus for I2c {
+    fn read_byte_data(&self, reg: u8) -> io::Result<u8> {
+        I2c::read_byte_data(self, reg)
+    }
+    fn write_byte_data(&self, reg: u8, value: u8) -> io::Result<()> {
+        I2c::write_byte_data(self, reg, value)
+    }
+}
+
 /// Sends `writes` to [`ADDR`] in order, after `check`. Stops at the first error, no retry.
-pub fn send(bus: &I2c, writes: &[Write]) -> io::Result<()> {
+pub fn send(bus: &dyn Bus, writes: &[Write]) -> io::Result<()> {
     check(writes)?;
     for &(r, v) in writes {
         bus.write_byte_data(r, v)?;
@@ -458,14 +473,14 @@ fn deliver(
 }
 
 /// Sends `writes` to [`ADDR`] by [`schedule`], after `check`. Stops at the first error.
-pub fn send_repeated(bus: &I2c, writes: &[Write]) -> io::Result<()> {
+pub fn send_repeated(bus: &dyn Bus, writes: &[Write]) -> io::Result<()> {
     check(writes)?;
     deliver(writes, |(r, v)| bus.write_byte_data(r, v), thread::sleep)
 }
 
 /// The controller answers a register read with the register's own number (dossier §8). A
 /// read-only fingerprint, checked on a data register before any write.
-pub fn echoes(bus: &I2c) -> io::Result<bool> {
+pub fn echoes(bus: &dyn Bus) -> io::Result<bool> {
     Ok(bus.read_byte_data(REG_EFFECT_RGB)? == REG_EFFECT_RGB)
 }
 
@@ -549,7 +564,7 @@ pub struct HyperxDram {
     /// Colour blocks of the detected DIMMs: their SPD slot index.
     blocks: Vec<u8>,
     state: Vec<Control>,
-    bus: Option<I2c>,
+    bus: Option<Box<dyn Bus>>,
     /// The 0xEC echo was seen on this handle, so writes may go out.
     verified: bool,
 }
@@ -632,11 +647,11 @@ impl HyperxDram {
         }
     }
 
-    fn open(&mut self) -> io::Result<&I2c> {
+    fn open(&mut self) -> io::Result<&dyn Bus> {
         if self.bus.is_none() {
-            self.bus = Some(I2c::open(&self.adapter, ADDR)?);
+            self.bus = Some(Box::new(I2c::open(&self.adapter, ADDR)?));
         }
-        Ok(self.bus.as_ref().unwrap())
+        Ok(self.bus.as_deref().unwrap())
     }
 }
 
@@ -857,23 +872,35 @@ fn update(
     Ok((next, writes))
 }
 
-/// One change: the new state, its writes checked and handed to `send`. After a failed send the
-/// DIMMs may run the old effect, the new one or a mix, so the mode and every control the writes
-/// touched become unknown instead of keeping a value the hardware may not show.
+/// How a send failed: before anything reached the bus (opening it, the echo check), or once
+/// writes had started, so some may have landed.
+enum Failed {
+    Untouched(io::Error),
+    Partial(io::Error),
+}
+
+/// One change: the new state, its writes checked and handed to `send`. A send that failed
+/// before any write keeps the old state. One that failed part-way may leave the DIMMs on the
+/// old effect, the new one or a mix, so the mode and every control the writes touched become
+/// unknown instead of keeping a value the hardware may not show.
 fn change(
     state: &mut Vec<Control>,
     blocks: &[u8],
     control: &str,
     value: &Value,
-    send: impl FnOnce(&[Write]) -> io::Result<()>,
+    send: impl FnOnce(&[Write]) -> Result<(), Failed>,
 ) -> io::Result<()> {
     let (mut next, writes) = update(state, blocks, control, value)?;
     if let Some(writes) = writes {
         check(&writes)?;
-        if let Err(e) = send(&writes) {
-            forget_written(&mut next, blocks, &writes);
-            *state = next;
-            return Err(e);
+        match send(&writes) {
+            Ok(()) => {}
+            Err(Failed::Untouched(e)) => return Err(e),
+            Err(Failed::Partial(e)) => {
+                forget_written(&mut next, blocks, &writes);
+                *state = next;
+                return Err(e);
+            }
         }
     }
     *state = next;
@@ -949,16 +976,18 @@ impl Device for HyperxDram {
         } = self;
         change(state, blocks, control, value, |writes| {
             if bus.is_none() {
-                *bus = Some(I2c::open(adapter, ADDR)?);
-            }
-            let bus = bus.as_ref().unwrap();
-            if !*verified && !echoes(bus)? {
-                return Err(io::Error::other(
-                    "no HyperX controller echo at 0x27, refusing to write",
+                *bus = Some(Box::new(
+                    I2c::open(adapter, ADDR).map_err(Failed::Untouched)?,
                 ));
             }
+            let bus = bus.as_deref().unwrap();
+            if !*verified && !echoes(bus).map_err(Failed::Untouched)? {
+                return Err(Failed::Untouched(io::Error::other(
+                    "no HyperX controller echo at 0x27, refusing to write",
+                )));
+            }
             *verified = true;
-            send_repeated(bus, writes)
+            send_repeated(bus, writes).map_err(Failed::Partial)
         })
     }
 }
@@ -1539,8 +1568,89 @@ mod tests {
                 },
                 |d| slept.push(d),
             )
+            .map_err(Failed::Partial)
         });
         (sent, slept, r)
+    }
+
+    /// A bus that records writes, echoes reads (like the DIMMs) unless `mute`, and fails the
+    /// write numbered `fail_at`.
+    #[derive(Clone, Default)]
+    struct FakeBus {
+        log: std::sync::Arc<std::sync::Mutex<Vec<Write>>>,
+        mute: bool,
+        fail_at: Option<usize>,
+    }
+
+    impl Bus for FakeBus {
+        fn read_byte_data(&self, reg: u8) -> io::Result<u8> {
+            Ok(if self.mute { 0 } else { reg })
+        }
+        fn write_byte_data(&self, reg: u8, value: u8) -> io::Result<()> {
+            let mut log = self.log.lock().unwrap();
+            if self.fail_at == Some(log.len()) {
+                return Err(io::Error::other("nack"));
+            }
+            log.push((reg, value));
+            Ok(())
+        }
+    }
+
+    fn dram_on(bus: &FakeBus) -> HyperxDram {
+        let adapter = Adapter {
+            dev: "/dev/null".into(),
+            name: "test".into(),
+            pci: None,
+        };
+        let mut d = HyperxDram::new(adapter, &[1, 3]);
+        d.bus = Some(Box::new(bus.clone()));
+        d
+    }
+
+    #[test]
+    fn set_sends_each_change_twice_on_the_bus() {
+        let bus = FakeBus::default();
+        let mut d = dram_on(&bus);
+        d.set("color", &Value::Color(RED)).unwrap();
+        d.set("brightness", &Value::Number(100.0)).unwrap();
+        assert!(bus.log.lock().unwrap().is_empty()); // no mode yet: nothing to send
+        d.set("mode", &Value::Index(STATIC)).unwrap();
+        let w = encode(Effect::Static {
+            color: RED,
+            brightness: 100,
+        });
+        assert_eq!(*bus.log.lock().unwrap(), [w.clone(), w].concat());
+        assert_eq!(index(&d.state, "mode"), Some(STATIC));
+    }
+
+    #[test]
+    fn set_keeps_the_state_when_nothing_reached_the_bus() {
+        let bus = FakeBus {
+            mute: true,
+            ..FakeBus::default()
+        };
+        let mut d = dram_on(&bus);
+        d.set("color", &Value::Color(RED)).unwrap();
+        d.set("brightness", &Value::Number(100.0)).unwrap();
+        let before = d.state.clone();
+        assert!(d.set("mode", &Value::Index(STATIC)).is_err());
+        assert!(bus.log.lock().unwrap().is_empty());
+        // Debug text, since the unknown timers are NaN and NaN != NaN.
+        assert_eq!(format!("{:?}", d.state), format!("{before:?}"));
+    }
+
+    #[test]
+    fn set_forgets_what_a_failed_second_pass_touched() {
+        let bus = FakeBus {
+            fail_at: Some(14),
+            ..FakeBus::default()
+        };
+        let mut d = dram_on(&bus);
+        d.set("color", &Value::Color(RED)).unwrap();
+        d.set("brightness", &Value::Number(100.0)).unwrap();
+        assert!(d.set("mode", &Value::Index(STATIC)).is_err());
+        assert_eq!(bus.log.lock().unwrap().len(), 14);
+        assert_eq!(index(&d.state, "mode"), None);
     }
 
     #[test]
@@ -1578,7 +1688,8 @@ mod tests {
                 ("mode", Value::Index(STATIC)),
             ],
         );
-        // Static is 11 writes a pass: write 14 is in the second pass's colour frame.
+        // Static is 11 writes a pass: write 14 (0-based) is the second pass's mode-frame apply,
+        // so the second pass's colour frame never goes out.
         let (sent, _, r) =
             change_on_fake_bus(&mut s, "color", Value::Color([0, 0, 0xFF]), Some(14));
         assert!(r.is_err());
