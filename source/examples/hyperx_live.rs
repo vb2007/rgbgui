@@ -10,7 +10,7 @@
 
 use rgbgui::devices::hyperx_dram::{self as ram, ADDR, Write};
 use rgbgui::transport::i2c::I2c;
-use std::{fs, process::Command};
+use std::{fs, process::Command, thread, time::Duration};
 
 const PART: &str = "KF3600C18D4/16GX";
 
@@ -18,6 +18,7 @@ const RED: [u8; 3] = [0xFF, 0x00, 0x00];
 const BLUE: [u8; 3] = [0x00, 0x00, 0xFF];
 /// A white candidate with red and green cut, for the weak blue (#44).
 const WHITE_A: [u8; 3] = [0x80, 0x60, 0xFF];
+const GREEN: [u8; 3] = [0x00, 0xFF, 0x00];
 /// The blocks of the two DIMMs on this PC: SPD 0x51 (slot 2) and 0x53 (slot 4).
 const DIMM_BLOCKS: [u8; 2] = [1, 3];
 
@@ -33,6 +34,9 @@ const STEPS: &[&str] = &[
     "white-a",
     "rainbow-500",
     "rainbow-100",
+    "led-red",
+    "led-blue",
+    "led-green",
 ];
 
 /// `E1←01`, `payload`, `E1←02`, `E1←03`.
@@ -79,6 +83,28 @@ fn all_leds(c: [u8; 3], brightness: u8) -> Vec<Write> {
         .flat_map(|b| (0..ram::LEDS_PER_BLOCK).map(move |n| ram::led_regs(b, n).unwrap()))
         .flat_map(|[r, g, b, bri]| [(r, c[0]), (g, c[1]), (b, c[2]), (bri, brightness)])
         .collect()
+}
+
+fn led_static(c: [u8; 3]) -> Vec<Write> {
+    [framed(&[(0xE5, 0x21)]), framed(&all_leds(c, 100))].concat()
+}
+
+/// Each write with the sleep after it: `pause` ms after `E1←03`, `gap` ms after any other.
+fn schedule(writes: &[Write], pause: u64, gap: u64) -> Vec<(Write, u64)> {
+    writes
+        .iter()
+        .map(|&w| (w, if w == (0xE1, 0x03) { pause } else { gap }))
+        .collect()
+}
+
+fn ms_arg(args: &[String], flag: &str) -> u64 {
+    match args.iter().position(|a| a == flag) {
+        None => 0,
+        Some(i) => match args.get(i + 1).and_then(|v| v.parse().ok()) {
+            Some(ms) if ms <= 1000 => ms,
+            _ => fail(&format!("{flag} takes 0..=1000 ms")),
+        },
+    }
 }
 
 fn plan(which: &str) -> Vec<Write> {
@@ -163,8 +189,13 @@ fn plan(which: &str) -> Vec<Write> {
             brightness: 100,
             timer: 0x0064,
         }),
+        // Pause test (#44): per-LED static, all ten LEDs one colour, so a missed write shows
+        // as an LED in the previous colour.
+        "led-red" => led_static(RED),
+        "led-blue" => led_static(BLUE),
+        "led-green" => led_static(GREEN),
         _ => fail(&format!(
-            "usage: hyperx_live <{}> [--live]",
+            "usage: hyperx_live <{}> [--pause-ms N] [--gap-ms N] [--live]",
             STEPS.join("|")
         )),
     }
@@ -179,6 +210,8 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let live = args.iter().any(|a| a == "--live");
     let writes = plan(args.first().map_or("", String::as_str));
+    let (pause, gap) = (ms_arg(&args, "--pause-ms"), ms_arg(&args, "--gap-ms"));
+    let paced = schedule(&writes, pause, gap);
     ram::check(&writes).unwrap_or_else(|e| fail(&e.to_string()));
 
     // Gate, sysfs only.
@@ -241,11 +274,14 @@ fn main() {
         adapter.name
     );
 
-    for &(r, v) in &writes {
+    for &((r, v), ms) in &paced {
         println!(
             "{} {ADDR:#04x} write-byte-data {r:#04x} {v:#04x}",
             adapter.dev.display()
         );
+        if ms > 0 {
+            println!("sleep {ms} ms");
+        }
     }
     eprintln!("{} writes", writes.len());
     if !live {
@@ -258,10 +294,17 @@ fn main() {
         Ok(true) => {}
         other => fail(&format!("echo check at 0xEC failed: {other:?}")),
     }
-    match ram::send(&i2c, &writes) {
-        Ok(()) => eprintln!("sent {} writes", writes.len()),
-        Err(e) => fail(&format!("write failed, stopped: {e}")),
+    for (n, &(w, ms)) in paced.iter().enumerate() {
+        if let Err(e) = ram::send(&i2c, &[w]) {
+            fail(&format!(
+                "write {} of {} failed, stopped: {e}",
+                n + 1,
+                paced.len()
+            ));
+        }
+        thread::sleep(Duration::from_millis(ms));
     }
+    eprintln!("sent {} writes", paced.len());
 }
 
 #[cfg(test)]
@@ -315,6 +358,9 @@ mod tests {
             ("white-a", (0xE4, 0x09)),
             ("rainbow-500", (0xE3, 0x05)),
             ("rainbow-100", (0xE3, 0x05)),
+            ("led-red", (0xE5, 0x21)),
+            ("led-blue", (0xE5, 0x21)),
+            ("led-green", (0xE5, 0x21)),
         ];
         assert_eq!(want.len(), STEPS.len());
         for &(step, m) in want {
@@ -456,5 +502,29 @@ mod tests {
             ]
             .concat()
         );
+    }
+
+    #[test]
+    fn led_static_golden() {
+        let mut leds = Vec::new();
+        for base in [0x41u8, 0xA1] {
+            for n in 0..5u8 {
+                let r = base + 3 * n;
+                leds.extend([(r, 0x00), (r + 1, 0xFF), (r + 2, 0x00), (r + 0x10, 0x64)]);
+            }
+        }
+        assert_eq!(plan("led-green"), [f(&[(0xE5, 0x21)]), f(&leds)].concat());
+    }
+
+    #[test]
+    fn schedule_pauses_after_apply_and_gaps_elsewhere() {
+        let w = plan("led-blue");
+        let s = schedule(&w, 100, 2);
+        assert_eq!(s.len(), w.len());
+        for (i, &(x, ms)) in s.iter().enumerate() {
+            assert_eq!(x, w[i]);
+            assert_eq!(ms, if x == (0xE1, 0x03) { 100 } else { 2 });
+        }
+        assert!(schedule(&w, 0, 0).iter().all(|&(_, ms)| ms == 0));
     }
 }
