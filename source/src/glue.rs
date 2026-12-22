@@ -86,6 +86,7 @@ pub fn connect(ui: &AppWindow) -> Connection {
                 }
             }
         }
+        mark_pending(&model, &l.lock().unwrap());
     });
 
     link.lock().unwrap().tx = Some(tx);
@@ -173,22 +174,22 @@ pub fn connect(ui: &AppWindow) -> Connection {
             s(d.clone(), c.clone(), Value::KeyValue(index(k.led), v));
         }
     });
-    let (s, f) = (send.clone(), found.clone());
+    let (l, weak) = (link.clone(), ui.as_weak());
     backend.on_apply_action(move |d, c, named, chord| {
+        let Some(ui) = weak.upgrade() else { return };
+        let devices = ui.global::<Backend>().get_devices();
+        let Some(control) = find(&devices, &d, &c) else {
+            return;
+        };
         let action = match usize::try_from(named) {
             Ok(i) => model::Action::Named(i),
             Err(_) => model::Action::Keys(chord.iter().map(|u| u as u32).collect()),
         };
-        let keys: Vec<Key> = f(&d, &c)
-            .map(|c| c.keys.iter().collect())
-            .unwrap_or_default();
-        for k in keys.iter().filter(|k| k.selected) {
-            s(
-                d.clone(),
-                c.clone(),
-                Value::Action(index(k.led), action.clone()),
-            );
+        let mut link = l.lock().unwrap();
+        for k in control.keys.iter().filter(|k| k.selected) {
+            link.set(&d, &c, Value::Action(index(k.led), action.clone()));
         }
+        mark_pending(&devices, &link);
     });
     let f = found.clone();
     backend.on_select_all_keys(move |d, c, on| {
@@ -240,6 +241,9 @@ struct Link {
     sent: u64,
     /// (device, control) → the LedCounts sent and not run yet: (number, count)
     counts: HashMap<(String, String), Vec<(u64, usize)>>,
+    /// (device, control, key position) → the number of the last key-map action sent to that
+    /// key, until it has run: the key shows as pending meanwhile.
+    actions: HashMap<(String, String, usize), u64>,
 }
 
 impl Link {
@@ -254,15 +258,30 @@ impl Link {
             Value::LedCount(n) => Some(n),
             _ => None,
         };
+        let action_key = match value {
+            Value::Action(i, _) => Some(i),
+            _ => None,
+        };
         let command = Command::Set {
             device: device.into(),
             control: control.into(),
             value,
         };
-        if let (Some(seq), Some(n)) = (self.send(command), count) {
+        let Some(seq) = self.send(command) else {
+            return;
+        };
+        if let Some(n) = count {
             let key = (device.into(), control.into());
             self.counts.entry(key).or_default().push((seq, n));
         }
+        if let Some(i) = action_key {
+            self.actions.insert((device.into(), control.into(), i), seq);
+        }
+    }
+
+    fn action_pending(&self, device: &str, control: &str, key: usize) -> bool {
+        self.actions
+            .contains_key(&(device.into(), control.into(), key))
     }
 
     /// Writes one LED, unless it lies past the strip's count as the device will have it when
@@ -289,6 +308,23 @@ impl Link {
                 pending.retain(|&(seq, _)| seq > d.seq);
             }
             self.counts.retain(|_, pending| !pending.is_empty());
+            self.actions.retain(|_, &mut seq| seq > d.seq);
+        }
+    }
+}
+
+/// Marks each key-map key whose action the worker hasn't run yet (see `Link::actions`).
+fn mark_pending(devices: &ModelRc<Device>, link: &Link) {
+    for d in devices.iter() {
+        for c in d.controls.iter().filter(|c| c.kind == ControlKind::KeyMap) {
+            for row in 0..c.keys.row_count() {
+                let mut k = c.keys.row_data(row).unwrap();
+                let pending = link.action_pending(&d.id, &c.id, index(k.led));
+                if k.pending != pending {
+                    k.pending = pending;
+                    c.keys.set_row_data(row, k);
+                }
+            }
         }
     }
 }
@@ -1049,8 +1085,13 @@ mod tests {
 
     impl Harness {
         fn new() -> Self {
+            Self::gating(MB)
+        }
+
+        /// The mock devices, with `id`'s writes gated.
+        fn gating(id: &str) -> Self {
             let mut devices = rgbgui::devices::mock::probe().unwrap();
-            let at = devices.iter().position(|d| d.id() == MB).unwrap();
+            let at = devices.iter().position(|d| d.id() == id).unwrap();
             let (etx, entered) = std::sync::mpsc::channel();
             let (gtx, gate) = std::sync::mpsc::channel();
             let inner = devices.remove(at);
@@ -1341,5 +1382,59 @@ mod tests {
             ))
         );
         assert_eq!(from_text(&c, 0, "Nonsense"), None);
+    }
+
+    /// A key-map key is pending from the moment its action is sent until the worker has run
+    /// it: an older reply (here another device's) doesn't settle it, its own reply does, and
+    /// the marking pass reflects that on the UI's keys.
+    #[test]
+    fn a_key_map_key_is_pending_until_its_action_has_run() {
+        const KB: &str = "mock:keyboard";
+        let mut h = Harness::gating(KB);
+        h.link.set(KB, "nkro", Value::Bool(false)); // #1, held in the gate
+        h.busy();
+        h.link.set("mock:mouse", "dpi", Value::Number(800.0)); // #2, not gated
+        h.link
+            .set(KB, "layer1", Value::Action(3, model::Action::Named(4))); // #3
+        assert!(h.link.action_pending(KB, "layer1", 3));
+        h.step(); // #1 runs: an older reply
+        h.reply(); // #2, another device's, older still than #3
+        assert!(
+            h.link.action_pending(KB, "layer1", 3),
+            "settled by an older reply"
+        );
+
+        // the UI's keys follow the Link
+        let keys = model(vec![
+            Key {
+                led: 3,
+                ..Default::default()
+            },
+            Key {
+                led: 4,
+                ..Default::default()
+            },
+        ]);
+        let controls = model([Control {
+            id: "layer1".into(),
+            kind: ControlKind::KeyMap,
+            keys: keys.clone(),
+            ..Default::default()
+        }]);
+        let devices = model([Device {
+            id: KB.into(),
+            controls,
+            ..Default::default()
+        }]);
+        mark_pending(&devices, &h.link);
+        assert!(keys.row_data(0).unwrap().pending && !keys.row_data(1).unwrap().pending);
+
+        h.gate = None; // let #3 run
+        h.reply(); // #3
+        assert!(!h.link.action_pending(KB, "layer1", 3));
+        mark_pending(&devices, &h.link);
+        assert!(!keys.row_data(0).unwrap().pending);
+        h.link.tx = None;
+        h.worker.join().unwrap();
     }
 }
