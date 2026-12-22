@@ -50,7 +50,9 @@ struct Plan {
     restore: fn(&[Control]) -> Vec<(String, Value)>,
     /// Writes before the first step (from what `controls()` reported), e.g. the Steam hold.
     prepare: fn(&[Control]) -> Vec<(String, Value)>,
-    /// Shown when there is nothing to restore: what the user is left with.
+    /// Reported when the restore writes went through ("restored", "turned off (...)").
+    restored: &'static str,
+    /// Reported when there is nothing to restore: what the user is left with.
     left: &'static str,
     /// Whether the device can show the test now (enabled, writable). Else it's skipped.
     ready: fn(&[Control]) -> Result<(), String>,
@@ -118,10 +120,10 @@ fn g733_frames(look: Look) -> Vec<String> {
         .collect()
 }
 
-/// Nothing to restore: colour can't be read back. The writes are RAM-only (persist off), so
-/// the headset returns to its own saved lighting at its next power cycle.
+/// Colour can't be read back, so the test ends with the lights off. The writes are RAM-only
+/// (persist off), so the headset returns to its own saved lighting at its next power cycle.
 fn g733_restore(_: &[Control]) -> Vec<(String, Value)> {
-    Vec::new()
+    g733_writes(Look::Off)
 }
 
 fn g733_ready(c: &[Control]) -> Result<(), String> {
@@ -159,9 +161,10 @@ fn hyperx_frames(look: Look) -> Vec<String> {
     vec![format!("SMBus 0x27 byte writes: {}", pairs.join(" "))]
 }
 
-/// The driver's restore baseline: the factory rainbow.
+/// Nothing can be read back, so the test ends at static black (the factory reset would be a
+/// moving rainbow).
 fn hyperx_restore(_: &[Control]) -> Vec<(String, Value)> {
-    vec![("reset".into(), Value::Trigger)]
+    hyperx_writes(Look::Off)
 }
 
 fn hyperx_ready(c: &[Control]) -> Result<(), String> {
@@ -210,9 +213,9 @@ fn fusion2_frames(look: Look) -> Vec<String> {
         .collect()
 }
 
-/// Nothing to restore: the board can't report what it showed before. It stays off.
+/// The board can't report what it showed before, so the test ends with the lights off.
 fn fusion2_restore(_: &[Control]) -> Vec<(String, Value)> {
-    Vec::new()
+    fusion2_writes(Look::Off)
 }
 
 fn fusion2_ready(c: &[Control]) -> Result<(), String> {
@@ -418,7 +421,8 @@ const PLANS: [Plan; 6] = [
         restore: g733_restore,
         ready: g733_ready,
         prepare: no_prepare,
-        left: "headset lights left off: they come back at the headset's next power cycle, or pick an effect in the app",
+        restored: "turned off (its earlier lighting can't be read back)",
+        left: "headset lights turned off: they come back at the headset's next power cycle, or pick an effect in the app",
     },
     Plan {
         prefix: "hyperx_dram:",
@@ -428,6 +432,7 @@ const PLANS: [Plan; 6] = [
         restore: hyperx_restore,
         ready: hyperx_ready,
         prepare: no_prepare,
+        restored: "turned off (its earlier lighting can't be read back)",
         left: "",
     },
     Plan {
@@ -438,7 +443,8 @@ const PLANS: [Plan; 6] = [
         restore: fusion2_restore,
         ready: fusion2_ready,
         prepare: no_prepare,
-        left: "motherboard lights left off: pick an effect in the app",
+        restored: "turned off (its earlier lighting can't be read back): pick an effect in the app",
+        left: "",
     },
     Plan {
         prefix: "steam_controller:",
@@ -448,6 +454,7 @@ const PLANS: [Plan; 6] = [
         restore: steam_restore,
         ready: steam_ready,
         prepare: steam_prepare,
+        restored: "hold released; the LED goes back to its default",
         left: "Steam button LED left at its last level (lizard mode off, no hold to release)",
     },
     Plan {
@@ -458,6 +465,7 @@ const PLANS: [Plan; 6] = [
         restore: g502_restore,
         ready: g502_ready,
         prepare: no_prepare,
+        restored: "restored (stored profile shown again)",
         left: "",
     },
     Plan {
@@ -468,6 +476,7 @@ const PLANS: [Plan; 6] = [
         restore: ak820_restore,
         ready: ak820_ready,
         prepare: no_prepare,
+        restored: "restored",
         left: "",
     },
 ];
@@ -640,6 +649,7 @@ fn apply(device: &mut dyn Device, writes: &[(String, Value)]) -> io::Result<()> 
 struct Touched {
     device: Box<dyn Device>,
     restore: Vec<(String, Value)>,
+    restored: &'static str,
     left: &'static str,
 }
 
@@ -700,6 +710,7 @@ fn run_with(devices: Vec<Box<dyn Device>>, mut ask: impl FnMut(&str) -> Answer) 
                     touched.push(Touched {
                         device,
                         restore,
+                        restored: plan.restored,
                         left: plan.left,
                     });
                     break 'devices;
@@ -709,6 +720,7 @@ fn run_with(devices: Vec<Box<dyn Device>>, mut ask: impl FnMut(&str) -> Answer) 
         touched.push(Touched {
             device,
             restore,
+            restored: plan.restored,
             left: plan.left,
         });
     }
@@ -719,12 +731,14 @@ fn run_with(devices: Vec<Box<dyn Device>>, mut ask: impl FnMut(&str) -> Answer) 
             continue;
         }
         match apply(t.device.as_mut(), &t.restore) {
-            Ok(()) => report.push(format!("{id}: restored")),
+            Ok(()) => report.push(format!("{id}: {}", t.restored)),
             Err(e) => report.push(format!("{id}: restore failed: {e}")),
         }
     }
     if stopped {
-        report.push("stopped early; touched devices were restored".into());
+        report.push(
+            "stopped early; every touched device was restored or turned off as listed above".into(),
+        );
     }
     report
 }
@@ -962,6 +976,9 @@ mod tests {
             ],
             "{report:?}"
         );
-        assert!(report.iter().any(|l| l.contains("restored")), "{report:?}");
+        assert!(
+            report.iter().any(|l| l.contains("hold released")),
+            "{report:?}"
+        );
     }
 }
