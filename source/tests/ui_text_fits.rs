@@ -60,8 +60,8 @@ const ALLOWED: &[(&str, &str, &str, &str)] = &[
         "controls.slint",
         "button",
         "control.text == \"\" ? control.label : control.text",
-        "an action's caption: long names get a short one (Control::caption), and the label \
-         column beside it shows the whole name",
+        "an action's caption: glue.rs drops the note in brackets from a long name (caption), \
+         and the label column beside it shows the whole name",
     ),
     (
         "widgets/macro-editor.slint",
