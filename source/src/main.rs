@@ -11,6 +11,7 @@ use std::time::Duration;
 #[cfg(all(test, debug_assertions))]
 mod e2e;
 mod glue;
+mod grid;
 mod keymap;
 mod macros;
 mod picture;
