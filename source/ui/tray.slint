@@ -9,9 +9,12 @@ export component Tray inherits SystemTrayIcon {
     title: "RGB GUI";
     // Names of the quick scenes, in the order `scene` reports them.
     in property <[string]> scenes;
+    // Saved scenes' names (the first few; the rest are on the Scenes page), after the quick ones.
+    in property <[string]> saved;
     // Opt-in, off on every start: closing the window then leaves the app running in the tray.
     in-out property <bool> close-to-tray: false;
     callback scene(int);
+    callback saved-scene(int);
     callback show-window();
     callback quit();
     clicked => {
@@ -23,6 +26,13 @@ export component Tray inherits SystemTrayIcon {
             title: name;
             activated => {
                 root.scene(i);
+            }
+        }
+        if root.saved.length > 0: MenuSeparator { }
+        for name[i] in root.saved: MenuItem {
+            title: name;
+            activated => {
+                root.saved-scene(i);
             }
         }
         MenuSeparator { }
