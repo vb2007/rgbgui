@@ -89,6 +89,7 @@ async fn scenario() {
         ControlKind::PerKeyValue,
         ControlKind::ButtonMap,
         ControlKind::KeyMap,
+        ControlKind::Picture,
     ] {
         assert!(kinds.contains(&kind), "mock covers {kind:?}");
     }
@@ -525,6 +526,73 @@ async fn scenario() {
     by_label(&ui, "Preset #00ffff").invoke_accessible_default_action();
     until("logo cyan", || {
         control(&ui, "mock:mouse", "color").color == rgb(0, 255, 255)
+    })
+    .await;
+    // Screen picture. Loading decodes off the UI thread.
+    let backend = ui.global::<Backend>();
+    backend.set_selected(0); // the mock keyboard
+    until("screen picker", || {
+        find(&ui, "mock:keyboard/screen").is_some()
+    })
+    .await;
+    let png = concat!(env!("CARGO_MANIFEST_DIR"), "/../docs/screenshots/about.png");
+    backend.invoke_picture_load("mock:keyboard".into(), "screen".into(), png.into());
+    until("picture loaded", || backend.get_picture().loaded).await;
+    let shown = |label: &str| {
+        ElementHandle::find_by_accessible_label(&ui, label)
+            .next()
+            .is_some()
+    };
+    // "Upload…" only asks; Return there presses Cancel, which has the focus, and Escape
+    // closes it too. Nothing is sent.
+    for close in ["\n", "\u{1b}"] {
+        by_label(&ui, "Upload the picture to Picture 1").invoke_accessible_default_action();
+        assert!(shown("Upload and replace Picture 1"), "no confirmation");
+        assert!(!backend.get_picture().uploading, "sent without confirming");
+        key(&ui, close);
+        assert!(
+            !shown("Upload and replace Picture 1"),
+            "{close:?} left it open"
+        );
+        assert!(!backend.get_picture().uploading, "{close:?} sent it");
+    }
+    // The slot is kept by the glue: the page rebuilt (another device and back) still shows
+    // Picture 3, and that's where the upload goes.
+    backend.invoke_picture_choose("mock:keyboard".into(), "screen".into(), 2);
+    backend.set_selected(1);
+    until("mouse page", || find(&ui, "mock:keyboard/screen").is_none()).await;
+    backend.set_selected(0);
+    until("screen picker again", || {
+        find(&ui, "mock:keyboard/screen").is_some()
+    })
+    .await;
+    assert!(
+        shown("Upload the picture to Picture 3"),
+        "the slot choice was lost"
+    );
+    by_label(&ui, "Upload the picture to Picture 3").invoke_accessible_default_action();
+    by_label(&ui, "Upload and replace Picture 3").invoke_accessible_default_action();
+    until("picture sent", || {
+        let p = backend.get_picture();
+        p.done && !p.uploading
+    })
+    .await;
+    let sent = |slot| backend.invoke_picture_sent("mock:keyboard".into(), "screen".into(), slot, 0);
+    assert_eq!((sent(2).size().width, sent(0).size().width), (128, 0));
+    // Cooling down, the screen's control is disabled: neither a load nor an upload goes
+    // through, from assistive tech either.
+    assert!(control(&ui, "mock:keyboard", "screen").disabled);
+    backend.invoke_picture_upload("mock:keyboard".into(), "screen".into());
+    backend.invoke_picture_load("mock:keyboard".into(), "screen".into(), png.into());
+    let p = backend.get_picture();
+    assert!(
+        !p.uploading && !p.loading && p.done,
+        "a disabled screen took a write"
+    );
+    // and it comes back on its own once the cooldown (1 s) is over, well before the
+    // periodic refresh
+    until("screen usable again", || {
+        !control(&ui, "mock:keyboard", "screen").disabled
     })
     .await;
 

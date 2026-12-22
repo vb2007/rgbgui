@@ -42,7 +42,12 @@ struct Mock {
     state: Vec<Control>,
     /// Fails every call like a node without read/write permission.
     denied: bool,
+    /// When the last picture upload went out: like the AK820, the screen takes no other for a
+    /// while (`COOLDOWN`), and its control reads as disabled meanwhile.
+    uploaded: Option<std::time::Instant>,
 }
+
+const COOLDOWN: std::time::Duration = std::time::Duration::from_secs(1);
 
 impl Mock {
     fn new(id: &'static str, name: &'static str, kind: DeviceKind, state: Vec<Control>) -> Self {
@@ -52,6 +57,7 @@ impl Mock {
             kind,
             state,
             denied: false,
+            uploaded: None,
         }
     }
 
@@ -90,11 +96,28 @@ impl Device for Mock {
                 ("color", Some(2 | 3)) | ("speed", Some(0 | 3))
             )
         };
-        Ok(self.state.iter().filter(shown).cloned().collect())
+        let cooling = self.uploaded.is_some_and(|t| t.elapsed() < COOLDOWN);
+        let mut controls: Vec<Control> = self.state.iter().filter(shown).cloned().collect();
+        for c in controls
+            .iter_mut()
+            .filter(|c| matches!(c.kind, Kind::Picture { .. }))
+        {
+            c.enabled = !cooling;
+        }
+        Ok(controls)
     }
 
     fn set(&mut self, control: &str, value: &Value) -> io::Result<()> {
         self.check()?;
+        if let Value::Picture(..) = value {
+            if self.uploaded.is_some_and(|t| t.elapsed() < COOLDOWN) {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "wait a second between uploads",
+                ));
+            }
+            self.uploaded = Some(std::time::Instant::now());
+        }
         // Fn stays Fn, as on many real boards: a refusal for one key of a key-map batch.
         if let Value::Action(i, _) = value
             && self.state.iter().any(|c| {

@@ -2,6 +2,7 @@
 //! structs and turns UI callbacks into worker commands.
 
 use crate::keymap;
+use crate::picture::{self, PictureState};
 use crate::{AppWindow, Backend, Binding, Control, ControlKind, Device, DeviceState, Key, Tray};
 use rgbgui::model::Fit;
 use rgbgui::model::{self, Kind, Rgb, Scene, Value};
@@ -257,11 +258,14 @@ pub fn connect(ui: &AppWindow) -> Connection {
     let link = Arc::new(Mutex::new(Link::default()));
     let tray_state = Arc::new(Mutex::new(TrayState::default()));
     let t = tray_state.clone();
+    let pictures = Arc::new(Mutex::new(PictureState::default()));
     let weak = ui.as_weak();
-    let l = link.clone();
+    let (l, ps) = (link.clone(), pictures.clone());
     let (tx, worker) = worker::spawn(move |update| {
         l.lock().unwrap().replied(&update);
+        ps.lock().unwrap().observe(&update);
         let Some(ui) = weak.upgrade() else { return };
+        publish_picture(&ui, &ps.lock().unwrap());
         let model = ui.global::<Backend>().get_devices();
         let Some(devices) = model.as_any().downcast_ref::<VecModel<Device>>() else {
             return;
@@ -297,6 +301,20 @@ pub fn connect(ui: &AppWindow) -> Connection {
         let link = l.lock().unwrap();
         mark_pending(&model, &link);
         hold_batch_errors(devices, &link);
+        // A screen cooling down after an upload reads as disabled; ask again shortly rather
+        // than at the next periodic refresh, so it's usable as soon as it is (for 30 s after
+        // an upload, so a screen disabled for another reason isn't polled for ever).
+        let cooling = model.iter().any(|d| {
+            d.controls
+                .iter()
+                .any(|c| c.kind == ControlKind::Picture && c.disabled)
+        });
+        if cooling && ps.lock().unwrap().cooling() {
+            let l = l.clone();
+            Timer::single_shot(Duration::from_secs(1), move || {
+                l.lock().unwrap().send(Command::Refresh);
+            });
+        }
     });
 
     link.lock().unwrap().tx = Some(tx);
@@ -353,6 +371,7 @@ pub fn connect(ui: &AppWindow) -> Connection {
                 .and_then(|ui| find(&ui.global::<Backend>().get_devices(), d, c))
         }
     };
+    picture_callbacks(ui, &link, &pictures, found.clone());
     // LED writes: a strip's are dropped past its count as the device will have it when they
     // run (see `Link::led_fits`). `shown` is the count the UI shows, for strips only.
     let shown = |c: &Control| (c.kind == ControlKind::Strip).then_some(c.value as usize);
@@ -574,6 +593,76 @@ impl Link {
         self.counts.retain(|_, pending| !pending.is_empty());
         self.actions.retain(|_, &mut seq| seq > ran);
     }
+}
+
+/// Shows the staged picture and asks the UI to fetch sent previews again.
+fn publish_picture(ui: &AppWindow, state: &PictureState) {
+    let backend = ui.global::<Backend>();
+    backend.set_picture(state.view());
+    backend.set_picture_generation(state.generation);
+}
+
+/// The picture picker's callbacks: loading scales to the control's size; an upload is one
+/// `Value::Picture`, refused by the model if the slot or size is wrong. A disabled control
+/// (a screen cooling down after an upload) takes neither.
+fn picture_callbacks(
+    ui: &AppWindow,
+    link: &Arc<Mutex<Link>>,
+    state: &Arc<Mutex<PictureState>>,
+    found: impl Fn(&str, &str) -> Option<Control> + Clone + 'static,
+) {
+    let backend = ui.global::<Backend>();
+    let (weak, s, f) = (ui.as_weak(), state.clone(), found.clone());
+    backend.on_picture_load(move |d, c, path| {
+        let Some(control) = f(&d, &c).filter(|c| !c.disabled) else {
+            return;
+        };
+        let Some(load) = s.lock().unwrap().begin_load(&d, &c, &path) else {
+            return;
+        };
+        if let Some(ui) = weak.upgrade() {
+            publish_picture(&ui, &s.lock().unwrap());
+        }
+        // decoding can take a while: off the UI thread, then back to it with the result
+        let (w, h) = (control.cols as usize, control.rows as usize);
+        let (weak, s) = (weak.clone(), s.clone());
+        thread::spawn(move || {
+            let result = picture::load(&path, w, h);
+            let _ = weak.upgrade_in_event_loop(move |ui| {
+                let mut s = s.lock().unwrap();
+                s.loaded(load, result, w, h);
+                publish_picture(&ui, &s);
+            });
+        });
+    });
+    let (weak, s, l, f) = (ui.as_weak(), state.clone(), link.clone(), found.clone());
+    backend.on_picture_upload(move |d, c| {
+        if f(&d, &c).is_none_or(|c| c.disabled) {
+            return;
+        }
+        let mut s = s.lock().unwrap();
+        if let Some((d, c, value)) = s.upload(&d, &c) {
+            let mut link = l.lock().unwrap();
+            link.set(&d, &c, value);
+            let seq = link.sent;
+            s.sending(seq);
+        }
+        if let Some(ui) = weak.upgrade() {
+            publish_picture(&ui, &s);
+        }
+    });
+    let (weak, s) = (ui.as_weak(), state.clone());
+    backend.on_picture_choose(move |d, c, slot| {
+        let mut s = s.lock().unwrap();
+        s.choose(&d, &c, index(slot));
+        if let Some(ui) = weak.upgrade() {
+            publish_picture(&ui, &s);
+        }
+    });
+    let s = state.clone();
+    backend.on_picture_slot(move |d, c, _| s.lock().unwrap().chosen(&d, &c) as i32);
+    let s = state.clone();
+    backend.on_picture_sent(move |d, c, slot, _| s.lock().unwrap().sent(&d, &c, index(slot)));
 }
 
 /// Shows a running batch's first refusal on its device's banner (see `Batch`). Only the status
@@ -943,18 +1032,14 @@ fn control(c: model::Control) -> Control {
             out.kind = ControlKind::Readout;
             out.text = format!("{} macros; editor not available yet", macros.len()).into();
         }
-        // shortcut: shown as text until the picture picker lands (#42, rgbgui-9e)
         Kind::Picture {
             width,
             height,
             slots,
         } => {
-            out.kind = ControlKind::Readout;
-            out.text = format!(
-                "{} slots of {width}×{height}; picker not available yet",
-                slots.len()
-            )
-            .into();
+            out.kind = ControlKind::Picture;
+            out.options = model(slots.into_iter().map(SharedString::from));
+            (out.cols, out.rows) = (width.into(), height.into());
         }
         // shortcut: shown as text until the grid editor lands (#137, rgbgui-9e)
         Kind::KeyGrid {
