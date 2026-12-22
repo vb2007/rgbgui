@@ -89,6 +89,7 @@ async fn scenario() {
         ControlKind::PerKeyValue,
         ControlKind::ButtonMap,
         ControlKind::KeyMap,
+        ControlKind::Picture,
     ] {
         assert!(kinds.contains(&kind), "mock covers {kind:?}");
     }
@@ -468,6 +469,29 @@ async fn scenario() {
         control(&ui, "mock:mouse", "color").color == rgb(0, 255, 255)
     })
     .await;
+    // Screen picture: load a PNG, confirm, upload; the device's reply records what was sent.
+    let backend = ui.global::<Backend>();
+    backend.set_selected(0); // the mock keyboard
+    until("screen picker", || {
+        find(&ui, "mock:keyboard/screen").is_some()
+    })
+    .await;
+    let png = concat!(env!("CARGO_MANIFEST_DIR"), "/../docs/screenshots/about.png");
+    backend.invoke_picture_load("mock:keyboard".into(), "screen".into(), png.into());
+    assert!(
+        backend.get_picture().loaded,
+        "{}",
+        backend.get_picture().error
+    );
+    by_label(&ui, "Upload the picture to Picture 1").invoke_accessible_default_action();
+    by_label(&ui, "Upload and replace Picture 1").invoke_accessible_default_action();
+    until("picture sent", || {
+        let p = backend.get_picture();
+        p.done && !p.uploading
+    })
+    .await;
+    let sent = backend.invoke_picture_sent("mock:keyboard".into(), "screen".into(), 0, 0);
+    assert_eq!(sent.size().width, 128);
 
     // The tray's quick scenes go through the Link, numbered like every command (#81): a scene
     // sent that way reaches the mock devices.
