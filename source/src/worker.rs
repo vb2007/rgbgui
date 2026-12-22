@@ -338,7 +338,8 @@ fn coalesce_by<T>(queued: Vec<T>, command: impl Fn(&T) -> &Command) -> Vec<T> {
                 | Value::KeyValue(i, _)
                 | Value::Action(i, _)
                 | Value::Macro(i, _)
-                | Value::Picture(i, _) => Some(*i),
+                | Value::Picture(i, _)
+                | Value::KeyGrid(i, _) => Some(*i),
                 _ => None,
             };
             Some((
@@ -1052,5 +1053,12 @@ mod tests {
         let pic = |slot, v| set("screen", Value::Picture(slot, vec![[v; 3]; 4]));
         let out = coalesce(pic(0, 1), [pic(1, 2), pic(1, 3)].into_iter());
         assert_eq!(out, vec![pic(0, 1), pic(1, 3)]);
+    }
+
+    #[test]
+    fn coalesce_keeps_the_last_grid_per_key() {
+        let grid = |key, v| set("dks", Value::KeyGrid(key, vec![v; 16]));
+        let out = coalesce(grid(0, 1), [grid(1, 2), grid(1, 3), grid(0, 0)].into_iter());
+        assert_eq!(out, vec![grid(0, 1), grid(1, 3), grid(0, 0)]);
     }
 }

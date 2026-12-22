@@ -294,6 +294,7 @@ fn keyboard() -> Vec<Control> {
         Control::new("presses", "Saves", Kind::Readout("0".into())).group("Info"),
         Control::new("firmware", "Firmware", Kind::Readout("1.0.4".into())).group("Info"),
         Control::new("layer1", "Layer 1", keymap()).group("Keymap"),
+        Control::new("dks", "Dynamic keystroke", key_grid()).group("Keymap"),
         Control::new("macros", "Macros", macros()).group("Keymap"),
         Control::new(
             "screen",
@@ -390,6 +391,19 @@ fn motherboard() -> Vec<Control> {
 
 /// One keymap layer: every key does its default, the first key runs Macro 1, and the last
 /// key's binding is unknown (not read back).
+/// Write-only like the AK820's DKS map: every key starts unknown.
+fn key_grid() -> Kind {
+    let keys = layout_60();
+    let strings = |s: &[&str]| s.iter().map(|s| s.to_string()).collect();
+    Kind::KeyGrid {
+        values: vec![None; keys.len()],
+        keys,
+        rows: strings(&["Row 1", "Row 2", "Row 3", "Row 4"]),
+        cols: strings(&["Press", "Bottom out", "Release from bottom", "Release"]),
+        options: strings(&["None", "Tap", "End of hold", "Hold through"]),
+    }
+}
+
 fn keymap() -> Kind {
     let keys = layout_60();
     let mut actions = vec![Some(Action::Named(0)); keys.len()];
@@ -564,6 +578,7 @@ mod tests {
                 height: 0,
                 slots: vec![],
             },
+            key_grid(),
         ] {
             assert!(kinds.contains(&std::mem::discriminant(&k)), "{k:?} missing");
         }

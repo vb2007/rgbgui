@@ -749,6 +749,19 @@ fn control(c: model::Control) -> Control {
             )
             .into();
         }
+        // shortcut: shown as text until the grid editor lands (#137, rgbgui-9e)
+        Kind::KeyGrid {
+            keys, rows, cols, ..
+        } => {
+            out.kind = ControlKind::Readout;
+            out.text = format!(
+                "{} keys, {}×{} each; editor not available yet",
+                keys.len(),
+                rows.len(),
+                cols.len()
+            )
+            .into();
+        }
     }
     out
 }
