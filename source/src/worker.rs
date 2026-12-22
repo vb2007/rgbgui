@@ -38,6 +38,10 @@ pub struct DeviceState {
     pub status: Status,
     /// The last list read from the device: kept when a read fails.
     pub controls: Vec<Control>,
+    /// The command this answers, numbered 1, 2, … in the order the worker received them
+    /// (merged-away writes included), so a sender counting its sends the same way can tell
+    /// which of its commands have run. For a Refresh's list, that Refresh; 0 at detection.
+    pub seq: u64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -97,17 +101,33 @@ pub fn run_until(
             panicked: None,
         })
         .collect();
-    let refresh = |slots: &mut Vec<Slot>| {
-        Update::Devices(slots.iter_mut().map(|s| s.state(Ok(()))).collect())
+    let refresh = |slots: &mut Vec<Slot>, seq| {
+        Update::Devices(
+            slots
+                .iter_mut()
+                .map(|s| DeviceState {
+                    seq,
+                    ..s.state(Ok(()))
+                })
+                .collect(),
+        )
     };
-    send(refresh(&mut slots));
+    send(refresh(&mut slots, 0));
+    let mut received = 0;
     while let Ok(first) = commands.recv() {
-        for command in coalesce(first, commands.try_iter()) {
+        let batch: Vec<_> = std::iter::once(first)
+            .chain(commands.try_iter())
+            .map(|c| {
+                received += 1;
+                (received, c)
+            })
+            .collect();
+        for (seq, command) in coalesce_by(batch, |(_, c)| c) {
             if stop.load(Ordering::Acquire) {
                 return;
             }
             match command {
-                Command::Refresh => send(refresh(&mut slots)),
+                Command::Refresh => send(refresh(&mut slots, seq)),
                 Command::Set {
                     device,
                     control,
@@ -118,7 +138,10 @@ pub fn run_until(
                         continue;
                     };
                     let written = slot.call(|d| d.set(&control, &value));
-                    send(Update::Device(slot.state(written)));
+                    send(Update::Device(DeviceState {
+                        seq,
+                        ..slot.state(written)
+                    }));
                 }
             }
         }
@@ -177,6 +200,7 @@ impl Slot {
             kind: self.kind,
             status,
             controls: self.cache.clone(),
+            seq: 0,
         }
     }
 }
@@ -184,8 +208,13 @@ impl Slot {
 /// Drops a queued write when the very next command writes the same target, so dragging a
 /// colour picker or slider doesn't queue a write per mouse move. Only adjacent writes merge:
 /// anything in between (an LED count, a mode, a press) may change what the earlier one means.
+#[cfg(test)]
 fn coalesce(first: Command, rest: impl Iterator<Item = Command>) -> Vec<Command> {
-    let queued: Vec<_> = std::iter::once(first).chain(rest).collect();
+    coalesce_by(std::iter::once(first).chain(rest).collect(), |c| c)
+}
+
+/// `coalesce` over items that carry a command, such as (number, command).
+fn coalesce_by<T>(queued: Vec<T>, command: impl Fn(&T) -> &Command) -> Vec<T> {
     let key = |c: &Command| match c {
         // a press is not idempotent: two presses stay two
         Command::Set {
@@ -214,7 +243,7 @@ fn coalesce(first: Command, rest: impl Iterator<Item = Command>) -> Vec<Command>
             ))
         }
     };
-    let keys: Vec<_> = queued.iter().map(key).collect();
+    let keys: Vec<_> = queued.iter().map(|t| key(command(t))).collect();
     queued
         .into_iter()
         .enumerate()
@@ -557,5 +586,28 @@ mod tests {
             [action(4, 0), action(4, 1), mac(0), mac(1)].into_iter(),
         );
         assert_eq!(out, vec![action(3, 0), action(4, 1), mac(0), mac(1)]);
+    }
+
+    #[test]
+    fn replies_carry_the_number_of_the_command_they_answer() {
+        let (tx, rx) = mpsc::channel();
+        let (utx, urx) = mpsc::channel();
+        // 1 and 2 merge into 2; then a Refresh (3) and a failing write (4)
+        tx.send(set("dpi", Value::Number(800.0))).unwrap();
+        tx.send(set("dpi", Value::Number(1600.0))).unwrap();
+        tx.send(Command::Refresh).unwrap();
+        tx.send(set("dpi", Value::Bool(true))).unwrap();
+        drop(tx);
+        run(devices::mock::probe().unwrap(), rx, |u| {
+            utx.send(u).unwrap()
+        });
+        let seqs: Vec<_> = urx
+            .try_iter()
+            .map(|u| match u {
+                Update::Devices(all) => all[0].seq,
+                Update::Device(d) => d.seq,
+            })
+            .collect();
+        assert_eq!(seqs, vec![0, 2, 3, 4]);
     }
 }
