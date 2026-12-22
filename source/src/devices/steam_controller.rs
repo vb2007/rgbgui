@@ -68,10 +68,12 @@ pub struct SettingSpec {
     pub unit: &'static str,
 }
 
-/// Values written and read back live on 2026-12-22 (#77). Units and ranges aren't readable
-/// from the controller (0x8B/0x8C stall), so the ranges stay around the observed defaults
-/// (900 and 2) and the labels say "approximate".
-pub const SETTINGS: [SettingSpec; 3] = [
+/// Values written and read back live, and each effect confirmed by the user, on 2026-12-22
+/// (#77). Ranges aren't readable from the controller (0x8B/0x8C stall), so the timeout's range
+/// stays around its default (900). Haptic intensity (`0x4f`, 1–4, read back exactly) isn't
+/// offered: the user felt no difference between 1 and 4, neither in the test buzz nor in the
+/// trackpads' own movement ticks.
+pub const SETTINGS: [SettingSpec; 2] = [
     SettingSpec {
         id: "sleep_timeout",
         // The unit is seconds: 60 switched the controller off after exactly 60 s idle (#77).
@@ -85,22 +87,12 @@ pub const SETTINGS: [SettingSpec; 3] = [
     },
     SettingSpec {
         id: "haptics",
-        label: "Haptics",
+        // Verified by touch: off stops the trackpads' movement ticks; the test pulse still plays.
+        label: "Haptics (the trackpads' ticks while you move on them; the test buzz plays either way)",
         setting: 0x46,
         toggle: true,
         min: 0,
         max: 1,
-        step: 1,
-        unit: "",
-    },
-    SettingSpec {
-        id: "haptic_intensity",
-        // The firmware clamps 0 to 1 (read back live), so 1 is the real minimum.
-        label: "Haptic intensity (approximate scale; default 2)",
-        setting: 0x4f,
-        toggle: false,
-        min: 1,
-        max: 4,
         step: 1,
         unit: "",
     },
@@ -1327,8 +1319,8 @@ mod tests {
         asked: u8,
         /// Output reports (haptics), kept apart from the feature reports in `sent`.
         outputs: Vec<Vec<u8>>,
-        /// The firmware clamps haptic intensity to this, if set.
-        clamp_4f: Option<u16>,
+        /// The firmware clamps this setting to this maximum, if set.
+        clamp: Option<(u8, u16)>,
     }
 
     #[derive(Clone, Default)]
@@ -1347,12 +1339,12 @@ mod tests {
             let value = u16::from_le_bytes([report[4], report[5]]);
             match (report[1], report[3]) {
                 (ID_SET_SETTINGS_VALUES, SETTING_LED_USER_BRIGHTNESS) => s.led = value,
-                (ID_SET_SETTINGS_VALUES, 0x4f) => {
-                    let v = s.clamp_4f.map_or(value, |c| value.min(c));
-                    s.values.insert(0x4f, v);
-                }
                 (ID_SET_SETTINGS_VALUES, setting) => {
-                    s.values.insert(setting, value);
+                    let v = match s.clamp {
+                        Some((at, max)) if at == setting => value.min(max),
+                        _ => value,
+                    };
+                    s.values.insert(setting, v);
                 }
                 (ID_GET_SETTINGS_VALUES, setting) => s.asked = setting,
                 _ => {}
@@ -1880,7 +1872,8 @@ mod tests {
     fn settings_follow_the_led_rules_and_show_the_read_back() {
         let mut r = Rig::new("rig-settings", "Y");
         r.d.poll().unwrap();
-        for id in ["sleep_timeout", "haptics", "haptic_intensity"] {
+        assert!(r.control("haptic_intensity").is_none(), "not offered");
+        for id in ["sleep_timeout", "haptics"] {
             let c = r.control(id).unwrap();
             assert!(
                 !c.enabled && c.label.contains("Hold the controller"),
@@ -1899,21 +1892,20 @@ mod tests {
             r.control("haptics").unwrap().kind,
             Kind::Toggle(Some(false))
         );
-        // The firmware clamps 4 to 3: shown as 3, not an error.
-        r.fake.0.lock().unwrap().clamp_4f = Some(3);
-        r.d.set("haptic_intensity", &Value::Number(4.0)).unwrap();
-        assert_eq!(r.d.values.get(&0x4f), Some(&3));
+        // The firmware clamps 3600 to 1800: shown as 1800, not an error.
+        r.fake.0.lock().unwrap().clamp = Some((0x32, 1800));
+        r.d.set("sleep_timeout", &Value::Number(3600.0)).unwrap();
+        assert_eq!(r.d.values.get(&0x32), Some(&1800));
         // A poll reads them all back through the held slot.
         {
             let mut f = r.fake.0.lock().unwrap();
             f.values.insert(0x32, 600);
             f.values.insert(0x46, 1);
-            f.values.insert(0x4f, 2);
         }
         r.d.poll().unwrap();
         assert_eq!(
-            [0x32, 0x46, 0x4f].map(|s| r.d.values.get(&s).copied()),
-            [Some(600), Some(1), Some(2)]
+            [0x32, 0x46].map(|s| r.d.values.get(&s).copied()),
+            [Some(600), Some(1)]
         );
         // Release: hid-steam resets them, so they're unknown.
         r.d.set("hold", &Value::Bool(false)).unwrap();
@@ -1936,13 +1928,12 @@ mod tests {
         assert_eq!(timeout.value_of(&Value::Number(149.0)), Some(120));
         assert_eq!(timeout.value_of(&Value::Number(3599.0)), Some(3600));
         assert_eq!(SETTINGS[1].value_of(&Value::Bool(true)), Some(1));
-        assert_eq!(SETTINGS[2].value_of(&Value::Number(7.0)), Some(4));
         assert_eq!(
-            SETTINGS[2].value_of(&Value::Number(0.0)),
-            Some(1),
-            "the firmware's minimum"
+            SETTINGS[1].value_of(&Value::Number(1.0)),
+            None,
+            "a toggle takes a bool"
         );
-        assert_eq!(SETTINGS[2].value_of(&Value::Bool(true)), None);
+        assert_eq!(timeout.value_of(&Value::Bool(true)), None);
     }
 
     #[test]
