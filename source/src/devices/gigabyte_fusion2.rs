@@ -1468,6 +1468,33 @@ impl Device for Fusion2 {
         scene_plan(scene, &self.headers)
     }
 
+    /// The whole scene at once (#200): every change is checked and planned before anything
+    /// is sent, then an effect write that a later one to the same slot replaces is dropped
+    /// with its apply. A zone that changes mode and colour gets one effect write (no flash of
+    /// its old colour), and a scene takes at most one paced write per zone.
+    fn apply_scene(&mut self, changes: &[(String, Value)]) -> Result<(), (usize, io::Error)> {
+        self.open().map_err(|e| (0, e))?;
+        let mut packets = Vec::new();
+        for (i, (id, value)) in changes.iter().enumerate() {
+            match self.plan(id, value) {
+                Ok(ps) => packets.extend(ps.into_iter().map(|p| (i, p))),
+                Err(e) => {
+                    // Nothing was sent, but the caches above assumed it would be.
+                    self.forget_hardware_state();
+                    return Err((i, e));
+                }
+            }
+        }
+        for (i, p) in coalesce(packets) {
+            if let Err(e) = self.send_all(&[p]) {
+                self.forget_hardware_state();
+                self.dev = None;
+                return Err((i, e));
+            }
+        }
+        Ok(())
+    }
+
     fn controls(&mut self) -> io::Result<Vec<Control>> {
         self.open()?;
         Ok(self.build_controls())
@@ -1505,11 +1532,34 @@ impl Device for Fusion2 {
     }
 }
 
+/// Drops each effect write that a later write to the same slot replaces, with the apply of
+/// exactly that slot right after it. Everything else keeps its order.
+fn coalesce<T: Copy>(packets: Vec<(T, Packet)>) -> Vec<(T, Packet)> {
+    let effect = |p: &Packet| (CMD_EFFECT_BASE..CMD_APPLY).contains(&p[1]);
+    let mut keep = vec![true; packets.len()];
+    for (k, (_, p)) in packets.iter().enumerate() {
+        if effect(p) && packets[k + 1..].iter().any(|(_, q)| q[1] == p[1]) {
+            keep[k] = false;
+            if let Some((_, a)) = packets.get(k + 1)
+                && a[1] == CMD_APPLY
+                && a[2..6] == p[2..6]
+            {
+                keep[k + 1] = false;
+            }
+        }
+    }
+    packets
+        .into_iter()
+        .zip(keep)
+        .filter_map(|(p, k)| k.then_some(p))
+        .collect()
+}
+
 /// A scene on every zone, each zone's mode before its colour (the colour control exists only
 /// in a colour mode). A header with its calibration ruler or colour test on would stay in
 /// per-LED mode, so those go off first. Sends no save command; whether the controller keeps
 /// effect slots across a power-off is open (#74). Effect writes are paced 100 ms apart
-/// (EFFECT_INTERVAL), which is the plan's cost.
+/// (EFFECT_INTERVAL); [`Fusion2`]'s `apply_scene` sends one per zone, which is the plan's cost.
 fn scene_plan(scene: &Scene, headers: &[HeaderState; 2]) -> ScenePlan {
     use EffectKind::*;
     let mut changes = Vec::new();
@@ -1569,7 +1619,8 @@ fn scene_plan(scene: &Scene, headers: &[HeaderState; 2]) -> ScenePlan {
             "zones alternate between the two colours, each pulsing",
         ),
     };
-    plan.cost = EFFECT_INTERVAL * plan.changes.len() as u32;
+    // apply_scene writes each zone's effect once.
+    plan.cost = EFFECT_INTERVAL * Zone::ALL.len() as u32;
     plan
 }
 
@@ -3114,6 +3165,134 @@ mod tests {
 
     fn record_sleep(d: Duration) {
         SLEEPS.with(|s| s.borrow_mut().push(d));
+    }
+
+    /// Records every report sent, for comparing what reaches the board.
+    #[derive(Clone, Default)]
+    struct Log(std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>>);
+
+    impl FeatureIo for Log {
+        fn send_feature(&self, report: &[u8]) -> io::Result<()> {
+            self.0.lock().unwrap().push(report.to_vec());
+            Ok(())
+        }
+        fn get_feature(&self, buf: &mut [u8]) -> io::Result<usize> {
+            FakeIo::ok().get_feature(buf)
+        }
+    }
+
+    fn logged_driver() -> (Fusion2, Log) {
+        let mut d = driver();
+        d.calibration_loaded = true;
+        d.save_calibration = false;
+        d.sleep = |_| {};
+        let log = Log::default();
+        d.dev = Some(Box::new(log.clone()));
+        (d, log)
+    }
+
+    /// (packets, effect writes) per scene, and each slot's last effect at the end.
+    type SceneRun = (Vec<(usize, usize)>, std::collections::BTreeMap<u8, Vec<u8>>);
+    fn run_scenes(batched: bool) -> SceneRun {
+        let (mut d, log) = logged_driver();
+        let mut counts = Vec::new();
+        for scene in [
+            Scene::Static([255, 255, 255]),
+            Scene::Static([255, 0, 0]),
+            Scene::Off,
+            Scene::Static([255, 255, 255]),
+        ] {
+            log.0.lock().unwrap().clear();
+            let plan = d.scene(&scene);
+            if batched {
+                d.apply_scene(&plan.changes).unwrap();
+            } else {
+                for (id, v) in &plan.changes {
+                    d.set(id, v).unwrap();
+                }
+            }
+            let sent = log.0.lock().unwrap().clone();
+            let effects = sent
+                .iter()
+                .filter(|p| (CMD_EFFECT_BASE..CMD_APPLY).contains(&p[1]));
+            counts.push((sent.len(), effects.count()));
+        }
+        let mut last = std::collections::BTreeMap::new();
+        for p in log.0.lock().unwrap().iter() {
+            if (CMD_EFFECT_BASE..CMD_APPLY).contains(&p[1]) {
+                last.insert(p[1], p.clone());
+            }
+        }
+        (counts, last)
+    }
+
+    #[test]
+    fn a_batched_scene_writes_each_zone_once_and_ends_in_the_same_state() {
+        let (one_by_one, end_one) = run_scenes(false);
+        let (batched, end_batched) = run_scenes(true);
+        // The per-change path writes a zone twice when mode and colour both change.
+        assert_eq!(one_by_one[3].1, 10, "white after off, one change at a time");
+        for (i, &(packets, effects)) in batched.iter().enumerate() {
+            assert!(
+                effects <= Zone::ALL.len(),
+                "scene {i}: {effects} effect writes"
+            );
+            assert_eq!(
+                packets,
+                effects * 2 + usize::from(i == 0),
+                "scene {i}: an apply each, plus cc 32 once"
+            );
+        }
+        assert_eq!(end_batched, end_one, "the board ends up the same");
+    }
+
+    #[test]
+    fn a_batched_scene_never_shows_a_zones_old_colour() {
+        let (mut d, log) = logged_driver();
+        for scene in [
+            Scene::Static([255, 0, 0]),
+            Scene::Off,
+            Scene::Static([0, 0, 255]),
+        ] {
+            log.0.lock().unwrap().clear();
+            d.apply_scene(&d.scene(&scene).changes).unwrap();
+        }
+        let sent = log.0.lock().unwrap().clone();
+        for p in sent
+            .iter()
+            .filter(|p| (CMD_EFFECT_BASE..CMD_APPLY).contains(&p[1]))
+        {
+            assert_eq!(
+                (p[11], &p[14..17]),
+                (1, &[0xff, 0, 0][..]),
+                "only blue (BGR ff 00 00): {:02x?}",
+                &p[..17]
+            );
+        }
+    }
+
+    #[test]
+    fn a_batched_scene_sends_nothing_if_any_change_is_refused() {
+        let (mut d, log) = logged_driver();
+        let mut changes = d.scene(&Scene::Static([1, 2, 3])).changes;
+        changes.push(("accent.brightness".into(), Value::Number(999.0)));
+        let (i, _) = d.apply_scene(&changes).unwrap_err();
+        assert_eq!(i, changes.len() - 1);
+        assert!(
+            log.0.lock().unwrap().is_empty(),
+            "checked before anything was sent"
+        );
+        // The caches don't claim the unsent writes: the next scene sends everything.
+        d.apply_scene(&d.scene(&Scene::Static([1, 2, 3])).changes)
+            .unwrap();
+        let effects = log
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|p| (CMD_EFFECT_BASE..CMD_APPLY).contains(&p[1]))
+            .count();
+        assert_eq!(effects, Zone::ALL.len());
     }
 
     #[test]
