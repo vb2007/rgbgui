@@ -54,5 +54,5 @@ vtable.clarify = { license = "Apache-2.0", files = [{ path = "LICENSES/Apache-2.
 vtable-macro.clarify = { license = "Apache-2.0", files = [{ path = "LICENSES/Apache-2.0.txt", license = "Apache-2.0", checksum = "074e6e32c86a4c0ef8b3ed25b721ca23aca83df277cd88106ef7177c354615ff" }] }
 
 # The crate's own licence; it also vendors KDE's protocol files, whose LICENSES/MIT.txt is the
-# bare template. The protocol files carry their own SPDX lines (mostly LGPL-2.1-or-later).
+# bare template. build-release.sh appends the protocol files' own notices (mostly LGPL-2.1-or-later).
 wayland-protocols-plasma.clarify = { license = "MIT", files = [{ path = "LICENSE.txt", license = "MIT", checksum = "1cb6f4dee8c649f175736380495f0af0c753c87f22d50931692968bb24bf2161" }] }
