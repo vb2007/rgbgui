@@ -36,6 +36,12 @@ slint=$(awk '/^name = "slint"$/ { getline; gsub(/"/, "", $3); print $3 }' source
     printf 'Used by: slint %s and its i-slint-* and slint-macros crates.\n\n' "$slint"
     cat packaging/LicenseRef-Slint-Royalty-free-2.0.md
     printf '\n================================================================================\n'
+    printf 'Creative Commons Attribution-NoDerivatives 4.0 International (CC-BY-ND-4.0)\n\n'
+    printf 'Used by: the "Made with Slint" logos (MadeWithSlint-logo-dark.svg and -light.svg from\n'
+    printf 'i-slint-compiler %s), shown unmodified in the About dialog.\n' "$slint"
+    printf 'Copyright © SixtyFPS GmbH <info@slint.dev>\n\n'
+    cat packaging/CC-BY-ND-4.0.txt
+    printf '\n================================================================================\n'
     printf 'SIL Open Font License 1.1 (OFL-1.1)\n\n'
     cat packaging/cantarell-OFL-1.1.txt
 } >>"$out/THIRD-PARTY-LICENSES"
