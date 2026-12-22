@@ -618,6 +618,16 @@ async fn scenario() {
     })
     .await;
 
+    // Closing waits for queued writes: a slow save keeps one queued, so the window stays,
+    // shows "Finishing device writes…", and hides once the save has run.
+    ui.global::<Backend>()
+        .invoke_trigger("mock:keyboard".into(), "save".into());
+    ui.window()
+        .dispatch_event(slint::platform::WindowEvent::CloseRequested);
+    assert!(ui.window().is_visible(), "closed with a write queued");
+    assert!(ui.global::<Backend>().get_finishing());
+    until("closed after the writes ran", || !ui.window().is_visible()).await;
+
     // The tray's quick scenes go through the Link, numbered like every command (#81): a scene
     // sent that way reaches the mock devices.
     let send = connection.sender();
