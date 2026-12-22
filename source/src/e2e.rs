@@ -775,17 +775,42 @@ async fn scenario() {
     assert!(backend.get_finishing() && quits.get() == 1);
     until("quit after the later write", || quits.get() == 2).await;
     assert_eq!(saves(), before + 3);
+    // close, show, write, close again before the first barrier is answered: the second close
+    // sends a fresh barrier, so it quits only once the later write has run
+    crate::glue::bring_forward(&ui).unwrap();
+    save(); // A, with the first barrier behind it
+    close();
+    crate::glue::bring_forward(&ui).unwrap();
+    save(); // B, after that barrier
+    close();
+    until("quit after both writes", || quits.get() == 3).await;
+    assert_eq!(saves(), before + 5, "quit before the later write ran");
+    // keep-running switched on while "Finishing…" shows, then off while hidden: the hidden
+    // window's close is off, so the writes' replies don't quit the app
+    crate::glue::bring_forward(&ui).unwrap();
+    save();
+    close();
+    assert!(backend.get_finishing());
+    keep.set(true);
+    close();
+    assert!(!ui.window().is_visible() && !backend.get_finishing());
+    keep.set(false);
+    until("save ran", || saves() == before + 6).await;
+    for _ in 0..20 {
+        sleep(Duration::from_millis(10)).await; // the barrier's reply
+    }
+    assert_eq!(quits.get(), 3, "a reply quit the app hidden to the tray");
     // nothing queued: quits at once
     crate::glue::bring_forward(&ui).unwrap();
     close();
-    assert_eq!(quits.get(), 3);
+    assert_eq!(quits.get(), 4);
     // keep-running: hides, quits nothing, writes or not
     crate::glue::bring_forward(&ui).unwrap();
     keep.set(true);
     save();
     close();
     assert!(
-        !ui.window().is_visible() && quits.get() == 3,
+        !ui.window().is_visible() && quits.get() == 4,
         "keep-running quit"
     );
     connection.finish(Duration::from_secs(5));
