@@ -20,3 +20,39 @@ ignore-dev-dependencies = true
 
 # The Slint crates' LicenseRef-Slint-Royalty-free-2.0 text is appended by build-release.sh:
 # cargo-about 0.9.3 drops clarified LicenseRef texts (its filter in generate.rs is inverted).
+
+# rgbgui itself is listed in LICENSE, not here (it has publish = false).
+private = { ignore = true }
+
+# Crates whose package has no licence file, or one cargo-about can't match, would get the bare
+# SPDX text with "<copyright holders>". These point it at the real text, checked by SHA-256:
+# `git` fetches the file from the commit the crate was published from, `files` reads the package.
+# After an update of one of these crates, refresh its checksum (build-release.sh fails until then).
+
+# AccessKit: MIT OR Apache-2.0; its LICENSE-MIT names no holder, so take Apache-2.0. Three crates
+# also hold code derived from Chromium, under BSD-3-Clause (LICENSE.chromium).
+accesskit.clarify = { license = "Apache-2.0 AND BSD-3-Clause", git = [{ path = "LICENSE-APACHE", license = "Apache-2.0", checksum = "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a" }, { path = "LICENSE.chromium", license = "BSD-3-Clause", checksum = "845022e0c1db1abb41a6ba4cd3c4b674ec290f3359d9d3c78ae558d4c0ed9308" }] }
+accesskit_consumer.clarify = { license = "Apache-2.0 AND BSD-3-Clause", git = [{ path = "LICENSE-APACHE", license = "Apache-2.0", checksum = "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a" }, { path = "LICENSE.chromium", license = "BSD-3-Clause", checksum = "845022e0c1db1abb41a6ba4cd3c4b674ec290f3359d9d3c78ae558d4c0ed9308" }] }
+accesskit_atspi_common.clarify = { license = "Apache-2.0 AND BSD-3-Clause", git = [{ path = "LICENSE-APACHE", license = "Apache-2.0", checksum = "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a" }, { path = "LICENSE.chromium", license = "BSD-3-Clause", checksum = "845022e0c1db1abb41a6ba4cd3c4b674ec290f3359d9d3c78ae558d4c0ed9308" }] }
+accesskit_unix.clarify = { license = "Apache-2.0", git = [{ path = "LICENSE-APACHE", license = "Apache-2.0", checksum = "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a" }] }
+
+lyon_algorithms.clarify = { license = "MIT", git = [{ path = "LICENSE-MIT", license = "MIT", checksum = "80f275e90d799911ed3830a7f242a2ef5a4ade2092fe0aa07bfb2d2cf2f2b95e" }] }
+lyon_extra.clarify = { license = "MIT", git = [{ path = "LICENSE-MIT", license = "MIT", checksum = "80f275e90d799911ed3830a7f242a2ef5a4ade2092fe0aa07bfb2d2cf2f2b95e" }] }
+lyon_geom.clarify = { license = "MIT", git = [{ path = "LICENSE-MIT", license = "MIT", checksum = "80f275e90d799911ed3830a7f242a2ef5a4ade2092fe0aa07bfb2d2cf2f2b95e" }] }
+lyon_path.clarify = { license = "MIT", git = [{ path = "LICENSE-MIT", license = "MIT", checksum = "80f275e90d799911ed3830a7f242a2ef5a4ade2092fe0aa07bfb2d2cf2f2b95e" }] }
+taffy.clarify = { license = "MIT", git = [{ path = "LICENSE", license = "MIT", checksum = "f97daf1a0124413dccf399a4e6626b4b74acd05282f80b6d64ac82225650b77a" }] }
+
+# One file holding both licences, which cargo-about can't match.
+chrono.clarify = { license = "MIT", files = [{ path = "LICENSE.txt", license = "MIT", checksum = "946c9835d8034d24404f8cfec5f4654cee5dad17e944afc3d06d742cf2882831" }] }
+libm.clarify = { license = "MIT", files = [{ path = "LICENSE.txt", license = "MIT", checksum = "3823dda7cf046602f4b4e77ec8e227863dc4736037cc85bb33d9f19febe16bb7" }] }
+dpi.clarify = { license = "Apache-2.0 AND MIT", files = [{ path = "LICENSE", license = "Apache-2.0", checksum = "6dc0e068dcf3a5bc8e054205b85b7720e1d49265bbc64bf515d2cf79197df69a" }, { path = "LICENSE-LIBM-MIT", license = "MIT", checksum = "9eff396a99bafd208e7126602420d6864f6066c08b84485a5b032320a9c01997" }] }
+
+# Slint's helper crates: MIT OR Apache-2.0, but their LICENSES/MIT.txt is the bare template.
+const-field-offset.clarify = { license = "Apache-2.0", files = [{ path = "LICENSES/Apache-2.0.txt", license = "Apache-2.0", checksum = "074e6e32c86a4c0ef8b3ed25b721ca23aca83df277cd88106ef7177c354615ff" }] }
+const-field-offset-macro.clarify = { license = "Apache-2.0", files = [{ path = "LICENSES/Apache-2.0.txt", license = "Apache-2.0", checksum = "074e6e32c86a4c0ef8b3ed25b721ca23aca83df277cd88106ef7177c354615ff" }] }
+vtable.clarify = { license = "Apache-2.0", files = [{ path = "LICENSES/Apache-2.0.txt", license = "Apache-2.0", checksum = "074e6e32c86a4c0ef8b3ed25b721ca23aca83df277cd88106ef7177c354615ff" }] }
+vtable-macro.clarify = { license = "Apache-2.0", files = [{ path = "LICENSES/Apache-2.0.txt", license = "Apache-2.0", checksum = "074e6e32c86a4c0ef8b3ed25b721ca23aca83df277cd88106ef7177c354615ff" }] }
+
+# The crate's own licence; it also vendors KDE's protocol files, whose LICENSES/MIT.txt is the
+# bare template. The protocol files carry their own SPDX lines (mostly LGPL-2.1-or-later).
+wayland-protocols-plasma.clarify = { license = "MIT", files = [{ path = "LICENSE.txt", license = "MIT", checksum = "1cb6f4dee8c649f175736380495f0af0c753c87f22d50931692968bb24bf2161" }] }

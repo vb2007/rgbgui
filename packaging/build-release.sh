@@ -10,11 +10,14 @@ version=${id##*[#@]}
 name=rgbgui-$version-x86_64-linux
 out=dist/$name
 
-cargo build --manifest-path source/Cargo.toml --release --locked
+target=${CARGO_TARGET_DIR:-source/target}
+triple=x86_64-unknown-linux-gnu
+# An explicit target dir and triple, so the copy below always finds the binary just built.
+cargo build --manifest-path source/Cargo.toml --release --locked --target "$triple" --target-dir "$target"
 
 rm -rf dist
 mkdir -p "$out/udev"
-cp "${CARGO_TARGET_DIR:-source/target}/release/rgbgui" "$out/"
+cp "$target/$triple/release/rgbgui" "$out/"
 strip "$out/rgbgui"
 cp packaging/install.sh packaging/uninstall.sh packaging/io.github.vb2007.rgbgui.desktop \
     packaging/rgbgui.svg packaging/rgbgui-48.png LICENSE README.md "$out/"
@@ -23,9 +26,14 @@ cp udev/70-rgbgui.rules udev/rgbgui-i2c.conf "$out/udev/"
 # Licence notices: every bundled crate, then Slint's licence and the embedded Cantarell font.
 (cd source && cargo about generate --locked --fail -c ../packaging/about.toml ../packaging/about.hbs) \
     >"$out/THIRD-PARTY-LICENSES" 2>dist/about.log || { cat dist/about.log >&2; exit 1; }
-# The only warnings allowed are the Slint texts appended below.
-if grep -v 'LicenseRef-Slint-Royalty-free-2.0 has no license file' dist/about.log | grep -q WARN; then
+# The only warnings allowed are the Slint texts appended below. A bare template text means a
+# crate's real notice is missing: give it a clarification in about.toml.
+if grep -v 'LicenseRef-Slint-Royalty-free-2.0 has no license file' dist/about.log | grep -qE 'WARN|ERROR'; then
     cat dist/about.log >&2
+    exit 1
+fi
+if grep -n '<copyright holders>' "$out/THIRD-PARTY-LICENSES" >&2; then
+    echo "THIRD-PARTY-LICENSES has a bare licence template; clarify that crate in packaging/about.toml" >&2
     exit 1
 fi
 rm dist/about.log
@@ -41,6 +49,11 @@ slint=$(awk '/^name = "slint"$/ { getline; gsub(/"/, "", $3); print $3 }' source
     printf 'i-slint-compiler %s), shown unmodified in the About dialog.\n' "$slint"
     printf 'Copyright © SixtyFPS GmbH <info@slint.dev>\n\n'
     cat packaging/CC-BY-ND-4.0.txt
+    printf '\n================================================================================\n'
+    printf 'MIT License (MIT)\n\n'
+    printf 'Used by: the Fluent UI System Icons (widgets/fluent/_*.svg from i-slint-compiler %s),\n' "$slint"
+    printf 'embedded by the Fluent style widgets.\n\n'
+    cat packaging/fluentui-system-icons-MIT.txt
     printf '\n================================================================================\n'
     printf 'SIL Open Font License 1.1 (OFL-1.1)\n\n'
     cat packaging/cantarell-OFL-1.1.txt
