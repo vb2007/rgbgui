@@ -9,8 +9,9 @@
 //! second worker while the lock is held.
 //!
 //! A connection may also carry one request line (#143), `<word>[ <arg>]\n` in ASCII, at most
-//! [`MAX_LINE`] bytes, after which the client half-closes. Empty (EOF, or nothing within
-//! [`READ_WAIT`], as from launches before #143) is the show request above. `scene <arg>` asks
+//! [`MAX_LINE`] bytes, after which the client half-closes; a line without the half-close
+//! within [`READ_WAIT`] is refused. Empty (EOF, or nothing within the wait, as from launches
+//! before #143) is the show request above. `scene <arg>` asks
 //! for a lighting scene and is answered `s` once queued. Anything else is answered `r`.
 
 use crate::model::Scene;
@@ -103,33 +104,40 @@ fn asked(line: &str) -> Option<Asked> {
     }
 }
 
-/// Reads a connection's request: nothing at all is a show, else one line that must parse.
-/// `None` means refused: too long, cut off, not UTF-8, or not a known request.
+/// Reads a connection's request: nothing at all is a show, else one line that must parse,
+/// followed by the client's half-close. `None` means refused: too long, cut off, not UTF-8,
+/// anything after the newline, no half-close within the wait, or not a known request.
 fn read_request(stream: &UnixStream) -> Option<Asked> {
     let deadline = Instant::now() + READ_WAIT;
-    let mut buf = Vec::with_capacity(MAX_LINE);
-    let mut chunk = [0u8; MAX_LINE];
-    while !buf.ends_with(b"\n") {
+    let mut buf = Vec::with_capacity(MAX_LINE + 1);
+    // one byte past the cap, so a line that is too long shows as too long
+    let mut chunk = [0u8; MAX_LINE + 1];
+    let eof = loop {
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
-            break;
+            break false;
         }
         stream.set_read_timeout(Some(left)).ok()?;
-        match (&*stream).read(&mut chunk[..MAX_LINE - buf.len()]) {
-            Ok(0) => break,
+        match (&*stream).read(&mut chunk[..MAX_LINE + 1 - buf.len()]) {
+            Ok(0) => break true,
             Ok(n) => buf.extend_from_slice(&chunk[..n]),
             Err(e) if e.kind() == ErrorKind::Interrupted => {}
-            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => break,
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                break false;
+            }
             Err(_) => return None,
         }
-        if buf.len() == MAX_LINE && !buf.ends_with(b"\n") {
+        if buf.len() > MAX_LINE {
             return None;
         }
-    }
+    };
     if buf.is_empty() {
+        // EOF from a newer launch, or the wait out for one from before #143
         return Some(Asked::Show);
     }
-    // one line, with nothing after its newline
+    if !eof {
+        return None;
+    }
     let line = buf.strip_suffix(b"\n")?;
     asked(
         std::str::from_utf8(line)
@@ -696,6 +704,34 @@ mod tests {
     }
 
     #[test]
+    fn a_line_must_be_followed_by_the_half_close() {
+        let dir = temp_dir();
+        let (_guard, rx) = scenes(&dir);
+        let answer = |stream: &mut UnixStream| {
+            stream.set_read_timeout(Some(READ_WAIT * 4)).unwrap();
+            let mut answer = [0u8; 1];
+            stream.read_exact(&mut answer).unwrap();
+            answer[0]
+        };
+        // a whole line, but the client never half-closes: refused after the wait
+        let mut open = UnixStream::connect(dir.join("t.sock")).unwrap();
+        open.write_all(b"scene off\n").unwrap();
+        assert_eq!(answer(&mut open), REFUSED);
+        // a second segment after a pause, then the half-close: refused, not half-read
+        let mut later = UnixStream::connect(dir.join("t.sock")).unwrap();
+        later.write_all(b"scene off\n").unwrap();
+        std::thread::sleep(READ_WAIT / 5);
+        later.write_all(b"scene rainbow\n").unwrap();
+        later.shutdown(Shutdown::Write).unwrap();
+        assert_eq!(answer(&mut later), REFUSED);
+        assert!(
+            rx.try_recv().is_err(),
+            "a refused request reached the handler"
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn launches_old_and_new_are_shown_and_a_slow_client_holds_up_neither() {
         let dir = temp_dir();
         let (_guard, _rx) = scenes(&dir);
@@ -749,6 +785,27 @@ mod tests {
         let guard = first(&dir);
         guard.on_request(drop).unwrap();
         assert!(send(&dir, "t", line).unwrap_err().contains("didn't answer"));
+        drop(guard);
+        // a socket this user may not open
+        use std::os::unix::fs::PermissionsExt;
+        let socket = dir.join("t.sock");
+        let _ = fs::remove_file(&socket);
+        let listener = UnixListener::bind(&socket).unwrap();
+        fs::set_permissions(&socket, fs::Permissions::from_mode(0o000)).unwrap();
+        // root ignores the mode; nothing to check there
+        if unsafe { libc::geteuid() } != 0 {
+            let e = send(&dir, "t", line).unwrap_err();
+            assert!(e.contains("couldn't reach") && e.contains("t.sock"), "{e}");
+        }
+        fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).unwrap();
+        // an answer that means nothing to this client
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.write_all(b"x").unwrap();
+        });
+        let e = send(&dir, "t", line).unwrap_err();
+        assert!(e.contains("answered 0x78"), "{e}");
+        server.join().unwrap();
         fs::remove_dir_all(dir).unwrap();
     }
 

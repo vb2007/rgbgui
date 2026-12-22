@@ -1018,10 +1018,15 @@ mod tests {
             worker: None,
             tray: Default::default(),
         };
-        (connection.sender())(Command::Scene(Scene::Off));
+        let send = connection.sender();
+        assert!(send(Command::Scene(Scene::Off)), "queued");
         assert_eq!(link.lock().unwrap().sent, 2);
         let got: Vec<Command> = rx.try_iter().collect();
         assert_eq!(got, [Command::Refresh, Command::Scene(Scene::Off)]);
+        // once `finish` has closed the channel: not queued, not numbered (#143 acks on this)
+        connection.finish(Duration::from_secs(1));
+        assert!(!send(Command::Scene(Scene::Off)), "queued after finish");
+        assert_eq!(link.lock().unwrap().sent, 2);
     }
 
     #[test]
