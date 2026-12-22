@@ -678,14 +678,16 @@ fn params(mode: usize) -> &'static [&'static str] {
 }
 
 /// The default of a timing control in `mode`, used while it is unknown: the documented slow end,
-/// except Rainbow, where the user found it far too slow (#44) and picked the fast end.
+/// except Rainbow, where the user found it far too slow (#44) and picked the fast end, and
+/// Comet (random colours), only ever seen at 0x01F4 (#44).
 fn default_ms(mode: usize, id: &str) -> f32 {
     let ms = match (mode, id) {
         (BLINK | PER_LED_BLINK, "on_time") => Effect::BLINK_ON,
         (BLINK | PER_LED_BLINK, "off_time") => Effect::BLINK_OFF.0,
         (HEARTBEAT, "on_time" | "off_time") => Effect::HEARTBEAT_ON_OFF.0,
         (HEARTBEAT, "delay") => Effect::HEARTBEAT_DELAY,
-        (COMET | RANDOM_COMET, "timer") => Effect::COMET_TIMER.0,
+        (COMET, "timer") => Effect::COMET_TIMER.0,
+        (RANDOM_COMET, "timer") => 0x01F4,
         (BOUNCE, "timer") => Effect::BOUNCE_TIMER.0,
         (CYCLE, "on_time" | "change") => Effect::CYCLE_ON_CHANGE.0,
         (RAINBOW, "timer") => Effect::RAINBOW_TIMER.1,
