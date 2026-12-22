@@ -16,7 +16,11 @@ pub const REPORT_LEN: usize = 64;
 pub type Report = [u8; REPORT_LEN];
 
 pub mod op {
+    pub const SET_PROFILE: u8 = 0x05;
     pub const SET_KBOPTION: u8 = 0x06;
+    pub const SET_DEBOUNCE: u8 = 0x11;
+    pub const SET_SLEEP: u8 = 0x12;
+
     pub const SET_LEDPARAM: u8 = 0x07;
     pub const SET_USERPIC: u8 = 0x0C;
     pub const SET_KEY_SLOT: u8 = 0x13;
@@ -224,6 +228,40 @@ pub fn encode_hall_key(layer: u8, slot: u8, k: &HallKey) -> Option<Report> {
     Some(r)
 }
 
+/// `11 00 value`: debounce ("key sensitivity" in the vendor app), 1 fast ..= 10 slow.
+pub fn encode_debounce(value: u8) -> Option<Report> {
+    (1..=10)
+        .contains(&value)
+        .then(|| packet(op::SET_DEBOUNCE, &[0, value]))
+}
+
+/// `12 …` with four u16 LE seconds at bytes 8..16: light sleep BT, light sleep 2.4G, deep
+/// sleep BT, deep sleep 2.4G. Read back with 0x92 at bytes 1..9 (other offsets).
+pub fn encode_sleep(secs: [u16; 4]) -> Option<Report> {
+    if !secs.iter().all(|s| (60..=3600).contains(s)) {
+        return None;
+    }
+    let mut r = packet(op::SET_SLEEP, &[]);
+    for (i, s) in secs.iter().enumerate() {
+        r[8 + 2 * i..10 + 2 * i].copy_from_slice(&s.to_le_bytes());
+    }
+    Some(r)
+}
+
+/// `05 layer`: the active key layer, 0 (UI layer 1) or 4 (UI layer 2).
+pub fn encode_layer(profile: u8) -> Option<Report> {
+    (profile == 0 || profile == 4).then(|| packet(op::SET_PROFILE, &[profile]))
+}
+
+/// The sleep controls: (id, label, index into `State::sleep`, allowed minutes). The vendor
+/// app offers the two light-sleep times 1..=60 min and keeps deep sleep 10..=60 min.
+const SLEEP: [(&str, &str, usize, (u16, u16)); 4] = [
+    ("sleep_bt", "Light sleep (Bluetooth)", 0, (1, 60)),
+    ("sleep_rf", "Light sleep (2.4 GHz)", 1, (1, 60)),
+    ("deep_bt", "Deep sleep (Bluetooth)", 2, (10, 60)),
+    ("deep_rf", "Deep sleep (2.4 GHz)", 3, (10, 60)),
+];
+
 /// `1D preset 00 00`: 0 comfort, 1 sensitive, 2 gaming, 3 custom; keyboardDisable and
 /// gamepadEnable always off.
 pub fn encode_hall_preset(preset: u8) -> Option<Report> {
@@ -403,6 +441,9 @@ const WRITES: &[u8] = &[
     op::SET_MACRO,
     op::SET_HALL_KEY,
     op::SET_HALL_PRESET,
+    op::SET_PROFILE,
+    op::SET_DEBOUNCE,
+    op::SET_SLEEP,
 ];
 /// Multi-page uploads, sent only through `Link::write_pages` (per-key picture, flash).
 const UPLOADS: &[u8] = &[op::SET_USERPIC];
@@ -636,6 +677,16 @@ fn payload_ok(r: &Report) -> bool {
                 && r[2] != 91
                 && knob_ok(r)
         }
+        // the two user layers only
+        op::SET_PROFILE => (r[1] == 0 || r[1] == 4) && r[2..7] == [0; 5],
+        op::SET_DEBOUNCE => r[1] == 0 && (1..=10).contains(&r[2]) && r[3..7] == [0; 4],
+        // four u16 LE seconds at 8..16, each 1..=60 min (0 would mean never: not offered)
+        op::SET_SLEEP => {
+            r[1..7] == [0; 6]
+                && r[8..16]
+                    .chunks(2)
+                    .all(|b| (60..=3600).contains(&u16::from_le_bytes([b[0], b[1]])))
+        }
         // macro pages: slot 0..49, page 0..4 (256 bytes), 56 bytes each, last-page flag 0/1
         op::SET_MACRO => {
             r[1] < MACRO_SLOTS && r[2] <= 4 && r[3] == 56 && r[4] <= 1 && r[5..7] == [0, 0]
@@ -806,14 +857,6 @@ fn choice(options: impl IntoIterator<Item = impl Into<String>>, index: Option<us
     }
 }
 
-fn duration(s: u16) -> String {
-    match s {
-        0 => "Never".into(),
-        s if s % 60 == 0 => format!("{} min", s / 60),
-        s => format!("{} min {} s", s / 60, s % 60),
-    }
-}
-
 /// What the host keeps for state the board can't report back.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Host {
@@ -889,7 +932,7 @@ fn all_controls(revision: &str, state: &State, host: &Host) -> Vec<Control> {
     let led = &state.led;
     let effect = EFFECTS.iter().position(|(n, _)| *n == led.mode);
     let flags = state.options[0];
-    let [ls_bt, ls_rf, ds_bt, ds_rf] = state.sleep.map(duration);
+
     let preset = (state.hall_preset <= 3).then_some(usize::from(state.hall_preset));
     let rate = match state.report_rate {
         1 => "1000 Hz".into(),
@@ -900,7 +943,7 @@ fn all_controls(revision: &str, state: &State, host: &Host) -> Vec<Control> {
     };
     let readout =
         |id, label, text: String, group| Control::new(id, label, Kind::Readout(text)).group(group);
-    vec![
+    let mut controls = vec![
         readout("firmware", "Firmware", revision.into(), "Device"),
         Control::new(
             "backlight",
@@ -1031,32 +1074,71 @@ fn all_controls(revision: &str, state: &State, host: &Host) -> Vec<Control> {
             per_key_value(host, |k| f32::from(k.rt_release) / 10.0, RT_STEP, &[]),
         )
         .group("Switches"),
-        readout("debounce", "Debounce", state.debounce.to_string(), "System"),
-        readout("sleep_bt", "Light sleep (Bluetooth)", ls_bt, "System"),
-        readout("sleep_rf", "Light sleep (2.4 GHz)", ls_rf, "System"),
-        readout("deep_bt", "Deep sleep (Bluetooth)", ds_bt, "System"),
-        readout("deep_rf", "Deep sleep (2.4 GHz)", ds_rf, "System"),
+        Control::new(
+            "debounce",
+            "Debounce (1 fast, 10 slow)",
+            Kind::Slider {
+                value: if (1..=10).contains(&state.debounce) {
+                    f32::from(state.debounce)
+                } else {
+                    f32::NAN
+                },
+                min: 1.0,
+                max: 10.0,
+                step: 1.0,
+                unit: String::new(),
+            },
+        )
+        .group("System"),
         readout("report_rate", "Report rate", rate, "System"),
-        readout(
+        Control::new(
             "layer",
             "Active key layer",
-            match state.profile {
-                0 => "Layer 1".into(),
-                4 => "Layer 2: backlight, Win lock and switch settings are written on Layer 1 only"
-                    .into(),
-                n => format!(
-                    "unknown ({n}): backlight, Win lock and switch settings are written on Layer 1 only"
-                ),
-            },
-            "Keys",
-        ),
+            choice(
+                ["Layer 1", "Layer 2"],
+                match state.profile {
+                    0 => Some(0),
+                    4 => Some(1),
+                    _ => None,
+                },
+            ),
+        )
+        .group("Keys"),
         readout(
             "auto_os",
             "Automatic OS detection",
             if state.auto_os { "On" } else { "Off" }.into(),
             "System",
         ),
-    ]
+    ];
+    for (id, label, i, (lo, hi)) in SLEEP {
+        let secs = state.sleep[i];
+        let min = secs / 60;
+        let known = secs.is_multiple_of(60) && (lo..=hi).contains(&min);
+        controls.push(
+            Control::new(
+                id,
+                label,
+                Kind::Slider {
+                    value: if known { f32::from(min) } else { f32::NAN },
+                    min: f32::from(lo),
+                    max: f32::from(hi),
+                    step: 1.0,
+                    unit: "min".into(),
+                },
+            )
+            .group("System"),
+        );
+    }
+    if state.profile != 0 {
+        controls.push(readout(
+            "layer_note",
+            "Key layer note",
+            "Backlight, Win lock and switch settings are written on Layer 1 only".into(),
+            "Keys",
+        ));
+    }
+    controls
 }
 
 /// One SET for a control change, from the last state read. `modes` holds the last state read
@@ -1075,6 +1157,24 @@ pub fn encode_change(
     };
     let mut led = state.led;
     let mut options = state.options;
+    match (control, value) {
+        ("debounce", Value::Number(v)) if v.fract() == 0.0 && *v >= 0.0 => {
+            return encode_debounce(*v as u8).ok_or_else(bad);
+        }
+        ("layer", Value::Index(i)) if *i < 2 => {
+            return encode_layer(if *i == 0 { 0 } else { 4 }).ok_or_else(bad);
+        }
+        (id, Value::Number(min)) if SLEEP.iter().any(|(s, ..)| *s == id) => {
+            let (_, _, i, (lo, hi)) = *SLEEP.iter().find(|(s, ..)| *s == id).expect("matched");
+            if min.fract() != 0.0 || *min < f32::from(lo) || *min > f32::from(hi) {
+                return Err(bad());
+            }
+            let mut secs = state.sleep;
+            secs[i] = *min as u16 * 60;
+            return encode_sleep(secs).ok_or_else(bad);
+        }
+        _ => {}
+    }
     if let ("hall_preset", Value::Index(i)) = (control, value) {
         // 0x1D has no layer byte, but the switch settings live per layer (#65)
         layer_guard(state, "switch settings")?;
@@ -1198,6 +1298,19 @@ pub fn layer_guard(state: &State, what: &str) -> io::Result<()> {
             state.profile
         ),
     ))
+}
+
+/// True for a debounce, sleep or layer value the board already has: nothing to send.
+pub fn unchanged_setting(state: &State, control: &str, value: &Value) -> bool {
+    match (control, value) {
+        ("debounce", Value::Number(v)) => f32::from(state.debounce) == *v,
+        ("layer", Value::Index(i)) => state.profile == if *i == 0 { 0 } else { 4 },
+        (id, Value::Number(min)) => SLEEP
+            .iter()
+            .find(|(s, ..)| *s == id)
+            .is_some_and(|(_, _, i, _)| f32::from(state.sleep[*i]) == min * 60.0),
+        _ => false,
+    }
 }
 
 /// True for a toggle set to the value it already has: nothing to send.
@@ -2324,7 +2437,11 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
                     }
                 })
             }
-            _ if unchanged_toggle(&state, control, value) => Ok(()),
+            _ if unchanged_toggle(&state, control, value)
+                || unchanged_setting(&state, control, value) =>
+            {
+                Ok(())
+            }
             ("backlight" | "win_lock", _) => {
                 let state = self.fresh_layer()?;
                 let report = encode_change(&state, &self.host.modes, control, value)?;
@@ -2637,9 +2754,16 @@ mod tests {
         assert!(matches!(kind("speed"), Kind::Slider { value, .. } if value.is_nan())); // wire 0 unsettled
         assert!(matches!(kind("brightness"), Kind::Slider { value, .. } if value == 3.0));
         assert_eq!(kind("colour"), Kind::Color(Some([1, 2, 3])));
-        assert_eq!(kind("sleep_bt"), Kind::Readout("Never".into()));
-        assert_eq!(kind("sleep_rf"), Kind::Readout("1 min 30 s".into()));
-        assert_eq!(kind("deep_rf"), Kind::Readout("1 min".into()));
+        // 0 (never), 90 s (not whole minutes) and 60 s deep sleep (below 10 min) show unknown
+        for id in ["sleep_bt", "sleep_rf", "deep_rf"] {
+            assert!(
+                matches!(kind(id), Kind::Slider { value, .. } if value.is_nan()),
+                "{id}"
+            );
+        }
+        assert!(
+            matches!(kind("deep_bt"), Kind::Slider { value, unit, .. } if value == 28.0 && unit == "min")
+        );
         assert!(matches!(
             kind("hall_preset"),
             Kind::Choice { index: Some(0), .. }
@@ -2768,10 +2892,35 @@ mod tests {
             ..state.clone()
         };
         assert!(encode_change(&locked, &[], "win_lock", &Value::Bool(true)).is_err());
-        assert!(
-            enc("debounce", Value::Number(2.0)).is_err(),
-            "not a writable control yet"
+        // debounce, layer and sleep: 11 00 vv / 05 ll / 12 … with four u16 at 8..16, Bit7
+        assert_eq!(
+            &enc("debounce", Value::Number(2.0)).unwrap()[..8],
+            &[0x11, 0, 2, 0, 0, 0, 0, 0xEC]
         );
+        assert!(
+            enc("debounce", Value::Number(11.0)).is_err()
+                && enc("debounce", Value::Number(1.5)).is_err()
+        );
+        assert_eq!(
+            &enc("layer", Value::Index(1)).unwrap()[..8],
+            &[0x05, 4, 0, 0, 0, 0, 0, 0xF6]
+        );
+        assert_eq!(
+            &enc("layer", Value::Index(0)).unwrap()[..8],
+            &[0x05, 0, 0, 0, 0, 0, 0, 0xFA]
+        );
+        let sleep = enc("sleep_bt", Value::Number(3.0)).unwrap();
+        assert_eq!(
+            &sleep[..16],
+            &hex("12000000000000ed b400 7800 9006 9006"
+                .replace(' ', "")
+                .as_str())[..16]
+        );
+        assert!(
+            enc("deep_rf", Value::Number(5.0)).is_err(),
+            "deep sleep is 10..=60 min"
+        );
+        assert!(enc("sleep_rf", Value::Number(61.0)).is_err());
     }
 
     #[test]
@@ -2904,9 +3053,11 @@ mod tests {
         assert_eq!(per_key.unwrap_err().kind(), io::ErrorKind::Unsupported);
         let c = controls_for("1.13", &layer2, &Host::default());
         let layer = &c.iter().find(|c| c.id == "layer").unwrap().kind;
-        assert!(
-            matches!(layer, Kind::Readout(t) if t.starts_with("Layer 2:") && t.contains("Layer 1 only"))
-        );
+        assert!(matches!(layer, Kind::Choice { index: Some(1), .. }));
+        let note = &c.iter().find(|c| c.id == "layer_note").unwrap().kind;
+        assert!(matches!(note, Kind::Readout(t) if t.contains("Layer 1 only")));
+        let c = controls_for("1.13", &state, &Host::default());
+        assert!(c.iter().all(|c| c.id != "layer_note"), "no note on layer 1");
     }
 
     #[test]
@@ -3026,6 +3177,51 @@ mod tests {
     }
 
     #[test]
+    fn settings_writes_are_checked_and_skipped_when_unchanged() {
+        let state = captured_state(); // debounce 1, sleep 120/120/1680/1680, layer 0
+        assert!(unchanged_setting(&state, "debounce", &Value::Number(1.0)));
+        assert!(unchanged_setting(&state, "layer", &Value::Index(0)));
+        assert!(unchanged_setting(&state, "deep_rf", &Value::Number(28.0)));
+        assert!(!unchanged_setting(&state, "sleep_bt", &Value::Number(3.0)));
+        let mut dev = sim(&[]);
+        dev.set("debounce", &Value::Number(1.0)).unwrap();
+        dev.set("layer", &Value::Index(0)).unwrap();
+        dev.set("sleep_rf", &Value::Number(2.0)).unwrap();
+        assert!(dev.link.is_none(), "nothing opened, nothing sent");
+        let mut dev = sim(&[]);
+        dev.set("debounce", &Value::Number(3.0)).unwrap();
+        assert_eq!(sim_sets(&dev), [op::SET_DEBOUNCE]);
+        let mut l = link(&[]);
+        let refused = [
+            packet(op::SET_DEBOUNCE, &[0, 0]),
+            packet(op::SET_DEBOUNCE, &[0, 11]),
+            packet(op::SET_DEBOUNCE, &[1, 2]),
+            packet(op::SET_PROFILE, &[1]),
+            packet(op::SET_PROFILE, &[8]),
+            packet(op::SET_SLEEP, &[]), // all four zero: never
+            {
+                let mut r = encode_sleep([120, 120, 1680, 1680]).unwrap();
+                r[14] = 0x20; // 3616 s
+                r[15] = 0x0E;
+                r
+            },
+        ];
+        for r in refused {
+            assert_eq!(
+                l.write(&r).unwrap_err().kind(),
+                io::ErrorKind::PermissionDenied,
+                "{:02x?}",
+                &r[..16]
+            );
+        }
+        assert!(l.transport.log.is_empty());
+        assert!(
+            l.write(&encode_sleep([180, 120, 1680, 1680]).unwrap())
+                .is_ok()
+        );
+    }
+
+    #[test]
     fn writes_get_two_seconds_of_silence() {
         let mut l = link(&[PASS[0], PASS[0], PASS[0]]);
         l.query(&packet(op::GET_LEDPARAM, &[])).unwrap();
@@ -3066,8 +3262,8 @@ mod tests {
         const NEVER: &[u8] = &[
             0x7F, 0x30, 0x31, 0x40, 0x41, 0xBA, 0xB0, 0xB1, 0xB2, 0x32, 0xC0, 0xC1, 0xAC, 0x2C,
             0x7A, 0x7B, 0x7C, 0x7D, 0x7E, 0x0A, 0x02, 0x1B, 0x1C, 0x1E, 0xF8, 0xAA, 0x0C, 0x09,
-            0x10, 0x04, 0x05, 0x11, 0x12, 0x0D, 0x0E, 0x14, 0x18, 0x19, 0x25, 0xA5, 0x28, 0x27,
-            0x65, 0xE5, 0xF1, 0xF6, 0xF7, 0xFB, 0xFC, 0xFD, 0xFE, 0x01, 0x03,
+            0x10, 0x04, 0x0D, 0x0E, 0x14, 0x18, 0x19, 0x25, 0xA5, 0x28, 0x27, 0x65, 0xE5, 0xF1,
+            0xF6, 0xF7, 0xFB, 0xFC, 0xFD, 0xFE, 0x01, 0x03,
         ];
         let mut l = link(&[]);
         for &op in NEVER {
