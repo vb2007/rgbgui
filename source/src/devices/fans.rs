@@ -60,19 +60,26 @@ impl Device for Fans {
 
 /// Every readout under the hwmon `root`, plus the no-fans and NVIDIA notes.
 fn sensors(root: &Path, gpu: bool) -> Vec<Control> {
-    let dirs = chips(root);
-    // chips that share a name (two NVMe drives, two network adapters) get their device's
-    // name in the group, so each shows on its own
+    // each chip's name read once: a chip can vanish or be renumbered between two reads
+    let named: Vec<(PathBuf, String)> = chips(root)
+        .into_iter()
+        .map(|d| {
+            let name = read(&d, "name").unwrap_or_else(|| "hwmon".into());
+            (d, name)
+        })
+        .collect();
+    // chips that end up in the same group (two NVMe drives, two network adapters, whose
+    // names differ by their bus id) get their device's name in it, so each shows on its own
     let mut seen: HashMap<String, usize> = HashMap::new();
-    for d in &dirs {
-        *seen.entry(read(d, "name").unwrap_or_default()).or_default() += 1;
+    for (_, name) in &named {
+        *seen.entry(chip_label(name)).or_default() += 1;
     }
-    let mut out: Vec<Control> = dirs
+    let mut out: Vec<Control> = named
         .iter()
-        .flat_map(|dir| {
-            let name = read(dir, "name").unwrap_or_default();
-            let device = (seen[&name] > 1).then(|| device_name(dir));
-            read_chip(dir, device.as_deref())
+        .flat_map(|(dir, name)| {
+            let shared = seen.get(&chip_label(name)).is_some_and(|&n| n > 1);
+            let device = shared.then(|| device_name(dir));
+            read_chip(dir, name, device.as_deref())
         })
         .collect();
     if !out.iter().any(|c| c.id.contains("/fan")) {
@@ -184,17 +191,16 @@ fn pwm_mode(enable: Option<&str>) -> String {
     }
 }
 
-/// One readout per temperature, fan and PWM channel of the chip at `dir`. `device` tells
-/// chips of the same name apart in the group name.
-fn read_chip(dir: &Path, device: Option<&str>) -> Vec<Control> {
-    let name = read(dir, "name").unwrap_or_else(|| "hwmon".into());
+/// One readout per temperature, fan and PWM channel of the chip `name` at `dir`. `device`
+/// tells chips in the same group apart.
+fn read_chip(dir: &Path, name: &str, device: Option<&str>) -> Vec<Control> {
     let group = match device {
-        Some(d) => format!("{} ({d})", chip_label(&name)),
-        None => chip_label(&name),
+        Some(d) => format!("{} ({d})", chip_label(name)),
+        None => chip_label(name),
     };
     let chip = dir
         .file_name()
-        .map_or(name.clone(), |n| n.to_string_lossy().into());
+        .map_or(name.to_string(), |n| n.to_string_lossy().into());
     channels(dir)
         .into_iter()
         .map(|(kind, n)| {
@@ -205,7 +211,8 @@ fn read_chip(dir: &Path, device: Option<&str>) -> Vec<Control> {
                     read(dir, &format!("temp{n}_input"))
                         .and_then(|v| v.parse::<f64>().ok())
                         .map_or("unreadable".into(), |m| {
-                            format!("{:.1} °C", (m / 100.0).round() / 10.0)
+                            // + 0.0 turns a rounded -0.0 (-40 millidegrees) into 0.0
+                            format!("{:.1} °C", (m / 100.0).round() / 10.0 + 0.0)
                         }),
                 ),
                 "fan" => (
@@ -218,7 +225,7 @@ fn read_chip(dir: &Path, device: Option<&str>) -> Vec<Control> {
                     match read(dir, &format!("pwm{n}")).and_then(|v| v.parse::<u32>().ok()) {
                         Some(d) => format!(
                             "{d}/255 ({} %), mode {}",
-                            d * 100 / 255,
+                            u64::from(d) * 100 / 255,
                             pwm_mode(read(dir, &format!("pwm{n}_enable")).as_deref())
                         ),
                         None => "unreadable".into(),
@@ -285,7 +292,7 @@ mod tests {
                 ],
             )],
         );
-        let c = read_chip(&root.join("hwmon7"), None);
+        let c = read_chip(&root.join("hwmon7"), "it8689", None);
         let got: Vec<(&str, &str, &str)> =
             c.iter().map(|c| (&*c.id, &*c.label, readout(c))).collect();
         assert_eq!(
@@ -376,6 +383,61 @@ mod tests {
                 "Motherboard fans"
             ]
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn two_network_adapters_with_bus_ids_in_their_names_stay_apart() {
+        let root = fake(
+            "nics",
+            &[
+                (
+                    "hwmon1",
+                    &[("name", "r8169_0_400:00"), ("temp1_input", "44000")],
+                ),
+                (
+                    "hwmon2",
+                    &[("name", "r8169_0_500:00"), ("temp1_input", "45000")],
+                ),
+                ("dev/0000:04:00.0", &[]),
+                ("dev/0000:05:00.0", &[]),
+            ],
+        );
+        for (h, d) in [("hwmon1", "0000:04:00.0"), ("hwmon2", "0000:05:00.0")] {
+            std::os::unix::fs::symlink(root.join("dev").join(d), root.join(h).join("device"))
+                .unwrap();
+        }
+        let groups: Vec<String> = sensors(&root, false)
+            .iter()
+            .filter_map(|c| c.group.clone())
+            .filter(|g| g.starts_with("Network"))
+            .collect();
+        assert_eq!(
+            groups,
+            [
+                "Network adapter (0000:04:00.0)",
+                "Network adapter (0000:05:00.0)"
+            ]
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn readouts_survive_odd_values() {
+        let root = fake(
+            "odd",
+            &[(
+                "hwmon9",
+                &[
+                    ("name", "x"),
+                    ("temp1_input", "-40"),
+                    ("pwm1", "4294967295"),
+                ],
+            )],
+        );
+        let c = read_chip(&root.join("hwmon9"), "x", None);
+        assert_eq!(readout(&c[0]), "0.0 °C");
+        assert!(readout(&c[1]).starts_with("4294967295/255"));
         fs::remove_dir_all(root).unwrap();
     }
 

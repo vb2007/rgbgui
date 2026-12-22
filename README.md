@@ -2,7 +2,7 @@
 
 A Linux desktop app that controls the lighting and settings of the devices in this PC: keyboard, mouse, headset, RAM, the motherboard's RGB Fusion 2 lighting and the Steam Controller, with the GPU in progress.
 
-It talks to each device itself, through its own Rust driver over `hidraw` and `i2c-dev`. It doesn't use OpenRGB or any vendor software at runtime. Protocol facts come from the devices themselves, from public projects, and for the keyboard from a static analysis of the vendor's Windows app, which was never run. All of these were read for facts only, never copied.
+It talks to each device itself, through its own Rust driver over `hidraw` and `i2c-dev`, and reads sensors from the kernel's hwmon files. It doesn't use OpenRGB or any vendor software at runtime. Protocol facts come from the devices themselves, from public projects, and for the keyboard from a static analysis of the vendor's Windows app, which was never run. All of these were read for facts only, never copied.
 
 ![The keyboard page in demo mode, with the colour picker open](docs/screenshots/keyboard-and-picker.png)
 

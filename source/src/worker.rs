@@ -124,6 +124,7 @@ pub fn run_until(
             id: device.id(),
             name: device.name(),
             kind: device.kind(),
+            lighting: device.has_lighting(),
             device,
             cache: Vec::new(),
             panicked: None,
@@ -192,14 +193,14 @@ fn show_scene(
 ) -> Vec<SceneResult> {
     // a driver that already panicked (in an earlier call) isn't called again
     let stopped: Vec<bool> = slots.iter().map(|s| s.panicked.is_some()).collect();
-    // devices without lights aren't part of a scene at all
-    let lit: Vec<bool> = slots
-        .iter_mut()
-        .map(|s| s.call(|d| Ok(d.has_lighting())).unwrap_or(true))
-        .collect();
+    // devices without lights aren't part of a scene at all, nor asked for a plan
+    let lit: Vec<bool> = slots.iter().map(|s| s.lighting).collect();
     let plans: Vec<io::Result<ScenePlan>> = slots
         .iter_mut()
-        .map(|s| s.call(|d| Ok(d.scene(scene))))
+        .map(|s| match s.lighting {
+            true => s.call(|d| Ok(d.scene(scene))),
+            false => Ok(ScenePlan::unsupported("no lights")),
+        })
         .collect();
     let slow: Vec<bool> = plans
         .iter()
@@ -263,6 +264,8 @@ struct Slot {
     id: String,
     name: String,
     kind: DeviceKind,
+    /// `Device::has_lighting`: a scene leaves the device out when false.
+    lighting: bool,
     /// The last controls read from the device: kept when a read fails.
     cache: Vec<Control>,
     /// Set once the driver panicked. Its state may be torn mid-call, so it is never called
@@ -700,6 +703,10 @@ mod tests {
         }
         fn has_lighting(&self) -> bool {
             false
+        }
+        // a plan that would write, so only the lighting filter keeps set() from running
+        fn scene(&self, _: &Scene) -> ScenePlan {
+            ScenePlan::exact(vec![("c".into(), Value::Color([1, 2, 3]))])
         }
     }
 
