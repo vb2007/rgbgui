@@ -1944,6 +1944,14 @@ mod live {
         }
     }
 
+    /// Read-only: the real node gives a watcher (the 1F20 lookup, then a read-only handle).
+    #[test]
+    #[ignore]
+    fn the_watcher_opens_on_the_real_node() {
+        let mut devices = probe().unwrap();
+        assert!(devices[0].watcher().is_some());
+    }
+
     /// Read-only: prints every input report for `G733_LISTEN_SECS` (default 60), with what
     /// `decode_notification` makes of it, while someone switches the headset off and on.
     /// Raw, so an off signal of an unexpected shape shows too. Sends only the 1F20 lookup.
