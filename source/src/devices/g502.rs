@@ -6,7 +6,7 @@
 //! live feature table are in the research dossier on issue #9.
 
 use crate::hidpp::{self, DEVICE_INDEX_WIRED, Hidpp};
-use crate::model::{Control, Device, DeviceKind, Kind, Value};
+use crate::model::{Control, Device, DeviceKind, Kind, Scene, ScenePlan, Value};
 use crate::transport::hidraw;
 use std::fs::File;
 use std::io::{self, Read, Write};
@@ -1426,11 +1426,98 @@ impl Device for G502 {
     fn set(&mut self, control: &str, value: &Value) -> io::Result<()> {
         self.with(|s| s.set(control, value))
     }
+    fn scene(&self, scene: &Scene) -> ScenePlan {
+        scene_plan(scene)
+    }
+}
+
+/// A scene on both zones (DPI lights, then logo), each zone's effect before its colour.
+/// LED edits only preview and stage: a scene never saves to the mouse's flash, so the staged
+/// profile shows unsaved changes and the plan says so, whatever the look.
+fn scene_plan(scene: &Scene) -> ScenePlan {
+    const UNSAVED: &str = "shown, not saved to the mouse: Save keeps it, Discard reverts";
+    let mut changes = Vec::new();
+    for z in 0..ZONES {
+        let (effect, color) = match *scene {
+            Scene::Off => (0, None),
+            Scene::Static(c) => (1, Some(c)),
+            Scene::Rainbow => (2, None),
+            Scene::TwoColour(a, b) => (3, Some(if z == 0 { a } else { b })),
+        };
+        changes.push((format!("led{z}_effect"), Value::Index(effect)));
+        if let Some(c) = color {
+            changes.push((format!("led{z}_color"), Value::Color(c)));
+        }
+    }
+    let why = match scene {
+        Scene::Off | Scene::Static(_) => UNSAVED.to_string(),
+        Scene::Rainbow => format!("each zone cycles through the colours; {UNSAVED}"),
+        Scene::TwoColour(..) => {
+            format!("the DPI lights breathe in the first colour, the logo in the second; {UNSAVED}")
+        }
+    };
+    ScenePlan::close(changes, &why)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scene_plans_only_preview_and_never_save() {
+        let scenes = [
+            Scene::Off,
+            Scene::Static([1, 2, 3]),
+            Scene::Rainbow,
+            Scene::TwoColour([255, 0, 0], [0, 0, 255]),
+        ];
+        for sc in &scenes {
+            let (mut s, st, _tmp) = session("scene");
+            let before = st.borrow().log.len();
+            for (id, v) in &scene_plan(sc).changes {
+                s.set(id, v)
+                    .unwrap_or_else(|e| panic!("{sc:?} {id}: {e:?}"));
+            }
+            // Only setZoneEffect previews (0x8070 fn 3), plus the onboard mode and current
+            // profile reads before each (0x8100 fn 2 and 4): no flash write, no profile switch.
+            let calls: Vec<(u16, u8)> = st.borrow().log[before..]
+                .iter()
+                .map(|(f, n, _)| (*f, *n))
+                .collect();
+            let allowed = [
+                (F_COLOR_LED_EFFECTS, 3),
+                (F_ONBOARD_PROFILES, 2),
+                (F_ONBOARD_PROFILES, 4),
+            ];
+            assert!(calls.contains(&(F_COLOR_LED_EFFECTS, 3)), "{sc:?}");
+            assert!(
+                calls.iter().all(|c| allowed.contains(c)),
+                "{sc:?}: {calls:x?}"
+            );
+        }
+        let (mut s, _st, _tmp) = session("scene2");
+        for (id, v) in &scene_plan(&Scene::TwoColour([1, 1, 1], [2, 2, 2])).changes {
+            s.set(id, v).unwrap();
+        }
+        assert!(matches!(
+            s.staged.led(0),
+            Led::Breathing {
+                color: [1, 1, 1],
+                ..
+            }
+        ));
+        assert!(matches!(
+            s.staged.led(1),
+            Led::Breathing {
+                color: [2, 2, 2],
+                ..
+            }
+        ));
+        assert_eq!(
+            EFFECTS,
+            ["Off", "Fixed colour", "Colour cycle", "Breathing"]
+        );
+    }
 
     const DIR: &[u8] = include_bytes!("../../tests/fixtures/g502/sector-0000.bin");
     const P1: &[u8] = include_bytes!("../../tests/fixtures/g502/sector-0001.bin");
