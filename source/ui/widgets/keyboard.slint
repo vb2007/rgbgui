@@ -148,6 +148,7 @@ export component KeyboardEditor inherits VerticalLayout {
             enabled: root.enabled;
             model: root.options;
             accessible-label: root.label + " for selected keys";
+            accessible-description: self.current-value; // AT-SPI drops string values
             selected => {
                 root.pending = self.current-index;
             }
@@ -155,17 +156,35 @@ export component KeyboardEditor inherits VerticalLayout {
         if options.length == 0: HorizontalLayout {
             spacing: Theme.gap;
 
-            Slider {
+            // The std Slider shows focus only as a slightly smaller thumb dot; ring it.
+            Rectangle {
                 width: 260px;
-                enabled: root.enabled;
-                minimum: root.min;
-                maximum: root.max;
-                step: root.step;
-                value <=> root.pending;
-                accessible-label: root.label + " for selected keys";
-                accessible-value: root.fixed(self.value) + (root.unit == "" ? "" : " " + root.unit);
-                released(v) => {
-                    root.pending = root.snap(v);
+                min-height: value-slider.min-height;
+                preferred-height: value-slider.preferred-height;
+
+                value-slider := Slider {
+                    width: parent.width;
+                    height: parent.height;
+                    enabled: root.enabled;
+                    minimum: root.min;
+                    maximum: root.max;
+                    step: root.step;
+                    value <=> root.pending;
+                    accessible-label: root.label + " for selected keys";
+                    // a bare number: AT-SPI drops a non-numeric value, so the unit is described
+                    accessible-value: root.fixed(self.value);
+                    accessible-description: root.unit;
+                    released(v) => {
+                        root.pending = root.snap(v);
+                    }
+                }
+
+                if value-slider.has-focus: FocusRing {
+                    x: -2px;
+                    y: -2px;
+                    width: parent.width + 4px;
+                    height: parent.height + 4px;
+                    border-radius: 6px;
                 }
             }
 
@@ -262,7 +281,8 @@ export component KeyboardEditor inherits VerticalLayout {
 
                 Text {
                     text: k.label;
-                    font-size: 11px;
+                    font-size: 0.92rem;
+                    overflow: elide;
                     horizontal-alignment: center;
                     color: root.selecting ? (k.selected ? Palette.accent-foreground : Theme.text) : k.color == transparent ? Theme.text : Backend.ink(k.color);
                 }
@@ -270,7 +290,7 @@ export component KeyboardEditor inherits VerticalLayout {
                 if root.selecting: Text {
                     // a key map's action, marked while its write is still in the queue
                     text: root.action-mode ? (k.pending ? "… " : "") + k.text : root.show(k);
-                    font-size: 10px;
+                    font-size: 0.9rem;
                     overflow: elide;
                     horizontal-alignment: center;
                     color: k.selected ? Palette.accent-foreground : Theme.muted;

@@ -95,6 +95,12 @@ async fn scenario() {
 
     // Each change goes UI → worker → mock device and comes back as the device's new state.
     select(&ui, "mock:mouse").await;
+    // A readout is named by its label, not only by the value it shows.
+    let battery = element(&ui, "mock:mouse/battery");
+    assert_eq!(
+        battery.accessible_label().unwrap_or_default(),
+        "Battery: 85 %"
+    );
     set(&ui, "mock:mouse/dpi", "3200");
     until("dpi 3200", || {
         control(&ui, "mock:mouse", "dpi").value == 3200.0
@@ -299,7 +305,30 @@ async fn scenario() {
         "mock:motherboard/dled1/0",
     ];
     for id in unknown {
-        assert_eq!(value(&ui, id), "unknown", "{id} at start");
+        assert!(reads_unknown(&ui, id), "{id} at start");
+    }
+    // The element that takes focus carries the name: the ComboBox itself, and the unknown
+    // Switch as a button (a role-none wrapper would be announced as an unnamed object).
+    use i_slint_backend_testing::AccessibleRole;
+    for (id, widget, role, label) in [
+        (
+            "mock:motherboard/effect",
+            "ComboBox",
+            AccessibleRole::Combobox,
+            "Effect",
+        ),
+        (
+            "mock:motherboard/enabled",
+            "Switch",
+            AccessibleRole::Button,
+            "Lighting on",
+        ),
+    ] {
+        let e = element(&ui, id);
+        // the widget itself, not a wrapper around it, so it is what takes focus
+        assert_eq!(e.type_name().as_deref(), Some(widget), "{id}");
+        assert_eq!(e.accessible_role(), Some(role), "{id}");
+        assert_eq!(e.accessible_label().unwrap_or_default(), label, "{id}");
     }
     set(&ui, "mock:motherboard/chipset", "#123456");
     until("chipset known", || {
@@ -307,13 +336,20 @@ async fn scenario() {
     })
     .await;
     for id in &unknown[1..] {
-        assert_eq!(value(&ui, id), "unknown", "{id} after another write");
+        assert!(reads_unknown(&ui, id), "{id} after another write");
     }
     set(&ui, "mock:motherboard/effect", "Pulse");
     until("effect known", || {
         value(&ui, "mock:motherboard/effect") == "Pulse"
     })
     .await;
+    // AT-SPI drops string values, so a choice also says itself in the description.
+    assert_eq!(
+        element(&ui, "mock:motherboard/effect")
+            .accessible_description()
+            .unwrap_or_default(),
+        "Pulse"
+    );
     set(&ui, "mock:motherboard/speed", "5");
     // the device's reply, not the slider's own state: known and 5 in the model
     until("speed known", || {
@@ -521,6 +557,18 @@ fn list_item(ui: &AppWindow, label: &str) -> ElementHandle {
 
 fn set_by_label(ui: &AppWindow, label: &str, value: &str) {
     by_label(ui, label).set_accessible_value(value);
+}
+
+/// A choice can't put "unknown" in its value (std ComboBox ties it to the shown text), so it
+/// says so in the description; every other control says it in the value.
+fn reads_unknown(ui: &AppWindow, id: &str) -> bool {
+    let e = element(ui, id);
+    if e.type_name().as_deref() == Some("ComboBox") {
+        e.accessible_value().unwrap_or_default().is_empty()
+            && e.accessible_description().is_some_and(|d| d == "unknown")
+    } else {
+        e.accessible_value().is_some_and(|v| v == "unknown")
+    }
 }
 
 fn value(ui: &AppWindow, id: &str) -> String {

@@ -1,7 +1,8 @@
 import { Palette } from "std-widgets.slint";
 import { DeviceState } from "model.slint";
 
-// Follows the system light/dark scheme through the std-widgets Palette.
+// Follows the system light/dark scheme through the std-widgets Palette. Font sizes are in rem,
+// so text follows the desktop's font size (1rem is 12px when the desktop gives none).
 export global Theme {
     out property <length> pad: 16px;
     out property <length> gap: 10px;
@@ -11,8 +12,8 @@ export global Theme {
     out property <brush> sidebar: Palette.alternate-background;
     out property <brush> page: Palette.background;
     out property <brush> text: Palette.foreground;
-    out property <brush> muted: Palette.foreground.with-alpha(0.6);
-    out property <brush> border: Palette.border;
+    // At least 4.5:1 on the page, the sidebar and the selected device row in both schemes.
+    out property <brush> muted: Palette.foreground.with-alpha(0.7);
     out property <brush> selected: Palette.accent-background.with-alpha(0.25);
     out property <brush> focus: Palette.accent-background; // keyboard focus ring
     // State colours per scheme, at least 3:1 against the sidebar and the selected row
@@ -22,6 +23,9 @@ export global Theme {
     out property <color> danger: dark ? #ff8a80 : #b3261e;
     out property <color> warn: dark ? #f2c14e : #7d4e00;
     out property <color> idle: dark ? #c0c7cf : #4d5760;
+    // Edges of key caps, LEDs and swatches, at least 3:1 against the page and the sidebar:
+    // their fill can be any colour, black included, so the edge has to show the shape.
+    out property <color> border: dark ? #8c8c8c : #767676;
 
     public pure function state-text(s: DeviceState) -> string {
         s == DeviceState.ok ? "Ready" : s == DeviceState.error ? "Device error" : s == DeviceState.permission ? "No permission" : "Disconnected"
