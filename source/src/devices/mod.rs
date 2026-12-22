@@ -28,6 +28,10 @@ pub mod hyperx_dram;
 pub mod mock;
 pub mod steam_controller;
 
+// the live smoke test for the real hardware (#63); not a driver
+#[cfg(test)]
+mod smoke;
+
 type Probe = fn() -> io::Result<Vec<Box<dyn Device>>>;
 
 macro_rules! drivers {

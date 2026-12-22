@@ -1,0 +1,815 @@
+//! Live smoke test for the real hardware: the user confirms each step by eye (#63).
+//!
+//! Every device steps through solid red, green, blue, white, then off, one y/n question per
+//! step, and is restored at the end (also on Ctrl-C). Only solid colours and on/off, written
+//! through each driver's own `set()`. Nothing persistent: no G502 save, no keymap, macro or
+//! picture writes. It refuses to start while OpenRGB, Piper or ratbagd run.
+//!
+//! Dry run, which opens no device and prints every planned write and its frames:
+//! `cargo test devices::smoke::tests::smoke_dry_run -- --exact --ignored --nocapture`
+//!
+//! Live, run by the user (one test, stdin for the answers):
+//! `RGBGUI_LIVE_WRITE=devices::smoke::tests::smoke_live cargo test devices::smoke::tests::smoke_live -- --exact --ignored --nocapture`
+
+use crate::model::{Control, Device, Kind, Value};
+use std::io::{self, BufRead, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+type Rgb = [u8; 3];
+
+/// What one step shows.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Look {
+    Solid(&'static str, Rgb),
+    Off,
+}
+
+const LOOKS: [Look; 5] = [
+    Look::Solid("red", [255, 0, 0]),
+    Look::Solid("green", [0, 255, 0]),
+    Look::Solid("blue", [0, 0, 255]),
+    Look::Solid("white", [255, 255, 255]),
+    Look::Off,
+];
+
+/// How the smoke test drives one driver's devices.
+struct Plan {
+    /// Device id prefix, e.g. "g733:".
+    prefix: &'static str,
+    /// What the user should look at.
+    what: &'static str,
+    /// The control writes that show `look` (applied in order, with a refresh after each).
+    writes: fn(Look) -> Vec<(String, Value)>,
+    /// The frames those writes produce, from the driver's own encoders, for the dry run.
+    frames: fn(Look) -> Vec<String>,
+    /// Writes that put the device back after the test, from what `controls()` reported
+    /// before it. Empty when there is nothing safe to restore.
+    restore: fn(&[Control]) -> Vec<(String, Value)>,
+    /// Whether the device can show the test now (enabled, writable). Else it's skipped.
+    ready: fn(&[Control]) -> Result<(), String>,
+}
+
+fn hex(bytes: &[u8]) -> String {
+    let end = bytes
+        .iter()
+        .rposition(|b| *b != 0)
+        .map_or(1, |i| i + 1)
+        .min(bytes.len());
+    let shown: Vec<_> = bytes[..end].iter().map(|b| format!("{b:02x}")).collect();
+    let rest = if end < bytes.len() {
+        format!(" (+{} zero bytes)", bytes.len() - end)
+    } else {
+        String::new()
+    };
+    format!("{}{rest}", shown.join(" "))
+}
+
+fn find<'a>(controls: &'a [Control], id: &str) -> Option<&'a Control> {
+    controls.iter().find(|c| c.id == id)
+}
+
+fn writable(controls: &[Control], id: &str) -> Result<(), String> {
+    match find(controls, id) {
+        Some(c) if c.enabled => Ok(()),
+        Some(_) => Err(format!("{id} is disabled (read-only or blocked)")),
+        None => Err(format!("no {id} control")),
+    }
+}
+
+// --- G733 headset: two zones, RAM-only writes, colour can't be read back -------------------
+
+const G733_ZONES: [&str; 2] = ["logo", "primary"];
+
+fn g733_writes(look: Look) -> Vec<(String, Value)> {
+    let mut w = Vec::new();
+    for z in G733_ZONES {
+        match look {
+            Look::Solid(_, rgb) => {
+                w.push((format!("{z}.effect"), Value::Index(1))); // Static
+                w.push((format!("{z}.color"), Value::Color(rgb)));
+            }
+            Look::Off => w.push((format!("{z}.effect"), Value::Index(0))),
+        }
+    }
+    w
+}
+
+fn g733_frames(look: Look) -> Vec<String> {
+    use super::g733::{Effect, ZONE_LOGO, ZONE_PRIMARY, set_zone_effect};
+    let effect = match look {
+        Look::Solid(_, rgb) => Effect::Static { rgb },
+        Look::Off => Effect::Off,
+    };
+    [ZONE_LOGO, ZONE_PRIMARY]
+        .iter()
+        .map(|z| {
+            format!(
+                "zone {z}: HID++ setZoneEffect params {} (persist off; the core adds the header)",
+                hex(&set_zone_effect(*z, &effect, false))
+            )
+        })
+        .collect()
+}
+
+/// The driver's documented stand-in for the factory state: colour cycle, 5 s, 100 %.
+fn g733_restore(_: &[Control]) -> Vec<(String, Value)> {
+    let mut w = Vec::new();
+    for z in G733_ZONES {
+        w.push((format!("{z}.effect"), Value::Index(3)));
+        w.push((format!("{z}.period"), Value::Number(5.0)));
+        w.push((format!("{z}.intensity"), Value::Number(100.0)));
+    }
+    w
+}
+
+fn g733_ready(c: &[Control]) -> Result<(), String> {
+    writable(c, "logo.effect").map_err(|_| "headset is off or not answering".into())
+}
+
+// --- HyperX RAM: write-only; "Off" is wiki-only, so off is static black --------------------
+
+fn hyperx_writes(look: Look) -> Vec<(String, Value)> {
+    let rgb = match look {
+        Look::Solid(_, rgb) => rgb,
+        Look::Off => [0, 0, 0],
+    };
+    vec![
+        ("brightness".into(), Value::Number(100.0)),
+        ("color".into(), Value::Color(rgb)),
+        ("mode".into(), Value::Index(0)), // Static
+    ]
+}
+
+fn hyperx_frames(look: Look) -> Vec<String> {
+    use super::hyperx_dram::{Effect, encode};
+    let color = match look {
+        Look::Solid(_, rgb) => rgb,
+        Look::Off => [0, 0, 0],
+    };
+    let writes = encode(Effect::Static {
+        color,
+        brightness: 100,
+    });
+    let pairs: Vec<_> = writes
+        .iter()
+        .map(|(r, v)| format!("{r:02x}<-{v:02x}"))
+        .collect();
+    vec![format!("SMBus 0x27 byte writes: {}", pairs.join(" "))]
+}
+
+/// The driver's restore baseline: the factory rainbow.
+fn hyperx_restore(_: &[Control]) -> Vec<(String, Value)> {
+    vec![("reset".into(), Value::Trigger)]
+}
+
+fn hyperx_ready(c: &[Control]) -> Result<(), String> {
+    writable(c, "mode")
+}
+
+// --- Z790 RGB Fusion 2: five zones, effects can't be read back ------------------------------
+
+const FUSION2_ZONES: [&str; 5] = ["led_c1", "accent", "led_c2", "d_led1", "d_led2"];
+
+fn fusion2_writes(look: Look) -> Vec<(String, Value)> {
+    let mut w = Vec::new();
+    for z in FUSION2_ZONES {
+        match look {
+            Look::Solid(_, rgb) => {
+                w.push((format!("{z}.mode"), Value::Index(1))); // Static
+                w.push((format!("{z}.color"), Value::Color(rgb)));
+            }
+            Look::Off => w.push((format!("{z}.mode"), Value::Index(0))),
+        }
+    }
+    w
+}
+
+fn fusion2_frames(look: Look) -> Vec<String> {
+    use super::gigabyte_fusion2::{Effect, EffectKind, Zone, apply, encode_effect};
+    let effect = match look {
+        Look::Solid(_, color) => Effect {
+            kind: EffectKind::Static,
+            color,
+            ..Effect::default()
+        },
+        Look::Off => Effect {
+            kind: EffectKind::Off,
+            ..Effect::default()
+        },
+    };
+    Zone::ALL
+        .iter()
+        .flat_map(|z| {
+            [
+                format!("{z:?}: effect {}", hex(&encode_effect(*z, &effect))),
+                format!("{z:?}: apply  {}", hex(&apply(z.mask()))),
+            ]
+        })
+        .collect()
+}
+
+/// Nothing to restore: the board can't report what it showed before. It stays off.
+fn fusion2_restore(_: &[Control]) -> Vec<(String, Value)> {
+    Vec::new()
+}
+
+fn fusion2_ready(c: &[Control]) -> Result<(), String> {
+    writable(c, "accent.mode")
+}
+
+// --- Steam Controller: the Steam button LED's brightness only -------------------------------
+
+fn steam_level(look: Look) -> f32 {
+    match look {
+        Look::Solid(..) => 100.0,
+        Look::Off => 0.0,
+    }
+}
+
+fn steam_writes(look: Look) -> Vec<(String, Value)> {
+    // one bright step is enough; the colour steps would all look the same
+    match look {
+        Look::Solid("red", _) | Look::Off => {
+            vec![("led_brightness".into(), Value::Number(steam_level(look)))]
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn steam_frames(look: Look) -> Vec<String> {
+    steam_writes(look)
+        .iter()
+        .map(|_| {
+            let frame = super::steam_controller::encode_led_brightness(steam_level(look) as u16);
+            format!("feature report {}", hex(&frame))
+        })
+        .collect()
+}
+
+/// The brightness read before the test (only known while it can be written).
+fn steam_restore(c: &[Control]) -> Vec<(String, Value)> {
+    match find(c, "led_brightness").map(|c| &c.kind) {
+        Some(Kind::Slider { value, .. }) if value.is_finite() => {
+            vec![("led_brightness".into(), Value::Number(*value))]
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn steam_ready(c: &[Control]) -> Result<(), String> {
+    writable(c, "led_brightness")
+        .map_err(|e| format!("{e}: Steam running, controller off, or not held"))?;
+    match steam_restore(c).is_empty() {
+        true => Err("the LED level can't be read, so it couldn't be restored".into()),
+        false => Ok(()),
+    }
+}
+
+// --- G502: preview only (RAM), never saved; "discard" re-shows the stored profile -----------
+
+fn g502_writes(look: Look) -> Vec<(String, Value)> {
+    let mut w = Vec::new();
+    for z in 0..super::g502::ZONES {
+        match look {
+            Look::Solid(_, rgb) => {
+                w.push((format!("led{z}_effect"), Value::Index(1))); // Fixed colour
+                w.push((format!("led{z}_color"), Value::Color(rgb)));
+            }
+            Look::Off => w.push((format!("led{z}_effect"), Value::Index(0))),
+        }
+    }
+    w
+}
+
+fn g502_frames(look: Look) -> Vec<String> {
+    use super::g502::{Led, ZONES, zone_effect_params};
+    let led = match look {
+        Look::Solid(_, rgb) => Led::Fixed(rgb),
+        Look::Off => Led::Off,
+    };
+    // shortcut: the effect ids are read from the mouse at open; these are the live test's
+    (0..ZONES as u8)
+        .map(
+            |z| match zone_effect_params(&led.encode(), z, &[0, 1, 3, 0x0A]) {
+                Some(p) => format!(
+                    "zone {z}: 0x8070 fn 3 params {} (persistence 0 = RAM)",
+                    hex(&p)
+                ),
+                None => format!("zone {z}: no frame (effect not offered)"),
+            },
+        )
+        .collect()
+}
+
+/// Reload the stored profile from flash (reads only) and show it again.
+fn g502_restore(_: &[Control]) -> Vec<(String, Value)> {
+    vec![("discard".into(), Value::Trigger)]
+}
+
+fn g502_ready(c: &[Control]) -> Result<(), String> {
+    // in host mode or read-only, lighting sets return Ok but nothing lights up
+    writable(c, "led0_effect").map_err(|e| format!("{e}: host mode or read-only profile"))
+}
+
+// --- AJAZZ AK820 MAX: lighting reads back; each write takes ~2.5 s --------------------------
+
+fn ak820_writes(look: Look) -> Vec<(String, Value)> {
+    match look {
+        Look::Solid(_, rgb) => vec![
+            ("backlight".into(), Value::Bool(true)),
+            ("effect".into(), Value::Index(0)), // Static
+            ("colour".into(), Value::Color(rgb)),
+        ],
+        Look::Off => vec![("backlight".into(), Value::Bool(false))],
+    }
+}
+
+fn ak820_frames(look: Look) -> Vec<String> {
+    use super::ajazz_ak820_max::{LedParam, encode_ledparam};
+    match look {
+        Look::Solid(_, rgb) => {
+            let rgb = if rgb == [0xFF; 3] {
+                [0xFA, 0xFF, 0xFA]
+            } else {
+                rgb
+            };
+            let p = LedParam {
+                mode: 1,
+                speed: 2,
+                brightness: 4,
+                flags: 7,
+                rgb,
+            };
+            let frame = encode_ledparam(&p).map_or("refused".into(), |r| hex(&r));
+            vec![
+                "options 0x06: backlight bit cleared, if it was set (built from the live options byte)".into(),
+                format!("lighting 0x07 {frame} (speed and brightness as read at run time; baseline 2/4 shown)"),
+            ]
+        }
+        Look::Off => {
+            vec!["options 0x06: backlight-off bit set (built from the live options byte)".into()]
+        }
+    }
+}
+
+/// The lighting read before the test, written back.
+fn ak820_restore(c: &[Control]) -> Vec<(String, Value)> {
+    let mut w = Vec::new();
+    if let Some(Kind::Choice { index: Some(i), .. }) = find(c, "effect").map(|c| &c.kind) {
+        w.push(("effect".into(), Value::Index(*i)));
+    }
+    match find(c, "colour_mode").map(|c| &c.kind) {
+        Some(Kind::Choice {
+            options,
+            index: Some(i),
+        }) if options.get(*i).is_some_and(|o| o == "Custom") => {
+            if let Some(Kind::Color(Some(rgb))) = find(c, "colour").map(|c| &c.kind) {
+                w.push(("colour".into(), Value::Color(*rgb)));
+            }
+        }
+        Some(Kind::Choice { index: Some(i), .. }) => {
+            w.push(("colour_mode".into(), Value::Index(*i)))
+        }
+        _ => {}
+    }
+    if let Some(Kind::Slider { value, .. }) = find(c, "brightness").map(|c| &c.kind)
+        && value.is_finite()
+    {
+        w.push(("brightness".into(), Value::Number(*value)));
+    }
+    if let Some(Kind::Toggle(Some(on))) = find(c, "backlight").map(|c| &c.kind) {
+        w.push(("backlight".into(), Value::Bool(*on)));
+    }
+    w
+}
+
+fn ak820_ready(c: &[Control]) -> Result<(), String> {
+    writable(c, "effect")?;
+    writable(c, "backlight")
+}
+
+const PLANS: [Plan; 6] = [
+    Plan {
+        prefix: "g733:",
+        what: "the headset's lights (top and bottom)",
+        writes: g733_writes,
+        frames: g733_frames,
+        restore: g733_restore,
+        ready: g733_ready,
+    },
+    Plan {
+        prefix: "hyperx_dram:",
+        what: "the RAM sticks",
+        writes: hyperx_writes,
+        frames: hyperx_frames,
+        restore: hyperx_restore,
+        ready: hyperx_ready,
+    },
+    Plan {
+        prefix: "gigabyte_fusion2:",
+        what: "the motherboard lights (chipset and every header)",
+        writes: fusion2_writes,
+        frames: fusion2_frames,
+        restore: fusion2_restore,
+        ready: fusion2_ready,
+    },
+    Plan {
+        prefix: "steam_controller:",
+        what: "the Steam button on the controller",
+        writes: steam_writes,
+        frames: steam_frames,
+        restore: steam_restore,
+        ready: steam_ready,
+    },
+    Plan {
+        prefix: "g502:",
+        what: "the mouse's DPI lights and logo",
+        writes: g502_writes,
+        frames: g502_frames,
+        restore: g502_restore,
+        ready: g502_ready,
+    },
+    Plan {
+        prefix: "ajazz_ak820_max:",
+        what: "the keyboard keys",
+        writes: ak820_writes,
+        frames: ak820_frames,
+        restore: ak820_restore,
+        ready: ak820_ready,
+    },
+];
+
+fn question(plan: &Plan, look: Look) -> String {
+    match (plan.prefix, look) {
+        ("steam_controller:", Look::Solid(..)) => format!("Is {} lit brightly?", plan.what),
+        ("steam_controller:", Look::Off) => format!("Is {} dark or at its dimmest?", plan.what),
+        (_, Look::Solid(name, _)) => format!("Are {} all solid {name}?", plan.what),
+        (_, Look::Off) => format!("Are {} all dark?", plan.what),
+    }
+}
+
+fn restore_note(prefix: &str) -> &'static str {
+    match prefix {
+        "steam_controller:" => "set led_brightness back to the level read before step 1",
+        "ajazz_ak820_max:" => {
+            "set effect, colour_mode or colour, brightness and backlight back to what was read before step 1"
+        }
+        _ => "none, left off: its earlier lighting can't be read back",
+    }
+}
+
+/// The dry run's output: every planned write and its frames. Frames are the final ones each
+/// zone gets; a step's earlier writes (the mode before the colour) send their own frames too.
+fn dry_run_text() -> String {
+    let mut out = String::new();
+    for plan in &PLANS {
+        out += &format!("== {} ({})\n", plan.prefix, plan.what);
+        for look in LOOKS {
+            let writes = (plan.writes)(look);
+            if writes.is_empty() {
+                continue;
+            }
+            out += &format!("  step {look:?}: ask \"{}\"\n", question(plan, look));
+            for (id, value) in writes {
+                out += &format!("    set {id} = {value:?}\n");
+            }
+            for frame in (plan.frames)(look) {
+                out += &format!("      frame: {frame}\n");
+            }
+        }
+        let fixed = (plan.restore)(&[]);
+        if fixed.is_empty() {
+            out += &format!("  restore: {}\n", restore_note(plan.prefix));
+        } else {
+            for (id, value) in fixed {
+                out += &format!("  restore: set {id} = {value:?}\n");
+            }
+        }
+    }
+    out
+}
+
+/// Processes that talk to these devices themselves.
+const OTHER_TOOLS: [&str; 3] = ["openrgb", "piper", "ratbagd"];
+
+fn running_tools() -> Vec<String> {
+    let Ok(dir) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    let mut found: Vec<String> = dir
+        .flatten()
+        .filter_map(|e| std::fs::read_to_string(e.path().join("comm")).ok())
+        .map(|c| c.trim().to_lowercase())
+        .filter(|c| OTHER_TOOLS.iter().any(|t| c.starts_with(t)))
+        .collect();
+    found.sort();
+    found.dedup();
+    found
+}
+
+static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn on_sigint(_: libc::c_int) {
+    INTERRUPTED.store(true, Ordering::SeqCst);
+}
+
+/// Ctrl-C sets a flag instead of killing the test, and interrupts the y/n read (no
+/// SA_RESTART), so the devices are restored first.
+fn catch_ctrl_c() {
+    // SAFETY: a valid handler that only stores to an atomic; sigaction is zero-initialised.
+    unsafe {
+        let mut action: libc::sigaction = std::mem::zeroed();
+        action.sa_sigaction = on_sigint as *const () as usize;
+        libc::sigemptyset(&mut action.sa_mask);
+        libc::sigaction(libc::SIGINT, &action, std::ptr::null_mut());
+    }
+}
+
+enum Answer {
+    Yes,
+    No,
+    Stop,
+}
+
+fn ask(text: &str) -> Answer {
+    loop {
+        if INTERRUPTED.load(Ordering::SeqCst) {
+            return Answer::Stop;
+        }
+        print!("{text} [y/n, q to stop] ");
+        let _ = io::stdout().flush();
+        let mut line = String::new();
+        match io::stdin().lock().read_line(&mut line) {
+            Ok(0) => return Answer::Stop,
+            Ok(_) => match line.trim().to_lowercase().as_str() {
+                "y" | "yes" => return Answer::Yes,
+                "n" | "no" => return Answer::No,
+                "q" | "quit" => return Answer::Stop,
+                _ => continue,
+            },
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => return Answer::Stop,
+            Err(_) => return Answer::Stop,
+        }
+    }
+}
+
+/// Applies writes in order, re-reading after each (some drivers act on the state they last
+/// read, and some controls only exist after the one before).
+fn apply(device: &mut dyn Device, writes: &[(String, Value)]) -> io::Result<()> {
+    for (id, value) in writes {
+        device
+            .set(id, value)
+            .map_err(|e| io::Error::new(e.kind(), format!("{id}: {e}")))?;
+        device.controls()?;
+    }
+    Ok(())
+}
+
+struct Touched {
+    device: Box<dyn Device>,
+    restore: Vec<(String, Value)>,
+}
+
+fn run_live() -> Vec<String> {
+    let tools = running_tools();
+    if !tools.is_empty() {
+        return vec![format!("refused: stop {} first", tools.join(", "))];
+    }
+    catch_ctrl_c();
+    run_with(super::detect(), ask)
+}
+
+/// The test proper, with the devices and the question passed in so it can run on fakes.
+fn run_with(devices: Vec<Box<dyn Device>>, mut ask: impl FnMut(&str) -> Answer) -> Vec<String> {
+    let mut report = Vec::new();
+    let mut touched: Vec<Touched> = Vec::new();
+    let mut stopped = false;
+    'devices: for mut device in devices {
+        let id = device.id();
+        let Some(plan) = PLANS.iter().find(|p| id.starts_with(p.prefix)) else {
+            continue;
+        };
+        let before = match device.controls() {
+            Ok(c) => c,
+            Err(e) => {
+                report.push(format!("{id}: skipped, can't read it: {e}"));
+                continue;
+            }
+        };
+        if let Err(why) = (plan.ready)(&before) {
+            report.push(format!("{id}: skipped, {why}"));
+            continue;
+        }
+        println!("\n== {} — look at {}", device.name(), plan.what);
+        let restore = (plan.restore)(&before);
+        for look in LOOKS {
+            let writes = (plan.writes)(look);
+            if writes.is_empty() {
+                continue;
+            }
+            if let Err(e) = apply(device.as_mut(), &writes) {
+                report.push(format!("{id}: {look:?} failed: {e}"));
+                break;
+            }
+            match ask(&question(plan, look)) {
+                Answer::Yes => report.push(format!("{id}: {look:?} confirmed")),
+                Answer::No => report.push(format!("{id}: {look:?} NOT as expected")),
+                Answer::Stop => {
+                    stopped = true;
+                    touched.push(Touched { device, restore });
+                    break 'devices;
+                }
+            }
+        }
+        touched.push(Touched { device, restore });
+    }
+    for t in &mut touched {
+        let id = t.device.id();
+        if t.restore.is_empty() {
+            report.push(format!(
+                "{id}: left off (its earlier lighting can't be read back)"
+            ));
+            continue;
+        }
+        match apply(t.device.as_mut(), &t.restore) {
+            Ok(()) => report.push(format!("{id}: restored")),
+            Err(e) => report.push(format!("{id}: restore failed: {e}")),
+        }
+    }
+    if stopped {
+        report.push("stopped early; touched devices were restored".into());
+    }
+    report
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What the plans may ever write. Anything persistent (save, keymaps, macros, pictures,
+    /// calibration, profile switches, holding the Steam controller) is missing on purpose.
+    fn allowed(prefix: &str, id: &str) -> bool {
+        let tail = id.rsplit(['.', '_']).next().unwrap_or(id);
+        match prefix {
+            "g733:" => matches!(tail, "effect" | "color" | "period" | "intensity"),
+            "hyperx_dram:" => matches!(id, "brightness" | "color" | "mode" | "reset"),
+            "gigabyte_fusion2:" => matches!(tail, "mode" | "color"),
+            "steam_controller:" => id == "led_brightness",
+            "g502:" => matches!(tail, "effect" | "color") || id == "discard",
+            "ajazz_ak820_max:" => matches!(
+                id,
+                "backlight" | "effect" | "colour" | "colour_mode" | "brightness"
+            ),
+            _ => false,
+        }
+    }
+
+    #[test]
+    fn plans_write_only_solid_colours_and_off_through_allowed_controls() {
+        let snapshot = Vec::new();
+        for plan in &PLANS {
+            let mut writes: Vec<_> = LOOKS.iter().flat_map(|l| (plan.writes)(*l)).collect();
+            writes.extend((plan.restore)(&snapshot));
+            for (id, value) in writes {
+                assert!(
+                    allowed(plan.prefix, &id),
+                    "{}: {id} is not allowed",
+                    plan.prefix
+                );
+                if let Value::Color(rgb) = value {
+                    let solid = LOOKS
+                        .iter()
+                        .any(|l| matches!(l, Look::Solid(_, c) if *c == rgb))
+                        || rgb == [0, 0, 0];
+                    assert!(
+                        solid,
+                        "{}: {id} = {rgb:?} is not a test colour",
+                        plan.prefix
+                    );
+                }
+            }
+            assert!(!(plan.frames)(Look::Off).is_empty() || (plan.writes)(Look::Off).is_empty());
+        }
+    }
+
+    #[test]
+    fn dry_run_covers_every_driver_and_never_names_persistent_controls() {
+        let text = dry_run_text();
+        for plan in &PLANS {
+            assert!(text.contains(plan.prefix));
+        }
+        for banned in [
+            "save",
+            "keys_apply",
+            "macros",
+            "order_write",
+            "profile",
+            "hold",
+        ] {
+            assert!(!text.contains(&format!("set {banned} ")), "{banned}");
+        }
+    }
+
+    /// Prints every planned write and its frames. Opens no device.
+    #[test]
+    #[ignore]
+    fn smoke_dry_run() {
+        print!("{}", dry_run_text());
+    }
+
+    /// The user's visual check on the real hardware.
+    #[test]
+    #[ignore]
+    fn smoke_live() {
+        if !crate::devices::live_write_opt_in("devices::smoke::tests::smoke_live") {
+            return;
+        }
+        let report = run_live();
+        println!("\n== Report");
+        for line in &report {
+            println!("{line}");
+        }
+    }
+
+    /// A fake G502: records every write, reports writable lighting.
+    struct Fake {
+        writes: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        enabled: bool,
+    }
+
+    impl Device for Fake {
+        fn id(&self) -> String {
+            "g502:046d:c08d".into()
+        }
+        fn name(&self) -> String {
+            "Fake G502".into()
+        }
+        fn kind(&self) -> crate::model::DeviceKind {
+            crate::model::DeviceKind::Mouse
+        }
+        fn controls(&mut self) -> io::Result<Vec<Control>> {
+            let effect = Kind::Choice {
+                options: vec!["Off".into(), "Fixed colour".into()],
+                index: Some(0),
+            };
+            Ok(vec![Control {
+                enabled: self.enabled,
+                ..Control::new("led0_effect", "Effect", effect)
+            }])
+        }
+        fn set(&mut self, control: &str, value: &Value) -> io::Result<()> {
+            self.writes
+                .lock()
+                .unwrap()
+                .push(format!("{control}={value:?}"));
+            Ok(())
+        }
+    }
+
+    fn fake(
+        enabled: bool,
+    ) -> (
+        Box<dyn Device>,
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    ) {
+        let writes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        (
+            Box::new(Fake {
+                writes: writes.clone(),
+                enabled,
+            }),
+            writes,
+        )
+    }
+
+    #[test]
+    fn a_stop_restores_what_was_touched() {
+        let (device, writes) = fake(true);
+        let mut answers = [Answer::Yes, Answer::No, Answer::Stop].into_iter();
+        let report = run_with(vec![device], |_| answers.next().unwrap_or(Answer::Stop));
+        let writes = writes.lock().unwrap();
+        // red, green, blue: two writes per zone each, then the restore
+        assert_eq!(writes.len(), 3 * 4 + 1, "{writes:?}");
+        assert_eq!(writes.last().unwrap(), "discard=Trigger");
+        assert!(writes.iter().all(|w| !w.starts_with("save")));
+        assert!(
+            report
+                .iter()
+                .any(|l| l.contains("Solid(\"green\"") && l.contains("NOT")),
+            "{report:?}"
+        );
+        assert!(report.iter().any(|l| l.contains("restored")), "{report:?}");
+        assert!(
+            report.iter().any(|l| l.contains("stopped early")),
+            "{report:?}"
+        );
+    }
+
+    #[test]
+    fn a_device_that_isnt_ready_is_never_written() {
+        let (device, writes) = fake(false);
+        let report = run_with(vec![device], |_| Answer::Yes);
+        assert!(writes.lock().unwrap().is_empty());
+        assert!(report.iter().any(|l| l.contains("skipped")), "{report:?}");
+    }
+}
