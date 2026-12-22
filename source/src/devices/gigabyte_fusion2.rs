@@ -1601,10 +1601,13 @@ fn scene_plan(scene: &Scene, headers: &[HeaderState; 2]) -> ScenePlan {
                 set("fade", Value::Bool(true));
             }
             // Pulse's palette is the board's own, so each zone pulses in one of the two colours.
+            // The accent (the board's own LEDs, weak in blue) gets the first colour and the
+            // D_LED2 cooler the second, so both lit zones on this PC differ and a blue second
+            // colour lands where it shows (#200: red/blue left the accent "dark").
             Scene::TwoColour(a, b) => {
                 set("mode", mode(Pulse));
                 set("brightness", full(Pulse));
-                set("color", Value::Color(if zi % 2 == 0 { a } else { b }));
+                set("color", Value::Color(if zi % 2 == 1 { a } else { b }));
             }
         }
     }
@@ -1616,7 +1619,7 @@ fn scene_plan(scene: &Scene, headers: &[HeaderState; 2]) -> ScenePlan {
         ),
         Scene::TwoColour(..) => ScenePlan::close(
             changes,
-            "zones alternate between the two colours, each pulsing",
+            "zones alternate between the two colours, each pulsing; the board's own LEDs show blue only faintly",
         ),
     };
     // apply_scene writes each zone's effect once.
@@ -2206,8 +2209,24 @@ mod tests {
             ("led_c1.brightness".into(), Value::Number(100.0)),
             "pulse's cap"
         );
-        assert_eq!(two[2], ("led_c1.color".into(), Value::Color([1, 1, 1])));
-        assert_eq!(two[5], ("accent.color".into(), Value::Color([2, 2, 2])));
+        assert_eq!(two[2], ("led_c1.color".into(), Value::Color([2, 2, 2])));
+        assert_eq!(
+            two[5],
+            ("accent.color".into(), Value::Color([1, 1, 1])),
+            "the first colour"
+        );
+        let colour = |key: &str| {
+            two.iter()
+                .find(|(id, _)| *id == format!("{key}.color"))
+                .unwrap()
+                .1
+                .clone()
+        };
+        assert_ne!(
+            colour("accent"),
+            colour("d_led2"),
+            "the two lit zones here differ"
+        );
     }
 
     #[test]
