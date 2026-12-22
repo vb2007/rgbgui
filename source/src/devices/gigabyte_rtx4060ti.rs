@@ -389,7 +389,8 @@ impl Device for Gpu {
         let shown = |c: &&Control| match (&*c.id, mode) {
             (_, Some(OFF)) => matches!(&*c.id, "mode" | "save"),
             ("color" | "raw_color", Some(m)) => MODE_VALUES[m].uses_color(),
-            ("speed", Some(0)) | ("brightness", Some(1)) => false,
+            // Cycle ignores speed on this card: 0 and 9 looked the same in the #26 sitting.
+            ("speed", Some(0 | 4)) | ("brightness", Some(1)) => false,
             _ => true,
         };
         let fw = self
@@ -712,10 +713,7 @@ mod tests {
             ["mode", "color", "speed", "raw_color", "save", "firmware"]
         );
         set(&mut g.state, "mode", &Value::Index(4)).unwrap();
-        assert_eq!(
-            ids(&mut g),
-            ["mode", "speed", "brightness", "save", "firmware"]
-        );
+        assert_eq!(ids(&mut g), ["mode", "brightness", "save", "firmware"]);
         assert_eq!(MODE_VALUES[4], Mode::ColorCycle);
         let fw = g.controls().unwrap().pop().unwrap().kind;
         assert_eq!(fw, Kind::Readout("unknown until first change".into()));
