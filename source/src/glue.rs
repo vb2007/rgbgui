@@ -206,6 +206,11 @@ pub fn on_close(
     let (weak, l, q) = (ui.as_weak(), connection.link.clone(), quit.clone());
     ui.window().on_close_requested(move || {
         if close_to_tray() {
+            // hidden to the tray: a close waiting on writes is off, or a later reply would
+            // quit the app once keep-running is switched off again
+            if let Some(ui) = weak.upgrade() {
+                ui.global::<Backend>().set_finishing(false);
+            }
             return slint::CloseRequestResponse::HideWindow;
         }
         let mut link = l.lock().unwrap();
@@ -813,6 +818,13 @@ impl Link {
     }
 }
 
+/// `load`'s result, or an error if it panicked: the picker waits for a result, and without
+/// one it would stay on "Loading…" and refuse every later load.
+fn reported<T>(path: &str, load: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(load))
+        .unwrap_or_else(|_| Err(format!("Couldn't read {path}: the decoder failed.")))
+}
+
 /// Shows the staged picture and asks the UI to fetch sent previews again.
 fn publish_picture(ui: &AppWindow, state: &PictureState) {
     let backend = ui.global::<Backend>();
@@ -845,7 +857,7 @@ fn picture_callbacks(
         let (w, h) = (control.cols as usize, control.rows as usize);
         let (weak, s) = (weak.clone(), s.clone());
         thread::spawn(move || {
-            let result = picture::load(&path, w, h);
+            let result = reported(&path, || picture::load(&path, w, h));
             let _ = weak.upgrade_in_event_loop(move |ui| {
                 let mut s = s.lock().unwrap();
                 s.loaded(load, result, w, h);
@@ -2373,5 +2385,12 @@ mod tests {
         h.reply();
         h.link.tx = None;
         h.worker.join().unwrap();
+    }
+
+    #[test]
+    fn a_decoder_panic_still_reports_back() {
+        let r: Result<(), String> = reported("x.png", || panic!("decoder bug"));
+        assert_eq!(r.unwrap_err(), "Couldn't read x.png: the decoder failed.");
+        assert_eq!(reported("x.png", || Ok::<_, String>(1)), Ok(1));
     }
 }
