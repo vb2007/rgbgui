@@ -1823,8 +1823,8 @@ const HALL_MODES: [&str; 6] = [
 const MODE_BYTES: [u8; 6] = [0x00, 0x80, 0x04, 0x05, MOD_TAP, DKS];
 const MOD_TAP: u8 = 0x03;
 /// shortcut: DKS stays out of the Key mode choice, its controls and its action rows until the
-/// grid editor lands (#162): a key in DKS with an empty grid stops typing. The driver side is
-/// complete and tested; set this to offer it.
+/// grid editor (#162) is on main and the live DKS test has passed (#163): a key in DKS with an
+/// empty grid stops typing. The driver side is complete and tested; set this to offer it.
 const DKS_OFFERED: bool = false;
 /// The keymap layers shown: all, or all but the DKS action rows (layers 2 and 3).
 fn shown_layers() -> &'static [Layer] {
