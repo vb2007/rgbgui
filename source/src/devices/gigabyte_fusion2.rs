@@ -994,7 +994,8 @@ impl Fusion2 {
         }
     }
 
-    /// LED count and colour order per header: the calibration this controller can't keep.
+    /// LED count and colour order per header, and white balance per zone: the calibration this
+    /// controller can't keep.
     fn settings(&self) -> Settings {
         let mut s = Settings::new();
         for (key, z) in ZONE_KEYS.iter().zip(&self.zones) {
@@ -2050,6 +2051,9 @@ mod tests {
             .unwrap();
         let order = d.headers[1].order.unwrap_or(ColorOrder::Grb);
         assert_eq!(p, encode_frame(Header::DLed2, &[[110, 150, 255]], order));
+        // A preset change on a lit strip re-sends the frame, scaled the new way.
+        let p = d.plan("d_led2.white_balance", &Value::Index(1)).unwrap();
+        assert_eq!(p, encode_frame(Header::DLed2, &[[210, 225, 255]], order));
         let p = d.plan("d_led2.ruler", &Value::Bool(true)).unwrap();
         assert!(
             p.ends_with(&encode_frame(Header::DLed2, &ruler_frame(1, 0), order)),
@@ -2859,7 +2863,10 @@ mod tests {
                     (vec![[255, 0, 0], [0, 255, 0]], ColorOrder::Rgb)
                 } else {
                     (
-                        hs.leds.iter().map(|c| c.unwrap_or_default()).collect(),
+                        hs.leds
+                            .iter()
+                            .map(|c| z.wb.scale(c.unwrap_or_default()))
+                            .collect(),
                         hs.order.unwrap_or(ColorOrder::Grb),
                     )
                 };
@@ -2883,7 +2890,8 @@ mod tests {
             }
         }
         if let Mode::Effect(kind) = z.mode {
-            let want = encode_effect(zone, &Effect { kind, ..z.e });
+            let color = z.wb.scale(z.e.color);
+            let want = encode_effect(zone, &Effect { kind, color, ..z.e });
             if s.applied[zone.slot() as usize] != Some(want) {
                 return Err(format!("{zone:?}: effect not applied"));
             }
@@ -2964,6 +2972,7 @@ mod tests {
                     Value::Color([rand(256) as u8, 1, 2]),
                 ),
                 (_, 7) => (format!("{key}.brightness"), Value::Number(rand(256) as f32)),
+                (_, 8) => (format!("{key}.white_balance"), Value::Index(rand(4))),
                 _ => (format!("{key}.mode"), Value::Index(rand(modes(zone).len()))),
             };
             {
