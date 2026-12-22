@@ -1238,7 +1238,8 @@ fn dks_controls(host: &Host) -> Vec<Control> {
                 rows: (1..=4).map(|n| format!("Action {n}")).collect(),
                 cols: DKS_STAGES.iter().map(|c| c.to_string()).collect(),
                 options: DKS_EVENTS.iter().map(|c| c.to_string()).collect(),
-                allowed: vec![],
+                // the last stage takes None or Tap only: a hold starting there never ends
+                allowed: vec![vec![], vec![], vec![], vec![0, 1]],
                 values: KEYS
                     .iter()
                     .map(|k| {
@@ -5241,6 +5242,14 @@ mod tests {
             panic!()
         };
         assert_eq!((rows.len(), cols.len(), options.len()), (4, 4, 4));
+        let Kind::KeyGrid { allowed, .. } = &dks[1].kind else {
+            panic!()
+        };
+        assert_eq!(
+            allowed,
+            &vec![vec![], vec![], vec![], vec![0, 1]],
+            "as dks_maps refuses"
+        );
         assert_eq!(values[i].as_deref(), Some(&cells[..]));
         assert!(
             values
