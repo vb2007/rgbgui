@@ -243,6 +243,13 @@ export component MacroEditor inherits VerticalLayout {
         }
     }
 
+    // promised to rgbgui-92: a device that disables macros still shows them, read-only
+    if !root.enabled: Text {
+        text: "Read-only: the device doesn't take macro changes right now.";
+        color: Theme.muted;
+        wrap: word-wrap;
+    }
+
     if !editing: Text {
         text: "Pick a slot to see or edit its steps.";
         color: Theme.muted;
