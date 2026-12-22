@@ -85,8 +85,6 @@ pub fn from_ui(s: &MacroStep) -> Step {
     }
 }
 
-/// A new step of `kind`: a key press of the first usage the kind takes, the left button,
-/// 50 ms, or no movement.
 /// A step kind's name, by its index in KINDS.
 pub fn kind_name(kind: i32) -> &'static str {
     [
@@ -117,6 +115,8 @@ pub fn move_limit(size: &MacroSize) -> i32 {
     }
 }
 
+/// A new step of `kind`: a key press of the first usage the kind takes, the left button,
+/// 50 ms, or no movement.
 pub fn new_step(kind: StepKind) -> Step {
     let first = |page: u32| {
         model::USAGES

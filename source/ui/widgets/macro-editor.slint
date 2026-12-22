@@ -14,6 +14,7 @@ component StepRow inherits HorizontalLayout {
     in property <int> move-limit: 32767; // the largest move a step holds, each way
     in property <bool> enabled;
     in property <string> label; // e.g. "Macro 1", for accessible names
+    in property <string> aid; // accessible-id prefix: <device>/<control>/step/<index>
     private property <string> name: "step " + (index + 1);
     spacing: 6px;
 
@@ -34,6 +35,7 @@ component StepRow inherits HorizontalLayout {
         enabled: root.enabled;
         // AT-SPI drops a ComboBox's value on Linux (Slint 1.19), so the choice goes in the description
         accessible-label: root.label + " " + root.name + " kind";
+        accessible-id: root.aid + "/kind";
         accessible-description: self.current-value;
         // only the kinds the device stores
         model: Backend.kind-names(root.kinds);
@@ -58,6 +60,7 @@ component StepRow inherits HorizontalLayout {
             enabled: root.enabled;
             text: (at >= 0 ? names[at] : "Pick a key") + "  ▾";
             accessible-label: root.label + " " + root.name + " key";
+            accessible-id: root.aid + "/key";
             clicked => {
                 keys.show();
             }
@@ -112,6 +115,7 @@ component StepRow inherits HorizontalLayout {
         width: 90px;
         enabled: root.enabled;
         accessible-label: root.label + " " + root.name + " button (1 is left)";
+        accessible-id: root.aid + "/button";
         minimum: 1;
         maximum: max(1, root.buttons);
         property <int> current: root.step.button;
@@ -127,6 +131,7 @@ component StepRow inherits HorizontalLayout {
         width: 95px;
         enabled: root.enabled;
         accessible-label: root.label + " " + root.name + " press or release";
+        accessible-id: root.aid + "/press";
         accessible-description: self.current-value;
         model: ["Press", "Release"];
         current-index: root.step.down ? 0 : 1;
@@ -146,6 +151,7 @@ component StepRow inherits HorizontalLayout {
             width: 100px;
             enabled: root.enabled;
             accessible-label: root.label + " " + root.name + " delay in milliseconds";
+            accessible-id: root.aid + "/delay";
             minimum: 0;
             maximum: 60000;
             step-size: 10;
@@ -181,6 +187,7 @@ component StepRow inherits HorizontalLayout {
             width: 80px;
             enabled: root.enabled;
             accessible-label: root.label + " " + root.name + (root.step.kind == 4 ? " move right" : " scroll right");
+            accessible-id: root.aid + "/dx";
             minimum: -parent.limit - 1;
             maximum: parent.limit;
             property <int> current: root.step.dx;
@@ -203,6 +210,7 @@ component StepRow inherits HorizontalLayout {
             width: 80px;
             enabled: root.enabled;
             accessible-label: root.label + " " + root.name + (root.step.kind == 4 ? " move down" : " scroll up");
+            accessible-id: root.aid + "/dy";
             minimum: -parent.limit - 1;
             maximum: parent.limit;
             property <int> current: root.step.dy;
@@ -220,6 +228,7 @@ component StepRow inherits HorizontalLayout {
     Button {
         text: "↑";
         accessible-label: "Move " + root.label + " " + root.name + " up";
+        accessible-id: root.aid + "/up";
         enabled: root.enabled && root.index > 0;
         clicked => {
             Backend.macro-move(root.index, -1);
@@ -229,6 +238,7 @@ component StepRow inherits HorizontalLayout {
     Button {
         text: "↓";
         accessible-label: "Move " + root.label + " " + root.name + " down";
+        accessible-id: root.aid + "/down";
         enabled: root.enabled && root.index + 1 < root.count;
         clicked => {
             Backend.macro-move(root.index, 1);
@@ -238,6 +248,7 @@ component StepRow inherits HorizontalLayout {
     Button {
         text: "✕";
         accessible-label: "Delete " + root.label + " " + root.name;
+        accessible-id: root.aid + "/delete";
         enabled: root.enabled;
         clicked => {
             Backend.macro-remove(root.index);
@@ -335,6 +346,7 @@ export component MacroEditor inherits VerticalLayout {
         for st[i] in Backend.macro-edit.steps: StepRow {
             step: st;
             index: i;
+            aid: root.aid + "/step/" + i;
             count: Backend.macro-edit.steps.length;
             kinds: root.kinds;
             buttons: root.buttons;
@@ -351,6 +363,7 @@ export component MacroEditor inherits VerticalLayout {
                 width: 150px;
                 enabled: root.can-edit;
                 accessible-label: "Kind of step to add to " + Backend.macro-edit.name;
+                accessible-id: root.aid + "/add-kind";
                 accessible-description: self.current-value;
                 model: Backend.kind-names(root.kinds);
                 current-index: 0;
@@ -359,6 +372,7 @@ export component MacroEditor inherits VerticalLayout {
             Button {
                 text: "Add step";
                 accessible-label: "Add a step to " + Backend.macro-edit.name;
+                accessible-id: root.aid + "/add";
                 enabled: root.can-edit;
                 clicked => {
                     Backend.macro-insert(Backend.macro-edit.steps.length, root.kinds[add.current-index]);
@@ -378,6 +392,7 @@ export component MacroEditor inherits VerticalLayout {
                     width: 90px;
                     enabled: root.can-edit;
                     accessible-label: Backend.macro-edit.name + " repeat count";
+                    accessible-id: root.aid + "/repeat";
                     minimum: 1;
                     maximum: 65535;
                     property <int> current: Backend.macro-edit.repeat;
@@ -411,6 +426,7 @@ export component MacroEditor inherits VerticalLayout {
             Button {
                 text: Backend.macro-edit.saving ? "Saving…" : "Save macro";
                 accessible-label: "Save " + Backend.macro-edit.name + " to the device";
+                accessible-id: root.aid + "/save";
                 enabled: root.can-edit && Backend.macro-edit.dirty && Backend.macro-edit.problem == "";
                 clicked => {
                     if Backend.macro-edit.bound && Backend.macro-edit.steps.length == 0 {
@@ -424,6 +440,7 @@ export component MacroEditor inherits VerticalLayout {
             Button {
                 text: "Discard changes";
                 accessible-label: "Discard the changes to " + Backend.macro-edit.name;
+                accessible-id: root.aid + "/discard";
                 enabled: root.can-edit && Backend.macro-edit.dirty;
                 clicked => {
                     Backend.macro-discard();

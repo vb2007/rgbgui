@@ -190,7 +190,7 @@ export global Backend {
     callback macro-repeat(int);
         callback macro-save();
         callback macro-discard();
-    // a key step picks from `usages` above
+    // a key step picks from keyboard-names (Key) or consumer-names (Consumer) below
         // A macro key step lists only its own page: keyboard keys (Key) or media keys (Consumer).
     in property <[string]> keyboard-names;
         in property <[int]> keyboard-codes;
