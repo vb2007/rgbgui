@@ -4950,4 +4950,90 @@ mod tests {
             stored.layers[layer.index()].unwrap()[60]
         );
     }
+
+    /// Live settings writes, one step per run, named by `RGBGUI_AK820_STEP`: `debounce` (1 → 2),
+    /// `debounce_restore` (→ 1), `sleep` (Bluetooth light sleep 2 → 3 min), `sleep_restore`
+    /// (→ 2 min), `layer2` (key layer 1 → 2), `layer1` (→ 1). Forward steps need the starting
+    /// value; restores run from any other value. Each is read back. Runs only when
+    /// `RGBGUI_LIVE_WRITE` names this test.
+    #[test]
+    #[ignore = "writes to the keyboard"]
+    fn ak820_live_settings_step() {
+        if !crate::devices::live_write_opt_in(
+            "devices::ajazz_ak820_max::tests::ak820_live_settings_step",
+        ) {
+            return;
+        }
+        let step = std::env::var("RGBGUI_AK820_STEP").expect("set RGBGUI_AK820_STEP");
+        type Start = Option<fn(&State) -> bool>;
+        let (control, value, from): (&str, Value, Start) = match step.as_str() {
+            "debounce" => ("debounce", Value::Number(2.0), Some(|s| s.debounce == 1)),
+            "debounce_restore" => ("debounce", Value::Number(1.0), None),
+            "sleep" => ("sleep_bt", Value::Number(3.0), Some(|s| s.sleep[0] == 120)),
+            "sleep_restore" => ("sleep_bt", Value::Number(2.0), None),
+            "layer2" => ("layer", Value::Index(1), Some(|s| s.profile == 0)),
+            "layer1" => ("layer", Value::Index(0), None),
+            other => panic!("unknown step {other}"), // before opening anything
+        };
+        let mut link = live_link();
+        let state = read_state(&mut link).unwrap();
+        eprintln!(
+            "before: debounce {} sleep {:?} layer {}",
+            state.debounce, state.sleep, state.profile
+        );
+        if let Some(from) = from {
+            assert!(
+                from(&state),
+                "not at the expected starting value: not writing"
+            );
+        } else if unchanged_setting(&state, control, &value) {
+            eprintln!("already there: nothing to restore");
+            return;
+        }
+        let report = encode_change(&state, &[], control, &value).unwrap();
+        eprintln!("SET {:02x?}", &report[..16]);
+        link.write(&report)
+            .expect("SET failed: stop, the endpoint may have stalled");
+        let after = read_state(&mut link).expect("read-back failed: stop");
+        eprintln!(
+            "after: debounce {} sleep {:?} layer {}",
+            after.debounce, after.sleep, after.profile
+        );
+        assert!(
+            unchanged_setting(&after, control, &value),
+            "the keyboard didn't take it"
+        );
+        // nothing else moved
+        let rest = |s: &State| (s.led, s.options, s.hall_preset, s.auto_os);
+        assert_eq!(rest(&after), rest(&state));
+    }
+
+    #[test]
+    fn live_settings_frames_are_the_reviewed_bytes() {
+        let state = captured_state();
+        let frame = |c: &str, v: Value| encode_change(&state, &[], c, &v).unwrap();
+        assert_eq!(
+            &frame("debounce", Value::Number(2.0))[..8],
+            &hex("11000200000000ec")[..8]
+        );
+        assert_eq!(
+            &frame("debounce", Value::Number(1.0))[..8],
+            &hex("11000100000000ed")[..8]
+        );
+        let three = frame("sleep_bt", Value::Number(3.0));
+        assert_eq!(&three[..16], &hex("12000000000000edb400780090069006")[..16]);
+        let two = frame("sleep_bt", Value::Number(2.0));
+        assert_eq!(&two[..16], &hex("12000000000000ed7800780090069006")[..16]);
+        assert_eq!(
+            &frame("layer", Value::Index(1))[..8],
+            &hex("05040000000000f6")[..8]
+        );
+        assert_eq!(
+            &frame("layer", Value::Index(0))[..8],
+            &hex("05000000000000fa")[..8]
+        );
+        for f in [three, two] {
+            assert!(f[16..].iter().all(|b| *b == 0));
+        }
+    }
 }
