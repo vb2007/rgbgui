@@ -299,7 +299,7 @@ async fn scenario() {
         "mock:motherboard/dled1/0",
     ];
     for id in unknown {
-        assert_eq!(value(&ui, id), "unknown", "{id} at start");
+        assert!(reads_unknown(&ui, id), "{id} at start");
     }
     set(&ui, "mock:motherboard/chipset", "#123456");
     until("chipset known", || {
@@ -307,7 +307,7 @@ async fn scenario() {
     })
     .await;
     for id in &unknown[1..] {
-        assert_eq!(value(&ui, id), "unknown", "{id} after another write");
+        assert!(reads_unknown(&ui, id), "{id} after another write");
     }
     set(&ui, "mock:motherboard/effect", "Pulse");
     until("effect known", || {
@@ -496,6 +496,14 @@ fn list_item(ui: &AppWindow, label: &str) -> ElementHandle {
 
 fn set_by_label(ui: &AppWindow, label: &str, value: &str) {
     by_label(ui, label).set_accessible_value(value);
+}
+
+/// A choice can't put "unknown" in its value (std ComboBox ties it to the shown text), so it
+/// says so in the description; every other control says it in the value.
+fn reads_unknown(ui: &AppWindow, id: &str) -> bool {
+    let e = element(ui, id);
+    e.accessible_value().is_some_and(|v| v == "unknown")
+        || e.accessible_description().is_some_and(|d| d == "unknown")
 }
 
 fn value(ui: &AppWindow, id: &str) -> String {
