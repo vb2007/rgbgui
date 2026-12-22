@@ -143,6 +143,8 @@ pub(crate) mod tests {
         pub(crate) writes: Vec<String>,
         pub(crate) stuck: bool,
         pub(crate) fail: bool,
+        /// Only `set_default` fails.
+        pub(crate) fail_default: bool,
     }
 
     pub(crate) const PCI: &str = "0000:01:00.0";
@@ -198,6 +200,9 @@ pub(crate) mod tests {
         fn set_default(&mut self, pci: &str, fan: u32) -> io::Result<()> {
             self.check()?;
             let mut s = self.s.borrow_mut();
+            if s.fail_default {
+                return Err(io::Error::other("NVML_ERROR_UNKNOWN"));
+            }
             s.writes
                 .push(format!("SetDefaultFanSpeed_v2({pci}, {fan})"));
             s.fans[fan as usize] = (0, 40);

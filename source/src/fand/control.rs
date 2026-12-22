@@ -4,7 +4,7 @@
 //! two places: the fan goes back to its firmware (`Release`), or every fan goes to 100 %.
 //! The clock is passed in (seconds), so the 5, 10 and 30 s rules are tested without sleeping.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 
 /// Hard floors (§3.1). The user can raise a fan's floor, never lower it.
 pub const FLOOR: u8 = 30;
@@ -19,11 +19,6 @@ const REACTS: f32 = 0.1;
 const FOLLOW_BELOW: u8 = 90;
 /// Stall (§3.4): 0 RPM at this duty or more, for this long, after having spun.
 const STALL_FOR: f64 = 5.0;
-/// Stale input (§3.3): a sensor that changed at least `MOVES` times in the last `MOVES_IN`
-/// seconds normally moves; if it then holds still for `STALE_AFTER`, its reads are suspect.
-const STALE_AFTER: f64 = 10.0;
-const MOVES: usize = 5;
-const MOVES_IN: f64 = 60.0;
 /// Rate limits (§3.7).
 const WRITE_EVERY: f64 = 1.0;
 const MAX_STEP_DOWN: u8 = 10;
@@ -183,6 +178,8 @@ pub struct Fan {
     used: Option<f32>,
     spun: bool,
     zero_since: Option<f64>,
+    /// A read since our last write showed that write in place.
+    confirmed: bool,
 }
 
 impl Fan {
@@ -192,18 +189,12 @@ impl Fan {
 }
 
 #[derive(Default)]
-struct History {
-    last: Option<f32>,
-    changes: VecDeque<f64>,
-    last_change: f64,
-}
-
-#[derive(Default)]
 pub struct Controller {
     fans: BTreeMap<String, Fan>,
     /// Some while the failsafe holds every fan at 100 %; the time all sensors became cool.
     failsafe: Option<Option<f64>>,
-    history: BTreeMap<String, History>,
+    /// Every sensor with a failsafe limit seen so far: one that vanishes counts as unreadable.
+    limited: BTreeMap<String, f32>,
 }
 
 impl Controller {
@@ -223,6 +214,7 @@ impl Controller {
             used: None,
             spun: false,
             zero_since: None,
+            confirmed: false,
         };
         self.fans.insert(id.into(), fan);
     }
@@ -258,7 +250,6 @@ impl Controller {
         sensors: &[Sensor],
         fans: &BTreeMap<String, FanReading>,
     ) -> Vec<Action> {
-        self.track(now, sensors);
         self.failsafe_step(now, sensors);
         let failsafe = self.failsafe.is_some();
         let mut out = Vec::new();
@@ -269,9 +260,8 @@ impl Controller {
                 .iter()
                 .find(|s| s.id == self.fans[&id].setting.sensor)
                 .and_then(|s| s.celsius);
-            let stale = self.stale(&self.fans[&id].setting.sensor, now);
             let fan = self.fans.get_mut(&id).unwrap();
-            match step(fan, now, reading, input, stale, failsafe) {
+            match step(fan, now, reading, input, failsafe) {
                 Ok(Some(duty)) => out.push(Action::Set(id, duty)),
                 Ok(None) => {}
                 Err(Stop::Release(why)) => {
@@ -287,36 +277,16 @@ impl Controller {
         out
     }
 
-    fn track(&mut self, now: f64, sensors: &[Sensor]) {
+    fn failsafe_step(&mut self, now: f64, sensors: &[Sensor]) {
         for s in sensors {
-            let h = self.history.entry(s.id.clone()).or_insert_with(|| History {
-                last_change: now,
-                ..History::default()
-            });
-            if s.celsius.is_some() && s.celsius != h.last {
-                if h.last.is_some() {
-                    h.changes.push_back(now);
-                }
-                h.last = s.celsius;
-                h.last_change = now;
-            }
-            while h.changes.front().is_some_and(|t| now - t > MOVES_IN) {
-                h.changes.pop_front();
+            if let Some(limit) = s.class.limit() {
+                self.limited.insert(s.id.clone(), limit);
             }
         }
-    }
-
-    /// A sensor that has been moving and suddenly holds still.
-    fn stale(&self, id: &str, now: f64) -> bool {
-        self.history
-            .get(id)
-            .is_some_and(|h| h.changes.len() >= MOVES && now - h.last_change >= STALE_AFTER)
-    }
-
-    fn failsafe_step(&mut self, now: f64, sensors: &[Sensor]) {
-        let limited = sensors
-            .iter()
-            .filter_map(|s| Some((s.class.limit()?, s.celsius)));
+        let limited = self.limited.iter().map(|(id, limit)| {
+            let t = sensors.iter().find(|s| s.id == *id).and_then(|s| s.celsius);
+            (*limit, t)
+        });
         let hot = limited
             .clone()
             .any(|(limit, t)| t.is_some_and(|t| t >= limit));
@@ -345,23 +315,30 @@ fn step(
     now: f64,
     reading: Option<FanReading>,
     input: Option<f32>,
-    stale: bool,
     failsafe: bool,
 ) -> Result<Option<u8>, Stop> {
     let reading = reading.ok_or_else(|| Stop::Release("can't read the fan back".into()))?;
-    if reading.foreign {
-        return Err(Stop::Forget(
-            "another program changed this fan; it was left as that program set it".into(),
-        ));
+    match (reading.foreign, fan.confirmed) {
+        // our own write didn't show up: hand the fan back rather than leave it half-set
+        (true, false) => {
+            return Err(Stop::Release(
+                "its read-back didn't match our write (the write didn't take)".into(),
+            ));
+        }
+        (true, true) => {
+            return Err(Stop::Forget(
+                "another program changed this fan; it was left as that program set it".into(),
+            ));
+        }
+        (false, _) => fan.confirmed = true,
     }
     let speed = reading
         .speed
         .ok_or_else(|| Stop::Release("can't read the fan's speed".into()))?;
     fan.speed = Some(speed);
+    // §3.3 as amended on #75: unreadable input releases; a merely unchanged one doesn't, as
+    // whole-degree sensors can't tell a steady idle temperature from a frozen one
     let t = input.ok_or_else(|| Stop::Release("its temperature can't be read".into()))?;
-    if stale {
-        return Err(Stop::Release("its temperature stopped changing".into()));
-    }
     // §3.4
     if speed > 0 {
         fan.spun = true;
@@ -442,6 +419,7 @@ fn step(
     }
     fan.duty = Some(target);
     fan.last_write = now;
+    fan.confirmed = false;
     Ok(Some(target))
 }
 
@@ -638,7 +616,7 @@ mod tests {
     }
 
     #[test]
-    fn unreadable_or_stale_input_and_a_foreign_writer_end_control() {
+    fn unreadable_input_and_a_foreign_writer_end_control() {
         let (mut c, now) = running();
         let out = c.tick(now + 1.0, &gpu(None), &fan(Some(1500)));
         assert!(released(&out).unwrap().contains("temperature"));
@@ -651,7 +629,6 @@ mod tests {
         let out = c.tick(now + 1.0, &gpu(Some(50.0)), &BTreeMap::new());
         assert!(released(&out).unwrap().contains("read the fan back"));
 
-        let (mut c, now) = running();
         let foreign = BTreeMap::from([(
             "f".into(),
             FanReading {
@@ -659,36 +636,63 @@ mod tests {
                 foreign: true,
             },
         )]);
+        // right after our write: the write didn't take, so the fan is restored
+        let (mut c, now) = running();
         let out = c.tick(now + 1.0, &gpu(Some(50.0)), &foreign);
+        assert!(released(&out).unwrap().contains("didn't take"), "{out:?}");
+        // after a read confirmed our write: someone else, left alone
+        let (mut c, now) = running();
+        assert_eq!(c.tick(now + 1.0, &gpu(Some(50.0)), &fan(Some(1500))), []);
+        let out = c.tick(now + 2.0, &gpu(Some(50.0)), &foreign);
         assert!(
             matches!(&out[..], [Action::Forget(id, _)] if id == "f"),
             "{out:?}"
         );
+    }
 
-        // a sensor that moved every second, then froze for 10 s
+    /// The dropped stale rule (#75 §3.3 amended): a whole-degree cool-down, then a flat idle,
+    /// keeps control.
+    #[test]
+    fn a_cool_down_then_a_steady_idle_keeps_control() {
         let (mut c, mut now) = running();
-        for i in 0..6 {
+        for i in 0..=40 {
             now += 1.0;
-            c.tick(now, &gpu(Some(50.0 + (i % 2) as f32)), &fan(Some(1500)));
+            let t = (60.0 - (22.0 * i as f32 / 40.0)).round();
+            c.tick(now, &gpu(Some(t)), &fan(Some(1500)));
         }
-        let mut out = Vec::new();
-        for _ in 0..10 {
+        for _ in 0..300 {
             now += 1.0;
-            out = c.tick(now, &gpu(Some(51.0)), &fan(Some(1500)));
+            c.tick(now, &gpu(Some(38.0)), &fan(Some(900)));
         }
-        assert!(
-            released(&out).unwrap().contains("stopped changing"),
-            "{out:?}"
-        );
+        assert_eq!(c.fans()["f"].phase, Phase::Running);
+        assert_eq!(c.fans()["f"].duty, Some(30));
     }
 
     #[test]
-    fn a_quiet_sensor_is_not_stale() {
+    fn a_vanished_limited_sensor_holds_the_failsafe() {
         let (mut c, now) = running();
-        for i in 1..120 {
-            let out = c.tick(now + i as f64, &gpu(Some(50.0)), &fan(Some(1500)));
-            assert!(out.is_empty(), "{out:?}");
+        let with_nvme = |t: f32| {
+            let mut s = gpu(Some(50.0));
+            s.push(Sensor {
+                id: "nvme".into(),
+                class: SensorClass::Nvme,
+                celsius: Some(t),
+            });
+            s
+        };
+        c.tick(now + 1.0, &with_nvme(80.0), &fan(Some(1500)));
+        assert!(c.in_failsafe());
+        for i in 2..60 {
+            c.tick(now + i as f64, &gpu(Some(50.0)), &fan(Some(2000)));
         }
+        assert!(
+            c.in_failsafe(),
+            "the drive vanished: it can't show it cooled down"
+        );
+        for i in 60..95 {
+            c.tick(now + i as f64, &with_nvme(40.0), &fan(Some(2000)));
+        }
+        assert!(!c.in_failsafe());
     }
 
     #[test]

@@ -201,7 +201,8 @@ impl Helper {
         if !self.all_sensors().iter().any(|s| s.id == setting.sensor) {
             return Err(format!("no sensor {}", setting.sensor));
         }
-        if !self.ctl.update(id, setting.clone()) {
+        // an entry left by a failed restore holds the real original: never overwrite it
+        if !self.ctl.update(id, setting.clone()) && !self.state.saved.contains_key(id) {
             let saved = self
                 .backend(id)
                 .ok_or("no backend")?
@@ -212,6 +213,8 @@ impl Helper {
                 self.state.saved.remove(id);
                 return Err(format!("can't save its state: {e}"));
             }
+        }
+        if !self.ctl.fans().contains_key(id) {
             self.ctl.enable(id, kind, setting.clone());
         }
         self.notes.remove(id);
@@ -275,6 +278,14 @@ impl Helper {
         }
         let actions = self.ctl.tick(now, &self.sensors, &readings);
         self.run(actions);
+        // a fan whose restore failed is out of control and out of the failsafe: retry
+        let stranded: Vec<String> = (self.state.saved.keys())
+            .filter(|id| !self.ctl.fans().contains_key(*id))
+            .cloned()
+            .collect();
+        for id in stranded {
+            self.restore(&id);
+        }
     }
 
     fn run(&mut self, actions: Vec<Action>) {
@@ -333,8 +344,11 @@ impl Helper {
                     Ok(()) => format!("restore failed ({e}); left at 100 %"),
                     Err(f) => format!("restore failed ({e}), and 100 % failed too ({f})"),
                 };
-                self.log.push(format!("{id}: {msg}"));
-                self.notes.insert(id.into(), msg);
+                // retried every second: log a failure once, not each time
+                if self.notes.get(id) != Some(&msg) {
+                    self.log.push(format!("{id}: {msg}"));
+                    self.notes.insert(id.into(), msg);
+                }
             }
         }
     }
@@ -628,8 +642,41 @@ mod tests {
         h.tick(1.0);
         assert!(h.ctl.fans().is_empty());
         assert!(fs::read_to_string(p.state()).unwrap().contains(&fan0()));
+        // retried while running, not only at exit
         g.s.borrow_mut().fail = false;
+        h.tick(2.0);
+        assert_eq!(fs::read_to_string(p.state()).unwrap(), "");
+        assert_eq!(g.s.borrow().fans[0], (0, 40));
+    }
+
+    #[test]
+    fn a_failed_restore_falls_back_to_full_speed_and_keeps_the_original_state() {
+        let (g, p) = (FakeGpu::new(50), Paths::new("fallback"));
+        let mut h = helper(&g, &p);
+        h.handle(&curve_req());
+        h.tick(0.0);
+        g.s.borrow_mut().fail_default = true;
+        assert!(
+            h.handle(&format!(r#"{{"cmd":"release","channel":"{}"}}"#, fan0()))
+                .contains("true")
+        );
+        assert_eq!(
+            g.s.borrow().fans[0],
+            (POLICY_MANUAL, 100),
+            "left at full speed"
+        );
+        let entry = format!("{}\tdefault\n", fan0());
+        assert_eq!(fs::read_to_string(p.state()).unwrap(), entry);
+        // still failing a second later: no new log line
+        h.take_log();
+        h.tick(1.0);
+        assert!(h.take_log().is_empty());
+        // re-enabled meanwhile: the kept entry is the original, never our manual state
+        h.handle(&curve_req());
+        assert_eq!(fs::read_to_string(p.state()).unwrap(), entry);
+        g.s.borrow_mut().fail_default = false;
         drop(h);
+        assert_eq!(g.s.borrow().fans[0], (0, 40));
         assert_eq!(fs::read_to_string(p.state()).unwrap(), "");
     }
 
@@ -680,7 +727,11 @@ mod tests {
         h.tick(0.0);
         h.tick(1.0);
         assert!(h.ctl.fans().is_empty());
-        assert!(h.notes[&fan0()].contains("another program"));
+        assert!(h.notes[&fan0()].contains("didn't take"), "{:?}", h.notes);
+        assert_eq!(
+            g.s.borrow().writes.last().unwrap(),
+            &format!("SetDefaultFanSpeed_v2({PCI}, 0)")
+        );
     }
 
     #[test]
@@ -700,6 +751,37 @@ mod tests {
         h.tick(0.0);
         assert_eq!(hwmon::tests::file(&root, "pwm2"), "255");
         assert_eq!(hwmon::tests::file(&root, "pwm2_enable"), "1");
+        drop(h);
+        assert_eq!(hwmon::tests::file(&root, "pwm2"), "90");
+        assert_eq!(hwmon::tests::file(&root, "pwm2_enable"), "2");
+    }
+
+    /// A restore that fails keeps the original entry; enabling the fan again must not replace
+    /// it with our own manual state.
+    #[test]
+    fn re_enabling_after_a_failed_header_restore_keeps_the_original() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = hwmon::tests::fake("reenable");
+        let p = Paths::new("reenable");
+        let mut h = Helper::start(
+            vec![Box::new(Hwmon::new(&root, true))],
+            &p.state(),
+            &p.conf(),
+        );
+        let id = "it8689@it87.2624/pwm2";
+        let req = format!(
+            r#"{{"cmd":"set-curve","channel":"{id}","sensor":"coretemp@coretemp.0/temp1","points":[[40,30],[70,80]]}}"#
+        );
+        h.handle(&req);
+        h.tick(0.0);
+        let pwm = root.join("hwmon3/pwm2");
+        fs::set_permissions(&pwm, fs::Permissions::from_mode(0o444)).unwrap();
+        if fs::write(&pwm, "255").is_ok() {
+            return; // running as root: permissions can't make the write fail
+        }
+        h.handle(&format!(r#"{{"cmd":"release","channel":"{id}"}}"#));
+        h.handle(&req);
+        fs::set_permissions(&pwm, fs::Permissions::from_mode(0o644)).unwrap();
         drop(h);
         assert_eq!(hwmon::tests::file(&root, "pwm2"), "90");
         assert_eq!(hwmon::tests::file(&root, "pwm2_enable"), "2");
