@@ -1,0 +1,92 @@
+import { LineEdit, ListView } from "std-widgets.slint";
+import { Theme } from "../theme.slint";
+import { Backend } from "../model.slint";
+
+// A filterable list: type to narrow it, Up and Down to move, Enter or a click to pick.
+export component SearchList inherits VerticalLayout {
+    in property <[string]> items;
+    in property <string> label; // what is being picked, for accessible names
+    in property <bool> enabled: true;
+    in-out property <int> picked: -1; // index into items
+    private property <string> query;
+    private property <[int]> shown: Backend.filter(root.items, root.query);
+    private property <int> cursor; // index into shown
+    private property <length> row-height: 26px;
+    spacing: 4px;
+
+    function pick(i: int) {
+        if root.enabled && i >= 0 && i < root.shown.length {
+            root.cursor = i;
+            root.picked = root.shown[i];
+        }
+    }
+
+    // keep the cursor's row in view while arrowing through the list
+    changed cursor => {
+        entries.content-y = clamp(entries.content-y, entries.visible-height - (root.cursor + 1) * root.row-height, -root.cursor * root.row-height);
+    }
+
+    LineEdit {
+        enabled: root.enabled;
+        placeholder-text: "Search";
+        accessible-label: "Search " + root.label;
+        edited(t) => {
+            root.query = t;
+            root.cursor = 0;
+        }
+        key-pressed(e) => {
+            if e.text == Key.DownArrow {
+                root.cursor = min(root.cursor + 1, root.shown.length - 1);
+                return accept;
+            }
+            if e.text == Key.UpArrow {
+                root.cursor = max(root.cursor - 1, 0);
+                return accept;
+            }
+            if e.text == "\n" {
+                root.pick(root.cursor);
+                return accept;
+            }
+            reject
+        }
+    }
+
+    entries := ListView {
+        height: 6 * root.row-height;
+        accessible-role: list;
+        accessible-label: root.label;
+        for idx[i] in root.shown: Rectangle {
+            height: root.row-height;
+            background: idx == root.picked ? Theme.selected : i == root.cursor ? Theme.selected.with-alpha(0.1) : transparent;
+            accessible-role: list-item;
+            accessible-label: root.items[idx];
+            accessible-item-selected: idx == root.picked;
+            accessible-action-default => {
+                root.pick(i);
+            }
+
+            HorizontalLayout {
+                padding-left: 8px;
+
+                Text {
+                    text: root.items[idx];
+                    vertical-alignment: center;
+                    color: Theme.text;
+                    overflow: elide;
+                }
+            }
+
+            TouchArea {
+                enabled: root.enabled;
+                clicked => {
+                    root.pick(i);
+                }
+            }
+        }
+    }
+
+    if root.shown.length == 0: Text {
+        text: "No match";
+        color: Theme.muted;
+    }
+}

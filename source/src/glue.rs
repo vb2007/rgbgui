@@ -116,7 +116,9 @@ pub fn connect(ui: &AppWindow) -> Connection {
     backend.on_color_hex(|c| hex(c).into());
     backend.set_version(env!("CARGO_PKG_VERSION").into());
     backend.on_ink(|c| ink(rgb(c)));
-    backend.set_usages(model(keymap::usages()));
+    let usages = keymap::usages();
+    backend.set_usage_names(model(usages.iter().map(|u| u.name.clone())));
+    backend.set_usages(model(usages));
     backend
         .on_filter(|items, query| model(keymap::filter(&items.iter().collect::<Vec<_>>(), &query)));
     backend.on_chord_text(|chord| {

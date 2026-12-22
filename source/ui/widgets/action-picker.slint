@@ -1,0 +1,95 @@
+import { Button, RadioGroup } from "std-widgets.slint";
+import { Theme } from "../theme.slint";
+import { Backend } from "../model.slint";
+import { SearchList } from "search-list.slint";
+
+// Picks what keys should do: one of the device's named actions, or a key combination of up
+// to `max-keys` usages. It only stages the choice; `ready`, `named` and `chord` say what it is.
+export component ActionPicker inherits VerticalLayout {
+    in property <[string]> options;
+    in property <int> max-keys;
+    in property <bool> enabled: true;
+    in property <string> label; // the control's label, for accessible names
+    out property <bool> ready: chord-mode ? chord.length > 0 : picked >= 0;
+    out property <int> named: chord-mode ? -1 : picked; // an option index, or -1 for the chord
+    out property <[int]> chord;
+    private property <bool> chord-mode;
+    private property <int> picked: -1;
+    private property <int> usage: -1; // index into Backend.usages
+    spacing: Theme.gap;
+
+    RadioGroup {
+        orientation: horizontal;
+        enabled: root.enabled;
+
+        RadioButton {
+            text: "An action";
+            checked: true;
+        }
+
+        RadioButton {
+            text: "A key combination";
+        }
+
+        selected(value) => {
+            root.chord-mode = value == "A key combination";
+        }
+    }
+
+    if !chord-mode: SearchList {
+        enabled: root.enabled;
+        items: root.options;
+        label: root.label + " actions";
+        picked <=> root.picked;
+    }
+    if chord-mode: VerticalLayout {
+        spacing: Theme.gap;
+
+        Text {
+            text: root.chord.length == 0 ? "No keys yet: pick a key and add it (up to " + root.max-keys + ")." : Backend.chord-text(root.chord);
+            color: root.chord.length == 0 ? Theme.muted : Theme.text;
+            wrap: word-wrap;
+        }
+
+        HorizontalLayout {
+            spacing: Theme.gap;
+
+            SearchList {
+                enabled: root.enabled;
+                items: Backend.usage-names;
+                label: root.label + " keys";
+                picked <=> root.usage;
+            }
+
+            VerticalLayout {
+                alignment: start;
+                spacing: 6px;
+
+                Button {
+                    text: "Add key";
+                    enabled: root.enabled && root.usage >= 0 && root.chord.length < root.max-keys;
+                    clicked => {
+                        root.chord = Backend.chord-add(root.chord, Backend.usages[root.usage].code, root.max-keys);
+                    }
+                }
+
+                Button {
+                    text: "Remove last";
+                    enabled: root.enabled && root.chord.length > 0;
+                    clicked => {
+                        root.chord = Backend.chord-pop(root.chord);
+                    }
+                }
+
+                Button {
+                    text: "Clear";
+                    accessible-label: "Clear the key combination";
+                    enabled: root.enabled && root.chord.length > 0;
+                    clicked => {
+                        root.chord = [];
+                    }
+                }
+            }
+        }
+    }
+}
