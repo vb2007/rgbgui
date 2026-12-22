@@ -8023,7 +8023,8 @@ mod tests {
             "after: layers 0..3 at slot {slot}: {:02x?}",
             key_slots(&mut link, slot).unwrap()
         );
-        // the spec body says tap = L, hold = L+1; its conflict 4 says hold = L, tap = L+1
+        // hold = L, tap = L+1 (the spec's conflict 4; its body has them swapped): confirmed on
+        // the board on 2026-12-22, a tap typed F10 and a hold gave Shift
         match step.as_str() {
             "dks" => eprintln!("expect: the key types once per press, like a normal key"),
             "dks_grid" => eprintln!(
@@ -8033,8 +8034,7 @@ mod tests {
                 "expect: a tap and a hold both type the key, as before (both slots hold its own action)"
             ),
             "hold_shift" => eprintln!(
-                "expect, if hold = layer 0 (this driver, conflict 4): a tap types the key, holding it with another key gives Shift+that key\n\
-                 expect, if hold = layer 1 (the spec body): a tap gives Shift alone (nothing typed), holding it types the key repeatedly"
+                "expect: a tap types the key, holding it with another key gives Shift+that key"
             ),
             _ => {}
         }
