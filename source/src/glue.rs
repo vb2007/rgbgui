@@ -1492,6 +1492,7 @@ fn control(c: model::Control) -> Control {
         label: c.label.into(),
         group: c.group.unwrap_or_default().into(),
         disabled: !c.enabled,
+        confirm: c.confirm.unwrap_or_default().into(),
         ..Default::default()
     };
     match c.kind {
