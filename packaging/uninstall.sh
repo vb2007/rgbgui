@@ -38,7 +38,17 @@ rm -f "$prefix/bin/rgbgui" \
     "$prefix/share/doc/rgbgui/README.md" \
     "$prefix/lib/udev/rules.d/70-rgbgui.rules" \
     "$prefix/lib/modules-load.d/rgbgui-i2c.conf"
-rmdir "$prefix/share/doc/rgbgui" 2>/dev/null || true
+# Drop the folders install.sh made, if empty. Under /usr they belong to the system's packages.
+if [ "$prefix" != /usr ]; then
+    for d in share/doc/rgbgui share/doc share/applications \
+        share/icons/hicolor/48x48/apps share/icons/hicolor/48x48 \
+        share/icons/hicolor/scalable/apps share/icons/hicolor/scalable share/icons/hicolor share/icons \
+        lib/udev/rules.d lib/udev lib/modules-load.d; do
+        rmdir "$prefix/$d" 2>/dev/null || true
+    done
+else
+    rmdir "$prefix/share/doc/rgbgui" 2>/dev/null || true
+fi
 
 try() { "$@" || echo "warning: '$*' failed; reboot to drop the device access" >&2; }
 try udevadm control --reload
