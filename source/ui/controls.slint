@@ -233,12 +233,77 @@ export component ControlRow inherits VerticalLayout {
         if control.kind == ControlKind.action: HorizontalLayout {
             alignment: start;
 
-            Button {
+            action := Button {
                 accessible-id: root.aid;
                 enabled: root.enabled;
                 text: control.text == "" ? control.label : control.text;
                 clicked => {
-                    Backend.trigger(device, control.id);
+                    if control.confirm == "" {
+                        Backend.trigger(device, control.id);
+                    } else {
+                        ask.show();
+                    }
+                }
+            }
+
+            // An action that can't be undone asks first. Cancel has the focus, so Return or a
+            // stray Space cancels, and so does Escape or a click outside.
+            ask := PopupWindow {
+                width: 380px;
+                height: ask-body.preferred-height;
+                close-policy: close-on-click-outside;
+                forward-focus: cancel;
+
+                Rectangle {
+                    background: Theme.page;
+                    border-radius: Theme.radius;
+                    border-width: 1px;
+                    border-color: Theme.border;
+                }
+
+                ask-body := VerticalLayout {
+                    padding: 16px;
+                    spacing: Theme.gap;
+
+                    Text {
+                        text: action.text + "?";
+                        font-weight: 700;
+                        color: Theme.text;
+                    }
+
+                    Text {
+                        text: control.confirm;
+                        wrap: word-wrap;
+                        color: Theme.text;
+                    }
+
+                    HorizontalLayout {
+                        spacing: Theme.gap;
+                        alignment: end;
+
+                        // the consequence again, so a screen reader says it with the focus
+                        cancel := Button {
+                            text: "Cancel";
+                            accessible-id: root.aid + "/cancel";
+                            accessible-description: control.confirm;
+                            clicked => {
+                                ask.close();
+                                action.focus();
+                            }
+                        }
+
+                        Button {
+                            text: action.text;
+                            accessible-id: root.aid + "/confirm";
+                            accessible-label: "Confirm: " + action.text;
+                            enabled: root.enabled;
+                            clicked => {
+                                Backend.trigger(device, control.id);
+                                ask.close();
+                                action.focus();
+                            }
+                        }
+                    }
                 }
             }
         }
