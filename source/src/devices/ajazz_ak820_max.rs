@@ -829,8 +829,22 @@ fn per_key_value(
     }
 }
 
-/// The controls for `state`, plus what the host keeps in `host`.
+/// The controls for `state`, plus what the host keeps in `host`. Layer-0 controls are greyed
+/// while the keyboard is on another layer.
 pub fn controls_for(revision: &str, state: &State, host: &Host) -> Vec<Control> {
+    let mut controls = all_controls(revision, state, host);
+    if state.profile != 0 {
+        for c in controls
+            .iter_mut()
+            .filter(|c| LAYER0_CONTROLS.contains(&c.id.as_str()))
+        {
+            c.enabled = false;
+        }
+    }
+    controls
+}
+
+fn all_controls(revision: &str, state: &State, host: &Host) -> Vec<Control> {
     let led = &state.led;
     let effect = EFFECTS.iter().position(|(n, _)| *n == led.mode);
     let flags = state.options[0];
@@ -1091,15 +1105,7 @@ pub fn encode_change(
     if options != state.options {
         // shortcut: options and Hall records are written for layer 0; the vendor addresses them
         // by the active layer, so refuse on layer 4 until a layer control exists
-        if state.profile != 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                format!(
-                    "options are written for layer 0 only; the keyboard is on layer {}",
-                    state.profile
-                ),
-            ));
-        }
+        layer_guard(state, "options")?;
         if options[0] & OPT_KEYBOARD_LOCK != 0 {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -1113,6 +1119,33 @@ pub fn encode_change(
         ));
     }
     encode_ledparam(&led).ok_or_else(bad)
+}
+
+/// Controls written for key layer 0 only: options and the switch settings.
+const LAYER0_CONTROLS: &[&str] = &[
+    "backlight",
+    "win_lock",
+    "hall_preset",
+    "hall_mode",
+    "hall_actuation",
+    "hall_release",
+    "hall_rt_press",
+    "hall_rt_release",
+];
+
+/// Refuses a layer-0 write while the keyboard is on another layer.
+/// shortcut: until a layer control exists (#45), these writes only target layer 0.
+pub fn layer_guard(state: &State, what: &str) -> io::Result<()> {
+    if state.profile == 0 {
+        return Ok(());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        format!(
+            "{what} are written for layer 0 only; the keyboard is on layer {}",
+            state.profile
+        ),
+    ))
 }
 
 /// True for a toggle set to the value it already has: nothing to send.
@@ -1347,21 +1380,15 @@ impl Device for Ak820Max {
                 Ok(())
             }
             ("hall_preset", Value::Index(i)) => {
+                // 0x1D has no layer byte, but the switch settings live per layer (#65)
+                layer_guard(&state, "switch settings")?;
                 let report = encode_hall_preset(u8::try_from(*i).map_err(|_| invalid())?)
                     .ok_or_else(invalid)?;
                 let (link, _) = self.link()?;
                 link.write(&report).inspect_err(|_| self.drop_link())
             }
             (c, Value::KeyValue(slot, v)) if c.starts_with("hall_") => {
-                if state.profile != 0 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::Unsupported,
-                        format!(
-                            "switch settings are written for layer 0 only; the keyboard is on layer {}",
-                            state.profile
-                        ),
-                    ));
-                }
+                layer_guard(&state, "switch settings")?;
                 // only real keys; the knob slots have no switch
                 let slot = KEYS
                     .iter()
@@ -1894,6 +1921,34 @@ mod tests {
         );
         let c = controls_for("1.13", &state, &Host::default());
         assert!(!c.iter().find(|c| c.id == "direction").unwrap().enabled);
+    }
+
+    #[test]
+    fn layer_0_writes_are_refused_and_greyed_on_layer_4() {
+        let state = captured_state();
+        assert!(layer_guard(&state, "switch settings").is_ok());
+        let layer2 = State {
+            profile: 4,
+            ..state.clone()
+        };
+        let err = layer_guard(&layer2, "switch settings").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+        assert!(err.to_string().contains("layer 4"));
+        let c = controls_for("1.13", &layer2, &Host::default());
+        let enabled = |id: &str| c.iter().find(|c| c.id == id).unwrap().enabled;
+        for id in LAYER0_CONTROLS {
+            assert!(!enabled(id), "{id} greyed on layer 4");
+        }
+        assert!(
+            enabled("brightness") && enabled("effect"),
+            "lighting has no layer"
+        );
+        let c = controls_for("1.13", &state, &Host::default());
+        assert!(
+            LAYER0_CONTROLS
+                .iter()
+                .all(|id| c.iter().find(|c| c.id == *id).unwrap().enabled)
+        );
     }
 
     #[test]
