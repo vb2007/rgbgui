@@ -60,16 +60,14 @@ impl Device for Fans {
 
     /// Read fresh on every call; the app refreshes read-only values every 30 s.
     fn controls(&mut self) -> io::Result<Vec<Control>> {
-        if matches!(self.nvidia, Nvidia::Pending) {
+        let gpus = gpus(Path::new(NVIDIA_GPUS));
+        // NVML's init wakes every GPU, so it waits until none is runtime-suspended.
+        if matches!(self.nvidia, Nvidia::Pending) && !gpus.iter().any(|g| asleep(g)) {
             // Loaded once and kept; a failure is shown, not retried.
-            self.nvidia = match nvml::load() {
-                Ok(n) => Nvidia::Loaded(Box::new(n)),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => Nvidia::Failed(NO_NVML.into()),
-                Err(e) => Nvidia::Failed(format!("NVML failed: {e}")),
-            };
+            self.nvidia = from_load(nvml::load());
         }
         let mut out = sensors(Path::new(HWMON));
-        out.extend(nvidia(&self.nvidia, &gpus(Path::new(NVIDIA_GPUS))));
+        out.extend(nvidia(&self.nvidia, &gpus, &asleep));
         Ok(out)
     }
 
@@ -130,20 +128,48 @@ fn gpus(dir: &Path) -> Vec<String> {
     v
 }
 
+fn from_load<A: nvml::Api + 'static>(r: io::Result<A>) -> Nvidia {
+    match r {
+        Ok(n) => Nvidia::Loaded(Box::new(n)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Nvidia::Failed(NO_NVML.into()),
+        Err(e) => Nvidia::Failed(format!("NVML failed: {e}")),
+    }
+}
+
+/// A laptop's runtime-suspended GPU. Reading this sysfs file doesn't wake it; NVML would.
+fn asleep(gpu: &str) -> bool {
+    let power = Path::new("/sys/bus/pci/devices").join(gpu).join("power");
+    read(&power, "runtime_status").as_deref() == Some("suspended")
+}
+
 /// Temperature and fans of each NVIDIA GPU in `gpus`, or the note on why there are none.
-fn nvidia(state: &Nvidia, gpus: &[String]) -> Vec<Control> {
+/// A GPU for which `asleep` holds is not read.
+fn nvidia(state: &Nvidia, gpus: &[String], asleep: &dyn Fn(&str) -> bool) -> Vec<Control> {
     let api = match state {
-        Nvidia::Absent | Nvidia::Pending => return Vec::new(),
+        Nvidia::Absent => return Vec::new(),
         Nvidia::Failed(why) => {
             return vec![
                 Control::new("nvidia", "NVIDIA GPU", Kind::Readout(why.clone())).group("GPU"),
             ];
         }
-        Nvidia::Loaded(api) => api,
+        Nvidia::Pending => None,
+        Nvidia::Loaded(api) => Some(api),
     };
     let shown = |r: io::Result<String>| r.unwrap_or_else(|e| format!("unreadable ({e})"));
     gpus.iter()
         .flat_map(|gpu| {
+            if asleep(gpu) {
+                return vec![
+                    Control::new(
+                        &format!("nvidia/{gpu}/asleep"),
+                        "NVIDIA GPU",
+                        Kind::Readout("GPU asleep".into()),
+                    )
+                    .group(&format!("NVIDIA GPU ({gpu})")),
+                ];
+            }
+            // not loaded while another GPU sleeps
+            let Some(api) = api else { return Vec::new() };
             let group = match api.name(gpu) {
                 Ok(name) => format!("GPU ({name}, {gpu})"),
                 Err(_) => format!("NVIDIA GPU ({gpu})"),
@@ -175,7 +201,7 @@ fn nvidia(state: &Nvidia, gpus: &[String]) -> Vec<Control> {
                     Kind::Readout(format!("unreadable ({e})")),
                 )),
             }
-            v.into_iter().map(move |c| c.group(&group))
+            v.into_iter().map(|c| c.group(&group)).collect()
         })
         .collect()
 }
@@ -573,7 +599,11 @@ mod tests {
     }
 
     fn shown(state: &Nvidia) -> Vec<(String, String, String)> {
-        nvidia(state, &["0000:01:00.0".into()])
+        shown_asleep(state, false)
+    }
+
+    fn shown_asleep(state: &Nvidia, sleeping: bool) -> Vec<(String, String, String)> {
+        nvidia(state, &["0000:01:00.0".into()], &|_| sleeping)
             .iter()
             .map(|c| {
                 let group = c.group.clone().unwrap_or_default();
@@ -618,9 +648,36 @@ mod tests {
     }
 
     #[test]
-    fn missing_nvml_says_what_to_install_and_no_gpu_shows_nothing() {
+    fn a_sleeping_gpu_is_not_read() {
+        let fake = || FakeNvml {
+            fans: Ok(vec![(0, Some(0))]),
+            temp: Some(39),
+        };
+        let s = shown_asleep(&Nvidia::Loaded(Box::new(fake())), true);
+        let g = "NVIDIA GPU (0000:01:00.0)";
+        assert_eq!(s, [(g.into(), "NVIDIA GPU".into(), "GPU asleep".into())]);
+        assert_eq!(shown_asleep(&Nvidia::Pending, true), s);
+        assert!(shown(&Nvidia::Pending).is_empty());
+    }
+
+    #[test]
+    fn missing_nvml_says_what_to_install_and_an_old_one_says_why() {
+        let missing = io::Error::new(io::ErrorKind::NotFound, "libnvidia-ml.so.1 not found");
+        let old = io::Error::new(
+            io::ErrorKind::Unsupported,
+            "NVML too old: nvmlDeviceGetName missing; update the NVIDIA driver",
+        );
         assert_eq!(
-            shown(&Nvidia::Failed(NO_NVML.into())),
+            shown(&from_load(Err::<FakeNvml, _>(old))),
+            [(
+                "GPU".into(),
+                "NVIDIA GPU".into(),
+                "NVML failed: NVML too old: nvmlDeviceGetName missing; update the NVIDIA driver"
+                    .into()
+            )]
+        );
+        assert_eq!(
+            shown(&from_load(Err::<FakeNvml, _>(missing))),
             [(
                 "GPU".into(),
                 "NVIDIA GPU".into(),

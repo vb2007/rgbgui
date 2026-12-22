@@ -37,10 +37,12 @@ pub trait Api: Send {
     fn name(&self, gpu: &str) -> io::Result<String>;
     /// GPU core temperature in °C.
     fn temperature(&self, gpu: &str) -> io::Result<u32>;
+    /// `Unsupported` for a fanless card, or a driver without the call.
     fn num_fans(&self, gpu: &str) -> io::Result<u32>;
     /// The intended fan speed, in % of the card's maximum noise-tolerance speed (can pass 100).
+    /// Intended, not measured: a blocked fan still reads its intended speed.
     fn fan_duty(&self, gpu: &str, fan: u32) -> io::Result<u32>;
-    /// The intended fan speed in RPM.
+    /// The intended fan speed in RPM; like `fan_duty`, not a measurement.
     fn fan_rpm(&self, _gpu: &str, _fan: u32) -> io::Result<u32> {
         Err(unsupported())
     }
@@ -68,9 +70,11 @@ pub struct Nvml {
     by_bus_id: unsafe extern "C" fn(*const c_char, *mut Handle) -> Ret,
     name: unsafe extern "C" fn(Handle, *mut c_char, c_uint) -> Ret,
     temperature: unsafe extern "C" fn(Handle, c_uint, *mut c_uint) -> Ret,
-    num_fans: Get,
-    fan_speed: GetFan,
-    // Optional reads: older drivers lack some; #75's helper uses them for its stall checks.
+    // Optional: older drivers lack them (R470 has no nvmlDeviceGetNumFans), and the
+    // temperature still shows. The last four are for #75's helper's limits; all are intended
+    // values, not measurements.
+    num_fans: Option<Get>,
+    fan_speed: Option<GetFan>,
     fan_rpm: Option<unsafe extern "C" fn(Handle, *mut FanSpeedInfo) -> Ret>,
     target_fan_speed: Option<GetFan>,
     min_max_fan_speed: Option<unsafe extern "C" fn(Handle, *mut c_uint, *mut c_uint) -> Ret>,
@@ -80,7 +84,8 @@ pub struct Nvml {
 // SAFETY: NVML is thread-safe, and `Nvml` holds only function pointers into it.
 unsafe impl Send for Nvml {}
 
-/// Loads and initialises NVML. `NotFound` when the library or a required symbol is missing.
+/// Loads and initialises NVML. `NotFound` when the library is missing, `Unsupported` when it
+/// lacks a required symbol (too old).
 pub fn load() -> io::Result<Nvml> {
     load_from(SONAME)
 }
@@ -103,8 +108,8 @@ fn load_from(soname: &CStr) -> io::Result<Nvml> {
             by_bus_id: need(lib, c"nvmlDeviceGetHandleByPciBusId_v2")?,
             name: need(lib, c"nvmlDeviceGetName")?,
             temperature: need(lib, c"nvmlDeviceGetTemperature")?,
-            num_fans: need(lib, c"nvmlDeviceGetNumFans")?,
-            fan_speed: need(lib, c"nvmlDeviceGetFanSpeed_v2")?,
+            num_fans: sym(lib, c"nvmlDeviceGetNumFans"),
+            fan_speed: sym(lib, c"nvmlDeviceGetFanSpeed_v2"),
             fan_rpm: sym(lib, c"nvmlDeviceGetFanSpeedRPM"),
             target_fan_speed: sym(lib, c"nvmlDeviceGetTargetFanSpeed"),
             min_max_fan_speed: sym(lib, c"nvmlDeviceGetMinMaxFanSpeed"),
@@ -135,8 +140,11 @@ unsafe fn sym<T>(lib: *mut c_void, name: &CStr) -> Option<T> {
 unsafe fn need<T>(lib: *mut c_void, name: &CStr) -> io::Result<T> {
     unsafe { sym(lib, name) }.ok_or_else(|| {
         io::Error::new(
-            io::ErrorKind::NotFound,
-            format!("{} missing in NVML", name.to_string_lossy()),
+            io::ErrorKind::Unsupported,
+            format!(
+                "NVML too old: {} missing; update the NVIDIA driver",
+                name.to_string_lossy()
+            ),
         )
     })
 }
@@ -199,10 +207,12 @@ impl Api for Nvml {
         })
     }
     fn num_fans(&self, gpu: &str) -> io::Result<u32> {
-        self.get(gpu, |h, v| unsafe { (self.num_fans)(h, v) })
+        let f = self.num_fans.ok_or_else(unsupported)?;
+        self.get(gpu, |h, v| unsafe { f(h, v) })
     }
     fn fan_duty(&self, gpu: &str, fan: u32) -> io::Result<u32> {
-        self.get(gpu, |h, v| unsafe { (self.fan_speed)(h, fan, v) })
+        let f = self.fan_speed.ok_or_else(unsupported)?;
+        self.get(gpu, |h, v| unsafe { f(h, fan, v) })
     }
     fn fan_rpm(&self, gpu: &str, fan: u32) -> io::Result<u32> {
         let f = self.fan_rpm.ok_or_else(unsupported)?;
