@@ -233,6 +233,8 @@ export component ControlRow inherits VerticalLayout {
         }
         if control.kind == ControlKind.readout: Text {
             accessible-id: root.aid;
+            // the label says which value this is; a Text's default name is only its text
+            accessible-label: control.label;
             accessible-value: control.text;
             text: control.text;
             vertical-alignment: center;

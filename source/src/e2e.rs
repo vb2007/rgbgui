@@ -95,6 +95,10 @@ async fn scenario() {
 
     // Each change goes UI → worker → mock device and comes back as the device's new state.
     select(&ui, "mock:mouse").await;
+    // A readout is named by its label, not only by the value it shows.
+    let battery = element(&ui, "mock:mouse/battery");
+    assert_eq!(battery.accessible_label().unwrap_or_default(), "Battery");
+    assert_eq!(battery.accessible_value().unwrap_or_default(), "85 %");
     set(&ui, "mock:mouse/dpi", "3200");
     until("dpi 3200", || {
         control(&ui, "mock:mouse", "dpi").value == 3200.0
@@ -300,6 +304,25 @@ async fn scenario() {
     ];
     for id in unknown {
         assert!(reads_unknown(&ui, id), "{id} at start");
+    }
+    // The element that takes focus carries the name: the ComboBox itself, and the unknown
+    // Switch as a button (a role-none wrapper would be announced as an unnamed object).
+    use i_slint_backend_testing::AccessibleRole;
+    for (id, role, label) in [
+        (
+            "mock:motherboard/effect",
+            AccessibleRole::Combobox,
+            "Effect",
+        ),
+        (
+            "mock:motherboard/enabled",
+            AccessibleRole::Button,
+            "Lighting on",
+        ),
+    ] {
+        let e = element(&ui, id);
+        assert_eq!(e.accessible_role(), Some(role), "{id}");
+        assert_eq!(e.accessible_label().unwrap_or_default(), label, "{id}");
     }
     set(&ui, "mock:motherboard/chipset", "#123456");
     until("chipset known", || {
