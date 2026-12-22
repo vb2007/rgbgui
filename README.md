@@ -44,9 +44,13 @@ RGB GUI runs once per user, so two copies never drive the same devices at the sa
 
 To remove it, run `sudo ./uninstall.sh` from the same folder, with the same `--prefix` if you gave one. It keeps your settings in `~/.config/rgbgui` unless you add `--purge`.
 
+## Scenes
+
+The **Scenes** page, at the top of the device list, shows one lighting look on every device at once: off, one colour, a rainbow or two colours. Each device shows it the closest way it can, and the page lists what each one did. A scene can be saved under a name; saved scenes also show in the tray menu and work from the command line.
+
 ## Scenes from the command line
 
-`rgbgui --scene <scene>` shows a lighting scene on every device through the running app, then exits. The scene is `off`, `white`, `rainbow` or `static:RRGGBB` (a hex colour, such as `static:ff0000`). It exits 0 once the app has queued the scene, 1 if the app isn't running or didn't take it, and 2 for a scene it doesn't know. It never starts the app or drives a device itself. Bind it to keys in Hyprland, for example in `~/.config/hypr/hyprland.lua` (Hyprland 0.55 and later):
+`rgbgui --scene <scene>` shows a lighting scene on every device through the running app, then exits. The scene is `off`, `white`, `rainbow`, `static:RRGGBB` (a hex colour, such as `static:ff0000`), `two:RRGGBB,RRGGBB` (two colours) or the name of a scene saved on the Scenes page (lower-case letters, digits and dashes, such as `evening`). It exits 0 once the app has queued the scene, 1 if the app isn't running, didn't take it or has no saved scene of that name, and 2 for something that is neither a scene nor a name. After an upgrade, restart the app before using saved names: an older one refuses them. It never starts the app or drives a device itself. Bind it to keys in Hyprland, for example in `~/.config/hypr/hyprland.lua` (Hyprland 0.55 and later):
 
 ```lua
 hl.bind("SUPER + F9", hl.dsp.exec_cmd("rgbgui --scene off"))
@@ -94,6 +98,7 @@ Then reboot. Replugging refreshes only the USB devices, and permissions set by o
 
 - `$XDG_CONFIG_HOME/rgbgui/calibration.conf` (default `~/.config/rgbgui/calibration.conf`): settings the hardware can't detect or store, such as the LED count and colour order of a motherboard ARGB header.
 - `$XDG_CONFIG_HOME/rgbgui/settings.conf`: for each device whose "Restore on reconnect" switch is on, the settings it forgets when it powers off (so far the G733's lighting), as you last set them in the app. They're written back when the device comes back on, never on a timer. Each save first copies the old file to `settings.conf.bak`.
+- `$XDG_CONFIG_HOME/rgbgui/scenes.conf`: the scenes saved on the Scenes page, one `name=scene` line each under a `[scenes]` header (such as `[scenes]` then `evening=static:ff8000`). Each save first copies the old file to `scenes.conf.bak`. A line that isn't valid is skipped with a warning; a line without `=` makes the whole file unreadable, and saved scenes then start empty.
 - `$XDG_DATA_HOME/rgbgui/backup/` (default `~/.local/share/rgbgui/backup/`): before the first flash write of a session, the G502 driver saves all the mouse's profile sectors here.
 
 ## How it works
@@ -120,8 +125,8 @@ All screenshots are of demo mode.
 | The About dialog, with the Slint attribution | A key map: select keys, pick an action or a key combination, apply |
 | ![Macro editor](docs/screenshots/macros.png) | ![Screen picture](docs/screenshots/screen-picture.png) |
 | A macro: key presses, delays and mouse steps, with the device's byte limits | A screen picture: the file as it will be sent, and what was sent this session |
-| ![Dynamic keystroke](docs/screenshots/dks.png) | |
-| Dynamic keystroke: pick a key, then what it does at each stage of travel | |
+| ![Dynamic keystroke](docs/screenshots/dks.png) | ![Scenes page](docs/screenshots/scenes-page.png) |
+| Dynamic keystroke: pick a key, then what it does at each stage of travel | The Scenes page: one look on every device, what each device did, and saved scenes |
 
 ## Development
 

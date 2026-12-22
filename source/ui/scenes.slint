@@ -1,0 +1,393 @@
+import { Button, ComboBox, LineEdit, ScrollView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { Backend, SavedScene, SceneRow } from "model.slint";
+import { ColorSwatch } from "color-picker.slint";
+
+// A solid swatch for a saved scene's colour: no gradients or animation (the user's eyesight).
+component Chip inherits Rectangle {
+    in property <color> value;
+    width: 20px;
+    height: 20px;
+    border-radius: 4px;
+    border-width: 1px;
+    border-color: Theme.border;
+    background: value;
+}
+
+// The scenes page (#76): make a scene, show it on every device, see what each device did,
+// and keep scenes under a name (also in the tray menu and for `rgbgui --scene <name>`).
+export component ScenesPage inherits Rectangle {
+    // Bound, not set on edit: it follows the name and the saved list (a delete frees a place).
+    property <string> name-error: name.text == "" ? "" : Backend.scene-name-check(name.text, Backend.saved-scenes.length);
+    // Asks the saved row `refocus-index` to take the focus back (Cancel on its Delete).
+    property <int> refocus-index: -1;
+    property <int> refocus-token;
+    // what the confirm dialog does: delete saved scene `confirm-index`, or replace one by name
+    property <bool> confirm-delete;
+    property <int> confirm-index;
+    property <string> confirm-name;
+
+    function ask-delete(i: int) {
+        root.confirm-delete = true;
+        root.confirm-index = i;
+        root.confirm-name = Backend.saved-scenes[i].name;
+        confirm.show();
+    }
+
+    function save() {
+        if Backend.scene-saved-index(name.text) >= 0 {
+            root.confirm-delete = false;
+            root.confirm-name = name.text;
+            confirm.show();
+        } else {
+            Backend.save-scene(name.text);
+        }
+    }
+
+    ScrollView {
+        VerticalLayout {
+            padding: Theme.pad;
+            spacing: Theme.gap;
+            alignment: start;
+
+            Text {
+                text: "Scenes";
+                font-size: 1.83rem;
+                font-weight: 700;
+                color: Theme.text;
+            }
+
+            Text {
+                text: "Show one lighting look on every device at once. Each device shows it the closest way it can.";
+                wrap: word-wrap;
+                color: Theme.muted;
+            }
+
+            HorizontalLayout {
+                spacing: Theme.gap;
+                alignment: start;
+
+                Text {
+                    width: Theme.label-width;
+                    text: "Scene";
+                    vertical-alignment: center;
+                    color: Theme.text;
+                }
+
+                // AT-SPI drops ComboBox values, so the description says the choice too.
+                ComboBox {
+                    width: 240px;
+                    accessible-id: "scenes/kind";
+                    accessible-label: "Scene";
+                    accessible-description: self.current-value;
+                    accessible-action-set-value(v) => {
+                        Backend.scene-kind-text(v);
+                    }
+                    model: ["Off", "One colour", "Rainbow", "Two colours"];
+                    current-index <=> Backend.scene-kind;
+                }
+            }
+
+            if Backend.scene-kind == 1 || Backend.scene-kind == 3: HorizontalLayout {
+                spacing: Theme.gap;
+                alignment: start;
+
+                Text {
+                    width: Theme.label-width;
+                    text: Backend.scene-kind == 3 ? "Colours" : "Colour";
+                    vertical-alignment: center;
+                    color: Theme.text;
+                }
+
+                ColorSwatch {
+                    aid: "scenes/color/0";
+                    label: Backend.scene-kind == 3 ? "First colour" : "Colour";
+                    value: Backend.scene-a;
+                    picked(c) => {
+                        Backend.scene-a = c;
+                    }
+                    text-edited(t) => {
+                        Backend.scene-color-text(0, t);
+                    }
+                }
+
+                if Backend.scene-kind == 3: ColorSwatch {
+                    aid: "scenes/color/1";
+                    label: "Second colour";
+                    value: Backend.scene-b;
+                    picked(c) => {
+                        Backend.scene-b = c;
+                    }
+                    text-edited(t) => {
+                        Backend.scene-color-text(1, t);
+                    }
+                }
+            }
+
+            if Backend.scene-kind == 2: Text {
+                text: "Each device runs its own rainbow effect.";
+                wrap: word-wrap;
+                color: Theme.muted;
+            }
+            if Backend.scene-kind == 3: Text {
+                text: "Devices show the two colours their own way, often one per zone, and some only the first.";
+                wrap: word-wrap;
+                color: Theme.muted;
+            }
+
+            HorizontalLayout {
+                alignment: start;
+
+                apply := Button {
+                    text: "Show on all devices";
+                    accessible-id: "scenes/apply";
+                    clicked => {
+                        Backend.apply-scene();
+                    }
+                }
+            }
+
+            if Backend.scene-results.length > 0: Text {
+                text: "What each device did";
+                font-weight: 700;
+                color: Theme.text;
+            }
+            // Announced after Show, so a screen reader hears the outcome without looking for it.
+            if Backend.scene-summary != "": Text {
+                text: Backend.scene-summary;
+                color: Theme.text;
+                accessible-role: text;
+                accessible-label: self.text;
+                accessible-live-region: polite;
+            }
+            for r in Backend.scene-results: Rectangle {
+                accessible-role: list-item;
+                accessible-id: "scenes/result/" + r.device;
+                accessible-label: r.name;
+                accessible-description: r.text;
+                height: row.preferred-height;
+
+                row := HorizontalLayout {
+                    spacing: Theme.gap;
+
+                    // The dot shows the outcome in colour; the text says it.
+                    Rectangle {
+                        y: (parent.height - self.height) / 2;
+                        width: 10px;
+                        height: 10px;
+                        border-radius: 5px;
+                        background: Theme.state-color(r.state);
+                    }
+
+                    Text {
+                        width: Theme.label-width - 20px;
+                        text: r.name;
+                        font-weight: 600;
+                        overflow: elide;
+                        color: Theme.text;
+                    }
+
+                    Text {
+                        text: r.text;
+                        wrap: word-wrap;
+                        color: Theme.text;
+                    }
+                }
+            }
+
+            Rectangle {
+                height: 8px;
+            }
+
+            Text {
+                text: "Save as";
+                font-weight: 700;
+                color: Theme.text;
+            }
+
+            HorizontalLayout {
+                spacing: Theme.gap;
+                alignment: start;
+
+                name := LineEdit {
+                    width: 240px;
+                    placeholder-text: "Name, for example evening";
+                    accessible-id: "scenes/save-name";
+                    accessible-label: "Scene name";
+                    accessible-description: root.name-error;
+                    accepted => {
+                        if self.text != "" && root.name-error == "" {
+                            root.save();
+                        }
+                    }
+                }
+
+                // Off while the name can't be saved, rather than refusing after the click.
+                save := Button {
+                    text: "Save";
+                    accessible-id: "scenes/save";
+                    // why it's off, for a screen reader (the error text shows it too)
+                    accessible-description: name.text == "" ? "Type a name first" : root.name-error;
+                    enabled: name.text != "" && root.name-error == "";
+                    clicked => {
+                        root.save();
+                    }
+                }
+            }
+
+            if root.name-error != "": Text {
+                text: root.name-error;
+                wrap: word-wrap;
+                color: Theme.danger;
+            }
+            if Backend.scene-save-error != "": Text {
+                text: Backend.scene-save-error;
+                wrap: word-wrap;
+                color: Theme.danger;
+            }
+
+            Text {
+                text: "Saved scenes";
+                font-weight: 700;
+                color: Theme.text;
+            }
+
+            if Backend.saved-scenes.length == 0: Text {
+                text: "None yet. Saved scenes also show in the tray menu and work with rgbgui --scene <name>.";
+                wrap: word-wrap;
+                color: Theme.muted;
+            }
+            for s[i] in Backend.saved-scenes: HorizontalLayout {
+                spacing: Theme.gap;
+                alignment: start;
+                property <int> focus-request: root.refocus-token;
+                changed focus-request => {
+                    if root.refocus-index == i {
+                        delete.focus();
+                    }
+                }
+
+                Text {
+                    width: Theme.label-width;
+                    text: s.name;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                    overflow: elide;
+                    color: Theme.text;
+                }
+
+                HorizontalLayout {
+                    width: 50px;
+                    spacing: 4px;
+                    alignment: start;
+
+                    if s.kind == 1 || s.kind == 3: Chip {
+                        y: (parent.height - self.height) / 2;
+                        value: s.a;
+                    }
+                    // an outline only, so the descriptions stay in one column
+                    if s.kind == 0 || s.kind == 2: Chip {
+                        y: (parent.height - self.height) / 2;
+                    }
+                    if s.kind == 3: Chip {
+                        y: (parent.height - self.height) / 2;
+                        value: s.b;
+                    }
+                }
+
+                Text {
+                    width: 200px;
+                    text: s.text;
+                    vertical-alignment: center;
+                    overflow: elide;
+                    color: Theme.muted;
+                }
+
+                Button {
+                    text: "Show";
+                    accessible-id: "scenes/saved/" + i + "/apply";
+                    accessible-label: "Show " + s.name;
+                    clicked => {
+                        Backend.apply-saved(i);
+                    }
+                }
+
+                delete := Button {
+                    text: "Delete";
+                    accessible-id: "scenes/saved/" + i + "/delete";
+                    accessible-label: "Delete " + s.name;
+                    clicked => {
+                        root.ask-delete(i);
+                    }
+                }
+            }
+        }
+    }
+
+    confirm := PopupWindow {
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 3;
+        width: 380px;
+        height: confirm-body.preferred-height;
+        close-policy: close-on-click-outside;
+        forward-focus: cancel;
+
+        Rectangle {
+            background: Theme.page;
+            border-radius: Theme.radius;
+            border-width: 1px;
+            border-color: Theme.border;
+        }
+
+        confirm-body := VerticalLayout {
+            padding: 16px;
+            spacing: Theme.gap;
+
+            Text {
+                text: root.confirm-delete ? "Delete the scene \"" + root.confirm-name + "\"?" : "Replace the scene \"" + root.confirm-name + "\"?";
+                font-weight: 700;
+                wrap: word-wrap;
+                color: Theme.text;
+            }
+
+            HorizontalLayout {
+                spacing: Theme.gap;
+                alignment: end;
+
+                // Focus goes back where it came from: the row's Delete, or Save for a replace.
+                // Escape closes the popup without these handlers, and Slint then gives focus
+                // back to the item focused before it opened: the same button when the confirm
+                // was opened from the keyboard. Opened with the mouse, that's whatever had focus.
+                cancel := Button {
+                    text: "Cancel";
+                    accessible-id: "scenes/cancel";
+                    clicked => {
+                        confirm.close();
+                        if root.confirm-delete {
+                            root.refocus-index = root.confirm-index;
+                            root.refocus-token += 1;
+                        } else {
+                            save.focus();
+                        }
+                    }
+                }
+
+                Button {
+                    text: root.confirm-delete ? "Delete" : "Replace";
+                    accessible-id: "scenes/confirm";
+                    clicked => {
+                        confirm.close();
+                        if root.confirm-delete {
+                            Backend.delete-saved(root.confirm-index);
+                            // the row is gone: a deliberate target instead of the list's top
+                            apply.focus();
+                        } else {
+                            Backend.save-scene(root.confirm-name);
+                            save.focus();
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

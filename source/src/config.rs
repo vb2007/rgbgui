@@ -5,6 +5,9 @@
 //! - `settings.conf` (`SETTINGS`): the settings the worker restores when a device reconnects
 //!   (#82), through `load_in` and `save_in`. Each save first copies the old file to
 //!   `settings.conf.bak`.
+//! - `scenes.conf` (`SCENES`): the named scenes saved on the Scenes page (#172), in one
+//!   `[scenes]` section of `name=scene` lines, through `try_load_in` and `save_in`, with the same
+//!   `.bak`. A file of its own, so a bad hand edit there can't void the restore settings.
 //!
 //! Run one instance at a time: with two, the last save wins.
 //! Each file is one section per device id:
@@ -45,6 +48,22 @@ pub fn save(device_id: &str, settings: &Settings) -> io::Result<()> {
     save_with(&file_path(CALIBRATION)?, device_id, settings, false)
 }
 
+/// The saved scenes' file (#172).
+pub const SCENES: &str = "scenes.conf";
+
+/// Like `load_in`, but a file that can't be read or isn't a settings file is an error
+/// instead of an empty section (a missing file is still empty).
+pub fn try_load_in(file: &str, device_id: &str) -> io::Result<Settings> {
+    let dir = dir().ok_or_else(|| io::Error::other("no absolute XDG_CONFIG_HOME or HOME"))?;
+    let path = dir.join(file);
+    let mut sections = read(&path).map_err(|e| at(&path, e))?;
+    Ok(sections.remove(device_id).unwrap_or_default())
+}
+
+fn at(path: &Path, e: io::Error) -> io::Error {
+    io::Error::new(e.kind(), format!("{}: {e}", path.display()))
+}
+
 /// `load` from `file` in the config directory.
 pub fn load_in(file: &str, device_id: &str) -> Settings {
     dir()
@@ -58,7 +77,7 @@ pub fn save_in(file: &str, device_id: &str, settings: &Settings) -> io::Result<(
     save_with(&file_path(file)?, device_id, settings, true)
 }
 
-fn file_path(file: &str) -> io::Result<PathBuf> {
+pub(crate) fn file_path(file: &str) -> io::Result<PathBuf> {
     dir().map(|d| d.join(file)).ok_or_else(|| {
         io::Error::other(format!(
             "{file} not saved: no absolute XDG_CONFIG_HOME or HOME"
