@@ -14,7 +14,7 @@ The app reads each device's settings back where the device allows it. A value th
 |---|---|
 | **AJAZZ AK820 MAX** keyboard (magnetic switches; USB `3151:4015`, wired) | Lighting: 19 effects, brightness, speed, colour (7 presets, custom or rainbow) and direction · per-key colour picture, saved to the keyboard with "Apply", and the choice of stored picture 1, 2 or 3 · backlight on/off · Windows-key lock · switches: preset (comfort, sensitive, gaming, custom) and, in the Custom preset, per-key actuation point, release point and rapid trigger; all four presets and the actuation point are verified on the board, and the rapid-trigger write is taken but not yet tried by feel ([#45](https://github.com/vb2007/rgbgui/issues/45)) · active key layer (1 or 2) · debounce · light-sleep times (Bluetooth, 2.4 GHz) · switch settings apply to key layer 1 only (backlight and Windows-key lock are one setting for both key layers) · keymap and macros: the driver reads and writes them, but their in-app editors are still to come ([#115](https://github.com/vb2007/rgbgui/pull/115), [#68](https://github.com/vb2007/rgbgui/issues/68)), so the page shows only how many keys and macros there are · read-only: firmware, deep-sleep times, report rate, automatic OS detection |
 | **Logitech G502 LIGHTSPEED** mouse (`046d:c08d`, on its cable) | Edits the active onboard profile, kept until "Save to mouse": 5 DPI levels, the default and sniper level, report rate, lighting for the DPI lights and logo (effect, colour, period, brightness) and the 11 button bindings · the current DPI level, which applies at once · switch, discard or reset profiles · battery, firmware |
-| **Logitech G733** headset (`046d:0afe`, through its receiver) | Lighting for both zones (effect, colour, period, brightness) · sidetone · auto power-off · battery · equalizer (read-only) · firmware |
+| **Logitech G733** headset (`046d:0afe`, through its receiver) | Lighting for both zones (effect, colour, period, brightness), restored when the headset comes back on if you turn on "Restore on reconnect" · sidetone · auto power-off · battery · equalizer (read-only) · firmware |
 | **Kingston HyperX Fury / FURY Beast DDR4 RGB** (SMBus address `0x27`) | Effects (static, blink, heartbeat, comet, bounce, cycle, rainbow, off) with colour, brightness and timings · per-LED colour for each stick · reset to factory |
 | **Gigabyte Z790 AORUS ELITE DDR4** motherboard, RGB Fusion 2 (USB `048d:5702`) | For each zone (LED_C1, LED_C2, D_LED1, D_LED2 and the chipset accent): mode (off, static, pulse, flash, double flash, colour cycle, random, or per LED on the ARGB headers), colour, brightness, speed and the effect's own options · ARGB headers: LED count and colour order, with a calibration ruler and a colour-order test, kept in `calibration.conf` · reset lighting · firmware |
 | **Valve Steam Controller** through its wireless puck (`28de:1304`) | Steam-button LED brightness · battery and connection · whether Steam is running. Nothing is sent while Steam runs. The kernel's `hid-steam` driver resets the LED when the app lets go of the controller, so the LED setting lasts only while the app holds the controller (its gamepad is off meanwhile), or always once you turn off hid-steam's mouse mode (`lizard_mode=N`); the app shows the commands and never asks for root |
@@ -22,7 +22,7 @@ The app reads each device's settings back where the device allows it. A value th
 
 In progress: the Gigabyte GeForce RTX 4060 Ti Gaming OC 16G ([#7](https://github.com/vb2007/rgbgui/issues/7)) and more of the Steam Controller's settings ([#77](https://github.com/vb2007/rgbgui/issues/77)). The Xbox 360 wireless receiver ([#13](https://github.com/vb2007/rgbgui/issues/13)) was evaluated and set aside.
 
-Planned per device: the key-map and macro editors ([#115](https://github.com/vb2007/rgbgui/pull/115), [#68](https://github.com/vb2007/rgbgui/issues/68)), the G502's macros and G-Shift bindings ([#24](https://github.com/vb2007/rgbgui/issues/24)), the AK820 MAX's screen ([#42](https://github.com/vb2007/rgbgui/issues/42)) and its remaining settings ([#45](https://github.com/vb2007/rgbgui/issues/45)), the G733 equalizer write ([#37](https://github.com/vb2007/rgbgui/issues/37)) and reconnect handling ([#39](https://github.com/vb2007/rgbgui/issues/39), [#47](https://github.com/vb2007/rgbgui/issues/47)), and the RAM's power-off check ([#43](https://github.com/vb2007/rgbgui/issues/43)) and remaining protocol experiments ([#44](https://github.com/vb2007/rgbgui/issues/44)).
+Planned per device: the key-map and macro editors ([#115](https://github.com/vb2007/rgbgui/pull/115), [#68](https://github.com/vb2007/rgbgui/issues/68)), the G502's macros and G-Shift bindings ([#24](https://github.com/vb2007/rgbgui/issues/24)), the AK820 MAX's screen ([#42](https://github.com/vb2007/rgbgui/issues/42)) and its remaining settings ([#45](https://github.com/vb2007/rgbgui/issues/45)), the G733 equalizer write ([#37](https://github.com/vb2007/rgbgui/issues/37)) and faster reconnect detection ([#39](https://github.com/vb2007/rgbgui/issues/39)), and the RAM's power-off check ([#43](https://github.com/vb2007/rgbgui/issues/43)) and remaining protocol experiments ([#44](https://github.com/vb2007/rgbgui/issues/44)).
 
 ## Install from a release
 
@@ -44,9 +44,13 @@ RGB GUI runs once per user, so two copies never drive the same devices at the sa
 
 To remove it, run `sudo ./uninstall.sh` from the same folder, with the same `--prefix` if you gave one. It keeps your settings in `~/.config/rgbgui` unless you add `--purge`.
 
+## Scenes
+
+The **Scenes** page, at the top of the device list, shows one lighting look on every device at once: off, one colour, a rainbow or two colours. Each device shows it the closest way it can, and the page lists what each one did. A scene can be saved under a name; saved scenes also show in the tray menu and work from the command line.
+
 ## Scenes from the command line
 
-`rgbgui --scene <scene>` shows a lighting scene on every device through the running app, then exits. The scene is `off`, `white`, `rainbow` or `static:RRGGBB` (a hex colour, such as `static:ff0000`). It exits 0 once the app has queued the scene, 1 if the app isn't running or didn't take it, and 2 for a scene it doesn't know. It never starts the app or drives a device itself. Bind it to keys in Hyprland, for example in `~/.config/hypr/hyprland.lua` (Hyprland 0.55 and later):
+`rgbgui --scene <scene>` shows a lighting scene on every device through the running app, then exits. The scene is `off`, `white`, `rainbow`, `static:RRGGBB` (a hex colour, such as `static:ff0000`), `two:RRGGBB,RRGGBB` (two colours) or the name of a scene saved on the Scenes page (lower-case letters, digits and dashes, such as `evening`). It exits 0 once the app has queued the scene, 1 if the app isn't running, didn't take it or has no saved scene of that name, and 2 for something that is neither a scene nor a name. After an upgrade, restart the app before using saved names: an older one refuses them. It never starts the app or drives a device itself. Bind it to keys in Hyprland, for example in `~/.config/hypr/hyprland.lua` (Hyprland 0.55 and later):
 
 ```lua
 hl.bind("SUPER + F9", hl.dsp.exec_cmd("rgbgui --scene off"))
@@ -67,7 +71,7 @@ cargo run --release
 
 ### Demo mode
 
-`RGBGUI_MOCK=1` shows a set of simulated devices instead of the real ones, covering every kind of control. It needs no hardware and no permissions.
+`RGBGUI_MOCK=1` shows a set of simulated devices instead of the real ones, covering every kind of control. It needs no hardware and no permissions, and it keeps whatever it saves in a temporary directory, never in your `~/.config/rgbgui`.
 
 ```sh
 cd source
@@ -93,6 +97,8 @@ Then reboot. Replugging refreshes only the USB devices, and permissions set by o
 ### Files the app writes
 
 - `$XDG_CONFIG_HOME/rgbgui/calibration.conf` (default `~/.config/rgbgui/calibration.conf`): settings the hardware can't detect or store, such as the LED count and colour order of a motherboard ARGB header.
+- `$XDG_CONFIG_HOME/rgbgui/settings.conf`: for each device whose "Restore on reconnect" switch is on, the settings it forgets when it powers off (so far the G733's lighting), as you last set them in the app. They're written back when the device comes back on, never on a timer. Each save first copies the old file to `settings.conf.bak`.
+- `$XDG_CONFIG_HOME/rgbgui/scenes.conf`: the scenes saved on the Scenes page, one `name=scene` line each under a `[scenes]` header (such as `[scenes]` then `evening=static:ff8000`). Each save first copies the old file to `scenes.conf.bak`. A line that isn't valid is skipped with a warning; a line without `=` makes the whole file unreadable, and saved scenes then start empty.
 - `$XDG_DATA_HOME/rgbgui/backup/` (default `~/.local/share/rgbgui/backup/`): before the first flash write of a session, the G502 driver saves all the mouse's profile sectors here.
 
 ## How it works
@@ -119,8 +125,8 @@ All screenshots are of demo mode.
 | The About dialog, with the Slint attribution | A key map: select keys, pick an action or a key combination, apply |
 | ![Macro editor](docs/screenshots/macros.png) | ![Screen picture](docs/screenshots/screen-picture.png) |
 | A macro: key presses, delays and mouse steps, with the device's byte limits | A screen picture: the file as it will be sent, and what was sent this session |
-| ![Dynamic keystroke](docs/screenshots/dks.png) | |
-| Dynamic keystroke: pick a key, then what it does at each stage of travel | |
+| ![Dynamic keystroke](docs/screenshots/dks.png) | ![Scenes page](docs/screenshots/scenes-page.png) |
+| Dynamic keystroke: pick a key, then what it does at each stage of travel | The Scenes page: one look on every device, what each device did, and saved scenes |
 
 ## Development
 

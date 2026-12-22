@@ -6,6 +6,7 @@ pub mod hidpp;
 pub mod instance;
 pub mod model;
 pub mod notify;
+pub mod restore;
 pub mod scene;
 pub mod transport;
 pub mod worker;

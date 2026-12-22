@@ -3,6 +3,7 @@
 //! `replay` too, so both paths report failures the same way.
 
 use crate::model::{Device, Fit, Scene, ScenePlan, Value};
+use std::collections::BTreeMap;
 use std::io;
 
 /// What a replay did: the indices of the changes `set` accepted, and every failure.
@@ -64,41 +65,176 @@ pub fn order(slow: &[bool]) -> Vec<usize> {
 }
 
 /// Applies one device's plan. A plan that presses an action (a `Trigger`: save, apply, reset)
-/// is refused before anything is sent, whatever the driver planned. The error is the control
-/// it failed on and the device's own error, kind and OS code intact, so a lost device still
-/// reads as disconnected.
-pub fn run(device: &mut dyn Device, plan: &ScenePlan) -> Result<(), (String, io::Error)> {
-    if let Some((id, _)) = plan.changes.iter().find(|(_, v)| *v == Value::Trigger) {
+/// is refused before anything is sent, whatever the driver planned. The error is the index
+/// of the change it failed on (a plan may write one control twice) and the device's own
+/// error, kind and OS code intact, so a lost device still reads as disconnected.
+pub fn run(device: &mut dyn Device, plan: &ScenePlan) -> Result<(), (usize, io::Error)> {
+    if let Some(i) = plan.changes.iter().position(|(_, v)| *v == Value::Trigger) {
         let e = io::Error::new(
             io::ErrorKind::InvalidInput,
             "a scene never presses an action",
         );
-        return Err((id.clone(), e));
+        return Err((i, e));
     }
-    apply(device, &plan.changes).map_err(|(i, e)| (plan.changes[i].0.clone(), e))
+    apply(device, &plan.changes)
 }
 
 /// The scenes `rgbgui --scene` accepts (#143), for messages.
-pub const FORMS: &str = "off, white, rainbow or static:RRGGBB";
+pub const FORMS: &str = "off, white, rainbow, static:RRGGBB, two:RRGGBB,RRGGBB";
+/// What a saved scene's name may be, for messages.
+pub const NAME_RULE: &str =
+    "a saved scene's name (1–24 lower-case letters, digits or dashes, starting with a letter)";
 
-/// Parses a `--scene` argument. It also reads the running instance's socket, so only these
-/// exact forms pass: `off`, `white`, `rainbow`, `static:` and 6 hex digits.
+/// Parses a `--scene` argument. It also reads the running instance's socket and the saved
+/// scenes, so only these exact forms pass: `off`, `white`, `rainbow`, `static:` and 6 hex
+/// digits, `two:` and two such colours joined by a comma.
 pub fn parse(arg: &str) -> Result<Scene, String> {
     let hex = |h: &str| {
         let ok = h.len() == 6 && h.bytes().all(|b| b.is_ascii_hexdigit());
         let byte = |i| u8::from_str_radix(&h[i..i + 2], 16).ok();
         ok.then(|| Some([byte(0)?, byte(2)?, byte(4)?])).flatten()
     };
+    let unknown = || format!("unknown scene {arg:?}: use one of {FORMS}");
     match arg {
         "off" => Ok(Scene::Off),
         "white" => Ok(Scene::Static([255, 255, 255])),
         "rainbow" => Ok(Scene::Rainbow),
-        _ => arg
-            .strip_prefix("static:")
-            .and_then(hex)
-            .map(Scene::Static)
-            .ok_or_else(|| format!("unknown scene {arg:?}: use {FORMS}")),
+        _ => {
+            if let Some(h) = arg.strip_prefix("static:") {
+                return hex(h).map(Scene::Static).ok_or_else(unknown);
+            }
+            let (a, b) = arg
+                .strip_prefix("two:")
+                .and_then(|p| p.split_once(','))
+                .ok_or_else(unknown)?;
+            Ok(Scene::TwoColour(
+                hex(a).ok_or_else(unknown)?,
+                hex(b).ok_or_else(unknown)?,
+            ))
+        }
     }
+}
+
+/// The text form `parse` reads back: its exact inverse (white comes out as `static:ffffff`).
+pub fn to_text(scene: &Scene) -> String {
+    let hex = |c: [u8; 3]| format!("{:02x}{:02x}{:02x}", c[0], c[1], c[2]);
+    match *scene {
+        Scene::Off => "off".into(),
+        Scene::Static(c) => format!("static:{}", hex(c)),
+        Scene::Rainbow => "rainbow".into(),
+        Scene::TwoColour(a, b) => format!("two:{},{}", hex(a), hex(b)),
+    }
+}
+
+/// At most this many saved scenes, so scenes.conf and the page stay small.
+pub const MAX_SAVED: usize = 20;
+/// At most this many saved scenes in the tray menu; the rest are on the page.
+pub const TRAY_SAVED: usize = 10;
+
+/// Whether `name` may name a saved scene: 1–24 characters from `a-z`, `0-9` and `-`,
+/// starting with a letter, and not a scene of its own (`off`, `white`, `rainbow`). So a name
+/// is a safe settings key, socket word and shell argument, and never reads as a scene.
+pub fn valid_name(name: &str) -> Result<(), String> {
+    let ok_chars = name
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    let starts = name.bytes().next().is_some_and(|b| b.is_ascii_lowercase());
+    if !(1..=24).contains(&name.len()) || !ok_chars || !starts {
+        return Err(format!(
+            "{name:?} isn't a scene name: 1–24 lower-case letters, digits or dashes, starting with a letter"
+        ));
+    }
+    if parse(name).is_ok() {
+        return Err(format!("{name:?} is a built-in scene"));
+    }
+    Ok(())
+}
+
+/// A `--scene` argument: a scene written out, or the name of a saved one.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SceneArg {
+    Scene(Scene),
+    Name(String),
+}
+
+/// `parse`, or else a valid saved-scene name; anything else is refused, with both forms named.
+pub fn parse_arg(arg: &str) -> Result<SceneArg, String> {
+    match parse(arg) {
+        Ok(scene) => Ok(SceneArg::Scene(scene)),
+        Err(_) => valid_name(arg)
+            .map(|()| SceneArg::Name(arg.to_string()))
+            .map_err(|_| format!("unknown scene {arg:?}: use one of {FORMS}, or {NAME_RULE}")),
+    }
+}
+
+/// The saved scenes from scenes.conf's section (name → text), in name order, and one
+/// message for each entry dropped as invalid (a file edited by hand can hold anything).
+/// Entries past `MAX_SAVED` are dropped too.
+pub fn saved_from(section: &BTreeMap<String, String>) -> (Vec<(String, Scene)>, Vec<String>) {
+    let (mut saved, mut dropped) = (Vec::new(), Vec::new());
+    for (name, text) in section {
+        match valid_name(name).and_then(|()| parse(text)) {
+            Ok(_) if saved.len() == MAX_SAVED => {
+                dropped.push(format!("saved scene {name:?} dropped: over {MAX_SAVED}"))
+            }
+            Ok(scene) => saved.push((name.clone(), scene)),
+            Err(e) => dropped.push(format!("saved scene {name:?} dropped: {e}")),
+        }
+    }
+    (saved, dropped)
+}
+
+/// The section of `scenes.conf` that holds the saved scenes.
+pub const SAVED_SECTION: &str = "scenes";
+
+/// The saved scenes from `scenes.conf`. Each invalid entry (a line edited by hand) is
+/// dropped with one line on stderr and the valid ones kept. A file that can't be read, or
+/// isn't a settings file at all (a line without `=`), is an error.
+pub fn try_load_saved() -> io::Result<Vec<(String, Scene)>> {
+    let section = crate::config::try_load_in(crate::config::SCENES, SAVED_SECTION)?;
+    let (saved, dropped) = saved_from(&section);
+    for d in dropped {
+        eprintln!("rgbgui: {d}");
+    }
+    Ok(saved)
+}
+
+/// `try_load_saved`, with an unreadable file reported on stderr and read as no scenes.
+pub fn load_saved() -> Vec<(String, Scene)> {
+    try_load_saved().unwrap_or_else(|e| {
+        eprintln!("rgbgui: saved scenes not read: {e}");
+        Vec::new()
+    })
+}
+
+/// Writes the saved scenes to `scenes.conf` (with its `.bak` of the file before).
+pub fn store_saved(saved: &[(String, Scene)]) -> io::Result<()> {
+    crate::config::save_in(crate::config::SCENES, SAVED_SECTION, &saved_to(saved))
+}
+
+/// scenes.conf's section for `saved`.
+pub fn saved_to(saved: &[(String, Scene)]) -> BTreeMap<String, String> {
+    saved.iter().map(|(n, s)| (n.clone(), to_text(s))).collect()
+}
+
+/// Saves `scene` as `name` (replacing a scene of that name), keeping the list in name order.
+/// Refused for an invalid name, or a new name once `MAX_SAVED` scenes exist.
+pub fn save_named(
+    saved: &mut Vec<(String, Scene)>,
+    name: &str,
+    scene: Scene,
+) -> Result<(), String> {
+    valid_name(name)?;
+    match saved.binary_search_by(|(n, _)| n.as_str().cmp(name)) {
+        Ok(i) => saved[i].1 = scene,
+        Err(_) if saved.len() >= MAX_SAVED => {
+            return Err(format!(
+                "{MAX_SAVED} scenes are saved already: delete one first"
+            ));
+        }
+        Err(i) => saved.insert(i, (name.to_string(), scene)),
+    }
+    Ok(())
 }
 
 /// For drivers' tests: whether `plan` fits `controls` (the driver's full state). Every change
@@ -133,6 +269,154 @@ mod tests {
     use super::*;
 
     #[test]
+    fn two_colour_texts_and_their_near_misses() {
+        assert_eq!(
+            parse("two:ff0000,00ff00"),
+            Ok(Scene::TwoColour([255, 0, 0], [0, 255, 0]))
+        );
+        for bad in [
+            "two:ff0000",
+            "two:ff0000,",
+            "two:,00ff00",
+            "two:ff0000,00ff00,0000ff",
+            "two:ff0000, 00ff00",
+            "two: ff0000,00ff00",
+            "two:#ff0000,#00ff00",
+            "two:ff0000;00ff00",
+            "two:ff000,00ff00",
+            "TWO:ff0000,00ff00",
+            "two:ff0000,00ff00\n",
+        ] {
+            assert!(parse(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn to_text_is_the_inverse_of_parse() {
+        for scene in [
+            Scene::Off,
+            Scene::Rainbow,
+            Scene::Static([255, 255, 255]),
+            Scene::Static([0, 10, 171]),
+            Scene::TwoColour([1, 2, 3], [254, 253, 252]),
+        ] {
+            assert_eq!(parse(&to_text(&scene)), Ok(scene), "{scene:?}");
+        }
+        assert_eq!(to_text(&Scene::Static([255, 128, 0])), "static:ff8000");
+    }
+
+    #[test]
+    fn scene_names_follow_the_strict_rules() {
+        for good in ["evening", "a", "red-2", "z9", "abcdefghijklmnopqrstuvwx"] {
+            assert_eq!(valid_name(good), Ok(()), "{good}");
+        }
+        for bad in [
+            "",
+            "Evening",
+            "2red",
+            "-red",
+            "off",
+            "white",
+            "rainbow",
+            "a:b",
+            "static:ff0000",
+            "a b",
+            "a\nb",
+            "é",
+            "red_2",
+            "a=b",
+            "[a]",
+            "#a",
+            "abcdefghijklmnopqrstuvwxy",
+        ] {
+            assert!(valid_name(bad).is_err(), "{bad:?}");
+        }
+        assert_eq!(parse_arg("off"), Ok(SceneArg::Scene(Scene::Off)));
+        assert_eq!(parse_arg("evening"), Ok(SceneArg::Name("evening".into())));
+        assert!(parse_arg("static:zz0000").is_err());
+        let e = parse_arg("Evening").unwrap_err();
+        assert!(e.contains(FORMS) && e.contains(NAME_RULE), "{e}");
+    }
+
+    #[test]
+    fn saved_scenes_load_drop_bad_entries_and_stay_capped() {
+        let mut section = BTreeMap::new();
+        section.insert("evening".to_string(), "static:ff8000".to_string());
+        section.insert("Bad Name".to_string(), "rainbow".to_string());
+        section.insert("broken".to_string(), "static:nothex".to_string());
+        section.insert("party".to_string(), "two:ff0000,0000ff".to_string());
+        let (saved, dropped) = saved_from(&section);
+        assert_eq!(
+            saved,
+            [
+                ("evening".to_string(), Scene::Static([255, 128, 0])),
+                (
+                    "party".to_string(),
+                    Scene::TwoColour([255, 0, 0], [0, 0, 255])
+                ),
+            ]
+        );
+        assert_eq!(dropped.len(), 2);
+        assert_eq!(saved_from(&saved_to(&saved)).0, saved);
+
+        let many: BTreeMap<String, String> = (0..25)
+            .map(|i| (format!("s{i:02}"), "off".to_string()))
+            .collect();
+        let (saved, dropped) = saved_from(&many);
+        assert_eq!((saved.len(), dropped.len()), (MAX_SAVED, 5));
+    }
+
+    // One test for everything that touches this process's scenes.conf: two would race on it
+    // (tests run in parallel and a hand-written file bypasses config's save lock).
+    #[test]
+    fn saved_scenes_round_trip_through_scenes_conf_and_a_broken_file_is_an_error() {
+        // under test, config writes to a private directory of this process
+        let saved = vec![
+            ("day".to_string(), Scene::Rainbow),
+            ("night".to_string(), Scene::TwoColour([1, 2, 3], [4, 5, 6])),
+        ];
+        store_saved(&saved).unwrap();
+        assert_eq!(load_saved(), saved);
+        let raw = crate::config::load_in(crate::config::SCENES, SAVED_SECTION);
+        assert_eq!(raw["night"], "two:010203,040506");
+
+        // a hand edit with a line that isn't `name=scene`: an error, and settings.conf is
+        // untouched
+        let settings = crate::config::Settings::from([("x".to_string(), "1".to_string())]);
+        crate::config::save_in(crate::config::SETTINGS, "dev:1", &settings).unwrap();
+        std::fs::write(
+            crate::config::file_path(crate::config::SCENES).unwrap(),
+            "[scenes]\njust words\n",
+        )
+        .unwrap();
+        assert!(try_load_saved().is_err());
+        assert!(load_saved().is_empty());
+        assert_eq!(
+            crate::config::load_in(crate::config::SETTINGS, "dev:1"),
+            settings
+        );
+        store_saved(&[]).unwrap();
+        assert!(load_saved().is_empty());
+    }
+
+    #[test]
+    fn save_named_replaces_inserts_in_order_and_refuses_past_the_cap() {
+        let mut saved = Vec::new();
+        save_named(&mut saved, "night", Scene::Off).unwrap();
+        save_named(&mut saved, "day", Scene::Rainbow).unwrap();
+        save_named(&mut saved, "night", Scene::Static([1, 1, 1])).unwrap();
+        let names: Vec<&str> = saved.iter().map(|s| s.0.as_str()).collect();
+        assert_eq!(names, ["day", "night"]);
+        assert_eq!(saved[1].1, Scene::Static([1, 1, 1]));
+        assert!(save_named(&mut saved, "Off", Scene::Off).is_err());
+        for i in saved.len()..MAX_SAVED {
+            save_named(&mut saved, &format!("s{i:02}"), Scene::Off).unwrap();
+        }
+        assert!(save_named(&mut saved, "one-more", Scene::Off).is_err());
+        assert!(save_named(&mut saved, "day", Scene::Off).is_ok()); // replacing is fine at the cap
+    }
+
+    #[test]
     fn parse_accepts_only_the_listed_forms() {
         assert_eq!(parse("off"), Ok(Scene::Off));
         assert_eq!(parse("white"), Ok(Scene::Static([255, 255, 255])));
@@ -161,7 +445,6 @@ mod tests {
             "static:ff0000\n",
             "STATIC:ff0000",
             "static:ff0000,00ff00",
-            "two:ff0000,00ff00",
             "scene off",
             "static:ff000é",
         ] {
@@ -258,11 +541,8 @@ mod tests {
         let mut d = Fake::new("d", ScenePlan::unsupported(""));
         d.refuse = vec!["f1"];
         d.kind = io::ErrorKind::PermissionDenied;
-        let (id, e) = run(&mut d, &ScenePlan::close(changes(&["f1", "f2"]), "near")).unwrap_err();
-        assert_eq!(
-            (id.as_str(), e.kind()),
-            ("f1", io::ErrorKind::PermissionDenied)
-        );
+        let (i, e) = run(&mut d, &ScenePlan::close(changes(&["f1", "f2"]), "near")).unwrap_err();
+        assert_eq!((i, e.kind()), (0, io::ErrorKind::PermissionDenied));
         assert_eq!(e.to_string(), "f1 refused");
         assert!(d.sets.is_empty());
     }
@@ -274,11 +554,8 @@ mod tests {
             ("color".into(), Value::Index(0)),
             ("save".into(), Value::Trigger),
         ]);
-        let (id, e) = run(&mut d, &plan).unwrap_err();
-        assert_eq!(
-            (id.as_str(), e.kind()),
-            ("save", io::ErrorKind::InvalidInput)
-        );
+        let (i, e) = run(&mut d, &plan).unwrap_err();
+        assert_eq!((i, e.kind()), (1, io::ErrorKind::InvalidInput));
         assert!(d.sets.is_empty());
         let controls = [Control::new("save", "Save", Kind::Action)];
         let press = ScenePlan::exact(vec![("save".into(), Value::Trigger)]);
