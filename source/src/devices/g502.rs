@@ -6,7 +6,10 @@
 //! live feature table are in the research dossier on issue #9.
 
 use crate::hidpp::{self, DEVICE_INDEX_WIRED, Hidpp};
-use crate::model::{Control, Device, DeviceKind, Kind, Scene, ScenePlan, Step, Value, valid_usage};
+use crate::model::{
+    Action, Control, Device, DeviceKind, Key, Kind, Macro, MacroSize, Scene, ScenePlan, Step,
+    StepKind, Value, valid_usage,
+};
 use crate::transport::hidraw;
 use std::fs::File;
 use std::io::{self, Read, Write};
@@ -940,6 +943,14 @@ pub fn actions() -> Vec<(String, Binding)> {
     a
 }
 
+/// Whether macro writes and macro bindings are allowed. Off until a live test shows the
+/// firmware runs a macro written in this format (#24).
+const MACROS_VERIFIED: bool = false;
+
+fn actions_names() -> Vec<String> {
+    actions().into_iter().map(|(n, _)| n).collect()
+}
+
 pub const EFFECTS: [&str; 4] = ["Off", "Fixed colour", "Colour cycle", "Breathing"];
 /// Zone 0 (0x8070 location 1) is the DPI indicator, zone 1 (location 2) the G logo,
 /// both confirmed by eye on the mouse.
@@ -977,6 +988,11 @@ pub struct Session<T: Read + Write> {
     reload_pending: bool,
     backup_root: PathBuf,
     backed_up: bool,
+    /// Bindings read from the mouse that have no name, in the order first seen: the KeyMap
+    /// options after the named actions and macro slots (append-only, as the model requires).
+    customs: Vec<Binding>,
+    /// The macro sectors, read once when the Macros control is first built.
+    macro_sectors: Option<Vec<[u8; SECTOR_SIZE]>>,
 }
 
 impl<T: Read + Write> Session<T> {
@@ -1020,6 +1036,8 @@ impl<T: Read + Write> Session<T> {
             reload_pending: false,
             backup_root,
             backed_up: false,
+            customs: Vec::new(),
+            macro_sectors: None,
         };
         s.reload()?;
         Ok(s)
@@ -1434,6 +1452,201 @@ impl<T: Read + Write> Session<T> {
                 let _ = self.send_staged_led(zone);
             }
         }
+    }
+
+    // ---- KeyMap and Macros (#41): built and tested now, sent from controls() once the
+    // ---- key-map and macro editors exist (#58).
+
+    /// The macro slots: one macro per macro sector, at offset 0.
+    fn macro_slot_sectors(&self) -> std::ops::Range<u16> {
+        self.profiles + 1..self.sectors
+    }
+
+    /// The binding of KeyMap option `n`: a named action, a macro slot, or a custom binding.
+    fn option_binding(&self, n: usize) -> Option<Binding> {
+        let named = actions();
+        let slots = self.macro_slot_sectors();
+        if let Some((_, b)) = named.get(n) {
+            return Some(*b);
+        }
+        let n = n - named.len();
+        if n < slots.len() {
+            return Some(Binding::Macro {
+                sector: (slots.start as usize + n) as u8,
+                address: 0,
+            });
+        }
+        self.customs.get(n - slots.len()).copied()
+    }
+
+    /// The KeyMap action of a binding, appending it to the customs if it has no name.
+    fn binding_action(&mut self, b: Binding) -> Action {
+        let named = actions();
+        let slots = self.macro_slot_sectors();
+        if let Some(i) = named.iter().position(|(_, x)| *x == b) {
+            return Action::Named(i);
+        }
+        if let Binding::Macro { sector, address: 0 } = b
+            && slots.contains(&(sector as u16))
+        {
+            return Action::Named(named.len() + (sector as u16 - slots.start) as usize);
+        }
+        if let Some(u) = binding_usages(b) {
+            return Action::Keys(u);
+        }
+        let i = match self.customs.iter().position(|x| *x == b) {
+            Some(i) => i,
+            None => {
+                self.customs.push(b);
+                self.customs.len() - 1
+            }
+        };
+        Action::Named(named.len() + slots.len() + i)
+    }
+
+    /// The KeyMap of one bank (`gshift`: the G-Shift bank) from the staged profile.
+    pub fn key_map(&mut self, gshift: bool) -> Kind {
+        let bindings: Vec<Binding> = (0..BUTTONS)
+            .map(|i| {
+                if gshift {
+                    self.staged.gshift_binding(i)
+                } else {
+                    self.staged.binding(i)
+                }
+            })
+            .collect();
+        let actions = bindings
+            .into_iter()
+            .map(|b| Some(self.binding_action(b)))
+            .collect();
+        let mut options: Vec<String> = actions_names();
+        options.extend((1..=self.macro_slot_sectors().len()).map(|n| format!("Macro {n}")));
+        options.extend(self.customs.iter().map(|b| {
+            let [a, c, d, e] = b.encode();
+            format!("Custom {a:02X} {c:02X} {d:02X} {e:02X}")
+        }));
+        let keys = BUTTON_NAMES
+            .iter()
+            .enumerate()
+            .map(|(i, name)| Key {
+                label: name.to_string(),
+                // Wide keys, so labels such as "Wheel tilt left" or a chord fit (rgbgui-9e).
+                x: 0.0,
+                y: i as f32,
+                w: 4.0,
+                h: 1.0,
+                led_index: 0,
+            })
+            .collect();
+        Kind::KeyMap {
+            keys,
+            actions,
+            options,
+            max_keys: 9,
+        }
+    }
+
+    /// Applies a KeyMap action to button `i` of one bank (staged; Save writes it).
+    pub fn set_action(&mut self, gshift: bool, i: usize, action: &Action) -> io::Result<()> {
+        if i >= BUTTONS {
+            return Err(refuse(format!("no button {i}")));
+        }
+        let current = if gshift {
+            self.staged.gshift_binding(i)
+        } else {
+            self.staged.binding(i)
+        };
+        let binding = match action {
+            Action::Keys(usages) => usages_binding(usages).ok_or_else(|| {
+                refuse("this mouse binds one key with modifiers, or one consumer key")
+            })?,
+            Action::Named(n) => match self.option_binding(*n) {
+                Some(Binding::Macro { .. }) if !MACROS_VERIFIED => {
+                    return Err(refuse("binding a macro isn't verified on this mouse yet"));
+                }
+                // A custom binding can only stay where it is.
+                Some(b)
+                    if *n >= actions().len() + self.macro_slot_sectors().len() && b != current =>
+                {
+                    return Err(refuse("pick a named action for this button"));
+                }
+                Some(b) => b,
+                None => return Err(refuse(format!("no option {n}"))),
+            },
+        };
+        if !gshift && i == 0 && binding != Binding::Mouse(0x01) {
+            return Err(refuse("left click must stay bound to left click"));
+        }
+        if gshift {
+            self.staged.set_gshift_binding(i, binding);
+        } else {
+            self.staged.set_binding(i, binding);
+        }
+        Ok(())
+    }
+
+    /// The Macros control: one slot per macro sector. A slot that doesn't decode, or holds
+    /// steps the model can't show, is `steps: None` and kept as it is.
+    pub fn macros_kind(&mut self) -> io::Result<Kind> {
+        if self.macro_sectors.is_none() {
+            let mut sectors = Vec::new();
+            for sector in self.macro_slot_sectors() {
+                sectors.push(self.read_sector(sector)?);
+            }
+            self.macro_sectors = Some(sectors);
+        }
+        let slots = self.macro_slot_sectors();
+        let data = self.macro_sectors.clone().unwrap_or_default();
+        let body = SECTOR_SIZE - 2;
+        let mut unreadable = 0;
+        let macros = (0..slots.len())
+            .map(|n| {
+                let sector = slots.start + n as u16;
+                let steps = decode_macro(
+                    |s| slots.contains(&s).then(|| data[(s - slots.start) as usize]),
+                    sector,
+                    0,
+                )
+                .ok()
+                .and_then(|ops| ops_to_steps(&ops));
+                if steps.is_none() {
+                    unreadable += 1;
+                }
+                let me = Binding::Macro {
+                    sector: sector as u8,
+                    address: 0,
+                };
+                let bound = (0..16)
+                    .any(|i| self.staged.binding(i) == me || self.staged.gshift_binding(i) == me);
+                Macro {
+                    name: format!("Macro {}", n + 1),
+                    repeat: None,
+                    steps,
+                    bound,
+                }
+            })
+            .collect();
+        Ok(Kind::Macros {
+            macros,
+            steps: vec![
+                StepKind::Key,
+                StepKind::Consumer,
+                StepKind::Button,
+                StepKind::Delay,
+                StepKind::Move,
+                StepKind::Scroll,
+            ],
+            buttons: 5,
+            max_bytes: body,
+            // Undecodable slots keep their whole sector.
+            max_total: body * (slots.len() - unreadable),
+            size: MacroSize(macro_size),
+        })
+    }
+
+    /// Replaces macro slot `i`. Refused until the macro format is verified on the mouse.
+    pub fn set_macro(&mut self, _i: usize, _m: &Macro) -> io::Result<()> {
+        Err(refuse("macro editing isn't verified on this mouse yet"))
     }
 
     pub fn controls(&mut self) -> io::Result<Vec<Control>> {
@@ -4097,6 +4310,194 @@ mod tests {
             s.set("gshift_buttons", &Value::Binding(BUTTONS, dpi_up))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn key_maps_show_both_banks() {
+        let (mut s, _st, _tmp) = session("keymap");
+        let Kind::KeyMap {
+            keys,
+            actions,
+            options,
+            max_keys,
+        } = s.key_map(false)
+        else {
+            panic!()
+        };
+        assert_eq!(
+            (keys.len(), max_keys, keys[10].label.as_str()),
+            (BUTTONS, 9, "Wheel tilt left")
+        );
+        assert_eq!((keys[3].x, keys[3].y, keys[3].w), (0.0, 3.0, 4.0));
+        let name = |a: &Option<Action>| match a {
+            Some(Action::Named(n)) => options[*n].clone(),
+            other => format!("{other:?}"),
+        };
+        assert_eq!(name(&actions[0]), "Left click");
+        assert_eq!(name(&actions[8]), "Battery indicator");
+        let named = actions_names().len();
+        assert_eq!(options[named], "Macro 1");
+        assert_eq!(options[named + 9], "Macro 10");
+        assert_eq!(
+            options.len(),
+            named + 10,
+            "no customs on the user's profile"
+        );
+        let Kind::KeyMap {
+            actions, options, ..
+        } = s.key_map(true)
+        else {
+            panic!()
+        };
+        assert!(
+            actions
+                .iter()
+                .all(|a| matches!(a, Some(Action::Named(n)) if options[*n] == "Disabled"))
+        );
+    }
+
+    #[test]
+    fn key_map_actions_stage_bindings() {
+        let (mut s, _st, _tmp) = session("keymap-set");
+        let ctrl_c = vec![0x0007_00E0, 0x0007_0006];
+        s.set_action(false, 8, &Action::Keys(ctrl_c.clone()))
+            .unwrap();
+        assert_eq!(
+            s.staged.binding(8),
+            Binding::Key {
+                modifiers: 0x01,
+                key: 0x06
+            }
+        );
+        // Ctrl+C is also a named action ("Copy (Ctrl+C)"), which wins when shown.
+        let Kind::KeyMap {
+            actions, options, ..
+        } = s.key_map(false)
+        else {
+            panic!()
+        };
+        assert!(matches!(&actions[8], Some(Action::Named(n)) if options[*n] == "Copy (Ctrl+C)"));
+        s.set_action(true, 2, &Action::Keys(vec![0x0007_0004]))
+            .unwrap(); // G-Shift: "a"
+        assert_eq!(
+            s.staged.gshift_binding(2),
+            Binding::Key {
+                modifiers: 0,
+                key: 0x04
+            }
+        );
+        let vol = actions_names()
+            .iter()
+            .position(|n| n == "Volume up")
+            .unwrap();
+        s.set_action(true, 0, &Action::Named(vol)).unwrap(); // no left-click rule in G-Shift
+        // Refused: left click, a macro slot, two keys, a bad option, a bad button.
+        let named = actions_names().len();
+        assert!(s.set_action(false, 0, &Action::Named(vol)).is_err());
+        let e = s.set_action(false, 8, &Action::Named(named)).unwrap_err();
+        assert!(e.to_string().contains("macro"), "{e}");
+        assert!(
+            s.set_action(false, 8, &Action::Keys(vec![0x0007_0004, 0x0007_0005]))
+                .is_err()
+        );
+        assert!(s.set_action(false, 8, &Action::Named(999)).is_err());
+        assert!(s.set_action(false, BUTTONS, &Action::Keys(ctrl_c)).is_err());
+    }
+
+    #[test]
+    fn unnamed_bindings_become_append_only_customs() {
+        let (mut s, _st, _tmp) = session("keymap-custom");
+        s.staged
+            .set_binding(5, Binding::Raw([0x10, 0x06, 0x00, 0x00])); // a "stop macro"
+        s.staged.set_binding(
+            6,
+            Binding::Macro {
+                sector: 6,
+                address: 0x20,
+            },
+        ); // not a slot start
+        let Kind::KeyMap {
+            actions, options, ..
+        } = s.key_map(false)
+        else {
+            panic!()
+        };
+        let named = actions_names().len() + 10;
+        assert_eq!(
+            options[named..],
+            ["Custom 10 06 00 00", "Custom 00 06 00 20"]
+        );
+        assert_eq!(actions[5], Some(Action::Named(named)));
+        // Kept where it is; refused anywhere else.
+        s.set_action(false, 5, &Action::Named(named)).unwrap();
+        assert!(s.set_action(false, 7, &Action::Named(named)).is_err());
+        // The list only grows: the customs stay after the bindings change.
+        s.staged.set_binding(5, Binding::Disabled);
+        let Kind::KeyMap { options: later, .. } = s.key_map(false) else {
+            panic!()
+        };
+        assert_eq!(later[..options.len()], options[..]);
+    }
+
+    #[test]
+    fn macros_show_slots_read_only() {
+        let (mut s, st, _tmp) = session("macros-kind");
+        // Slot 2 (sector 7) holds "a", bound to G9's G-Shift slot; slot 3 holds a loop.
+        st.borrow_mut().sectors.insert(7, sealed_macro(&TYPE_A));
+        st.borrow_mut()
+            .sectors
+            .insert(8, sealed_macro(&[MacroOp::Flow(0x02)]));
+        s.staged.set_gshift_binding(
+            8,
+            Binding::Macro {
+                sector: 7,
+                address: 0,
+            },
+        );
+        let Kind::Macros {
+            macros,
+            buttons,
+            max_bytes,
+            max_total,
+            size,
+            steps,
+        } = s.macros_kind().unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!((macros.len(), buttons, max_bytes), (10, 5, 253));
+        assert_eq!(
+            max_total,
+            253 * 9,
+            "the loop's sector is kept, so it doesn't count"
+        );
+        assert!(steps.contains(&StepKind::Consumer));
+        assert_eq!(macros[0].steps, Some(vec![]), "erased = empty");
+        assert!(!macros[0].bound);
+        assert_eq!(
+            macros[1].steps,
+            Some(vec![
+                Step::Key {
+                    usage: 0x0007_0004,
+                    down: true
+                },
+                Step::Key {
+                    usage: 0x0007_0004,
+                    down: false
+                },
+            ])
+        );
+        assert!(macros[1].bound);
+        assert_eq!(macros[2].steps, None, "loops can't be shown");
+        assert_eq!((size.0)(&[Step::Delay(1)]), 4);
+        let m = macros[0].clone();
+        assert!(
+            s.set_macro(0, &m)
+                .unwrap_err()
+                .to_string()
+                .contains("verified")
+        );
+        assert!(no_writes(&st));
     }
 
     /// Read-only: the real detection and open path, then every control. Sends getters only.
