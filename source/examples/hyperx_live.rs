@@ -96,12 +96,12 @@ fn plan(which: &str) -> Vec<Write> {
             on: 0x07D0,
             off: 0x07D0,
         }),
-        // Blink with every timer written: 1 s on, 1 s off.
+        // Step 1's Blink (2 s on, 2 s off) with every other timer written too.
         "blink-pinned" => [
             framed(
                 &[
                     &[(0xE4, 0x06)][..],
-                    &timers(0x01F4, 0x03E8, 0x03E8, 0, 0, 0x03E8, 0),
+                    &timers(0x01F4, 0x07D0, 0x03E8, 0, 0, 0x07D0, 0),
                 ]
                 .concat(),
             ),
@@ -116,20 +116,18 @@ fn plan(which: &str) -> Vec<Write> {
             timer: 0x0064,
         }),
         // NEW VALUE: Comet's E4 value written to E3, OpenRGB's "random colour" path (never sent here).
-        "comet-random" => ram::encode(Comet {
-            color: RED,
-            brightness: 100,
-            timer: 0x01F4,
-        })
-        .into_iter()
-        .map(|(r, v)| if r == 0xE4 { (0xE3, v) } else { (r, v) })
-        .collect(),
+        // No effect colour, so an ignored E3 leaves the previous step's steady blue on screen.
+        "comet-random" => [
+            framed(&[(0xE3, 0x08), (0xD1, 0x01), (0xD2, 0xF4)]),
+            framed(&[(0xDD, 0x64)]),
+        ]
+        .concat(),
         // NEW VALUE: per-LED Blink, E5←25 (wiki only), every timer as blink-pinned, LEDs red.
         "e5-blink" => [
             framed(
                 &[
                     &[(0xE5, 0x25)][..],
-                    &timers(0x01F4, 0x03E8, 0x03E8, 0, 0, 0x03E8, 0),
+                    &timers(0x01F4, 0x07D0, 0x03E8, 0, 0, 0x07D0, 0),
                 ]
                 .concat(),
             ),
@@ -214,17 +212,31 @@ fn main() {
             other => fail(&format!("SPD {spd_addr:#04x}: {other:?}")),
         }
     }
+    // pgrep and fuser exit 1 for "none"; 0 means a hit, anything else an error. Both abort.
     let pgrep = Command::new("pgrep").args(["-afi", "openrgb"]).output();
     match pgrep {
-        Ok(o) if o.stdout.is_empty() => {}
+        Ok(o) if o.status.code() == Some(1) => {}
         Ok(o) => fail(&format!(
-            "openrgb running: {}",
+            "pgrep openrgb: {:?} {}",
+            o.status.code(),
             String::from_utf8_lossy(&o.stdout)
         )),
         Err(e) => fail(&format!("pgrep: {e}")),
     }
+    let fuser = Command::new("fuser").arg(&adapter.dev).output();
+    match fuser {
+        Ok(o) if o.status.code() == Some(1) => {}
+        Ok(o) => fail(&format!(
+            "fuser {}: {:?} {}{}",
+            adapter.dev.display(),
+            o.status.code(),
+            String::from_utf8_lossy(&o.stdout),
+            String::from_utf8_lossy(&o.stderr)
+        )),
+        Err(e) => fail(&format!("fuser: {e}")),
+    }
     eprintln!(
-        "gate ok: {} ({}), SPD 0x51/0x53 {PART} fury, no openrgb",
+        "gate ok: {} ({}), SPD 0x51/0x53 {PART} fury, no openrgb, no holder",
         adapter.dev.display(),
         adapter.name
     );
@@ -334,16 +346,16 @@ mod tests {
             (0xE4, 0x06),
             (0xD1, 0x01),
             (0xD2, 0xF4),
-            (0xD3, 0x03),
-            (0xD4, 0xE8),
+            (0xD3, 0x07),
+            (0xD4, 0xD0),
             (0xD5, 0x03),
             (0xD6, 0xE8),
             (0xD7, 0x00),
             (0xD8, 0x00),
             (0xD9, 0x00),
             (0xDA, 0x00),
-            (0xDB, 0x03),
-            (0xDC, 0xE8),
+            (0xDB, 0x07),
+            (0xDC, 0xD0),
             (0xEA, 0x00),
             (0xEB, 0x00),
         ];
@@ -352,7 +364,11 @@ mod tests {
 
     #[test]
     fn comet_random_golden() {
-        let want = [f(&[(0xE3, 0x08), (0xD1, 0x01), (0xD2, 0xF4)]), f(&RED_DD)].concat();
+        let want = [
+            f(&[(0xE3, 0x08), (0xD1, 0x01), (0xD2, 0xF4)]),
+            f(&[(0xDD, 0x64)]),
+        ]
+        .concat();
         assert_eq!(plan("comet-random"), want);
     }
 
@@ -362,16 +378,16 @@ mod tests {
             (0xE5, 0x25),
             (0xD1, 0x01),
             (0xD2, 0xF4),
-            (0xD3, 0x03),
-            (0xD4, 0xE8),
+            (0xD3, 0x07),
+            (0xD4, 0xD0),
             (0xD5, 0x03),
             (0xD6, 0xE8),
             (0xD7, 0x00),
             (0xD8, 0x00),
             (0xD9, 0x00),
             (0xDA, 0x00),
-            (0xDB, 0x03),
-            (0xDC, 0xE8),
+            (0xDB, 0x07),
+            (0xDC, 0xD0),
             (0xEA, 0x00),
             (0xEB, 0x00),
         ];
