@@ -85,6 +85,8 @@ pub fn connect(ui: &AppWindow) -> Connection {
                     sync_device(devices, i, new, true);
                 }
             }
+            // shortcut: no scene page yet (#76's UI); each written device already updated above.
+            Update::Scene(_) => {}
         }
         let link = l.lock().unwrap();
         mark_pending(&model, &link);

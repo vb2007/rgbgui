@@ -2,7 +2,8 @@
 //! Slint event loop.
 
 use crate::devices;
-use crate::model::{Control, Device, DeviceKind, Value};
+use crate::model::{Control, Device, DeviceKind, Scene, ScenePlan, Value};
+use crate::scene::{self, SceneResult};
 use std::io;
 use std::mem::discriminant;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -20,6 +21,8 @@ pub enum Command {
         control: String,
         value: Value,
     },
+    /// Shows a lighting scene on every device (#76).
+    Scene(Scene),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -48,8 +51,10 @@ pub struct DeviceState {
 pub enum Update {
     /// After detection and after each `Refresh`.
     Devices(Vec<DeviceState>),
-    /// After each `Set`, whether it worked or not.
+    /// After each `Set`, whether it worked or not, and after a scene for each device it wrote.
     Device(DeviceState),
+    /// After a `Scene`: what each device could show, in the order they were written.
+    Scene(Vec<SceneResult>),
 }
 
 /// The worker thread. It ends once every Sender is dropped and the queued commands are done,
@@ -143,9 +148,38 @@ pub fn run_until(
                         ..slot.state(written)
                     }));
                 }
+                Command::Scene(scene) => send(Update::Scene(show_scene(&mut slots, &scene, &send))),
             }
         }
     }
+}
+
+/// Plans `scene` on every device, applies the plans slow devices last, and sends each written
+/// device's new state. A driver that panics while planning reports why and is skipped.
+fn show_scene(slots: &mut [Slot], scene: &Scene, send: &impl Fn(Update)) -> Vec<SceneResult> {
+    let plans: Vec<ScenePlan> = slots
+        .iter_mut()
+        .map(|s| {
+            s.call(|d| Ok(d.scene(scene)))
+                .unwrap_or_else(|e| ScenePlan::unsupported(&e.to_string()))
+        })
+        .collect();
+    let mut results = Vec::new();
+    for i in scene::order(&plans) {
+        let (slot, plan) = (&mut slots[i], &plans[i]);
+        let mut error = None;
+        if !plan.changes.is_empty() {
+            let written = slot.call(|d| scene::run(d, plan));
+            error = written.as_ref().err().map(|e| e.to_string());
+            send(Update::Device(slot.state(written)));
+        }
+        results.push(SceneResult {
+            device: slot.id.clone(),
+            fit: plan.fit.clone(),
+            error,
+        });
+    }
+    results
 }
 
 /// One device and what the worker knows about it.
@@ -222,6 +256,8 @@ fn coalesce_by<T>(queued: Vec<T>, command: impl Fn(&T) -> &Command) -> Vec<T> {
             ..
         } => None,
         Command::Refresh => Some(Default::default()),
+        // a scene writes many targets; it never merges with a neighbour
+        Command::Scene(_) => None,
         Command::Set {
             device,
             control,
@@ -276,7 +312,7 @@ pub(crate) fn guarded<T>(call: impl FnOnce() -> io::Result<T>) -> io::Result<T> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::Kind;
+    use crate::model::{Fit, Kind};
 
     fn set(control: &str, value: Value) -> Command {
         Command::Set {
@@ -328,6 +364,45 @@ mod tests {
         assert_eq!(
             coalesce(queued[0].clone(), queued[1..].iter().cloned()),
             queued
+        );
+    }
+
+    #[test]
+    fn a_scene_writes_each_planned_device_and_reports_all() {
+        let (tx, rx) = mpsc::channel();
+        let (utx, urx) = mpsc::channel();
+        tx.send(Command::Scene(Scene::Static([1, 2, 3]))).unwrap();
+        drop(tx);
+        run(devices::mock::probe().unwrap(), rx, |u| {
+            utx.send(u).unwrap()
+        });
+        let updates: Vec<_> = urx.try_iter().collect();
+        // Devices, then one Device per written device (keyboard, mouse, motherboard), then Scene.
+        let written: Vec<&str> = updates[1..4]
+            .iter()
+            .map(|u| match u {
+                Update::Device(d) => {
+                    assert_eq!(d.status, Status::Ok, "{}", d.id);
+                    &*d.id
+                }
+                u => panic!("{u:?}"),
+            })
+            .collect();
+        assert_eq!(written, ["mock:keyboard", "mock:mouse", "mock:motherboard"]);
+        let Update::Scene(report) = &updates[4] else {
+            panic!("{:?}", updates[4])
+        };
+        assert_eq!(report.len(), 4);
+        assert!(report.iter().all(|r| r.error.is_none()));
+        assert!(matches!(report[3].fit, Fit::Unsupported(_))); // the RAM mock has no lighting
+        let Update::Device(keyboard) = &updates[1] else {
+            panic!()
+        };
+        assert!(
+            keyboard
+                .controls
+                .iter()
+                .any(|c| c.id == "color" && c.kind == Kind::Color(Some([1, 2, 3])))
         );
     }
 
@@ -430,6 +505,7 @@ mod tests {
         let panicky_state = |u: &Update| match u {
             Update::Device(d) => d.clone(),
             Update::Devices(all) => all.iter().find(|d| d.id == "test:panicky").unwrap().clone(),
+            Update::Scene(_) => panic!("no scene was sent"),
         };
         let error = |d: &DeviceState| match &d.status {
             Status::Error(m) => m.clone(),
