@@ -192,6 +192,11 @@ fn show_scene(
 ) -> Vec<SceneResult> {
     // a driver that already panicked (in an earlier call) isn't called again
     let stopped: Vec<bool> = slots.iter().map(|s| s.panicked.is_some()).collect();
+    // devices without lights aren't part of a scene at all
+    let lit: Vec<bool> = slots
+        .iter_mut()
+        .map(|s| s.call(|d| Ok(d.has_lighting())).unwrap_or(true))
+        .collect();
     let plans: Vec<io::Result<ScenePlan>> = slots
         .iter_mut()
         .map(|s| s.call(|d| Ok(d.scene(scene))))
@@ -201,7 +206,7 @@ fn show_scene(
         .map(|p| p.as_ref().is_ok_and(|p| p.slow))
         .collect();
     let mut results = Vec::new();
-    for i in scene::order(&slow) {
+    for i in scene::order(&slow).into_iter().filter(|&i| lit[i]) {
         let slot = &mut slots[i];
         // (fit, what reached the device and the report's error), None when nothing was sent
         let (fit, outcome) = match &plans[i] {
@@ -672,6 +677,42 @@ mod tests {
             Fit::Unsupported("the driver stopped after an earlier failure".into())
         );
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1); // not called again
+    }
+
+    /// A device with no lights, for the scene tests.
+    struct Dark;
+
+    impl Device for Dark {
+        fn id(&self) -> String {
+            "test:dark".into()
+        }
+        fn name(&self) -> String {
+            "Sensors".into()
+        }
+        fn kind(&self) -> DeviceKind {
+            DeviceKind::Other
+        }
+        fn controls(&mut self) -> io::Result<Vec<Control>> {
+            Ok(Vec::new())
+        }
+        fn set(&mut self, _: &str, _: &Value) -> io::Result<()> {
+            panic!("a scene must not write to a device without lights")
+        }
+        fn has_lighting(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn a_device_without_lights_is_left_out_of_a_scene() {
+        let updates = scene_updates(vec![Box::new(Dark)]);
+        assert!(
+            !updates
+                .iter()
+                .any(|u| matches!(u, Update::Device(d) if d.id == "test:dark"))
+        );
+        assert!(report(&updates).iter().all(|r| r.device != "test:dark"));
+        assert_eq!(report(&updates).len(), 4); // the four mocks
     }
 
     #[test]
