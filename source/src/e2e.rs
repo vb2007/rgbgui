@@ -207,6 +207,34 @@ async fn scenario() {
         control(&ui, "mock:keyboard", "presses").text == "3"
     })
     .await;
+    // An action that can't be undone asks first (#190). A click on Cancel, Return (Cancel has
+    // the focus) and Escape each close it and send nothing; Confirm sends exactly one trigger.
+    // Presses are never merged, so a stray trigger would show as a count above 4.
+    let asking = || find(&ui, "mock:keyboard/reset/confirm").is_some();
+    for close in [None, Some("\n"), Some("\u{1b}")] {
+        press(&ui, "mock:keyboard/reset");
+        assert!(asking(), "no confirmation");
+        assert_eq!(
+            find(&ui, "mock:keyboard/reset/cancel")
+                .and_then(|e| e.accessible_description())
+                .as_deref(),
+            Some("Every setting on the keyboard goes back to its default. This can't be undone."),
+        );
+        match close {
+            None => press(&ui, "mock:keyboard/reset/cancel"),
+            Some(k) => key(&ui, k),
+        }
+        assert!(!asking(), "{close:?} left it open");
+    }
+    press(&ui, "mock:keyboard/reset");
+    press(&ui, "mock:keyboard/reset/confirm");
+    assert!(!asking(), "confirm left it open");
+    until("the reset", || {
+        control(&ui, "mock:keyboard", "presses").text == "4"
+    })
+    .await;
+    sleep(Duration::from_millis(400)).await;
+    assert_eq!(control(&ui, "mock:keyboard", "presses").text, "4");
 
     // Key map: select two keys, pick an action, Apply; exactly those keys change. A save in
     // front (100 ms on the mock) keeps the writes queued, so the keys show as pending first.

@@ -322,7 +322,10 @@ fn keyboard() -> Vec<Control> {
         .group("Keys"),
         Control::new("nkro", "N-key rollover", Kind::Toggle(Some(true))).group("Keyboard"),
         Control::new("save", "Save to device", Kind::Action),
-        Control::new("presses", "Saves", Kind::Readout("0".into())).group("Info"),
+        Control::new("reset", "Factory reset", Kind::Action).confirm(
+            "Every setting on the keyboard goes back to its default. This can't be undone.",
+        ),
+        Control::new("presses", "Presses", Kind::Readout("0".into())).group("Info"),
         Control::new("firmware", "Firmware", Kind::Readout("1.0.4".into())).group("Info"),
         Control::new("layer1", "Layer 1", keymap()).group("Keymap"),
         Control::new("dks", "Dynamic keystroke", key_grid()).group("Keymap"),
