@@ -1,6 +1,7 @@
 //! Connects the Slint UI to the I/O worker: converts the device model into the UI's
 //! structs and turns UI callbacks into worker commands.
 
+use crate::keymap;
 use crate::{AppWindow, Backend, Binding, Control, ControlKind, Device, DeviceState, Key};
 use rgbgui::model::{self, Kind, Rgb, Value};
 use rgbgui::worker::{self, Command, Status, Update};
@@ -115,6 +116,20 @@ pub fn connect(ui: &AppWindow) -> Connection {
     backend.on_color_hex(|c| hex(c).into());
     backend.set_version(env!("CARGO_PKG_VERSION").into());
     backend.on_ink(|c| ink(rgb(c)));
+    backend.set_usages(model(keymap::usages()));
+    backend
+        .on_filter(|items, query| model(keymap::filter(&items.iter().collect::<Vec<_>>(), &query)));
+    backend.on_chord_text(|chord| {
+        keymap::chord_text(&chord.iter().map(|u| u as u32).collect::<Vec<_>>()).into()
+    });
+    backend.on_chord_add(|chord, usage, max| {
+        let mut keys: Vec<i32> = chord.iter().collect();
+        if !keys.contains(&usage) && (keys.len() as i32) < max {
+            keys.push(usage);
+        }
+        model(keys)
+    });
+    backend.on_chord_pop(|chord| model(chord.iter().take(chord.row_count().saturating_sub(1))));
     backend.on_neighbour(|keys, i, dx, dy| neighbour(&keys.iter().collect::<Vec<_>>(), i, dx, dy));
 
     // The callbacks below act on what the UI currently shows, so they look the control up.
@@ -154,6 +169,23 @@ pub fn connect(ui: &AppWindow) -> Connection {
             .unwrap_or(Vec::<Key>::new());
         for k in keys.iter().filter(|k| k.selected) {
             s(d.clone(), c.clone(), Value::KeyValue(index(k.led), v));
+        }
+    });
+    let (s, f) = (send.clone(), found.clone());
+    backend.on_apply_action(move |d, c, named, chord| {
+        let action = match usize::try_from(named) {
+            Ok(i) => model::Action::Named(i),
+            Err(_) => model::Action::Keys(chord.iter().map(|u| u as u32).collect()),
+        };
+        let keys: Vec<Key> = f(&d, &c)
+            .map(|c| c.keys.iter().collect())
+            .unwrap_or_default();
+        for k in keys.iter().filter(|k| k.selected) {
+            s(
+                d.clone(),
+                c.clone(),
+                Value::Action(index(k.led), action.clone()),
+            );
         }
     });
     let f = found.clone();
@@ -282,6 +314,10 @@ fn from_text(c: &Control, i: usize, text: &str) -> Option<Value> {
         }
         ControlKind::PerKeyValue => Value::KeyValue(i, text.trim().parse().ok()?),
         ControlKind::ButtonMap => Value::Binding(i, option(&c.options)?),
+        ControlKind::KeyMap => {
+            let options: Vec<String> = c.options.iter().map(|o| o.to_string()).collect();
+            Value::Action(i, keymap::parse_action(text, &options, c.max as usize)?)
+        }
         _ => return None,
     })
 }
@@ -558,11 +594,24 @@ fn control(c: model::Control) -> Control {
             }));
             out.options = model(actions.into_iter().map(SharedString::from));
         }
-        // shortcut: shown as text until the key-map and macro editors land (#41, rgbgui-9e)
-        Kind::KeyMap { keys, .. } => {
-            out.kind = ControlKind::Readout;
-            out.text = format!("{} keys; editor not available yet", keys.len()).into();
+        Kind::KeyMap {
+            keys,
+            actions,
+            options,
+            max_keys,
+        } => {
+            out.kind = ControlKind::KeyMap;
+            (out.cols, out.rows) = extent(&keys);
+            out.max = max_keys as f32;
+            out.keys = model(keys.into_iter().enumerate().map(|(i, k)| Key {
+                text: keymap::action_text(actions.get(i).and_then(Option::as_ref), &options).into(),
+                // key maps are indexed by position; led_index may repeat (the knob)
+                led: i as i32,
+                ..key(k)
+            }));
+            out.options = model(options.into_iter().map(SharedString::from));
         }
+        // shortcut: shown as text until the macro editor lands (#68, rgbgui-9e)
         Kind::Macros { macros, .. } => {
             out.kind = ControlKind::Readout;
             out.text = format!("{} macros; editor not available yet", macros.len()).into();

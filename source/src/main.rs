@@ -10,6 +10,7 @@ use std::time::Duration;
 #[cfg(all(test, debug_assertions))]
 mod e2e;
 mod glue;
+mod keymap;
 
 slint::include_modules!();
 
