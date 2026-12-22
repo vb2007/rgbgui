@@ -4819,6 +4819,84 @@ mod tests {
         );
     }
 
+    #[test]
+    fn new_foreign_words_are_refused_in_the_g_shift_bank_too() {
+        let (s, _st, _tmp) = session("gshift-foreign");
+        for word in [
+            Binding::Raw([0x10, 0x06, 0x00, 0x00]),
+            Binding::Macro {
+                sector: 6,
+                address: 0,
+            },
+        ] {
+            let mut p = s.flash.clone();
+            p.set_gshift_binding(3, word);
+            assert!(s.validate(&p).is_err(), "{word:?}");
+        }
+    }
+
+    #[test]
+    fn a_mouse_without_a_g_shift_bank_hides_and_refuses_it() {
+        let (mut s, st, _tmp) = session("no-gshift");
+        s.gshift = false; // as on a descriptor whose mechanical layout has no G-Shift bank
+        let c = s.controls().unwrap();
+        assert!(!c.iter().any(|c| c.id == "gshift_buttons"));
+        assert!(s.set("gshift_buttons", &Value::Binding(0, 0)).is_err());
+        assert!(
+            s.set_action(true, 0, &Action::Keys(vec![0x0007_0004]))
+                .is_err()
+        );
+        let mut p = s.flash.clone();
+        p.set_gshift_binding(0, Binding::Special(0x03));
+        assert!(s.validate(&p).is_err());
+        assert!(no_writes(&st));
+    }
+
+    #[test]
+    fn a_jump_into_a_bad_crc_sector_makes_the_slot_unknown() {
+        let (mut s, _st, _tmp) = session_with("jump-bad-crc", |f| {
+            let mut d = [0xFFu8; SECTOR_SIZE];
+            let mut m = vec![];
+            MacroOp::Jump {
+                sector: 7,
+                offset: 0,
+            }
+            .encode(&mut m);
+            d[..m.len()].copy_from_slice(&m);
+            seal(&mut d);
+            f.sectors.insert(6, d);
+            let mut bad = sealed_macro(&TYPE_A);
+            bad[0] ^= 1;
+            f.sectors.insert(7, bad);
+        });
+        let Kind::Macros { macros, .. } = s.macros_kind().unwrap() else {
+            panic!()
+        };
+        assert_eq!(macros[0].steps, None, "6 jumps into a bad-CRC sector");
+        assert_eq!(macros[1].steps, None);
+    }
+
+    #[test]
+    fn a_macro_write_clears_the_scan_cache() {
+        let (mut s, st, _tmp) = session("cache-write");
+        let Kind::Macros { macros, .. } = s.macros_kind().unwrap() else {
+            panic!()
+        };
+        assert_eq!(macros[0].steps, Some(vec![]));
+        s.write_macro_sector(6, &sealed_macro(&TYPE_A), &[0xFF; SECTOR_SIZE])
+            .unwrap();
+        let before = st.borrow().log.len();
+        let Kind::Macros { macros, .. } = s.macros_kind().unwrap() else {
+            panic!()
+        };
+        assert!(st.borrow().log.len() > before, "read again after the write");
+        assert_eq!(
+            macros[0].steps.as_ref().map(|s| s.len()),
+            Some(2),
+            "the new macro shows"
+        );
+    }
+
     /// Read-only: the real detection and open path, then every control. Sends getters only.
     /// `cargo test devices::g502::tests::live_controls -- --ignored --nocapture`
     #[test]
