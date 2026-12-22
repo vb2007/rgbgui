@@ -1036,9 +1036,9 @@ pub fn actions() -> Vec<(String, Binding)> {
     a
 }
 
-/// Whether macro writes and macro bindings are allowed. Off until a live test shows the
-/// firmware runs a macro written in this format (#24).
-const MACROS_VERIFIED: bool = false;
+/// The macro step kinds the app writes: the ones run on the mouse in a live test. Key down
+/// and up ran in #202's sitting; the others wait for their own sitting (#24).
+const MACRO_STEPS: [StepKind; 1] = [StepKind::Key];
 
 fn actions_names() -> Vec<String> {
     actions().into_iter().map(|(n, _)| n).collect()
@@ -1272,7 +1272,7 @@ impl<T: Read + Write> Session<T> {
     /// before). Backs up first, refuses if the sector changed on the mouse or in host mode,
     /// and writes `original` back byte for byte if the write fails; `original` may be an
     /// erased sector (all FF, no valid CRC), which only this restore may write.
-    /// Not called by the UI yet: the macro-sector format is unverified on the mouse (#24).
+    /// `set_macro` calls it, after its own checks.
     pub fn write_macro_sector(
         &mut self,
         sector: u16,
@@ -1399,9 +1399,6 @@ impl<T: Read + Write> Session<T> {
                 }
                 let problem = match now {
                     Binding::Raw(_) => Some("a binding the app can't set".to_string()),
-                    Binding::Macro { .. } if !MACROS_VERIFIED => {
-                        Some("a macro, which isn't verified on this mouse yet".to_string())
-                    }
                     Binding::Macro { sector, .. } if !self.is_macro_sector(sector as u16) => {
                         Some(format!("sector {sector}, outside the macro sectors"))
                     }
@@ -1577,8 +1574,7 @@ impl<T: Read + Write> Session<T> {
         }
     }
 
-    // ---- KeyMap and Macros (#41): built and tested now, sent from controls() once the
-    // ---- key-map and macro editors exist (#58).
+    // ---- KeyMap and Macros (#41, #24): the button banks as key maps, and the macro slots.
 
     /// The macro slots: one macro per macro sector, at offset 0.
     fn macro_slot_sectors(&self) -> std::ops::Range<u16> {
@@ -1672,13 +1668,28 @@ impl<T: Read + Write> Session<T> {
         if i >= BUTTONS {
             return Err(refuse(format!("no button {i}")));
         }
+        let current = if gshift {
+            self.staged.gshift_binding(i)
+        } else {
+            self.staged.binding(i)
+        };
         let binding = match action {
             Action::Keys(usages) => usages_binding(usages).ok_or_else(|| {
                 refuse("this mouse binds one key with modifiers, or one consumer key")
             })?,
             Action::Named(n) => match self.option_target(*n) {
-                Some(Ok(Binding::Macro { .. })) if !MACROS_VERIFIED => {
-                    return Err(refuse("binding a macro isn't verified on this mouse yet"));
+                Some(Ok(b @ Binding::Macro { sector, .. })) => {
+                    // Re-applying the binding a button has is a no-op (#24 caution 2).
+                    if b == current {
+                        return Ok(());
+                    }
+                    let n = (sector as u16 - self.macro_slot_sectors().start) as usize;
+                    if self.macro_slots()?[n].steps.is_none() {
+                        return Err(refuse(
+                            "this macro slot holds bytes the app can't read; pick another",
+                        ));
+                    }
+                    b
                 }
                 Some(Ok(b)) => b,
                 // A custom word can only stay where it is: nothing to write.
@@ -1739,26 +1750,39 @@ impl<T: Read + Write> Session<T> {
         let sector_bytes = |s: u16| data.get(&s).filter(|d| usable(d)).copied();
         // Sectors holding part of some other macro: a jump target, or a start past offset 0.
         let mut shared = std::collections::HashSet::new();
+        // Walks that don't reach a clean End (an unknown op, a bad CRC, a loop) may hide where
+        // some macro continues; `failed` keeps where each started (#24 caution 3).
+        let mut failed = Vec::new();
         let walks = starts.iter().copied().chain(slots.clone().map(|s| (s, 0)));
         for (sector, address) in walks {
             let mut seen = Vec::new();
-            let _ = decode_macro(
+            let ok = decode_macro(
                 |s| {
                     seen.push(s);
                     sector_bytes(s)
                 },
                 sector,
                 address as usize,
-            );
+            )
+            .is_ok();
+            if !ok {
+                failed.push((sector, address));
+            }
             let own = usize::from(address == 0); // a walk from offset 0 owns its first sector
             shared.extend(seen.into_iter().skip(own));
         }
+        // Only a slot that another macro continues into may fail from its offset 0: those
+        // bytes aren't a macro start. Any other failure turns every slot unreadable.
+        let clean = failed.iter().all(|&(sector, address)| {
+            address == 0 && slots.contains(&sector) && shared.contains(&sector)
+        });
         let body = SECTOR_SIZE - 2;
         let macros: Vec<Macro> = slots
             .clone()
             .enumerate()
             .map(|(n, sector)| {
-                let readable = self.macro_format == 1
+                let readable = clean
+                    && self.macro_format == 1
                     && data.get(&sector).is_some_and(usable)
                     && !shared.contains(&sector);
                 let steps = readable
@@ -1776,14 +1800,7 @@ impl<T: Read + Write> Session<T> {
         let readable = macros.iter().filter(|m| m.steps.is_some()).count();
         Ok(Kind::Macros {
             macros,
-            steps: vec![
-                StepKind::Key,
-                StepKind::Consumer,
-                StepKind::Button,
-                StepKind::Delay,
-                StepKind::Move,
-                StepKind::Scroll,
-            ],
+            steps: MACRO_STEPS.to_vec(),
             buttons: 5,
             max_bytes: body,
             // Sectors that aren't readable slots keep their bytes.
@@ -1792,9 +1809,60 @@ impl<T: Read + Write> Session<T> {
         })
     }
 
-    /// Replaces macro slot `i`. Refused until the macro format is verified on the mouse.
-    pub fn set_macro(&mut self, _i: usize, _m: &Macro) -> io::Result<()> {
-        Err(refuse("macro editing isn't verified on this mouse yet"))
+    /// The macro slots, scanned from the mouse now (the scan cache cleared first).
+    fn macro_slots(&mut self) -> io::Result<Vec<Macro>> {
+        self.sector_cache.clear();
+        match self.macros_kind()? {
+            Kind::Macros { macros, .. } => Ok(macros),
+            _ => unreachable!("macros_kind returns Macros"),
+        }
+    }
+
+    /// Replaces macro slot `i` (its sector, at offset 0) right away, like the other devices'
+    /// macro editors; bindings to it stay staged until Save. Refused, before anything is
+    /// written, for a step kind not run on the mouse yet (`MACRO_STEPS`), a macro over one
+    /// sector, or a slot the app can't read (#24 caution 1). An unchanged macro, compared as
+    /// steps (caution 4), writes nothing. An empty macro is written as a sealed End.
+    pub fn set_macro(&mut self, i: usize, m: &Macro) -> io::Result<()> {
+        let sector = self
+            .macro_slot_sectors()
+            .nth(i)
+            .ok_or_else(|| refuse(format!("no macro slot {}", i + 1)))?;
+        let steps = m
+            .steps
+            .as_deref()
+            .ok_or_else(|| refuse("a macro needs its steps"))?;
+        if steps.iter().any(|s| !MACRO_STEPS.contains(&s.kind())) {
+            return Err(refuse(
+                "only key presses are verified on this mouse; other steps wait for a live check",
+            ));
+        }
+        let bytes = steps_to_ops(steps)
+            .map(|ops| encode_macro(&ops))
+            .ok_or_else(|| refuse("a step this mouse can't store"))?;
+        if bytes.len() > SECTOR_SIZE - 2 {
+            return Err(refuse(format!(
+                "the macro needs {} bytes; a slot holds {}",
+                bytes.len(),
+                SECTOR_SIZE - 2
+            )));
+        }
+        self.check_writable()?;
+        let now = self.macro_slots()?.swap_remove(i);
+        match now.steps {
+            None => {
+                return Err(refuse(
+                    "this macro slot holds bytes the app can't read; it stays as it is",
+                ));
+            }
+            Some(old) if old == steps => return Ok(()),
+            Some(_) => {}
+        }
+        let original = self.cached_sector(sector)?; // read by the scan just now
+        let mut data = [0xFF; SECTOR_SIZE];
+        data[..bytes.len()].copy_from_slice(&bytes);
+        seal(&mut data);
+        self.write_macro_sector(sector, &data, &original)
     }
 
     pub fn controls(&mut self) -> io::Result<Vec<Control>> {
@@ -1997,33 +2065,15 @@ impl<T: Read + Write> Session<T> {
             }
         }
 
-        // The G-Shift bank: what each button does while a "G-Shift" button is held.
-        for (id, label, binding) in [
-            (
-                "buttons",
-                "Buttons",
-                Profile::binding as fn(&Profile, usize) -> Binding,
-            ),
-            ("gshift_buttons", "G-Shift buttons", Profile::gshift_binding),
-        ] {
-            if id == "gshift_buttons" && !self.gshift {
-                continue;
-            }
-            let mut acts = actions();
-            let custom = acts.len();
-            let buttons = (0..BUTTONS)
-                .map(|i| {
-                    let b = binding(p, i);
-                    let a = acts.iter().position(|(_, x)| *x == b).unwrap_or(custom);
-                    (BUTTON_NAMES[i].to_string(), a)
-                })
-                .collect::<Vec<_>>();
-            if buttons.iter().any(|&(_, a)| a == custom) {
-                acts.push(("Custom (current)".into(), Binding::Disabled));
-            }
-            let actions = acts.into_iter().map(|(n, _)| n).collect();
-            v.push(Control::new(id, label, Kind::ButtonMap { buttons, actions }).group("Buttons"));
+        // The buttons as key maps, the G-Shift bank (what each button does while a "G-Shift"
+        // button is held) only on a mouse that has one, then the macro slots they can run.
+        v.push(Control::new("buttons", "Buttons", self.key_map(false)).group("Buttons"));
+        if self.gshift {
+            let bank = self.key_map(true);
+            v.push(Control::new("gshift_buttons", "G-Shift buttons", bank).group("Buttons"));
         }
+        let macros = self.macros_kind()?;
+        v.push(Control::new("macros", "Macros", macros).group("Macros"));
 
         let battery = match charge {
             Some(state) => format!("{state} ({mv} mV)"),
@@ -2075,25 +2125,9 @@ impl<T: Read + Write> Session<T> {
                 self.staged.set_report_interval_ms(ms);
                 Ok(())
             }
-            ("buttons", Value::Binding(b, a)) => {
-                let acts = actions();
-                let (_, binding) = acts
-                    .get(*a)
-                    .ok_or_else(|| refuse("pick a named action for this button"))?;
-                if *b >= BUTTONS || (*b == 0 && *binding != Binding::Mouse(0x01)) {
-                    return Err(refuse("left click must stay bound to left click"));
-                }
-                self.staged.set_binding(*b, *binding);
-                Ok(())
-            }
-            ("gshift_buttons", Value::Binding(b, a)) if *b < BUTTONS && self.gshift => {
-                let acts = actions();
-                let (_, binding) = acts
-                    .get(*a)
-                    .ok_or_else(|| refuse("pick a named action for this button"))?;
-                self.staged.set_gshift_binding(*b, *binding);
-                Ok(())
-            }
+            ("buttons", Value::Action(i, action)) => self.set_action(false, *i, action),
+            ("gshift_buttons", Value::Action(i, action)) => self.set_action(true, *i, action),
+            ("macros", Value::Macro(i, m)) => self.set_macro(*i, m),
             (c, Value::Number(n)) if c.starts_with("dpi") => {
                 let i = c[3..]
                     .parse::<usize>()
@@ -2932,12 +2966,28 @@ mod tests {
         assert!(
             matches!(find(&c, "profile"), Kind::Choice { index: Some(0), options } if options[1] == "Profile 2 (off)")
         );
-        let Kind::ButtonMap { buttons, actions } = find(&c, "buttons") else {
+        let Kind::KeyMap {
+            actions, options, ..
+        } = find(&c, "buttons")
+        else {
             panic!()
         };
-        assert_eq!(actions[buttons[8].1], "Battery indicator");
-        assert_eq!(actions[buttons[5].1], "DPI shift");
-        assert!(!actions.contains(&"Custom (current)".to_string()));
+        let name = |i: usize| match &actions[i] {
+            Some(Action::Named(n)) => options[*n].as_str(),
+            a => panic!("{a:?}"),
+        };
+        assert_eq!(name(8), "Battery indicator");
+        assert_eq!(name(5), "DPI shift");
+        assert!(!options.iter().any(|o| o.starts_with("Custom")));
+        let Kind::Macros { macros, steps, .. } = find(&c, "macros") else {
+            panic!()
+        };
+        assert_eq!(macros.len(), 10, "sectors 6-15");
+        assert!(
+            macros.iter().all(|m| m.steps == Some(vec![]) && !m.bound),
+            "all erased"
+        );
+        assert_eq!(*steps, [StepKind::Key], "only the kind run live");
         assert!(!c.iter().find(|c| c.id == "save").unwrap().enabled);
         // Reading never writes.
         let writes = |&(f, n): &(u16, u8)| {
@@ -2956,7 +3006,8 @@ mod tests {
             .iter()
             .position(|(n, _)| n == "Volume up")
             .unwrap();
-        s.set("buttons", &Value::Binding(8, vol)).unwrap(); // G9
+        s.set("buttons", &Value::Action(8, Action::Named(vol)))
+            .unwrap(); // G9
         assert!(s.dirty());
         assert_eq!(
             st.borrow_mut().sectors[&1],
@@ -3031,11 +3082,14 @@ mod tests {
         let (mut s, st, _tmp) = session("guards");
         let acts = actions();
         let right = acts.iter().position(|(n, _)| n == "Right click").unwrap();
-        let e = s.set("buttons", &Value::Binding(0, right)).unwrap_err();
+        let e = s
+            .set("buttons", &Value::Action(0, Action::Named(right)))
+            .unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
         assert!(
-            s.set("buttons", &Value::Binding(3, acts.len())).is_err(),
-            "Custom can't be picked"
+            s.set("buttons", &Value::Action(3, Action::Named(acts.len() + 10)))
+                .is_err(),
+            "past the actions and the 10 macro slots there's no option"
         );
         assert!(s.set("dpi1", &Value::Number(30000.0)).is_err());
         assert!(
@@ -3486,6 +3540,9 @@ mod tests {
         assert_eq!(saved.led_bytes(1)[..4], [1, 255, 255, 255]);
     }
 
+    /// The macro scan's reads after a reload: profiles 1-5 and macro sectors 6-15, 16 each.
+    const SCAN_READS: usize = 15 * 16;
+
     fn memory_reads(st: &Rc<RefCell<State>>) -> usize {
         let st = st.borrow();
         st.log
@@ -3592,6 +3649,7 @@ mod tests {
             f.onboard_mode = 2;
             f.current = 0;
         });
+        s.controls().unwrap(); // the macro scan, once per reload
         let before = memory_reads(&st);
         s.controls().unwrap();
         s.controls().unwrap();
@@ -3663,6 +3721,7 @@ mod tests {
             f.sectors.get_mut(&1).unwrap()[100] ^= 1;
         });
         assert!(s.read_only.as_deref().unwrap().contains("CRC"));
+        s.controls().unwrap(); // the macro scan, once per reload
         let before = memory_reads(&st);
         s.controls().unwrap();
         s.controls().unwrap();
@@ -3708,6 +3767,7 @@ mod tests {
         let (mut s, st, _tmp) = session("onboard-zero");
         st.borrow_mut().current = 0;
         s.controls().unwrap();
+        s.controls().unwrap(); // the macro scan, once per reload
         let before = memory_reads(&st);
         s.controls().unwrap();
         s.controls().unwrap();
@@ -3735,7 +3795,7 @@ mod tests {
         assert!(s.read_only.is_none());
         assert_eq!(
             memory_reads(&st) - before,
-            32,
+            32 + SCAN_READS,
             "exactly one reload (sectors 0 and 1)"
         );
         let after = memory_reads(&st);
@@ -3802,6 +3862,7 @@ mod tests {
         let (mut s, st, _tmp) = session_with("rom-open", |f| f.current = 0x0101);
         assert_eq!(s.read_only.as_deref(), Some(NO_PROFILE));
         assert_eq!(s.active, 1);
+        s.controls().unwrap(); // the macro scan, once per reload
         let before = memory_reads(&st);
         s.controls().unwrap();
         s.controls().unwrap();
@@ -3910,7 +3971,7 @@ mod tests {
         }
         let before = memory_reads(&st);
         s.controls().unwrap();
-        assert_eq!(memory_reads(&st) - before, 32, "one reload");
+        assert_eq!(memory_reads(&st) - before, 32 + SCAN_READS, "one reload");
         assert_eq!((s.read_only.as_deref(), s.flash.dpi(4)), (None, 6450));
         let after = memory_reads(&st);
         s.controls().unwrap();
@@ -3953,7 +4014,11 @@ mod tests {
         st.borrow_mut().onboard_mode = 1; // back on the same profile
         let before = memory_reads(&st);
         s.controls().unwrap();
-        assert_eq!(memory_reads(&st) - before, 32, "one reload after host mode");
+        assert_eq!(
+            memory_reads(&st) - before,
+            32 + SCAN_READS,
+            "one reload after host mode"
+        );
         assert!(s.read_only.is_none() && !s.reload_pending);
     }
 
@@ -3961,6 +4026,7 @@ mod tests {
     fn opening_in_host_mode_leaves_a_reload_pending_without_polling_reloads() {
         let (mut s, st, _tmp) = session_with("host-open", |f| f.onboard_mode = 2);
         assert!(s.reload_pending, "set by reload() for host mode");
+        s.controls().unwrap(); // the macro scan, once per reload
         let before = memory_reads(&st);
         s.controls().unwrap();
         s.controls().unwrap();
@@ -3971,7 +4037,11 @@ mod tests {
         );
         st.borrow_mut().onboard_mode = 1;
         s.controls().unwrap();
-        assert_eq!(memory_reads(&st) - before, 32, "one reload once it's over");
+        assert_eq!(
+            memory_reads(&st) - before,
+            32 + SCAN_READS,
+            "one reload once it's over"
+        );
     }
 
     #[test]
@@ -4316,17 +4386,21 @@ mod tests {
                 "kept, sector {sector}"
             );
         }
-        // A new macro binding is refused while macros are unverified, wherever it points.
+        // A new macro binding must point into a macro sector.
         let (mut s, _st, _tmp) = session("macro-validate-new");
+        for (sector, ok) in [(6, true), (15, true), (0, false), (3, false), (16, false)] {
+            let mut p = s.flash.clone();
+            p.set_binding(8, Binding::Macro { sector, address: 0 });
+            assert_eq!(s.validate(&p).is_ok(), ok, "sector {sector}");
+        }
         let mut p = s.flash.clone();
         p.set_binding(
             8,
             Binding::Macro {
-                sector: 6,
+                sector: 3,
                 address: 0,
             },
         );
-        assert!(s.validate(&p).unwrap_err().to_string().contains("verified"));
         s.staged = p;
         assert!(s.save().is_err());
     }
@@ -4544,16 +4618,21 @@ mod tests {
     fn gshift_bank_edits_stage_through_the_profile() {
         let (mut s, st, _tmp) = session("gshift");
         let c = s.controls().unwrap();
-        let Kind::ButtonMap { buttons, actions } = find(&c, "gshift_buttons") else {
+        let Kind::KeyMap {
+            actions, options, ..
+        } = find(&c, "gshift_buttons")
+        else {
             panic!()
         };
-        assert_eq!(buttons.len(), BUTTONS);
+        assert_eq!(actions.len(), BUTTONS);
+        let disabled = options.iter().position(|n| n == "Disabled").unwrap();
         assert!(
-            buttons.iter().all(|&(_, a)| actions[a] == "Disabled"),
+            actions.iter().all(|a| *a == Some(Action::Named(disabled))),
             "unused bank"
         );
-        let dpi_up = actions.iter().position(|n| n == "DPI up").unwrap();
-        s.set("gshift_buttons", &Value::Binding(0, dpi_up)).unwrap(); // no left-click rule here
+        let dpi_up = options.iter().position(|n| n == "DPI up").unwrap();
+        s.set("gshift_buttons", &Value::Action(0, Action::Named(dpi_up)))
+            .unwrap(); // no left-click rule here
         assert!(s.dirty());
         s.save().unwrap();
         let saved = Profile(st.borrow().sectors[&1]);
@@ -4565,8 +4644,11 @@ mod tests {
             "the normal bank is untouched"
         );
         assert!(
-            s.set("gshift_buttons", &Value::Binding(BUTTONS, dpi_up))
-                .is_err()
+            s.set(
+                "gshift_buttons",
+                &Value::Action(BUTTONS, Action::Named(dpi_up))
+            )
+            .is_err()
         );
     }
 
@@ -4649,11 +4731,18 @@ mod tests {
             .position(|n| n == "Volume up")
             .unwrap();
         s.set_action(true, 0, &Action::Named(vol)).unwrap(); // no left-click rule in G-Shift
-        // Refused: left click, a macro slot, two keys, a bad option, a bad button.
+        // A readable macro slot (Macro 1, sector 6, erased) binds; the same again is a no-op.
         let named = actions_names().len();
+        s.set_action(false, 8, &Action::Named(named)).unwrap();
+        let bound = Binding::Macro {
+            sector: 6,
+            address: 0,
+        };
+        assert_eq!(s.staged.binding(8), bound);
+        s.set_action(false, 8, &Action::Named(named)).unwrap();
+        assert_eq!(s.staged.binding(8), bound);
+        // Refused: left click, two keys, a bad option, a bad button.
         assert!(s.set_action(false, 0, &Action::Named(vol)).is_err());
-        let e = s.set_action(false, 8, &Action::Named(named)).unwrap_err();
-        assert!(e.to_string().contains("macro"), "{e}");
         assert!(
             s.set_action(false, 8, &Action::Keys(vec![0x0007_0004, 0x0007_0005]))
                 .is_err()
@@ -4729,7 +4818,7 @@ mod tests {
             253 * 9,
             "the loop's sector is kept, so it doesn't count"
         );
-        assert!(steps.contains(&StepKind::Consumer));
+        assert_eq!(steps, [StepKind::Key], "only the kind run live (#202)");
         assert_eq!(macros[0].steps, Some(vec![]), "erased = empty");
         assert!(!macros[0].bound);
         assert_eq!(
@@ -4748,13 +4837,11 @@ mod tests {
         assert!(macros[1].bound);
         assert_eq!(macros[2].steps, None, "loops can't be shown");
         assert_eq!((size.0)(&[Step::Delay(1)]), 4);
-        let m = macros[0].clone();
-        assert!(
-            s.set_macro(0, &m)
-                .unwrap_err()
-                .to_string()
-                .contains("verified")
-        );
+        // An unchanged macro writes nothing (#24 caution 4); an unreadable slot is refused.
+        s.set_macro(0, &macros[0].clone()).unwrap();
+        let mut loop_slot = macros[2].clone();
+        loop_slot.steps = Some(vec![]);
+        assert!(s.set_macro(2, &loop_slot).is_err());
         assert!(no_writes(&st));
     }
 
@@ -4856,10 +4943,6 @@ mod tests {
                 },
             );
             f.sectors.insert(4, p4.sealed());
-            // Sector 10: bad CRC.
-            let mut bad = sealed_macro(&TYPE_A);
-            bad[0] ^= 1;
-            f.sectors.insert(10, bad);
         });
         let Kind::Macros {
             macros, max_total, ..
@@ -4879,9 +4962,8 @@ mod tests {
             "8, bound from profile 3"
         );
         assert_eq!(macros[3].steps, None, "9 is pointed into past offset 0");
-        assert_eq!(macros[4].steps, None, "10 has a bad CRC");
-        assert_eq!(macros[5].steps, Some(vec![]), "11 is erased");
-        assert_eq!(max_total, 253 * 7, "slots 6, 8 and 11-15: seven readable");
+        assert_eq!(macros[4].steps, Some(vec![]), "10 is erased");
+        assert_eq!(max_total, 253 * 8, "slots 6, 8 and 10-15: eight readable");
         // Cached until a write or a reload.
         let before = st.borrow().log.len();
         s.macros_kind().unwrap();
@@ -4893,6 +4975,45 @@ mod tests {
             st.borrow().log.len() > after_reload,
             "read again after a reload"
         );
+    }
+
+    /// #24 caution 3: a walk that stops at an unknown op or a bad CRC can't say where its
+    /// macro goes on, so no slot is readable (or writable) then, not even an erased one.
+    #[test]
+    fn a_walk_that_stops_early_makes_every_slot_unreadable() {
+        let erased = [0xFF; SECTOR_SIZE];
+        for (name, bytes) in [
+            // Sector 6: an op the decoder doesn't know (0x70), then what could be a jump.
+            ("unknown-op", {
+                let mut d = erased;
+                d[..3].copy_from_slice(&[0x43, 0x00, 0x04]);
+                d[3] = 0x70;
+                seal(&mut d);
+                d
+            }),
+            ("bad-crc", {
+                let mut d = sealed_macro(&TYPE_A);
+                d[0] ^= 1;
+                d
+            }),
+        ] {
+            let (mut s, st, _tmp) = session_with(name, |f| {
+                f.sectors.insert(6, bytes);
+            });
+            let Kind::Macros { macros, .. } = s.macros_kind().unwrap() else {
+                panic!()
+            };
+            assert!(macros.iter().all(|m| m.steps.is_none()), "{name}");
+            let m = Macro {
+                name: "Macro 2".into(),
+                repeat: None,
+                steps: Some(vec![]),
+                bound: false,
+            };
+            let e = s.set_macro(1, &m).unwrap_err().to_string();
+            assert!(e.contains("can't read"), "{name}: {e}");
+            assert!(no_writes(&st), "{name}");
+        }
     }
 
     #[test]
@@ -4976,7 +5097,7 @@ mod tests {
         for word in [
             Binding::Raw([0x10, 0x06, 0x00, 0x00]),
             Binding::Macro {
-                sector: 6,
+                sector: 3, // a profile, not a macro sector
                 address: 0,
             },
         ] {
@@ -4992,7 +5113,10 @@ mod tests {
         s.gshift = false; // as on a descriptor whose mechanical layout has no G-Shift bank
         let c = s.controls().unwrap();
         assert!(!c.iter().any(|c| c.id == "gshift_buttons"));
-        assert!(s.set("gshift_buttons", &Value::Binding(0, 0)).is_err());
+        assert!(
+            s.set("gshift_buttons", &Value::Action(0, Action::Named(0)))
+                .is_err()
+        );
         assert!(
             s.set_action(true, 0, &Action::Keys(vec![0x0007_0004]))
                 .is_err()
@@ -5091,11 +5215,14 @@ mod tests {
         let (mut s, st, _tmp) = session("more-actions");
         let acts = actions();
         let back = acts.iter().position(|(n, _)| n == "Browser back").unwrap();
-        s.set("buttons", &Value::Binding(8, back)).unwrap(); // G9
+        s.set("buttons", &Value::Action(8, Action::Named(back)))
+            .unwrap(); // G9
         let tab = acts.iter().position(|(n, _)| n == "Alt+Tab").unwrap();
-        s.set("gshift_buttons", &Value::Binding(7, tab)).unwrap(); // G-Shift + G8
+        s.set("gshift_buttons", &Value::Action(7, Action::Named(tab)))
+            .unwrap(); // G-Shift + G8
         assert!(
-            s.set("buttons", &Value::Binding(0, back)).is_err(),
+            s.set("buttons", &Value::Action(0, Action::Named(back)))
+                .is_err(),
             "left click stays"
         );
         s.save().unwrap();
@@ -5104,10 +5231,14 @@ mod tests {
         assert_eq!(saved.binding_word(7, true), [0x80, 0x02, 0x04, 0x2B]);
         // And they show by name afterwards.
         let c = s.controls().unwrap();
-        let Kind::ButtonMap { buttons, actions } = find(&c, "buttons") else {
+        let Kind::KeyMap {
+            actions, options, ..
+        } = find(&c, "buttons")
+        else {
             panic!()
         };
-        assert_eq!(actions[buttons[8].1], "Browser back");
+        let back = options.iter().position(|n| n == "Browser back").unwrap();
+        assert_eq!(actions[8], Some(Action::Named(back)));
     }
 
     /// The sector the live "Browser back" step writes, from the given profile 1.
