@@ -1427,8 +1427,14 @@ impl Device for G502 {
         self.with(|s| s.set(control, value))
     }
     fn scene(&self, scene: &Scene) -> ScenePlan {
-        let read_only = self.session.as_ref().and_then(|s| s.read_only.as_deref());
-        scene_plan(scene, read_only)
+        // Not open yet, or dropped after an error: whether the mouse can show changes is
+        // unknown, and a read-only mouse would stage the edit without showing it.
+        let Some(session) = &self.session else {
+            return ScenePlan::unsupported(
+                "the mouse isn't connected yet; try again once its settings show",
+            );
+        };
+        scene_plan(scene, session.read_only.as_deref())
     }
 }
 
