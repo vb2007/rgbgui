@@ -2,6 +2,8 @@ import { ScrollView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { Backend, Device, DeviceState } from "model.slint";
 import { ControlRow } from "controls.slint";
+import { AboutPanel } from "about.slint";
+import { Button } from "std-widgets.slint";
 
 export { Backend }
 component DeviceItem inherits Rectangle {
@@ -205,6 +207,14 @@ export component AppWindow inherits Window {
                         }
                     }
                 }
+
+                // Always visible: the app has no menu bar, so this is its top-level place.
+                Button {
+                    text: "About RGB GUI";
+                    clicked => {
+                        about.show();
+                    }
+                }
             }
         }
 
@@ -216,6 +226,29 @@ export component AppWindow inherits Window {
         }
         if Backend.devices.length > 0: DevicePage {
             device: Backend.devices[Backend.selected];
+        }
+    }
+
+    // It's centred when opened; close it on a resize rather than leave Close off-screen.
+    changed width => {
+        about.close();
+    }
+    changed height => {
+        about.close();
+    }
+
+    about := PopupWindow {
+        x: (root.width - panel.width) / 2;
+        y: (root.height - panel.height) / 2;
+        width: panel.width;
+        height: panel.height;
+        close-policy: close-on-click-outside;
+        forward-focus: panel;
+
+        panel := AboutPanel {
+            close => {
+                about.close();
+            }
         }
     }
 }

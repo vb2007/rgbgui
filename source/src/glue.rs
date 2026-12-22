@@ -108,6 +108,7 @@ pub fn connect(ui: &AppWindow) -> Connection {
     let s = send.clone();
     backend.on_set_binding(move |d, c, b, a| s(d, c, Value::Binding(index(b), index(a))));
     backend.on_color_hex(|c| hex(c).into());
+    backend.set_version(env!("CARGO_PKG_VERSION").into());
     backend.on_ink(|c| ink(rgb(c)));
     backend.on_neighbour(|keys, i, dx, dy| neighbour(&keys.iter().collect::<Vec<_>>(), i, dx, dy));
 
