@@ -3643,6 +3643,7 @@ dependencies = [
  "i-slint-backend-testing",
  "image",
  "libc",
+ "serde_json",
  "slint",
  "slint-build",
  "zbus",
