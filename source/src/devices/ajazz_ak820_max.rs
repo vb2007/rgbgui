@@ -2716,8 +2716,12 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
         }
     }
 
-    /// Saves `mode` (0 clears) as the key's mark. A failed save keeps the old marks.
+    /// Saves `mode` (0 clears) as the key's mark, unless it already is. A failed save keeps
+    /// the old marks.
     fn mark(&mut self, slot: u8, mode: u8) -> io::Result<()> {
+        if self.marks.is_some_and(|m| m[usize::from(slot)] == mode) {
+            return Ok(());
+        }
         let mut marks = self.marks.ok_or_else(|| {
             io::Error::other(format!(
                 "{KEY_MODES} can't be read: fix or remove it to change key modes"
