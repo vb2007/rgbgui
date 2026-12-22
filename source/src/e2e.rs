@@ -324,6 +324,21 @@ async fn scenario() {
         summary().contains("4 steps") && !e.dirty && !e.saving
     })
     .await;
+    // A click on a key in a step's list takes that key, though the popup closes at once.
+    by_label(&ui, "Macro 1 step 1 key").invoke_accessible_default_action();
+    // the list item, not the "B" keycap's text
+    ElementHandle::find_by_accessible_label(&ui, "B")
+        .find(|e| e.accessible_role() == Some(i_slint_backend_testing::AccessibleRole::ListItem))
+        .expect("no list item B")
+        .single_click(PointerEventButton::Left)
+        .await;
+    let steps = ui.global::<Backend>().get_macro_edit().steps;
+    assert_eq!(
+        steps.row_data(0).unwrap().usage,
+        0x0007_0005,
+        "the click lost the pick"
+    );
+    by_label(&ui, "Discard the changes to Macro 1").invoke_accessible_default_action();
 
     // A write-only controller: everything reads "unknown" until the user sets it, and one
     // write never makes up values for the others.

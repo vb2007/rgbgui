@@ -92,7 +92,14 @@ component StepRow inherits HorizontalLayout {
                             });
                         }
                     }
-                    activated => {
+                    activated(item) => {
+                        if item != at {
+                            root.set({
+                                kind: root.step.kind,
+                                usage: codes[item],
+                                down: root.step.down,
+                            });
+                        }
                         keys.close();
                     }
                 }
