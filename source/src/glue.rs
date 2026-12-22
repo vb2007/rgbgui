@@ -5,20 +5,20 @@ use crate::{AppWindow, Backend, Binding, Control, ControlKind, Device, DeviceSta
 use rgbgui::model::{self, Kind, Rgb, Value};
 use rgbgui::worker::{self, Command, Status, Update};
 use slint::{Color, ComponentHandle, Model, ModelRc, SharedString, Timer, TimerMode, VecModel};
-use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 /// The link to the I/O worker. Call `finish` after the event loop ends, so that writes still
 /// queued (the rest of a Fill all, a Save) reach the devices before the process exits.
 pub struct Connection {
-    // The only Sender: callbacks borrow it, so `finish` can close the channel even while the
-    // window, and its callbacks, still exist.
-    tx: Rc<RefCell<Option<Sender<Command>>>>,
+    // Holds the only Sender: callbacks borrow it, so `finish` can close the channel even while
+    // the window, and its callbacks, still exist.
+    link: Arc<Mutex<Link>>,
     _refresh: Timer,
     worker: worker::Worker,
 }
@@ -29,7 +29,7 @@ impl Connection {
     /// with half a write; then this returns.
     pub fn finish(self, limit: Duration) {
         drop(self._refresh);
-        self.tx.borrow_mut().take();
+        self.link.lock().unwrap().tx.take();
         let deadline = Instant::now() + limit;
         while !self.worker.handle.is_finished() && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(20));
@@ -51,23 +51,19 @@ pub fn connect(ui: &AppWindow) -> Connection {
     backend.set_devices(devices.clone().into());
 
     // Arc/Mutex only because the worker's closure must be Send; it runs on the event loop.
-    let bounds = std::sync::Arc::new(std::sync::Mutex::new(CountBounds::default()));
+    let link = Arc::new(Mutex::new(Link::default()));
     let weak = ui.as_weak();
-    let b = bounds.clone();
+    let l = link.clone();
     let (tx, worker) = worker::spawn(move |update| {
+        l.lock().unwrap().replied(&update);
         let Some(ui) = weak.upgrade() else { return };
         let model = ui.global::<Backend>().get_devices();
         let Some(devices) = model.as_any().downcast_ref::<VecModel<Device>>() else {
             return;
         };
         match update {
-            Update::Devices(list) => {
-                list.iter()
-                    .for_each(|d| b.lock().unwrap().observe(d, false));
-                sync_devices(devices, list.into_iter().map(device).collect())
-            }
+            Update::Devices(list) => sync_devices(devices, list.into_iter().map(device).collect()),
             Update::Device(state) => {
-                b.lock().unwrap().observe(&state, true);
                 let new = device(state);
                 if let Some(i) = devices.iter().position(|d| d.id == new.id) {
                     sync_device(devices, i, new, true);
@@ -76,29 +72,18 @@ pub fn connect(ui: &AppWindow) -> Connection {
         }
     });
 
-    let tx = Rc::new(RefCell::new(Some(tx)));
-    let command = {
-        let tx = tx.clone();
-        move |c: Command| {
-            if let Some(tx) = tx.borrow().as_ref() {
-                let _ = tx.send(c);
-            }
-        }
-    };
+    link.lock().unwrap().tx = Some(tx);
 
     // Read-only values (battery and so on) aren't pushed by the worker.
     let refresh = Timer::default();
-    let c = command.clone();
+    let l = link.clone();
     refresh.start(TimerMode::Repeated, Duration::from_secs(30), move || {
-        c(Command::Refresh)
+        l.lock().unwrap().send(Command::Refresh);
     });
 
+    let l = link.clone();
     let send = move |device: SharedString, control: SharedString, value: Value| {
-        command(Command::Set {
-            device: device.into(),
-            control: control.into(),
-            value,
-        })
+        l.lock().unwrap().set(&device, &control, value)
     };
     let s = send.clone();
     backend.on_set_color(move |d, c, v| s(d, c, Value::Color(rgb(v))));
@@ -125,28 +110,26 @@ pub fn connect(ui: &AppWindow) -> Connection {
                 .and_then(|ui| find(&ui.global::<Backend>().get_devices(), d, c))
         }
     };
-    // LED writes on a strip stop at its count as the device will have it when they run.
-    let below = {
-        let (f, bounds) = (found.clone(), bounds.clone());
-        move |d: &str, c: &str| f(d, c).map(|c| bounds.lock().unwrap().limit(d, &c))
-    };
-    let (s, b) = (send.clone(), bounds.clone());
-    backend.on_set_led_count(move |d, c, n| {
-        b.lock().unwrap().queued(&d, &c, index(n));
-        s(d, c, Value::LedCount(index(n)))
-    });
-    let (s, l) = (send.clone(), below.clone());
+    // LED writes: a strip's are dropped past its count as the device will have it when they
+    // run (see `Link::led_fits`). `shown` is the count the UI shows, for strips only.
+    let shown = |c: &Control| (c.kind == ControlKind::Strip).then_some(c.value as usize);
+    let s = send.clone();
+    backend.on_set_led_count(move |d, c, n| s(d, c, Value::LedCount(index(n))));
+    let (f, l) = (found.clone(), link.clone());
     backend.on_set_led_color(move |d, c, i, v| {
-        if l(&d, &c).is_some_and(|limit| index(i) < limit) {
-            s(d, c, Value::LedColor(index(i), rgb(v)));
+        if let Some(control) = f(&d, &c) {
+            l.lock()
+                .unwrap()
+                .led(&d, &c, index(i), rgb(v), shown(&control));
         }
     });
-    let (s, f, l) = (send.clone(), found.clone(), below.clone());
+    let (f, l) = (found.clone(), link.clone());
     backend.on_fill_leds(move |d, c, v| {
-        let limit = l(&d, &c).unwrap_or(0);
-        let leds = f(&d, &c).map(|c| leds(&c)).unwrap_or_default();
-        for led in leds.into_iter().filter(|&led| led < limit) {
-            s(d.clone(), c.clone(), Value::LedColor(led, rgb(v)));
+        if let Some(control) = f(&d, &c) {
+            let mut link = l.lock().unwrap();
+            for led in leds(&control) {
+                link.led(&d, &c, led, rgb(v), shown(&control));
+            }
         }
     });
     let (s, f) = (send.clone(), found.clone());
@@ -168,19 +151,21 @@ pub fn connect(ui: &AppWindow) -> Connection {
             }
         }
     });
+    let l = link.clone();
     backend.on_set_text(move |d, c, i, text| {
         // A control the driver disabled takes no writes, from assistive tech either.
         let value = found(&d, &c).filter(|c| !c.disabled);
-        let value = value.and_then(|c| from_text(&c, index(i), &text));
-        let in_range = |led| below(&d, &c).is_some_and(|limit| led < limit);
-        match value {
-            Some(Value::LedColor(led, _)) if !in_range(led) => {}
+        let Some(control) = value else { return };
+        match from_text(&control, index(i), &text) {
+            Some(Value::LedColor(led, rgb)) => {
+                l.lock().unwrap().led(&d, &c, led, rgb, shown(&control))
+            }
             Some(value) => send(d, c, value),
             None => {}
         }
     });
     Connection {
-        tx,
+        link,
         _refresh: refresh,
         worker,
     }
@@ -193,44 +178,64 @@ fn find(devices: &ModelRc<Device>, device: &str, control: &str) -> Option<Contro
         .and_then(|d| d.controls.iter().find(|c| c.id == control))
 }
 
-/// The LED count last sent to each strip, until a reply reports it. The worker runs commands
-/// in order and only merges adjacent writes to the same target, so LED writes queued now run
-/// after that count: LEDs past it would be refused. The widget can't keep this itself: it may
-/// be rebuilt (another device selected) while the count is still in flight.
+/// The glue's end of the command channel. It numbers the commands it sends the way the worker
+/// numbers what it receives (`worker::DeviceState::seq`; one FIFO channel, one sender), so a
+/// reply tells which commands have run. With that it keeps, for each strip, the LED count it
+/// last sent until the worker has run it: LED writes queued meanwhile run after that count and
+/// must stay below it. Comparing counts instead would mistake an older reply for this one.
 #[derive(Default)]
-struct CountBounds(HashMap<(String, String), usize>);
+struct Link {
+    tx: Option<Sender<Command>>,
+    /// Commands sent so far: the number of the last one.
+    sent: u64,
+    /// (device, control) → (number of the last LedCount sent, its count)
+    counts: HashMap<(String, String), (u64, usize)>,
+}
 
-impl CountBounds {
-    fn queued(&mut self, device: &str, control: &str, count: usize) {
-        self.0.insert((device.into(), control.into()), count);
+impl Link {
+    fn send(&mut self, command: Command) -> Option<u64> {
+        self.tx.as_ref()?.send(command).ok()?;
+        self.sent += 1;
+        Some(self.sent)
     }
 
-    /// Releases a strip's bound once a reply reports the count last sent, or for every strip
-    /// of a device whose write failed (the device keeps its own count, and the row is rebuilt).
-    fn observe(&mut self, d: &worker::DeviceState, after_write: bool) {
-        if after_write && d.status != Status::Ok {
-            self.0.retain(|(device, _), _| *device != d.id);
-            return;
-        }
-        for c in &d.controls {
-            if let Kind::Strip { led_count, .. } = c.kind {
-                let key = (d.id.clone(), c.id.clone());
-                if self.0.get(&key) == Some(&led_count) {
-                    self.0.remove(&key);
-                }
-            }
+    fn set(&mut self, device: &str, control: &str, value: Value) {
+        let count = match value {
+            Value::LedCount(n) => Some(n),
+            _ => None,
+        };
+        let command = Command::Set {
+            device: device.into(),
+            control: control.into(),
+            value,
+        };
+        if let (Some(seq), Some(n)) = (self.send(command), count) {
+            self.counts
+                .insert((device.into(), control.into()), (seq, n));
         }
     }
 
-    /// How many LEDs from the start may be written: for a strip, its count as the device will
-    /// have it when the write runs; every LED otherwise.
-    fn limit(&self, device: &str, c: &Control) -> usize {
-        match c.kind {
-            ControlKind::Strip => {
-                let queued = self.0.get(&(device.into(), c.id.to_string()));
-                queued.map_or(c.value as usize, |&n| n.min(c.value as usize))
-            }
-            _ => usize::MAX,
+    /// Writes one LED, unless it lies past the strip's count as the device will have it when
+    /// the write runs. `shown` is the count the UI shows for a strip, `None` for per-key LEDs.
+    fn led(&mut self, device: &str, control: &str, led: usize, rgb: Rgb, shown: Option<usize>) {
+        if self.led_fits(device, control, led, shown) {
+            self.set(device, control, Value::LedColor(led, rgb));
+        }
+    }
+
+    fn led_fits(&self, device: &str, control: &str, led: usize, shown: Option<usize>) -> bool {
+        let Some(shown) = shown else { return true };
+        let key = (device.to_string(), control.to_string());
+        let limit = self.counts.get(&key).map_or(shown, |&(_, n)| n.min(shown));
+        led < limit
+    }
+
+    /// A reply to command n means commands 1..=n have run, whether it reports success or an
+    /// error, so every count sent up to n is settled. A Refresh's list is not taken as one: the
+    /// count's own reply follows anyway.
+    fn replied(&mut self, update: &Update) {
+        if let Update::Device(d) = update {
+            self.counts.retain(|_, &mut (seq, _)| seq > d.seq);
         }
     }
 }
@@ -821,10 +826,7 @@ mod tests {
         std::sync::atomic::AtomicUsize,
     )>;
 
-    fn stand_in(
-        ms: u64,
-        queued: usize,
-    ) -> (Connection, Rc<RefCell<Option<Sender<Command>>>>, Counts) {
+    fn stand_in(ms: u64, queued: usize) -> (Connection, Arc<Mutex<Link>>, Counts) {
         use std::sync::atomic::{AtomicBool, AtomicUsize};
         let (tx, rx) = std::sync::mpsc::channel::<Command>();
         let counts = std::sync::Arc::new((AtomicUsize::new(0), AtomicUsize::new(0)));
@@ -840,20 +842,19 @@ mod tests {
                 c.1.fetch_add(1, Ordering::SeqCst);
             }
         });
-        let slot = Rc::new(RefCell::new(Some(tx)));
+        let link = Arc::new(Mutex::new(Link {
+            tx: Some(tx),
+            ..Default::default()
+        }));
         for _ in 0..queued {
-            slot.borrow()
-                .as_ref()
-                .unwrap()
-                .send(Command::Refresh)
-                .unwrap();
+            link.lock().unwrap().send(Command::Refresh).unwrap();
         }
         let connection = Connection {
-            tx: slot.clone(),
+            link: link.clone(),
             _refresh: Timer::default(),
             worker: worker::Worker { handle, stop },
         };
-        (connection, slot, counts)
+        (connection, link, counts)
     }
 
     #[test]
@@ -934,104 +935,190 @@ mod tests {
         assert_eq!(ink([0x9a, 0x00, 0xfe]), Color::from_rgb_u8(255, 255, 255));
     }
 
-    fn strip_state(id: &str, count: usize, status: Status) -> worker::DeviceState {
-        worker::DeviceState {
-            id: "mock:motherboard".into(),
-            name: "M".into(),
-            kind: model::DeviceKind::Motherboard,
-            status,
-            controls: vec![model::Control::new(
-                id,
-                "D_LED1",
-                Kind::Strip {
-                    led_count: count,
-                    max_leds: 120,
-                    colors: vec![None; count],
-                },
-            )],
+    /// Wraps the mock motherboard so the test decides when each write runs: `set` reports
+    /// that it started, then waits for a token (or for the token sender to go away).
+    struct Gated {
+        inner: Box<dyn model::Device>,
+        entered: std::sync::mpsc::Sender<()>,
+        gate: std::sync::mpsc::Receiver<()>,
+    }
+
+    impl model::Device for Gated {
+        fn id(&self) -> String {
+            self.inner.id()
+        }
+        fn name(&self) -> String {
+            self.inner.name()
+        }
+        fn kind(&self) -> model::DeviceKind {
+            self.inner.kind()
+        }
+        fn controls(&mut self) -> std::io::Result<Vec<model::Control>> {
+            self.inner.controls()
+        }
+        fn set(&mut self, control: &str, value: &Value) -> std::io::Result<()> {
+            let _ = self.entered.send(());
+            let _ = self.gate.recv();
+            self.inner.set(control, value)
         }
     }
 
-    /// The UI's view of the strip: the count the device last reported.
-    fn shown(count: usize) -> Control {
-        control(strip_state("dled1", count, Status::Ok).controls.remove(0))
+    /// The real worker and mock behind a slow motherboard, driven through the same `Link` the
+    /// callbacks use, with `shown` standing in for the strip count the UI shows.
+    struct Harness {
+        link: Link,
+        updates: std::sync::mpsc::Receiver<Update>,
+        entered: std::sync::mpsc::Receiver<()>,
+        gate: Option<std::sync::mpsc::Sender<()>>,
+        worker: thread::JoinHandle<()>,
+        shown: usize,
+        errors: usize,
     }
 
-    #[test]
-    fn the_bound_holds_until_the_last_count_sent_is_reported() {
-        let mut b = CountBounds::default();
-        // two counts in flight: 40, then 20, over a strip of 30
-        b.queued("mock:motherboard", "dled1", 40);
-        b.queued("mock:motherboard", "dled1", 20);
-        assert_eq!(b.limit("mock:motherboard", &shown(30)), 20);
-        // the reply to 40 arrives while 20 is still queued: still 20
-        b.observe(&strip_state("dled1", 40, Status::Ok), true);
-        assert_eq!(b.limit("mock:motherboard", &shown(40)), 20);
-        // a refresh in between changes nothing
-        b.observe(&strip_state("dled1", 40, Status::Ok), false);
-        assert_eq!(b.limit("mock:motherboard", &shown(40)), 20);
-        // the reply to 20 releases it
-        b.observe(&strip_state("dled1", 20, Status::Ok), true);
-        assert_eq!(b.limit("mock:motherboard", &shown(20)), 20);
-        assert!(b.0.is_empty());
-    }
+    const MB: &str = "mock:motherboard";
 
-    #[test]
-    fn the_bound_outlives_the_widget_and_an_error_releases_it() {
-        let mut b = CountBounds::default();
-        // shrink to 10; the widget is rebuilt (another device selected) and shows 30 again
-        b.queued("mock:motherboard", "dled1", 10);
-        assert_eq!(b.limit("mock:motherboard", &shown(30)), 10);
-        // the device refuses a count: it keeps its own, and the bound goes
-        b.queued("mock:motherboard", "dled1", 500);
-        b.observe(
-            &strip_state("dled1", 30, Status::Error("refused".into())),
-            true,
-        );
-        assert_eq!(b.limit("mock:motherboard", &shown(30)), 30);
-        // per-key LEDs are never bounded
-        let keys = control(model::Control::new(
-            "k",
-            "K",
-            Kind::PerKey {
-                keys: vec![],
-                colors: vec![],
-            },
-        ));
-        assert_eq!(b.limit("mock:motherboard", &keys), usize::MAX);
-    }
-
-    /// The case from the #56 review, through the real worker and mock: two counts and a Fill
-    /// are queued before the worker runs (as behind a slow device). With the bound, no LED
-    /// write is refused; with the device's count, as before, they are.
-    #[test]
-    fn a_fill_behind_two_queued_counts_writes_nothing_the_device_refuses() {
-        let run = |fill_to: &dyn Fn(&CountBounds) -> usize| {
-            let mut b = CountBounds::default();
+    impl Harness {
+        fn new() -> Self {
+            let mut devices = rgbgui::devices::mock::probe().unwrap();
+            let at = devices.iter().position(|d| d.id() == MB).unwrap();
+            let (etx, entered) = std::sync::mpsc::channel();
+            let (gtx, gate) = std::sync::mpsc::channel();
+            let inner = devices.remove(at);
+            devices.push(Box::new(Gated {
+                inner,
+                entered: etx,
+                gate,
+            }));
             let (tx, rx) = std::sync::mpsc::channel();
-            let set = |value| Command::Set {
-                device: "mock:motherboard".into(),
-                control: "dled1".into(),
-                value,
+            let (utx, updates) = std::sync::mpsc::channel();
+            let worker = thread::spawn(move || worker::run(devices, rx, |u| utx.send(u).unwrap()));
+            let mut h = Harness {
+                link: Link {
+                    tx: Some(tx),
+                    ..Default::default()
+                },
+                updates,
+                entered,
+                gate: Some(gtx),
+                worker,
+                shown: 30,
+                errors: 0,
             };
-            for n in [40, 20] {
-                b.queued("mock:motherboard", "dled1", n);
-                tx.send(set(Value::LedCount(n))).unwrap();
+            h.reply(); // the device list at detection
+            h
+        }
+
+        fn count(&mut self, n: usize) {
+            self.link.set(MB, "dled1", Value::LedCount(n));
+        }
+
+        fn paint(&mut self, led: usize) {
+            self.link.led(MB, "dled1", led, [1, 2, 3], Some(self.shown));
+        }
+
+        fn fill(&mut self) {
+            for led in 0..self.shown {
+                self.paint(led);
             }
-            for led in 0..fill_to(&b) {
-                tx.send(set(Value::LedColor(led, [1, 2, 3]))).unwrap();
-            }
-            drop(tx);
-            let errors = RefCell::new(0);
-            worker::run(rgbgui::devices::mock::probe().unwrap(), rx, |u| {
-                if let Update::Device(d) = u {
-                    *errors.borrow_mut() += matches!(d.status, Status::Error(_)) as usize;
+        }
+
+        /// Waits until the motherboard is inside a write (so later commands queue behind it).
+        fn busy(&self) {
+            self.entered.recv().unwrap();
+        }
+
+        /// Lets one write finish and handles its reply as the UI would.
+        fn step(&mut self) {
+            self.gate.as_ref().unwrap().send(()).unwrap();
+            self.reply();
+        }
+
+        fn reply(&mut self) {
+            let update = self.updates.recv().unwrap();
+            self.link.replied(&update);
+            let states = match &update {
+                Update::Devices(all) => all.clone(),
+                Update::Device(d) => vec![d.clone()],
+            };
+            for d in states.iter().filter(|d| d.id == MB) {
+                if matches!(d.status, Status::Error(_)) {
+                    self.errors += 1;
                 }
-            });
-            errors.into_inner()
-        };
-        // the UI still shows the device's 30 LEDs while both counts are in flight
-        assert_eq!(run(&|b| b.limit("mock:motherboard", &shown(30))), 0);
-        assert!(run(&|_| 30) > 0, "the test must fail without the bound");
+                for c in &d.controls {
+                    if let Kind::Strip { led_count, .. } = c.kind {
+                        self.shown = led_count;
+                    }
+                }
+            }
+        }
+
+        /// Opens the gate, lets everything queued run, and returns the motherboard errors.
+        fn finish(mut self) -> usize {
+            self.gate = None;
+            self.link.tx = None;
+            self.worker.join().unwrap();
+            while let Ok(update) = self.updates.try_recv() {
+                if let Update::Device(d) = update {
+                    self.errors += (d.id == MB && matches!(d.status, Status::Error(_))) as usize;
+                }
+            }
+            self.errors
+        }
+    }
+
+    /// From the #56 review: a reply reporting the same count as the last one sent, but older,
+    /// must not release the bound. 20; 30 (in flight); 40, a paint, 30; then a Fill once 40
+    /// shows. Releasing by matching the count would let the Fill write LEDs 30..39, which the
+    /// final 30 then makes the device refuse.
+    #[test]
+    fn an_older_reply_with_the_same_count_does_not_release_the_bound() {
+        let mut h = Harness::new();
+        h.count(20);
+        h.busy();
+        h.step(); // 20 runs
+        h.count(30);
+        h.busy(); // 30 in flight
+        h.count(40);
+        h.paint(5);
+        h.count(30);
+        h.step(); // the first 30 runs: an older reply reporting 30
+        h.busy();
+        h.step(); // 40 runs and shows
+        assert_eq!(h.shown, 40);
+        h.fill();
+        assert_eq!(
+            h.finish(),
+            0,
+            "LED writes past the final count were refused"
+        );
+    }
+
+    /// From the #56 review: an error from an older command must not release the bound of a
+    /// count sent after it. A refused count (500 over 120), then 10 in flight; a Fill after the
+    /// error reply must stay below 10, though the UI still shows 30.
+    #[test]
+    fn an_older_error_does_not_release_a_newer_count() {
+        let mut h = Harness::new();
+        h.count(500);
+        h.busy();
+        h.count(10);
+        h.step(); // 500 is refused
+        assert_eq!(h.errors, 1);
+        assert_eq!(h.shown, 30);
+        h.fill();
+        assert_eq!(h.finish(), 1, "only the refused count may fail");
+    }
+
+    /// The count's own reply settles it: afterwards the strip's full new count is writable.
+    #[test]
+    fn the_counts_own_reply_releases_the_bound() {
+        let mut h = Harness::new();
+        h.count(40);
+        h.busy();
+        h.step();
+        assert_eq!(h.shown, 40);
+        assert!(h.link.counts.is_empty());
+        h.fill(); // all 40
+        assert_eq!(h.finish(), 0);
     }
 }
