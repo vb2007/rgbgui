@@ -99,6 +99,7 @@ async fn scenario() {
         ControlKind::KeyMap,
         ControlKind::Picture,
         ControlKind::Macros,
+        ControlKind::KeyGrid,
     ] {
         assert!(kinds.contains(&kind), "mock covers {kind:?}");
     }
@@ -647,6 +648,48 @@ async fn scenario() {
         !control(&ui, "mock:keyboard", "screen").disabled
     })
     .await;
+
+    // Key grid (DKS): pick a key, stage cells, Apply; the key shows as pending behind a slow
+    // save, then the device's reply carries the cells. A cell left unknown is written as its
+    // column's first choice, and the last column offers only None and Tap.
+    let backend = ui.global::<Backend>();
+    backend.set_selected(0); // the mock keyboard
+    until("dks grid", || find(&ui, "mock:keyboard/dks/15").is_some()).await;
+    press(&ui, "mock:keyboard/dks/15"); // Q (Tab is 14)
+    assert_eq!(backend.get_grid_edit().key, 15);
+    let dks = || control(&ui, "mock:keyboard", "dks");
+    assert_eq!(
+        dks()
+            .grid_allowed
+            .row_data(3)
+            .unwrap()
+            .iter()
+            .collect::<Vec<_>>(),
+        [0, 1]
+    );
+    backend.invoke_grid_set(0, 1); // Row 1, Press: Tap
+    backend.invoke_grid_set(5, 3); // Row 2, Bottom out: Hold through
+    assert!(backend.get_grid_edit().dirty);
+    press(&ui, "mock:keyboard/save"); // 100 ms, so the write waits behind it
+    by_label(&ui, "Apply Dynamic keystroke to key Q").invoke_accessible_default_action();
+    let q = || dks().keys.row_data(15).unwrap();
+    assert!(q().pending, "the applied key isn't pending");
+    until("dks cells on the device", || {
+        let cells: Vec<i32> = dks().cells.iter().skip(15 * 16).take(16).collect();
+        !q().pending && cells[0] == 1 && cells[5] == 3 && cells[1] == 0
+    })
+    .await;
+    assert_eq!(q().text, "set");
+    assert!(!backend.get_grid_edit().dirty);
+    // Discard drops staged cells
+    backend.invoke_grid_set(0, 2);
+    by_label(&ui, "Discard the Dynamic keystroke changes to key Q")
+        .invoke_accessible_default_action();
+    let e = backend.get_grid_edit();
+    assert!(
+        !e.dirty && e.cells.row_data(0) == Some(1),
+        "Discard kept the edit"
+    );
 
     // The tray's quick scenes go through the Link, numbered like every command (#81): a scene
     // sent that way reaches the mock devices.
