@@ -68,6 +68,15 @@ pub enum FanKind {
 }
 
 impl FanKind {
+    /// How long after a write a read can show the chip's own value: it87 and nct6775 answer
+    /// reads from a cache refreshed every 1.5 s (a write updates the cache at once).
+    fn confirm_after(self) -> f64 {
+        match self {
+            FanKind::Header { .. } => 2.0,
+            FanKind::Gpu { .. } => 0.0,
+        }
+    }
+
     pub fn floor(self) -> u8 {
         match self {
             FanKind::Gpu { card_min } => card_min.max(FLOOR),
@@ -179,7 +188,7 @@ pub struct Fan {
     spun: bool,
     zero_since: Option<f64>,
     /// A read since our last write showed that write in place.
-    confirmed: bool,
+    pub confirmed: bool,
 }
 
 impl Fan {
@@ -325,12 +334,19 @@ fn step(
                 "its read-back didn't match our write (the write didn't take)".into(),
             ));
         }
+        // §3.5: a header goes back to its saved mode (§4); a GPU fan is left to the other
+        // program (D2), since restoring it would fight that program's write
         (true, true) => {
-            return Err(Stop::Forget(
-                "another program changed this fan; it was left as that program set it".into(),
-            ));
+            return Err(match fan.kind {
+                FanKind::Header { .. } => Stop::Release(
+                    "another program changed this header; handed back to its saved mode".into(),
+                ),
+                FanKind::Gpu { .. } => Stop::Forget(
+                    "another program changed this fan; it was left as that program set it".into(),
+                ),
+            });
         }
-        (false, _) => fan.confirmed = true,
+        (false, _) => fan.confirmed |= now - fan.last_write >= fan.kind.confirm_after(),
     }
     let speed = reading
         .speed
@@ -650,6 +666,27 @@ mod tests {
             matches!(&out[..], [Action::Forget(id, _)] if id == "f"),
             "{out:?}"
         );
+    }
+
+    #[test]
+    fn a_header_changed_by_another_program_is_handed_back_not_forgotten() {
+        let mut c = Controller::default();
+        c.enable("f", FanKind::Header { cpu_or_pump: false }, setting());
+        let foreign = BTreeMap::from([(
+            "f".into(),
+            FanReading {
+                speed: Some(1500),
+                foreign: true,
+            },
+        )]);
+        assert_eq!(c.tick(0.0, &gpu(Some(50.0)), &fan(Some(1000))), [set(100)]);
+        // 1 s later the read may still be the chip's cache: it doesn't confirm the write
+        c.tick(1.0, &gpu(Some(50.0)), &fan(Some(2000)));
+        assert!(!c.fans()["f"].confirmed);
+        c.tick(2.0, &gpu(Some(50.0)), &fan(Some(2000)));
+        assert!(c.fans()["f"].confirmed);
+        let out = c.tick(3.0, &gpu(Some(50.0)), &foreign);
+        assert!(released(&out).unwrap().contains("saved mode"), "{out:?}");
     }
 
     /// The dropped stale rule (#75 §3.3 amended): a whole-degree cool-down, then a flat idle,

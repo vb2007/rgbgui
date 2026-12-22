@@ -783,7 +783,34 @@ mod tests {
         h.handle(&req);
         fs::set_permissions(&pwm, fs::Permissions::from_mode(0o644)).unwrap();
         drop(h);
-        assert_eq!(hwmon::tests::file(&root, "pwm2"), "90");
+        // automatic again; its duty is the chip's own business then (not written back)
         assert_eq!(hwmon::tests::file(&root, "pwm2_enable"), "2");
+    }
+
+    #[test]
+    fn a_header_another_program_changes_goes_back_to_its_saved_mode() {
+        let root = hwmon::tests::fake("foreignheader");
+        let p = Paths::new("foreignheader");
+        let mut h = Helper::start(
+            vec![Box::new(Hwmon::new(&root, true))],
+            &p.state(),
+            &p.conf(),
+        );
+        let id = "it8689@it87.2624/pwm2";
+        let req = format!(
+            r#"{{"cmd":"set-curve","channel":"{id}","sensor":"coretemp@coretemp.0/temp1","points":[[40,30],[70,80]]}}"#
+        );
+        h.handle(&req);
+        for t in 0..=2 {
+            h.tick(t as f64);
+        }
+        assert_eq!(hwmon::tests::file(&root, "pwm2_enable"), "1");
+        // fancontrol (say) writes its own duty
+        fs::write(root.join("hwmon3/pwm2"), "200").unwrap();
+        h.tick(3.0);
+        assert!(h.ctl.fans().is_empty());
+        assert_eq!(hwmon::tests::file(&root, "pwm2_enable"), "2");
+        // automatic again; its duty is the chip's own business then (not written back)
+        assert_eq!(fs::read_to_string(p.state()).unwrap(), "");
     }
 }
