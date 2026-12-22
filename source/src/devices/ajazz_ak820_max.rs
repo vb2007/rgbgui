@@ -2894,9 +2894,11 @@ struct Ak820Max<T: Transport, C: Clock> {
     backup_dir: Option<std::path::PathBuf>,
     /// The items (layers, macro slots) already saved there.
     backed_up: Vec<String>,
-    /// The next `controls()` reads the state only: the first one (detection) and the worker's
-    /// read-back after a `set`, so neither holds the worker for a keymap slice (#227).
-    skip_load: bool,
+    /// The next `controls()` reads the state only (no keymap slice, no stored-picture read):
+    /// the first one (detection) and the worker's read-back after a `set`, so neither holds the
+    /// worker (#227). Holds how much was loaded when the `set` began: if the set un-loaded
+    /// something (a reload after a mismatch, a reopen), the read-back loads after all.
+    skip_load: Option<(usize, usize)>,
     /// This board's section in `KEY_MODES`, and its marks (`load_marks`).
     modes_key: String,
     marks: Option<[Mark; 128]>,
@@ -2918,7 +2920,7 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
             actions: Actions::default(),
             backup_dir: None,
             backed_up: Vec::new(),
-            skip_load: true,
+            skip_load: Some((0, 0)),
             modes_key: KEY_MODES_ID.into(),
             marks: load_marks(KEY_MODES_ID),
         }
@@ -3244,6 +3246,8 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
     }
 
     fn controls(&mut self) -> io::Result<Vec<Control>> {
+        // taken first, so a failed read-back doesn't make the next refresh skip too
+        let skip = self.skip_load.take();
         let (link, revision) = self.link()?;
         let revision = revision.clone();
         let state = read_state(link).inspect_err(|_| self.drop_link())?;
@@ -3262,7 +3266,7 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
         }
         // in picture mode 0x8C reads the stored picture back (seen on this board); once per
         // link, and only into slots the user hasn't set, so unsaved edits survive
-        if state.led.mode == 13 && !self.picture_read {
+        if state.led.mode == 13 && !self.picture_read && skip.is_none() {
             self.picture_read = true;
             let (link, _) = self.link()?;
             if let Ok(stored) = read_picture(link) {
@@ -3271,8 +3275,9 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
         }
         self.host.upload_ready = self.upload_ready();
         // shortcut: keymaps and macros load only in plain refreshes (every 30 s), so a busy user
-        // waits longer for them; move this to worker idle time once there's a hook (#112)
-        if !std::mem::take(&mut self.skip_load) {
+        // waits longer for them; move this to worker idle time (#239)
+        let (layers, macros) = self.stored.loaded(); // after link(), which may have reopened
+        if skip.is_none_or(|(l, m)| layers < l || macros < m) {
             let clock = self.clock.clone();
             self.link()?;
             let (link, _) = self.link.as_mut().expect("opened above");
@@ -3287,7 +3292,7 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
     }
 
     fn set(&mut self, control: &str, value: &Value) -> io::Result<()> {
-        self.skip_load = true; // the worker reads back right after
+        self.skip_load = Some(self.stored.loaded()); // the worker reads back right after
         if self.marks.is_none() {
             // a fixed or restored file counts without a restart
             self.marks = load_marks(&self.modes_key);
@@ -5772,21 +5777,66 @@ mod tests {
         let mut replies = PASS.to_vec(); // detection
         replies.push("8701020402b4b4b4"); // the set's fresh read: unchanged, nothing sent
         replies.extend(PASS); // its read-back
-        replies.extend(PASS); // a plain refresh, then a keymap slice
-        replies.extend(["80010d", "", ""]);
+        replies.extend(PASS); // a plain refresh, then a 2.5 s keymap slice: two whole layers
+        for _ in 0..2 {
+            replies.push("80010d");
+            replies.extend(["", ""].repeat(usize::from(KEYMAP_PAGES)));
+        }
         let mut dev = sim(&replies);
         dev.controls().unwrap();
         assert!(page_requests(&dev).is_empty(), "detection loaded keymaps");
         dev.set("brightness", &Value::Number(4.0)).unwrap();
         dev.controls().unwrap();
         assert!(page_requests(&dev).is_empty(), "a read-back loaded keymaps");
-        let _ = dev.controls(); // runs out of replies mid-slice
-        let frames = &dev
-            .link
-            .as_ref()
-            .map_or(vec![], |l| l.0.transport.frames.clone());
-        let asked = frames.iter().any(|f| f[0] == op::GET_KEYMATRIX) || dev.link.is_none();
-        assert!(asked, "a plain refresh loaded nothing");
+        dev.controls().unwrap();
+        assert_eq!(dev.stored.loaded(), (2, 0), "a plain refresh's slice");
+    }
+
+    /// Detection in picture mode doesn't read the stored picture either; a plain refresh does.
+    #[test]
+    fn detection_skips_the_stored_picture_read() {
+        let mut replies = PASS.to_vec();
+        replies[0] = "870d020400000000"; // picture mode, picture 1
+        let mut dev = sim(&replies);
+        dev.controls().unwrap();
+        let frames = &dev.link.as_ref().unwrap().0.transport.frames;
+        assert!(
+            frames.iter().all(|f| f[0] != op::GET_USERPIC),
+            "read the picture"
+        );
+        assert!(!dev.picture_read, "left for a plain refresh");
+    }
+
+    /// #228's review: a set that un-loads a layer (here a pre-read that no longer matches)
+    /// gets its read-back to reload it at once, so the next key of a batch isn't refused.
+    #[test]
+    fn a_read_back_reloads_what_its_set_unloaded() {
+        let changed = format!("{}00004400", "0".repeat(96)); // F10's page now says F11
+        let mut replies = page_reads(&changed).to_vec(); // the write's pre-read
+        replies.extend(PASS); // the read-back, then layer 1 again
+        replies.push("80010d");
+        replies.extend(["", ""].repeat(usize::from(KEYMAP_PAGES)));
+        let mut dev = sim_with_layers(&replies);
+        for layer in Layer::ALL {
+            dev.stored.layers[layer.index()].get_or_insert([[0; 4]; 128]);
+        }
+        dev.stored.macros = vec![Some(vec![0; MACRO_BYTES]); usize::from(MACRO_SLOTS)];
+        std::fs::create_dir_all(dev.backup_dir.as_ref().unwrap()).unwrap();
+        let k = keymap_keys().iter().position(|(_, s)| *s == 60).unwrap();
+        let e = dev
+            .set(
+                "keymap_1",
+                &Value::Action(k, Action::Keys(vec![0x0007_0073])),
+            )
+            .unwrap_err();
+        assert!(e.to_string().contains("reloading"), "{e}");
+        assert!(dev.stored.layers[Layer::Base1.index()].is_none());
+        dev.controls().unwrap();
+        assert!(
+            dev.stored.layers[Layer::Base1.index()].is_some(),
+            "reloaded at once"
+        );
+        let _ = std::fs::remove_dir_all(dev.backup_dir.clone().unwrap());
     }
 
     #[test]
