@@ -3352,6 +3352,9 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
                 // built here would send defaults for its hold time or grid, unknown since then
                 let marked = self.marks.and_then(|m| m.get(*slot).copied());
                 let unknown = self.host.hall.get(*slot) == Some(&None);
+                if c != "hall_mode" && unknown && self.marks.is_none() {
+                    return Err(unreadable_marks());
+                }
                 if let Some(Mark { mode, .. }) = marked.filter(|m| m.mode != 0 && unknown)
                     && c != "hall_mode"
                 {
@@ -3363,7 +3366,8 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
                         io::ErrorKind::Unsupported,
                         format!(
                             "this key was set to {name} before, and its hold time or grid isn't \
-                             known since the restart: pick its Key mode again first"
+                             known any more: pick its Key mode again first (a hold time or DKS \
+                             grid then starts from the defaults)"
                         ),
                     ));
                 }
@@ -3374,8 +3378,14 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
                     "hall_mode" => self.plan_bindings(slot, key.mode)?,
                     _ => Vec::new(),
                 };
-                // marked before the first SET, so a change that fails halfway still blocks Fn
-                if ADVANCED.contains(&key.mode) {
+                // marked before the first SET, so a change that fails halfway still blocks Fn;
+                // not over a landed mark of the same mode (the board is in it either way)
+                let landed = self.marks.map(|m| m[usize::from(slot)])
+                    == Some(Mark {
+                        mode: key.mode,
+                        landed: true,
+                    });
+                if ADVANCED.contains(&key.mode) && !landed {
                     let tentative = Mark {
                         mode: key.mode,
                         landed: false,
@@ -4938,6 +4948,25 @@ mod tests {
         run5.set("keymap_1_tap", &space).unwrap();
         assert_eq!(sim_sets(&run5), [op::SET_KEY_SLOT]);
         let _ = std::fs::remove_dir_all(run5.backup_dir.clone().unwrap());
+        // re-picking Mod-tap on that key, failing at the tap's backup: the mark stays landed
+        let f10 = format!("{}00004300", "0".repeat(96));
+        let mut replies = vec!["8500", "9d03"];
+        replies.extend(page_reads(&f10));
+        for _ in 1..=3 {
+            replies.extend(page_reads(""));
+        }
+        let mut dev = restarted(&key, &replies);
+        let blocker = std::env::temp_dir().join(format!("rgbgui-test-land-{}", std::process::id()));
+        std::fs::write(&blocker, b"").unwrap();
+        dev.backup_dir = Some(blocker.join("inside-a-file"));
+        assert!(dev.set("hall_mode", &Value::KeyValue(60, 4.0)).is_err());
+        assert!(sim_sets(&dev).is_empty());
+        assert_eq!(
+            load_marks(&key).unwrap()[60],
+            tapped,
+            "downgraded to tentative"
+        );
+        let _ = std::fs::remove_file(blocker);
         restarted(&key, &[]).mark(60, Mark::default()).unwrap();
         // the mark goes out before the first SET: a change that fails before its record still
         // counts (here the tap write's backup can't be written)
@@ -5013,6 +5042,18 @@ mod tests {
         }
         let mut dev = restarted(&key, &[]);
         assert!(fn_remap_refused(&mut dev));
+        let k = keymap_keys().iter().position(|(_, s)| *s == 60).unwrap();
+        let fn_named = dev.actions.decode([0x0A, 0x01, 0, 0], Layer::Base1, 60);
+        let e = dev
+            .set("keymap_1", &Value::Action(k, fn_named))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains(".bak") && !e.contains("Normal"), "{e}");
+        // nor a change that would send Normal to a key it can't tell
+        let e = dev
+            .set("hall_actuation", &Value::KeyValue(60, 1.5))
+            .unwrap_err();
+        assert!(e.to_string().contains(".bak"), "{e}");
         assert!(
             dev.mark(60, Mark::default()).is_err(),
             "no save over a record it can't read"
