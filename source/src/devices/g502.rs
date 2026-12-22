@@ -555,7 +555,8 @@ pub struct Session<T: Read + Write> {
     /// The active profile as it is in flash, and with the user's unsaved edits.
     flash: Profile,
     staged: Profile,
-    /// Why the mouse is read-only this session (bad CRC, host mode), if it is.
+    /// Why the mouse is read-only right now, if it is: a bad CRC, a failed read, host mode,
+    /// or no current user profile.
     read_only: Option<String>,
     backup_root: PathBuf,
     backed_up: bool,
@@ -610,8 +611,9 @@ impl<T: Read + Write> Session<T> {
         self.h.call(feature, function, params).map_err(hid)
     }
 
-    /// Re-reads the onboard mode, the directory and the active profile; drops staged edits.
-    /// A bad CRC or host mode makes the session read-only. Nothing is replaced until every
+    /// Re-reads the onboard mode, the directory, the current profile and its sector; drops
+    /// staged edits. A bad CRC, host mode, or no current user profile (then the last or first
+    /// user profile is shown) makes the session read-only. Nothing is replaced until every
     /// read has succeeded, and a failed reload leaves the session read-only.
     fn reload(&mut self) -> io::Result<()> {
         self.read_only = Some(READ_FAILED.into());
