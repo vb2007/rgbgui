@@ -689,7 +689,8 @@ fn payload_ok(r: &Report) -> bool {
         op::SET_HALL_PRESET => r[1] <= 3 && r[2..7] == [0; 5],
         // one key's normal record on layer 0 (layer 4 waits for a live check; byte 5 = 0, never
         // apply-to-all), mode bit 7 only, travel and RT in the vendor ranges, a dead zone of 1..
-        // (0 may read every key as bottomed out), nothing in the DKS and toggle fields
+        // (0 may read every key as bottomed out), nothing in the DKS bytes (11..16) or the
+        // gamepad pairs (17..25)
         op::SET_HALL_KEY => {
             r[1..3] == [0, 1]
                 && r[3] & 0x7F == 0
@@ -868,7 +869,8 @@ fn colour_index(led: &LedParam) -> Option<usize> {
 }
 
 /// Speed shown 0 (slow) ..= 4 (fast) for wire 4 ..= 0, the range the vendor app writes
-/// (wire = 4 − speed). Wire 5 is another firmware family's scale and never sent.
+/// (wire = 4 − speed). Wire 5, another firmware family's scale, shows as unknown; the control
+/// never sends it, and the board's own value passes through other changes.
 fn speed_from_wire(wire: u8) -> f32 {
     if wire <= 4 {
         f32::from(4 - wire)
@@ -996,15 +998,16 @@ pub fn controls_for(revision: &str, state: &State, host: &Host) -> Vec<Control> 
         {
             c.enabled = false;
         }
-        if let Some(at) = controls.iter().position(|c| c.id == "hall_preset") {
-            let note = Control::new(
-                "hall_note",
-                "Per-key values",
-                Kind::Readout("Apply in the Custom preset only".into()),
-            )
-            .group("Switches");
-            controls.insert(at + 1, note);
-        }
+    }
+    // always present, so the row keeps its controls (and open popups) across preset changes
+    if let Some(at) = controls.iter().position(|c| c.id == "hall_preset") {
+        let text = if state.hall_preset == CUSTOM_PRESET {
+            "Known once set here (write-only)"
+        } else {
+            "Apply in the Custom preset only"
+        };
+        let note = Control::new("hall_note", "Per-key values", Kind::Readout(text.into()));
+        controls.insert(at + 1, note.group("Switches"));
     }
     if state.profile != 0 {
         for c in controls
@@ -1392,7 +1395,6 @@ pub fn encode_change(
     encode_ledparam(&led).ok_or_else(bad)
 }
 
-/// Controls written for key layer 0 only: options and the switch settings.
 /// The preset whose per-key values the per-key controls write (0x9D 3).
 const CUSTOM_PRESET: u8 = 3;
 /// Per-key switch controls: enabled in the Custom preset only, as in the vendor app.
@@ -1404,6 +1406,7 @@ const HALL_PER_KEY: &[&str] = &[
     "hall_rt_release",
 ];
 
+/// Controls written for key layer 0 only: options and the switch settings.
 const LAYER0_CONTROLS: &[&str] = &[
     "backlight",
     "win_lock",
@@ -2275,6 +2278,14 @@ pub fn probe() -> io::Result<Vec<Box<dyn Device>>> {
         .collect())
 }
 
+/// Another picture would drop the unsaved per-key colour edits.
+fn picture_waits() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::WouldBlock,
+        "apply the key colours before choosing another picture",
+    )
+}
+
 /// One AK820 MAX. Generic over the transport and the clock, so tests drive `set()` and
 /// `controls()` against a simulated keyboard (the G733 driver does the same).
 struct Ak820Max<T: Transport, C: Clock> {
@@ -2536,10 +2547,7 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
                 self.host.unsaved = false;
                 Ok(())
             }
-            ("direction", _) if state.led.mode == 13 && self.host.unsaved => Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "apply the key colours before choosing another picture",
-            )),
+            ("direction", _) if state.led.mode == 13 && self.host.unsaved => Err(picture_waits()),
             ("screen_clock", Value::Trigger) => {
                 let (year, rest) = local_time()?;
                 let report = encode_clock(year, rest).ok_or_else(invalid)?;
@@ -2647,6 +2655,9 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
                     // the cached state may be stale (an Fn shortcut since the last refresh):
                     // a read costs far less than a SET, its 2 s silence and a likely flash commit
                     let state = self.fresh_led()?;
+                    if control == "direction" && state.led.mode == 13 && self.host.unsaved {
+                        return Err(picture_waits()); // the cache was stale: it is picture mode
+                    }
                     if unchanged_ledparam(&state, &report) {
                         return Ok(());
                     }
@@ -3036,17 +3047,17 @@ mod tests {
         // the vendor range: speed 4 is wire 0; wire 5 (another family's scale) is never sent
         assert_eq!(&speed(4.0).unwrap()[..3], &[7, 2, 0]);
         assert!(speed(5.0).is_err() && speed(2.5).is_err());
-        // the board's own unsettled speed passes through other changes unchanged
+        // the board's own wire 5, outside the control's range, passes through other changes
         let fast = State {
             led: LedParam {
-                speed: 0,
+                speed: 5,
                 ..state.led
             },
             ..state.clone()
         };
         assert_eq!(
             &encode_change(&fast, &[], "brightness", &Value::Number(3.0)).unwrap()[..4],
-            &[7, 1, 0, 3]
+            &[7, 1, 5, 3]
         );
         assert_eq!(
             &enc("colour", Value::Color([0xFF; 3])).unwrap()[..8],
@@ -3249,7 +3260,20 @@ mod tests {
             ..state
         };
         let c = controls_for("1.13", &state, &Host::default());
-        assert!(c.iter().all(|c| c.id != "hall_note"));
+        let note = &c.iter().find(|c| c.id == "hall_note").unwrap().kind;
+        assert_eq!(
+            note,
+            &Kind::Readout("Known once set here (write-only)".into())
+        );
+        let comfort = State {
+            hall_preset: 0,
+            ..state.clone()
+        };
+        assert_eq!(
+            c.len(),
+            controls_for("1.13", &comfort, &Host::default()).len(),
+            "same row"
+        );
         assert!(
             HALL_PER_KEY
                 .iter()
@@ -3454,6 +3478,26 @@ mod tests {
         assert!(dev.link.is_none(), "nothing sent");
         let c = controls_for("1.13", dev.state.as_ref().unwrap(), &dev.host);
         assert!(!c.iter().find(|c| c.id == "direction").unwrap().enabled);
+    }
+
+    #[test]
+    fn the_picture_guard_holds_when_the_cache_is_stale() {
+        // the cache says Wave with direction 2; the board is in picture mode (fresh 0x87)
+        let mut dev = sim(&["870d02040000c8c8"]);
+        dev.state = Some(State {
+            led: LedParam {
+                mode: 4,
+                speed: 2,
+                brightness: 4,
+                flags: 0x10,
+                rgb: [0; 3],
+            },
+            ..captured_state()
+        });
+        dev.set("keys", &Value::LedColor(5, [255, 0, 0])).unwrap();
+        let r = dev.set("direction", &Value::Index(1));
+        assert_eq!(r.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        assert!(sim_sets(&dev).is_empty());
     }
 
     #[test]
@@ -3830,7 +3874,7 @@ mod tests {
             (9, 1, "rapid trigger press"),
             (10, 26, "rapid trigger release"),
             (12, 1, "DKS field"),
-            (18, 1, "toggle field"),
+            (18, 1, "gamepad pair"),
             (25, 40, "dead zone"),
             (30, 1, "padding"),
         ] {
