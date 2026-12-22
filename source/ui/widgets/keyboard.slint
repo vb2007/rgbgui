@@ -42,6 +42,9 @@ export component KeyboardEditor inherits VerticalLayout {
     // of cap text (2.4rem; 28 px at least): past that the page scrolls sideways instead
     private property <length> unit-size: Math.min(44px, grid.width / Math.max(1, root.cols));
     private property <int> cursor; // the key the keyboard cursor is on (index into keys)
+    private property <int> hovered: -1; // the key under the pointer, if any
+    // what the line under the keyboard is about: the hovered key, else the cursor's
+    private property <int> shown: root.hovered >= 0 ? root.hovered : root.cursor;
     // The staged value: an option index, or a number in the range.
     private property <float> pending: options.length > 0 ? 0 : snap((min + max) / 2);
     spacing: Theme.gap;
@@ -69,6 +72,14 @@ export component KeyboardEditor inherits VerticalLayout {
     }
     pure function show(k: Key) -> string {
         !k.known ? "—" : options.length > 0 ? options[round(k.value)] : fixed(k.value)
+    }
+    // A key cap's second line, which a small key cuts short.
+    pure function cap(k: Key) -> string {
+        root.action-mode || root.pick-mode ? (k.pending ? "… " : "") + k.text : root.show(k)
+    }
+    // A key's value in full, for the line under the keyboard and for screen readers.
+    pure function value-of(k: Key) -> string {
+        root.action-mode || root.pick-mode ? (k.text == "—" ? "unknown" : k.text) : root.value-mode ? (k.known ? root.show(k) : "unknown") : Backend.color-hex(k.color)
     }
 
     if !selecting: HorizontalLayout {
@@ -286,8 +297,9 @@ export component KeyboardEditor inherits VerticalLayout {
             accessible-role: button;
             accessible-label: "Key " + k.label;
             accessible-id: root.aid + "/" + k.led;
-            accessible-value: root.action-mode || root.pick-mode ? (k.text == "—" ? "unknown" : k.text) : root.value-mode ? (k.known ? root.show(k) : "unknown") : Backend.color-hex(k.color);
-            accessible-description: k.pending ? "being written" : "";
+            accessible-value: root.value-of(k);
+            // AT-SPI drops string values (#151), so the description says the value too.
+            accessible-description: root.value-of(k) + (k.pending ? ", being written" : "");
             accessible-item-selected: on;
             accessible-enabled: root.enabled;
             accessible-action-default => {
@@ -314,7 +326,7 @@ export component KeyboardEditor inherits VerticalLayout {
 
                 if root.selecting: Text {
                     // a key map's action, marked while its write is still in the queue
-                    text: root.action-mode || root.pick-mode ? (k.pending ? "… " : "") + k.text : root.show(k);
+                    text: root.cap(k);
                     font-size: 0.9rem;
                     overflow: elide;
                     horizontal-alignment: center;
@@ -331,6 +343,13 @@ export component KeyboardEditor inherits VerticalLayout {
             TouchArea {
                 enabled: root.enabled;
                 mouse-cursor: pointer;
+                changed has-hover => {
+                    if self.has-hover {
+                        root.hovered = i;
+                    } else if root.hovered == i {
+                        root.hovered = -1;
+                    }
+                }
                 clicked => {
                     grid.focus();
                     root.cursor = i;
@@ -340,9 +359,11 @@ export component KeyboardEditor inherits VerticalLayout {
         }
     }
 
-    // A key's action is elided on small keys; the key under the keyboard cursor shows in full.
-    if root.action-mode && root.keys.length > 0: Text {
-        text: root.keys[root.cursor].label + ": " + root.keys[root.cursor].text + (root.keys[root.cursor].pending ? " (being written)" : "");
+    // Small keys cut their name and value short: the key under the pointer, else the one
+    // under the keyboard cursor, shows here in full.
+    if root.keys.length > 0: Text {
+        text: root.keys[root.shown].label + ": " + root.value-of(root.keys[root.shown]) + (root.keys[root.shown].pending ? " (being written)" : "");
         color: Theme.muted;
+        wrap: word-wrap;
     }
 }
