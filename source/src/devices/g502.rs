@@ -4569,6 +4569,34 @@ mod tests {
         assert!(no_writes(&st));
     }
 
+    /// The sector the live G-Shift step writes, from the given profile 1.
+    fn gshift_test_sector(p1: &[u8; SECTOR_SIZE]) -> [u8; SECTOR_SIZE] {
+        let mut p = Profile(*p1);
+        p.set_binding(8, Binding::Special(0x0B)); // G9: battery check -> G-Shift
+        p.set_gshift_binding(
+            7,
+            Binding::Key {
+                modifiers: 0,
+                key: 0x04,
+            },
+        ); // G-Shift + G8: "a"
+        p.sealed()
+    }
+
+    #[test]
+    fn the_g_shift_test_writes_exactly_the_checked_bytes() {
+        let original: [u8; SECTOR_SIZE] = P1.try_into().unwrap();
+        let new = gshift_test_sector(&original);
+        let diff: Vec<usize> = (0..SECTOR_SIZE)
+            .filter(|&i| new[i] != original[i])
+            .collect();
+        assert_eq!(diff, [65, 124, 125, 126, 127, 253, 254]);
+        assert_eq!(new[64..68], [0x90, 0x0B, 0xFF, 0x00], "byte 66 stays FF");
+        assert_eq!(new[124..128], [0x80, 0x02, 0x00, 0x04]);
+        assert_eq!(new[253..255], [0xB5, 0x76]);
+        assert!(crc_ok(&new));
+    }
+
     /// Read-only: the real detection and open path, then every control. Sends getters only.
     /// `cargo test devices::g502::tests::live_controls -- --ignored --nocapture`
     #[test]
@@ -4997,61 +5025,65 @@ mod tests {
         assert_eq!(&s.read_sector(1).unwrap()[..], P1, "flash untouched");
     }
 
-    /// The G-Shift bank on the mouse, in two runs. `RGBGUI_G502_GSHIFT_STEP=save`: through the
-    /// normal Save path, G9 becomes "G-Shift" and the G-Shift bank's G8 slot types "a" (the
-    /// user holds G9 and presses G8 in a text field). `restore`: write the original profile 1
-    /// back, refusing if anything but those two slots and the CRC differs.
+    /// The G-Shift bank on the mouse, in two runs, by function:
+    /// `RGBGUI_G502_GSHIFT_STEP=save`: the battery-check button (G9) becomes "G-Shift", and in
+    /// the G-Shift bank DPI up (G8) types "a". The user holds G9, presses G8 in a text field,
+    /// and releases G8 before G9. While G9 is held, left and right click do nothing (the rest
+    /// of the bank is unused).
+    /// `restore`: puts the original profile 1 back. It runs from a terminal with the keyboard
+    /// alone, in case G-Shift sticks.
     #[test]
     #[ignore = "writes G502 flash; needs RGBGUI_LIVE_WRITE=<this test>"]
     fn live_gshift() {
+        // The step first: a missing or wrong one never opens the mouse.
+        let step = std::env::var("RGBGUI_G502_GSHIFT_STEP").unwrap_or_default();
+        assert!(
+            ["save", "restore"].contains(&step.as_str()),
+            "set RGBGUI_G502_GSHIFT_STEP=save or restore"
+        );
         let Some(mut s) = live_session("devices::g502::tests::live_gshift") else {
             return;
         };
+        assert!(s.gshift, "the mouse reports a G-Shift bank");
         assert_eq!(s.active, 1, "profile 1 active");
         assert!(s.read_only.is_none(), "{:?}", s.read_only);
         let current = s.read_sector(1).unwrap();
-        match std::env::var("RGBGUI_G502_GSHIFT_STEP").as_deref() {
-            Ok("save") => {
-                assert_eq!(
-                    &current[..],
-                    P1,
-                    "profile 1 unchanged since the research dump"
-                );
-                s.staged.set_binding(8, Binding::Special(0x0B));
-                s.staged.set_gshift_binding(
-                    7,
-                    Binding::Key {
-                        modifiers: 0,
-                        key: 0x04,
-                    },
-                );
-                let staged = s.staged.sealed();
-                let diff: Vec<usize> = (0..SECTOR_SIZE).filter(|&i| staged[i] != P1[i]).collect();
-                assert_eq!(
-                    diff,
-                    [65, 66, 124, 125, 126, 127, 253, 254],
-                    "the checked bytes only"
-                );
-                s.save().unwrap();
-                assert_eq!(s.read_sector(1).unwrap(), staged);
-                println!(">>> Saved. In a text field: hold G9 and press G8 -> types 'a'.");
+        let original: [u8; SECTOR_SIZE] = P1.try_into().unwrap();
+        if step == "save" {
+            assert_eq!(
+                current, original,
+                "profile 1 unchanged since the research dump"
+            );
+            s.staged = Profile(gshift_test_sector(&original));
+            s.save().unwrap();
+            assert_eq!(s.read_sector(1).unwrap(), gshift_test_sector(&original));
+            println!(">>> Saved. In a text field: hold G9 (battery check), press G8 (DPI up):");
+            println!(
+                ">>> it types 'a'. Release G8 before G9. Left/right click pause while G9 is held."
+            );
+        } else {
+            if current == original {
+                println!(">>> Profile 1 is already the original; nothing to write.");
+                return;
             }
-            Ok("restore") => {
-                let only_slots = (0..SECTOR_SIZE - 2).all(|i| {
-                    current[i] == P1[i] || (64..68).contains(&i) || (124..128).contains(&i)
-                });
-                assert!(
-                    only_slots,
-                    "profile 1 differs outside the two slots; not restoring"
-                );
-                let original: [u8; SECTOR_SIZE] = P1.try_into().unwrap();
-                s.backup().unwrap();
-                s.write_or_restore(1, &original, &current, "restoring profile 1")
-                    .unwrap();
-                assert_eq!(&s.read_sector(1).unwrap()[..], P1);
-                println!(">>> Restored: G9 is the battery indicator again.");
-            }
-            _ => panic!("set RGBGUI_G502_GSHIFT_STEP=save or restore"),
+            assert_eq!(
+                current,
+                gshift_test_sector(&original),
+                "only the test change; not restoring"
+            );
+            s.backup().unwrap();
+            s.check_writable().unwrap();
+            assert_eq!(
+                s.read_sector(1).unwrap(),
+                current,
+                "changed during the backup"
+            );
+            s.write_or_restore(1, &original, &current, "restoring profile 1")
+                .unwrap();
+            assert_eq!(s.read_sector(1).unwrap(), original);
+            println!(
+                ">>> Restored: G9 is the battery check again, and the G-Shift bank is unused."
+            );
         }
     }
 }
