@@ -23,6 +23,7 @@ pub mod fans;
 pub mod g502;
 pub mod g733;
 pub mod gigabyte_fusion2;
+pub mod gigabyte_rtx4060ti;
 pub mod hyperx_dram;
 pub mod mock;
 pub mod steam_controller;
@@ -44,6 +45,7 @@ drivers! {
     mock,
     gigabyte_fusion2,
     steam_controller,
+    gigabyte_rtx4060ti,
 }
 
 /// True only when `RGBGUI_LIVE_WRITE` names exactly this test (its full path, as
