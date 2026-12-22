@@ -401,14 +401,15 @@ pub fn identify(spd: &[u8]) -> Option<Dimm> {
 
 // ---- Device: one per adapter, covering every HyperX DIMM on it (they share 0x27). ----
 
-// Breathing is left out: on these DIMMs it showed nothing. The colour effects light only the
-// DIMM in slot 2, so their labels say so (#8 live check, #44).
+// Breathing is left out: on these DIMMs it stays dark, even with every timer set (#44). The far
+// DIMM runs the colour effects too (#44): its dark run on #28 most likely came from DD=0 left
+// over from an earlier step.
 const MODES: [&str; 9] = [
     "Static",
-    "Blink (one DIMM only, #44)",
-    "Heartbeat (one DIMM only, #44)",
-    "Comet (one DIMM only, #44)",
-    "Bounce (one DIMM only, #44)",
+    "Blink",
+    "Heartbeat",
+    "Comet",
+    "Bounce",
     "Cycle",
     "Rainbow",
     "Per-LED",
@@ -1200,6 +1201,12 @@ mod tests {
                 assert!(default_ms(mode, id).is_finite(), "{name} {id}");
             }
         }
+    }
+
+    #[test]
+    fn mode_labels_carry_no_one_dimm_warning() {
+        assert!(MODES.iter().all(|m| !m.contains("one DIMM")));
+        assert!(!MODES.iter().any(|m| m.contains("Breathing")));
     }
 
     #[test]
