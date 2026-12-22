@@ -189,9 +189,19 @@ fn binding_ok(r: &Report) -> bool {
         && r[12..].iter().all(|b| *b == 0)
 }
 
-/// Fn or Right Fn (`0A 01 xx xx`): this app never toggles or mod-taps it, nor binds it in an
-/// auxiliary layer, as far as it can know the key's mode (see `KEY_MODES`); our safety rule
-/// (#137), since a latched Fn turns later presses into Fn combos.
+/// The DKS bytes of a 0x1A record: in DKS mode a start point of 3..=23 and no row starting a
+/// hold at its last stage (nothing would release it); in any other mode, all zero.
+fn dks_bytes_ok(r: &Report) -> bool {
+    if r[3] == DKS {
+        (3..=23).contains(&r[11]) && r[12..16].iter().all(|m| m >> 6 <= 1)
+    } else {
+        r[11..16] == [0; 5]
+    }
+}
+
+/// Fn or Right Fn (`0A 01 xx xx`): this app never toggles or mod-taps it, puts it in DKS or
+/// binds it in an auxiliary layer, as far as it can know the key's mode (see `KEY_MODES`); our
+/// safety rule (#137), since a latched Fn turns later presses into Fn combos.
 fn fn_action(code: [u8; 4]) -> bool {
     code[..2] == [0x0A, 0x01]
 }
@@ -890,12 +900,12 @@ fn payload_ok(r: &Report) -> bool {
         // keyboardDisable and gamepadEnable may stop typing
         op::SET_HALL_PRESET => r[1] <= 3 && r[2..7] == [0; 5],
         // one key's record on layer 0 (layer 4 waits for a live check; byte 5 = 0, never
-        // apply-to-all): a mode of MODE_BYTES (normal, rapid trigger, the toggles, mod-tap),
-        // Esc and Fn in Normal or rapid trigger only (our own safety rule, where the vendor
-        // special-cases Fn inside these modes: a latched or mod-tap Fn turns later presses into
-        // Fn combos, and Fn+Space held is a factory reset), travel and RT in the vendor ranges, a
-        // dead zone of 1.. (0 may read every key as bottomed out), a mod-tap hold time of
-        // 1..=100 (byte 16), nothing in the DKS bytes (11..16) or the gamepad pairs (17..25)
+        // apply-to-all): an offered mode, travel and RT in the vendor ranges, a dead zone of 1..
+        // (0 may read every key as bottomed out), a mod-tap hold time of 1..=100 (byte 16), the
+        // DKS bytes (11..16) only in DKS mode, and nothing in the gamepad pairs (17..25). Esc and
+        // Fn take Normal or rapid trigger only: our own safety rule (the vendor special-cases Fn
+        // inside these modes instead), as a latched or mod-tap Fn turns later presses into Fn
+        // combos and Fn+Space held resets
         op::SET_HALL_KEY => {
             r[1..3] == [0, 1]
                 && MODE_BYTES.contains(&r[3])
@@ -906,11 +916,7 @@ fn payload_ok(r: &Report) -> bool {
                 && r[8] <= 39
                 && (2..=25).contains(&r[9])
                 && (2..=25).contains(&r[10])
-                && if r[3] == DKS {
-                    (3..=23).contains(&r[11]) && r[12..16].iter().all(|m| m >> 6 <= 1)
-                } else {
-                    r[11..16] == [0; 5]
-                }
+                && dks_bytes_ok(r)
                 && (1..=100).contains(&r[16])
                 && r[17..25] == [0; 8]
                 && (1..=39).contains(&r[25])
@@ -1820,6 +1826,15 @@ const MOD_TAP: u8 = 0x03;
 /// grid editor lands (#162): a key in DKS with an empty grid stops typing. The driver side is
 /// complete and tested; set this to offer it.
 const DKS_OFFERED: bool = false;
+/// The keymap layers shown: all, or all but the DKS action rows (layers 2 and 3).
+fn shown_layers() -> &'static [Layer] {
+    if DKS_OFFERED {
+        &Layer::ALL
+    } else {
+        &Layer::ALL[..4]
+    }
+}
+
 /// The Key mode options offered: all of `HALL_MODES`, or all but DKS.
 fn offered_modes() -> &'static [&'static str] {
     &HALL_MODES[..if DKS_OFFERED {
@@ -1974,8 +1989,9 @@ pub fn read_picture<T: Transport, C: Clock>(link: &mut Link<T, C>) -> io::Result
 
 // ---- Keymap and macros --------------------------------------------------------------------
 
-/// The keymap layers this driver edits. Device layers 1–3 and 5–7 hold the DKS, mod-tap and
-/// toggle bindings (#137); of those only layer 1 (the mod-tap taps of UI layer 1) is edited.
+/// The keymap layers this driver edits. Device layers 1–3 and 5–7 hold the DKS and mod-tap
+/// bindings (#137); layers 1–3 (UI layer 1's taps and DKS actions) are edited, 5–7 wait for a
+/// live check of a layer-4 record.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Layer {
     /// UI layer 1, device layer 0.
@@ -2033,8 +2049,10 @@ impl Layer {
             Layer::Fn => "Fn layer",
             Layer::Tap1 if DKS_OFFERED => "Layer 1 taps (mod-tap), DKS action 2",
             Layer::Tap1 => "Layer 1 mod-tap taps",
-            Layer::Dks3 => "Layer 1 DKS action 3",
-            Layer::Dks4 => "Layer 1 DKS action 4",
+            Layer::Dks3 if DKS_OFFERED => "Layer 1 DKS action 3",
+            Layer::Dks4 if DKS_OFFERED => "Layer 1 DKS action 4",
+            Layer::Dks3 => "Layer 1's extra layer 2",
+            Layer::Dks4 => "Layer 1's extra layer 3",
         }
     }
 
@@ -2650,11 +2668,7 @@ pub fn keymap_controls(stored: &Stored, actions: &mut Actions) -> Vec<Control> {
     let keys = keymap_keys();
     let mut controls: Vec<Control> = Vec::new();
     let mut decoded = Vec::new();
-    let shown: &[Layer] = if DKS_OFFERED {
-        &Layer::ALL
-    } else {
-        &Layer::ALL[..4]
-    };
+    let shown = shown_layers();
     for layer in [
         Layer::Base1,
         Layer::Base2,
@@ -2728,14 +2742,17 @@ pub fn keymap_controls(stored: &Stored, actions: &mut Actions) -> Vec<Control> {
         )
         .group("Macros"),
     );
-    let (layers, macros) = stored.loaded();
-    let state = if layers == Layer::ALL.len() && macros == usize::from(MACRO_SLOTS) {
+    // the layers shown; the hidden DKS layers load with them (layers come before macros)
+    let (_, macros) = stored.loaded();
+    let layers = shown_layers()
+        .iter()
+        .filter(|l| stored.layers[l.index()].is_some())
+        .count();
+    let total = shown_layers().len();
+    let state = if layers == total && macros == usize::from(MACRO_SLOTS) {
         "Loaded".to_string()
     } else {
-        format!(
-            "Loading: {layers} of {} layers, {macros} of {MACRO_SLOTS} macros",
-            Layer::ALL.len()
-        )
+        format!("Loading: {layers} of {total} layers, {macros} of {MACRO_SLOTS} macros")
     };
     controls.push(
         Control::new("keymap_state", "Keymap and macros", Kind::Readout(state)).group("Keymap"),
@@ -3034,6 +3051,8 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
         Ok(needed)
     }
 
+    /// Writes one keymap slot unless it already holds `code`: the layer is backed up before its
+    /// first write on this link, and the write is verified by `write_key_slot`.
     /// `forget`: a key whose Hall values become unknown just before the SET goes out.
     fn write_slot(
         &mut self,
@@ -3348,7 +3367,11 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
                 if code != [0; 4] && !uses {
                     return Err(io::Error::new(
                         io::ErrorKind::Unsupported,
-                        "this action needs the key in Mod-tap or DKS mode (set with this app)",
+                        if DKS_OFFERED {
+                            "this action needs the key in Mod-tap or DKS mode (set with this app)"
+                        } else {
+                            "this action needs the key in Mod-tap mode (set with this app)"
+                        },
                     ));
                 }
                 self.write_slot(layer, slot, code, None)
@@ -4060,7 +4083,8 @@ mod tests {
         assert!(
             HALL_PER_KEY
                 .iter()
-                .all(|id| c.iter().find(|c| c.id == *id).is_none_or(|c| !c.enabled))
+                .filter(|id| shown_control(id))
+                .all(|id| !c.iter().find(|c| c.id == *id).expect(id).enabled)
         );
         let state = State {
             hall_preset: CUSTOM_PRESET,
@@ -4084,7 +4108,8 @@ mod tests {
         assert!(
             HALL_PER_KEY
                 .iter()
-                .all(|id| c.iter().find(|c| c.id == *id).is_none_or(|c| c.enabled))
+                .filter(|id| shown_control(id))
+                .all(|id| c.iter().find(|c| c.id == *id).expect(id).enabled)
         );
         let (slot, key, r) =
             encode_hall_change(&state, &[None; 128], "hall_actuation", 60, 1.5).unwrap();
@@ -4175,10 +4200,7 @@ mod tests {
         assert!(err.to_string().contains("layer 4"));
         let c = controls_for("1.13", &layer2, &Host::default());
         let enabled = |id: &str| c.iter().find(|c| c.id == id).unwrap().enabled;
-        for id in LAYER0_CONTROLS
-            .iter()
-            .filter(|id| c.iter().any(|c| c.id == **id))
-        {
+        for id in LAYER0_CONTROLS.iter().filter(|id| shown_control(id)) {
             assert!(!enabled(id), "{id} greyed on layer 4");
         }
         assert!(
@@ -4193,7 +4215,8 @@ mod tests {
         assert!(
             LAYER0_CONTROLS
                 .iter()
-                .all(|id| c.iter().find(|c| c.id == *id).is_none_or(|c| c.enabled))
+                .filter(|id| shown_control(id))
+                .all(|id| c.iter().find(|c| c.id == *id).expect(id).enabled)
         );
     }
 
@@ -4593,6 +4616,11 @@ mod tests {
         }
     }
 
+    /// False only for the DKS controls while DKS isn't offered (#162).
+    fn shown_control(id: &str) -> bool {
+        DKS_OFFERED || !["hall_dks", "hall_dks_start"].contains(&id)
+    }
+
     /// A raw keymap page read: the 0x80 sentinel, then the page twice.
     fn page_reads(page: &str) -> [&str; 3] {
         ["80010d", page, page]
@@ -4675,7 +4703,8 @@ mod tests {
         let tap = encode_binding(1, 60, [0, 0, 0x2C, 0]).unwrap();
         assert_eq!(&tap[..12], &hex("13013c00000000af00002c00")[..12]);
         assert!(tap[12..].iter().all(|b| *b == 0));
-        // layer 1 only (2, 3 are DKS, 5..7 wait for layer 2), real keys, never Esc, Fn or the knob
+        // layers 1..3 only (0 and 4 are base layers, 5..7 wait for layer 2), real keys, never Esc,
+        // Fn or the knob
         for (layer, slot) in [
             (0, 60),
             (4, 60),
@@ -5013,7 +5042,8 @@ mod tests {
     #[test]
     fn a_key_remapped_to_fn_never_toggles_in_either_order() {
         let fn_page = format!("{}0a010000", "0".repeat(96)); // F10 remapped to Fn
-        // mode after remap: the fresh layer-0 read shows Fn, so toggle, mod-tap and DKS are refused
+        // mode after remap: the fresh layer-0 read shows Fn, so toggle and mod-tap are refused
+        // (DKS isn't offered as a mode; its path is checked below)
         for mode in [2.0, 3.0, 4.0] {
             let mut replies = vec!["8500", "9d03"];
             replies.extend(page_reads(&fn_page));
@@ -6984,7 +7014,7 @@ mod tests {
         assert_eq!(macros[0].steps, None, "not read yet");
         assert_eq!(
             find("keymap_state"),
-            Kind::Readout("Loading: 1 of 6 layers, 1 of 50 macros".into())
+            Kind::Readout("Loading: 1 of 4 layers, 1 of 50 macros".into())
         );
         let mut full = Stored::new();
         full.layers = [Some(base); 6];
