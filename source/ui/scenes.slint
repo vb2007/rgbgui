@@ -157,6 +157,7 @@ export component ScenesPage inherits Rectangle {
             // Announced after Show, so a screen reader hears the outcome without looking for it.
             if Backend.scene-summary != "": Text {
                 text: Backend.scene-summary;
+                wrap: word-wrap;
                 color: Theme.text;
                 accessible-role: text;
                 accessible-label: self.text;

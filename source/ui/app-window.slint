@@ -185,6 +185,7 @@ component StateBanner inherits Rectangle {
             // The tint marks the banner; the title stays in text colour for contrast.
             color: Theme.text;
             font-weight: 700;
+            wrap: word-wrap;
         }
 
         Text {
@@ -236,6 +237,7 @@ component DevicePage inherits VerticalLayout {
                     font-size: 1.25rem;
                     font-weight: 700;
                     color: Theme.text;
+                    wrap: word-wrap;
                 }
                 ControlRow {
                     device: root.device.id;
@@ -249,6 +251,7 @@ component DevicePage inherits VerticalLayout {
             if device.controls.length == 0: Text {
                 text: "This device has no controls to show.";
                 color: Theme.muted;
+                wrap: word-wrap;
             }
         }
     }
@@ -401,6 +404,7 @@ export component AppWindow inherits Window {
                     font-size: 1.25rem;
                     font-weight: 700;
                     color: Theme.text;
+                    wrap: word-wrap;
                 }
 
                 Text {

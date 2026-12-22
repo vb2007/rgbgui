@@ -14,6 +14,7 @@ component Preview inherits VerticalLayout {
     Text {
         text: root.title;
         color: Theme.muted;
+        wrap: word-wrap;
     }
 
     Rectangle {
@@ -99,6 +100,7 @@ export component PicturePicker inherits VerticalLayout {
             text: root.pic-width + " × " + root.pic-height + " pixels";
             vertical-alignment: center;
             color: Theme.muted;
+            wrap: word-wrap;
         }
     }
 
@@ -158,6 +160,7 @@ export component PicturePicker inherits VerticalLayout {
     if root.mine && Backend.picture.slot >= 0 && (root.uploading || Backend.picture.done): Text {
         text: root.uploading ? "Uploading to " + root.slots[Backend.picture.slot] + "…" : "Sent to " + root.slots[Backend.picture.slot] + ".";
         color: Theme.muted;
+        wrap: word-wrap;
     }
 
     HorizontalLayout {
@@ -199,6 +202,7 @@ export component PicturePicker inherits VerticalLayout {
                 text: "Replace " + root.slot-name + " on the device?";
                 font-weight: 700;
                 color: Theme.text;
+                wrap: word-wrap;
             }
 
             Text {

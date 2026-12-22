@@ -305,16 +305,17 @@ export component MacroEditor inherits VerticalLayout {
                 Backend.macro-open(root.device, root.control, self.current-index);
             }
         }
-
-        if Backend.macro-edit.dirty: Text {
-            text: root.dirty ? "Save or discard the changes to pick another slot." : "Save or discard the changes to " + Backend.macro-edit.name + " first.";
-            vertical-alignment: center;
-            color: Theme.muted;
-        }
+    }
+    // under the slot, not beside it: beside it, it ran past the page's edge at 960 px
+    if Backend.macro-edit.dirty: Text {
+        text: root.dirty ? "Save or discard the changes to pick another slot." : "Save or discard the changes to " + Backend.macro-edit.name + " first.";
+        wrap: word-wrap;
+        color: Theme.muted;
     }
 
     if !editing: Text {
         text: "Pick a slot to see or edit its steps.";
+        wrap: word-wrap;
         color: Theme.muted;
     }
     if editing && !root.enabled: Text {
@@ -330,6 +331,7 @@ export component MacroEditor inherits VerticalLayout {
             font-size: 1.25rem;
             font-weight: 700;
             color: Theme.text;
+            wrap: word-wrap;
         }
 
         if Backend.macro-edit.unread: Text {
@@ -410,6 +412,7 @@ export component MacroEditor inherits VerticalLayout {
         Text {
             // i32::MAX: a step the device can't encode at all
             text: Backend.macro-edit.bytes == 2147483647 ? "A step is too large for the device to store" : Backend.macro-edit.bytes + " of " + root.max-bytes + " bytes · all macros " + Backend.macro-edit.total + " of " + root.max-total;
+            wrap: word-wrap;
             color: Backend.macro-edit.bytes > root.max-bytes || Backend.macro-edit.total > root.max-total ? Theme.danger : Theme.muted;
         }
 

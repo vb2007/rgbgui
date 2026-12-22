@@ -85,10 +85,12 @@ export component KeyGridEditor inherits VerticalLayout {
     if !root.enabled: Text {
         text: "Not available in this mode.";
         color: Theme.muted;
+        wrap: word-wrap;
     }
     if root.enabled && !root.editing: Text {
         text: "Pick a key to see or set what it does at each stage.";
         color: Theme.muted;
+        wrap: word-wrap;
     }
     if root.editing && Backend.grid-edit.applying: Text {
         text: "Applying…";
@@ -97,6 +99,7 @@ export component KeyGridEditor inherits VerticalLayout {
     if root.editing && Backend.grid-edit.dirty && !Backend.grid-edit.applying: Text {
         text: "Apply or discard the changes to pick another key.";
         color: Theme.muted;
+        wrap: word-wrap;
     }
 
     if root.editing: VerticalLayout {
@@ -108,6 +111,7 @@ export component KeyGridEditor inherits VerticalLayout {
             font-size: 1.08rem;
             font-weight: 700;
             color: Theme.text;
+            wrap: word-wrap;
         }
 
         // stage names on top
