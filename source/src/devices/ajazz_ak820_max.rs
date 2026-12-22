@@ -5253,4 +5253,149 @@ mod tests {
             assert!(f[16..].iter().all(|b| *b == 0));
         }
     }
+
+    /// The part-2 live frames, each fully fixed (no fields carried from the board).
+    fn part2_frame(step: &str) -> Option<Report> {
+        let led = |mode, speed, flags, rgb| {
+            encode_ledparam(&LedParam {
+                mode,
+                speed,
+                brightness: 4,
+                flags,
+                rgb,
+            })
+        };
+        let orange = [0xB4; 3];
+        let cyan = [0x00, 0xC8, 0xC8];
+        match step {
+            "preset_sensitive" => encode_hall_preset(1),
+            "preset_gaming" => encode_hall_preset(2),
+            "preset_custom" => encode_hall_preset(3),
+            "preset_comfort" => encode_hall_preset(0),
+            "rt_on" => encode_hall_key(
+                0,
+                60,
+                &HallKey {
+                    mode: 0x80,
+                    ..HALL_DEFAULT
+                },
+            ),
+            "rt_off" => encode_hall_key(0, 60, &HALL_DEFAULT),
+            "speed_fast" => led(0x13, 0, 0x01, orange),
+            "speed_restore" => led(0x13, 2, 0x01, orange),
+            "picture_mode" => led(0x0D, 2, 0x00, cyan),
+            "picture_2" => led(0x0D, 2, 0x10, cyan),
+            "picture_1" => led(0x0D, 2, 0x00, cyan),
+            "lighting_restore" => led(0x13, 2, 0x01, orange),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn part2_frames_are_the_reviewed_bytes() {
+        let want = [
+            ("preset_sensitive", "1d010000000000e1"),
+            ("preset_gaming", "1d020000000000e0"),
+            ("preset_custom", "1d030000000000df"),
+            ("preset_comfort", "1d000000000000e2"),
+            ("speed_fast", "071300040 1b4b4b4c4"),
+            ("speed_restore", "0713020401b4b4b4c2"),
+            ("picture_mode", "070d02040000c8c855"),
+            ("picture_2", "070d02041000c8c845"),
+            ("picture_1", "070d02040000c8c855"),
+            ("lighting_restore", "0713020401b4b4b4c2"),
+        ];
+        for (step, bytes) in want {
+            let bytes = bytes.replace(' ', "");
+            let f = part2_frame(step).unwrap();
+            assert_eq!(
+                &f[..bytes.len() / 2],
+                &hex(&bytes)[..bytes.len() / 2],
+                "{step}"
+            );
+            assert!(
+                f[bytes.len() / 2..].iter().all(|b| *b == 0),
+                "{step} padding"
+            );
+        }
+        let rt = part2_frame("rt_on").unwrap();
+        assert_eq!(
+            &rt[..26],
+            &hex("1a000180 12003c16 1c020200 00000000 14000000 00000000 0024"
+                .replace(' ', "")
+                .as_str())[..26]
+        );
+        let off = part2_frame("rt_off").unwrap();
+        assert_eq!(
+            &off[..26],
+            &hex("1a000100 12003c96 1c020200 00000000 14000000 00000000 0024"
+                .replace(' ', "")
+                .as_str())[..26]
+        );
+    }
+
+    /// Live #45 part 2, one fixed frame per run, named by `RGBGUI_AK820_STEP` (see
+    /// `part2_frame`). Presets and rapid trigger read 0x9D after; lighting steps read 0x87 and
+    /// require the exact frame. Lighting steps need the state the previous step leaves; the
+    /// restores (`preset_comfort`, `speed_restore`, `lighting_restore`) run from the effect they
+    /// belong to. Runs only when `RGBGUI_LIVE_WRITE` names this test.
+    #[test]
+    #[ignore = "writes to the keyboard"]
+    fn ak820_live_part2_step() {
+        if !crate::devices::live_write_opt_in(
+            "devices::ajazz_ak820_max::tests::ak820_live_part2_step",
+        ) {
+            return;
+        }
+        let step = std::env::var("RGBGUI_AK820_STEP").expect("set RGBGUI_AK820_STEP");
+        let frame = part2_frame(&step).unwrap_or_else(|| panic!("unknown step {step}")); // before opening
+        let mut link = live_link();
+        let state = read_state(&mut link).unwrap();
+        eprintln!(
+            "before: led {:02x?} preset {} layer {}",
+            state.led, state.hall_preset, state.profile
+        );
+        let mode19 = |m: u8| m == 0x13;
+        let ok = match step.as_str() {
+            s if s.starts_with("preset") || s.starts_with("rt") => state.profile == 0,
+            "speed_fast" => {
+                state.led
+                    == LedParam {
+                        mode: 0x13,
+                        speed: 2,
+                        brightness: 4,
+                        flags: 1,
+                        rgb: [0xB4; 3],
+                    }
+            }
+            "speed_restore" => mode19(state.led.mode),
+            "picture_mode" => mode19(state.led.mode) && state.led.speed == 2,
+            "picture_2" | "picture_1" | "lighting_restore" => state.led.mode == 0x0D,
+            _ => false,
+        };
+        assert!(ok, "not in the state this step expects: not writing");
+        eprintln!(
+            "SET {:02x?}",
+            &frame[..if frame[0] == op::SET_HALL_KEY { 26 } else { 9 }]
+        );
+        link.write(&frame)
+            .expect("SET failed: stop, the endpoint may have stalled");
+        let after = read_state(&mut link).expect("read-back failed: stop");
+        eprintln!("after: led {:02x?} preset {}", after.led, after.hall_preset);
+        if frame[0] == op::SET_LEDPARAM {
+            assert_eq!(
+                encode_ledparam(&after.led).unwrap(),
+                frame,
+                "lighting read back differently"
+            );
+        } else if frame[0] == op::SET_HALL_PRESET {
+            assert_eq!(after.hall_preset, frame[1], "preset read back differently");
+        } else {
+            assert_eq!(after.hall_preset, 3, "a switch record should select custom");
+        }
+        assert_eq!(
+            (after.options, after.debounce, after.sleep),
+            (state.options, state.debounce, state.sleep)
+        );
+    }
 }
