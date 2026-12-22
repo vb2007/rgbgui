@@ -70,7 +70,7 @@ export component KeyGridEditor inherits VerticalLayout {
 
     KeyboardEditor {
         aid: root.aid;
-        enabled: root.enabled && !Backend.grid-edit.dirty;
+        enabled: root.enabled && !Backend.grid-edit.dirty && !Backend.grid-edit.applying;
         keys <=> root.keys;
         cols: root.cols;
         rows: root.rows;
@@ -137,7 +137,7 @@ export component KeyGridEditor inherits VerticalLayout {
                 allowed: c < root.grid-allowed.length ? root.grid-allowed[c] : [];
                 options: root.options;
                 value: Backend.grid-edit.cells[r * root.width-cols + c];
-                enabled: root.enabled;
+                enabled: root.enabled && !Backend.grid-edit.applying;
                 label: row-name + ", " + col-name + ", key " + root.key-name;
                 aid: root.aid + "/" + root.key + "/" + r + "/" + c;
                 picked(option) => {
@@ -160,7 +160,7 @@ export component KeyGridEditor inherits VerticalLayout {
                 text: "Apply to key";
                 accessible-label: "Apply " + root.label + " to key " + root.key-name;
                 accessible-id: root.aid + "/apply";
-                enabled: root.enabled;
+                enabled: root.enabled && !Backend.grid-edit.applying;
                 clicked => {
                     Backend.grid-apply();
                 }
@@ -170,7 +170,7 @@ export component KeyGridEditor inherits VerticalLayout {
                 text: "Discard changes";
                 accessible-label: "Discard the " + root.label + " changes to key " + root.key-name;
                 accessible-id: root.aid + "/discard";
-                enabled: Backend.grid-edit.dirty;
+                enabled: Backend.grid-edit.dirty && !Backend.grid-edit.applying;
                 clicked => {
                     Backend.grid-discard();
                 }

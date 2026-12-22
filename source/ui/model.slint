@@ -134,6 +134,7 @@ export struct GridEdit {
         key: int,
         cells: [int],
         dirty: bool,
+        applying: bool, // an Apply is waiting for the device's reply
     }
 
 export struct Device {

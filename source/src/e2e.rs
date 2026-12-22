@@ -690,6 +690,23 @@ async fn scenario() {
         !e.dirty && e.cells.row_data(0) == Some(1),
         "Discard kept the edit"
     );
+    // The last column offers only None and Tap: three Downs through its list stop at Tap
+    // (through all four options they'd reach Hold through).
+    element(&ui, "mock:keyboard/dks/15/0/3")
+        .single_click(PointerEventButton::Left)
+        .await;
+    for _ in 0..3 {
+        key(&ui, "\u{f701}");
+    }
+    key(&ui, "\n");
+    let e = backend.get_grid_edit();
+    assert_eq!(
+        e.cells.row_data(3),
+        Some(1),
+        "the last column offered more than None and Tap"
+    );
+    by_label(&ui, "Discard the Dynamic keystroke changes to key Q")
+        .invoke_accessible_default_action();
 
     // The tray's quick scenes go through the Link, numbered like every command (#81): a scene
     // sent that way reaches the mock devices.

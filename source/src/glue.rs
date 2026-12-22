@@ -316,6 +316,7 @@ pub fn connect(ui: &AppWindow) -> Connection {
     let (tx, worker) = worker::spawn(move |update| {
         l.lock().unwrap().replied(&update);
         ps.lock().unwrap().observe(&update);
+        gs.lock().unwrap().observe(&update);
         ms.lock().unwrap().observe(&update);
         let Some(ui) = weak.upgrade() else { return };
         publish_picture(&ui, &ps.lock().unwrap());
@@ -885,7 +886,8 @@ fn grid_callbacks(
         if let Some((d, c, value)) = s.apply(&control) {
             let mut link = l.lock().unwrap();
             link.set(&d, &c, value);
-            s.applied();
+            let seq = link.sent;
+            s.sending(seq);
             if let Some(ui) = weak.upgrade() {
                 mark_pending(&ui.global::<Backend>().get_devices(), &link);
             }
@@ -1170,7 +1172,14 @@ fn sync_device(devices: &VecModel<Device>, row: usize, mut new: Device, after_wr
         // index across a model change, so only a fresh one shows the device's selection.
         let same = controls.row_count() == fresh.len()
             && controls.iter().zip(&fresh).all(|(a, b)| {
-                a.id == b.id && a.kind == b.kind && a.options.iter().eq(b.options.iter())
+                a.id == b.id
+                    && a.kind == b.kind
+                    && a.options.iter().eq(b.options.iter())
+                    // a key grid's shape, kept in place below: a change makes a new control
+                    && a.grid_rows.iter().eq(b.grid_rows.iter())
+                    && a.grid_cols.iter().eq(b.grid_cols.iter())
+                    && a.grid_allowed.iter().map(|c| c.iter().collect::<Vec<_>>())
+                        .eq(b.grid_allowed.iter().map(|c| c.iter().collect::<Vec<_>>()))
             });
         if same {
             for (i, mut c) in fresh.into_iter().enumerate() {
