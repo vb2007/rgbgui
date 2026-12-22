@@ -23,11 +23,12 @@ const STEPS: &[&str] = &[
     "static-red",
     "per-led-green",
     "per-led-blink",
+    "per-led-blink-fast",
     "heartbeat",
     "bounce",
 ];
 // Not asked again: rainbow and random-comet speed were answered in #44 for these same
-// bytes, and the blink pace (a timing judgement) moved to #71.
+// bytes.
 
 fn all(c: [u8; 3]) -> Vec<(u8, [Led; 5])> {
     let led = Led {
@@ -60,6 +61,9 @@ fn plan(which: &str) -> Vec<Write> {
         "per-led-blink" => {
             ram::encode_per_led_blink(Effect::BLINK_ON, Effect::BLINK_OFF.0, 100, &all(RED))
         }
+        // Per-LED blink with on/off at 0.5 s: count the blinks on one stick for 10 s against
+        // per-led-blink's (about 10 against 2-3 means the On/Off timers drive E5=25).
+        "per-led-blink-fast" => ram::encode_per_led_blink(0x01F4, 0x01F4, 100, &all(RED)),
         // Heartbeat and Bounce at the values #28's evening check used on the near stick.
         "heartbeat" => ram::encode(Heartbeat {
             color: RED,
@@ -241,7 +245,11 @@ mod tests {
         let dd = f(&[(0xDD, 0x64)]);
         assert_eq!(
             plan("per-led-blink"),
-            [f(&mode([0x07, 0xD0])), f(&leds), dd].concat()
+            [f(&mode([0x07, 0xD0])), f(&leds), dd.clone()].concat()
+        );
+        assert_eq!(
+            plan("per-led-blink-fast"),
+            [f(&mode([0x01, 0xF4])), f(&leds), dd].concat()
         );
     }
 }
