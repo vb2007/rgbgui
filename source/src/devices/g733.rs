@@ -5,7 +5,7 @@
 //! Layouts and evidence are in issue #10's research dossier.
 
 use crate::hidpp::{self, Hidpp};
-use crate::model::{Control, Device, DeviceKind, Kind, Rgb, Scene, ScenePlan, Value};
+use crate::model::{Control, Device, DeviceKind, Kind, Reconnect, Rgb, Scene, ScenePlan, Value};
 use crate::transport::hidraw;
 use std::io::{self, Read, Write};
 
@@ -340,6 +340,10 @@ pub struct G733<T: Read + Write> {
     open: Box<dyn FnMut() -> io::Result<T> + Send>,
     session: Option<Session<T>>,
     lights: [Light; 2],
+    /// The last read found the headset on.
+    on: bool,
+    /// For `take_reconnected`.
+    reconnected: Option<Reconnect>,
 }
 
 impl<T: Read + Write> G733<T> {
@@ -348,6 +352,8 @@ impl<T: Read + Write> G733<T> {
             open: Box::new(open),
             session: None,
             lights: [Light::default(); 2],
+            on: false,
+            reconnected: None,
         }
     }
 
@@ -365,6 +371,7 @@ impl<T: Read + Write> G733<T> {
         if matches!(result, Err(hidpp::Error::Io(_) | hidpp::Error::Timeout)) {
             self.session = None;
             self.lights = Default::default();
+            self.on = false;
         }
         result.map_err(to_io)
     }
@@ -379,6 +386,7 @@ impl<T: Read + Write> G733<T> {
         let Some(battery) = battery.filter(|b| b.on) else {
             // a power cycle may have reset the lighting: don't show stale parameters later
             self.lights = Default::default();
+            self.on = false;
             return Ok(vec![Control::new(
                 "status",
                 "Status",
@@ -396,9 +404,29 @@ impl<T: Read + Write> G733<T> {
                 if battery.charging { ", charging" } else { "" }
             )),
         )];
+        if !self.on {
+            self.on = true;
+            self.reconnected = Some(Reconnect::PoweredOn);
+        }
         if info.lighting {
-            for (i, &(zone, id, label)) in ZONES.iter().enumerate() {
-                let effect = zone_effect(&mut s.hidpp, &info, zone)?.or(self.lights[i].effect);
+            let mut read = [None; 2];
+            for (i, &(zone, _, _)) in ZONES.iter().enumerate() {
+                read[i] = zone_effect(&mut s.hidpp, &info, zone)?;
+            }
+            // Both zones back in the colour cycle (3) though one was last written otherwise:
+            // the headset rebooted between two reads, into its factory cycle (#38). Only that
+            // pattern counts, since a write to one zone can move the other off the cycle.
+            const CYCLE: u8 = 3;
+            let written_otherwise = self
+                .lights
+                .iter()
+                .any(|l| l.effect.is_some_and(|e| e != CYCLE));
+            if read == [Some(CYCLE); 2] && written_otherwise {
+                self.lights = Default::default();
+                self.reconnected.get_or_insert(Reconnect::Diverged);
+            }
+            for (i, &(_, id, label)) in ZONES.iter().enumerate() {
+                let effect = read[i].or(self.lights[i].effect);
                 out.extend(light_controls(id, label, effect, &self.lights[i]));
             }
         }
@@ -625,6 +653,25 @@ impl<T: Read + Write + Send> Device for G733<T> {
     }
     fn scene(&self, scene: &Scene) -> ScenePlan {
         scene_plan(scene)
+    }
+    /// The lighting is RAM-only: a power cycle restores the factory cycle (#38). Sidetone and
+    /// auto-off aren't listed until a power-cycle check shows whether the headset keeps them.
+    /// Each zone's effect goes before its parameters, which need it; bottom before top, as in
+    /// a scene.
+    fn volatile_controls(&self) -> &'static [&'static str] {
+        &[
+            "logo.effect",
+            "logo.color",
+            "logo.period",
+            "logo.intensity",
+            "primary.effect",
+            "primary.color",
+            "primary.period",
+            "primary.intensity",
+        ]
+    }
+    fn take_reconnected(&mut self) -> Option<Reconnect> {
+        self.reconnected.take()
     }
 }
 
@@ -1021,6 +1068,8 @@ mod driver_tests {
         ext_caps: u16,
         /// Every write to the node fails with an I/O error, like an unplugged dongle.
         io_error: bool,
+        /// setZoneEffect (fn3) answers but changes nothing: an effect that won't stick.
+        ignore_effect_writes: bool,
         /// Every request received: (feature index, function, params).
         log: Vec<(u8, u8, Vec<u8>)>,
     }
@@ -1062,7 +1111,9 @@ mod driver_tests {
                 }
                 (0x8070, 0xE) if self.fne_error.is_some() => return Err(self.fne_error.unwrap()),
                 (0x8070, 3) => {
-                    self.effects[p[0] as usize] = p[1];
+                    if !self.ignore_effect_writes {
+                        self.effects[p[0] as usize] = p[1];
+                    }
                     vec![]
                 }
                 (0x8070, 0xE) => vec![p[0], self.effects[p[0] as usize]],
@@ -1366,6 +1417,125 @@ mod driver_tests {
             "no fnE sent"
         );
         assert_eq!(s.writes().len(), 2);
+    }
+
+    #[test]
+    fn reports_power_on_when_first_seen_and_after_off_or_a_lost_node() {
+        use Reconnect::PoweredOn;
+        let (mut d, sim) = g733(baseline());
+        d.controls().unwrap();
+        assert_eq!(d.take_reconnected(), Some(PoweredOn), "first seen on");
+        d.controls().unwrap();
+        assert_eq!(d.take_reconnected(), None);
+        sim.lock().unwrap().off = true;
+        d.controls().unwrap();
+        assert_eq!(d.take_reconnected(), None, "off is not a reconnect");
+        sim.lock().unwrap().off = false;
+        d.controls().unwrap();
+        assert_eq!(d.take_reconnected(), Some(PoweredOn));
+        sim.lock().unwrap().io_error = true;
+        assert!(d.controls().is_err());
+        sim.lock().unwrap().io_error = false;
+        d.controls().unwrap();
+        assert_eq!(
+            d.take_reconnected(),
+            Some(PoweredOn),
+            "after the node came back"
+        );
+    }
+
+    #[test]
+    fn a_reboot_between_reads_is_reported_once_and_forgets_the_lighting() {
+        let (mut d, sim) = g733(baseline());
+        d.controls().unwrap();
+        d.take_reconnected();
+        d.set("primary.effect", &Value::Index(1)).unwrap();
+        d.set("primary.color", &Value::Color([0, 0, 255])).unwrap();
+        d.controls().unwrap();
+        assert_eq!(d.take_reconnected(), None);
+        // a write to one zone moving the other doesn't count: only both back in the cycle
+        sim.lock().unwrap().effects = [1, 1];
+        d.controls().unwrap();
+        assert_eq!(d.take_reconnected(), None);
+        sim.lock().unwrap().effects = [3, 3];
+        let c = d.controls().unwrap();
+        assert_eq!(d.take_reconnected(), Some(Reconnect::Diverged));
+        assert!(
+            !c.iter().any(|c| c.id == "primary.color"),
+            "shows the cycle"
+        );
+        d.controls().unwrap();
+        assert_eq!(d.take_reconnected(), None, "once");
+    }
+
+    #[test]
+    fn the_volatile_controls_are_the_lighting_controls() {
+        let (mut d, _) = g733(baseline());
+        d.controls().unwrap();
+        // Breathing shows every parameter
+        d.set("logo.effect", &Value::Index(2)).unwrap();
+        d.set("primary.effect", &Value::Index(2)).unwrap();
+        let c = d.controls().unwrap();
+        let lighting: Vec<_> = c
+            .iter()
+            .filter(|c| {
+                c.group
+                    .as_deref()
+                    .is_some_and(|g| g.starts_with("Lighting"))
+            })
+            .map(|c| c.id.as_str())
+            .collect();
+        assert_eq!(lighting, d.volatile_controls());
+    }
+
+    #[test]
+    fn an_effect_that_wont_stick_is_restored_once_through_the_worker() {
+        use crate::worker::{self, Command, Update};
+        let (d, sim) = g733(baseline());
+        let id = d.id();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (utx, urx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            worker::run(vec![Box::new(d)], rx, move |u| utx.send(u).unwrap())
+        });
+        let mut sent = 0;
+        // sends `c` and waits for its reply, so any restore it caused has run too
+        let mut send = move |c: Command| {
+            tx.send(c).unwrap();
+            sent += 1;
+            loop {
+                let seq = match urx.recv_timeout(std::time::Duration::from_secs(5)).unwrap() {
+                    Update::Devices(all) => all[0].seq,
+                    Update::Device(d) => d.seq,
+                    Update::Scene { seq, .. } => seq,
+                };
+                if seq == sent {
+                    break;
+                }
+            }
+        };
+        let set = |control: &str, value| Command::Set {
+            device: id.clone(),
+            control: control.into(),
+            value,
+        };
+        send(set("logo.effect", Value::Index(1)));
+        send(set(crate::restore::TOGGLE, Value::Bool(true)));
+        {
+            // rebooted unseen, and from now on the effect writes don't take
+            let mut s = sim.lock().unwrap();
+            s.effects = [3, 3];
+            s.ignore_effect_writes = true;
+            s.log.clear();
+        }
+        for _ in 0..4 {
+            send(Command::Refresh);
+        }
+        drop(send);
+        worker.join().unwrap();
+        let s = sim.lock().unwrap();
+        assert_eq!(s.writes().len(), 1, "one restore: {:?}", s.writes());
+        crate::config::save_in(crate::config::SETTINGS, &id, &Default::default()).unwrap();
     }
 
     #[test]
