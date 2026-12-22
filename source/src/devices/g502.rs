@@ -1048,9 +1048,19 @@ pub fn actions() -> Vec<(String, Binding)> {
     a
 }
 
-/// The macro step kinds the app writes: the ones run on the mouse in a live test. Key down
-/// and up ran in #202's sitting; the others wait for their own sitting (#24).
-const MACRO_STEPS: [StepKind; 1] = [StepKind::Key];
+/// The macro step kinds the app writes: the ones run on the mouse in a live test (#24). Key
+/// down and up ran in #202's sitting; Delay, Consumer, vertical Scroll (down) and Move
+/// (right) in the mixed-macro sitting. The wheel's FD scrolled a little down, so its byte is
+/// signed and scrolling up is offered too. Button stays out (a stray click isn't worth a
+/// test). `set_macro` refuses sideways scroll (its own op, 0x21) and moves left or up: +400
+/// reads the same signed or unsigned, so a negative move could still fly the other way.
+const MACRO_STEPS: [StepKind; 5] = [
+    StepKind::Key,
+    StepKind::Consumer,
+    StepKind::Delay,
+    StepKind::Move,
+    StepKind::Scroll,
+];
 
 fn actions_names() -> Vec<String> {
     actions().into_iter().map(|(n, _)| n).collect()
@@ -1864,7 +1874,23 @@ impl<T: Read + Write> Session<T> {
             .ok_or_else(|| refuse("a macro needs its steps"))?;
         if steps.iter().any(|s| !MACRO_STEPS.contains(&s.kind())) {
             return Err(refuse(
-                "only key presses are verified on this mouse; other steps wait for a live check",
+                "mouse-button steps aren't verified on this mouse yet; they wait for a live check",
+            ));
+        }
+        if steps
+            .iter()
+            .any(|s| matches!(s, Step::Scroll { dx, .. } if *dx != 0))
+        {
+            return Err(refuse(
+                "sideways scrolling isn't verified on this mouse yet; scroll up or down instead",
+            ));
+        }
+        if steps
+            .iter()
+            .any(|s| matches!(s, Step::Move { dx, dy } if *dx < 0 || *dy < 0))
+        {
+            return Err(refuse(
+                "moving left or up isn't verified on this mouse yet; move right or down instead",
             ));
         }
         let bytes = steps_to_ops(steps)
@@ -3026,7 +3052,8 @@ mod tests {
             macros.iter().all(|m| m.steps == Some(vec![]) && !m.bound),
             "all erased"
         );
-        assert_eq!(*steps, [StepKind::Key], "only the kind run live");
+        assert_eq!(*steps, MACRO_STEPS, "the kinds run live");
+        assert!(!steps.contains(&StepKind::Button));
         assert!(!c.iter().find(|c| c.id == "save").unwrap().enabled);
         // Reading never writes.
         let writes = |&(f, n): &(u16, u8)| {
@@ -4884,7 +4911,7 @@ mod tests {
             253 * 9,
             "the loop's sector is kept, so it doesn't count"
         );
-        assert_eq!(steps, [StepKind::Key], "only the kind run live (#202)");
+        assert_eq!(steps, MACRO_STEPS, "the kinds run live (#24)");
         assert_eq!(macros[0].steps, Some(vec![]), "erased = empty");
         assert!(!macros[0].bound);
         assert_eq!(
@@ -5447,23 +5474,43 @@ mod tests {
             .unwrap();
         s.set("save", &Value::Trigger).unwrap();
         assert_eq!(st.borrow().sectors[&1], live_p1);
-        // Steps not run live yet, and a macro over one sector, are refused before any write.
+        // Steps not run live yet (a button, sideways scrolling), and a macro over one sector,
+        // are refused before any write.
         let writes = flash_frames(&st);
         for steps in [
-            vec![key(true), Step::Delay(50), key(false)],
-            vec![Step::Key {
-                usage: 0x000C_00E9,
-                down: true,
-            }],
             vec![Step::Button {
                 button: 1,
                 down: true,
             }],
+            vec![Step::Scroll { dx: 1, dy: 0 }],
+            vec![Step::Move { dx: -400, dy: 0 }],
+            vec![Step::Move { dx: 0, dy: -1 }],
             vec![key(true); 90], // 270 bytes
         ] {
             assert!(s.set("macros", &Value::Macro(1, m(steps))).is_err());
         }
         assert_eq!(flash_frames(&st), writes);
+        // The mixed-macro sitting's steps, as the editor sends them, write its exact sector.
+        let press = |usage, down| Step::Key { usage, down };
+        let mixed = vec![
+            press(0x0007_0004, true),
+            press(0x0007_0004, false),
+            Step::Delay(2000),
+            press(0x0007_0005, true),
+            press(0x0007_0005, false),
+            press(0x000C_00E9, true),
+            press(0x000C_00E9, false),
+            Step::Delay(2000),
+            press(0x000C_00EA, true),
+            press(0x000C_00EA, false),
+            Step::Scroll { dx: 0, dy: -3 },
+            Step::Move { dx: 400, dy: 0 },
+        ];
+        s.set("macros", &Value::Macro(1, m(mixed))).unwrap();
+        assert_eq!(
+            st.borrow().sectors[&7],
+            mixed_test_sectors(&original, "volume").0
+        );
         // Emptying a macro writes the sealed empty one (CRC B9 2A), never raw FF.
         s.set("macros", &Value::Macro(0, m(vec![]))).unwrap();
         assert_eq!(st.borrow().sectors[&6], sealed_macro(&[]));
