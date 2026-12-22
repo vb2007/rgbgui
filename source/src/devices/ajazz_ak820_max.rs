@@ -435,7 +435,8 @@ pub const KEYS: &[KeyCap] = &[
 // ---- Driver ----------------------------------------------------------------------------
 
 use crate::model::{
-    Action, Control, Device, DeviceKind, Key, Kind, Macro, MacroSize, Rgb, Step, StepKind, Value,
+    Action, Control, Device, DeviceKind, Key, Kind, Macro, MacroSize, Rgb, Scene, ScenePlan, Step,
+    StepKind, Value,
 };
 use crate::transport::hidraw::{self, Hidraw};
 use std::io;
@@ -2452,7 +2453,59 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
     }
 }
 
+/// The Effect choice's index of the effect named `name`.
+fn effect_index(name: &str) -> usize {
+    EFFECTS
+        .iter()
+        .position(|e| e.1 == name)
+        .expect("a known effect name")
+}
+
+/// A scene in at most three SETs, each paced 2 s apart, so the plan is marked slow: the
+/// backlight if it must change, then the effect, then its colour. Only the writes the lighting
+/// controls use (LEDPARAM 0x07, the backlight option), never the per-key picture upload; the
+/// board may keep LEDPARAM across a power-off (unverified). `state` is the last read, if any:
+/// the backlight is a layer-0 option, so a change to it on key layer 2 is refused up front.
+fn scene_plan(scene: &Scene, state: Option<&State>) -> ScenePlan {
+    let set = |id: &str, v: Value| (id.to_string(), v);
+    let light = |on: bool| set("backlight", Value::Bool(on));
+    let backlight = match state {
+        Some(st) if unchanged_toggle(st, "backlight", &light(!matches!(scene, Scene::Off)).1) => {
+            None
+        }
+        Some(st) if layer_guard(st, "options").is_err() => {
+            return ScenePlan::unsupported(
+                "the backlight is a layer 1 setting and the keyboard is on key layer 2",
+            );
+        }
+        _ => Some(light(!matches!(scene, Scene::Off))),
+    };
+    let effect = |name| set("effect", Value::Index(effect_index(name)));
+    let (rest, fit): (Vec<(String, Value)>, Option<&str>) = match *scene {
+        Scene::Off => (vec![], None),
+        Scene::Static(c) => (vec![effect("Static"), set("colour", Value::Color(c))], None),
+        Scene::Rainbow => (
+            vec![effect("Wave"), set("colour_mode", Value::Index(RAINBOW))],
+            None,
+        ),
+        Scene::TwoColour(a, _) => (
+            vec![effect("Breathing"), set("colour", Value::Color(a))],
+            Some("breathes in the first colour; the keyboard has no two-colour effect"),
+        ),
+    };
+    let changes: Vec<_> = backlight.into_iter().chain(rest).collect();
+    let mut plan = match fit {
+        None => ScenePlan::exact(changes),
+        Some(why) => ScenePlan::close(changes, why),
+    };
+    plan.slow = true;
+    plan
+}
+
 impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
+    fn scene(&self, scene: &Scene) -> ScenePlan {
+        scene_plan(scene, self.state.as_ref())
+    }
     fn id(&self) -> String {
         self.id.clone()
     }
@@ -2889,6 +2942,67 @@ mod tests {
 
     fn captured_state() -> State {
         read_state(&mut link(&PASS)).unwrap()
+    }
+
+    #[test]
+    fn scene_plans_encode_step_by_step() {
+        let scenes = [
+            Scene::Off,
+            Scene::Static([1, 2, 3]),
+            Scene::Rainbow,
+            Scene::TwoColour([255, 0, 0], [0, 0, 255]),
+        ];
+        for sc in &scenes {
+            let plan = scene_plan(sc, None);
+            assert!(plan.slow && plan.changes.len() <= 3, "{sc:?}");
+            let mut state = captured_state();
+            let modes = vec![None; usize::from(MAX_MODE) + 1];
+            for (id, v) in &plan.changes {
+                assert!(!id.starts_with("keys"), "{sc:?}: {id}");
+                let r = encode_change(&state, &modes, id, v)
+                    .unwrap_or_else(|e| panic!("{sc:?} {id}: {e}"));
+                assert_ne!(r[0], op::SET_USERPIC, "{sc:?}: no picture upload");
+                // track what the next change depends on: the effect, and the backlight bit
+                match (id.as_str(), v) {
+                    ("effect", Value::Index(i)) => state.led.mode = EFFECTS[*i].0,
+                    ("backlight", Value::Bool(on)) => {
+                        set_bit(&mut state.options[0], OPT_BACKLIGHT_OFF, !on)
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let rainbow = scene_plan(&Scene::Rainbow, None).changes;
+        assert_eq!(rainbow[1], ("effect".into(), Value::Index(3)));
+        assert_eq!(EFFECTS[3].1, "Wave");
+        assert_eq!(rainbow[2], ("colour_mode".into(), Value::Index(RAINBOW)));
+    }
+
+    #[test]
+    fn scene_backlight_follows_the_last_state_and_key_layer() {
+        let mut st = captured_state(); // backlight on, layer 0
+        let ids = |p: ScenePlan| p.changes.into_iter().map(|c| c.0).collect::<Vec<_>>();
+        // already on: no backlight write
+        assert_eq!(
+            ids(scene_plan(&Scene::Static([1, 1, 1]), Some(&st))),
+            ["effect", "colour"]
+        );
+        assert_eq!(ids(scene_plan(&Scene::Off, Some(&st))), ["backlight"]);
+        // on key layer 2 with the backlight on, a lit scene needs no option write and works
+        st.profile = 4;
+        assert_eq!(
+            ids(scene_plan(&Scene::Rainbow, Some(&st))),
+            ["effect", "colour_mode"]
+        );
+        // but switching the backlight there is refused up front
+        let off = scene_plan(&Scene::Off, Some(&st));
+        assert!(off.changes.is_empty() && matches!(off.fit, crate::model::Fit::Unsupported(_)));
+        set_bit(&mut st.options[0], OPT_BACKLIGHT_OFF, true);
+        assert!(
+            scene_plan(&Scene::Static([1, 1, 1]), Some(&st))
+                .changes
+                .is_empty()
+        );
     }
 
     #[test]
