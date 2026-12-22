@@ -221,101 +221,106 @@ export component ControlRow inherits VerticalLayout {
                 color: Theme.muted;
             }
         }
-        if control.kind == ControlKind.action: HorizontalLayout {
-            alignment: start;
-            // The popup opens over its own button (and is pushed up near the window's bottom
-            // edge), so the second click of a double-click could land on the confirm button.
-            // It ignores the pointer until a double-click is over; keys work at once.
-            property <bool> armed;
+        // centred, at its own height, beside a label that wraps
+        if control.kind == ControlKind.action: VerticalLayout {
+            alignment: center;
 
-            action := Button {
-                accessible-id: root.aid;
-                // the caption may be short; the name is the whole label
-                accessible-label: control.label;
-                enabled: root.enabled;
-                text: control.text == "" ? control.label : control.text;
-                clicked => {
-                    if control.confirm == "" {
-                        Backend.trigger(device, control.id);
-                    } else {
-                        armed = false;
-                        ask.show();
+            HorizontalLayout {
+                alignment: start;
+                // The popup opens over its own button (and is pushed up near the window's bottom
+                // edge), so the second click of a double-click could land on the confirm button.
+                // It ignores the pointer until a double-click is over; keys work at once.
+                property <bool> armed;
+
+                action := Button {
+                    accessible-id: root.aid;
+                    // the caption may be short; the name is the whole label
+                    accessible-label: control.label;
+                    enabled: root.enabled;
+                    text: control.text == "" ? control.label : control.text;
+                    clicked => {
+                        if control.confirm == "" {
+                            Backend.trigger(device, control.id);
+                        } else {
+                            armed = false;
+                            ask.show();
+                        }
                     }
                 }
-            }
 
-            // An action that can't be undone asks first. Cancel has the focus, so Return or a
-            // stray Space cancels, and so does Escape or a click outside.
-            ask := PopupWindow {
-                width: max(26rem, ask-body.min-width);
-                height: ask-body.preferred-height;
-                close-policy: close-on-click-outside;
-                forward-focus: cancel;
+                // An action that can't be undone asks first. Cancel has the focus, so Return or a
+                // stray Space cancels, and so does Escape or a click outside.
+                ask := PopupWindow {
+                    width: max(26rem, ask-body.min-width);
+                    height: ask-body.preferred-height;
+                    close-policy: close-on-click-outside;
+                    forward-focus: cancel;
 
-                Rectangle {
-                    background: Theme.page;
-                    border-radius: Theme.radius;
-                    border-width: 1px;
-                    border-color: Theme.border;
-                }
-
-                ask-body := VerticalLayout {
-                    padding: 16px;
-                    spacing: Theme.gap;
-
-                    Text {
-                        text: action.text + "?";
-                        font-weight: 700;
-                        wrap: word-wrap;
-                        color: Theme.text;
+                    Rectangle {
+                        background: Theme.page;
+                        border-radius: Theme.radius;
+                        border-width: 1px;
+                        border-color: Theme.border;
                     }
 
-                    Text {
-                        text: control.confirm;
-                        wrap: word-wrap;
-                        color: Theme.text;
-                    }
-
-                    HorizontalLayout {
+                    ask-body := VerticalLayout {
+                        padding: 16px;
                         spacing: Theme.gap;
-                        alignment: end;
 
-                        // the question and the consequence again, so a screen reader says them
-                        // with the focus
-                        cancel := Button {
-                            text: "Cancel";
-                            accessible-id: root.aid + "/cancel";
-                            accessible-description: action.text + "? " + control.confirm;
-                            clicked => {
-                                ask.close();
-                                action.focus();
-                            }
+                        Text {
+                            text: action.text + "?";
+                            font-weight: 700;
+                            wrap: word-wrap;
+                            color: Theme.text;
                         }
 
-                        Button {
-                            text: action.text;
-                            accessible-id: root.aid + "/confirm";
-                            accessible-label: "Confirm: " + action.text;
-                            enabled: root.enabled;
-                            clicked => {
-                                Backend.trigger(device, control.id);
-                                ask.close();
-                                action.focus();
+                        Text {
+                            text: control.confirm;
+                            wrap: word-wrap;
+                            color: Theme.text;
+                        }
+
+                        HorizontalLayout {
+                            spacing: Theme.gap;
+                            alignment: end;
+
+                            // the question and the consequence again, so a screen reader says them
+                            // with the focus
+                            cancel := Button {
+                                text: "Cancel";
+                                accessible-id: root.aid + "/cancel";
+                                accessible-description: action.text + "? " + control.confirm;
+                                clicked => {
+                                    ask.close();
+                                    action.focus();
+                                }
+                            }
+
+                            Button {
+                                text: action.text;
+                                accessible-id: root.aid + "/confirm";
+                                accessible-label: "Confirm: " + action.text;
+                                enabled: root.enabled;
+                                clicked => {
+                                    Backend.trigger(device, control.id);
+                                    ask.close();
+                                    action.focus();
+                                }
                             }
                         }
                     }
-                }
 
-                Timer {
-                    interval: 500ms;
-                    running: !armed;
-                    triggered => {
-                        armed = true;
+                    Timer {
+                        interval: 500ms;
+                        running: !armed;
+                        triggered => {
+                            armed = true;
+                        }
                     }
-                }
 
-                // takes the pointer while unarmed, so the buttons under it don't get it
-                if !armed: TouchArea { }
+                    // takes the pointer while unarmed, so the buttons under it don't get it
+                    if !armed: TouchArea { }
+                }
             }
         }
         if control.kind == ControlKind.readout: Text {

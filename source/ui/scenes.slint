@@ -313,21 +313,30 @@ export component ScenesPage inherits Rectangle {
                     color: Theme.muted;
                 }
 
-                Button {
-                    text: "Show";
-                    accessible-id: "scenes/saved/" + i + "/apply";
-                    accessible-label: "Show " + s.name;
-                    clicked => {
-                        Backend.apply-saved(i);
-                    }
-                }
+                // centred, at their own height, beside a name that wraps
+                VerticalLayout {
+                    alignment: center;
 
-                delete := Button {
-                    text: "Delete";
-                    accessible-id: "scenes/saved/" + i + "/delete";
-                    accessible-label: "Delete " + s.name;
-                    clicked => {
-                        root.ask-delete(i);
+                    HorizontalLayout {
+                        spacing: Theme.gap;
+
+                        Button {
+                            text: "Show";
+                            accessible-id: "scenes/saved/" + i + "/apply";
+                            accessible-label: "Show " + s.name;
+                            clicked => {
+                                Backend.apply-saved(i);
+                            }
+                        }
+
+                        delete := Button {
+                            text: "Delete";
+                            accessible-id: "scenes/saved/" + i + "/delete";
+                            accessible-label: "Delete " + s.name;
+                            clicked => {
+                                root.ask-delete(i);
+                            }
+                        }
                     }
                 }
             }

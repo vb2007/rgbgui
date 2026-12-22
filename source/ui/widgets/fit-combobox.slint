@@ -36,9 +36,11 @@ export component FitComboBox inherits Rectangle {
         }
     }
 
+    // its own height, centred: a row beside a label that wraps is taller than a drop-down
     combo := ComboBox {
         width: 100%;
-        height: 100%;
+        height: self.min-height;
+        y: (parent.height - self.height) / 2;
         model: root.model;
         current-index <=> root.current-index;
         enabled: root.enabled;
