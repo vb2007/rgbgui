@@ -90,6 +90,7 @@ async fn scenario() {
         ControlKind::ButtonMap,
         ControlKind::KeyMap,
         ControlKind::Picture,
+        ControlKind::Macros,
     ] {
         assert!(kinds.contains(&kind), "mock covers {kind:?}");
     }
@@ -302,6 +303,27 @@ async fn scenario() {
     );
     assert!(kb.message.contains("Fn"), "banner says {}", kb.message);
     assert_eq!(action(fn_key), fn_before);
+
+    // Macros: open slot 1, add a step (the default kind, a key press), save; the device's
+    // reply brings the new summary and the editor starts again from what the device holds.
+    let summary = || {
+        control(&ui, "mock:keyboard", "macros")
+            .options
+            .row_data(0)
+            .unwrap()
+            .to_string()
+    };
+    assert!(summary().contains("3 steps"), "{}", summary());
+    ui.global::<Backend>()
+        .invoke_macro_open("mock:keyboard".into(), "macros".into(), 0);
+    by_label(&ui, "Add a step to Macro 1").invoke_accessible_default_action();
+    assert!(ui.global::<Backend>().get_macro_edit().dirty);
+    by_label(&ui, "Save Macro 1 to the device").invoke_accessible_default_action();
+    until("macro saved", || {
+        let e = ui.global::<Backend>().get_macro_edit();
+        summary().contains("4 steps") && !e.dirty && !e.saving
+    })
+    .await;
 
     // A write-only controller: everything reads "unknown" until the user sets it, and one
     // write never makes up values for the others.
