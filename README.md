@@ -105,4 +105,4 @@ RGB GUI's own code is under the MIT licence ([LICENSE](LICENSE)).
 
 Its interface uses [Slint](https://slint.dev), which is licensed separately: under GPLv3, the Slint Royalty-free Desktop, Mobile and Web Applications License 2.0, or a commercial licence. Anyone who distributes compiled binaries must meet the terms of the Slint licence they choose. For the royalty-free licence, that means showing the `AboutSlint` widget in an About screen, or the Slint badge on the download page, plus the dependencies' licence notices.
 
-No binaries are published yet.
+Published builds will use Slint under its Royalty-free License 2.0, and the required attribution will be shown in an About dialog ([#60](https://github.com/vb2007/rgbgui/issues/60)). No binaries are published yet.
