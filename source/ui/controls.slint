@@ -162,11 +162,13 @@ export component ControlRow inherits VerticalLayout {
                 }
             }
 
+            // In rem, so "25600 DPI" fits at any font size; one width while dragging.
             Text {
-                width: 80px;
+                min-width: 5.5rem;
                 text: control.unknown && !touched ? "—" : root.fixed(slider.value) + (control.unit == "" ? "" : " " + control.unit);
                 vertical-alignment: center;
                 color: Theme.muted;
+                wrap: word-wrap;
             }
         }
         if control.kind == ControlKind.toggle: HorizontalLayout {

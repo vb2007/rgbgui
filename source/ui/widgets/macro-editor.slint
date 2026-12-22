@@ -23,10 +23,11 @@ component StepRow inherits HorizontalLayout {
     }
 
     Text {
-        width: 28px;
+        min-width: 28px;
         text: root.index + 1;
         vertical-alignment: center;
         color: Theme.muted;
+        wrap: word-wrap;
     }
 
     // changing the kind starts a fresh step of that kind in the same place

@@ -200,11 +200,13 @@ export component KeyboardEditor inherits VerticalLayout {
                     }
                 }
 
+                // in rem, so "1000 ms" fits at any font size
                 Text {
-                    width: 70px;
+                    min-width: 5rem;
                     text: root.fixed(root.pending) + (root.unit == "" ? "" : " " + root.unit);
                     vertical-alignment: center;
                     color: Theme.muted;
+                    wrap: word-wrap;
                 }
             }
         }

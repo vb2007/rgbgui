@@ -213,8 +213,9 @@ export component ScenesPage inherits Rectangle {
                 spacing: Theme.gap;
                 alignment: start;
 
+                // in rem, so the placeholder and a 24-character name fit at any font size
                 name := LineEdit {
-                    width: 240px;
+                    width: 17rem;
                     placeholder-text: "Name, for example evening";
                     accessible-id: "scenes/save-name";
                     accessible-label: "Scene name";
