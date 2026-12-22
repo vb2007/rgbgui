@@ -1305,7 +1305,6 @@ fn ink(c: Rgb) -> Color {
     }
 }
 
-/// Accessible text for a colour; transparent is how the UI marks a colour the device can't report.
 /// An action button's caption: its label without the note in brackets. Buttons neither wrap
 /// nor elide, so a long caption ran past the page at a large font (#201); the label column
 /// beside the button shows the whole label.
@@ -1313,6 +1312,7 @@ fn caption(label: &str) -> &str {
     label.split_once(" (").map_or(label, |(name, _)| name)
 }
 
+/// Accessible text for a colour; transparent is how the UI marks a colour the device can't report.
 fn hex(c: Color) -> String {
     if c.alpha() == 0 {
         return "unknown".into();
