@@ -1,6 +1,6 @@
 # RGB GUI
 
-A Linux desktop app that controls the lighting and settings of the devices in this PC: keyboard, mouse, headset, RAM, the motherboard's RGB Fusion 2 lighting and the Steam Controller, with the GPU in progress.
+A Linux desktop app that controls the lighting and settings of the devices in this PC: keyboard, mouse, headset, RAM, the motherboard's RGB Fusion 2 lighting, the graphics card's logo lighting and the Steam Controller.
 
 It talks to each device itself, through its own Rust driver over `hidraw` and `i2c-dev`, and reads sensors from the kernel's hwmon files. It doesn't use OpenRGB or any vendor software at runtime. Protocol facts come from the devices themselves, from public projects, and for the keyboard from a static analysis of the vendor's Windows app, which was never run. All of these were read for facts only, never copied.
 
@@ -12,17 +12,18 @@ The app reads each device's settings back where the device allows it. A value th
 
 | Device | Controls |
 |---|---|
-| **AJAZZ AK820 MAX** keyboard (magnetic switches; USB `3151:4015`, wired) | Lighting: 19 effects, brightness, speed, colour (7 presets, custom or rainbow) and direction · per-key colour picture, saved to the keyboard with "Apply", and the choice of stored picture 1, 2 or 3 · backlight on/off · Windows-key lock · switches: preset (comfort, sensitive, gaming, custom) and, in the Custom preset, per-key actuation point, release point and rapid trigger; all four presets and the actuation point are verified on the board, and the rapid-trigger write is taken but not yet tried by feel ([#45](https://github.com/vb2007/rgbgui/issues/45)) · active key layer (1 or 2) · debounce · light-sleep times (Bluetooth, 2.4 GHz) · switch settings apply to key layer 1 only (backlight and Windows-key lock are one setting for both key layers) · keymap and macros: the driver reads and writes them, but their in-app editors are still to come ([#115](https://github.com/vb2007/rgbgui/pull/115), [#68](https://github.com/vb2007/rgbgui/issues/68)), so the page shows only how many keys and macros there are · read-only: firmware, deep-sleep times, report rate, automatic OS detection |
+| **AJAZZ AK820 MAX** keyboard (magnetic switches; USB `3151:4015`, wired) | Lighting: 19 effects, brightness, speed, colour (7 presets, custom or rainbow) and direction · per-key colour picture, saved to the keyboard with "Apply", and the choice of stored picture 1, 2 or 3 · screen: a still picture uploaded to stored picture 1–5 (it overwrites that picture, and pictures can't be read back) and the clock synced to this PC ([#184](https://github.com/vb2007/rgbgui/issues/184), [#131](https://github.com/vb2007/rgbgui/issues/131)) · backlight on/off · Windows-key lock · switches: preset (comfort, sensitive, gaming, custom) and, in the Custom preset, per-key actuation point, release point and rapid trigger; all four presets and the actuation point are verified on the board, and the rapid-trigger write is taken but not yet tried by feel ([#45](https://github.com/vb2007/rgbgui/issues/45)) · active key layer (1 or 2) · debounce · light-sleep times (Bluetooth, 2.4 GHz) · switch settings apply to key layer 1 only (backlight and Windows-key lock are one setting for both key layers) · keymap and macros: the driver reads and writes them, but their in-app editors are still to come ([#115](https://github.com/vb2007/rgbgui/pull/115), [#68](https://github.com/vb2007/rgbgui/issues/68)), so the page shows only how many keys and macros there are · read-only: firmware, deep-sleep times, report rate, automatic OS detection |
 | **Logitech G502 LIGHTSPEED** mouse (`046d:c08d`, on its cable) | Edits the active onboard profile, kept until "Save to mouse": 5 DPI levels, the default and sniper level, report rate, lighting for the DPI lights and logo (effect, colour, period, brightness) and the 11 button bindings · the current DPI level, which applies at once · switch, discard or reset profiles · battery, firmware |
-| **Logitech G733** headset (`046d:0afe`, through its receiver) | Lighting for both zones (effect, colour, period, brightness) · sidetone · auto power-off · battery · equalizer (read-only) · firmware |
+| **Logitech G733** headset (`046d:0afe`, through its receiver) | Lighting for both zones (effect, colour, period, brightness), restored when the headset comes back on if you turn on "Restore on reconnect" · sidetone · auto power-off · battery · equalizer (read-only) · firmware |
 | **Kingston HyperX Fury / FURY Beast DDR4 RGB** (SMBus address `0x27`) | Effects (static, blink, heartbeat, comet, bounce, cycle, rainbow, off) with colour, brightness and timings · per-LED colour for each stick · reset to factory |
 | **Gigabyte Z790 AORUS ELITE DDR4** motherboard, RGB Fusion 2 (USB `048d:5702`) | For each zone (LED_C1, LED_C2, D_LED1, D_LED2 and the chipset accent): mode (off, static, pulse, flash, double flash, colour cycle, random, or per LED on the ARGB headers), colour, brightness, speed and the effect's own options · ARGB headers: LED count and colour order, with a calibration ruler and a colour-order test, kept in `calibration.conf` · reset lighting · firmware |
-| **Valve Steam Controller** through its wireless puck (`28de:1304`) | Steam-button LED brightness · battery and connection · whether Steam is running. Nothing is sent while Steam runs. The kernel's `hid-steam` driver resets the LED when the app lets go of the controller, so the LED setting lasts only while the app holds the controller (its gamepad is off meanwhile), or always once you turn off hid-steam's mouse mode (`lizard_mode=N`); the app shows the commands and never asks for root |
+| **Gigabyte GeForce RTX 4060 Ti Gaming OC 16G** graphics card, RGB Fusion logo (I2C `0x71` on the NVIDIA adapter; PCI `10de:2805`, subsystem `1458:4112`) | Effect (static, pulse, flash, double flash, cycle, off), colour, brightness and speed, all verified on the card · colours are scaled the way Gigabyte's own app does it, with a raw-colour switch · "Save to card", still to be checked at a cold boot ([#84](https://github.com/vb2007/rgbgui/issues/84)) · controller firmware. The card can't report its lighting, so each value shows "—" until you set it ([#7](https://github.com/vb2007/rgbgui/issues/7)) |
+| **Valve Steam Controller** through its wireless puck (`28de:1304`) | Steam-button LED brightness · auto power-off after idle (in seconds) · the trackpads' haptic ticks on/off · a test buzz on the right trackpad · battery and connection · whether Steam is running. Nothing is sent while Steam runs. The kernel's `hid-steam` driver resets the LED and those settings when the app lets go of the controller, so they last only while the app holds the controller (its gamepad is off meanwhile), or always once you turn off hid-steam's mouse mode (`lizard_mode=N`); the app shows the commands and never asks for root |
 | **Fans and temperatures** (the kernel's hwmon sensors, read-only) | Temperatures (CPU, motherboard, NVMe, network adapter), fan speeds and PWM channels with their mode, wherever a hwmon driver provides them · an NVIDIA GPU is noted but not read, since that would take vendor tools · fan control waits for decisions on [#75](https://github.com/vb2007/rgbgui/issues/75) |
 
-In progress: the Gigabyte GeForce RTX 4060 Ti Gaming OC 16G ([#7](https://github.com/vb2007/rgbgui/issues/7)) and more of the Steam Controller's settings ([#77](https://github.com/vb2007/rgbgui/issues/77)). The Xbox 360 wireless receiver ([#13](https://github.com/vb2007/rgbgui/issues/13)) was evaluated and set aside.
+In progress: more of the Steam Controller's settings ([#77](https://github.com/vb2007/rgbgui/issues/77)). The Xbox 360 wireless receiver ([#13](https://github.com/vb2007/rgbgui/issues/13)) was evaluated and set aside.
 
-Planned per device: the key-map and macro editors ([#115](https://github.com/vb2007/rgbgui/pull/115), [#68](https://github.com/vb2007/rgbgui/issues/68)), the G502's macros and G-Shift bindings ([#24](https://github.com/vb2007/rgbgui/issues/24)), the AK820 MAX's screen ([#42](https://github.com/vb2007/rgbgui/issues/42)) and its remaining settings ([#45](https://github.com/vb2007/rgbgui/issues/45)), the G733 equalizer write ([#37](https://github.com/vb2007/rgbgui/issues/37)) and reconnect handling ([#39](https://github.com/vb2007/rgbgui/issues/39), [#47](https://github.com/vb2007/rgbgui/issues/47)), and the RAM's power-off check ([#43](https://github.com/vb2007/rgbgui/issues/43)) and remaining protocol experiments ([#44](https://github.com/vb2007/rgbgui/issues/44)).
+Planned per device: the key-map and macro editors ([#115](https://github.com/vb2007/rgbgui/pull/115), [#68](https://github.com/vb2007/rgbgui/issues/68)), the G502's macros and G-Shift bindings ([#24](https://github.com/vb2007/rgbgui/issues/24)), the AK820 MAX's screen GIFs ([#42](https://github.com/vb2007/rgbgui/issues/42)) and its remaining settings ([#45](https://github.com/vb2007/rgbgui/issues/45)), the G733 equalizer write ([#37](https://github.com/vb2007/rgbgui/issues/37)) and faster reconnect detection ([#39](https://github.com/vb2007/rgbgui/issues/39)), and the RAM's power-off check ([#43](https://github.com/vb2007/rgbgui/issues/43)) and remaining protocol experiments ([#44](https://github.com/vb2007/rgbgui/issues/44)).
 
 ## Install from a release
 
@@ -44,9 +45,13 @@ RGB GUI runs once per user, so two copies never drive the same devices at the sa
 
 To remove it, run `sudo ./uninstall.sh` from the same folder, with the same `--prefix` if you gave one. It keeps your settings in `~/.config/rgbgui` unless you add `--purge`.
 
+## Scenes
+
+The **Scenes** page, at the top of the device list, shows one lighting look on every device at once: off, one colour, a rainbow or two colours. Each device shows it the closest way it can, and the page lists what each one did. A scene can be saved under a name; saved scenes also show in the tray menu and work from the command line.
+
 ## Scenes from the command line
 
-`rgbgui --scene <scene>` shows a lighting scene on every device through the running app, then exits. The scene is `off`, `white`, `rainbow` or `static:RRGGBB` (a hex colour, such as `static:ff0000`). It exits 0 once the app has queued the scene, 1 if the app isn't running or didn't take it, and 2 for a scene it doesn't know. It never starts the app or drives a device itself. Bind it to keys in Hyprland, for example in `~/.config/hypr/hyprland.lua` (Hyprland 0.55 and later):
+`rgbgui --scene <scene>` shows a lighting scene on every device through the running app, then exits. The scene is `off`, `white`, `rainbow`, `static:RRGGBB` (a hex colour, such as `static:ff0000`), `two:RRGGBB,RRGGBB` (two colours) or the name of a scene saved on the Scenes page (lower-case letters, digits and dashes, such as `evening`). It exits 0 once the app has queued the scene, 1 if the app isn't running, didn't take it or has no saved scene of that name, and 2 for something that is neither a scene nor a name. After an upgrade, restart the app before using saved names: an older one refuses them. It never starts the app or drives a device itself. Bind it to keys in Hyprland, for example in `~/.config/hypr/hyprland.lua` (Hyprland 0.55 and later):
 
 ```lua
 hl.bind("SUPER + F9", hl.dsp.exec_cmd("rgbgui --scene off"))
@@ -67,7 +72,7 @@ cargo run --release
 
 ### Demo mode
 
-`RGBGUI_MOCK=1` shows a set of simulated devices instead of the real ones, covering every kind of control. It needs no hardware and no permissions.
+`RGBGUI_MOCK=1` shows a set of simulated devices instead of the real ones, covering every kind of control. It needs no hardware and no permissions, and it keeps whatever it saves in a temporary directory, never in your `~/.config/rgbgui`.
 
 ```sh
 cd source
@@ -76,7 +81,7 @@ RGBGUI_MOCK=1 cargo run
 
 ### Device permissions
 
-By default only root can open the device nodes. The release installer sets this up; for a build from source, do it by hand. The rules in [`udev/`](udev/) give the logged-in user access to the devices the app drives. For the keyboard and the mouse, that's only their configuration interface, so the interfaces that carry keystrokes and pointer movement stay root-only. The I2C rule is broader: it opens the whole chipset SMBus, including the RAM sticks' SPD EEPROMs, to any program you run. The NVIDIA I2C line is for the GPU driver still in progress. The Steam Controller has no line here: Steam's own rules (the `steam-devices` package on most distributions) already open it to the logged-in user. `i2c-dev` is loaded at boot so that the RAM and GPU buses get device nodes.
+By default only root can open the device nodes. The release installer sets this up; for a build from source, do it by hand. The rules in [`udev/`](udev/) give the logged-in user access to the devices the app drives. For the keyboard and the mouse, that's only their configuration interface, so the interfaces that carry keystrokes and pointer movement stay root-only. The I2C rule is broader: it opens the whole chipset SMBus, including the RAM sticks' SPD EEPROMs, to any program you run. The NVIDIA I2C line is for the graphics card's logo lighting. The Steam Controller has no line here: Steam's own rules (the `steam-devices` package on most distributions) already open it to the logged-in user. `i2c-dev` is loaded at boot so that the RAM and GPU buses get device nodes.
 
 ```sh
 sudo install -m 644 udev/70-rgbgui.rules /etc/udev/rules.d/
@@ -93,6 +98,8 @@ Then reboot. Replugging refreshes only the USB devices, and permissions set by o
 ### Files the app writes
 
 - `$XDG_CONFIG_HOME/rgbgui/calibration.conf` (default `~/.config/rgbgui/calibration.conf`): settings the hardware can't detect or store, such as the LED count and colour order of a motherboard ARGB header.
+- `$XDG_CONFIG_HOME/rgbgui/settings.conf`: for each device whose "Restore on reconnect" switch is on, the settings it forgets when it powers off (so far the G733's lighting), as you last set them in the app. They're written back when the device comes back on, never on a timer. Each save first copies the old file to `settings.conf.bak`.
+- `$XDG_CONFIG_HOME/rgbgui/scenes.conf`: the scenes saved on the Scenes page, one `name=scene` line each under a `[scenes]` header (such as `[scenes]` then `evening=static:ff8000`). Each save first copies the old file to `scenes.conf.bak`. A line that isn't valid is skipped with a warning; a line without `=` makes the whole file unreadable, and saved scenes then start empty.
 - `$XDG_DATA_HOME/rgbgui/backup/` (default `~/.local/share/rgbgui/backup/`): before the first flash write of a session, the G502 driver saves all the mouse's profile sectors here.
 
 ## How it works
@@ -100,9 +107,9 @@ Then reboot. Replugging refreshes only the USB devices, and permissions set by o
 - Each driver describes its device as a list of typed controls: choices, sliders, colours, toggles, LED strips, per-key colours and values, button maps and actions. One generic page renders them all, so a new device needs no UI code.
 - Device I/O runs on a worker thread, so a slow or unplugged device never blocks the window.
 - **Guards:**
-  - The keyboard and RAM drivers send only the commands on their own allowlists and refuse everything else before it reaches the device. The Logitech drivers send a fixed set of HID++ calls.
-  - The keyboard keeps 2 s of silence after each write and uploads at most one per-key picture per 10 s, only when you press "Apply".
-  - The Steam Controller driver sends only the LED setting and its read-back, and re-checks that Steam isn't running before it opens the controller and before each write.
+  - The keyboard and RAM drivers send only the commands on their own allowlists and refuse everything else before it reaches the device. The keyboard's screen pictures go through one upload path of their own, which takes only a whole still picture. The Logitech drivers send a fixed set of HID++ calls.
+  - The keyboard keeps 2 s of silence after each write and uploads at most one picture per 10 s: a per-key picture only when you press "Apply", a screen picture only after you confirm it, its pages 20 ms apart.
+  - The Steam Controller driver sends only the LED, auto power-off and haptics settings with their read-backs, and one fixed test pulse (the kernel's own mode-switch pulse) as an output report. It re-checks that Steam isn't running before it opens the controller and before each write, and once more before each refresh's read-backs.
   - Mouse profile edits stay staged until "Save to mouse", and the profile sectors are backed up before the first flash write. Switching to a disabled profile enables it in flash at once (one write, backed up first).
 
 ## Screenshots
@@ -119,8 +126,8 @@ All screenshots are of demo mode.
 | The About dialog, with the Slint attribution | A key map: select keys, pick an action or a key combination, apply |
 | ![Macro editor](docs/screenshots/macros.png) | ![Screen picture](docs/screenshots/screen-picture.png) |
 | A macro: key presses, delays and mouse steps, with the device's byte limits | A screen picture: the file as it will be sent, and what was sent this session |
-| ![Dynamic keystroke](docs/screenshots/dks.png) | |
-| Dynamic keystroke: pick a key, then what it does at each stage of travel | |
+| ![Dynamic keystroke](docs/screenshots/dks.png) | ![Scenes page](docs/screenshots/scenes-page.png) |
+| Dynamic keystroke: pick a key, then what it does at each stage of travel | The Scenes page: one look on every device, what each device did, and saved scenes |
 
 ## Development
 

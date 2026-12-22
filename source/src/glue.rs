@@ -5,7 +5,10 @@ use crate::grid::GridState;
 use crate::keymap;
 use crate::macros::{self, MacroState};
 use crate::picture::{self, PictureState};
-use crate::{AppWindow, Backend, Binding, Control, ControlKind, Device, DeviceState, Key, Tray};
+use crate::{
+    AppWindow, Backend, Binding, Control, ControlKind, Device, DeviceState, Key, SavedScene,
+    SceneRow, Tray,
+};
 use rgbgui::model::Fit;
 use rgbgui::model::{self, Kind, Rgb, Scene, Value};
 use rgbgui::scene::SceneResult;
@@ -38,6 +41,8 @@ pub struct Connection {
 struct TrayState {
     tray: Option<slint::Weak<Tray>>,
     scene: Option<String>,
+    /// The saved scenes (#76), as on the Scenes page; the tray lists the first few.
+    saved: Vec<(String, Scene)>,
 }
 
 /// Dropping a Connection without `finish` (tests do) still closes the channel, so the worker
@@ -88,8 +93,7 @@ impl Connection {
     }
 }
 
-/// The tray menu's quick scenes (#81), until saved scenes exist.
-// shortcut: a fixed list; show the user's saved scenes once the scene page (#76's UI) stores them.
+/// The tray menu's quick scenes (#81), always listed before the saved ones.
 pub const QUICK_SCENES: [(&str, Scene); 3] = [
     ("Rainbow", Scene::Rainbow),
     ("All white", Scene::Static([255, 255, 255])),
@@ -171,6 +175,13 @@ pub fn tray(ui: &AppWindow, connection: &Connection, quit: Rc<dyn Fn()>) -> Opti
     let names: Vec<SharedString> = QUICK_SCENES.iter().map(|(n, _)| (*n).into()).collect();
     tray.set_scenes(ModelRc::new(VecModel::from(names)));
     let send = connection.sender();
+    let (state, send_saved) = (connection.tray.clone(), connection.sender());
+    tray.on_saved_scene(move |i| {
+        let saved = state.lock().unwrap().saved.get(index(i)).map(|s| s.1);
+        if let Some(scene) = saved {
+            send_saved(Command::Scene(scene));
+        }
+    });
     tray.on_scene(move |i| {
         if let Some(scene) = quick_scene(i) {
             send(Command::Scene(scene));
@@ -183,7 +194,10 @@ pub fn tray(ui: &AppWindow, connection: &Connection, quit: Rc<dyn Fn()>) -> Opti
         }
     });
     tray.on_quit(move || quit());
-    connection.tray.lock().unwrap().tray = Some(tray.as_weak());
+    let mut state = connection.tray.lock().unwrap();
+    state.tray = Some(tray.as_weak());
+    tray.set_saved(ModelRc::new(VecModel::from(tray_names(&state.saved))));
+    drop(state);
     tray.show().ok()?;
     Some(tray)
 }
@@ -240,8 +254,8 @@ pub fn on_close(
     });
 }
 
-/// One line on what a scene did, for the tray tooltip and stderr until #76's page exists:
-/// how many devices show it, which only approximately, and which don't and why.
+/// One line on what a scene did, for the tray tooltip and stderr: how many devices show it,
+/// which only approximately, and which don't and why.
 fn scene_summary(results: &[SceneResult], name: impl Fn(&str) -> String) -> String {
     let shown: Vec<&SceneResult> = results
         .iter()
@@ -293,6 +307,198 @@ fn tray_status(devices: &[(SharedString, DeviceState)], scene: Option<&str>) -> 
     s
 }
 
+/// The Scenes page's choices, in the order of its kind ComboBox.
+const SCENE_KINDS: [&str; 4] = ["Off", "One colour", "Rainbow", "Two colours"];
+
+/// The scene the page describes: its kind (an index into `SCENE_KINDS`) and colours.
+fn scene_from(kind: i32, a: Rgb, b: Rgb) -> Option<Scene> {
+    Some(match kind {
+        0 => Scene::Off,
+        1 => Scene::Static(a),
+        2 => Scene::Rainbow,
+        3 => Scene::TwoColour(a, b),
+        _ => return None,
+    })
+}
+
+/// A saved scene as the page shows it: kind, colours for its solid chips, and a description.
+fn saved_row(name: &str, scene: &Scene) -> SavedScene {
+    let (kind, a, b, text) = match *scene {
+        Scene::Off => (0, [0; 3], [0; 3], "Off".to_string()),
+        Scene::Static(c) => (1, c, c, format!("One colour {}", hex(color(c)))),
+        Scene::Rainbow => (2, [0; 3], [0; 3], "Rainbow".to_string()),
+        Scene::TwoColour(a, b) => (
+            3,
+            a,
+            b,
+            format!("Two colours {}, {}", hex(color(a)), hex(color(b))),
+        ),
+    };
+    SavedScene {
+        name: name.into(),
+        kind,
+        a: color(a),
+        b: color(b),
+        text: text.into(),
+    }
+}
+
+/// The tray's saved entries: the first `TRAY_SAVED` names; the rest are on the page.
+fn tray_names(saved: &[(String, Scene)]) -> Vec<SharedString> {
+    let shown = saved.iter().take(rgbgui::scene::TRAY_SAVED);
+    shown.map(|(n, _)| n.as_str().into()).collect()
+}
+
+/// The page's one-line summary of a scene's result, announced to a screen reader.
+fn results_summary(results: &[SceneResult]) -> String {
+    let shown = results
+        .iter()
+        .filter(|r| r.error.is_none() && !matches!(r.fit, Fit::Unsupported(_)))
+        .count();
+    format!("Shown on {shown} of {}", devices(results.len()))
+}
+
+/// One device's line in a scene's result: the dot (see `SceneRow`) and what happened, in the
+/// tray summary's words.
+fn result_row(r: &SceneResult) -> (DeviceState, String) {
+    match (&r.error, &r.fit) {
+        (Some(e), _) => (DeviceState::Error, format!("Failed: {e}")),
+        (None, Fit::Unsupported(why)) => (DeviceState::Disconnected, format!("Not shown: {why}")),
+        (None, Fit::Close(why)) => (DeviceState::Permission, format!("Approximately: {why}")),
+        (None, Fit::Exact) => (DeviceState::Ok, "Shown".into()),
+    }
+}
+
+/// Wires the Scenes page (#76): applying the scene it describes, and saving, showing and
+/// deleting named scenes. Saved scenes are loaded here, from scenes.conf.
+fn scenes_page(ui: &AppWindow, link: &Arc<Mutex<Link>>, state: &Arc<Mutex<TrayState>>) {
+    let backend = ui.global::<Backend>();
+    state.lock().unwrap().saved = rgbgui::scene::load_saved();
+    let refresh = {
+        let (weak, state) = (ui.as_weak(), state.clone());
+        move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let state = state.lock().unwrap();
+            let rows: Vec<SavedScene> = state.saved.iter().map(|(n, s)| saved_row(n, s)).collect();
+            ui.global::<Backend>()
+                .set_saved_scenes(ModelRc::new(VecModel::from(rows)));
+            if let Some(tray) = state.tray.as_ref().and_then(|w| w.upgrade()) {
+                tray.set_saved(ModelRc::new(VecModel::from(tray_names(&state.saved))));
+            }
+        }
+    };
+    refresh();
+    let send = {
+        let link = link.clone();
+        move |scene: Scene| {
+            link.lock().unwrap().send(Command::Scene(scene));
+        }
+    };
+
+    let (weak, s) = (ui.as_weak(), send.clone());
+    backend.on_apply_scene(move || {
+        let Some(ui) = weak.upgrade() else { return };
+        let b = ui.global::<Backend>();
+        if let Some(scene) = scene_from(
+            b.get_scene_kind(),
+            rgb(b.get_scene_a()),
+            rgb(b.get_scene_b()),
+        ) {
+            s(scene);
+        }
+    });
+    let weak = ui.as_weak();
+    backend.on_scene_kind_text(move |text| {
+        let i = SCENE_KINDS.iter().position(|k| *k == text.as_str());
+        if let (Some(ui), Some(i)) = (weak.upgrade(), i) {
+            ui.global::<Backend>().set_scene_kind(i as i32);
+        }
+    });
+    let weak = ui.as_weak();
+    backend.on_scene_color_text(move |slot, text| {
+        let (Some(ui), Some(c)) = (weak.upgrade(), parse_hex(&text)) else {
+            return;
+        };
+        match slot {
+            0 => ui.global::<Backend>().set_scene_a(color(c)),
+            _ => ui.global::<Backend>().set_scene_b(color(c)),
+        }
+    });
+    let st = state.clone();
+    backend.on_scene_name_check(move |name, _count| {
+        let state = st.lock().unwrap();
+        let known = state.saved.iter().any(|(n, _)| *n == name.as_str());
+        match rgbgui::scene::valid_name(&name) {
+            Err(e) => e.into(),
+            Ok(()) if !known && state.saved.len() >= rgbgui::scene::MAX_SAVED => format!(
+                "{} scenes are saved already: delete one first",
+                rgbgui::scene::MAX_SAVED
+            )
+            .into(),
+            Ok(()) => SharedString::new(),
+        }
+    });
+    let st = state.clone();
+    backend.on_scene_saved_index(move |name| {
+        let state = st.lock().unwrap();
+        let at = state.saved.iter().position(|(n, _)| *n == name.as_str());
+        at.map_or(-1, |i| i as i32)
+    });
+    // Saving writes scenes.conf (and fsyncs): only on a click, never per keystroke.
+    // shortcut: the write runs on the UI thread and can wait on config's SAVING lock while
+    // the worker saves settings.conf; move it off the UI thread if that ever shows as a stall.
+    let (weak, st, r) = (ui.as_weak(), state.clone(), refresh.clone());
+    backend.on_save_scene(move |name| {
+        let Some(ui) = weak.upgrade() else { return };
+        let b = ui.global::<Backend>();
+        let Some(scene) = scene_from(
+            b.get_scene_kind(),
+            rgb(b.get_scene_a()),
+            rgb(b.get_scene_b()),
+        ) else {
+            return;
+        };
+        let mut list = st.lock().unwrap().saved.clone();
+        let saved = rgbgui::scene::save_named(&mut list, &name, scene)
+            .and_then(|()| rgbgui::scene::store_saved(&list).map_err(|e| e.to_string()));
+        match saved {
+            Ok(()) => {
+                st.lock().unwrap().saved = list;
+                b.set_scene_save_error(SharedString::new());
+                r();
+            }
+            Err(e) => b.set_scene_save_error(e.into()),
+        }
+    });
+    let (weak, st, r) = (ui.as_weak(), state.clone(), refresh.clone());
+    backend.on_delete_saved(move |i| {
+        let Some(ui) = weak.upgrade() else { return };
+        let mut list = st.lock().unwrap().saved.clone();
+        if index(i) >= list.len() {
+            return;
+        }
+        list.remove(index(i));
+        match rgbgui::scene::store_saved(&list) {
+            Ok(()) => {
+                st.lock().unwrap().saved = list;
+                ui.global::<Backend>()
+                    .set_scene_save_error(SharedString::new());
+                r();
+            }
+            Err(e) => ui
+                .global::<Backend>()
+                .set_scene_save_error(format!("Couldn't delete it: {e}").into()),
+        }
+    });
+    let st = state.clone();
+    backend.on_apply_saved(move |i| {
+        let saved = st.lock().unwrap().saved.get(index(i)).map(|s| s.1);
+        if let Some(scene) = saved {
+            send(scene);
+        }
+    });
+}
+
 pub fn connect(ui: &AppWindow) -> Connection {
     let backend = ui.global::<Backend>();
     // A model the glue owns, so updates can edit its rows in place.
@@ -333,8 +539,8 @@ pub fn connect(ui: &AppWindow) -> Connection {
                     sync_device(devices, i, new, true);
                 }
             }
-            // shortcut: no scene page yet (#76's UI): the summary goes to the tray tooltip and
-            // stderr; each written device already updated above.
+            // The rows go to the Scenes page, the summary to the tray tooltip and stderr; each
+            // written device already updated above.
             Update::Scene { results, .. } => {
                 let name = |id: &str| {
                     devices
@@ -342,6 +548,21 @@ pub fn connect(ui: &AppWindow) -> Connection {
                         .find(|d| d.id == id)
                         .map_or(id.to_string(), |d| d.name.to_string())
                 };
+                let rows: Vec<SceneRow> = results
+                    .iter()
+                    .map(|r| {
+                        let (state, text) = result_row(r);
+                        SceneRow {
+                            device: r.device.clone().into(),
+                            name: name(&r.device).into(),
+                            state,
+                            text: text.into(),
+                        }
+                    })
+                    .collect();
+                let b = ui.global::<Backend>();
+                b.set_scene_results(ModelRc::new(VecModel::from(rows)));
+                b.set_scene_summary(results_summary(&results).into());
                 let line = scene_summary(&results, name);
                 eprintln!("rgbgui: {line}");
                 t.lock().unwrap().scene = Some(line);
@@ -406,6 +627,7 @@ pub fn connect(ui: &AppWindow) -> Connection {
     backend.on_trigger(move |d, c| s(d, c, Value::Trigger));
     let s = send.clone();
     backend.on_set_binding(move |d, c, b, a| s(d, c, Value::Binding(index(b), index(a))));
+    scenes_page(ui, &link, &tray_state);
     backend.on_color_hex(|c| hex(c).into());
     backend.set_version(env!("CARGO_PKG_VERSION").into());
     backend.on_ink(|c| ink(rgb(c)));
@@ -1462,6 +1684,74 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_scenes_page_kinds_map_to_scenes() {
+        let (a, b) = ([1, 2, 3], [4, 5, 6]);
+        assert_eq!(scene_from(0, a, b), Some(Scene::Off));
+        assert_eq!(scene_from(1, a, b), Some(Scene::Static(a)));
+        assert_eq!(scene_from(2, a, b), Some(Scene::Rainbow));
+        assert_eq!(scene_from(3, a, b), Some(Scene::TwoColour(a, b)));
+        assert_eq!(scene_from(4, a, b), None);
+        assert_eq!(SCENE_KINDS.len(), 4);
+        let row = saved_row("party", &Scene::TwoColour([255, 0, 0], [0, 0, 255]));
+        assert_eq!(
+            (row.kind, row.text.as_str()),
+            (3, "Two colours #ff0000, #0000ff")
+        );
+        assert_eq!(saved_row("dark", &Scene::Off).text, "Off");
+    }
+
+    #[test]
+    fn result_rows_say_what_each_device_did() {
+        let r = |fit: Fit, error: Option<&str>| SceneResult {
+            device: "d".into(),
+            fit,
+            error: error.map(String::from),
+        };
+        assert_eq!(
+            result_row(&r(Fit::Exact, None)),
+            (DeviceState::Ok, "Shown".into())
+        );
+        assert_eq!(
+            result_row(&r(Fit::Close("zones".into()), None)),
+            (DeviceState::Permission, "Approximately: zones".into())
+        );
+        assert_eq!(
+            result_row(&r(Fit::Unsupported("no plan".into()), None)),
+            (DeviceState::Disconnected, "Not shown: no plan".into())
+        );
+        assert_eq!(
+            result_row(&r(Fit::Exact, Some("gone"))),
+            (DeviceState::Error, "Failed: gone".into())
+        );
+    }
+
+    #[test]
+    fn the_results_summary_counts_shown_devices() {
+        let r = |fit: Fit, error: Option<&str>| SceneResult {
+            device: "d".into(),
+            fit,
+            error: error.map(String::from),
+        };
+        let all = [
+            r(Fit::Exact, None),
+            r(Fit::Close("zones".into()), None),
+            r(Fit::Unsupported("no plan".into()), None),
+            r(Fit::Exact, Some("gone")),
+        ];
+        assert_eq!(results_summary(&all), "Shown on 2 of 4 devices");
+        assert_eq!(results_summary(&all[..1]), "Shown on 1 of 1 device");
+    }
+
+    #[test]
+    fn the_tray_lists_only_the_first_saved_scenes() {
+        let saved: Vec<(String, Scene)> =
+            (0..15).map(|i| (format!("s{i:02}"), Scene::Off)).collect();
+        let names = tray_names(&saved);
+        assert_eq!(names.len(), rgbgui::scene::TRAY_SAVED);
+        assert_eq!(names[0], "s00");
+    }
+
+    #[test]
     fn quick_scenes_by_menu_index() {
         assert_eq!(quick_scene(0), Some(Scene::Rainbow));
         assert_eq!(quick_scene(1), Some(Scene::Static([255, 255, 255])));
@@ -1951,6 +2241,7 @@ mod tests {
 
         /// The mock devices, with `id`'s writes gated.
         fn gating(id: &str) -> Self {
+            crate::private_test_env();
             let mut devices = rgbgui::devices::mock::probe().unwrap();
             let at = devices.iter().position(|d| d.id() == id).unwrap();
             let (etx, entered) = std::sync::mpsc::channel();
@@ -2145,6 +2436,30 @@ mod tests {
             .collect();
         assert_eq!(seqs, vec![1, 3, 4, 5, 6, 8, 10]);
         assert_eq!(seqs.last(), Some(&sent));
+    }
+
+    /// A restore (#82) isn't a command: its device update repeats the number of the last
+    /// command that finished, so it settles what ran up to there and nothing sent after.
+    #[test]
+    fn a_restore_reply_settles_only_what_already_ran() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut link = Link {
+            tx: Some(tx),
+            ..Default::default()
+        };
+        link.set(MB, "dled1", Value::LedCount(20)); // #1
+        link.set(MB, "dled1", Value::LedCount(30)); // #2
+        let restored = worker::DeviceState {
+            id: "test:restored".into(),
+            name: "Restored".into(),
+            kind: model::DeviceKind::Headset,
+            status: Status::Ok,
+            controls: Vec::new(),
+            seq: 1,
+        };
+        link.replied(&Update::Device(restored));
+        let pending: Vec<u64> = link.counts.values().flatten().map(|p| p.0).collect();
+        assert_eq!(pending, [2]);
     }
 
     /// A scene runs in order like any command (#76): its replies settle a count sent before

@@ -137,6 +137,25 @@ export struct GridEdit {
         applying: bool, // an Apply is waiting for the device's reply
     }
 
+// One device's line in a scene's result (#76). `state` picks the dot's colour: ok = shown,
+// permission = only approximately, disconnected = not shown, error = failed. `text` says it.
+export struct SceneRow {
+        device: string,
+        name: string,
+        state: DeviceState,
+        text: string,
+    }
+
+// A saved scene: its name, kind (0 off, 1 one colour, 2 rainbow, 3 two colours), colours for
+// the solid swatches, and a short description.
+export struct SavedScene {
+        name: string,
+        kind: int,
+        a: color,
+        b: color,
+        text: string,
+    }
+
 export struct Device {
         id: string,
         name: string,
@@ -230,6 +249,31 @@ export global Backend {
         ink(c) => {
             c.to-oklch().lightness > 0.56 ? black : white
         }
+
+        // The scenes page (#76): shown instead of a device page while `scenes-page` is set.
+        in-out property <bool> scenes-page;
+        // The scene being made: kind (0 off, 1 one colour, 2 rainbow, 3 two colours) and colours.
+        in-out property <int> scene-kind: 1;
+        in-out property <color> scene-a: #ff0000;
+        in-out property <color> scene-b: #0000ff;
+        callback apply-scene(); // the scene above, on every device
+        callback scene-kind-text(string); // accessibility: a kind by its name
+        callback scene-color-text(int, string); // accessibility: colour 0 or 1 as "#rrggbb"
+        // The last scene's result, one row per device with lights, and a one-line summary.
+        in property <[SceneRow]> scene-results;
+        in property <string> scene-summary;
+        // Saved scenes, in name order.
+        in property <[SavedScene]> saved-scenes;
+        // Why a name can't be saved, or "" when it can. Pass the saved count, so a binding is
+        // evaluated again when the list changes (a delete frees a place).
+        pure callback scene-name-check(string, int) -> string;
+        // The saved scene with this name, or -1.
+        pure callback scene-saved-index(string) -> int;
+        callback save-scene(string); // saves the scene above under a name (replacing one)
+        // Why the last save failed (too many scenes, the file), or "".
+        in property <string> scene-save-error;
+        callback apply-saved(int);
+        callback delete-saved(int);
 
         // Filled in by the glue from the I/O worker. Preview with the mock backend:
         // SLINT_LIVE_PREVIEW=1 RGBGUI_MOCK=1 cargo run --features slint/live-preview

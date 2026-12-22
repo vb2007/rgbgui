@@ -144,6 +144,14 @@ impl Device for Mock {
         Ok(())
     }
 
+    /// The mouse's logo colour, so the restore switch (#82) shows and can be tested.
+    fn volatile_controls(&self) -> &'static [&'static str] {
+        match self.id {
+            "mock:mouse" => &["color"],
+            _ => &[],
+        }
+    }
+
     /// Scene plans like a real driver's: native modes first, per-LED colours for the strip.
     fn scene(&self, scene: &Scene) -> ScenePlan {
         let set = |id: &str, v: Value| (id.to_string(), v);
