@@ -25,16 +25,21 @@ Planned per device: the key-map and macro editors ([#115](https://github.com/vb2
 
 ## Install from a release
 
-Each [release](https://github.com/vb2007/rgbgui/releases) has a prebuilt package for x86_64 Linux with glibc 2.35 or newer (Ubuntu 22.04, Debian 12, Fedora 36, Arch and later). It needs fontconfig and the usual desktop libraries (Wayland or X11, xkbcommon, OpenGL), which any desktop already has. Download `rgbgui-<version>-x86_64-linux.tar.gz` and `SHA256SUMS`, then:
+Each [release](https://github.com/vb2007/rgbgui/releases) has a prebuilt package for x86_64 Linux with glibc 2.35 or newer (Ubuntu 22.04, Debian 12, Fedora 36, Arch and later). It needs fontconfig and the usual desktop libraries (Wayland or X11, xkbcommon, OpenGL), which any desktop already has. The latest release is [v1.0.0](https://github.com/vb2007/rgbgui/releases/tag/v1.0.0). To download, check and install it, run:
 
 ```sh
+v=1.0.0
+curl -LO "https://github.com/vb2007/rgbgui/releases/download/v$v/rgbgui-$v-x86_64-linux.tar.gz"
+curl -LO "https://github.com/vb2007/rgbgui/releases/download/v$v/SHA256SUMS"
 sha256sum -c SHA256SUMS
-tar xzf rgbgui-<version>-x86_64-linux.tar.gz
-cd rgbgui-<version>-x86_64-linux
+tar xzf "rgbgui-$v-x86_64-linux.tar.gz"
+cd "rgbgui-$v-x86_64-linux"
 sudo ./install.sh
 ```
 
 The installer puts the app in `/usr/local/bin`, its menu entry and icon in `/usr/local/share`, and the [device rules](#device-permissions) in `/usr/local/lib/udev/rules.d` and `/usr/local/lib/modules-load.d`, leaving `/etc` to you. Then it loads `i2c-dev` and reloads the udev rules. Log out and back in, or reboot, so your user can open the devices. `--prefix /usr` installs under `/usr` instead. Running it again upgrades in place.
+
+RGB GUI runs once per user, so two copies never drive the same devices at the same time. Starting it again, from the app menu or a terminal, brings the running window forward instead of opening a second one. On Wayland the compositor decides whether that focuses the window or only marks it as wanting attention; on Hyprland, `misc:focus_on_activate` makes it focus. Demo mode (`RGBGUI_MOCK=1`) doesn't take part.
 
 To remove it, run `sudo ./uninstall.sh` from the same folder, with the same `--prefix` if you gave one. It keeps your settings in `~/.config/rgbgui` unless you add `--purge`.
 
