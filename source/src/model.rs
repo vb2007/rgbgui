@@ -115,6 +115,18 @@ pub enum Kind {
         /// One name per stored slot ("Picture 1").
         slots: Vec<String>,
     },
+    /// A grid of choices per key, such as a DKS trigger map (rows: actions, columns: stages).
+    /// Indexed by position in `keys`; `led_index` is ignored here.
+    KeyGrid {
+        keys: Vec<Key>,
+        rows: Vec<String>,
+        cols: Vec<String>,
+        /// What a cell can be; cells hold indices into this.
+        options: Vec<String>,
+        /// Parallel to `keys`: `rows × cols` option indices, row-major (`r * cols.len() + c`).
+        /// `None` = unknown (write-only firmware).
+        values: Vec<Option<Vec<u8>>>,
+    },
 }
 
 /// What a key or button does.
@@ -395,6 +407,22 @@ impl Control {
                 },
                 Value::Picture(slot, pixels),
             ) if *slot < slots.len() && pixels.len() == *width as usize * *height as usize => {}
+            (
+                Kind::KeyGrid {
+                    keys,
+                    rows,
+                    cols,
+                    options,
+                    values,
+                },
+                Value::KeyGrid(i, cells),
+            ) if *i < keys.len()
+                && *i < values.len()
+                && cells.len() == rows.len() * cols.len()
+                && cells.iter().all(|&c| usize::from(c) < options.len()) =>
+            {
+                values[*i] = Some(cells.clone())
+            }
             _ => {
                 return Err(invalid(format!(
                     "{value:?} is not valid for control {}",
@@ -427,6 +455,8 @@ pub enum Value {
     Macro(usize, Macro),
     /// (slot, width × height pixels, row-major `y * width + x`, already scaled) for `Picture`.
     Picture(usize, Vec<Rgb>),
+    /// (key index in `KeyGrid::keys`, `rows × cols` option indices, row-major)
+    KeyGrid(usize, Vec<u8>),
 }
 
 /// A finite value in `min..=max`, snapped to `step` from `min`.
@@ -1119,5 +1149,47 @@ mod tests {
         assert!(c.apply(&Value::Picture(2, vec![[0; 3]; 8])).is_err());
         assert!(c.apply(&Value::Picture(0, vec![[0; 3]; 7])).is_err());
         assert!(c.apply(&Value::Picture(0, vec![[0; 3]; 9])).is_err());
+    }
+
+    #[test]
+    fn a_key_grid_takes_rows_times_cols_valid_cells_for_a_real_key() {
+        let key = |label: &str| Key {
+            label: label.into(),
+            led_index: 0,
+            x: 0.0,
+            y: 0.0,
+            w: 1.0,
+            h: 1.0,
+        };
+        let mut c = Control::new(
+            "dks",
+            "DKS",
+            Kind::KeyGrid {
+                keys: vec![key("A"), key("B")],
+                rows: vec!["Row 1".into(), "Row 2".into()],
+                cols: vec!["Press".into(), "Bottom".into(), "Release".into()],
+                options: vec!["None".into(), "Tap".into()],
+                values: vec![None, None],
+            },
+        );
+        c.apply(&Value::KeyGrid(1, vec![0, 1, 1, 0, 0, 1])).unwrap();
+        let Kind::KeyGrid { values, .. } = &c.kind else {
+            unreachable!()
+        };
+        assert_eq!(values, &[None, Some(vec![0, 1, 1, 0, 0, 1])]);
+        for bad in [
+            Value::KeyGrid(2, vec![0; 6]),             // no such key
+            Value::KeyGrid(0, vec![0; 5]),             // too few cells
+            Value::KeyGrid(0, vec![0; 7]),             // too many
+            Value::KeyGrid(0, vec![0, 0, 2, 0, 0, 0]), // no option 2
+        ] {
+            assert!(c.apply(&bad).is_err(), "{bad:?}");
+        }
+        // a driver's values shorter than its keys: refused, not a panic
+        let Kind::KeyGrid { values, .. } = &mut c.kind else {
+            unreachable!()
+        };
+        values.pop();
+        assert!(c.apply(&Value::KeyGrid(1, vec![0; 6])).is_err());
     }
 }
