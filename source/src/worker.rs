@@ -343,8 +343,14 @@ fn show_scene(
                 let outcome = match ran {
                     Ok(Ok(())) => (Ok(()), None),
                     // the state gets the device's own error, so it reads right (Disconnected)
+                    // the report names the control as the app shows it, not by its id
                     Ok(Err((i, e))) => {
-                        let error = format!("{} failed: {e}", plan.changes[i].0);
+                        let id = &plan.changes[i].0;
+                        let label = before.iter().find(|c| c.id == *id).map(|c| &c.label);
+                        let error = match label {
+                            Some(l) => format!("{l} failed: {e}"),
+                            None => e.to_string(),
+                        };
                         (Err(e), Some(error))
                     }
                     Err(e) => {
@@ -763,7 +769,7 @@ mod tests {
         assert!(
             r.error
                 .as_deref()
-                .is_some_and(|e| e.starts_with("c failed: ")),
+                .is_some_and(|e| e.starts_with("Colour failed: ")),
             "{r:?}"
         );
     }

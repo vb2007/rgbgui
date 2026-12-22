@@ -259,12 +259,14 @@ export global Backend {
         callback apply-scene(); // the scene above, on every device
         callback scene-kind-text(string); // accessibility: a kind by its name
         callback scene-color-text(int, string); // accessibility: colour 0 or 1 as "#rrggbb"
-        // The last scene's result, one row per device with lights.
+        // The last scene's result, one row per device with lights, and a one-line summary.
         in property <[SceneRow]> scene-results;
+        in property <string> scene-summary;
         // Saved scenes, in name order.
         in property <[SavedScene]> saved-scenes;
-        // Why a name can't be saved, or "" when it can.
-        pure callback scene-name-check(string) -> string;
+        // Why a name can't be saved, or "" when it can. Pass the saved count, so a binding is
+        // evaluated again when the list changes (a delete frees a place).
+        pure callback scene-name-check(string, int) -> string;
         // The saved scene with this name, or -1.
         pure callback scene-saved-index(string) -> int;
         callback save-scene(string); // saves the scene above under a name (replacing one)

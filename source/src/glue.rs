@@ -93,8 +93,7 @@ impl Connection {
     }
 }
 
-/// The tray menu's quick scenes (#81), until saved scenes exist.
-// shortcut: a fixed list; show the user's saved scenes once the scene page (#76's UI) stores them.
+/// The tray menu's quick scenes (#81), always listed before the saved ones.
 pub const QUICK_SCENES: [(&str, Scene); 3] = [
     ("Rainbow", Scene::Rainbow),
     ("All white", Scene::Static([255, 255, 255])),
@@ -255,8 +254,8 @@ pub fn on_close(
     });
 }
 
-/// One line on what a scene did, for the tray tooltip and stderr until #76's page exists:
-/// how many devices show it, which only approximately, and which don't and why.
+/// One line on what a scene did, for the tray tooltip and stderr: how many devices show it,
+/// which only approximately, and which don't and why.
 fn scene_summary(results: &[SceneResult], name: impl Fn(&str) -> String) -> String {
     let shown: Vec<&SceneResult> = results
         .iter()
@@ -350,6 +349,15 @@ fn tray_names(saved: &[(String, Scene)]) -> Vec<SharedString> {
     shown.map(|(n, _)| n.as_str().into()).collect()
 }
 
+/// The page's one-line summary of a scene's result, announced to a screen reader.
+fn results_summary(results: &[SceneResult]) -> String {
+    let shown = results
+        .iter()
+        .filter(|r| r.error.is_none() && !matches!(r.fit, Fit::Unsupported(_)))
+        .count();
+    format!("Shown on {shown} of {}", devices(results.len()))
+}
+
 /// One device's line in a scene's result: the dot (see `SceneRow`) and what happened, in the
 /// tray summary's words.
 fn result_row(r: &SceneResult) -> (DeviceState, String) {
@@ -417,7 +425,7 @@ fn scenes_page(ui: &AppWindow, link: &Arc<Mutex<Link>>, state: &Arc<Mutex<TraySt
         }
     });
     let st = state.clone();
-    backend.on_scene_name_check(move |name| {
+    backend.on_scene_name_check(move |name, _count| {
         let state = st.lock().unwrap();
         let known = state.saved.iter().any(|(n, _)| *n == name.as_str());
         match rgbgui::scene::valid_name(&name) {
@@ -436,7 +444,9 @@ fn scenes_page(ui: &AppWindow, link: &Arc<Mutex<Link>>, state: &Arc<Mutex<TraySt
         let at = state.saved.iter().position(|(n, _)| *n == name.as_str());
         at.map_or(-1, |i| i as i32)
     });
-    // Saving writes settings.conf (and fsyncs): only on a click, never per keystroke.
+    // Saving writes scenes.conf (and fsyncs): only on a click, never per keystroke.
+    // shortcut: the write runs on the UI thread and can wait on config's SAVING lock while
+    // the worker saves settings.conf; move it off the UI thread if that ever shows as a stall.
     let (weak, st, r) = (ui.as_weak(), state.clone(), refresh.clone());
     backend.on_save_scene(move |name| {
         let Some(ui) = weak.upgrade() else { return };
@@ -449,9 +459,8 @@ fn scenes_page(ui: &AppWindow, link: &Arc<Mutex<Link>>, state: &Arc<Mutex<TraySt
             return;
         };
         let mut list = st.lock().unwrap().saved.clone();
-        let saved = rgbgui::scene::save_named(&mut list, &name, scene).and_then(|()| {
-            rgbgui::scene::store_saved(&list).map_err(|e| format!("not saved: {e}"))
-        });
+        let saved = rgbgui::scene::save_named(&mut list, &name, scene)
+            .and_then(|()| rgbgui::scene::store_saved(&list).map_err(|e| e.to_string()));
         match saved {
             Ok(()) => {
                 st.lock().unwrap().saved = list;
@@ -478,7 +487,7 @@ fn scenes_page(ui: &AppWindow, link: &Arc<Mutex<Link>>, state: &Arc<Mutex<TraySt
             }
             Err(e) => ui
                 .global::<Backend>()
-                .set_scene_save_error(format!("not deleted: {e}").into()),
+                .set_scene_save_error(format!("Still saved: {e}").into()),
         }
     });
     let st = state.clone();
@@ -551,8 +560,9 @@ pub fn connect(ui: &AppWindow) -> Connection {
                         }
                     })
                     .collect();
-                ui.global::<Backend>()
-                    .set_scene_results(ModelRc::new(VecModel::from(rows)));
+                let b = ui.global::<Backend>();
+                b.set_scene_results(ModelRc::new(VecModel::from(rows)));
+                b.set_scene_summary(results_summary(&results).into());
                 let line = scene_summary(&results, name);
                 eprintln!("rgbgui: {line}");
                 t.lock().unwrap().scene = Some(line);
@@ -1713,6 +1723,23 @@ mod tests {
             result_row(&r(Fit::Exact, Some("gone"))),
             (DeviceState::Error, "Failed: gone".into())
         );
+    }
+
+    #[test]
+    fn the_results_summary_counts_shown_devices() {
+        let r = |fit: Fit, error: Option<&str>| SceneResult {
+            device: "d".into(),
+            fit,
+            error: error.map(String::from),
+        };
+        let all = [
+            r(Fit::Exact, None),
+            r(Fit::Close("zones".into()), None),
+            r(Fit::Unsupported("no plan".into()), None),
+            r(Fit::Exact, Some("gone")),
+        ];
+        assert_eq!(results_summary(&all), "Shown on 2 of 4 devices");
+        assert_eq!(results_summary(&all[..1]), "Shown on 1 of 1 device");
     }
 
     #[test]

@@ -865,6 +865,32 @@ async fn scenario() {
     press(&ui, "scenes/confirm");
     until("deleted", || find(&ui, "scenes/saved/0/apply").is_none()).await;
     assert!(rgbgui::scene::load_saved().is_empty());
+    // at the cap a new name is refused; a delete frees a place, and the message goes away
+    for i in 0..rgbgui::scene::MAX_SAVED {
+        set(&ui, "scenes/save-name", &format!("s{i:02}"));
+        until("name ok", || {
+            description("scenes/save-name").as_deref() == Some("")
+        })
+        .await;
+        press(&ui, "scenes/save");
+        until("saved", || {
+            find(&ui, &format!("scenes/saved/{i}/apply")).is_some()
+        })
+        .await;
+    }
+    set(&ui, "scenes/save-name", "one-more");
+    until("cap refused", || {
+        description("scenes/save-name").is_some_and(|d| d.contains("saved already"))
+    })
+    .await;
+    press(&ui, "scenes/saved/0/delete");
+    until("confirm", || find(&ui, "scenes/confirm").is_some()).await;
+    press(&ui, "scenes/confirm");
+    until("cap freed", || {
+        description("scenes/save-name").as_deref() == Some("")
+    })
+    .await;
+    rgbgui::scene::store_saved(&[]).unwrap();
     // back to a device page, as the rest of the run expects
     press(&ui, "device:mock:keyboard");
     until("device page", || find(&ui, "scenes/kind").is_none()).await;

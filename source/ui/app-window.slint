@@ -245,7 +245,9 @@ export component AppWindow inherits Window {
                     // Scenes sits above the first device: Up from it, Down back to the devices.
                     key-pressed(e) => {
                         if e.text == Key.UpArrow {
-                            if Backend.selected == 0 {
+                            // Scenes is the top: Up stays there
+                            if Backend.scenes-page {
+                            } else if Backend.selected == 0 {
                                 Backend.scenes-page = true;
                             } else {
                                 Backend.selected = max(0, Backend.selected - 1);
@@ -253,6 +255,7 @@ export component AppWindow inherits Window {
                         } else if e.text == Key.DownArrow && Backend.devices.length > 0 {
                             if Backend.scenes-page {
                                 Backend.scenes-page = false;
+                                Backend.selected = 0;
                             } else {
                                 Backend.selected = min(Backend.devices.length - 1, Backend.selected + 1);
                             }

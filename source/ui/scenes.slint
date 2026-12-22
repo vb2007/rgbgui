@@ -17,7 +17,11 @@ component Chip inherits Rectangle {
 // The scenes page (#76): make a scene, show it on every device, see what each device did,
 // and keep scenes under a name (also in the tray menu and for `rgbgui --scene <name>`).
 export component ScenesPage inherits Rectangle {
-    property <string> name-error;
+    // Bound, not set on edit: it follows the name and the saved list (a delete frees a place).
+    property <string> name-error: name.text == "" ? "" : Backend.scene-name-check(name.text, Backend.saved-scenes.length);
+    // Asks the saved row `refocus-index` to take the focus back (Cancel on its Delete).
+    property <int> refocus-index: -1;
+    property <int> refocus-token;
     // what the confirm dialog does: delete saved scene `confirm-index`, or replace one by name
     property <bool> confirm-delete;
     property <int> confirm-index;
@@ -48,7 +52,7 @@ export component ScenesPage inherits Rectangle {
 
             Text {
                 text: "Scenes";
-                font-size: 1.6rem;
+                font-size: 1.83rem;
                 font-weight: 700;
                 color: Theme.text;
             }
@@ -134,7 +138,7 @@ export component ScenesPage inherits Rectangle {
             HorizontalLayout {
                 alignment: start;
 
-                Button {
+                apply := Button {
                     text: "Show on all devices";
                     accessible-id: "scenes/apply";
                     clicked => {
@@ -147,6 +151,14 @@ export component ScenesPage inherits Rectangle {
                 text: "What each device did";
                 font-weight: 700;
                 color: Theme.text;
+            }
+            // Announced after Show, so a screen reader hears the outcome without looking for it.
+            if Backend.scene-summary != "": Text {
+                text: Backend.scene-summary;
+                color: Theme.text;
+                accessible-role: text;
+                accessible-label: self.text;
+                accessible-live-region: polite;
             }
             for r in Backend.scene-results: Rectangle {
                 accessible-role: list-item;
@@ -199,13 +211,10 @@ export component ScenesPage inherits Rectangle {
 
                 name := LineEdit {
                     width: 240px;
-                    placeholder-text: "evening";
+                    placeholder-text: "Name, for example evening";
                     accessible-id: "scenes/save-name";
                     accessible-label: "Scene name";
                     accessible-description: root.name-error;
-                    edited(t) => {
-                        root.name-error = t == "" ? "" : Backend.scene-name-check(t);
-                    }
                     accepted => {
                         if self.text != "" && root.name-error == "" {
                             root.save();
@@ -217,6 +226,8 @@ export component ScenesPage inherits Rectangle {
                 save := Button {
                     text: "Save";
                     accessible-id: "scenes/save";
+                    // why it's off, for a screen reader (the error text shows it too)
+                    accessible-description: name.text == "" ? "Type a name first" : root.name-error;
                     enabled: name.text != "" && root.name-error == "";
                     clicked => {
                         root.save();
@@ -249,9 +260,15 @@ export component ScenesPage inherits Rectangle {
             for s[i] in Backend.saved-scenes: HorizontalLayout {
                 spacing: Theme.gap;
                 alignment: start;
+                property <int> focus-request: root.refocus-token;
+                changed focus-request => {
+                    if root.refocus-index == i {
+                        delete.focus();
+                    }
+                }
 
                 Text {
-                    width: Theme.label-width - 50px;
+                    width: Theme.label-width;
                     text: s.name;
                     font-weight: 600;
                     vertical-alignment: center;
@@ -268,6 +285,10 @@ export component ScenesPage inherits Rectangle {
                         y: (parent.height - self.height) / 2;
                         value: s.a;
                     }
+                    // an outline only, so the descriptions stay in one column
+                    if s.kind == 0 || s.kind == 2: Chip {
+                        y: (parent.height - self.height) / 2;
+                    }
                     if s.kind == 3: Chip {
                         y: (parent.height - self.height) / 2;
                         value: s.b;
@@ -275,7 +296,7 @@ export component ScenesPage inherits Rectangle {
                 }
 
                 Text {
-                    width: 260px;
+                    width: 200px;
                     text: s.text;
                     vertical-alignment: center;
                     overflow: elide;
@@ -291,7 +312,7 @@ export component ScenesPage inherits Rectangle {
                     }
                 }
 
-                Button {
+                delete := Button {
                     text: "Delete";
                     accessible-id: "scenes/saved/" + i + "/delete";
                     accessible-label: "Delete " + s.name;
@@ -333,12 +354,20 @@ export component ScenesPage inherits Rectangle {
                 spacing: Theme.gap;
                 alignment: end;
 
+                // Focus goes back where it came from: the row's Delete, or Save for a replace.
+                // shortcut: Escape closes the popup without these handlers, so focus falls back
+                // to the device list; Slint 1.19 has no close callback to hook.
                 cancel := Button {
                     text: "Cancel";
                     accessible-id: "scenes/cancel";
                     clicked => {
                         confirm.close();
-                        save.focus();
+                        if root.confirm-delete {
+                            root.refocus-index = root.confirm-index;
+                            root.refocus-token += 1;
+                        } else {
+                            save.focus();
+                        }
                     }
                 }
 
@@ -346,13 +375,15 @@ export component ScenesPage inherits Rectangle {
                     text: root.confirm-delete ? "Delete" : "Replace";
                     accessible-id: "scenes/confirm";
                     clicked => {
+                        confirm.close();
                         if root.confirm-delete {
                             Backend.delete-saved(root.confirm-index);
+                            // the row is gone: a deliberate target instead of the list's top
+                            apply.focus();
                         } else {
                             Backend.save-scene(root.confirm-name);
+                            save.focus();
                         }
-                        confirm.close();
-                        save.focus();
                     }
                 }
             }
