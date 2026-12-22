@@ -123,6 +123,8 @@ pub enum Kind {
         cols: Vec<String>,
         /// What a cell can be; cells hold indices into this.
         options: Vec<String>,
+        /// Parallel to `cols`: the option indices each column accepts; empty (or missing) = all.
+        allowed: Vec<Vec<usize>>,
         /// Parallel to `keys`: `rows × cols` option indices, row-major (`r * cols.len() + c`).
         /// `None` = unknown (write-only firmware).
         values: Vec<Option<Vec<u8>>>,
@@ -413,13 +415,18 @@ impl Control {
                     rows,
                     cols,
                     options,
+                    allowed,
                     values,
                 },
                 Value::KeyGrid(i, cells),
             ) if *i < keys.len()
                 && *i < values.len()
                 && cells.len() == rows.len() * cols.len()
-                && cells.iter().all(|&c| usize::from(c) < options.len()) =>
+                && cells.iter().enumerate().all(|(n, &c)| {
+                    let c = usize::from(c);
+                    let column = allowed.get(n % cols.len()).map_or(&[][..], Vec::as_slice);
+                    c < options.len() && (column.is_empty() || column.contains(&c))
+                }) =>
             {
                 values[*i] = Some(cells.clone())
             }
@@ -1168,20 +1175,24 @@ mod tests {
                 keys: vec![key("A"), key("B")],
                 rows: vec!["Row 1".into(), "Row 2".into()],
                 cols: vec!["Press".into(), "Bottom".into(), "Release".into()],
-                options: vec!["None".into(), "Tap".into()],
+                options: vec!["None".into(), "Tap".into(), "Hold".into()],
+                // "Release" takes only None or Tap
+                allowed: vec![vec![], vec![], vec![0, 1]],
                 values: vec![None, None],
             },
         );
-        c.apply(&Value::KeyGrid(1, vec![0, 1, 1, 0, 0, 1])).unwrap();
+        c.apply(&Value::KeyGrid(1, vec![2, 1, 1, 0, 2, 1])).unwrap();
         let Kind::KeyGrid { values, .. } = &c.kind else {
             unreachable!()
         };
-        assert_eq!(values, &[None, Some(vec![0, 1, 1, 0, 0, 1])]);
+        assert_eq!(values, &[None, Some(vec![2, 1, 1, 0, 2, 1])]);
         for bad in [
             Value::KeyGrid(2, vec![0; 6]),             // no such key
             Value::KeyGrid(0, vec![0; 5]),             // too few cells
             Value::KeyGrid(0, vec![0; 7]),             // too many
-            Value::KeyGrid(0, vec![0, 0, 2, 0, 0, 0]), // no option 2
+            Value::KeyGrid(0, vec![0, 0, 0, 0, 0, 3]), // no option 3
+            Value::KeyGrid(0, vec![0, 0, 2, 0, 0, 0]), // Hold in "Release", row 1
+            Value::KeyGrid(0, vec![0, 0, 0, 0, 0, 2]), // and row 2
         ] {
             assert!(c.apply(&bad).is_err(), "{bad:?}");
         }
