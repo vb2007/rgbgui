@@ -975,6 +975,8 @@ pub struct Session<T: Read + Write> {
     h: Hidpp<T>,
     firmware: String,
     profiles: u16,
+    /// The mouse has a G-Shift bank (descriptor mechanical layout, bits 0-1 = 2).
+    gshift: bool,
     /// All flash sectors: directory, profiles, then macros.
     sectors: u16,
     roms: u16,
@@ -1032,6 +1034,7 @@ impl<T: Read + Write> Session<T> {
             h,
             firmware,
             profiles: d[3] as u16,
+            gshift: d[9] & 0x03 == 2,
             sectors: d[6] as u16,
             roms: d[4] as u16,
             dpi_range,
@@ -1288,6 +1291,26 @@ impl<T: Read + Write> Session<T> {
     fn validate(&self, p: &Profile) -> io::Result<()> {
         if p.binding(0) != Binding::Mouse(0x01) {
             return Err(refuse("left click must stay bound to left click"));
+        }
+        for i in 0..16 {
+            for (now, saved) in [
+                (p.binding(i), self.flash.binding(i)),
+                (p.gshift_binding(i), self.flash.gshift_binding(i)),
+            ] {
+                // Bindings the controls can't produce (unnamed ones, and macros until they're
+                // verified) may only stay where they were read.
+                let foreign = matches!(now, Binding::Raw(_))
+                    || (matches!(now, Binding::Macro { .. }) && !MACROS_VERIFIED);
+                if foreign && now != saved {
+                    return Err(refuse(format!(
+                        "button {} has a binding the app can't set",
+                        i + 1
+                    )));
+                }
+            }
+            if !self.gshift && p.gshift_binding(i) != self.flash.gshift_binding(i) {
+                return Err(refuse("this mouse has no G-Shift bank"));
+            }
         }
         for i in 0..16 {
             for b in [p.binding(i), p.gshift_binding(i)] {
@@ -1557,6 +1580,9 @@ impl<T: Read + Write> Session<T> {
 
     /// Applies a KeyMap action to button `i` of one bank (staged; Save writes it).
     pub fn set_action(&mut self, gshift: bool, i: usize, action: &Action) -> io::Result<()> {
+        if gshift && !self.gshift {
+            return Err(refuse("this mouse has no G-Shift bank"));
+        }
         if i >= BUTTONS {
             return Err(refuse(format!("no button {i}")));
         }
@@ -1858,6 +1884,9 @@ impl<T: Read + Write> Session<T> {
             ),
             ("gshift_buttons", "G-Shift buttons", Profile::gshift_binding),
         ] {
+            if id == "gshift_buttons" && !self.gshift {
+                continue;
+            }
             let mut acts = actions();
             let custom = acts.len();
             let buttons = (0..BUTTONS)
@@ -1935,7 +1964,7 @@ impl<T: Read + Write> Session<T> {
                 self.staged.set_binding(*b, *binding);
                 Ok(())
             }
-            ("gshift_buttons", Value::Binding(b, a)) if *b < BUTTONS => {
+            ("gshift_buttons", Value::Binding(b, a)) if *b < BUTTONS && self.gshift => {
                 let acts = actions();
                 let (_, binding) = acts
                     .get(*a)
@@ -4088,22 +4117,42 @@ mod tests {
     #[test]
     fn macro_bindings_must_point_into_the_macro_sectors() {
         let (mut s, _st, _tmp) = session("macro-validate");
+        // A macro binding the mouse already holds stays allowed only inside the macro area.
         for (sector, ok) in [(6u8, true), (15, true), (3, false), (0, false), (16, false)] {
-            let mut p = s.flash.clone();
-            p.set_gshift_binding(4, Binding::Macro { sector, address: 0 });
-            assert_eq!(s.validate(&p).is_ok(), ok, "G-Shift bank, sector {sector}");
-            let mut p = s.flash.clone();
-            p.set_binding(8, Binding::Macro { sector, address: 0 });
-            assert_eq!(s.validate(&p).is_ok(), ok, "normal bank, sector {sector}");
+            let m = Binding::Macro { sector, address: 0 };
+            s.flash.set_gshift_binding(4, m);
+            s.flash.set_binding(8, m);
+            assert_eq!(s.validate(&s.flash.clone()).is_ok(), ok, "sector {sector}");
         }
-        s.staged.set_binding(
+        // A new macro binding is refused while macros are unverified, wherever it points.
+        let (mut s, _st, _tmp) = session("macro-validate-new");
+        let mut p = s.flash.clone();
+        p.set_binding(
             8,
             Binding::Macro {
-                sector: 3,
+                sector: 6,
                 address: 0,
             },
         );
+        assert!(
+            s.validate(&p)
+                .unwrap_err()
+                .to_string()
+                .contains("can't set")
+        );
+        s.staged = p;
         assert!(s.save().is_err());
+    }
+
+    #[test]
+    fn foreign_bindings_only_stay_where_they_were_read() {
+        let (mut s, _st, _tmp) = session("foreign");
+        let stop = Binding::Raw([0x10, 0x06, 0x00, 0x00]);
+        s.flash.set_binding(5, stop);
+        let mut p = s.flash.clone();
+        assert!(s.validate(&p).is_ok(), "kept in place");
+        p.set_binding(6, stop);
+        assert!(s.validate(&p).is_err(), "copied to another button");
     }
 
     #[test]
