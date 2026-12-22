@@ -5,5 +5,6 @@ pub mod devices;
 pub mod hidpp;
 pub mod instance;
 pub mod model;
+pub mod scene;
 pub mod transport;
 pub mod worker;

@@ -1,0 +1,226 @@
+//! Replaying control changes through `Device::set`, and showing a lighting scene on every
+//! device (#76). #82 (reapply at login and on reconnect) replays its saved changes through
+//! `replay` too, so both paths report failures the same way.
+
+use crate::model::{Device, Fit, ScenePlan, Value};
+use std::io;
+
+/// What a replay did: the indices of the changes `set` accepted, and every failure.
+#[derive(Debug, Default)]
+pub struct Replay {
+    pub applied: Vec<usize>,
+    pub failed: Vec<(usize, io::Error)>,
+}
+
+/// Sends `changes` through `set` in order. After a failure it goes on only while `keep_going`
+/// says so, for example past a stale value the device now refuses, but not past a lost device.
+pub fn replay(
+    device: &mut dyn Device,
+    changes: &[(String, Value)],
+    keep_going: impl Fn(&io::Error) -> bool,
+) -> Replay {
+    let mut r = Replay::default();
+    for (i, (control, value)) in changes.iter().enumerate() {
+        match device.set(control, value) {
+            Ok(()) => r.applied.push(i),
+            Err(e) => {
+                let go_on = keep_going(&e);
+                r.failed.push((i, e));
+                if !go_on {
+                    break;
+                }
+            }
+        }
+    }
+    r
+}
+
+/// `replay` that stops at the first failure and returns its index.
+pub fn apply(
+    device: &mut dyn Device,
+    changes: &[(String, Value)],
+) -> Result<(), (usize, io::Error)> {
+    match replay(device, changes, |_| false).failed.pop() {
+        Some(failure) => Err(failure),
+        None => Ok(()),
+    }
+}
+
+/// One device's part of a scene, for the report.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SceneResult {
+    pub device: String,
+    pub fit: Fit,
+    /// The change that failed and why; the changes after it weren't sent.
+    pub error: Option<String>,
+}
+
+/// The order to apply plans in: devices that pace their writes last, so the scene shows on
+/// the fast ones first. Stable otherwise.
+pub fn order(plans: &[ScenePlan]) -> Vec<usize> {
+    let mut i: Vec<usize> = (0..plans.len()).collect();
+    i.sort_by_key(|&n| plans[n].slow);
+    i
+}
+
+/// Applies one device's plan. The error names the change that failed and keeps its kind, so a
+/// permission or disconnect error still reads as one.
+pub fn run(device: &mut dyn Device, plan: &ScenePlan) -> io::Result<()> {
+    apply(device, &plan.changes)
+        .map_err(|(i, e)| io::Error::new(e.kind(), format!("{} failed: {e}", plan.changes[i].0)))
+}
+
+/// For drivers' tests: whether `plan` fits `controls` (the driver's full state). Every change
+/// names an existing control that isn't an `Action`, with a value that control accepts, applied
+/// in order to a copy. An unsupported plan has no changes.
+#[cfg(test)]
+pub(crate) fn check_plan(
+    controls: &[crate::model::Control],
+    plan: &ScenePlan,
+) -> Result<(), String> {
+    use crate::model::Kind;
+    if matches!(plan.fit, Fit::Unsupported(_)) && !plan.changes.is_empty() {
+        return Err("an unsupported plan has changes".into());
+    }
+    let mut state = controls.to_vec();
+    for (id, value) in &plan.changes {
+        match state.iter().find(|c| c.id == *id) {
+            None => return Err(format!("{id}: no such control")),
+            Some(c) if c.kind == Kind::Action => return Err(format!("{id}: an Action")),
+            Some(_) => {}
+        }
+        crate::model::apply(&mut state, id, value).map_err(|e| format!("{id}: {e}"))?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Control, DeviceKind, Kind, Scene};
+
+    /// Records every set; fails the ones named in `refuse` with `kind`.
+    struct Fake {
+        id: &'static str,
+        sets: Vec<String>,
+        refuse: Vec<&'static str>,
+        kind: io::ErrorKind,
+        plan: ScenePlan,
+    }
+
+    impl Fake {
+        fn new(id: &'static str, plan: ScenePlan) -> Self {
+            Self {
+                id,
+                sets: Vec::new(),
+                refuse: Vec::new(),
+                kind: io::ErrorKind::InvalidInput,
+                plan,
+            }
+        }
+    }
+
+    impl Device for Fake {
+        fn id(&self) -> String {
+            self.id.into()
+        }
+        fn name(&self) -> String {
+            self.id.into()
+        }
+        fn kind(&self) -> DeviceKind {
+            DeviceKind::Other
+        }
+        fn controls(&mut self) -> io::Result<Vec<Control>> {
+            Ok(vec![Control::new("x", "x", Kind::Action)])
+        }
+        fn set(&mut self, control: &str, _value: &Value) -> io::Result<()> {
+            if self.refuse.contains(&control) {
+                return Err(io::Error::new(self.kind, format!("{control} refused")));
+            }
+            self.sets.push(control.into());
+            Ok(())
+        }
+        fn scene(&self, _scene: &Scene) -> ScenePlan {
+            self.plan.clone()
+        }
+    }
+
+    fn changes(ids: &[&str]) -> Vec<(String, Value)> {
+        ids.iter()
+            .map(|id| (id.to_string(), Value::Index(0)))
+            .collect()
+    }
+
+    #[test]
+    fn replay_goes_on_past_refusals_only_while_asked() {
+        let mut d = Fake::new("d", ScenePlan::unsupported(""));
+        d.refuse = vec!["b", "d"];
+        let all = changes(&["a", "b", "c", "d", "e"]);
+        let r = replay(&mut d, &all, |e| e.kind() == io::ErrorKind::InvalidInput);
+        assert_eq!(r.applied, [0, 2, 4]);
+        assert_eq!(r.failed.iter().map(|f| f.0).collect::<Vec<_>>(), [1, 3]);
+        assert_eq!(d.sets, ["a", "c", "e"]);
+
+        let mut d = Fake::new("d", ScenePlan::unsupported(""));
+        d.refuse = vec!["b"];
+        d.kind = io::ErrorKind::NotFound;
+        let r = replay(&mut d, &all, |e| e.kind() == io::ErrorKind::InvalidInput);
+        assert_eq!((r.applied, d.sets.len()), (vec![0], 1));
+        assert_eq!(r.failed.len(), 1);
+    }
+
+    #[test]
+    fn apply_stops_at_the_first_failure_and_names_it() {
+        let mut d = Fake::new("d", ScenePlan::unsupported(""));
+        d.refuse = vec!["b"];
+        let (i, e) = apply(&mut d, &changes(&["a", "b", "c"])).unwrap_err();
+        assert_eq!((i, e.to_string()), (1, "b refused".into()));
+        assert_eq!(d.sets, ["a"]);
+        assert!(apply(&mut d, &changes(&["a", "c"])).is_ok());
+    }
+
+    #[test]
+    fn slow_devices_go_last_and_run_names_the_failed_change() {
+        let mut slow = ScenePlan::exact(changes(&["s"]));
+        slow.slow = true;
+        let plans = [
+            slow,
+            ScenePlan::unsupported(""),
+            ScenePlan::exact(changes(&["a"])),
+        ];
+        assert_eq!(order(&plans), [1, 2, 0]);
+
+        let mut d = Fake::new("d", ScenePlan::unsupported(""));
+        d.refuse = vec!["f1"];
+        d.kind = io::ErrorKind::PermissionDenied;
+        let e = run(&mut d, &ScenePlan::close(changes(&["f1", "f2"]), "near")).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(e.to_string(), "f1 failed: f1 refused");
+        assert!(d.sets.is_empty());
+    }
+
+    #[test]
+    fn the_default_plan_is_unsupported_and_empty() {
+        struct Bare;
+        impl Device for Bare {
+            fn id(&self) -> String {
+                "bare".into()
+            }
+            fn name(&self) -> String {
+                "bare".into()
+            }
+            fn kind(&self) -> DeviceKind {
+                DeviceKind::Other
+            }
+            fn controls(&mut self) -> io::Result<Vec<Control>> {
+                Ok(Vec::new())
+            }
+            fn set(&mut self, _: &str, _: &Value) -> io::Result<()> {
+                panic!("a scene must not write to a device without a plan")
+            }
+        }
+        let p = Bare.scene(&Scene::Off);
+        assert!(p.changes.is_empty() && matches!(p.fit, Fit::Unsupported(_)));
+        run(&mut Bare, &p).unwrap();
+    }
+}

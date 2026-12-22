@@ -603,6 +603,57 @@ fn invalid(msg: String) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, msg)
 }
 
+/// A lighting scene shown on every device at once (#76). `TwoColour` is a loop between two
+/// colours.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Scene {
+    Off,
+    Static(Rgb),
+    Rainbow,
+    TwoColour(Rgb, Rgb),
+}
+
+/// How close a device's plan comes to a scene.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Fit {
+    Exact,
+    /// What differs and why, for the user.
+    Close(String),
+    /// Why the device can't show it.
+    Unsupported(String),
+}
+
+/// The control changes that show a scene on one device, in order.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScenePlan {
+    pub changes: Vec<(String, Value)>,
+    pub fit: Fit,
+    /// The device paces its writes (seconds apart), so scenes apply it after the others.
+    pub slow: bool,
+}
+
+impl ScenePlan {
+    pub fn exact(changes: Vec<(String, Value)>) -> Self {
+        Self {
+            changes,
+            fit: Fit::Exact,
+            slow: false,
+        }
+    }
+    pub fn close(changes: Vec<(String, Value)>, why: &str) -> Self {
+        Self {
+            fit: Fit::Close(why.into()),
+            ..Self::exact(changes)
+        }
+    }
+    pub fn unsupported(why: &str) -> Self {
+        Self {
+            fit: Fit::Unsupported(why.into()),
+            ..Self::exact(Vec::new())
+        }
+    }
+}
+
 /// One connected device. Drivers are created by `devices::detect` and then used only
 /// from the I/O worker thread.
 pub trait Device: Send {
@@ -616,6 +667,11 @@ pub trait Device: Send {
     fn controls(&mut self) -> io::Result<Vec<Control>>;
     /// Writes one change. The worker calls `controls` afterwards.
     fn set(&mut self, control: &str, value: &Value) -> io::Result<()>;
+    /// The changes that show `scene` here, through `set`. Never an `Action` control (save,
+    /// apply, reset) and never a write to flash: a scene is a look, not a saved setting.
+    fn scene(&self, _scene: &Scene) -> ScenePlan {
+        ScenePlan::unsupported("no scene support yet")
+    }
 }
 
 #[cfg(test)]
