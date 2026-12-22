@@ -399,12 +399,14 @@ fn step(
         Phase::Running => curve,
     };
     let target = if failsafe { 100 } else { target };
-    // §3.7: down by at most MAX_STEP_DOWN a second, up at once; one write a second at most
+    // §3.7: down by at most MAX_STEP_DOWN a second and one such write a second at most; up
+    // (cooling, the failsafe) at once, whenever the last write was
     let target = match fan.duty {
         Some(d) if target < d => target.max(d.saturating_sub(MAX_STEP_DOWN)),
         _ => target,
     };
-    if fan.duty == Some(target) || now - fan.last_write < WRITE_EVERY - SLACK {
+    let down = fan.duty.is_some_and(|d| target < d);
+    if fan.duty == Some(target) || (down && now - fan.last_write < WRITE_EVERY - SLACK) {
         return Ok(None);
     }
     if let Phase::ProveFull {
@@ -710,12 +712,24 @@ mod tests {
     }
 
     #[test]
-    fn at_most_one_write_a_second() {
+    fn at_most_one_write_down_a_second_and_up_at_once() {
         let (mut c, now) = running();
-        assert_eq!(c.tick(now + 0.5, &gpu(Some(85.0)), &fan(Some(1500))), []);
+        // a late tick wrote 47 % half a second ago: the failsafe's 100 % still goes out now
         assert_eq!(
-            c.tick(now + 1.0, &gpu(Some(85.0)), &fan(Some(1500))),
+            c.tick(now + 0.5, &gpu(Some(85.0)), &fan(Some(1500))),
             [set(100)]
+        );
+        // stepping down waits a second after the last write
+        let (mut c, now) = running();
+        let cooler = Setting {
+            curve: Curve::new(vec![(0.0, 0)]).unwrap(),
+            ..setting()
+        };
+        c.update("f", cooler);
+        assert_eq!(c.tick(now + 0.5, &gpu(Some(50.0)), &fan(Some(1500))), []);
+        assert_eq!(
+            c.tick(now + 1.0, &gpu(Some(50.0)), &fan(Some(1500))),
+            [set(37)]
         );
     }
 
