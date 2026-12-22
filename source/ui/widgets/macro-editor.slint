@@ -473,7 +473,8 @@ export component MacroEditor inherits VerticalLayout {
                         color: Theme.text;
                     }
 
-                    HorizontalLayout {
+                    // wraps at a large font rather than run past the popup's edge
+                    FlexboxLayout {
                         spacing: Theme.gap;
                         alignment: end;
 

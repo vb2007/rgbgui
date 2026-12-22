@@ -230,6 +230,8 @@ export component ControlRow inherits VerticalLayout {
 
             action := Button {
                 accessible-id: root.aid;
+                // the caption may be short; the name is the whole label
+                accessible-label: control.label;
                 enabled: root.enabled;
                 text: control.text == "" ? control.label : control.text;
                 clicked => {
