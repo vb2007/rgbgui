@@ -279,6 +279,8 @@ export component KeyboardEditor inherits VerticalLayout {
             } else {
                 return reject;
             }
+            // the line under the keyboard follows the keyboard until the pointer moves again
+            root.hovered = -1;
             accept
         }
 
