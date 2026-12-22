@@ -21,7 +21,8 @@ pub mod op {
     pub const SET_DEBOUNCE: u8 = 0x11;
     pub const SET_SLEEP: u8 = 0x12;
     pub const SET_CLOCK: u8 = 0x28;
-    /// Screen picture announce and data. Not on any list yet: no path sends them.
+    /// Screen picture announce and data: on no allowlist; only `Link::upload_screen` sends
+    /// them, after `screen_upload_ok`.
     pub const SCREEN_START: u8 = 0xA5;
     pub const SCREEN_DATA: u8 = 0x25;
 
@@ -523,7 +524,8 @@ const POST_SET: Duration = Duration::from_secs(2);
 /// Faster cadences stalled the endpoint on other boards of this family.
 const PAGE_GAP: Duration = Duration::from_millis(100);
 const UPLOAD_INTERVAL: Duration = Duration::from_secs(10);
-/// A screen announce is answered 100 ms later and resent at most 10 times (the vendor app).
+/// A screen announce is answered 100 ms later. It goes out at most 10 times in all (the vendor
+/// app resends it up to 10 times, so 11).
 const SCREEN_READY_DELAY: Duration = Duration::from_millis(100);
 const SCREEN_READY_TRIES: usize = 10;
 /// Between picture pages: 20× the vendor's 1 ms, the gap of the first upload on this board
@@ -644,7 +646,8 @@ pub struct Pacing {
     /// No transfer may start before this.
     pub quiet_until: Duration,
     pub last_transfer: Duration,
-    /// When the last multi-page upload started (`None` before the first).
+    /// When the last multi-page upload started (per-key picture) or ended (screen picture);
+    /// `None` before the first.
     pub last_upload: Option<Duration>,
 }
 
