@@ -2,7 +2,8 @@
 //!
 //! Requests go out as long reports (0x11). Replies are matched on device index, feature
 //! index and the function/software-ID byte, so traffic from the kernel's
-//! `hid_logitech_hidpp` driver (software ID 1) and notifications are skipped.
+//! `hid_logitech_hidpp` driver (software ID 1) and notifications are skipped. A device's
+//! watcher reads notifications on its own handle with [`decode_notification`].
 
 use std::collections::HashMap;
 use std::fmt;
@@ -137,6 +138,43 @@ pub fn decode_reply(report: &[u8], device_index: u8, feature_index: u8, fn_sw: u
         });
     }
     Reply::Other
+}
+
+/// An unsolicited HID++ 2.0 event: our device index, software ID 0.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Notification {
+    pub feature_index: u8,
+    /// The event number, in the function nibble.
+    pub event: u8,
+    pub params: [u8; 16],
+}
+
+/// Decodes `report` as a notification from `device_index`, or `None` for anything else:
+/// replies (software ID 1..=0xF), errors, other devices and non-HID++ reports.
+pub fn decode_notification(report: &[u8], device_index: u8) -> Option<Notification> {
+    let len = match *report.first()? {
+        REPORT_SHORT => 7,
+        REPORT_LONG => 20,
+        REPORT_VERY_LONG => 64,
+        _ => return None,
+    };
+    if report.len() < 7
+        || report[1] != device_index
+        || report[2] == ERR_HIDPP20
+        || report[2] == ERR_HIDPP10
+        || report[3] & 0x0F != 0
+    {
+        return None;
+    }
+    let body = &report[4..len.min(report.len())];
+    let mut params = [0u8; 16];
+    let n = body.len().min(16);
+    params[..n].copy_from_slice(&body[..n]);
+    Some(Notification {
+        feature_index: report[2],
+        event: report[3] >> 4,
+        params,
+    })
 }
 
 /// Our software IDs. Others on the same node hold the rest: 0x1 the kernel's
@@ -594,5 +632,37 @@ mod tests {
             }
         }
         None
+    }
+    #[test]
+    fn decodes_notifications_only() {
+        let mut want = [0u8; 16];
+        want[..3].copy_from_slice(&[0x0E, 0xF3, 0x03]);
+        // a G733 battery event (1F20 at index 8), as captured
+        assert_eq!(
+            decode_notification(&long(&[0x11, 0xFF, 0x08, 0x00, 0x0E, 0xF3, 0x03]), 0xFF),
+            Some(Notification {
+                feature_index: 8,
+                event: 0,
+                params: want
+            })
+        );
+        let short = [0x10, 0xFF, 0x04, 0x10, 1, 2, 3];
+        assert_eq!(
+            decode_notification(&short, 0xFF).map(|n| (n.feature_index, n.event, n.params[2])),
+            Some((4, 1, 3))
+        );
+        for r in [
+            long(&[0x11, 0xFF, 0x08, 0x02, 1]),          // our reply
+            long(&[0x11, 0xFF, 0x08, 0x01, 1]),          // the kernel's reply
+            long(&[0x11, 0x01, 0x08, 0x00, 1]),          // another device
+            long(&[0x11, 0xFF, 0xFF, 0x00, 0x02, 0x05]), // an error
+            vec![0x10, 0xFF, 0x8F, 0x00, 0x00, 1, 0],
+            vec![0x02, 0xE9, 0x00], // consumer volume key
+            vec![0x07; 61],         // 0xFF13 report
+            vec![0x11, 0xFF, 0x08],
+            vec![],
+        ] {
+            assert_eq!(decode_notification(&r, 0xFF), None, "{r:02X?}");
+        }
     }
 }
