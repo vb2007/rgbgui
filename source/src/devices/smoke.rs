@@ -45,6 +45,10 @@ struct Plan {
     /// Writes that put the device back after the test, from what `controls()` reported
     /// before it. Empty when there is nothing safe to restore.
     restore: fn(&[Control]) -> Vec<(String, Value)>,
+    /// Writes before the first step (from what `controls()` reported), e.g. the Steam hold.
+    prepare: fn(&[Control]) -> Vec<(String, Value)>,
+    /// Shown when there is nothing to restore: what the user is left with.
+    left: &'static str,
     /// Whether the device can show the test now (enabled, writable). Else it's skipped.
     ready: fn(&[Control]) -> Result<(), String>,
 }
@@ -111,15 +115,10 @@ fn g733_frames(look: Look) -> Vec<String> {
         .collect()
 }
 
-/// The driver's documented stand-in for the factory state: colour cycle, 5 s, 100 %.
+/// Nothing to restore: colour can't be read back. The writes are RAM-only (persist off), so
+/// the headset returns to its own saved lighting at its next power cycle.
 fn g733_restore(_: &[Control]) -> Vec<(String, Value)> {
-    let mut w = Vec::new();
-    for z in G733_ZONES {
-        w.push((format!("{z}.effect"), Value::Index(3)));
-        w.push((format!("{z}.period"), Value::Number(5.0)));
-        w.push((format!("{z}.intensity"), Value::Number(100.0)));
-    }
-    w
+    Vec::new()
 }
 
 fn g733_ready(c: &[Control]) -> Result<(), String> {
@@ -246,23 +245,42 @@ fn steam_frames(look: Look) -> Vec<String> {
         .collect()
 }
 
-/// The brightness read before the test (only known while it can be written).
+/// Whether this run takes the hold: without it each write closes the node, hid-steam
+/// re-registers the controller and (with lizard_mode=Y) resets the LED to 50. The control is
+/// disabled when lizard_mode=N, where no reset happens and no hold is needed.
+fn steam_takes_hold(c: &[Control]) -> bool {
+    matches!(
+        find(c, "hold"),
+        Some(Control {
+            enabled: true,
+            kind: Kind::Toggle(Some(false)),
+            ..
+        })
+    )
+}
+
+fn steam_prepare(c: &[Control]) -> Vec<(String, Value)> {
+    match steam_takes_hold(c) {
+        true => vec![("hold".into(), Value::Bool(true))],
+        false => Vec::new(),
+    }
+}
+
+/// Releasing the hold hands the controller back (hid-steam resets the LED to its default).
 fn steam_restore(c: &[Control]) -> Vec<(String, Value)> {
-    match find(c, "led_brightness").map(|c| &c.kind) {
-        Some(Kind::Slider { value, .. }) if value.is_finite() => {
-            vec![("led_brightness".into(), Value::Number(*value))]
-        }
-        _ => Vec::new(),
+    match steam_takes_hold(c) {
+        true => vec![("hold".into(), Value::Bool(false))],
+        false => Vec::new(),
     }
 }
 
 fn steam_ready(c: &[Control]) -> Result<(), String> {
     writable(c, "led_brightness")
-        .map_err(|e| format!("{e}: Steam running, controller off, or not held"))?;
-    match steam_restore(c).is_empty() {
-        true => Err("the LED level can't be read, so it couldn't be restored".into()),
-        false => Ok(()),
-    }
+        .map_err(|e| format!("{e}: Steam running, controller off, or hold refused"))
+}
+
+fn no_prepare(_: &[Control]) -> Vec<(String, Value)> {
+    Vec::new()
 }
 
 // --- G502: preview only (RAM), never saved; "discard" re-shows the stored profile -----------
@@ -396,6 +414,8 @@ const PLANS: [Plan; 6] = [
         frames: g733_frames,
         restore: g733_restore,
         ready: g733_ready,
+        prepare: no_prepare,
+        left: "headset lights left off: they come back at the headset's next power cycle, or pick an effect in the app",
     },
     Plan {
         prefix: "hyperx_dram:",
@@ -404,6 +424,8 @@ const PLANS: [Plan; 6] = [
         frames: hyperx_frames,
         restore: hyperx_restore,
         ready: hyperx_ready,
+        prepare: no_prepare,
+        left: "",
     },
     Plan {
         prefix: "gigabyte_fusion2:",
@@ -412,6 +434,8 @@ const PLANS: [Plan; 6] = [
         frames: fusion2_frames,
         restore: fusion2_restore,
         ready: fusion2_ready,
+        prepare: no_prepare,
+        left: "motherboard lights left off: pick an effect in the app",
     },
     Plan {
         prefix: "steam_controller:",
@@ -420,6 +444,8 @@ const PLANS: [Plan; 6] = [
         frames: steam_frames,
         restore: steam_restore,
         ready: steam_ready,
+        prepare: steam_prepare,
+        left: "Steam button LED left at its last level (lizard mode off, no hold to release)",
     },
     Plan {
         prefix: "g502:",
@@ -428,6 +454,8 @@ const PLANS: [Plan; 6] = [
         frames: g502_frames,
         restore: g502_restore,
         ready: g502_ready,
+        prepare: no_prepare,
+        left: "",
     },
     Plan {
         prefix: "ajazz_ak820_max:",
@@ -436,6 +464,8 @@ const PLANS: [Plan; 6] = [
         frames: ak820_frames,
         restore: ak820_restore,
         ready: ak820_ready,
+        prepare: no_prepare,
+        left: "",
     },
 ];
 
@@ -443,18 +473,24 @@ fn question(plan: &Plan, look: Look) -> String {
     match (plan.prefix, look) {
         ("steam_controller:", Look::Solid(..)) => format!("Is {} lit brightly?", plan.what),
         ("steam_controller:", Look::Off) => format!("Is {} dark or at its dimmest?", plan.what),
+        ("hyperx_dram:", Look::Solid(name, _)) => {
+            format!(
+                "Are {} all solid {name}? (one stick lagging a moment is the known #64)",
+                plan.what
+            )
+        }
         (_, Look::Solid(name, _)) => format!("Are {} all solid {name}?", plan.what),
         (_, Look::Off) => format!("Are {} all dark?", plan.what),
     }
 }
 
-fn restore_note(prefix: &str) -> &'static str {
-    match prefix {
-        "steam_controller:" => "set led_brightness back to the level read before step 1",
+fn restore_note(plan: &Plan) -> String {
+    match plan.prefix {
+        "steam_controller:" => "set hold = Bool(false) if this run took the hold".into(),
         "ajazz_ak820_max:" => {
-            "set effect, colour_mode or colour, brightness and backlight back to what was read before step 1"
+            "set effect, colour_mode or colour, brightness and backlight back to what was read before step 1".into()
         }
-        _ => "none, left off: its earlier lighting can't be read back",
+        _ => format!("none: {}", plan.left),
     }
 }
 
@@ -464,6 +500,9 @@ fn dry_run_text() -> String {
     let mut out = String::new();
     for plan in &PLANS {
         out += &format!("== {} ({})\n", plan.prefix, plan.what);
+        if plan.prefix == "steam_controller:" {
+            out += "  first: set hold = Bool(true) when the hold is offered (lizard_mode=Y)\n";
+        }
         for look in LOOKS {
             let writes = (plan.writes)(look);
             if writes.is_empty() {
@@ -479,7 +518,7 @@ fn dry_run_text() -> String {
         }
         let fixed = (plan.restore)(&[]);
         if fixed.is_empty() {
-            out += &format!("  restore: {}\n", restore_note(plan.prefix));
+            out += &format!("  restore: {}\n", restore_note(plan));
         } else {
             for (id, value) in fixed {
                 out += &format!("  restore: set {id} = {value:?}\n");
@@ -568,6 +607,7 @@ fn apply(device: &mut dyn Device, writes: &[(String, Value)]) -> io::Result<()> 
 struct Touched {
     device: Box<dyn Device>,
     restore: Vec<(String, Value)>,
+    left: &'static str,
 }
 
 fn run_live() -> Vec<String> {
@@ -596,12 +636,20 @@ fn run_with(devices: Vec<Box<dyn Device>>, mut ask: impl FnMut(&str) -> Answer) 
                 continue;
             }
         };
-        if let Err(why) = (plan.ready)(&before) {
+        let restore = (plan.restore)(&before);
+        let prepare = (plan.prepare)(&before);
+        let ready = apply(device.as_mut(), &prepare)
+            .and_then(|()| device.controls())
+            .map_err(|e| e.to_string())
+            .and_then(|now| (plan.ready)(&now));
+        if let Err(why) = ready {
             report.push(format!("{id}: skipped, {why}"));
+            if !prepare.is_empty() {
+                let _ = apply(device.as_mut(), &restore); // undo it, e.g. release the hold
+            }
             continue;
         }
         println!("\n== {} — look at {}", device.name(), plan.what);
-        let restore = (plan.restore)(&before);
         for look in LOOKS {
             let writes = (plan.writes)(look);
             if writes.is_empty() {
@@ -616,19 +664,25 @@ fn run_with(devices: Vec<Box<dyn Device>>, mut ask: impl FnMut(&str) -> Answer) 
                 Answer::No => report.push(format!("{id}: {look:?} NOT as expected")),
                 Answer::Stop => {
                     stopped = true;
-                    touched.push(Touched { device, restore });
+                    touched.push(Touched {
+                        device,
+                        restore,
+                        left: plan.left,
+                    });
                     break 'devices;
                 }
             }
         }
-        touched.push(Touched { device, restore });
+        touched.push(Touched {
+            device,
+            restore,
+            left: plan.left,
+        });
     }
     for t in &mut touched {
         let id = t.device.id();
         if t.restore.is_empty() {
-            report.push(format!(
-                "{id}: left off (its earlier lighting can't be read back)"
-            ));
+            report.push(format!("{id}: {}", t.left));
             continue;
         }
         match apply(t.device.as_mut(), &t.restore) {
@@ -654,7 +708,7 @@ mod tests {
             "g733:" => matches!(tail, "effect" | "color" | "period" | "intensity"),
             "hyperx_dram:" => matches!(id, "brightness" | "color" | "mode" | "reset"),
             "gigabyte_fusion2:" => matches!(tail, "mode" | "color"),
-            "steam_controller:" => id == "led_brightness",
+            "steam_controller:" => matches!(id, "led_brightness" | "hold"),
             "g502:" => matches!(tail, "effect" | "color") || id == "discard",
             "ajazz_ak820_max:" => matches!(
                 id,
@@ -704,7 +758,7 @@ mod tests {
             "macros",
             "order_write",
             "profile",
-            "hold",
+            "factory",
         ] {
             assert!(!text.contains(&format!("set {banned} ")), "{banned}");
         }
@@ -811,5 +865,70 @@ mod tests {
         let report = run_with(vec![device], |_| Answer::Yes);
         assert!(writes.lock().unwrap().is_empty());
         assert!(report.iter().any(|l| l.contains("skipped")), "{report:?}");
+    }
+
+    /// A fake Steam controller: the LED is only writable while held.
+    struct FakeSteam {
+        writes: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        held: bool,
+    }
+
+    impl Device for FakeSteam {
+        fn id(&self) -> String {
+            "steam_controller:28de:1304".into()
+        }
+        fn name(&self) -> String {
+            "Fake Steam Controller".into()
+        }
+        fn kind(&self) -> crate::model::DeviceKind {
+            crate::model::DeviceKind::Other
+        }
+        fn controls(&mut self) -> io::Result<Vec<Control>> {
+            let led = Kind::Slider {
+                value: f32::NAN,
+                min: 0.0,
+                max: 100.0,
+                step: 1.0,
+                unit: "%".into(),
+            };
+            Ok(vec![
+                Control::new("hold", "Hold", Kind::Toggle(Some(self.held))),
+                Control {
+                    enabled: self.held,
+                    ..Control::new("led_brightness", "LED", led)
+                },
+            ])
+        }
+        fn set(&mut self, control: &str, value: &Value) -> io::Result<()> {
+            if let ("hold", Value::Bool(on)) = (control, value) {
+                self.held = *on;
+            }
+            self.writes
+                .lock()
+                .unwrap()
+                .push(format!("{control}={value:?}"));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn the_steam_led_is_written_only_while_held_and_the_hold_is_released() {
+        let writes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let device = Box::new(FakeSteam {
+            writes: writes.clone(),
+            held: false,
+        });
+        let report = run_with(vec![device], |_| Answer::Yes);
+        assert_eq!(
+            *writes.lock().unwrap(),
+            [
+                "hold=Bool(true)",
+                "led_brightness=Number(100.0)",
+                "led_brightness=Number(0.0)",
+                "hold=Bool(false)"
+            ],
+            "{report:?}"
+        );
+        assert!(report.iter().any(|l| l.contains("restored")), "{report:?}");
     }
 }
