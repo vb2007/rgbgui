@@ -3899,9 +3899,16 @@ mod tests {
         let mut v = pages.clone();
         v[3] = resealed(v[3], 1, 1);
         assert!(!screen_upload_ok(&start, &v));
+        // a page whose length alone is wrong: black, so the bytes past it are zero anyway
+        let (start, pages) = encode_still(0, &vec![[0u8; 3]; SCREEN_SIDE * SCREEN_SIDE]).unwrap();
+        assert!(screen_upload_ok(&start, &pages));
         let mut v = pages.clone();
         v[3] = resealed(v[3], 6, 8);
-        assert!(!screen_upload_ok(&start, &v));
+        assert!(payload_ok(&v[3]) && !screen_upload_ok(&start, &v));
+        // the last page claiming a full 56 bytes, 48 past the announced length
+        let mut v = pages.clone();
+        v[585] = resealed(v[585], 6, 56);
+        assert!(payload_ok(&v[585]) && !screen_upload_ok(&start, &v));
     }
 
     fn still(slot: u8) -> (Report, Vec<Report>) {
@@ -3988,6 +3995,13 @@ mod tests {
             .collect();
         assert_eq!(upload[0], op::SCREEN_START);
         assert!(upload[1..].iter().all(|o| *o == op::SCREEN_DATA) && upload.len() == 587);
+        // every frame goes to the slot picked: Picture 5 is slot 4
+        let frames = &dev.link.as_ref().unwrap().0.transport.frames;
+        let screen = frames
+            .iter()
+            .filter(|f| [op::SCREEN_START, op::SCREEN_DATA].contains(&f[0]));
+        assert_eq!(screen.clone().count(), 587);
+        assert!(screen.into_iter().all(|f| f[1] == 4));
         // within the cooldown: refused before anything is sent
         let again = dev.set("screen_picture", &Value::Picture(0, pixels.clone()));
         assert_eq!(again.unwrap_err().kind(), io::ErrorKind::WouldBlock);
@@ -4002,14 +4016,13 @@ mod tests {
         assert!(!c.iter().find(|c| c.id == "screen_picture").unwrap().enabled);
         // a sixth slot or a wrong size never reaches the link
         let mut dev = sim(&[]);
-        assert!(
-            dev.set("screen_picture", &Value::Picture(5, pixels))
-                .is_err()
-        );
-        assert!(
-            dev.set("screen_picture", &Value::Picture(0, vec![[0; 3]; 10]))
-                .is_err()
-        );
+        for bad in [
+            Value::Picture(5, pixels),
+            Value::Picture(0, vec![[0; 3]; 10]),
+        ] {
+            let err = dev.set("screen_picture", &bad).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        }
         assert!(dev.link.is_none());
     }
 
