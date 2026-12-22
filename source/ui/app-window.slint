@@ -227,6 +227,9 @@ component DevicePage inherits VerticalLayout {
 
     ScrollView {
         VerticalLayout {
+            // A scroll view lays its content out at the min height, where Slint 1.19 measures
+            // a wrapped Text too short and cuts its last lines; the preferred height has them all.
+            min-height: self.preferred-height;
             alignment: start;
             spacing: 6px;
             padding-right: Theme.pad;
@@ -310,6 +313,8 @@ export component AppWindow inherits Window {
 
                     ScrollView {
                         VerticalLayout {
+                            // see the device page: the preferred height keeps wrapped names whole
+                            min-height: self.preferred-height;
                             alignment: start;
                             spacing: 4px;
 

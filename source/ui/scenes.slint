@@ -47,6 +47,8 @@ export component ScenesPage inherits Rectangle {
 
     ScrollView {
         VerticalLayout {
+            // as on the device page: the preferred height keeps every wrapped line
+            min-height: self.preferred-height;
             padding: Theme.pad;
             spacing: Theme.gap;
             alignment: start;
