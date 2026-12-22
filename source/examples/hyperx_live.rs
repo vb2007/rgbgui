@@ -23,12 +23,11 @@ const STEPS: &[&str] = &[
     "static-red",
     "per-led-green",
     "per-led-blink",
-    "per-led-blink-fast",
-    "rainbow",
     "heartbeat",
     "bounce",
-    "random-comet",
 ];
+// Not asked again: rainbow and random-comet speed were answered in #44 for these same
+// bytes, and the blink pace (a timing judgement) moved to #71.
 
 fn all(c: [u8; 3]) -> Vec<(u8, [Led; 5])> {
     let led = Led {
@@ -61,8 +60,6 @@ fn plan(which: &str) -> Vec<Write> {
         "per-led-blink" => {
             ram::encode_per_led_blink(Effect::BLINK_ON, Effect::BLINK_OFF.0, 100, &all(RED))
         }
-        // Per-LED blink with on/off at 0.5 s: does the pace change? (Which timers drive E5=25.)
-        "per-led-blink-fast" => ram::encode_per_led_blink(0x01F4, 0x01F4, 100, &all(RED)),
         // Heartbeat and Bounce at the values #28's evening check used on the near stick.
         "heartbeat" => ram::encode(Heartbeat {
             color: RED,
@@ -73,16 +70,6 @@ fn plan(which: &str) -> Vec<Write> {
         }),
         "bounce" => ram::encode(Bounce {
             color: RED,
-            brightness: 100,
-            timer: 0x01F4,
-        }),
-        // Rainbow at the GUI's new default timer.
-        "rainbow" => ram::encode(Rainbow {
-            brightness: 100,
-            timer: Effect::RAINBOW_TIMER.1,
-        }),
-        // Comet (random colours) at the GUI's default timer would be 2 s per LED; 0.5 s here.
-        "random-comet" => ram::encode(RandomComet {
             brightness: 100,
             timer: 0x01F4,
         }),
@@ -225,14 +212,6 @@ mod tests {
     #[test]
     fn new_mode_steps_golden() {
         let f = |p: &[Write]| [&[(0xE1, 0x01)], p, &[(0xE1, 0x02), (0xE1, 0x03)]].concat();
-        assert_eq!(
-            plan("random-comet"),
-            [
-                f(&[(0xE3, 0x08), (0xD1, 0x01), (0xD2, 0xF4)]),
-                f(&[(0xDD, 0x64)])
-            ]
-            .concat()
-        );
         let mut leds = Vec::new();
         for base in [0x41u8, 0xA1] {
             for n in 0..5u8 {
@@ -262,19 +241,7 @@ mod tests {
         let dd = f(&[(0xDD, 0x64)]);
         assert_eq!(
             plan("per-led-blink"),
-            [f(&mode([0x07, 0xD0])), f(&leds), dd.clone()].concat()
-        );
-        assert_eq!(
-            plan("per-led-blink-fast"),
-            [f(&mode([0x01, 0xF4])), f(&leds), dd].concat()
-        );
-        assert_eq!(
-            plan("rainbow"),
-            [
-                f(&[(0xE3, 0x05), (0xD1, 0x00), (0xD2, 0x64)]),
-                f(&[(0xDD, 0x64)])
-            ]
-            .concat()
+            [f(&mode([0x07, 0xD0])), f(&leds), dd].concat()
         );
     }
 }
