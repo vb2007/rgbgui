@@ -1,6 +1,7 @@
 import { Button, ComboBox, SpinBox } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
 import { Backend, MacroStep } from "../model.slint";
+import { SearchList } from "search-list.slint";
 
 // Step kind names, by MacroStep.kind.
 export global StepNames {
@@ -46,24 +47,58 @@ component StepRow inherits HorizontalLayout {
         }
     }
 
-    if step.kind <= 1: ComboBox {
+    // the key: a button that opens a searchable list; a pick is staged like any edit
+    if step.kind <= 1: VerticalLayout {
         width: 140px;
-        enabled: root.enabled;
-        accessible-label: root.label + " " + root.name + " key";
-        model: Backend.usage-names;
-        property <int> current: Backend.usage-index(root.step.usage);
-        changed current => {
-            self.current-index = current;
+        property <int> at: Backend.usage-index(root.step.usage);
+
+        Button {
+            enabled: root.enabled;
+            text: (at >= 0 ? Backend.usage-names[at] : "Pick a key") + "  ▾";
+            accessible-label: root.label + " " + root.name + " key";
+            clicked => {
+                keys.show();
+            }
         }
-        current-index: Backend.usage-index(root.step.usage);
-        selected => {
-            root.set({
-                kind: root.step.kind,
-                usage: Backend.usages[self.current-index].code,
-                down: root.step.down,
-            });
+
+        keys := PopupWindow {
+            y: 36px;
+            width: 300px;
+            height: list-box.preferred-height;
+            close-policy: close-on-click-outside;
+            forward-focus: search;
+
+            Rectangle {
+                background: Theme.page;
+                border-radius: Theme.radius;
+                border-width: 1px;
+                border-color: Theme.border;
+            }
+
+            list-box := VerticalLayout {
+                padding: 8px;
+
+                search := SearchList {
+                    items: Backend.usage-names;
+                    label: root.label + " " + root.name + " keys";
+                    picked: at;
+                    changed picked => {
+                        if self.picked >= 0 && self.picked != at {
+                            root.set({
+                                kind: root.step.kind,
+                                usage: Backend.usages[self.picked].code,
+                                down: root.step.down,
+                            });
+                        }
+                    }
+                    activated => {
+                        keys.close();
+                    }
+                }
+            }
         }
     }
+
     if step.kind == 2: SpinBox {
         width: 90px;
         enabled: root.enabled;
@@ -122,6 +157,7 @@ component StepRow inherits HorizontalLayout {
     }
     if step.kind >= 4: HorizontalLayout {
         spacing: 6px;
+        horizontal-stretch: 0;
         // move: right and down are positive; scroll: up is positive
         property <int> limit: root.step.kind == 4 ? 32767 : 127;
 

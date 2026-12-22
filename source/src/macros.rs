@@ -199,7 +199,12 @@ impl Editor {
             model::Control::new("macros", "Macros", kind.clone())
                 .apply(&v)
                 .err()
-                .map(|e| e.to_string())
+                // just the reason: "macro 0 for control macros: " counts from 0 and names an id
+                .map(|e| {
+                    let e = e.to_string();
+                    e.split_once(": ")
+                        .map_or(e.clone(), |(_, why)| why.to_string())
+                })
         });
         MacroEdit {
             open: true,
@@ -431,7 +436,7 @@ mod tests {
         assert_eq!(e.view(&k).problem.as_str(), "");
         // an unsupported kind
         e.insert(0, Step::Scroll { dx: 0, dy: 1 });
-        assert!(!e.view(&k).problem.is_empty());
+        assert_eq!(e.view(&k).problem.as_str(), "Scroll steps aren't supported");
         e.remove(0);
         // over max_bytes (24 = 5 steps)
         for _ in 0..3 {
