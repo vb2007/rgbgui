@@ -80,7 +80,7 @@ export component ControlRow inherits VerticalLayout {
             Rectangle {
                 min-width: 200px;
                 // a positioned child adds nothing to its parent's size, so the box takes the
-                // drop-down's width (to fit its longest value) from here
+                // drop-down's width (which follows its current value) from here
                 preferred-width: combo.preferred-width + 2px;
                 min-height: combo.min-height + 2px;
                 preferred-height: combo.preferred-height + 2px;
