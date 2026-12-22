@@ -1159,7 +1159,7 @@ fn all_controls(revision: &str, state: &State, host: &Host) -> Vec<Control> {
         readout(
             "layer_settings",
             "Layer 2 settings",
-            "Backlight, Win lock and switches: set on Layer 1".into(),
+            "Switches: set on Layer 1".into(),
             "Keys",
         ),
         Control::new(
@@ -1378,9 +1378,8 @@ pub fn encode_change(
         _ => return Err(bad()),
     }
     if options != state.options {
-        // shortcut: options and Hall records go to layer 0 only; writing them on layer 4 is
-        // unverified on the board: verify live, then pass state.profile (#45)
-        layer_guard(state, "options")?;
+        // the options (0x06/0x86) are one set for both key layers, so they work on either
+        // (verified live 2026-12-22, ak820_live_layer2_options)
         if options[0] & OPT_KEYBOARD_LOCK != 0 {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -1407,10 +1406,9 @@ const HALL_PER_KEY: &[&str] = &[
     "hall_rt_release",
 ];
 
-/// Controls written for key layer 0 only: options and the switch settings.
+/// Controls written for key layer 0 only: the switch settings (0x1A carries a layer byte and
+/// is write-only, so layer 4 stays unverified). The options are global and work on either layer.
 const LAYER0_CONTROLS: &[&str] = &[
-    "backlight",
-    "win_lock",
     "hall_preset",
     "hall_mode",
     "hall_actuation",
@@ -2464,8 +2462,8 @@ fn effect_index(name: &str) -> usize {
 /// A scene in at most three SETs, each paced 2 s apart, so the plan is marked slow: the
 /// backlight if it must change, then the effect, then its colour. Only the writes the lighting
 /// controls use (LEDPARAM 0x07, the backlight option), never the per-key picture upload; the
-/// board may keep LEDPARAM across a power-off (unverified). `state` is the last read, if any:
-/// the backlight is a layer-0 option, so a change to it on key layer 2 is refused up front.
+/// board may keep LEDPARAM across a power-off (unverified). `state` is the last read, if any.
+/// The backlight option is global, so the plan is the same on either key layer.
 fn scene_plan(scene: &Scene, state: Option<&State>) -> ScenePlan {
     let set = |id: &str, v: Value| (id.to_string(), v);
     let light = |on: bool| set("backlight", Value::Bool(on));
@@ -2473,11 +2471,7 @@ fn scene_plan(scene: &Scene, state: Option<&State>) -> ScenePlan {
         Some(st) if unchanged_toggle(st, "backlight", &light(!matches!(scene, Scene::Off)).1) => {
             None
         }
-        Some(st) if layer_guard(st, "options").is_err() => {
-            return ScenePlan::unsupported(
-                "the backlight is a layer 1 setting and the keyboard is on key layer 2",
-            );
-        }
+
         _ => Some(light(!matches!(scene, Scene::Off))),
     };
     let effect = |name| set("effect", Value::Index(effect_index(name)));
@@ -2696,12 +2690,7 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
                 link.write(&report).inspect_err(|_| self.drop_link())
             }
             _ if unchanged_toggle(&state, control, value) => Ok(()),
-            ("backlight" | "win_lock", _) => {
-                let state = self.fresh_layer()?;
-                let report = encode_change(&state, &self.host.modes, control, value)?;
-                let (link, _) = self.link()?;
-                link.write(&report).inspect_err(|_| self.drop_link())
-            }
+
             _ => {
                 let mut report = encode_change(&state, &self.host.modes, control, value)?;
                 if unchanged_ledparam(&state, &report) {
@@ -2979,7 +2968,7 @@ mod tests {
     }
 
     #[test]
-    fn scene_backlight_follows_the_last_state_and_key_layer() {
+    fn scene_backlight_follows_the_last_state_on_either_key_layer() {
         let mut st = captured_state(); // backlight on, layer 0
         let ids = |p: ScenePlan| p.changes.into_iter().map(|c| c.0).collect::<Vec<_>>();
         // already on: no backlight write
@@ -2994,14 +2983,12 @@ mod tests {
             ids(scene_plan(&Scene::Rainbow, Some(&st))),
             ["effect", "colour_mode"]
         );
-        // but switching the backlight there is refused up front
-        let off = scene_plan(&Scene::Off, Some(&st));
-        assert!(off.changes.is_empty() && matches!(off.fit, crate::model::Fit::Unsupported(_)));
+        // and switching the backlight there works too: the option is global
+        assert_eq!(ids(scene_plan(&Scene::Off, Some(&st))), ["backlight"]);
         set_bit(&mut st.options[0], OPT_BACKLIGHT_OFF, true);
-        assert!(
-            scene_plan(&Scene::Static([1, 1, 1]), Some(&st))
-                .changes
-                .is_empty()
+        assert_eq!(
+            ids(scene_plan(&Scene::Static([1, 1, 1]), Some(&st))),
+            ["backlight", "effect", "colour"]
         );
     }
 
@@ -3203,11 +3190,10 @@ mod tests {
             profile: 4,
             ..state.clone()
         };
+        // the options are global: Win lock goes out on key layer 2 as on layer 1
         assert_eq!(
-            encode_change(&layer2, &[], "win_lock", &Value::Bool(true))
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::Unsupported
+            encode_change(&layer2, &[], "win_lock", &Value::Bool(true)).unwrap(),
+            encode_change(&state, &[], "win_lock", &Value::Bool(true)).unwrap()
         );
         assert!(
             encode_change(&layer2, &[], "brightness", &Value::Number(3.0)).is_ok(),
@@ -3691,16 +3677,39 @@ mod tests {
 
     #[test]
     fn set_reads_the_layer_fresh_before_a_layer_0_write() {
-        // the keyboard went to layer 2 since the last refresh: refused, and remembered
+        // the keyboard went to layer 2 since the last refresh: a switch write is refused, and
+        // the layer remembered
         let mut dev = sim(&["850400000000007a"]);
-        let err = dev.set("backlight", &Value::Bool(false)).unwrap_err();
+        let err = dev.set("hall_preset", &Value::Index(1)).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::Unsupported);
         assert!(sim_sets(&dev).is_empty());
         assert_eq!(dev.state.as_ref().unwrap().profile, 4);
-        // still on layer 1: the options write goes out
+        // still on layer 1: the preset goes out
         let mut dev = sim(&["850000000000007a"]);
-        dev.set("backlight", &Value::Bool(false)).unwrap();
-        assert_eq!(sim_sets(&dev), [op::SET_KBOPTION]);
+        dev.set("hall_preset", &Value::Index(1)).unwrap();
+        assert_eq!(sim_sets(&dev), [op::SET_HALL_PRESET]);
+    }
+
+    #[test]
+    fn the_global_options_work_on_either_key_layer() {
+        // on key layer 2: the backlight and Win lock go out as on layer 1, with no layer read
+        let layer2 = State {
+            profile: 4,
+            ..captured_state()
+        };
+        for (control, on) in [("backlight", false), ("win_lock", true)] {
+            let r = encode_change(&layer2, &[], control, &Value::Bool(on)).unwrap();
+            assert_eq!(r[0], op::SET_KBOPTION, "{control}");
+            let mut dev = sim(&[]);
+            dev.state = Some(layer2.clone());
+            dev.set(control, &Value::Bool(on)).unwrap();
+            assert_eq!(sim_sets(&dev), [op::SET_KBOPTION], "{control}");
+        }
+        let c = controls_for("1.13", &layer2, &Host::default());
+        let enabled = |id: &str| c.iter().find(|c| c.id == id).expect(id).enabled;
+        assert!(enabled("backlight") && enabled("win_lock") && !enabled("hall_preset"));
+        let note = &c.iter().find(|c| c.id == "layer_settings").unwrap().kind;
+        assert_eq!(note, &Kind::Readout("Switches: set on Layer 1".into()));
     }
 
     #[test]
@@ -5837,5 +5846,196 @@ mod tests {
             .expect("SET failed: stop, the endpoint may have stalled");
         let after = read_state(&mut link).expect("read-back failed: stop");
         assert_eq!(after, state, "the clock write moved another setting");
+    }
+
+    fn live_options<T: Transport, C: Clock>(link: &mut Link<T, C>) -> io::Result<[u8; 3]> {
+        let r = get(link, op::GET_KBOPTION)?;
+        Ok([r[2], r[3], r[4]])
+    }
+
+    fn options_frame(o: [u8; 3]) -> Report {
+        packet(op::SET_KBOPTION, &[0, o[0], o[1], o[2]])
+    }
+
+    /// The probe proper: Win lock on, on layer 2, then layer 1's options read. Returns whether
+    /// the layers share options, and layer 2's own options before the flip.
+    fn layer2_probe<T: Transport, C: Clock>(
+        link: &mut Link<T, C>,
+        o1: [u8; 3],
+        o2: &mut Option<[u8; 3]>,
+    ) -> Result<bool, String> {
+        let fail = |e: io::Error| e.to_string();
+        let ensure = |ok: bool, what: String| if ok { Ok(()) } else { Err(what) };
+        eprintln!("SET {:02x?}", &encode_layer(4).unwrap()[..8]);
+        link.write(&encode_layer(4).unwrap()).map_err(fail)?;
+        let layer = get(link, op::GET_PROFILE).map_err(fail)?[1];
+        ensure(layer == 4, format!("0x85 reads {layer}, not 4"))?;
+        let before = live_options(link).map_err(fail)?;
+        eprintln!("layer 2 options: {before:02x?}");
+        ensure(
+            before[0] & OPT_KEYBOARD_LOCK == 0,
+            "keyboard lock set on layer 2".into(),
+        )?;
+        *o2 = Some(before);
+        let on = [before[0] | OPT_WIN_LOCK, before[1], before[2]];
+        eprintln!("SET {:02x?}", &options_frame(on)[..8]);
+        link.write(&options_frame(on)).map_err(fail)?;
+        let read = live_options(link).map_err(fail)?;
+        ensure(
+            read == on,
+            format!("layer 2 options read {read:02x?}, not {on:02x?}"),
+        )?;
+        eprintln!("SET {:02x?}", &encode_layer(0).unwrap()[..8]);
+        link.write(&encode_layer(0).unwrap()).map_err(fail)?;
+        let layer = get(link, op::GET_PROFILE).map_err(fail)?[1];
+        ensure(layer == 0, format!("0x85 reads {layer}, not 0"))?;
+        let l1 = live_options(link).map_err(fail)?;
+        eprintln!("layer 1 options while layer 2 has Win lock on: {l1:02x?}");
+        let shared = [o1[0] | OPT_WIN_LOCK, o1[1], o1[2]];
+        ensure(
+            l1 == o1 || l1 == shared,
+            format!("layer 1 options read {l1:02x?}: neither"),
+        )?;
+        Ok(l1 == shared && shared != o1)
+    }
+
+    /// Back to the start: layer 2's options as they were (when known), then layer 1 with its own.
+    fn layer2_restore<T: Transport, C: Clock>(
+        link: &mut Link<T, C>,
+        o1: [u8; 3],
+        o2: Option<[u8; 3]>,
+        shared: bool,
+    ) {
+        if let (Some(o2), false) = (o2, shared) {
+            link.write(&encode_layer(4).unwrap())
+                .expect("restore: layer 2");
+            if live_options(link).expect("restore: read layer 2") != o2 {
+                eprintln!("SET {:02x?}", &options_frame(o2)[..8]);
+                link.write(&options_frame(o2))
+                    .expect("restore: layer 2 options");
+            }
+            assert_eq!(
+                live_options(link).unwrap(),
+                o2,
+                "layer 2 options not restored"
+            );
+        }
+        link.write(&encode_layer(0).unwrap())
+            .expect("restore: layer 1");
+        if live_options(link).expect("restore: read layer 1") != o1 {
+            eprintln!("SET {:02x?}", &options_frame(o1)[..8]);
+            link.write(&options_frame(o1))
+                .expect("restore: layer 1 options");
+        }
+    }
+
+    /// Live #45: does key layer 2 keep its own backlight and Win-lock options? Turns Win lock on
+    /// while on layer 2, reads layer 1's options, then restores both layers. Read back at every
+    /// step; on any surprise it restores before failing. Runs only when `RGBGUI_LIVE_WRITE`
+    /// names this test.
+    #[test]
+    #[ignore = "writes to the keyboard"]
+    fn ak820_live_layer2_options() {
+        if !crate::devices::live_write_opt_in(
+            "devices::ajazz_ak820_max::tests::ak820_live_layer2_options",
+        ) {
+            return;
+        }
+        let mut link = live_link();
+        let start = read_state(&mut link).unwrap();
+        eprintln!(
+            "start: layer {} options {:02x?}",
+            start.profile, start.options
+        );
+        assert!(
+            start.profile == 0 && start.options[0] & OPT_KEYBOARD_LOCK == 0,
+            "needs layer 1 and no keyboard lock: not writing"
+        );
+        let o1 = start.options;
+        let mut o2 = None;
+        let outcome = layer2_probe(&mut link, o1, &mut o2);
+        let shared = outcome.as_ref().is_ok_and(|s| *s);
+        layer2_restore(&mut link, o1, o2, shared);
+        let end = read_state(&mut link).expect("final read failed: stop");
+        assert_eq!(end, start, "not back at the start");
+        match outcome {
+            Ok(true) => eprintln!("RESULT: layers 1 and 2 SHARE the options"),
+            Ok(false) => eprintln!("RESULT: layer 2 keeps its OWN options"),
+            Err(e) => panic!("probe stopped and restored: {e}"),
+        }
+    }
+
+    /// The layer-2 probe and its restore on the simulated keyboard: the frames each outcome
+    /// sends, and that a failure partway still turns Win lock off on both layers.
+    #[test]
+    fn the_layer2_probe_restores_whatever_happens() {
+        let o1 = [0, 0, 0];
+        let sets = |l: &Link<Fake, FakeClock>| -> Vec<Vec<u8>> {
+            l.transport
+                .frames
+                .iter()
+                .filter(|f| f[0] & 0x80 == 0)
+                .map(|f| f[..3].to_vec())
+                .collect()
+        };
+        let (to4, to0, on, off) = (vec![5, 4, 0], vec![5, 0, 0], vec![6, 0, 1], vec![6, 0, 0]);
+        // per-layer: layer 1 still reads 00 while layer 2 has Win lock on
+        let mut l = link(&[
+            "8504", "86000000", "86000100", "8500", "86000000", "86000100", "86000000", "86000000",
+        ]);
+        let mut o2 = None;
+        assert_eq!(layer2_probe(&mut l, o1, &mut o2), Ok(false));
+        layer2_restore(&mut l, o1, o2, false);
+        assert_eq!(
+            sets(&l),
+            [
+                to4.clone(),
+                on.clone(),
+                to0.clone(),
+                to4.clone(),
+                off.clone(),
+                to0.clone()
+            ]
+        );
+        // shared: layer 1 reads Win lock on too; restored on layer 1 alone
+        let mut l = link(&[
+            "8504", "86000000", "86000100", "8500", "86000100", "86000100",
+        ]);
+        let mut o2 = None;
+        assert_eq!(layer2_probe(&mut l, o1, &mut o2), Ok(true));
+        layer2_restore(&mut l, o1, o2, true);
+        assert_eq!(
+            sets(&l),
+            [
+                to4.clone(),
+                on.clone(),
+                to0.clone(),
+                to0.clone(),
+                off.clone()
+            ]
+        );
+        // the flip doesn't read back: stopped, and layer 2's options and layer 1 restored
+        let mut l = link(&[
+            "8504", "86000000", "86000000", "86000100", "86000000", "86000000",
+        ]);
+        let mut o2 = None;
+        assert!(layer2_probe(&mut l, o1, &mut o2).is_err());
+        layer2_restore(&mut l, o1, o2, false);
+        assert_eq!(
+            sets(&l),
+            [
+                to4.clone(),
+                on.clone(),
+                to4.clone(),
+                off.clone(),
+                to0.clone()
+            ]
+        );
+        // the layer switch doesn't land: nothing flipped, back to layer 1, nothing else written
+        let mut l = link(&["8500", "86000000"]);
+        let mut o2 = None;
+        assert!(layer2_probe(&mut l, o1, &mut o2).is_err() && o2.is_none());
+        layer2_restore(&mut l, o1, o2, false);
+        assert_eq!(sets(&l), [to4, to0]);
     }
 }
