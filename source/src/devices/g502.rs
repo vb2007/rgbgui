@@ -1292,36 +1292,32 @@ impl<T: Read + Write> Session<T> {
         if p.binding(0) != Binding::Mouse(0x01) {
             return Err(refuse("left click must stay bound to left click"));
         }
+        // Only changed slots are checked, so whatever another tool left in a slot (an
+        // all-zero word, a macro pointer of its own) never blocks saving other edits.
         for i in 0..16 {
             for (now, saved) in [
                 (p.binding(i), self.flash.binding(i)),
                 (p.gshift_binding(i), self.flash.gshift_binding(i)),
             ] {
-                // Bindings the controls can't produce (unnamed ones, and macros until they're
-                // verified) may only stay where they were read.
-                let foreign = matches!(now, Binding::Raw(_))
-                    || (matches!(now, Binding::Macro { .. }) && !MACROS_VERIFIED);
-                if foreign && now != saved {
-                    return Err(refuse(format!(
-                        "button {} has a binding the app can't set",
-                        i + 1
-                    )));
+                if now == saved {
+                    continue;
+                }
+                let problem = match now {
+                    Binding::Raw(_) => Some("a binding the app can't set".to_string()),
+                    Binding::Macro { .. } if !MACROS_VERIFIED => {
+                        Some("a macro, which isn't verified on this mouse yet".to_string())
+                    }
+                    Binding::Macro { sector, .. } if !self.is_macro_sector(sector as u16) => {
+                        Some(format!("sector {sector}, outside the macro sectors"))
+                    }
+                    _ => None,
+                };
+                if let Some(what) = problem {
+                    return Err(refuse(format!("button {} would get {what}", i + 1)));
                 }
             }
             if !self.gshift && p.gshift_binding(i) != self.flash.gshift_binding(i) {
                 return Err(refuse("this mouse has no G-Shift bank"));
-            }
-        }
-        for i in 0..16 {
-            for b in [p.binding(i), p.gshift_binding(i)] {
-                if let Binding::Macro { sector, .. } = b
-                    && !self.is_macro_sector(sector as u16)
-                {
-                    return Err(refuse(format!(
-                        "button {} points at sector {sector}, outside the macro sectors",
-                        i + 1
-                    )));
-                }
             }
         }
         let (min, max, step) = self.dpi_range;
@@ -4073,10 +4069,13 @@ mod tests {
         let (mut s, st, _tmp) = session("macro-guards");
         let data = sealed_macro(&TYPE_A);
         let erased = [0xFF; SECTOR_SIZE];
+        // Each with its real bytes as `original`, so only the sector guard can refuse.
         for sector in [0, 1, 5, 16, 0x0100, 0x0101] {
+            let real = st.borrow().sectors.get(&sector).copied().unwrap_or(erased);
+            let e = s.write_macro_sector(sector, &data, &real).unwrap_err();
             assert!(
-                s.write_macro_sector(sector, &data, &erased).is_err(),
-                "{sector:#x}"
+                e.to_string().contains("not a macro sector"),
+                "{sector:#x}: {e}"
             );
         }
         assert!(
@@ -4117,12 +4116,24 @@ mod tests {
     #[test]
     fn macro_bindings_must_point_into_the_macro_sectors() {
         let (mut s, _st, _tmp) = session("macro-validate");
-        // A macro binding the mouse already holds stays allowed only inside the macro area.
-        for (sector, ok) in [(6u8, true), (15, true), (3, false), (0, false), (16, false)] {
+        for (sector, ok) in [
+            (5u16, false),
+            (6, true),
+            (15, true),
+            (16, false),
+            (0x0101, false),
+        ] {
+            assert_eq!(s.is_macro_sector(sector), ok, "sector {sector:#x}");
+        }
+        // Whatever another tool left in a slot is kept, wherever it points.
+        for sector in [0u8, 3, 6, 16] {
             let m = Binding::Macro { sector, address: 0 };
             s.flash.set_gshift_binding(4, m);
             s.flash.set_binding(8, m);
-            assert_eq!(s.validate(&s.flash.clone()).is_ok(), ok, "sector {sector}");
+            assert!(
+                s.validate(&s.flash.clone()).is_ok(),
+                "kept, sector {sector}"
+            );
         }
         // A new macro binding is refused while macros are unverified, wherever it points.
         let (mut s, _st, _tmp) = session("macro-validate-new");
@@ -4134,12 +4145,7 @@ mod tests {
                 address: 0,
             },
         );
-        assert!(
-            s.validate(&p)
-                .unwrap_err()
-                .to_string()
-                .contains("can't set")
-        );
+        assert!(s.validate(&p).unwrap_err().to_string().contains("verified"));
         s.staged = p;
         assert!(s.save().is_err());
     }
@@ -4595,6 +4601,21 @@ mod tests {
         assert_eq!(new[124..128], [0x80, 0x02, 0x00, 0x04]);
         assert_eq!(new[253..255], [0xB5, 0x76]);
         assert!(crc_ok(&new));
+    }
+
+    #[test]
+    fn another_tools_words_in_hidden_slots_never_block_saving() {
+        let (mut s, st, _tmp) = session_with("hidden-slots", |f| {
+            let mut p = Profile(f.sectors[&1]);
+            p.0[32 + 4 * 12..32 + 4 * 13].copy_from_slice(&[0, 0, 0, 0]); // slot 13: all zero
+            p.0[96 + 4 * 14..96 + 4 * 15].copy_from_slice(&[0x00, 0x02, 0x00, 0x10]); // into a profile
+            f.sectors.insert(1, p.sealed());
+        });
+        s.set("dpi1", &Value::Number(500.0)).unwrap();
+        s.save().unwrap();
+        let saved = Profile(st.borrow().sectors[&1]);
+        assert_eq!(saved.dpi(0), 500);
+        assert_eq!(saved.0[32 + 4 * 12..32 + 4 * 13], [0, 0, 0, 0], "kept");
     }
 
     /// Read-only: the real detection and open path, then every control. Sends getters only.
