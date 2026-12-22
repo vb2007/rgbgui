@@ -1,0 +1,485 @@
+//! End-to-end: the real UI and worker on the mock backend, headless through Slint's testing
+//! backend. Tests find elements by `accessible-id` and drive them through accessibility actions:
+//! `device:<device>` (sidebar), `status:<device>` (banner), `<device>/<control>` (control),
+//! `<device>/<control>/<index|count|fill>` (key, LED, button row, LED count, "Fill all").
+//!
+//! One `#[test]`, because the platform can only be set once per process.
+
+use crate::{AppWindow, Backend, Control, ControlKind};
+use i_slint_backend_testing::{ElementHandle, ElementQuery};
+use slint::platform::PointerEventButton;
+use slint::{Color, ComponentHandle, Model};
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::task::{Poll, Waker};
+use std::time::Duration;
+
+#[test]
+fn ui_on_mock_backend() {
+    // The library in a bin test isn't cfg(test), so config::save would reach the real
+    // ~/.config: point it at a private directory first, in case a future step saves.
+    let config = std::env::temp_dir().join(format!("rgbgui-e2e-config-{}", std::process::id()));
+    // SAFETY: set before the worker thread starts, and nothing else in this binary reads the env.
+    unsafe {
+        std::env::set_var("RGBGUI_MOCK", "1");
+        std::env::set_var("XDG_CONFIG_HOME", &config);
+    }
+    i_slint_backend_testing::init_integration_test_with_system_time();
+    slint::spawn_local(async {
+        scenario().await;
+        slint::quit_event_loop().unwrap();
+    })
+    .unwrap();
+    slint::run_event_loop().unwrap();
+}
+
+async fn scenario() {
+    let ui = AppWindow::new().unwrap();
+    crate::glue::connect(&ui);
+    ui.show().unwrap();
+    // Tall enough that every control row is laid out and instantiated.
+    ui.window()
+        .set_size(slint::LogicalSize::new(1400.0, 6000.0));
+
+    // Every mock device appears in the sidebar, and the one without access shows its banner.
+    until("mock devices", || devices(&ui).len() == 4).await;
+    for id in [
+        "mock:keyboard",
+        "mock:mouse",
+        "mock:motherboard",
+        "mock:ram",
+    ] {
+        assert!(
+            find(&ui, &format!("device:{id}")).is_some(),
+            "sidebar entry for {id}"
+        );
+    }
+    select(&ui, "mock:ram").await;
+    let banner = find(&ui, "status:mock:ram").expect("permission banner");
+    let text = banner
+        .accessible_value()
+        .or(banner.accessible_label())
+        .unwrap_or_default();
+    assert!(text.contains("permission denied"), "banner says {text}");
+
+    // Every control of every device renders, whatever its kind.
+    let mut kinds = Vec::new();
+    for id in ["mock:keyboard", "mock:mouse", "mock:motherboard"] {
+        select(&ui, id).await;
+        for c in controls(&ui, id) {
+            assert!(
+                renders(&ui, &format!("{id}/{}", c.id)),
+                "{id}/{} ({:?}) renders",
+                c.id,
+                c.kind
+            );
+            kinds.push(c.kind);
+        }
+    }
+    for kind in [
+        ControlKind::Color,
+        ControlKind::Choice,
+        ControlKind::Slider,
+        ControlKind::Toggle,
+        ControlKind::Action,
+        ControlKind::Readout,
+        ControlKind::PerKey,
+        ControlKind::Strip,
+        ControlKind::PerKeyValue,
+        ControlKind::ButtonMap,
+    ] {
+        assert!(kinds.contains(&kind), "mock covers {kind:?}");
+    }
+
+    // Each change goes UI → worker → mock device and comes back as the device's new state.
+    select(&ui, "mock:mouse").await;
+    set(&ui, "mock:mouse/dpi", "3200");
+    until("dpi 3200", || {
+        control(&ui, "mock:mouse", "dpi").value == 3200.0
+    })
+    .await;
+    set(&ui, "mock:mouse/rate", "500 Hz");
+    until("rate 500 Hz", || {
+        control(&ui, "mock:mouse", "rate").index == 2
+    })
+    .await;
+    set(&ui, "mock:mouse/color", "#ff8000");
+    until("logo colour", || {
+        control(&ui, "mock:mouse", "color").color == Color::from_rgb_u8(255, 128, 0)
+    })
+    .await;
+    set(&ui, "mock:mouse/buttons/5", "Disabled");
+    until("binding", || {
+        control(&ui, "mock:mouse", "buttons")
+            .bindings
+            .row_data(5)
+            .unwrap()
+            .action
+            == 7
+    })
+    .await;
+
+    select(&ui, "mock:keyboard").await;
+    press(&ui, "mock:keyboard/nkro");
+    until("nkro off", || !control(&ui, "mock:keyboard", "nkro").on).await;
+    // Per-key colours are write-only: unknown until set.
+    assert_eq!(value(&ui, "mock:keyboard/keys/0"), "unknown");
+    set(&ui, "mock:keyboard/keys/0", "#010203");
+    until("key colour", || {
+        control(&ui, "mock:keyboard", "keys")
+            .keys
+            .row_data(0)
+            .unwrap()
+            .color
+            == Color::from_rgb_u8(1, 2, 3)
+    })
+    .await;
+    // Per-key values: a number snapped to the step by the device model, and a per-key mode
+    // by option text.
+    set(&ui, "mock:keyboard/actuation/0", "1.24");
+    until("actuation 1.2 mm", || {
+        let key = control(&ui, "mock:keyboard", "actuation")
+            .keys
+            .row_data(0)
+            .unwrap();
+        key.known
+            && (key.value - 1.2).abs() < 1e-4
+            && value(&ui, "mock:keyboard/actuation/0") == "1.2"
+    })
+    .await;
+    assert_eq!(value(&ui, "mock:keyboard/key-mode/0"), "unknown");
+    set(&ui, "mock:keyboard/key-mode/0", "Rapid trigger");
+    until("key mode", || {
+        element(&ui, "mock:keyboard/key-mode/0")
+            .accessible_value()
+            .is_some_and(|v| v == "Rapid trigger")
+    })
+    .await;
+    // A mode change brings that mode's parameters: Wave has a speed and no colour.
+    set(&ui, "mock:keyboard/mode", "Wave");
+    until("wave parameters", || {
+        find(&ui, "mock:keyboard/speed").is_some()
+    })
+    .await;
+    assert!(find(&ui, "mock:keyboard/color").is_none());
+    // Presses are never merged: the first save is slow, so the next two queue up together.
+    for _ in 0..3 {
+        press(&ui, "mock:keyboard/save");
+    }
+    until("three saves", || {
+        control(&ui, "mock:keyboard", "presses").text == "3"
+    })
+    .await;
+
+    // A write-only controller: everything reads "unknown" until the user sets it, and one
+    // write never makes up values for the others.
+    select(&ui, "mock:motherboard").await;
+    let unknown = [
+        "mock:motherboard/chipset",
+        "mock:motherboard/effect",
+        "mock:motherboard/speed",
+        "mock:motherboard/enabled",
+        "mock:motherboard/fan",
+        "mock:motherboard/dled1/0",
+    ];
+    for id in unknown {
+        assert_eq!(value(&ui, id), "unknown", "{id} at start");
+    }
+    set(&ui, "mock:motherboard/chipset", "#123456");
+    until("chipset known", || {
+        value(&ui, "mock:motherboard/chipset") == "#123456"
+    })
+    .await;
+    for id in &unknown[1..] {
+        assert_eq!(value(&ui, id), "unknown", "{id} after another write");
+    }
+    set(&ui, "mock:motherboard/effect", "Pulse");
+    until("effect known", || {
+        value(&ui, "mock:motherboard/effect") == "Pulse"
+    })
+    .await;
+    set(&ui, "mock:motherboard/speed", "5");
+    // the device's reply, not the slider's own state: known and 5 in the model
+    until("speed known", || {
+        let c = control(&ui, "mock:motherboard", "speed");
+        !c.unknown && c.value == 5.0 && value(&ui, "mock:motherboard/speed") == "5"
+    })
+    .await;
+    // Focus after turning on an unknown switch by keyboard. Clicking the LED count field
+    // focuses it; Shift+Tab steps back to the switches above it (fan, then lighting).
+    let back: slint::SharedString = slint::platform::Key::Backtab.into();
+    let tab: slint::SharedString = slint::platform::Key::Tab.into();
+    let count = element(&ui, "mock:motherboard/dled1/count");
+    // Positive case: Space turns the unknown fan switch on, and the known switch that replaces
+    // it takes focus, so the next Space flips it back off.
+    count.single_click(PointerEventButton::Left).await;
+    key(&ui, &back);
+    key(&ui, " ");
+    until("fan on", || control(&ui, "mock:motherboard", "fan").on).await;
+    assert_ne!(value(&ui, "mock:motherboard/fan"), "unknown");
+    key(&ui, " ");
+    until("fan off again", || {
+        !control(&ui, "mock:motherboard", "fan").on
+    })
+    .await;
+    // Negative case: the user tabs away before the reply arrives (two slow saves are queued
+    // ahead of it). The known switch must not take focus back, so a later Space can't flip it.
+    count.single_click(PointerEventButton::Left).await;
+    key(&ui, &back);
+    key(&ui, &back);
+    press(&ui, "mock:motherboard/save");
+    press(&ui, "mock:motherboard/save");
+    key(&ui, " ");
+    key(&ui, &tab);
+    assert_eq!(
+        value(&ui, "mock:motherboard/enabled"),
+        "unknown",
+        "the reply must still be pending"
+    );
+    until("lighting on", || {
+        control(&ui, "mock:motherboard", "enabled").on
+    })
+    .await;
+    key(&ui, " ");
+    // a round-trip barrier: the worker answers in order, so a stray flip would land first
+    set(&ui, "mock:motherboard/dled1/count", "40");
+    until("barrier", || {
+        control(&ui, "mock:motherboard", "dled1").colors.row_count() == 40
+    })
+    .await;
+    assert!(
+        control(&ui, "mock:motherboard", "enabled").on,
+        "Space after Tab flipped the switch"
+    );
+    set(&ui, "mock:motherboard/dled1/39", "#00ff00");
+    until("last LED green", || {
+        control(&ui, "mock:motherboard", "dled1")
+            .colors
+            .row_data(39)
+            == Some(Color::from_rgb_u8(0, 255, 0))
+    })
+    .await;
+    // LEDs added by a longer strip start unknown.
+    assert_eq!(value(&ui, "mock:motherboard/dled1/38"), "unknown");
+
+    // The real pointer and keyboard paths, not accessibility set-value: each one runs its own
+    // glue handler, checked on the device-reported model.
+    let rgb = |r, g, b| Color::from_rgb_u8(r, g, b);
+    // fill-leds: "Fill all" paints every LED with the strip's brush (red by default)
+    press(&ui, "mock:motherboard/dled1/fill");
+    until("strip filled", || {
+        let colors = control(&ui, "mock:motherboard", "dled1").colors;
+        colors.row_count() == 40 && colors.iter().all(|c| c == rgb(255, 0, 0))
+    })
+    .await;
+    // set-led-color: a key's default action paints it with the keyboard's brush (#00c8ff)
+    select(&ui, "mock:keyboard").await;
+    press(&ui, "mock:keyboard/keys/1");
+    until("key painted", || {
+        control(&ui, "mock:keyboard", "keys")
+            .keys
+            .row_data(1)
+            .unwrap()
+            .color
+            == rgb(0, 0xc8, 0xff)
+    })
+    .await;
+    // the key also changes locally at once; a later reply from the device replaces every row
+    // with what the device reports, so only a real write keeps the colour
+    roundtrip(&ui, "mock:keyboard", "brightness", "40").await;
+    assert_eq!(
+        control(&ui, "mock:keyboard", "keys")
+            .keys
+            .row_data(1)
+            .unwrap()
+            .color,
+        rgb(0, 0xc8, 0xff)
+    );
+    // set-selected-keys: select a key-mode key, then "Apply" writes the staged option (Normal)
+    press(&ui, "mock:keyboard/key-mode/2");
+    by_label(&ui, "Apply Key mode to selected keys").invoke_accessible_default_action();
+    until("key mode applied", || {
+        let key = control(&ui, "mock:keyboard", "key-mode")
+            .keys
+            .row_data(2)
+            .unwrap();
+        key.known && key.value == 0.0 && value(&ui, "mock:keyboard/key-mode/2") == "Normal"
+    })
+    .await;
+    // set-choice: click the ComboBox, Down, Enter (500 Hz → 1000 Hz)
+    select(&ui, "mock:mouse").await;
+    let down: slint::SharedString = slint::platform::Key::DownArrow.into();
+    let enter: slint::SharedString = slint::platform::Key::Return.into();
+    element(&ui, "mock:mouse/rate")
+        .single_click(PointerEventButton::Left)
+        .await;
+    key(&ui, &down);
+    key(&ui, &enter);
+    until("rate 1000 Hz", || {
+        control(&ui, "mock:mouse", "rate").index == 3
+    })
+    .await;
+    // set-binding: the same on a button-map row (Left click → Right click)
+    element(&ui, "mock:mouse/buttons/0")
+        .single_click(PointerEventButton::Left)
+        .await;
+    key(&ui, &down);
+    key(&ui, &enter);
+    until("binding", || {
+        control(&ui, "mock:mouse", "buttons")
+            .bindings
+            .row_data(0)
+            .unwrap()
+            .action
+            == 1
+    })
+    .await;
+    // the row also changes locally at once; check it survives the device's next reply
+    roundtrip(&ui, "mock:mouse", "dpi", "800").await;
+    assert_eq!(
+        control(&ui, "mock:mouse", "buttons")
+            .bindings
+            .row_data(0)
+            .unwrap()
+            .action,
+        1
+    );
+    // last: the picker popup stays open after a pick
+    // set-color: open the swatch's picker and press a preset
+    press(&ui, "mock:mouse/color");
+    by_label(&ui, "Preset #00ffff").invoke_accessible_default_action();
+    until("logo cyan", || {
+        control(&ui, "mock:mouse", "color").color == rgb(0, 255, 255)
+    })
+    .await;
+}
+
+/// Writes a slider and waits for the device's reply, which carries every control of the device.
+async fn roundtrip(ui: &AppWindow, device: &str, control_id: &str, number: &str) {
+    set(ui, &format!("{device}/{control_id}"), number);
+    let want: f32 = number.parse().unwrap();
+    until(&format!("{device}/{control_id} = {number}"), || {
+        control(ui, device, control_id).value == want
+    })
+    .await;
+}
+
+fn by_label(ui: &AppWindow, label: &str) -> ElementHandle {
+    ElementHandle::find_by_accessible_label(ui, label)
+        .next()
+        .unwrap_or_else(|| panic!("no element labelled {label}"))
+}
+
+fn value(ui: &AppWindow, id: &str) -> String {
+    element(ui, id)
+        .accessible_value()
+        .unwrap_or_default()
+        .to_string()
+}
+
+fn devices(ui: &AppWindow) -> Vec<crate::Device> {
+    ui.global::<Backend>().get_devices().iter().collect()
+}
+
+fn controls(ui: &AppWindow, device: &str) -> Vec<Control> {
+    let d = devices(ui)
+        .into_iter()
+        .find(|d| d.id == device)
+        .unwrap_or_else(|| panic!("no {device}"));
+    d.controls.iter().collect()
+}
+
+fn control(ui: &AppWindow, device: &str, id: &str) -> Control {
+    controls(ui, device)
+        .into_iter()
+        .find(|c| c.id == id)
+        .unwrap_or_else(|| panic!("no {device}/{id}"))
+}
+
+fn find(ui: &AppWindow, id: &str) -> Option<ElementHandle> {
+    let id = id.to_string();
+    ElementQuery::from_root(ui)
+        .match_descendants()
+        .match_predicate(move |e| e.accessible_id().is_some_and(|a| a == id.as_str()))
+        .find_first()
+}
+
+/// A control renders as an element with its id, or, for composite widgets (keyboard,
+/// strip, button map), as elements whose ids start with `<id>/`.
+fn renders(ui: &AppWindow, id: &str) -> bool {
+    let prefix = format!("{id}/");
+    let id = id.to_string();
+    ElementQuery::from_root(ui)
+        .match_descendants()
+        .match_predicate(move |e| {
+            e.accessible_id()
+                .is_some_and(|a| a == id.as_str() || a.starts_with(&prefix))
+        })
+        .find_first()
+        .is_some()
+}
+
+/// Presses and releases one key on the window's focused element.
+fn key(ui: &AppWindow, text: &str) {
+    use slint::platform::WindowEvent;
+    let text: slint::SharedString = text.into();
+    ui.window()
+        .dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+    ui.window()
+        .dispatch_event(WindowEvent::KeyReleased { text });
+}
+
+fn element(ui: &AppWindow, id: &str) -> ElementHandle {
+    find(ui, id).unwrap_or_else(|| panic!("no element {id}"))
+}
+
+fn set(ui: &AppWindow, id: &str, value: &str) {
+    element(ui, id).set_accessible_value(value);
+}
+
+fn press(ui: &AppWindow, id: &str) {
+    element(ui, id).invoke_accessible_default_action();
+}
+
+async fn select(ui: &AppWindow, device: &str) {
+    press(ui, &format!("device:{device}"));
+    let first = controls(ui, device)
+        .first()
+        .map(|c| format!("{device}/{}", c.id));
+    match first {
+        Some(id) => until(&format!("{device} page"), || find(ui, &id).is_some()).await,
+        None => sleep(Duration::from_millis(50)).await,
+    }
+}
+
+/// Waits up to 3 s for `cond`, letting the event loop deliver worker updates meanwhile.
+async fn until(what: &str, mut cond: impl FnMut() -> bool) {
+    for _ in 0..300 {
+        if cond() {
+            return;
+        }
+        sleep(Duration::from_millis(10)).await;
+    }
+    panic!("timed out waiting for {what}");
+}
+
+fn sleep(duration: Duration) -> impl Future<Output = ()> {
+    let state = Rc::new(RefCell::new((false, None::<Waker>)));
+    let timer_state = state.clone();
+    slint::Timer::single_shot(duration, move || {
+        let mut s = timer_state.borrow_mut();
+        s.0 = true;
+        if let Some(w) = s.1.take() {
+            w.wake();
+        }
+    });
+    std::future::poll_fn(move |cx| {
+        let mut s = state.borrow_mut();
+        if s.0 {
+            Poll::Ready(())
+        } else {
+            s.1 = Some(cx.waker().clone());
+            Poll::Pending
+        }
+    })
+}

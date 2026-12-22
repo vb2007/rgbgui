@@ -92,7 +92,18 @@ impl Device for Mock {
 
     fn set(&mut self, control: &str, value: &Value) -> io::Result<()> {
         self.check()?;
-        apply(&mut self.state, control, value)
+        apply(&mut self.state, control, value)?;
+        // Count presses in a readout, so tests can see that no press was lost.
+        if *value == Value::Trigger {
+            // as slow as a real save to flash, so later commands queue up behind it
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            for c in &mut self.state {
+                if let ("presses", Kind::Readout(n)) = (&*c.id, &mut c.kind) {
+                    *n = (n.parse::<u32>().unwrap_or(0) + 1).to_string();
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -174,6 +185,7 @@ fn keyboard() -> Vec<Control> {
         .group("Keys"),
         Control::new("nkro", "N-key rollover", Kind::Toggle(Some(true))).group("Keyboard"),
         Control::new("save", "Save to device", Kind::Action),
+        Control::new("presses", "Saves", Kind::Readout("0".into())).group("Info"),
         Control::new("firmware", "Firmware", Kind::Readout("1.0.4".into())).group("Info"),
         Control::new("layer1", "Layer 1", keymap()).group("Keymap"),
         Control::new("macros", "Macros", macros()).group("Keymap"),
@@ -245,6 +257,7 @@ fn motherboard() -> Vec<Control> {
         )
         .group("Zones"),
         Control::new("enabled", "Lighting on", Kind::Toggle(None)).group("Zones"),
+        Control::new("fan", "Fan header LED", Kind::Toggle(None)).group("Zones"),
         Control::new(
             "dled1",
             "D_LED1",

@@ -4,6 +4,9 @@
 use std::error::Error;
 use std::time::Duration;
 
+// needs Slint debug info, which only debug builds carry (build.rs)
+#[cfg(all(test, debug_assertions))]
+mod e2e;
 mod glue;
 
 slint::include_modules!();
