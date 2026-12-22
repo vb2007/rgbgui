@@ -155,7 +155,9 @@ impl Backend for Hwmon {
         let (dir, n) = self.find(id)?;
         let enable = number(&dir, &format!("pwm{n}_enable"))?;
         let pwm = number(&dir, &format!("pwm{n}"))?;
-        let foreign = last.is_some_and(|d| enable != 1 || pwm.abs_diff(raw(d)) > 3);
+        // it87 reports manual 255 as mode 0 ("full speed") on channels without an on/off bit
+        let ours = |d: u8| enable == 1 || (enable == 0 && raw(d) == 255);
+        let foreign = last.is_some_and(|d| !ours(d) || pwm.abs_diff(raw(d)) > 3);
         Ok(FanReading {
             speed: read(&dir, &format!("fan{n}_input")).and_then(|v| v.parse().ok()),
             foreign,
@@ -188,9 +190,11 @@ impl Backend for Hwmon {
                 .ok_or_else(|| io::Error::other(format!("{id}: bad saved state {saved:?}")))
         };
         let (enable, pwm) = (field("enable")?, field("pwm")?);
-        // the duty first: it only matters if the saved mode is manual, and then it must be in
-        // place before the mode is
-        write(&dir, &format!("pwm{n}"), &pwm.to_string())?;
+        // the duty only matters in manual mode, and then goes first; newer it87 chips refuse a
+        // duty write (EBUSY) while a channel is automatic, so only then
+        if enable == 1 {
+            write(&dir, &format!("pwm{n}"), &pwm.to_string())?;
+        }
         write(&dir, &format!("pwm{n}_enable"), &enable.to_string())
     }
 }
@@ -313,9 +317,10 @@ pub(crate) mod tests {
             }
         );
         h.restore(id, &saved).unwrap();
+        // back to automatic; the duty isn't written in automatic mode
         assert_eq!(
             (file(&root, "pwm2_enable"), file(&root, "pwm2")),
-            ("2".into(), "90".into())
+            ("2".into(), "77".into())
         );
         assert_eq!(file(&root, "pwm2_auto_point1_pwm"), "60");
         assert!(!allowed("pwm2_auto_point1_pwm") && !allowed("fan1_min") && !allowed("pwm"));
@@ -336,6 +341,46 @@ pub(crate) mod tests {
         assert!(h.read(id, Some(50)).unwrap().foreign);
         // before our first write nothing is foreign
         assert!(!h.read(id, None).unwrap().foreign);
+    }
+
+    /// it87 without the on/off bit: manual 255 reads back as mode 0.
+    #[test]
+    fn full_speed_reading_back_as_mode_0_is_still_ours() {
+        let root = fake("mode0");
+        let mut h = Hwmon::new(&root, true);
+        let id = "it8689@it87.2624/pwm1";
+        h.set(id, 100).unwrap();
+        fs::write(root.join("hwmon3/pwm1_enable"), "0").unwrap();
+        assert!(!h.read(id, Some(100)).unwrap().foreign);
+        // at any other duty, mode 0 is someone else
+        h.set(id, 60).unwrap();
+        fs::write(root.join("hwmon3/pwm1_enable"), "0").unwrap();
+        assert!(h.read(id, Some(60)).unwrap().foreign);
+    }
+
+    /// A channel saved in automatic mode is restored without touching its duty, which newer
+    /// it87 chips refuse in automatic mode.
+    #[test]
+    fn an_automatic_channel_is_restored_by_its_mode_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = fake("ebusy");
+        let mut h = Hwmon::new(&root, true);
+        let id = "it8689@it87.2624/pwm2";
+        let pwm = root.join("hwmon3/pwm2");
+        fs::set_permissions(&pwm, fs::Permissions::from_mode(0o444)).unwrap();
+        if fs::write(&pwm, "90").is_ok() {
+            return; // running as root: permissions can't make the write fail
+        }
+        fs::write(root.join("hwmon3/pwm2_enable"), "1").unwrap();
+        h.restore(id, "enable=2 pwm=90").unwrap();
+        assert_eq!(file(&root, "pwm2_enable"), "2");
+        fs::set_permissions(&pwm, fs::Permissions::from_mode(0o644)).unwrap();
+        // a manual original gets its duty back first
+        h.restore(id, "enable=1 pwm=120").unwrap();
+        assert_eq!(
+            (file(&root, "pwm2_enable"), file(&root, "pwm2")),
+            ("1".into(), "120".into())
+        );
     }
 
     #[test]

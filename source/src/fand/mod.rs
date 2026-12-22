@@ -752,7 +752,7 @@ mod tests {
         assert_eq!(hwmon::tests::file(&root, "pwm2"), "255");
         assert_eq!(hwmon::tests::file(&root, "pwm2_enable"), "1");
         drop(h);
-        assert_eq!(hwmon::tests::file(&root, "pwm2"), "90");
+        // automatic again; its duty is the chip's own business then (not written back)
         assert_eq!(hwmon::tests::file(&root, "pwm2_enable"), "2");
     }
 
@@ -774,17 +774,25 @@ mod tests {
         );
         h.handle(&req);
         h.tick(0.0);
-        let pwm = root.join("hwmon3/pwm2");
-        fs::set_permissions(&pwm, fs::Permissions::from_mode(0o444)).unwrap();
-        if fs::write(&pwm, "255").is_ok() {
+        // the mode can't be written back: the restore fails and the entry stays
+        let enable = root.join("hwmon3/pwm2_enable");
+        fs::set_permissions(&enable, fs::Permissions::from_mode(0o444)).unwrap();
+        if fs::write(&enable, "1").is_ok() {
             return; // running as root: permissions can't make the write fail
         }
+        let original = format!("{id}\tenable=2 pwm=90\n");
         h.handle(&format!(r#"{{"cmd":"release","channel":"{id}"}}"#));
+        assert_eq!(fs::read_to_string(p.state()).unwrap(), original);
         h.handle(&req);
-        fs::set_permissions(&pwm, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(
+            fs::read_to_string(p.state()).unwrap(),
+            original,
+            "not our manual state"
+        );
+        fs::set_permissions(&enable, fs::Permissions::from_mode(0o644)).unwrap();
         drop(h);
-        // automatic again; its duty is the chip's own business then (not written back)
         assert_eq!(hwmon::tests::file(&root, "pwm2_enable"), "2");
+        assert_eq!(fs::read_to_string(p.state()).unwrap(), "");
     }
 
     #[test]
