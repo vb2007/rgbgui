@@ -168,8 +168,9 @@ fn binding_ok(r: &Report) -> bool {
         && r[12..].iter().all(|b| *b == 0)
 }
 
-/// Fn or Right Fn (`0A 01 xx xx`): never toggled, mod-tapped or bound in an auxiliary layer,
-/// our safety rule (#137); a latched Fn turns later presses into Fn combos.
+/// Fn or Right Fn (`0A 01 xx xx`): this app never toggles or mod-taps it, nor binds it in an
+/// auxiliary layer, as far as it can know the key's mode (see `KEY_MODES`); our safety rule
+/// (#137), since a latched Fn turns later presses into Fn combos.
 fn fn_action(code: [u8; 4]) -> bool {
     code[..2] == [0x0A, 0x01]
 }
@@ -1721,6 +1722,32 @@ const MODE_BYTES: [u8; 5] = [0x00, 0x80, 0x04, 0x05, MOD_TAP];
 const MOD_TAP: u8 = 0x03;
 /// The modes that bind or latch the key's action: refused on Fn keys and actions.
 const ADVANCED: [u8; 3] = [0x04, 0x05, MOD_TAP];
+/// The keys this app put in an `ADVANCED` mode, kept across runs (`slot=mode`, hex): modes
+/// can't be read back on 1.13, and the Fn guard must still know them after a restart. Marked
+/// before the first SET of a change into such a mode, cleared once a Normal or rapid-trigger
+/// record has landed.
+/// shortcut: a key with no mark counts as Normal, so a mode set by the vendor app (or before
+/// this file existed) is invisible; there is no way to read it.
+const KEY_MODES: &str = "key-modes.conf";
+/// The section in `KEY_MODES`: the model, not the port, so a cable moved to another port keeps
+/// its marks.
+/// shortcut: two AK820 MAX boards would share it (the last write per key wins); key it by a
+/// board id if anyone has two.
+const KEY_MODES_ID: &str = "ajazz_ak820_max:3151:4015";
+
+/// The marks in `KEY_MODES` under `id`, per slot (0 = none). `None` when the file exists but
+/// can't be read or holds something else: then every key counts as maybe advanced.
+fn load_marks(id: &str) -> Option<[u8; 128]> {
+    let saved = crate::config::try_load_in(KEY_MODES, id).ok()?;
+    let mut marks = [0; 128];
+    for (slot, mode) in saved {
+        let slot: usize = slot.parse().ok().filter(|s| *s < marks.len())?;
+        marks[slot] = u8::from_str_radix(&mode, 16)
+            .ok()
+            .filter(|m| ADVANCED.contains(m))?;
+    }
+    Some(marks)
+}
 
 /// One key's Hall settings after a per-key control change, or `None` if the value is out of range.
 pub fn hall_change(key: HallKey, control: &str, v: f32) -> Option<HallKey> {
@@ -2639,6 +2666,9 @@ struct Ak820Max<T: Transport, C: Clock> {
     backup_dir: Option<std::path::PathBuf>,
     /// The items (layers, macro slots) already saved there.
     backed_up: Vec<String>,
+    /// This board's section in `KEY_MODES`, and its marks (`load_marks`).
+    modes_key: String,
+    marks: Option<[u8; 128]>,
 }
 
 impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
@@ -2657,7 +2687,45 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
             actions: Actions::default(),
             backup_dir: None,
             backed_up: Vec::new(),
+            modes_key: KEY_MODES_ID.into(),
+            marks: load_marks(KEY_MODES_ID),
         }
+    }
+
+    /// Whether the key may be in an `ADVANCED` mode: set so this session, marked by an earlier
+    /// run, or the marks can't be read.
+    fn maybe_advanced(&self, slot: u8) -> bool {
+        let slot = usize::from(slot);
+        self.host.hall[slot].is_some_and(|k| ADVANCED.contains(&k.mode))
+            || self.marks.is_none_or(|m| m[slot] != 0)
+    }
+
+    /// The key's mode as far as this app knows: this session's, else its mark, else Normal.
+    fn known_mode(&self, slot: u8) -> Option<u8> {
+        let slot = usize::from(slot);
+        match self.host.hall[slot] {
+            Some(k) => Some(k.mode),
+            None => self.marks.map(|m| m[slot]),
+        }
+    }
+
+    /// Saves `mode` (0 clears) as the key's mark. A failed save keeps the old marks.
+    fn mark(&mut self, slot: u8, mode: u8) -> io::Result<()> {
+        let mut marks = self.marks.ok_or_else(|| {
+            io::Error::other(format!(
+                "{KEY_MODES} can't be read: fix or remove it to change key modes"
+            ))
+        })?;
+        marks[usize::from(slot)] = mode;
+        let saved = marks
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| **m != 0)
+            .map(|(slot, m)| (slot.to_string(), format!("{m:02x}")))
+            .collect();
+        crate::config::save_in(KEY_MODES, &self.modes_key, &saved)?;
+        self.marks = Some(marks);
+        Ok(())
     }
 
     fn link(&mut self) -> io::Result<&mut (Link<T, C>, String)> {
@@ -2747,15 +2815,25 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
         }
     }
 
-    /// The bindings a key mode needs, written before its record (the vendor's order): layers 2
-    /// and 3 must be empty (DKS isn't offered yet); mod-tap's tap slot (layer 1) gets the key's
-    /// layer-1 action if empty, so a tap types as before; any other mode empties it.
+    /// The tap-slot write a key mode needs before its record (the vendor's order), after every
+    /// refusal: mod-tap's tap slot (layer 1) gets the key's layer-1 action if empty, so a tap
+    /// types as before; any other mode empties it. `None`: nothing to write. An advanced mode
+    /// needs layers 2 and 3 empty (DKS isn't offered yet); Normal or rapid trigger on a key
+    /// with bindings there leaves layers 1..3 alone, as layer 1 is then DKS action 2.
+    /// Esc and Fn take only Normal or rapid trigger, and the auxiliary path never writes them.
     /// shortcut: back to Normal keeps the layer-1 action as the user set it (the vendor
-    /// restores the key's factory action, which this driver has no table for).
-    fn prepare_bindings(&mut self, slot: u8, mode: u8) -> io::Result<()> {
+    /// restores the key's factory action, which this driver has no table for). A tap left
+    /// from mod-tap isn't written back: it equals the old action only if never edited.
+    fn plan_bindings(&mut self, slot: u8, mode: u8) -> io::Result<Option<[u8; 4]>> {
+        if [0, 65].contains(&slot) {
+            return Ok(None);
+        }
         let (link, _) = self.link()?;
         let k = key_slots(link, slot).inspect_err(|_| self.drop_link())?;
         if k[2..].iter().any(|a| *a != [0; 4]) {
+            if !ADVANCED.contains(&mode) {
+                return Ok(None);
+            }
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "this key has DKS bindings in layers 2 and 3, which this app can't edit yet",
@@ -2769,7 +2847,7 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
         let tap = match (mode == MOD_TAP, k[1] == [0; 4]) {
             (true, true) => k[0], // the key's layer-1 action, as just read
             (false, false) => [0; 4],
-            _ => return Ok(()), // already as the mode needs
+            _ => return Ok(None), // already as the mode needs
         };
         // decide and skip from the same data: a cache that disagrees with the fresh read is stale
         let cached = self.stored.layers[Layer::Tap1.index()]
@@ -2780,8 +2858,7 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
                 "Layer 1 mod-tap taps changed on the keyboard; reloading",
             ));
         }
-        // the key's mode is unknown from the first SET until its record lands
-        self.write_slot(Layer::Tap1, slot, tap, Some(slot))
+        Ok(Some(tap))
     }
 
     /// Writes one keymap slot unless it already holds `code`: the layer is backed up before its
@@ -3031,8 +3108,17 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
                 let state = self.fresh_switches()?;
                 let (slot, key, report) =
                     encode_hall_change(&state, &self.host.hall, c, *slot, *v)?;
-                if c == "hall_mode" {
-                    self.prepare_bindings(slot, key.mode)?;
+                let tap = match c {
+                    "hall_mode" => self.plan_bindings(slot, key.mode)?,
+                    _ => None,
+                };
+                // marked before the first SET, so a change that fails halfway still counts
+                if ADVANCED.contains(&key.mode) {
+                    self.mark(slot, key.mode)?;
+                }
+                if let Some(tap) = tap {
+                    // the key's mode is unknown from this SET until its record lands
+                    self.write_slot(Layer::Tap1, slot, tap, Some(slot))?;
                 }
                 // unknown until the write is known to have landed; a failed write may have
                 // landed partly, so the key goes back to unknown
@@ -3040,25 +3126,42 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
                 let (link, _) = self.link()?;
                 link.write(&report).inspect_err(|_| self.drop_link())?;
                 self.host.hall[usize::from(slot)] = Some(key); // the board switches to custom (3)
+                if !ADVANCED.contains(&key.mode)
+                    && self.marks.is_some_and(|m| m[usize::from(slot)] != 0)
+                {
+                    // the record landed: a failed save only keeps refusing Fn on this key
+                    let _ = self.mark(slot, 0);
+                }
                 Ok(())
             }
             (id, Value::Action(i, action)) if Layer::from_id(id).is_some() => {
                 let layer = Layer::from_id(id).expect("matched");
                 let slot = keymap_keys().get(*i).ok_or_else(invalid)?.1;
                 let code = self.actions.encode(action, layer, slot)?;
-                let mode = self.host.hall[usize::from(slot)].map(|k| k.mode);
-                if layer == Layer::Base1
-                    && fn_action(code)
-                    && mode.is_some_and(|m| ADVANCED.contains(&m))
-                {
-                    return Err(fn_keeps_normal());
-                }
-                let mod_tap = mode == Some(MOD_TAP);
-                if layer == Layer::Tap1 && code != [0; 4] && !mod_tap {
+                if layer == Layer::Base1 && fn_action(code) && self.maybe_advanced(slot) {
                     return Err(io::Error::new(
                         io::ErrorKind::Unsupported,
-                        "a tap action needs the key in Mod-tap mode (set this session)",
+                        "this key may be in a toggle or mod-tap mode: set its Key mode to Normal \
+                         before making it Fn (a latched Fn would act as Fn combos)",
                     ));
+                }
+                if layer == Layer::Tap1 {
+                    if code != [0; 4] && self.known_mode(slot) != Some(MOD_TAP) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::Unsupported,
+                            "a tap action needs the key in Mod-tap mode (set with this app)",
+                        ));
+                    }
+                    // layer 1 is also DKS action 2: never touched on a key with DKS bindings
+                    let (link, _) = self.link()?;
+                    let k = key_slots(link, slot).inspect_err(|_| self.drop_link())?;
+                    if k[2..].iter().any(|a| *a != [0; 4]) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::Unsupported,
+                            "this key has DKS bindings in layers 2 and 3, which this app can't \
+                             edit yet",
+                        ));
+                    }
                 }
                 self.write_slot(layer, slot, code, None)
             }
@@ -3951,6 +4054,11 @@ mod tests {
         let open = Box::new(move || once.take().ok_or_else(|| io::Error::other("reopened")));
         let mut dev = Ak820Max::new("sim".into(), open, FakeClock(now));
         dev.state = Some(captured_state());
+        // its own marks, so tests running at once can't see each other's key modes
+        static SIMS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = SIMS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        dev.modes_key = format!("sim-{n}");
+        dev.marks = load_marks(&dev.modes_key);
         dev
     }
 
@@ -4467,6 +4575,133 @@ mod tests {
         );
         let e = r.unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::Unsupported, "{e}");
+    }
+
+    /// A simulated keyboard sharing `key`'s marks, as after a restart.
+    fn restarted(key: &str, replies: &[&str]) -> Ak820Max<Fake, FakeClock> {
+        let mut dev = sim_with_layers(replies);
+        dev.modes_key = key.into();
+        dev.marks = load_marks(key);
+        dev
+    }
+
+    /// F10 remapped to Fn: refused by the mode guard itself, before anything is read or sent.
+    fn fn_remap_refused(dev: &mut Ak820Max<Fake, FakeClock>) -> bool {
+        let k = keymap_keys().iter().position(|(_, s)| *s == 60).unwrap();
+        let fn_named = dev.actions.decode([0x0A, 0x01, 0, 0], Layer::Base1, 60);
+        let r = dev.set("keymap_1", &Value::Action(k, fn_named));
+        let frames = &dev.link.as_ref().unwrap().0.transport.frames;
+        r.is_err_and(|e| e.to_string().contains("set its Key mode to Normal"))
+            && frames
+                .iter()
+                .all(|f| f[0] != op::SET_KEY_SLOT && f[0] != op::GET_KEYMATRIX)
+    }
+
+    #[test]
+    fn a_mode_set_in_an_earlier_run_still_blocks_an_fn_remap() {
+        let key = format!("restart-{}", std::process::id());
+        // run 1 toggles F10; run 2 knows only the mark
+        let mut replies = vec!["8500", "9d03"];
+        for _ in 0..=3 {
+            replies.extend(page_reads(""));
+        }
+        let mut run1 = restarted(&key, &replies);
+        run1.set("hall_mode", &Value::KeyValue(60, 2.0)).unwrap();
+        assert_eq!(load_marks(&key).unwrap()[60], 0x04);
+        let mut run2 = restarted(&key, &[]);
+        assert_eq!(run2.host.hall[60], None, "nothing known this session");
+        assert!(fn_remap_refused(&mut run2));
+        // a Normal record that landed clears the mark (layers 1..3 empty: just the record)
+        let mut run3 = restarted(&key, &replies);
+        run3.set("hall_mode", &Value::KeyValue(60, 0.0)).unwrap();
+        assert_eq!(sim_sets(&run3), [op::SET_HALL_KEY]);
+        assert_eq!(load_marks(&key), Some([0; 128]));
+        // and any 0x1A that lands as Normal (an actuation change on an unknown key) does too
+        let mut run4 = restarted(&key, &[]);
+        run4.mark(60, MOD_TAP).unwrap();
+        let mut run5 = restarted(&key, &["8500", "9d03"]);
+        run5.set("hall_actuation", &Value::KeyValue(60, 1.5))
+            .unwrap();
+        assert_eq!(load_marks(&key), Some([0; 128]));
+        // the mark goes out before the first SET: a change that fails before its record still
+        // counts (here the tap write's backup can't be written)
+        let f10 = format!("{}00004300", "0".repeat(96));
+        let mut replies = vec!["8500", "9d03"];
+        replies.extend(page_reads(&f10));
+        for _ in 1..=3 {
+            replies.extend(page_reads(""));
+        }
+        let mut dev = restarted(&key, &replies);
+        let blocker = std::env::temp_dir().join(format!("rgbgui-test-mark-{}", std::process::id()));
+        std::fs::write(&blocker, b"").unwrap();
+        dev.backup_dir = Some(blocker.join("inside-a-file"));
+        assert!(dev.set("hall_mode", &Value::KeyValue(60, 4.0)).is_err());
+        assert!(sim_sets(&dev).is_empty());
+        assert_eq!(load_marks(&key).unwrap()[60], MOD_TAP);
+        assert!(fn_remap_refused(&mut restarted(&key, &[])));
+        let _ = std::fs::remove_file(blocker);
+    }
+
+    #[test]
+    fn unreadable_marks_count_every_key_as_maybe_advanced() {
+        let key = format!("bad-marks-{}", std::process::id());
+        for (slot, mode) in [("60", "zz"), ("60", "01"), ("200", "04"), ("x", "04")] {
+            let saved = [(slot.to_string(), mode.to_string())].into_iter().collect();
+            crate::config::save_in(KEY_MODES, &key, &saved).unwrap();
+            assert_eq!(load_marks(&key), None, "{slot}={mode}");
+        }
+        let mut dev = restarted(&key, &[]);
+        assert!(fn_remap_refused(&mut dev));
+        assert!(
+            dev.mark(60, 0).is_err(),
+            "no save over a record it can't read"
+        );
+        // a missing section: never set
+        assert_eq!(load_marks("never-saved"), Some([0; 128]));
+        // the section is the model's, whatever the port
+        let open = || Box::new(|| Err(io::Error::other("no device"))) as _;
+        let now = Now::default();
+        let a = Ak820Max::<Fake, FakeClock>::new("p1".into(), open(), FakeClock(now.clone()));
+        let b = Ak820Max::<Fake, FakeClock>::new("p2".into(), open(), FakeClock(now));
+        assert_eq!(
+            (a.modes_key.as_str(), b.modes_key.as_str()),
+            (KEY_MODES_ID, KEY_MODES_ID)
+        );
+    }
+
+    #[test]
+    fn normal_skips_the_bindings_it_cant_touch() {
+        // Esc and Fn: only Normal or rapid trigger, never a layer read or a tap write
+        for slot in [0usize, 65] {
+            let mut dev = sim_with_layers(&["8500", "9d03"]);
+            dev.set("hall_mode", &Value::KeyValue(slot, 0.0)).unwrap();
+            assert_eq!(sim_sets(&dev), [op::SET_HALL_KEY], "slot {slot}");
+            assert!(page_requests(&dev).is_empty());
+        }
+        // a key with DKS bindings (layer 2 bound): Normal sends only the record, layer 1 stays
+        let bound = format!("{}00004300", "0".repeat(96));
+        let mut replies = vec!["8500", "9d03"];
+        replies.extend(page_reads(&bound));
+        replies.extend(page_reads(&bound));
+        replies.extend(page_reads(&bound));
+        replies.extend(page_reads(""));
+        let mut dev = sim_with_layers(&replies);
+        dev.set("hall_mode", &Value::KeyValue(60, 0.0)).unwrap();
+        assert_eq!(sim_sets(&dev), [op::SET_HALL_KEY]);
+        // and a tap can't be cleared there: layer 1 is then DKS action 2
+        let mut replies = Vec::new();
+        replies.extend(page_reads(&bound));
+        replies.extend(page_reads(&bound));
+        replies.extend(page_reads(&bound));
+        replies.extend(page_reads(""));
+        let mut dev = sim_with_layers(&replies);
+        let i = keymap_keys().iter().position(|(_, s)| *s == 60).unwrap();
+        let disabled = dev.actions.decode([0; 4], Layer::Tap1, 60);
+        let e = dev
+            .set("keymap_1_tap", &Value::Action(i, disabled))
+            .unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::Unsupported, "{e}");
+        assert!(sim_sets(&dev).is_empty());
     }
 
     #[test]
