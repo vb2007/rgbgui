@@ -1853,6 +1853,11 @@ const DKS_STAGES: [&str; 4] = [
     "Release past start",
 ];
 const DKS_EVENTS: [&str; 4] = ["None", "Tap", "End of hold", "Hold through"];
+/// The grid a key enters DKS with when its known grid is empty: action 1 (the key's own) held
+/// from press past start until release past start, the vendor's widest bar (3, 3, 2, 0), so the
+/// key types like a normal key until the grid is edited. Its last stage is 0 (no late hold).
+/// The board's own grid can't be read on 1.13, and any DKS record replaces it anyway.
+const DKS_SEED: [u8; 4] = [0x2F, 0, 0, 0];
 /// The DKS start point in mm, the vendor's range.
 const DKS_START: (f32, f32) = (0.5, 2.5);
 /// The keys this app put in an `ADVANCED` mode, kept across runs (`slot=mode`, hex): modes
@@ -1889,7 +1894,11 @@ pub fn hall_change(key: HallKey, control: &str, v: f32) -> Option<HallKey> {
     let mut k = key;
     match control {
         "hall_mode" if v.fract() == 0.0 && v >= 0.0 && (v as usize) < offered_modes().len() => {
-            k.mode = MODE_BYTES[v as usize]
+            k.mode = MODE_BYTES[v as usize];
+            if k.mode == DKS && k.dks_maps == [0; 4] {
+                // an empty grid types nothing; start from one that types like a normal key
+                k.dks_maps = DKS_SEED;
+            }
         }
         // the vendor's 10..=1000 ms in 10 ms steps
         "hall_mt_time" if (10.0..=1000.0).contains(&v) && (v / 10.0).fract() == 0.0 => {
@@ -5220,6 +5229,43 @@ mod tests {
     }
 
     #[test]
+    fn entering_dks_seeds_a_grid_that_types_only_when_the_known_grid_is_empty() {
+        let enter = |key: HallKey| hall_change(key, "hall_mode", 5.0).unwrap();
+        // from an empty grid: action 1 held from press past start to release past start
+        let seeded = enter(HALL_DEFAULT);
+        assert_eq!(seeded.dks_maps, [0x2F, 0, 0, 0]);
+        assert_eq!(dks_cells(seeded.dks_maps)[..4], [3, 3, 2, 0]);
+        let r = encode_hall_key(0, 60, &seeded).unwrap();
+        assert_eq!(
+            &r[..26],
+            &hex("1a00010212003c941c0202052f00000014000000000000000024")[..26]
+        );
+        assert!(
+            payload_ok(&r) && DKS_SEED.iter().all(|m| m >> 6 <= 1),
+            "last stage 0"
+        );
+        // never over a grid set this session, in DKS or left from it
+        let set = HallKey {
+            mode: 0x00,
+            dks_maps: [0x05, 0, 0, 0],
+            ..HALL_DEFAULT
+        };
+        assert_eq!(enter(set).dks_maps, [0x05, 0, 0, 0]);
+        let other_row = HallKey {
+            dks_maps: [0, 0, 0x01, 0],
+            ..HALL_DEFAULT
+        };
+        assert_eq!(enter(other_row).dks_maps, [0, 0, 0x01, 0]);
+        // other modes keep their maps (and send none)
+        assert_eq!(
+            hall_change(HALL_DEFAULT, "hall_mode", 4.0)
+                .unwrap()
+                .dks_maps,
+            [0; 4]
+        );
+    }
+
+    #[test]
     fn dks_is_offered_with_its_controls_and_paths() {
         // offered: a Key mode option, the start point and grid right after the mod-tap time,
         // and the action-row keymaps for layers 2 and 3
@@ -5262,7 +5308,17 @@ mod tests {
             .unwrap();
         assert_eq!(
             (record[3], record[11], record[12..16].to_vec()),
-            (DKS, 5, vec![0; 4])
+            (DKS, 5, DKS_SEED.to_vec())
+        );
+        let shown = dks_controls(&dev.host);
+        let Kind::KeyGrid { values, .. } = &shown[1].kind else {
+            panic!()
+        };
+        let seeded = values[KEYS.iter().position(|k| k.led_index == 60).unwrap()].clone();
+        assert_eq!(
+            seeded.as_deref().map(|c| &c[..4]),
+            Some(&[3, 3, 2, 0][..]),
+            "set, not unknown"
         );
         let i = KEYS.iter().position(|k| k.led_index == 60).unwrap();
         let mut cells = vec![0u8; 16];
@@ -7832,8 +7888,10 @@ mod tests {
     /// - `mod_tap`: the tap slot (layer 1) gets the key's layer-1 action, then the record
     /// - `hold_shift`: the key's layer-1 action (the mod-tap hold) becomes Left Shift
     /// - `hold_restore`: the layer-1 action back to `RGBGUI_AK820_HOLD` (hex, from the backup)
-    /// - `dks`: the DKS record with action 1 (the key's layer-1 action) tapped past the 0.7 mm
-    ///   start and again at the bottom; actions 2..4 must be empty
+    /// - `dks`: the DKS record as the app enters it, with the seeded grid (action 1 held from
+    ///   press past start to release past start); actions 2..4 must be empty
+    /// - `dks_grid`: then the two-depth grid, action 1 tapped past the 0.7 mm start and again at
+    ///   the bottom
     /// - `normal`: the tap slot emptied if it holds anything, then the normal record
     ///
     /// Needs layer 0 and the Custom preset; layers 0..3 are backed up before any binding write.
@@ -7904,7 +7962,7 @@ mod tests {
             write_key_slot(&mut link, &mut stored, layer, slot, code)
                 .expect("binding write failed or didn't land: stop");
         };
-        if ["toggle_hold", "toggle_dots", "mod_tap", "dks"].contains(&step.as_str()) {
+        if ["toggle_hold", "toggle_dots", "mod_tap", "dks", "dks_grid"].contains(&step.as_str()) {
             assert!(
                 !fn_action(k[0]),
                 "the key's layer-1 action is Fn: not writing"
@@ -7932,11 +7990,16 @@ mod tests {
                 bind(Layer::Base1, code);
                 None
             }
-            "dks" => {
+            "dks" | "dks_grid" => {
                 assert!(k[1] == [0; 4], "layer 1 holds a binding: not writing");
+                let maps = if step == "dks" {
+                    DKS_SEED
+                } else {
+                    [0x05, 0, 0, 0]
+                };
                 let key = HallKey {
                     mode: DKS,
-                    dks_maps: [0x05, 0, 0, 0],
+                    dks_maps: maps,
                     ..HALL_DEFAULT
                 };
                 Some(encode_hall_key(0, slot, &key).expect("refused"))
@@ -7962,7 +8025,8 @@ mod tests {
         );
         // the spec body says tap = L, hold = L+1; its conflict 4 says hold = L, tap = L+1
         match step.as_str() {
-            "dks" => eprintln!(
+            "dks" => eprintln!("expect: the key types once per press, like a normal key"),
+            "dks_grid" => eprintln!(
                 "expect: a light press (past 0.7 mm) types the key once, pressing to the bottom types it a second time"
             ),
             "mod_tap" => eprintln!(
