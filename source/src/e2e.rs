@@ -9,7 +9,7 @@ use crate::{AppWindow, Backend, Control, ControlKind};
 use i_slint_backend_testing::{ElementHandle, ElementQuery};
 use slint::platform::PointerEventButton;
 use slint::{Color, ComponentHandle, Model};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::task::{Poll, Waker};
 use std::time::Duration;
@@ -31,6 +31,13 @@ fn ui_on_mock_backend() {
     })
     .unwrap();
     slint::run_event_loop().unwrap();
+    // The testing backend stops a scenario that hides its last window at the next await and
+    // still returns: only this says every step ran.
+    assert!(DONE.get(), "the scenario stopped before its end");
+}
+
+thread_local! {
+    static DONE: Cell<bool> = const { Cell::new(false) };
 }
 
 async fn scenario() {
@@ -90,6 +97,7 @@ async fn scenario() {
         ControlKind::ButtonMap,
         ControlKind::KeyMap,
         ControlKind::Picture,
+        ControlKind::Macros,
     ] {
         assert!(kinds.contains(&kind), "mock covers {kind:?}");
     }
@@ -302,6 +310,49 @@ async fn scenario() {
     );
     assert!(kb.message.contains("Fn"), "banner says {}", kb.message);
     assert_eq!(action(fn_key), fn_before);
+
+    // Macros: open slot 1, add a step (the default kind, a key press), save; the device's
+    // reply brings the new summary and the editor starts again from what the device holds.
+    let summary = || {
+        control(&ui, "mock:keyboard", "macros")
+            .slots
+            .row_data(0)
+            .unwrap()
+            .to_string()
+    };
+    assert!(summary().contains("3 steps"), "{}", summary());
+    ui.global::<Backend>()
+        .invoke_macro_open("mock:keyboard".into(), "macros".into(), 0);
+    by_label(&ui, "Add a step to Macro 1").invoke_accessible_default_action();
+    assert!(ui.global::<Backend>().get_macro_edit().dirty);
+    by_label(&ui, "Save Macro 1 to the device").invoke_accessible_default_action();
+    until("macro saved", || {
+        let e = ui.global::<Backend>().get_macro_edit();
+        summary().contains("4 steps") && !e.dirty && !e.saving
+    })
+    .await;
+    // A click on a key in a step's list takes that key, though the popup closes at once.
+    by_label(&ui, "Macro 1 step 1 key").invoke_accessible_default_action();
+    // the list item, not the "B" keycap's text
+    ElementHandle::find_by_accessible_label(&ui, "B")
+        .find(|e| e.accessible_role() == Some(i_slint_backend_testing::AccessibleRole::ListItem))
+        .expect("no list item B")
+        .single_click(PointerEventButton::Left)
+        .await;
+    let steps = ui.global::<Backend>().get_macro_edit().steps;
+    assert_eq!(
+        steps.row_data(0).unwrap().usage,
+        0x0007_0005,
+        "the click lost the pick"
+    );
+    by_label(&ui, "Discard the changes to Macro 1").invoke_accessible_default_action();
+    let e = ui.global::<Backend>().get_macro_edit();
+    assert!(!e.dirty, "Discard kept the edits");
+    assert_eq!(
+        e.steps.row_data(0).unwrap().usage,
+        0x0007_0004,
+        "Discard kept the pick"
+    );
 
     // A write-only controller: everything reads "unknown" until the user sets it, and one
     // write never makes up values for the others.
@@ -667,17 +718,79 @@ async fn scenario() {
     drop(guard);
     std::fs::remove_dir_all(&base).unwrap();
 
-    // Closing the window quits, unless the tray's opt-in "keep running" is on (#81). The
-    // tray itself isn't created here: it would register on the real session bus.
-    let quits = Rc::new(std::cell::Cell::new(0));
-    for (close_to_tray, want) in [(true, 0), (false, 1)] {
-        let q = quits.clone();
-        crate::glue::on_close(&ui, move || close_to_tray, move || q.set(q.get() + 1));
+    // Closing (#81, #68). The tray itself isn't created here: it would register on the real
+    // session bus. With keep-running on, the window hides and nothing quits; otherwise it
+    // quits, but only once queued device writes have run ("Finishing device writes…"), and a
+    // show request meanwhile cancels the close.
+    let backend = ui.global::<Backend>();
+    let (quits, keep) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(true)));
+    let (q, k) = (quits.clone(), keep.clone());
+    crate::glue::on_close(
+        &ui,
+        &connection,
+        move || k.get(),
+        move || q.set(q.get() + 1),
+    );
+    let close = || {
         ui.window()
-            .dispatch_event(slint::platform::WindowEvent::CloseRequested);
-        assert_eq!(quits.get(), want, "close_to_tray = {close_to_tray}");
+            .dispatch_event(slint::platform::WindowEvent::CloseRequested)
+    };
+    let saves = || {
+        control(&ui, "mock:keyboard", "presses")
+            .text
+            .parse::<u32>()
+            .unwrap()
+    };
+    let save = || backend.invoke_trigger("mock:keyboard".into(), "save".into());
+    // A second window keeps the loop alive while the first hides.
+    let keepalive = AppWindow::new().unwrap();
+    keepalive.show().unwrap();
+    keep.set(false);
+    // a write queued: the window waits ("Finishing…"), then quits once it has run
+    let before = saves();
+    save(); // slow (100 ms)
+    close();
+    assert!(
+        ui.window().is_visible() && backend.get_finishing(),
+        "closed with a write queued"
+    );
+    assert_eq!(quits.get(), 0);
+    until("quit after the writes", || quits.get() == 1).await;
+    assert_eq!(saves(), before + 1, "quit before the save ran");
+    // a show request while finishing cancels the close
+    crate::glue::bring_forward(&ui).unwrap();
+    save();
+    close();
+    assert!(backend.get_finishing());
+    crate::glue::bring_forward(&ui).unwrap();
+    assert!(!backend.get_finishing());
+    until("save ran", || saves() == before + 2).await;
+    for _ in 0..20 {
+        sleep(Duration::from_millis(10)).await; // the barrier's reply
     }
+    assert_eq!(quits.get(), 1, "quit after a show request");
+    // closing again later waits for writes sent since (a fresh barrier)
+    save();
+    close();
+    assert!(backend.get_finishing() && quits.get() == 1);
+    until("quit after the later write", || quits.get() == 2).await;
+    assert_eq!(saves(), before + 3);
+    // nothing queued: quits at once
+    crate::glue::bring_forward(&ui).unwrap();
+    close();
+    assert_eq!(quits.get(), 3);
+    // keep-running: hides, quits nothing, writes or not
+    crate::glue::bring_forward(&ui).unwrap();
+    keep.set(true);
+    save();
+    close();
+    assert!(
+        !ui.window().is_visible() && quits.get() == 3,
+        "keep-running quit"
+    );
     connection.finish(Duration::from_secs(5));
+    drop(keepalive);
+    DONE.set(true);
 }
 
 /// Writes a slider and waits for the device's reply, which carries every control of the device.

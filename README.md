@@ -117,8 +117,8 @@ All screenshots are of demo mode.
 | An ARGB header: LED count and per-LED colours | Values the device can't report show as "—" |
 | ![About dialog](docs/screenshots/about.png) | ![Key map](docs/screenshots/key-map.png) |
 | The About dialog, with the Slint attribution | A key map: select keys, pick an action or a key combination, apply |
-| ![Screen picture](docs/screenshots/screen-picture.png) | |
-| A screen picture: the file as it will be sent, and what was sent this session | |
+| ![Macro editor](docs/screenshots/macros.png) | ![Screen picture](docs/screenshots/screen-picture.png) |
+| A macro: key presses, delays and mouse steps, with the device's byte limits | A screen picture: the file as it will be sent, and what was sent this session |
 
 ## Development
 

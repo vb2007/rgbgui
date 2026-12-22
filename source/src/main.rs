@@ -12,6 +12,7 @@ use std::time::Duration;
 mod e2e;
 mod glue;
 mod keymap;
+mod macros;
 mod picture;
 
 slint::include_modules!();
@@ -68,6 +69,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let close_to_tray = tray.as_ref().map(|t| t.as_weak());
     glue::on_close(
         &ui,
+        &connection,
         move || {
             let tray = close_to_tray.as_ref().and_then(|t| t.upgrade());
             tray.is_some_and(|t| t.get_close_to_tray())

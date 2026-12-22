@@ -9,11 +9,16 @@ export component SearchList inherits VerticalLayout {
     in property <string> label; // what is being picked, for accessible names
     in property <bool> enabled: true;
     in-out property <int> picked: -1; // index into items
+    // Enter or a click on an item, with its index into items: for a list in a popup, which
+    // closes then. It carries the item because a closing popup drops the queued `changed
+    // picked` (Slint runs change callbacks later), so the pick must be taken from here.
+    callback activated(int);
     private property <string> query;
     private property <[int]> shown: Backend.filter(root.items, root.query);
     private property <int> cursor: -1; // index into shown; -1 before the first pick
     private property <length> row-height: 26px;
     spacing: 4px;
+    forward-focus: search;
 
     function pick(i: int) {
         if root.enabled && i >= 0 && i < root.shown.length {
@@ -56,6 +61,9 @@ export component SearchList inherits VerticalLayout {
             }
             if e.text == "\n" {
                 root.pick(root.cursor);
+                if root.cursor >= 0 {
+                    root.activated(root.shown[root.cursor]);
+                }
                 return accept;
             }
             reject
@@ -103,6 +111,7 @@ export component SearchList inherits VerticalLayout {
                 enabled: root.enabled;
                 clicked => {
                     root.pick(i);
+                    root.activated(idx);
                 }
             }
         }

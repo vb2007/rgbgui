@@ -156,9 +156,10 @@ export component KeyboardEditor inherits VerticalLayout {
         if options.length == 0: HorizontalLayout {
             spacing: Theme.gap;
 
-            // The std Slider shows focus only as a slightly smaller thumb dot; ring it.
+            // The std Slider shows focus only as a slightly smaller thumb dot; ring it. Narrow
+            // enough that the row, with its three buttons, fits the 1100 px default window.
             Rectangle {
-                width: 260px;
+                width: 200px;
                 min-height: value-slider.min-height;
                 preferred-height: value-slider.preferred-height;
 

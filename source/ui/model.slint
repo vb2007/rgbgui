@@ -14,7 +14,8 @@ export enum ControlKind {
     strip,
     button-map,
     key-map,
-    picture }
+    picture,
+    macros }
 
 // Geometry in key units (1 = one standard key); led is the index the driver writes.
 // value/known: the key's value in a per-key-value control (known is false while the device can't tell).
@@ -41,6 +42,30 @@ export struct Usage { code: int, name: string }
 
 export struct Binding { button: string, action: int }
 
+// One macro step. kind: 0 key, 1 consumer key, 2 mouse button, 3 delay, 4 move, 5 scroll.
+// key/consumer: usage, down · button: button (1 = left), down · delay: ms · move/scroll: dx, dy
+export struct MacroStep { kind: int, usage: int, button: int, down: bool, ms: int, dx: int, dy: int }
+
+// The macro being edited, kept by the glue so a device switch or a rebuild doesn't lose it.
+// repeat is -1 where the device has no repeat count. problem says why Save is blocked ("" when
+// it isn't), with the same checks the device model applies.
+export struct MacroEdit {
+        open: bool,
+        device: string,
+        control: string,
+        slot: int,
+        name: string,
+        bound: bool,
+        unread: bool,
+        steps: [MacroStep],
+        repeat: int,
+        bytes: int,
+        total: int,
+        problem: string,
+        dirty: bool,
+        saving: bool,
+    }
+
 // One flat struct for every kind; each kind reads only its own fields:
 // color: color · choice: options, index · slider: value, min, max, step, unit · toggle: on
 // readout: text · per-key: keys, cols × rows (layout extent in key units)
@@ -65,6 +90,15 @@ export struct Control {
         index: int,
         text: string,
         keys: [Key],
+    // macros: a summary of each slot (kept in place across updates, unlike options, so a
+    // changed summary doesn't rebuild the page), the step kinds the device stores, buttons
+    // 1..=buttons, the byte limits per macro (max) and for all macros (max-total), and the
+    // largest move a step can hold
+        slots: [string],
+        step-kinds: [int],
+        buttons: int,
+        max-total: float,
+        move-limit: int,
         cols: float,
         rows: float,
         colors: [color],
@@ -144,8 +178,31 @@ export global Backend {
     // The slot chosen for a control's uploads, kept by the glue (the widget is rebuilt with
     // its device's rows); pass the generation so it's read again when it changes.
     callback picture-choose(string, string, int);
-    pure callback picture-slot(string, string, int) -> int;
+        pure callback picture-slot(string, string, int) -> int;
         pure callback picture-sent(string, string, int, int) -> image;
+    // Macros: the macro being edited and the edits; the glue keeps the staged macro.
+    in property <MacroEdit> macro-edit;
+        callback macro-open(string, string, int); // (device, control, slot)
+    callback macro-set-step(int, MacroStep);
+        callback macro-insert(int, int); // (index, step kind)
+    callback macro-remove(int);
+        callback macro-move(int, int); // (index, -1 up or +1 down)
+    callback macro-repeat(int);
+        callback macro-save();
+        callback macro-discard();
+    // a key step picks from keyboard-names (Key) or consumer-names (Consumer) below
+        // A macro key step lists only its own page: keyboard keys (Key) or media keys (Consumer).
+    in property <[string]> keyboard-names;
+        in property <[int]> keyboard-codes;
+        in property <[string]> consumer-names;
+        in property <[int]> consumer-codes;
+        pure callback usage-index(int) -> int; // index of a usage code in its page's list, or -1
+    // The names of step kinds, by MacroStep.kind, and where a value sits in a list (or -1).
+    pure callback kind-names([int]) -> [string];
+        pure callback position([int], int) -> int;
+    // Closing: device writes are still running; "Close anyway" calls close-now.
+    in property <bool> finishing;
+        callback close-now();
         ink(c) => {
             c.to-oklch().lightness > 0.56 ? black : white
         }

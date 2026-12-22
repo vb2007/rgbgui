@@ -2,6 +2,7 @@
 //! structs and turns UI callbacks into worker commands.
 
 use crate::keymap;
+use crate::macros::{self, MacroState};
 use crate::picture::{self, PictureState};
 use crate::{AppWindow, Backend, Binding, Control, ControlKind, Device, DeviceState, Key, Tray};
 use rgbgui::model::Fit;
@@ -63,7 +64,12 @@ impl Connection {
     /// with half a write; then this returns.
     pub fn finish(mut self, limit: Duration) {
         self._refresh.stop();
-        self.link.lock().unwrap().tx.take();
+        let limit = {
+            let mut link = self.link.lock().unwrap();
+            link.tx.take();
+            // "Close anyway": stop at the next command boundary
+            if link.abandon { Duration::ZERO } else { limit }
+        };
         let Some(worker) = self.worker.take() else {
             return;
         };
@@ -130,6 +136,8 @@ fn tray_host_ready() -> bool {
 /// has no platform window until the loop has run, so the focus request then waits a moment.
 /// For a second launch (#107) and the tray.
 pub fn bring_forward(ui: &AppWindow) -> Result<(), slint::PlatformError> {
+    // asked for while closing waits on device writes: stay (see `on_close`)
+    ui.global::<Backend>().set_finishing(false);
     ui.window().set_minimized(false);
     ui.show()?;
     if focus(ui).is_none() {
@@ -181,16 +189,48 @@ pub fn tray(ui: &AppWindow, connection: &Connection, quit: Rc<dyn Fn()>) -> Opti
 
 /// Closing the window hides it and calls `quit`, unless `close_to_tray` says the user opted
 /// in (the tray menu's "Keep running when the window closes", off on every start).
+///
+/// Without the tray's keep-running, closing waits for device writes still queued (slow flash
+/// writes take seconds each): the window stays with "Finishing device writes…" until a Refresh
+/// sent as a barrier is answered (the worker runs commands in order), and the glue then asks
+/// to close again. "Close anyway" quits at once and makes `Connection::finish` drop the rest
+/// of the queue. A show request meanwhile (`bring_forward`) cancels the close. `quit` stays
+/// the only way out, so the instance is marked closing before the loop stops (#107).
 pub fn on_close(
     ui: &AppWindow,
+    connection: &Connection,
     close_to_tray: impl Fn() -> bool + 'static,
     quit: impl Fn() + 'static,
 ) {
+    let quit = Rc::new(quit);
+    let (weak, l, q) = (ui.as_weak(), connection.link.clone(), quit.clone());
     ui.window().on_close_requested(move || {
-        if !close_to_tray() {
-            quit();
+        if close_to_tray() {
+            return slint::CloseRequestResponse::HideWindow;
         }
-        slint::CloseRequestResponse::HideWindow
+        let mut link = l.lock().unwrap();
+        if link.idle() || link.drained() {
+            link.closing = None;
+            q();
+            return slint::CloseRequestResponse::HideWindow;
+        }
+        // a fresh barrier unless one is already being waited for: an earlier close that a
+        // show request cancelled doesn't cover writes sent since
+        let finishing = weak
+            .upgrade()
+            .is_some_and(|ui| ui.global::<Backend>().get_finishing());
+        if link.closing.is_none() || !finishing {
+            link.closing = link.send(Command::Refresh);
+        }
+        if let Some(ui) = weak.upgrade() {
+            ui.global::<Backend>().set_finishing(true);
+        }
+        slint::CloseRequestResponse::KeepWindowShown
+    });
+    let l = connection.link.clone();
+    ui.global::<Backend>().on_close_now(move || {
+        l.lock().unwrap().abandon = true;
+        quit();
     });
 }
 
@@ -258,13 +298,16 @@ pub fn connect(ui: &AppWindow) -> Connection {
     let tray_state = Arc::new(Mutex::new(TrayState::default()));
     let t = tray_state.clone();
     let pictures = Arc::new(Mutex::new(PictureState::default()));
+    let macro_state = Arc::new(Mutex::new(MacroState::default()));
     let weak = ui.as_weak();
-    let (l, ps) = (link.clone(), pictures.clone());
+    let (l, ps, ms) = (link.clone(), pictures.clone(), macro_state.clone());
     let (tx, worker) = worker::spawn(move |update| {
         l.lock().unwrap().replied(&update);
         ps.lock().unwrap().observe(&update);
+        ms.lock().unwrap().observe(&update);
         let Some(ui) = weak.upgrade() else { return };
         publish_picture(&ui, &ps.lock().unwrap());
+        publish_macro(&ui, ms.lock().unwrap().view());
         let model = ui.global::<Backend>().get_devices();
         let Some(devices) = model.as_any().downcast_ref::<VecModel<Device>>() else {
             return;
@@ -300,6 +343,7 @@ pub fn connect(ui: &AppWindow) -> Connection {
         let link = l.lock().unwrap();
         mark_pending(&model, &link);
         hold_batch_errors(devices, &link);
+        drop(link);
         // A screen cooling down after an upload reads as disabled; ask again shortly rather
         // than at the next periodic refresh, so it's usable as soon as it is (for 30 s after
         // an upload, so a screen disabled for another reason isn't polled for ever).
@@ -308,12 +352,19 @@ pub fn connect(ui: &AppWindow) -> Connection {
                 .iter()
                 .any(|c| c.kind == ControlKind::Picture && c.disabled)
         });
-        if cooling && ps.lock().unwrap().cooling() {
-            let l = l.clone();
+        // one poll at a time: every update while cooling (a slider drag) would start another
+        let mut pictures = ps.lock().unwrap();
+        if cooling && pictures.cooling() && !pictures.polling {
+            pictures.polling = true;
+            let (l, ps) = (l.clone(), ps.clone());
             Timer::single_shot(Duration::from_secs(1), move || {
+                ps.lock().unwrap().polling = false;
                 l.lock().unwrap().send(Command::Refresh);
             });
         }
+        drop(pictures);
+        // last, with no lock held: closing again runs on_close, which locks the Link
+        close_when_drained(&ui, &l);
     });
 
     link.lock().unwrap().tx = Some(tx);
@@ -346,6 +397,15 @@ pub fn connect(ui: &AppWindow) -> Connection {
     backend.on_ink(|c| ink(rgb(c)));
     let usages = keymap::usages();
     backend.set_usage_names(model(usages.iter().map(|u| u.name.clone())));
+    let page = |p: i32| usages.iter().filter(move |u| u.code >> 16 == p);
+    backend.set_keyboard_names(model(page(0x07).map(|u| u.name.clone())));
+    backend.set_consumer_names(model(page(0x0C).map(|u| u.name.clone())));
+    let (keyboard, consumer): (Vec<i32>, Vec<i32>) = (
+        page(0x07).map(|u| u.code).collect(),
+        page(0x0C).map(|u| u.code).collect(),
+    );
+    backend.set_keyboard_codes(model(keyboard.clone()));
+    backend.set_consumer_codes(model(consumer.clone()));
     backend.set_usages(model(usages));
     backend
         .on_filter(|items, query| model(keymap::filter(&items.iter().collect::<Vec<_>>(), &query)));
@@ -360,6 +420,27 @@ pub fn connect(ui: &AppWindow) -> Connection {
         ))
     });
     backend.on_chord_pop(|chord| model(keymap::chord_pop(&chord.iter().collect::<Vec<_>>())));
+    let position =
+        |list: &[i32], v: i32| list.iter().position(|c| *c == v).map_or(-1, |i| i as i32);
+    backend.on_usage_index(move |code| {
+        position(
+            if code >> 16 == 0x0C {
+                &consumer
+            } else {
+                &keyboard
+            },
+            code,
+        )
+    });
+    backend.on_position(move |list, v| position(&list.iter().collect::<Vec<_>>(), v));
+    backend.on_kind_names(|kinds| {
+        model(
+            kinds
+                .iter()
+                .map(|k| SharedString::from(macros::kind_name(k))),
+        )
+    });
+    macro_callbacks(ui, &link, &macro_state);
     backend.on_neighbour(|keys, i, dx, dy| neighbour(&keys.iter().collect::<Vec<_>>(), i, dx, dy));
 
     // The callbacks below act on what the UI currently shows, so they look the control up.
@@ -414,10 +495,11 @@ pub fn connect(ui: &AppWindow) -> Connection {
             Err(_) => model::Action::Keys(chord.iter().map(|u| u as u32).collect()),
         };
         let mut link = l.lock().unwrap();
+        let first = link.sent + 1;
         for k in control.keys.iter().filter(|k| k.selected) {
             link.set(&d, &c, Value::Action(index(k.led), action.clone()));
         }
-        link.batch(&d);
+        link.batch(&d, first);
         mark_pending(&devices, &link);
     });
     let f = found.clone();
@@ -454,6 +536,101 @@ pub fn connect(ui: &AppWindow) -> Connection {
     }
 }
 
+/// Once the close barrier (see `on_close`) is answered, asks to close again, which now quits;
+/// unless a show request cancelled the close meanwhile.
+fn close_when_drained(ui: &AppWindow, link: &Arc<Mutex<Link>>) {
+    let close = {
+        let mut link = link.lock().unwrap();
+        let finishing = ui.global::<Backend>().get_finishing();
+        if link.drained() && !finishing {
+            link.closing = None;
+        }
+        link.drained() && finishing
+    };
+    if close {
+        ui.window()
+            .dispatch_event(slint::platform::WindowEvent::CloseRequested);
+    }
+}
+
+/// Shows the macro editor's state, writing its step rows into the model already shown, so a
+/// row being edited (a number being typed) isn't rebuilt and keeps its focus.
+fn publish_macro(ui: &AppWindow, mut view: crate::MacroEdit) {
+    let backend = ui.global::<Backend>();
+    view.steps = update_rows(&backend.get_macro_edit().steps, view.steps, |_, _| {});
+    backend.set_macro_edit(view);
+}
+
+/// The macro editor's callbacks: each edits the staged macro and shows the result.
+fn macro_callbacks(ui: &AppWindow, link: &Arc<Mutex<Link>>, state: &Arc<Mutex<MacroState>>) {
+    let backend = ui.global::<Backend>();
+    let edit = |f: fn(&mut macros::Editor, i32, i32)| {
+        let (weak, state) = (ui.as_weak(), state.clone());
+        move |a: i32, b: i32| {
+            let mut s = state.lock().unwrap();
+            if let Some(e) = s.editor.as_mut().filter(|e| e.saving.is_none()) {
+                f(e, a, b);
+            }
+            if let Some(ui) = weak.upgrade() {
+                publish_macro(&ui, s.view());
+            }
+        }
+    };
+    let insert = edit(|e, i, kind| {
+        let kind = macros::KINDS.get(kind as usize).copied();
+        if let Some(kind) = kind {
+            e.insert(index(i), macros::new_step(kind));
+        }
+    });
+    backend.on_macro_insert(insert);
+    let remove = edit(|e, i, _| e.remove(index(i)));
+    backend.on_macro_remove(move |i| remove(i, 0));
+    backend.on_macro_move(edit(|e, i, delta| e.shift(index(i), delta)));
+    let repeat = edit(|e, n, _| e.set_repeat(n));
+    backend.on_macro_repeat(move |n| repeat(n, 0));
+    let (weak, s) = (ui.as_weak(), state.clone());
+    backend.on_macro_set_step(move |i, step| {
+        let mut s = s.lock().unwrap();
+        if let Some(e) = s.editor.as_mut().filter(|e| e.saving.is_none()) {
+            e.set(index(i), macros::from_ui(&step));
+        }
+        if let Some(ui) = weak.upgrade() {
+            publish_macro(&ui, s.view());
+        }
+    });
+    let (weak, s) = (ui.as_weak(), state.clone());
+    backend.on_macro_open(move |d, c, slot| {
+        let mut s = s.lock().unwrap();
+        s.open(&d, &c, index(slot));
+        if let Some(ui) = weak.upgrade() {
+            publish_macro(&ui, s.view());
+        }
+    });
+    let (weak, s) = (ui.as_weak(), state.clone());
+    backend.on_macro_discard(move || {
+        let mut s = s.lock().unwrap();
+        s.discard();
+        if let Some(ui) = weak.upgrade() {
+            publish_macro(&ui, s.view());
+        }
+    });
+    let (weak, s, l) = (ui.as_weak(), state.clone(), link.clone());
+    backend.on_macro_save(move || {
+        let mut s = s.lock().unwrap();
+        if let Some((d, c, value)) = s.save_value() {
+            let mut link = l.lock().unwrap();
+            link.set(&d, &c, value);
+            let seq = link.sent;
+            if let Some(e) = s.editor.as_mut() {
+                e.saving = Some(seq);
+            }
+        }
+        if let Some(ui) = weak.upgrade() {
+            publish_macro(&ui, s.view());
+        }
+    });
+}
+
 fn find(devices: &ModelRc<Device>, device: &str, control: &str) -> Option<Control> {
     devices
         .iter()
@@ -480,6 +657,15 @@ struct Link {
     /// device → the key-map batch last applied to it: its last command's number, and the
     /// first refusal among its replies, which the banner keeps (see `Batch`).
     batches: HashMap<String, Batch>,
+    /// The highest command number a reply has answered: below `written`, writes are queued.
+    answered: u64,
+    /// The number of the last write sent (any command but a Refresh).
+    written: u64,
+    /// While closing: the number of the Refresh sent as a barrier. Its list means every
+    /// earlier command has run, including writes to a device that never replies.
+    closing: Option<u64>,
+    /// "Close anyway": `finish` then stops at the next command boundary instead of draining.
+    abandon: bool,
 }
 
 /// One "Apply to selected keys": a run of key-map writes to one device. A refusal in it stays
@@ -487,14 +673,20 @@ struct Link {
 /// the batch replies, so the next key's success doesn't hide it.
 #[derive(Default)]
 struct Batch {
+    /// The batch's first and last command numbers: a refusal from before it isn't its own.
+    first: u64,
     last: u64,
     error: Option<(DeviceState, String)>,
 }
 
 impl Link {
     fn send(&mut self, command: Command) -> Option<u64> {
+        let write = command != Command::Refresh;
         self.tx.as_ref()?.send(command).ok()?;
         self.sent += 1;
+        if write {
+            self.written = self.sent;
+        }
         Some(self.sent)
     }
 
@@ -525,12 +717,21 @@ impl Link {
     }
 
     /// Starts a batch on `device`, ending at the last command sent so far.
-    fn batch(&mut self, device: &str) {
+    /// The commands `first..=sent` to `device` are one batch.
+    /// A second batch on a device whose first is still running extends it, so the first
+    /// one's refusal stays until both have run.
+    fn batch(&mut self, device: &str, first: u64) {
+        // a batch whose replies have all come is over: a new one starts clean
+        let old = self
+            .batches
+            .remove(device)
+            .filter(|b| b.last > self.answered);
         self.batches.insert(
             device.into(),
             Batch {
+                first: old.as_ref().map_or(first, |b| b.first),
                 last: self.sent,
-                error: None,
+                error: old.and_then(|b| b.error),
             },
         );
     }
@@ -555,11 +756,29 @@ impl Link {
         led < in_flight.fold(shown, |limit, &(_, n)| limit.min(n))
     }
 
+    /// No write waits for its reply (a periodic refresh doesn't count).
+    fn idle(&self) -> bool {
+        self.written <= self.answered
+    }
+
+    /// The close guard's barrier has been answered: every earlier command has run.
+    fn drained(&self) -> bool {
+        self.closing.is_some_and(|barrier| self.answered >= barrier)
+    }
+
     /// A reply to command n means commands 1..=n have run, whether it reports success or an
     /// error, so every count sent up to n is settled. A Refresh's list is not taken as one: the
     /// count's own reply follows anyway. A scene's reply, and each device update it sends
     /// (numbered like it), settles the same way: everything up to its number has run.
     fn replied(&mut self, update: &Update) {
+        let seq = match update {
+            // shortcut: an empty list carries no number; with no devices nothing can be
+            // waiting on one, so take it as answering all sent. A number on the list would do.
+            Update::Devices(all) => all.first().map_or(self.sent, |d| d.seq),
+            Update::Device(d) => d.seq,
+            Update::Scene { seq, .. } => *seq,
+        };
+        self.answered = self.answered.max(seq);
         // a batch's refusal holds until something after the batch has replied
         let after = |b: &Batch, seq: u64| seq > b.last;
         match update {
@@ -572,7 +791,7 @@ impl Link {
                 if let Some(b) = self.batches.get_mut(&d.id) {
                     if after(b, d.seq) {
                         self.batches.remove(&d.id);
-                    } else if b.error.is_none() {
+                    } else if b.error.is_none() && d.seq >= b.first {
                         let (state, message) = status(&d.status);
                         if state != DeviceState::Ok {
                             b.error = Some((state, message));
@@ -855,6 +1074,7 @@ fn sync_device(devices: &VecModel<Device>, row: usize, mut new: Device, after_wr
                 // a rebuilt row loses keyboard focus and closes its popup. A ComboBox given a
                 // new model would also reset an unknown (-1) selection to the first option.
                 c.options = old.options;
+                c.slots = update_rows(&old.slots, c.slots, |_, _| {});
                 c.bindings = update_rows(&old.bindings, c.bindings, |_, _| {});
                 // Key selection lives only in the UI.
                 // Selection and the pending mark live only in the UI; mark_pending recalculates the latter
@@ -1026,10 +1246,22 @@ fn control(c: model::Control) -> Control {
             }));
             out.options = model(options.into_iter().map(SharedString::from));
         }
-        // shortcut: shown as text until the macro editor lands (#68, rgbgui-9e)
-        Kind::Macros { macros, .. } => {
-            out.kind = ControlKind::Readout;
-            out.text = format!("{} macros; editor not available yet", macros.len()).into();
+        Kind::Macros {
+            macros,
+            steps,
+            buttons,
+            max_bytes,
+            max_total,
+            size,
+            ..
+        } => {
+            out.kind = ControlKind::Macros;
+            out.slots = model(macros::summaries(&macros));
+            out.move_limit = macros::move_limit(&size, &steps);
+            out.step_kinds = model(steps.into_iter().map(macros::kind_index));
+            out.buttons = buttons.into();
+            out.max = max_bytes as f32;
+            out.max_total = max_total as f32;
         }
         Kind::Picture {
             width,
@@ -1821,6 +2053,7 @@ mod tests {
         link.batches.insert(
             "kb".into(),
             Batch {
+                first: 1,
                 last: 1,
                 error: None,
             },
@@ -1828,6 +2061,7 @@ mod tests {
         link.batches.insert(
             "mouse".into(),
             Batch {
+                first: 3,
                 last: 3,
                 error: None,
             },
@@ -2020,7 +2254,7 @@ mod tests {
         h.link.set(KB, "layer1", action(1)); // #4 ok
         h.link
             .set(KB, "layer1", Value::Action(fn_key, model::Action::Named(1))); // #5 refused
-        h.link.batch(KB);
+        h.link.batch(KB, 1);
         for _ in 0..5 {
             h.reply();
         }
@@ -2046,6 +2280,97 @@ mod tests {
         h.reply();
         assert!(h.link.batches.is_empty());
         h.gate = None;
+        h.link.tx = None;
+        h.worker.join().unwrap();
+    }
+
+    /// The close guard: not idle while a write is queued; a Refresh sent as a barrier is
+    /// answered only after every earlier command has run, even one for a device that never
+    /// replies.
+    #[test]
+    fn the_close_guard_waits_for_its_barrier() {
+        let mut h = Harness::new();
+        assert!(h.link.idle());
+        h.count(40); // #1, held in the gate
+        h.busy();
+        h.link.set("no:such", "x", Value::Bool(true)); // #2: never answered
+        assert!(!h.link.idle());
+        h.link.closing = h.link.send(Command::Refresh); // #3, the barrier
+        h.step(); // #1's reply
+        assert!(!h.link.drained(), "drained before the barrier ran");
+        h.reply(); // the barrier's list
+        assert!(h.link.drained());
+        assert!(h.link.idle());
+        h.gate = None;
+        h.link.tx = None;
+        h.worker.join().unwrap();
+    }
+
+    /// From the orchestrator: a refusal still in flight from before a batch (a scene's, say)
+    /// isn't the batch's, so the banner doesn't hold it.
+    #[test]
+    fn a_refusal_from_before_the_batch_isnt_held() {
+        const KB: &str = "mock:keyboard";
+        let mut h = Harness::gating("mock:mouse");
+        let fn_key = 58; // the mock refuses to remap Fn
+        h.link
+            .set(KB, "layer1", Value::Action(fn_key, model::Action::Named(1))); // #1 refused
+        h.link
+            .set(KB, "layer1", Value::Action(0, model::Action::Named(1))); // #2, the batch
+        h.link.batch(KB, 2);
+        h.reply();
+        h.reply();
+        assert!(h.link.batches.get(KB).is_some_and(|b| b.error.is_none()));
+        h.gate = None;
+        h.link.tx = None;
+        h.worker.join().unwrap();
+    }
+
+    /// With no devices, a Refresh's list is empty; it still answers what was sent, or the
+    /// close guard would wait for ever.
+    #[test]
+    fn an_empty_device_list_answers_everything_sent() {
+        let mut h = Harness::new();
+        h.link.closing = h.link.send(Command::Refresh);
+        h.link.replied(&Update::Devices(vec![]));
+        assert!(h.link.idle() && h.link.drained());
+        h.gate = None;
+        h.link.tx = None;
+        h.worker.join().unwrap();
+    }
+
+    /// From the #141 review: a second Apply on the same device while the first batch runs
+    /// keeps the first batch's refusal until both have run.
+    #[test]
+    fn a_second_batch_keeps_the_first_ones_refusal() {
+        const KB: &str = "mock:keyboard";
+        let mut h = Harness::gating(KB);
+        let fn_key = 58; // the mock refuses to remap Fn
+        h.link
+            .set(KB, "layer1", Value::Action(fn_key, model::Action::Named(1))); // #1, held
+        h.busy();
+        h.link.batch(KB, 1);
+        // a second Apply while the first still runs
+        h.link
+            .set(KB, "layer1", Value::Action(0, model::Action::Named(1))); // #2
+        h.link.batch(KB, 2);
+        h.step(); // #1's refusal
+        h.gate = None;
+        h.reply(); // #2's success
+        let held = h.link.batches.get(KB).and_then(|b| b.error.clone());
+        assert!(
+            matches!(held, Some((DeviceState::Error, _))),
+            "the first refusal was dropped"
+        );
+        // once both have run, a new batch starts clean
+        h.link
+            .set(KB, "layer1", Value::Action(1, model::Action::Named(1))); // #3
+        h.link.batch(KB, 3);
+        assert!(
+            h.link.batches.get(KB).is_some_and(|b| b.error.is_none()),
+            "an old refusal stuck"
+        );
+        h.reply();
         h.link.tx = None;
         h.worker.join().unwrap();
     }

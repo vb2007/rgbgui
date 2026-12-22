@@ -111,7 +111,10 @@ export component PicturePicker inherits VerticalLayout {
             enabled: root.enabled && !root.uploading;
             text: root.mine ? Backend.picture.path : "";
             accepted(t) => {
-                Backend.picture-load(root.device, root.control, t);
+                // like the Load button: one decode at a time
+                if !root.loading && !root.uploading {
+                    Backend.picture-load(root.device, root.control, t);
+                }
             }
         }
 
