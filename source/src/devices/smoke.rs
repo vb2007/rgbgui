@@ -798,26 +798,43 @@ fn run_with(devices: Vec<Box<dyn Device>>, mut ask: impl FnMut(&str) -> Answer) 
             report.push(format!("{id}: no smoke-test plan yet, skipped"));
             continue;
         };
-        let before = match device.controls() {
-            Ok(c) => c,
-            Err(e) => {
-                report.push(format!("{id}: skipped, can't read it: {e}"));
-                continue;
+        // a device that isn't ready (a controller that switched itself off) can be fixed and
+        // tried again, as often as the user likes
+        let restore = loop {
+            let ready = device
+                .controls()
+                .map_err(|e| format!("can't read it: {e}"))
+                .and_then(|before| {
+                    let restore = (plan.restore)(&before);
+                    let prepare = (plan.prepare)(&before);
+                    let ready = apply(device.as_mut(), &prepare)
+                        .and_then(|()| device.controls())
+                        .map_err(|e| e.to_string())
+                        .and_then(|now| (plan.ready)(&now));
+                    if ready.is_err() && !prepare.is_empty() {
+                        let _ = apply(device.as_mut(), &restore); // undo it, e.g. release the hold
+                    }
+                    ready.map(|()| restore)
+                });
+            let why = match ready {
+                Ok(restore) => break restore,
+                Err(why) => why,
+            };
+            let retry = format!(
+                "{} isn't ready ({why}). Switch it on or wake it, then y to try again, n to skip it?",
+                device.name()
+            );
+            match ask(&retry) {
+                Answer::Yes => continue,
+                Answer::No => report.push(format!("{id}: skipped, {why}")),
+                Answer::Stop => {
+                    report.push(format!("{id}: skipped, {why}"));
+                    stopped = true;
+                    break 'devices;
+                }
             }
+            continue 'devices;
         };
-        let restore = (plan.restore)(&before);
-        let prepare = (plan.prepare)(&before);
-        let ready = apply(device.as_mut(), &prepare)
-            .and_then(|()| device.controls())
-            .map_err(|e| e.to_string())
-            .and_then(|now| (plan.ready)(&now));
-        if let Err(why) = ready {
-            report.push(format!("{id}: skipped, {why}"));
-            if !prepare.is_empty() {
-                let _ = apply(device.as_mut(), &restore); // undo it, e.g. release the hold
-            }
-            continue;
-        }
         println!("\n== {} — look at {}", device.name(), plan.what);
         for look in LOOKS {
             let writes = (plan.writes)(look);
@@ -1164,7 +1181,9 @@ mod tests {
     #[test]
     fn a_device_that_isnt_ready_is_never_written() {
         let (device, writes) = fake(false);
-        let report = run_with(vec![device], |_| Answer::Yes);
+        // two retries, then skip: none of them writes
+        let mut answers = [Answer::Yes, Answer::Yes, Answer::No].into_iter();
+        let report = run_with(vec![device], |_| answers.next().unwrap_or(Answer::Stop));
         assert!(writes.lock().unwrap().is_empty());
         assert!(report.iter().any(|l| l.contains("skipped")), "{report:?}");
     }
@@ -1173,6 +1192,8 @@ mod tests {
     struct FakeSteam {
         writes: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
         held: bool,
+        /// Switched off: nothing can be read.
+        off: std::sync::Arc<AtomicBool>,
     }
 
     impl Device for FakeSteam {
@@ -1186,6 +1207,9 @@ mod tests {
             crate::model::DeviceKind::Other
         }
         fn controls(&mut self) -> io::Result<Vec<Control>> {
+            if self.off.load(Ordering::SeqCst) {
+                return Err(io::Error::other("controller off"));
+            }
             let led = Kind::Slider {
                 value: f32::NAN,
                 min: 0.0,
@@ -1213,12 +1237,50 @@ mod tests {
         }
     }
 
+    /// Off at its step (a controller asleep): the user wakes it and answers y, and the step
+    /// runs; a n skips the device.
+    #[test]
+    fn a_device_not_ready_is_tried_again_after_a_yes() {
+        let off = std::sync::Arc::new(AtomicBool::new(true));
+        let device = Box::new(FakeSteam {
+            writes: Default::default(),
+            held: false,
+            off: off.clone(),
+        });
+        let mut asked = Vec::new();
+        let report = run_with(vec![device], |q| {
+            asked.push(q.to_string());
+            off.store(false, Ordering::SeqCst); // the user switches it on
+            Answer::Yes
+        });
+        assert!(
+            asked[0].contains("isn't ready (can't read it: controller off)"),
+            "{asked:?}"
+        );
+        assert!(
+            report.iter().any(|l| l.contains("Off confirmed")),
+            "{report:?}"
+        );
+
+        let device = Box::new(FakeSteam {
+            writes: Default::default(),
+            held: false,
+            off: std::sync::Arc::new(AtomicBool::new(true)),
+        });
+        let report = run_with(vec![device], |_| Answer::No);
+        assert_eq!(
+            report,
+            ["steam_controller:28de:1304: skipped, can't read it: controller off"]
+        );
+    }
+
     #[test]
     fn the_steam_led_is_written_only_while_held_ends_on_and_the_hold_is_released() {
         let writes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let device = Box::new(FakeSteam {
             writes: writes.clone(),
             held: false,
+            off: Default::default(),
         });
         let report = run_with(vec![device], |_| Answer::Yes);
         assert_eq!(
