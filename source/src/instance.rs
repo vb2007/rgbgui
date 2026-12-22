@@ -46,6 +46,11 @@ pub enum Start {
 pub struct Ack(UnixStream);
 
 impl Ack {
+    /// The instance is quitting after all: the launch waits for the lock instead.
+    pub fn closing(mut self) {
+        let _ = self.0.write_all(&[CLOSING]);
+    }
+
     pub fn shown(mut self) {
         let _ = self.0.write_all(&[SHOWN]);
     }
@@ -230,6 +235,17 @@ mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
     use std::sync::mpsc;
+
+    #[test]
+    fn an_ack_answers_shown_or_closing() {
+        for (send, want) in [(Ack::shown as fn(Ack), SHOWN), (Ack::closing, CLOSING)] {
+            let (ours, theirs) = UnixStream::pair().unwrap();
+            send(Ack(ours));
+            let mut byte = [0];
+            (&theirs).read_exact(&mut byte).unwrap();
+            assert_eq!(byte[0], want);
+        }
+    }
 
     #[test]
     fn a_closer_marks_the_guard_closing() {

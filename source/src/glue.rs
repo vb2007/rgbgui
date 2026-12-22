@@ -202,9 +202,9 @@ fn scene_summary(results: &[SceneResult], name: impl Fn(&str) -> String) -> Stri
         .filter(|r| r.error.is_none() && !matches!(r.fit, Fit::Unsupported(_)))
         .collect();
     let mut line = format!(
-        "Last scene: shown on {} of {} devices",
+        "Last scene: shown on {} of {}",
         shown.len(),
-        results.len()
+        devices(results.len())
     );
     let close: Vec<String> = shown
         .iter()
@@ -228,11 +228,16 @@ fn scene_summary(results: &[SceneResult], name: impl Fn(&str) -> String) -> Stri
     line
 }
 
+/// "1 device", "3 devices".
+fn devices(n: usize) -> String {
+    format!("{n} device{}", if n == 1 { "" } else { "s" })
+}
+
 /// The tray tooltip: the app's status (devices, and how many need attention) and the last
 /// scene's summary.
 fn tray_status(devices: &[(SharedString, DeviceState)], scene: Option<&str>) -> String {
     let attention = devices.iter().filter(|d| d.1 != DeviceState::Ok).count();
-    let mut s = format!("RGB GUI · {} devices", devices.len());
+    let mut s = format!("RGB GUI · {}", self::devices(devices.len()));
     if attention > 0 {
         s += &format!(" · {attention} need attention");
     }
@@ -1041,7 +1046,7 @@ mod tests {
         );
         assert_eq!(
             scene_summary(&[r("kb", Fit::Exact, None)], name),
-            "Last scene: shown on 1 of 1 devices"
+            "Last scene: shown on 1 of 1 device"
         );
     }
 
@@ -1058,8 +1063,8 @@ mod tests {
             "RGB GUI · 3 devices · 2 need attention"
         );
         assert_eq!(
-            tray_status(&all[..1], Some("Last scene: shown on 1 of 1 devices")),
-            "RGB GUI · 1 devices\nLast scene: shown on 1 of 1 devices"
+            tray_status(&all[..1], Some("Last scene: shown on 1 of 1 device")),
+            "RGB GUI · 1 device\nLast scene: shown on 1 of 1 device"
         );
     }
 
