@@ -5838,4 +5838,195 @@ mod tests {
         let after = read_state(&mut link).expect("read-back failed: stop");
         assert_eq!(after, state, "the clock write moved another setting");
     }
+
+    fn live_options<T: Transport, C: Clock>(link: &mut Link<T, C>) -> io::Result<[u8; 3]> {
+        let r = get(link, op::GET_KBOPTION)?;
+        Ok([r[2], r[3], r[4]])
+    }
+
+    fn options_frame(o: [u8; 3]) -> Report {
+        packet(op::SET_KBOPTION, &[0, o[0], o[1], o[2]])
+    }
+
+    /// The probe proper: Win lock on, on layer 2, then layer 1's options read. Returns whether
+    /// the layers share options, and layer 2's own options before the flip.
+    fn layer2_probe<T: Transport, C: Clock>(
+        link: &mut Link<T, C>,
+        o1: [u8; 3],
+        o2: &mut Option<[u8; 3]>,
+    ) -> Result<bool, String> {
+        let fail = |e: io::Error| e.to_string();
+        let ensure = |ok: bool, what: String| if ok { Ok(()) } else { Err(what) };
+        eprintln!("SET {:02x?}", &encode_layer(4).unwrap()[..8]);
+        link.write(&encode_layer(4).unwrap()).map_err(fail)?;
+        let layer = get(link, op::GET_PROFILE).map_err(fail)?[1];
+        ensure(layer == 4, format!("0x85 reads {layer}, not 4"))?;
+        let before = live_options(link).map_err(fail)?;
+        eprintln!("layer 2 options: {before:02x?}");
+        ensure(
+            before[0] & OPT_KEYBOARD_LOCK == 0,
+            "keyboard lock set on layer 2".into(),
+        )?;
+        *o2 = Some(before);
+        let on = [before[0] | OPT_WIN_LOCK, before[1], before[2]];
+        eprintln!("SET {:02x?}", &options_frame(on)[..8]);
+        link.write(&options_frame(on)).map_err(fail)?;
+        let read = live_options(link).map_err(fail)?;
+        ensure(
+            read == on,
+            format!("layer 2 options read {read:02x?}, not {on:02x?}"),
+        )?;
+        eprintln!("SET {:02x?}", &encode_layer(0).unwrap()[..8]);
+        link.write(&encode_layer(0).unwrap()).map_err(fail)?;
+        let layer = get(link, op::GET_PROFILE).map_err(fail)?[1];
+        ensure(layer == 0, format!("0x85 reads {layer}, not 0"))?;
+        let l1 = live_options(link).map_err(fail)?;
+        eprintln!("layer 1 options while layer 2 has Win lock on: {l1:02x?}");
+        let shared = [o1[0] | OPT_WIN_LOCK, o1[1], o1[2]];
+        ensure(
+            l1 == o1 || l1 == shared,
+            format!("layer 1 options read {l1:02x?}: neither"),
+        )?;
+        Ok(l1 == shared && shared != o1)
+    }
+
+    /// Back to the start: layer 2's options as they were (when known), then layer 1 with its own.
+    fn layer2_restore<T: Transport, C: Clock>(
+        link: &mut Link<T, C>,
+        o1: [u8; 3],
+        o2: Option<[u8; 3]>,
+        shared: bool,
+    ) {
+        if let (Some(o2), false) = (o2, shared) {
+            link.write(&encode_layer(4).unwrap())
+                .expect("restore: layer 2");
+            if live_options(link).expect("restore: read layer 2") != o2 {
+                eprintln!("SET {:02x?}", &options_frame(o2)[..8]);
+                link.write(&options_frame(o2))
+                    .expect("restore: layer 2 options");
+            }
+            assert_eq!(
+                live_options(link).unwrap(),
+                o2,
+                "layer 2 options not restored"
+            );
+        }
+        link.write(&encode_layer(0).unwrap())
+            .expect("restore: layer 1");
+        if live_options(link).expect("restore: read layer 1") != o1 {
+            eprintln!("SET {:02x?}", &options_frame(o1)[..8]);
+            link.write(&options_frame(o1))
+                .expect("restore: layer 1 options");
+        }
+    }
+
+    /// Live #45: does key layer 2 keep its own backlight and Win-lock options? Turns Win lock on
+    /// while on layer 2, reads layer 1's options, then restores both layers. Read back at every
+    /// step; on any surprise it restores before failing. Runs only when `RGBGUI_LIVE_WRITE`
+    /// names this test.
+    #[test]
+    #[ignore = "writes to the keyboard"]
+    fn ak820_live_layer2_options() {
+        if !crate::devices::live_write_opt_in(
+            "devices::ajazz_ak820_max::tests::ak820_live_layer2_options",
+        ) {
+            return;
+        }
+        let mut link = live_link();
+        let start = read_state(&mut link).unwrap();
+        eprintln!(
+            "start: layer {} options {:02x?}",
+            start.profile, start.options
+        );
+        assert!(
+            start.profile == 0 && start.options[0] & OPT_KEYBOARD_LOCK == 0,
+            "needs layer 1 and no keyboard lock: not writing"
+        );
+        let o1 = start.options;
+        let mut o2 = None;
+        let outcome = layer2_probe(&mut link, o1, &mut o2);
+        let shared = outcome.as_ref().is_ok_and(|s| *s);
+        layer2_restore(&mut link, o1, o2, shared);
+        let end = read_state(&mut link).expect("final read failed: stop");
+        assert_eq!(end, start, "not back at the start");
+        match outcome {
+            Ok(true) => eprintln!("RESULT: layers 1 and 2 SHARE the options"),
+            Ok(false) => eprintln!("RESULT: layer 2 keeps its OWN options"),
+            Err(e) => panic!("probe stopped and restored: {e}"),
+        }
+    }
+
+    /// The layer-2 probe and its restore on the simulated keyboard: the frames each outcome
+    /// sends, and that a failure partway still turns Win lock off on both layers.
+    #[test]
+    fn the_layer2_probe_restores_whatever_happens() {
+        let o1 = [0, 0, 0];
+        let sets = |l: &Link<Fake, FakeClock>| -> Vec<Vec<u8>> {
+            l.transport
+                .frames
+                .iter()
+                .filter(|f| f[0] & 0x80 == 0)
+                .map(|f| f[..3].to_vec())
+                .collect()
+        };
+        let (to4, to0, on, off) = (vec![5, 4, 0], vec![5, 0, 0], vec![6, 0, 1], vec![6, 0, 0]);
+        // per-layer: layer 1 still reads 00 while layer 2 has Win lock on
+        let mut l = link(&[
+            "8504", "86000000", "86000100", "8500", "86000000", "86000100", "86000000", "86000000",
+        ]);
+        let mut o2 = None;
+        assert_eq!(layer2_probe(&mut l, o1, &mut o2), Ok(false));
+        layer2_restore(&mut l, o1, o2, false);
+        assert_eq!(
+            sets(&l),
+            [
+                to4.clone(),
+                on.clone(),
+                to0.clone(),
+                to4.clone(),
+                off.clone(),
+                to0.clone()
+            ]
+        );
+        // shared: layer 1 reads Win lock on too; restored on layer 1 alone
+        let mut l = link(&[
+            "8504", "86000000", "86000100", "8500", "86000100", "86000100",
+        ]);
+        let mut o2 = None;
+        assert_eq!(layer2_probe(&mut l, o1, &mut o2), Ok(true));
+        layer2_restore(&mut l, o1, o2, true);
+        assert_eq!(
+            sets(&l),
+            [
+                to4.clone(),
+                on.clone(),
+                to0.clone(),
+                to0.clone(),
+                off.clone()
+            ]
+        );
+        // the flip doesn't read back: stopped, and layer 2's options and layer 1 restored
+        let mut l = link(&[
+            "8504", "86000000", "86000000", "86000100", "86000000", "86000000",
+        ]);
+        let mut o2 = None;
+        assert!(layer2_probe(&mut l, o1, &mut o2).is_err());
+        layer2_restore(&mut l, o1, o2, false);
+        assert_eq!(
+            sets(&l),
+            [
+                to4.clone(),
+                on.clone(),
+                to4.clone(),
+                off.clone(),
+                to0.clone()
+            ]
+        );
+        // the layer switch doesn't land: nothing flipped, back to layer 1, nothing else written
+        let mut l = link(&["8500", "86000000"]);
+        let mut o2 = None;
+        assert!(layer2_probe(&mut l, o1, &mut o2).is_err() && o2.is_none());
+        layer2_restore(&mut l, o1, o2, false);
+        assert_eq!(sets(&l), [to4, to0]);
+    }
 }
