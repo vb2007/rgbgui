@@ -714,6 +714,27 @@ pub trait Device: Send {
     fn has_lighting(&self) -> bool {
         true
     }
+    /// The controls whose state the device loses when it powers off, in the order to restore
+    /// them (#82): an effect before its colour. Only these are saved and restored, so never
+    /// list a setting the device keeps itself (restoring it would only wear its flash).
+    fn volatile_controls(&self) -> &'static [&'static str] {
+        &[]
+    }
+    /// Whether the device came back, or lost what was written, since the last call, and how.
+    /// The worker asks after each read and may then restore the saved settings.
+    fn take_reconnected(&mut self) -> Option<Reconnect> {
+        None
+    }
+}
+
+/// Why a device may need its saved settings back.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Reconnect {
+    /// It came on, or was first seen on: what it forgets is at its factory state.
+    PoweredOn,
+    /// What it reads back no longer matches the last write: it rebooted between two reads,
+    /// or another program changed it.
+    Diverged,
 }
 
 #[cfg(test)]

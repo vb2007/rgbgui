@@ -16,14 +16,8 @@ use std::time::Duration;
 
 #[test]
 fn ui_on_mock_backend() {
-    // The library in a bin test isn't cfg(test), so config::save would reach the real
-    // ~/.config: point it at a private directory first, in case a future step saves.
-    let config = std::env::temp_dir().join(format!("rgbgui-e2e-config-{}", std::process::id()));
-    // SAFETY: set before the worker thread starts, and nothing else in this binary reads the env.
-    unsafe {
-        std::env::set_var("RGBGUI_MOCK", "1");
-        std::env::set_var("XDG_CONFIG_HOME", &config);
-    }
+    // demo mode, and the config away from the user's, before the worker starts
+    crate::private_test_env();
     i_slint_backend_testing::init_integration_test_with_system_time();
     slint::spawn_local(async {
         scenario().await;
@@ -125,6 +119,21 @@ async fn scenario() {
     set(&ui, "mock:mouse/color", "#ff8000");
     until("logo colour", || {
         control(&ui, "mock:mouse", "color").color == Color::from_rgb_u8(255, 128, 0)
+    })
+    .await;
+    // The restore switch (#82): turning it on saves that colour once the queue is idle.
+    press(&ui, "mock:mouse/rgbgui:restore");
+    until("restore on", || {
+        control(&ui, "mock:mouse", "rgbgui:restore").on
+    })
+    .await;
+    // demo mode keeps its settings in a private directory, never the user's
+    let settings = std::env::temp_dir()
+        .join(format!("rgbgui-demo-config-{}", std::process::id()))
+        .join("rgbgui/settings.conf");
+    until("settings saved", || {
+        std::fs::read_to_string(&settings)
+            .is_ok_and(|s| s.contains("[mock:mouse]\ncolor=color:ff8000\nrgbgui:restore=on\n"))
     })
     .await;
     set(&ui, "mock:mouse/buttons/5", "Disabled");
