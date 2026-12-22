@@ -2827,6 +2827,42 @@ mod tests {
         assert_eq!(s.read_only.as_deref(), Some(HOST_MODE));
     }
 
+    /// A fresh session opened in host mode with no profile, then onboard mode with still no
+    /// user profile, and no poll yet: the state before every write action below.
+    fn host_ended_without_profile(name: &str) -> (Session<Fake>, Rc<RefCell<State>>, TmpDir) {
+        let (s, st, tmp) = session_with(name, |f| {
+            f.onboard_mode = 2;
+            f.current = 0;
+        });
+        st.borrow_mut().onboard_mode = 1;
+        (s, st, tmp)
+    }
+
+    #[test]
+    fn save_select_and_level_each_recheck_the_current_profile() {
+        let (mut s, st, _tmp) = host_ended_without_profile("recheck-save");
+        s.set("dpi1", &Value::Number(500.0)).unwrap();
+        assert!(
+            s.save()
+                .unwrap_err()
+                .to_string()
+                .contains("no active user profile")
+        );
+        assert!(no_writes(&st));
+        let (mut s, st, _tmp) = host_ended_without_profile("recheck-select");
+        assert!(
+            s.select_profile(2)
+                .unwrap_err()
+                .to_string()
+                .contains("no active user profile")
+        );
+        assert!(no_writes(&st));
+        let (mut s, st, _tmp) = host_ended_without_profile("recheck-level");
+        let e = s.set("dpi_active", &Value::Index(0)).unwrap_err();
+        assert!(e.to_string().contains("no active user profile"), "{e}");
+        assert!(no_writes(&st), "no 0xC either");
+    }
+
     #[test]
     fn a_reload_stays_pending_across_host_mode() {
         let (mut s, st, _tmp) = session("pending-host");
@@ -2852,6 +2888,32 @@ mod tests {
         let after = memory_reads(&st);
         s.controls().unwrap();
         assert_eq!(memory_reads(&st), after, "and only one");
+    }
+
+    #[test]
+    fn a_failed_mode_read_blocks_every_write() {
+        for (function, what) in [(2u8, "fn2"), (4, "fn4")] {
+            let (mut s, st, _tmp) = session(&format!("modefail-save-{function}"));
+            s.set("dpi1", &Value::Number(500.0)).unwrap();
+            st.borrow_mut().fail_next = Some((F_ONBOARD_PROFILES, function, BUSY));
+            assert!(s.save().is_err(), "Save, {what}");
+            let (mut s, st2, _tmp2) = session(&format!("modefail-select-{function}"));
+            st2.borrow_mut().fail_next = Some((F_ONBOARD_PROFILES, function, BUSY));
+            assert!(s.select_profile(2).is_err(), "select, {what}");
+            let (mut s, st3, _tmp3) = session(&format!("modefail-level-{function}"));
+            st3.borrow_mut().fail_next = Some((F_ONBOARD_PROFILES, function, BUSY));
+            assert!(
+                s.set("dpi_active", &Value::Index(0)).is_err(),
+                "level, {what}"
+            );
+            let (mut s, st4, _tmp4) = session(&format!("modefail-led-{function}"));
+            st4.borrow_mut().fail_next = Some((F_ONBOARD_PROFILES, function, BUSY));
+            s.set("led1_effect", &Value::Index(1)).unwrap(); // staged; preview skipped
+            assert_eq!(led_frames(&st4), 0, "preview, {what}");
+            for st in [&st, &st2, &st3, &st4] {
+                assert!(no_writes(st), "{what}");
+            }
+        }
     }
 
     /// Read-only: the real detection and open path, then every control. Sends getters only.
