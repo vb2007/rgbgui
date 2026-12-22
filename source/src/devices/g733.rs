@@ -1908,6 +1908,10 @@ mod live {
     use super::*;
 
     fn raw() -> Hidpp<std::fs::File> {
+        Hidpp::new(open(), hidpp::DEVICE_INDEX_WIRED)
+    }
+
+    fn open() -> std::fs::File {
         let node = hidraw::find(VID, PID)
             .into_iter()
             .find(|n| {
@@ -1917,7 +1921,7 @@ mod live {
             .expect("G733 connected");
         let file = hidpp::open_hidraw(&node.dev).unwrap();
         hidraw::verify(&file, &node).unwrap();
-        Hidpp::new(file, hidpp::DEVICE_INDEX_WIRED)
+        file
     }
 
     /// Read-only: prints every control the driver reports.
@@ -1928,6 +1932,37 @@ mod live {
         assert_eq!(devices.len(), 1);
         for c in devices[0].controls().unwrap() {
             println!("{:<18} {:?}", c.id, c.kind);
+        }
+    }
+
+    /// Read-only: prints every input report for `G733_LISTEN_SECS` (default 60), with what
+    /// `decode_notification` makes of it, while someone switches the headset off and on.
+    /// Raw, so an off signal of an unexpected shape shows too. Sends only the 1F20 lookup.
+    #[test]
+    #[ignore]
+    fn listen_for_events() {
+        let secs = std::env::var("G733_LISTEN_SECS").map_or(60, |s| s.parse().unwrap());
+        let mut h = raw();
+        let adc = h.feature_index(feature::ADC_MEASUREMENT).unwrap();
+        println!("1F20 at index {adc:?}; listening {secs} s");
+        let mut file = open();
+        let start = std::time::Instant::now();
+        let mut buf = [0u8; 64];
+        while start.elapsed().as_secs() < secs {
+            match file.read(&mut buf) {
+                Ok(len) if len > 0 => {
+                    let r = &buf[..len];
+                    let what = match hidpp::decode_notification(r, hidpp::DEVICE_INDEX_WIRED) {
+                        Some(n) if Some(n.feature_index) == adc && n.event == 0 => {
+                            format!("1F20 event {:?}", parse_battery(&n.params))
+                        }
+                        Some(n) => format!("notification {n:02x?}"),
+                        None => "not a notification".into(),
+                    };
+                    println!("{:7.2} {r:02x?} -> {what}", start.elapsed().as_secs_f32());
+                }
+                _ => std::thread::sleep(std::time::Duration::from_millis(20)),
+            }
         }
     }
 
