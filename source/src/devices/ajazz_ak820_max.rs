@@ -523,6 +523,12 @@ const POST_SET: Duration = Duration::from_secs(2);
 /// Faster cadences stalled the endpoint on other boards of this family.
 const PAGE_GAP: Duration = Duration::from_millis(100);
 const UPLOAD_INTERVAL: Duration = Duration::from_secs(10);
+/// A screen announce is answered 100 ms later and resent at most 10 times (the vendor app).
+const SCREEN_READY_DELAY: Duration = Duration::from_millis(100);
+const SCREEN_READY_TRIES: usize = 10;
+/// Between picture pages: 10× the vendor's 1 ms, the gap tejmar tested on hardware. If it ever
+/// stalls, go to 20 ms; never below 10.
+const SCREEN_GAP: Duration = Duration::from_millis(10);
 /// How long one refresh may spend loading keymaps and macros (the worker serves every device).
 /// With double reads a full load is about 24 s of transfers, so about ten refreshes.
 const LOAD_BUDGET: Duration = Duration::from_millis(2500);
@@ -734,6 +740,57 @@ impl<T: Transport, C: Clock> Link<T, C> {
             self.pacing.last_transfer = self.clock.now();
             self.pacing.quiet_until = self.pacing.last_transfer + POST_SET;
             sent?;
+        }
+        Ok(())
+    }
+}
+
+impl<T: Transport, C: Clock> Link<T, C> {
+    /// A screen picture: the `0xA5` announce until the board answers ready, then the `0x25`
+    /// pages. The only path for either opcode, and only for an upload `screen_upload_ok`
+    /// accepts. Shares the upload cooldown and ends with `POST_SET` of silence.
+    pub fn upload_screen(&mut self, start: &Report, pages: &[Report]) -> io::Result<()> {
+        if !screen_upload_ok(start, pages) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "screen upload refused: not a whole still picture",
+            ));
+        }
+        let p = self.pacing;
+        let earliest = p
+            .last_upload
+            .map_or(Duration::ZERO, |t| t + UPLOAD_INTERVAL);
+        self.wait_until(p.quiet_until.max(p.last_transfer + PRE_SET).max(earliest));
+        self.pacing.last_upload = Some(self.clock.now());
+        let sent = self.send_screen(start, pages);
+        self.pacing.last_transfer = self.clock.now();
+        self.pacing.quiet_until = self.pacing.last_transfer + POST_SET;
+        sent
+    }
+
+    fn send_screen(&mut self, start: &Report, pages: &[Report]) -> io::Result<()> {
+        let mut ready = false;
+        for attempt in 0..SCREEN_READY_TRIES {
+            if attempt > 0 {
+                self.clock.sleep(SCREEN_READY_DELAY); // resend after 100 ms
+            }
+            self.transport.set(start)?;
+            self.clock.sleep(SCREEN_READY_DELAY);
+            let reply = self.transport.get()?;
+            ready = reply[0] == op::SCREEN_START && reply[1] == 1;
+            if ready {
+                break;
+            }
+        }
+        if !ready {
+            return Err(io::Error::other("the screen never answered ready"));
+        }
+        self.clock.sleep(SCREEN_READY_DELAY);
+        for (i, page) in pages.iter().enumerate() {
+            if i > 0 {
+                self.clock.sleep(SCREEN_GAP);
+            }
+            self.transport.set(page)?;
         }
         Ok(())
     }
@@ -3809,6 +3866,78 @@ mod tests {
         assert!(!screen_upload_ok(&start, &v));
     }
 
+    fn still(slot: u8) -> (Report, Vec<Report>) {
+        encode_still(slot, &vec![[9u8; 3]; SCREEN_SIDE * SCREEN_SIDE]).unwrap()
+    }
+
+    #[test]
+    fn screen_uploads_wait_for_ready_then_pace_the_pages() {
+        // not ready, a stale reply, then ready
+        let mut l = link(&["a500", "8701", "a501"]);
+        let (start, pages) = still(0);
+        l.upload_screen(&start, &pages).unwrap();
+        let log = &l.transport.log;
+        let ops: Vec<_> = log.iter().map(|e| (e.1, e.2)).collect();
+        let announce = [('S', 0xA5), ('G', 0)];
+        assert_eq!(ops[..6], [announce, announce, announce].concat());
+        assert!(ops[6..].iter().all(|o| *o == ('S', 0x25)) && ops.len() == 6 + 586);
+        for w in log[..6].windows(2) {
+            assert!(
+                w[1].0 - w[0].0 >= SCREEN_READY_DELAY,
+                "ready poll pacing: {w:?}"
+            );
+        }
+        assert!(
+            log[6].0 - log[5].0 >= SCREEN_READY_DELAY,
+            "pause after ready"
+        );
+        assert!(
+            log[7..]
+                .iter()
+                .zip(&log[6..])
+                .all(|(b, a)| b.0 - a.0 >= SCREEN_GAP)
+        );
+        let end = log.last().unwrap().0;
+        assert_eq!(l.pacing.quiet_until, end + POST_SET);
+        // the next upload waits out the cooldown from this one's start
+        let first = log[0].0;
+        l.transport.replies.push(hex("a501"));
+        l.upload_screen(&start, &pages).unwrap();
+        let again = l.transport.log[6 + 586].0;
+        assert!(again - first >= UPLOAD_INTERVAL && again - end >= POST_SET);
+    }
+
+    #[test]
+    fn a_screen_that_never_answers_ready_gets_no_pages() {
+        let mut l = link(&["a500"; 10]);
+        let (start, pages) = still(1);
+        assert!(l.upload_screen(&start, &pages).is_err());
+        assert_eq!(sent(&l), [0xA5; 10]);
+        assert!(
+            l.pacing.last_upload.is_some(),
+            "a failed upload still starts the cooldown"
+        );
+        assert_eq!(
+            l.pacing.quiet_until,
+            l.transport.log.last().unwrap().0 + POST_SET
+        );
+    }
+
+    #[test]
+    fn screen_opcodes_have_no_path_but_the_checked_upload() {
+        let (start, pages) = still(0);
+        let mut l = link(&[]);
+        let denied = |r: io::Result<()>| r.unwrap_err().kind() == io::ErrorKind::PermissionDenied;
+        // real, valid frames: refused by every other path
+        assert!(denied(l.write(&start)) && denied(l.write(&pages[0])));
+        assert!(l.query(&start).unwrap_err().kind() == io::ErrorKind::PermissionDenied);
+        assert!(denied(l.write_pages(&pages)) && denied(l.write_pages(&[start])));
+        // and the upload path takes only a whole, ordered upload
+        assert!(denied(l.upload_screen(&start, &pages[1..])));
+        assert!(denied(l.upload_screen(&pages[0], &pages)));
+        assert!(l.transport.log.is_empty());
+    }
+
     #[test]
     fn set_skips_an_unchanged_lighting_write_after_a_fresh_read() {
         // brightness 4 again: one fresh 0x87 that still says brightness 4, then nothing sent
@@ -6199,5 +6328,69 @@ mod tests {
         assert!(layer2_probe(&mut l, o1, &mut o2).is_err() && o2.is_none());
         layer2_restore(&mut l, o1, o2, false);
         assert_eq!(sets(&l), [to4, to0]);
+    }
+
+    /// Four solid quadrants, easy to name by eye and showing the orientation: red top left,
+    /// green top right, blue bottom left, white bottom right.
+    fn corners() -> Vec<Rgb> {
+        let half = SCREEN_SIDE / 2;
+        (0..SCREEN_SIDE * SCREEN_SIDE)
+            .map(|i| match (i % SCREEN_SIDE < half, i / SCREEN_SIDE < half) {
+                (true, true) => [255, 0, 0],
+                (false, true) => [0, 255, 0],
+                (true, false) => [0, 0, 255],
+                (false, false) => [255, 255, 255],
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_corner_pattern_streams_column_by_column() {
+        let (_, pages) = encode_still(0, &corners()).unwrap();
+        let stream: Vec<u8> = pages
+            .iter()
+            .flat_map(|p| p[8..8 + usize::from(p[6])].to_vec())
+            .collect();
+        assert_eq!(stream.len(), FRAME_BYTES);
+        let at = |x: usize, y: usize| {
+            [
+                stream[(x * SCREEN_SIDE + y) * 2],
+                stream[(x * SCREEN_SIDE + y) * 2 + 1],
+            ]
+        };
+        assert_eq!(
+            (at(0, 0), at(127, 0), at(0, 127), at(127, 127)),
+            ([0xF8, 0], [0x07, 0xE0], [0, 0x1F], [0xFF, 0xFF])
+        );
+    }
+
+    /// Live #42: uploads the corner pattern as a still to stored picture
+    /// `RGBGUI_AK820_PICTURE` (1..=5, as the vendor app numbers them), replacing what that slot
+    /// holds for good: run it only for the slot the user agreed to give up. No default slot.
+    /// Runs only when `RGBGUI_LIVE_WRITE` names this test.
+    #[test]
+    #[ignore = "replaces a stored screen picture"]
+    fn ak820_live_screen_still() {
+        if !crate::devices::live_write_opt_in(
+            "devices::ajazz_ak820_max::tests::ak820_live_screen_still",
+        ) {
+            return;
+        }
+        let picture: u8 = std::env::var("RGBGUI_AK820_PICTURE")
+            .expect("set RGBGUI_AK820_PICTURE to the slot the user agreed to overwrite")
+            .parse()
+            .expect("a number 1..=5");
+        assert!((1..=5).contains(&picture), "pictures are 1..=5");
+        let (start, pages) = encode_still(picture - 1, &corners()).unwrap(); // before opening
+        let mut link = live_link();
+        let state = read_state(&mut link).unwrap();
+        eprintln!("announce {:02x?}", &start[..18]);
+        link.upload_screen(&start, &pages)
+            .expect("upload failed: stop, the endpoint may have stalled");
+        let after = read_state(&mut link).expect("read-back failed: stop");
+        assert_eq!(after, state, "the upload moved another setting");
+        eprintln!(
+            "uploaded picture {picture}: red top left, green top right, blue bottom left, white bottom right"
+        );
     }
 }
