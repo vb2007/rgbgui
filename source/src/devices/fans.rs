@@ -4,10 +4,12 @@
 //! channels with their `pwmN_enable` mode. It writes nothing. Fan writes wait for the design on
 //! #75: a stopped fan can overheat parts.
 //!
-//! The NVIDIA proprietary driver exposes no hwmon chip, and the app runs no vendor tools, so an
-//! NVIDIA GPU (`/proc/driver/nvidia/gpus`) only gets a readout saying so.
+//! The NVIDIA proprietary driver exposes no hwmon chip. An NVIDIA GPU (`/proc/driver/nvidia/gpus`)
+//! is read through the driver's own NVML instead (#185), the app's one optional vendor library,
+//! loaded on the first read; without it the GPU gets a readout saying what to install.
 
 use crate::model::{Control, Device, DeviceKind, Kind, Value};
+use crate::nvml;
 use std::collections::HashMap;
 use std::{
     fs, io,
@@ -23,12 +25,23 @@ pub fn probe() -> io::Result<Vec<Box<dyn Device>>> {
     if chips(Path::new(HWMON)).is_empty() && !gpu {
         return Ok(Vec::new());
     }
-    Ok(vec![Box::new(Fans { gpu })])
+    let nvidia = if gpu { Nvidia::Pending } else { Nvidia::Absent };
+    Ok(vec![Box::new(Fans { nvidia })])
 }
 
 pub struct Fans {
-    gpu: bool,
+    nvidia: Nvidia,
 }
+
+/// The NVIDIA readout's source: no NVIDIA GPU, NVML not loaded yet, loaded, or why it failed.
+enum Nvidia {
+    Absent,
+    Pending,
+    Loaded(Box<dyn nvml::Api>),
+    Failed(String),
+}
+
+const NO_NVML: &str = "install the NVIDIA driver's NVML (nvidia-utils) for readings";
 
 impl Device for Fans {
     fn id(&self) -> String {
@@ -47,7 +60,17 @@ impl Device for Fans {
 
     /// Read fresh on every call; the app refreshes read-only values every 30 s.
     fn controls(&mut self) -> io::Result<Vec<Control>> {
-        Ok(sensors(Path::new(HWMON), self.gpu))
+        if matches!(self.nvidia, Nvidia::Pending) {
+            // Loaded once and kept; a failure is shown, not retried.
+            self.nvidia = match nvml::load() {
+                Ok(n) => Nvidia::Loaded(Box::new(n)),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Nvidia::Failed(NO_NVML.into()),
+                Err(e) => Nvidia::Failed(format!("NVML failed: {e}")),
+            };
+        }
+        let mut out = sensors(Path::new(HWMON));
+        out.extend(nvidia(&self.nvidia, &gpus(Path::new(NVIDIA_GPUS))));
+        Ok(out)
     }
 
     fn set(&mut self, _control: &str, _value: &Value) -> io::Result<()> {
@@ -58,8 +81,8 @@ impl Device for Fans {
     }
 }
 
-/// Every readout under the hwmon `root`, plus the no-fans and NVIDIA notes.
-fn sensors(root: &Path, gpu: bool) -> Vec<Control> {
+/// Every readout under the hwmon `root`, plus the no-fans note.
+fn sensors(root: &Path) -> Vec<Control> {
     // each chip's name read once: a chip can vanish or be renumbered between two reads
     let named: Vec<(PathBuf, String)> = chips(root)
         .into_iter()
@@ -92,17 +115,69 @@ fn sensors(root: &Path, gpu: bool) -> Vec<Control> {
             .group("Motherboard fans"),
         );
     }
-    if gpu {
-        out.push(
-            Control::new(
-                "nvidia",
-                "NVIDIA GPU",
-                Kind::Readout("no hwmon sensors (no vendor tools used)".into()),
-            )
-            .group("GPU"),
-        );
-    }
     out
+}
+
+/// The NVIDIA GPUs' PCI bus ids (`0000:01:00.0`), sorted.
+fn gpus(dir: &Path) -> Vec<String> {
+    let mut v: Vec<String> = fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .collect();
+    v.sort();
+    v
+}
+
+/// Temperature and fans of each NVIDIA GPU in `gpus`, or the note on why there are none.
+fn nvidia(state: &Nvidia, gpus: &[String]) -> Vec<Control> {
+    let api = match state {
+        Nvidia::Absent | Nvidia::Pending => return Vec::new(),
+        Nvidia::Failed(why) => {
+            return vec![
+                Control::new("nvidia", "NVIDIA GPU", Kind::Readout(why.clone())).group("GPU"),
+            ];
+        }
+        Nvidia::Loaded(api) => api,
+    };
+    let shown = |r: io::Result<String>| r.unwrap_or_else(|e| format!("unreadable ({e})"));
+    gpus.iter()
+        .flat_map(|gpu| {
+            let group = match api.name(gpu) {
+                Ok(name) => format!("GPU ({name}, {gpu})"),
+                Err(_) => format!("NVIDIA GPU ({gpu})"),
+            };
+            let temp = shown(api.temperature(gpu).map(|t| format!("{t} °C")));
+            let mut v = vec![Control::new(
+                &format!("nvidia/{gpu}/temp"),
+                "GPU temperature",
+                Kind::Readout(temp),
+            )];
+            match api.num_fans(gpu) {
+                Ok(n) => v.extend((0..n).map(|fan| {
+                    let duty = api.fan_duty(gpu, fan).map(|d| format!("duty {d} %"));
+                    let value = match (api.fan_rpm(gpu, fan), duty) {
+                        (Ok(rpm), Ok(d)) => format!("{rpm} RPM, {d}"),
+                        (_, d) => shown(d),
+                    };
+                    Control::new(
+                        &format!("nvidia/{gpu}/fan{}", fan + 1),
+                        &format!("Fan {}", fan + 1),
+                        Kind::Readout(value),
+                    )
+                })),
+                // a passively cooled card has no fans to show
+                Err(e) if e.kind() == io::ErrorKind::Unsupported => {}
+                Err(e) => v.push(Control::new(
+                    &format!("nvidia/{gpu}/fans"),
+                    "Fans",
+                    Kind::Readout(format!("unreadable ({e})")),
+                )),
+            }
+            v.into_iter().map(move |c| c.group(&group))
+        })
+        .collect()
 }
 
 /// The hwmon chip directories that have temperatures, fans or PWM channels, sorted. Peripheral
@@ -341,16 +416,14 @@ mod tests {
     }
 
     #[test]
-    fn no_fans_and_an_nvidia_gpu_say_so() {
+    fn no_fans_say_so() {
         let root = fake(
             "nofans",
             &[("hwmon0", &[("name", "acpitz"), ("temp1_input", "16800")])],
         );
-        let c = sensors(&root, true);
+        let c = sensors(&root);
         let get = |id: &str| readout(c.iter().find(|c| c.id == id).unwrap()).to_string();
         assert_eq!(get("no_fans"), "no fan sensors in hwmon");
-        assert_eq!(get("nvidia"), "no hwmon sensors (no vendor tools used)");
-        assert!(!sensors(&root, false).iter().any(|c| c.id == "nvidia"));
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -370,7 +443,7 @@ mod tests {
             std::os::unix::fs::symlink(root.join("dev").join(d), root.join(h).join("device"))
                 .unwrap();
         }
-        let groups: Vec<String> = sensors(&root, false)
+        let groups: Vec<String> = sensors(&root)
             .iter()
             .filter_map(|c| c.group.clone())
             .collect();
@@ -407,7 +480,7 @@ mod tests {
             std::os::unix::fs::symlink(root.join("dev").join(d), root.join(h).join("device"))
                 .unwrap();
         }
-        let groups: Vec<String> = sensors(&root, false)
+        let groups: Vec<String> = sensors(&root)
             .iter()
             .filter_map(|c| c.group.clone())
             .filter(|g| g.starts_with("Network"))
@@ -470,9 +543,100 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    /// A fake NVML: one GPU with a name, a temperature and these fans' `(duty, rpm)`.
+    struct FakeNvml {
+        fans: io::Result<Vec<(u32, Option<u32>)>>,
+        temp: Option<u32>,
+    }
+
+    impl nvml::Api for FakeNvml {
+        fn name(&self, _: &str) -> io::Result<String> {
+            Ok("NVIDIA GeForce RTX 4060 Ti".into())
+        }
+        fn temperature(&self, _: &str) -> io::Result<u32> {
+            self.temp.ok_or_else(|| io::Error::other("GPU is lost"))
+        }
+        fn num_fans(&self, _: &str) -> io::Result<u32> {
+            match &self.fans {
+                Ok(f) => Ok(f.len() as u32),
+                Err(e) => Err(io::Error::new(e.kind(), e.to_string())),
+            }
+        }
+        fn fan_duty(&self, _: &str, fan: u32) -> io::Result<u32> {
+            Ok(self.fans.as_ref().unwrap()[fan as usize].0)
+        }
+        fn fan_rpm(&self, _: &str, fan: u32) -> io::Result<u32> {
+            self.fans.as_ref().unwrap()[fan as usize]
+                .1
+                .ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "no"))
+        }
+    }
+
+    fn shown(state: &Nvidia) -> Vec<(String, String, String)> {
+        nvidia(state, &["0000:01:00.0".into()])
+            .iter()
+            .map(|c| {
+                let group = c.group.clone().unwrap_or_default();
+                (group, c.label.clone(), readout(c).to_string())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn nvidia_gpu_shows_temperature_and_fans_with_stopped_fans_as_zero() {
+        let fake = FakeNvml {
+            fans: Ok(vec![(0, Some(0)), (30, None)]),
+            temp: Some(39),
+        };
+        let g = "GPU (NVIDIA GeForce RTX 4060 Ti, 0000:01:00.0)";
+        assert_eq!(
+            shown(&Nvidia::Loaded(Box::new(fake))),
+            [
+                (g.into(), "GPU temperature".into(), "39 °C".into()),
+                (g.into(), "Fan 1".into(), "0 RPM, duty 0 %".into()),
+                (g.into(), "Fan 2".into(), "duty 30 %".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn nvidia_read_errors_show_and_a_fanless_card_shows_no_fans() {
+        let fake = FakeNvml {
+            fans: Err(io::Error::new(io::ErrorKind::Unsupported, "Not Supported")),
+            temp: None,
+        };
+        let s = shown(&Nvidia::Loaded(Box::new(fake)));
+        assert_eq!(s.len(), 1);
+        assert_eq!(s[0].2, "unreadable (GPU is lost)");
+        let fake = FakeNvml {
+            fans: Err(io::Error::other("Unknown Error")),
+            temp: Some(40),
+        };
+        let s = shown(&Nvidia::Loaded(Box::new(fake)));
+        assert_eq!(s[1].1, "Fans");
+        assert_eq!(s[1].2, "unreadable (Unknown Error)");
+    }
+
+    #[test]
+    fn missing_nvml_says_what_to_install_and_no_gpu_shows_nothing() {
+        assert_eq!(
+            shown(&Nvidia::Failed(NO_NVML.into())),
+            [(
+                "GPU".into(),
+                "NVIDIA GPU".into(),
+                "install the NVIDIA driver's NVML (nvidia-utils) for readings".into()
+            )]
+        );
+        assert!(shown(&Nvidia::Absent).is_empty());
+    }
+
     #[test]
     fn set_is_refused() {
-        let e = Fans { gpu: false }.set("x", &Value::Trigger).unwrap_err();
+        let e = Fans {
+            nvidia: Nvidia::Absent,
+        }
+        .set("x", &Value::Trigger)
+        .unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::Unsupported);
     }
 
@@ -480,9 +644,7 @@ mod tests {
     #[test]
     #[ignore]
     fn prints_this_machine() {
-        let mut f = Fans {
-            gpu: Path::new(NVIDIA_GPUS).exists(),
-        };
+        let mut f = probe().unwrap().pop().unwrap();
         for c in f.controls().unwrap() {
             println!("{:?} | {} | {}", c.group, c.label, readout(&c));
         }
