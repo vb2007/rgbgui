@@ -40,7 +40,11 @@ fn main() -> Result<(), Box<dyn Error>> {
                 if let Some(ui) = window.upgrade() {
                     eprintln!("rgbgui: another launch asked for the window");
                     ui.window().set_minimized(false);
-                    let _ = ui.show();
+                    if let Err(e) = ui.show() {
+                        // no ack: the launch waits for this instance instead of trusting it
+                        eprintln!("rgbgui: couldn't show the window: {e}");
+                        return;
+                    }
                     // Wayland ignores the above: xdg-activation lets the compositor focus the
                     // window or mark it urgent (Hyprland: misc:focus_on_activate)
                     ui.window().with_winit_window(|w| {
@@ -54,6 +58,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     let connection = glue::connect(&ui);
     let run = ui.run();
+    // shortcut: a launch in the few ms between the loop's exit and this call gets a show that
+    // never runs; it waits out the 2 s ack timeout, then the lock, so it's only slower. A hook
+    // inside the loop (on_close_requested) would fix it but clash with #104's close-to-tray.
     if let Some(guard) = &guard {
         guard.closing();
     }
