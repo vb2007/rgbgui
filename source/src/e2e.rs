@@ -258,6 +258,18 @@ async fn scenario() {
     assert!(!asking(), "confirm left it open");
     barrier(&ui).await;
     assert_eq!(presses(), "5", "one confirm, one reset");
+    // It opens unarmed every time, not only the first (#237).
+    element(&ui, "mock:keyboard/reset")
+        .single_click(PointerEventButton::Left)
+        .await;
+    element(&ui, "mock:keyboard/reset/confirm")
+        .single_click(PointerEventButton::Left)
+        .await;
+    assert!(asking(), "a reopened popup took a click at once");
+    key(&ui, "\u{1b}");
+    assert!(!asking(), "Escape left the reopened popup open");
+    barrier(&ui).await;
+    assert_eq!(presses(), "5", "a click right after reopening confirmed");
 
     // Key map: select two keys, pick an action, Apply; exactly those keys change. A save in
     // front (100 ms on the mock) keeps the writes queued, so the keys show as pending first.
