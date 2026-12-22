@@ -57,7 +57,9 @@ export component PicturePicker inherits VerticalLayout {
     private property <bool> mine: Backend.picture.device == root.device && Backend.picture.control == root.control;
     private property <bool> loaded: mine && Backend.picture.loaded;
     private property <bool> uploading: mine && Backend.picture.uploading;
-    private property <int> slot: 0;
+    // kept by the glue, so a rebuilt row still shows (and uploads to) the slot chosen
+    private property <int> slot: Backend.picture-slot(root.device, root.control, Backend.picture-generation);
+    private property <bool> loading: mine && Backend.picture.loading;
     private property <string> slot-name: root.slot < root.slots.length ? root.slots[root.slot] : "";
     // a whole-pixel scale that fits 256 px; the frame then fits the longer side
     private property <length> side: max(root.pic-width, root.pic-height) * max(1, floor(256 / max(1, max(root.pic-width, root.pic-height)))) * 1px;
@@ -82,9 +84,14 @@ export component PicturePicker inherits VerticalLayout {
             accessible-description: self.current-value;
             enabled: root.enabled && !root.uploading;
             model: root.slots;
-            current-index: 0;
+            current-index: root.slot;
+            // a user pick replaces the binding: follow the glue's choice again
+            property <int> chosen: root.slot;
+            changed chosen => {
+                self.current-index = self.chosen;
+            }
             selected => {
-                root.slot = self.current-index;
+                Backend.picture-choose(root.device, root.control, self.current-index);
             }
         }
 
@@ -111,7 +118,7 @@ export component PicturePicker inherits VerticalLayout {
         Button {
             text: "Load";
             accessible-label: "Load the file for " + root.label;
-            enabled: root.enabled && !root.uploading && path.text != "";
+            enabled: root.enabled && !root.uploading && !root.loading && path.text != "";
             clicked => {
                 Backend.picture-load(root.device, root.control, path.text);
             }
@@ -131,7 +138,7 @@ export component PicturePicker inherits VerticalLayout {
         Preview {
             title: "To upload, as it will look";
             source: root.loaded ? Backend.picture.preview : @image-url("");
-            empty: "Load a file to see it here, cropped to fill the screen.";
+            empty: root.loading ? "Loading…" : "Load a file to see it here, cropped to fill the screen.";
             side: root.side;
             description: "The picture to upload, cropped and scaled to " + root.pic-width + " × " + root.pic-height;
         }
@@ -213,7 +220,7 @@ export component PicturePicker inherits VerticalLayout {
                     text: "Upload";
                     accessible-label: "Upload and replace " + root.slot-name;
                     clicked => {
-                        Backend.picture-upload(root.device, root.control, root.slot);
+                        Backend.picture-upload(root.device, root.control);
                         confirm.close();
                         upload.focus();
                     }

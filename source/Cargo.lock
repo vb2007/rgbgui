@@ -3641,6 +3641,7 @@ name = "rgbgui"
 version = "1.0.0"
 dependencies = [
  "i-slint-backend-testing",
+ "image",
  "libc",
  "slint",
  "slint-build",

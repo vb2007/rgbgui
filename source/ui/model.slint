@@ -79,6 +79,7 @@ export struct PictureEdit {
         path: string,
         preview: image,
         loaded: bool,
+        loading: bool,
         error: string,
         uploading: bool,
         slot: int,
@@ -139,7 +140,11 @@ export global Backend {
     in property <PictureEdit> picture;
         in property <int> picture-generation;
         callback picture-load(string, string, string);
-        callback picture-upload(string, string, int);
+        callback picture-upload(string, string); // to the chosen slot
+    // The slot chosen for a control's uploads, kept by the glue (the widget is rebuilt with
+    // its device's rows); pass the generation so it's read again when it changes.
+    callback picture-choose(string, string, int);
+    pure callback picture-slot(string, string, int) -> int;
         pure callback picture-sent(string, string, int, int) -> image;
         ink(c) => {
             c.to-oklch().lightness > 0.56 ? black : white

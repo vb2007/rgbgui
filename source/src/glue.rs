@@ -2,7 +2,7 @@
 //! structs and turns UI callbacks into worker commands.
 
 use crate::keymap;
-use crate::picture::PictureState;
+use crate::picture::{self, PictureState};
 use crate::{AppWindow, Backend, Binding, Control, ControlKind, Device, DeviceState, Key, Tray};
 use rgbgui::model::Fit;
 use rgbgui::model::{self, Kind, Rgb, Scene, Value};
@@ -296,6 +296,20 @@ pub fn connect(ui: &AppWindow) -> Connection {
         let link = l.lock().unwrap();
         mark_pending(&model, &link);
         hold_batch_errors(devices, &link);
+        // A screen cooling down after an upload reads as disabled; ask again shortly rather
+        // than at the next periodic refresh, so it's usable as soon as it is (for 30 s after
+        // an upload, so a screen disabled for another reason isn't polled for ever).
+        let cooling = model.iter().any(|d| {
+            d.controls
+                .iter()
+                .any(|c| c.kind == ControlKind::Picture && c.disabled)
+        });
+        if cooling && ps.lock().unwrap().cooling() {
+            let l = l.clone();
+            Timer::single_shot(Duration::from_secs(1), move || {
+                l.lock().unwrap().send(Command::Refresh);
+            });
+        }
     });
 
     link.lock().unwrap().tx = Some(tx);
@@ -598,28 +612,50 @@ fn picture_callbacks(
         let Some(control) = f(&d, &c).filter(|c| !c.disabled) else {
             return;
         };
-        let mut s = s.lock().unwrap();
-        s.load(&d, &c, &path, control.cols as usize, control.rows as usize);
+        let Some(load) = s.lock().unwrap().begin_load(&d, &c, &path) else {
+            return;
+        };
         if let Some(ui) = weak.upgrade() {
-            publish_picture(&ui, &s);
+            publish_picture(&ui, &s.lock().unwrap());
         }
+        // decoding can take a while: off the UI thread, then back to it with the result
+        let (w, h) = (control.cols as usize, control.rows as usize);
+        let (weak, s) = (weak.clone(), s.clone());
+        thread::spawn(move || {
+            let result = picture::load(&path, w, h);
+            let _ = weak.upgrade_in_event_loop(move |ui| {
+                let mut s = s.lock().unwrap();
+                s.loaded(load, result, w, h);
+                publish_picture(&ui, &s);
+            });
+        });
     });
-    let (weak, s, l) = (ui.as_weak(), state.clone(), link.clone());
-    backend.on_picture_upload(move |d, c, slot| {
-        if found(&d, &c).is_none_or(|c| c.disabled) {
+    let (weak, s, l, f) = (ui.as_weak(), state.clone(), link.clone(), found.clone());
+    backend.on_picture_upload(move |d, c| {
+        if f(&d, &c).is_none_or(|c| c.disabled) {
             return;
         }
         let mut s = s.lock().unwrap();
-        if let Some((d, c, value)) = s.upload(&d, &c, index(slot)) {
+        if let Some((d, c, value)) = s.upload(&d, &c) {
             let mut link = l.lock().unwrap();
             link.set(&d, &c, value);
             let seq = link.sent;
-            s.sending(index(slot), seq);
+            s.sending(seq);
         }
         if let Some(ui) = weak.upgrade() {
             publish_picture(&ui, &s);
         }
     });
+    let (weak, s) = (ui.as_weak(), state.clone());
+    backend.on_picture_choose(move |d, c, slot| {
+        let mut s = s.lock().unwrap();
+        s.choose(&d, &c, index(slot));
+        if let Some(ui) = weak.upgrade() {
+            publish_picture(&ui, &s);
+        }
+    });
+    let s = state.clone();
+    backend.on_picture_slot(move |d, c, _| s.lock().unwrap().chosen(&d, &c) as i32);
     let s = state.clone();
     backend.on_picture_sent(move |d, c, slot, _| s.lock().unwrap().sent(&d, &c, index(slot)));
 }
