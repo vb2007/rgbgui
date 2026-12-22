@@ -108,6 +108,22 @@ fn asked(line: &str) -> Option<Asked> {
 /// followed by the client's half-close. `None` means refused: too long, cut off, not UTF-8,
 /// anything after the newline, no half-close within the wait, or not a known request.
 fn read_request(stream: &UnixStream) -> Option<Asked> {
+    let buf = read_bytes(stream)?;
+    if buf.is_empty() {
+        // EOF from a newer launch, or the wait out for one from before #143
+        return Some(Asked::Show);
+    }
+    let line = buf.strip_suffix(b"\n")?;
+    asked(
+        std::str::from_utf8(line)
+            .ok()
+            .filter(|l| !l.contains('\n'))?,
+    )
+}
+
+/// What a client sent before its half-close: empty if nothing came within the wait, `None`
+/// if more than [`MAX_LINE`] bytes came, or bytes without the half-close.
+fn read_bytes(stream: &UnixStream) -> Option<Vec<u8>> {
     let deadline = Instant::now() + READ_WAIT;
     let mut buf = Vec::with_capacity(MAX_LINE + 1);
     // one byte past the cap, so a line that is too long shows as too long
@@ -131,19 +147,7 @@ fn read_request(stream: &UnixStream) -> Option<Asked> {
             return None;
         }
     };
-    if buf.is_empty() {
-        // EOF from a newer launch, or the wait out for one from before #143
-        return Some(Asked::Show);
-    }
-    if !eof {
-        return None;
-    }
-    let line = buf.strip_suffix(b"\n")?;
-    asked(
-        std::str::from_utf8(line)
-            .ok()
-            .filter(|l| !l.contains('\n'))?,
-    )
+    (eof || buf.is_empty()).then_some(buf)
 }
 
 /// `$XDG_RUNTIME_DIR`, or else a private `/tmp/rgbgui-<uid>` directory.
@@ -651,7 +655,8 @@ mod tests {
         let dir = temp_dir();
         let (_guard, rx) = scenes(&dir);
         let long = [b"scene off".as_slice(), &[b' '; 64 * 1024]].concat();
-        let exact = format!("scene static:ff0000{}\n", " ".repeat(MAX_LINE));
+        // well past the cap; `the_cap_is_exactly_max_line_bytes` pins the boundary
+        let padded = format!("scene static:ff0000{}\n", " ".repeat(MAX_LINE));
         for bad in [
             b"scene\n".as_slice(),
             b"scene \n",
@@ -669,7 +674,7 @@ mod tests {
             b"scene \xff\xfe\n",
             b"scene off\0\n",
             &long,
-            exact.as_bytes(),
+            padded.as_bytes(),
         ] {
             assert_eq!(
                 raw(&dir, bad),
@@ -699,6 +704,30 @@ mod tests {
         let mut answer = [0u8; 1];
         stream.read_exact(&mut answer).unwrap();
         assert_eq!(answer[0], REFUSED);
+        assert!(rx.try_recv().is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_cap_is_exactly_max_line_bytes() {
+        let sent = |n: usize| {
+            let (ours, mut theirs) = UnixStream::pair().unwrap();
+            let line = [vec![b'x'; n - 1], vec![b'\n']].concat();
+            theirs.write_all(&line).unwrap();
+            theirs.shutdown(Shutdown::Write).unwrap();
+            read_bytes(&ours)
+        };
+        // a line of exactly MAX_LINE bytes is read whole, so only its content can refuse it
+        assert_eq!(sent(MAX_LINE).map(|b| b.len()), Some(MAX_LINE));
+        assert_eq!(sent(MAX_LINE + 1), None, "one byte past the cap");
+        // over the socket both are refused: the first by `asked`, the second by its length
+        let dir = temp_dir();
+        let (_guard, rx) = scenes(&dir);
+        for n in [MAX_LINE, MAX_LINE + 1] {
+            let line = format!("scene {}\n", "x".repeat(n - "scene \n".len()));
+            assert_eq!(line.len(), n);
+            assert_eq!(raw(&dir, line.as_bytes()), REFUSED, "{n} bytes");
+        }
         assert!(rx.try_recv().is_err());
         fs::remove_dir_all(dir).unwrap();
     }
