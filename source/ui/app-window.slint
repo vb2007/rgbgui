@@ -262,4 +262,54 @@ export component AppWindow inherits Window {
             }
         }
     }
+
+    // Shown while closing waits for queued device writes (see glue::close_guard).
+    if Backend.finishing: Rectangle {
+        background: Theme.page.with-alpha(0.85);
+
+        TouchArea { } // swallows clicks on the page behind
+
+        Rectangle {
+            width: 360px;
+            height: finishing-body.preferred-height;
+            background: Theme.page;
+            border-radius: Theme.radius;
+            border-width: 1px;
+            border-color: Theme.border;
+
+            finishing-body := VerticalLayout {
+                padding: 20px;
+                spacing: Theme.gap;
+
+                Text {
+                    text: "Finishing device writes…";
+                    font-size: 15px;
+                    font-weight: 700;
+                    color: Theme.text;
+                }
+
+                Text {
+                    text: "RGB GUI closes when the changes you made have reached the devices.";
+                    wrap: word-wrap;
+                    color: Theme.text;
+                }
+
+                HorizontalLayout {
+                    alignment: end;
+
+                    close-anyway := Button {
+                        text: "Close anyway";
+                        accessible-label: "Close anyway, dropping the device writes still queued";
+                        clicked => {
+                            Backend.close-now();
+                        }
+                    }
+                }
+            }
+        }
+
+        init => {
+            close-anyway.focus();
+        }
+    }
 }

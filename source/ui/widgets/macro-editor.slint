@@ -1,0 +1,418 @@
+import { Button, ComboBox, SpinBox } from "std-widgets.slint";
+import { Theme } from "../theme.slint";
+import { Backend, MacroStep } from "../model.slint";
+
+// Step kind names, by MacroStep.kind.
+export global StepNames {
+    out property <[string]> all: ["Key", "Consumer key", "Mouse button", "Delay", "Move", "Scroll"];
+}
+
+// One step: its kind, its fields, and move/delete. Each field follows the step again after
+// an edit (a SpinBox's own binding is replaced when the user types into it).
+component StepRow inherits HorizontalLayout {
+    in property <MacroStep> step;
+    in property <int> index;
+    in property <int> count;
+    in property <[int]> kinds; // the step kinds the device stores
+    in property <int> buttons;
+    in property <bool> enabled;
+    in property <string> label; // e.g. "Macro 1", for accessible names
+    private property <string> name: "step " + (index + 1);
+    spacing: 6px;
+
+    function set(s: MacroStep) {
+        Backend.macro-set-step(root.index, s);
+    }
+
+    Text {
+        width: 28px;
+        text: root.index + 1;
+        vertical-alignment: center;
+        color: Theme.muted;
+    }
+
+    // changing the kind starts a fresh step of that kind in the same place
+    ComboBox {
+        width: 125px;
+        enabled: root.enabled;
+        accessible-label: root.label + " " + root.name + " kind";
+        model: StepNames.all;
+        current-index: root.step.kind;
+        selected => {
+            if self.current-index != root.step.kind {
+                Backend.macro-remove(root.index);
+                Backend.macro-insert(root.index, self.current-index);
+            }
+        }
+    }
+
+    if step.kind <= 1: ComboBox {
+        width: 140px;
+        enabled: root.enabled;
+        accessible-label: root.label + " " + root.name + " key";
+        model: Backend.usage-names;
+        property <int> current: Backend.usage-index(root.step.usage);
+        changed current => {
+            self.current-index = current;
+        }
+        current-index: Backend.usage-index(root.step.usage);
+        selected => {
+            root.set({
+                kind: root.step.kind,
+                usage: Backend.usages[self.current-index].code,
+                down: root.step.down,
+            });
+        }
+    }
+    if step.kind == 2: SpinBox {
+        width: 90px;
+        enabled: root.enabled;
+        accessible-label: root.label + " " + root.name + " button (1 is left)";
+        minimum: 1;
+        maximum: max(1, root.buttons);
+        property <int> current: root.step.button;
+        changed current => {
+            self.value = current;
+        }
+        value: root.step.button;
+        edited(v) => {
+            root.set({ kind: 2, button: v, down: root.step.down });
+        }
+    }
+    if step.kind <= 2: ComboBox {
+        width: 95px;
+        enabled: root.enabled;
+        accessible-label: root.label + " " + root.name + " press or release";
+        model: ["Press", "Release"];
+        current-index: root.step.down ? 0 : 1;
+        selected => {
+            root.set({
+                kind: root.step.kind,
+                usage: root.step.usage,
+                button: root.step.button,
+                down: self.current-index == 0,
+            });
+        }
+    }
+    if step.kind == 3: HorizontalLayout {
+        spacing: 6px;
+
+        SpinBox {
+            width: 100px;
+            enabled: root.enabled;
+            accessible-label: root.label + " " + root.name + " delay in milliseconds";
+            minimum: 0;
+            maximum: 60000;
+            step-size: 10;
+            property <int> current: root.step.ms;
+            changed current => {
+                self.value = current;
+            }
+            value: root.step.ms;
+            edited(v) => {
+                root.set({ kind: 3, ms: v });
+            }
+        }
+
+        Text {
+            text: "ms";
+            vertical-alignment: center;
+            color: Theme.muted;
+        }
+    }
+    if step.kind >= 4: HorizontalLayout {
+        spacing: 6px;
+        // move: right and down are positive; scroll: up is positive
+        property <int> limit: root.step.kind == 4 ? 32767 : 127;
+
+        Text {
+            text: root.step.kind == 4 ? "right" : "horizontal";
+            vertical-alignment: center;
+            color: Theme.muted;
+        }
+
+        SpinBox {
+            width: 80px;
+            enabled: root.enabled;
+            accessible-label: root.label + " " + root.name + (root.step.kind == 4 ? " move right" : " scroll right");
+            minimum: -parent.limit - 1;
+            maximum: parent.limit;
+            property <int> current: root.step.dx;
+            changed current => {
+                self.value = current;
+            }
+            value: root.step.dx;
+            edited(v) => {
+                root.set({ kind: root.step.kind, dx: v, dy: root.step.dy });
+            }
+        }
+
+        Text {
+            text: root.step.kind == 4 ? "down" : "up";
+            vertical-alignment: center;
+            color: Theme.muted;
+        }
+
+        SpinBox {
+            width: 80px;
+            enabled: root.enabled;
+            accessible-label: root.label + " " + root.name + (root.step.kind == 4 ? " move down" : " scroll up");
+            minimum: -parent.limit - 1;
+            maximum: parent.limit;
+            property <int> current: root.step.dy;
+            changed current => {
+                self.value = current;
+            }
+            value: root.step.dy;
+            edited(v) => {
+                root.set({ kind: root.step.kind, dx: root.step.dx, dy: v });
+            }
+        }
+    }
+    Rectangle { }
+
+    Button {
+        text: "↑";
+        accessible-label: "Move " + root.label + " " + root.name + " up";
+        enabled: root.enabled && root.index > 0;
+        clicked => {
+            Backend.macro-move(root.index, -1);
+        }
+    }
+
+    Button {
+        text: "↓";
+        accessible-label: "Move " + root.label + " " + root.name + " down";
+        enabled: root.enabled && root.index + 1 < root.count;
+        clicked => {
+            Backend.macro-move(root.index, 1);
+        }
+    }
+
+    Button {
+        text: "✕";
+        accessible-label: "Delete " + root.label + " " + root.name;
+        enabled: root.enabled;
+        clicked => {
+            Backend.macro-remove(root.index);
+        }
+    }
+}
+
+// A device's macro slots, and the slot being edited. The glue keeps the staged macro
+// (Backend.macro-edit); Save sends it as one write.
+export component MacroEditor inherits VerticalLayout {
+    in property <string> device;
+    in property <string> control;
+    in property <string> label;
+    in property <[string]> slots; // a summary of each slot
+    in property <[int]> kinds;
+    in property <int> buttons;
+    in property <float> max-bytes;
+    in property <float> max-total;
+    in property <bool> enabled: true;
+    in property <string> aid;
+    private property <bool> editing: Backend.macro-edit.open && Backend.macro-edit.device == root.device && Backend.macro-edit.control == root.control;
+    private property <int> add-kind: kinds.length > 0 ? kinds[0] : 3;
+    private property <bool> can-edit: enabled && !Backend.macro-edit.saving;
+    spacing: Theme.gap;
+
+    HorizontalLayout {
+        spacing: Theme.gap;
+        alignment: start;
+
+        Text {
+            text: "Slot";
+            vertical-alignment: center;
+            color: Theme.muted;
+        }
+
+        ComboBox {
+            min-width: 280px;
+            accessible-id: root.aid;
+            accessible-label: root.label + " slot";
+            model: root.slots;
+            property <int> current: root.editing ? Backend.macro-edit.slot : -1;
+            changed current => {
+                self.current-index = current;
+            }
+            current-index: -1;
+            selected => {
+                Backend.macro-open(root.device, root.control, self.current-index);
+            }
+        }
+    }
+
+    if !editing: Text {
+        text: "Pick a slot to see or edit its steps.";
+        color: Theme.muted;
+    }
+    if editing && !root.enabled: Text {
+        text: "This device doesn't take macro edits yet; the steps are read-only.";
+        wrap: word-wrap;
+        color: Theme.muted;
+    }
+    if editing: VerticalLayout {
+        spacing: Theme.gap;
+
+        Text {
+            text: Backend.macro-edit.name;
+            font-size: 15px;
+            font-weight: 700;
+            color: Theme.text;
+        }
+
+        if Backend.macro-edit.unread: Text {
+            text: "This slot couldn't be read from the device: saving replaces whatever it holds.";
+            wrap: word-wrap;
+            color: Theme.muted;
+        }
+
+        if Backend.macro-edit.steps.length == 0: Text {
+            text: "No steps.";
+            color: Theme.muted;
+        }
+
+        for st[i] in Backend.macro-edit.steps: StepRow {
+            step: st;
+            index: i;
+            count: Backend.macro-edit.steps.length;
+            kinds: root.kinds;
+            buttons: root.buttons;
+            enabled: root.can-edit;
+            label: Backend.macro-edit.name;
+        }
+
+        HorizontalLayout {
+            spacing: Theme.gap;
+            alignment: start;
+
+            add := ComboBox {
+                width: 150px;
+                enabled: root.can-edit;
+                accessible-label: "Kind of step to add to " + Backend.macro-edit.name;
+                model: StepNames.all;
+                current-index: root.add-kind;
+            }
+
+            Button {
+                text: "Add step";
+                accessible-label: "Add a step to " + Backend.macro-edit.name;
+                enabled: root.can-edit;
+                clicked => {
+                    Backend.macro-insert(Backend.macro-edit.steps.length, add.current-index);
+                }
+            }
+
+            if Backend.macro-edit.repeat >= 0: HorizontalLayout {
+                spacing: 6px;
+
+                Text {
+                    text: "Repeat";
+                    vertical-alignment: center;
+                    color: Theme.muted;
+                }
+
+                SpinBox {
+                    width: 90px;
+                    enabled: root.can-edit;
+                    accessible-label: Backend.macro-edit.name + " repeat count";
+                    minimum: 1;
+                    maximum: 65535;
+                    property <int> current: Backend.macro-edit.repeat;
+                    changed current => {
+                        self.value = current;
+                    }
+                    value: Backend.macro-edit.repeat;
+                    edited(v) => {
+                        Backend.macro-repeat(v);
+                    }
+                }
+            }
+        }
+
+        Text {
+            text: Backend.macro-edit.bytes + " of " + root.max-bytes + " bytes · all macros " + Backend.macro-edit.total + " of " + root.max-total;
+            color: Backend.macro-edit.bytes > root.max-bytes || Backend.macro-edit.total > root.max-total ? Theme.danger : Theme.muted;
+        }
+
+        if Backend.macro-edit.dirty && Backend.macro-edit.problem != "": Text {
+            text: "Can't save: " + Backend.macro-edit.problem;
+            wrap: word-wrap;
+            color: Theme.danger;
+        }
+
+        HorizontalLayout {
+            spacing: Theme.gap;
+            alignment: start;
+
+            Button {
+                text: Backend.macro-edit.saving ? "Saving…" : "Save macro";
+                accessible-label: "Save " + Backend.macro-edit.name + " to the device";
+                enabled: root.can-edit && Backend.macro-edit.dirty && Backend.macro-edit.problem == "";
+                clicked => {
+                    if Backend.macro-edit.bound && Backend.macro-edit.steps.length == 0 {
+                        confirm.show();
+                    } else {
+                        Backend.macro-save();
+                    }
+                }
+            }
+
+            Button {
+                text: "Discard changes";
+                accessible-label: "Discard the changes to " + Backend.macro-edit.name;
+                enabled: root.can-edit && Backend.macro-edit.dirty;
+                clicked => {
+                    Backend.macro-discard();
+                }
+            }
+        }
+
+        // Emptying a macro a key is bound to asks first.
+        confirm := PopupWindow {
+            width: 360px;
+            height: confirm-body.preferred-height;
+            close-policy: close-on-click-outside;
+            forward-focus: keep;
+
+            Rectangle {
+                background: Theme.page;
+                border-radius: Theme.radius;
+                border-width: 1px;
+                border-color: Theme.border;
+
+                confirm-body := VerticalLayout {
+                    padding: 16px;
+                    spacing: Theme.gap;
+
+                    Text {
+                        text: Backend.macro-edit.name + " is bound to a key or button. Saving it empty leaves that key doing nothing.";
+                        wrap: word-wrap;
+                        color: Theme.text;
+                    }
+
+                    HorizontalLayout {
+                        spacing: Theme.gap;
+                        alignment: end;
+
+                        keep := Button {
+                            text: "Keep the macro";
+                            clicked => {
+                                confirm.close();
+                            }
+                        }
+
+                        Button {
+                            text: "Save it empty";
+                            clicked => {
+                                confirm.close();
+                                Backend.macro-save();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

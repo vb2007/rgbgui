@@ -3,6 +3,7 @@
 
 use crate::keymap;
 use crate::picture::{self, PictureState};
+use crate::macros::{self, MacroState};
 use crate::{AppWindow, Backend, Binding, Control, ControlKind, Device, DeviceState, Key, Tray};
 use rgbgui::model::Fit;
 use rgbgui::model::{self, Kind, Rgb, Scene, Value};
@@ -63,7 +64,12 @@ impl Connection {
     /// with half a write; then this returns.
     pub fn finish(mut self, limit: Duration) {
         self._refresh.stop();
-        self.link.lock().unwrap().tx.take();
+        let limit = {
+            let mut link = self.link.lock().unwrap();
+            link.tx.take();
+            // "Close anyway": stop at the next command boundary
+            if link.abandon { Duration::ZERO } else { limit }
+        };
         let Some(worker) = self.worker.take() else {
             return;
         };
@@ -258,13 +264,17 @@ pub fn connect(ui: &AppWindow) -> Connection {
     let tray_state = Arc::new(Mutex::new(TrayState::default()));
     let t = tray_state.clone();
     let pictures = Arc::new(Mutex::new(PictureState::default()));
+    let macro_state = Arc::new(Mutex::new(MacroState::default()));
     let weak = ui.as_weak();
-    let (l, ps) = (link.clone(), pictures.clone());
+    let (l, ps, ms) = (link.clone(), pictures.clone(), macro_state.clone());
     let (tx, worker) = worker::spawn(move |update| {
         l.lock().unwrap().replied(&update);
         ps.lock().unwrap().observe(&update);
+        ms.lock().unwrap().observe(&update);
         let Some(ui) = weak.upgrade() else { return };
         publish_picture(&ui, &ps.lock().unwrap());
+        publish_macro(&ui, ms.lock().unwrap().view());
+        close_when_drained(&ui, &l.lock().unwrap());
         let model = ui.global::<Backend>().get_devices();
         let Some(devices) = model.as_any().downcast_ref::<VecModel<Device>>() else {
             return;
@@ -317,6 +327,7 @@ pub fn connect(ui: &AppWindow) -> Connection {
     });
 
     link.lock().unwrap().tx = Some(tx);
+    close_guard(ui, &link);
 
     // Read-only values (battery and so on) aren't pushed by the worker.
     let refresh = Timer::default();
@@ -346,6 +357,7 @@ pub fn connect(ui: &AppWindow) -> Connection {
     backend.on_ink(|c| ink(rgb(c)));
     let usages = keymap::usages();
     backend.set_usage_names(model(usages.iter().map(|u| u.name.clone())));
+    let codes: Vec<i32> = usages.iter().map(|u| u.code).collect();
     backend.set_usages(model(usages));
     backend
         .on_filter(|items, query| model(keymap::filter(&items.iter().collect::<Vec<_>>(), &query)));
@@ -360,6 +372,13 @@ pub fn connect(ui: &AppWindow) -> Connection {
         ))
     });
     backend.on_chord_pop(|chord| model(keymap::chord_pop(&chord.iter().collect::<Vec<_>>())));
+    backend.on_usage_index(move |code| {
+        codes
+            .iter()
+            .position(|c| *c == code)
+            .map_or(-1, |i| i as i32)
+    });
+    macro_callbacks(ui, &link, &macro_state);
     backend.on_neighbour(|keys, i, dx, dy| neighbour(&keys.iter().collect::<Vec<_>>(), i, dx, dy));
 
     // The callbacks below act on what the UI currently shows, so they look the control up.
@@ -454,6 +473,122 @@ pub fn connect(ui: &AppWindow) -> Connection {
     }
 }
 
+/// Keeps the window open while device writes are still queued (slow flash writes can take
+/// seconds each), showing "Finishing device writes…", and closes it once they have run. A
+/// Refresh sent as a barrier marks that point, since the worker runs commands in order.
+/// "Close anyway" closes at once and makes `Connection::finish` drop the rest of the queue.
+fn close_guard(ui: &AppWindow, link: &Arc<Mutex<Link>>) {
+    let (weak, l) = (ui.as_weak(), link.clone());
+    ui.window().on_close_requested(move || {
+        let mut link = l.lock().unwrap();
+        if link.idle() {
+            return slint::CloseRequestResponse::HideWindow;
+        }
+        if link.closing.is_none() {
+            link.closing = link.send(Command::Refresh);
+        }
+        if let Some(ui) = weak.upgrade() {
+            ui.global::<Backend>().set_finishing(true);
+        }
+        slint::CloseRequestResponse::KeepWindowShown
+    });
+    let (weak, l) = (ui.as_weak(), link.clone());
+    ui.global::<Backend>().on_close_now(move || {
+        l.lock().unwrap().abandon = true;
+        if let Some(ui) = weak.upgrade() {
+            let _ = ui.hide();
+        }
+    });
+}
+
+/// Closes the window once the close guard's barrier has been answered.
+fn close_when_drained(ui: &AppWindow, link: &Link) {
+    if link.drained() {
+        let _ = ui.hide();
+    }
+}
+
+/// Shows the macro editor's state, writing its step rows into the model already shown, so a
+/// row being edited (a number being typed) isn't rebuilt and keeps its focus.
+fn publish_macro(ui: &AppWindow, mut view: crate::MacroEdit) {
+    let backend = ui.global::<Backend>();
+    view.steps = update_rows(&backend.get_macro_edit().steps, view.steps, |_, _| {});
+    backend.set_macro_edit(view);
+}
+
+/// The macro editor's callbacks: each edits the staged macro and shows the result.
+fn macro_callbacks(ui: &AppWindow, link: &Arc<Mutex<Link>>, state: &Arc<Mutex<MacroState>>) {
+    let backend = ui.global::<Backend>();
+    let edit = |f: fn(&mut macros::Editor, i32, i32)| {
+        let (weak, state) = (ui.as_weak(), state.clone());
+        move |a: i32, b: i32| {
+            let mut s = state.lock().unwrap();
+            if let Some(e) = s.editor.as_mut().filter(|e| e.saving.is_none()) {
+                f(e, a, b);
+            }
+            if let Some(ui) = weak.upgrade() {
+                publish_macro(&ui, s.view());
+            }
+        }
+    };
+    let insert = edit(|e, i, kind| {
+        let kind = macros::KINDS.get(kind as usize).copied();
+        if let Some(kind) = kind {
+            e.insert(index(i), macros::new_step(kind));
+        }
+    });
+    backend.on_macro_insert(insert);
+    let remove = edit(|e, i, _| e.remove(index(i)));
+    backend.on_macro_remove(move |i| remove(i, 0));
+    backend.on_macro_move(edit(|e, i, delta| e.shift(index(i), delta)));
+    let repeat = edit(|e, n, _| e.set_repeat(n));
+    backend.on_macro_repeat(move |n| repeat(n, 0));
+    let (weak, s) = (ui.as_weak(), state.clone());
+    backend.on_macro_set_step(move |i, step| {
+        let mut s = s.lock().unwrap();
+        if let Some(e) = s.editor.as_mut().filter(|e| e.saving.is_none()) {
+            e.set(index(i), macros::from_ui(&step));
+        }
+        if let Some(ui) = weak.upgrade() {
+            publish_macro(&ui, s.view());
+        }
+    });
+    let (weak, s) = (ui.as_weak(), state.clone());
+    backend.on_macro_open(move |d, c, slot| {
+        let mut s = s.lock().unwrap();
+        s.open(&d, &c, index(slot));
+        if let Some(ui) = weak.upgrade() {
+            publish_macro(&ui, s.view());
+        }
+    });
+    let (weak, s) = (ui.as_weak(), state.clone());
+    backend.on_macro_discard(move || {
+        let mut s = s.lock().unwrap();
+        if let Some(e) = s.editor.as_ref() {
+            let (d, c, slot) = (e.device.clone(), e.control.clone(), e.slot);
+            s.open(&d, &c, slot);
+        }
+        if let Some(ui) = weak.upgrade() {
+            publish_macro(&ui, s.view());
+        }
+    });
+    let (weak, s, l) = (ui.as_weak(), state.clone(), link.clone());
+    backend.on_macro_save(move || {
+        let mut s = s.lock().unwrap();
+        if let Some((d, c, value)) = s.save_value() {
+            let mut link = l.lock().unwrap();
+            link.set(&d, &c, value);
+            let seq = link.sent;
+            if let Some(e) = s.editor.as_mut() {
+                e.saving = Some(seq);
+            }
+        }
+        if let Some(ui) = weak.upgrade() {
+            publish_macro(&ui, s.view());
+        }
+    });
+}
+
 fn find(devices: &ModelRc<Device>, device: &str, control: &str) -> Option<Control> {
     devices
         .iter()
@@ -480,6 +615,13 @@ struct Link {
     /// device → the key-map batch last applied to it: its last command's number, and the
     /// first refusal among its replies, which the banner keeps (see `Batch`).
     batches: HashMap<String, Batch>,
+    /// The highest command number a reply has answered: below `sent`, writes are still queued.
+    answered: u64,
+    /// While closing: the number of the Refresh sent as a barrier. Its list means every
+    /// earlier command has run, including writes to a device that never replies.
+    closing: Option<u64>,
+    /// "Close anyway": `finish` then stops at the next command boundary instead of draining.
+    abandon: bool,
 }
 
 /// One "Apply to selected keys": a run of key-map writes to one device. A refusal in it stays
@@ -555,11 +697,29 @@ impl Link {
         led < in_flight.fold(shown, |limit, &(_, n)| limit.min(n))
     }
 
+    /// No command waits for its reply.
+    fn idle(&self) -> bool {
+        self.sent <= self.answered
+    }
+
+    /// The close guard's barrier has been answered: every earlier command has run.
+    fn drained(&self) -> bool {
+        self.closing.is_some_and(|barrier| self.answered >= barrier)
+    }
+
     /// A reply to command n means commands 1..=n have run, whether it reports success or an
     /// error, so every count sent up to n is settled. A Refresh's list is not taken as one: the
     /// count's own reply follows anyway. A scene's reply, and each device update it sends
     /// (numbered like it), settles the same way: everything up to its number has run.
     fn replied(&mut self, update: &Update) {
+        let seq = match update {
+            // shortcut: an empty list carries no number; with no devices nothing can be
+            // waiting on one, so take it as answering all sent. A number on the list would do.
+            Update::Devices(all) => all.first().map_or(self.sent, |d| d.seq),
+            Update::Device(d) => d.seq,
+            Update::Scene { seq, .. } => *seq,
+        };
+        self.answered = self.answered.max(seq);
         // a batch's refusal holds until something after the batch has replied
         let after = |b: &Batch, seq: u64| seq > b.last;
         match update {
@@ -1026,10 +1186,20 @@ fn control(c: model::Control) -> Control {
             }));
             out.options = model(options.into_iter().map(SharedString::from));
         }
-        // shortcut: shown as text until the macro editor lands (#68, rgbgui-9e)
-        Kind::Macros { macros, .. } => {
-            out.kind = ControlKind::Readout;
-            out.text = format!("{} macros; editor not available yet", macros.len()).into();
+        Kind::Macros {
+            macros,
+            steps,
+            buttons,
+            max_bytes,
+            max_total,
+            ..
+        } => {
+            out.kind = ControlKind::Macros;
+            out.options = model(macros::summaries(&macros));
+            out.step_kinds = model(steps.into_iter().map(macros::kind_index));
+            out.buttons = buttons.into();
+            out.max = max_bytes as f32;
+            out.max_total = max_total as f32;
         }
         Kind::Picture {
             width,
@@ -2045,6 +2215,28 @@ mod tests {
         h.link.set(KB, "nkro", Value::Bool(false));
         h.reply();
         assert!(h.link.batches.is_empty());
+        h.gate = None;
+        h.link.tx = None;
+        h.worker.join().unwrap();
+    }
+
+    /// The close guard: not idle while a write is queued; a Refresh sent as a barrier is
+    /// answered only after every earlier command has run, even one for a device that never
+    /// replies.
+    #[test]
+    fn the_close_guard_waits_for_its_barrier() {
+        let mut h = Harness::new();
+        assert!(h.link.idle());
+        h.count(40); // #1, held in the gate
+        h.busy();
+        h.link.set("no:such", "x", Value::Bool(true)); // #2: never answered
+        assert!(!h.link.idle());
+        h.link.closing = h.link.send(Command::Refresh); // #3, the barrier
+        h.step(); // #1's reply
+        assert!(!h.link.drained(), "drained before the barrier ran");
+        h.reply(); // the barrier's list
+        assert!(h.link.drained());
+        assert!(h.link.idle());
         h.gate = None;
         h.link.tx = None;
         h.worker.join().unwrap();
