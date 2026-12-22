@@ -21,6 +21,10 @@ pub mod op {
     pub const SET_DEBOUNCE: u8 = 0x11;
     pub const SET_SLEEP: u8 = 0x12;
     pub const SET_CLOCK: u8 = 0x28;
+    /// Screen picture announce and data: on no allowlist; only `Link::upload_screen` sends
+    /// them, after `screen_upload_ok`.
+    pub const SCREEN_START: u8 = 0xA5;
+    pub const SCREEN_DATA: u8 = 0x25;
 
     pub const SET_LEDPARAM: u8 = 0x07;
     pub const SET_USERPIC: u8 = 0x0C;
@@ -320,6 +324,72 @@ pub fn encode_userpic(colors: &[[u8; 3]; 128]) -> Vec<Report> {
         .collect()
 }
 
+/// The screen: 128 × 128 RGB565, five stored picture slots.
+pub const SCREEN_SIDE: usize = 128;
+pub const SCREEN_SLOTS: u8 = 5;
+const FRAME_BYTES: usize = SCREEN_SIDE * SCREEN_SIDE * 2;
+const SCREEN_PAGE: usize = 56;
+
+/// A still picture for stored slot 0..=4: the `0xA5` announce and its `0x25` pages. `pixels`
+/// is row-major (`y * 128 + x`); the stream goes column by column, RGB565 high byte first.
+/// shortcut: always the full 128×128 box, not the vendor's box around non-black pixels; trim it
+/// if uploads get slow or GIFs run short of flash.
+pub fn encode_still(slot: u8, pixels: &[Rgb]) -> Option<(Report, Vec<Report>)> {
+    if slot >= SCREEN_SLOTS || pixels.len() != SCREEN_SIDE * SCREEN_SIDE {
+        return None;
+    }
+    let stream: Vec<u8> = (0..SCREEN_SIDE)
+        .flat_map(|x| (0..SCREEN_SIDE).map(move |y| pixels[y * SCREEN_SIDE + x]))
+        .flat_map(|[r, g, b]| {
+            (u16::from(r >> 3) << 11 | u16::from(g >> 2) << 5 | u16::from(b >> 3)).to_be_bytes()
+        })
+        .collect();
+    let len = (FRAME_BYTES as u32).to_le_bytes();
+    let (frames, delay) = (1, 0);
+    let mut start = packet(op::SCREEN_START, &[slot, frames, delay, len[0], len[1], 0]);
+    start[8..16].copy_from_slice(&[0, 0, 128, 128, 0, 0, 0, 0]); // box low bytes, then high
+    start[16..18].copy_from_slice(&len[2..4]);
+    let pages = stream
+        .chunks(SCREEN_PAGE)
+        .enumerate()
+        .map(|(i, data)| {
+            let i = (i as u16).to_le_bytes();
+            let n = data.len() as u8;
+            let mut r = packet(op::SCREEN_DATA, &[slot, frames, delay, i[0], i[1], n]);
+            r[8..8 + data.len()].copy_from_slice(data);
+            r
+        })
+        .collect();
+    Some((start, pages))
+}
+
+/// The data length an announce gives: bytes 4..6 and 16..18, little-endian.
+fn screen_len(r: &Report) -> usize {
+    u32::from_le_bytes([r[4], r[5], r[16], r[17]]) as usize
+}
+
+/// The whole upload, checked before its first byte goes out: every page in order, of the
+/// announce's slot, count and delay, 56 bytes each but the last, adding up to the length.
+pub fn screen_upload_ok(start: &Report, pages: &[Report]) -> bool {
+    let len = screen_len(start);
+    let count = len.div_ceil(SCREEN_PAGE);
+    start[0] == op::SCREEN_START
+        && payload_ok(start)
+        && pages.len() == count
+        && pages.iter().enumerate().all(|(i, p)| {
+            let want = if i + 1 == count {
+                len - SCREEN_PAGE * i
+            } else {
+                SCREEN_PAGE
+            };
+            p[0] == op::SCREEN_DATA
+                && payload_ok(p)
+                && p[1..4] == start[1..4]
+                && usize::from(u16::from_le_bytes([p[4], p[5]])) == i
+                && usize::from(p[6]) == want
+        })
+}
+
 /// One key cap for the per-key widget. x/y/w/h in key units (1.0 = one key), x/y top-left.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct KeyCap {
@@ -454,6 +524,13 @@ const POST_SET: Duration = Duration::from_secs(2);
 /// Faster cadences stalled the endpoint on other boards of this family.
 const PAGE_GAP: Duration = Duration::from_millis(100);
 const UPLOAD_INTERVAL: Duration = Duration::from_secs(10);
+/// A screen announce is answered 100 ms later. It goes out at most 10 times in all (the vendor
+/// app resends it up to 10 times, so 11).
+const SCREEN_READY_DELAY: Duration = Duration::from_millis(100);
+const SCREEN_READY_TRIES: usize = 10;
+/// Between picture pages: 20× the vendor's 1 ms, the gap of the first upload on this board
+/// (picture 1, 2026-12-22, read-back unchanged). Never below 10 ms, the gap tejmar tested.
+const SCREEN_GAP: Duration = Duration::from_millis(20);
 /// How long one refresh may spend loading keymaps and macros (the worker serves every device).
 /// With double reads a full load is about 24 s of transfers, so about ten refreshes.
 const LOAD_BUDGET: Duration = Duration::from_millis(2500);
@@ -569,7 +646,8 @@ pub struct Pacing {
     /// No transfer may start before this.
     pub quiet_until: Duration,
     pub last_transfer: Duration,
-    /// When the last multi-page upload started (`None` before the first).
+    /// When the last multi-page upload started (per-key picture) or ended (screen picture);
+    /// `None` before the first.
     pub last_upload: Option<Duration>,
 }
 
@@ -670,6 +748,58 @@ impl<T: Transport, C: Clock> Link<T, C> {
     }
 }
 
+impl<T: Transport, C: Clock> Link<T, C> {
+    /// A screen picture: the `0xA5` announce until the board answers ready, then the `0x25`
+    /// pages. The only path for either opcode, and only for an upload `screen_upload_ok`
+    /// accepts. Shares the upload cooldown, counted from its end (the pages outlast
+    /// `UPLOAD_INTERVAL`), and ends with `POST_SET` of silence.
+    pub fn upload_screen(&mut self, start: &Report, pages: &[Report]) -> io::Result<()> {
+        if !screen_upload_ok(start, pages) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "screen upload refused: not a whole still picture",
+            ));
+        }
+        let p = self.pacing;
+        let earliest = p
+            .last_upload
+            .map_or(Duration::ZERO, |t| t + UPLOAD_INTERVAL);
+        self.wait_until(p.quiet_until.max(p.last_transfer + PRE_SET).max(earliest));
+        let sent = self.send_screen(start, pages);
+        self.pacing.last_transfer = self.clock.now();
+        self.pacing.last_upload = Some(self.pacing.last_transfer);
+        self.pacing.quiet_until = self.pacing.last_transfer + POST_SET;
+        sent
+    }
+
+    fn send_screen(&mut self, start: &Report, pages: &[Report]) -> io::Result<()> {
+        let mut ready = false;
+        for attempt in 0..SCREEN_READY_TRIES {
+            if attempt > 0 {
+                self.clock.sleep(SCREEN_READY_DELAY); // resend after 100 ms
+            }
+            self.transport.set(start)?;
+            self.clock.sleep(SCREEN_READY_DELAY);
+            let reply = self.transport.get()?;
+            ready = reply[0] == op::SCREEN_START && reply[1] == 1;
+            if ready {
+                break;
+            }
+        }
+        if !ready {
+            return Err(io::Error::other("the screen never answered ready"));
+        }
+        self.clock.sleep(SCREEN_READY_DELAY);
+        for (i, page) in pages.iter().enumerate() {
+            if i > 0 {
+                self.clock.sleep(SCREEN_GAP);
+            }
+            self.transport.set(page)?;
+        }
+        Ok(())
+    }
+}
+
 fn allowed(report: &Report, list: &[u8]) -> io::Result<()> {
     if list.contains(&report[0]) && payload_ok(report) {
         return Ok(());
@@ -732,6 +862,23 @@ fn payload_ok(r: &Report) -> bool {
         }
         // the two user layers only
         op::SET_PROFILE => (r[1] == 0 || r[1] == 4) && r[2..7] == [0; 5],
+        // a still picture, one full frame to slot 0..=4 (frame count 1, delay 0)
+        op::SCREEN_START => {
+            r[1] < SCREEN_SLOTS
+                && r[2..4] == [1, 0]
+                && r[6] == 0
+                && screen_len(r) == FRAME_BYTES
+                && r[8..16] == [0, 0, 128, 128, 0, 0, 0, 0]
+                && r[18..].iter().all(|b| *b == 0)
+        }
+        op::SCREEN_DATA => {
+            let n = usize::from(r[6]);
+            r[1] < SCREEN_SLOTS
+                && r[2..4] == [1, 0]
+                && usize::from(u16::from_le_bytes([r[4], r[5]])) < FRAME_BYTES.div_ceil(SCREEN_PAGE)
+                && (1..=SCREEN_PAGE).contains(&n)
+                && r[8 + n..].iter().all(|b| *b == 0)
+        }
         op::SET_CLOCK => {
             let year = u16::from_be_bytes([r[8], r[9]]);
             r[1..7] == [0; 6]
@@ -1039,6 +1186,30 @@ fn all_controls(revision: &str, state: &State, host: &Host) -> Vec<Control> {
     let mut controls = vec![
         readout("firmware", "Firmware", revision.into(), "Device"),
         Control::new("screen_clock", "Sync screen clock", Kind::Action).group("Screen"),
+        Control {
+            enabled: host.upload_ready,
+            ..Control::new(
+                "screen_picture",
+                "Stored pictures",
+                Kind::Picture {
+                    width: SCREEN_SIDE as u16,
+                    height: SCREEN_SIDE as u16,
+                    slots: (1..=SCREEN_SLOTS).map(|n| format!("Picture {n}")).collect(),
+                },
+            )
+        }
+        .group("Screen"),
+        readout(
+            "screen_state",
+            "Picture upload",
+            if host.upload_ready {
+                "Ready (overwrites, can't be read back)"
+            } else {
+                "Wait 10 s between uploads"
+            }
+            .into(),
+            "Screen",
+        ),
         Control::new(
             "backlight",
             "Backlight on",
@@ -2246,7 +2417,8 @@ pub fn keymap_controls(stored: &Stored, actions: &mut Actions) -> Vec<Control> {
 }
 
 /// The vendor interface: `0xFFFF:2`, no report id, 64-byte feature report. Interfaces 0 and 1
-/// carry the keystrokes and are never opened.
+/// carry the keystrokes and are never opened. Wired only: a Bluetooth node has no USB interface
+/// number, and the board refuses screen uploads over Bluetooth and 2.4 GHz.
 fn is_vendor_node(interface: Option<u8>, descriptor: &[u8]) -> bool {
     interface == Some(2) && descriptor.starts_with(&[0x06, 0xFF, 0xFF, 0x09, 0x02])
 }
@@ -2595,6 +2767,19 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
                 Ok(())
             }
             ("direction", _) if state.led.mode == 13 && self.host.unsaved => Err(picture_waits()),
+            ("screen_picture", Value::Picture(slot, pixels)) => {
+                let slot = u8::try_from(*slot).ok().ok_or_else(invalid)?;
+                let (start, pages) = encode_still(slot, pixels).ok_or_else(invalid)?;
+                if !self.upload_ready() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "one upload per 10 s",
+                    ));
+                }
+                let (link, _) = self.link()?;
+                link.upload_screen(&start, &pages)
+                    .inspect_err(|_| self.drop_link())
+            }
             ("screen_clock", Value::Trigger) => {
                 let (year, rest) = local_time()?;
                 let report = encode_clock(year, rest).ok_or_else(invalid)?;
@@ -3645,6 +3830,201 @@ mod tests {
         let mut dev = sim(&[]);
         dev.set("screen_clock", &Value::Trigger).unwrap();
         assert_eq!(sim_sets(&dev), [op::SET_CLOCK]);
+    }
+
+    #[test]
+    fn still_pictures_encode_column_by_column_in_big_endian_565() {
+        // asymmetric: green at (0,0), blue at (0,1), red at (1,0); a mirror-image bug moves them
+        let mut px = vec![[0u8; 3]; SCREEN_SIDE * SCREEN_SIDE];
+        px[0] = [0, 255, 0];
+        px[SCREEN_SIDE] = [0, 0, 255]; // x 0, y 1
+        px[1] = [255, 0, 0]; // x 1, y 0
+        let (start, pages) = encode_still(2, &px).unwrap();
+        assert_eq!(
+            &start[..18],
+            &hex("a5020100008000d7000080800000000000 00"
+                .replace(' ', "")
+                .as_str())[..18]
+        );
+        assert!(start[18..].iter().all(|b| *b == 0));
+        assert_eq!(pages.len(), 586);
+        assert_eq!(&pages[0][..12], &hex("250201000000389f07e0001f")[..12]);
+        // red: stream byte 256 (column 1, row 0) = page 4, offset 32
+        assert_eq!(&pages[4][..8], &hex("250201000400389b")[..8]);
+        assert_eq!(&pages[4][40..42], &[0xF8, 0x00]);
+        assert_eq!(&pages[585][..8], &hex("2502010049020884")[..8]);
+        assert!(pages[585][16..].iter().all(|b| *b == 0));
+        assert!(screen_upload_ok(&start, &pages));
+        assert!(encode_still(5, &px).is_none() && encode_still(0, &px[1..]).is_none());
+    }
+
+    #[test]
+    fn screen_uploads_are_refused_unless_whole_and_in_order() {
+        let px = vec![[9u8; 3]; SCREEN_SIDE * SCREEN_SIDE];
+        let (start, pages) = encode_still(0, &px).unwrap();
+        let resealed = |mut r: Report, i: usize, v: u8| {
+            r[i] = v;
+            r[7] = ck(&r[..7]);
+            r
+        };
+        // the announce: length, box, frame count and slot are fixed for a still
+        for bad in [
+            resealed(start, 4, 2),
+            resealed(start, 1, 5),
+            resealed(start, 2, 2),
+            resealed(start, 3, 50),
+        ] {
+            assert!(!payload_ok(&bad) && !screen_upload_ok(&bad, &pages));
+        }
+        let mut wide = start;
+        wide[10] = 129;
+        assert!(!payload_ok(&wide));
+        // a page: too long, empty, past the end, bytes past its length
+        let mut tail = pages[585];
+        tail[16] = 1;
+        for bad in [
+            resealed(pages[0], 6, 57),
+            resealed(pages[0], 6, 0),
+            resealed(pages[0], 5, 3),
+            tail,
+        ] {
+            assert!(!payload_ok(&bad));
+        }
+        // the whole: a page missing, two swapped, another slot, a short page mid-stream
+        let mut v = pages.clone();
+        v.pop();
+        assert!(!screen_upload_ok(&start, &v));
+        let mut v = pages.clone();
+        v.swap(1, 2);
+        assert!(!screen_upload_ok(&start, &v));
+        let mut v = pages.clone();
+        v[3] = resealed(v[3], 1, 1);
+        assert!(!screen_upload_ok(&start, &v));
+        // a page whose length alone is wrong: black, so the bytes past it are zero anyway
+        let (start, pages) = encode_still(0, &vec![[0u8; 3]; SCREEN_SIDE * SCREEN_SIDE]).unwrap();
+        assert!(screen_upload_ok(&start, &pages));
+        let mut v = pages.clone();
+        v[3] = resealed(v[3], 6, 8);
+        assert!(payload_ok(&v[3]) && !screen_upload_ok(&start, &v));
+        // the last page claiming a full 56 bytes, 48 past the announced length
+        let mut v = pages.clone();
+        v[585] = resealed(v[585], 6, 56);
+        assert!(payload_ok(&v[585]) && !screen_upload_ok(&start, &v));
+    }
+
+    fn still(slot: u8) -> (Report, Vec<Report>) {
+        encode_still(slot, &vec![[9u8; 3]; SCREEN_SIDE * SCREEN_SIDE]).unwrap()
+    }
+
+    #[test]
+    fn screen_uploads_wait_for_ready_then_pace_the_pages() {
+        // not ready, a stale reply, then ready
+        let mut l = link(&["a500", "8701", "a501"]);
+        let (start, pages) = still(0);
+        l.upload_screen(&start, &pages).unwrap();
+        let log = &l.transport.log;
+        let ops: Vec<_> = log.iter().map(|e| (e.1, e.2)).collect();
+        let announce = [('S', 0xA5), ('G', 0)];
+        assert_eq!(ops[..6], [announce, announce, announce].concat());
+        assert!(ops[6..].iter().all(|o| *o == ('S', 0x25)) && ops.len() == 6 + 586);
+        for w in log[..6].windows(2) {
+            assert!(
+                w[1].0 - w[0].0 >= SCREEN_READY_DELAY,
+                "ready poll pacing: {w:?}"
+            );
+        }
+        assert!(
+            log[6].0 - log[5].0 >= SCREEN_READY_DELAY,
+            "pause after ready"
+        );
+        assert!(
+            log[7..]
+                .iter()
+                .zip(&log[6..])
+                .all(|(b, a)| b.0 - a.0 >= SCREEN_GAP)
+        );
+        let end = log.last().unwrap().0;
+        assert_eq!(l.pacing.quiet_until, end + POST_SET);
+        // the next upload waits out the cooldown from this one's end
+        l.transport.replies.push(hex("a501"));
+        l.upload_screen(&start, &pages).unwrap();
+        let again = l.transport.log[6 + 586].0;
+        assert!(again - end >= UPLOAD_INTERVAL);
+    }
+
+    #[test]
+    fn a_screen_that_never_answers_ready_gets_no_pages() {
+        let mut l = link(&["a500"; 10]);
+        let (start, pages) = still(1);
+        assert!(l.upload_screen(&start, &pages).is_err());
+        assert_eq!(sent(&l), [0xA5; 10]);
+        assert!(
+            l.pacing.last_upload.is_some(),
+            "a failed upload still starts the cooldown"
+        );
+        assert_eq!(
+            l.pacing.quiet_until,
+            l.transport.log.last().unwrap().0 + POST_SET
+        );
+    }
+
+    #[test]
+    fn screen_opcodes_have_no_path_but_the_checked_upload() {
+        let (start, pages) = still(0);
+        let mut l = link(&[]);
+        let denied = |r: io::Result<()>| r.unwrap_err().kind() == io::ErrorKind::PermissionDenied;
+        // real, valid frames: refused by every other path
+        assert!(denied(l.write(&start)) && denied(l.write(&pages[0])));
+        assert!(l.query(&start).unwrap_err().kind() == io::ErrorKind::PermissionDenied);
+        assert!(denied(l.write_pages(&pages)) && denied(l.write_pages(&[start])));
+        // and the upload path takes only a whole, ordered upload
+        assert!(denied(l.upload_screen(&start, &pages[1..])));
+        assert!(denied(l.upload_screen(&pages[0], &pages)));
+        assert!(l.transport.log.is_empty());
+    }
+
+    #[test]
+    fn set_uploads_a_screen_picture_once_per_cooldown() {
+        let pixels = vec![[9u8; 3]; SCREEN_SIDE * SCREEN_SIDE];
+        let mut dev = sim(&["a501"]);
+        dev.set("screen_picture", &Value::Picture(4, pixels.clone()))
+            .unwrap();
+        let ops = sent(&dev.link.as_ref().unwrap().0);
+        let upload: Vec<u8> = ops
+            .into_iter()
+            .filter(|o| *o != op::IDENTIFY && *o != op::GET_REV)
+            .collect();
+        assert_eq!(upload[0], op::SCREEN_START);
+        assert!(upload[1..].iter().all(|o| *o == op::SCREEN_DATA) && upload.len() == 587);
+        // every frame goes to the slot picked: Picture 5 is slot 4
+        let frames = &dev.link.as_ref().unwrap().0.transport.frames;
+        let screen = frames
+            .iter()
+            .filter(|f| [op::SCREEN_START, op::SCREEN_DATA].contains(&f[0]));
+        assert_eq!(screen.clone().count(), 587);
+        assert!(screen.into_iter().all(|f| f[1] == 4));
+        // within the cooldown: refused before anything is sent
+        let again = dev.set("screen_picture", &Value::Picture(0, pixels.clone()));
+        assert_eq!(again.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        let c = controls_for(
+            "1.13",
+            &captured_state(),
+            &Host {
+                upload_ready: false,
+                ..Host::default()
+            },
+        );
+        assert!(!c.iter().find(|c| c.id == "screen_picture").unwrap().enabled);
+        // a sixth slot or a wrong size never reaches the link
+        let mut dev = sim(&[]);
+        for bad in [
+            Value::Picture(5, pixels),
+            Value::Picture(0, vec![[0; 3]; 10]),
+        ] {
+            let err = dev.set("screen_picture", &bad).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        }
+        assert!(dev.link.is_none());
     }
 
     #[test]
@@ -6037,5 +6417,69 @@ mod tests {
         assert!(layer2_probe(&mut l, o1, &mut o2).is_err() && o2.is_none());
         layer2_restore(&mut l, o1, o2, false);
         assert_eq!(sets(&l), [to4, to0]);
+    }
+
+    /// Four solid quadrants, easy to name by eye and showing the orientation: red top left,
+    /// green top right, blue bottom left, white bottom right.
+    fn corners() -> Vec<Rgb> {
+        let half = SCREEN_SIDE / 2;
+        (0..SCREEN_SIDE * SCREEN_SIDE)
+            .map(|i| match (i % SCREEN_SIDE < half, i / SCREEN_SIDE < half) {
+                (true, true) => [255, 0, 0],
+                (false, true) => [0, 255, 0],
+                (true, false) => [0, 0, 255],
+                (false, false) => [255, 255, 255],
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_corner_pattern_streams_column_by_column() {
+        let (_, pages) = encode_still(0, &corners()).unwrap();
+        let stream: Vec<u8> = pages
+            .iter()
+            .flat_map(|p| p[8..8 + usize::from(p[6])].to_vec())
+            .collect();
+        assert_eq!(stream.len(), FRAME_BYTES);
+        let at = |x: usize, y: usize| {
+            [
+                stream[(x * SCREEN_SIDE + y) * 2],
+                stream[(x * SCREEN_SIDE + y) * 2 + 1],
+            ]
+        };
+        assert_eq!(
+            (at(0, 0), at(127, 0), at(0, 127), at(127, 127)),
+            ([0xF8, 0], [0x07, 0xE0], [0, 0x1F], [0xFF, 0xFF])
+        );
+    }
+
+    /// Live #42: uploads the corner pattern as a still to stored picture
+    /// `RGBGUI_AK820_PICTURE` (1..=5, as the vendor app numbers them), replacing what that slot
+    /// holds for good: run it only for the slot the user agreed to give up. No default slot.
+    /// Runs only when `RGBGUI_LIVE_WRITE` names this test.
+    #[test]
+    #[ignore = "replaces a stored screen picture"]
+    fn ak820_live_screen_still() {
+        if !crate::devices::live_write_opt_in(
+            "devices::ajazz_ak820_max::tests::ak820_live_screen_still",
+        ) {
+            return;
+        }
+        let picture: u8 = std::env::var("RGBGUI_AK820_PICTURE")
+            .expect("set RGBGUI_AK820_PICTURE to the slot the user agreed to overwrite")
+            .parse()
+            .expect("a number 1..=5");
+        assert!((1..=5).contains(&picture), "pictures are 1..=5");
+        let (start, pages) = encode_still(picture - 1, &corners()).unwrap(); // before opening
+        let mut link = live_link();
+        let state = read_state(&mut link).unwrap();
+        eprintln!("announce {:02x?}", &start[..18]);
+        link.upload_screen(&start, &pages)
+            .expect("upload failed: stop, the endpoint may have stalled");
+        let after = read_state(&mut link).expect("read-back failed: stop");
+        assert_eq!(after, state, "the upload moved another setting");
+        eprintln!(
+            "uploaded picture {picture}: red top left, green top right, blue bottom left, white bottom right"
+        );
     }
 }

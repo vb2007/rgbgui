@@ -5,8 +5,65 @@ import { ControlRow } from "controls.slint";
 import { AboutPanel } from "about.slint";
 import { Button } from "std-widgets.slint";
 import { Tray } from "tray.slint";
+import { ScenesPage } from "scenes.slint";
 
-export { Backend, Tray }
+export {
+    Backend,
+    Tray,
+}
+// The "Scenes" entry at the top of the device list (#76), styled like a device item.
+component ScenesItem inherits Rectangle {
+    in property <bool> selected;
+    in property <bool> focused;
+    callback clicked();
+    height: 44px;
+    border-radius: Theme.radius;
+    background: selected ? Theme.selected : touch.has-hover ? Theme.selected.with-alpha(0.1) : transparent;
+    border-width: focused ? 2px : 0;
+    border-color: Theme.focus;
+    accessible-role: list-item;
+    accessible-label: "Scenes";
+    accessible-description: "Lighting on every device at once";
+    accessible-item-selected: selected;
+    accessible-id: "scenes";
+    accessible-action-default => {
+        root.clicked();
+    }
+
+    touch := TouchArea {
+        clicked => {
+            root.clicked();
+        }
+    }
+
+    if selected: Rectangle {
+        x: 3px;
+        y: 10px;
+        width: 4px;
+        height: parent.height - 20px;
+        border-radius: 2px;
+        background: Theme.focus;
+    }
+
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        spacing: 10px;
+
+        // where a device item has its state dot, so the names share one left edge
+        Rectangle {
+            width: 10px;
+        }
+
+        Text {
+            text: "Scenes";
+            vertical-alignment: center;
+            color: Theme.text;
+            font-weight: 600;
+        }
+    }
+}
+
 component DeviceItem inherits Rectangle {
     in property <Device> device;
     in property <bool> selected;
@@ -191,11 +248,23 @@ export component AppWindow inherits Window {
                 device-list := FocusScope {
                     accessible-role: list;
                     accessible-label: "Devices";
+                    // Scenes sits above the first device: Up from it, Down back to the devices.
                     key-pressed(e) => {
                         if e.text == Key.UpArrow {
-                            Backend.selected = max(0, Backend.selected - 1);
+                            // Scenes is the top: Up stays there
+                            if Backend.scenes-page {
+                            } else if Backend.selected == 0 {
+                                Backend.scenes-page = true;
+                            } else {
+                                Backend.selected = max(0, Backend.selected - 1);
+                            }
                         } else if e.text == Key.DownArrow && Backend.devices.length > 0 {
-                            Backend.selected = min(Backend.devices.length - 1, Backend.selected + 1);
+                            if Backend.scenes-page {
+                                Backend.scenes-page = false;
+                                Backend.selected = 0;
+                            } else {
+                                Backend.selected = min(Backend.devices.length - 1, Backend.selected + 1);
+                            }
                         } else {
                             return reject;
                         }
@@ -206,12 +275,23 @@ export component AppWindow inherits Window {
                         VerticalLayout {
                             alignment: start;
                             spacing: 4px;
-                            for d[i] in Backend.devices: DeviceItem {
-                                device: d;
-                                selected: i == Backend.selected;
-                                focused: device-list.has-focus && i == Backend.selected;
+
+                            ScenesItem {
+                                selected: Backend.scenes-page;
+                                focused: device-list.has-focus && Backend.scenes-page;
                                 clicked => {
                                     device-list.focus();
+                                    Backend.scenes-page = true;
+                                }
+                            }
+
+                            for d[i] in Backend.devices: DeviceItem {
+                                device: d;
+                                selected: !Backend.scenes-page && i == Backend.selected;
+                                focused: device-list.has-focus && !Backend.scenes-page && i == Backend.selected;
+                                clicked => {
+                                    device-list.focus();
+                                    Backend.scenes-page = false;
                                     Backend.selected = i;
                                 }
                             }
@@ -229,13 +309,14 @@ export component AppWindow inherits Window {
             }
         }
 
-        if Backend.devices.length == 0: Text {
+        if Backend.scenes-page: ScenesPage { }
+        if !Backend.scenes-page && Backend.devices.length == 0: Text {
             text: "No devices found.";
             color: Theme.muted;
             horizontal-alignment: center;
             vertical-alignment: center;
         }
-        if Backend.devices.length > 0: DevicePage {
+        if !Backend.scenes-page && Backend.devices.length > 0: DevicePage {
             device: Backend.devices[Backend.selected];
         }
     }
