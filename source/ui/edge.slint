@@ -40,24 +40,33 @@ export component Rail {
     }
 }
 
-// A vertical scroll thumb drawn over a ScrollView or ListView of the same size, where Fluent puts
-// its own; it takes no input, so the std bar under it still scrolls.
-// shortcut: assumes Fluent 1.19's bar (ends 16 px from the edges, 4 px in from the right) and no
-// horizontal bar; recheck on a Slint upgrade.
+// A vertical scroll thumb over a ScrollView or ListView of the same size. It takes no input,
+// so the std bar under it still scrolls.
+//
+// The thumb stands for the visible part of the content, along a track:
+//   length = track × visible / content (at least 16 px, so a long list still shows one)
+//   offset = (track − length) × scrolled / scrollable,
+// where scrolled is how far the content has moved up (−content-y) and scrollable how far it
+// can (content − visible). It runs from 0 at the top to the whole free track at the bottom.
+// shortcut: the track (16 px short of each end) and the 4 px right margin put it over Fluent
+// 1.19's own bar, as measured on renders, and there is no horizontal bar; recheck on a Slint
+// upgrade.
 export component ScrollThumb {
     in property <length> visible-height;
     in property <length> content-height;
     in property <length> content-y;
     width: 100%;
     height: 100%;
-    private property <length> track: root.height - 32px;
-    private property <length> range: root.content-height - root.visible-height;
+    private property <length> end: 16px;
+    private property <length> track: root.height - 2 * root.end;
+    private property <length> scrollable: root.content-height - root.visible-height;
+    private property <length> length: max(16px, root.track * root.visible-height / root.content-height);
 
-    if root.range > 0: Rectangle {
+    if root.scrollable > 0: Rectangle {
         width: 6px;
-        height: max(16px, root.track * root.visible-height / root.content-height);
+        height: root.length;
         x: parent.width - 4px - self.width;
-        y: 16px + (root.track - self.height) * (-root.content-y / root.range);
+        y: root.end + (root.track - root.length) * (-root.content-y / root.scrollable);
         border-radius: 3px;
         background: Theme.border;
     }
