@@ -23,7 +23,7 @@ ConfigurationDirectory=rgbgui
 
 ProtectSystem=strict
 # hwmon PWM files. (ProtectKernelTunables would make /sys read-only: not set.)
-ReadWritePaths=/sys/devices/platform
+ReadWritePaths=/sys/devices/platform /etc/rgbgui
 ProtectHome=yes
 PrivateTmp=yes
 PrivateNetwork=yes

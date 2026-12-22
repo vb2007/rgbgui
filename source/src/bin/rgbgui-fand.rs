@@ -104,7 +104,10 @@ fn run() -> io::Result<()> {
         }
         let wait = ((next - start.elapsed().as_secs_f64()).max(0.0) * 1000.0) as i32;
         if readable(&listener, wait.min(1000)) {
-            while let Ok((stream, _)) = listener.accept() {
+            // clients never hold up a due tick: the rest wait in the backlog
+            while start.elapsed().as_secs_f64() < next
+                && let Ok((stream, _)) = listener.accept()
+            {
                 if let Err(e) = serve(&mut helper, stream) {
                     eprintln!("client: {e}");
                 }
