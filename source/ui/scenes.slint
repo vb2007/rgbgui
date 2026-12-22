@@ -216,7 +216,8 @@ export component ScenesPage inherits Rectangle {
                 spacing: Theme.gap;
                 alignment: start;
 
-                // in rem, so the placeholder and a 24-character name fit at any font size
+                // In rem, so it grows with the font and the placeholder fits. A name wider than
+                // the field, such as 24 w's, scrolls inside it; the saved list shows it whole.
                 name := LineEdit {
                     width: 17rem;
                     placeholder-text: "Name, for example evening";
