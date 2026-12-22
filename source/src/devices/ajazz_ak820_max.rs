@@ -20,6 +20,7 @@ pub mod op {
     pub const SET_KBOPTION: u8 = 0x06;
     pub const SET_DEBOUNCE: u8 = 0x11;
     pub const SET_SLEEP: u8 = 0x12;
+    pub const SET_CLOCK: u8 = 0x28;
 
     pub const SET_LEDPARAM: u8 = 0x07;
     pub const SET_USERPIC: u8 = 0x0C;
@@ -250,6 +251,33 @@ fn decode_sleep(r: &Report) -> [u16; 4] {
     [0, 1, 2, 3].map(|i| u16::from_le_bytes([r[1 + 2 * i], r[2 + 2 * i]]))
 }
 
+/// `28 … YH YL MO DD HH MI SS` at bytes 8..15: the screen clock, year big-endian, local time.
+/// The board can't be asked the time, so this is write-only.
+pub fn encode_clock(year: u16, [month, day, hour, minute, second]: [u8; 5]) -> Option<Report> {
+    let mut r = packet(op::SET_CLOCK, &[]);
+    r[8..10].copy_from_slice(&year.to_be_bytes());
+    let second = if second == 60 { 59 } else { second }; // a leap second; 255 stays refused
+    r[10..15].copy_from_slice(&[month, day, hour, minute, second]);
+    payload_ok(&r).then_some(r)
+}
+
+/// The local wall-clock time, as the screen clock wants it.
+fn local_time() -> io::Result<(u16, [u8; 5])> {
+    // SAFETY: time(NULL) only returns; localtime_r writes into the zeroed tm we own
+    let tm = unsafe {
+        let now = libc::time(std::ptr::null_mut());
+        let mut tm: libc::tm = std::mem::zeroed();
+        if libc::localtime_r(&now, &mut tm).is_null() {
+            return Err(io::Error::other("local time unavailable"));
+        }
+        tm
+    };
+    // out-of-range values become 0 or 255, which `encode_clock` refuses
+    let year = u16::try_from(tm.tm_year + 1900).unwrap_or(0);
+    let rest = [tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec];
+    Ok((year, rest.map(|v| u8::try_from(v).unwrap_or(u8::MAX))))
+}
+
 /// `05 layer`: the active key layer, 0 (UI layer 1) or 4 (UI layer 2).
 pub fn encode_layer(profile: u8) -> Option<Report> {
     (profile == 0 || profile == 4).then(|| packet(op::SET_PROFILE, &[profile]))
@@ -451,6 +479,7 @@ const WRITES: &[u8] = &[
     op::SET_PROFILE,
     op::SET_DEBOUNCE,
     op::SET_SLEEP,
+    op::SET_CLOCK,
 ];
 /// Multi-page uploads, sent only through `Link::write_pages` (per-key picture, flash).
 const UPLOADS: &[u8] = &[op::SET_USERPIC];
@@ -701,6 +730,17 @@ fn payload_ok(r: &Report) -> bool {
         }
         // the two user layers only
         op::SET_PROFILE => (r[1] == 0 || r[1] == 4) && r[2..7] == [0; 5],
+        op::SET_CLOCK => {
+            let year = u16::from_be_bytes([r[8], r[9]]);
+            r[1..7] == [0; 6]
+                && (2000..=2099).contains(&year)
+                && (1..=12).contains(&r[10])
+                && (1..=31).contains(&r[11])
+                && r[12] < 24
+                && r[13] < 60
+                && r[14] < 60
+                && r[15..].iter().all(|b| *b == 0)
+        }
         op::SET_DEBOUNCE => r[1] == 0 && (1..=10).contains(&r[2]) && r[3..7] == [0; 4],
         // four u16 LE seconds at 8..16, each 0 (never, re-sent as the board holds it) or
         // 1..=60 min;
@@ -994,6 +1034,7 @@ fn all_controls(revision: &str, state: &State, host: &Host) -> Vec<Control> {
         |id, label, text: String, group| Control::new(id, label, Kind::Readout(text)).group(group);
     let mut controls = vec![
         readout("firmware", "Firmware", revision.into(), "Device"),
+        Control::new("screen_clock", "Sync screen clock", Kind::Action).group("Screen"),
         Control::new(
             "backlight",
             "Backlight on",
@@ -2499,6 +2540,12 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
                 io::ErrorKind::WouldBlock,
                 "apply the key colours before choosing another picture",
             )),
+            ("screen_clock", Value::Trigger) => {
+                let (year, rest) = local_time()?;
+                let report = encode_clock(year, rest).ok_or_else(invalid)?;
+                let (link, _) = self.link()?;
+                link.write(&report).inspect_err(|_| self.drop_link())
+            }
             ("hall_preset", Value::Index(_)) => {
                 let state = self.fresh_layer()?;
                 let report = encode_change(&state, &self.host.modes, control, value)?;
@@ -3423,6 +3470,40 @@ mod tests {
     }
 
     #[test]
+    fn clock_frames_are_exact_and_checked() {
+        // 2026-12-22 04:31:07: year big-endian, Bit7 at byte 7 over the opcode alone
+        let r = encode_clock(2026, [12, 22, 4, 31, 7]).unwrap();
+        assert_eq!(&r[..15], &hex("28000000000000d707ea0c16041f07")[..15]);
+        assert!(r[15..].iter().all(|b| *b == 0));
+        assert_eq!(encode_clock(2026, [12, 31, 23, 59, 60]).unwrap()[14], 59); // leap second
+        for bad in [
+            [0, 1, 0, 0, 0],
+            [13, 1, 0, 0, 0],
+            [1, 0, 0, 0, 0],
+            [1, 32, 0, 0, 0],
+            [1, 1, 24, 0, 0],
+            [1, 1, 0, 60, 0],
+        ] {
+            assert!(encode_clock(2026, bad).is_none(), "{bad:?}");
+        }
+        assert!(encode_clock(1999, [1, 1, 0, 0, 0]).is_none());
+        assert!(
+            encode_clock(2026, [1, 1, 0, 0, 255]).is_none(),
+            "the out-of-range sentinel"
+        );
+        let (year, [month, day, hour, minute, second]) = local_time().unwrap();
+        eprintln!("local_time {year}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}");
+        assert!(year >= 2026 && (1..=12).contains(&month) && (1..=31).contains(&day));
+    }
+
+    #[test]
+    fn set_syncs_the_screen_clock_with_one_write() {
+        let mut dev = sim(&[]);
+        dev.set("screen_clock", &Value::Trigger).unwrap();
+        assert_eq!(sim_sets(&dev), [op::SET_CLOCK]);
+    }
+
+    #[test]
     fn set_skips_an_unchanged_lighting_write_after_a_fresh_read() {
         // brightness 4 again: one fresh 0x87 that still says brightness 4, then nothing sent
         let mut dev = sim(&["8701020402b4b4b4"]);
@@ -3611,8 +3692,8 @@ mod tests {
         const NEVER: &[u8] = &[
             0x7F, 0x30, 0x31, 0x40, 0x41, 0xBA, 0xB0, 0xB1, 0xB2, 0x32, 0xC0, 0xC1, 0xAC, 0x2C,
             0x7A, 0x7B, 0x7C, 0x7D, 0x7E, 0x0A, 0x02, 0x1B, 0x1C, 0x1E, 0xF8, 0xAA, 0x0C, 0x09,
-            0x10, 0x04, 0x0D, 0x0E, 0x14, 0x18, 0x19, 0x25, 0xA5, 0x28, 0x27, 0x65, 0xE5, 0xF1,
-            0xF6, 0xF7, 0xFB, 0xFC, 0xFD, 0xFE, 0x01, 0x03,
+            0x10, 0x04, 0x0D, 0x0E, 0x14, 0x18, 0x19, 0x25, 0xA5, 0x27, 0x65, 0xE5, 0xF1, 0xF6,
+            0xF7, 0xFB, 0xFC, 0xFD, 0xFE, 0x01, 0x03,
         ];
         let mut l = link(&[]);
         for &op in NEVER {
@@ -5578,5 +5659,25 @@ mod tests {
                 &colors[..4]
             );
         }
+    }
+
+    /// Live #42: sets the screen clock to the local time, once. The board can't report the
+    /// time, so this checks the write is taken and nothing else moved; the screen shows the
+    /// rest. Runs only when `RGBGUI_LIVE_WRITE` names this test.
+    #[test]
+    #[ignore = "writes to the keyboard"]
+    fn ak820_live_clock() {
+        if !crate::devices::live_write_opt_in("devices::ajazz_ak820_max::tests::ak820_live_clock") {
+            return;
+        }
+        let mut link = live_link();
+        let state = read_state(&mut link).unwrap();
+        let (year, rest) = local_time().unwrap();
+        let frame = encode_clock(year, rest).expect("local time out of range: not writing");
+        eprintln!("SET {:02x?}", &frame[..15]);
+        link.write(&frame)
+            .expect("SET failed: stop, the endpoint may have stalled");
+        let after = read_state(&mut link).expect("read-back failed: stop");
+        assert_eq!(after, state, "the clock write moved another setting");
     }
 }
