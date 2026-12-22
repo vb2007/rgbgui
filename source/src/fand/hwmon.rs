@@ -205,7 +205,23 @@ pub(crate) mod tests {
 
     /// A fake hwmon tree: an it8689 with two headers (pwm1 unlabelled, pwm2 "SYS_FAN1"), a
     /// coretemp and an NVMe drive. The `device` links point into the tree itself.
-    pub(crate) fn fake(test: &str) -> PathBuf {
+    /// A temp dir that removes itself.
+    pub(crate) struct Tree(PathBuf);
+
+    impl std::ops::Deref for Tree {
+        type Target = PathBuf;
+        fn deref(&self) -> &PathBuf {
+            &self.0
+        }
+    }
+
+    impl Drop for Tree {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    pub(crate) fn fake(test: &str) -> Tree {
         let root = std::env::temp_dir().join(format!("rgbgui-fand-{}-{test}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         type Chip<'a> = (&'a str, &'a str, &'a [(&'a str, &'a str)]);
@@ -255,7 +271,7 @@ pub(crate) mod tests {
             fs::create_dir_all(&target).unwrap();
             std::os::unix::fs::symlink(&target, d.join("device")).unwrap();
         }
-        root
+        Tree(root)
     }
 
     pub(crate) fn file(root: &Path, f: &str) -> String {
