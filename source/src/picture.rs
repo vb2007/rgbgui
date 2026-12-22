@@ -129,6 +129,8 @@ pub struct PictureState {
     loads: u64,
     /// When the last upload went out: the screen may be cooling down for a while after.
     uploaded: Option<std::time::Instant>,
+    /// A cooldown poll (a Refresh a second later) is scheduled; see glue's reply closure.
+    pub polling: bool,
     /// Bumped on each new sent picture or slot choice, so the UI asks for them again.
     pub generation: i32,
 }
@@ -137,7 +139,12 @@ impl PictureState {
     /// Starts loading `path` for a control: the number to hand `loaded` with the result, or
     /// None during an upload. Any earlier picture is dropped, so nothing stale is uploaded.
     pub fn begin_load(&mut self, device: &str, control: &str, path: &str) -> Option<u64> {
-        if self.staged.as_ref().is_some_and(|s| s.uploading.is_some()) {
+        // and one decode at a time: a huge file entered again and again doesn't pile them up
+        if self
+            .staged
+            .as_ref()
+            .is_some_and(|s| s.uploading.is_some() || s.loading.is_some())
+        {
             return None;
         }
         self.loads += 1;
@@ -306,10 +313,23 @@ mod tests {
     /// so is a picture too large to decode.
     #[test]
     fn only_regular_files_of_bounded_size_load() {
-        for path in ["/no/such/file.png", "/dev/zero", "/tmp"] {
+        for (path, why) in [
+            ("/no/such/file.png", "Couldn't open"),
+            ("/dev/zero", "isn't a picture file"),
+            ("/tmp", "isn't a picture file"),
+        ] {
             let e = load(path, 4, 4).unwrap_err();
-            assert!(e.contains(path), "{e}");
+            assert!(e.contains(path) && e.contains(why), "{e}");
         }
+        // past 64 MB (sparse, so nothing is written)
+        let big = std::env::temp_dir().join(format!("rgbgui-big-{}.png", std::process::id()));
+        std::fs::File::create(&big)
+            .unwrap()
+            .set_len(65 << 20)
+            .unwrap();
+        let e = load(big.to_str().unwrap(), 4, 4).unwrap_err();
+        std::fs::remove_file(&big).unwrap();
+        assert!(e.contains("larger than 64 MB"), "{e}");
         // a valid PNG header claiming 16000 × 16000
         let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
         png.extend(16000u32.to_be_bytes());
@@ -350,14 +370,21 @@ mod tests {
     }
 
     #[test]
-    fn only_the_latest_load_counts() {
+    fn one_load_at_a_time_and_only_its_own_result_counts() {
         let mut s = PictureState::default();
         let first = s.begin_load("d", "screen", "a.png").unwrap();
-        let second = s.begin_load("d", "screen", "b.png").unwrap();
-        s.loaded(first, Ok(vec![[1, 1, 1]]), 1, 1);
-        assert!(!s.view().loaded, "a replaced load landed");
-        s.loaded(second, Ok(vec![[2, 2, 2]]), 1, 1);
+        assert!(
+            s.begin_load("d", "screen", "b.png").is_none(),
+            "two decodes at once"
+        );
+        s.loaded(first + 1, Ok(vec![[1, 1, 1]]), 1, 1);
+        assert!(!s.view().loaded, "a stale load landed");
+        s.loaded(first, Ok(vec![[2, 2, 2]]), 1, 1);
         assert!(s.view().loaded);
+        assert!(
+            s.begin_load("d", "screen", "b.png").is_some(),
+            "a new load after it"
+        );
     }
 
     fn reply(seq: u64, status: Status) -> Update {
