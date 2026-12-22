@@ -956,6 +956,79 @@ pub fn actions() -> Vec<(String, Binding)> {
                 key: 0x29,
             },
         ),
+        // Browser, media and system keys (HID consumer page, as Solaar's HID_CONSUMERCODES
+        // decodes bindings) and common shortcuts (page-7 keys with modifier bits) (#80).
+        ("Browser back", Binding::Consumer(0x0224)),
+        ("Browser forward", Binding::Consumer(0x0225)),
+        ("Browser home", Binding::Consumer(0x0223)),
+        ("Browser refresh", Binding::Consumer(0x0227)),
+        ("Search", Binding::Consumer(0x0221)),
+        ("Stop media", Binding::Consumer(0x00B7)),
+        ("Fast forward", Binding::Consumer(0x00B3)),
+        ("Rewind", Binding::Consumer(0x00B4)),
+        ("Web browser", Binding::Consumer(0x0196)),
+        ("File manager", Binding::Consumer(0x0194)),
+        ("Email", Binding::Consumer(0x018A)),
+        ("Calculator", Binding::Consumer(0x0192)),
+        ("Lock screen", Binding::Consumer(0x019E)),
+        ("Brightness up", Binding::Consumer(0x006F)),
+        ("Brightness down", Binding::Consumer(0x0070)),
+        (
+            "Alt+Tab",
+            Binding::Key {
+                modifiers: 0x04,
+                key: 0x2B,
+            },
+        ),
+        (
+            "Show desktop (Win+D)",
+            Binding::Key {
+                modifiers: 0x08,
+                key: 0x07,
+            },
+        ),
+        (
+            "New tab (Ctrl+T)",
+            Binding::Key {
+                modifiers: 0x01,
+                key: 0x17,
+            },
+        ),
+        (
+            "Close tab (Ctrl+W)",
+            Binding::Key {
+                modifiers: 0x01,
+                key: 0x1A,
+            },
+        ),
+        (
+            "Reopen tab (Ctrl+Shift+T)",
+            Binding::Key {
+                modifiers: 0x03,
+                key: 0x17,
+            },
+        ),
+        (
+            "Next tab (Ctrl+Tab)",
+            Binding::Key {
+                modifiers: 0x01,
+                key: 0x2B,
+            },
+        ),
+        (
+            "Previous tab (Ctrl+Shift+Tab)",
+            Binding::Key {
+                modifiers: 0x03,
+                key: 0x2B,
+            },
+        ),
+        (
+            "Print Screen",
+            Binding::Key {
+                modifiers: 0,
+                key: 0x46,
+            },
+        ),
         ("Disabled", Binding::Disabled),
     ] {
         a.push((n.to_string(), b));
@@ -4909,6 +4982,68 @@ mod tests {
             Some(2),
             "the new macro shows"
         );
+    }
+
+    #[test]
+    fn more_actions_encode_byte_exact_and_round_trip() {
+        let acts = actions();
+        let word = |name: &str| {
+            let (_, b) = acts
+                .iter()
+                .find(|(n, _)| n == name)
+                .unwrap_or_else(|| panic!("{name}"));
+            b.encode()
+        };
+        // Consumer bindings: 80 03 <usage BE>.
+        assert_eq!(word("Browser back"), [0x80, 0x03, 0x02, 0x24]);
+        assert_eq!(word("Browser forward"), [0x80, 0x03, 0x02, 0x25]);
+        assert_eq!(word("Lock screen"), [0x80, 0x03, 0x01, 0x9E]);
+        assert_eq!(word("Brightness down"), [0x80, 0x03, 0x00, 0x70]);
+        // Key bindings: 80 02 <modifier bits> <key>, bits 0-3 = Ctrl, Shift, Alt, Win.
+        assert_eq!(word("Alt+Tab"), [0x80, 0x02, 0x04, 0x2B]);
+        assert_eq!(word("Show desktop (Win+D)"), [0x80, 0x02, 0x08, 0x07]);
+        assert_eq!(
+            word("Previous tab (Ctrl+Shift+Tab)"),
+            [0x80, 0x02, 0x03, 0x2B]
+        );
+        assert_eq!(word("Print Screen"), [0x80, 0x02, 0x00, 0x46]);
+        // Every action decodes back to itself, names and bindings are unique, and every
+        // key or consumer action maps to model usages and back.
+        let mut names = std::collections::HashSet::new();
+        let mut words = std::collections::HashSet::new();
+        for (name, b) in &acts {
+            assert_eq!(Binding::decode(&b.encode()), *b, "{name}");
+            assert!(names.insert(name.clone()), "duplicate name {name}");
+            assert!(words.insert(b.encode()), "duplicate binding for {name}");
+            if let Some(u) = binding_usages(*b) {
+                assert_eq!(usages_binding(&u), Some(*b), "{name}");
+            }
+        }
+        assert_eq!(acts.last().unwrap().0, "Disabled");
+    }
+
+    #[test]
+    fn more_actions_save_through_the_normal_rules() {
+        let (mut s, st, _tmp) = session("more-actions");
+        let acts = actions();
+        let back = acts.iter().position(|(n, _)| n == "Browser back").unwrap();
+        s.set("buttons", &Value::Binding(8, back)).unwrap(); // G9
+        let tab = acts.iter().position(|(n, _)| n == "Alt+Tab").unwrap();
+        s.set("gshift_buttons", &Value::Binding(7, tab)).unwrap(); // G-Shift + G8
+        assert!(
+            s.set("buttons", &Value::Binding(0, back)).is_err(),
+            "left click stays"
+        );
+        s.save().unwrap();
+        let saved = Profile(st.borrow().sectors[&1]);
+        assert_eq!(saved.binding_word(8, false), [0x80, 0x03, 0x02, 0x24]);
+        assert_eq!(saved.binding_word(7, true), [0x80, 0x02, 0x04, 0x2B]);
+        // And they show by name afterwards.
+        let c = s.controls().unwrap();
+        let Kind::ButtonMap { buttons, actions } = find(&c, "buttons") else {
+            panic!()
+        };
+        assert_eq!(actions[buttons[8].1], "Browser back");
     }
 
     /// Read-only: the real detection and open path, then every control. Sends getters only.
