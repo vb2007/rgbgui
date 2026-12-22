@@ -405,13 +405,18 @@ fn restore_reconnected(slots: &mut [Slot], done: u64, send: &impl Fn(Update), no
                 _ => Ok(()),
             }
         });
+        let written = written.and_then(|w| w);
+        // stopped by the device (a timeout from a headset not yet awake, say): didn't stick
+        let stopped = written
+            .is_err()
+            .then_some(crate::model::Reconnect::Diverged);
         send(Update::Device(DeviceState {
             seq: done,
-            ..slot.state(written.and_then(|w| w))
+            ..slot.state(written)
         }));
         // what the read in state() saw: whether the restore stuck
         let after = slot.call(|d| Ok(d.take_reconnected())).ok().flatten();
-        slot.restore.restored(after, now);
+        slot.restore.restored(after.or(stopped), now);
     }
 }
 
@@ -1845,6 +1850,19 @@ mod tests {
         for id in [refused, gone] {
             crate::config::save_in(crate::config::SETTINGS, id, &Default::default()).unwrap();
         }
+    }
+
+    #[test]
+    fn a_restore_the_device_stopped_is_retried_once() {
+        use crate::model::Reconnect::PoweredOn;
+        let id = "test:restore-timed-out";
+        save_forgetful(id);
+        let refresh = || [Command::Refresh, set_on("none", "x", Value::Trigger)];
+        let commands = [refresh(), refresh(), refresh()].concat();
+        let timed_out = Some(("fx", io::ErrorKind::TimedOut));
+        let (writes, _) = run_refusing(id, &[Some(PoweredOn)], commands, timed_out);
+        assert_eq!(writes.len(), 2, "the restore and its retry: {writes:?}");
+        saved_keys(id);
     }
 
     #[test]
