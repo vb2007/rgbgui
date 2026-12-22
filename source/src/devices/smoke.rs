@@ -331,8 +331,10 @@ fn g502_restore(_: &[Control]) -> Vec<(String, Value)> {
 }
 
 fn g502_ready(c: &[Control]) -> Result<(), String> {
-    // in host mode or read-only, lighting sets return Ok but nothing lights up
-    writable(c, "led0_effect").map_err(|e| format!("{e}: host mode or read-only profile"))
+    // in host mode or read-only, lighting sets return Ok but nothing lights up; the lighting
+    // controls stay enabled then, while dpi_active is disabled exactly when the session is
+    // read-only
+    writable(c, "dpi_active").map_err(|e| format!("{e}: host mode or read-only profile"))
 }
 
 // --- AJAZZ AK820 MAX: lighting reads back; each write takes ~2.5 s --------------------------
@@ -540,18 +542,28 @@ fn dry_run_text() -> String {
     out
 }
 
-/// Processes that talk to these devices themselves.
-const OTHER_TOOLS: [&str; 3] = ["openrgb", "piper", "ratbagd"];
+/// Processes that drive these devices themselves. The rgbgui app and other rgbgui test
+/// binaries count too: the AK820's write pacing only holds within one process.
+// shortcut: a process-name check; take the app's instance lock instead once #107 merges
+const OTHER_TOOLS: [&str; 4] = ["openrgb", "piper", "ratbagd", "solaar"];
+
+fn conflicts(comm: &str) -> bool {
+    OTHER_TOOLS.iter().any(|t| comm.starts_with(t))
+        || comm == "rgbgui"
+        || comm.starts_with("rgbgui-")
+}
 
 fn running_tools() -> Vec<String> {
     let Ok(dir) = std::fs::read_dir("/proc") else {
         return Vec::new();
     };
+    let me = std::process::id().to_string();
     let mut found: Vec<String> = dir
         .flatten()
+        .filter(|e| e.file_name().to_str() != Some(me.as_str()))
         .filter_map(|e| std::fs::read_to_string(e.path().join("comm")).ok())
         .map(|c| c.trim().to_lowercase())
-        .filter(|c| OTHER_TOOLS.iter().any(|t| c.starts_with(t)))
+        .filter(|c| conflicts(c))
         .collect();
     found.sort();
     found.dedup();
@@ -670,6 +682,7 @@ fn run_with(devices: Vec<Box<dyn Device>>, mut ask: impl FnMut(&str) -> Answer) 
     'devices: for mut device in devices {
         let id = device.id();
         let Some(plan) = PLANS.iter().find(|p| id.starts_with(p.prefix)) else {
+            report.push(format!("{id}: no smoke-test plan yet, skipped"));
             continue;
         };
         let before = match device.controls() {
@@ -853,10 +866,13 @@ mod tests {
                 options: vec!["Off".into(), "Fixed colour".into()],
                 index: Some(0),
             };
-            Ok(vec![Control {
-                enabled: self.enabled,
-                ..Control::new("led0_effect", "Effect", effect)
-            }])
+            Ok(vec![
+                Control::new("led0_effect", "Effect", effect.clone()),
+                Control {
+                    enabled: self.enabled,
+                    ..Control::new("dpi_active", "Current level", effect)
+                },
+            ])
         }
         fn set(&mut self, control: &str, value: &Value) -> io::Result<()> {
             self.writes
@@ -978,6 +994,33 @@ mod tests {
         );
         assert!(
             report.iter().any(|l| l.contains("hold released")),
+            "{report:?}"
+        );
+    }
+
+    #[test]
+    fn conflicting_processes_are_recognised() {
+        for comm in [
+            "openrgb",
+            "piper",
+            "ratbagd",
+            "solaar",
+            "rgbgui",
+            "rgbgui-6c4735fd0",
+        ] {
+            assert!(conflicts(comm), "{comm}");
+        }
+        for comm in ["bash", "rgbguix", "steam", "cargo"] {
+            assert!(!conflicts(comm), "{comm}");
+        }
+    }
+
+    #[test]
+    fn a_device_without_a_plan_is_reported() {
+        let mut mock = crate::devices::mock::probe().unwrap();
+        let report = run_with(vec![mock.remove(0)], |_| Answer::Yes);
+        assert!(
+            report.iter().any(|l| l.contains("no smoke-test plan")),
             "{report:?}"
         );
     }
