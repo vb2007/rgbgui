@@ -3,7 +3,13 @@
 //! Every device steps through solid red, green, blue, white, then off, one y/n question per
 //! step, and is restored at the end (also on Ctrl-C). Only solid colours and on/off, written
 //! through each driver's own `set()`. Nothing persistent: no G502 save, no keymap, macro or
-//! picture writes. It refuses to start while OpenRGB, Piper or ratbagd run.
+//! picture writes. It refuses to start while OpenRGB, Piper, ratbagd, Solaar, the rgbgui app
+//! or another rgbgui test run. Devices whose earlier lighting can't be read back (headset,
+//! motherboard, RAM) end turned off.
+//!
+//! Known: the first Static step can flash white for a moment on the G733 and the G502 (their
+//! drivers start Static from white). The AK820 keeps the last colour written as its stored
+//! custom colour, even when the restore puts back a preset colour mode.
 //!
 //! Dry run, which opens no device and prints every planned write and its frames:
 //! `cargo test devices::smoke::tests::smoke_dry_run -- --exact --ignored --nocapture`
@@ -190,7 +196,7 @@ fn fusion2_writes(look: Look) -> Vec<(String, Value)> {
 }
 
 fn fusion2_frames(look: Look) -> Vec<String> {
-    use super::gigabyte_fusion2::{Effect, EffectKind, Zone, apply, encode_effect};
+    use super::gigabyte_fusion2::{Effect, EffectKind, Zone, apply, direct_mode, encode_effect};
     let effect = match look {
         Look::Solid(_, color) => Effect {
             kind: EffectKind::Static,
@@ -202,15 +208,18 @@ fn fusion2_frames(look: Look) -> Vec<String> {
             ..Effect::default()
         },
     };
-    Zone::ALL
-        .iter()
-        .flat_map(|z| {
-            [
-                format!("{z:?}: effect {}", hex(&encode_effect(*z, &effect))),
-                format!("{z:?}: apply  {}", hex(&apply(z.mask()))),
-            ]
-        })
-        .collect()
+    let mut frames = vec![format!(
+        "first D_LED write: direct mode {} (both headers out of per-LED mode); a cc 34 length \
+         class only if a calibrated LED count needs another class (read at run time)",
+        hex(&direct_mode(false, false))
+    )];
+    frames.extend(Zone::ALL.iter().flat_map(|z| {
+        [
+            format!("{z:?}: effect {}", hex(&encode_effect(*z, &effect))),
+            format!("{z:?}: apply  {}", hex(&apply(z.mask()))),
+        ]
+    }));
+    frames
 }
 
 /// The board can't report what it showed before, so the test ends with the lights off.
@@ -502,7 +511,7 @@ fn restore_note(plan: &Plan) -> String {
     match plan.prefix {
         "steam_controller:" => "set hold = Bool(false) if this run took the hold".into(),
         "ajazz_ak820_max:" => {
-            "set effect, colour_mode or colour, brightness and backlight back to what was read before step 1".into()
+            "writes back effect, colour_mode or colour, brightness and backlight as read before step 1".into()
         }
         _ => format!("none: {}", plan.left),
     }
@@ -778,12 +787,57 @@ mod tests {
         }
     }
 
+    /// A snapshot with everything a prepare or restore step can read: the Steam hold on
+    /// offer, the AK820's lighting known (in both colour-mode shapes).
+    fn snapshots() -> Vec<Vec<Control>> {
+        let choice = |options: &[&str], i| Kind::Choice {
+            options: options.iter().map(|o| o.to_string()).collect(),
+            index: Some(i),
+        };
+        let slider = |v| Kind::Slider {
+            value: v,
+            min: 0.0,
+            max: 100.0,
+            step: 1.0,
+            unit: String::new(),
+        };
+        let ak820 = |colour_mode| {
+            vec![
+                Control::new("effect", "Effect", choice(&["Static", "Breathing"], 1)),
+                Control::new(
+                    "colour_mode",
+                    "Colour",
+                    choice(&["Red", "Custom"], colour_mode),
+                ),
+                Control::new("colour", "Colour", Kind::Color(Some([1, 2, 3]))),
+                Control::new("brightness", "Brightness", slider(3.0)),
+                Control::new("backlight", "Backlight", Kind::Toggle(Some(true))),
+            ]
+        };
+        vec![
+            Vec::new(),
+            vec![
+                Control::new("hold", "Hold", Kind::Toggle(Some(false))),
+                Control::new("led_brightness", "LED", slider(40.0)),
+            ],
+            ak820(0),
+            ak820(1),
+        ]
+    }
+
     #[test]
     fn plans_write_only_solid_colours_and_off_through_allowed_controls() {
-        let snapshot = Vec::new();
         for plan in &PLANS {
             let mut writes: Vec<_> = LOOKS.iter().flat_map(|l| (plan.writes)(*l)).collect();
-            writes.extend((plan.restore)(&snapshot));
+            for snapshot in snapshots() {
+                writes.extend((plan.prepare)(&snapshot));
+                let restore = (plan.restore)(&snapshot);
+                // a restored colour is the device's own, so only its control is checked
+                writes.extend(restore.into_iter().map(|(id, v)| match v {
+                    Value::Color(_) => (id, Value::Color([0, 0, 0])),
+                    v => (id, v),
+                }));
+            }
             for (id, value) in writes {
                 assert!(
                     allowed(plan.prefix, &id),
@@ -807,20 +861,31 @@ mod tests {
     }
 
     #[test]
-    fn dry_run_covers_every_driver_and_never_names_persistent_controls() {
+    fn dry_run_covers_every_driver_and_names_only_allowed_controls() {
         let text = dry_run_text();
+        let mut prefix = "";
+        let mut sets = 0;
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("== ") {
+                prefix = PLANS
+                    .iter()
+                    .find(|p| rest.starts_with(p.prefix))
+                    .expect(rest)
+                    .prefix;
+            }
+            let line = line.trim_start();
+            let set = ["set ", "restore: set ", "first: set "]
+                .iter()
+                .find_map(|p| line.strip_prefix(p));
+            if let Some(set) = set {
+                let id = set.split(' ').next().unwrap();
+                assert!(allowed(prefix, id), "{prefix}: dry run names {id}");
+                sets += 1;
+            }
+        }
+        assert!(sets > 0);
         for plan in &PLANS {
             assert!(text.contains(plan.prefix));
-        }
-        for banned in [
-            "save",
-            "keys_apply",
-            "macros",
-            "order_write",
-            "profile",
-            "factory",
-        ] {
-            assert!(!text.contains(&format!("set {banned} ")), "{banned}");
         }
     }
 
