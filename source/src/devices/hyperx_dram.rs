@@ -873,8 +873,8 @@ fn update(
     Ok((next, writes))
 }
 
-/// How a send failed: before anything reached the bus (opening it, the echo check), or once
-/// writes had started, so some may have landed.
+/// How a send failed: before any write landed (opening the bus, the echo check, or the first
+/// write itself), or once one had, so the DIMMs may show part of the change.
 enum Failed {
     Untouched(io::Error),
     Partial(io::Error),
@@ -1605,7 +1605,11 @@ mod tests {
                 },
                 |d| slept.push(d),
             )
-            .map_err(Failed::Partial)
+            // as `set` does: nothing landed is Untouched
+            .map_err(|e| match sent.len() {
+                0 => Failed::Untouched(e),
+                _ => Failed::Partial(e),
+            })
         });
         (sent, slept, r)
     }
