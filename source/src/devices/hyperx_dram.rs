@@ -8,7 +8,7 @@
 //! Safety: `encode` only emits registers on the allowlist (`writable`), and the driver refuses
 //! to send anything else. Readback isn't known to work, so the state lives on the host.
 
-use crate::model::{Control, Device, DeviceKind, Kind, Value, apply};
+use crate::model::{Control, Device, DeviceKind, Kind, Scene, ScenePlan, Value, apply};
 use crate::transport::i2c::{self, Adapter, I2c};
 use std::{fs, io, thread, time::Duration};
 
@@ -536,6 +536,7 @@ const CYCLE: usize = 6;
 const RAINBOW: usize = 7;
 const PER_LED: usize = 8;
 const PER_LED_BLINK: usize = 9;
+const OFF: usize = 10;
 
 /// Finds HyperX DIMMs through sysfs only: the adapter by name and PCI id, the DIMMs by their SPD
 /// files. Opens nothing.
@@ -868,9 +869,47 @@ fn update(
     if index(&next, "mode") != index(state, "mode") {
         forget_timers(&mut next);
     }
+    // A strip's LED colours show only in the per-LED modes: elsewhere a change is kept for
+    // later with nothing to send (a scene sets them before it switches the mode).
+    let per_led = matches!(index(&next, "mode"), Some(PER_LED | PER_LED_BLINK));
+    if control.starts_with("slot") && !per_led {
+        return Ok((next, None));
+    }
     fill_defaults(&mut next);
     let writes = plan(&next, blocks);
     Ok((next, writes))
+}
+
+/// A scene on every detected DIMM, brightness first (a scene is meant to be seen) and the
+/// mode last, so the final write carries the whole look. Off is the Off mode (E3←01, dark on
+/// both DIMMs by eye in #8). Every change goes out twice (`send_repeated`), so the plan is slow.
+fn scene_plan(scene: &Scene, blocks: &[u8]) -> ScenePlan {
+    let set = |id: &str, v: Value| (id.to_string(), v);
+    let bright = set("brightness", Value::Number(MAX_BRIGHTNESS as f32));
+    let mode = |m: usize| set("mode", Value::Index(m));
+    let mut plan = match *scene {
+        Scene::Off => ScenePlan::exact(vec![mode(OFF)]),
+        Scene::Static(c) => {
+            ScenePlan::exact(vec![bright, set("color", Value::Color(c)), mode(STATIC)])
+        }
+        Scene::Rainbow => ScenePlan::exact(vec![bright, mode(RAINBOW)]),
+        Scene::TwoColour(a, b) => {
+            let mut changes = vec![bright];
+            for &block in blocks {
+                for i in 0..usize::from(LEDS_PER_BLOCK) {
+                    let c = if i % 2 == 0 { a } else { b };
+                    changes.push(set(&format!("slot{block}"), Value::LedColor(i, c)));
+                }
+            }
+            changes.push(mode(PER_LED));
+            ScenePlan::close(
+                changes,
+                "the LEDs alternate between the two colours, without moving",
+            )
+        }
+    };
+    plan.slow = true;
+    plan
 }
 
 /// How a send failed: before any write landed (opening the bus, the echo check, or the first
@@ -940,6 +979,9 @@ fn forget_written(state: &mut [Control], blocks: &[u8], writes: &[Write]) {
 }
 
 impl Device for HyperxDram {
+    fn scene(&self, scene: &Scene) -> ScenePlan {
+        scene_plan(scene, &self.blocks)
+    }
     fn id(&self) -> String {
         format!("hyperx_dram:{}", self.adapter.name)
     }
@@ -1692,6 +1734,61 @@ mod tests {
         d.bus = Some(Box::new(failing));
         assert!(d.set("color", &Value::Color([0, 0, 255])).is_err());
         assert_eq!(format!("{:?}", d.state), before);
+    }
+
+    #[test]
+    fn scene_plans_fit_the_controls() {
+        assert_eq!(MODES[OFF], "Off");
+        assert_eq!(
+            scene_plan(&Scene::Off, &[1, 3]).changes,
+            [("mode".to_string(), Value::Index(OFF))]
+        );
+        for sc in [
+            Scene::Off,
+            Scene::Static([1, 2, 3]),
+            Scene::Rainbow,
+            Scene::TwoColour([255, 0, 0], [0, 0, 255]),
+        ] {
+            let plan = scene_plan(&sc, &[1, 3]);
+            assert!(plan.slow, "{sc:?}");
+            crate::scene::check_plan(&state(), &plan).unwrap_or_else(|e| panic!("{sc:?}: {e}"));
+            assert_eq!(plan.changes.last().unwrap().0, "mode", "{sc:?}: mode last");
+        }
+    }
+
+    #[test]
+    fn a_scene_goes_out_as_one_final_write_of_the_whole_look() {
+        let bus = FakeBus::default();
+        let mut d = dram_on(&bus);
+        d.set("mode", &Value::Index(STATIC)).unwrap(); // a known mode, as after any use
+        bus.log.lock().unwrap().clear();
+        let plan = d.scene(&Scene::TwoColour([255, 0, 0], [0, 0, 255]));
+        for (id, v) in &plan.changes {
+            if id == "mode" {
+                bus.log.lock().unwrap().clear(); // only the final write is checked here
+            }
+            d.set(id, v).unwrap();
+        }
+        // the LED colours were kept, not sent, while the mode was Static; the mode write
+        // carries all ten LEDs, twice
+        let led = |c: Rgb| Led {
+            color: c,
+            brightness: 100,
+        };
+        let (red, blue) = (led([255, 0, 0]), led([0, 0, 255]));
+        let leds = [red, blue, red, blue, red];
+        let w = encode_independent(Independent::Static, &[(1, leds), (3, leds)]);
+        assert_eq!(*bus.log.lock().unwrap(), [w.clone(), w].concat());
+    }
+
+    #[test]
+    fn a_strip_colour_outside_the_per_led_modes_sends_nothing() {
+        let mut s = state();
+        after(&mut s, &[("mode", Value::Index(STATIC))]);
+        assert_eq!(after(&mut s, &[("slot1", Value::LedColor(0, RED))]), None);
+        // but it's kept, and shows once the mode is per-LED
+        let w = after(&mut s, &[("mode", Value::Index(PER_LED))]).unwrap();
+        assert!(w.contains(&(led_regs(1, 0).unwrap()[0], 0xFF)));
     }
 
     #[test]
