@@ -33,6 +33,9 @@ const FEATURE_REPORT_ID: u8 = 0x01;
 const FEATURE_LEN: usize = 64;
 /// Pinned on purpose: one bit away are 0x86 (factory reset) and 0xA7 (calibrate trackpads).
 const ID_SET_SETTINGS_VALUES: u8 = 0x87;
+/// Pinned on purpose: one bit away are 0xA9 (set serial number), 0x88 (clear settings),
+/// 0x81 (clear digital mappings) and 0x8B.
+const ID_GET_SETTINGS_VALUES: u8 = 0x89;
 /// `SETTING_LED_USER_BRIGHTNESS`, entry 45 of the controller's settings enum.
 const SETTING_LED_USER_BRIGHTNESS: u8 = 0x2d;
 pub const MAX_LED_BRIGHTNESS: u16 = 100;
@@ -102,6 +105,49 @@ pub fn encode_led_brightness(percent: u16) -> [u8; FEATURE_LEN] {
         hi,
     ]);
     p
+}
+
+/// Feature report `0x01`, `GET_SETTINGS_VALUES` asking for one setting:
+/// `[01, 89, 03, setting, 0, 0, 0…]`, 64 bytes. SDL types the request and the reply as the same
+/// `{setting, u16 value}` list as `SET_SETTINGS_VALUES`; the controller fills in the values.
+pub fn encode_get_setting(setting: u8) -> [u8; FEATURE_LEN] {
+    let mut p = [0; FEATURE_LEN];
+    p[..4].copy_from_slice(&[FEATURE_REPORT_ID, ID_GET_SETTINGS_VALUES, 3, setting]);
+    p
+}
+
+/// The reply to [`encode_get_setting`], read with a get-feature of report `0x01`:
+/// `[01, 89, len, (setting, value u16 LE)…]`. Returns the value of `setting` if it's there.
+pub fn parse_setting_reply(reply: &[u8], setting: u8) -> Option<u16> {
+    let [FEATURE_REPORT_ID, ID_GET_SETTINGS_VALUES, len, rest @ ..] = reply else {
+        return None;
+    };
+    rest.get(..(*len as usize).min(rest.len()))?
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .find(|t| t[0] == setting)
+        .map(|t| u16::from_le_bytes([t[1], t[2]]))
+}
+
+/// Asks the controller for its LED brightness through an open slot node.
+/// The puck relays the query over the air, so the reply may take a moment: retry a few times
+/// like the kernel does.
+// shortcut: only the live harness reads back until the frame passes its byte check and a live
+// run; then the driver can show the held LED's real value.
+#[cfg(test)]
+fn read_led(dev: &Hidraw) -> io::Result<Option<u16>> {
+    dev.send_feature(&encode_get_setting(SETTING_LED_USER_BRIGHTNESS))?;
+    for _ in 0..5 {
+        let mut buf = [0u8; FEATURE_LEN];
+        buf[0] = FEATURE_REPORT_ID;
+        let n = dev.get_feature(&mut buf)?;
+        if let Some(v) = parse_setting_reply(&buf[..n], SETTING_LED_USER_BRIGHTNESS) {
+            return Ok(Some(v));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    Ok(None)
 }
 
 /// The battery `hid-steam` registers while Steam isn't running (`steam-<serial>`).
@@ -724,6 +770,34 @@ mod tests {
         assert_eq!(encode_led_brightness(100), full);
     }
 
+    #[test]
+    fn get_setting_frame_and_reply() {
+        let mut want = [0u8; 64];
+        want[..4].copy_from_slice(&[0x01, 0x89, 0x03, 0x2d]);
+        assert_eq!(encode_get_setting(SETTING_LED_USER_BRIGHTNESS), want);
+        assert_eq!(
+            ID_GET_SETTINGS_VALUES, 0x89,
+            "pinned: 0xA9 would set the serial number"
+        );
+        let mut reply = [0u8; 64];
+        reply[..6].copy_from_slice(&[0x01, 0x89, 0x03, 0x2d, 0x28, 0x00]);
+        assert_eq!(parse_setting_reply(&reply, 0x2d), Some(40));
+        reply[..9].copy_from_slice(&[0x01, 0x89, 0x06, 0x09, 0x01, 0x00, 0x2d, 0x64, 0x00]);
+        assert_eq!(
+            parse_setting_reply(&reply, 0x2d),
+            Some(100),
+            "found among several"
+        );
+        assert_eq!(parse_setting_reply(&reply, 0x2e), None);
+        reply[1] = 0x87;
+        assert_eq!(
+            parse_setting_reply(&reply, 0x2d),
+            None,
+            "a reply to another command"
+        );
+        assert_eq!(parse_setting_reply(&[0x01, 0x89], 0x2d), None, "short");
+    }
+
     fn device(status: Status) -> SteamController {
         SteamController {
             slots: Vec::new(),
@@ -838,9 +912,11 @@ mod tests {
         }
     }
 
-    /// LED step with the user (#12): a long-running harness fed one command per line from the
-    /// FIFO in `STEAM_LED_FIFO` (`open`, `led <0-100>`, `close`, `quit`), so the slot can stay
-    /// open across questions. Needs the opt-in, and refuses while Steam runs or holds a node.
+    /// LED session through the real driver (#12), fed one command per line from the FIFO in
+    /// `STEAM_LED_FIFO`, so the hold can last across commands:
+    /// `hold`, `led <0-100>` (set() on the driver), `get` (read setting 0x2d back through the
+    /// held node), `release`, `peek` (open, read 0x2d, close; only while nothing is held),
+    /// `status`, `quit`. Needs the opt-in; the driver refuses while Steam runs.
     /// `STEAM_LED_DRY=1` prints the frames and opens nothing.
     #[test]
     #[ignore]
@@ -854,14 +930,15 @@ mod tests {
         {
             return;
         }
-        let show = |p: &[u8; FEATURE_LEN]| {
+        let show = |what: &str, p: &[u8; FEATURE_LEN]| {
             let n = FEATURE_LEN - p.iter().rev().take_while(|&&b| b == 0).count();
             let hex: Vec<String> = p[..n].iter().map(|b| format!("{b:02x}")).collect();
-            println!("frame: {} (rest zero, {} bytes)", hex.join(" "), p.len());
+            println!("{what}: {} (rest zero, {} bytes)", hex.join(" "), p.len());
         };
         if dry {
-            for v in [0, 100, 0] {
-                show(&encode_led_brightness(v));
+            show("get", &encode_get_setting(SETTING_LED_USER_BRIGHTNESS));
+            for v in [0, 100] {
+                show(&format!("led {v}"), &encode_led_brightness(v));
             }
             return;
         }
@@ -869,40 +946,64 @@ mod tests {
             .into_iter()
             .filter(|n| n.interface.is_some_and(|i| SLOT_INTERFACES.contains(&i)))
             .collect();
-        let (proc, me) = (Path::new("/proc"), std::process::id());
-        let paths: Vec<PathBuf> = slots.iter().map(|n| n.dev.clone()).collect();
+        let mut d = SteamController {
+            slots,
+            status: Status::default(),
+            led: None,
+            held: None,
+        };
         let fifo = std::env::var("STEAM_LED_FIFO").expect("STEAM_LED_FIFO");
-        let mut dev: Option<Hidraw> = None;
+        let t0 = Instant::now();
         let mut out = std::io::stdout();
         for line in io::BufReader::new(fs::File::open(&fifo).unwrap()).lines() {
             let line = line.unwrap();
+            let at = t0.elapsed().as_secs();
             let words: Vec<&str> = line.split_whitespace().collect();
-            match words.as_slice() {
-                ["open"] => {
-                    assert!(!steam_process(proc, me), "Steam is running: refusing");
-                    assert!(
-                        !paths.iter().any(|n| held_by_other(proc, n, me)),
-                        "a slot node is held: refusing"
-                    );
-                    let psy =
-                        find_power_supply(Path::new("/sys")).expect("controller not connected");
-                    let i =
-                        slot_for_power_supply(Path::new("/sys"), &psy, &paths).expect("no slot");
-                    dev = Some(Hidraw::open(&slots[i]).unwrap());
-                    println!("opened {}", slots[i].dev.display());
-                }
+            let result: io::Result<String> = match words.as_slice() {
+                ["hold"] => d.set("hold", &Value::Bool(true)).map(|_| "held".into()),
+                ["release"] => d
+                    .set("hold", &Value::Bool(false))
+                    .map(|_| "released".into()),
                 ["led", v] => {
-                    let p = encode_led_brightness(v.parse().unwrap());
-                    show(&p);
-                    dev.as_ref().expect("open first").send_feature(&p).unwrap();
-                    println!("sent led {v}");
+                    let v: f32 = v.parse().unwrap();
+                    show("led", &encode_led_brightness(v as u16));
+                    d.set("led_brightness", &Value::Number(v))
+                        .map(|_| format!("led {v} sent"))
                 }
-                ["close"] => {
-                    dev = None;
-                    println!("closed");
-                }
+                ["get"] => match &d.held {
+                    Some((dev, _)) => read_led(dev).map(|v| format!("0x2d reads {v:?}")),
+                    None => Ok("not held".into()),
+                },
+                ["peek"] => (|| {
+                    if d.held.is_some() {
+                        return Ok("held: use get".into());
+                    }
+                    d.poll()?;
+                    if d.status.steam {
+                        return Ok("Steam is running: refusing".into());
+                    }
+                    let (node, _) = d
+                        .connected_slot()
+                        .ok_or_else(|| io::Error::other("no slot"))?;
+                    let v = read_led(&Hidraw::open(node)?)?;
+                    Ok(format!("0x2d reads {v:?} (opened and closed)"))
+                })(),
+                ["status"] => d.controls().map(|c| {
+                    c.iter()
+                        .filter(|c| matches!(c.id.as_str(), "connection" | "battery" | "hold"))
+                        .map(|c| format!("{} = {:?}", c.id, c.kind))
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                }),
                 ["quit"] => break,
-                other => println!("ignored {other:?}"),
+                other => Ok(format!("ignored {other:?}")),
+            };
+            match result {
+                Ok(msg) => println!("[{at:>4}s] {line}: {msg}"),
+                Err(e) => {
+                    println!("[{at:>4}s] {line}: ERROR {e}");
+                    break; // stop on the first error
+                }
             }
             out.flush().unwrap();
         }
