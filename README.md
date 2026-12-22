@@ -43,6 +43,16 @@ RGB GUI runs once per user, so two copies never drive the same devices at the sa
 
 To remove it, run `sudo ./uninstall.sh` from the same folder, with the same `--prefix` if you gave one. It keeps your settings in `~/.config/rgbgui` unless you add `--purge`.
 
+## Scenes from the command line
+
+`rgbgui --scene <scene>` shows a lighting scene on every device through the running app, then exits. The scene is `off`, `white`, `rainbow` or `static:RRGGBB` (a hex colour, such as `static:ff0000`). It exits 0 once the app has queued the scene, 1 if the app isn't running or didn't take it, and 2 for a scene it doesn't know. It never starts the app or drives a device itself. Bind it to keys in Hyprland, for example:
+
+```
+bind = SUPER, F9, exec, rgbgui --scene off
+bind = SUPER, F10, exec, rgbgui --scene static:ff0000
+bind = SUPER, F11, exec, rgbgui --scene rainbow
+```
+
 ## Build from source
 
 You need Linux, a current stable [Rust](https://www.rust-lang.org/learn/get-started) toolchain and the fontconfig development files (`libfontconfig-dev` on Debian and Ubuntu, `fontconfig` on Arch).
