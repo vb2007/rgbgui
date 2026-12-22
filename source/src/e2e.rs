@@ -468,6 +468,31 @@ async fn scenario() {
         control(&ui, "mock:mouse", "color").color == rgb(0, 255, 255)
     })
     .await;
+
+    // The tray's quick scenes go through the Link, numbered like every command (#81): a scene
+    // sent that way reaches the mock devices.
+    let send = connection.sender();
+    send(rgbgui::worker::Command::Scene(
+        rgbgui::model::Scene::Static([1, 2, 3]),
+    ));
+    // the colour control shows only once the scene has switched the keyboard to Static
+    until("tray scene on the keyboard", || {
+        controls(&ui, "mock:keyboard")
+            .iter()
+            .any(|c| c.id == "color" && c.color == rgb(1, 2, 3))
+    })
+    .await;
+
+    // Closing the window quits, unless the tray's opt-in "keep running" is on (#81). The
+    // tray itself isn't created here: it would register on the real session bus.
+    let quits = Rc::new(std::cell::Cell::new(0));
+    for (close_to_tray, want) in [(true, 0), (false, 1)] {
+        let q = quits.clone();
+        crate::glue::on_close(&ui, move || close_to_tray, move || q.set(q.get() + 1));
+        ui.window()
+            .dispatch_event(slint::platform::WindowEvent::CloseRequested);
+        assert_eq!(quits.get(), want, "close_to_tray = {close_to_tray}");
+    }
     connection.finish(Duration::from_secs(5));
 }
 
