@@ -70,8 +70,9 @@ pub enum Update {
 /// What the worker waits for: commands, and, while any device has a watcher, its events.
 enum In {
     Command(Command),
-    /// The slot whose watcher returned.
-    Pushed(usize),
+    /// The slot whose watcher returned, and its flag that a wake is queued: the worker clears
+    /// it before the read, so each device has at most one wake waiting, however fast it pushes.
+    Pushed(usize, Arc<AtomicBool>),
     /// Every command Sender is gone.
     Closed,
 }
@@ -123,9 +124,12 @@ fn merge(commands: Receiver<Command>, watchers: Vec<(usize, String, Watcher)>) -
     let (tx, rx) = mpsc::channel();
     for (slot, id, mut watch) in watchers {
         let tx = tx.clone();
+        let queued = Arc::new(AtomicBool::new(false));
         let watching = move || loop {
             match watch() {
-                Ok(()) if tx.send(In::Pushed(slot)).is_ok() => {}
+                // the wake already waiting reads this event too
+                Ok(()) if queued.swap(true, Ordering::AcqRel) => {}
+                Ok(()) if tx.send(In::Pushed(slot, queued.clone())).is_ok() => {}
                 Ok(()) => return,
                 // the timed refresh still reads the device
                 Err(e) => return eprintln!("{id}: no longer watching for events: {e}"),
@@ -275,9 +279,7 @@ fn serve(
                     received += 1;
                     batch.push((received, c));
                 }
-                // one read answers any number of events
-                In::Pushed(slot) if !pushed.contains(&slot) => pushed.push(slot),
-                In::Pushed(_) => {}
+                In::Pushed(slot, queued) => pushed.push((slot, queued)),
                 In::Closed => {
                     closed = true;
                     break;
@@ -334,10 +336,12 @@ fn serve(
             restore_reconnected(&mut slots, seq, &send, clock());
         }
         // after the batch, so `received` is the last command finished (#56)
-        for i in pushed {
+        for (i, queued) in pushed {
             if stop.load(Ordering::Acquire) {
                 break 'run;
             }
+            // before the read, so an event during it wakes the worker again
+            queued.store(false, Ordering::Release);
             send(Update::Pushed(DeviceState {
                 seq: received,
                 ..slots[i].state(Ok(()))
@@ -1441,6 +1445,7 @@ mod tests {
 
         // a watcher that fails ends alone: commands are still served
         drop(push);
+        assert!(quiet(), "a watcher that ends wakes nothing");
         tx.send(Command::Refresh).unwrap(); // #2
         let Update::Devices(all) = next() else {
             panic!("the refresh")
@@ -1448,6 +1453,66 @@ mod tests {
         assert_eq!(all[0].seq, 2);
         drop(tx);
         worker.join().unwrap();
+    }
+
+    /// A device whose watcher returns at once, every time: a broken driver, or a flood.
+    struct Spinning;
+
+    impl Device for Spinning {
+        fn id(&self) -> String {
+            "test:spinning".into()
+        }
+        fn name(&self) -> String {
+            "Spinning".into()
+        }
+        fn kind(&self) -> DeviceKind {
+            DeviceKind::Headset
+        }
+        fn controls(&mut self) -> io::Result<Vec<Control>> {
+            Ok(Vec::new())
+        }
+        fn set(&mut self, _: &str, _: &Value) -> io::Result<()> {
+            Ok(())
+        }
+        fn watcher(&mut self) -> Option<Watcher> {
+            Some(Box::new(|| Ok(())))
+        }
+    }
+
+    #[test]
+    fn a_watcher_that_never_blocks_does_not_starve_the_commands() {
+        let (tx, rx) = mpsc::channel();
+        let (utx, updates) = mpsc::channel();
+        let (done, finished) = mpsc::channel();
+        thread::spawn(move || {
+            run(vec![Box::new(Spinning)], rx, |u| utx.send(u).unwrap());
+            done.send(()).unwrap();
+        });
+        let replied = |seq| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                if let Ok(Update::Device(d)) = updates.recv_timeout(Duration::from_millis(100))
+                    && d.seq == seq
+                {
+                    return true;
+                }
+            }
+            false
+        };
+        for seq in 1..=3 {
+            tx.send(Command::Set {
+                device: "test:spinning".into(),
+                control: "x".into(),
+                value: Value::Bool(true),
+            })
+            .unwrap();
+            assert!(replied(seq), "command #{seq} answered");
+        }
+        drop(tx);
+        assert!(
+            finished.recv_timeout(Duration::from_secs(5)).is_ok(),
+            "and it ends"
+        );
     }
 
     #[test]
