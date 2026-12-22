@@ -1,10 +1,13 @@
-//! Per-device calibration that the hardware can't detect or store (for example the ARGB LED
-//! count per header), kept across runs in `$XDG_CONFIG_HOME/rgbgui/calibration.conf`.
-//! Calibration only: no lighting profiles.
+//! Per-device files in `$XDG_CONFIG_HOME/rgbgui/`:
+//! - `calibration.conf`: what the hardware can't detect or store (for example the ARGB LED
+//!   count per header). A driver calls `load(&id)` when it creates its device and
+//!   `save(&id, &settings)` when the user changes a calibration value.
+//! - `settings.conf` (`SETTINGS`): the settings the worker restores when a device reconnects
+//!   (#82), through `load_in` and `save_in`. Each save first copies the old file to
+//!   `settings.conf.bak`.
 //!
-//! A driver calls `load(&id)` when it creates its device and `save(&id, &settings)` when the
-//! user changes a calibration value. Run one instance at a time: with two, the last save wins.
-//! The file is one section per device id:
+//! Run one instance at a time: with two, the last save wins.
+//! Each file is one section per device id:
 //!
 //! ```text
 //! [z790:048d:5702]
@@ -27,59 +30,92 @@ static TEMP_SEQ: AtomicUsize = AtomicUsize::new(0);
 pub type Settings = BTreeMap<String, String>;
 type Sections = BTreeMap<String, Settings>;
 
+const CALIBRATION: &str = "calibration.conf";
+/// The settings restored on reconnect (#82).
+pub const SETTINGS: &str = "settings.conf";
+
 /// The device's calibration. A missing, unreadable or corrupt file means no calibration.
 pub fn load(device_id: &str) -> Settings {
-    path().map(|p| load_from(&p, device_id)).unwrap_or_default()
+    load_in(CALIBRATION, device_id)
 }
 
 /// Replaces the device's calibration (an empty map removes it) and writes the file atomically.
 /// Errors are `ErrorKind::Other`, so they never read as a missing or forbidden device.
 pub fn save(device_id: &str, settings: &Settings) -> io::Result<()> {
-    let path = path().ok_or_else(|| {
-        io::Error::other("calibration not saved: no absolute XDG_CONFIG_HOME or HOME")
-    })?;
-    save_to(&path, device_id, settings)
+    save_with(&file_path(CALIBRATION)?, device_id, settings, false)
 }
 
-/// The calibration file. Unit tests get a private per-process file instead, so a driver test
-/// that goes through `set` can never overwrite the user's real calibration.
-fn path() -> Option<PathBuf> {
+/// `load` from `file` in the config directory.
+pub fn load_in(file: &str, device_id: &str) -> Settings {
+    dir()
+        .map(|d| load_from(&d.join(file), device_id))
+        .unwrap_or_default()
+}
+
+/// `save` to `file` in the config directory, after copying the old file to `<file>.bak`.
+pub fn save_in(file: &str, device_id: &str, settings: &Settings) -> io::Result<()> {
+    save_with(&file_path(file)?, device_id, settings, true)
+}
+
+fn file_path(file: &str) -> io::Result<PathBuf> {
+    dir().map(|d| d.join(file)).ok_or_else(|| {
+        io::Error::other(format!(
+            "{file} not saved: no absolute XDG_CONFIG_HOME or HOME"
+        ))
+    })
+}
+
+/// The config directory. Unit tests get a private per-process one instead, so a driver test
+/// that goes through `set` can never overwrite the user's real files.
+fn dir() -> Option<PathBuf> {
     if cfg!(test) {
         let dir = std::env::temp_dir().join(format!("rgbgui-test-config-{}", std::process::id()));
-        return Some(dir.join("rgbgui/calibration.conf"));
+        return Some(dir.join("rgbgui"));
     }
-    user_path()
+    user_dir()
 }
 
-fn user_path() -> Option<PathBuf> {
+fn user_dir() -> Option<PathBuf> {
     let xdg = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
     let base = xdg.filter(|p| p.is_absolute()).or_else(|| {
         let home = std::env::home_dir().filter(|p| p.is_absolute())?;
         Some(home.join(".config"))
     })?;
-    Some(base.join("rgbgui/calibration.conf"))
+    Some(base.join("rgbgui"))
 }
 
 fn load_from(path: &Path, device_id: &str) -> Settings {
     match read(path) {
         Ok(mut sections) => sections.remove(device_id).unwrap_or_default(),
         Err(e) => {
-            eprintln!("{}: ignoring saved calibration: {e}", path.display());
+            eprintln!("{}: ignoring it: {e}", path.display());
             Settings::new()
         }
     }
 }
 
+#[cfg(test)]
 fn save_to(path: &Path, device_id: &str, settings: &Settings) -> io::Result<()> {
+    save_with(path, device_id, settings, false)
+}
+
+fn save_with(path: &Path, device_id: &str, settings: &Settings, backup: bool) -> io::Result<()> {
     // a panic while holding the lock leaves no half state behind (writes go via rename)
     let _saving = SAVING
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    write_section(path, device_id, settings)
-        .map_err(|e| io::Error::other(format!("calibration not saved: {}: {e}", path.display())))
+    write_section(path, device_id, settings, backup).map_err(|e| {
+        let what = path.file_stem().unwrap_or_default().to_string_lossy();
+        io::Error::other(format!("{what} not saved: {}: {e}", path.display()))
+    })
 }
 
-fn write_section(path: &Path, device_id: &str, settings: &Settings) -> io::Result<()> {
+fn write_section(
+    path: &Path,
+    device_id: &str,
+    settings: &Settings,
+    backup: bool,
+) -> io::Result<()> {
     check(device_id, settings)?;
     let mut sections = match read(path) {
         Ok(sections) => sections,
@@ -104,9 +140,14 @@ fn write_section(path: &Path, device_id: &str, settings: &Settings) -> io::Resul
     }
     let dir = path.parent().unwrap_or(Path::new("."));
     fs::create_dir_all(dir)?;
+    if backup && path.exists() {
+        // the last good file (a corrupt one went to .bad above), for undoing a bad save by hand
+        fs::copy(path, path.with_extension("conf.bak"))?;
+    }
     // Write a temp file beside it and rename over it, so a crash leaves the old file or the new one.
     let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = dir.join(format!(".calibration.conf.{}.{seq}", std::process::id()));
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let tmp = dir.join(format!(".{name}.{}.{seq}", std::process::id()));
     let written = fs::File::create(&tmp).and_then(|mut file| {
         file.write_all(format(&sections).as_bytes())?;
         file.sync_all()?;
@@ -180,7 +221,7 @@ fn check(device_id: &str, settings: &Settings) -> io::Result<()> {
     if bad_id || bad_entry {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("calibration for {device_id:?} can't be stored"),
+            format!("settings for {device_id:?} can't be stored"),
         ));
     }
     Ok(())
@@ -311,13 +352,13 @@ mod tests {
 
     #[test]
     fn tests_never_touch_the_users_calibration() {
-        let test_path = path().unwrap();
+        let test_path = super::dir().unwrap().join(CALIBRATION);
         assert!(
             test_path.starts_with(std::env::temp_dir()),
             "{}",
             test_path.display()
         );
-        let user = user_path();
+        let user = user_dir().map(|d| d.join(CALIBRATION));
         assert_ne!(Some(&test_path), user.as_ref());
         if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
             assert!(!test_path.starts_with(xdg));
@@ -334,6 +375,21 @@ mod tests {
             .and_then(|p| Some((fs::read(p).ok()?, fs::metadata(p).ok()?.modified().ok()?)));
         assert_eq!(before, after);
         save("test:isolation", &Settings::new()).unwrap();
+    }
+
+    #[test]
+    fn settings_saves_keep_a_backup_of_the_last_file_and_stay_in_the_test_dir() {
+        let path = super::dir().unwrap().join(SETTINGS);
+        assert!(path.starts_with(std::env::temp_dir()), "{}", path.display());
+        let bak = path.with_extension("conf.bak");
+        let one = settings(&[("logo.effect", "choice:Static")]);
+        let two = settings(&[("logo.effect", "choice:Off")]);
+        save_in(SETTINGS, "test:backup", &one).unwrap();
+        save_in(SETTINGS, "test:backup", &two).unwrap();
+        assert_eq!(load_in(SETTINGS, "test:backup"), two);
+        assert_eq!(load_from(&bak, "test:backup"), one);
+        save_in(SETTINGS, "test:backup", &Settings::new()).unwrap();
+        assert_eq!(load_in(SETTINGS, "test:backup"), Settings::new());
     }
 
     #[test]
