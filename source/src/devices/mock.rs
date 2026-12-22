@@ -389,8 +389,6 @@ fn motherboard() -> Vec<Control> {
     ]
 }
 
-/// One keymap layer: every key does its default, the first key runs Macro 1, and the last
-/// key's binding is unknown (not read back).
 /// Write-only like the AK820's DKS map: every key starts unknown.
 fn key_grid() -> Kind {
     let keys = layout_60();
@@ -404,6 +402,8 @@ fn key_grid() -> Kind {
     }
 }
 
+/// One keymap layer: every key does its default, the first key runs Macro 1, and the last
+/// key's binding is unknown (not read back).
 fn keymap() -> Kind {
     let keys = layout_60();
     let mut actions = vec![Some(Action::Named(0)); keys.len()];

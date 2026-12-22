@@ -1185,5 +1185,11 @@ mod tests {
         ] {
             assert!(c.apply(&bad).is_err(), "{bad:?}");
         }
+        // a driver's values shorter than its keys: refused, not a panic
+        let Kind::KeyGrid { values, .. } = &mut c.kind else {
+            unreachable!()
+        };
+        values.pop();
+        assert!(c.apply(&Value::KeyGrid(1, vec![0; 6])).is_err());
     }
 }
