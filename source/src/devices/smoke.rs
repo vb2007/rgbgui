@@ -1,7 +1,8 @@
 //! Live smoke test for the real hardware: the user confirms each step by eye (#63).
 //!
 //! Every device steps through solid red, green, blue, white, then off, one y/n question per
-//! step, and is restored at the end (also on Ctrl-C). Only solid colours and on/off, written
+//! step, and is restored at the end (also on Ctrl-C). The RAM's white step asks only whether
+//! both sticks are lit: they show full white as yellow-green. Only solid colours and on/off, written
 //! through each driver's own `set()`. Nothing persistent: no G502 save, no keymap, macro or
 //! picture writes. It refuses to start while OpenRGB, Piper, ratbagd, Solaar, the rgbgui app
 //! or another rgbgui test run. Devices whose earlier lighting can't be read back (headset,
@@ -496,6 +497,10 @@ fn question(plan: &Plan, look: Look) -> String {
     match (plan.prefix, look) {
         ("steam_controller:", Look::Solid(..)) => format!("Is {} lit brightly?", plan.what),
         ("steam_controller:", Look::Off) => format!("Is {} dark or at its dimmest?", plan.what),
+        // these sticks show full white (FF FF FF) as yellow-green, so white only asks "lit?"
+        ("hyperx_dram:", Look::Solid("white", _)) => {
+            "Are both RAM sticks lit? (any colour: white shows yellow-green on these sticks)".into()
+        }
         ("hyperx_dram:", Look::Solid(name, _)) => {
             format!(
                 "Are {} all solid {name}? (one stick lagging a moment is the known #64)",
@@ -840,6 +845,14 @@ mod tests {
             ak820(0),
             ak820(1),
         ]
+    }
+
+    #[test]
+    fn the_ram_white_step_asks_only_whether_the_sticks_are_lit() {
+        let ram = PLANS.iter().find(|p| p.prefix == "hyperx_dram:").unwrap();
+        let q = question(ram, LOOKS[3]);
+        assert!(q.contains("lit?") && !q.contains("solid"), "{q}");
+        assert!(question(ram, LOOKS[0]).contains("solid red"));
     }
 
     #[test]
