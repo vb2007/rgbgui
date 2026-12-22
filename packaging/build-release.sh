@@ -42,10 +42,27 @@ plasma=$(awk '/^name = "wayland-protocols-plasma"$/ { getline; gsub(/"/, "", $3)
 for pdir in "${CARGO_HOME:-$HOME/.cargo}"/registry/src/*/"wayland-protocols-plasma-$plasma"; do :; done
 [ -d "$pdir" ] || { echo "wayland-protocols-plasma $plasma: source not found" >&2; exit 1; }
 xmls=$(grep -o 'plasma-wayland-protocols/src/protocols/[A-Za-z0-9_.-]*\.xml' "$pdir/src/lib.rs" | sort -u)
-unknown=$(for x in $xmls; do awk '/SPDX-License-Identifier:/ { print $2 }' "$pdir/$x"; done |
-    grep -vxE 'LGPL-2\.1-or-later|MIT-CMU|BSD-3-Clause|MIT' || true)
+[ -n "$xmls" ] || { echo "wayland-protocols-plasma $plasma: no protocol files found in src/lib.rs" >&2; exit 1; }
+# Every licence token of every file must be one the notice carries; a file with no licence line
+# must be a known one (fullscreen-shell.xml has none upstream).
+unknown=$(for x in $xmls; do
+    ids=$(awk '/SPDX-License-Identifier:/ { sub(/.*SPDX-License-Identifier:[ \t]*/, ""); print }' "$pdir/$x" | tr -d '()')
+    if [ -z "$ids" ]; then
+        case ${x##*/} in
+            fullscreen-shell.xml) ;;
+            *) echo "${x##*/}: no licence line" ;;
+        esac
+    fi
+    for t in $ids; do
+        case $t in
+            LGPL-2.1-or-later | MIT-CMU | BSD-3-Clause | MIT | OR | AND) ;;
+            *) echo "${x##*/}: $t" ;;
+        esac
+    done
+done)
 if [ -n "$unknown" ]; then
-    echo "wayland-protocols-plasma $plasma has protocol files under licences the notice lacks: $unknown" >&2
+    echo "wayland-protocols-plasma $plasma has protocol files the notice doesn't cover:" >&2
+    echo "$unknown" >&2
     exit 1
 fi
 plasma_notice() {
@@ -92,7 +109,7 @@ plasma_notice() {
     printf 'SIL Open Font License 1.1 (OFL-1.1)\n\n'
     cat packaging/cantarell-OFL-1.1.txt
 } >>"$out/THIRD-PARTY-LICENSES"
-if grep -n '<copyright holders>' "$out/THIRD-PARTY-LICENSES" >&2; then
+if grep -nE '<copyright holders>|<owner>|<copyright notice>' "$out/THIRD-PARTY-LICENSES" >&2; then
     echo "THIRD-PARTY-LICENSES has a bare licence template; clarify that crate in packaging/about.toml" >&2
     exit 1
 fi
