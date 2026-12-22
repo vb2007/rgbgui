@@ -7,7 +7,9 @@ publish = false
 
 [dependencies]
 libc = "0.2"
-slint = "1.19.0"
+# unstable-winit-030 brings a running window forward on Wayland (#105); its API may change in
+# a minor release, hence the ~1.19 pin
+slint = { version = "~1.19", features = ["unstable-winit-030"] }
 
 [dev-dependencies]
 # internal crate: must match the slint version exactly

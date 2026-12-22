@@ -1,8 +1,12 @@
 //! One app instance per user, so two workers never drive the same devices at once (#105).
 //!
 //! The first instance holds an exclusive lock on `<name>.lock` in the runtime directory and
-//! listens on `<name>.sock` beside it. A later launch finds the lock taken, asks the first
-//! instance to show its window through the socket, and exits without touching any device.
+//! listens on `<name>.sock` beside it. A later launch finds the lock taken and connects: the
+//! connection itself is the request to bring the window forward. The running instance answers
+//! one byte: `k` once its window was actually brought forward, or `c` once it is closing.
+//! On `c`, no answer, or no socket, the launch waits for the lock instead: it takes over when
+//! the old instance has gone, and gives up with an error if it never goes. It never starts a
+//! second worker while the lock is held.
 
 use std::ffi::OsString;
 use std::fs::{self, File, TryLockError};
@@ -10,25 +14,41 @@ use std::io::{self, ErrorKind, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-/// How long a later launch keeps trying while the running instance doesn't answer. Longer than
-/// the 15 s a closing instance may spend in `Connection::finish` before it releases the lock.
-const WAIT: Duration = Duration::from_secs(17);
-/// How long a running instance has to acknowledge a show request.
+/// The longest a later launch waits for a running instance that neither brings its window
+/// forward nor exits. Closing takes up to `Connection::finish`'s 15 s plus the command in flight,
+/// so this is generous; past it the instance counts as frozen and the launch reports an error.
+const WAIT: Duration = Duration::from_secs(60);
+/// How long a running instance has to bring its window forward and say so.
 const ACK_TIMEOUT: Duration = Duration::from_secs(2);
+const SHOWN: u8 = b'k';
+const CLOSING: u8 = b'c';
 
 /// Held by the first instance: the lock is released when it drops (or the process dies).
 pub struct Guard {
     _lock: File,
     listener: UnixListener,
+    closing: Arc<AtomicBool>,
 }
 
 pub enum Start {
     /// No other instance: run, and keep the guard until the worker has finished.
     First(Guard),
-    /// Another instance runs and was asked to show its window: exit.
+    /// Another instance runs and brought its window forward: exit.
     Shown,
+}
+
+/// One launch's request. Call [`Ack::shown`] once the window was brought forward; dropping it
+/// unsent tells the launch nothing, so it falls back to waiting for the lock.
+pub struct Ack(UnixStream);
+
+impl Ack {
+    pub fn shown(mut self) {
+        let _ = self.0.write_all(&[SHOWN]);
+    }
 }
 
 /// `$XDG_RUNTIME_DIR`, or else a private `/tmp/rgbgui-<uid>` directory.
@@ -46,11 +66,11 @@ fn runtime_dir_from(xdg: Option<OsString>, base: &Path, uid: u32) -> io::Result<
     }
     let dir = base.join(format!("rgbgui-{uid}"));
     match fs::DirBuilder::new().mode(0o700).create(&dir) {
-        Err(e) if e.kind() != ErrorKind::AlreadyExists => return Err(e),
+        Err(e) if e.kind() != ErrorKind::AlreadyExists => return Err(at(&dir, e)),
         _ => {}
     }
     // /tmp is shared: refuse a directory (or link) someone else planted there
-    let meta = fs::symlink_metadata(&dir)?;
+    let meta = fs::symlink_metadata(&dir).map_err(|e| at(&dir, e))?;
     if !meta.is_dir() || meta.uid() != uid || meta.mode() & 0o077 != 0 {
         return Err(io::Error::other(format!(
             "{} is not a private directory of this user; set XDG_RUNTIME_DIR",
@@ -60,44 +80,56 @@ fn runtime_dir_from(xdg: Option<OsString>, base: &Path, uid: u32) -> io::Result<
     Ok(dir)
 }
 
-/// Takes `<name>.lock` in `dir`, or asks the instance that holds it to show its window.
+/// Takes `<name>.lock` in `dir`, or asks the instance that holds it to come forward.
 pub fn start(dir: &Path, name: &str) -> io::Result<Start> {
     start_within(dir, name, WAIT)
 }
 
-/// While the lock is held but nobody acknowledges (starting up, closing, or hung), keeps
-/// retrying for `wait`, then gives up with an error: never a second instance.
 fn start_within(dir: &Path, name: &str, wait: Duration) -> io::Result<Start> {
+    let path = dir.join(format!("{name}.lock"));
     let lock = File::options()
         .create(true)
         .truncate(false)
         .write(true)
-        .open(dir.join(format!("{name}.lock")))?;
+        .open(&path)
+        // flock needs no write access: a lock file someone made read-only still works
+        .or_else(|_| File::open(&path))
+        .map_err(|e| at(&path, e))?;
     let socket = dir.join(format!("{name}.sock"));
     let deadline = Instant::now() + wait;
+    let mut told = false;
     loop {
         let why = match lock.try_lock() {
             Ok(()) => {
                 // the lock is ours, so a socket file still here is left from a crashed run
                 match fs::remove_file(&socket) {
-                    Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
+                    Err(e) if e.kind() != ErrorKind::NotFound => return Err(at(&socket, e)),
                     _ => {}
                 }
-                let listener = UnixListener::bind(&socket)?;
+                let listener = UnixListener::bind(&socket).map_err(|e| at(&socket, e))?;
                 return Ok(Start::First(Guard {
                     _lock: lock,
                     listener,
+                    closing: Arc::default(),
                 }));
             }
-            Err(TryLockError::WouldBlock) => match ask_to_show(&socket) {
-                Ok(()) => return Ok(Start::Shown),
-                Err(e) => e,
+            Err(TryLockError::WouldBlock) => match ask(&socket) {
+                Ok(SHOWN) => return Ok(Start::Shown),
+                Ok(CLOSING) => "it is closing".to_string(),
+                Ok(other) => format!("it answered {other:#04x}"),
+                Err(e) => e.to_string(),
             },
-            Err(TryLockError::Error(e)) => return Err(e),
+            Err(TryLockError::Error(e)) => return Err(at(&path, e)),
         };
+        if !told {
+            eprintln!("rgbgui is already running ({why}); waiting for it to exit");
+            told = true;
+        }
         if Instant::now() >= deadline {
             return Err(io::Error::other(format!(
-                "rgbgui is already running, but it didn't answer on {}: {why}",
+                "rgbgui is already running, but it neither came forward nor exited within {} s \
+                 ({}: {why})",
+                wait.as_secs(),
                 socket.display()
             )));
         }
@@ -105,37 +137,48 @@ fn start_within(dir: &Path, name: &str, wait: Duration) -> io::Result<Start> {
     }
 }
 
-/// Ok only once the running instance acknowledged: a bound socket accepts a connection even
-/// when nobody serves it.
-fn ask_to_show(socket: &Path) -> io::Result<()> {
+/// Connects (the connection is the request) and returns the running instance's one-byte answer.
+fn ask(socket: &Path) -> io::Result<u8> {
     let mut stream = UnixStream::connect(socket)?;
     stream.set_read_timeout(Some(ACK_TIMEOUT))?;
-    stream.write_all(b"show\n")?;
-    let mut ack = [0u8; 1];
-    stream.read_exact(&mut ack)?;
-    Ok(())
+    let mut answer = [0u8; 1];
+    stream.read_exact(&mut answer)?;
+    Ok(answer[0])
+}
+
+fn at(path: &Path, e: io::Error) -> io::Error {
+    io::Error::new(e.kind(), format!("{}: {e}", path.display()))
 }
 
 impl Guard {
-    /// Calls `show` (on a thread of its own) each time a later launch asks for the window.
-    /// `show` returns whether the request was handed on; only then does the launch get its ack.
-    pub fn on_show(&self, show: impl Fn() -> bool + Send + 'static) -> io::Result<()> {
+    /// Calls `show` (on a thread of its own) for each later launch, with the [`Ack`] to send
+    /// once the window was brought forward. Once [`Guard::closing`] was called, launches get the
+    /// closing answer instead and `show` isn't called.
+    pub fn on_show(&self, show: impl Fn(Ack) + Send + 'static) -> io::Result<()> {
         let listener = self.listener.try_clone()?;
+        let closing = self.closing.clone();
         std::thread::spawn(move || {
             for mut stream in listener.incoming().flatten() {
-                if show() {
-                    let _ = stream.write_all(b"k");
+                if closing.load(Ordering::Acquire) {
+                    let _ = stream.write_all(&[CLOSING]);
+                } else {
+                    show(Ack(stream));
                 }
             }
         });
         Ok(())
+    }
+
+    /// The window is gone and the app is shutting down: later launches wait for the lock.
+    pub fn closing(&self) {
+        self.closing.store(true, Ordering::Release);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::AtomicUsize;
     use std::sync::mpsc;
 
     fn temp_dir() -> PathBuf {
@@ -147,47 +190,79 @@ mod tests {
         dir
     }
 
+    fn first(dir: &Path) -> Guard {
+        match start(dir, "t").unwrap() {
+            Start::First(guard) => guard,
+            Start::Shown => panic!("expected to be the first instance"),
+        }
+    }
+
     #[test]
-    fn a_held_lock_refuses_a_second_guard_and_shows_the_first() {
+    fn a_second_launch_is_shown_only_once_the_window_came_forward() {
         let dir = temp_dir();
-        let Start::First(guard) = start(&dir, "t").unwrap() else {
-            panic!("first start must get the guard")
-        };
+        let guard = first(&dir);
         let (tx, rx) = mpsc::channel();
-        guard.on_show(move || tx.send(()).is_ok()).unwrap();
-        assert!(matches!(start(&dir, "t").unwrap(), Start::Shown));
-        rx.recv_timeout(Duration::from_secs(5))
-            .expect("the first instance was asked to show");
-        // another name (a mock run) doesn't clash
-        assert!(matches!(start(&dir, "t-mock").unwrap(), Start::First(_)));
-        drop(guard);
+        guard.on_show(move |ack| tx.send(ack).unwrap()).unwrap();
+        let launch = {
+            let dir = dir.clone();
+            std::thread::spawn(move || start(&dir, "t").map(|s| matches!(s, Start::Shown)))
+        };
+        // the request is pending until the window has come forward
+        let ack = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
         assert!(
-            matches!(start(&dir, "t").unwrap(), Start::First(_)),
-            "the lock goes with the guard"
+            !launch.is_finished(),
+            "answered before the window came forward"
         );
+        ack.shown();
+        assert!(launch.join().unwrap().unwrap());
+        drop(guard);
+        assert!(matches!(start(&dir, "t").unwrap(), Start::First(_)));
         fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
-    fn a_stale_socket_from_a_crashed_run_does_not_block_startup() {
+    fn a_show_that_never_runs_is_not_reported_as_shown() {
         let dir = temp_dir();
-        // a bound-then-dropped listener leaves its socket file behind, like a crash
-        drop(UnixListener::bind(dir.join("t.sock")).unwrap());
-        assert!(dir.join("t.sock").exists());
-        let Start::First(guard) = start(&dir, "t").unwrap() else {
-            panic!("a stale socket must not count as a running instance")
-        };
-        let (tx, rx) = mpsc::channel();
-        guard.on_show(move || tx.send(()).is_ok()).unwrap();
-        assert!(matches!(start(&dir, "t").unwrap(), Start::Shown));
-        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let guard = first(&dir);
+        // like an event loop that has stopped: the request is dropped unanswered
+        guard.on_show(drop).unwrap();
+        let wait = Duration::from_millis(300);
+        let e = start_within(&dir, "t", wait)
+            .err()
+            .expect("must not report Shown");
+        assert!(e.to_string().contains("already running"), "{e}");
         fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
-    fn no_answer_is_an_error_not_a_second_instance() {
+    fn a_closing_instance_is_waited_for_and_then_taken_over() {
         let dir = temp_dir();
-        // the lock is held by an instance whose socket is bound but never served (hung)
+        let guard = first(&dir);
+        let shows = Arc::new(AtomicUsize::new(0));
+        let counted = shows.clone();
+        guard
+            .on_show(move |_| {
+                counted.fetch_add(1, Ordering::SeqCst);
+            })
+            .unwrap();
+        guard.closing();
+        // still inside finish(): answers "closing", then exits
+        let closing = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            drop(guard);
+        });
+        let started = start_within(&dir, "t", Duration::from_secs(5)).unwrap();
+        assert!(matches!(started, Start::First(_)), "took over");
+        assert_eq!(shows.load(Ordering::SeqCst), 0, "no show while closing");
+        closing.join().unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_frozen_instance_is_an_error_not_a_second_instance() {
+        let dir = temp_dir();
+        // the lock is held by an instance whose socket is bound but never served
         let lock = File::create(dir.join("t.lock")).unwrap();
         lock.lock().unwrap();
         let _deaf = UnixListener::bind(dir.join("t.sock")).unwrap();
@@ -201,18 +276,27 @@ mod tests {
     }
 
     #[test]
-    fn a_closing_instance_hands_over_once_it_releases_the_lock() {
+    fn a_stale_socket_from_a_crashed_run_does_not_block_startup() {
         let dir = temp_dir();
-        let lock = File::create(dir.join("t.lock")).unwrap();
-        lock.lock().unwrap();
-        // still inside finish(): holds the lock without answering, then exits
-        let closing = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(300));
-            drop(lock);
-        });
-        let started = start_within(&dir, "t", Duration::from_secs(5)).unwrap();
-        assert!(matches!(started, Start::First(_)));
-        closing.join().unwrap();
+        // a bound-then-dropped listener leaves its socket file behind, like a crash
+        drop(UnixListener::bind(dir.join("t.sock")).unwrap());
+        assert!(dir.join("t.sock").exists());
+        let guard = first(&dir);
+        guard.on_show(Ack::shown).unwrap();
+        assert!(matches!(start(&dir, "t").unwrap(), Start::Shown));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_read_only_lock_file_still_locks() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir();
+        let path = dir.join("t.lock");
+        File::create(&path).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o400)).unwrap();
+        let guard = first(&dir);
+        guard.on_show(Ack::shown).unwrap();
+        assert!(matches!(start(&dir, "t").unwrap(), Start::Shown));
         fs::remove_dir_all(dir).unwrap();
     }
 

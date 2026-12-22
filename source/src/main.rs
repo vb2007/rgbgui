@@ -2,6 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use rgbgui::instance;
+use slint::winit_030::{WinitWindowAccessor, winit::window::UserAttentionType};
 use std::error::Error;
 use std::time::Duration;
 
@@ -21,7 +22,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         match instance::start(&instance::runtime_dir()?, "rgbgui")? {
             instance::Start::First(guard) => Some(guard),
             instance::Start::Shown => {
-                eprintln!("rgbgui is already running: showed its window");
+                eprintln!("rgbgui is already running: asked its window to come forward");
                 return Ok(());
             }
         }
@@ -31,20 +32,32 @@ fn main() -> Result<(), Box<dyn Error>> {
     slint::set_xdg_app_id("io.github.vb2007.rgbgui")?;
     if let Some(guard) = &guard {
         let window = ui.as_weak();
-        guard.on_show(move || {
+        guard.on_show(move |ack| {
             let window = window.clone();
-            slint::invoke_from_event_loop(move || {
+            // If the event loop has stopped, this never runs and the ack goes unsent: the
+            // launch then waits for this instance to exit instead of being told it worked.
+            let _ = slint::invoke_from_event_loop(move || {
                 if let Some(ui) = window.upgrade() {
                     eprintln!("rgbgui: another launch asked for the window");
                     ui.window().set_minimized(false);
                     let _ = ui.show();
+                    // Wayland ignores the above: xdg-activation lets the compositor focus the
+                    // window or mark it urgent (Hyprland: misc:focus_on_activate)
+                    ui.window().with_winit_window(|w| {
+                        w.focus_window();
+                        w.request_user_attention(Some(UserAttentionType::Informational));
+                    });
+                    ack.shown();
                 }
-            })
-            .is_ok()
+            });
         })?;
     }
     let connection = glue::connect(&ui);
-    ui.run()?;
+    let run = ui.run();
+    if let Some(guard) = &guard {
+        guard.closing();
+    }
+    run?;
     connection.finish(Duration::from_secs(15));
     // released only now, after the worker has finished with the devices
     drop(guard);
