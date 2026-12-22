@@ -156,10 +156,17 @@ fn request_handler(
 fn handle_scene(send: &impl Fn(Command) -> bool, arg: SceneArg, ack: instance::Ack) {
     let scene = match arg {
         SceneArg::Scene(scene) => Some(scene),
-        SceneArg::Name(name) => rgbgui::scene::load_saved()
-            .into_iter()
-            .find(|(n, _)| *n == name)
-            .map(|(_, scene)| scene),
+        SceneArg::Name(name) => match rgbgui::scene::try_load_saved() {
+            Ok(saved) => saved
+                .into_iter()
+                .find(|(n, _)| *n == name)
+                .map(|(_, scene)| scene),
+            // not "no such scene": the file is the problem, and the reason goes on stderr
+            Err(e) => {
+                eprintln!("rgbgui: saved scenes not read: {e}");
+                return ack.refused();
+            }
+        },
     };
     match scene {
         Some(scene) => queue_scene(send, scene, ack),
@@ -188,8 +195,9 @@ fn scene_command(
     };
     let Some(arg) = arg else {
         eprintln!(
-            "usage: rgbgui --scene <{} or a saved scene's name>",
-            rgbgui::scene::FORMS
+            "usage: rgbgui --scene <scene>, where <scene> is one of {}, or {}",
+            rgbgui::scene::FORMS,
+            rgbgui::scene::NAME_RULE
         );
         return 2;
     };

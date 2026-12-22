@@ -11,8 +11,10 @@
 //! A connection may also carry one request line (#143), `<word>[ <arg>]\n` in ASCII, at most
 //! [`MAX_LINE`] bytes, after which the client half-closes; a line without the half-close
 //! within [`READ_WAIT`] is refused. Empty (EOF, or nothing within the wait, as from launches
-//! before #143) is the show request above. `scene <arg>` asks
-//! for a lighting scene and is answered `s` once queued. Anything else is answered `r`.
+//! before #143) is the show request above. `scene <arg>` asks for a lighting scene: a scene
+//! written out, or the name of a saved one (#172). It is answered `s` once queued, `n` for a
+//! name with no saved scene behind it, and `r` when the saved scenes can't be read. Anything
+//! else is answered `r`.
 
 use crate::scene::SceneArg;
 use std::ffi::OsString;
@@ -82,13 +84,19 @@ impl Ack {
     pub fn unknown(mut self) {
         let _ = self.0.write_all(&[UNKNOWN]);
     }
+
+    /// The request can't be served (the saved scenes can't be read): `send` says it was refused.
+    pub fn refused(mut self) {
+        let _ = self.0.write_all(&[REFUSED]);
+    }
 }
 
 /// What a connection asks for.
 pub enum Request {
     /// A later launch: bring the window forward, then [`Ack::shown`].
     Show(Ack),
-    /// `rgbgui --scene`: queue the scene, then [`Ack::queued`].
+    /// `rgbgui --scene`: queue the scene, or the saved scene of that name, then
+    /// [`Ack::queued`]; [`Ack::unknown`] for a name nothing is saved under.
     Scene(SceneArg, Ack),
 }
 
@@ -398,11 +406,13 @@ mod tests {
     use std::sync::mpsc;
 
     #[test]
-    fn an_ack_answers_shown_closing_or_queued() {
+    fn an_ack_answers_with_its_byte() {
         for (send, want) in [
             (Ack::shown as fn(Ack), SHOWN),
             (Ack::closing, CLOSING),
             (Ack::queued, QUEUED),
+            (Ack::unknown, UNKNOWN),
+            (Ack::refused, REFUSED),
         ] {
             let (ours, theirs) = UnixStream::pair().unwrap();
             send(Ack(ours));

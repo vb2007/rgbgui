@@ -80,7 +80,10 @@ pub fn run(device: &mut dyn Device, plan: &ScenePlan) -> Result<(), (usize, io::
 }
 
 /// The scenes `rgbgui --scene` accepts (#143), for messages.
-pub const FORMS: &str = "off, white, rainbow, static:RRGGBB or two:RRGGBB,RRGGBB";
+pub const FORMS: &str = "off, white, rainbow, static:RRGGBB, two:RRGGBB,RRGGBB";
+/// What a saved scene's name may be, for messages.
+pub const NAME_RULE: &str =
+    "a saved scene's name (1–24 lower-case letters, digits or dashes, starting with a letter)";
 
 /// Parses a `--scene` argument. It also reads the running instance's socket and the saved
 /// scenes, so only these exact forms pass: `off`, `white`, `rainbow`, `static:` and 6 hex
@@ -91,7 +94,7 @@ pub fn parse(arg: &str) -> Result<Scene, String> {
         let byte = |i| u8::from_str_radix(&h[i..i + 2], 16).ok();
         ok.then(|| Some([byte(0)?, byte(2)?, byte(4)?])).flatten()
     };
-    let unknown = || format!("unknown scene {arg:?}: use {FORMS}");
+    let unknown = || format!("unknown scene {arg:?}: use one of {FORMS}");
     match arg {
         "off" => Ok(Scene::Off),
         "white" => Ok(Scene::Static([255, 255, 255])),
@@ -154,13 +157,13 @@ pub enum SceneArg {
     Name(String),
 }
 
-/// `parse`, or else a valid saved-scene name; anything else is refused.
+/// `parse`, or else a valid saved-scene name; anything else is refused, with both forms named.
 pub fn parse_arg(arg: &str) -> Result<SceneArg, String> {
     match parse(arg) {
         Ok(scene) => Ok(SceneArg::Scene(scene)),
-        Err(e) => valid_name(arg)
+        Err(_) => valid_name(arg)
             .map(|()| SceneArg::Name(arg.to_string()))
-            .map_err(|_| e),
+            .map_err(|_| format!("unknown scene {arg:?}: use one of {FORMS}, or {NAME_RULE}")),
     }
 }
 
@@ -181,24 +184,32 @@ pub fn saved_from(section: &BTreeMap<String, String>) -> (Vec<(String, Scene)>, 
     (saved, dropped)
 }
 
-/// The settings section (in `settings.conf`) that holds the saved scenes; never a device id,
-/// since those all look like `driver:…`.
-pub const SAVED_SECTION: &str = "@scenes";
+/// The section of `scenes.conf` that holds the saved scenes.
+pub const SAVED_SECTION: &str = "scenes";
 
-/// The saved scenes from `settings.conf`. Each invalid entry (a file edited by hand) is
-/// dropped with one line on stderr; the valid ones are kept.
-pub fn load_saved() -> Vec<(String, Scene)> {
-    let section = crate::config::load_in(crate::config::SETTINGS, SAVED_SECTION);
+/// The saved scenes from `scenes.conf`. Each invalid entry (a line edited by hand) is
+/// dropped with one line on stderr and the valid ones kept. A file that can't be read, or
+/// isn't a settings file at all (a line without `=`), is an error.
+pub fn try_load_saved() -> io::Result<Vec<(String, Scene)>> {
+    let section = crate::config::try_load_in(crate::config::SCENES, SAVED_SECTION)?;
     let (saved, dropped) = saved_from(&section);
     for d in dropped {
         eprintln!("rgbgui: {d}");
     }
-    saved
+    Ok(saved)
 }
 
-/// Writes the saved scenes to `settings.conf` (with its `.bak` of the file before).
+/// `try_load_saved`, with an unreadable file reported on stderr and read as no scenes.
+pub fn load_saved() -> Vec<(String, Scene)> {
+    try_load_saved().unwrap_or_else(|e| {
+        eprintln!("rgbgui: saved scenes not read: {e}");
+        Vec::new()
+    })
+}
+
+/// Writes the saved scenes to `scenes.conf` (with its `.bak` of the file before).
 pub fn store_saved(saved: &[(String, Scene)]) -> io::Result<()> {
-    crate::config::save_in(crate::config::SETTINGS, SAVED_SECTION, &saved_to(saved))
+    crate::config::save_in(crate::config::SCENES, SAVED_SECTION, &saved_to(saved))
 }
 
 /// The settings section for `saved`.
@@ -322,7 +333,9 @@ mod tests {
         }
         assert_eq!(parse_arg("off"), Ok(SceneArg::Scene(Scene::Off)));
         assert_eq!(parse_arg("evening"), Ok(SceneArg::Name("evening".into())));
-        assert!(parse_arg("Evening").is_err() && parse_arg("static:zz0000").is_err());
+        assert!(parse_arg("static:zz0000").is_err());
+        let e = parse_arg("Evening").unwrap_err();
+        assert!(e.contains(FORMS) && e.contains(NAME_RULE), "{e}");
     }
 
     #[test]
@@ -354,7 +367,7 @@ mod tests {
     }
 
     #[test]
-    fn saved_scenes_round_trip_through_settings_conf() {
+    fn saved_scenes_round_trip_through_scenes_conf() {
         // under test, config writes to a private directory of this process
         let saved = vec![
             ("day".to_string(), Scene::Rainbow),
@@ -362,10 +375,29 @@ mod tests {
         ];
         store_saved(&saved).unwrap();
         assert_eq!(load_saved(), saved);
-        let raw = crate::config::load_in(crate::config::SETTINGS, SAVED_SECTION);
+        let raw = crate::config::load_in(crate::config::SCENES, SAVED_SECTION);
         assert_eq!(raw["night"], "two:010203,040506");
         store_saved(&[]).unwrap();
         assert!(load_saved().is_empty());
+    }
+
+    #[test]
+    fn a_broken_scenes_file_is_an_error_and_leaves_settings_alone() {
+        let settings = crate::config::Settings::from([("x".to_string(), "1".to_string())]);
+        crate::config::save_in(crate::config::SETTINGS, "dev:1", &settings).unwrap();
+        // a hand edit with a line that isn't `name=scene`
+        std::fs::write(
+            crate::config::file_path(crate::config::SCENES).unwrap(),
+            "[scenes]\njust words\n",
+        )
+        .unwrap();
+        assert!(try_load_saved().is_err());
+        assert!(load_saved().is_empty());
+        assert_eq!(
+            crate::config::load_in(crate::config::SETTINGS, "dev:1"),
+            settings
+        );
+        store_saved(&[]).unwrap();
     }
 
     #[test]
