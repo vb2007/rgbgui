@@ -21,12 +21,16 @@ pub struct Restore {
     /// The values applied, keyed by control id, saved and in memory alike. Kept while the
     /// toggle is off, so turning it on saves this session's changes at once.
     saved: Settings,
-    /// Changed since the last save.
-    pub dirty: bool,
-    /// A `Diverged` restores only while armed: a user write or a power-on arms it, a restore
-    /// disarms it. So a value that won't stick, or another program's change, is restored once.
+    /// Changed since the last successful save.
+    dirty: bool,
+    /// The last save failed: the next one waits for the next command, or the exit.
+    failed: bool,
+    /// A `Diverged` restores only while armed. A user write, a power-on and a restore that
+    /// stuck arm it; a restore disarms it. So a value that won't stick is restored once.
     armed: bool,
     last: Option<Instant>,
+    /// A reconnect held back by `MIN_GAP`, retried at the next check after it.
+    pending: Option<Reconnect>,
 }
 
 impl Restore {
@@ -65,9 +69,20 @@ impl Restore {
         self.on = on;
     }
 
+    /// Whether an idle save is due: changed, and the last save didn't just fail.
+    pub fn wants_save(&self) -> bool {
+        self.dirty && !self.failed
+    }
+
+    /// After a command: a failed save may be tried again at the next idle.
+    pub fn retry(&mut self) {
+        self.failed = false;
+    }
+
     /// Writes the section when it changed: the values and the toggle while on, none while off.
+    /// A failed save stays due.
     pub fn save(&mut self, device_id: &str) {
-        if !std::mem::take(&mut self.dirty) {
+        if !self.dirty {
             return;
         }
         let mut section = Settings::new();
@@ -75,20 +90,44 @@ impl Restore {
             section = self.saved.clone();
             section.insert(TOGGLE.into(), "on".into());
         }
-        if let Err(e) = config::save_in(config::SETTINGS, device_id, &section) {
-            eprintln!("{device_id}: {e}");
+        match config::save_in(config::SETTINGS, device_id, &section) {
+            Ok(()) => self.dirty = false,
+            Err(e) => {
+                eprintln!("{device_id}: {e}");
+                self.failed = true;
+            }
         }
     }
 
-    /// Whether to restore now, for a device that reported `why` at `now`.
-    pub fn due(&mut self, why: Reconnect, now: Instant) -> bool {
-        let armed = std::mem::replace(&mut self.armed, why == Reconnect::PoweredOn);
-        let recent = self.last.is_some_and(|t| now.duration_since(t) < MIN_GAP);
-        if !self.on || self.saved.is_empty() || recent || !armed && why == Reconnect::Diverged {
+    /// Whether to restore now, for a device that reported `why` (or nothing) at `now`.
+    pub fn due(&mut self, why: Option<Reconnect>, now: Instant) -> bool {
+        let pending = self.pending.take();
+        let Some(why) = why.or(pending) else {
+            return false;
+        };
+        if why == Reconnect::PoweredOn {
+            self.armed = true;
+        }
+        if !self.on || self.saved.is_empty() || !self.armed {
+            return false;
+        }
+        if self.last.is_some_and(|t| now.duration_since(t) < MIN_GAP) {
+            self.pending = Some(why);
             return false;
         }
         self.last = Some(now);
+        self.armed = false;
         true
+    }
+
+    /// After a restore, with what the read that followed it reported: nothing means it stuck,
+    /// so a later unseen reboot is restored too; a power-on during it waits its turn.
+    pub fn restored(&mut self, after: Option<Reconnect>) {
+        match after {
+            None => self.armed = true,
+            Some(Reconnect::PoweredOn) => self.pending = Some(Reconnect::PoweredOn),
+            Some(Reconnect::Diverged) => {}
+        }
     }
 
     /// The saved changes in `volatile` order, as `set` takes them. A value that no longer
@@ -131,7 +170,7 @@ fn encode(value: &Value, control: Option<&Control>) -> Option<String> {
 fn decode(text: &str, control: Option<&Control>) -> Option<Value> {
     let (kind, arg) = text.split_once(':')?;
     let value = match kind {
-        "color" if arg.len() == 6 => {
+        "color" if arg.len() == 6 && arg.bytes().all(|b| b.is_ascii_hexdigit()) => {
             let n = u32::from_str_radix(arg, 16).ok()?.to_be_bytes();
             Value::Color([n[1], n[2], n[3]])
         }
@@ -214,16 +253,23 @@ mod tests {
         assert_eq!(encode(&Value::Number(f32::NAN), None), None);
         assert_eq!(encode(&Value::Index(0), None), None);
         let period = slider();
-        for text in [
+        assert_eq!(
+            decode("number:99", Some(&period)),
+            None,
+            "out of the shown range"
+        );
+        assert_eq!(decode("choice:Off", Some(&period)), None, "not a choice");
+        // a control that isn't shown now (a colour under the cycle): decode's own checks
+        let bad = [
             "number:NaN",
             "number:inf",
-            "number:99",
             "color:12345",
+            "color:+12345",
             "color:zzzzzz",
             "x:1",
-            "choice:Off",
-        ] {
-            assert_eq!(decode(text, Some(&period)), None, "{text}");
+        ];
+        for text in bad {
+            assert_eq!(decode(text, None), None, "{text}");
         }
     }
 
@@ -246,23 +292,59 @@ mod tests {
 
     #[test]
     fn a_restore_is_due_on_power_on_and_on_divergence_only_once_armed() {
+        use Reconnect::{Diverged, PoweredOn};
         let t = Instant::now();
         let s = |secs| t + Duration::from_secs(secs);
         let mut r = Restore::default();
-        assert!(!r.due(Reconnect::PoweredOn, s(0)), "nothing saved");
+        assert!(!r.due(Some(PoweredOn), s(0)), "nothing saved");
         r.record(&["a"], "a", &Value::Bool(true), &[]);
-        assert!(!r.due(Reconnect::PoweredOn, s(0)), "toggle off");
+        assert!(!r.due(Some(PoweredOn), s(0)), "toggle off");
         r.set_on(true);
-        assert!(r.due(Reconnect::PoweredOn, s(0)));
-        assert!(!r.due(Reconnect::PoweredOn, s(5)), "within 10 s");
-        // a power-on arms the divergence check once; the restore it allows disarms it
-        assert!(r.due(Reconnect::Diverged, s(20)));
-        assert!(!r.due(Reconnect::Diverged, s(40)));
-        assert!(!r.due(Reconnect::Diverged, s(60)));
-        // a user write arms it again
+        assert!(r.due(Some(PoweredOn), s(0)));
+        // the restore disarmed it: a value that won't stick reads back diverged
+        r.restored(Some(Diverged));
+        assert!(!r.due(Some(Diverged), s(20)));
+        assert!(!r.due(None, s(40)));
+        // a user write arms it again; a restore that stuck keeps it armed
         r.record(&["a"], "a", &Value::Bool(false), &[]);
-        assert!(r.due(Reconnect::Diverged, s(80)));
-        assert!(!r.due(Reconnect::Diverged, s(100)));
+        assert!(r.due(Some(Diverged), s(60)));
+        r.restored(None);
+        assert!(r.due(Some(Diverged), s(80)), "a second unseen reboot");
+    }
+
+    #[test]
+    fn a_reconnect_within_the_gap_waits_for_it_instead_of_being_dropped() {
+        use Reconnect::PoweredOn;
+        let t = Instant::now();
+        let s = |secs| t + Duration::from_secs(secs);
+        let mut r = Restore::default();
+        r.record(&["a"], "a", &Value::Bool(true), &[]);
+        r.set_on(true);
+        assert!(r.due(Some(PoweredOn), s(0)));
+        r.restored(None);
+        assert!(!r.due(Some(PoweredOn), s(5)), "within 10 s");
+        assert!(!r.due(None, s(8)));
+        assert!(r.due(None, s(11)), "retried once the gap has passed");
+        r.restored(None);
+        assert!(!r.due(None, s(30)), "and only once");
+    }
+
+    #[test]
+    fn a_failed_save_is_tried_again() {
+        let id = "test:restore-failed-save";
+        let mut r = Restore::default();
+        r.record(&["a"], "a", &Value::Bool(true), &[]);
+        r.set_on(true);
+        // an id the file format refuses: every save fails
+        r.save("bad]id");
+        assert!(r.dirty && !r.wants_save(), "kept, but not retried at once");
+        r.retry();
+        assert!(r.wants_save());
+        r.save(id);
+        assert!(!r.dirty);
+        assert_eq!(config::load_in(config::SETTINGS, id)[TOGGLE], "on");
+        r.set_on(false);
+        r.save(id);
     }
 
     #[test]

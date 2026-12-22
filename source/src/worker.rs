@@ -161,7 +161,7 @@ pub fn run_until(
     restore_reconnected(&mut slots, 0, &send);
     let mut received = 0;
     'run: loop {
-        let first = if slots.iter().any(|s| s.restore.dirty) {
+        let first = if slots.iter().any(|s| s.restore.wants_save()) {
             match commands.recv_timeout(SAVE_AFTER) {
                 Ok(c) => c,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -183,6 +183,7 @@ pub fn run_until(
                 (received, c)
             })
             .collect();
+        slots.iter_mut().for_each(|s| s.restore.retry());
         for (seq, command) in coalesce_by(batch, |(_, c)| c) {
             if stop.load(Ordering::Acquire) {
                 break 'run;
@@ -238,9 +239,8 @@ pub fn run_until(
 /// a command and takes no number of its own.
 fn restore_reconnected(slots: &mut [Slot], done: u64, send: &impl Fn(Update)) {
     for slot in slots.iter_mut().filter(|s| !s.volatile.is_empty()) {
-        let Ok(Some(why)) = slot.call(|d| Ok(d.take_reconnected())) else {
-            continue;
-        };
+        // none now may still find a reconnect held back by the 10 s gap
+        let why = slot.call(|d| Ok(d.take_reconnected())).ok().flatten();
         if !slot.restore.due(why, Instant::now()) {
             continue;
         }
@@ -260,6 +260,9 @@ fn restore_reconnected(slots: &mut [Slot], done: u64, send: &impl Fn(Update)) {
             seq: done,
             ..slot.state(written.and_then(|w| w))
         }));
+        // what the read in state() saw: whether the restore stuck
+        let after = slot.call(|d| Ok(d.take_reconnected())).ok().flatten();
+        slot.restore.restored(after);
     }
 }
 
@@ -417,7 +420,7 @@ impl Slot {
             self.id
         );
         if !self.volatile.is_empty() {
-            let label = "Restore my settings when it reconnects";
+            let label = "Restore on reconnect";
             let toggle = Control::new(restore::TOGGLE, label, Kind::Toggle(Some(self.restore.on)));
             controls.push(toggle.group("Restore"));
         }
@@ -1278,6 +1281,12 @@ mod tests {
         fn take_reconnected(&mut self) -> Option<crate::model::Reconnect> {
             self.reconnected.take()
         }
+        fn scene(&self, _: &Scene) -> ScenePlan {
+            ScenePlan::exact(vec![
+                ("fx".into(), Value::Index(1)),
+                ("color".into(), Value::Color([9, 9, 9])),
+            ])
+        }
     }
 
     /// Runs `commands` on a `Forgetful` with id `id` and read script `reads`: its writes and
@@ -1448,7 +1457,11 @@ mod tests {
         save_forgetful(id);
         // diverged on every read: no restore until a write arms it, then one
         let mut commands = vec![Command::Refresh, set_on(id, "fx", Value::Index(1))];
-        commands.extend(std::iter::repeat_n(Command::Refresh, 4));
+        for _ in 0..4 {
+            commands.push(Command::Refresh);
+            // keeps the refreshes from being merged into one
+            commands.push(set_on("none", "x", Value::Trigger));
+        }
         let (writes, _) = run_forgetful(id, &[Some(Diverged); 12], commands);
         assert_eq!(
             writes.len(),
@@ -1456,5 +1469,41 @@ mod tests {
             "the write, then fx and colour once: {writes:?}"
         );
         crate::config::save_in(crate::config::SETTINGS, id, &Default::default()).unwrap();
+    }
+
+    /// The keys `id`'s saved section holds, then removes it.
+    fn saved_keys(id: &str) -> Vec<String> {
+        let saved = crate::config::load_in(crate::config::SETTINGS, id);
+        crate::config::save_in(crate::config::SETTINGS, id, &Default::default()).unwrap();
+        saved.into_keys().collect()
+    }
+
+    #[test]
+    fn only_what_reached_the_device_is_recorded() {
+        let on = |id| set_on(id, restore::TOGGLE, Value::Bool(true));
+        let refused = Some(("fx", io::ErrorKind::InvalidInput));
+        // a refused Set
+        let id = "test:record-refused-set";
+        let commands = vec![
+            set_on(id, "fx", Value::Index(1)),
+            set_on(id, "color", Value::Color([1, 1, 1])),
+            on(id),
+        ];
+        run_refusing(id, &[], commands, refused);
+        assert_eq!(saved_keys(id), ["color", restore::TOGGLE]);
+        // a scene whose first change fails: the second was never sent
+        let id = "test:record-scene-unsent";
+        run_refusing(
+            id,
+            &[],
+            vec![Command::Scene(Scene::Rainbow), on(id)],
+            refused,
+        );
+        assert_eq!(saved_keys(id), [restore::TOGGLE]);
+        // a scene whose second change fails: only the first is kept
+        let id = "test:record-scene-failed";
+        let lost = Some(("color", io::ErrorKind::NotFound));
+        run_refusing(id, &[], vec![Command::Scene(Scene::Rainbow), on(id)], lost);
+        assert_eq!(saved_keys(id), ["fx", restore::TOGGLE]);
     }
 }
