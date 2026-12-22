@@ -3,6 +3,7 @@ import { Theme } from "theme.slint";
 import { Backend, Control, ControlKind } from "model.slint";
 import { ColorSwatch } from "color-picker.slint";
 import { FocusRing } from "focus-ring.slint";
+import { Edge, Rail } from "edge.slint";
 import { KeyboardEditor } from "widgets/keyboard.slint";
 import { StripEditor } from "widgets/strip.slint";
 import { ButtonMapEditor } from "widgets/button-map.slint";
@@ -78,14 +79,16 @@ export component ControlRow inherits VerticalLayout {
             // A Rectangle, so the "—" for an unknown choice can sit over the empty ComboBox.
             Rectangle {
                 min-width: 200px;
-                min-height: combo.min-height;
-                preferred-height: combo.preferred-height;
+                min-height: combo.min-height + 2px;
+                preferred-height: combo.preferred-height + 2px;
 
                 // The ComboBox takes focus, so it carries the name. AT-SPI drops string values,
                 // so the description says the choice too ("unknown" when the value is "").
                 combo := ComboBox {
-                    width: parent.width;
-                    height: parent.height;
+                    x: 1px;
+                    y: 1px;
+                    width: parent.width - 2px;
+                    height: parent.height - 2px;
                     accessible-id: root.aid;
                     accessible-label: control.label;
                     accessible-description: self.current-index < 0 ? "unknown" : self.current-value;
@@ -101,6 +104,8 @@ export component ControlRow inherits VerticalLayout {
                         Backend.set-choice(device, control.id, self.current-index);
                     }
                 }
+
+                Edge { }
 
                 if combo.current-index < 0: Text {
                     x: 12px;
@@ -125,6 +130,10 @@ export component ControlRow inherits VerticalLayout {
                 min-height: slider.min-height;
                 preferred-height: slider.preferred-height;
                 horizontal-stretch: 1;
+
+                Rail {
+                    enabled: root.enabled;
+                }
 
                 slider := Slider {
                     accessible-id: root.aid;

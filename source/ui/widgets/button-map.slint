@@ -1,5 +1,6 @@
 import { ComboBox } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
+import { Edged } from "../edge.slint";
 import { Binding } from "../model.slint";
 
 // One row per physical button, each with its assigned action.
@@ -27,23 +28,25 @@ export component ButtonMapEditor inherits VerticalLayout {
             color: Theme.text;
         }
 
-        combo := ComboBox {
-            width: 200px;
-            accessible-id: root.aid + "/" + i;
-            accessible-label: b.button;
-            // AT-SPI drops string values; descriptions arrive
-            accessible-description: self.current-index < 0 ? "unknown" : self.current-value;
-            accessible-action-set-value(v) => {
-                if root.enabled {
-                    root.binding-text(i, v);
+        Edged {
+            combo := ComboBox {
+                width: 198px; // 200 px with the edge, as wide as the other drop-downs
+                accessible-id: root.aid + "/" + i;
+                accessible-label: b.button;
+                // AT-SPI drops string values; descriptions arrive
+                accessible-description: self.current-index < 0 ? "unknown" : self.current-value;
+                accessible-action-set-value(v) => {
+                    if root.enabled {
+                        root.binding-text(i, v);
+                    }
                 }
-            }
-            enabled: root.enabled;
-            model: root.actions;
-            current-index: b.action;
-            selected => {
-                b.action = self.current-index;
-                root.binding-edited(i, self.current-index);
+                enabled: root.enabled;
+                model: root.actions;
+                current-index: b.action;
+                selected => {
+                    b.action = self.current-index;
+                    root.binding-edited(i, self.current-index);
+                }
             }
         }
 

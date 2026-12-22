@@ -1,5 +1,6 @@
 import { Button, ComboBox, SpinBox } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
+import { Edged } from "../edge.slint";
 import { Backend, MacroStep } from "../model.slint";
 import { SearchList } from "search-list.slint";
 
@@ -30,20 +31,22 @@ component StepRow inherits HorizontalLayout {
     }
 
     // changing the kind starts a fresh step of that kind in the same place
-    ComboBox {
-        width: 125px;
-        enabled: root.enabled;
-        // AT-SPI drops a ComboBox's value on Linux (Slint 1.19), so the choice goes in the description
-        accessible-label: root.label + " " + root.name + " kind";
-        accessible-id: root.aid + "/kind";
-        accessible-description: self.current-value;
-        // only the kinds the device stores
-        model: Backend.kind-names(root.kinds);
-        current-index: Backend.position(root.kinds, root.step.kind);
-        selected => {
-            if root.kinds[self.current-index] != root.step.kind {
-                Backend.macro-remove(root.index);
-                Backend.macro-insert(root.index, root.kinds[self.current-index]);
+    Edged {
+        ComboBox {
+            width: 125px;
+            enabled: root.enabled;
+            // AT-SPI drops a ComboBox's value on Linux (Slint 1.19), so the choice goes in the description
+            accessible-label: root.label + " " + root.name + " kind";
+            accessible-id: root.aid + "/kind";
+            accessible-description: self.current-value;
+            // only the kinds the device stores
+            model: Backend.kind-names(root.kinds);
+            current-index: Backend.position(root.kinds, root.step.kind);
+            selected => {
+                if root.kinds[self.current-index] != root.step.kind {
+                    Backend.macro-remove(root.index);
+                    Backend.macro-insert(root.index, root.kinds[self.current-index]);
+                }
             }
         }
     }
@@ -111,57 +114,63 @@ component StepRow inherits HorizontalLayout {
         }
     }
 
-    if step.kind == 2: SpinBox {
-        width: 90px;
-        enabled: root.enabled;
-        accessible-label: root.label + " " + root.name + " button (1 is left)";
-        accessible-id: root.aid + "/button";
-        minimum: 1;
-        maximum: max(1, root.buttons);
-        property <int> current: root.step.button;
-        changed current => {
-            self.value = current;
-        }
-        value: root.step.button;
-        edited(v) => {
-            root.set({ kind: 2, button: v, down: root.step.down });
+    if step.kind == 2: Edged {
+        SpinBox {
+            width: 90px;
+            enabled: root.enabled;
+            accessible-label: root.label + " " + root.name + " button (1 is left)";
+            accessible-id: root.aid + "/button";
+            minimum: 1;
+            maximum: max(1, root.buttons);
+            property <int> current: root.step.button;
+            changed current => {
+                self.value = current;
+            }
+            value: root.step.button;
+            edited(v) => {
+                root.set({ kind: 2, button: v, down: root.step.down });
+            }
         }
     }
-    if step.kind <= 2: ComboBox {
-        width: 95px;
-        enabled: root.enabled;
-        accessible-label: root.label + " " + root.name + " press or release";
-        accessible-id: root.aid + "/press";
-        accessible-description: self.current-value;
-        model: ["Press", "Release"];
-        current-index: root.step.down ? 0 : 1;
-        selected => {
-            root.set({
-                kind: root.step.kind,
-                usage: root.step.usage,
-                button: root.step.button,
-                down: self.current-index == 0,
-            });
+    if step.kind <= 2: Edged {
+        ComboBox {
+            width: 95px;
+            enabled: root.enabled;
+            accessible-label: root.label + " " + root.name + " press or release";
+            accessible-id: root.aid + "/press";
+            accessible-description: self.current-value;
+            model: ["Press", "Release"];
+            current-index: root.step.down ? 0 : 1;
+            selected => {
+                root.set({
+                    kind: root.step.kind,
+                    usage: root.step.usage,
+                    button: root.step.button,
+                    down: self.current-index == 0,
+                });
+            }
         }
     }
     if step.kind == 3: HorizontalLayout {
         spacing: 6px;
 
-        SpinBox {
-            width: 100px;
-            enabled: root.enabled;
-            accessible-label: root.label + " " + root.name + " delay in milliseconds";
-            accessible-id: root.aid + "/delay";
-            minimum: 0;
-            maximum: 60000;
-            step-size: 10;
-            property <int> current: root.step.ms;
-            changed current => {
-                self.value = current;
-            }
-            value: root.step.ms;
-            edited(v) => {
-                root.set({ kind: 3, ms: v });
+        Edged {
+            SpinBox {
+                width: 100px;
+                enabled: root.enabled;
+                accessible-label: root.label + " " + root.name + " delay in milliseconds";
+                accessible-id: root.aid + "/delay";
+                minimum: 0;
+                maximum: 60000;
+                step-size: 10;
+                property <int> current: root.step.ms;
+                changed current => {
+                    self.value = current;
+                }
+                value: root.step.ms;
+                edited(v) => {
+                    root.set({ kind: 3, ms: v });
+                }
             }
         }
 
@@ -171,7 +180,7 @@ component StepRow inherits HorizontalLayout {
             color: Theme.muted;
         }
     }
-    if step.kind >= 4: HorizontalLayout {
+    if step.kind >= 4: motion := HorizontalLayout {
         spacing: 6px;
         horizontal-stretch: 0;
         // move: right and down are positive; scroll: up is positive
@@ -183,20 +192,22 @@ component StepRow inherits HorizontalLayout {
             color: Theme.muted;
         }
 
-        SpinBox {
-            width: 100px;
-            enabled: root.enabled;
-            accessible-label: root.label + " " + root.name + (root.step.kind == 4 ? " move right" : " scroll right");
-            accessible-id: root.aid + "/dx";
-            minimum: -parent.limit - 1;
-            maximum: parent.limit;
-            property <int> current: root.step.dx;
-            changed current => {
-                self.value = current;
-            }
-            value: root.step.dx;
-            edited(v) => {
-                root.set({ kind: root.step.kind, dx: v, dy: root.step.dy });
+        Edged {
+            SpinBox {
+                width: 100px;
+                enabled: root.enabled;
+                accessible-label: root.label + " " + root.name + (root.step.kind == 4 ? " move right" : " scroll right");
+                accessible-id: root.aid + "/dx";
+                minimum: -motion.limit - 1;
+                maximum: motion.limit;
+                property <int> current: root.step.dx;
+                changed current => {
+                    self.value = current;
+                }
+                value: root.step.dx;
+                edited(v) => {
+                    root.set({ kind: root.step.kind, dx: v, dy: root.step.dy });
+                }
             }
         }
 
@@ -206,20 +217,22 @@ component StepRow inherits HorizontalLayout {
             color: Theme.muted;
         }
 
-        SpinBox {
-            width: 100px;
-            enabled: root.enabled;
-            accessible-label: root.label + " " + root.name + (root.step.kind == 4 ? " move down" : " scroll up");
-            accessible-id: root.aid + "/dy";
-            minimum: -parent.limit - 1;
-            maximum: parent.limit;
-            property <int> current: root.step.dy;
-            changed current => {
-                self.value = current;
-            }
-            value: root.step.dy;
-            edited(v) => {
-                root.set({ kind: root.step.kind, dx: root.step.dx, dy: v });
+        Edged {
+            SpinBox {
+                width: 100px;
+                enabled: root.enabled;
+                accessible-label: root.label + " " + root.name + (root.step.kind == 4 ? " move down" : " scroll up");
+                accessible-id: root.aid + "/dy";
+                minimum: -motion.limit - 1;
+                maximum: motion.limit;
+                property <int> current: root.step.dy;
+                changed current => {
+                    self.value = current;
+                }
+                value: root.step.dy;
+                edited(v) => {
+                    root.set({ kind: root.step.kind, dx: root.step.dx, dy: v });
+                }
             }
         }
     }
@@ -287,22 +300,24 @@ export component MacroEditor inherits VerticalLayout {
             color: Theme.muted;
         }
 
-        ComboBox {
-            min-width: 280px;
-            accessible-id: root.aid;
-            // AT-SPI drops a ComboBox's value on Linux (Slint 1.19), so the choice goes in the description
-            accessible-label: root.label + " slot";
-            accessible-description: self.current-index < 0 ? "none picked" : self.current-value;
-            model: root.slots;
-            // opening a slot, here or on another device, would drop staged edits
-            enabled: !Backend.macro-edit.dirty;
-            property <int> current: root.editing ? Backend.macro-edit.slot : -1;
-            changed current => {
-                self.current-index = current;
-            }
-            current-index: root.editing ? Backend.macro-edit.slot : -1;
-            selected => {
-                Backend.macro-open(root.device, root.control, self.current-index);
+        Edged {
+            ComboBox {
+                min-width: 280px;
+                accessible-id: root.aid;
+                // AT-SPI drops a ComboBox's value on Linux (Slint 1.19), so the choice goes in the description
+                accessible-label: root.label + " slot";
+                accessible-description: self.current-index < 0 ? "none picked" : self.current-value;
+                model: root.slots;
+                // opening a slot, here or on another device, would drop staged edits
+                enabled: !Backend.macro-edit.dirty;
+                property <int> current: root.editing ? Backend.macro-edit.slot : -1;
+                changed current => {
+                    self.current-index = current;
+                }
+                current-index: root.editing ? Backend.macro-edit.slot : -1;
+                selected => {
+                    Backend.macro-open(root.device, root.control, self.current-index);
+                }
             }
         }
 
@@ -359,14 +374,16 @@ export component MacroEditor inherits VerticalLayout {
             spacing: Theme.gap;
             alignment: start;
 
-            add := ComboBox {
-                width: 150px;
-                enabled: root.can-edit;
-                accessible-label: "Kind of step to add to " + Backend.macro-edit.name;
-                accessible-id: root.aid + "/add-kind";
-                accessible-description: self.current-value;
-                model: Backend.kind-names(root.kinds);
-                current-index: 0;
+            Edged {
+                add := ComboBox {
+                    width: 150px;
+                    enabled: root.can-edit;
+                    accessible-label: "Kind of step to add to " + Backend.macro-edit.name;
+                    accessible-id: root.aid + "/add-kind";
+                    accessible-description: self.current-value;
+                    model: Backend.kind-names(root.kinds);
+                    current-index: 0;
+                }
             }
 
             Button {
@@ -388,20 +405,22 @@ export component MacroEditor inherits VerticalLayout {
                     color: Theme.muted;
                 }
 
-                SpinBox {
-                    width: 90px;
-                    enabled: root.can-edit;
-                    accessible-label: Backend.macro-edit.name + " repeat count";
-                    accessible-id: root.aid + "/repeat";
-                    minimum: 1;
-                    maximum: 65535;
-                    property <int> current: Backend.macro-edit.repeat;
-                    changed current => {
-                        self.value = current;
-                    }
-                    value: Backend.macro-edit.repeat;
-                    edited(v) => {
-                        Backend.macro-repeat(v);
+                Edged {
+                    SpinBox {
+                        width: 90px;
+                        enabled: root.can-edit;
+                        accessible-label: Backend.macro-edit.name + " repeat count";
+                        accessible-id: root.aid + "/repeat";
+                        minimum: 1;
+                        maximum: 65535;
+                        property <int> current: Backend.macro-edit.repeat;
+                        changed current => {
+                            self.value = current;
+                        }
+                        value: Backend.macro-edit.repeat;
+                        edited(v) => {
+                            Backend.macro-repeat(v);
+                        }
                     }
                 }
             }

@@ -2,6 +2,7 @@ import { Button, ComboBox } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
 import { Backend, Key } from "../model.slint";
 import { KeyboardEditor } from "keyboard.slint";
+import { Edge } from "../edge.slint";
 
 // One cell: the options its column allows; "—" while the device can't tell. The choice also
 // goes in the description, since AT-SPI drops a ComboBox's value on Linux (Slint 1.19).
@@ -15,13 +16,15 @@ component Cell inherits Rectangle {
     callback picked(int); // option index
     private property <[string]> names: Backend.grid-names(root.options, root.allowed);
     private property <int> at: Backend.position(root.allowed, root.value);
-    min-height: combo.min-height;
-    preferred-height: combo.preferred-height;
+    min-height: combo.min-height + 2px;
+    preferred-height: combo.preferred-height + 2px;
     width: 130px; // equal columns, whatever the longest choice
 
     combo := ComboBox {
-        width: parent.width;
-        height: parent.height;
+        x: 1px;
+        y: 1px;
+        width: parent.width - 2px;
+        height: parent.height - 2px;
         enabled: root.enabled;
         model: root.names;
         current-index: root.at;
@@ -45,6 +48,8 @@ component Cell inherits Rectangle {
         color: Theme.muted;
         accessible-role: none;
     }
+
+    Edge { }
 }
 
 // The editor for a key-grid control (DKS): pick a key on the layout, then set each cell of

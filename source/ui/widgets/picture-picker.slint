@@ -1,5 +1,6 @@
 import { Button, ComboBox, LineEdit } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
+import { Edged } from "../edge.slint";
 import { Backend } from "../model.slint";
 
 // A preview frame: the picture at a whole-pixel scale, or a note when there is none.
@@ -76,22 +77,24 @@ export component PicturePicker inherits VerticalLayout {
             color: Theme.muted;
         }
 
-        ComboBox {
-            min-width: 160px;
-            accessible-id: root.aid;
-            // AT-SPI drops a ComboBox's value on Linux (Slint 1.19), so the choice goes in the description
-            accessible-label: root.label + " slot";
-            accessible-description: self.current-value;
-            enabled: root.enabled && !root.uploading;
-            model: root.slots;
-            current-index: root.slot;
-            // a user pick replaces the binding: follow the glue's choice again
-            property <int> chosen: root.slot;
-            changed chosen => {
-                self.current-index = self.chosen;
-            }
-            selected => {
-                Backend.picture-choose(root.device, root.control, self.current-index);
+        Edged {
+            ComboBox {
+                min-width: 160px;
+                accessible-id: root.aid;
+                // AT-SPI drops a ComboBox's value on Linux (Slint 1.19), so the choice goes in the description
+                accessible-label: root.label + " slot";
+                accessible-description: self.current-value;
+                enabled: root.enabled && !root.uploading;
+                model: root.slots;
+                current-index: root.slot;
+                // a user pick replaces the binding: follow the glue's choice again
+                property <int> chosen: root.slot;
+                changed chosen => {
+                    self.current-index = self.chosen;
+                }
+                selected => {
+                    Backend.picture-choose(root.device, root.control, self.current-index);
+                }
             }
         }
 
@@ -105,15 +108,17 @@ export component PicturePicker inherits VerticalLayout {
     HorizontalLayout {
         spacing: Theme.gap;
 
-        path := LineEdit {
-            placeholder-text: "Path to a PNG or JPEG file";
-            accessible-label: root.label + " file path";
-            enabled: root.enabled && !root.uploading;
-            text: root.mine ? Backend.picture.path : "";
-            accepted(t) => {
-                // like the Load button: one decode at a time
-                if !root.loading && !root.uploading {
-                    Backend.picture-load(root.device, root.control, t);
+        Edged {
+            path := LineEdit {
+                placeholder-text: "Path to a PNG or JPEG file";
+                accessible-label: root.label + " file path";
+                enabled: root.enabled && !root.uploading;
+                text: root.mine ? Backend.picture.path : "";
+                accepted(t) => {
+                    // like the Load button: one decode at a time
+                    if !root.loading && !root.uploading {
+                        Backend.picture-load(root.device, root.control, t);
+                    }
                 }
             }
         }

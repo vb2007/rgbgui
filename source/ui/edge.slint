@@ -1,0 +1,80 @@
+import { Palette, ScrollView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+
+// The Fluent std widgets draw field edges, the slider rail and the scroll bar at 1.1 to 1.3:1 in
+// the dark scheme, and their palette can't be overridden (#146). These draw the app's own parts
+// at Theme.border, at least 3:1 against the page in both schemes.
+
+// A 1 px ring around its parent's edge.
+export component Edge inherits Rectangle {
+    border-width: 1px;
+    border-radius: 5px;
+    border-color: Theme.border;
+}
+
+// Rings a ComboBox, LineEdit or SpinBox, 1 px outside it: clear of the field's own focus ring,
+// and inside the wrapper, so a scroll view can't clip it.
+export component Edged inherits Rectangle {
+    HorizontalLayout {
+        padding: 1px;
+        @children
+    }
+
+    Edge { }
+}
+
+// A slider rail, placed before a Slider of the same size: the std track and thumb paint over it.
+// Only in the dark scheme, where the std rail is nearly transparent; in the light one it is 3.35:1.
+// shortcut: assumes Fluent 1.19's 20 px thumb (the rail ends under its centre); recheck on a Slint upgrade.
+export component Rail {
+    in property <bool> enabled: true;
+    width: 100%;
+    height: 100%;
+
+    Rectangle {
+        x: 10px;
+        width: parent.width - 20px;
+        height: 4px;
+        border-radius: 2px;
+        background: root.enabled && Palette.color-scheme == ColorScheme.dark ? Theme.border : transparent;
+    }
+}
+
+// A vertical scroll thumb drawn over a ScrollView or ListView of the same size, where Fluent puts
+// its own; it takes no input, so the std bar under it still scrolls.
+// shortcut: assumes Fluent 1.19's bar (ends 16 px from the edges, 4 px in from the right) and no
+// horizontal bar; recheck on a Slint upgrade.
+export component ScrollThumb {
+    in property <length> visible-height;
+    in property <length> content-height;
+    in property <length> content-y;
+    width: 100%;
+    height: 100%;
+    private property <length> track: root.height - 32px;
+    private property <length> range: root.content-height - root.visible-height;
+
+    if root.range > 0: Rectangle {
+        width: 6px;
+        height: max(16px, root.track * root.visible-height / root.content-height);
+        x: parent.width - 4px - self.width;
+        y: 16px + (root.track - self.height) * (-root.content-y / root.range);
+        border-radius: 3px;
+        background: Theme.border;
+    }
+}
+
+// A ScrollView with the thumb above.
+export component ScrollPane inherits Rectangle {
+    horizontal-stretch: 1;
+    vertical-stretch: 1;
+
+    view := ScrollView {
+        @children
+    }
+
+    ScrollThumb {
+        visible-height: view.visible-height;
+        content-height: view.content-height;
+        content-y: view.content-y;
+    }
+}

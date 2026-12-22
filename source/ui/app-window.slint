@@ -1,4 +1,4 @@
-import { ScrollView } from "std-widgets.slint";
+import { ScrollPane } from "edge.slint";
 import { Theme } from "theme.slint";
 import { Backend, Device, DeviceState } from "model.slint";
 import { ControlRow } from "controls.slint";
@@ -133,7 +133,7 @@ component DevicePage inherits VerticalLayout {
         device: root.device;
     }
 
-    ScrollView {
+    ScrollPane {
         VerticalLayout {
             alignment: start;
             spacing: 6px;
@@ -202,7 +202,7 @@ export component AppWindow inherits Window {
                         accept
                     }
 
-                    ScrollView {
+                    ScrollPane {
                         VerticalLayout {
                             alignment: start;
                             spacing: 4px;
