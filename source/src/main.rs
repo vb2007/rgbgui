@@ -13,30 +13,36 @@ mod glue;
 slint::include_modules!();
 
 fn main() -> Result<(), Box<dyn Error>> {
-    // One instance per user (#105); a mock run gets its own lock, so it never meets a real one.
-    let name = match std::env::var_os("RGBGUI_MOCK") {
-        Some(_) => "rgbgui-mock",
-        None => "rgbgui",
-    };
-    let guard = match instance::start(&instance::runtime_dir()?, name)? {
-        instance::Start::First(guard) => guard,
-        instance::Start::Shown => {
-            eprintln!("rgbgui is already running: showing its window");
-            return Ok(());
+    // One instance per user (#105). Mock runs drive no hardware, so they skip the guard and
+    // never meet a real instance or each other.
+    let guard = if std::env::var_os("RGBGUI_MOCK").is_some() {
+        None
+    } else {
+        match instance::start(&instance::runtime_dir()?, "rgbgui")? {
+            instance::Start::First(guard) => Some(guard),
+            instance::Start::Shown => {
+                eprintln!("rgbgui is already running: showed its window");
+                return Ok(());
+            }
         }
     };
     let ui = AppWindow::new()?;
     // Matches the installed .desktop file, so desktops show its name and icon for the window.
     slint::set_xdg_app_id("io.github.vb2007.rgbgui")?;
-    let window = ui.as_weak();
-    guard.on_show(move || {
-        let window = window.clone();
-        let _ = slint::invoke_from_event_loop(move || {
-            if let Some(ui) = window.upgrade() {
-                let _ = ui.show();
-            }
-        });
-    })?;
+    if let Some(guard) = &guard {
+        let window = ui.as_weak();
+        guard.on_show(move || {
+            let window = window.clone();
+            slint::invoke_from_event_loop(move || {
+                if let Some(ui) = window.upgrade() {
+                    eprintln!("rgbgui: another launch asked for the window");
+                    ui.window().set_minimized(false);
+                    let _ = ui.show();
+                }
+            })
+            .is_ok()
+        })?;
+    }
     let connection = glue::connect(&ui);
     ui.run()?;
     connection.finish(Duration::from_secs(15));
