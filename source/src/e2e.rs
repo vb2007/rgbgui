@@ -31,6 +31,13 @@ fn ui_on_mock_backend() {
     })
     .unwrap();
     slint::run_event_loop().unwrap();
+    // The testing backend stops a scenario that hides its last window at the next await and
+    // still returns: only this says every step ran.
+    assert!(DONE.get(), "the scenario stopped before its end");
+}
+
+thread_local! {
+    static DONE: Cell<bool> = const { Cell::new(false) };
 }
 
 async fn scenario() {
@@ -339,6 +346,13 @@ async fn scenario() {
         "the click lost the pick"
     );
     by_label(&ui, "Discard the changes to Macro 1").invoke_accessible_default_action();
+    let e = ui.global::<Backend>().get_macro_edit();
+    assert!(!e.dirty, "Discard kept the edits");
+    assert_eq!(
+        e.steps.row_data(0).unwrap().usage,
+        0x0007_0004,
+        "Discard kept the pick"
+    );
 
     // A write-only controller: everything reads "unknown" until the user sets it, and one
     // write never makes up values for the others.
@@ -700,16 +714,13 @@ async fn scenario() {
             .unwrap()
     };
     let save = || backend.invoke_trigger("mock:keyboard".into(), "save".into());
-    save(); // slow (100 ms): queued while closing
-    close();
-    assert!(
-        !ui.window().is_visible() && quits.get() == 0,
-        "keep-running quit"
-    );
-    crate::glue::bring_forward(&ui).unwrap();
+    // A second window keeps the loop alive while the first hides.
+    let keepalive = AppWindow::new().unwrap();
+    keepalive.show().unwrap();
     keep.set(false);
+    // a write queued: the window waits ("Finishing…"), then quits once it has run
     let before = saves();
-    save();
+    save(); // slow (100 ms)
     close();
     assert!(
         ui.window().is_visible() && backend.get_finishing(),
@@ -730,10 +741,28 @@ async fn scenario() {
         sleep(Duration::from_millis(10)).await; // the barrier's reply
     }
     assert_eq!(quits.get(), 1, "quit after a show request");
-    // nothing queued: quits at once
+    // closing again later waits for writes sent since (a fresh barrier)
+    save();
     close();
-    assert_eq!(quits.get(), 2);
+    assert!(backend.get_finishing() && quits.get() == 1);
+    until("quit after the later write", || quits.get() == 2).await;
+    assert_eq!(saves(), before + 3);
+    // nothing queued: quits at once
+    crate::glue::bring_forward(&ui).unwrap();
+    close();
+    assert_eq!(quits.get(), 3);
+    // keep-running: hides, quits nothing, writes or not
+    crate::glue::bring_forward(&ui).unwrap();
+    keep.set(true);
+    save();
+    close();
+    assert!(
+        !ui.window().is_visible() && quits.get() == 3,
+        "keep-running quit"
+    );
     connection.finish(Duration::from_secs(5));
+    drop(keepalive);
+    DONE.set(true);
 }
 
 /// Writes a slider and waits for the device's reply, which carries every control of the device.
