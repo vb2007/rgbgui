@@ -66,14 +66,17 @@ fn file_path(file: &str) -> io::Result<PathBuf> {
     })
 }
 
-/// The config directory. Unit tests get a private per-process one instead, so a driver test
-/// that goes through `set` can never overwrite the user's real files.
+/// The config directory. Unit tests and demo mode (`RGBGUI_MOCK`, which skips the
+/// single-instance guard) get a private per-process one instead, so neither can overwrite
+/// the user's real files.
 fn dir() -> Option<PathBuf> {
-    if cfg!(test) {
-        let dir = std::env::temp_dir().join(format!("rgbgui-test-config-{}", std::process::id()));
-        return Some(dir.join("rgbgui"));
-    }
-    user_dir()
+    let private = match () {
+        _ if cfg!(test) => "test",
+        _ if std::env::var_os("RGBGUI_MOCK").is_some() => "demo",
+        _ => return user_dir(),
+    };
+    let pid = std::process::id();
+    Some(std::env::temp_dir().join(format!("rgbgui-{private}-config-{pid}/rgbgui")))
 }
 
 fn user_dir() -> Option<PathBuf> {
@@ -143,7 +146,9 @@ fn write_section(
     fs::create_dir_all(dir)?;
     if backup && path.exists() {
         // the file before this save (a corrupt one went to .bad above), one generation only
-        fs::copy(path, backup_path(path))?;
+        let bak = backup_path(path);
+        fs::copy(path, &bak)?;
+        fs::File::open(&bak)?.sync_all()?;
     }
     // Write a temp file beside it and rename over it, so a crash leaves the old file or the new one.
     let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -408,6 +413,10 @@ mod tests {
         // appended, whatever the extension
         assert_eq!(backup_path(Path::new("a/b.txt")), Path::new("a/b.txt.bak"));
         fs::remove_dir_all(&d).unwrap();
+        // save_in keeps one too (other tests share this file, so only its existence is stable)
+        save_in(SETTINGS, "test:backup", &one).unwrap();
+        save_in(SETTINGS, "test:backup", &Settings::new()).unwrap();
+        assert!(backup_path(&shared).exists());
     }
 
     #[test]

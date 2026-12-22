@@ -131,8 +131,9 @@ async fn scenario() {
         control(&ui, "mock:mouse", "rgbgui:restore").on
     })
     .await;
+    // demo mode keeps its settings in a private directory, never the user's
     let settings = std::env::temp_dir()
-        .join(format!("rgbgui-e2e-config-{}", std::process::id()))
+        .join(format!("rgbgui-demo-config-{}", std::process::id()))
         .join("rgbgui/settings.conf");
     until("settings saved", || {
         std::fs::read_to_string(&settings)
