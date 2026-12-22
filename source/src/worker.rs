@@ -1228,6 +1228,8 @@ mod tests {
         reads: std::collections::VecDeque<Option<crate::model::Reconnect>>,
         reconnected: Option<crate::model::Reconnect>,
         writes: Arc<std::sync::Mutex<Vec<(String, Value)>>>,
+        /// Refuses every write to this control with this error.
+        refuse: Option<(&'static str, io::ErrorKind)>,
     }
 
     impl Device for Forgetful {
@@ -1260,7 +1262,10 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push((control.into(), value.clone()));
-            Ok(())
+            match self.refuse {
+                Some((c, kind)) if c == control => Err(io::Error::new(kind, "refused")),
+                _ => Ok(()),
+            }
         }
         fn volatile_controls(&self) -> &'static [&'static str] {
             &["fx", "color"]
@@ -1277,12 +1282,22 @@ mod tests {
         reads: &[Option<crate::model::Reconnect>],
         commands: Vec<Command>,
     ) -> (Vec<(String, Value)>, Vec<Update>) {
+        run_refusing(id, reads, commands, None)
+    }
+
+    fn run_refusing(
+        id: &'static str,
+        reads: &[Option<crate::model::Reconnect>],
+        commands: Vec<Command>,
+        refuse: Option<(&'static str, io::ErrorKind)>,
+    ) -> (Vec<(String, Value)>, Vec<Update>) {
         let writes = Arc::default();
         let device = Forgetful {
             id,
             reads: reads.iter().copied().collect(),
             reconnected: None,
             writes: Arc::clone(&writes),
+            refuse,
         };
         let (tx, rx) = mpsc::channel();
         commands.into_iter().for_each(|c| tx.send(c).unwrap());
@@ -1373,5 +1388,51 @@ mod tests {
         );
         assert_eq!(writes, [("fx".into(), Value::Index(1))]);
         assert!(crate::config::load_in(crate::config::SETTINGS, id).is_empty());
+    }
+
+    /// Saved settings for a `Forgetful` with id `id`: fx Static, colour blue, toggle on.
+    fn save_forgetful(id: &str) {
+        let section = [
+            ("fx", "choice:Static"),
+            ("color", "color:0000ff"),
+            ("restore", "on"),
+        ];
+        let section = section.map(|(k, v)| (k.to_string(), v.to_string())).into();
+        crate::config::save_in(crate::config::SETTINGS, id, &section).unwrap();
+    }
+
+    #[test]
+    fn a_restore_goes_past_a_refused_value_but_stops_at_a_lost_device() {
+        use crate::model::Reconnect::PoweredOn;
+        let refused = "test:restore-refused";
+        save_forgetful(refused);
+        let (writes, updates) = run_refusing(
+            refused,
+            &[Some(PoweredOn)],
+            vec![],
+            Some(("fx", io::ErrorKind::InvalidInput)),
+        );
+        assert_eq!(writes.len(), 2, "colour still written: {writes:?}");
+        let Some(Update::Device(d)) = updates.last() else {
+            panic!()
+        };
+        assert_eq!(d.status, Status::Ok);
+
+        let gone = "test:restore-gone";
+        save_forgetful(gone);
+        let (writes, updates) = run_refusing(
+            gone,
+            &[Some(PoweredOn)],
+            vec![],
+            Some(("fx", io::ErrorKind::NotFound)),
+        );
+        assert_eq!(writes.len(), 1, "stopped: {writes:?}");
+        let Some(Update::Device(d)) = updates.last() else {
+            panic!()
+        };
+        assert_eq!(d.status, Status::Disconnected);
+        for id in [refused, gone] {
+            crate::config::save_in(crate::config::SETTINGS, id, &Default::default()).unwrap();
+        }
     }
 }

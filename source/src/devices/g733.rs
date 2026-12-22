@@ -371,7 +371,8 @@ impl<T: Read + Write> G733<T> {
         if matches!(result, Err(hidpp::Error::Io(_) | hidpp::Error::Timeout)) {
             self.session = None;
             self.lights = Default::default();
-            self.on = false;
+            // a lost node, not a lone timeout: a flaky link mustn't count as a power cycle
+            self.on &= !matches!(result, Err(hidpp::Error::Io(_)));
         }
         result.map_err(to_io)
     }

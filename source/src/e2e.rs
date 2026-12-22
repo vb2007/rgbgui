@@ -125,6 +125,17 @@ async fn scenario() {
         control(&ui, "mock:mouse", "color").color == Color::from_rgb_u8(255, 128, 0)
     })
     .await;
+    // The restore switch (#82): turning it on saves that colour once the queue is idle.
+    press(&ui, "mock:mouse/restore");
+    until("restore on", || control(&ui, "mock:mouse", "restore").on).await;
+    let settings = std::env::temp_dir()
+        .join(format!("rgbgui-e2e-config-{}", std::process::id()))
+        .join("rgbgui/settings.conf");
+    until("settings saved", || {
+        std::fs::read_to_string(&settings)
+            .is_ok_and(|s| s.contains("[mock:mouse]\ncolor=color:ff8000\nrestore=on\n"))
+    })
+    .await;
     set(&ui, "mock:mouse/buttons/5", "Disabled");
     until("binding", || {
         control(&ui, "mock:mouse", "buttons")

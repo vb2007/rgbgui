@@ -1998,6 +1998,30 @@ mod tests {
         assert_eq!(seqs.last(), Some(&sent));
     }
 
+    /// A restore (#82) isn't a command: its device update repeats the number of the last
+    /// command that finished, so it settles what ran up to there and nothing sent after.
+    #[test]
+    fn a_restore_reply_settles_only_what_already_ran() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut link = Link {
+            tx: Some(tx),
+            ..Default::default()
+        };
+        link.set(MB, "dled1", Value::LedCount(20)); // #1
+        link.set(MB, "dled1", Value::LedCount(30)); // #2
+        let restored = worker::DeviceState {
+            id: "test:restored".into(),
+            name: "Restored".into(),
+            kind: model::DeviceKind::Headset,
+            status: Status::Ok,
+            controls: Vec::new(),
+            seq: 1,
+        };
+        link.replied(&Update::Device(restored));
+        let pending: Vec<u64> = link.counts.values().flatten().map(|p| p.0).collect();
+        assert_eq!(pending, [2]);
+    }
+
     /// A scene runs in order like any command (#76): its replies settle a count sent before
     /// it, but not one sent after it, which waits for its own reply. The earlier count goes to
     /// a device that doesn't exist, so it gets no reply of its own and only the scene's settles
