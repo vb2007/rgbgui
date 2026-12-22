@@ -148,19 +148,38 @@ pub fn decode_keymap(pages: &[Report]) -> Option<Keymap> {
 }
 
 /// One keymap slot: `13 layer slot … CK` with the 4-byte action at bytes 8..12. Flash write.
-/// `13 layer slot` for an auxiliary layer (#137): the mod-tap tap action in layer 1.
+/// A DKS row byte per action, as the grid's 16 cells (row-major, 0..=3 each), and back.
+pub fn dks_cells(maps: [u8; 4]) -> Vec<u8> {
+    maps.iter()
+        .flat_map(|m| (0..4).map(move |s| (m >> (2 * s)) & 3))
+        .collect()
+}
+
+pub fn dks_maps(cells: &[u8]) -> Option<[u8; 4]> {
+    if cells.len() != 16 || cells.iter().any(|c| *c > 3) {
+        return None;
+    }
+    let mut maps = [0; 4];
+    for (row, map) in maps.iter_mut().enumerate() {
+        *map = (0..4).fold(0, |m, s| m | cells[row * 4 + s] << (2 * s));
+    }
+    Some(maps)
+}
+
+/// `13 layer slot` for an auxiliary layer (#137): layer 1 (the mod-tap tap, DKS action 2) and
+/// layers 2 and 3 (DKS actions 3 and 4).
 pub fn encode_binding(layer: u8, slot: u8, action: [u8; 4]) -> Option<Report> {
     let mut r = packet(op::SET_KEY_SLOT, &[layer, slot]);
     r[8..12].copy_from_slice(&action);
     binding_ok(&r).then_some(r)
 }
 
-/// The only auxiliary keymap writes: layer 1 (UI layer 1's mod-tap taps), a real key that is
-/// neither Esc, Fn nor the knob, nothing outside the action. Layers 2, 3 (DKS) and 5..7 (UI
-/// layer 2) wait for their own steps (#137).
+/// The only auxiliary keymap writes: layers 1..3 (UI layer 1's mod-tap taps and DKS actions),
+/// a real key that is neither Esc, Fn nor the knob, nothing outside the action. Layers 5..7
+/// (UI layer 2) wait for a live check of a layer-4 record (#137).
 fn binding_ok(r: &Report) -> bool {
     r[0] == op::SET_KEY_SLOT
-        && r[1] == 1
+        && (1..=3).contains(&r[1])
         && KEYS.iter().any(|k| k.led_index == r[2])
         && ![0, 65, 53, 90, 91].contains(&r[2])
         && r[3..7] == [0; 4]
@@ -226,6 +245,12 @@ pub struct HallKey {
     pub mod_tap: u8,
     /// Bottom dead zone, tenths of a mm − 1; never 0.
     pub dead_zone: u8,
+    /// DKS start point, tenths of a mm − 2 (3..=23), sent in DKS mode only.
+    /// shortcut: the vendor writes tenths − 2 but reads it back raw (PROTOCOL.md open item 6);
+    /// this follows the write until a live check settles it.
+    pub dks_start: u8,
+    /// DKS trigger maps, one byte per action row: stages s0 | s1<<2 | s2<<4 | s3<<6.
+    pub dks_maps: [u8; 4],
 }
 
 /// The firmware defaults for a key with no saved settings (the vendor app's fill values).
@@ -237,6 +262,8 @@ pub const HALL_DEFAULT: HallKey = HallKey {
     rt_release: 2,
     mod_tap: 20,
     dead_zone: 36,
+    dks_start: 5, // 0.7 mm, the vendor's default
+    dks_maps: [0; 4],
 };
 
 /// `1A layer 01 mode actuation 00 slot CK release rt rt …`, dead zone at byte 25.
@@ -257,6 +284,10 @@ pub fn encode_hall_key(layer: u8, slot: u8, k: &HallKey) -> Option<Report> {
     r[10] = k.rt_release;
     r[16] = k.mod_tap;
     r[25] = k.dead_zone;
+    if k.mode == DKS {
+        r[11] = k.dks_start;
+        r[12..16].copy_from_slice(&k.dks_maps);
+    }
     payload_ok(&r).then_some(r)
 }
 
@@ -872,7 +903,11 @@ fn payload_ok(r: &Report) -> bool {
                 && r[8] <= 39
                 && (2..=25).contains(&r[9])
                 && (2..=25).contains(&r[10])
-                && r[11..16] == [0; 5]
+                && if r[3] == DKS {
+                    (3..=23).contains(&r[11])
+                } else {
+                    r[11..16] == [0; 5]
+                }
                 && (1..=100).contains(&r[16])
                 && r[17..25] == [0; 8]
                 && (1..=39).contains(&r[25])
@@ -1392,7 +1427,7 @@ fn all_controls(revision: &str, state: &State, host: &Host) -> Vec<Control> {
                         .position(|m| *m == k.mode)
                         .map_or(f32::NAN, |i| i as f32)
                 },
-                (0.0, 4.0),
+                (0.0, 5.0),
                 &HALL_MODES,
             ),
         )
@@ -1420,6 +1455,31 @@ fn all_controls(revision: &str, state: &State, host: &Host) -> Vec<Control> {
             "hall_mt_note",
             "Leaving mod-tap",
             Kind::Readout("The key keeps its hold action".into()),
+        )
+        .group("Switches"),
+        Control::new(
+            "hall_dks_start",
+            "DKS start point",
+            per_key_value(host, |k| f32::from(k.dks_start + 2) / 10.0, DKS_START, &[]),
+        )
+        .group("Switches"),
+        Control::new(
+            "hall_dks",
+            "DKS actions",
+            Kind::KeyGrid {
+                keys: keys(),
+                rows: (1..=4).map(|n| format!("Action {n}")).collect(),
+                cols: DKS_STAGES.iter().map(|c| c.to_string()).collect(),
+                options: DKS_EVENTS.iter().map(|c| c.to_string()).collect(),
+                allowed: vec![],
+                values: KEYS
+                    .iter()
+                    .map(|k| {
+                        let key = host.hall[usize::from(k.led_index)].filter(|h| h.mode == DKS)?;
+                        Some(dks_cells(key.dks_maps))
+                    })
+                    .collect(),
+            },
         )
         .group("Switches"),
         Control::new(
@@ -1644,6 +1704,8 @@ const CUSTOM_PRESET: u8 = 3;
 const HALL_PER_KEY: &[&str] = &[
     "hall_mode",
     "hall_mt_time",
+    "hall_dks_start",
+    "hall_dks",
     "hall_actuation",
     "hall_release",
     "hall_rt_press",
@@ -1656,6 +1718,8 @@ const LAYER0_CONTROLS: &[&str] = &[
     "hall_preset",
     "hall_mode",
     "hall_mt_time",
+    "hall_dks_start",
+    "hall_dks",
     "hall_actuation",
     "hall_release",
     "hall_rt_press",
@@ -1717,18 +1781,30 @@ const TRAVEL: (f32, f32) = (0.1, 3.7);
 const RT_STEP: (f32, f32) = (0.2, 2.5);
 /// The per-key modes offered, and their 0x1A byte 3 (#137). Toggle repeats or holds the key's
 /// layer-1 action. Mod-tap holds the layer-1 action and taps the one in layer 1's tap layer.
-/// shortcut: DKS binds actions in layers 1..3 and needs its own model surface (#137).
-const HALL_MODES: [&str; 5] = [
+/// DKS runs up to four actions (layers 0..3 at the key) on four travel stages each.
+const HALL_MODES: [&str; 6] = [
     "Normal",
     "Rapid trigger",
     "Toggle (hold)",
     "Toggle (connect the dots)",
     "Mod-tap",
+    "DKS",
 ];
-const MODE_BYTES: [u8; 5] = [0x00, 0x80, 0x04, 0x05, MOD_TAP];
+const MODE_BYTES: [u8; 6] = [0x00, 0x80, 0x04, 0x05, MOD_TAP, DKS];
 const MOD_TAP: u8 = 0x03;
 /// The modes that bind or latch the key's action: refused on Fn keys and actions.
-const ADVANCED: [u8; 3] = [0x04, 0x05, MOD_TAP];
+const ADVANCED: [u8; 4] = [0x04, 0x05, MOD_TAP, DKS];
+const DKS: u8 = 0x02;
+/// The DKS grid: rows are the four actions, columns the travel stages, cells the events.
+const DKS_STAGES: [&str; 4] = [
+    "Press past start",
+    "Bottom out",
+    "Release from bottom",
+    "Release past start",
+];
+const DKS_EVENTS: [&str; 4] = ["None", "Tap", "End of hold", "Hold through"];
+/// The DKS start point in mm, the vendor's range.
+const DKS_START: (f32, f32) = (0.5, 2.5);
 /// The keys this app put in an `ADVANCED` mode, kept across runs (`slot=mode`, hex): modes
 /// can't be read back on 1.13, and the Fn guard must still know them after a restart. Marked
 /// before the first SET of a change into such a mode, cleared once a Normal or rapid-trigger
@@ -1762,7 +1838,7 @@ pub fn hall_change(key: HallKey, control: &str, v: f32) -> Option<HallKey> {
     let in_range = |(min, max): (f32, f32)| v >= min - 1e-4 && v <= max + 1e-4;
     let mut k = key;
     match control {
-        "hall_mode" if v.fract() == 0.0 && (0.0..5.0).contains(&v) => {
+        "hall_mode" if v.fract() == 0.0 && (0.0..6.0).contains(&v) => {
             k.mode = MODE_BYTES[v as usize]
         }
         // the vendor's 10..=1000 ms in 10 ms steps
@@ -1773,6 +1849,7 @@ pub fn hall_change(key: HallKey, control: &str, v: f32) -> Option<HallKey> {
         "hall_release" if in_range(TRAVEL) => k.release = tenths as u8 - 1,
         "hall_rt_press" if in_range(RT_STEP) => k.rt_press = tenths as u8,
         "hall_rt_release" if in_range(RT_STEP) => k.rt_release = tenths as u8,
+        "hall_dks_start" if in_range(DKS_START) => k.dks_start = tenths as u8 - 2,
         _ => return None,
     }
     Some(k)
@@ -1864,13 +1941,26 @@ pub enum Layer {
     /// UI layer 2, device layer 4.
     Base2,
     Fn,
-    /// UI layer 1's mod-tap tap actions, device layer 1, written only on the auxiliary path.
+    /// UI layer 1's mod-tap taps and DKS action 2, device layer 1 (auxiliary path only).
     Tap1,
+    /// UI layer 1's DKS actions 3 and 4, device layers 2 and 3 (auxiliary path only).
+    Dks3,
+    Dks4,
 }
 
 impl Layer {
-    /// Load order: the active layer first, then Fn, the second layer and the mod-tap taps.
-    pub const ALL: [Layer; 4] = [Layer::Base1, Layer::Fn, Layer::Base2, Layer::Tap1];
+    /// Load order: the active layer first, then Fn, the second layer, then layer 1's mod-tap
+    /// taps and DKS rows.
+    pub const ALL: [Layer; 6] = [
+        Layer::Base1,
+        Layer::Fn,
+        Layer::Base2,
+        Layer::Tap1,
+        Layer::Dks3,
+        Layer::Dks4,
+    ];
+    /// The auxiliary layers of UI layer 1, as device layers 1, 2 and 3.
+    const AUX: [Layer; 3] = [Layer::Tap1, Layer::Dks3, Layer::Dks4];
 
     fn index(self) -> usize {
         match self {
@@ -1878,6 +1968,8 @@ impl Layer {
             Layer::Fn => 1,
             Layer::Base2 => 2,
             Layer::Tap1 => 3,
+            Layer::Dks3 => 4,
+            Layer::Dks4 => 5,
         }
     }
 
@@ -1887,6 +1979,8 @@ impl Layer {
             Layer::Base2 => "keymap_2",
             Layer::Fn => "keymap_fn",
             Layer::Tap1 => "keymap_1_tap",
+            Layer::Dks3 => "keymap_1_dks3",
+            Layer::Dks4 => "keymap_1_dks4",
         }
     }
 
@@ -1895,7 +1989,9 @@ impl Layer {
             Layer::Base1 => "Layer 1",
             Layer::Base2 => "Layer 2",
             Layer::Fn => "Fn layer",
-            Layer::Tap1 => "Layer 1 mod-tap taps",
+            Layer::Tap1 => "Layer 1 taps (mod-tap), DKS action 2",
+            Layer::Dks3 => "Layer 1 DKS action 3",
+            Layer::Dks4 => "Layer 1 DKS action 4",
         }
     }
 
@@ -1910,6 +2006,8 @@ impl Layer {
             Layer::Base2 => (op::GET_KEYMATRIX, 4),
             Layer::Fn => (op::GET_FN, 0),
             Layer::Tap1 => (op::GET_KEYMATRIX, 1),
+            Layer::Dks3 => (op::GET_KEYMATRIX, 2),
+            Layer::Dks4 => (op::GET_KEYMATRIX, 3),
         }
     }
 
@@ -1920,12 +2018,14 @@ impl Layer {
             Layer::Base2 => encode_key_slot(4, slot, action),
             Layer::Fn => encode_fn_slot(slot, action),
             Layer::Tap1 => encode_binding(1, slot, action),
+            Layer::Dks3 => encode_binding(2, slot, action),
+            Layer::Dks4 => encode_binding(3, slot, action),
         }
     }
 
     /// An auxiliary layer: written through `Link::write_binding`, never `Link::write`.
     fn aux(self) -> bool {
-        self == Layer::Tap1
+        Layer::AUX.contains(&self)
     }
 
     /// Checks a write for this layer against the path it will take.
@@ -2283,7 +2383,7 @@ pub const MACRO_MAX_BYTES: usize = 248;
 #[derive(Debug, Clone, Default)]
 pub struct Stored {
     /// By `Layer::index`.
-    pub layers: [Option<Keymap>; 4],
+    pub layers: [Option<Keymap>; 6],
     /// Raw 256-byte blobs by slot (`None` = not read yet).
     pub macros: Vec<Option<Vec<u8>>>,
 }
@@ -2291,7 +2391,7 @@ pub struct Stored {
 impl Stored {
     fn new() -> Self {
         Self {
-            layers: [None, None, None, None],
+            layers: [None; 6],
             macros: vec![None; usize::from(MACRO_SLOTS)],
         }
     }
@@ -2507,7 +2607,14 @@ pub fn keymap_controls(stored: &Stored, actions: &mut Actions) -> Vec<Control> {
     let keys = keymap_keys();
     let mut controls: Vec<Control> = Vec::new();
     let mut decoded = Vec::new();
-    for layer in [Layer::Base1, Layer::Base2, Layer::Fn, Layer::Tap1] {
+    for layer in [
+        Layer::Base1,
+        Layer::Base2,
+        Layer::Fn,
+        Layer::Tap1,
+        Layer::Dks3,
+        Layer::Dks4,
+    ] {
         let acts: Vec<Option<Action>> = match &stored.layers[layer.index()] {
             Some(map) => keys
                 .iter()
@@ -2826,54 +2933,56 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
         }
     }
 
-    /// The tap-slot write a key mode needs before its record (the vendor's order), after every
-    /// refusal: mod-tap's tap slot (layer 1) gets the key's layer-1 action if empty, so a tap
-    /// types as before; any other mode empties it. `None`: nothing to write. An advanced mode
-    /// needs layers 2 and 3 empty (DKS isn't offered yet); Normal or rapid trigger on a key
-    /// with bindings there leaves layers 1..3 alone, as layer 1 is then DKS action 2.
-    /// Esc and Fn take only Normal or rapid trigger, and the auxiliary path never writes them.
+    /// The binding writes a key mode needs before its record (the vendor's order), decided from
+    /// one fresh read of layers 0..3 at the key after every refusal; nothing is written here.
+    /// Mod-tap fills an empty tap slot (layer 1) with the key's layer-1 action, so a tap types
+    /// as before; DKS keeps its action rows (layers 1..3) as they are; every row a mode doesn't
+    /// use is emptied. A cached layer that disagrees with the fresh read is dropped and the
+    /// change refused, so the decision and the skip agree. Esc and Fn take only Normal or
+    /// rapid trigger, and the auxiliary path never writes them.
     /// shortcut: back to Normal keeps the layer-1 action as the user set it (the vendor
     /// restores the key's factory action, which this driver has no table for). A tap left
     /// from mod-tap isn't written back: it equals the old action only if never edited.
-    fn plan_bindings(&mut self, slot: u8, mode: u8) -> io::Result<Option<[u8; 4]>> {
+    fn plan_bindings(&mut self, slot: u8, mode: u8) -> io::Result<Vec<(Layer, [u8; 4])>> {
         if [0, 65].contains(&slot) {
-            return Ok(None);
+            return Ok(Vec::new());
         }
         let (link, _) = self.link()?;
         let k = key_slots(link, slot).inspect_err(|_| self.drop_link())?;
-        if k[2..].iter().any(|a| *a != [0; 4]) {
-            if !ADVANCED.contains(&mode) {
-                return Ok(None);
-            }
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "this key has DKS bindings in layers 2 and 3, which this app can't edit yet",
-            ));
-        }
-        // a mod-tap keeps a tap already in layer 1, so that one mustn't be Fn either (another
-        // tool may have left it)
-        if ADVANCED.contains(&mode) && fn_action(k[0]) || mode == MOD_TAP && fn_action(k[1]) {
+        let targets = match mode {
+            MOD_TAP if k[1] == [0; 4] => [k[0], [0; 4], [0; 4]],
+            MOD_TAP => [k[1], [0; 4], [0; 4]],
+            DKS => [k[1], k[2], k[3]],
+            _ => [[0; 4]; 3],
+        };
+        // no Fn as an advanced key's own action, nor in any row it keeps: another tool may have
+        // left one in layers 1..3, and a grid row would make it live
+        if ADVANCED.contains(&mode) && fn_action(k[0]) || targets.iter().any(|t| fn_action(*t)) {
             return Err(fn_keeps_normal());
         }
-        let tap = match (mode == MOD_TAP, k[1] == [0; 4]) {
-            (true, true) => k[0], // the key's layer-1 action, as just read
-            (false, false) => [0; 4],
-            _ => return Ok(None), // already as the mode needs
-        };
-        // decide and skip from the same data: a cache that disagrees with the fresh read is stale
-        let cached = self.stored.layers[Layer::Tap1.index()]
-            .ok_or_else(|| io::Error::other("Layer 1 mod-tap taps is still loading"))?;
-        if cached[usize::from(slot)] != k[1] {
-            self.stored.layers[Layer::Tap1.index()] = None;
-            return Err(io::Error::other(
-                "Layer 1 mod-tap taps changed on the keyboard; reloading",
-            ));
+        let i = usize::from(slot);
+        let needed: Vec<(Layer, [u8; 4])> = Layer::AUX
+            .into_iter()
+            .zip(targets)
+            .zip(&k[1..])
+            .filter(|((_, want), now)| want != *now)
+            .map(|((layer, want), _)| (layer, want))
+            .collect();
+        for (layer, _) in &needed {
+            let cached = self.stored.layers[layer.index()]
+                .ok_or_else(|| io::Error::other(format!("{} is still loading", layer.label())))?;
+            let fresh = k[layer.index() - Layer::Tap1.index() + 1];
+            if cached[i] != fresh {
+                self.stored.layers[layer.index()] = None;
+                return Err(io::Error::other(format!(
+                    "{} changed on the keyboard; reloading",
+                    layer.label()
+                )));
+            }
         }
-        Ok(Some(tap))
+        Ok(needed)
     }
 
-    /// Writes one keymap slot unless it already holds `code`: the layer is backed up before its
-    /// first write on this link, and the write is verified by `write_key_slot`.
     /// `forget`: a key whose Hall values become unknown just before the SET goes out.
     fn write_slot(
         &mut self,
@@ -3109,6 +3218,29 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
                 let (link, _) = self.link()?;
                 link.write(&report).inspect_err(|_| self.drop_link())
             }
+            ("hall_dks", Value::KeyGrid(i, cells)) => {
+                let slot = KEYS.get(*i).ok_or_else(invalid)?.led_index;
+                let maps = dks_maps(cells).ok_or_else(invalid)?;
+                let state = self.fresh_switches()?;
+                layer_guard(&state, "switch settings")?;
+                let dks = self.host.hall[usize::from(slot)].filter(|k| k.mode == DKS);
+                let (true, Some(key)) = (state.hall_preset == CUSTOM_PRESET, dks) else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "set the key's mode to DKS (in the Custom preset) first",
+                    ));
+                };
+                let key = HallKey {
+                    dks_maps: maps,
+                    ..key
+                };
+                let report = encode_hall_key(0, slot, &key).ok_or_else(invalid)?;
+                self.host.hall[usize::from(slot)] = None;
+                let (link, _) = self.link()?;
+                link.write(&report).inspect_err(|_| self.drop_link())?;
+                self.host.hall[usize::from(slot)] = Some(key);
+                Ok(())
+            }
             ("hall_preset", Value::Index(_)) => {
                 let state = self.fresh_layer()?;
                 let report = encode_change(&state, &self.host.modes, control, value)?;
@@ -3119,17 +3251,17 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
                 let state = self.fresh_switches()?;
                 let (slot, key, report) =
                     encode_hall_change(&state, &self.host.hall, c, *slot, *v)?;
-                let tap = match c {
+                let needed = match c {
                     "hall_mode" => self.plan_bindings(slot, key.mode)?,
-                    _ => None,
+                    _ => Vec::new(),
                 };
                 // marked before the first SET, so a change that fails halfway still counts
                 if ADVANCED.contains(&key.mode) {
                     self.mark(slot, key.mode)?;
                 }
-                if let Some(tap) = tap {
-                    // the key's mode is unknown from this SET until its record lands
-                    self.write_slot(Layer::Tap1, slot, tap, Some(slot))?;
+                // the key's mode is unknown from the first SET until its record lands
+                for (layer, want) in needed {
+                    self.write_slot(layer, slot, want, Some(slot))?;
                 }
                 // unknown until the write is known to have landed; a failed write may have
                 // landed partly, so the key goes back to unknown
@@ -3152,27 +3284,21 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
                 if layer == Layer::Base1 && fn_action(code) && self.maybe_advanced(slot) {
                     return Err(io::Error::new(
                         io::ErrorKind::Unsupported,
-                        "this key may be in a toggle or mod-tap mode: set its Key mode to Normal \
-                         before making it Fn (a latched Fn would act as Fn combos)",
+                        "this key may be in a toggle, mod-tap or DKS mode: set its Key mode to \
+                         Normal before making it Fn (a latched Fn would act as Fn combos)",
                     ));
                 }
-                if layer == Layer::Tap1 {
-                    if code != [0; 4] && self.known_mode(slot) != Some(MOD_TAP) {
-                        return Err(io::Error::new(
-                            io::ErrorKind::Unsupported,
-                            "a tap action needs the key in Mod-tap mode (set with this app)",
-                        ));
-                    }
-                    // layer 1 is also DKS action 2: never touched on a key with DKS bindings
-                    let (link, _) = self.link()?;
-                    let k = key_slots(link, slot).inspect_err(|_| self.drop_link())?;
-                    if k[2..].iter().any(|a| *a != [0; 4]) {
-                        return Err(io::Error::new(
-                            io::ErrorKind::Unsupported,
-                            "this key has DKS bindings in layers 2 and 3, which this app can't \
-                             edit yet",
-                        ));
-                    }
+                let mode = self.known_mode(slot);
+                let uses = match layer {
+                    Layer::Tap1 => mode == Some(MOD_TAP) || mode == Some(DKS),
+                    Layer::Dks3 | Layer::Dks4 => mode == Some(DKS),
+                    _ => true,
+                };
+                if code != [0; 4] && !uses {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "this action needs the key in Mod-tap or DKS mode (set with this app)",
+                    ));
                 }
                 self.write_slot(layer, slot, code, None)
             }
@@ -4402,9 +4528,9 @@ mod tests {
         // the per-key control: the toggles (2, 3) and mod-tap (4), nothing else new
         let k = |v| hall_change(HALL_DEFAULT, "hall_mode", v).map(|k| k.mode);
         assert_eq!((k(2.0), k(3.0)), (Some(0x04), Some(0x05)));
-        assert_eq!(k(4.0), Some(MOD_TAP));
-        assert!(k(5.0).is_none() && k(2.5).is_none());
-        // no DKS, gamepad or snap yet, and never rapid trigger with a toggle or mod-tap
+        assert_eq!((k(4.0), k(5.0)), (Some(MOD_TAP), Some(DKS)));
+        assert!(k(6.0).is_none() && k(2.5).is_none());
+        // no gamepad or snap yet, and never rapid trigger with a toggle, mod-tap or DKS
         let mut r = toggle(0x04);
         for mode in [0x01, 0x02, 0x06, 0x07, 0x83, 0x84, 0x85] {
             r[3] = mode;
@@ -4466,17 +4592,27 @@ mod tests {
             0x04
         );
         assert_eq!(dev.host.hall[60].map(|k| k.mode), Some(0x04));
-        // layer 2 holds a binding at F10 (slot 60 = page 3, offset 48): refused, nothing sent
+        // layer 2 holds a DKS action at F10 (slot 60 = page 3, offset 48): a toggle empties it
+        // first (backed up), then sends its record
         let bound = format!("{}00004300", "0".repeat(96));
         let mut replies = vec!["8500", "9d03"];
         replies.extend(page_reads(""));
         replies.extend(page_reads(""));
         replies.extend(page_reads(&bound));
         replies.extend(page_reads(""));
+        replies.extend(page_reads(&bound)); // the clear's pre-read
+        replies.extend(page_reads("")); // and its read-back
         let mut dev = sim_with_layers(&replies);
-        let r = dev.set("hall_mode", &Value::KeyValue(60, 3.0));
-        assert_eq!(r.unwrap_err().kind(), io::ErrorKind::Unsupported);
-        assert!(sim_sets(&dev).is_empty());
+        let mut row3 = [[0u8; 4]; 128];
+        row3[60] = [0, 0, 0x43, 0];
+        dev.stored.layers[Layer::Dks3.index()] = Some(row3);
+        std::fs::create_dir_all(dev.backup_dir.as_ref().unwrap()).unwrap();
+        dev.set("hall_mode", &Value::KeyValue(60, 3.0)).unwrap();
+        assert_eq!(sim_sets(&dev), [op::SET_KEY_SLOT, op::SET_HALL_KEY]);
+        let frames = &dev.link.as_ref().unwrap().0.transport.frames;
+        let clear = frames.iter().find(|f| f[0] == op::SET_KEY_SLOT).unwrap();
+        assert_eq!(&clear[..12], &hex("13023c00000000ae00000000")[..12]);
+        let _ = std::fs::remove_dir_all(dev.backup_dir.clone().unwrap());
     }
 
     #[test]
@@ -4487,10 +4623,10 @@ mod tests {
         // layer 1 only (2, 3 are DKS, 5..7 wait for layer 2), real keys, never Esc, Fn or the knob
         for (layer, slot) in [
             (0, 60),
-            (2, 60),
-            (3, 60),
             (4, 60),
             (5, 60),
+            (6, 60),
+            (7, 60),
             (1, 0),
             (1, 65),
             (1, 53),
@@ -4681,38 +4817,37 @@ mod tests {
     }
 
     #[test]
-    fn normal_skips_the_bindings_it_cant_touch() {
-        // Esc and Fn: only Normal or rapid trigger, never a layer read or a tap write
+    fn normal_empties_the_rows_it_may_write() {
+        // Esc and Fn: only Normal or rapid trigger, never a layer read or a row write
         for slot in [0usize, 65] {
             let mut dev = sim_with_layers(&["8500", "9d03"]);
             dev.set("hall_mode", &Value::KeyValue(slot, 0.0)).unwrap();
             assert_eq!(sim_sets(&dev), [op::SET_HALL_KEY], "slot {slot}");
             assert!(page_requests(&dev).is_empty());
         }
-        // a key with DKS bindings (layer 2 bound): Normal sends only the record, layer 1 stays
+        // a key with DKS rows in layers 1 and 2: Normal empties both, then sends the record
         let bound = format!("{}00004300", "0".repeat(96));
         let mut replies = vec!["8500", "9d03"];
         replies.extend(page_reads(&bound));
         replies.extend(page_reads(&bound));
         replies.extend(page_reads(&bound));
         replies.extend(page_reads(""));
+        for _ in 0..2 {
+            replies.extend(page_reads(&bound)); // pre-read
+            replies.extend(page_reads("")); // read-back: emptied
+        }
         let mut dev = sim_with_layers(&replies);
+        let mut rows = [[0u8; 4]; 128];
+        rows[60] = [0, 0, 0x43, 0];
+        dev.stored.layers[Layer::Tap1.index()] = Some(rows);
+        dev.stored.layers[Layer::Dks3.index()] = Some(rows);
+        std::fs::create_dir_all(dev.backup_dir.as_ref().unwrap()).unwrap();
         dev.set("hall_mode", &Value::KeyValue(60, 0.0)).unwrap();
-        assert_eq!(sim_sets(&dev), [op::SET_HALL_KEY]);
-        // and a tap can't be cleared there: layer 1 is then DKS action 2
-        let mut replies = Vec::new();
-        replies.extend(page_reads(&bound));
-        replies.extend(page_reads(&bound));
-        replies.extend(page_reads(&bound));
-        replies.extend(page_reads(""));
-        let mut dev = sim_with_layers(&replies);
-        let i = keymap_keys().iter().position(|(_, s)| *s == 60).unwrap();
-        let disabled = dev.actions.decode([0; 4], Layer::Tap1, 60);
-        let e = dev
-            .set("keymap_1_tap", &Value::Action(i, disabled))
-            .unwrap_err();
-        assert_eq!(e.kind(), io::ErrorKind::Unsupported, "{e}");
-        assert!(sim_sets(&dev).is_empty());
+        assert_eq!(
+            sim_sets(&dev),
+            [op::SET_KEY_SLOT, op::SET_KEY_SLOT, op::SET_HALL_KEY]
+        );
+        let _ = std::fs::remove_dir_all(dev.backup_dir.clone().unwrap());
     }
 
     #[test]
@@ -4785,8 +4920,10 @@ mod tests {
 
     #[test]
     fn a_refused_mode_change_keeps_the_keys_known_values() {
+        let f10 = format!("{}00004300", "0".repeat(96));
         let mut replies = vec!["8500", "9d03"];
-        for _ in 0..=3 {
+        replies.extend(page_reads(&f10)); // layer 0: F10 types F10, so the tap needs a write
+        for _ in 1..=3 {
             replies.extend(page_reads(""));
         }
         let mut dev = sim_with_layers(&replies);
@@ -4805,7 +4942,8 @@ mod tests {
         );
         // the cached tap layer disagrees with the fresh read: refused and reloaded, nothing sent
         let mut replies = vec!["8500", "9d03"];
-        for _ in 0..=3 {
+        replies.extend(page_reads(&f10));
+        for _ in 1..=3 {
             replies.extend(page_reads(""));
         }
         let mut dev = sim_with_layers(&replies);
@@ -4820,8 +4958,8 @@ mod tests {
     #[test]
     fn a_key_remapped_to_fn_never_toggles_in_either_order() {
         let fn_page = format!("{}0a010000", "0".repeat(96)); // F10 remapped to Fn
-        // mode after remap: the fresh layer-0 read shows Fn, so toggle and mod-tap are refused
-        for mode in [2.0, 3.0, 4.0] {
+        // mode after remap: the fresh layer-0 read shows Fn, so toggle, mod-tap and DKS are refused
+        for mode in [2.0, 3.0, 4.0, 5.0] {
             let mut replies = vec!["8500", "9d03"];
             replies.extend(page_reads(&fn_page));
             for _ in 1..=3 {
@@ -4866,7 +5004,22 @@ mod tests {
                 .iter()
                 .all(|f| f[0] != op::SET_KEY_SLOT)
         );
-        // and Fn is never a tap action, whatever the mode
+        dev.host.hall[60] = Some(HallKey {
+            mode: DKS,
+            ..HALL_DEFAULT
+        });
+        let fn_named = dev.actions.decode([0x0A, 0x01, 0, 0], Layer::Base1, 60);
+        let e = dev
+            .set("keymap_1", &Value::Action(k, fn_named))
+            .unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::Unsupported, "DKS action 1");
+        // and Fn is never a tap action or DKS action 2..4, whatever the mode
+        for layer in 1..=3 {
+            assert!(
+                encode_binding(layer, 60, [0x0A, 0x01, 0, 0]).is_none(),
+                "layer {layer}"
+            );
+        }
         assert!(encode_binding(1, 60, [0x0A, 0x01, 0, 0]).is_none());
         assert!(
             encode_binding(1, 60, [0x0A, 0x01, 0x01, 0]).is_none(),
@@ -4913,6 +5066,123 @@ mod tests {
         assert!(sim_sets(&dev).is_empty());
         assert_eq!(dev.host.hall[60], Some(custom), "pre-read mismatch");
         let _ = std::fs::remove_dir_all(dev.backup_dir.clone().unwrap());
+    }
+
+    #[test]
+    fn dks_records_carry_the_start_point_and_trigger_maps() {
+        // the grid's cells pack row by row, stage s at bits 2s..2s+2
+        let mut cells = vec![0u8; 16];
+        cells[..4].copy_from_slice(&[1, 1, 0, 0]); // action 1: tap past start and at the bottom
+        cells[12..].copy_from_slice(&[0, 0, 2, 3]);
+        let maps = dks_maps(&cells).unwrap();
+        assert_eq!(maps, [0x05, 0, 0, 0xE0]);
+        assert_eq!(dks_cells(maps), cells);
+        assert!(dks_maps(&cells[1..]).is_none() && dks_maps(&[4; 16]).is_none());
+        let key = HallKey {
+            mode: DKS,
+            dks_maps: [0x05, 0, 0, 0],
+            ..HALL_DEFAULT
+        };
+        let r = encode_hall_key(0, 60, &key).unwrap();
+        assert_eq!(
+            &r[..26],
+            &hex("1a00010212003c941c0202050500000014000000000000000024")[..26]
+        );
+        // the start point 3..=23 (0.5..2.5 mm); outside DKS, bytes 11..15 stay zero
+        for (start, ok) in [(2, false), (3, true), (23, true), (24, false)] {
+            let mut bad = r;
+            bad[11] = start;
+            assert_eq!(payload_ok(&bad), ok, "start {start}");
+        }
+        let normal = encode_hall_key(
+            0,
+            60,
+            &HallKey {
+                dks_maps: [5, 0, 0, 0],
+                ..HALL_DEFAULT
+            },
+        )
+        .unwrap();
+        assert!(
+            normal[11..16].iter().all(|b| *b == 0),
+            "DKS fields only in DKS mode"
+        );
+        let mut stray = normal;
+        stray[12] = 5;
+        assert!(!payload_ok(&stray));
+        assert_eq!(
+            hall_change(HALL_DEFAULT, "hall_dks_start", 1.2).map(|k| k.dks_start),
+            Some(10)
+        );
+    }
+
+    #[test]
+    fn dks_mode_then_its_grid() {
+        // DKS on F10 with empty action rows: no binding writes, then the record
+        let mut replies = vec!["8500", "9d03"];
+        for _ in 0..=3 {
+            replies.extend(page_reads(""));
+        }
+        replies.extend(["8500", "9d03"]); // the grid write's fresh reads
+        let mut dev = sim_with_layers(&replies);
+        let i = KEYS.iter().position(|k| k.led_index == 60).unwrap();
+        let mut cells = vec![0u8; 16];
+        cells[..2].copy_from_slice(&[1, 1]);
+        // the grid needs DKS first
+        let early =
+            sim_with_layers(&["8500", "9d03"]).set("hall_dks", &Value::KeyGrid(i, cells.clone()));
+        assert_eq!(early.unwrap_err().kind(), io::ErrorKind::Unsupported);
+        dev.set("hall_mode", &Value::KeyValue(60, 5.0)).unwrap();
+        dev.set("hall_dks", &Value::KeyGrid(i, cells.clone()))
+            .unwrap();
+        assert_eq!(sim_sets(&dev), [op::SET_HALL_KEY, op::SET_HALL_KEY]);
+        let last = *dev
+            .link
+            .as_ref()
+            .unwrap()
+            .0
+            .transport
+            .frames
+            .last()
+            .unwrap();
+        assert_eq!((last[3], last[11], last[12]), (DKS, 5, 0x05));
+        let c = controls_for(
+            "1.13",
+            &State {
+                hall_preset: CUSTOM_PRESET,
+                ..captured_state()
+            },
+            &dev.host,
+        );
+        let Kind::KeyGrid {
+            values,
+            rows,
+            cols,
+            options,
+            ..
+        } = &c.iter().find(|c| c.id == "hall_dks").unwrap().kind
+        else {
+            panic!()
+        };
+        assert_eq!((rows.len(), cols.len(), options.len()), (4, 4, 4));
+        assert_eq!(values[i].as_deref(), Some(&cells[..]));
+        assert!(
+            values
+                .iter()
+                .enumerate()
+                .all(|(j, v)| j == i || v.is_none()),
+            "unknown elsewhere"
+        );
+        // an action in layer 2 or 3 needs DKS; layer 1 takes mod-tap or DKS
+        let mut dev = sim_with_layers(&[]);
+        let k = keymap_keys().iter().position(|(_, s)| *s == 60).unwrap();
+        let e = dev
+            .set(
+                "keymap_1_dks3",
+                &Value::Action(k, Action::Keys(vec![0x0007_002C])),
+            )
+            .unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::Unsupported);
     }
 
     #[test]
@@ -5415,7 +5685,9 @@ mod tests {
             ("hall_actuation", 3.8),
             ("hall_actuation", 0.0),
             ("hall_rt_press", 0.1),
-            ("hall_mode", 5.0), // 2, 3 toggles and 4 mod-tap (#137)
+            ("hall_mode", 6.0), // 2, 3 toggles, 4 mod-tap and 5 DKS (#137)
+            ("hall_dks_start", 0.4),
+            ("hall_dks_start", 2.6),
             ("hall_mt_time", 5.0),
             ("hall_mt_time", 1010.0),
             ("hall_mt_time", 15.0),
@@ -6591,10 +6863,10 @@ mod tests {
         assert_eq!(macros[0].steps, None, "not read yet");
         assert_eq!(
             find("keymap_state"),
-            Kind::Readout("Loading: 1 of 4 layers, 1 of 50 macros".into())
+            Kind::Readout("Loading: 1 of 6 layers, 1 of 50 macros".into())
         );
         let mut full = Stored::new();
-        full.layers = [Some(base); 4];
+        full.layers = [Some(base); 6];
         full.macros = vec![Some(vec![0; 256]); usize::from(MACRO_SLOTS)];
         let c = keymap_controls(&full, &mut actions);
         let state = &c.iter().find(|c| c.id == "keymap_state").unwrap().kind;
@@ -7388,7 +7660,9 @@ mod tests {
     /// - `mod_tap`: the tap slot (layer 1) gets the key's layer-1 action, then the record
     /// - `hold_shift`: the key's layer-1 action (the mod-tap hold) becomes Left Shift
     /// - `hold_restore`: the layer-1 action back to `RGBGUI_AK820_HOLD` (hex, from the backup)
-    /// - `normal`: the tap slot emptied, then the normal record
+    /// - `dks`: the DKS record with action 1 (the key's layer-1 action) tapped past the 0.7 mm
+    ///   start and again at the bottom; actions 2..4 must be empty
+    /// - `normal`: the tap slot emptied if it holds anything, then the normal record
     ///
     /// Needs layer 0 and the Custom preset; layers 0..3 are backed up before any binding write.
     /// The user's typing confirms the result. Restore the starting preset afterwards. Runs only
@@ -7486,8 +7760,19 @@ mod tests {
                 bind(Layer::Base1, code);
                 None
             }
+            "dks" => {
+                assert!(k[1] == [0; 4], "layer 1 holds a binding: not writing");
+                let key = HallKey {
+                    mode: DKS,
+                    dks_maps: [0x05, 0, 0, 0],
+                    ..HALL_DEFAULT
+                };
+                Some(encode_hall_key(0, slot, &key).expect("refused"))
+            }
             "normal" => {
-                bind(Layer::Tap1, [0; 4]);
+                if k[1] != [0; 4] {
+                    bind(Layer::Tap1, [0; 4]);
+                }
                 Some(record(0x00))
             }
             other => panic!("unknown step {other}"),
@@ -7505,6 +7790,9 @@ mod tests {
         );
         // the spec body says tap = L, hold = L+1; its conflict 4 says hold = L, tap = L+1
         match step.as_str() {
+            "dks" => eprintln!(
+                "expect: a light press (past 0.7 mm) types the key once, pressing to the bottom types it a second time"
+            ),
             "mod_tap" => eprintln!(
                 "expect: a tap and a hold both type the key, as before (both slots hold its own action)"
             ),
