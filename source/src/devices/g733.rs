@@ -1999,7 +1999,7 @@ mod live {
         }
     }
 
-    /// Read-only: the real node gives a watcher (the 1F20 lookup, then a read-only handle).
+    /// Read-only: the real node gives a watcher (its read-only handle opens and verifies).
     #[test]
     #[ignore]
     fn the_watcher_opens_on_the_real_node() {
