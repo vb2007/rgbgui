@@ -422,6 +422,16 @@ pub(crate) mod tests {
         Tree(root)
     }
 
+    /// Opens a FIFO for writing and closes it, without blocking: a reader stuck in its open
+    /// gets EOF and moves on; with no reader there, nothing happens.
+    fn release_fifo(path: &Path) {
+        use std::os::unix::fs::OpenOptionsExt;
+        let _ = fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(path);
+    }
+
     pub(crate) fn file(root: &Path, f: &str) -> String {
         fs::read_to_string(root.join("hwmon3").join(f))
             .unwrap()
@@ -580,7 +590,38 @@ pub(crate) mod tests {
         assert!(fresh(&s, "coretemp@coretemp.0/temp1"), "{s:?}");
         drop(h);
         // let the stuck reader go: a writer opens and closes the FIFO
-        drop(fs::OpenOptions::new().write(true).open(&nvme));
+        release_fifo(&nvme);
+    }
+
+    /// A chip whose read takes longer than `MAX_AGE` (a slow second sensor) publishes values
+    /// stamped with the read's start: already stale, never fresh-looking.
+    #[test]
+    fn a_slow_read_is_stamped_with_its_start() {
+        let root = fake("slowstamp");
+        let slow = root.join("hwmon1/temp2_input");
+        let fifo = std::ffi::CString::new(slow.to_str().unwrap()).unwrap();
+        // SAFETY: a valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o644) }, 0);
+        let path = slow.clone();
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(MAX_AGE + Duration::from_millis(500));
+            fs::write(&path, "50000\n").unwrap();
+        });
+        let mut h = Hwmon::threaded(&root, false);
+        writer.join().unwrap();
+        let start = Instant::now();
+        let cpu = loop {
+            let s = h.sensors();
+            if let Some(t) = s.iter().find(|s| s.id == "coretemp@coretemp.0/temp1") {
+                break t.clone();
+            }
+            assert!(start.elapsed() < Duration::from_secs(2), "{s:?}");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(cpu.celsius, None, "a 2.5 s old reading counted as fresh");
+        drop(h);
+        // the reader is blocked on the FIFO again: let it go
+        release_fifo(&slow);
     }
 
     /// The NVMe leaves hwmon2 for hwmon7 (hot), and drivetemp takes hwmon2: each chip's
