@@ -5118,6 +5118,8 @@ mod tests {
     /// Live tests that write run only when `RGBGUI_LIVE_WRITE` names the test, so a plain
     /// `cargo test -- --ignored` reports them skipped. Run one at a time, nothing else on the node:
     /// `RGBGUI_LIVE_WRITE=<full test path> cargo test <full test path> -- --ignored --exact --test-threads=1 --nocapture`
+    /// A profile write makes the firmware reload the profile, which puts back its stored
+    /// lighting: live lighting an app sent earlier (a scene, a preview) is gone after one (#203).
     fn live_session(test: &str) -> Option<Session<File>> {
         if !crate::devices::live_write_opt_in(test) {
             return None;
