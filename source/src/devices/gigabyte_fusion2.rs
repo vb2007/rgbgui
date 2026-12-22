@@ -775,6 +775,7 @@ impl WhiteBalance {
     }
 }
 
+#[derive(Clone)]
 struct ZoneState {
     /// Applied to every colour sent to this zone.
     wb: WhiteBalance,
@@ -785,7 +786,7 @@ struct ZoneState {
     sent: Option<Packet>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct HeaderState {
     /// Strip colours; the length is the user-calibrated LED count (0 = not set up).
     leds: Vec<Option<Rgb>>,
@@ -992,6 +993,16 @@ impl Fusion2 {
         for h in &mut self.headers {
             h.last_frame = None;
         }
+    }
+
+    /// Stores the calibration if it changed since the last save (set and apply_scene alike).
+    fn save_calibration_if_changed(&mut self) -> io::Result<()> {
+        let now = self.settings();
+        if self.save_calibration && now != self.saved {
+            config::save(&self.id(), &now)?;
+            self.saved = now;
+        }
+        Ok(())
     }
 
     /// LED count and colour order per header, and white balance per zone: the calibration this
@@ -1465,7 +1476,11 @@ impl Device for Fusion2 {
     }
 
     fn scene(&self, scene: &Scene) -> ScenePlan {
-        scene_plan(scene, &self.headers)
+        scene_plan(
+            scene,
+            &self.headers,
+            self.zones.each_ref().map(|z| z.e.brightness),
+        )
     }
 
     /// The whole scene at once (#200): every change is checked and planned before anything
@@ -1476,6 +1491,12 @@ impl Device for Fusion2 {
     /// change still gets the ones before it sent, as one `set` at a time would.
     fn apply_scene(&mut self, changes: &[(String, Value)]) -> Result<(), (usize, io::Error)> {
         self.open().map_err(|e| (0, e))?;
+        let before = (
+            self.zones.clone(),
+            self.headers.clone(),
+            self.direct,
+            self.info.clone(),
+        );
         let mut packets = Vec::new();
         let mut refused = None;
         for (i, (id, value)) in changes.iter().enumerate() {
@@ -1491,14 +1512,26 @@ impl Device for Fusion2 {
         let sent = coalesce(packets);
         for (k, (_, p)) in sent.iter().enumerate() {
             if let Err(e) = self.send_all(&[*p]) {
-                self.forget_hardware_state();
-                self.dev = None;
                 // The first change with anything (or a write that replaced it) not sent yet.
                 let i = sent[k..].iter().map(|(i, _)| *i).min().unwrap_or(0);
+                // Show what one set at a time would: the changes up to the failed one, not
+                // the whole planned scene. Then nothing is assumed on the controller.
+                (self.zones, self.headers, self.direct, self.info) = before;
+                for (id, value) in &changes[..=i.min(changes.len() - 1)] {
+                    if self.plan(id, value).is_err() {
+                        break;
+                    }
+                }
+                self.forget_hardware_state();
+                self.dev = None;
                 return Err((i, e));
             }
         }
-        refused.map_or(Ok(()), Err)
+        if let Some((i, e)) = refused {
+            return Err((i, e));
+        }
+        self.save_calibration_if_changed()
+            .map_err(|e| (changes.len(), e))
     }
 
     fn controls(&mut self) -> io::Result<Vec<Control>> {
@@ -1529,12 +1562,7 @@ impl Device for Fusion2 {
             self.dev = None;
             return Err(e);
         }
-        let now = self.settings();
-        if self.save_calibration && now != self.saved {
-            config::save(&self.id(), &now)?;
-            self.saved = now;
-        }
-        Ok(())
+        self.save_calibration_if_changed()
     }
 }
 
@@ -1576,7 +1604,9 @@ fn coalesce(packets: Vec<(usize, Packet)>) -> Vec<(usize, Packet)> {
 /// per-LED mode, so those go off first. Sends no save command; whether the controller keeps
 /// effect slots across a power-off is open (#74). Effect writes are paced 100 ms apart
 /// (EFFECT_INTERVAL); [`Fusion2`]'s `apply_scene` sends one per zone, which is the plan's cost.
-fn scene_plan(scene: &Scene, headers: &[HeaderState; 2]) -> ScenePlan {
+/// `brightness` is each zone's stored brightness: pulse's cap of 100 is only raised to, never
+/// stored over a brighter one, so a later static white still goes out at 255.
+fn scene_plan(scene: &Scene, headers: &[HeaderState; 2], brightness: [u8; 5]) -> ScenePlan {
     use EffectKind::*;
     let mut changes = Vec::new();
     for (zi, zone) in Zone::ALL.into_iter().enumerate() {
@@ -1622,7 +1652,11 @@ fn scene_plan(scene: &Scene, headers: &[HeaderState; 2]) -> ScenePlan {
             // colour lands where it shows (#200: red/blue left the accent "dark").
             Scene::TwoColour(a, b) => {
                 set("mode", mode(Pulse));
-                set("brightness", full(Pulse));
+                // Pulse is capped at 100 on the wire anyway; storing 100 over 255 would make a
+                // later Static white go out at 100, the orange #200 fixes.
+                if brightness[zi] < MAX_PULSE_BRIGHTNESS {
+                    set("brightness", full(Pulse));
+                }
                 set("color", Value::Color(if zi % 2 == 1 { a } else { b }));
             }
         }
@@ -2191,13 +2225,13 @@ mod tests {
         for s in &scenes {
             // after the RAM (under 0.5 s) and before one keyboard SET (2 s), in either state (#198)
             for headers in [&driver().headers, &calibrating.headers] {
-                let cost = scene_plan(s, headers).cost;
+                let cost = scene_plan(s, headers, [255; 5]).cost;
                 assert!(
                     cost >= EFFECT_INTERVAL * 5 && cost < Duration::from_secs(2),
                     "{s:?}"
                 );
             }
-            let plan = scene_plan(s, &driver().headers);
+            let plan = scene_plan(s, &driver().headers, [255; 5]);
             // `plan` re-renders the controls before each change, as `set` does, so a colour
             // before its mode or a value out of range fails here.
             let mut d = driver();
@@ -2212,7 +2246,12 @@ mod tests {
                 );
             }
         }
-        let two = scene_plan(&Scene::TwoColour([1, 1, 1], [2, 2, 2]), &driver().headers).changes;
+        let two = scene_plan(
+            &Scene::TwoColour([1, 1, 1], [2, 2, 2]),
+            &driver().headers,
+            [255; 5],
+        )
+        .changes;
         assert_eq!(
             two[0],
             (
@@ -2220,16 +2259,23 @@ mod tests {
                 mode_index(Zone::LedC1, Mode::Effect(EffectKind::Pulse))
             )
         );
+        // Full brightness stays stored: pulse caps it to 100 on the wire by itself.
+        assert_eq!(two[1], ("led_c1.color".into(), Value::Color([2, 2, 2])));
         assert_eq!(
-            two[1],
-            ("led_c1.brightness".into(), Value::Number(100.0)),
-            "pulse's cap"
-        );
-        assert_eq!(two[2], ("led_c1.color".into(), Value::Color([2, 2, 2])));
-        assert_eq!(
-            two[5],
+            two[3],
             ("accent.color".into(), Value::Color([1, 1, 1])),
             "the first colour"
+        );
+        let dim = scene_plan(
+            &Scene::TwoColour([1, 1, 1], [2, 2, 2]),
+            &driver().headers,
+            [50; 5],
+        )
+        .changes;
+        assert_eq!(
+            dim[1],
+            ("led_c1.brightness".into(), Value::Number(100.0)),
+            "a dimmer zone is raised to pulse's cap"
         );
         let colour = |key: &str| {
             two.iter()
@@ -3315,6 +3361,67 @@ mod tests {
             }
         }
         last
+    }
+
+    #[test]
+    fn a_batched_scene_applies_the_white_balance_exactly_once() {
+        let (mut d, log) = logged_driver();
+        d.plan("accent.white_balance", &Value::Index(3)).unwrap(); // Strong
+        d.apply_scene(&d.scene(&Scene::Static([255, 255, 255])).changes)
+            .unwrap();
+        let p = last_effects(&log)[&0x22].clone();
+        // BGR: blue ff, green 96 (150), red 6e (110): the Strong gains, once.
+        assert_eq!(&p[11..17], &[1, 0xff, 0, 0xff, 0x96, 0x6e]);
+        assert_eq!(
+            last_effects(&log)[&0x26][14..17],
+            [0xff, 0xff, 0xff],
+            "cooler: None"
+        );
+    }
+
+    #[test]
+    fn static_white_after_a_two_colour_scene_still_goes_out_at_full_brightness() {
+        // #219 review: a pulse scene stored 100 as each zone's brightness, so a later Static
+        // white went out at 0x64, the orange #200 fixes.
+        let (mut d, log) = logged_driver();
+        d.apply_scene(&d.scene(&Scene::TwoColour([255, 0, 0], [0, 0, 255])).changes)
+            .unwrap();
+        let pulse = last_effects(&log)[&0x22].clone();
+        assert_eq!(
+            (pulse[11], pulse[12]),
+            (2, 0x64),
+            "pulse still capped at 100 on the wire"
+        );
+        let stat = mode_index(Zone::ChipsetAccent, Mode::Effect(EffectKind::Static));
+        d.set("accent.mode", &stat).unwrap();
+        d.set("accent.color", &Value::Color([255, 255, 255]))
+            .unwrap();
+        let p = last_effects(&log)[&0x22].clone();
+        assert_eq!((p[11], p[12]), (1, 0xff));
+    }
+
+    #[test]
+    fn a_failed_send_in_a_batch_shows_only_what_one_set_at_a_time_would() {
+        let (mut d, _) = logged_driver();
+        d.dev = Some(Box::new(FailAfter {
+            log: Log::default(),
+            ok: 1,
+        }));
+        let changes = d.scene(&Scene::Static([9, 9, 9])).changes;
+        let (i, _) = d.apply_scene(&changes).unwrap_err();
+        let stat = |z| Mode::Effect(EffectKind::Static) == d.zones[zone_index(z)].mode;
+        assert_eq!(changes[i].0, "accent.mode");
+        assert!(
+            stat(Zone::LedC1) && stat(Zone::ChipsetAccent),
+            "up to the failed change"
+        );
+        for z in [Zone::LedC2, Zone::DLed1, Zone::DLed2] {
+            assert_eq!(
+                d.zones[zone_index(z)].mode,
+                Mode::Unchanged,
+                "{z:?} never written"
+            );
+        }
     }
 
     #[test]
