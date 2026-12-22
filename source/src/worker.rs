@@ -124,6 +124,17 @@ pub fn run_until(
     send: impl Fn(Update),
     stop: &AtomicBool,
 ) {
+    serve(devices, commands, send, stop, Instant::now);
+}
+
+/// `run_until` with the clock the restore's 10 s gap is measured on, so tests can step it.
+fn serve(
+    devices: Vec<Box<dyn Device>>,
+    commands: Receiver<Command>,
+    send: impl Fn(Update),
+    stop: &AtomicBool,
+    clock: impl Fn() -> Instant,
+) {
     let mut slots: Vec<_> = devices
         .into_iter()
         .map(|device| {
@@ -158,7 +169,7 @@ pub fn run_until(
         )
     };
     send(refresh(&mut slots, 0));
-    restore_reconnected(&mut slots, 0, &send);
+    restore_reconnected(&mut slots, 0, &send, clock());
     let mut received = 0;
     'run: loop {
         let first = if slots.iter().any(|s| s.restore.wants_save()) {
@@ -199,25 +210,30 @@ pub fn run_until(
                         eprintln!("worker: no device {device}");
                         continue;
                     };
-                    let written = if control == restore::TOGGLE && !slot.volatile.is_empty() {
+                    let before = slot.cache.clone();
+                    let (written, accepted) = if control == restore::TOGGLE
+                        && !slot.volatile.is_empty()
+                    {
                         match value {
                             Value::Bool(on) => {
                                 slot.restore.set_on(on);
-                                Ok(())
+                                (Ok(()), false)
                             }
-                            _ => Err(io::Error::new(io::ErrorKind::InvalidInput, "not a toggle")),
+                            _ => {
+                                let e = io::Error::new(io::ErrorKind::InvalidInput, "not a toggle");
+                                (Err(e), false)
+                            }
                         }
                     } else {
                         let written = slot.call(|d| d.set(&control, &value));
-                        if written.is_ok() {
-                            slot.record(&control, &value);
-                        }
-                        written
+                        let accepted = written.is_ok();
+                        (written, accepted)
                     };
-                    send(Update::Device(DeviceState {
-                        seq,
-                        ..slot.state(written)
-                    }));
+                    let state = slot.state(written);
+                    if accepted {
+                        slot.record(&control, &value, &before);
+                    }
+                    send(Update::Device(DeviceState { seq, ..state }));
                 }
                 Command::Scene(scene) => {
                     let results = show_scene(&mut slots, &scene, seq, &send);
@@ -225,7 +241,7 @@ pub fn run_until(
                 }
             }
             // after the command, so a reconnect its read saw replays what it just wrote
-            restore_reconnected(&mut slots, seq, &send);
+            restore_reconnected(&mut slots, seq, &send, clock());
         }
     }
     // shortcut: when the window's "Close anyway" stops waiting for the worker, the process can
@@ -237,11 +253,11 @@ pub fn run_until(
 /// Restores the saved settings of each device that reported a reconnect since the last read
 /// (#82), and sends its new state. `done` is the last command that finished: a restore isn't
 /// a command and takes no number of its own.
-fn restore_reconnected(slots: &mut [Slot], done: u64, send: &impl Fn(Update)) {
+fn restore_reconnected(slots: &mut [Slot], done: u64, send: &impl Fn(Update), now: Instant) {
     for slot in slots.iter_mut().filter(|s| !s.volatile.is_empty()) {
         // none now may still find a reconnect held back by the 10 s gap
         let why = slot.call(|d| Ok(d.take_reconnected())).ok().flatten();
-        if !slot.restore.due(why, Instant::now()) {
+        if !slot.restore.due(why, now) {
             continue;
         }
         let changes = slot.restore.changes(slot.volatile, &slot.cache);
@@ -294,6 +310,8 @@ fn show_scene(
     let mut results = Vec::new();
     for i in scene::order(&slow).into_iter().filter(|&i| lit[i]) {
         let slot = &mut slots[i];
+        // the list the plan was made from, and the changes that reached the device
+        let (mut before, mut accepted) = (Vec::new(), Vec::new());
         // (fit, what reached the device and the report's error), None when nothing was sent
         let (fit, outcome) = match &plans[i] {
             Err(e) => {
@@ -310,6 +328,7 @@ fn show_scene(
             }
             Ok(plan) if plan.changes.is_empty() => (plan.fit.clone(), None),
             Ok(plan) => {
+                before = slot.cache.clone();
                 let ran = slot.call(|d| Ok(scene::run(d, plan)));
                 // the changes before the one that failed reached the device; none when the
                 // plan was refused for a press
@@ -320,9 +339,7 @@ fn show_scene(
                     Ok(Err((i, _))) => *i,
                     Err(_) => 0,
                 };
-                for (control, value) in &plan.changes[..applied] {
-                    slot.record(control, value);
-                }
+                accepted = plan.changes[..applied].to_vec();
                 let outcome = match ran {
                     Ok(Ok(())) => (Ok(()), None),
                     // the state gets the device's own error, so it reads right (Disconnected)
@@ -341,10 +358,11 @@ fn show_scene(
         let mut error = None;
         if let Some((written, e)) = outcome {
             error = e;
-            send(Update::Device(DeviceState {
-                seq,
-                ..slot.state(written)
-            }));
+            let state = slot.state(written);
+            for (control, value) in &accepted {
+                slot.record(control, value, &before);
+            }
+            send(Update::Device(DeviceState { seq, ..state }));
         }
         results.push(SceneResult {
             device: slot.id.clone(),
@@ -387,11 +405,16 @@ impl Slot {
         })
     }
 
-    /// Remembers a value the device accepted, for restoring it later. The cache is still the
-    /// list the value was chosen from.
-    fn record(&mut self, control: &str, value: &Value) {
-        self.restore
-            .record(self.volatile, control, value, &self.cache);
+    /// Remembers a value the device accepted, for restoring it later. Call it after the read
+    /// that follows the write: a control the list before the write (`before`) didn't show,
+    /// such as a G733 effect read while the headset was off, is found in the new one, so a
+    /// restore that read raised replays this value, not an older one.
+    fn record(&mut self, control: &str, value: &Value, before: &[Control]) {
+        let shown: &[Control] = match before.iter().any(|c| c.id == control) {
+            true => before,
+            false => &self.cache,
+        };
+        self.restore.record(self.volatile, control, value, shown);
     }
 
     fn state(&mut self, written: io::Result<()>) -> DeviceState {
@@ -1238,6 +1261,8 @@ mod tests {
         writes: Arc<std::sync::Mutex<Vec<(String, Value)>>>,
         /// Refuses every write to this control with this error.
         refuse: Option<(&'static str, io::ErrorKind)>,
+        /// Reads that show nothing, like a headset that is off.
+        off_reads: usize,
     }
 
     impl Device for Forgetful {
@@ -1252,6 +1277,10 @@ mod tests {
         }
         fn controls(&mut self) -> io::Result<Vec<Control>> {
             self.reconnected = self.reads.pop_front().flatten();
+            if self.off_reads > 0 {
+                self.off_reads -= 1;
+                return Ok(Vec::new());
+            }
             let options = vec!["Off".into(), "Static".into()];
             Ok(vec![
                 Control::new(
@@ -1305,6 +1334,18 @@ mod tests {
         commands: Vec<Command>,
         refuse: Option<(&'static str, io::ErrorKind)>,
     ) -> (Vec<(String, Value)>, Vec<Update>) {
+        run_device(id, reads, commands, refuse, 0)
+    }
+
+    /// Runs the worker on a `Forgetful` whose first `off_reads` reads show nothing. Its clock
+    /// steps 30 s per restore check, as the refresh does, so the 10 s gap never decides a test.
+    fn run_device(
+        id: &'static str,
+        reads: &[Option<crate::model::Reconnect>],
+        commands: Vec<Command>,
+        refuse: Option<(&'static str, io::ErrorKind)>,
+        off_reads: usize,
+    ) -> (Vec<(String, Value)>, Vec<Update>) {
         let writes = Arc::default();
         let device = Forgetful {
             id,
@@ -1312,12 +1353,26 @@ mod tests {
             reconnected: None,
             writes: Arc::clone(&writes),
             refuse,
+            off_reads,
         };
         let (tx, rx) = mpsc::channel();
         commands.into_iter().for_each(|c| tx.send(c).unwrap());
         drop(tx);
         let updates = std::cell::RefCell::new(Vec::new());
-        run(vec![Box::new(device)], rx, |u| updates.borrow_mut().push(u));
+        let start = Instant::now();
+        let checks = std::cell::Cell::new(0);
+        let clock = || {
+            checks.set(checks.get() + 1);
+            start + Duration::from_secs(30 * checks.get())
+        };
+        let stop = AtomicBool::new(false);
+        serve(
+            vec![Box::new(device)],
+            rx,
+            |u| updates.borrow_mut().push(u),
+            &stop,
+            clock,
+        );
         let writes = std::mem::take(&mut *writes.lock().unwrap());
         (writes, updates.into_inner())
     }
@@ -1505,5 +1560,63 @@ mod tests {
         let lost = Some(("color", io::ErrorKind::NotFound));
         run_refusing(id, &[], vec![Command::Scene(Scene::Rainbow), on(id)], lost);
         assert_eq!(saved_keys(id), ["fx", restore::TOGGLE]);
+    }
+
+    /// Saves `pairs` with the switch on as `id`'s section.
+    fn save_section(id: &str, pairs: &[(&str, &str)]) {
+        let mut section: crate::config::Settings = pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        section.insert(restore::TOGGLE.into(), "on".into());
+        crate::config::save_in(crate::config::SETTINGS, id, &section).unwrap();
+    }
+
+    #[test]
+    fn a_scene_on_a_device_first_read_off_is_what_its_own_power_on_restores() {
+        use crate::model::Reconnect::PoweredOn;
+        let id = "test:restore-scene-after-off";
+        save_section(id, &[("fx", "choice:Off"), ("color", "color:000000")]);
+        // read off at detection; the scene's own read finds it on
+        let reads = [None, Some(PoweredOn)];
+        let (writes, _) = run_device(id, &reads, vec![Command::Scene(Scene::Rainbow)], None, 1);
+        let scene = [
+            ("fx".into(), Value::Index(1)),
+            ("color".into(), Value::Color([9, 9, 9])),
+        ];
+        assert_eq!(writes[..2], scene);
+        assert_eq!(writes[2..], scene, "the scene, not the older saved effect");
+        saved_keys(id);
+    }
+
+    #[test]
+    fn a_restore_that_stuck_rearms_and_one_that_did_not_stays_disarmed() {
+        use crate::model::Reconnect::{Diverged, PoweredOn};
+        let refresh = || {
+            vec![
+                Command::Refresh,
+                set_on("none", "x", Value::Trigger),
+                Command::Refresh,
+            ]
+        };
+        // power-on restore; the read after it diverges (didn't stick); two more divergences
+        let id = "test:restore-did-not-stick";
+        save_forgetful(id);
+        let reads = [
+            Some(PoweredOn),
+            Some(Diverged),
+            Some(Diverged),
+            Some(Diverged),
+        ];
+        let (writes, _) = run_device(id, &reads, refresh(), None, 0);
+        assert_eq!(writes.len(), 2, "one restore: {writes:?}");
+        saved_keys(id);
+        // the read after it is clean (stuck): a later unseen reboot is restored again
+        let id = "test:restore-stuck";
+        save_forgetful(id);
+        let reads = [Some(PoweredOn), None, Some(Diverged), None];
+        let (writes, _) = run_device(id, &reads, refresh(), None, 0);
+        assert_eq!(writes.len(), 4, "two restores: {writes:?}");
+        saved_keys(id);
     }
 }
