@@ -1182,6 +1182,30 @@ fn all_controls(revision: &str, state: &State, host: &Host) -> Vec<Control> {
     let mut controls = vec![
         readout("firmware", "Firmware", revision.into(), "Device"),
         Control::new("screen_clock", "Sync screen clock", Kind::Action).group("Screen"),
+        Control {
+            enabled: host.upload_ready,
+            ..Control::new(
+                "screen_picture",
+                "Stored pictures",
+                Kind::Picture {
+                    width: SCREEN_SIDE as u16,
+                    height: SCREEN_SIDE as u16,
+                    slots: (1..=SCREEN_SLOTS).map(|n| format!("Picture {n}")).collect(),
+                },
+            )
+        }
+        .group("Screen"),
+        readout(
+            "screen_state",
+            "Picture upload",
+            if host.upload_ready {
+                "Ready (overwrites, can't be read back)"
+            } else {
+                "Wait 10 s between uploads"
+            }
+            .into(),
+            "Screen",
+        ),
         Control::new(
             "backlight",
             "Backlight on",
@@ -2741,6 +2765,19 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
                 Ok(())
             }
             ("direction", _) if state.led.mode == 13 && self.host.unsaved => Err(picture_waits()),
+            ("screen_picture", Value::Picture(slot, pixels)) => {
+                let slot = u8::try_from(*slot).ok().ok_or_else(invalid)?;
+                let (start, pages) = encode_still(slot, pixels).ok_or_else(invalid)?;
+                if !self.upload_ready() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "one upload per 10 s",
+                    ));
+                }
+                let (link, _) = self.link()?;
+                link.upload_screen(&start, &pages)
+                    .inspect_err(|_| self.drop_link())
+            }
             ("screen_clock", Value::Trigger) => {
                 let (year, rest) = local_time()?;
                 let report = encode_clock(year, rest).ok_or_else(invalid)?;
@@ -3936,6 +3973,44 @@ mod tests {
         assert!(denied(l.upload_screen(&start, &pages[1..])));
         assert!(denied(l.upload_screen(&pages[0], &pages)));
         assert!(l.transport.log.is_empty());
+    }
+
+    #[test]
+    fn set_uploads_a_screen_picture_once_per_cooldown() {
+        let pixels = vec![[9u8; 3]; SCREEN_SIDE * SCREEN_SIDE];
+        let mut dev = sim(&["a501"]);
+        dev.set("screen_picture", &Value::Picture(4, pixels.clone()))
+            .unwrap();
+        let ops = sent(&dev.link.as_ref().unwrap().0);
+        let upload: Vec<u8> = ops
+            .into_iter()
+            .filter(|o| *o != op::IDENTIFY && *o != op::GET_REV)
+            .collect();
+        assert_eq!(upload[0], op::SCREEN_START);
+        assert!(upload[1..].iter().all(|o| *o == op::SCREEN_DATA) && upload.len() == 587);
+        // within the cooldown: refused before anything is sent
+        let again = dev.set("screen_picture", &Value::Picture(0, pixels.clone()));
+        assert_eq!(again.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        let c = controls_for(
+            "1.13",
+            &captured_state(),
+            &Host {
+                upload_ready: false,
+                ..Host::default()
+            },
+        );
+        assert!(!c.iter().find(|c| c.id == "screen_picture").unwrap().enabled);
+        // a sixth slot or a wrong size never reaches the link
+        let mut dev = sim(&[]);
+        assert!(
+            dev.set("screen_picture", &Value::Picture(5, pixels))
+                .is_err()
+        );
+        assert!(
+            dev.set("screen_picture", &Value::Picture(0, vec![[0; 3]; 10]))
+                .is_err()
+        );
+        assert!(dev.link.is_none());
     }
 
     #[test]
