@@ -45,13 +45,15 @@ To remove it, run `sudo ./uninstall.sh` from the same folder, with the same `--p
 
 ## Scenes from the command line
 
-`rgbgui --scene <scene>` shows a lighting scene on every device through the running app, then exits. The scene is `off`, `white`, `rainbow` or `static:RRGGBB` (a hex colour, such as `static:ff0000`). It exits 0 once the app has queued the scene, 1 if the app isn't running or didn't take it, and 2 for a scene it doesn't know. It never starts the app or drives a device itself. Bind it to keys in Hyprland, for example:
+`rgbgui --scene <scene>` shows a lighting scene on every device through the running app, then exits. The scene is `off`, `white`, `rainbow` or `static:RRGGBB` (a hex colour, such as `static:ff0000`). It exits 0 once the app has queued the scene, 1 if the app isn't running or didn't take it, and 2 for a scene it doesn't know. It never starts the app or drives a device itself. Bind it to keys in Hyprland, for example in `~/.config/hypr/hyprland.lua` (Hyprland 0.55 and later):
 
+```lua
+hl.bind("SUPER + F9", hl.dsp.exec_cmd("rgbgui --scene off"))
+hl.bind("SUPER + F10", hl.dsp.exec_cmd("rgbgui --scene static:ff0000"))
+hl.bind("SUPER + F11", hl.dsp.exec_cmd("rgbgui --scene rainbow"))
 ```
-bind = SUPER, F9, exec, rgbgui --scene off
-bind = SUPER, F10, exec, rgbgui --scene static:ff0000
-bind = SUPER, F11, exec, rgbgui --scene rainbow
-```
+
+Before 0.55, `hyprland.conf` takes the same binds as `bind = SUPER, F9, exec, rgbgui --scene off`.
 
 ## Build from source
 
