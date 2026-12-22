@@ -5568,10 +5568,15 @@ mod tests {
     /// Consumer bindings on the mouse, in two runs (#80). `RGBGUI_G502_ACTION_STEP=save`:
     /// through the normal Save path, the battery-check button (G9) becomes "Browser back"
     /// (AC Back, 0x0224); the user presses G9 in a browser and it goes back a page.
-    /// `restore`: puts the original profile 1 back, from the keyboard alone if need be.
+    /// `restore`: puts G9 back, from the keyboard alone if need be. Both work from the live
+    /// sector, so a profile changed since the research dump is handled, and both refuse
+    /// unless only G9's word (bytes 64-67) and the CRC differ. Run it in its own session,
+    /// not while the G-Shift test (also G9) is applied: each refuses the other's state.
     #[test]
     #[ignore = "writes G502 flash; needs RGBGUI_LIVE_WRITE=<this test>"]
     fn live_browser_back() {
+        const BATTERY_CHECK: [u8; 4] = [0x90, 0x0C, 0xFF, 0x00];
+        const BROWSER_BACK: [u8; 4] = [0x80, 0x03, 0x02, 0x24];
         if !crate::devices::live_write_opt_in("devices::g502::tests::live_browser_back") {
             return;
         }
@@ -5586,29 +5591,35 @@ mod tests {
         assert_eq!(s.active, 1, "profile 1 active");
         assert!(s.read_only.is_none(), "{:?}", s.read_only);
         let current = s.read_sector(1).unwrap();
-        let original: [u8; SECTOR_SIZE] = P1.try_into().unwrap();
+        let only_g9 = |a: &[u8; SECTOR_SIZE], b: &[u8; SECTOR_SIZE]| {
+            (0..SECTOR_SIZE).all(|i| a[i] == b[i] || (64..68).contains(&i) || i >= 253)
+        };
         if step == "save" {
             assert_eq!(
-                current, original,
-                "profile 1 unchanged since the research dump"
+                current[64..68],
+                BATTERY_CHECK,
+                "G9 must start as the battery check"
             );
-            s.staged = Profile(browser_back_test_sector(&original));
+            let target = browser_back_test_sector(&current);
+            assert!(only_g9(&current, &target) && target[64..68] == BROWSER_BACK);
+            s.staged = Profile(target);
             s.save().unwrap();
-            assert_eq!(
-                s.read_sector(1).unwrap(),
-                browser_back_test_sector(&original)
-            );
+            assert_eq!(s.read_sector(1).unwrap(), target);
             println!(">>> Saved. In a browser, press G9 (battery check): it goes back a page.");
         } else {
-            if current == original {
-                println!(">>> Profile 1 is already the original; nothing to write.");
+            if current[64..68] == BATTERY_CHECK {
+                println!(">>> G9 is already the battery check; nothing to write.");
                 return;
             }
             assert_eq!(
-                current,
-                browser_back_test_sector(&original),
-                "only the test change; not restoring"
+                current[64..68],
+                BROWSER_BACK,
+                "G9 isn't the test's Browser back; not restoring"
             );
+            let mut original = current;
+            original[64..68].copy_from_slice(&BATTERY_CHECK);
+            seal(&mut original);
+            assert!(only_g9(&current, &original));
             s.backup().unwrap();
             s.check_writable().unwrap();
             assert_eq!(
