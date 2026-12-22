@@ -55,19 +55,27 @@ pub struct SceneResult {
     pub error: Option<String>,
 }
 
-/// The order to apply plans in: devices that pace their writes last, so the scene shows on
-/// the fast ones first. Stable otherwise.
-pub fn order(plans: &[ScenePlan]) -> Vec<usize> {
-    let mut i: Vec<usize> = (0..plans.len()).collect();
-    i.sort_by_key(|&n| plans[n].slow);
+/// The order to apply plans in, from each plan's `slow` flag: devices that pace their writes
+/// last, so the scene shows on the fast ones first. Stable otherwise.
+pub fn order(slow: &[bool]) -> Vec<usize> {
+    let mut i: Vec<usize> = (0..slow.len()).collect();
+    i.sort_by_key(|&n| slow[n]);
     i
 }
 
-/// Applies one device's plan. The error names the change that failed and keeps its kind, so a
-/// permission or disconnect error still reads as one.
-pub fn run(device: &mut dyn Device, plan: &ScenePlan) -> io::Result<()> {
-    apply(device, &plan.changes)
-        .map_err(|(i, e)| io::Error::new(e.kind(), format!("{} failed: {e}", plan.changes[i].0)))
+/// Applies one device's plan. A plan that presses an action (a `Trigger`: save, apply, reset)
+/// is refused before anything is sent, whatever the driver planned. The error is the control
+/// it failed on and the device's own error, kind and OS code intact, so a lost device still
+/// reads as disconnected.
+pub fn run(device: &mut dyn Device, plan: &ScenePlan) -> Result<(), (String, io::Error)> {
+    if let Some((id, _)) = plan.changes.iter().find(|(_, v)| *v == Value::Trigger) {
+        let e = io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "a scene never presses an action",
+        );
+        return Err((id.clone(), e));
+    }
+    apply(device, &plan.changes).map_err(|(i, e)| (plan.changes[i].0.clone(), e))
 }
 
 /// For drivers' tests: whether `plan` fits `controls` (the driver's full state). Every change
@@ -84,6 +92,9 @@ pub(crate) fn check_plan(
     }
     let mut state = controls.to_vec();
     for (id, value) in &plan.changes {
+        if *value == Value::Trigger {
+            return Err(format!("{id}: a press"));
+        }
         match state.iter().find(|c| c.id == *id) {
             None => return Err(format!("{id}: no such control")),
             Some(c) if c.kind == Kind::Action => return Err(format!("{id}: an Action")),
@@ -181,22 +192,36 @@ mod tests {
 
     #[test]
     fn slow_devices_go_last_and_run_names_the_failed_change() {
-        let mut slow = ScenePlan::exact(changes(&["s"]));
-        slow.slow = true;
-        let plans = [
-            slow,
-            ScenePlan::unsupported(""),
-            ScenePlan::exact(changes(&["a"])),
-        ];
-        assert_eq!(order(&plans), [1, 2, 0]);
+        assert_eq!(order(&[true, false, false]), [1, 2, 0]);
 
         let mut d = Fake::new("d", ScenePlan::unsupported(""));
         d.refuse = vec!["f1"];
         d.kind = io::ErrorKind::PermissionDenied;
-        let e = run(&mut d, &ScenePlan::close(changes(&["f1", "f2"]), "near")).unwrap_err();
-        assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
-        assert_eq!(e.to_string(), "f1 failed: f1 refused");
+        let (id, e) = run(&mut d, &ScenePlan::close(changes(&["f1", "f2"]), "near")).unwrap_err();
+        assert_eq!(
+            (id.as_str(), e.kind()),
+            ("f1", io::ErrorKind::PermissionDenied)
+        );
+        assert_eq!(e.to_string(), "f1 refused");
         assert!(d.sets.is_empty());
+    }
+
+    #[test]
+    fn a_press_in_a_plan_is_refused_before_anything_is_sent() {
+        let mut d = Fake::new("d", ScenePlan::unsupported(""));
+        let plan = ScenePlan::exact(vec![
+            ("color".into(), Value::Index(0)),
+            ("save".into(), Value::Trigger),
+        ]);
+        let (id, e) = run(&mut d, &plan).unwrap_err();
+        assert_eq!(
+            (id.as_str(), e.kind()),
+            ("save", io::ErrorKind::InvalidInput)
+        );
+        assert!(d.sets.is_empty());
+        let controls = [Control::new("save", "Save", Kind::Action)];
+        let press = ScenePlan::exact(vec![("save".into(), Value::Trigger)]);
+        assert!(check_plan(&controls, &press).is_err());
     }
 
     #[test]
