@@ -154,11 +154,17 @@ pub fn dks_cells(maps: [u8; 4]) -> Vec<u8> {
         .collect()
 }
 
-/// `None` for a malformed grid, and for a row whose last stage ("release past start") is
-/// "End of hold" or "Hold through": a hold starting there has nothing to release it, and
-/// neither the vendor app nor sharkfin ever produce one.
+/// A DKS row (one action's four stages, 0..=3 each) the board can end. 2 holds the key from
+/// its stage to the next one; 3 is still holding at the next stage, so a 2 or 3 must follow it.
+/// No hold starts at the last stage ("release past start"): nothing would release it. The
+/// vendor app and sharkfin never write either.
+fn dks_row_ok(row: &[u8]) -> bool {
+    row[3] <= 1 && (0..3).all(|s| row[s] != 3 || row[s + 1] >= 2)
+}
+
+/// `None` for a malformed grid, or one with a row the board can't end (`dks_row_ok`).
 pub fn dks_maps(cells: &[u8]) -> Option<[u8; 4]> {
-    if cells.len() != 16 || cells.iter().any(|c| *c > 3) || cells.chunks(4).any(|r| r[3] > 1) {
+    if cells.len() != 16 || cells.iter().any(|c| *c > 3) || !cells.chunks(4).all(dks_row_ok) {
         return None;
     }
     let mut maps = [0; 4];
@@ -189,11 +195,14 @@ fn binding_ok(r: &Report) -> bool {
         && r[12..].iter().all(|b| *b == 0)
 }
 
-/// The DKS bytes of a 0x1A record: in DKS mode a start point of 3..=23 and no row starting a
-/// hold at its last stage (nothing would release it); in any other mode, all zero.
+/// The DKS bytes of a 0x1A record: in DKS mode a start point of 3..=23 and only rows the
+/// board can end (`dks_row_ok`); in any other mode, all zero.
 fn dks_bytes_ok(r: &Report) -> bool {
     if r[3] == DKS {
-        (3..=23).contains(&r[11]) && r[12..16].iter().all(|m| m >> 6 <= 1)
+        (3..=23).contains(&r[11])
+            && r[12..16]
+                .iter()
+                .all(|m| dks_row_ok(&dks_cells([*m, 0, 0, 0])))
     } else {
         r[11..16] == [0; 5]
     }
@@ -1244,8 +1253,8 @@ fn dks_controls(host: &Host) -> Vec<Control> {
                 rows: (1..=4).map(|n| format!("Action {n}")).collect(),
                 cols: DKS_STAGES.iter().map(|c| c.to_string()).collect(),
                 options: DKS_EVENTS.iter().map(|c| c.to_string()).collect(),
-                // the last stage takes None or Tap only: a hold starting there never ends
-                allowed: vec![vec![], vec![], vec![], vec![0, 1]],
+                // a hold starting at the last stage never ends, nor a Keep holding before it
+                allowed: vec![vec![], vec![], vec![0, 1, 2], vec![0, 1]],
                 values: KEYS
                     .iter()
                     .map(|k| {
@@ -5145,6 +5154,20 @@ mod tests {
             held[7] = last; // action 2, release past start
             assert!(dks_maps(&held).is_none(), "last stage {last}");
         }
+        // a Keep holding (3) needs a hold after it; a Hold to next (2) ends on its own
+        for (row, ok) in [
+            ([3, 0, 0, 0], false),
+            ([3, 1, 0, 0], false),
+            ([0, 0, 3, 0], false),
+            ([3, 2, 0, 0], true),
+            ([0, 3, 3, 2], false),
+            ([0, 3, 2, 0], true),
+            ([2, 0, 0, 0], true),
+        ] {
+            let mut grid = cells.clone();
+            grid[4..8].copy_from_slice(&row);
+            assert_eq!(dks_maps(&grid).is_some(), ok, "{row:?}");
+        }
         let key = HallKey {
             mode: DKS,
             dks_maps: [0x05, 0, 0, 0],
@@ -5182,6 +5205,9 @@ mod tests {
             held[13] = map;
             assert!(!payload_ok(&held), "{map:#04x}: a hold from the last stage");
         }
+        let mut lone = r;
+        lone[13] = 0x30; // action 2: Keep holding at release from bottom, then nothing
+        assert!(!payload_ok(&lone));
         assert_eq!(
             hall_change(HALL_DEFAULT, "hall_dks_start", 1.2).map(|k| k.dks_start),
             Some(10)
@@ -5314,7 +5340,7 @@ mod tests {
         };
         assert_eq!(
             allowed,
-            &vec![vec![], vec![], vec![], vec![0, 1]],
+            &vec![vec![], vec![], vec![0, 1, 2], vec![0, 1]],
             "as dks_maps refuses"
         );
         assert_eq!(values[i].as_deref(), Some(&cells[..]));
