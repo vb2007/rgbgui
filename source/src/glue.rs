@@ -711,14 +711,18 @@ pub fn connect(ui: &AppWindow) -> Connection {
             }
         }
     });
-    let (s, f) = (send.clone(), found.clone());
+    let (l, f) = (link.clone(), found.clone());
     backend.on_set_selected_keys(move |d, c, v| {
         let keys = f(&d, &c)
             .map(|c| c.keys.iter().collect())
             .unwrap_or(Vec::<Key>::new());
+        // one batch, so a key's refusal stays on the banner past the next key's success
+        let mut link = l.lock().unwrap();
+        let first = link.sent + 1;
         for k in keys.iter().filter(|k| k.selected) {
-            s(d.clone(), c.clone(), Value::KeyValue(index(k.led), v));
+            link.set(&d, &c, Value::KeyValue(index(k.led), v));
         }
+        link.batch(&d, first);
     });
     let (l, weak) = (link.clone(), ui.as_weak());
     backend.on_apply_action(move |d, c, named, chord| {
@@ -891,7 +895,7 @@ struct Link {
     /// (device, control, key position) → the number of the last key-map action sent to that
     /// key, until it has run: the key shows as pending meanwhile.
     actions: HashMap<(String, String, usize), u64>,
-    /// device → the key-map batch last applied to it: its last command's number, and the
+    /// device → the per-key batch last applied to it: its last command's number, and the
     /// first refusal among its replies, which the banner keeps (see `Batch`).
     batches: HashMap<String, Batch>,
     /// The highest command number a reply has answered: below `written`, writes are queued.
@@ -905,7 +909,8 @@ struct Link {
     abandon: bool,
 }
 
-/// One "Apply to selected keys": a run of key-map writes to one device. A refusal in it stays
+/// One "Apply to selected keys": a run of per-key writes to one device (key-map actions, or
+/// one value for several keys). A refusal in it stays
 /// on the banner while the rest of the batch runs, and until a later command or refresh after
 /// the batch replies, so the next key's success doesn't hide it.
 #[derive(Default)]

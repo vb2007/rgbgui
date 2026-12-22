@@ -130,6 +130,20 @@ impl Device for Mock {
                 "Fn can't be remapped on this keyboard",
             ));
         }
+        // Fn's key mode is fixed, like Esc's and Fn's on the AK820: a refusal for one key of a
+        // multi-key apply
+        if let Value::KeyValue(i, _) = value
+            && self.state.iter().any(|c| {
+                c.id == control
+                    && control == "key-mode"
+                    && matches!(&c.kind, Kind::PerKeyValue { keys, .. } if keys.iter().any(|k| k.led_index == *i && k.label == "Fn"))
+            })
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Fn's key mode is fixed on this keyboard",
+            ));
+        }
         // as on the AK820: every row's hold must end
         if let (true, Value::KeyGrid(_, cells)) = (control == "dks", value)
             && super::ajazz_ak820_max::dks_maps(cells).is_none()

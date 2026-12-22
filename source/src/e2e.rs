@@ -544,6 +544,37 @@ async fn scenario() {
         key.known && key.value == 0.0 && value(&ui, "mock:keyboard/key-mode/2") == "Normal"
     })
     .await;
+    // one value for several keys is one batch: the mock refuses Fn's key mode, and the next
+    // key's success doesn't hide that refusal from the banner
+    let modes = control(&ui, "mock:keyboard", "key-mode").keys;
+    let fn_led = modes.iter().find(|k| k.label == "Fn").unwrap().led;
+    let after = modes
+        .iter()
+        .map(|k| k.led)
+        .filter(|l| *l > fn_led)
+        .min()
+        .unwrap();
+    press(&ui, &format!("mock:keyboard/key-mode/{fn_led}"));
+    press(&ui, &format!("mock:keyboard/key-mode/{after}"));
+    by_label(&ui, "Apply Key mode to selected keys").invoke_accessible_default_action();
+    until("the key after Fn applied", || {
+        value(&ui, &format!("mock:keyboard/key-mode/{after}")) == "Normal"
+    })
+    .await;
+    let kb = devices(&ui)
+        .into_iter()
+        .find(|d| d.id == "mock:keyboard")
+        .unwrap();
+    assert_eq!(
+        kb.state,
+        crate::DeviceState::Error,
+        "Fn's refusal left the banner"
+    );
+    assert!(
+        kb.message.contains("Fn's key mode"),
+        "banner says {}",
+        kb.message
+    );
     // set-choice: click the ComboBox, Down, Enter (500 Hz → 1000 Hz)
     select(&ui, "mock:mouse").await;
     let down: slint::SharedString = slint::platform::Key::DownArrow.into();
