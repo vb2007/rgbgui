@@ -50,12 +50,11 @@ impl Drop for Connection {
 
 impl Connection {
     /// Sends a command through the Link, numbered like every other command, so its replies
-    /// settle what was sent before it; does nothing once `finish` has closed the channel.
-    pub fn sender(&self) -> impl Fn(Command) + 'static {
+    /// settle what was sent before it. Returns whether it was queued: not once `finish` has
+    /// closed the channel. Callable from any thread (#143's socket requests).
+    pub fn sender(&self) -> impl Fn(Command) -> bool + Send + Sync + 'static {
         let link = self.link.clone();
-        move |c| {
-            link.lock().unwrap().send(c);
-        }
+        move |c| link.lock().unwrap().send(c).is_some()
     }
 
     /// Closes the command channel and lets the worker drain it. After `limit`, the worker
