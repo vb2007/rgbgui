@@ -117,11 +117,11 @@ Then reboot. Replugging refreshes only the USB devices, and permissions set by o
 
 ## How it works
 
-- Each driver describes its device as a list of typed controls: choices, sliders, colours, toggles, LED strips, per-key colours and values, button maps and actions. One generic page renders them all, so a new device needs no UI code.
+- Each driver describes its device as a list of typed controls: choices, sliders, colours, toggles, readouts, LED strips, per-key colours, values and grids, button and key maps, macros, screen pictures and actions. One generic page renders them all, so a new device needs no UI code.
 - Device I/O runs on a worker thread, so a slow or unplugged device never blocks the window.
 - **Guards:**
   - The keyboard and RAM drivers send only the commands on their own allowlists and refuse everything else before it reaches the device. The keyboard's screen pictures go through one upload path of their own, which takes only a whole still picture. The Logitech drivers send a fixed set of HID++ calls.
-  - The keyboard keeps 2 s of silence after each write and uploads at most one picture per 10 s: a per-key picture only when you press "Apply", a screen picture only after you confirm it, its pages 20 ms apart.
+  - The keyboard keeps 2 s of silence after each write and uploads at most one picture per 10 s: a per-key picture only when you press "Apply key colours", a screen picture only after you confirm it, its pages 20 ms apart.
   - The Steam Controller driver sends only the LED, auto power-off and haptics settings with their read-backs, and one fixed test pulse (the kernel's own mode-switch pulse) as an output report. It re-checks that Steam isn't running before it opens the controller and before each write, and once more before each refresh's read-backs.
   - Mouse profile edits stay staged until "Save to mouse", and the profile sectors are backed up before the first flash write. Switching to a disabled profile enables it in flash at once (one write, backed up first).
 
