@@ -9,7 +9,7 @@ use crate::{AppWindow, Backend, Control, ControlKind};
 use i_slint_backend_testing::{ElementHandle, ElementQuery};
 use slint::platform::PointerEventButton;
 use slint::{Color, ComponentHandle, Model};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::task::{Poll, Waker};
 use std::time::Duration;
@@ -618,16 +618,6 @@ async fn scenario() {
     })
     .await;
 
-    // Closing waits for queued writes: a slow save keeps one queued, so the window stays,
-    // shows "Finishing device writes…", and hides once the save has run.
-    ui.global::<Backend>()
-        .invoke_trigger("mock:keyboard".into(), "save".into());
-    ui.window()
-        .dispatch_event(slint::platform::WindowEvent::CloseRequested);
-    assert!(ui.window().is_visible(), "closed with a write queued");
-    assert!(ui.global::<Backend>().get_finishing());
-    until("closed after the writes ran", || !ui.window().is_visible()).await;
-
     // The tray's quick scenes go through the Link, numbered like every command (#81): a scene
     // sent that way reaches the mock devices.
     let send = connection.sender();
@@ -671,16 +661,63 @@ async fn scenario() {
     drop(guard);
     std::fs::remove_dir_all(&dir).unwrap();
 
-    // Closing the window quits, unless the tray's opt-in "keep running" is on (#81). The
-    // tray itself isn't created here: it would register on the real session bus.
-    let quits = Rc::new(std::cell::Cell::new(0));
-    for (close_to_tray, want) in [(true, 0), (false, 1)] {
-        let q = quits.clone();
-        crate::glue::on_close(&ui, move || close_to_tray, move || q.set(q.get() + 1));
+    // Closing (#81, #68). The tray itself isn't created here: it would register on the real
+    // session bus. With keep-running on, the window hides and nothing quits; otherwise it
+    // quits, but only once queued device writes have run ("Finishing device writes…"), and a
+    // show request meanwhile cancels the close.
+    let backend = ui.global::<Backend>();
+    let (quits, keep) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(true)));
+    let (q, k) = (quits.clone(), keep.clone());
+    crate::glue::on_close(
+        &ui,
+        &connection,
+        move || k.get(),
+        move || q.set(q.get() + 1),
+    );
+    let close = || {
         ui.window()
-            .dispatch_event(slint::platform::WindowEvent::CloseRequested);
-        assert_eq!(quits.get(), want, "close_to_tray = {close_to_tray}");
+            .dispatch_event(slint::platform::WindowEvent::CloseRequested)
+    };
+    let saves = || {
+        control(&ui, "mock:keyboard", "presses")
+            .text
+            .parse::<u32>()
+            .unwrap()
+    };
+    let save = || backend.invoke_trigger("mock:keyboard".into(), "save".into());
+    save(); // slow (100 ms): queued while closing
+    close();
+    assert!(
+        !ui.window().is_visible() && quits.get() == 0,
+        "keep-running quit"
+    );
+    crate::glue::bring_forward(&ui).unwrap();
+    keep.set(false);
+    let before = saves();
+    save();
+    close();
+    assert!(
+        ui.window().is_visible() && backend.get_finishing(),
+        "closed with a write queued"
+    );
+    assert_eq!(quits.get(), 0);
+    until("quit after the writes", || quits.get() == 1).await;
+    assert_eq!(saves(), before + 1, "quit before the save ran");
+    // a show request while finishing cancels the close
+    crate::glue::bring_forward(&ui).unwrap();
+    save();
+    close();
+    assert!(backend.get_finishing());
+    crate::glue::bring_forward(&ui).unwrap();
+    assert!(!backend.get_finishing());
+    until("save ran", || saves() == before + 2).await;
+    for _ in 0..20 {
+        sleep(Duration::from_millis(10)).await; // the barrier's reply
     }
+    assert_eq!(quits.get(), 1, "quit after a show request");
+    // nothing queued: quits at once
+    close();
+    assert_eq!(quits.get(), 2);
     connection.finish(Duration::from_secs(5));
 }
 

@@ -136,6 +136,8 @@ fn tray_host_ready() -> bool {
 /// has no platform window until the loop has run, so the focus request then waits a moment.
 /// For a second launch (#107) and the tray.
 pub fn bring_forward(ui: &AppWindow) -> Result<(), slint::PlatformError> {
+    // asked for while closing waits on device writes: stay (see `on_close`)
+    ui.global::<Backend>().set_finishing(false);
     ui.window().set_minimized(false);
     ui.show()?;
     if focus(ui).is_none() {
@@ -187,16 +189,43 @@ pub fn tray(ui: &AppWindow, connection: &Connection, quit: Rc<dyn Fn()>) -> Opti
 
 /// Closing the window hides it and calls `quit`, unless `close_to_tray` says the user opted
 /// in (the tray menu's "Keep running when the window closes", off on every start).
+///
+/// Without the tray's keep-running, closing waits for device writes still queued (slow flash
+/// writes take seconds each): the window stays with "Finishing device writes…" until a Refresh
+/// sent as a barrier is answered (the worker runs commands in order), and the glue then asks
+/// to close again. "Close anyway" quits at once and makes `Connection::finish` drop the rest
+/// of the queue. A show request meanwhile (`bring_forward`) cancels the close. `quit` stays
+/// the only way out, so the instance is marked closing before the loop stops (#107).
 pub fn on_close(
     ui: &AppWindow,
+    connection: &Connection,
     close_to_tray: impl Fn() -> bool + 'static,
     quit: impl Fn() + 'static,
 ) {
+    let quit = Rc::new(quit);
+    let (weak, l, q) = (ui.as_weak(), connection.link.clone(), quit.clone());
     ui.window().on_close_requested(move || {
-        if !close_to_tray() {
-            quit();
+        if close_to_tray() {
+            return slint::CloseRequestResponse::HideWindow;
         }
-        slint::CloseRequestResponse::HideWindow
+        let mut link = l.lock().unwrap();
+        if link.idle() || link.drained() {
+            link.closing = None;
+            q();
+            return slint::CloseRequestResponse::HideWindow;
+        }
+        if link.closing.is_none() {
+            link.closing = link.send(Command::Refresh);
+        }
+        if let Some(ui) = weak.upgrade() {
+            ui.global::<Backend>().set_finishing(true);
+        }
+        slint::CloseRequestResponse::KeepWindowShown
+    });
+    let l = connection.link.clone();
+    ui.global::<Backend>().on_close_now(move || {
+        l.lock().unwrap().abandon = true;
+        quit();
     });
 }
 
@@ -274,7 +303,7 @@ pub fn connect(ui: &AppWindow) -> Connection {
         let Some(ui) = weak.upgrade() else { return };
         publish_picture(&ui, &ps.lock().unwrap());
         publish_macro(&ui, ms.lock().unwrap().view());
-        close_when_drained(&ui, &l.lock().unwrap());
+        close_when_drained(&ui, &mut l.lock().unwrap());
         let model = ui.global::<Backend>().get_devices();
         let Some(devices) = model.as_any().downcast_ref::<VecModel<Device>>() else {
             return;
@@ -327,7 +356,6 @@ pub fn connect(ui: &AppWindow) -> Connection {
     });
 
     link.lock().unwrap().tx = Some(tx);
-    close_guard(ui, &link);
 
     // Read-only values (battery and so on) aren't pushed by the worker.
     let refresh = Timer::default();
@@ -496,38 +524,16 @@ pub fn connect(ui: &AppWindow) -> Connection {
     }
 }
 
-/// Keeps the window open while device writes are still queued (slow flash writes can take
-/// seconds each), showing "Finishing device writes…", and closes it once they have run. A
-/// Refresh sent as a barrier marks that point, since the worker runs commands in order.
-/// "Close anyway" closes at once and makes `Connection::finish` drop the rest of the queue.
-fn close_guard(ui: &AppWindow, link: &Arc<Mutex<Link>>) {
-    let (weak, l) = (ui.as_weak(), link.clone());
-    ui.window().on_close_requested(move || {
-        let mut link = l.lock().unwrap();
-        if link.idle() {
-            return slint::CloseRequestResponse::HideWindow;
-        }
-        if link.closing.is_none() {
-            link.closing = link.send(Command::Refresh);
-        }
-        if let Some(ui) = weak.upgrade() {
-            ui.global::<Backend>().set_finishing(true);
-        }
-        slint::CloseRequestResponse::KeepWindowShown
-    });
-    let (weak, l) = (ui.as_weak(), link.clone());
-    ui.global::<Backend>().on_close_now(move || {
-        l.lock().unwrap().abandon = true;
-        if let Some(ui) = weak.upgrade() {
-            let _ = ui.hide();
-        }
-    });
-}
-
-/// Closes the window once the close guard's barrier has been answered.
-fn close_when_drained(ui: &AppWindow, link: &Link) {
+/// Once the close barrier (see `on_close`) is answered, asks to close again, which now quits;
+/// unless a show request cancelled the close meanwhile.
+fn close_when_drained(ui: &AppWindow, link: &mut Link) {
     if link.drained() {
-        let _ = ui.hide();
+        if ui.global::<Backend>().get_finishing() {
+            ui.window()
+                .dispatch_event(slint::platform::WindowEvent::CloseRequested);
+        } else {
+            link.closing = None;
+        }
     }
 }
 
@@ -638,8 +644,10 @@ struct Link {
     /// device → the key-map batch last applied to it: its last command's number, and the
     /// first refusal among its replies, which the banner keeps (see `Batch`).
     batches: HashMap<String, Batch>,
-    /// The highest command number a reply has answered: below `sent`, writes are still queued.
+    /// The highest command number a reply has answered: below `written`, writes are queued.
     answered: u64,
+    /// The number of the last write sent (any command but a Refresh).
+    written: u64,
     /// While closing: the number of the Refresh sent as a barrier. Its list means every
     /// earlier command has run, including writes to a device that never replies.
     closing: Option<u64>,
@@ -660,8 +668,12 @@ struct Batch {
 
 impl Link {
     fn send(&mut self, command: Command) -> Option<u64> {
+        let write = command != Command::Refresh;
         self.tx.as_ref()?.send(command).ok()?;
         self.sent += 1;
+        if write {
+            self.written = self.sent;
+        }
         Some(self.sent)
     }
 
@@ -724,9 +736,9 @@ impl Link {
         led < in_flight.fold(shown, |limit, &(_, n)| limit.min(n))
     }
 
-    /// No command waits for its reply.
+    /// No write waits for its reply (a periodic refresh doesn't count).
     fn idle(&self) -> bool {
-        self.sent <= self.answered
+        self.written <= self.answered
     }
 
     /// The close guard's barrier has been answered: every earlier command has run.
