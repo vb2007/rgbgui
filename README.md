@@ -21,7 +21,22 @@ In progress: the Gigabyte Z790 AORUS ELITE DDR4 motherboard's RGB Fusion 2 ([#6]
 
 Planned per device: keymap and macro editing ([#41](https://github.com/vb2007/rgbgui/issues/41), [#24](https://github.com/vb2007/rgbgui/issues/24)), the AK820 MAX's screen ([#42](https://github.com/vb2007/rgbgui/issues/42)) and its remaining settings ([#45](https://github.com/vb2007/rgbgui/issues/45)), the G733 equalizer write ([#37](https://github.com/vb2007/rgbgui/issues/37)) and reconnect handling ([#39](https://github.com/vb2007/rgbgui/issues/39), [#47](https://github.com/vb2007/rgbgui/issues/47)), and the RAM's power-off check ([#43](https://github.com/vb2007/rgbgui/issues/43)) and remaining protocol experiments ([#44](https://github.com/vb2007/rgbgui/issues/44)).
 
-## Build and run
+## Install from a release
+
+Each [release](https://github.com/vb2007/rgbgui/releases) has a prebuilt package for x86_64 Linux with glibc 2.35 or newer (Ubuntu 22.04, Debian 12, Fedora 36, Arch and later). It needs fontconfig and the usual desktop libraries (Wayland or X11, xkbcommon, OpenGL), which any desktop already has. Download `rgbgui-<version>-x86_64-linux.tar.gz` and `SHA256SUMS`, then:
+
+```sh
+sha256sum -c SHA256SUMS
+tar xzf rgbgui-<version>-x86_64-linux.tar.gz
+cd rgbgui-<version>-x86_64-linux
+sudo ./install.sh
+```
+
+The installer puts the app in `/usr/local/bin`, its menu entry and icon in `/usr/local/share`, and the [device rules](#device-permissions) in `/usr/local/lib/udev/rules.d` and `/usr/local/lib/modules-load.d`, leaving `/etc` to you. Then it loads `i2c-dev` and reloads the udev rules. Log out and back in, or reboot, so your user can open the devices. `--prefix /usr` installs under `/usr` instead. Running it again upgrades in place.
+
+To remove it, run `sudo ./uninstall.sh` from the same folder, with the same `--prefix` if you gave one. It keeps your settings in `~/.config/rgbgui` unless you add `--purge`.
+
+## Build from source
 
 You need Linux, a current stable [Rust](https://www.rust-lang.org/learn/get-started) toolchain and the fontconfig development files (`libfontconfig-dev` on Debian and Ubuntu, `fontconfig` on Arch).
 
@@ -41,7 +56,7 @@ RGBGUI_MOCK=1 cargo run
 
 ### Device permissions
 
-By default only root can open the device nodes. The rules in [`udev/`](udev/) give the logged-in user access to the devices the app drives. For the keyboard and the mouse, that's only their configuration interface, so the interfaces that carry keystrokes and pointer movement stay root-only. The I2C rule is broader: it opens the whole chipset SMBus, including the RAM sticks' SPD EEPROMs, to any program you run. The `048d:5702` (motherboard) and NVIDIA I2C lines are for the drivers still in progress. `i2c-dev` is loaded at boot so that the RAM and GPU buses get device nodes.
+By default only root can open the device nodes. The release installer sets this up; for a build from source, do it by hand. The rules in [`udev/`](udev/) give the logged-in user access to the devices the app drives. For the keyboard and the mouse, that's only their configuration interface, so the interfaces that carry keystrokes and pointer movement stay root-only. The I2C rule is broader: it opens the whole chipset SMBus, including the RAM sticks' SPD EEPROMs, to any program you run. The `048d:5702` (motherboard) and NVIDIA I2C lines are for the drivers still in progress. `i2c-dev` is loaded at boot so that the RAM and GPU buses get device nodes.
 
 ```sh
 sudo install -m 644 udev/70-rgbgui.rules /etc/udev/rules.d/
@@ -51,7 +66,7 @@ sudo udevadm control --reload
 sudo udevadm trigger --subsystem-match=hidraw --subsystem-match=i2c-dev
 ```
 
-Then reboot. Replugging refreshes only the USB devices, and permissions set by other tools' rules stay until a node is recreated. To check, run `getfacl /dev/hidrawN /dev/i2c-N`: your user should be listed. A device the app can't open shows "No permission" with the reason.
+Then reboot. Replugging refreshes only the USB devices, and permissions set by other tools' rules stay until a node is recreated. To check, run `getfacl /dev/hidrawN /dev/i2c-N`: your user should be listed. A device the app can't open shows "No permission" with the reason. If you later install a release, delete the two files from `/etc` first, because files there override the installer's copies.
 
 ![A device without permission](docs/screenshots/permission.png)
 
@@ -88,8 +103,8 @@ The crate lives in `source/`. CI runs these three checks on every pull request:
 
 ```sh
 cargo fmt --check
-cargo clippy --all-targets -- -D warnings
-cargo test
+cargo clippy --all-targets --locked -- -D warnings
+cargo test --locked
 ```
 
 Tests that need real hardware are `#[ignore]`d. A read-only hardware test runs with `--ignored`. **A test that writes to a device also needs `RGBGUI_LIVE_WRITE` set to that test's full path, as `cargo test` prints it**, so a plain `cargo test -- --ignored` can never write anything. For example:
@@ -99,6 +114,22 @@ RGBGUI_LIVE_WRITE=devices::g733::live::sidetone_and_auto_off_round_trip \
   cargo test devices::g733::live::sidetone_and_auto_off_round_trip -- --ignored --exact --nocapture
 ```
 
+### Releases
+
+A release is started by hand: run the "Release" workflow from the Actions tab, on `main`. It releases the version in `source/Cargo.toml`, so first bump it in a normal pull request, together with `Cargo.lock` (`cargo update -p rgbgui`); the build uses `--locked`. The workflow refuses any other branch and a version whose tag already exists. It runs the CI checks, builds the package in an Ubuntu 22.04 container for the glibc floor, then tags `v<version>` on that commit and publishes a GitHub release. The release notes are the install steps plus the changes GitHub lists, grouped by label. With "dry run" ticked, it only uploads the package as a workflow artifact.
+
+`packaging/build-release.sh` builds the package, and the workflow runs the same script. To check a package locally in Docker, with no devices passed in:
+
+```sh
+docker build -t rgbgui-release-builder packaging/check
+git archive --prefix=w/ HEAD | docker run --rm -i rgbgui-release-builder \
+  sh -c 'tar xf - -C / >&2 && cd /w && packaging/build-release.sh >&2 && tar cf - dist' | tar xf -
+docker run --rm -e PREP='apt-get update && apt-get install -y libfontconfig1 desktop-file-utils' \
+  -v "$PWD/dist:/pkg:ro" -v "$PWD/packaging/check/install-test.sh:/t.sh:ro" ubuntu:22.04 sh /t.sh
+```
+
+The last command installs, reinstalls, uninstalls and purges inside a throwaway container, and lists the files each step adds or leaves behind.
+
 Each driver's research, protocol notes and live test results are in its device issue. The development workflow (issues, branches, pull requests) is in [AGENTS.md](AGENTS.md).
 
 ## License
@@ -107,4 +138,4 @@ RGB GUI's own code is under the MIT licence ([LICENSE](LICENSE)).
 
 Its interface uses [Slint](https://slint.dev), which is licensed separately: under GPLv3, the Slint Royalty-free Desktop, Mobile and Web Applications License 2.0, or a commercial licence. Anyone who distributes compiled binaries must meet the terms of the Slint licence they choose. For the royalty-free licence, that means showing the `AboutSlint` widget in an About screen, or the Slint badge on the download page. Whatever Slint licence they choose, distributors must also ship the dependencies' licence notices.
 
-Published builds use Slint under its Royalty-free License 2.0. The required attribution, the `AboutSlint` badge, is in the app's About dialog: the "About RGB GUI" button at the foot of the device list. No binaries are published yet.
+Release builds use Slint under its Royalty-free License 2.0. The required attribution, the `AboutSlint` badge, is in the app's About dialog: the "About RGB GUI" button at the foot of the device list. Each release package ships the dependencies' licence notices in `THIRD-PARTY-LICENSES`. These include Slint's licence and those of the Made with Slint logo (CC BY-ND 4.0), Microsoft's Fluent UI System Icons in the widgets (MIT), KDE's Wayland protocol files that the window system bindings are generated from (mostly LGPL-2.1-or-later, which the public source at each release tag satisfies) and the Cantarell font that the Wayland window decorations embed (SIL Open Font License 1.1).

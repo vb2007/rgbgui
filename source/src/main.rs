@@ -13,6 +13,8 @@ slint::include_modules!();
 
 fn main() -> Result<(), Box<dyn Error>> {
     let ui = AppWindow::new()?;
+    // Matches the installed .desktop file, so desktops show its name and icon for the window.
+    slint::set_xdg_app_id("io.github.vb2007.rgbgui")?;
     let connection = glue::connect(&ui);
     ui.run()?;
     connection.finish(Duration::from_secs(15));

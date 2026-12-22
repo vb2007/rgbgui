@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=RGB GUI
+GenericName=RGB Lighting Control
+Comment=Control the RGB lighting of your keyboard, mouse, headset, RAM and motherboard
+Exec=rgbgui
+Icon=io.github.vb2007.rgbgui
+Terminal=false
+Categories=Settings;HardwareSettings;
+Keywords=RGB;LED;lighting;keyboard;mouse;
