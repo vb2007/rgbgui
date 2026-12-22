@@ -86,7 +86,7 @@ pub fn connect(ui: &AppWindow) -> Connection {
                 }
             }
             // shortcut: no scene page yet (#76's UI); each written device already updated above.
-            Update::Scene(_) => {}
+            Update::Scene { .. } => {}
         }
         let link = l.lock().unwrap();
         mark_pending(&model, &link);
@@ -332,7 +332,8 @@ impl Link {
 
     /// A reply to command n means commands 1..=n have run, whether it reports success or an
     /// error, so every count sent up to n is settled. A Refresh's list is not taken as one: the
-    /// count's own reply follows anyway.
+    /// count's own reply follows anyway. A scene's reply, and each device update it sends
+    /// (numbered like it), settles the same way: everything up to its number has run.
     fn replied(&mut self, update: &Update) {
         // a batch's refusal holds until something after the batch has replied
         let after = |b: &Batch, seq: u64| seq > b.last;
@@ -341,6 +342,7 @@ impl Link {
                 let seq = all.first().map_or(0, |d| d.seq);
                 self.batches.retain(|_, b| !after(b, seq));
             }
+            Update::Scene { seq, .. } => self.batches.retain(|_, b| !after(b, *seq)),
             Update::Device(d) => {
                 if let Some(b) = self.batches.get_mut(&d.id) {
                     if after(b, d.seq) {
@@ -354,13 +356,16 @@ impl Link {
                 }
             }
         }
-        if let Update::Device(d) = update {
-            for pending in self.counts.values_mut() {
-                pending.retain(|&(seq, _)| seq > d.seq);
-            }
-            self.counts.retain(|_, pending| !pending.is_empty());
-            self.actions.retain(|_, &mut seq| seq > d.seq);
+        let ran = match update {
+            Update::Device(d) => d.seq,
+            Update::Scene { seq, .. } => *seq,
+            Update::Devices(_) => return,
+        };
+        for pending in self.counts.values_mut() {
+            pending.retain(|&(seq, _)| seq > ran);
         }
+        self.counts.retain(|_, pending| !pending.is_empty());
+        self.actions.retain(|_, &mut seq| seq > ran);
     }
 }
 
@@ -1157,6 +1162,9 @@ mod tests {
             let _ = self.gate.recv();
             self.inner.set(control, value)
         }
+        fn scene(&self, scene: &model::Scene) -> model::ScenePlan {
+            self.inner.scene(scene)
+        }
     }
 
     /// The real worker and mock behind a slow motherboard, driven through the same `Link` the
@@ -1243,6 +1251,7 @@ mod tests {
             let states = match &update {
                 Update::Devices(all) => all.clone(),
                 Update::Device(d) => vec![d.clone()],
+                Update::Scene { .. } => vec![],
             };
             for d in states.iter().filter(|d| d.id == MB) {
                 if matches!(d.status, Status::Error(_)) {
@@ -1368,10 +1377,92 @@ mod tests {
             .map(|u| match u {
                 Update::Devices(all) => all[0].seq,
                 Update::Device(d) => d.seq,
+                Update::Scene { seq, .. } => seq,
             })
             .collect();
         assert_eq!(seqs, vec![1, 3, 4, 5, 6, 8, 10]);
         assert_eq!(seqs.last(), Some(&sent));
+    }
+
+    /// A scene runs in order like any command (#76): its replies settle a count sent before
+    /// it, but not one sent after it, which waits for its own reply. The earlier count goes to
+    /// a device that doesn't exist, so it gets no reply of its own and only the scene's settles
+    /// it.
+    #[test]
+    fn a_scene_settles_earlier_counts_but_not_later_ones() {
+        let mut h = Harness::new();
+        h.gate = None; // every write runs ungated
+        h.link.set("no:such", "dled1", Value::LedCount(20)); // #1: no device, no reply
+        let scene = h.link.send(Command::Scene(model::Scene::Static([9, 9, 9]))); // #2
+        h.count(10); // #3
+        let pending = |h: &Harness| -> Vec<u64> {
+            let mut v: Vec<u64> = h.link.counts.values().flatten().map(|p| p.0).collect();
+            v.sort();
+            v
+        };
+        assert_eq!(pending(&h), [1, 3]);
+        let mut device_replies = 0;
+        loop {
+            let update = h.updates.recv().unwrap();
+            h.link.replied(&update);
+            match &update {
+                Update::Device(d) => {
+                    assert_eq!(Some(d.seq), scene, "{}", d.id);
+                    device_replies += 1;
+                    // #1 ran before the scene: settled; #3 runs after it: still pending
+                    assert_eq!(pending(&h), [3]);
+                }
+                Update::Scene { seq, results } => {
+                    assert_eq!(Some(*seq), scene);
+                    assert_eq!(results.len(), 4);
+                    break;
+                }
+                Update::Devices(_) => panic!("no refresh was sent"),
+            }
+        }
+        assert_eq!(device_replies, 3); // keyboard, mouse, motherboard; the RAM has no plan
+        assert_eq!(pending(&h), [3]);
+        h.reply(); // #3 runs
+        assert!(h.link.counts.is_empty());
+        assert_eq!(h.finish(), 0);
+    }
+
+    /// A scene that writes no device still answers, with its number: that settles the counts,
+    /// the key-map actions and the batches (#115) up to it, and none after it.
+    #[test]
+    fn a_scene_reply_alone_settles_everything_before_it() {
+        let mut link = Link::default();
+        link.counts
+            .insert((MB.into(), "dled1".into()), vec![(1, 20), (3, 10)]);
+        link.actions.insert(("kb".into(), "layer1".into(), 4), 1);
+        link.actions.insert(("kb".into(), "layer1".into(), 5), 3);
+        link.batches.insert(
+            "kb".into(),
+            Batch {
+                last: 1,
+                error: None,
+            },
+        );
+        link.batches.insert(
+            "mouse".into(),
+            Batch {
+                last: 3,
+                error: None,
+            },
+        );
+        link.replied(&Update::Scene {
+            seq: 2,
+            results: vec![],
+        });
+        assert_eq!(
+            link.counts[&(MB.to_string(), "dled1".to_string())],
+            [(3, 10)]
+        );
+        assert!(!link.action_pending("kb", "layer1", 4));
+        assert!(link.action_pending("kb", "layer1", 5));
+        // the batch that ended before the scene is over; the later one still holds its refusal
+        assert!(!link.batches.contains_key("kb"));
+        assert!(link.batches.contains_key("mouse"));
     }
 
     /// A smaller count in flight, then one the device refuses: the device stays at the smaller

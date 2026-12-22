@@ -53,8 +53,9 @@ pub enum Update {
     Devices(Vec<DeviceState>),
     /// After each `Set`, whether it worked or not, and after a scene for each device it wrote.
     Device(DeviceState),
-    /// After a `Scene`: what each device could show, in the order they were written.
-    Scene(Vec<SceneResult>),
+    /// After a `Scene`, once every device's own update is out: what each device could show,
+    /// in the order they were written. `seq` numbers the scene like `DeviceState::seq`.
+    Scene { seq: u64, results: Vec<SceneResult> },
 }
 
 /// The worker thread. It ends once every Sender is dropped and the queued commands are done,
@@ -148,15 +149,24 @@ pub fn run_until(
                         ..slot.state(written)
                     }));
                 }
-                Command::Scene(scene) => send(Update::Scene(show_scene(&mut slots, &scene, &send))),
+                Command::Scene(scene) => {
+                    let results = show_scene(&mut slots, &scene, seq, &send);
+                    send(Update::Scene { seq, results });
+                }
             }
         }
     }
 }
 
 /// Plans `scene` on every device, applies the plans slow devices last, and sends each written
-/// device's new state. A driver that panics while planning reports why and is skipped.
-fn show_scene(slots: &mut [Slot], scene: &Scene, send: &impl Fn(Update)) -> Vec<SceneResult> {
+/// device's new state, numbered `seq` like the scene. A driver that panics while planning
+/// reports why and is skipped.
+fn show_scene(
+    slots: &mut [Slot],
+    scene: &Scene,
+    seq: u64,
+    send: &impl Fn(Update),
+) -> Vec<SceneResult> {
     let plans: Vec<ScenePlan> = slots
         .iter_mut()
         .map(|s| {
@@ -171,7 +181,10 @@ fn show_scene(slots: &mut [Slot], scene: &Scene, send: &impl Fn(Update)) -> Vec<
         if !plan.changes.is_empty() {
             let written = slot.call(|d| scene::run(d, plan));
             error = written.as_ref().err().map(|e| e.to_string());
-            send(Update::Device(slot.state(written)));
+            send(Update::Device(DeviceState {
+                seq,
+                ..slot.state(written)
+            }));
         }
         results.push(SceneResult {
             device: slot.id.clone(),
@@ -389,7 +402,11 @@ mod tests {
             })
             .collect();
         assert_eq!(written, ["mock:keyboard", "mock:mouse", "mock:motherboard"]);
-        let Update::Scene(report) = &updates[4] else {
+        let Update::Scene {
+            seq: 1,
+            results: report,
+        } = &updates[4]
+        else {
             panic!("{:?}", updates[4])
         };
         assert_eq!(report.len(), 4);
@@ -505,7 +522,7 @@ mod tests {
         let panicky_state = |u: &Update| match u {
             Update::Device(d) => d.clone(),
             Update::Devices(all) => all.iter().find(|d| d.id == "test:panicky").unwrap().clone(),
-            Update::Scene(_) => panic!("no scene was sent"),
+            Update::Scene { .. } => panic!("no scene was sent"),
         };
         let error = |d: &DeviceState| match &d.status {
             Status::Error(m) => m.clone(),
@@ -683,6 +700,7 @@ mod tests {
             .map(|u| match u {
                 Update::Devices(all) => all[0].seq,
                 Update::Device(d) => d.seq,
+                Update::Scene { seq, .. } => seq,
             })
             .collect();
         assert_eq!(seqs, vec![0, 2, 3, 4]);
