@@ -264,7 +264,8 @@ impl Binding {
                 let [h, l] = u.to_be_bytes();
                 [0x80, 0x03, h, l]
             }
-            Binding::Special(code) => [0x90, code, 0x00, 0x00],
+            // The form libratbag writes (as in the user's profile 1); ROM has 00 here.
+            Binding::Special(code) => [0x90, code, 0xFF, 0x00],
             Binding::Disabled => [0xFF; 4],
             Binding::Macro { sector, address } => {
                 let [ah, al] = address.to_be_bytes();
@@ -356,16 +357,24 @@ impl Profile {
         Binding::decode(&self.0[P_BUTTONS + 4 * i..])
     }
     pub fn set_binding(&mut self, i: usize, b: Binding) {
-        let o = P_BUTTONS + 4 * i;
-        self.0[o..o + 4].copy_from_slice(&b.encode());
+        self.put_binding(P_BUTTONS + 4 * i, b);
+    }
+    /// Writes a binding; a special replacing a special keeps the slot's bytes 2-3, so only
+    /// the code byte changes.
+    fn put_binding(&mut self, o: usize, b: Binding) {
+        let new = b.encode();
+        if new[0] == 0x90 && self.0[o] == 0x90 {
+            self.0[o + 1] = new[1];
+        } else {
+            self.0[o..o + 4].copy_from_slice(&new);
+        }
     }
     /// The G-Shift bank: what button `i` does while a G-Shift button is held.
     pub fn gshift_binding(&self, i: usize) -> Binding {
         Binding::decode(&self.0[P_GSHIFT + 4 * i..])
     }
     pub fn set_gshift_binding(&mut self, i: usize, b: Binding) {
-        let o = P_GSHIFT + 4 * i;
-        self.0[o..o + 4].copy_from_slice(&b.encode());
+        self.put_binding(P_GSHIFT + 4 * i, b);
     }
     pub fn led(&self, zone: usize) -> Led {
         Led::decode(&self.0[P_LEDS + 11 * zone..])
@@ -2435,7 +2444,7 @@ mod tests {
                 [0x80, 0x02, 0x02, 0x04],
             ),
             (Binding::Consumer(0x00E9), [0x80, 0x03, 0x00, 0xE9]),
-            (Binding::Special(0x0C), [0x90, 0x0C, 0x00, 0x00]),
+            (Binding::Special(0x0C), [0x90, 0x0C, 0xFF, 0x00]),
             (Binding::Disabled, [0xFF; 4]),
             (
                 Binding::Macro {
@@ -2449,7 +2458,8 @@ mod tests {
             assert_eq!(b.encode(), bytes, "{b:?}");
             assert_eq!(Binding::decode(&bytes), b);
         }
-        // G HUB writes FF in byte 2 of specials; it still decodes as the same special.
+        // libratbag (the last writer of the user's profile 1) puts FF in byte 2 of specials;
+        // ROM has 00. Both decode as the same special.
         assert_eq!(
             Binding::decode(&[0x90, 0x07, 0xFF, 0x00]),
             Binding::Special(7)
@@ -3809,7 +3819,7 @@ mod tests {
         }
         let mut p = Profile::from_sector(P1).unwrap();
         p.set_gshift_binding(3, Binding::Special(0x03));
-        assert_eq!(&p.0[96 + 12..96 + 16], &[0x90, 0x03, 0x00, 0x00]);
+        assert_eq!(&p.0[96 + 12..96 + 16], &[0x90, 0x03, 0xFF, 0x00]);
         assert_eq!(
             p.binding(3),
             Binding::Mouse(0x08),
@@ -4097,6 +4107,16 @@ mod tests {
     }
 
     #[test]
+    fn a_special_replacing_a_special_keeps_its_other_bytes() {
+        let mut p = Profile::from_sector(P2).unwrap(); // ROM form: 90 0C 00 00 on G9
+        p.set_binding(8, Binding::Special(0x0B));
+        assert_eq!(p.0[64..68], [0x90, 0x0B, 0x00, 0x00]);
+        p.set_binding(8, Binding::Mouse(0x01));
+        p.set_binding(8, Binding::Special(0x0B)); // fresh: the writers' form
+        assert_eq!(p.0[64..68], [0x90, 0x0B, 0xFF, 0x00]);
+    }
+
+    #[test]
     fn bindings_convert_to_and_from_usages() {
         const LCTRL: u32 = 0x0007_00E0;
         const LSHIFT: u32 = 0x0007_00E1;
@@ -4300,7 +4320,7 @@ mod tests {
         s.save().unwrap();
         let saved = Profile(st.borrow().sectors[&1]);
         assert_eq!(saved.gshift_binding(0), Binding::Special(0x03));
-        assert_eq!(&saved.0[96..100], &[0x90, 0x03, 0x00, 0x00]);
+        assert_eq!(&saved.0[96..100], &[0x90, 0x03, 0xFF, 0x00]);
         assert_eq!(
             saved.binding(0),
             Binding::Mouse(0x01),
