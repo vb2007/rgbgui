@@ -526,9 +526,9 @@ const UPLOAD_INTERVAL: Duration = Duration::from_secs(10);
 /// A screen announce is answered 100 ms later and resent at most 10 times (the vendor app).
 const SCREEN_READY_DELAY: Duration = Duration::from_millis(100);
 const SCREEN_READY_TRIES: usize = 10;
-/// Between picture pages: 10× the vendor's 1 ms, the gap tejmar tested on hardware. If it ever
-/// stalls, go to 20 ms; never below 10.
-const SCREEN_GAP: Duration = Duration::from_millis(10);
+/// Between picture pages: 20× the vendor's 1 ms, the gap of the first upload on this board
+/// (picture 1, 2026-12-22, read-back unchanged). Never below 10 ms, the gap tejmar tested.
+const SCREEN_GAP: Duration = Duration::from_millis(20);
 /// How long one refresh may spend loading keymaps and macros (the worker serves every device).
 /// With double reads a full load is about 24 s of transfers, so about ten refreshes.
 const LOAD_BUDGET: Duration = Duration::from_millis(2500);
@@ -748,7 +748,8 @@ impl<T: Transport, C: Clock> Link<T, C> {
 impl<T: Transport, C: Clock> Link<T, C> {
     /// A screen picture: the `0xA5` announce until the board answers ready, then the `0x25`
     /// pages. The only path for either opcode, and only for an upload `screen_upload_ok`
-    /// accepts. Shares the upload cooldown and ends with `POST_SET` of silence.
+    /// accepts. Shares the upload cooldown, counted from its end (the pages outlast
+    /// `UPLOAD_INTERVAL`), and ends with `POST_SET` of silence.
     pub fn upload_screen(&mut self, start: &Report, pages: &[Report]) -> io::Result<()> {
         if !screen_upload_ok(start, pages) {
             return Err(io::Error::new(
@@ -761,9 +762,9 @@ impl<T: Transport, C: Clock> Link<T, C> {
             .last_upload
             .map_or(Duration::ZERO, |t| t + UPLOAD_INTERVAL);
         self.wait_until(p.quiet_until.max(p.last_transfer + PRE_SET).max(earliest));
-        self.pacing.last_upload = Some(self.clock.now());
         let sent = self.send_screen(start, pages);
         self.pacing.last_transfer = self.clock.now();
+        self.pacing.last_upload = Some(self.pacing.last_transfer);
         self.pacing.quiet_until = self.pacing.last_transfer + POST_SET;
         sent
     }
@@ -3936,12 +3937,11 @@ mod tests {
         );
         let end = log.last().unwrap().0;
         assert_eq!(l.pacing.quiet_until, end + POST_SET);
-        // the next upload waits out the cooldown from this one's start
-        let first = log[0].0;
+        // the next upload waits out the cooldown from this one's end
         l.transport.replies.push(hex("a501"));
         l.upload_screen(&start, &pages).unwrap();
         let again = l.transport.log[6 + 586].0;
-        assert!(again - first >= UPLOAD_INTERVAL && again - end >= POST_SET);
+        assert!(again - end >= UPLOAD_INTERVAL);
     }
 
     #[test]
