@@ -855,16 +855,16 @@ fn payload_ok(r: &Report) -> bool {
         op::SET_KBOPTION => r[2] & OPT_KEYBOARD_LOCK == 0,
         // keyboardDisable and gamepadEnable may stop typing
         op::SET_HALL_PRESET => r[1] <= 3 && r[2..7] == [0; 5],
-        // one key's normal record on layer 0 (layer 4 waits for a live check; byte 5 = 0, never
-        // apply-to-all), mode bit 7 only, travel and RT in the vendor ranges, a dead zone of 1..
-        // (0 may read every key as bottomed out), nothing in the DKS bytes (11..16) or the
-        // gamepad pairs (17..25)
+        // one key's record on layer 0 (layer 4 waits for a live check; byte 5 = 0, never
+        // apply-to-all): a mode of MODE_BYTES (normal, rapid trigger, the toggles, mod-tap),
+        // Esc and Fn in Normal or rapid trigger only (our own safety rule, where the vendor
+        // special-cases Fn inside these modes: a latched or mod-tap Fn turns later presses into
+        // Fn combos, and Fn+Space held is a factory reset), travel and RT in the vendor ranges, a
+        // dead zone of 1.. (0 may read every key as bottomed out), a mod-tap hold time of
+        // 1..=100 (byte 16), nothing in the DKS bytes (11..16) or the gamepad pairs (17..25)
         op::SET_HALL_KEY => {
             r[1..3] == [0, 1]
                 && MODE_BYTES.contains(&r[3])
-                                // our own safety rule (the vendor special-cases Fn inside these modes instead): a
-                // latched or mod-tap Fn turns later presses into Fn combos, and Fn+Space held is
-                // a factory reset
                 && (![0, 65].contains(&r[6]) || r[3] & 0x7F == 0)
                 && r[4] <= 39
                 && r[5] == 0
@@ -1415,6 +1415,13 @@ fn all_controls(revision: &str, state: &State, host: &Host) -> Vec<Control> {
             },
         )
         .group("Switches"),
+        // the hold is layer 1's own action, so it stays the key's action (see plan_bindings)
+        Control::new(
+            "hall_mt_note",
+            "Leaving mod-tap",
+            Kind::Readout("The key keeps its hold action".into()),
+        )
+        .group("Switches"),
         Control::new(
             "hall_actuation",
             "Actuation point",
@@ -1862,7 +1869,7 @@ pub enum Layer {
 }
 
 impl Layer {
-    /// Load order: the active layer first, then Fn, then the second layer.
+    /// Load order: the active layer first, then Fn, the second layer and the mod-tap taps.
     pub const ALL: [Layer; 4] = [Layer::Base1, Layer::Fn, Layer::Base2, Layer::Tap1];
 
     fn index(self) -> usize {
@@ -2495,7 +2502,7 @@ pub fn write_macro<T: Transport, C: Clock>(
     Ok(())
 }
 
-/// The three `KeyMap` controls and the `Macros` control, from what's loaded so far.
+/// The `KeyMap` controls (one per layer) and the `Macros` control, from what's loaded so far.
 pub fn keymap_controls(stored: &Stored, actions: &mut Actions) -> Vec<Control> {
     let keys = keymap_keys();
     let mut controls: Vec<Control> = Vec::new();
@@ -4388,12 +4395,12 @@ mod tests {
             &toggle(0x05)[..26],
             &hex(&format!("1a00010512003c91{tail}"))[..26]
         );
-        // the per-key control: options 2 and 3, nothing else new
+        // the per-key control: the toggles (2, 3) and mod-tap (4), nothing else new
         let k = |v| hall_change(HALL_DEFAULT, "hall_mode", v).map(|k| k.mode);
         assert_eq!((k(2.0), k(3.0)), (Some(0x04), Some(0x05)));
         assert_eq!(k(4.0), Some(MOD_TAP));
         assert!(k(5.0).is_none() && k(2.5).is_none());
-        // no DKS, mod-tap, gamepad or snap yet, and never rapid trigger with a toggle
+        // no DKS, gamepad or snap yet, and never rapid trigger with a toggle or mod-tap
         let mut r = toggle(0x04);
         for mode in [0x01, 0x02, 0x06, 0x07, 0x83, 0x84, 0x85] {
             r[3] = mode;
@@ -7459,6 +7466,7 @@ mod tests {
                 Some(record(if step == "toggle_hold" { 0x04 } else { 0x05 }))
             }
             "mod_tap" => {
+                assert!(k[1] == [0; 4], "layer 1 holds a binding: not writing");
                 bind(Layer::Tap1, hold);
                 Some(record(MOD_TAP))
             }
@@ -7470,6 +7478,7 @@ mod tests {
                 let code = std::env::var("RGBGUI_AK820_HOLD")
                     .expect("set RGBGUI_AK820_HOLD from the backup");
                 let code = u32::from_str_radix(&code, 16).expect("hex").to_be_bytes();
+                assert!(!fn_action(code), "RGBGUI_AK820_HOLD is Fn: not writing");
                 bind(Layer::Base1, code);
                 None
             }
