@@ -180,16 +180,17 @@ fn find(devices: &ModelRc<Device>, device: &str, control: &str) -> Option<Contro
 
 /// The glue's end of the command channel. It numbers the commands it sends the way the worker
 /// numbers what it receives (`worker::DeviceState::seq`; one FIFO channel, one sender), so a
-/// reply tells which commands have run. With that it keeps, for each strip, the LED count it
-/// last sent until the worker has run it: LED writes queued meanwhile run after that count and
-/// must stay below it. Comparing counts instead would mistake an older reply for this one.
+/// reply tells which commands have run. With that it keeps, for each strip, every LED count it
+/// has sent that the worker hasn't run yet: LED writes queued meanwhile run after them, and the
+/// device ends at one of them (the last, or an earlier one if a later count is refused), so
+/// they must stay below the smallest. Comparing counts instead would mistake an older reply for this one.
 #[derive(Default)]
 struct Link {
     tx: Option<Sender<Command>>,
     /// Commands sent so far: the number of the last one.
     sent: u64,
-    /// (device, control) → (number of the last LedCount sent, its count)
-    counts: HashMap<(String, String), (u64, usize)>,
+    /// (device, control) → the LedCounts sent and not run yet: (number, count)
+    counts: HashMap<(String, String), Vec<(u64, usize)>>,
 }
 
 impl Link {
@@ -210,8 +211,8 @@ impl Link {
             value,
         };
         if let (Some(seq), Some(n)) = (self.send(command), count) {
-            self.counts
-                .insert((device.into(), control.into()), (seq, n));
+            let key = (device.into(), control.into());
+            self.counts.entry(key).or_default().push((seq, n));
         }
     }
 
@@ -226,8 +227,8 @@ impl Link {
     fn led_fits(&self, device: &str, control: &str, led: usize, shown: Option<usize>) -> bool {
         let Some(shown) = shown else { return true };
         let key = (device.to_string(), control.to_string());
-        let limit = self.counts.get(&key).map_or(shown, |&(_, n)| n.min(shown));
-        led < limit
+        let in_flight = self.counts.get(&key).into_iter().flatten();
+        led < in_flight.fold(shown, |limit, &(_, n)| limit.min(n))
     }
 
     /// A reply to command n means commands 1..=n have run, whether it reports success or an
@@ -235,7 +236,10 @@ impl Link {
     /// count's own reply follows anyway.
     fn replied(&mut self, update: &Update) {
         if let Update::Device(d) = update {
-            self.counts.retain(|_, &mut (seq, _)| seq > d.seq);
+            for pending in self.counts.values_mut() {
+                pending.retain(|&(seq, _)| seq > d.seq);
+            }
+            self.counts.retain(|_, pending| !pending.is_empty());
         }
     }
 }
@@ -1119,6 +1123,80 @@ mod tests {
         assert_eq!(h.shown, 40);
         assert!(h.link.counts.is_empty());
         h.fill(); // all 40
+        assert_eq!(h.finish(), 0);
+    }
+
+    /// A Refresh sent before a count answers before the count has run: its list must not
+    /// release the bound.
+    #[test]
+    fn a_refresh_before_the_count_keeps_the_bound() {
+        let mut h = Harness::new();
+        h.count(20);
+        h.busy(); // #1 in flight
+        h.link.send(Command::Refresh); // #2
+        h.count(10); // #3
+        h.step(); // reply #1 (shows 20)
+        h.reply(); // the Refresh's list (#2)
+        assert_eq!(h.shown, 20);
+        h.fill(); // must stop at 10
+        assert_eq!(h.finish(), 0);
+    }
+
+    /// Merged writes, Refreshes, failing writes and a command for no device, over two batches:
+    /// replies carry exactly the numbers the Link counted, and the last is the Link's own count.
+    #[test]
+    fn the_worker_and_the_link_count_commands_alike() {
+        let mut h = Harness::new();
+        h.count(20);
+        h.busy(); // #1 in flight; the rest is the second batch
+        h.paint(5); // #2, merged away
+        h.paint(5); // #3
+        h.link.send(Command::Refresh); // #4
+        h.link.set(MB, "dled1", Value::LedColor(200, [1, 1, 1])); // #5, refused by the device
+        h.link.set("mock:mouse", "dpi", Value::Bool(true)); // #6, refused (wrong kind)
+        h.link.send(Command::Refresh); // #7, merged into #8
+        h.link.send(Command::Refresh); // #8
+        h.link.set("no:such", "x", Value::Bool(true)); // #9: no device, no reply
+        h.link.set(MB, "dled1", Value::LedColor(1, [1, 1, 1])); // #10
+        let sent = h.link.sent;
+        h.gate = None;
+        h.link.tx = None;
+        h.worker.join().unwrap();
+        let seqs: Vec<u64> = h
+            .updates
+            .try_iter()
+            .map(|u| match u {
+                Update::Devices(all) => all[0].seq,
+                Update::Device(d) => d.seq,
+            })
+            .collect();
+        assert_eq!(seqs, vec![1, 3, 4, 5, 6, 8, 10]);
+        assert_eq!(seqs.last(), Some(&sent));
+    }
+
+    /// A smaller count in flight, then one the device refuses: the device stays at the smaller
+    /// one, so a Fill must stop there, not at the refused count or the 30 the UI shows.
+    #[test]
+    fn a_refused_later_count_does_not_lift_a_smaller_one_in_flight() {
+        let mut h = Harness::new();
+        h.count(10);
+        h.busy(); // #1 in flight
+        h.count(500); // #2, refused (over 120)
+        h.fill();
+        assert_eq!(h.finish(), 1, "only the refused count may fail");
+    }
+
+    /// An older reply from another device doesn't release a strip's newer count.
+    #[test]
+    fn another_devices_older_reply_keeps_the_bound() {
+        let mut h = Harness::new();
+        h.count(20);
+        h.busy(); // #1
+        h.link.set("mock:mouse", "dpi", Value::Number(800.0)); // #2, not gated
+        h.count(10); // #3
+        h.step(); // reply #1 (shows 20)
+        h.reply(); // the mouse's reply #2
+        h.fill(); // must stop at 10
         assert_eq!(h.finish(), 0);
     }
 }
