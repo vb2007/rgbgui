@@ -1471,28 +1471,34 @@ impl Device for Fusion2 {
     /// The whole scene at once (#200): every change is checked and planned before anything
     /// is sent, then an effect write that a later one to the same slot replaces is dropped
     /// with its apply. A zone that changes mode and colour gets one effect write (no flash of
-    /// its old colour), and a scene takes at most one paced write per zone.
+    /// its old colour), and a scene takes at most one paced write per zone. The trait's
+    /// contract holds: on `Err((i, _))` exactly `changes[..i]` reached the board, so a refused
+    /// change still gets the ones before it sent, as one `set` at a time would.
     fn apply_scene(&mut self, changes: &[(String, Value)]) -> Result<(), (usize, io::Error)> {
         self.open().map_err(|e| (0, e))?;
         let mut packets = Vec::new();
+        let mut refused = None;
         for (i, (id, value)) in changes.iter().enumerate() {
+            // plan() checks before it changes anything, so a refusal leaves the state as is.
             match self.plan(id, value) {
                 Ok(ps) => packets.extend(ps.into_iter().map(|p| (i, p))),
                 Err(e) => {
-                    // Nothing was sent, but the caches above assumed it would be.
-                    self.forget_hardware_state();
-                    return Err((i, e));
+                    refused = Some((i, e));
+                    break;
                 }
             }
         }
-        for (i, p) in coalesce(packets) {
-            if let Err(e) = self.send_all(&[p]) {
+        let sent = coalesce(packets);
+        for (k, (_, p)) in sent.iter().enumerate() {
+            if let Err(e) = self.send_all(&[*p]) {
                 self.forget_hardware_state();
                 self.dev = None;
+                // The first change with anything (or a write that replaced it) not sent yet.
+                let i = sent[k..].iter().map(|(i, _)| *i).min().unwrap_or(0);
                 return Err((i, e));
             }
         }
-        Ok(())
+        refused.map_or(Ok(()), Err)
     }
 
     fn controls(&mut self) -> io::Result<Vec<Control>> {
@@ -1533,13 +1539,22 @@ impl Device for Fusion2 {
 }
 
 /// Drops each effect write that a later write to the same slot replaces, with the apply of
-/// exactly that slot right after it. Everything else keeps its order.
-fn coalesce<T: Copy>(packets: Vec<(T, Packet)>) -> Vec<(T, Packet)> {
+/// exactly that slot right after it. Everything else keeps its order. Each packet carries the
+/// first change it stands for: its own, or that of a write it replaced, so a failed send can
+/// say which changes never reached the board.
+fn coalesce(packets: Vec<(usize, Packet)>) -> Vec<(usize, Packet)> {
     let effect = |p: &Packet| (CMD_EFFECT_BASE..CMD_APPLY).contains(&p[1]);
-    let mut keep = vec![true; packets.len()];
-    for (k, (_, p)) in packets.iter().enumerate() {
-        if effect(p) && packets[k + 1..].iter().any(|(_, q)| q[1] == p[1]) {
+    let n = packets.len();
+    let mut keep = vec![true; n];
+    let mut first: Vec<usize> = packets.iter().map(|(i, _)| *i).collect();
+    for k in 0..n {
+        let p = &packets[k].1;
+        if !effect(p) {
+            continue;
+        }
+        if let Some(m) = (k + 1..n).find(|&m| packets[m].1[1] == p[1]) {
             keep[k] = false;
+            first[m] = first[m].min(first[k]);
             if let Some((_, a)) = packets.get(k + 1)
                 && a[1] == CMD_APPLY
                 && a[2..6] == p[2..6]
@@ -1550,8 +1565,9 @@ fn coalesce<T: Copy>(packets: Vec<(T, Packet)>) -> Vec<(T, Packet)> {
     }
     packets
         .into_iter()
+        .zip(first)
         .zip(keep)
-        .filter_map(|(p, k)| k.then_some(p))
+        .filter_map(|(((_, p), i), k)| k.then_some((i, p)))
         .collect()
 }
 
@@ -3290,28 +3306,91 @@ mod tests {
         }
     }
 
+    /// Each slot's last effect write in `log`.
+    fn last_effects(log: &Log) -> std::collections::BTreeMap<u8, Vec<u8>> {
+        let mut last = std::collections::BTreeMap::new();
+        for p in log.0.lock().unwrap().iter() {
+            if (CMD_EFFECT_BASE..CMD_APPLY).contains(&p[1]) {
+                last.insert(p[1], p.clone());
+            }
+        }
+        last
+    }
+
     #[test]
-    fn a_batched_scene_sends_nothing_if_any_change_is_refused() {
+    fn a_refused_change_in_a_batch_leaves_exactly_the_ones_before_it_shown() {
+        // The trait's contract: on Err((i, _)) exactly changes[..i] reached the board.
         let (mut d, log) = logged_driver();
         let mut changes = d.scene(&Scene::Static([1, 2, 3])).changes;
-        changes.push(("accent.brightness".into(), Value::Number(999.0)));
-        let (i, _) = d.apply_scene(&changes).unwrap_err();
-        assert_eq!(i, changes.len() - 1);
-        assert!(
-            log.0.lock().unwrap().is_empty(),
-            "checked before anything was sent"
-        );
-        // The caches don't claim the unsent writes: the next scene sends everything.
-        d.apply_scene(&d.scene(&Scene::Static([1, 2, 3])).changes)
-            .unwrap();
-        let effects = log
-            .0
-            .lock()
-            .unwrap()
+        let bad = changes
             .iter()
-            .filter(|p| (CMD_EFFECT_BASE..CMD_APPLY).contains(&p[1]))
-            .count();
-        assert_eq!(effects, Zone::ALL.len());
+            .position(|(id, _)| id == "accent.brightness")
+            .unwrap();
+        changes[bad].1 = Value::Number(999.0);
+        let (i, _) = d.apply_scene(&changes).unwrap_err();
+        assert_eq!(i, bad);
+        let (mut one, one_log) = logged_driver();
+        for (id, v) in &changes[..bad] {
+            one.set(id, v).unwrap();
+        }
+        assert_eq!(
+            last_effects(&log),
+            last_effects(&one_log),
+            "the same as one set at a time"
+        );
+    }
+
+    /// Fails every send after the first `ok` effect writes, like an unplug mid-scene.
+    struct FailAfter {
+        log: Log,
+        ok: usize,
+    }
+
+    impl FeatureIo for FailAfter {
+        fn send_feature(&self, report: &[u8]) -> io::Result<()> {
+            let mut l = self.log.0.lock().unwrap();
+            let effects = l
+                .iter()
+                .filter(|p| (CMD_EFFECT_BASE..CMD_APPLY).contains(&p[1]))
+                .count();
+            if effects >= self.ok && (CMD_EFFECT_BASE..CMD_APPLY).contains(&report[1]) {
+                return Err(io::Error::new(io::ErrorKind::NotFound, "unplugged"));
+            }
+            l.push(report.to_vec());
+            Ok(())
+        }
+        fn get_feature(&self, buf: &mut [u8]) -> io::Result<usize> {
+            FakeIo::ok().get_feature(buf)
+        }
+    }
+
+    #[test]
+    fn a_failed_send_in_a_batch_names_the_first_change_that_didnt_reach_the_board() {
+        let (mut d, _) = logged_driver();
+        let log = Log::default();
+        d.dev = Some(Box::new(FailAfter {
+            log: log.clone(),
+            ok: 1,
+        }));
+        let changes = d.scene(&Scene::Static([9, 9, 9])).changes;
+        let (i, e) = d.apply_scene(&changes).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::NotFound, "the device's own error");
+        // The first zone (LED_C1) was written whole; the accent's write failed.
+        let accent = changes
+            .iter()
+            .position(|(id, _)| id.starts_with("accent."))
+            .unwrap();
+        assert_eq!(i, accent);
+        let (mut one, one_log) = logged_driver();
+        for (id, v) in &changes[..i] {
+            one.set(id, v).unwrap();
+        }
+        assert_eq!(
+            last_effects(&log),
+            last_effects(&one_log),
+            "exactly changes[..i] shown"
+        );
+        assert!(d.dev.is_none(), "dropped, like a failed set");
     }
 
     #[test]
