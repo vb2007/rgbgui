@@ -1,7 +1,7 @@
 //! Valve Steam Controller (2026) through its wireless puck, `28de:1304` (#12).
 //!
-//! Read-only battery and connection display, plus Steam-button LED dimming that is offered
-//! only while the Steam client isn't running. The protocol facts come from SDL's (zlib)
+//! Read-only battery and connection display, plus Steam-button LED dimming, auto power-off,
+//! haptics settings and a test buzz, all offered only while the Steam client isn't running. The protocol facts come from SDL's (zlib)
 //! `SDL_hidapi_steam_triton.c` / `controller_structs.h` (including the haptic-pulse layout,
 //! `MsgHapticPulse`, output report `0x81`) and the feasibility notes on #12 and #77. The kernel's
 //! `hid-steam` (GPL) was read for behaviour facts only, no code: how it shares the nodes, its
@@ -74,7 +74,8 @@ pub struct SettingSpec {
 pub const SETTINGS: [SettingSpec; 3] = [
     SettingSpec {
         id: "sleep_timeout",
-        label: "Auto power-off after idle (approximate: seconds; default 900)",
+        // The unit is seconds: 60 switched the controller off after exactly 60 s idle (#77).
+        label: "Auto power-off after idle (seconds; default 900)",
         setting: 0x32,
         toggle: false,
         min: 60,
@@ -505,12 +506,12 @@ fn lizard_mode(sys: &Path) -> Option<bool> {
 /// a placeholder; the previous connection state stands meanwhile.
 const REREGISTER_GRACE: Duration = Duration::from_secs(5);
 
-/// While Steam isn't running, hid-steam owns the controller. Writing the LED means opening a
-/// slot node; when it's closed hid-steam takes the controller back, and with `lizard_mode` on
-/// that normally resets the LED to 50 (not in hid-steam's gamepad mode). So the user chooses: hold the node (the LED keeps its setting,
-/// while hid-steam's gamepad is off outside Steam; the desktop mouse mode keeps working), or
-/// set `lizard_mode=N` themselves (the LED setting sticks, the gamepad works, the mouse mode
-/// goes).
+/// While Steam isn't running, hid-steam owns the controller. Writing the LED or a setting means
+/// opening a slot node; when it's closed hid-steam takes the controller back, and with
+/// `lizard_mode` on that normally resets the LED to 50 and the settings to their defaults (not in
+/// hid-steam's gamepad mode). So the user chooses: hold the node (the LED and settings keep their
+/// values, while hid-steam's gamepad is off outside Steam; the desktop mouse mode keeps working),
+/// or set `lizard_mode=N` themselves (they stick, the gamepad works, the mouse mode goes).
 pub struct SteamController {
     /// The slot nodes (interfaces 2–5).
     slots: Vec<PathBuf>,
@@ -782,7 +783,7 @@ impl SteamController {
         } else if self.status.connected != Some(true) {
             Some("the controller isn't connected")
         } else if self.status.lizard == Some(false) {
-            Some("not needed: hid_steam lizard_mode is off, so the LED setting sticks")
+            Some("not needed: hid_steam lizard_mode is off, so the LED and settings stick")
         } else {
             None
         }
@@ -1738,6 +1739,11 @@ mod tests {
         assert!(!r.control("buzz").unwrap().enabled);
         assert!(r.d.set("buzz", &Value::Trigger).is_err());
         assert_eq!(r.outputs().len(), 1, "nothing while Steam runs");
+        assert_eq!(
+            r.opens(),
+            1,
+            "only the hold's open: refused before opening anything"
+        );
     }
 
     #[test]
