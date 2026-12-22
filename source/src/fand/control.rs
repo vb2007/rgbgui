@@ -331,7 +331,7 @@ fn step(
         // our own write didn't show up: hand the fan back rather than leave it half-set
         (true, false) => {
             return Err(Stop::Release(
-                "its read-back didn't match our write (the write didn't take)".into(),
+                "its read-back didn't match our write (the write didn't take, or another program changed it straight after)".into(),
             ));
         }
         // §3.5: a header goes back to its saved mode (§4); a GPU fan is left to the other

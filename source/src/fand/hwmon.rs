@@ -17,9 +17,10 @@ use std::time::{Duration, Instant};
 
 /// A chip's temperatures older than this are unreadable: its reader is stuck.
 const MAX_AGE: Duration = Duration::from_secs(2);
-const READ_EVERY: Duration = Duration::from_millis(500);
-/// How often the threaded backend looks for chips that appeared (a late module, a renumbering).
-const SCAN_EVERY: Duration = Duration::from_secs(10);
+/// With the 1 s loop, a limit crossed is acted on within 1.25 s.
+const READ_EVERY: Duration = Duration::from_millis(250);
+/// How long the threaded backend waits at start for every chip's first values.
+const FIRST_PASS: Duration = Duration::from_secs(1);
 
 type Slot = Arc<Mutex<Option<(Instant, Vec<Sensor>)>>>;
 
@@ -27,16 +28,31 @@ type Slot = Arc<Mutex<Option<(Instant, Vec<Sensor>)>>>;
 /// long time (an NVMe temperature is a SMART log fetch that can wait out
 /// nvme_core.admin_timeout, 60 s), and a thread stuck in the kernel can't be killed; on its
 /// own thread it only makes that chip's values stale, never the control loop.
+///
+/// Readers are keyed by the chip's identity, never by its `hwmonN` directory: when chips come
+/// and go, a number can pass to another chip, and a reader that kept reading the directory would
+/// publish the newcomer's temperatures under the old chip's id and failsafe class.
 struct Sampler {
     stop: Arc<AtomicBool>,
-    chips: BTreeMap<PathBuf, Slot>,
-    scanned: Option<Instant>,
+    readers: BTreeMap<String, Reader>,
+}
+
+struct Reader {
+    dir: PathBuf,
+    stop: Arc<AtomicBool>,
+    slot: Slot,
 }
 
 impl Drop for Sampler {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
     }
+}
+
+/// The stable name of the chip in `dir` now, `<chip name>@<device>`.
+fn identity(dir: &Path) -> String {
+    let name = read(dir, "name").unwrap_or_else(|| "hwmon".into());
+    format!("{name}@{}", device_name(dir))
 }
 
 pub struct Hwmon {
@@ -57,49 +73,63 @@ impl Hwmon {
     }
 
     /// Temperatures read on a thread per chip: for the helper itself.
+    /// Waits (at most `FIRST_PASS`) for every chip's first values, so saved curves find
+    /// their sensors at start; a stuck read can't hold the start up any longer.
     pub fn threaded(root: &Path, headers: bool) -> Hwmon {
         let sampler = Sampler {
             stop: Arc::default(),
-            chips: BTreeMap::new(),
-            scanned: None,
+            readers: BTreeMap::new(),
         };
-        Hwmon {
+        let mut h = Hwmon {
             sampler: Some(sampler),
             ..Hwmon::new(root, headers)
+        };
+        h.scan();
+        let start = Instant::now();
+        let read = |h: &Hwmon| {
+            h.sampler.as_ref().is_none_or(|s| {
+                (s.readers.values())
+                    .all(|r| r.slot.lock().unwrap_or_else(|e| e.into_inner()).is_some())
+            })
+        };
+        while !read(&h) && start.elapsed() < FIRST_PASS {
+            std::thread::sleep(Duration::from_millis(10));
         }
+        h
     }
 
-    /// Starts a reader for each chip that has none yet.
+    /// Every call: stops the readers whose chip isn't in their directory any more, and starts
+    /// one for each chip that has none. Only sysfs names and links are read here, never a
+    /// chip's sensors, so this can't block.
     fn scan(&mut self) {
         let named = self.named();
         let Some(s) = self.sampler.as_mut() else {
             return;
         };
-        if s.scanned.is_some_and(|t| t.elapsed() < SCAN_EVERY) {
-            return;
-        }
-        s.scanned = Some(Instant::now());
+        s.readers.retain(|chip, r| {
+            let here = named.iter().any(|(d, c)| c == chip && *d == r.dir);
+            if !here {
+                r.stop.store(true, Ordering::SeqCst);
+            }
+            here
+        });
         for (dir, chip) in named {
-            if s.chips.contains_key(&dir) {
+            if s.readers.contains_key(&chip) {
                 continue;
             }
-            let slot = Slot::default();
-            let key = dir.clone();
-            s.chips.insert(key.clone(), slot.clone());
-            let stop = s.stop.clone();
+            let reader = Reader {
+                dir: dir.clone(),
+                stop: Arc::default(),
+                slot: Slot::default(),
+            };
+            let (all, own, slot) = (s.stop.clone(), reader.stop.clone(), reader.slot.clone());
+            let name = chip.clone();
             let spawned = std::thread::Builder::new()
                 .name(format!("hwmon {chip}"))
-                .spawn(move || {
-                    while !stop.load(Ordering::SeqCst) {
-                        let values = chip_sensors(&dir, &chip);
-                        *slot.lock().unwrap_or_else(|e| e.into_inner()) =
-                            Some((Instant::now(), values));
-                        std::thread::sleep(READ_EVERY);
-                    }
-                });
+                .spawn(move || read_chip(&dir, &name, &slot, &all, &own));
             // that chip reads as missing, and is tried again at the next scan
-            if spawned.is_err() {
-                s.chips.remove(&key);
+            if spawned.is_ok() {
+                s.readers.insert(chip, reader);
             }
         }
     }
@@ -110,8 +140,7 @@ impl Hwmon {
         chips(&self.root)
             .into_iter()
             .map(|d| {
-                let name = read(&d, "name").unwrap_or_else(|| "hwmon".into());
-                let id = format!("{name}@{}", device_name(&d));
+                let id = identity(&d);
                 (d, id)
             })
             .collect()
@@ -130,6 +159,26 @@ impl Hwmon {
             _ => Err(not_found(id)),
         }
     }
+}
+
+/// A reader's loop. It checks the chip is still the one it was started for before and after
+/// each read, and stops (its slot empty) as soon as it isn't.
+fn read_chip(dir: &Path, chip: &str, slot: &Slot, all: &AtomicBool, own: &AtomicBool) {
+    let publish = |v| *slot.lock().unwrap_or_else(|e| e.into_inner()) = v;
+    while !all.load(Ordering::SeqCst) && !own.load(Ordering::SeqCst) {
+        // the time the read started: a slow read mustn't make its values look newer
+        let at = Instant::now();
+        if identity(dir) != chip {
+            break;
+        }
+        let values = chip_sensors(dir, chip);
+        if identity(dir) != chip {
+            break;
+        }
+        publish(Some((at, values)));
+        std::thread::sleep(READ_EVERY);
+    }
+    publish(None);
 }
 
 /// The temperatures of one chip, `chip` being its stable name.
@@ -236,8 +285,8 @@ impl Backend for Hwmon {
                 .collect();
         };
         let mut out = Vec::new();
-        for slot in s.chips.values() {
-            let guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+        for r in s.readers.values() {
+            let guard = r.slot.lock().unwrap_or_else(|e| e.into_inner());
             if let Some((at, values)) = guard.as_ref() {
                 let fresh = at.elapsed() <= MAX_AGE;
                 out.extend(values.iter().map(|v| Sensor {
@@ -532,6 +581,51 @@ pub(crate) mod tests {
         drop(h);
         // let the stuck reader go: a writer opens and closes the FIFO
         drop(fs::OpenOptions::new().write(true).open(&nvme));
+    }
+
+    /// The NVMe leaves hwmon2 for hwmon7 (hot), and drivetemp takes hwmon2: each chip's
+    /// values stay under its own id and class, none twice, none missing.
+    #[test]
+    fn a_chip_moving_to_another_hwmon_number_keeps_its_id_and_class() {
+        let root = fake("swap");
+        let mut h = Hwmon::threaded(&root, false);
+        let get = |s: &[Sensor], id: &str| -> Vec<(SensorClass, Option<f32>)> {
+            s.iter()
+                .filter(|s| s.id == id)
+                .map(|s| (s.class, s.celsius))
+                .collect()
+        };
+        assert_eq!(
+            get(&h.sensors(), "nvme@nvme0/temp1"),
+            [(SensorClass::Nvme, Some(38.85))]
+        );
+        fs::rename(root.join("hwmon2"), root.join("hwmon7")).unwrap();
+        fs::write(root.join("hwmon7/temp1_input"), "80000").unwrap();
+        let d = root.join("hwmon2");
+        fs::create_dir_all(&d).unwrap();
+        fs::write(d.join("name"), "drivetemp\n").unwrap();
+        fs::write(d.join("temp1_input"), "30000\n").unwrap();
+        let sda = root.join("devices/sda");
+        fs::create_dir_all(&sda).unwrap();
+        std::os::unix::fs::symlink(&sda, d.join("device")).unwrap();
+        let start = Instant::now();
+        loop {
+            let s = h.sensors();
+            let nvme = get(&s, "nvme@nvme0/temp1");
+            let drive = get(&s, "drivetemp@sda/temp1");
+            if nvme == [(SensorClass::Nvme, Some(80.0))]
+                && drive == [(SensorClass::Other, Some(30.0))]
+            {
+                break;
+            }
+            assert!(nvme.len() <= 1, "nvme listed twice: {s:?}");
+            assert!(
+                !nvme.contains(&(SensorClass::Nvme, Some(30.0))),
+                "drivetemp's value as the NVMe's: {s:?}"
+            );
+            assert!(start.elapsed() < Duration::from_secs(3), "{s:?}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     #[test]
