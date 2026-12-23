@@ -58,6 +58,12 @@ impl Drop for Connection {
 }
 
 impl Connection {
+    /// Stops the 30 s refresh, so an e2e wait can only pass through the path it checks.
+    #[cfg(test)]
+    pub(crate) fn stop_refresh(&self) {
+        self._refresh.stop();
+    }
+
     /// Sends a command through the Link, numbered like every other command, so its replies
     /// settle what was sent before it. Returns whether it was queued: not once `finish` has
     /// closed the channel. Callable from any thread (#143's socket requests).
@@ -1474,6 +1480,12 @@ fn sync_device(devices: &VecModel<Device>, row: usize, mut new: Device, after_wr
                 // a rebuilt row loses keyboard focus and closes its popup. A ComboBox given a
                 // new model would also reset an unknown (-1) selection to the first option.
                 c.options = old.options;
+                // A macro's step kinds feed every step row's kind drop-down: a new list made
+                // a ComboBox reassign its index, which broke the row's binding, so after a
+                // move it showed the old step's kind (#245).
+                if old.step_kinds.iter().eq(c.step_kinds.iter()) {
+                    c.step_kinds = old.step_kinds;
+                }
                 c.slots = update_rows(&old.slots, c.slots, |_, _| {});
                 // a key grid's names and rules don't change; its cells update in place
                 (c.grid_rows, c.grid_cols, c.grid_allowed) =
@@ -2221,6 +2233,51 @@ mod tests {
         let after = devices.row_data(0).unwrap().controls.row_data(0).unwrap();
         assert!(before == after.options, "options model was replaced");
         assert_eq!(after.index, 1);
+    }
+
+    #[test]
+    fn unchanged_step_kinds_keep_their_model() {
+        let macros = |kinds: Vec<model::StepKind>| model::Kind::Macros {
+            macros: vec![model::Macro {
+                name: "Macro 1".into(),
+                repeat: None,
+                steps: Some(vec![]),
+                bound: false,
+            }],
+            steps: kinds,
+            buttons: 5,
+            max_bytes: 64,
+            max_total: 64,
+            size: model::MacroSize(|s| s.len()),
+        };
+        let dev = |kinds| Device {
+            id: "d".into(),
+            controls: model([control(model::Control::new(
+                "macros",
+                "Macros",
+                macros(kinds),
+            ))]),
+            ..Default::default()
+        };
+        let kinds = || vec![model::StepKind::Key, model::StepKind::Delay];
+        let devices = VecModel::from(vec![dev(kinds())]);
+        let kinds_model = |d: &VecModel<Device>| {
+            d.row_data(0)
+                .unwrap()
+                .controls
+                .row_data(0)
+                .unwrap()
+                .step_kinds
+        };
+        let before = kinds_model(&devices);
+        sync_devices(&devices, vec![dev(kinds())]);
+        // a new model made each step row's kind ComboBox reassign its index (#245)
+        assert!(
+            before == kinds_model(&devices),
+            "step-kind model was replaced"
+        );
+        sync_devices(&devices, vec![dev(vec![model::StepKind::Key])]);
+        assert!(before != kinds_model(&devices), "a changed list is new");
     }
 
     /// A stand-in worker taking `ms` per command and honouring `stop` between commands, like

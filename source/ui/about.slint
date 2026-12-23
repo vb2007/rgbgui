@@ -2,8 +2,9 @@ import { AboutSlint, Button } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { Backend } from "model.slint";
 
-// The About dialog's content: the app, its licence, and the "Made with Slint" badge that the
-// Slint Royalty-free License asks published builds to show (#60).
+// The About dialog's content: the app, its licence, the icon's credit that Tux's terms ask
+// for (#204), and the "Made with Slint" badge that the Slint Royalty-free License asks
+// published builds to show (#60).
 export component AboutPanel inherits Rectangle {
     callback close();
     // Escape closes the popup, and focus goes back to the About button: Slint does both for a
@@ -36,6 +37,12 @@ export component AboutPanel inherits Rectangle {
 
         Text {
             text: "Controls the lighting and settings of this PC's devices with its own drivers. Its own code is MIT-licensed.";
+            wrap: word-wrap;
+            color: Theme.text;
+        }
+
+        Text {
+            text: "Its icon is based on Tux by Larry Ewing (lewing@isc.tamu.edu) and The GIMP.";
             wrap: word-wrap;
             color: Theme.text;
         }

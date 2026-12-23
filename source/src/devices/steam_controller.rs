@@ -330,13 +330,22 @@ fn read_power_supply(dir: &Path) -> Option<Battery> {
         Some("Full") => Charge::Full,
         _ => Charge::Unknown,
     };
-    // Right after hid-steam (re)registers, before the first battery report, it shows its
-    // placeholder: 100 %, 3000 mV, status unknown. That isn't a reading.
-    if level == 100 && charge == Charge::Unknown && get("voltage_now").as_deref() == Some("3000000")
-    {
+    if is_placeholder(dir) {
         return None;
     }
     Some(Battery { level, charge })
+}
+
+/// Right after hid-steam (re)registers, before the first battery report, its battery shows a
+/// placeholder: exactly 100 %, 3000 mV and status "Unknown". That's no reading, and no sign
+/// the controller is there either: hid-steam also re-registers after our close when the
+/// controller has just been turned off (#244). A real reading replaces it within one report
+/// (3.5 s). Matched exactly, so a real full battery always counts.
+fn is_placeholder(dir: &Path) -> bool {
+    let get = |f: &str| fs::read_to_string(dir.join(f)).map(|s| s.trim().to_string());
+    get("capacity").is_ok_and(|v| v == "100")
+        && get("voltage_now").is_ok_and(|v| v == "3000000")
+        && get("status").is_ok_and(|v| v == "Unknown")
 }
 
 /// The puck's `steam-*` power supply, if `hid-steam` registered one (the controller is
@@ -576,6 +585,11 @@ fn watch(
     loop {
         if let Some(c) = parse_wireless(&report) {
             connected = Some(c);
+            if !c {
+                // Nothing follows a disconnect. shortcut: a 0x79 01 then 0x79 02 within one
+                // window reads off until the next poll; listen on if a quick reconnect matters.
+                return (connected, None);
+            }
         }
         if let Some(b) = parse_battery(&report) {
             return (connected, Some(b));
@@ -746,11 +760,17 @@ impl SteamController {
         } else {
             // Nobody holds the nodes, so hid-steam owns the controller: read its sysfs battery
             // and open nothing. Right after our own release it may still be re-registering.
+            // hid-steam shows its placeholder battery after every re-register (ours, Steam's
+            // close, a puck plug-in) until a real report comes: it tells nothing, so the
+            // previous state stands, and a controller we turned off stays off (#244).
             let psy = find_power_supply(&self.env.sys);
+            let placeholder = psy.as_deref().is_some_and(is_placeholder);
             let settling = self
                 .released_at
                 .is_some_and(|t| t.elapsed() < REREGISTER_GRACE);
-            let connected = if psy.is_none() && settling {
+            let connected = if placeholder {
+                previous.connected.or(Some(true))
+            } else if psy.is_none() && settling {
                 previous.connected
             } else {
                 Some(psy.is_some())
@@ -758,7 +778,7 @@ impl SteamController {
             let battery = psy.as_deref().and_then(read_power_supply);
             (
                 connected,
-                if settling {
+                if settling || placeholder {
                     keep(connected, battery)
                 } else {
                     battery
@@ -1123,10 +1143,9 @@ impl Device for SteamController {
                     retry_epipe(&mut retries, || dev.send_feature(&frame))
                 })?;
                 // Off now: nothing it held is known, and it's gone until its Steam button. Say so
-                // at once instead of waiting out the re-register grace, which would keep it
-                // "Connected" (with its old battery) and both actions enabled until a refresh.
+                // at once, so both actions are disabled; the grace after our close then only
+                // keeps that "off" (a missing or placeholder battery reads the same).
                 self.forget_levels();
-                self.released_at = None;
                 self.status.connected = Some(false);
                 self.status.battery = None;
                 Ok(())
@@ -1373,6 +1392,10 @@ mod tests {
         /// Other settings the controller holds, and the setting the last query asked for.
         values: std::collections::BTreeMap<u8, u16>,
         asked: u8,
+        /// Reports due at a time on a simulated clock: a read gets the next one if it's due
+        /// within its timeout, and nothing otherwise. Takes over from `reads` while not empty.
+        timed: std::collections::VecDeque<(Duration, Vec<u8>)>,
+        clock: Duration,
         /// Output reports (haptics), kept apart from the feature reports in `sent`.
         outputs: Vec<Vec<u8>>,
         /// The firmware clamps this setting to this maximum, if set.
@@ -1431,13 +1454,24 @@ mod tests {
             buf[..6].copy_from_slice(&[0x01, 0x89, 0x03, asked, lo, hi]);
             Ok(64)
         }
-        fn read_timeout(&self, buf: &mut [u8], _: Duration) -> io::Result<usize> {
+        fn read_timeout(&self, buf: &mut [u8], timeout: Duration) -> io::Result<usize> {
             let mut s = self.0.lock().unwrap();
             if s.dead {
                 return Err(io::Error::from_raw_os_error(libc::ENODEV));
             }
             if s.silent {
                 return Ok(0);
+            }
+            if let Some((at, _)) = s.timed.front() {
+                let at = *at;
+                if at > s.clock + timeout {
+                    s.clock += timeout;
+                    return Ok(0);
+                }
+                s.clock = s.clock.max(at);
+                let (_, r) = s.timed.pop_front().unwrap();
+                buf[..r.len()].copy_from_slice(&r);
+                return Ok(r.len());
             }
             // Always some traffic (the controller is on), with the scripted reports first.
             let r = s.reads.pop_front().unwrap_or_else(|| vec![0x42; 54]);
@@ -1776,6 +1810,150 @@ mod tests {
         let e = r.d.set("turn_off", &Value::Trigger).unwrap_err();
         assert!(e.to_string().contains("isn't connected"), "{e}");
         assert_eq!(r.turn_offs(), 1, "no second frame");
+    }
+
+    impl Rig {
+        /// Rewrites hid-steam's battery files (it's registered).
+        fn battery_files(&self, capacity: &str, voltage: &str, status: &str) {
+            let psy = self.root.join("sys/class/power_supply/steam-ABC");
+            fs::write(psy.join("capacity"), format!("{capacity}\n")).unwrap();
+            fs::write(psy.join("voltage_now"), format!("{voltage}\n")).unwrap();
+            fs::write(psy.join("status"), format!("{status}\n")).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_placeholder_battery_after_turn_off_keeps_it_disconnected() {
+        // #244: hid-steam re-registers after our close, before the controller's disconnect
+        // arrives, and shows its placeholder battery.
+        let mut r = Rig::new("rig-off-placeholder", "Y");
+        r.d.poll().unwrap();
+        r.d.set("turn_off", &Value::Trigger).unwrap();
+        r.battery_files("100", "3000000", "Unknown");
+        r.d.released_at = Some(Instant::now() - REREGISTER_GRACE); // past the grace too
+        r.d.poll().unwrap();
+        assert_eq!(
+            (r.d.status.connected, r.d.status.battery),
+            (Some(false), None)
+        );
+        assert!(!r.control("buzz").unwrap().enabled);
+        // A real report replaces the placeholder once the controller is back on.
+        r.battery_files("100", "4180000", "Full");
+        r.d.poll().unwrap();
+        assert_eq!(
+            r.d.status.connected,
+            Some(true),
+            "a real full battery counts"
+        );
+        assert_eq!(
+            r.d.status.battery,
+            Some(Battery {
+                level: 100,
+                charge: Charge::Full
+            })
+        );
+    }
+
+    #[test]
+    fn only_the_exact_placeholder_is_ignored() {
+        let r = Rig::new("rig-placeholder-exact", "Y");
+        let psy = r.root.join("sys/class/power_supply/steam-ABC");
+        for (cap, volt, status, placeholder) in [
+            ("100", "3000000", "Unknown", true),
+            ("100", "3000000", "Full", false),
+            ("100", "4150000", "Unknown", false),
+            ("99", "3000000", "Unknown", false),
+        ] {
+            r.battery_files(cap, volt, status);
+            assert_eq!(is_placeholder(&psy), placeholder, "{cap} {volt} {status}");
+            assert_eq!(
+                read_power_supply(&psy).is_none(),
+                placeholder,
+                "{cap} {volt} {status}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_placeholder_at_the_first_poll_reads_connected() {
+        // hid-steam shows one only for a controller it believes is connected.
+        let mut r = Rig::new("rig-placeholder-first", "Y");
+        r.battery_files("100", "3000000", "Unknown");
+        r.d.poll().unwrap();
+        assert_eq!(
+            (r.d.status.connected, r.d.status.battery),
+            (Some(true), None)
+        );
+    }
+
+    #[test]
+    fn a_placeholder_after_another_re_register_keeps_a_connected_controller() {
+        // Steam closing the nodes or a puck plug-in also re-registers from the placeholder.
+        let mut r = Rig::new("rig-placeholder-on", "Y");
+        r.d.poll().unwrap();
+        let before = (r.d.status.connected, r.d.status.battery);
+        assert_eq!(before.0, Some(true));
+        r.battery_files("100", "3000000", "Unknown");
+        r.d.poll().unwrap();
+        assert_eq!((r.d.status.connected, r.d.status.battery), before);
+        assert!(r.control("buzz").unwrap().enabled);
+    }
+
+    /// A battery report, `level` %, as the controller sends it.
+    fn battery_input(level: u8) -> Vec<u8> {
+        let mut r = vec![0x43, 1, level, 0, 0];
+        r.resize(15, 0);
+        r
+    }
+
+    #[test]
+    fn a_battery_report_2_s_into_the_poll_after_a_power_on_still_counts() {
+        let mut r = Rig::new("rig-off-power-on", "Y");
+        r.d.poll().unwrap();
+        r.d.set("hold", &Value::Bool(true)).unwrap();
+        r.d.set("turn_off", &Value::Trigger).unwrap();
+        r.fake.0.lock().unwrap().silent = true; // off
+        r.d.poll().unwrap();
+        assert_eq!(r.d.status.connected, Some(false));
+        {
+            let mut s = r.fake.0.lock().unwrap();
+            s.silent = false; // the Steam button: traffic, the first battery report 2 s in
+            s.timed = [
+                (Duration::from_millis(1), vec![0x42; 54]),
+                (Duration::from_secs(2), battery_input(55)),
+            ]
+            .into();
+        }
+        r.d.poll().unwrap();
+        assert_eq!(
+            (r.d.status.connected, r.d.status.battery.map(|b| b.level)),
+            (Some(true), Some(55))
+        );
+    }
+
+    #[test]
+    fn a_held_poll_stops_listening_at_a_disconnect() {
+        let mut r = Rig::new("rig-off-disconnect", "Y");
+        r.d.poll().unwrap();
+        r.d.set("hold", &Value::Bool(true)).unwrap();
+        r.d.set("turn_off", &Value::Trigger).unwrap();
+        r.fake.0.lock().unwrap().timed = [
+            (Duration::from_millis(1), vec![0x42; 54]),
+            (Duration::from_millis(10), vec![0x79, 1]),
+            (Duration::from_secs(2), battery_input(55)),
+        ]
+        .into();
+        r.d.poll().unwrap();
+        assert_eq!(
+            (r.d.status.connected, r.d.status.battery),
+            (Some(false), None)
+        );
+        let s = r.fake.0.lock().unwrap();
+        assert_eq!(
+            (s.clock, s.timed.len()),
+            (Duration::from_millis(10), 1),
+            "returned at the 0x79 01, not after the window"
+        );
     }
 
     #[test]
@@ -2360,6 +2538,13 @@ mod tests {
         );
         let (c, _) = watch(script(vec![vec![0x79, 1]]), Duration::ZERO);
         assert_eq!(c, Some(false), "a disconnect event wins over traffic");
+        let mut battery = vec![0x43, 1, 55, 0, 0];
+        battery.resize(15, 0);
+        assert_eq!(
+            watch(script(vec![vec![0x79, 1], battery]), Duration::from_secs(1)),
+            (Some(false), None),
+            "nothing is read after a disconnect"
+        );
     }
 
     /// Live, read-only: while Steam runs it only listens on the slot nodes; otherwise it reads

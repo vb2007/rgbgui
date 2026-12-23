@@ -1,0 +1,274 @@
+== g733: (the headset's lights (top and bottom))
+  step Solid("red", [255, 0, 0]): ask "Are the headset's lights (top and bottom) all solid red?"
+    set logo.effect = Index(1)
+    set logo.color = Color([255, 0, 0])
+    set primary.effect = Index(1)
+    set primary.color = Color([255, 0, 0])
+      frame: zone 0: HID++ setZoneEffect params 00 01 ff (+10 zero bytes) (persist off; the core adds the header)
+      frame: zone 1: HID++ setZoneEffect params 01 01 ff (+10 zero bytes) (persist off; the core adds the header)
+  step Solid("green", [0, 255, 0]): ask "Are the headset's lights (top and bottom) all solid green?"
+    set logo.effect = Index(1)
+    set logo.color = Color([0, 255, 0])
+    set primary.effect = Index(1)
+    set primary.color = Color([0, 255, 0])
+      frame: zone 0: HID++ setZoneEffect params 00 01 00 ff (+9 zero bytes) (persist off; the core adds the header)
+      frame: zone 1: HID++ setZoneEffect params 01 01 00 ff (+9 zero bytes) (persist off; the core adds the header)
+  step Solid("blue", [0, 0, 255]): ask "Are the headset's lights (top and bottom) all solid blue?"
+    set logo.effect = Index(1)
+    set logo.color = Color([0, 0, 255])
+    set primary.effect = Index(1)
+    set primary.color = Color([0, 0, 255])
+      frame: zone 0: HID++ setZoneEffect params 00 01 00 00 ff (+8 zero bytes) (persist off; the core adds the header)
+      frame: zone 1: HID++ setZoneEffect params 01 01 00 00 ff (+8 zero bytes) (persist off; the core adds the header)
+  step Solid("white", [255, 255, 255]): ask "Are the headset's lights (top and bottom) all solid white?"
+    set logo.effect = Index(1)
+    set logo.color = Color([255, 255, 255])
+    set primary.effect = Index(1)
+    set primary.color = Color([255, 255, 255])
+      frame: zone 0: HID++ setZoneEffect params 00 01 ff ff ff (+8 zero bytes) (persist off; the core adds the header)
+      frame: zone 1: HID++ setZoneEffect params 01 01 ff ff ff (+8 zero bytes) (persist off; the core adds the header)
+  step Off: ask "Are the headset's lights (top and bottom) all dark?"
+    set logo.effect = Index(0)
+    set primary.effect = Index(0)
+      frame: zone 0: HID++ setZoneEffect params 00 (+12 zero bytes) (persist off; the core adds the header)
+      frame: zone 1: HID++ setZoneEffect params 01 (+12 zero bytes) (persist off; the core adds the header)
+  restore: set logo.effect = Index(0)
+  restore: set primary.effect = Index(0)
+== hyperx_dram: (the RAM sticks)
+  step Solid("red", [255, 0, 0]): ask "Are the RAM sticks all solid red? (one stick lagging a moment is the known #64)"
+    set brightness = Number(100.0)
+    set color = Color([255, 0, 0])
+    set mode = Index(0)
+      frame: set brightness: nothing sent
+      frame: set color: nothing sent
+      frame: set mode: SMBus 0x27 byte writes, as sent: e1<-01 e4<-09 e1<-02 e1<-03 (+20 ms) e1<-01 ec<-ff ed<-00 ee<-00 dd<-64 e1<-02 e1<-03 (+50 ms) e1<-01 e4<-09 e1<-02 e1<-03 (+20 ms) e1<-01 ec<-ff ed<-00 ee<-00 dd<-64 e1<-02 e1<-03
+  step Solid("green", [0, 255, 0]): ask "Are the RAM sticks all solid green? (one stick lagging a moment is the known #64)"
+    set brightness = Number(100.0)
+    set color = Color([0, 255, 0])
+    set mode = Index(0)
+      frame: set brightness: SMBus 0x27 byte writes, as sent: e1<-01 e4<-09 e1<-02 e1<-03 (+20 ms) e1<-01 ec<-ff ed<-00 ee<-00 dd<-64 e1<-02 e1<-03 (+50 ms) e1<-01 e4<-09 e1<-02 e1<-03 (+20 ms) e1<-01 ec<-ff ed<-00 ee<-00 dd<-64 e1<-02 e1<-03
+      frame: set color: SMBus 0x27 byte writes, as sent: e1<-01 e4<-09 e1<-02 e1<-03 (+20 ms) e1<-01 ec<-00 ed<-ff ee<-00 dd<-64 e1<-02 e1<-03 (+50 ms) e1<-01 e4<-09 e1<-02 e1<-03 (+20 ms) e1<-01 ec<-00 ed<-ff ee<-00 dd<-64 e1<-02 e1<-03
+      frame: set mode: SMBus 0x27 byte writes, as sent: e1<-01 e4<-09 e1<-02 e1<-03 (+20 ms) e1<-01 ec<-00 ed<-ff ee<-00 dd<-64 e1<-02 e1<-03 (+50 ms) e1<-01 e4<-09 e1<-02 e1<-03 (+20 ms) e1<-01 ec<-00 ed<-ff ee<-00 dd<-64 e1<-02 e1<-03
+  step Solid("blue", [0, 0, 255]): ask "Are the RAM sticks all solid blue? (one stick lagging a moment is the known #64)"
+    set brightness = Number(100.0)
+    set color = Color([0, 0, 255])
+    set mode = Index(0)
+      frame: set brightness: SMBus 0x27 byte writes, as sent: e1<-01 e4<-09 e1<-02 e1<-03 (+20 ms) e1<-01 ec<-00 ed<-ff ee<-00 dd<-64 e1<-02 e1<-03 (+50 ms) e1<-01 e4<-09 e1<-02 e1<-03 (+20 ms) e1<-01 ec<-00 ed<-ff ee<-00 dd<-64 e1<-02 e1<-03
+      frame: set color: SMBus 0x27 byte writes, as sent: e1<-01 e4<-09 e1<-02 e1<-03 (+20 ms) e1<-01 ec<-00 ed<-00 ee<-ff dd<-64 e1<-02 e1<-03 (+50 ms) e1<-01 e4<-09 e1<-02 e1<-03 (+20 ms) e1<-01 ec<-00 ed<-00 ee<-ff dd<-64 e1<-02 e1<-03
+      frame: set mode: SMBus 0x27 byte writes, as sent: e1<-01 e4<-09 e1<-02 e1<-03 (+20 ms) e1<-01 ec<-00 ed<-00 ee<-ff dd<-64 e1<-02 e1<-03 (+50 ms) e1<-01 e4<-09 e1<-02 e1<-03 (+20 ms) e1<-01 ec<-00 ed<-00 ee<-ff dd<-64 e1<-02 e1<-03
+  step Solid("white", [255, 255, 255]): ask "Are both RAM sticks lit? (any colour: white looks cream on these sticks)"
+    set brightness = Number(100.0)
+    set color = Color([255, 255, 255])
+    set mode = Index(0)
+      frame: set brightness: SMBus 0x27 byte writes, as sent: e1<-01 e4<-09 e1<-02 e1<-03 (+20 ms) e1<-01 ec<-00 ed<-00 ee<-ff dd<-64 e1<-02 e1<-03 (+50 ms) e1<-01 e4<-09 e1<-02 e1<-03 (+20 ms) e1<-01 ec<-00 ed<-00 ee<-ff dd<-64 e1<-02 e1<-03
+      frame: set color: SMBus 0x27 byte writes, as sent: e1<-01 e4<-09 e1<-02 e1<-03 (+20 ms) e1<-01 ec<-ff ed<-ff ee<-ff dd<-64 e1<-02 e1<-03 (+50 ms) e1<-01 e4<-09 e1<-02 e1<-03 (+20 ms) e1<-01 ec<-ff ed<-ff ee<-ff dd<-64 e1<-02 e1<-03
+      frame: set mode: SMBus 0x27 byte writes, as sent: e1<-01 e4<-09 e1<-02 e1<-03 (+20 ms) e1<-01 ec<-ff ed<-ff ee<-ff dd<-64 e1<-02 e1<-03 (+50 ms) e1<-01 e4<-09 e1<-02 e1<-03 (+20 ms) e1<-01 ec<-ff ed<-ff ee<-ff dd<-64 e1<-02 e1<-03
+  step Off: ask "Are the RAM sticks all dark?"
+    set brightness = Number(100.0)
+    set color = Color([0, 0, 0])
+    set mode = Index(0)
+      frame: set brightness: SMBus 0x27 byte writes, as sent: e1<-01 e4<-09 e1<-02 e1<-03 (+20 ms) e1<-01 ec<-ff ed<-ff ee<-ff dd<-64 e1<-02 e1<-03 (+50 ms) e1<-01 e4<-09 e1<-02 e1<-03 (+20 ms) e1<-01 ec<-ff ed<-ff ee<-ff dd<-64 e1<-02 e1<-03
+      frame: set color: SMBus 0x27 byte writes, as sent: e1<-01 e4<-09 e1<-02 e1<-03 (+20 ms) e1<-01 ec<-00 ed<-00 ee<-00 dd<-64 e1<-02 e1<-03 (+50 ms) e1<-01 e4<-09 e1<-02 e1<-03 (+20 ms) e1<-01 ec<-00 ed<-00 ee<-00 dd<-64 e1<-02 e1<-03
+      frame: set mode: SMBus 0x27 byte writes, as sent: e1<-01 e4<-09 e1<-02 e1<-03 (+20 ms) e1<-01 ec<-00 ed<-00 ee<-00 dd<-64 e1<-02 e1<-03 (+50 ms) e1<-01 e4<-09 e1<-02 e1<-03 (+20 ms) e1<-01 ec<-00 ed<-00 ee<-00 dd<-64 e1<-02 e1<-03
+  restore: set brightness = Number(100.0)
+  restore: set color = Color([0, 0, 0])
+  restore: set mode = Index(0)
+== gigabyte_fusion2: (the motherboard lights (chipset and every header))
+  note: colours go out as shown: the test's private config dir stores no white balance (the app scales each zone by its stored preset)
+  step Solid("red", [255, 0, 0]): ask "Are the motherboard lights (chipset and every header) all solid red?"
+    set led_c1.mode = Index(1)
+    set led_c1.color = Color([255, 0, 0])
+    set accent.mode = Index(1)
+    set accent.color = Color([255, 0, 0])
+    set led_c2.mode = Index(1)
+    set led_c2.color = Color([255, 0, 0])
+    set d_led1.mode = Index(1)
+    set d_led1.color = Color([255, 0, 0])
+    set d_led2.mode = Index(1)
+    set d_led2.color = Color([255, 0, 0])
+      frame: first D_LED write: direct mode cc 32 (+62 zero bytes) (both headers out of per-LED mode); a cc 34 length class only if a calibrated LED count needs another class (read at run time)
+      frame: LedC1: effect cc 21 02 00 00 00 00 00 00 00 00 01 ff 00 00 00 ff (+47 zero bytes)
+      frame: LedC1: apply  cc 28 02 (+61 zero bytes)
+      frame: ChipsetAccent: effect cc 22 04 00 00 00 00 00 00 00 00 01 ff 00 00 00 ff (+47 zero bytes)
+      frame: ChipsetAccent: apply  cc 28 04 (+61 zero bytes)
+      frame: LedC2: effect cc 24 10 00 00 00 00 00 00 00 00 01 ff 00 00 00 ff (+47 zero bytes)
+      frame: LedC2: apply  cc 28 10 (+61 zero bytes)
+      frame: DLed1: effect cc 25 20 00 00 00 00 00 00 00 00 01 ff 00 00 00 ff (+47 zero bytes)
+      frame: DLed1: apply  cc 28 20 (+61 zero bytes)
+      frame: DLed2: effect cc 26 40 00 00 00 00 00 00 00 00 01 ff 00 00 00 ff (+47 zero bytes)
+      frame: DLed2: apply  cc 28 40 (+61 zero bytes)
+  step Solid("green", [0, 255, 0]): ask "Are the motherboard lights (chipset and every header) all solid green?"
+    set led_c1.mode = Index(1)
+    set led_c1.color = Color([0, 255, 0])
+    set accent.mode = Index(1)
+    set accent.color = Color([0, 255, 0])
+    set led_c2.mode = Index(1)
+    set led_c2.color = Color([0, 255, 0])
+    set d_led1.mode = Index(1)
+    set d_led1.color = Color([0, 255, 0])
+    set d_led2.mode = Index(1)
+    set d_led2.color = Color([0, 255, 0])
+      frame: first D_LED write: direct mode cc 32 (+62 zero bytes) (both headers out of per-LED mode); a cc 34 length class only if a calibrated LED count needs another class (read at run time)
+      frame: LedC1: effect cc 21 02 00 00 00 00 00 00 00 00 01 ff 00 00 ff (+48 zero bytes)
+      frame: LedC1: apply  cc 28 02 (+61 zero bytes)
+      frame: ChipsetAccent: effect cc 22 04 00 00 00 00 00 00 00 00 01 ff 00 00 ff (+48 zero bytes)
+      frame: ChipsetAccent: apply  cc 28 04 (+61 zero bytes)
+      frame: LedC2: effect cc 24 10 00 00 00 00 00 00 00 00 01 ff 00 00 ff (+48 zero bytes)
+      frame: LedC2: apply  cc 28 10 (+61 zero bytes)
+      frame: DLed1: effect cc 25 20 00 00 00 00 00 00 00 00 01 ff 00 00 ff (+48 zero bytes)
+      frame: DLed1: apply  cc 28 20 (+61 zero bytes)
+      frame: DLed2: effect cc 26 40 00 00 00 00 00 00 00 00 01 ff 00 00 ff (+48 zero bytes)
+      frame: DLed2: apply  cc 28 40 (+61 zero bytes)
+  step Solid("blue", [0, 0, 255]): ask "Are the motherboard lights (chipset and every header) all solid blue?"
+    set led_c1.mode = Index(1)
+    set led_c1.color = Color([0, 0, 255])
+    set accent.mode = Index(1)
+    set accent.color = Color([0, 0, 255])
+    set led_c2.mode = Index(1)
+    set led_c2.color = Color([0, 0, 255])
+    set d_led1.mode = Index(1)
+    set d_led1.color = Color([0, 0, 255])
+    set d_led2.mode = Index(1)
+    set d_led2.color = Color([0, 0, 255])
+      frame: first D_LED write: direct mode cc 32 (+62 zero bytes) (both headers out of per-LED mode); a cc 34 length class only if a calibrated LED count needs another class (read at run time)
+      frame: LedC1: effect cc 21 02 00 00 00 00 00 00 00 00 01 ff 00 ff (+49 zero bytes)
+      frame: LedC1: apply  cc 28 02 (+61 zero bytes)
+      frame: ChipsetAccent: effect cc 22 04 00 00 00 00 00 00 00 00 01 ff 00 ff (+49 zero bytes)
+      frame: ChipsetAccent: apply  cc 28 04 (+61 zero bytes)
+      frame: LedC2: effect cc 24 10 00 00 00 00 00 00 00 00 01 ff 00 ff (+49 zero bytes)
+      frame: LedC2: apply  cc 28 10 (+61 zero bytes)
+      frame: DLed1: effect cc 25 20 00 00 00 00 00 00 00 00 01 ff 00 ff (+49 zero bytes)
+      frame: DLed1: apply  cc 28 20 (+61 zero bytes)
+      frame: DLed2: effect cc 26 40 00 00 00 00 00 00 00 00 01 ff 00 ff (+49 zero bytes)
+      frame: DLed2: apply  cc 28 40 (+61 zero bytes)
+  step Solid("white", [255, 255, 255]): ask "Are the motherboard lights (chipset and every header) all solid white?"
+    set led_c1.mode = Index(1)
+    set led_c1.color = Color([255, 255, 255])
+    set accent.mode = Index(1)
+    set accent.color = Color([255, 255, 255])
+    set led_c2.mode = Index(1)
+    set led_c2.color = Color([255, 255, 255])
+    set d_led1.mode = Index(1)
+    set d_led1.color = Color([255, 255, 255])
+    set d_led2.mode = Index(1)
+    set d_led2.color = Color([255, 255, 255])
+      frame: first D_LED write: direct mode cc 32 (+62 zero bytes) (both headers out of per-LED mode); a cc 34 length class only if a calibrated LED count needs another class (read at run time)
+      frame: LedC1: effect cc 21 02 00 00 00 00 00 00 00 00 01 ff 00 ff ff ff (+47 zero bytes)
+      frame: LedC1: apply  cc 28 02 (+61 zero bytes)
+      frame: ChipsetAccent: effect cc 22 04 00 00 00 00 00 00 00 00 01 ff 00 ff ff ff (+47 zero bytes)
+      frame: ChipsetAccent: apply  cc 28 04 (+61 zero bytes)
+      frame: LedC2: effect cc 24 10 00 00 00 00 00 00 00 00 01 ff 00 ff ff ff (+47 zero bytes)
+      frame: LedC2: apply  cc 28 10 (+61 zero bytes)
+      frame: DLed1: effect cc 25 20 00 00 00 00 00 00 00 00 01 ff 00 ff ff ff (+47 zero bytes)
+      frame: DLed1: apply  cc 28 20 (+61 zero bytes)
+      frame: DLed2: effect cc 26 40 00 00 00 00 00 00 00 00 01 ff 00 ff ff ff (+47 zero bytes)
+      frame: DLed2: apply  cc 28 40 (+61 zero bytes)
+  step Off: ask "Are the motherboard lights (chipset and every header) all dark?"
+    set led_c1.mode = Index(0)
+    set accent.mode = Index(0)
+    set led_c2.mode = Index(0)
+    set d_led1.mode = Index(0)
+    set d_led2.mode = Index(0)
+      frame: first D_LED write: direct mode cc 32 (+62 zero bytes) (both headers out of per-LED mode); a cc 34 length class only if a calibrated LED count needs another class (read at run time)
+      frame: LedC1: effect cc 21 02 00 00 00 00 00 00 00 00 01 (+52 zero bytes)
+      frame: LedC1: apply  cc 28 02 (+61 zero bytes)
+      frame: ChipsetAccent: effect cc 22 04 00 00 00 00 00 00 00 00 01 (+52 zero bytes)
+      frame: ChipsetAccent: apply  cc 28 04 (+61 zero bytes)
+      frame: LedC2: effect cc 24 10 00 00 00 00 00 00 00 00 01 (+52 zero bytes)
+      frame: LedC2: apply  cc 28 10 (+61 zero bytes)
+      frame: DLed1: effect cc 25 20 00 00 00 00 00 00 00 00 01 (+52 zero bytes)
+      frame: DLed1: apply  cc 28 20 (+61 zero bytes)
+      frame: DLed2: effect cc 26 40 00 00 00 00 00 00 00 00 01 (+52 zero bytes)
+      frame: DLed2: apply  cc 28 40 (+61 zero bytes)
+  restore: set led_c1.mode = Index(0)
+  restore: set accent.mode = Index(0)
+  restore: set led_c2.mode = Index(0)
+  restore: set d_led1.mode = Index(0)
+  restore: set d_led2.mode = Index(0)
+== steam_controller: (the Steam button on the controller)
+  first: set hold = Bool(true) when the hold is offered (lizard_mode=Y)
+  step Solid("red", [255, 0, 0]): ask "Is the Steam Controller's light on?"
+    set led_brightness = Number(100.0)
+      frame: feature report 01 87 03 2d 64 (+59 zero bytes)
+  step Off: ask "Is the Steam Controller's light off?"
+    set led_brightness = Number(0.0)
+      frame: feature report 01 87 03 2d (+60 zero bytes)
+  restore: set led_brightness = Number(100.0)
+  restore: then set hold = Bool(false) if this run took the hold
+== g502: (the mouse's DPI lights and logo)
+  step Solid("red", [255, 0, 0]): ask "Are the mouse's DPI lights and logo all solid red?"
+    set led0_effect = Index(1)
+    set led0_color = Color([255, 0, 0])
+    set led1_effect = Index(1)
+    set led1_color = Color([255, 0, 0])
+      frame: zone 0: 0x8070 fn 3 params 00 01 ff (+10 zero bytes) (persistence 0 = RAM)
+      frame: zone 1: 0x8070 fn 3 params 01 01 ff (+10 zero bytes) (persistence 0 = RAM)
+  step Solid("green", [0, 255, 0]): ask "Are the mouse's DPI lights and logo all solid green?"
+    set led0_effect = Index(1)
+    set led0_color = Color([0, 255, 0])
+    set led1_effect = Index(1)
+    set led1_color = Color([0, 255, 0])
+      frame: zone 0: 0x8070 fn 3 params 00 01 00 ff (+9 zero bytes) (persistence 0 = RAM)
+      frame: zone 1: 0x8070 fn 3 params 01 01 00 ff (+9 zero bytes) (persistence 0 = RAM)
+  step Solid("blue", [0, 0, 255]): ask "Are the mouse's DPI lights and logo all solid blue?"
+    set led0_effect = Index(1)
+    set led0_color = Color([0, 0, 255])
+    set led1_effect = Index(1)
+    set led1_color = Color([0, 0, 255])
+      frame: zone 0: 0x8070 fn 3 params 00 01 00 00 ff (+8 zero bytes) (persistence 0 = RAM)
+      frame: zone 1: 0x8070 fn 3 params 01 01 00 00 ff (+8 zero bytes) (persistence 0 = RAM)
+  step Solid("white", [255, 255, 255]): ask "Are the mouse's DPI lights and logo all solid white?"
+    set led0_effect = Index(1)
+    set led0_color = Color([255, 255, 255])
+    set led1_effect = Index(1)
+    set led1_color = Color([255, 255, 255])
+      frame: zone 0: 0x8070 fn 3 params 00 01 ff ff ff (+8 zero bytes) (persistence 0 = RAM)
+      frame: zone 1: 0x8070 fn 3 params 01 01 ff ff ff (+8 zero bytes) (persistence 0 = RAM)
+  step Off: ask "Are the mouse's DPI lights and logo all dark?"
+    set led0_effect = Index(0)
+    set led1_effect = Index(0)
+      frame: zone 0: 0x8070 fn 3 params 00 (+12 zero bytes) (persistence 0 = RAM)
+      frame: zone 1: 0x8070 fn 3 params 01 (+12 zero bytes) (persistence 0 = RAM)
+  restore: set discard = Trigger
+== ajazz_ak820_max: (the keyboard keys)
+  step Solid("red", [255, 0, 0]): ask "Are the keyboard keys all solid red?"
+    set backlight = Bool(true)
+    set effect = Index(0)
+    set colour = Color([255, 0, 0])
+      frame: options 0x06: backlight bit cleared, if it was set (built from the live options byte)
+      frame: lighting 0x07 07 01 02 04 07 ff 00 00 eb (+55 zero bytes) (speed and brightness as read at run time; baseline 2/4 shown)
+  step Solid("green", [0, 255, 0]): ask "Are the keyboard keys all solid green?"
+    set backlight = Bool(true)
+    set effect = Index(0)
+    set colour = Color([0, 255, 0])
+      frame: options 0x06: backlight bit cleared, if it was set (built from the live options byte)
+      frame: lighting 0x07 07 01 02 04 07 00 ff 00 eb (+55 zero bytes) (speed and brightness as read at run time; baseline 2/4 shown)
+  step Solid("blue", [0, 0, 255]): ask "Are the keyboard keys all solid blue?"
+    set backlight = Bool(true)
+    set effect = Index(0)
+    set colour = Color([0, 0, 255])
+      frame: options 0x06: backlight bit cleared, if it was set (built from the live options byte)
+      frame: lighting 0x07 07 01 02 04 07 00 00 ff eb (+55 zero bytes) (speed and brightness as read at run time; baseline 2/4 shown)
+  step Solid("white", [255, 255, 255]): ask "Are the keyboard keys all solid white?"
+    set backlight = Bool(true)
+    set effect = Index(0)
+    set colour = Color([255, 255, 255])
+      frame: options 0x06: backlight bit cleared, if it was set (built from the live options byte)
+      frame: lighting 0x07 07 01 02 04 07 fa ff fa f7 (+55 zero bytes) (speed and brightness as read at run time; baseline 2/4 shown)
+  step Off: ask "Are the keyboard keys all dark?"
+    set backlight = Bool(false)
+      frame: options 0x06: backlight-off bit set (built from the live options byte)
+  restore: writes back effect, colour_mode or colour, brightness and backlight as read before step 1
+== gigabyte_rtx4060ti: (the GPU logo)
+  step Solid("red", [255, 0, 0]): ask "Is the GPU logo red?"
+    set color = Color([255, 0, 0])
+      frame: I2C 0x71 identify first (write ab 00 00 00 00 00 00 00, read 4), once per open
+      frame: I2C 0x71 write ac 01 00 00
+      frame: I2C 0x71 write 88 01 06 63
+      frame: I2C 0x71 write 40 99 00 00
+  step Off: ask "Is the GPU logo dark?"
+    set mode = Index(5)
+      frame: I2C 0x71 write ac 01 00 00
+      frame: I2C 0x71 write 88 01 06 63
+      frame: I2C 0x71 write 40 00 00 00
+  restore: set mode = Index(5)
