@@ -976,7 +976,7 @@ async fn scenario() {
         let e = client.join().unwrap().unwrap_err();
         assert!(e.contains("closing"), "{line:?}: {e}");
     }
-    sleep(Duration::from_millis(200)).await;
+    barrier(&ui).await;
     assert!(
         !controls(&ui, "mock:keyboard")
             .iter()
@@ -1133,9 +1133,7 @@ async fn scenario() {
     crate::glue::bring_forward(&ui).unwrap();
     assert!(!backend.get_finishing());
     until("save ran", || saves() == before + 2).await;
-    for _ in 0..20 {
-        sleep(Duration::from_millis(10)).await; // the barrier's reply
-    }
+    barrier(&ui).await; // the close barrier's reply has come by now
     assert_eq!(quits.get(), 1, "quit after a show request");
     // closing again later waits for writes sent since (a fresh barrier)
     save();
@@ -1164,9 +1162,7 @@ async fn scenario() {
     assert!(!ui.window().is_visible() && !backend.get_finishing());
     keep.set(false);
     until("save ran", || saves() == before + 6).await;
-    for _ in 0..20 {
-        sleep(Duration::from_millis(10)).await; // the barrier's reply
-    }
+    barrier(&ui).await; // the close barrier's reply has come by now
     assert_eq!(quits.get(), 3, "a reply quit the app hidden to the tray");
     // nothing queued: quits at once
     crate::glue::bring_forward(&ui).unwrap();
@@ -1318,7 +1314,8 @@ async fn barrier(ui: &AppWindow) {
 }
 
 /// Waits up to 10 s of wall-clock time for `cond`, letting the event loop deliver worker
-/// updates meanwhile. Counted in time, not polls: on a loaded machine each poll takes longer.
+/// updates meanwhile. On a loaded machine a worker reply can come more than 3 s late, which
+/// the old 300-poll wait (about 3 s) failed.
 async fn until(what: &str, mut cond: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(10);
     while !cond() {
