@@ -3300,19 +3300,17 @@ fn plan_restore(
 }
 
 /// Opens `node`, or after a re-enumeration (a factory reset may cause one) the board's vendor
-/// node now on the same USB path.
+/// node now on the same USB path. Any error searches: the old node may be gone, or now another
+/// device's that this user can't open.
 fn reopen(node: &hidraw::HidrawNode) -> io::Result<Hidraw> {
-    match Hidraw::open(node) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            let again = hidraw::find(VID, PID).into_iter().find(|n| {
-                n.phys == node.phys
-                    && n.report_descriptor()
-                        .is_ok_and(|d| is_vendor_node(n.interface, &d))
-            });
-            Hidraw::open(&again.ok_or(e)?)
-        }
-        opened => opened,
-    }
+    Hidraw::open(node).or_else(|e| {
+        let again = hidraw::find(VID, PID).into_iter().find(|n| {
+            n.phys == node.phys
+                && n.report_descriptor()
+                    .is_ok_and(|d| is_vendor_node(n.interface, &d))
+        });
+        Hidraw::open(&again.ok_or(e)?)
+    })
 }
 
 pub fn probe() -> io::Result<Vec<Box<dyn Device>>> {
@@ -3492,7 +3490,8 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
     /// driver can read; a backup that can't be read or written refuses it. From the SET on the
     /// board may have reset, whatever the result, so every cache goes and the link stays shut
     /// for `RESET_QUIET`. The key-mode marks stay: whether the reset clears the per-key modes
-    /// isn't known, and a mark only blocks Fn until the key is set to Normal.
+    /// isn't known, and a kept mark only blocks Fn and refuses non-mode changes on that key
+    /// until its Key mode is picked again.
     fn factory_reset(&mut self) -> io::Result<()> {
         if let Some(dir) =
             latest_reset_backup(&self.reset_root).filter(|d| !d.join(RESTORED).exists())
