@@ -3494,11 +3494,15 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
                 // nothing: into an advanced mode, its tentative mark (not over a landed one of
                 // the same mode: the board is in it either way); out of one, the landed mark
                 // goes tentative, as the board may have left that mode
-                // read fresh, as `mark()` does: another board or a restored .bak may have
-                // changed it. Unreadable, a key this run doesn't know can't leave its mode
-                // either: its old mark couldn't be made tentative first (#243)
+                // read fresh and kept, as `mark()` does: another board or a restored .bak may
+                // have changed it, and the Fn guard reads the kept copy. Unreadable, a key this
+                // run doesn't know can't leave its mode either: its old mark couldn't be made
+                // tentative first (#243)
                 let current = match load_marks(&self.modes_key) {
-                    Some(marks) => marks[usize::from(slot)],
+                    Some(marks) => {
+                        self.marks = Some(marks);
+                        marks[usize::from(slot)]
+                    }
                     None if self.host.hall[usize::from(slot)].is_some() => Mark::default(),
                     None => return Err(unreadable_marks(&self.modes_key)),
                 };
@@ -3788,10 +3792,18 @@ mod tests {
         now: Now,
     }
 
+    thread_local! {
+        /// An opcode whose SETs fail after going out, as an unplugged cable would.
+        static FAIL_SET: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+    }
+
     impl Transport for Fake {
         fn set(&mut self, report: &Report) -> io::Result<()> {
             self.log.push((self.now.get(), 'S', report[0]));
             self.frames.push(*report);
+            if FAIL_SET.with(|f| f.get()) == Some(report[0]) {
+                return Err(io::Error::from_raw_os_error(libc::EIO));
+            }
             Ok(())
         }
         fn get(&mut self) -> io::Result<Report> {
@@ -6149,6 +6161,38 @@ mod tests {
         };
         assert_eq!(load_marks(&key).unwrap()[60], downgraded);
         let _ = std::fs::remove_file(blocker);
+    }
+
+    /// #250's review: the fresh read is kept, so the Fn guard sees a landed mark another board
+    /// saved mid-session. Re-picking that mode skips the tentative save; the record SET then
+    /// fails after going out (the key's values go unknown), and an Fn remap must still be refused.
+    #[test]
+    fn a_mark_read_fresh_keeps_the_fn_guard() {
+        let f10 = format!("{}00004300", "0".repeat(96));
+        let mut replies = vec!["8500", "9d03"];
+        replies.extend(page_reads(&f10)); // layer 0: F10
+        replies.extend(page_reads(&f10)); // layer 1 holds its tap already: no row write
+        replies.extend(page_reads(""));
+        replies.extend(page_reads(""));
+        let key = format!("fresh-fn-{}", std::process::id());
+        let mut dev = restarted(&key, &replies);
+        let tapped = Mark {
+            mode: MOD_TAP,
+            landed: true,
+        };
+        restarted(&key, &[]).mark(60, tapped).unwrap(); // the other board
+        FAIL_SET.with(|f| f.set(Some(op::SET_HALL_KEY)));
+        let r = dev.set("hall_mode", &Value::KeyValue(60, 4.0));
+        FAIL_SET.with(|f| f.set(None));
+        assert!(r.is_err());
+        assert!(dev.host.hall[60].is_none(), "unknown after a failed record");
+        let k = keymap_keys().iter().position(|(_, s)| *s == 60).unwrap();
+        let fn_named = dev.actions.decode([0x0A, 0x01, 0, 0], Layer::Base1, 60);
+        let e = dev
+            .set("keymap_1", &Value::Action(k, fn_named))
+            .unwrap_err();
+        assert!(e.to_string().contains("toggle, mod-tap or DKS"), "{e}");
+        let _ = restarted(&key, &[]).mark(60, Mark::default());
     }
 
     /// The macro half of the read-back's catch-up: a macro write whose read-back fails
