@@ -1,7 +1,8 @@
 //! Valve Steam Controller (2026) through its wireless puck, `28de:1304` (#12).
 //!
 //! Read-only battery and connection display, plus Steam-button LED dimming, auto power-off,
-//! haptics settings and a test buzz, all offered only while the Steam client isn't running. The protocol facts come from SDL's (zlib)
+//! haptics settings, a test buzz and turning the controller off, all offered only while the
+//! Steam client isn't running. The protocol facts come from SDL's (zlib)
 //! `SDL_hidapi_steam_triton.c` / `controller_structs.h` (including the haptic-pulse layout,
 //! `MsgHapticPulse`, output report `0x81`) and the feasibility notes on #12 and #77. The kernel's
 //! `hid-steam` (GPL) was read for behaviour facts only, no code: how it shares the nodes, its
@@ -42,7 +43,8 @@ const ID_GET_SETTINGS_VALUES: u8 = 0x89;
 /// `TURN_OFF_CONTROLLER`. Only [`encode_turn_off`] builds it, as one fixed frame; one bit away
 /// is 0xBF (calibrate joystick), which nothing here can build.
 const ID_TURN_OFF_CONTROLLER: u8 = 0x9F;
-/// The only feature commands this driver can build; [`feature_frame`] refuses all others.
+/// The only commands [`feature_frame`] builds; it refuses all others. The fixed turn-off frame
+/// comes from [`encode_turn_off`] alone.
 /// (`GET_SETTINGS_MAXS` 0x8B and `GET_SETTINGS_DEFAULTS` 0x8C stall on this firmware through
 /// the puck, so they aren't here.)
 const FEATURE_COMMANDS: [u8; 2] = [ID_SET_SETTINGS_VALUES, ID_GET_SETTINGS_VALUES];
@@ -170,7 +172,7 @@ pub fn encode_led_brightness(percent: u16) -> [u8; FEATURE_LEN] {
     )
 }
 
-/// The one constructor of feature reports: `[01, cmd, 03, setting, value u16 LE, 0…]`,
+/// The constructor of the settings feature reports: `[01, cmd, 03, setting, value u16 LE, 0…]`,
 /// 64 bytes, for the pinned commands in [`FEATURE_COMMANDS`] only.
 fn feature_frame(cmd: u8, setting: u8, value: u16) -> [u8; FEATURE_LEN] {
     assert!(
@@ -183,9 +185,6 @@ fn feature_frame(cmd: u8, setting: u8, value: u16) -> [u8; FEATURE_LEN] {
     p
 }
 
-/// Output report `0x81`, one haptic pulse train on a trackpad:
-/// `[81, side, on_us u16 LE, off_us u16 LE, repeat u16 LE]`, 8 bytes (SDL's `MsgHapticPulse`).
-/// hid-steam's own mode-switch feedback is `(PAD_RIGHT, 400, 0, 1)`.
 /// Feature report `0x01`, `TURN_OFF_CONTROLLER` with its fixed `"off!"` payload:
 /// `[01, 9F, 04, 6F 66 66 21, 0…]`, 64 bytes. The same command and payload OpenPuck captured on
 /// the air (`E3 06 01 9F 04 6F 66 66 21`, the relay of this feature report). The controller
@@ -204,6 +203,9 @@ pub fn encode_turn_off() -> [u8; FEATURE_LEN] {
     p
 }
 
+/// Output report `0x81`, one haptic pulse train on a trackpad:
+/// `[81, side, on_us u16 LE, off_us u16 LE, repeat u16 LE]`, 8 bytes (SDL's `MsgHapticPulse`).
+/// hid-steam's own mode-switch feedback is `(PAD_RIGHT, 400, 0, 1)`.
 pub fn encode_haptic_pulse(side: u8, on_us: u16, off_us: u16, repeat: u16) -> [u8; 8] {
     assert!(side <= PAD_BOTH, "haptic side {side} doesn't exist");
     // Only within what hid-steam itself sends: up to 500 µs on and off, up to 45 repeats.
@@ -846,7 +848,8 @@ impl SteamController {
         led.enabled = blocked.is_none();
         let mut buzz = Control::new("buzz", "Test buzz (right pad)", Kind::Action);
         buzz.enabled = !s.steam && s.connected == Some(true);
-        let mut turn_off = Control::new("turn_off", "Turn off", Kind::Action);
+        let mut turn_off = Control::new("turn_off", "Turn off", Kind::Action)
+            .confirm("The controller switches off; press its Steam button to turn it back on");
         turn_off.enabled = buzz.enabled;
         let mut out = vec![
             Control::new("steam", "Steam client", Kind::Readout(steam.into())),
@@ -1119,8 +1122,13 @@ impl Device for SteamController {
                 self.send_once("turn off", |dev| {
                     retry_epipe(&mut retries, || dev.send_feature(&frame))
                 })?;
-                // Off, so nothing it held is known; the next poll sees it gone.
+                // Off now: nothing it held is known, and it's gone until its Steam button. Say so
+                // at once instead of waiting out the re-register grace, which would keep it
+                // "Connected" (with its old battery) and both actions enabled until a refresh.
                 self.forget_levels();
+                self.released_at = None;
+                self.status.connected = Some(false);
+                self.status.battery = None;
                 Ok(())
             }
             _ => unreachable!("apply accepted {value:?} for {control}"),
@@ -1732,6 +1740,8 @@ mod tests {
         r.d.poll().unwrap();
         r.d.set("hold", &Value::Bool(true)).unwrap();
         r.d.set("led_brightness", &Value::Number(20.0)).unwrap();
+        r.d.set("haptics", &Value::Bool(false)).unwrap();
+        assert!(!r.d.values.is_empty(), "a known setting first");
         assert!(r.control("turn_off").unwrap().enabled);
         r.d.set("turn_off", &Value::Trigger).unwrap();
         let sent = r.fake.0.lock().unwrap().sent.clone();
@@ -1742,15 +1752,40 @@ mod tests {
             "one frame, no extra open"
         );
         assert_eq!(r.d.led, None, "off: the LED level isn't known any more");
+        assert!(r.d.values.is_empty(), "nor the settings");
     }
 
     #[test]
-    fn turn_off_without_the_hold_opens_sends_and_closes() {
+    fn turn_off_without_the_hold_opens_sends_closes_and_shows_it_off_at_once() {
         let mut r = Rig::new("rig-off-open", "Y");
         r.d.poll().unwrap();
         r.d.set("turn_off", &Value::Trigger).unwrap();
         assert_eq!((r.opens(), r.turn_offs()), (1, 1));
-        assert!(r.d.held.is_none() && r.d.released_at.is_some());
+        assert!(r.d.held.is_none());
+        // Off at once, not "Connected" through the re-register grace (#197 review).
+        assert_eq!(
+            (r.d.status.connected, r.d.status.battery),
+            (Some(false), None)
+        );
+        for id in ["turn_off", "buzz"] {
+            assert!(!r.control(id).unwrap().enabled, "{id}");
+        }
+        r.battery(false); // hid-steam lets go of the gone controller
+        r.d.poll().unwrap();
+        assert_eq!(r.d.status.connected, Some(false));
+        let e = r.d.set("turn_off", &Value::Trigger).unwrap_err();
+        assert!(e.to_string().contains("isn't connected"), "{e}");
+        assert_eq!(r.turn_offs(), 1, "no second frame");
+    }
+
+    #[test]
+    fn turn_off_asks_before_it_acts() {
+        let mut r = Rig::new("rig-off-confirm", "Y");
+        r.d.poll().unwrap();
+        assert_eq!(
+            r.control("turn_off").unwrap().confirm.as_deref(),
+            Some("The controller switches off; press its Steam button to turn it back on")
+        );
     }
 
     #[test]
@@ -1825,10 +1860,9 @@ mod tests {
     }
 
     #[test]
-    fn only_the_two_pinned_feature_commands_can_ever_be_built() {
-        // Adding a command (e.g. 0x9F turn-off, one bit from 0xBF calibrate joystick) takes a
-        // deliberate edit here. Everything else, including the one-bit neighbours 0x81, 0x85,
-        // 0x86, 0x88, 0xA7, 0xA9 and #77's never-send 0xB0–0xB9 and 0xBF–0xC3, is refused.
+    fn feature_frame_builds_only_the_settings_set_and_get() {
+        // Everything else is refused, including the one-bit neighbours 0x81, 0x85, 0x86, 0x88,
+        // 0xA7, 0xA9 and #77's never-send 0xB0–0xB9 and 0xBF–0xC3 (0x9F has its own encoder).
         assert_eq!(FEATURE_COMMANDS, [0x87, 0x89]);
         for cmd in 0..=u8::MAX {
             let built = std::panic::catch_unwind(|| feature_frame(cmd, 0, 0)).is_ok();
