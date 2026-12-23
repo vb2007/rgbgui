@@ -9,6 +9,7 @@
 //! - [`Helper`]: runs the step against the backends. It saves each fan's state before the
 //!   first write and puts it back on release, exit, panic, or `--restore` after a kill.
 
+pub mod client;
 pub mod control;
 pub mod gpu;
 pub mod hwmon;

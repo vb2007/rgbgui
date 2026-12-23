@@ -1,16 +1,19 @@
-//! Fans and temperatures, read-only (#75).
+//! Fans and temperatures (#75).
 //!
 //! Reads the kernel's hwmon sysfs files (`/sys/class/hwmon/*`): temperatures, fan speeds and PWM
-//! channels with their `pwmN_enable` mode. It writes nothing. Fan writes wait for the design on
-//! #75: a stopped fan can overheat parts.
+//! channels with their `pwmN_enable` mode. It writes no fan itself: a curve the user picks goes
+//! to the root helper `rgbgui-fand` (#196, #260), which keeps the floors, the failsafe and the
+//! restore on exit, and keeps running the curves when the app is closed.
 //!
 //! The NVIDIA proprietary driver exposes no hwmon chip. An NVIDIA GPU (`/proc/driver/nvidia/gpus`)
 //! is read through the driver's own NVML instead (#185), the app's one optional vendor library,
 //! loaded on the first read while no GPU is asleep (runtime-suspended, which NVML would wake);
 //! without it the GPU gets a readout saying what to install.
 
+use crate::fand::client::{request as fand, socket as fand_socket};
 use crate::model::{Control, Device, DeviceKind, Kind, Value};
 use crate::nvml;
+use serde_json::{Value as Json, json};
 use std::collections::HashMap;
 use std::{
     fs, io,
@@ -27,11 +30,16 @@ pub fn probe() -> io::Result<Vec<Box<dyn Device>>> {
         return Ok(Vec::new());
     }
     let nvidia = if gpu { Nvidia::Pending } else { Nvidia::Absent };
-    Ok(vec![Box::new(Fans { nvidia })])
+    Ok(vec![Box::new(Fans {
+        nvidia,
+        fand: fand_socket(),
+    })])
 }
 
 pub struct Fans {
     nvidia: Nvidia,
+    /// rgbgui-fand's socket.
+    fand: PathBuf,
 }
 
 /// The NVIDIA readout's source: no NVIDIA GPU, NVML not loaded yet, loaded, or why it failed.
@@ -69,15 +77,224 @@ impl Device for Fans {
         }
         let mut out = sensors(Path::new(HWMON));
         out.extend(nvidia(&self.nvidia, &gpus, &asleep));
+        out.extend(fan_control(&self.fand));
         Ok(out)
     }
 
-    fn set(&mut self, _control: &str, _value: &Value) -> io::Result<()> {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "fans and temperatures are read-only for now (#75)",
-        ))
+    fn set(&mut self, control: &str, value: &Value) -> io::Result<()> {
+        match (
+            control
+                .strip_prefix(FAN)
+                .and_then(|c| c.strip_suffix(CURVE)),
+            value,
+        ) {
+            (Some(fan), Value::Index(i)) => set_curve(&self.fand, fan, *i),
+            _ => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "only the fan curves can be set",
+            )),
+        }
     }
+}
+
+/// The curves the user can pick, as (°C, duty %) points. Automatic hands the fan back to the
+/// card or the BIOS, and is what every fan shows until the user picks another. The helper
+/// raises every point to the fan's floor.
+const PRESETS: [(&str, &[(f32, u8)]); 5] = [
+    ("Automatic", &[]),
+    ("Quiet", &[(40.0, 30), (60.0, 40), (75.0, 70), (85.0, 100)]),
+    (
+        "Balanced",
+        &[(40.0, 35), (60.0, 55), (75.0, 80), (85.0, 100)],
+    ),
+    ("Performance", &[(35.0, 50), (55.0, 70), (70.0, 100)]),
+    ("Full speed", &[(0.0, 100)]),
+];
+
+const FAN: &str = "fand:";
+const CURVE: &str = ".curve";
+
+/// The preset a fan runs: Automatic while the helper doesn't control it, None for a curve that
+/// is none of them (written into fans.conf by hand).
+fn preset_of(fan: &Json) -> Option<usize> {
+    if fan["controlled"] != true {
+        return Some(0);
+    }
+    let points: Vec<(f64, u64)> = fan["curve"]
+        .as_array()?
+        .iter()
+        .map(|p| Some((p[0].as_f64()?, p[1].as_u64()?)))
+        .collect::<Option<_>>()?;
+    PRESETS
+        .iter()
+        .skip(1)
+        .position(|(_, preset)| {
+            preset.len() == points.len()
+                && preset
+                    .iter()
+                    .zip(&points)
+                    .all(|(a, b)| f64::from(a.0) == b.0 && u64::from(a.1) == b.1)
+        })
+        .map(|i| i + 1)
+}
+
+/// `[[50.0, 60], [70.0, 80]]` → "50 °C → 60 %, 70 °C → 80 %".
+fn curve_text(curve: &Json) -> String {
+    let points: Vec<String> = curve
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|p| format!("{} °C → {} %", p[0].as_f64().unwrap_or(f64::NAN), p[1]))
+        .collect();
+    points.join(", ")
+}
+
+/// `nvml@<pci>/fanN` → "GPU fan N+1"; `<chip>@<device>/pwmN` → "Fan header N (<chip>)".
+fn fan_label(id: &str) -> String {
+    let (owner, channel) = id.rsplit_once('/').unwrap_or(("", id));
+    if let Some(n) = channel
+        .strip_prefix("fan")
+        .and_then(|n| n.parse::<u32>().ok())
+        && owner.starts_with("nvml@")
+    {
+        return format!("GPU fan {}", n + 1);
+    }
+    let chip = owner.split('@').next().unwrap_or(owner);
+    match channel.strip_prefix("pwm") {
+        Some(n) => format!("Fan header {n} ({chip})"),
+        None => id.to_string(),
+    }
+}
+
+/// The temperature a fan follows: its own card's for a GPU fan, the CPU's for a header.
+fn sensor_for(fan: &str, status: &Json) -> Option<String> {
+    if let Some(card) = fan.strip_prefix("nvml@").and_then(|f| f.rsplit_once('/')) {
+        return Some(format!("nvml@{}/temp", card.0));
+    }
+    status["sensors"]
+        .as_array()?
+        .iter()
+        .find(|s| s["class"] == "Cpu")
+        .and_then(|s| s["id"].as_str())
+        .map(String::from)
+}
+
+fn set_curve(socket: &Path, fan: &str, preset: usize) -> io::Result<()> {
+    let (_, points) = PRESETS
+        .get(preset)
+        .ok_or_else(|| io::Error::other("no such curve"))?;
+    if points.is_empty() {
+        return match fand(socket, &json!({"cmd": "release", "channel": fan})) {
+            // nothing to hand back: it already runs on its own
+            Err(e) if e.to_string() == "not controlled" => Ok(()),
+            r => r.map(drop),
+        };
+    }
+    let status = fand(socket, &json!({"cmd": "status"}))?;
+    let sensor = sensor_for(fan, &status)
+        .ok_or_else(|| io::Error::other("no CPU temperature for this fan to follow"))?;
+    let points: Vec<_> = points.iter().map(|(t, d)| json!([t, d])).collect();
+    fand(
+        socket,
+        &json!({"cmd": "set-curve", "channel": fan, "sensor": sensor, "points": points}),
+    )
+    .map(drop)
+}
+
+/// The "Fan control" section: each fan the helper offers (GPU fans first) with its curve, or
+/// one line saying why there's no fan control.
+fn fan_control(socket: &Path) -> Vec<Control> {
+    const GROUP: &str = "Fan control";
+    let status = match fand(socket, &json!({"cmd": "status"})) {
+        Ok(s) => s,
+        Err(e) => {
+            let why = match e.kind() {
+                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => {
+                    "the fan helper is off: sudo systemctl enable --now rgbgui-fand.socket"
+                        .to_string()
+                }
+                io::ErrorKind::PermissionDenied => {
+                    "join the rgbgui group, then log in again: sudo usermod -aG rgbgui $USER"
+                        .to_string()
+                }
+                _ => format!("the fan helper didn't answer: {e}"),
+            };
+            return vec![Control::new("fand", "Fan control", Kind::Readout(why)).group(GROUP)];
+        }
+    };
+    let mut out = Vec::new();
+    if status["failsafe"] == true {
+        out.push(
+            Control::new(
+                "fand:failsafe",
+                "Failsafe",
+                Kind::Readout("too hot: every fan at full speed".into()),
+            )
+            .group(GROUP),
+        );
+    }
+    let mut fans: Vec<&Json> = status["fans"].as_array().into_iter().flatten().collect();
+    if fans.is_empty() {
+        out.push(
+            Control::new(
+                "fand",
+                "Fan control",
+                Kind::Readout("the fan helper offers no fans".into()),
+            )
+            .group(GROUP),
+        );
+    }
+    fans.sort_by_key(|f| f["kind"] != "gpu"); // stable: the helper's order within each kind
+    for fan in fans {
+        let Some(id) = fan["id"].as_str() else {
+            continue;
+        };
+        let group = fan_label(id);
+        out.push(
+            Control::new(
+                &format!("{FAN}{id}{CURVE}"),
+                "Curve",
+                Kind::Choice {
+                    options: PRESETS.iter().map(|(name, _)| name.to_string()).collect(),
+                    index: preset_of(fan),
+                },
+            )
+            .group(&group),
+        );
+        if preset_of(fan).is_none() {
+            out.push(
+                Control::new(
+                    &format!("{FAN}{id}.custom"),
+                    "Custom curve",
+                    Kind::Readout(format!("from fans.conf: {}", curve_text(&fan["curve"]))),
+                )
+                .group(&group),
+            );
+        }
+        if let Some(duty) = fan["duty"].as_u64() {
+            out.push(
+                Control::new(
+                    &format!("{FAN}{id}.duty"),
+                    "Duty",
+                    Kind::Readout(format!("{duty} %")),
+                )
+                .group(&group),
+            );
+        }
+        if let Some(state) = fan["note"].as_str().or(fan["phase"].as_str()) {
+            // a new curve first proves its writes: about 10 s loud, then down to the curve
+            let state = if state.starts_with("proving") {
+                format!("{state}, about 10 s")
+            } else {
+                state.into()
+            };
+            out.push(
+                Control::new(&format!("{FAN}{id}.state"), "State", Kind::Readout(state))
+                    .group(&group),
+            );
+        }
+    }
+    out
 }
 
 /// Every readout under the hwmon `root`, plus the no-fans note.
@@ -352,6 +569,7 @@ fn read_chip(dir: &Path, name: &str, device: Option<&str>) -> Vec<Control> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{BufRead, BufReader, Write};
 
     /// A fake `/sys/class/hwmon` under the temp dir, unique per test.
     fn fake(test: &str, chips: &[(&str, &[(&str, &str)])]) -> PathBuf {
@@ -689,13 +907,293 @@ mod tests {
     }
 
     #[test]
-    fn set_is_refused() {
-        let e = Fans {
+    fn only_fan_curves_can_be_set() {
+        let mut f = Fans {
             nvidia: Nvidia::Absent,
+            fand: "/nonexistent".into(),
+        };
+        for (control, value) in [
+            ("x", Value::Index(1)),
+            ("fand:nvml@0000:01:00.0/fan0.curve", Value::Trigger),
+        ] {
+            let e = f.set(control, &value).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::Unsupported, "{control}");
         }
-        .set("x", &Value::Trigger)
-        .unwrap_err();
-        assert_eq!(e.kind(), io::ErrorKind::Unsupported);
+    }
+
+    fn socket_path(test: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("rgbgui-fand-c-{}-{test}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir.join("sock")
+    }
+
+    /// Serves `reply(request)` on a socket, one line per connection like rgbgui-fand, and
+    /// records the requests.
+    fn canned(
+        test: &str,
+        reply: impl Fn(&Json) -> Json + Send + 'static,
+    ) -> (PathBuf, std::sync::Arc<std::sync::Mutex<Vec<Json>>>) {
+        let path = socket_path(test);
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = asked.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut line = String::new();
+                BufReader::new(&stream).read_line(&mut line).unwrap();
+                let req: Json = serde_json::from_str(&line).unwrap();
+                let answer = reply(&req);
+                log.lock().unwrap().push(req);
+                let _ = writeln!(stream, "{answer}");
+            }
+        });
+        (path, asked)
+    }
+
+    /// A status with the given fans and a CPU and a GPU sensor.
+    fn status(fans: Json, failsafe: bool) -> impl Fn(&Json) -> Json + Send + 'static {
+        move |req| match req["cmd"].as_str() {
+            Some("status") => json!({"ok": true, "result": {
+                "failsafe": failsafe,
+                "fans": fans.clone(),
+                "sensors": [
+                    {"id": "nvml@0000:01:00.0/temp", "class": "Gpu", "celsius": 50.0},
+                    {"id": "k10temp@pci0000:00/temp1", "class": "Cpu", "celsius": 45.0},
+                ],
+            }}),
+            _ => json!({"ok": true, "result": null}),
+        }
+    }
+
+    fn shown_fans(controls: &[Control]) -> Vec<(String, String, String)> {
+        controls
+            .iter()
+            .map(|c| {
+                let value = match &c.kind {
+                    Kind::Choice { options, index } => {
+                        index.map_or("none".into(), |i| options[i].clone())
+                    }
+                    Kind::Readout(s) => s.clone(),
+                    k => format!("{k:?}"),
+                };
+                (c.group.clone().unwrap(), c.label.clone(), value)
+            })
+            .collect()
+    }
+
+    fn row(group: &str, label: &str, value: &str) -> (String, String, String) {
+        (group.into(), label.into(), value.into())
+    }
+
+    #[test]
+    fn no_helper_says_why() {
+        let missing = socket_path("missing");
+        assert_eq!(
+            shown_fans(&fan_control(&missing)),
+            [row(
+                "Fan control",
+                "Fan control",
+                "the fan helper is off: sudo systemctl enable --now rgbgui-fand.socket"
+            )]
+        );
+        // a socket we may not open: not in the rgbgui group
+        let (path, _) = canned("denied", status(json!([]), false));
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+        assert_eq!(
+            shown_fans(&fan_control(&path)),
+            [row(
+                "Fan control",
+                "Fan control",
+                "join the rgbgui group, then log in again: sudo usermod -aG rgbgui $USER"
+            )]
+        );
+        let (path, _) = canned("none", status(json!([]), false));
+        assert_eq!(
+            shown_fans(&fan_control(&path)),
+            [row(
+                "Fan control",
+                "Fan control",
+                "the fan helper offers no fans"
+            )]
+        );
+    }
+
+    #[test]
+    fn gpu_fans_come_first_and_every_fan_shows_automatic_until_a_curve_is_picked() {
+        let (path, _) = canned(
+            "order",
+            status(
+                json!([
+                    {"id": "it8689@it87.2624/pwm2", "kind": "header", "controlled": false},
+                    {"id": "nvml@0000:01:00.0/fan0", "kind": "gpu", "controlled": false},
+                    {"id": "nvml@0000:01:00.0/fan1", "kind": "gpu", "controlled": true,
+                     "phase": "running", "duty": 45, "curve": [[40.0, 35], [60.0, 55], [75.0, 80], [85.0, 100]]},
+                ]),
+                false,
+            ),
+        );
+        assert_eq!(
+            shown_fans(&fan_control(&path)),
+            [
+                row("GPU fan 1", "Curve", "Automatic"),
+                row("GPU fan 2", "Curve", "Balanced"),
+                row("GPU fan 2", "Duty", "45 %"),
+                row("GPU fan 2", "State", "running"),
+                row("Fan header 2 (it8689)", "Curve", "Automatic"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_curve_from_fans_conf_shows_as_custom_and_the_failsafe_and_notes_show() {
+        let (path, _) = canned(
+            "custom",
+            status(
+                json!([
+                    {"id": "nvml@0000:01:00.0/fan0", "kind": "gpu", "controlled": true,
+                     "phase": "running", "duty": 100, "curve": [[50.0, 60]]},
+                    {"id": "nvml@0000:01:00.0/fan1", "kind": "gpu", "controlled": false,
+                     "note": "handed back: stalled"},
+                ]),
+                true,
+            ),
+        );
+        assert_eq!(
+            shown_fans(&fan_control(&path)),
+            [
+                row(
+                    "Fan control",
+                    "Failsafe",
+                    "too hot: every fan at full speed"
+                ),
+                row("GPU fan 1", "Curve", "none"),
+                row("GPU fan 1", "Custom curve", "from fans.conf: 50 °C → 60 %"),
+                row("GPU fan 1", "Duty", "100 %"),
+                row("GPU fan 1", "State", "running"),
+                row("GPU fan 2", "Curve", "Automatic"),
+                row("GPU fan 2", "State", "handed back: stalled"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_preset_sends_its_curve_with_the_fans_own_sensor_and_automatic_releases() {
+        let (path, asked) = canned("send", status(json!([]), false));
+        let mut f = Fans {
+            nvidia: Nvidia::Absent,
+            fand: path,
+        };
+        let gpu = "nvml@0000:01:00.0/fan1";
+        let header = "it8689@it87.2624/pwm2";
+        f.set(&format!("fand:{gpu}.curve"), &Value::Index(1))
+            .unwrap();
+        f.set(&format!("fand:{header}.curve"), &Value::Index(4))
+            .unwrap();
+        f.set(&format!("fand:{gpu}.curve"), &Value::Index(0))
+            .unwrap();
+        let sent: Vec<Json> = asked
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r["cmd"] != "status")
+            .cloned()
+            .collect();
+        assert_eq!(
+            sent,
+            [
+                json!({"cmd": "set-curve", "channel": gpu, "sensor": "nvml@0000:01:00.0/temp",
+                       "points": [[40.0, 30], [60.0, 40], [75.0, 70], [85.0, 100]]}),
+                json!({"cmd": "set-curve", "channel": header, "sensor": "k10temp@pci0000:00/temp1",
+                       "points": [[0.0, 100]]}),
+                json!({"cmd": "release", "channel": gpu}),
+            ]
+        );
+        assert!(
+            sent.iter().all(|r| r.get("floor").is_none()),
+            "the helper's floors are the only ones"
+        );
+        assert!(
+            f.set(&format!("fand:{gpu}.curve"), &Value::Index(5))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn the_helpers_refusal_reaches_the_user() {
+        let (path, _) = canned("refused", |req: &Json| match req["cmd"].as_str() {
+            Some("status") => status(json!([]), false)(req),
+            _ => json!({"ok": false, "error": "not a fan this helper can control"}),
+        });
+        let e = set_curve(&path, "nvml@0000:01:00.0/fan0", 2).unwrap_err();
+        assert_eq!(e.to_string(), "not a fan this helper can control");
+    }
+
+    /// The real helper on a fake card: a preset round-trips through status.
+    #[test]
+    fn a_preset_round_trips_through_the_real_helper() {
+        use crate::fand::Helper;
+        use crate::fand::gpu::Nvidia as NvidiaFans;
+        use crate::fand::gpu::tests::FakeGpu;
+        let path = socket_path("helper");
+        let dir = path.parent().unwrap().to_path_buf();
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        std::thread::spawn(move || {
+            let mut h = Helper::start(
+                vec![Box::new(NvidiaFans::new(FakeGpu::new(50)))],
+                &dir.join("state"),
+                &dir.join("fans.conf"),
+            );
+            for (t, stream) in listener.incoming().enumerate() {
+                let mut stream = stream.unwrap();
+                let mut line = String::new();
+                BufReader::new(&stream).read_line(&mut line).unwrap();
+                let answer = h.handle(line.trim());
+                h.tick(t as f64);
+                let _ = writeln!(stream, "{answer}");
+            }
+        });
+        let fan0 = "fand:nvml@0000:01:00.0/fan0.curve";
+        let curve = |controls: &[Control]| {
+            shown_fans(controls)
+                .into_iter()
+                .find(|r| r.0 == "GPU fan 1" && r.1 == "Curve")
+                .unwrap()
+                .2
+        };
+        assert_eq!(curve(&fan_control(&path)), "Automatic");
+        let mut f = Fans {
+            nvidia: Nvidia::Absent,
+            fand: path.clone(),
+        };
+        // Automatic on a fan that was never controlled: the helper says "not controlled"
+        f.set("fand:nvml@0000:01:00.0/fan1.curve", &Value::Index(0))
+            .unwrap();
+        f.set(fan0, &Value::Index(1)).unwrap();
+        let shown = shown_fans(&fan_control(&path));
+        assert_eq!(
+            shown
+                .iter()
+                .filter(|r| r.0 == "GPU fan 1")
+                .cloned()
+                .collect::<Vec<_>>(),
+            [
+                row("GPU fan 1", "Curve", "Quiet"),
+                row("GPU fan 1", "Duty", "100 %"),
+                row("GPU fan 1", "State", "proving: full speed, about 10 s"),
+            ]
+        );
+        f.set(fan0, &Value::Index(0)).unwrap();
+        assert_eq!(curve(&fan_control(&path)), "Automatic");
+    }
+
+    #[test]
+    fn fans_get_plain_names() {
+        assert_eq!(fan_label("nvml@0000:01:00.0/fan0"), "GPU fan 1");
+        assert_eq!(fan_label("it8689@it87.2624/pwm3"), "Fan header 3 (it8689)");
+        assert_eq!(fan_label("odd"), "odd");
     }
 
     /// Reads the real machine; prints what the app would show. Read-only.
