@@ -651,14 +651,17 @@ fn dry_run_text() -> String {
 }
 
 /// Processes that drive these devices themselves. The rgbgui app and other rgbgui test
-/// binaries count too: the AK820's write pacing only holds within one process.
-// shortcut: a process-name check; take the app's instance lock instead once #107 merges
+/// binaries (`rgbgui-<hex hash>`) count too: the AK820's write pacing only holds within one
+/// process. The fan helper `rgbgui-fand` doesn't: it touches no lighting device.
+// shortcut: matched by process name, so an app binary under another name gets past it; add a
+// lock-only probe to instance.rs if that happens
 const OTHER_TOOLS: [&str; 4] = ["openrgb", "piper", "ratbagd", "solaar"];
 
 fn conflicts(comm: &str) -> bool {
-    OTHER_TOOLS.iter().any(|t| comm.starts_with(t))
-        || comm == "rgbgui"
-        || comm.starts_with("rgbgui-")
+    let test_binary = comm
+        .strip_prefix("rgbgui-")
+        .is_some_and(|h| !h.is_empty() && h.bytes().all(|b| b.is_ascii_hexdigit()));
+    OTHER_TOOLS.iter().any(|t| comm.starts_with(t)) || comm == "rgbgui" || test_binary
 }
 
 fn running_tools() -> Vec<String> {
@@ -1453,7 +1456,14 @@ mod tests {
         ] {
             assert!(conflicts(comm), "{comm}");
         }
-        for comm in ["bash", "rgbguix", "steam", "cargo"] {
+        for comm in [
+            "bash",
+            "rgbguix",
+            "steam",
+            "cargo",
+            "rgbgui-fand",
+            "rgbgui-",
+        ] {
             assert!(!conflicts(comm), "{comm}");
         }
     }
