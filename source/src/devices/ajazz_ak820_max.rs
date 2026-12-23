@@ -2891,13 +2891,7 @@ fn reset_controls(
         enabled,
         ..Control::new(id, label, Kind::Action).group(group)
     };
-    let backup = latest.and_then(|p| {
-        p.file_name()?
-            .to_str()?
-            .strip_prefix(RESET_DIR)?
-            .parse::<u64>()
-            .ok()
-    });
+    let backup = latest.and_then(reset_secs);
     let unrestored = latest.is_some_and(|p| !p.join(RESTORED).exists());
     let mut v = vec![
         readout(
@@ -3072,14 +3066,19 @@ impl ResetBackup {
             .ok_or_else(no_name)?;
         let partial = parent.join(format!(".{name}.partial"));
         let _ = std::fs::remove_dir_all(&partial);
-        let saved = self.write_parts(&partial).and_then(|()| {
-            std::fs::rename(&partial, dir)?;
-            std::fs::File::open(parent)?.sync_all()
-        });
-        if saved.is_err() {
+        let moved = self
+            .write_parts(&partial)
+            .and_then(|()| std::fs::rename(&partial, dir));
+        if moved.is_err() {
             let _ = std::fs::remove_dir_all(&partial);
+            return moved;
         }
-        saved
+        // not known to be on disk: gone again, so it can't stand as a backup
+        let synced = std::fs::File::open(parent).and_then(|f| f.sync_all());
+        if synced.is_err() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        synced
     }
 
     fn write_parts(&self, dir: &std::path::Path) -> io::Result<()> {
@@ -3203,17 +3202,18 @@ fn latest_reset_backup(root: &std::path::Path) -> Option<std::path::PathBuf> {
     std::fs::read_dir(root)
         .ok()?
         .flatten()
-        .filter_map(|e| {
-            let secs: u64 = e
-                .file_name()
-                .to_str()?
-                .strip_prefix(RESET_DIR)?
-                .parse()
-                .ok()?;
-            Some((secs, e.path()))
-        })
+        .filter_map(|e| Some((reset_secs(&e.path())?, e.path())))
         .max_by_key(|(secs, _)| *secs)
         .map(|(_, path)| path)
+}
+
+/// The number a reset backup folder is named by (`RESET_DIR` and unix seconds).
+fn reset_secs(dir: &std::path::Path) -> Option<u64> {
+    dir.file_name()?
+        .to_str()?
+        .strip_prefix(RESET_DIR)?
+        .parse()
+        .ok()
 }
 
 /// One write of a restore, each through the path that guards it.
@@ -3567,9 +3567,12 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
             settings,
             picture,
         };
-        let secs = std::time::SystemTime::now()
+        let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
+        // a clock set back must not file it below the newest, which a restore picks
+        let newest = latest_reset_backup(&self.reset_root).and_then(|d| reset_secs(&d));
+        let secs = newest.map_or(now, |n| now.max(n + 1));
         let dir = self.reset_root.join(format!("{RESET_DIR}{secs}"));
         backup.save(&dir)?;
         match ResetBackup::load(&dir) {
@@ -3593,6 +3596,7 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
         self.backup_dir = None;
         self.backed_up.clear();
         self.restore_note.clear();
+        self.restore_left.clear();
         self.reset_until = Some(self.clock.now() + RESET_QUIET);
         sent.map_err(|e| {
             let why = format!("the reset was sent, and the keyboard may have reset anyway ({e})");
@@ -3665,7 +3669,11 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
     /// the caches, which stops the restore rather than writing a macro without its backup.
     fn restore_write(&mut self, write: RestoreWrite) -> io::Result<bool> {
         match write {
-            RestoreWrite::Frame(_, frame) => {
+            RestoreWrite::Frame(name, frame) => {
+                if name == "preset" {
+                    // it lands on the layer the board is on now: read that, as set() does
+                    layer_guard(&self.fresh_layer()?, "switch presets")?;
+                }
                 let (link, _) = self.link()?;
                 link.write(&frame)?;
                 self.remember(&frame); // the cache follows every SET that lands (#234)
@@ -6650,6 +6658,57 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dev.reset_root);
     }
 
+    /// The preset belongs to the layer the board is on when it's written: 0x85 is read fresh
+    /// first, so a board moved to key layer 2 since the plan refuses it; on layer 0 it goes.
+    #[test]
+    fn a_restored_preset_reads_the_layer_first() {
+        let state = captured_state();
+        let mut was = state.clone();
+        was.hall_preset = (state.hall_preset + 1) % 4;
+        let mut backup = ResetBackup {
+            settings: settings_frames(&was)
+                .into_iter()
+                .map(|(n, f)| (n.to_string(), f.unwrap()))
+                .collect(),
+            ..backup_of(&state)
+        };
+        backup.layers[Layer::Base1.index()][60] = [0, 0, 0x43, 0]; // as the sim's F10
+        let cases = [
+            ("8504", vec![], "preset"),
+            ("8500", vec![op::SET_HALL_PRESET], ""),
+        ];
+        for (profile, sets, left) in cases {
+            let mut replies = PASS.to_vec();
+            replies.push(profile);
+            let mut dev = sim_loaded(&replies);
+            backup
+                .save(&dev.reset_root.join(format!("{RESET_DIR}100")))
+                .unwrap();
+            dev.set("factory_restore", &Value::Trigger).unwrap();
+            assert_eq!(sim_sets(&dev), sets, "{profile}");
+            assert_eq!(dev.restore_left, left, "{profile}");
+            let _ = std::fs::remove_dir_all(&dev.reset_root);
+        }
+    }
+
+    /// A clock set back can't file a new backup below the newest, which a restore picks.
+    #[test]
+    fn a_reset_backup_is_filed_above_the_newest() {
+        let mut replies = PASS.to_vec();
+        for _ in 5..=7 {
+            replies.push("80010d");
+            replies.extend(["", ""].repeat(usize::from(KEYMAP_PAGES)));
+        }
+        let mut dev = sim_loaded(&replies);
+        let future = dev.reset_root.join(format!("{RESET_DIR}99999999999"));
+        backup_of(&captured_state()).save(&future).unwrap();
+        std::fs::write(future.join(RESTORED), b"").unwrap();
+        dev.set("factory_reset", &Value::Trigger).unwrap();
+        let newest = latest_reset_backup(&dev.reset_root).unwrap();
+        assert_eq!(reset_secs(&newest), Some(100_000_000_000));
+        let _ = std::fs::remove_dir_all(&dev.reset_root);
+    }
+
     /// A backup of `state` with empty keymaps and macros.
     fn backup_of(state: &State) -> ResetBackup {
         ResetBackup {
@@ -8850,8 +8909,9 @@ mod tests {
     /// Live #183, one step per run, named by `RGBGUI_AK820_STEP`:
     /// - `reset`: the backup, then the factory reset (the Bluetooth and 2.4 GHz pairings go)
     /// - `check`: reads only (it writes no frame), after the reset: is the board alive (layer 1's
-    ///   Esc and Fn, the Fn layer populated), and every restore frame, whole, into
-    ///   `restore-plan.txt` in the backup folder for the byte check
+    ///   Esc and Fn, the Fn layer populated), and every planned restore frame, whole, into
+    ///   `restore-plan.txt` in the backup folder for the byte check; `restore` may skip some (a
+    ///   key already so, the same picture, a guard's refusal), never add or reorder any
     /// - `restore`: those writes
     ///
     /// `reset` and `restore` run only when `RGBGUI_LIVE_WRITE` names this test.
