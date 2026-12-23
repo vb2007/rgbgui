@@ -38,6 +38,19 @@ if [ "$(id -u)" -ne 0 ]; then
     exit 1
 fi
 
+# The fan helper first: stopping it hands every fan back (ExecStopPost runs --restore); the
+# explicit --restore covers a helper that was started by hand.
+fand=$prefix/lib/rgbgui/rgbgui-fand
+if command -v systemctl >/dev/null; then
+    systemctl disable --now rgbgui-fand.socket rgbgui-fand.service 2>/dev/null || true
+fi
+if [ -x "$fand" ]; then
+    "$fand" --restore || echo "warning: the fan helper couldn't hand every fan back; reboot to reset them" >&2
+fi
+rm -f "$fand" "$prefix/lib/systemd/system/rgbgui-fand.service" \
+    "$prefix/lib/systemd/system/rgbgui-fand.socket"
+rmdir "$prefix/lib/rgbgui" 2>/dev/null || true
+
 app=io.github.vb2007.rgbgui
 rm -f "$prefix/bin/rgbgui" \
     "$prefix/share/applications/$app.desktop" \
@@ -57,7 +70,7 @@ else
     for d in share/doc/rgbgui share/doc share/applications \
         share/icons/hicolor/48x48/apps share/icons/hicolor/48x48 \
         share/icons/hicolor/scalable/apps share/icons/hicolor/scalable share/icons/hicolor share/icons \
-        lib/udev/rules.d lib/udev lib/modules-load.d; do
+        lib/udev/rules.d lib/udev lib/modules-load.d lib/systemd/system lib/systemd; do
         rmdir "$prefix/$d" 2>/dev/null || true
     done
     if [ "$real" != /usr/local ]; then
@@ -70,6 +83,7 @@ fi
 try() { "$@" || echo "warning: '$*' failed; reboot to drop the device access" >&2; }
 try udevadm control --reload
 try udevadm trigger --subsystem-match=hidraw --subsystem-match=i2c-dev
+try systemctl daemon-reload
 
 # Under sudo (or doas), ~ is root's home: the settings belong to the user who ran it. What's in
 # their folder is removed as that user, so a link planted there can't make root delete
@@ -107,6 +121,7 @@ fi
 
 config=$home/.config/rgbgui
 if [ -n "$purge" ]; then
+    groupdel rgbgui 2>/dev/null || true
     if [ -n "$home" ] && [ -d "$config" ]; then
         if as_user rm -rf -- "$config"; then
             echo "Deleted your settings in $config."

@@ -57,11 +57,24 @@ done
 install -Dm644 udev/70-rgbgui.rules "$prefix/lib/udev/rules.d/70-rgbgui.rules"
 install -Dm644 udev/rgbgui-i2c.conf "$prefix/lib/modules-load.d/rgbgui-i2c.conf"
 
+# The root fan helper (#195): installed, not enabled. Nothing in the app talks to it yet, and
+# it controls no fan until a curve is set; the units run it from this prefix.
+install -Dm755 rgbgui-fand "$prefix/lib/rgbgui/rgbgui-fand"
+for unit in rgbgui-fand.service rgbgui-fand.socket; do
+    install -d "$prefix/lib/systemd/system"
+    sed "s|/usr/lib/rgbgui/rgbgui-fand|$prefix/lib/rgbgui/rgbgui-fand|g" "systemd/$unit" \
+        >"$prefix/lib/systemd/system/$unit"
+    chmod 644 "$prefix/lib/systemd/system/$unit"
+done
+# The helper's socket is for this group; the user who ran sudo or doas joins it, below.
+getent group rgbgui >/dev/null || groupadd --system rgbgui
+
 # These fail inside a container; the files are in place, and a reboot applies them.
 try() { "$@" || echo "warning: '$*' failed; reboot to apply the device rules" >&2; }
 try modprobe i2c-dev
 try udevadm control --reload
 try udevadm trigger --subsystem-match=hidraw --subsystem-match=i2c-dev
+try systemctl daemon-reload
 
 for f in /etc/udev/rules.d/70-rgbgui.rules /etc/modules-load.d/rgbgui-i2c.conf; do
     if [ -e "$f" ]; then
@@ -75,6 +88,10 @@ done
 # environment: XDG_CONFIG_HOME counts only when the write drops to the user, and only inside
 # their home (pam_env can set root's own under plain sudo).
 user=${SUDO_USER:-${DOAS_USER:-root}}
+# the fan helper's socket group (#195): the user joins it (from their next login)
+if [ "$user" != root ]; then
+    usermod -aG rgbgui "$user"
+fi
 home=$(getent passwd "$user" | cut -d: -f6)
 config=$home/.config
 if [ "$user" != root ] && [ -n "${XDG_CONFIG_HOME:-}" ]; then
@@ -164,4 +181,5 @@ Note: the I2C rule gives the logged-in user the whole chipset SMBus, including t
 RAM sticks' SPD EEPROMs, as the README explains.
 Start it from your app menu, or run: rgbgui
 $login
+The fan helper is installed but off; to turn it on: sudo systemctl enable --now rgbgui-fand.socket
 MSG

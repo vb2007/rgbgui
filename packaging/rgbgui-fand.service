@@ -1,6 +1,6 @@
 # The root fan helper (#186; design on #75). It owns every fan write, keeps the curves, and
 # hands each fan back to its firmware on stop, crash, kill or watchdog timeout.
-# Not installed by install.sh yet: it controls nothing until the GPU backend is reviewed.
+# install.sh installs it (not enabled); it controls nothing until a curve is set.
 [Unit]
 Description=RGB GUI fan helper (fan curves with a temperature failsafe)
 Requires=rgbgui-fand.socket
