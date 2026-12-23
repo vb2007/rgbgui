@@ -947,7 +947,7 @@ struct Link {
     batches: HashMap<String, Batch>,
     /// The highest command number a reply has answered: below `written`, writes are queued.
     answered: u64,
-    /// The number of the last write sent (any command but a Refresh).
+    /// The number of the last write sent (any command but a Refresh or a Restore).
     written: u64,
     /// While closing: the number of the Refresh sent as a barrier. Its list means every
     /// earlier command has run, including writes to a device that never replies.
@@ -970,7 +970,8 @@ struct Batch {
 
 impl Link {
     fn send(&mut self, command: Command) -> Option<u64> {
-        let write = command != Command::Refresh;
+        // a Restore replies only from a device it restores, so nothing may wait on it
+        let write = !matches!(command, Command::Refresh | Command::Restore);
         self.tx.as_ref()?.send(command).ok()?;
         self.sent += 1;
         if write {
@@ -2687,6 +2688,20 @@ mod tests {
             .collect();
         assert_eq!(seqs, vec![1, 3, 4, 5, 6, 8, 10]);
         assert_eq!(seqs.last(), Some(&sent));
+    }
+
+    /// `rgbgui --apply` or a resume asks for a restore (#82); with nothing to restore it gets
+    /// no reply, so the close guard mustn't wait for one.
+    #[test]
+    fn a_restore_command_is_not_a_write_to_wait_for() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut link = Link {
+            tx: Some(tx),
+            ..Default::default()
+        };
+        assert_eq!(link.send(Command::Restore), Some(1));
+        assert!(link.idle());
+        assert_eq!(rx.try_recv(), Ok(Command::Restore));
     }
 
     /// A restore (#82) isn't a command: its device update repeats the number of the last
