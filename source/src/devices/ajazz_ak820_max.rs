@@ -3215,13 +3215,20 @@ fn plan_restore(
     if rows || backup.extra.iter().any(|m| *m != [[0; 4]; 128]) {
         skipped.push("key-mode rows".into());
     }
+    // write_macro plays a macro at least once, so compare and plan what it sends
+    let once = |(repeat, steps): (u16, Vec<Step>)| (repeat.max(1), steps);
     for (slot, blob) in backup.macros.iter().enumerate() {
-        let want = decode_macro_steps(blob);
-        let got = stored.macros[slot].as_deref().and_then(decode_macro_steps);
-        match want {
-            _ if want == got => {}
-            Some((repeat, steps)) => writes.push(RestoreWrite::Macro(slot as u8, repeat, steps)),
+        if stored.macros[slot].as_ref() == Some(blob) {
+            continue;
+        }
+        let got = stored.macros[slot]
+            .as_deref()
+            .and_then(decode_macro_steps)
+            .map(once);
+        match decode_macro_steps(blob).map(once) {
             None => skipped.push(format!("macro {}", slot + 1)),
+            want if want == got => {}
+            Some((repeat, steps)) => writes.push(RestoreWrite::Macro(slot as u8, repeat, steps)),
         }
     }
     if let Some(p) = backup.picture {
@@ -6514,6 +6521,34 @@ mod tests {
         same.layers = [[[0; 4]; 128]; 6];
         same.macros = vec![vec![0; MACRO_BYTES]; usize::from(MACRO_SLOTS)];
         assert_eq!(plan_restore(&same, &state, &stored), (vec![], vec![]));
+    }
+
+    /// Macros are planned as write_macro sends them, at least once: an empty slot with
+    /// repeat 0 equals one read back as 1, and repeat 0 with steps is written as 1. A blob this
+    /// driver can't read is listed, even when the board's can't be read either.
+    #[test]
+    fn a_restore_plans_macros_as_write_macro_sends_them() {
+        let press = [Step::Key {
+            usage: 0x0007_0004,
+            down: true,
+        }];
+        let mut backup = backup_of(&captured_state());
+        let mut twice = encode_macro_steps(1, &press).unwrap();
+        twice[0] = 0; // repeat 0
+        backup.macros[2][..twice.len()].copy_from_slice(&twice);
+        backup.macros[3][..4].copy_from_slice(&hex("0100ee80")[..4]);
+        let mut stored = Stored::new();
+        for layer in Layer::ALL {
+            stored.layers[layer.index()] = Some([[0; 4]; 128]);
+        }
+        stored.macros = vec![Some(vec![0; MACRO_BYTES]); usize::from(MACRO_SLOTS)];
+        stored.macros[1].as_mut().unwrap()[0] = 1; // empty, read back as repeat 1
+        let mut board = vec![0xFF; MACRO_BYTES];
+        board[..4].copy_from_slice(&hex("0100ee81")[..4]);
+        stored.macros[3] = Some(board); // unreadable on the board too
+        let (writes, skipped) = plan_restore(&backup, &captured_state(), &stored);
+        assert_eq!(writes, [RestoreWrite::Macro(2, 1, press.to_vec())]);
+        assert_eq!(skipped, ["macro 4"]);
     }
 
     #[test]
