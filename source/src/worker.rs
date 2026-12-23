@@ -2754,4 +2754,74 @@ mod tests {
             "startup and the refresh only"
         );
     }
+
+    /// A `Forgetful` with one slice of idle work (#239), the second field.
+    struct IdleForgetful(Forgetful, bool);
+
+    impl Device for IdleForgetful {
+        fn id(&self) -> String {
+            self.0.id()
+        }
+        fn name(&self) -> String {
+            self.0.name()
+        }
+        fn kind(&self) -> DeviceKind {
+            self.0.kind()
+        }
+        fn controls(&mut self) -> io::Result<Vec<Control>> {
+            self.0.controls()
+        }
+        fn set(&mut self, control: &str, value: &Value) -> io::Result<()> {
+            self.0.set(control, value)
+        }
+        fn volatile_controls(&self) -> &'static [&'static str] {
+            self.0.volatile_controls()
+        }
+        fn take_reconnected(&mut self) -> Option<crate::model::Reconnect> {
+            self.0.take_reconnected()
+        }
+        fn background(&mut self, _: Duration, _: &dyn Fn() -> bool) -> io::Result<bool> {
+            Ok(std::mem::take(&mut self.1))
+        }
+    }
+
+    #[test]
+    fn a_restore_after_idle_work_skips_while_a_live_test_runs() {
+        use crate::model::Reconnect::PoweredOn;
+        for (live_test, want) in [(true, 0), (false, 2)] {
+            let id = "test:restore-after-idle";
+            save_forgetful(id);
+            let writes = Arc::default();
+            // the startup read is clean; the read after the idle slice sees it power on
+            let device = Forgetful {
+                id,
+                reads: [None, Some(PoweredOn)].into(),
+                reconnected: None,
+                writes: Arc::clone(&writes),
+                refuse: None,
+                off_reads: 0,
+                ok_reads: usize::MAX,
+            };
+            let devices: Vec<Box<dyn Device>> = vec![Box::new(IdleForgetful(device, true))];
+            let (tx, rx) = mpsc::channel::<Command>();
+            let (utx, updates) = mpsc::channel();
+            let worker = thread::spawn(move || {
+                let stop = AtomicBool::new(false);
+                let send = |u| utx.send(u).unwrap();
+                serve(devices, rx, send, &stop, Instant::now, || live_test);
+            });
+            // the restore runs right after the slice's read, before the worker looks at the queue
+            loop {
+                match updates.recv_timeout(Duration::from_secs(10)).unwrap() {
+                    Update::Pushed(_) => break,
+                    _ => continue,
+                }
+            }
+            drop(tx);
+            worker.join().unwrap();
+            let writes = writes.lock().unwrap().len();
+            assert_eq!(writes, want, "live test {live_test}");
+            saved_keys(id);
+        }
+    }
 }
