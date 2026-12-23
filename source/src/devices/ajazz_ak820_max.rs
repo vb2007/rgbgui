@@ -3495,15 +3495,19 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
                 // the same mode: the board is in it either way); out of one, the landed mark
                 // goes tentative, as the board may have left that mode
                 // read fresh and kept, as `mark()` does: another board or a restored .bak may
-                // have changed it, and the Fn guard reads the kept copy. Unreadable, a key this
-                // run doesn't know can't leave its mode either: its old mark couldn't be made
-                // tentative first (#243)
+                // have changed it, and the Fn guard reads the kept copy. Unreadable, only a key
+                // this run knows outside toggle, mod-tap and DKS goes on: any other may be in
+                // one, and its mark couldn't be made tentative first (#243)
                 let current = match load_marks(&self.modes_key) {
                     Some(marks) => {
                         self.marks = Some(marks);
                         marks[usize::from(slot)]
                     }
-                    None if self.host.hall[usize::from(slot)].is_some() => Mark::default(),
+                    None if self.host.hall[usize::from(slot)]
+                        .is_some_and(|k| !ADVANCED.contains(&k.mode)) =>
+                    {
+                        Mark::default()
+                    }
                     None => return Err(unreadable_marks(&self.modes_key)),
                 };
                 let same = current
@@ -3535,8 +3539,9 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
                 link.write(&report).inspect_err(|_| self.drop_link())?;
                 self.host.hall[usize::from(slot)] = Some(key); // the board switches to custom (3)
                 // the record landed: the mark says so, or goes for Normal and rapid trigger. A
-                // failed save leaves the tentative mark, which blocks Fn and, after a restart,
-                // a tap, a DKS row or a non-mode change until the key's mode is set again
+                // failed save leaves the mark as it was: tentative after entering or leaving an
+                // advanced mode, which blocks Fn and, after a restart, a tap, a DKS row or a
+                // non-mode change until the key's mode is set again
                 let landed = Mark {
                     mode: if ADVANCED.contains(&key.mode) {
                         key.mode
@@ -6133,6 +6138,15 @@ mod tests {
         dev.host.hall[60] = Some(HALL_DEFAULT);
         dev.set("hall_mode", &Value::KeyValue(60, 0.0)).unwrap();
         assert_eq!(sim_sets(&dev), [op::SET_HALL_KEY]);
+        // known this run in mod-tap: leaving it would skip the tentative step, so refused
+        let mut dev = restarted(&key, &to_normal(false));
+        dev.host.hall[60] = Some(HallKey {
+            mode: MOD_TAP,
+            ..HALL_DEFAULT
+        });
+        let e = dev.set("hall_mode", &Value::KeyValue(60, 0.0)).unwrap_err();
+        assert!(e.to_string().contains(".bak"), "{e}");
+        assert!(sim_sets(&dev).is_empty());
         // fresh: a landed mark another board saved after this one loaded is downgraded first
         let key = format!("edges-fresh-{}", std::process::id());
         let mut dev = restarted(&key, &to_normal(true));
