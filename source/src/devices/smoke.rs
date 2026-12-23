@@ -819,8 +819,13 @@ fn run_with(
                         .and_then(|()| guarded(|| device.controls()))
                         .map_err(|e| e.to_string())
                         .and_then(|now| (plan.ready)(&now));
-                    if ready.is_err() && !prepare.is_empty() {
-                        let _ = apply(device.as_mut(), &restore); // undo it, e.g. release the hold
+                    if ready.is_err() {
+                        // undo only what prepare did (it takes holds), not the whole restore
+                        let undo: Vec<_> = (prepare.iter())
+                            .filter(|(_, v)| *v == Value::Bool(true))
+                            .map(|(id, _)| (id.clone(), Value::Bool(false)))
+                            .collect();
+                        let _ = apply(device.as_mut(), &undo);
                     }
                     ready.map(|()| (restore, !prepare.is_empty()))
                 });
@@ -1230,6 +1235,8 @@ mod tests {
         held: bool,
         /// Switched off: nothing can be read.
         off: std::sync::Arc<AtomicBool>,
+        /// The LED stays unwritable even while held.
+        refuses: bool,
     }
 
     impl Device for FakeSteam {
@@ -1256,7 +1263,7 @@ mod tests {
             Ok(vec![
                 Control::new("hold", "Hold", Kind::Toggle(Some(self.held))),
                 Control {
-                    enabled: self.held,
+                    enabled: self.held && !self.refuses,
                     ..Control::new("led_brightness", "LED", led)
                 },
             ])
@@ -1271,6 +1278,23 @@ mod tests {
                 .push(format!("{control}={value:?}"));
             Ok(())
         }
+    }
+
+    /// Not ready after taking the hold: only the hold is undone, the LED isn't written.
+    #[test]
+    fn a_device_not_ready_after_its_prepare_undoes_only_the_prepare() {
+        let writes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let device = Box::new(FakeSteam {
+            writes: writes.clone(),
+            held: false,
+            off: Default::default(),
+            refuses: true,
+        });
+        run_with(vec![device], |_| Answer::No, &AtomicBool::new(false));
+        assert_eq!(
+            *writes.lock().unwrap(),
+            ["hold=Bool(true)", "hold=Bool(false)"]
+        );
     }
 
     /// A G502 whose driver panics on its first write.
@@ -1355,6 +1379,7 @@ mod tests {
             writes: Default::default(),
             held: false,
             off: off.clone(),
+            refuses: false,
         });
         let mut asked = Vec::new();
         let report = run_with(
@@ -1379,6 +1404,7 @@ mod tests {
             writes: Default::default(),
             held: false,
             off: std::sync::Arc::new(AtomicBool::new(true)),
+            refuses: false,
         });
         let report = run_with(vec![device], |_| Answer::No, &AtomicBool::new(false));
         assert_eq!(
@@ -1394,6 +1420,7 @@ mod tests {
             writes: writes.clone(),
             held: false,
             off: Default::default(),
+            refuses: false,
         });
         let report = run_with(vec![device], |_| Answer::Yes, &AtomicBool::new(false));
         assert_eq!(
