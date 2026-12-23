@@ -69,15 +69,17 @@ component DeviceItem inherits Rectangle {
     in property <bool> selected;
     in property <bool> focused; // the device list has keyboard focus and this item is selected
     callback clicked();
-    height: 58px;
+    // grows with a name that wraps
+    min-height: 58px;
     border-radius: Theme.radius;
     background: selected ? Theme.selected : touch.has-hover ? Theme.selected.with-alpha(0.1) : transparent;
     border-width: focused ? 2px : 0;
     border-color: Theme.focus;
     accessible-role: list-item;
     accessible-label: device.name;
-    // The dot shows the state only in colour; say it in words too.
-    accessible-description: Theme.state-text(device.state);
+    // The dot shows the state only in colour; say it in words too (or that it's still being
+    // read), and the id, which the item may cut short.
+    accessible-description: (device.reading ? "Reading the device" : Theme.state-text(device.state)) + ", " + device.detail;
     accessible-item-selected: selected;
     accessible-id: "device:" + device.id;
     accessible-action-default => {
@@ -87,6 +89,30 @@ component DeviceItem inherits Rectangle {
     touch := TouchArea {
         clicked => {
             root.clicked();
+        }
+    }
+
+    // The whole id on hover (the device page shows it too). Plain text: markdown would
+    // read the "_" in ids as emphasis.
+    Tooltip {
+        VerticalLayout {
+            padding: 8px;
+            spacing: 2px;
+
+            Text {
+                text: device.name;
+                font-weight: 600;
+                color: Theme.text;
+                wrap: word-wrap;
+                max-width: 28rem;
+            }
+
+            Text {
+                text: device.detail;
+                color: Theme.text;
+                wrap: word-wrap;
+                max-width: 28rem;
+            }
         }
     }
 
@@ -103,6 +129,8 @@ component DeviceItem inherits Rectangle {
     HorizontalLayout {
         padding-left: 12px;
         padding-right: 12px;
+        padding-top: 8px;
+        padding-bottom: 8px;
         spacing: 10px;
 
         Rectangle {
@@ -110,7 +138,7 @@ component DeviceItem inherits Rectangle {
             width: 10px;
             height: 10px;
             border-radius: 5px;
-            background: Theme.state-color(device.state);
+            background: device.reading ? Theme.idle : Theme.state-color(device.state);
         }
 
         VerticalLayout {
@@ -120,9 +148,11 @@ component DeviceItem inherits Rectangle {
                 text: device.name;
                 color: Theme.text;
                 font-weight: 600;
-                overflow: elide;
+                wrap: word-wrap;
             }
 
+            // An id is one long token, so it stays on one line; the tooltip, the device
+            // page and the description have it whole.
             Text {
                 text: device.detail;
                 color: Theme.muted;
@@ -155,6 +185,7 @@ component StateBanner inherits Rectangle {
             // The tint marks the banner; the title stays in text colour for contrast.
             color: Theme.text;
             font-weight: 700;
+            wrap: word-wrap;
         }
 
         Text {
@@ -178,11 +209,30 @@ component DevicePage inherits VerticalLayout {
             font-size: 1.85rem;
             font-weight: 700;
             color: Theme.text;
+            wrap: word-wrap;
         }
 
-        Text {
-            text: device.detail;
-            color: Theme.muted;
+        // no spacing (the default) here, so the reading line below costs nothing while empty
+        VerticalLayout {
+
+            // the sidebar cuts long ids short: here they show whole, a long token broken anywhere
+            Text {
+                text: device.detail;
+                color: Theme.muted;
+                wrap: word-wrap;
+                min-width: 0;
+            }
+
+            // Always there, so a screen reader announces the change (#226); no height when empty.
+            Text {
+                text: device.reading ? "Reading the device…" : "";
+                accessible-id: "reading:" + device.id;
+                height: device.reading ? self.preferred-height : 0px;
+                color: Theme.muted;
+                accessible-role: text;
+                accessible-label: self.text;
+                accessible-live-region: polite;
+            }
         }
     }
 
@@ -192,6 +242,9 @@ component DevicePage inherits VerticalLayout {
 
     ScrollPane {
         VerticalLayout {
+            // A scroll view lays its content out at the min height, where Slint 1.19 measures
+            // a wrapped Text too short and cuts its last lines; the preferred height has them all.
+            min-height: self.preferred-height;
             alignment: start;
             spacing: 6px;
             padding-right: Theme.pad;
@@ -202,6 +255,7 @@ component DevicePage inherits VerticalLayout {
                     font-size: 1.25rem;
                     font-weight: 700;
                     color: Theme.text;
+                    wrap: word-wrap;
                 }
                 ControlRow {
                     device: root.device.id;
@@ -212,9 +266,10 @@ component DevicePage inherits VerticalLayout {
                     height: 14px;
                 }
             }
-            if device.controls.length == 0: Text {
+            if device.controls.length == 0 && !device.reading: Text {
                 text: "This device has no controls to show.";
                 color: Theme.muted;
+                wrap: word-wrap;
             }
         }
     }
@@ -273,6 +328,8 @@ export component AppWindow inherits Window {
 
                     ScrollPane {
                         VerticalLayout {
+                            // see the device page: the preferred height keeps wrapped names whole
+                            min-height: self.preferred-height;
                             alignment: start;
                             spacing: 4px;
 
@@ -311,8 +368,12 @@ export component AppWindow inherits Window {
 
         if Backend.scenes-page: ScenesPage { }
         if !Backend.scenes-page && Backend.devices.length == 0: Text {
-            text: "No devices found.";
+            text: Backend.devices-listed ? "No devices found." : "Looking for devices…";
+            accessible-id: "no-devices";
             color: Theme.muted;
+            accessible-role: text;
+            accessible-label: self.text;
+            accessible-live-region: polite;
             horizontal-alignment: center;
             vertical-alignment: center;
         }
@@ -367,6 +428,7 @@ export component AppWindow inherits Window {
                     font-size: 1.25rem;
                     font-weight: 700;
                     color: Theme.text;
+                    wrap: word-wrap;
                 }
 
                 Text {

@@ -1,6 +1,5 @@
-import { ComboBox } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
-import { Edged } from "../edge.slint";
+import { FitComboBox } from "fit-combobox.slint";
 import { Binding } from "../model.slint";
 
 // One row per physical button, each with its assigned action.
@@ -26,27 +25,29 @@ export component ButtonMapEditor inherits VerticalLayout {
             text: b.button;
             vertical-alignment: center;
             color: Theme.text;
+            wrap: word-wrap;
         }
 
-        Edged {
-            combo := ComboBox {
-                width: 198px; // 200 px with the edge, as wide as the other drop-downs
-                accessible-id: root.aid + "/" + i;
-                accessible-label: b.button;
-                // AT-SPI drops string values; descriptions arrive
-                accessible-description: self.current-index < 0 ? "unknown" : self.current-value;
-                accessible-action-set-value(v) => {
-                    if root.enabled {
-                        root.binding-text(i, v);
-                    }
+        // Every row lists the same actions, so the rows come out equally wide.
+        // shortcut: each row measures the action list itself (rows × actions hidden Texts, about
+        // 1200 on the G502); measure once in the editor if a device lists far more.
+        combo := FitComboBox {
+            floor: 200px; // as wide as the other drop-downs, at least
+            aid: root.aid + "/" + i;
+            label: b.button;
+            // AT-SPI drops string values; descriptions arrive
+            description: self.current-index < 0 ? "unknown" : self.current-value;
+            set-value(v) => {
+                if root.enabled {
+                    root.binding-text(i, v);
                 }
-                enabled: root.enabled;
-                model: root.actions;
-                current-index: b.action;
-                selected => {
-                    b.action = self.current-index;
-                    root.binding-edited(i, self.current-index);
-                }
+            }
+            enabled: root.enabled;
+            model: root.actions;
+            current-index: b.action;
+            selected => {
+                b.action = self.current-index;
+                root.binding-edited(i, self.current-index);
             }
         }
 

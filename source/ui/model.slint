@@ -90,6 +90,8 @@ export struct Control {
         options: [string],
         index: int,
         text: string,
+    // an Action that can't be undone: what it does, asked before the trigger is sent
+        confirm: string,
         keys: [Key],
     // macros: a summary of each slot (kept in place across updates, unlike options, so a
     // changed summary doesn't rebuild the page), the step kinds the device stores, buttons
@@ -163,9 +165,13 @@ export struct Device {
         state: DeviceState,
         message: string,
         controls: [Control],
+        // Listed at startup but not read yet (#226): the page says so instead of "no controls".
+        reading: bool,
     }
 
 export global Backend {
+    // Set once the worker has sent its first device list: until then the app is still looking.
+    in property <bool> devices-listed;
         in-out property <int> selected;
     // Every callback takes (device id, control id, ...).
     callback set-color(string, string, color);
@@ -245,7 +251,7 @@ export global Backend {
     callback grid-set(int, int); // (cell, option index)
     callback grid-apply();
         callback grid-discard();
-    pure callback grid-names([string], [int]) -> [string]; // (options, indices) → their names
+        pure callback grid-names([string], [int]) -> [string]; // (options, indices) → their names
         ink(c) => {
             c.to-oklch().lightness > 0.56 ? black : white
         }

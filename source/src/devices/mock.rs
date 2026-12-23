@@ -130,6 +130,29 @@ impl Device for Mock {
                 "Fn can't be remapped on this keyboard",
             ));
         }
+        // the mock refuses any key mode on Fn (the AK820 takes only Normal or rapid trigger on
+        // Esc and Fn), so a multi-key apply has one refusal to show
+        if let Value::KeyValue(i, _) = value
+            && self.state.iter().any(|c| {
+                c.id == control
+                    && control == "key-mode"
+                    && matches!(&c.kind, Kind::PerKeyValue { keys, .. } if keys.iter().any(|k| k.led_index == *i && k.label == "Fn"))
+            })
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Fn's key mode is fixed on this keyboard",
+            ));
+        }
+        // as on the AK820: every row's hold must end
+        if let (true, Value::KeyGrid(_, cells)) = (control == "dks", value)
+            && super::ajazz_ak820_max::dks_maps(cells).is_none()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                super::ajazz_ak820_max::HOLD_MUST_END,
+            ));
+        }
         apply(&mut self.state, control, value)?;
         // Count presses in a readout, so tests can see that no press was lost.
         if *value == Value::Trigger {
@@ -322,7 +345,10 @@ fn keyboard() -> Vec<Control> {
         .group("Keys"),
         Control::new("nkro", "N-key rollover", Kind::Toggle(Some(true))).group("Keyboard"),
         Control::new("save", "Save to device", Kind::Action),
-        Control::new("presses", "Saves", Kind::Readout("0".into())).group("Info"),
+        Control::new("reset", "Factory reset", Kind::Action).confirm(
+            "Every setting on the keyboard goes back to its default. This can't be undone.",
+        ),
+        Control::new("presses", "Presses", Kind::Readout("0".into())).group("Info"),
         Control::new("firmware", "Firmware", Kind::Readout("1.0.4".into())).group("Info"),
         Control::new("layer1", "Layer 1", keymap()).group("Keymap"),
         Control::new("dks", "Dynamic keystroke", key_grid()).group("Keymap"),
@@ -434,9 +460,10 @@ fn key_grid() -> Kind {
         keys,
         rows: strings(&["Row 1", "Row 2", "Row 3", "Row 4"]),
         cols: strings(&["Press", "Bottom out", "Release from bottom", "Release"]),
-        options: strings(&["None", "Tap", "End of hold", "Hold through"]),
-        // as on the AK820: a hold that starts at the last stage has nothing to end it
-        allowed: vec![vec![], vec![], vec![], vec![0, 1]],
+        options: strings(&["None", "Tap", "Hold to next", "Keep holding"]),
+        // as on the AK820: a hold that starts at the last stage has nothing to end it, nor a
+        // Keep holding just before it
+        allowed: vec![vec![], vec![], vec![0, 1, 2], vec![0, 1]],
     }
 }
 
@@ -663,5 +690,18 @@ mod tests {
         )
         .unwrap();
         assert_eq!(options(&mut kb), before);
+    }
+
+    #[test]
+    fn the_demo_grid_refuses_a_hold_that_cant_end_as_the_ak820_does() {
+        let mut kb = Mock::new("k", "k", DeviceKind::Keyboard, keyboard());
+        let mut cells = vec![0u8; 16];
+        cells[5] = 3; // Row 2, Bottom out: Keep holding, then nothing
+        let e = kb
+            .set("dks", &Value::KeyGrid(15, cells.clone()))
+            .unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
+        cells[6] = 2; // Release from bottom: Hold to next ends it
+        kb.set("dks", &Value::KeyGrid(15, cells)).unwrap();
     }
 }

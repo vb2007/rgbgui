@@ -1,7 +1,9 @@
-import { Button, ComboBox, LineEdit } from "std-widgets.slint";
+import { Button, LineEdit } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
+import { ConfirmBody } from "../confirm-popup.slint";
 import { Edged } from "../edge.slint";
 import { Backend } from "../model.slint";
+import { FitComboBox } from "fit-combobox.slint";
 
 // A preview frame: the picture at a whole-pixel scale, or a note when there is none.
 component Preview inherits VerticalLayout {
@@ -15,6 +17,7 @@ component Preview inherits VerticalLayout {
     Text {
         text: root.title;
         color: Theme.muted;
+        wrap: word-wrap;
     }
 
     Rectangle {
@@ -77,24 +80,22 @@ export component PicturePicker inherits VerticalLayout {
             color: Theme.muted;
         }
 
-        Edged {
-            ComboBox {
-                min-width: 160px;
-                accessible-id: root.aid;
-                // AT-SPI drops a ComboBox's value on Linux (Slint 1.19), so the choice goes in the description
-                accessible-label: root.label + " slot";
-                accessible-description: self.current-value;
-                enabled: root.enabled && !root.uploading;
-                model: root.slots;
-                current-index: root.slot;
-                // a user pick replaces the binding: follow the glue's choice again
-                property <int> chosen: root.slot;
-                changed chosen => {
-                    self.current-index = self.chosen;
-                }
-                selected => {
-                    Backend.picture-choose(root.device, root.control, self.current-index);
-                }
+        FitComboBox {
+            floor: 160px;
+            aid: root.aid;
+            // AT-SPI drops a ComboBox's value on Linux (Slint 1.19), so the choice goes in the description
+            label: root.label + " slot";
+            description: self.current-value;
+            enabled: root.enabled && !root.uploading;
+            model: root.slots;
+            current-index: root.slot;
+            // a user pick replaces the binding: follow the glue's choice again
+            property <int> chosen: root.slot;
+            changed chosen => {
+                self.current-index = self.chosen;
+            }
+            selected => {
+                Backend.picture-choose(root.device, root.control, self.current-index);
             }
         }
 
@@ -102,6 +103,7 @@ export component PicturePicker inherits VerticalLayout {
             text: root.pic-width + " × " + root.pic-height + " pixels";
             vertical-alignment: center;
             color: Theme.muted;
+            wrap: word-wrap;
         }
     }
 
@@ -163,6 +165,7 @@ export component PicturePicker inherits VerticalLayout {
     if root.mine && Backend.picture.slot >= 0 && (root.uploading || Backend.picture.done): Text {
         text: root.uploading ? "Uploading to " + root.slots[Backend.picture.slot] + "…" : "Sent to " + root.slots[Backend.picture.slot] + ".";
         color: Theme.muted;
+        wrap: word-wrap;
     }
 
     HorizontalLayout {
@@ -184,29 +187,20 @@ export component PicturePicker inherits VerticalLayout {
 
     // Cancel has the focus: an upload replaces what the slot holds, for good.
     confirm := PopupWindow {
-        width: 380px;
+        width: max(26rem, confirm-body.min-width);
         height: confirm-body.preferred-height;
         close-policy: close-on-click-outside;
         forward-focus: cancel;
 
-        Rectangle {
-            background: Theme.page;
-            border-radius: Theme.radius;
-            border-width: 1px;
-            border-color: Theme.border;
-        }
-
-        confirm-body := VerticalLayout {
-            padding: 16px;
-            spacing: Theme.gap;
-
-            Text {
+        confirm-body := ConfirmBody {
+            question := Text {
                 text: "Replace " + root.slot-name + " on the device?";
                 font-weight: 700;
                 color: Theme.text;
+                wrap: word-wrap;
             }
 
-            Text {
+            consequence := Text {
                 text: "The picture stored in " + root.slot-name + " is overwritten, and it can't be read back from the device.";
                 wrap: word-wrap;
                 color: Theme.text;
@@ -216,8 +210,11 @@ export component PicturePicker inherits VerticalLayout {
                 spacing: Theme.gap;
                 alignment: end;
 
+                // the question and the consequence again, so a screen reader says them with the focus
                 cancel := Button {
                     text: "Cancel";
+                    accessible-id: root.aid + "/cancel";
+                    accessible-description: question.text + " " + consequence.text;
                     clicked => {
                         confirm.close();
                         upload.focus();

@@ -2,10 +2,12 @@
 
 pub mod config;
 pub mod devices;
+pub mod fand;
 pub mod hidpp;
 pub mod instance;
 pub mod model;
 pub mod notify;
+pub mod nvml;
 pub mod restore;
 pub mod scene;
 pub mod transport;

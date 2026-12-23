@@ -6,7 +6,9 @@
 //! identify is an 8-byte write followed by a 4-byte read.
 //! Nothing but the identify reply can be read back, so every control starts unknown.
 
-use crate::model::{Control, Device, DeviceKind, Kind, Value, apply as apply_value};
+use crate::model::{
+    Control, Device, DeviceKind, Kind, Scene, ScenePlan, Value, apply as apply_value,
+};
 use crate::transport::i2c::{self, Adapter, I2c};
 use std::io;
 
@@ -405,6 +407,10 @@ impl Device for Gpu {
         Ok(list)
     }
 
+    fn scene(&self, scene: &Scene) -> ScenePlan {
+        scene_plan(scene)
+    }
+
     fn set(&mut self, control: &str, value: &Value) -> io::Result<()> {
         let mut next = self.state.clone();
         apply_value(&mut next, control, value)?; // validates, including Trigger for save
@@ -426,6 +432,31 @@ impl Device for Gpu {
         }
         self.state = next;
         Ok(())
+    }
+}
+
+/// A scene on the logo, its one zone: full brightness first (a scene is meant to be seen, as on
+/// the RAM; Pulse always sends it), then the effect, then its colour through the usual scaling.
+/// Only effects verified on the card (#26); never Save to card. Whether a power-off without Save
+/// reverts it is open (sitting 7 on #84).
+fn scene_plan(scene: &Scene) -> ScenePlan {
+    let bright = (
+        "brightness".to_string(),
+        Value::Number(BRIGHTNESS_MAX as f32),
+    );
+    let mode = |m: usize| ("mode".to_string(), Value::Index(m));
+    let color = |c| ("color".to_string(), Value::Color(c));
+    match *scene {
+        Scene::Off => ScenePlan::exact(vec![mode(OFF)]),
+        Scene::Static(c) => ScenePlan::exact(vec![bright, mode(0), color(c)]),
+        Scene::Rainbow => ScenePlan::close(
+            vec![bright, mode(4)],
+            "the card's own colour cycle, where red shows only briefly",
+        ),
+        Scene::TwoColour(a, _) => ScenePlan::close(
+            vec![mode(1), color(a)],
+            "one zone and no two-colour effect: the logo pulses in the first colour",
+        ),
     }
 }
 
@@ -493,6 +524,96 @@ mod tests {
 
     fn gpu() -> Gpu {
         Gpu::new(adapter(ADAPTER_NAME, SUBSYSTEM), fake_open)
+    }
+
+    #[test]
+    fn scene_plans_use_verified_effects_and_never_save() {
+        assert_eq!(MODES[1], "Pulse");
+        assert_eq!(MODES[4], "Cycle");
+        let red = [0xFF, 0, 0];
+        assert_eq!(
+            scene_plan(&Scene::Off).changes,
+            [("mode".into(), Value::Index(OFF))]
+        );
+        assert_eq!(scene_plan(&Scene::Off).fit, crate::model::Fit::Exact);
+        let bright = ("brightness".to_string(), Value::Number(99.0));
+        assert_eq!(
+            scene_plan(&Scene::Static(red)).changes,
+            [
+                bright.clone(),
+                ("mode".into(), Value::Index(0)),
+                ("color".into(), Value::Color(red))
+            ]
+        );
+        assert_eq!(
+            scene_plan(&Scene::Static(red)).fit,
+            crate::model::Fit::Exact
+        );
+        assert_eq!(
+            scene_plan(&Scene::Rainbow).changes,
+            [bright, ("mode".into(), Value::Index(4))]
+        );
+        let two = scene_plan(&Scene::TwoColour(red, [0, 0, 0xFF]));
+        assert_eq!(
+            two.changes,
+            [
+                ("mode".into(), Value::Index(1)),
+                ("color".into(), Value::Color(red))
+            ]
+        );
+        for s in [Scene::Rainbow, Scene::TwoColour(red, red)] {
+            assert!(matches!(scene_plan(&s).fit, crate::model::Fit::Close(_)));
+        }
+        let all = [
+            Scene::Off,
+            Scene::Static(red),
+            Scene::Rainbow,
+            Scene::TwoColour(red, red),
+        ];
+        assert!(all.iter().all(|s| scene_plan(s).cost.is_zero()));
+        assert!(
+            all.iter()
+                .flat_map(|s| scene_plan(s).changes)
+                .all(|(id, _)| id != "save" && id != "raw_color")
+        );
+    }
+
+    #[test]
+    fn scenes_send_only_the_sittings_frames() {
+        let mut g = gpu();
+        take_log();
+        let mut run = |scene: Scene| {
+            for (id, v) in scene_plan(&scene).changes {
+                g.set(&id, &v).unwrap();
+            }
+            take_log()
+        };
+        let f = |v: &[[u8; 4]]| v.iter().map(|f| f.to_vec()).collect::<Vec<_>>();
+        let id = IDENTIFY.to_vec();
+        let static_red = f(&[PREPARE, [0x88, 0x01, 0x06, 0x63], [0x40, 0x99, 0, 0]]);
+        // brightness, then mode, while the colour is still unknown: no colour frame
+        let mut want = vec![id];
+        want.extend(f(&[
+            PREPARE,
+            [0x88, 0x01, 0x06, 0x63],
+            PREPARE,
+            [0x88, 0x01, 0x06, 0x63],
+        ]));
+        want.extend(static_red.clone());
+        assert_eq!(run(Scene::Static([0xFF, 0, 0])), want);
+        assert_eq!(
+            run(Scene::Rainbow),
+            [static_red, f(&[PREPARE, [0x88, 0x10, 0x06, 0x63]])].concat()
+        );
+        let pulse_red = f(&[PREPARE, [0x88, 0x02, 0x06, 0x63], [0x40, 0x99, 0, 0]]);
+        assert_eq!(
+            run(Scene::TwoColour([0xFF, 0, 0], [0, 0, 0xFF])),
+            [pulse_red.clone(), pulse_red].concat()
+        );
+        assert_eq!(
+            run(Scene::Off),
+            f(&[PREPARE, [0x88, 0x01, 0x06, 0x63], [0x40, 0, 0, 0]])
+        );
     }
 
     #[test]

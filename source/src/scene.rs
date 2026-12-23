@@ -1,10 +1,11 @@
-//! Replaying control changes through `Device::set`, and showing a lighting scene on every
-//! device (#76). #82 (reapply at login and on reconnect) replays its saved changes through
-//! `replay` too, so both paths report failures the same way.
+//! Showing a lighting scene on every device (#76) through `Device::apply_scene` (one `set` per
+//! change unless the driver writes a whole look at once, #198), and replaying control changes
+//! through `Device::set`, which #82 (reapply at login and on reconnect) uses for saved changes.
 
 use crate::model::{Device, Fit, Scene, ScenePlan, Value};
 use std::collections::BTreeMap;
 use std::io;
+use std::time::Duration;
 
 /// What a replay did: the indices of the changes `set` accepted, and every failure.
 #[derive(Debug, Default)]
@@ -36,17 +37,6 @@ pub fn replay(
     r
 }
 
-/// `replay` that stops at the first failure and returns its index.
-pub fn apply(
-    device: &mut dyn Device,
-    changes: &[(String, Value)],
-) -> Result<(), (usize, io::Error)> {
-    match replay(device, changes, |_| false).failed.pop() {
-        Some(failure) => Err(failure),
-        None => Ok(()),
-    }
-}
-
 /// One device's part of a scene, for the report.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SceneResult {
@@ -56,11 +46,11 @@ pub struct SceneResult {
     pub error: Option<String>,
 }
 
-/// The order to apply plans in, from each plan's `slow` flag: devices that pace their writes
-/// last, so the scene shows on the fast ones first. Stable otherwise.
-pub fn order(slow: &[bool]) -> Vec<usize> {
-    let mut i: Vec<usize> = (0..slow.len()).collect();
-    i.sort_by_key(|&n| slow[n]);
+/// The order to apply plans in, cheapest first by each plan's `cost` (#198), so the scene shows
+/// on the quick devices first and none waits behind a slower one. Stable otherwise.
+pub fn order(cost: &[Duration]) -> Vec<usize> {
+    let mut i: Vec<usize> = (0..cost.len()).collect();
+    i.sort_by_key(|&n| cost[n]);
     i
 }
 
@@ -76,7 +66,11 @@ pub fn run(device: &mut dyn Device, plan: &ScenePlan) -> Result<(), (usize, io::
         );
         return Err((i, e));
     }
-    apply(device, &plan.changes)
+    // the index from a driver's override is trusted only this far: the worker slices by it
+    let last = plan.changes.len().saturating_sub(1);
+    device
+        .apply_scene(&plan.changes)
+        .map_err(|(i, e)| (i.min(last), e))
 }
 
 /// The scenes `rgbgui --scene` accepts (#143), for messages.
@@ -525,18 +519,21 @@ mod tests {
     }
 
     #[test]
-    fn apply_stops_at_the_first_failure_and_names_it() {
+    fn the_default_apply_scene_stops_at_the_first_failure_and_names_it() {
         let mut d = Fake::new("d", ScenePlan::unsupported(""));
         d.refuse = vec!["b"];
-        let (i, e) = apply(&mut d, &changes(&["a", "b", "c"])).unwrap_err();
+        let (i, e) = d.apply_scene(&changes(&["a", "b", "c"])).unwrap_err();
         assert_eq!((i, e.to_string()), (1, "b refused".into()));
         assert_eq!(d.sets, ["a"]);
-        assert!(apply(&mut d, &changes(&["a", "c"])).is_ok());
+        assert!(d.apply_scene(&changes(&["a", "c"])).is_ok());
     }
 
     #[test]
     fn slow_devices_go_last_and_run_names_the_failed_change() {
-        assert_eq!(order(&[true, false, false]), [1, 2, 0]);
+        let ms = Duration::from_millis;
+        assert_eq!(order(&[ms(2500), ms(0), ms(0)]), [1, 2, 0]);
+        // the cheap slow device (RAM, about 0.2 s) before the costly ones
+        assert_eq!(order(&[ms(5000), ms(1000), ms(200), ms(0)]), [3, 2, 1, 0]);
 
         let mut d = Fake::new("d", ScenePlan::unsupported(""));
         d.refuse = vec!["f1"];
@@ -564,6 +561,45 @@ mod tests {
         let colour = [Control::new("c", "Colour", Kind::Color(None))];
         let press = ScenePlan::exact(vec![("c".into(), Value::Trigger)]);
         assert_eq!(check_plan(&colour, &press), Err("c: a press".into()));
+    }
+
+    #[test]
+    fn run_hands_a_driver_the_whole_plan_but_never_a_press() {
+        /// Writes a whole look at once: records each batch it was given.
+        struct Batch(Vec<Vec<String>>);
+        impl Device for Batch {
+            fn id(&self) -> String {
+                "batch".into()
+            }
+            fn name(&self) -> String {
+                "batch".into()
+            }
+            fn kind(&self) -> DeviceKind {
+                DeviceKind::Other
+            }
+            fn controls(&mut self) -> io::Result<Vec<Control>> {
+                Ok(Vec::new())
+            }
+            fn set(&mut self, _: &str, _: &Value) -> io::Result<()> {
+                panic!("a batching driver isn't sent the changes one by one")
+            }
+            fn apply_scene(&mut self, c: &[(String, Value)]) -> Result<(), (usize, io::Error)> {
+                self.0.push(c.iter().map(|(id, _)| id.clone()).collect());
+                // an override's index past the plan is clamped by `run`
+                if c.len() == 2 {
+                    return Err((99, io::Error::other("gone")));
+                }
+                Ok(())
+            }
+        }
+        let mut d = Batch(Vec::new());
+        run(&mut d, &ScenePlan::exact(changes(&["a", "b", "c"]))).unwrap();
+        assert_eq!(d.0, [["a", "b", "c"]]);
+        let press = ScenePlan::exact(vec![("save".into(), Value::Trigger)]);
+        assert!(run(&mut d, &press).is_err());
+        assert_eq!(d.0.len(), 1);
+        let (i, _) = run(&mut d, &ScenePlan::exact(changes(&["a", "b"]))).unwrap_err();
+        assert_eq!(i, 1);
     }
 
     #[test]

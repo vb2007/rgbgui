@@ -80,8 +80,9 @@ export component StripEditor inherits VerticalLayout {
             count-edit := LineEdit {
                 x: 1px;
                 y: 1px;
-                width: parent.width - 2px;
-                height: parent.height - 2px;
+                // inset by 1 px on each side, inside the edge
+                width: parent.width - 2 * self.x;
+                height: parent.height - 2 * self.y;
                 input-type: number;
                 text: root.count;
                 enabled: root.enabled;

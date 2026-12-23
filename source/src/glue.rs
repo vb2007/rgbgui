@@ -9,6 +9,7 @@ use crate::{
     AppWindow, Backend, Binding, Control, ControlKind, Device, DeviceState, Key, SavedScene,
     SceneRow, Tray,
 };
+use rgbgui::config;
 use rgbgui::model::Fit;
 use rgbgui::model::{self, Kind, Rgb, Scene, Value};
 use rgbgui::scene::SceneResult;
@@ -109,18 +110,20 @@ fn quick_scene(i: i32) -> Option<Scene> {
 /// How long the tray-host check may take.
 const TRAY_HOST_TIMEOUT: Duration = Duration::from_secs(1);
 
-/// Whether the StatusNotifierItem watcher answers on the session bus within
-/// `TRAY_HOST_TIMEOUT`. Slint registers the tray on the UI thread with blocking D-Bus calls
+/// Whether a tray host is there: the StatusNotifierItem watcher answers on the session bus
+/// within `TRAY_HOST_TIMEOUT` and says a host is registered (a watcher can be up before any
+/// host, an exec-once race on Hyprland, and then no icon shows). Asked again when the window
+/// closes (#231), since a host can go away while the app runs. Slint registers the tray on the UI thread with blocking D-Bus calls
 /// and no timeout, so a watcher that's running but frozen (a hung waybar) would hang startup
 /// before the first frame, with the instance lock held. No watcher at all fails fast.
 // shortcut: a watcher that freezes between this check and Slint's registration still hangs
 // startup; closing that needs Slint to register off the UI thread or with a timeout.
-fn tray_host_ready() -> bool {
-    let answer = || -> zbus::Result<()> {
+pub(crate) fn tray_host_ready() -> bool {
+    let answer = || -> zbus::Result<bool> {
         let bus = zbus::blocking::connection::Builder::session()?
             .method_timeout(TRAY_HOST_TIMEOUT)
             .build()?;
-        bus.call_method(
+        let reply = bus.call_method(
             Some("org.kde.StatusNotifierWatcher"),
             "/StatusNotifierWatcher",
             Some("org.freedesktop.DBus.Properties"),
@@ -130,9 +133,10 @@ fn tray_host_ready() -> bool {
                 "IsStatusNotifierHostRegistered",
             ),
         )?;
-        Ok(())
+        let value: zbus::zvariant::OwnedValue = reply.body().deserialize()?;
+        Ok(bool::try_from(value)?)
     };
-    answer().is_ok()
+    answer().unwrap_or(false)
 }
 
 /// Brings the window forward from minimized, hidden or another workspace: un-minimize, show,
@@ -163,6 +167,25 @@ fn focus(ui: &AppWindow) -> Option<()> {
     })
 }
 
+/// App-level settings in settings.conf: a section no device id can take (ids have a colon).
+const APP_SECTION: &str = "app";
+const KEEP_RUNNING: &str = "keep_running";
+
+/// Whether closing the window leaves the app in the tray (#231): on unless the user switched
+/// it off, so a missing or unreadable setting means on.
+fn keep_running() -> bool {
+    let app = config::load_in(config::SETTINGS, APP_SECTION);
+    app.get(KEEP_RUNNING).is_none_or(|v| v != "off")
+}
+
+/// Saves the tray's keep-running choice, keeping the section's other values.
+fn save_keep_running(on: bool) -> std::io::Result<()> {
+    let mut app = config::load_in(config::SETTINGS, APP_SECTION);
+    let v = if on { "on" } else { "off" };
+    app.insert(KEEP_RUNNING.into(), v.into());
+    config::save_in(config::SETTINGS, APP_SECTION, &app)
+}
+
 /// Creates the tray icon and wires it to the window and the worker. `None` when no tray host
 /// answers in time (see `tray_host_ready`) or the icon can't be made: the app then runs as
 /// usual. `quit` is the app's one quit path (it marks the instance closing first).
@@ -172,6 +195,12 @@ pub fn tray(ui: &AppWindow, connection: &Connection, quit: Rc<dyn Fn()>) -> Opti
         return None;
     }
     let tray = Tray::new().ok()?;
+    tray.set_close_to_tray(keep_running());
+    tray.on_close_to_tray_changed(|on| {
+        if let Err(e) = save_keep_running(on) {
+            eprintln!("rgbgui: keep running when the window closes: {e}");
+        }
+    });
     let names: Vec<SharedString> = QUICK_SCENES.iter().map(|(n, _)| (*n).into()).collect();
     tray.set_scenes(ModelRc::new(VecModel::from(names)));
     let send = connection.sender();
@@ -202,8 +231,9 @@ pub fn tray(ui: &AppWindow, connection: &Connection, quit: Rc<dyn Fn()>) -> Opti
     Some(tray)
 }
 
-/// Closing the window hides it and calls `quit`, unless `close_to_tray` says the user opted
-/// in (the tray menu's "Keep running when the window closes", off on every start).
+/// Closing the window hides it and calls `quit`, unless `close_to_tray` says to keep running
+/// (the tray menu's "Keep running when the window closes": on unless switched off, kept in
+/// settings.conf's [app]; and a tray host still shows the icon, #231).
 ///
 /// Without the tray's keep-running, closing waits for device writes still queued (slow flash
 /// writes take seconds each): the window stays with "Finishing device writes…" until a Refresh
@@ -295,9 +325,17 @@ fn devices(n: usize) -> String {
 
 /// The tray tooltip: the app's status (devices, and how many need attention) and the last
 /// scene's summary.
-fn tray_status(devices: &[(SharedString, DeviceState)], scene: Option<&str>) -> String {
+/// `reading`: devices listed at startup but not read yet (#226).
+fn tray_status(
+    devices: &[(SharedString, DeviceState)],
+    reading: usize,
+    scene: Option<&str>,
+) -> String {
     let attention = devices.iter().filter(|d| d.1 != DeviceState::Ok).count();
     let mut s = format!("RGB GUI · {}", self::devices(devices.len()));
+    if reading > 0 {
+        s += &format!(" · {reading} being read");
+    }
     if attention > 0 {
         s += &format!(" · {attention} need attention");
     }
@@ -532,13 +570,15 @@ pub fn connect(ui: &AppWindow) -> Connection {
             return;
         };
         match update {
-            Update::Devices(list) => sync_devices(devices, list.into_iter().map(device).collect()),
-            Update::Device(state) => {
-                let new = device(state);
-                if let Some(i) = devices.iter().position(|d| d.id == new.id) {
-                    sync_device(devices, i, new, true);
-                }
+            Update::Devices(list) => {
+                // any list, an empty one too, ends "Looking for devices…"
+                let first = !ui.global::<Backend>().get_devices_listed();
+                ui.global::<Backend>().set_devices_listed(true);
+                sync_devices(devices, rows(list, first))
             }
+            Update::Device(state) => sync_one(devices, state, true),
+            // a pushed event syncs like a refresh: a failed read in it is no refused write
+            Update::Pushed(state) => sync_one(devices, state, false),
             // The rows go to the Scenes page, the summary to the tray tooltip and stderr; each
             // written device already updated above.
             Update::Scene { results, .. } => {
@@ -570,8 +610,9 @@ pub fn connect(ui: &AppWindow) -> Connection {
         }
         let state = t.lock().unwrap();
         if let Some(tray) = state.tray.as_ref().and_then(|w| w.upgrade()) {
+            let reading = devices.iter().filter(|d| d.reading).count();
             let list: Vec<_> = devices.iter().map(|d| (d.name, d.state)).collect();
-            tray.set_status(tray_status(&list, state.scene.as_deref()).into());
+            tray.set_status(tray_status(&list, reading, state.scene.as_deref()).into());
         }
         drop(state);
         follow_grid(&ui, &mut gs.lock().unwrap());
@@ -711,14 +752,18 @@ pub fn connect(ui: &AppWindow) -> Connection {
             }
         }
     });
-    let (s, f) = (send.clone(), found.clone());
+    let (l, f) = (link.clone(), found.clone());
     backend.on_set_selected_keys(move |d, c, v| {
         let keys = f(&d, &c)
             .map(|c| c.keys.iter().collect())
             .unwrap_or(Vec::<Key>::new());
+        // one batch, so a key's refusal stays on the banner past the next key's success
+        let mut link = l.lock().unwrap();
+        let first = link.sent + 1;
         for k in keys.iter().filter(|k| k.selected) {
-            s(d.clone(), c.clone(), Value::KeyValue(index(k.led), v));
+            link.set(&d, &c, Value::KeyValue(index(k.led), v));
         }
+        link.batch(&d, first);
     });
     let (l, weak) = (link.clone(), ui.as_weak());
     backend.on_apply_action(move |d, c, named, chord| {
@@ -891,7 +936,7 @@ struct Link {
     /// (device, control, key position) → the number of the last key-map action sent to that
     /// key, until it has run: the key shows as pending meanwhile.
     actions: HashMap<(String, String, usize), u64>,
-    /// device → the key-map batch last applied to it: its last command's number, and the
+    /// device → the per-key batch last applied to it: its last command's number, and the
     /// first refusal among its replies, which the banner keeps (see `Batch`).
     batches: HashMap<String, Batch>,
     /// The highest command number a reply has answered: below `written`, writes are queued.
@@ -905,7 +950,8 @@ struct Link {
     abandon: bool,
 }
 
-/// One "Apply to selected keys": a run of key-map writes to one device. A refusal in it stays
+/// One "Apply to selected keys": a run of per-key writes to one device (key-map actions, or
+/// one value for several keys). A refusal in it stays
 /// on the banner while the rest of the batch runs, and until a later command or refresh after
 /// the batch replies, so the next key's success doesn't hide it.
 #[derive(Default)]
@@ -1014,6 +1060,8 @@ impl Link {
             Update::Devices(all) => all.first().map_or(self.sent, |d| d.seq),
             Update::Device(d) => d.seq,
             Update::Scene { seq, .. } => *seq,
+            // answers no command: its number is one already answered
+            Update::Pushed(_) => return,
         };
         self.answered = self.answered.max(seq);
         // a batch's refusal holds until something after the batch has replied
@@ -1036,11 +1084,12 @@ impl Link {
                     }
                 }
             }
+            Update::Pushed(_) => {}
         }
         let ran = match update {
             Update::Device(d) => d.seq,
             Update::Scene { seq, .. } => *seq,
-            Update::Devices(_) => return,
+            Update::Devices(_) | Update::Pushed(_) => return,
         };
         for pending in self.counts.values_mut() {
             pending.retain(|&(seq, _)| seq > ran);
@@ -1050,7 +1099,8 @@ impl Link {
     }
 }
 
-/// With nothing staged, the grid editor shows what the device now holds for its key.
+/// The grid editor follows what the device now holds for its key: staged cells stay, unknown
+/// ones fill in (`GridState::follow`).
 fn follow_grid(ui: &AppWindow, state: &mut GridState) {
     let backend = ui.global::<Backend>();
     let view = state.view();
@@ -1299,6 +1349,13 @@ fn ink(c: Rgb) -> Color {
     }
 }
 
+/// An action button's caption: its label without the note in brackets. Buttons neither wrap
+/// nor elide, so a long caption ran past the page at a large font (#201); the label column
+/// beside the button shows the whole label.
+fn caption(label: &str) -> &str {
+    label.split_once(" (").map_or(label, |(name, _)| name)
+}
+
 /// Accessible text for a colour; transparent is how the UI marks a colour the device can't report.
 fn hex(c: Color) -> String {
     if c.alpha() == 0 {
@@ -1377,6 +1434,13 @@ fn sync_devices(devices: &VecModel<Device>, new: Vec<Device>) {
     }
 }
 
+fn sync_one(devices: &VecModel<Device>, state: worker::DeviceState, after_write: bool) {
+    let new = device(state);
+    if let Some(i) = devices.iter().position(|d| d.id == new.id) {
+        sync_device(devices, i, new, after_write);
+    }
+}
+
 /// `after_write`: this is the worker's reply to a Set, not a periodic refresh.
 fn sync_device(devices: &VecModel<Device>, row: usize, mut new: Device, after_write: bool) {
     let Some(old) = devices.row_data(row) else {
@@ -1432,6 +1496,7 @@ fn sync_device(devices: &VecModel<Device>, row: usize, mut new: Device, after_wr
         || new.name != old.name
         || new.state != old.state
         || new.message != old.message
+        || new.reading != old.reading
     {
         devices.set_row_data(row, new);
     }
@@ -1473,6 +1538,16 @@ fn status(s: &Status) -> (DeviceState, String) {
     }
 }
 
+/// A device list's rows. The worker's first list comes before any device is read (#226), so
+/// its rows are marked reading; each device's own update then brings its controls and clears it.
+fn rows(list: Vec<worker::DeviceState>, first: bool) -> Vec<Device> {
+    let row = |d| Device {
+        reading: first,
+        ..device(d)
+    };
+    list.into_iter().map(row).collect()
+}
+
 fn device(d: worker::DeviceState) -> Device {
     let (state, message) = status(&d.status);
     Device {
@@ -1482,6 +1557,7 @@ fn device(d: worker::DeviceState) -> Device {
         state,
         message: message.into(),
         controls: model(d.controls.into_iter().map(control)),
+        reading: false,
     }
 }
 
@@ -1491,6 +1567,7 @@ fn control(c: model::Control) -> Control {
         label: c.label.into(),
         group: c.group.unwrap_or_default().into(),
         disabled: !c.enabled,
+        confirm: c.confirm.unwrap_or_default().into(),
         ..Default::default()
     };
     match c.kind {
@@ -1521,7 +1598,10 @@ fn control(c: model::Control) -> Control {
             out.on = on.unwrap_or(false);
             out.unknown = on.is_none();
         }
-        Kind::Action => out.kind = ControlKind::Action,
+        Kind::Action => {
+            out.kind = ControlKind::Action;
+            out.text = caption(&out.label).into();
+        }
         Kind::Readout(text) => {
             out.kind = ControlKind::Readout;
             out.text = text.into();
@@ -1684,6 +1764,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn action_captions_drop_the_note_in_brackets() {
+        assert_eq!(
+            caption("Reset lighting (all effects and per-LED mode off)"),
+            "Reset lighting"
+        );
+        assert_eq!(caption("Save to card"), "Save to card");
+    }
+
+    #[test]
     fn the_scenes_page_kinds_map_to_scenes() {
         let (a, b) = ([1, 2, 3], [4, 5, 6]);
         assert_eq!(scene_from(0, a, b), Some(Scene::Off));
@@ -1740,6 +1829,26 @@ mod tests {
         ];
         assert_eq!(results_summary(&all), "Shown on 2 of 4 devices");
         assert_eq!(results_summary(&all[..1]), "Shown on 1 of 1 device");
+    }
+
+    #[test]
+    fn the_keep_running_choice_holds_across_launches_and_defaults_to_on() {
+        crate::private_test_env();
+        // another value in the app section stays when the choice is saved
+        let other = config::Settings::from([("x".to_string(), "1".to_string())]);
+        config::save_in(config::SETTINGS, APP_SECTION, &config::Settings::new()).unwrap();
+        assert!(keep_running(), "absent: on");
+        config::save_in(config::SETTINGS, APP_SECTION, &other).unwrap();
+        save_keep_running(false).unwrap();
+        assert!(
+            !keep_running(),
+            "switched off: stays off at the next launch"
+        );
+        let app = config::load_in(config::SETTINGS, APP_SECTION);
+        assert_eq!(app.get("x").map(String::as_str), Some("1"));
+        save_keep_running(true).unwrap();
+        assert!(keep_running());
+        config::save_in(config::SETTINGS, APP_SECTION, &config::Settings::new()).unwrap();
     }
 
     #[test]
@@ -1819,11 +1928,15 @@ mod tests {
             d("mouse", DeviceState::Disconnected),
         ];
         assert_eq!(
-            tray_status(&all, None),
+            tray_status(&all, 0, None),
             "RGB GUI · 3 devices · 2 need attention"
         );
         assert_eq!(
-            tray_status(&all[..1], Some("Last scene: shown on 1 of 1 device")),
+            tray_status(&all, 1, None),
+            "RGB GUI · 3 devices · 1 being read · 2 need attention"
+        );
+        assert_eq!(
+            tray_status(&all[..1], 0, Some("Last scene: shown on 1 of 1 device")),
             "RGB GUI · 1 device\nLast scene: shown on 1 of 1 device"
         );
     }
@@ -2002,6 +2115,44 @@ mod tests {
         let kept = update_rows(&old, new, |o, n| n.selected = o.selected);
         assert!(kept == old, "keys model was replaced");
         assert!(kept.row_data(0).unwrap().selected);
+    }
+
+    #[test]
+    fn only_the_first_lists_rows_are_marked_reading() {
+        let state = |id: &str| worker::DeviceState {
+            id: id.into(),
+            name: id.into(),
+            kind: model::DeviceKind::Other,
+            status: worker::Status::Ok,
+            controls: Vec::new(),
+            seq: 0,
+        };
+        let list = || vec![state("a"), state("b")];
+        assert!(rows(list(), true).iter().all(|d| d.reading));
+        assert!(rows(list(), false).iter().all(|d| !d.reading));
+        assert!(rows(Vec::new(), true).is_empty());
+    }
+
+    #[test]
+    fn a_devices_own_update_clears_its_reading_mark() {
+        // as the worker sends them: listed (no controls), then read, here also with none
+        let state = |status| worker::DeviceState {
+            id: "d".into(),
+            name: "D".into(),
+            kind: model::DeviceKind::Other,
+            status,
+            controls: Vec::new(),
+            seq: 0,
+        };
+        for read in [worker::Status::Ok, worker::Status::Error("gone".into())] {
+            let listed = Device {
+                reading: true,
+                ..device(state(worker::Status::Ok))
+            };
+            let devices = VecModel::from(vec![listed]);
+            sync_device(&devices, 0, device(state(read.clone())), true);
+            assert!(!devices.row_data(0).unwrap().reading, "{read:?}");
+        }
     }
 
     #[test]
@@ -2252,6 +2403,7 @@ mod tests {
                 entered: etx,
                 gate,
             }));
+            let listed = devices.len();
             let (tx, rx) = std::sync::mpsc::channel();
             let (utx, updates) = std::sync::mpsc::channel();
             let worker = thread::spawn(move || worker::run(devices, rx, |u| utx.send(u).unwrap()));
@@ -2267,7 +2419,10 @@ mod tests {
                 shown: 30,
                 errors: 0,
             };
-            h.reply(); // the device list at detection
+            // the device list at detection, then each device as it's read (#226)
+            for _ in 0..=listed {
+                h.reply();
+            }
             h
         }
 
@@ -2304,7 +2459,7 @@ mod tests {
             self.link.replied(&update);
             let states = match &update {
                 Update::Devices(all) => all.clone(),
-                Update::Device(d) => vec![d.clone()],
+                Update::Device(d) | Update::Pushed(d) => vec![d.clone()],
                 Update::Scene { .. } => vec![],
             };
             for d in states.iter().filter(|d| d.id == MB) {
@@ -2430,7 +2585,7 @@ mod tests {
             .try_iter()
             .map(|u| match u {
                 Update::Devices(all) => all[0].seq,
-                Update::Device(d) => d.seq,
+                Update::Device(d) | Update::Pushed(d) => d.seq,
                 Update::Scene { seq, .. } => seq,
             })
             .collect();
@@ -2495,7 +2650,7 @@ mod tests {
                     assert_eq!(results.len(), 4);
                     break;
                 }
-                Update::Devices(_) => panic!("no refresh was sent"),
+                Update::Devices(_) | Update::Pushed(_) => panic!("no refresh was sent"),
             }
         }
         assert_eq!(device_replies, 3); // keyboard, mouse, motherboard; the RAM has no plan
