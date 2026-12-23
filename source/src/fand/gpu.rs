@@ -1,8 +1,7 @@
 //! NVIDIA GPU fans through NVML (#186).
 //!
-//! `Gpu` is the slice of NVML the helper uses. The real one wraps the shared loader
-//! (`nvml.rs`, rgbgui-b1) once that is on main and its write calls are reviewed; until then
-//! only the fake in the tests implements it.
+//! `Gpu` is the slice of NVML the helper uses: `NvmlGpu` over the shared loader (`nvml.rs`),
+//! and a fake in the tests.
 
 use super::Backend;
 use super::control::{FanKind, FanReading, Sensor, SensorClass};
@@ -32,6 +31,92 @@ pub trait Gpu {
     fn set_speed(&mut self, pci: &str, fan: u32, percent: u32) -> io::Result<()>;
     /// `nvmlDeviceSetDefaultFanSpeed_v2`: back to the driver's own control.
     fn set_default(&mut self, pci: &str, fan: u32) -> io::Result<()>;
+}
+
+/// The real cards, through NVML. GPUs are the ones `/proc/driver/nvidia/gpus` lists.
+pub struct NvmlGpu {
+    nvml: crate::nvml::Nvml,
+    /// Read once: the cards and fans don't change while the helper runs.
+    fans: Option<Vec<GpuFan>>,
+    /// Per fan, whether it has an RPM read; decided at its first read, so one fan's readings
+    /// are never a mix of RPM and %.
+    rpm: std::collections::BTreeMap<(String, u32), bool>,
+}
+
+impl NvmlGpu {
+    /// `NotFound` without the NVIDIA driver's NVML.
+    pub fn load() -> io::Result<NvmlGpu> {
+        Ok(NvmlGpu {
+            nvml: crate::nvml::load()?,
+            fans: None,
+            rpm: Default::default(),
+        })
+    }
+}
+
+impl Gpu for NvmlGpu {
+    fn fans(&mut self) -> io::Result<Vec<GpuFan>> {
+        use crate::nvml::Api;
+        if let Some(f) = &self.fans {
+            return Ok(f.clone());
+        }
+        let dir = std::path::Path::new(crate::devices::fans::NVIDIA_GPUS);
+        let mut out = Vec::new();
+        for pci in crate::devices::fans::gpus(dir) {
+            let n = match self.nvml.num_fans(&pci) {
+                Ok(n) => n,
+                Err(e) if e.kind() == io::ErrorKind::Unsupported => 0, // fanless
+                Err(e) => return Err(e),
+            };
+            // unknown: the hard floor (30 %) applies, and a write below the card's own minimum
+            // fails, which releases the fan
+            let min = self.nvml.min_max_fan_duty(&pci).map_or(0, |(lo, _)| lo);
+            out.extend((0..n).map(|fan| GpuFan {
+                pci: pci.clone(),
+                fan,
+                min: u8::try_from(min.min(100)).unwrap_or(100),
+            }));
+        }
+        self.fans = Some(out.clone());
+        Ok(out)
+    }
+    fn temperature(&mut self, pci: &str) -> io::Result<u32> {
+        use crate::nvml::Api;
+        self.nvml.temperature(pci)
+    }
+    fn speed(&mut self, pci: &str, fan: u32) -> io::Result<u32> {
+        use crate::nvml::Api;
+        let key = (pci.to_string(), fan);
+        if self.rpm.get(&key) != Some(&false) {
+            match self.nvml.fan_rpm(pci, fan) {
+                Ok(v) => {
+                    self.rpm.insert(key, true);
+                    return Ok(v);
+                }
+                // only a missing RPM read falls back to %; any other error is an unreadable fan
+                Err(e)
+                    if e.kind() == io::ErrorKind::Unsupported && !self.rpm.contains_key(&key) =>
+                {
+                    self.rpm.insert(key, false);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        self.nvml.fan_duty(pci, fan)
+    }
+    fn policy_and_target(&mut self, pci: &str, fan: u32) -> io::Result<(u32, u32)> {
+        use crate::nvml::Api;
+        Ok((
+            self.nvml.fan_policy(pci, fan)?,
+            self.nvml.target_fan_duty(pci, fan)?,
+        ))
+    }
+    fn set_speed(&mut self, pci: &str, fan: u32, percent: u32) -> io::Result<()> {
+        self.nvml.set_fan_duty(pci, fan, percent)
+    }
+    fn set_default(&mut self, pci: &str, fan: u32) -> io::Result<()> {
+        self.nvml.set_default_fan_duty(pci, fan)
+    }
 }
 
 pub struct Nvidia<G: Gpu> {
