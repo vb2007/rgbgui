@@ -171,6 +171,19 @@ async fn scenario() {
     until("Down after a pick", || mode_is(10)).await;
     key(&ui, &keys(slint::platform::Key::UpArrow));
     until("Up after a pick", || mode_is(9)).await;
+    // a rebuild of the rows while the list is open (the mode changing to one that shows
+    // other controls) leaves no stale list, and the new box opens and closes
+    mode().single_click(PointerEventButton::Left).await;
+    until("open before the rebuild", opened).await;
+    set(&ui, "mock:keyboard/mode", "Static");
+    until("rebuilt on Static", || mode_is(0)).await;
+    until("no list left over", || open_list().is_none()).await;
+    mode().single_click(PointerEventButton::Left).await;
+    until("the new box opens", opened).await;
+    key(&ui, "\u{1b}");
+    until("and closes", closed).await;
+    set(&ui, "mock:keyboard/mode", "Snake");
+    until("back on Snake", || mode_is(9)).await;
     // near the window's bottom it opens above the box, inside the window
     let (top, height) = (mode().absolute_position().y, mode().size().height);
     let low = top + height + 40.0;
