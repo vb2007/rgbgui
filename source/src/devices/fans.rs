@@ -209,7 +209,7 @@ fn nvidia(state: &Nvidia, gpus: &[String], asleep: &dyn Fn(&str) -> bool) -> Vec
 
 /// The hwmon chip directories that have temperatures, fans or PWM channels, sorted. Peripheral
 /// batteries (a mouse's or a controller's `power_supply`) are left out.
-fn chips(root: &Path) -> Vec<PathBuf> {
+pub(crate) fn chips(root: &Path) -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = fs::read_dir(root)
         .into_iter()
         .flatten()
@@ -233,7 +233,7 @@ fn hwmon_index(dir: &Path) -> u32 {
 
 /// The name of the device a hwmon chip belongs to (`nvme0`, `0000:04:00.0`), from its
 /// `device` link; the hwmon directory's own name when there is no link.
-fn device_name(dir: &Path) -> String {
+pub(crate) fn device_name(dir: &Path) -> String {
     fs::canonicalize(dir.join("device"))
         .ok()
         .and_then(|p| Some(p.file_name()?.to_string_lossy().into_owned()))
@@ -242,7 +242,7 @@ fn device_name(dir: &Path) -> String {
 }
 
 /// `(kind, n)` for each `tempN_input`, `fanN_input` and `pwmN` file, sorted by kind, then n.
-fn channels(dir: &Path) -> Vec<(&'static str, u32)> {
+pub(crate) fn channels(dir: &Path) -> Vec<(&'static str, u32)> {
     let mut v: Vec<(&'static str, u32)> = fs::read_dir(dir)
         .into_iter()
         .flatten()
@@ -263,7 +263,7 @@ fn channels(dir: &Path) -> Vec<(&'static str, u32)> {
     v
 }
 
-fn read(dir: &Path, file: &str) -> Option<String> {
+pub(crate) fn read(dir: &Path, file: &str) -> Option<String> {
     Some(fs::read_to_string(dir.join(file)).ok()?.trim().to_string())
 }
 

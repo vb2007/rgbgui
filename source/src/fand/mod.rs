@@ -1,0 +1,976 @@
+//! `rgbgui-fand`, the root helper that owns every fan write (#186; design on #75).
+//!
+//! The GUI never writes a fan: it can't guarantee a restore if it crashes. The helper runs as
+//! a systemd service and talks JSON lines on a socket in the `rgbgui` group. It keeps the
+//! curves itself and applies them every second whether or not the GUI runs.
+//!
+//! - [`control`]: the rules, as one pure step.
+//! - [`hwmon`], [`gpu`]: the backends, the only code that touches a fan.
+//! - [`Helper`]: runs the step against the backends. It saves each fan's state before the
+//!   first write and puts it back on release, exit, panic, or `--restore` after a kill.
+
+pub mod control;
+pub mod gpu;
+pub mod hwmon;
+
+use control::{Action, Controller, Curve, FanKind, FanReading, Phase, Sensor, Setting};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+
+/// One source of fans and temperatures. Fan ids are stable across boots and say which
+/// backend owns them (`nvml@<pci>/fanN`, `<chip>@<device>/pwmN`).
+pub trait Backend {
+    fn owns(&self, id: &str) -> bool;
+    /// The fans this backend offers for control.
+    fn fans(&mut self) -> Vec<(String, FanKind)>;
+    fn sensors(&mut self) -> Vec<Sensor>;
+    /// `last` is the duty we last wrote, None before the first write.
+    fn read(&mut self, id: &str, last: Option<u8>) -> io::Result<FanReading>;
+    /// What `restore` needs to hand the fan back, read before the first write.
+    fn save(&mut self, id: &str) -> io::Result<String>;
+    fn set(&mut self, id: &str, duty: u8) -> io::Result<()>;
+    fn restore(&mut self, id: &str, saved: &str) -> io::Result<()>;
+}
+
+/// How often curves that couldn't be taken back are tried again (s).
+const RETRY_EVERY: f64 = 10.0;
+
+pub const BEST_EFFORT: &str =
+    "stall and prove-writes checks on GPU fans are best effort: NVML may report the intended speed";
+
+/// The saved state of each fan the helper has written, one `id<TAB>saved` per line, kept on
+/// disk so that `--restore` can hand the fans back after a kill.
+struct State {
+    path: PathBuf,
+    saved: BTreeMap<String, String>,
+}
+
+impl State {
+    fn load(path: &Path) -> State {
+        let saved = fs::read_to_string(path)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| {
+                let (id, s) = l.split_once('\t')?;
+                Some((id.to_string(), s.to_string()))
+            })
+            .collect();
+        State {
+            path: path.into(),
+            saved,
+        }
+    }
+
+    fn persist(&self) -> io::Result<()> {
+        let text: String = self
+            .saved
+            .iter()
+            .map(|(id, s)| format!("{id}\t{s}\n"))
+            .collect();
+        write_atomic(&self.path, &text)
+    }
+}
+
+/// Write to a temp file, sync, then rename over the target: a crash leaves the old file or
+/// the new one, never half of one.
+fn write_atomic(path: &Path, text: &str) -> io::Result<()> {
+    let tmp = path.with_extension("tmp");
+    let mut f = fs::File::create(&tmp)?;
+    f.write_all(text.as_bytes())?;
+    f.sync_all()?;
+    fs::rename(&tmp, path)?;
+    if let Some(dir) = path.parent() {
+        fs::File::open(dir)?.sync_all()?;
+    }
+    Ok(())
+}
+
+/// The curves file: `id<TAB>sensor<TAB>floor<TAB>t:d t:d …` per line.
+fn load_conf(path: &Path) -> (BTreeMap<String, Setting>, Vec<String>) {
+    let mut out = BTreeMap::new();
+    let mut bad = Vec::new();
+    for line in fs::read_to_string(path).unwrap_or_default().lines() {
+        let parsed = (|| {
+            let mut f = line.split('\t');
+            let (id, sensor, floor, points) = (f.next()?, f.next()?, f.next()?, f.next()?);
+            let points = points
+                .split(' ')
+                .map(|p| {
+                    let (t, d) = p.split_once(':')?;
+                    Some((t.parse().ok()?, d.parse().ok()?))
+                })
+                .collect::<Option<Vec<_>>>()?;
+            let setting = Setting {
+                sensor: sensor.into(),
+                curve: Curve::new(points).ok()?,
+                floor: floor.parse().ok()?,
+            };
+            Some((id.to_string(), setting))
+        })();
+        match parsed {
+            Some((id, s)) => _ = out.insert(id, s),
+            None if line.trim().is_empty() => {}
+            None => bad.push(format!(
+                "ignored a bad line in {}: {line:?}",
+                path.display()
+            )),
+        }
+    }
+    (out, bad)
+}
+
+fn conf_text<'a>(settings: impl Iterator<Item = (&'a String, &'a Setting)>) -> String {
+    settings
+        .map(|(id, s)| {
+            let points: Vec<String> = s
+                .curve
+                .points()
+                .iter()
+                .map(|(t, d)| format!("{t}:{d}"))
+                .collect();
+            format!("{id}\t{}\t{}\t{}\n", s.sensor, s.floor, points.join(" "))
+        })
+        .collect()
+}
+
+pub struct Helper {
+    backends: Vec<Box<dyn Backend>>,
+    ctl: Controller,
+    state: State,
+    conf: PathBuf,
+    settings: BTreeMap<String, Setting>,
+    /// Curves from fans.conf whose fan or sensor isn't there (yet): kept in the file and
+    /// retried, dropped only by an explicit release.
+    pending: BTreeMap<String, Setting>,
+    last_retry: f64,
+    /// Why each fan last left control, or what went wrong with it.
+    notes: BTreeMap<String, String>,
+    sensors: Vec<Sensor>,
+    log: Vec<String>,
+}
+
+impl Helper {
+    /// Restores whatever an earlier run left in the state file, then takes the saved curves
+    /// under control again; each one proves its writes anew.
+    pub fn start(backends: Vec<Box<dyn Backend>>, state: &Path, conf: &Path) -> Helper {
+        let mut h = Helper {
+            backends,
+            ctl: Controller::default(),
+            state: State::load(state),
+            conf: conf.into(),
+            settings: BTreeMap::new(),
+            pending: BTreeMap::new(),
+            last_retry: f64::NEG_INFINITY,
+            notes: BTreeMap::new(),
+            sensors: Vec::new(),
+            log: Vec::new(),
+        };
+        let left: Vec<String> = h.state.saved.keys().cloned().collect();
+        for id in left {
+            h.log
+                .push(format!("{id}: handed back after an earlier run"));
+            h.restore(&id);
+        }
+        let (settings, bad) = load_conf(conf);
+        h.log.extend(bad);
+        h.pending = settings;
+        h.retry_pending(0.0, true);
+        h
+    }
+
+    /// Tries the pending curves again, at most every `RETRY_EVERY` seconds.
+    fn retry_pending(&mut self, now: f64, log: bool) {
+        if now - self.last_retry < RETRY_EVERY {
+            return;
+        }
+        self.last_retry = now;
+        // each stays in `pending` (and so in fans.conf) until its enable succeeds
+        for (id, s) in self.pending.clone() {
+            if let Err(e) = self.enable(&id, s)
+                && log
+            {
+                self.log
+                    .push(format!("{id}: not taken back yet, retrying: {e}"));
+            }
+        }
+    }
+
+    /// Lines for the service's log since the last call.
+    pub fn take_log(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.log)
+    }
+
+    fn backend(&mut self, id: &str) -> Option<&mut Box<dyn Backend>> {
+        self.backends.iter_mut().find(|b| b.owns(id))
+    }
+
+    fn offered(&mut self) -> Vec<(String, FanKind)> {
+        self.backends.iter_mut().flat_map(|b| b.fans()).collect()
+    }
+
+    /// Takes a fan under control, or gives a controlled one a new curve. Its state is saved
+    /// to disk before anything is written.
+    pub fn enable(&mut self, id: &str, setting: Setting) -> Result<(), String> {
+        let kind = self
+            .offered()
+            .into_iter()
+            .find(|(f, _)| f == id)
+            .map(|(_, k)| k)
+            .ok_or("not a fan this helper can control")?;
+        if !self.all_sensors().iter().any(|s| s.id == setting.sensor) {
+            return Err(format!("no sensor {}", setting.sensor));
+        }
+        // an entry left by a failed restore holds the real original: never overwrite it
+        if !self.ctl.update(id, setting.clone()) && !self.state.saved.contains_key(id) {
+            let saved = self
+                .backend(id)
+                .ok_or("no backend")?
+                .save(id)
+                .map_err(|e| format!("can't read its state to restore later: {e}"))?;
+            self.state.saved.insert(id.into(), saved);
+            if let Err(e) = self.state.persist() {
+                self.state.saved.remove(id);
+                return Err(format!("can't save its state: {e}"));
+            }
+        }
+        if !self.ctl.fans().contains_key(id) {
+            self.ctl.enable(id, kind, setting.clone());
+        }
+        self.notes.remove(id);
+        self.pending.remove(id);
+        self.settings.insert(id.into(), setting);
+        self.save_conf();
+        Ok(())
+    }
+
+    /// The user hands a fan back: it leaves the curves file too.
+    /// Also for a fan the helper already let go of (a stall, another program): its curve and
+    /// any restore entry a failed restore kept go too.
+    pub fn release(&mut self, id: &str) -> Result<(), String> {
+        let action = self.ctl.release(id, "released");
+        let curve = self.settings.remove(id).is_some() | self.pending.remove(id).is_some();
+        if action.is_none() && !curve && !self.state.saved.contains_key(id) {
+            return Err("not controlled".into());
+        }
+        self.save_conf();
+        self.run(action.into_iter().collect());
+        self.restore(id);
+        Ok(())
+    }
+
+    pub fn release_all(&mut self) {
+        self.settings.clear();
+        self.pending.clear();
+        self.save_conf();
+        self.shutdown("released");
+    }
+
+    /// Hands every fan back but keeps the curves for the next start.
+    pub fn shutdown(&mut self, why: &str) {
+        let actions = self.ctl.release_all(why);
+        self.run(actions);
+        let left: Vec<String> = self.state.saved.keys().cloned().collect();
+        for id in left {
+            self.restore(&id);
+        }
+    }
+
+    fn save_conf(&mut self) {
+        let text = conf_text(self.settings.iter().chain(&self.pending));
+        if let Err(e) = write_atomic(&self.conf, &text) {
+            self.log
+                .push(format!("can't save {}: {e}", self.conf.display()));
+        }
+    }
+
+    fn all_sensors(&mut self) -> Vec<Sensor> {
+        self.backends.iter_mut().flat_map(|b| b.sensors()).collect()
+    }
+
+    /// One loop at `now` (seconds).
+    pub fn tick(&mut self, now: f64) {
+        self.retry_pending(now, false);
+        self.sensors = self.all_sensors();
+        let fans: Vec<(String, Option<u8>)> = self
+            .ctl
+            .fans()
+            .iter()
+            .map(|(id, f)| (id.clone(), f.duty))
+            .collect();
+        let mut readings = BTreeMap::new();
+        for (id, last) in fans {
+            match self.backend(&id).map(|b| b.read(&id, last)) {
+                Some(Ok(r)) => _ = readings.insert(id, r),
+                Some(Err(e)) => {
+                    self.log.push(format!("{id}: read failed: {e}"));
+                    self.notes.insert(id, format!("read failed: {e}"));
+                }
+                None => {}
+            }
+        }
+        let actions = self.ctl.tick(now, &self.sensors, &readings);
+        self.run(actions);
+        // a fan whose restore failed is out of control and out of the failsafe: retry
+        let stranded: Vec<String> = (self.state.saved.keys())
+            .filter(|id| !self.ctl.fans().contains_key(*id))
+            .cloned()
+            .collect();
+        for id in stranded {
+            self.restore(&id);
+        }
+    }
+
+    fn run(&mut self, actions: Vec<Action>) {
+        for a in actions {
+            match a {
+                Action::Set(id, duty) => {
+                    let r = match self.backend(&id) {
+                        Some(b) => b.set(&id, duty),
+                        None => Err(io::Error::other("no backend")),
+                    };
+                    if let Err(e) = r {
+                        self.ctl.release(&id, "write failed");
+                        self.log.push(format!("{id}: write {duty} % failed: {e}"));
+                        self.notes.insert(id.clone(), format!("write failed: {e}"));
+                        self.restore(&id);
+                    }
+                }
+                Action::Release(id, why) => {
+                    self.log.push(format!("{id}: handed back: {why}"));
+                    self.notes.insert(id.clone(), why);
+                    self.restore(&id);
+                }
+                Action::Forget(id, why) => {
+                    self.log.push(format!("{id}: {why}"));
+                    self.notes.insert(id.clone(), why);
+                    self.state.saved.remove(&id);
+                    if let Err(e) = self.state.persist() {
+                        self.log.push(format!("can't save the state file: {e}"));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Back to the saved state. If that fails the fan goes to 100 % and its entry stays, so
+    /// a later `--restore` tries again.
+    fn restore(&mut self, id: &str) {
+        let Some(saved) = self.state.saved.get(id).cloned() else {
+            return;
+        };
+        let Some(b) = self.backend(id) else {
+            self.log
+                .push(format!("{id}: no backend to restore it; entry kept"));
+            return;
+        };
+        match b.restore(id, &saved) {
+            Ok(()) => {
+                self.state.saved.remove(id);
+                if let Err(e) = self.state.persist() {
+                    self.log.push(format!("can't save the state file: {e}"));
+                }
+            }
+            Err(e) => {
+                let full = b.set(id, 100);
+                let msg = match full {
+                    Ok(()) => format!("restore failed ({e}); left at 100 %"),
+                    Err(f) => format!("restore failed ({e}), and 100 % failed too ({f})"),
+                };
+                // retried every second: log a failure once, not each time
+                if self.notes.get(id) != Some(&msg) {
+                    self.log.push(format!("{id}: {msg}"));
+                    self.notes.insert(id.into(), msg);
+                }
+            }
+        }
+    }
+
+    pub fn status(&mut self) -> Value {
+        let offered = self.offered();
+        let fans: Vec<Value> = offered
+            .iter()
+            .map(|(id, kind)| {
+                let f = self.ctl.fans().get(id);
+                json!({
+                    "id": id,
+                    "kind": match kind { FanKind::Gpu { .. } => "gpu", FanKind::Header { .. } => "header" },
+                    "floor": kind.floor(),
+                    "controlled": f.is_some(),
+                    "phase": f.map(|f| match f.phase {
+                        Phase::ProveFull { .. } => "proving: full speed",
+                        Phase::ProveFollow { .. } => "proving: following the curve",
+                        Phase::Running => "running",
+                    }),
+                    "duty": f.and_then(|f| f.duty),
+                    "speed": f.and_then(|f| f.speed),
+                    "sensor": self.settings.get(id).map(|s| s.sensor.clone()),
+                    "curve": self.settings.get(id).map(|s| s.curve.points().to_vec()),
+                    "note": self.notes.get(id),
+                })
+            })
+            .collect();
+        let sensors: Vec<Value> = self
+            .sensors
+            .iter()
+            .map(|s| json!({"id": s.id, "class": format!("{:?}", s.class), "celsius": s.celsius}))
+            .collect();
+        json!({
+            "failsafe": self.ctl.in_failsafe(),
+            "fans": fans,
+            "sensors": sensors,
+            "note": BEST_EFFORT,
+        })
+    }
+
+    /// One JSON request line to one JSON reply line.
+    pub fn handle(&mut self, line: &str) -> String {
+        let reply = match serde_json::from_str::<Value>(line) {
+            Ok(req) => self.request(&req),
+            Err(e) => Err(format!("not JSON: {e}")),
+        };
+        match reply {
+            Ok(v) => json!({"ok": true, "result": v}),
+            Err(e) => json!({"ok": false, "error": e}),
+        }
+        .to_string()
+    }
+
+    fn request(&mut self, req: &Value) -> Result<Value, String> {
+        let text = |key: &str| {
+            req.get(key)
+                .and_then(Value::as_str)
+                .ok_or(format!("missing {key}"))
+        };
+        match text("cmd")? {
+            "status" => Ok(self.status()),
+            "set-curve" => {
+                let points = req
+                    .get("points")
+                    .and_then(Value::as_array)
+                    .ok_or("missing points")?
+                    .iter()
+                    .map(|p| {
+                        let t = p.get(0)?.as_f64()? as f32;
+                        let d = u8::try_from(p.get(1)?.as_u64()?).ok()?;
+                        Some((t, d))
+                    })
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or("points are [[°C, %], …]")?;
+                let floor = req
+                    .get("floor")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0)
+                    .min(100) as u8;
+                let setting = Setting {
+                    sensor: text("sensor")?.into(),
+                    curve: Curve::new(points)?,
+                    floor,
+                };
+                self.enable(text("channel")?, setting)?;
+                Ok(Value::Null)
+            }
+            "release" => self.release(text("channel")?).map(|()| Value::Null),
+            "release-all" => {
+                self.release_all();
+                Ok(Value::Null)
+            }
+            c => Err(format!("unknown cmd {c}")),
+        }
+    }
+}
+
+impl Drop for Helper {
+    /// Normal exit, SIGTERM (the loop ends) and a panic's unwind all hand the fans back.
+    fn drop(&mut self) {
+        self.shutdown("the helper stopped");
+        for line in self.take_log() {
+            eprintln!("{line}");
+        }
+    }
+}
+
+/// `--restore`: hand back every fan in the state file, after a kill or a crash. Returns the
+/// ids that couldn't be restored; their entries stay for the next try.
+pub fn restore_file(backends: &mut [Box<dyn Backend>], path: &Path) -> io::Result<Vec<String>> {
+    let mut state = State::load(path);
+    let mut failed = Vec::new();
+    let ids: Vec<String> = state.saved.keys().cloned().collect();
+    for id in ids {
+        let saved = state.saved[&id].clone();
+        let r = match backends.iter_mut().find(|b| b.owns(&id)) {
+            Some(b) => b
+                .restore(&id, &saved)
+                .or_else(|e| b.set(&id, 100).and(Err(e))),
+            None => Err(io::Error::other("no backend")),
+        };
+        match r {
+            Ok(()) => _ = state.saved.remove(&id),
+            Err(e) => failed.push(format!("{id}: {e}")),
+        }
+    }
+    state.persist()?;
+    Ok(failed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::gpu::tests::{FakeGpu, PCI};
+    use super::gpu::{Nvidia, POLICY_MANUAL};
+    use super::hwmon::Hwmon;
+    use super::*;
+
+    struct Paths {
+        dir: PathBuf,
+    }
+
+    impl Paths {
+        fn new(test: &str) -> Paths {
+            let dir =
+                std::env::temp_dir().join(format!("rgbgui-fand-h-{}-{test}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            Paths { dir }
+        }
+        fn state(&self) -> PathBuf {
+            self.dir.join("state")
+        }
+        fn conf(&self) -> PathBuf {
+            self.dir.join("fans.conf")
+        }
+    }
+
+    impl Drop for Paths {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn fan0() -> String {
+        format!("nvml@{PCI}/fan0")
+    }
+
+    fn helper(g: &FakeGpu, p: &Paths) -> Helper {
+        Helper::start(
+            vec![Box::new(Nvidia::new(g.clone()))],
+            &p.state(),
+            &p.conf(),
+        )
+    }
+
+    fn curve_req() -> String {
+        format!(
+            r#"{{"cmd":"set-curve","channel":"{}","sensor":"nvml@{PCI}/temp","points":[[40,30],[70,80]]}}"#,
+            fan0()
+        )
+    }
+
+    #[test]
+    fn the_state_is_on_disk_before_the_first_write_and_gone_after_release() {
+        let (g, p) = (FakeGpu::new(50), Paths::new("state"));
+        let mut h = helper(&g, &p);
+        assert!(h.handle(&curve_req()).contains(r#""ok":true"#));
+        assert_eq!(
+            fs::read_to_string(p.state()).unwrap(),
+            format!("{}\tdefault\n", fan0())
+        );
+        assert!(
+            g.s.borrow().writes.is_empty(),
+            "nothing is written before the first tick"
+        );
+        h.tick(0.0);
+        assert_eq!(
+            g.s.borrow().writes,
+            [format!("SetFanSpeed_v2({PCI}, 0, 100)")]
+        );
+        assert!(
+            h.handle(&format!(r#"{{"cmd":"release","channel":"{}"}}"#, fan0()))
+                .contains("true")
+        );
+        assert_eq!(
+            g.s.borrow().writes.last().unwrap(),
+            &format!("SetDefaultFanSpeed_v2({PCI}, 0)")
+        );
+        assert_eq!(fs::read_to_string(p.state()).unwrap(), "");
+        assert_eq!(fs::read_to_string(p.conf()).unwrap(), "");
+    }
+
+    #[test]
+    fn dropping_the_helper_hands_back_but_keeps_the_curve() {
+        let (g, p) = (FakeGpu::new(50), Paths::new("drop"));
+        {
+            let mut h = helper(&g, &p);
+            h.handle(&curve_req());
+            h.tick(0.0);
+        }
+        assert_eq!(
+            g.s.borrow().fans[0],
+            (0, 40),
+            "back to the driver's control"
+        );
+        assert_eq!(fs::read_to_string(p.state()).unwrap(), "");
+        assert!(fs::read_to_string(p.conf()).unwrap().starts_with(&fan0()));
+        // the next start takes it again and proves it anew
+        let mut h = helper(&g, &p);
+        h.tick(10.0);
+        assert_eq!(g.s.borrow().fans[0], (POLICY_MANUAL, 100));
+    }
+
+    #[test]
+    fn a_panic_unwinding_through_the_helper_hands_the_fans_back() {
+        let (g, p) = (FakeGpu::new(50), Paths::new("panic"));
+        let g2 = g.clone();
+        let (state, conf) = (p.state(), p.conf());
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let mut h = Helper::start(vec![Box::new(Nvidia::new(g2))], &state, &conf);
+            h.handle(&curve_req());
+            h.tick(0.0);
+            panic!("boom");
+        }));
+        assert!(r.is_err());
+        assert_eq!(g.s.borrow().fans[0], (0, 40));
+        assert_eq!(fs::read_to_string(p.state()).unwrap(), "");
+    }
+
+    #[test]
+    fn restore_after_a_kill_reads_the_state_file() {
+        let (g, p) = (FakeGpu::new(50), Paths::new("kill"));
+        let mut h = helper(&g, &p);
+        h.handle(&curve_req());
+        h.tick(0.0);
+        std::mem::forget(h); // SIGKILL: no Drop
+        assert_eq!(g.s.borrow().fans[0], (POLICY_MANUAL, 100));
+        let mut b: Vec<Box<dyn Backend>> = vec![Box::new(Nvidia::new(g.clone()))];
+        assert!(restore_file(&mut b, &p.state()).unwrap().is_empty());
+        assert_eq!(g.s.borrow().fans[0], (0, 40));
+        assert_eq!(fs::read_to_string(p.state()).unwrap(), "");
+        // and the next start hands back anything left, before anything else
+        fs::write(p.state(), format!("{}\tdefault\n", fan0())).unwrap();
+        g.s.borrow_mut().fans[0] = (POLICY_MANUAL, 33);
+        let mut h = helper(&g, &p);
+        assert_eq!(g.s.borrow().fans[0], (0, 40));
+        h.tick(0.0);
+        assert_eq!(
+            g.s.borrow().fans[0],
+            (POLICY_MANUAL, 100),
+            "re-taken from fans.conf, proving"
+        );
+        drop(h);
+        assert_eq!(g.s.borrow().fans[0], (0, 40));
+    }
+
+    #[test]
+    fn a_crash_mid_write_leaves_a_whole_state_file() {
+        let p = Paths::new("atomic");
+        fs::write(p.state(), "a\tdefault\n").unwrap();
+        // a temp file a crash left behind is never read
+        fs::write(p.state().with_extension("tmp"), "b\tdef").unwrap();
+        assert_eq!(State::load(&p.state()).saved.len(), 1);
+        write_atomic(&p.state(), "c\tdefault\n").unwrap();
+        assert_eq!(fs::read_to_string(p.state()).unwrap(), "c\tdefault\n");
+    }
+
+    #[test]
+    fn a_lost_card_keeps_the_entry_and_is_restored_once_it_answers() {
+        let (g, p) = (FakeGpu::new(50), Paths::new("failrestore"));
+        let mut h = helper(&g, &p);
+        h.handle(&curve_req());
+        h.tick(0.0);
+        // the card stops answering: the read fails, the fan is released, the restore fails
+        g.s.borrow_mut().fail = true;
+        h.tick(1.0);
+        assert!(h.ctl.fans().is_empty());
+        assert!(fs::read_to_string(p.state()).unwrap().contains(&fan0()));
+        // retried while running, not only at exit
+        g.s.borrow_mut().fail = false;
+        h.tick(2.0);
+        assert_eq!(fs::read_to_string(p.state()).unwrap(), "");
+        assert_eq!(g.s.borrow().fans[0], (0, 40));
+    }
+
+    #[test]
+    fn a_failed_restore_falls_back_to_full_speed_and_keeps_the_original_state() {
+        let (g, p) = (FakeGpu::new(50), Paths::new("fallback"));
+        let mut h = helper(&g, &p);
+        h.handle(&curve_req());
+        for t in 0..=12 {
+            h.tick(t as f64);
+        }
+        assert_eq!(
+            g.s.borrow().fans[0],
+            (POLICY_MANUAL, 47),
+            "settled below full speed"
+        );
+        g.s.borrow_mut().fail_default = true;
+        assert!(
+            h.handle(&format!(r#"{{"cmd":"release","channel":"{}"}}"#, fan0()))
+                .contains("true")
+        );
+        assert_eq!(
+            g.s.borrow().fans[0],
+            (POLICY_MANUAL, 100),
+            "left at full speed"
+        );
+        assert_eq!(
+            g.s.borrow().writes.last().unwrap(),
+            &format!("SetFanSpeed_v2({PCI}, 0, 100)")
+        );
+        let entry = format!("{}\tdefault\n", fan0());
+        assert_eq!(fs::read_to_string(p.state()).unwrap(), entry);
+        // still failing a second later: no new log line
+        h.take_log();
+        h.tick(13.0);
+        assert!(h.take_log().is_empty());
+        // re-enabled meanwhile: the kept entry is the original, never our manual state
+        h.handle(&curve_req());
+        assert_eq!(fs::read_to_string(p.state()).unwrap(), entry);
+        g.s.borrow_mut().fail_default = false;
+        drop(h);
+        assert_eq!(g.s.borrow().fans[0], (0, 40));
+        assert_eq!(fs::read_to_string(p.state()).unwrap(), "");
+    }
+
+    #[test]
+    fn restore_after_a_kill_falls_back_to_full_speed_and_keeps_the_entry() {
+        let (g, p) = (FakeGpu::new(50), Paths::new("killfallback"));
+        let mut h = helper(&g, &p);
+        h.handle(&curve_req());
+        for t in 0..=12 {
+            h.tick(t as f64);
+        }
+        std::mem::forget(h); // SIGKILL at 47 %
+        g.s.borrow_mut().fail_default = true;
+        let mut b: Vec<Box<dyn Backend>> = vec![Box::new(Nvidia::new(g.clone()))];
+        assert_eq!(restore_file(&mut b, &p.state()).unwrap().len(), 1);
+        assert_eq!(g.s.borrow().fans[0], (POLICY_MANUAL, 100));
+        assert_eq!(
+            g.s.borrow().writes.last().unwrap(),
+            &format!("SetFanSpeed_v2({PCI}, 0, 100)")
+        );
+        assert!(fs::read_to_string(p.state()).unwrap().contains(&fan0()));
+    }
+
+    #[test]
+    fn releasing_a_fan_already_let_go_drops_its_curve() {
+        let (g, p) = (FakeGpu::new(50), Paths::new("releaselet"));
+        let mut h = helper(&g, &p);
+        h.handle(&curve_req());
+        h.tick(0.0);
+        h.tick(1.0);
+        g.s.borrow_mut().fans[0] = (POLICY_MANUAL, 70); // another program
+        h.tick(2.0);
+        assert!(h.ctl.fans().is_empty(), "forgotten");
+        let r = h.handle(&format!(r#"{{"cmd":"release","channel":"{}"}}"#, fan0()));
+        assert!(r.contains("true"), "{r}");
+        assert_eq!(fs::read_to_string(p.conf()).unwrap(), "");
+        drop(h);
+        let mut h = helper(&g, &p);
+        h.tick(10.0);
+        assert_eq!(g.s.borrow().fans[0], (POLICY_MANUAL, 70), "not taken back");
+    }
+
+    #[test]
+    fn curves_that_cant_be_taken_back_at_start_stay_and_are_retried() {
+        let (g, p) = (FakeGpu::new(50), Paths::new("pending"));
+        let line = |fan: &str| format!("nvml@{PCI}/{fan}\tnvml@{PCI}/temp\t0\t40:30 70:80\n");
+        let other = "nvml@0000:02:00.0/fan0\tnvml@0000:02:00.0/temp\t0\t40:30\n".to_string();
+        fs::write(p.conf(), format!("{}{}{other}", line("fan0"), line("fan1"))).unwrap();
+        g.s.borrow_mut().fail = true; // NVML not up yet at boot
+        let mut h = helper(&g, &p);
+        assert!(h.ctl.fans().is_empty());
+        g.s.borrow_mut().fail = false;
+        // a curve set meanwhile doesn't drop the pending ones from the file
+        h.handle(&curve_req());
+        let conf = fs::read_to_string(p.conf()).unwrap();
+        assert!(
+            conf.contains(&line("fan1")) && conf.contains(&other),
+            "{conf}"
+        );
+        h.tick(10.0);
+        assert_eq!(h.ctl.fans().len(), 2, "fan1 taken back on the retry");
+        // the card that isn't there stays pending until released by name
+        assert!(fs::read_to_string(p.conf()).unwrap().contains(&other));
+        h.handle(r#"{"cmd":"release","channel":"nvml@0000:02:00.0/fan0"}"#);
+        assert!(!fs::read_to_string(p.conf()).unwrap().contains(&other));
+    }
+
+    #[test]
+    fn requests_are_checked() {
+        let (g, p) = (FakeGpu::new(50), Paths::new("requests"));
+        let mut h = helper(&g, &p);
+        let bad = [
+            "nope".to_string(),
+            r#"{"cmd":"fly"}"#.into(),
+            r#"{"cmd":"set-curve","channel":"nvml@x/fan0","sensor":"s","points":[[40,30]]}"#.into(),
+            curve_req().replace(&format!("nvml@{PCI}/temp"), "nope"),
+            curve_req().replace("[70,80]", "[70,180]"),
+            r#"{"cmd":"release","channel":"x"}"#.into(),
+        ];
+        for req in bad {
+            assert!(h.handle(&req).contains(r#""ok":false"#), "{req}");
+        }
+        assert!(g.s.borrow().writes.is_empty());
+        let status: Value = serde_json::from_str(&h.handle(r#"{"cmd":"status"}"#)).unwrap();
+        assert_eq!(status["result"]["fans"].as_array().unwrap().len(), 2);
+        assert_eq!(status["result"]["note"], BEST_EFFORT);
+    }
+
+    #[test]
+    fn a_hot_gpu_puts_every_controlled_fan_at_full_speed() {
+        let (g, p) = (FakeGpu::new(50), Paths::new("hot"));
+        let mut h = helper(&g, &p);
+        h.handle(&curve_req());
+        h.handle(&curve_req().replace("/fan0", "/fan1"));
+        for t in 0..=12 {
+            h.tick(t as f64);
+        }
+        assert_eq!(g.s.borrow().fans.map(|f| f.1), [47, 47]);
+        g.s.borrow_mut().temp = 86;
+        h.tick(13.0);
+        h.tick(13.0); // a second tick in the same second writes nothing
+        assert_eq!(g.s.borrow().fans.map(|f| f.1), [100, 100]);
+    }
+
+    #[test]
+    fn a_gpu_fan_that_ignores_writes_is_handed_back() {
+        let (g, p) = (FakeGpu::new(50), Paths::new("stuck"));
+        g.s.borrow_mut().stuck = true;
+        let mut h = helper(&g, &p);
+        h.handle(&curve_req());
+        // stuck: the target never becomes ours, so the first read after a write is foreign
+        h.tick(0.0);
+        h.tick(1.0);
+        assert!(h.ctl.fans().is_empty());
+        assert!(h.notes[&fan0()].contains("didn't take"), "{:?}", h.notes);
+        assert_eq!(
+            g.s.borrow().writes.last().unwrap(),
+            &format!("SetDefaultFanSpeed_v2({PCI}, 0)")
+        );
+    }
+
+    #[test]
+    fn header_fans_on_the_fake_tree_are_saved_written_and_restored() {
+        let root = hwmon::tests::fake("helper");
+        let p = Paths::new("headers");
+        let mut h = Helper::start(
+            vec![Box::new(Hwmon::new(&root, true))],
+            &p.state(),
+            &p.conf(),
+        );
+        let id = "it8689@it87.2624/pwm2";
+        let req = format!(
+            r#"{{"cmd":"set-curve","channel":"{id}","sensor":"coretemp@coretemp.0/temp1","points":[[40,30],[70,80]]}}"#
+        );
+        assert!(h.handle(&req).contains("true"), "{}", h.handle(&req));
+        h.tick(0.0);
+        assert_eq!(hwmon::tests::file(&root, "pwm2"), "255");
+        assert_eq!(hwmon::tests::file(&root, "pwm2_enable"), "1");
+        drop(h);
+        // automatic again; its duty is the chip's own business then (not written back)
+        assert_eq!(hwmon::tests::file(&root, "pwm2_enable"), "2");
+    }
+
+    #[test]
+    fn a_header_another_program_changes_goes_back_to_its_saved_mode() {
+        let root = hwmon::tests::fake("foreignheader");
+        let p = Paths::new("foreignheader");
+        let mut h = Helper::start(
+            vec![Box::new(Hwmon::new(&root, true))],
+            &p.state(),
+            &p.conf(),
+        );
+        let id = "it8689@it87.2624/pwm2";
+        let req = format!(
+            r#"{{"cmd":"set-curve","channel":"{id}","sensor":"coretemp@coretemp.0/temp1","points":[[40,30],[70,80]]}}"#
+        );
+        h.handle(&req);
+        for t in 0..=2 {
+            h.tick(t as f64);
+        }
+        assert_eq!(hwmon::tests::file(&root, "pwm2_enable"), "1");
+        // fancontrol (say) writes its own duty
+        fs::write(root.join("hwmon3/pwm2"), "200").unwrap();
+        h.tick(3.0);
+        assert!(h.ctl.fans().is_empty());
+        assert_eq!(hwmon::tests::file(&root, "pwm2_enable"), "2");
+        // automatic again; its duty is the chip's own business then (not written back)
+        assert_eq!(fs::read_to_string(p.state()).unwrap(), "");
+    }
+
+    /// With temperatures read on their own threads, a saved curve still comes back at start,
+    /// not only at the first retry 10 s later.
+    #[test]
+    fn a_saved_header_curve_comes_back_at_start_with_threaded_reads() {
+        let root = hwmon::tests::fake("threadedstart");
+        let p = Paths::new("threadedstart");
+        let id = "it8689@it87.2624/pwm2";
+        fs::write(
+            p.conf(),
+            format!("{id}\tcoretemp@coretemp.0/temp1\t0\t40:30 70:80\n"),
+        )
+        .unwrap();
+        // the CPU temperature takes 200 ms to read (a FIFO a writer fills late)
+        let cpu = root.join("hwmon1/temp1_input");
+        fs::remove_file(&cpu).unwrap();
+        let fifo = std::ffi::CString::new(cpu.to_str().unwrap()).unwrap();
+        // SAFETY: a valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o644) }, 0);
+        let fed = cpu.clone();
+        let late = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            fs::write(&fed, "45000\n").unwrap();
+        });
+        let mut h = Helper::start(
+            vec![Box::new(Hwmon::threaded(&root, true))],
+            &p.state(),
+            &p.conf(),
+        );
+        assert!(h.ctl.fans().contains_key(id), "{:?}", h.take_log());
+        assert!(!h.take_log().iter().any(|l| l.contains("not taken back")));
+        late.join().unwrap();
+        drop(h);
+        // in case the reader is blocked on the FIFO again (else it's asleep and stops on drop)
+        hwmon::tests::release_fifo(&cpu);
+    }
+
+    /// A restore that fails keeps the original entry; enabling the fan again must not replace
+    /// it with our own manual state.
+    #[test]
+    fn re_enabling_after_a_failed_header_restore_keeps_the_original() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = hwmon::tests::fake("reenable");
+        let p = Paths::new("reenable");
+        let mut h = Helper::start(
+            vec![Box::new(Hwmon::new(&root, true))],
+            &p.state(),
+            &p.conf(),
+        );
+        let id = "it8689@it87.2624/pwm2";
+        let req = format!(
+            r#"{{"cmd":"set-curve","channel":"{id}","sensor":"coretemp@coretemp.0/temp1","points":[[40,30],[70,80]]}}"#
+        );
+        h.handle(&req);
+        h.tick(0.0);
+        // the mode can't be written back: the restore fails and the entry stays
+        let enable = root.join("hwmon3/pwm2_enable");
+        fs::set_permissions(&enable, fs::Permissions::from_mode(0o444)).unwrap();
+        if fs::write(&enable, "1").is_ok() {
+            return; // running as root: permissions can't make the write fail
+        }
+        let original = format!("{id}\tenable=2 pwm=90\n");
+        h.handle(&format!(r#"{{"cmd":"release","channel":"{id}"}}"#));
+        assert_eq!(fs::read_to_string(p.state()).unwrap(), original);
+        h.handle(&req);
+        assert_eq!(
+            fs::read_to_string(p.state()).unwrap(),
+            original,
+            "not our manual state"
+        );
+        fs::set_permissions(&enable, fs::Permissions::from_mode(0o644)).unwrap();
+        drop(h);
+        assert_eq!(hwmon::tests::file(&root, "pwm2_enable"), "2");
+        assert_eq!(fs::read_to_string(p.state()).unwrap(), "");
+    }
+}

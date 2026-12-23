@@ -1,0 +1,14 @@
+# The fan helper's socket (#186). systemd creates it, so the helper needs no write access to
+# /run and no CAP_CHOWN for the group. Membership in the rgbgui group is the authorisation
+# (unlike the udev rules, which use logind's uaccess); install.sh creates the group (#195).
+[Unit]
+Description=RGB GUI fan helper socket
+
+[Socket]
+ListenStream=/run/rgbgui-fand.sock
+SocketMode=0660
+SocketUser=root
+SocketGroup=rgbgui
+
+[Install]
+WantedBy=sockets.target
