@@ -771,11 +771,12 @@ pub trait Device: Send {
     /// been quiet for half a second, taking turns between the devices with work left. Return
     /// about when `budget` is used (finish a unit that can't be split), and return at once,
     /// between two transfers, when `stop()` is true: a command is waiting. `Ok(true)`: it did
-    /// work, so the worker reads `controls` (keep that cheap: no loading there), sends the
-    /// state and calls again. `Ok(false)`: nothing to do; not called again until after the next
-    /// command or pushed event. An error is logged and counts as nothing to do. A slice cut
-    /// short by `stop()` may return either: the command re-arms the device, and work done in it
-    /// is read once the command has run.
+    /// work, so the worker reads `controls`, sends the state and calls again. That read can't
+    /// be stopped, so it must not repeat transfers for state the driver already holds (no
+    /// loading there). `Ok(false)`: it did nothing; not called again until after the next
+    /// command or pushed event. A slice cut short by `stop()` that did any work still returns
+    /// `Ok(true)`: the worker reads it once the command has run. An error is logged and counts
+    /// as nothing done.
     fn background(&mut self, _budget: Duration, _stop: &dyn Fn() -> bool) -> io::Result<bool> {
         Ok(false)
     }

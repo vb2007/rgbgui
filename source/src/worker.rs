@@ -2447,11 +2447,15 @@ mod tests {
     }
 
     /// A device with `left` slices of idle work (#239) that logs each call to `log`. `spin`:
-    /// a slice that lasts until `stop()`; `panic`: idle work that panics.
+    /// a slice that does nothing but last until `stop()`; `hold`: one that does its slice, then
+    /// lasts until `stop()`; `gate`: while closed, those slices don't look at `stop()` yet;
+    /// `panic`: idle work that panics.
     struct Idler {
         id: &'static str,
         left: usize,
         spin: bool,
+        hold: bool,
+        gate: Arc<AtomicBool>,
         panic: bool,
         log: Arc<std::sync::Mutex<Vec<String>>>,
     }
@@ -2466,6 +2470,8 @@ mod tests {
                 id,
                 left,
                 spin: false,
+                hold: false,
+                gate: Arc::new(AtomicBool::new(true)),
                 panic: false,
                 log: log.clone(),
             })
@@ -2506,15 +2512,16 @@ mod tests {
             if self.panic {
                 panic!("idle work exploded");
             }
-            if self.spin {
-                while !stop() {
+            let worked = !self.spin && self.left > 0;
+            if worked {
+                self.left -= 1;
+            }
+            if self.spin || self.hold && worked {
+                while !(self.gate.load(Ordering::SeqCst) && stop()) {
                     thread::sleep(Duration::from_millis(1));
                 }
-                return Ok(true);
             }
-            let worked = self.left > 0;
-            self.left = self.left.saturating_sub(1);
-            Ok(worked)
+            Ok(self.spin || worked)
         }
     }
 
@@ -2528,6 +2535,15 @@ mod tests {
         let (utx, urx) = mpsc::channel();
         let worker = thread::spawn(move || run(devices, rx, move |u| utx.send(u).unwrap()));
         (tx, urx, worker)
+    }
+
+    /// Waits (10 s at most) until `log` has `n` entries starting with `what`.
+    fn wait_for(log: &Log, what: &str, n: usize) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while entries(log, what).len() < n && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(entries(log, what).len() >= n, "no {what} ×{n}: {log:?}");
     }
 
     fn entries(log: &Log, what: &str) -> Vec<String> {
@@ -2608,9 +2624,72 @@ mod tests {
             log_now[..4],
             ["read spin", "bg spin", "set:x spin", "read spin"]
         );
-        // a closed queue stops a slice too, so the worker ends while a device has work left
+        // a closed queue stops a slice too: dropped in the middle of the next one, the worker
+        // still ends (in milliseconds; 10 s is headroom for a loaded machine)
+        wait_for(&log, "bg", 2);
+        drop(tx);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !worker.is_finished() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(worker.is_finished(), "a closed queue didn't stop the slice");
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn a_cut_slice_that_did_work_is_read_after_the_command() {
+        let log = Log::default();
+        let mut cut = Idler::boxed("cut", 1, &log);
+        cut.hold = true;
+        let (tx, updates, worker) = idle_worker(vec![cut, Idler::boxed("other", 0, &log)]);
+        wait_for(&log, "bg cut", 1);
+        // the command to the other device cuts the slice, which did its work and says so
+        tx.send(set_on("other", "x", Value::Trigger)).unwrap();
+        let mut order = Vec::new();
+        while order.len() < 2 {
+            match updates.recv_timeout(Duration::from_secs(10)).unwrap() {
+                Update::Device(d) if d.seq == 1 => order.push(format!("reply {}", d.id)),
+                Update::Pushed(d) => {
+                    let Kind::Readout(left) = &d.controls[0].kind else {
+                        panic!("{d:?}")
+                    };
+                    order.push(format!("pushed {} left {left}", d.id));
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(order, ["reply other", "pushed cut left 0"]);
         drop(tx);
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn the_command_that_cut_a_slice_keeps_its_place_in_the_queue() {
+        let log = Log::default();
+        let gate = Arc::new(AtomicBool::new(false));
+        let mut spinner = Idler::boxed("spin", 0, &log);
+        spinner.spin = true;
+        spinner.gate = gate.clone();
+        let (tx, updates, worker) = idle_worker(vec![spinner]);
+        wait_for(&log, "bg spin", 1);
+        // all five are queued before the slice looks: the first is the one stop() takes
+        for c in [
+            set_on("spin", "dpi", Value::Number(1.0)),
+            set_on("spin", "dpi", Value::Number(2.0)),
+            set_on("spin", "press", Value::Trigger),
+            set_on("spin", "press", Value::Trigger),
+            Command::Refresh,
+        ] {
+            tx.send(c).unwrap();
+        }
+        gate.store(true, Ordering::SeqCst);
+        drop(tx);
+        worker.join().unwrap();
+        let refresh = updates.try_iter().find_map(|u| match u {
+            Update::Devices(list) if list[0].seq > 0 => Some(list[0].seq),
+            _ => None,
+        });
+        assert_eq!(refresh, Some(5), "the taken command ran first, as number 1");
     }
 
     #[test]
