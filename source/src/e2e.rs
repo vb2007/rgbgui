@@ -741,6 +741,24 @@ async fn scenario() {
         );
         assert!(!backend.get_picture().uploading, "{close:?} sent it");
     }
+    // A pointer click on Upload right after the confirm opens does nothing (#237).
+    by_label(&ui, "Upload the picture to Picture 1").invoke_accessible_default_action();
+    by_label(&ui, "Upload and replace Picture 1")
+        .single_click(PointerEventButton::Left)
+        .await;
+    assert!(
+        shown("Upload and replace Picture 1"),
+        "a click right after opening closed it"
+    );
+    assert!(
+        !backend.get_picture().uploading,
+        "a click right after opening sent it"
+    );
+    key(&ui, "\u{1b}");
+    assert!(
+        !shown("Upload and replace Picture 1"),
+        "Escape left it open"
+    );
     // The slot is kept by the glue: the page rebuilt (another device and back) still shows
     // Picture 3, and that's where the upload goes.
     backend.invoke_picture_choose("mock:keyboard".into(), "screen".into(), 2);
@@ -985,11 +1003,28 @@ async fn scenario() {
     );
     press(&ui, "scenes/saved/0/delete");
     until("confirm", || find(&ui, "scenes/confirm").is_some()).await;
-    // Cancel has the focus and says the question again (#237).
+    // Cancel has the focus and says the question again; a pointer click on Delete right after
+    // the confirm opens does nothing (#237).
     assert_eq!(
         description("scenes/cancel").as_deref(),
         Some("Delete the scene \"e2e-dark\"?")
     );
+    element(&ui, "scenes/confirm")
+        .single_click(PointerEventButton::Left)
+        .await;
+    assert!(
+        find(&ui, "scenes/confirm").is_some(),
+        "a click right after opening closed it"
+    );
+    assert_eq!(
+        rgbgui::scene::load_saved().len(),
+        1,
+        "a click right after opening deleted it"
+    );
+    key(&ui, "\u{1b}");
+    assert!(find(&ui, "scenes/confirm").is_none(), "Escape left it open");
+    press(&ui, "scenes/saved/0/delete");
+    until("confirm", || find(&ui, "scenes/confirm").is_some()).await;
     press(&ui, "scenes/confirm");
     until("deleted", || find(&ui, "scenes/saved/0/apply").is_none()).await;
     assert!(rgbgui::scene::load_saved().is_empty());
