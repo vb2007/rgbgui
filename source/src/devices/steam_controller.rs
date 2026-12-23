@@ -585,6 +585,9 @@ fn watch(
     loop {
         if let Some(c) = parse_wireless(&report) {
             connected = Some(c);
+            if !c {
+                return (connected, None); // nothing follows a disconnect
+            }
         }
         if let Some(b) = parse_battery(&report) {
             return (connected, Some(b));
@@ -680,15 +683,11 @@ impl SteamController {
     fn poll(&mut self) -> io::Result<()> {
         self.refresh_guards();
         // Long enough to catch one battery report the first time, shorter afterwards.
-        // The long window waits for a first battery report; a controller known to be off has
-        // none to wait for, and 1.5 s of its traffic still shows a power-on (#244).
-        let window = Duration::from_millis(
-            if self.status.battery.is_some() || self.status.connected == Some(false) {
-                1500
-            } else {
-                4000
-            },
-        );
+        let window = Duration::from_millis(if self.status.battery.is_some() {
+            1500
+        } else {
+            4000
+        });
         let previous = self.status;
         let keep = |connected: Option<bool>, battery: Option<Battery>| {
             // A battery report may not arrive in every window: keep the last one.
@@ -758,13 +757,18 @@ impl SteamController {
             (found.0, keep(found.0, found.1))
         } else {
             // Nobody holds the nodes, so hid-steam owns the controller: read its sysfs battery
-            // and open nothing. Right after our own release it may still be re-registering, and
-            // a placeholder battery isn't a connected controller yet.
-            let psy = find_power_supply(&self.env.sys).filter(|p| !is_placeholder(p));
+            // and open nothing. Right after our own release it may still be re-registering.
+            // hid-steam shows its placeholder battery after every re-register (ours, Steam's
+            // close, a puck plug-in) until a real report comes: it tells nothing, so the
+            // previous state stands, and a controller we turned off stays off (#244).
+            let psy = find_power_supply(&self.env.sys);
+            let placeholder = psy.as_deref().is_some_and(is_placeholder);
             let settling = self
                 .released_at
                 .is_some_and(|t| t.elapsed() < REREGISTER_GRACE);
-            let connected = if psy.is_none() && settling {
+            let connected = if placeholder {
+                previous.connected.or(Some(true))
+            } else if psy.is_none() && settling {
                 previous.connected
             } else {
                 Some(psy.is_some())
@@ -772,7 +776,7 @@ impl SteamController {
             let battery = psy.as_deref().and_then(read_power_supply);
             (
                 connected,
-                if settling {
+                if settling || placeholder {
                     keep(connected, battery)
                 } else {
                     battery
@@ -1388,6 +1392,10 @@ mod tests {
         asked: u8,
         /// The longest timeout any read was given.
         longest_read: Duration,
+        /// Reports due at a time on a simulated clock: a read gets the next one if it's due
+        /// within its timeout, and nothing otherwise. Takes over from `reads` while not empty.
+        timed: std::collections::VecDeque<(Duration, Vec<u8>)>,
+        clock: Duration,
         /// Output reports (haptics), kept apart from the feature reports in `sent`.
         outputs: Vec<Vec<u8>>,
         /// The firmware clamps this setting to this maximum, if set.
@@ -1454,6 +1462,17 @@ mod tests {
             }
             if s.silent {
                 return Ok(0);
+            }
+            if let Some((at, _)) = s.timed.front() {
+                let at = *at;
+                if at > s.clock + timeout {
+                    s.clock += timeout;
+                    return Ok(0);
+                }
+                s.clock = s.clock.max(at);
+                let (_, r) = s.timed.pop_front().unwrap();
+                buf[..r.len()].copy_from_slice(&r);
+                return Ok(r.len());
             }
             // Always some traffic (the controller is on), with the scripted reports first.
             let r = s.reads.pop_front().unwrap_or_else(|| vec![0x42; 54]);
@@ -1857,21 +1876,72 @@ mod tests {
     }
 
     #[test]
-    fn a_held_poll_after_turn_off_listens_briefly_and_still_sees_a_power_on() {
-        let mut r = Rig::new("rig-off-window", "Y");
+    fn a_placeholder_after_another_re_register_keeps_a_connected_controller() {
+        // Steam closing the nodes or a puck plug-in also re-registers from the placeholder.
+        let mut r = Rig::new("rig-placeholder-on", "Y");
+        r.d.poll().unwrap();
+        let before = (r.d.status.connected, r.d.status.battery);
+        assert_eq!(before.0, Some(true));
+        r.battery_files("100", "3000000", "Unknown");
+        r.d.poll().unwrap();
+        assert_eq!((r.d.status.connected, r.d.status.battery), before);
+        assert!(r.control("buzz").unwrap().enabled);
+    }
+
+    /// A battery report, `level` %, as the controller sends it.
+    fn battery_input(level: u8) -> Vec<u8> {
+        let mut r = vec![0x43, 1, level, 0, 0];
+        r.resize(15, 0);
+        r
+    }
+
+    #[test]
+    fn a_battery_report_2_s_into_the_poll_after_a_power_on_still_counts() {
+        let mut r = Rig::new("rig-off-power-on", "Y");
         r.d.poll().unwrap();
         r.d.set("hold", &Value::Bool(true)).unwrap();
         r.d.set("turn_off", &Value::Trigger).unwrap();
-        r.fake.0.lock().unwrap().longest_read = Duration::ZERO;
+        r.fake.0.lock().unwrap().silent = true; // off
         r.d.poll().unwrap();
-        assert!(
-            r.fake.0.lock().unwrap().longest_read <= Duration::from_millis(1500),
-            "no 4 s wait for a battery report from a controller known to be off"
-        );
+        assert_eq!(r.d.status.connected, Some(false));
+        {
+            let mut s = r.fake.0.lock().unwrap();
+            s.silent = false; // the Steam button: traffic, the first battery report 2 s in
+            s.timed = [
+                (Duration::from_millis(1), vec![0x42; 54]),
+                (Duration::from_secs(2), battery_input(55)),
+            ]
+            .into();
+        }
+        r.d.poll().unwrap();
         assert_eq!(
-            r.d.status.connected,
-            Some(true),
-            "its traffic (back on) is noticed"
+            (r.d.status.connected, r.d.status.battery.map(|b| b.level)),
+            (Some(true), Some(55))
+        );
+    }
+
+    #[test]
+    fn a_held_poll_stops_listening_at_a_disconnect() {
+        let mut r = Rig::new("rig-off-disconnect", "Y");
+        r.d.poll().unwrap();
+        r.d.set("hold", &Value::Bool(true)).unwrap();
+        r.d.set("turn_off", &Value::Trigger).unwrap();
+        r.fake.0.lock().unwrap().timed = [
+            (Duration::from_millis(1), vec![0x42; 54]),
+            (Duration::from_millis(10), vec![0x79, 1]),
+            (Duration::from_secs(2), battery_input(55)),
+        ]
+        .into();
+        r.d.poll().unwrap();
+        assert_eq!(
+            (r.d.status.connected, r.d.status.battery),
+            (Some(false), None)
+        );
+        let s = r.fake.0.lock().unwrap();
+        assert_eq!(
+            (s.clock, s.timed.len()),
+            (Duration::from_millis(10), 1),
+            "returned at the 0x79 01, not after the window"
         );
     }
 
@@ -2457,6 +2527,13 @@ mod tests {
         );
         let (c, _) = watch(script(vec![vec![0x79, 1]]), Duration::ZERO);
         assert_eq!(c, Some(false), "a disconnect event wins over traffic");
+        let mut battery = vec![0x43, 1, 55, 0, 0];
+        battery.resize(15, 0);
+        assert_eq!(
+            watch(script(vec![vec![0x79, 1], battery]), Duration::from_secs(1)),
+            (Some(false), None),
+            "nothing is read after a disconnect"
+        );
     }
 
     /// Live, read-only: while Steam runs it only listens on the slot nodes; otherwise it reads
