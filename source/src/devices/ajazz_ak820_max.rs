@@ -2894,7 +2894,11 @@ fn reset_controls(loaded: bool, latest: Option<&std::path::Path>, note: &str) ->
             "Lost for good",
             "Pairings, switch values, maybe screen pictures".into(),
         ),
-        action("factory_reset", "Factory reset", loaded),
+        action("factory_reset", "Factory reset", loaded).confirm(
+            "This erases the keyboard's Bluetooth and 2.4 GHz pairings and the Custom preset's \
+             switch values, and may erase its screen pictures; it can't be undone. Keymaps, \
+             macros and settings are backed up first.",
+        ),
         readout(
             "reset_backup",
             "Last backup",
@@ -2906,6 +2910,10 @@ fn reset_controls(loaded: bool, latest: Option<&std::path::Path>, note: &str) ->
             loaded && backup.is_some(),
         ),
     ];
+    if !loaded {
+        let why = "Waits until keymaps and macros have loaded".into();
+        v.insert(1, readout("reset_wait", "Factory reset", why));
+    }
     if !note.is_empty() {
         v.push(readout("restore_note", "Restore", note.into()));
     }
@@ -6205,9 +6213,28 @@ mod tests {
         let c = reset_controls(false, None, "");
         let enabled = |c: &[Control], id: &str| c.iter().find(|c| c.id == id).unwrap().enabled;
         assert!(!enabled(&c, "factory_reset") && !enabled(&c, "factory_restore"));
+        assert!(
+            c.iter().any(|c| c.id == "reset_wait"),
+            "says why it's greyed"
+        );
+        // the reset never ships without its confirmation, and it names what goes for good
+        let reset = c.iter().find(|c| c.id == "factory_reset").unwrap();
+        let text = reset.confirm.as_deref().expect("a confirmation");
+        assert!(
+            text.contains("pairings") && text.contains("can't be undone"),
+            "{text}"
+        );
+        assert!(
+            c.iter()
+                .find(|c| c.id == "factory_restore")
+                .unwrap()
+                .confirm
+                .is_none()
+        );
         let dir = std::path::PathBuf::from(format!("/x/{RESET_DIR}1797960000"));
         let c = reset_controls(true, Some(&dir), "Restored 3 writes");
         assert!(enabled(&c, "factory_reset") && enabled(&c, "factory_restore"));
+        assert!(!c.iter().any(|c| c.id == "reset_wait"));
         for c in &c {
             if let Kind::Readout(t) = &c.kind {
                 assert!(t.len() <= 52, "{}: {t}", c.id);
