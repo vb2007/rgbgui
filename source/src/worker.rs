@@ -372,7 +372,9 @@ fn serve(
             .flatten()
             .min();
         let Some(first) = stash.borrow_mut().take().or_else(|| inbox.next(wait)) else {
-            slots.iter_mut().for_each(|s| s.restore.save(&s.id));
+            // only a due save: a failed one waits for the next command, not each idle slice
+            let due = slots.iter_mut().filter(|s| s.restore.wants_save());
+            due.for_each(|s| s.restore.save(&s.id));
             // a retry that came due; numbered like the last command, as after it
             restore(&mut slots, received);
             if idle.is_some_and(|w| w.is_zero()) {
@@ -2594,6 +2596,13 @@ mod tests {
             }
         };
         assert_eq!(reply.status, Status::Ok);
+        // re-armed by the command, but idle work waits for the queue to be quiet first
+        thread::sleep(SAVE_AFTER / 2);
+        assert_eq!(
+            entries(&log, "bg").len(),
+            1,
+            "idle work right after a command"
+        );
         let log_now = log.lock().unwrap().clone();
         assert_eq!(
             log_now[..4],

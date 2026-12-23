@@ -773,7 +773,9 @@ pub trait Device: Send {
     /// between two transfers, when `stop()` is true: a command is waiting. `Ok(true)`: it did
     /// work, so the worker reads `controls` (keep that cheap: no loading there), sends the
     /// state and calls again. `Ok(false)`: nothing to do; not called again until after the next
-    /// command or pushed event. An error is logged and counts as nothing to do.
+    /// command or pushed event. An error is logged and counts as nothing to do. A slice cut
+    /// short by `stop()` may return either: the command re-arms the device, and work done in it
+    /// is read once the command has run.
     fn background(&mut self, _budget: Duration, _stop: &dyn Fn() -> bool) -> io::Result<bool> {
         Ok(false)
     }
