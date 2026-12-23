@@ -712,9 +712,11 @@ enum Answer {
 /// interrupt a read on libtest's test thread, and which `read_line` would retry anyway) is
 /// seen within 200 ms.
 fn ask(text: &str) -> Answer {
+    // a write error (stdout gone) mustn't panic: the restores still have to run
     let prompt = || {
-        print!("{text} [y/n, q to stop] ");
-        let _ = io::stdout().flush();
+        let mut out = io::stdout();
+        let _ = write!(out, "{text} [y/n, q to stop] ");
+        let _ = out.flush();
     };
     prompt();
     let mut line = Vec::new();
@@ -783,20 +785,35 @@ fn run_live() -> Vec<String> {
         return vec![format!("refused: stop {} first", tools.join(", "))];
     }
     catch_ctrl_c();
-    run_with(super::detect(), ask, &INTERRUPTED)
+    run_with(super::detect(), ask, &INTERRUPTED, &mut io::stdout())
 }
 
 /// The test proper, with the devices and the question passed in so it can run on fakes.
+/// What prepare did, undone: it only takes holds, so each one taken is released.
+fn undo(prepare: &[(String, Value)]) -> Vec<(String, Value)> {
+    (prepare.iter())
+        .filter(|(_, v)| *v == Value::Bool(true))
+        .map(|(id, _)| (id.clone(), Value::Bool(false)))
+        .collect()
+}
+
 /// `interrupted`: Ctrl-C was pressed (the live run's `INTERRUPTED`; tests pass their own).
+/// `out` gets the device headers: stdout live, a sink in tests (no output, no panic path).
 fn run_with(
     devices: Vec<Box<dyn Device>>,
     mut ask: impl FnMut(&str) -> Answer,
     interrupted: &AtomicBool,
+    out: &mut dyn Write,
 ) -> Vec<String> {
     let mut report = Vec::new();
     let mut touched: Vec<Touched> = Vec::new();
     let mut stopped = false;
     'devices: for mut device in devices {
+        // a Ctrl-C after the last device's last answer: the next one isn't even read
+        if interrupted.load(Ordering::SeqCst) {
+            stopped = true;
+            break 'devices;
+        }
         let id = device.id();
         let Some(plan) = PLANS.iter().find(|p| id.starts_with(p.prefix)) else {
             report.push(format!("{id}: no smoke-test plan yet, skipped"));
@@ -804,9 +821,7 @@ fn run_with(
         };
         // a device that isn't ready (a controller that switched itself off) can be fixed and
         // tried again, as often as the user likes
-        // `written`: whether this run wrote to the device yet (the prepare, or a step began);
-        // only a written device gets a restore
-        let (restore, mut written) = loop {
+        let (restore, prepared) = loop {
             let ready = guarded(|| device.controls())
                 .map_err(|e| format!("can't read it: {e}"))
                 .and_then(|before| {
@@ -817,14 +832,9 @@ fn run_with(
                         .map_err(|e| e.to_string())
                         .and_then(|now| (plan.ready)(&now));
                     if ready.is_err() {
-                        // undo only what prepare did (it takes holds), not the whole restore
-                        let undo: Vec<_> = (prepare.iter())
-                            .filter(|(_, v)| *v == Value::Bool(true))
-                            .map(|(id, _)| (id.clone(), Value::Bool(false)))
-                            .collect();
-                        let _ = apply(device.as_mut(), &undo);
+                        let _ = apply(device.as_mut(), &undo(&prepare)); // not the whole restore
                     }
-                    ready.map(|()| (restore, !prepare.is_empty()))
+                    ready.map(|()| (restore, undo(&prepare)))
                 });
             let why = match ready {
                 Ok(ready) => break ready,
@@ -845,23 +855,15 @@ fn run_with(
             }
             continue 'devices;
         };
+        // `stepped`: a step began. Only then does the device get its restore; interrupted
+        // before that, only the prepare is undone (the Steam hold released)
+        let mut stepped = false;
         if interrupted.load(Ordering::SeqCst) {
             stopped = true;
-            if written {
-                touched.push(Touched {
-                    device,
-                    restore,
-                    restored: plan.restored,
-                });
-            }
+            let _ = apply(device.as_mut(), &prepared);
             break 'devices;
         }
-        let _ = writeln!(
-            io::stdout(),
-            "\n== {} — look at {}",
-            device.name(),
-            plan.what
-        );
+        let _ = writeln!(out, "\n== {} — look at {}", device.name(), plan.what);
         for look in LOOKS {
             let writes = (plan.writes)(look);
             if writes.is_empty() {
@@ -869,16 +871,17 @@ fn run_with(
             }
             if interrupted.load(Ordering::SeqCst) {
                 stopped = true;
-                if written {
-                    touched.push(Touched {
+                match stepped {
+                    true => touched.push(Touched {
                         device,
                         restore,
                         restored: plan.restored,
-                    });
+                    }),
+                    false => _ = apply(device.as_mut(), &prepared),
                 }
                 break 'devices;
             }
-            written = true;
+            stepped = true;
             if let Err(e) = apply(device.as_mut(), &writes) {
                 report.push(format!("{id}: {look:?} failed: {e}"));
                 break;
@@ -1197,6 +1200,7 @@ mod tests {
             vec![device],
             |_| answers.next().unwrap_or(Answer::Stop),
             &AtomicBool::new(false),
+            &mut io::sink(),
         );
         let writes = writes.lock().unwrap();
         // red, green, blue: two writes per zone each, then the restore
@@ -1225,6 +1229,7 @@ mod tests {
             vec![device],
             |_| answers.next().unwrap_or(Answer::Stop),
             &AtomicBool::new(false),
+            &mut io::sink(),
         );
         assert!(writes.lock().unwrap().is_empty());
         assert!(report.iter().any(|l| l.contains("skipped")), "{report:?}");
@@ -1281,6 +1286,36 @@ mod tests {
         }
     }
 
+    /// Ctrl-C while a device was made ready, before its first step: only its prepare is undone
+    /// (the hold released), never its restore (no LED write).
+    #[test]
+    fn ctrl_c_before_the_first_step_undoes_only_the_prepare() {
+        let writes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let off = std::sync::Arc::new(AtomicBool::new(true));
+        let device = Box::new(FakeSteam {
+            writes: writes.clone(),
+            held: false,
+            off: off.clone(),
+            refuses: false,
+        });
+        let interrupted = AtomicBool::new(false);
+        let report = run_with(
+            vec![device],
+            |_| {
+                off.store(false, Ordering::SeqCst); // the user wakes it...
+                interrupted.store(true, Ordering::SeqCst); // ...and presses Ctrl-C
+                Answer::Yes
+            },
+            &interrupted,
+            &mut io::sink(),
+        );
+        assert_eq!(
+            *writes.lock().unwrap(),
+            ["hold=Bool(true)", "hold=Bool(false)"],
+            "{report:?}"
+        );
+    }
+
     /// Not ready after taking the hold: only the hold is undone, the LED isn't written.
     #[test]
     fn a_device_not_ready_after_its_prepare_undoes_only_the_prepare() {
@@ -1291,7 +1326,12 @@ mod tests {
             off: Default::default(),
             refuses: true,
         });
-        run_with(vec![device], |_| Answer::No, &AtomicBool::new(false));
+        run_with(
+            vec![device],
+            |_| Answer::No,
+            &AtomicBool::new(false),
+            &mut io::sink(),
+        );
         assert_eq!(
             *writes.lock().unwrap(),
             ["hold=Bool(true)", "hold=Bool(false)"]
@@ -1328,6 +1368,7 @@ mod tests {
             vec![first, Box::new(Panics(second))],
             |_| Answer::Yes,
             &AtomicBool::new(false),
+            &mut io::sink(),
         );
         assert!(
             report.iter().any(|l| l.contains("driver panicked")),
@@ -1358,6 +1399,7 @@ mod tests {
                 Answer::Yes
             },
             &interrupted,
+            &mut io::sink(),
         );
         assert!(!first_writes.lock().unwrap().is_empty());
         assert!(second_writes.lock().unwrap().is_empty(), "{report:?}");
@@ -1391,6 +1433,7 @@ mod tests {
                 Answer::Yes
             },
             &AtomicBool::new(false),
+            &mut io::sink(),
         );
         assert!(
             asked[0].contains("isn't ready (can't read it: controller off)"),
@@ -1407,7 +1450,12 @@ mod tests {
             off: std::sync::Arc::new(AtomicBool::new(true)),
             refuses: false,
         });
-        let report = run_with(vec![device], |_| Answer::No, &AtomicBool::new(false));
+        let report = run_with(
+            vec![device],
+            |_| Answer::No,
+            &AtomicBool::new(false),
+            &mut io::sink(),
+        );
         assert_eq!(
             report,
             ["steam_controller:28de:1304: skipped, can't read it: controller off"]
@@ -1423,7 +1471,12 @@ mod tests {
             off: Default::default(),
             refuses: false,
         });
-        let report = run_with(vec![device], |_| Answer::Yes, &AtomicBool::new(false));
+        let report = run_with(
+            vec![device],
+            |_| Answer::Yes,
+            &AtomicBool::new(false),
+            &mut io::sink(),
+        );
         assert_eq!(
             *writes.lock().unwrap(),
             [
@@ -1473,6 +1526,7 @@ mod tests {
             vec![mock.remove(0)],
             |_| Answer::Yes,
             &AtomicBool::new(false),
+            &mut io::sink(),
         );
         assert!(
             report.iter().any(|l| l.contains("no smoke-test plan")),
