@@ -1448,6 +1448,85 @@ fn sync_one(devices: &VecModel<Device>, state: worker::DeviceState, after_write:
     }
 }
 
+/// Whether `a` can become `b` in place, as one row: the same control, and nothing a widget
+/// would need a fresh instance for. A choice whose option list changed counts as a new control:
+/// a ComboBox keeps its index across a model change, so only a fresh one shows the device's
+/// selection. A key grid's shape is kept in place, so a change makes a new control too.
+fn compatible(a: &Control, b: &Control) -> bool {
+    a.id == b.id
+        && a.kind == b.kind
+        && a.options.iter().eq(b.options.iter())
+        && a.grid_rows.iter().eq(b.grid_rows.iter())
+        && a.grid_cols.iter().eq(b.grid_cols.iter())
+        && a.grid_allowed
+            .iter()
+            .map(|c| c.iter().collect::<Vec<_>>())
+            .eq(b.grid_allowed.iter().map(|c| c.iter().collect::<Vec<_>>()))
+}
+
+/// `c`, keeping `old`'s nested models where they still hold, so repeaters don't rebuild: a
+/// rebuilt row loses keyboard focus and closes its popup. A ComboBox given a new model would
+/// also reset an unknown (-1) selection to the first option. The options, a key grid's shape
+/// and its cells, bindings and keys are kept (the last three updated in place); step kinds and
+/// slot names are kept only while unchanged, and a change gets a new model (#245, #276).
+fn merged(old: Control, mut c: Control) -> Control {
+    c.options = old.options;
+    // A macro's step kinds feed every step row's kind drop-down: a new list made a ComboBox
+    // reassign its index, which broke the row's binding, so after a move it showed the old
+    // step's kind (#245).
+    if old.step_kinds.iter().eq(c.step_kinds.iter()) {
+        c.step_kinds = old.step_kinds;
+    }
+    // Slot names (a macro's "4 steps") only change after a write: a new model then, as the
+    // closed drop-down shows the text it copied when picked, and an in-place row update left it
+    // stale (#276).
+    if old.slots.iter().eq(c.slots.iter()) {
+        c.slots = old.slots;
+    }
+    // a key grid's names and rules don't change; its cells update in place
+    (c.grid_rows, c.grid_cols, c.grid_allowed) =
+        (old.grid_rows, old.grid_cols, old.grid_allowed.clone());
+    c.cells = update_rows(&old.cells, c.cells, |_, _| {});
+    c.bindings = update_rows(&old.bindings, c.bindings, |_, _| {});
+    // Selection and the pending mark live only in the UI; mark_pending recalculates the latter
+    // after the sync.
+    c.keys = update_rows(&old.keys, c.keys, |o, n| {
+        n.selected = o.selected;
+        n.pending = o.pending;
+    });
+    c
+}
+
+/// Turns `controls` into `fresh` in place (#272): a control that stays keeps its row, updated
+/// through `merged`, so a focused one keeps the focus when others appear or go (a choice that
+/// shows other controls); the rest are removed or inserted. False, with nothing changed, when
+/// the controls that stay changed their order: the caller then replaces the whole list.
+fn reshape(controls: &VecModel<Control>, fresh: Vec<Control>) -> bool {
+    let stays = |c: &Control, among: &[Control]| among.iter().any(|o| compatible(c, o));
+    let old: Vec<Control> = controls.iter().collect();
+    let kept = |list: &[Control], other: &[Control]| -> Vec<SharedString> {
+        list.iter()
+            .filter(|c| stays(c, other))
+            .map(|c| c.id.clone())
+            .collect()
+    };
+    if kept(&old, &fresh) != kept(&fresh, &old) {
+        return false;
+    }
+    for i in (0..controls.row_count()).rev() {
+        if !stays(&old[i], &fresh) {
+            controls.remove(i);
+        }
+    }
+    for (i, c) in fresh.into_iter().enumerate() {
+        match controls.row_data(i) {
+            Some(old) if compatible(&old, &c) => controls.set_row_data(i, merged(old, c)),
+            _ => controls.insert(i, c),
+        }
+    }
+    true
+}
+
 /// `after_write`: this is the worker's reply to a Set, not a periodic refresh.
 fn sync_device(devices: &VecModel<Device>, row: usize, mut new: Device, after_write: bool) {
     let Some(old) = devices.row_data(row) else {
@@ -1459,56 +1538,10 @@ fn sync_device(devices: &VecModel<Device>, row: usize, mut new: Device, after_wr
         devices.set_row_data(row, new);
         return;
     }
-    if let Some(controls) = old.controls.as_any().downcast_ref::<VecModel<Control>>() {
-        let fresh: Vec<Control> = new.controls.iter().collect();
-        // A choice whose option list changed counts as a new control: a ComboBox keeps its
-        // index across a model change, so only a fresh one shows the device's selection.
-        let same = controls.row_count() == fresh.len()
-            && controls.iter().zip(&fresh).all(|(a, b)| {
-                a.id == b.id
-                    && a.kind == b.kind
-                    && a.options.iter().eq(b.options.iter())
-                    // a key grid's shape, kept in place below: a change makes a new control
-                    && a.grid_rows.iter().eq(b.grid_rows.iter())
-                    && a.grid_cols.iter().eq(b.grid_cols.iter())
-                    && a.grid_allowed.iter().map(|c| c.iter().collect::<Vec<_>>())
-                        .eq(b.grid_allowed.iter().map(|c| c.iter().collect::<Vec<_>>()))
-            });
-        if same {
-            for (i, mut c) in fresh.into_iter().enumerate() {
-                let old = controls.row_data(i).unwrap();
-                // Keep every nested model and update its rows, so repeaters don't rebuild:
-                // a rebuilt row loses keyboard focus and closes its popup. A ComboBox given a
-                // new model would also reset an unknown (-1) selection to the first option.
-                c.options = old.options;
-                // A macro's step kinds feed every step row's kind drop-down: a new list made
-                // a ComboBox reassign its index, which broke the row's binding, so after a
-                // move it showed the old step's kind (#245).
-                if old.step_kinds.iter().eq(c.step_kinds.iter()) {
-                    c.step_kinds = old.step_kinds;
-                }
-                // Slot names (a macro's "4 steps") only change after a write: a new model then,
-                // as the closed drop-down shows the text it copied when picked, and an in-place
-                // row update left it stale (#276).
-                if old.slots.iter().eq(c.slots.iter()) {
-                    c.slots = old.slots;
-                }
-                // a key grid's names and rules don't change; its cells update in place
-                (c.grid_rows, c.grid_cols, c.grid_allowed) =
-                    (old.grid_rows, old.grid_cols, old.grid_allowed.clone());
-                c.cells = update_rows(&old.cells, c.cells, |_, _| {});
-                c.bindings = update_rows(&old.bindings, c.bindings, |_, _| {});
-                // Key selection lives only in the UI.
-                // Selection and the pending mark live only in the UI; mark_pending recalculates the latter
-                // after the sync.
-                c.keys = update_rows(&old.keys, c.keys, |o, n| {
-                    n.selected = o.selected;
-                    n.pending = o.pending;
-                });
-                controls.set_row_data(i, c);
-            }
-            new.controls = old.controls.clone();
-        }
+    if let Some(controls) = old.controls.as_any().downcast_ref::<VecModel<Control>>()
+        && reshape(controls, new.controls.iter().collect())
+    {
+        new.controls = old.controls.clone();
     }
     if new.controls != old.controls
         || new.name != old.name
@@ -2136,6 +2169,36 @@ mod tests {
     }
 
     #[test]
+    fn reshape_keeps_the_rows_that_stay_and_refuses_a_new_order() {
+        let c = |id: &str| control(model::Control::new(id, id, Kind::Toggle(Some(true))));
+        let ids = |m: &VecModel<Control>| m.iter().map(|c| c.id.to_string()).collect::<Vec<_>>();
+        let rows = VecModel::from(vec![c("mode"), c("color"), c("speed")]);
+        // Colour goes, then Speed goes and Colour comes back
+        assert!(reshape(&rows, vec![c("mode"), c("speed")]));
+        assert_eq!(ids(&rows), ["mode", "speed"]);
+        assert!(reshape(&rows, vec![c("mode"), c("color")]));
+        assert_eq!(ids(&rows), ["mode", "color"]);
+        // the ones that stay swapped places: left for a full rebuild, untouched
+        assert!(!reshape(&rows, vec![c("color"), c("mode")]));
+        assert_eq!(ids(&rows), ["mode", "color"]);
+        // a choice whose options changed is a new row, not an update
+        let choice = |opts: &[&str]| {
+            let options = opts.iter().map(|o| o.to_string()).collect();
+            control(model::Control::new(
+                "m",
+                "M",
+                Kind::Choice {
+                    options,
+                    index: Some(0),
+                },
+            ))
+        };
+        let rows = VecModel::from(vec![choice(&["a", "b"])]);
+        assert!(reshape(&rows, vec![choice(&["a", "b", "c"])]));
+        assert_eq!(rows.row_data(0).unwrap().options.row_count(), 3);
+    }
+
+    #[test]
     fn only_the_first_lists_rows_are_marked_reading() {
         let state = |id: &str| worker::DeviceState {
             id: id.into(),
@@ -2174,7 +2237,7 @@ mod tests {
     }
 
     #[test]
-    fn a_changed_option_list_rebuilds_the_controls() {
+    fn a_changed_option_list_makes_a_new_row() {
         let dev = |options: &[&str]| Device {
             id: "d".into(),
             controls: model([control(model::Control::new(
@@ -2188,9 +2251,16 @@ mod tests {
             ..Default::default()
         };
         let devices = VecModel::from(vec![dev(&["A", "B", "C"])]);
-        let before = devices.row_data(0).unwrap().controls;
+        let options = |d: &VecModel<Device>| {
+            let controls = d.row_data(0).unwrap().controls;
+            controls.row_data(0).unwrap().options
+        };
+        let before = options(&devices);
         sync_devices(&devices, vec![dev(&["A", "C"])]);
-        assert!(before != devices.row_data(0).unwrap().controls);
+        // a fresh row with its own options, not the old row's model updated (#272: the other
+        // rows stay in place)
+        assert!(before != options(&devices));
+        assert_eq!(options(&devices).row_count(), 2);
     }
 
     #[test]
