@@ -154,6 +154,7 @@ RGBGUI_MOCK=1 cargo run   # simulated devices, no hardware needed
 ```
 
 A test that writes to hardware must be `#[ignore]` and return early unless `devices::live_write_opt_in` allows it (see `source/src/devices/mod.rs`).
+An opted-in test holds the live lock until its process exits, so the app's restore stays away meanwhile.
 
 ## Live Preview
 
