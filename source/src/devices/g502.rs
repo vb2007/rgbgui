@@ -1516,11 +1516,12 @@ impl<T: Read + Write> Session<T> {
         self.check_new_macro_bindings()?;
         self.check_unchanged()?;
         self.backup()?;
-        // Again right before writing (the backup takes ~290 reads), to keep the window for
-        // another tool small.
+        // The slots again after the backup, then the mode and the profile right before
+        // writing (the backup and the rescan take ~290 and ~256 reads), to keep the window
+        // for another tool small.
+        self.check_new_macro_bindings()?;
         self.check_writable()?;
         self.check_unchanged()?;
-        self.check_new_macro_bindings()?;
         let data = self.staged.sealed();
         let original = self.flash.0;
         self.write_or_restore(self.active, &data, &original, "saving the profile")?;
@@ -1763,9 +1764,11 @@ impl<T: Read + Write> Session<T> {
 
     /// The Macros control: one slot per macro sector, its macro at offset 0. A slot shows
     /// its steps only when its sector is CRC-valid (or erased) and holds nothing but that
-    /// macro: a sector another macro jumps into, or a binding points into past offset 0, is
-    /// `steps: None` and kept as it is, as is anything the model can't show. `bound` counts
-    /// bindings in every profile, both banks.
+    /// macro: a sector that a cleanly ending walk jumps into, or that a binding into the
+    /// slots points into past offset 0 and reads cleanly from, is `steps: None` and kept as
+    /// it is, as is anything the model can't show; a failing walk a button can fire makes
+    /// every slot `None` (#24 caution 3). `bound` counts bindings a button can fire, in
+    /// every profile, both banks.
     pub fn macros_kind(&mut self) -> io::Result<Kind> {
         let slots = self.macro_slot_sectors();
         // Macro starts from every profile's bindings, with whether a button can fire them (a
@@ -5306,8 +5309,9 @@ mod tests {
         assert!(macros.iter().all(|m| m.steps.is_none()));
     }
 
-    /// Macro words a button can't run into a slot (sector 0, a profile sector, a slot past the
-    /// mouse's buttons) aren't walked or counted, so they don't lock the slots (#222 review).
+    /// Macro words that point outside the slots (sector 0, a profile sector) aren't walked,
+    /// and a failing walk from a slot past the mouse's buttons isn't counted, so neither
+    /// locks the slots (#222 review).
     #[test]
     fn foreign_macro_words_leave_the_slots_readable() {
         let (mut s, _st, _tmp) = session_with("foreign-macro-words", |f| {
@@ -5340,6 +5344,11 @@ mod tests {
             "sector 6 is erased and readable"
         );
         assert_eq!(macros[1].steps, Some(vec![]), "sector 7 too");
+        assert_eq!(
+            macros[2].steps,
+            Some(vec![Step::Delay(0x7000)]),
+            "sector 8 reads from offset 0; the failed walk from 8:1 doesn't mark it shared"
+        );
     }
 
     #[test]

@@ -361,12 +361,13 @@ impl Control {
                     Step::Button { button, .. } if *button == 0 || button > buttons => {
                         Some(format!("button {button} isn't 1..={buttons}"))
                     }
-                    // A zero distance encodes to nothing on some devices (the G502 drops it).
-                    Step::Scroll { dx: 0, dy: 0 } | Step::Move { dx: 0, dy: 0 } => {
-                        Some("a scroll or move step needs a distance".to_string())
-                    }
                     s if !steps.contains(&s.kind()) => {
                         Some(format!("{:?} steps aren't supported", s.kind()))
+                    }
+                    // A zero scroll encodes to nothing (the G502 drops it); a zero move is a
+                    // real op on both devices, so it stays allowed.
+                    Step::Scroll { dx: 0, dy: 0 } => {
+                        Some("a scroll step needs a distance".to_string())
                     }
                     _ => None,
                 };
@@ -977,21 +978,34 @@ mod tests {
     }
 
     #[test]
-    fn zero_distance_scroll_and_move_steps_are_refused() {
+    fn a_zero_scroll_is_refused_and_a_zero_move_allowed() {
         let mut c = macro_slots();
         if let Kind::Macros { steps, .. } = &mut c.kind {
             steps.extend([StepKind::Move, StepKind::Scroll]);
         }
-        for step in [Step::Scroll { dx: 0, dy: 0 }, Step::Move { dx: 0, dy: 0 }] {
-            let m = Macro {
-                name: "New".into(),
-                repeat: Some(1),
-                steps: Some(vec![step]),
-                bound: false,
-            };
-            let e = c.apply(&Value::Macro(1, m)).unwrap_err().to_string();
-            assert!(e.contains("needs a distance"), "{step:?}: {e}");
+        let m = |step| Macro {
+            name: "New".into(),
+            repeat: Some(1),
+            steps: Some(vec![step]),
+            bound: false,
+        };
+        let e = c
+            .apply(&Value::Macro(1, m(Step::Scroll { dx: 0, dy: 0 })))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("needs a distance"), "{e}");
+        // A zero move is a real op (61 00 00 00 00 on the G502, an F9 record on the AK820).
+        c.apply(&Value::Macro(1, m(Step::Move { dx: 0, dy: 0 })))
+            .unwrap();
+        // Where Scroll isn't a step kind at all, that's what the editor says.
+        if let Kind::Macros { steps, .. } = &mut c.kind {
+            steps.retain(|k| *k != StepKind::Scroll);
         }
+        let e = c
+            .apply(&Value::Macro(1, m(Step::Scroll { dx: 0, dy: 0 })))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("Scroll steps aren't supported"), "{e}");
     }
 
     #[test]
