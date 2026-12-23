@@ -30,7 +30,8 @@ export component StripEditor inherits VerticalLayout {
         }
     }
     // room under the controls for the hint below the LED count field
-    spacing: Theme.gap + 6px;
+    // at least the hint's height (0.9rem, with some room), so the Brush row never covers it
+    spacing: max(Theme.gap + 6px, 1.2rem + 2px);
     // The count is typed into a field and only sent on Enter, focus loss or an accessibility
     // set-value: every count sent truncates or extends the strip on the device, so neither the
     // digits of "45" nor mouse-wheel steps may reach it one by one.
