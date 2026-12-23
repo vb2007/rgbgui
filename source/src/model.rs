@@ -364,6 +364,11 @@ impl Control {
                     s if !steps.contains(&s.kind()) => {
                         Some(format!("{:?} steps aren't supported", s.kind()))
                     }
+                    // A zero scroll encodes to nothing (the G502 drops it); a zero move is a
+                    // real op on both devices, so it stays allowed.
+                    Step::Scroll { dx: 0, dy: 0 } => {
+                        Some("a scroll step needs a distance".to_string())
+                    }
                     _ => None,
                 };
                 // validate everything before the driver's size fn sees the steps
@@ -970,6 +975,37 @@ mod tests {
                 size: MacroSize(size),
             },
         )
+    }
+
+    #[test]
+    fn a_zero_scroll_is_refused_and_a_zero_move_allowed() {
+        let mut c = macro_slots();
+        if let Kind::Macros { steps, .. } = &mut c.kind {
+            steps.extend([StepKind::Move, StepKind::Scroll]);
+        }
+        let m = |step| Macro {
+            name: "New".into(),
+            repeat: Some(1),
+            steps: Some(vec![step]),
+            bound: false,
+        };
+        let e = c
+            .apply(&Value::Macro(1, m(Step::Scroll { dx: 0, dy: 0 })))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("needs a distance"), "{e}");
+        // A zero move is a real op (61 00 00 00 00 on the G502, an F9 record on the AK820).
+        c.apply(&Value::Macro(1, m(Step::Move { dx: 0, dy: 0 })))
+            .unwrap();
+        // Where Scroll isn't a step kind at all, that's what the editor says.
+        if let Kind::Macros { steps, .. } = &mut c.kind {
+            steps.retain(|k| *k != StepKind::Scroll);
+        }
+        let e = c
+            .apply(&Value::Macro(1, m(Step::Scroll { dx: 0, dy: 0 })))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("Scroll steps aren't supported"), "{e}");
     }
 
     #[test]
