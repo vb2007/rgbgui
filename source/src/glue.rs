@@ -2235,6 +2235,51 @@ mod tests {
         assert_eq!(after.index, 1);
     }
 
+    #[test]
+    fn unchanged_step_kinds_keep_their_model() {
+        let macros = |kinds: Vec<model::StepKind>| model::Kind::Macros {
+            macros: vec![model::Macro {
+                name: "Macro 1".into(),
+                repeat: None,
+                steps: Some(vec![]),
+                bound: false,
+            }],
+            steps: kinds,
+            buttons: 5,
+            max_bytes: 64,
+            max_total: 64,
+            size: model::MacroSize(|s| s.len()),
+        };
+        let dev = |kinds| Device {
+            id: "d".into(),
+            controls: model([control(model::Control::new(
+                "macros",
+                "Macros",
+                macros(kinds),
+            ))]),
+            ..Default::default()
+        };
+        let kinds = || vec![model::StepKind::Key, model::StepKind::Delay];
+        let devices = VecModel::from(vec![dev(kinds())]);
+        let kinds_model = |d: &VecModel<Device>| {
+            d.row_data(0)
+                .unwrap()
+                .controls
+                .row_data(0)
+                .unwrap()
+                .step_kinds
+        };
+        let before = kinds_model(&devices);
+        sync_devices(&devices, vec![dev(kinds())]);
+        // a new model made each step row's kind ComboBox reassign its index (#245)
+        assert!(
+            before == kinds_model(&devices),
+            "step-kind model was replaced"
+        );
+        sync_devices(&devices, vec![dev(vec![model::StepKind::Key])]);
+        assert!(before != kinds_model(&devices), "a changed list is new");
+    }
+
     /// A stand-in worker taking `ms` per command and honouring `stop` between commands, like
     /// worker::run_until. Returns the Connection and (commands started, commands finished).
     type Counts = std::sync::Arc<(

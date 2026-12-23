@@ -157,6 +157,12 @@ component StepRow inherits Rectangle {
                 description: self.current-value;
                 model: ["Press", "Release"];
                 current-index: root.step.down ? 0 : 1;
+                // follows the step after a pick replaced the binding above, as the SpinBoxes
+                // do: else a move or Discard left the box showing the old step's direction
+                property <int> current: root.step.down ? 0 : 1;
+                changed current => {
+                    self.current-index = current;
+                }
                 selected => {
                     root.set({
                         kind: root.step.kind,
