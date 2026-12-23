@@ -83,6 +83,9 @@ fn main() -> Result<(), Box<dyn Error>> {
             guard.closer(),
             connection.sender(),
         ))?;
+        // after a suspend, the saved settings come back as at a power-on (#82)
+        let send = connection.sender();
+        rgbgui::resume::watch(move || send(Command::Restore));
     }
     // The one way the app quits (closing the window, the tray's Quit): it marks the instance
     // closing inside the loop, before the loop stops, so a launch whose show arrives
