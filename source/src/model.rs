@@ -1,6 +1,7 @@
 //! Device model: every driver describes what its device can do as a list of typed controls.
 
 use std::io;
+use std::time::Duration;
 
 pub type Rgb = [u8; 3];
 
@@ -674,8 +675,9 @@ pub enum Fit {
 pub struct ScenePlan {
     pub changes: Vec<(String, Value)>,
     pub fit: Fit,
-    /// The device paces its writes (seconds apart), so scenes apply it after the others.
-    pub slow: bool,
+    /// About how long the device paces this plan's writes (zero for one that doesn't): a
+    /// scene applies the cheaper plans first, so a quick device never waits behind a slow one.
+    pub cost: Duration,
 }
 
 impl ScenePlan {
@@ -683,7 +685,7 @@ impl ScenePlan {
         Self {
             changes,
             fit: Fit::Exact,
-            slow: false,
+            cost: Duration::ZERO,
         }
     }
     pub fn close(changes: Vec<(String, Value)>, why: &str) -> Self {
@@ -717,6 +719,16 @@ pub trait Device: Send {
     /// apply, reset) and never a write to flash: a scene is a look, not a saved setting.
     fn scene(&self, _scene: &Scene) -> ScenePlan {
         ScenePlan::unsupported("no scene support yet")
+    }
+    /// Shows a scene's planned changes (#198). Default: one `set` per change, in order, stopping
+    /// at the first failure. A driver that can write a whole look at once overrides it, with the
+    /// same contract: on `Err((i, e))`, exactly `changes[..i]` reached the device, and `e` is the
+    /// device's own error. Presses never reach it (`scene::run` refuses them first).
+    fn apply_scene(&mut self, changes: &[(String, Value)]) -> Result<(), (usize, io::Error)> {
+        for (i, (control, value)) in changes.iter().enumerate() {
+            self.set(control, value).map_err(|e| (i, e))?;
+        }
+        Ok(())
     }
     /// Whether the device has lights at all. Scenes leave out a device without them (the
     /// sensors), rather than listing it as "not shown".
