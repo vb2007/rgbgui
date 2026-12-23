@@ -3569,11 +3569,16 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
             .map_or(0, |d| d.as_secs());
         let dir = self.reset_root.join(format!("{RESET_DIR}{secs}"));
         backup.save(&dir)?;
-        if ResetBackup::load(&dir)? != backup {
-            return Err(io::Error::other(format!(
-                "{}: the backup reads back differently, so no reset was sent",
-                dir.display()
-            )));
+        match ResetBackup::load(&dir) {
+            Ok(back) if back == backup => {}
+            // gone again, so it doesn't stand as an unrestored backup that blocks the next try
+            read => {
+                let _ = std::fs::remove_dir_all(&dir);
+                let why = read.err().map_or("it differs".into(), |e| e.to_string());
+                return Err(io::Error::other(format!(
+                    "the backup didn't read back whole ({why}), so no reset was sent"
+                )));
+            }
         }
         let (link, _) = self.link()?;
         let sent = link.factory_reset();
@@ -6380,6 +6385,16 @@ mod tests {
         assert!(e.to_string().contains("lighting setting"), "{e}");
         assert!(sim_sets(&dev).is_empty());
         assert!(latest_reset_backup(&dev.reset_root).is_none());
+        // a part that saves but doesn't read back (a short macro blob): its folder goes too
+        let mut plain = PASS.to_vec();
+        plain.extend(extra_layers());
+        let mut dev = sim_loaded(&plain);
+        dev.stored.macros[0] = Some(vec![0; 10]);
+        let e = dev.set("factory_reset", &Value::Trigger).unwrap_err();
+        assert!(e.to_string().contains("didn't read back whole"), "{e}");
+        assert!(e.to_string().contains("macro-01.bin"), "{e}");
+        assert!(sim_sets(&dev).is_empty());
+        assert!(latest_reset_backup(&dev.reset_root).is_none(), "removed");
         let mut picture = PASS.to_vec();
         picture[0] = "870d020402b4b4b4";
         picture.extend(extra_layers()); // then no reply to the picture read
