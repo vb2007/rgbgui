@@ -7568,6 +7568,10 @@ mod tests {
         let cached = dev.controls().unwrap();
         assert_eq!(log(&dev), before, "no transfer right after a slice");
         assert!(cached.iter().any(|c| c.id == "keymap_1"));
+        assert!(
+            cached.iter().any(|c| c.id == "factory_reset"),
+            "the reset's too"
+        );
         dev.controls().unwrap();
         assert!(log(&dev) > before, "the next refresh reads the board");
         // everything loaded: nothing to do, and the next refresh reads the board again
