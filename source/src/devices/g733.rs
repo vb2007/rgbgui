@@ -1925,6 +1925,10 @@ mod driver_tests {
             value,
         };
         assert!(matches!(next(), Update::Devices(_)), "detection");
+        assert!(
+            matches!(next(), Update::Device(_)),
+            "the startup read (#226)"
+        );
         tx.send(set("primary.effect", Value::Index(1))).unwrap();
         tx.send(set(crate::restore::TOGGLE, Value::Bool(true)))
             .unwrap();

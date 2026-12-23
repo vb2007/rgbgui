@@ -55,9 +55,10 @@ pub struct DeviceState {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Update {
-    /// After detection and after each `Refresh`.
+    /// After detection, unread (no controls yet, #226), and after each `Refresh`, read.
     Devices(Vec<DeviceState>),
-    /// After each `Set`, whether it worked or not, and after a scene for each device it wrote.
+    /// After each `Set`, whether it worked or not, after a scene for each device it wrote, and
+    /// at startup for each device as it's read, after the detection list (seq 0).
     Device(DeviceState),
     /// After a `Scene`, once every device's own update is out: what each device could show,
     /// in the order they were written. `seq` numbers the scene like `DeviceState::seq`.
@@ -191,7 +192,16 @@ pub fn spawn(apply: impl Fn(Update) + Send + Clone + 'static) -> (Sender<Command
         };
         // Low-battery checks; `show` sends each notification from a thread of its own.
         let send = with_battery_watch(send, crate::notify::show, std::time::Instant::now);
-        run_until(devices::detect(), rx, send, &flag)
+        let start = Instant::now();
+        let devices = devices::detect();
+        if timing() {
+            eprintln!(
+                "rgbgui: startup timing: detected {} devices in {:.1?}",
+                devices.len(),
+                start.elapsed()
+            );
+        }
+        run_until(devices, rx, send, &flag)
     });
     (tx, Worker { handle, stop })
 }
@@ -232,6 +242,12 @@ pub fn run_until(
     serve(devices, commands, send, stop, Instant::now);
 }
 
+/// Whether to print where startup (#226) and each scene (#198) spend their time on stderr:
+/// `RGBGUI_SCENE_TIMING` is set.
+fn timing() -> bool {
+    std::env::var_os("RGBGUI_SCENE_TIMING").is_some()
+}
+
 /// `run_until` with the clock the restore's 10 s gap is measured on, so tests can step it.
 fn serve(
     devices: Vec<Box<dyn Device>>,
@@ -255,6 +271,7 @@ fn serve(
                 name: device.name(),
                 kind: device.kind(),
                 lighting: device.has_lighting(),
+                slow_read: device.slow_read(),
                 volatile,
                 device,
                 cache: Vec::new(),
@@ -279,7 +296,26 @@ fn serve(
         .filter_map(|(i, s)| Some((i, s.id.clone(), s.call(|d| Ok(d.watcher())).ok()??)))
         .collect();
     let (inbox, queued) = merge(commands, watchers);
-    send(refresh(&mut slots, 0));
+    // #226: every device is listed before any is read, then each arrives as it's read, the
+    // slow readers (the AK820, about 1 s) last, so none waits behind them
+    let start = Instant::now();
+    send(Update::Devices(slots.iter().map(Slot::listed).collect()));
+    let mut order: Vec<usize> = (0..slots.len()).collect();
+    order.sort_by_key(|&i| slots[i].slow_read);
+    let mut reads = Vec::new();
+    for i in order {
+        let slot = &mut slots[i];
+        let t = Instant::now();
+        send(Update::Device(slot.state(Ok(()))));
+        reads.push(format!("{} read in {:.1?}", slot.id, t.elapsed()));
+    }
+    if timing() {
+        eprintln!(
+            "rgbgui: startup timing: {}; all read at +{:.1?}",
+            reads.join("; "),
+            start.elapsed()
+        );
+    }
     restore_reconnected(&mut slots, 0, &send, clock());
     let mut received = 0;
     'run: loop {
@@ -420,7 +456,7 @@ fn restore_reconnected(slots: &mut [Slot], done: u64, send: &impl Fn(Update), no
     }
 }
 
-/// Plans `scene` on every device, applies the plans slow devices last, and sends each written
+/// Plans `scene` on every device, applies the plans cheapest first by `cost`, and sends each written
 /// device's new state, numbered `seq` like the scene. One device failing, or its driver
 /// panicking while planning or writing, doesn't stop the others: it reports the error and,
 /// like a failed write, sends its error state.
@@ -446,7 +482,7 @@ fn show_scene(
         .iter()
         .map(|p| p.as_ref().map_or(Duration::ZERO, |p| p.cost))
         .collect();
-    let mut timing = vec![format!("planned in {:?}", start.elapsed())];
+    let mut lines = vec![format!("planned in {:?}", start.elapsed())];
     let mut results = Vec::new();
     for i in scene::order(&cost).into_iter().filter(|&i| lit[i]) {
         let slot = &mut slots[i];
@@ -515,7 +551,7 @@ fn show_scene(
             }
             send(Update::Device(DeviceState { seq, ..state }));
         }
-        timing.push(format!(
+        lines.push(format!(
             "{} at +{at:.1?}: wrote {wrote:.1?}, read {read:.1?}",
             slot.id
         ));
@@ -525,10 +561,10 @@ fn show_scene(
             error,
         });
     }
-    // #198: where a scene's time goes, per device, when RGBGUI_SCENE_TIMING is set
-    if std::env::var_os("RGBGUI_SCENE_TIMING").is_some() {
-        timing.push(format!("done at +{:.1?}", start.elapsed()));
-        eprintln!("rgbgui: scene {seq} timing: {}", timing.join("; "));
+    // #198: where a scene's time goes, per device
+    if timing() {
+        lines.push(format!("done at +{:.1?}", start.elapsed()));
+        eprintln!("rgbgui: scene {seq} timing: {}", lines.join("; "));
     }
     results
 }
@@ -542,6 +578,8 @@ struct Slot {
     kind: DeviceKind,
     /// `Device::has_lighting`: a scene leaves the device out when false.
     lighting: bool,
+    /// `Device::slow_read`: read after the others at startup.
+    slow_read: bool,
     /// The last controls read from the device: kept when a read fails.
     cache: Vec<Control>,
     /// Set once the driver panicked. Its state may be torn mid-call, so it is never called
@@ -575,6 +613,18 @@ impl Slot {
             false => &self.cache,
         };
         self.restore.record(self.volatile, control, value, shown);
+    }
+
+    /// The device as listed before its first read: no controls yet (the page says it's reading).
+    fn listed(&self) -> DeviceState {
+        DeviceState {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            kind: self.kind,
+            status: Status::Ok,
+            controls: Vec::new(),
+            seq: 0,
+        }
     }
 
     fn state(&mut self, written: io::Result<()>) -> DeviceState {
@@ -884,7 +934,25 @@ mod tests {
         tx.send(Command::Scene(Scene::Static([1, 2, 3]))).unwrap();
         drop(tx);
         run(devices, rx, |u| utx.send(u).unwrap());
-        urx.try_iter().skip(1).collect()
+        folded(&urx).into_iter().skip(1).collect()
+    }
+
+    /// The updates, with startup's list and the read of each device that follows it (#226)
+    /// folded into one read list, as the worker sent it before, so tests can index the rest.
+    fn folded(urx: &Receiver<Update>) -> Vec<Update> {
+        let mut all: Vec<Update> = urx.try_iter().collect();
+        let Some(Update::Devices(list)) = all.first() else {
+            return all;
+        };
+        let reads = all
+            .drain(1..=list.len())
+            .map(|u| match u {
+                Update::Device(d) => d,
+                u => panic!("not a startup read: {u:?}"),
+            })
+            .collect();
+        all[0] = Update::Devices(reads);
+        all
     }
 
     fn device_update<'a>(updates: &'a [Update], id: &str) -> (usize, &'a DeviceState) {
@@ -975,7 +1043,7 @@ mod tests {
         tx.send(Command::Scene(Scene::Rainbow)).unwrap();
         drop(tx);
         run(devices, rx, |u| utx.send(u).unwrap());
-        let updates: Vec<Update> = urx.try_iter().collect();
+        let updates: Vec<Update> = folded(&urx);
         let r = &report(&updates)[0];
         assert_eq!(
             r.fit,
@@ -1081,7 +1149,7 @@ mod tests {
         run(devices::mock::probe().unwrap(), rx, |u| {
             utx.send(u).unwrap()
         });
-        let updates: Vec<_> = urx.try_iter().collect();
+        let updates: Vec<_> = folded(&urx);
         // Devices, then one Device per written device (keyboard, mouse, motherboard), then Scene.
         let written: Vec<&str> = updates[1..4]
             .iter()
@@ -1125,7 +1193,7 @@ mod tests {
         run(devices::mock::probe().unwrap(), rx, |u| {
             utx.send(u).unwrap()
         });
-        let updates: Vec<_> = urx.try_iter().collect();
+        let updates: Vec<_> = folded(&urx);
 
         let Update::Devices(list) = &updates[0] else {
             panic!()
@@ -1210,7 +1278,7 @@ mod tests {
             set_calls: set_calls.clone(),
         }));
         run(devices, rx, |u| utx.send(u).unwrap());
-        let updates: Vec<_> = urx.try_iter().collect();
+        let updates: Vec<_> = folded(&urx);
         let panicky_state = |u: &Update| match u {
             Update::Device(d) | Update::Pushed(d) => d.clone(),
             Update::Devices(all) => all.iter().find(|d| d.id == "test:panicky").unwrap().clone(),
@@ -1306,7 +1374,7 @@ mod tests {
         run(vec![Box::new(FailsThenPanics { reads: 0 })], rx, |u| {
             utx.send(u).unwrap()
         });
-        let updates: Vec<_> = urx.try_iter().collect();
+        let updates: Vec<_> = folded(&urx);
         let Update::Device(d) = &updates[1] else {
             panic!("{:?}", updates[1])
         };
@@ -1314,6 +1382,121 @@ mod tests {
             d.status,
             Status::Error("driver panicked: controls exploded".into())
         );
+    }
+
+    /// Reads fine only once `listed` is set (the list went out), after waiting on `gate`.
+    struct Reader {
+        id: &'static str,
+        slow: bool,
+        listed: Arc<AtomicBool>,
+        gate: Option<Receiver<()>>,
+    }
+
+    impl Device for Reader {
+        fn id(&self) -> String {
+            self.id.into()
+        }
+        fn name(&self) -> String {
+            self.id.into()
+        }
+        fn kind(&self) -> DeviceKind {
+            DeviceKind::Other
+        }
+        fn controls(&mut self) -> io::Result<Vec<Control>> {
+            if let Some(gate) = &self.gate {
+                let _ = gate.recv_timeout(Duration::from_secs(5));
+            }
+            if !self.listed.load(Ordering::Acquire) {
+                return Err(io::Error::other("read before the list went out"));
+            }
+            Ok(vec![Control::new("x", "X", Kind::Readout("1".into()))])
+        }
+        fn set(&mut self, _: &str, _: &Value) -> io::Result<()> {
+            Ok(())
+        }
+        fn slow_read(&self) -> bool {
+            self.slow
+        }
+    }
+
+    #[test]
+    fn startup_reads_after_listing_and_a_slow_reader_last() {
+        let listed = Arc::new(AtomicBool::new(false));
+        let (open, gate) = mpsc::channel();
+        let reader = |id, slow, gate| -> Box<dyn Device> {
+            Box::new(Reader {
+                id,
+                slow,
+                listed: listed.clone(),
+                gate,
+            })
+        };
+        // the slow one is listed first, as the AK820 is
+        let devices = vec![
+            reader("test:slow", true, Some(gate)),
+            reader("test:quick", false, None),
+        ];
+        let (tx, rx) = mpsc::channel::<Command>();
+        let (utx, updates) = mpsc::channel();
+        let seen = listed.clone();
+        let worker = thread::spawn(move || {
+            run(devices, rx, |u| {
+                if matches!(u, Update::Devices(_)) {
+                    seen.store(true, Ordering::Release);
+                }
+                utx.send(u).unwrap()
+            })
+        });
+        let next = || updates.recv_timeout(Duration::from_secs(5)).unwrap();
+        let Update::Devices(list) = next() else {
+            panic!("the list first")
+        };
+        let ids: Vec<&str> = list.iter().map(|d| d.id.as_str()).collect();
+        assert_eq!(ids, ["test:slow", "test:quick"], "the list keeps its order");
+        // the quick one is read while the slow one still waits on its gate
+        let Update::Device(quick) = next() else {
+            panic!("a read")
+        };
+        assert_eq!(
+            (quick.id.as_str(), &quick.status),
+            ("test:quick", &Status::Ok)
+        );
+        open.send(()).unwrap();
+        let Update::Device(slow) = next() else {
+            panic!("a read")
+        };
+        assert_eq!((slow.id.as_str(), &slow.status), ("test:slow", &Status::Ok));
+        drop(tx);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn startup_lists_every_device_before_reading_any() {
+        let (tx, rx) = mpsc::channel::<Command>();
+        drop(tx);
+        let (utx, urx) = mpsc::channel();
+        run(devices::mock::probe().unwrap(), rx, |u| {
+            utx.send(u).unwrap()
+        });
+        let updates: Vec<_> = urx.try_iter().collect();
+        let Update::Devices(listed) = &updates[0] else {
+            panic!("{:?}", updates[0])
+        };
+        // listed unread, so a slow read can't keep the window empty (#226)
+        assert!(listed.len() > 1 && listed.iter().all(|d| d.controls.is_empty()));
+        // then each device, in order, as it's read
+        let read: Vec<&DeviceState> = updates[1..=listed.len()]
+            .iter()
+            .map(|u| match u {
+                Update::Device(d) => d,
+                u => panic!("{u:?}"),
+            })
+            .collect();
+        for (l, r) in listed.iter().zip(&read) {
+            assert_eq!(l.id, r.id);
+            // read fine: its controls; not (mock:ram, no access): an error state instead
+            assert!(!r.controls.is_empty() || r.status != Status::Ok, "{}", r.id);
+        }
     }
 
     #[test]
@@ -1330,8 +1513,8 @@ mod tests {
             devices::mock::probe().unwrap(),
             rx,
             |u| {
-                // stop arrives while the first write is in flight
-                if matches!(u, Update::Device(_)) {
+                // stop arrives while the first write is in flight (startup's reads are seq 0)
+                if matches!(&u, Update::Device(d) if d.seq > 0) {
                     stop.store(true, Ordering::Release);
                 }
                 updates.borrow_mut().push(u);
@@ -1339,8 +1522,12 @@ mod tests {
             &stop,
         );
         let updates = updates.into_inner();
-        assert_eq!(updates.len(), 2, "initial list plus the first write only");
-        let Update::Device(mouse) = &updates[1] else {
+        let Update::Devices(listed) = &updates[0] else {
+            panic!()
+        };
+        // the list, a read of each device, then the first write only
+        assert_eq!(updates.len(), 1 + listed.len() + 1);
+        let Update::Device(mouse) = updates.last().unwrap() else {
             panic!()
         };
         assert!(matches!(
@@ -1387,8 +1574,8 @@ mod tests {
         run(devices::mock::probe().unwrap(), rx, |u| {
             utx.send(u).unwrap()
         });
-        let seqs: Vec<_> = urx
-            .try_iter()
+        let seqs: Vec<_> = folded(&urx)
+            .into_iter()
             .map(|u| match u {
                 Update::Devices(all) => all[0].seq,
                 Update::Device(d) | Update::Pushed(d) => d.seq,
@@ -1450,10 +1637,12 @@ mod tests {
             thread::spawn(move || run(vec![Box::new(device)], rx, |u| utx.send(u).unwrap()));
         let next = || updates.recv_timeout(Duration::from_secs(5)).unwrap();
         let reads = |d: &DeviceState| d.controls[0].kind.clone();
-        let Update::Devices(all) = next() else {
-            panic!("detection first")
+        assert!(matches!(next(), Update::Devices(_)), "detection first");
+        // then the device as it's read (#226)
+        let Update::Device(d) = next() else {
+            panic!("the startup read")
         };
-        assert_eq!(reads(&all[0]), Kind::Readout("1".into()));
+        assert_eq!(reads(&d), Kind::Readout("1".into()));
         let quiet = || updates.recv_timeout(Duration::from_millis(100)).is_err();
         assert!(quiet(), "nothing pushed, nothing read");
 

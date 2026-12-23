@@ -3275,6 +3275,10 @@ fn scene_plan(scene: &Scene, state: Option<&State>) -> ScenePlan {
 }
 
 impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
+    // its state alone is 8 GETs at REPLY_DELAY each, about 1 s (#226)
+    fn slow_read(&self) -> bool {
+        true
+    }
     fn scene(&self, scene: &Scene) -> ScenePlan {
         scene_plan(scene, self.state.as_ref())
     }

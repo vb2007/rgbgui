@@ -740,6 +740,11 @@ pub trait Device: Send {
     fn has_lighting(&self) -> bool {
         true
     }
+    /// Whether reading the controls takes long (a second or more): at startup such a device is
+    /// read after the others, so it doesn't hold them up (#226). The list keeps its order.
+    fn slow_read(&self) -> bool {
+        false
+    }
     /// The controls whose state the device loses when it powers off, in the order to restore
     /// them (#82): an effect before its colour. Only these are saved and restored, so never
     /// list a setting the device keeps itself (restoring it would only wear its flash).

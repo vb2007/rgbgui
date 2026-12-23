@@ -1,6 +1,7 @@
 //! End-to-end: the real UI and worker on the mock backend, headless through Slint's testing
 //! backend. Tests find elements by `accessible-id` and drive them through accessibility actions:
-//! `device:<device>` (sidebar), `status:<device>` (banner), `<device>/<control>` (control),
+//! `device:<device>` (sidebar), `status:<device>` (banner), `reading:<device>` (the page's
+//! reading status), `no-devices` (the empty window's text), `<device>/<control>` (control),
 //! `<device>/<control>/<index|count|fill>` (key, LED, button row, LED count, "Fill all").
 //!
 //! One `#[test]`, because the platform can only be set once per process.
@@ -43,8 +44,20 @@ async fn scenario() {
     ui.window()
         .set_size(slint::LogicalSize::new(1400.0, 6000.0));
 
-    // Every mock device appears in the sidebar, and the one without access shows its banner.
-    until("mock devices", || devices(&ui).len() == 4).await;
+    // Until the worker's first list arrives the window is looking, not empty (#226): its
+    // updates only land once this test awaits.
+    let empty = find(&ui, "no-devices").expect("the empty window's text");
+    assert_eq!(
+        empty.accessible_label().as_deref(),
+        Some("Looking for devices…")
+    );
+    // Every mock device appears in the sidebar, read (not only listed), and the one without
+    // access shows its banner.
+    until("mock devices, read", || {
+        let all = devices(&ui);
+        all.len() == 4 && all.iter().all(|d| !d.reading)
+    })
+    .await;
     for id in [
         "mock:keyboard",
         "mock:mouse",
@@ -57,6 +70,9 @@ async fn scenario() {
         );
     }
     select(&ui, "mock:ram").await;
+    // read: its page no longer says it's reading
+    let status = find(&ui, "reading:mock:ram").expect("the page's reading status");
+    assert_eq!(status.accessible_label().unwrap_or_default(), "");
     let banner = find(&ui, "status:mock:ram").expect("permission banner");
     let text = banner
         .accessible_value()

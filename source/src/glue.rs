@@ -325,9 +325,17 @@ fn devices(n: usize) -> String {
 
 /// The tray tooltip: the app's status (devices, and how many need attention) and the last
 /// scene's summary.
-fn tray_status(devices: &[(SharedString, DeviceState)], scene: Option<&str>) -> String {
+/// `reading`: devices listed at startup but not read yet (#226).
+fn tray_status(
+    devices: &[(SharedString, DeviceState)],
+    reading: usize,
+    scene: Option<&str>,
+) -> String {
     let attention = devices.iter().filter(|d| d.1 != DeviceState::Ok).count();
     let mut s = format!("RGB GUI · {}", self::devices(devices.len()));
+    if reading > 0 {
+        s += &format!(" · {reading} being read");
+    }
     if attention > 0 {
         s += &format!(" · {attention} need attention");
     }
@@ -562,7 +570,12 @@ pub fn connect(ui: &AppWindow) -> Connection {
             return;
         };
         match update {
-            Update::Devices(list) => sync_devices(devices, list.into_iter().map(device).collect()),
+            Update::Devices(list) => {
+                // any list, an empty one too, ends "Looking for devices…"
+                let first = !ui.global::<Backend>().get_devices_listed();
+                ui.global::<Backend>().set_devices_listed(true);
+                sync_devices(devices, rows(list, first))
+            }
             Update::Device(state) => sync_one(devices, state, true),
             // a pushed event syncs like a refresh: a failed read in it is no refused write
             Update::Pushed(state) => sync_one(devices, state, false),
@@ -597,8 +610,9 @@ pub fn connect(ui: &AppWindow) -> Connection {
         }
         let state = t.lock().unwrap();
         if let Some(tray) = state.tray.as_ref().and_then(|w| w.upgrade()) {
+            let reading = devices.iter().filter(|d| d.reading).count();
             let list: Vec<_> = devices.iter().map(|d| (d.name, d.state)).collect();
-            tray.set_status(tray_status(&list, state.scene.as_deref()).into());
+            tray.set_status(tray_status(&list, reading, state.scene.as_deref()).into());
         }
         drop(state);
         follow_grid(&ui, &mut gs.lock().unwrap());
@@ -1482,6 +1496,7 @@ fn sync_device(devices: &VecModel<Device>, row: usize, mut new: Device, after_wr
         || new.name != old.name
         || new.state != old.state
         || new.message != old.message
+        || new.reading != old.reading
     {
         devices.set_row_data(row, new);
     }
@@ -1523,6 +1538,16 @@ fn status(s: &Status) -> (DeviceState, String) {
     }
 }
 
+/// A device list's rows. The worker's first list comes before any device is read (#226), so
+/// its rows are marked reading; each device's own update then brings its controls and clears it.
+fn rows(list: Vec<worker::DeviceState>, first: bool) -> Vec<Device> {
+    let row = |d| Device {
+        reading: first,
+        ..device(d)
+    };
+    list.into_iter().map(row).collect()
+}
+
 fn device(d: worker::DeviceState) -> Device {
     let (state, message) = status(&d.status);
     Device {
@@ -1532,6 +1557,7 @@ fn device(d: worker::DeviceState) -> Device {
         state,
         message: message.into(),
         controls: model(d.controls.into_iter().map(control)),
+        reading: false,
     }
 }
 
@@ -1902,11 +1928,15 @@ mod tests {
             d("mouse", DeviceState::Disconnected),
         ];
         assert_eq!(
-            tray_status(&all, None),
+            tray_status(&all, 0, None),
             "RGB GUI · 3 devices · 2 need attention"
         );
         assert_eq!(
-            tray_status(&all[..1], Some("Last scene: shown on 1 of 1 device")),
+            tray_status(&all, 1, None),
+            "RGB GUI · 3 devices · 1 being read · 2 need attention"
+        );
+        assert_eq!(
+            tray_status(&all[..1], 0, Some("Last scene: shown on 1 of 1 device")),
             "RGB GUI · 1 device\nLast scene: shown on 1 of 1 device"
         );
     }
@@ -2085,6 +2115,44 @@ mod tests {
         let kept = update_rows(&old, new, |o, n| n.selected = o.selected);
         assert!(kept == old, "keys model was replaced");
         assert!(kept.row_data(0).unwrap().selected);
+    }
+
+    #[test]
+    fn only_the_first_lists_rows_are_marked_reading() {
+        let state = |id: &str| worker::DeviceState {
+            id: id.into(),
+            name: id.into(),
+            kind: model::DeviceKind::Other,
+            status: worker::Status::Ok,
+            controls: Vec::new(),
+            seq: 0,
+        };
+        let list = || vec![state("a"), state("b")];
+        assert!(rows(list(), true).iter().all(|d| d.reading));
+        assert!(rows(list(), false).iter().all(|d| !d.reading));
+        assert!(rows(Vec::new(), true).is_empty());
+    }
+
+    #[test]
+    fn a_devices_own_update_clears_its_reading_mark() {
+        // as the worker sends them: listed (no controls), then read, here also with none
+        let state = |status| worker::DeviceState {
+            id: "d".into(),
+            name: "D".into(),
+            kind: model::DeviceKind::Other,
+            status,
+            controls: Vec::new(),
+            seq: 0,
+        };
+        for read in [worker::Status::Ok, worker::Status::Error("gone".into())] {
+            let listed = Device {
+                reading: true,
+                ..device(state(worker::Status::Ok))
+            };
+            let devices = VecModel::from(vec![listed]);
+            sync_device(&devices, 0, device(state(read.clone())), true);
+            assert!(!devices.row_data(0).unwrap().reading, "{read:?}");
+        }
     }
 
     #[test]
@@ -2335,6 +2403,7 @@ mod tests {
                 entered: etx,
                 gate,
             }));
+            let listed = devices.len();
             let (tx, rx) = std::sync::mpsc::channel();
             let (utx, updates) = std::sync::mpsc::channel();
             let worker = thread::spawn(move || worker::run(devices, rx, |u| utx.send(u).unwrap()));
@@ -2350,7 +2419,10 @@ mod tests {
                 shown: 30,
                 errors: 0,
             };
-            h.reply(); // the device list at detection
+            // the device list at detection, then each device as it's read (#226)
+            for _ in 0..=listed {
+                h.reply();
+            }
             h
         }
 
