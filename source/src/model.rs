@@ -361,6 +361,10 @@ impl Control {
                     Step::Button { button, .. } if *button == 0 || button > buttons => {
                         Some(format!("button {button} isn't 1..={buttons}"))
                     }
+                    // A zero distance encodes to nothing on some devices (the G502 drops it).
+                    Step::Scroll { dx: 0, dy: 0 } | Step::Move { dx: 0, dy: 0 } => {
+                        Some("a scroll or move step needs a distance".to_string())
+                    }
                     s if !steps.contains(&s.kind()) => {
                         Some(format!("{:?} steps aren't supported", s.kind()))
                     }
@@ -970,6 +974,24 @@ mod tests {
                 size: MacroSize(size),
             },
         )
+    }
+
+    #[test]
+    fn zero_distance_scroll_and_move_steps_are_refused() {
+        let mut c = macro_slots();
+        if let Kind::Macros { steps, .. } = &mut c.kind {
+            steps.extend([StepKind::Move, StepKind::Scroll]);
+        }
+        for step in [Step::Scroll { dx: 0, dy: 0 }, Step::Move { dx: 0, dy: 0 }] {
+            let m = Macro {
+                name: "New".into(),
+                repeat: Some(1),
+                steps: Some(vec![step]),
+                bound: false,
+            };
+            let e = c.apply(&Value::Macro(1, m)).unwrap_err().to_string();
+            assert!(e.contains("needs a distance"), "{step:?}: {e}");
+        }
     }
 
     #[test]

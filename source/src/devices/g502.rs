@@ -414,7 +414,8 @@ impl Profile {
 /// opcode range (0x00-1F: 1, 0x20-3F: 2, 0x40-5F: 3, 0x60-7F: 5 bytes), multi-byte values
 /// are big-endian, and a jump carries a full address, as cvuchener/hidpp's MacroFormat
 /// reads and writes them. Verified on the mouse (#24): Key, Consumer, Delay, vertical Wheel
-/// (down) and Move (right) ran live; Buttons, horizontal Wheel, loops and jumps haven't.
+/// (both ways) and Move (all four ways) ran live; Buttons, horizontal Wheel, loops and jumps
+/// haven't.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MacroOp {
     /// Waits one macro step.
@@ -434,7 +435,7 @@ pub enum MacroOp {
     Consumer { down: bool, usage: u16 },
     /// 0x60 `<memory type 0> <sector> <offset BE>`: continue in another writable sector.
     Jump { sector: u8, offset: u16 },
-    /// 0x61, pointer move, big-endian i16s (unverified).
+    /// 0x61, pointer move, big-endian i16s, signed (verified in all four directions, #24).
     Move { dx: i16, dy: i16 },
     /// 0xFF
     End,
@@ -697,7 +698,8 @@ pub fn usages_binding(usages: &[u32]) -> Option<Binding> {
 
 /// Model steps as macro ops (without the End). `None` if a step can't be stored: an invalid
 /// usage, or a button outside 1..=16. Long delays are split into 65535 ms ops. Wheel signs
-/// follow HID (dy > 0 up, dx > 0 right), which the mouse is assumed to share (unverified).
+/// follow HID (dy > 0 up, dx > 0 right); the mouse shares them (vertical verified both ways,
+/// #24; horizontal never run).
 pub fn steps_to_ops(steps: &[Step]) -> Option<Vec<MacroOp>> {
     let mut ops = Vec::new();
     for &step in steps {
@@ -1511,19 +1513,14 @@ impl<T: Read + Write> Session<T> {
         self.validate(&self.staged)?;
         // A new macro binding must run a macro written and readable now: rescanned, in case
         // the slot changed after the binding was staged.
-        let new = self.new_macro_bindings();
-        if !new.is_empty() {
-            let macros = self.macro_slots()?;
-            for n in new {
-                Self::check_macro_slot(&macros[n])?;
-            }
-        }
+        self.check_new_macro_bindings()?;
         self.check_unchanged()?;
         self.backup()?;
         // Again right before writing (the backup takes ~290 reads), to keep the window for
         // another tool small.
         self.check_writable()?;
         self.check_unchanged()?;
+        self.check_new_macro_bindings()?;
         let data = self.staged.sealed();
         let original = self.flash.0;
         self.write_or_restore(self.active, &data, &original, "saving the profile")?;
@@ -1823,8 +1820,12 @@ impl<T: Read + Write> Session<T> {
                 Some(true) => failed.push((sector, false)),
                 None => failed.push((sector, true)),
             }
-            // A walk from offset 0 owns its start sector, revisits included.
-            shared.extend(seen.into_iter().filter(|&s| !(address == 0 && s == sector)));
+            // Only a walk that reached a clean End says where a macro goes, so only those mark
+            // sectors shared; a failed walk can't vouch for another (a 6-7 loop locks too). A
+            // walk from offset 0 owns its start sector, revisits included.
+            if ok {
+                shared.extend(seen.into_iter().filter(|&s| !(address == 0 && s == sector)));
+            }
         }
         // Only the scan's own walk of a slot may fail, when another walk continues into that
         // slot and no binding starts there: its offset 0 isn't a macro start. Any other
@@ -1849,7 +1850,9 @@ impl<T: Read + Write> Session<T> {
                     name: format!("Macro {}", n + 1),
                     repeat: None,
                     steps,
-                    bound: starts_at(sector),
+                    bound: starts
+                        .iter()
+                        .any(|&(s, a, fires)| s == sector && a == 0 && fires),
                 }
             })
             .collect();
@@ -1888,6 +1891,19 @@ impl<T: Read + Write> Session<T> {
             ))),
             Some(_) => Ok(()),
         }
+    }
+
+    /// A new macro binding must run a macro written and readable now: rescanned, in case the
+    /// slot changed after the binding was staged. Save checks before and after its backup.
+    fn check_new_macro_bindings(&mut self) -> io::Result<()> {
+        let new = self.new_macro_bindings();
+        if !new.is_empty() {
+            let macros = self.macro_slots()?;
+            for n in new {
+                Self::check_macro_slot(&macros[n])?;
+            }
+        }
+        Ok(())
     }
 
     /// The macro bindings the staged profile adds or changes, as macro slot indices.
@@ -1953,12 +1969,24 @@ impl<T: Read + Write> Session<T> {
         }
         self.check_writable()?;
         let now = self.macro_slots()?.swap_remove(i);
-        // A button never runs an empty macro: emptying a bound slot waits until it's unbound.
-        if steps.is_empty() && now.bound {
-            return Err(refuse(format!(
-                "a button runs {}; unbind it before emptying the macro",
-                now.name
-            )));
+        // A button never runs an empty macro (End only, whatever the steps were): emptying a
+        // bound slot waits until it's unbound, and the unbinding is saved.
+        if bytes == [0xFF] && now.bound {
+            let target = Binding::Macro {
+                sector: sector as u8,
+                address: 0,
+            };
+            let runs = |p: &Profile| {
+                (0..BUTTONS).any(|b| {
+                    p.binding(b) == target || (self.gshift && p.gshift_binding(b) == target)
+                })
+            };
+            let why = if runs(&self.flash) && !runs(&self.staged) {
+                "save the unbinding first"
+            } else {
+                "unbind it before emptying the macro"
+            };
+            return Err(refuse(format!("a button runs {}; {why}", now.name)));
         }
         match now.steps {
             None => {
@@ -5255,6 +5283,29 @@ mod tests {
         assert!(macros.iter().all(|m| m.steps.is_none()));
     }
 
+    /// A loop across two slots (6 jumps to 7, 7 back to 6) fails both walks; a failed walk
+    /// can't vouch for another, so every slot is unreadable (#222 fix check).
+    #[test]
+    fn a_loop_across_two_slots_makes_every_slot_unreadable() {
+        let jump_to = |sector| {
+            let mut d = [0xFF; SECTOR_SIZE];
+            let mut m = vec![];
+            TYPE_A[0].encode(&mut m);
+            MacroOp::Jump { sector, offset: 0 }.encode(&mut m);
+            d[..m.len()].copy_from_slice(&m);
+            seal(&mut d);
+            d
+        };
+        let (mut s, _st, _tmp) = session_with("two-slot-loop", |f| {
+            f.sectors.insert(6, jump_to(7));
+            f.sectors.insert(7, jump_to(6));
+        });
+        let Kind::Macros { macros, .. } = s.macros_kind().unwrap() else {
+            panic!()
+        };
+        assert!(macros.iter().all(|m| m.steps.is_none()));
+    }
+
     /// Macro words a button can't run into a slot (sector 0, a profile sector, a slot past the
     /// mouse's buttons) aren't walked or counted, so they don't lock the slots (#222 review).
     #[test]
@@ -5264,10 +5315,10 @@ mod tests {
             p2.set_binding(9, Binding::Raw([0x00, 0x00, 0x00, 0x00]));
             p2.set_binding(10, Binding::Raw([0x00, 0x03, 0x00, 0x00]));
             f.sectors.insert(2, p2.sealed());
-            // Slot 14 (past the 11 buttons) points at sector 6 with an unknown op there.
+            // Slot 14 (past the 11 buttons) points into sector 8 at offset 1, where its bytes
+            // read as an unknown op; from offset 0 they're a delay of 0x7000 ms, then End.
             let mut d = [0xFF; SECTOR_SIZE];
-            d[..3].copy_from_slice(&[0x43, 0x00, 0x04]);
-            d[3] = 0x70;
+            d[..3].copy_from_slice(&[0x40, 0x70, 0x00]);
             seal(&mut d);
             f.sectors.insert(8, d);
             let mut p3 = Profile(f.sectors[&3]);
@@ -5275,7 +5326,7 @@ mod tests {
                 14,
                 Binding::Macro {
                     sector: 8,
-                    address: 3,
+                    address: 1,
                 },
             );
             f.sectors.insert(3, p3.sealed());
@@ -5592,8 +5643,8 @@ mod tests {
     }
 
     /// The sign check's sectors (#24): in sector 7, scroll up 3, 2 s, move 400 px left, 2 s,
-    /// move 300 px up; G9 on profile 1 points at it. Both move fields negative, which
-    /// `set_macro` refuses until this has run.
+    /// move 300 px up; G9 on profile 1 points at it. Both move fields negative; it passed on
+    /// 2026-12-23 (#24).
     fn signs_test_sectors(p1: &[u8; SECTOR_SIZE]) -> ([u8; SECTOR_SIZE], [u8; SECTOR_SIZE]) {
         let steps = [
             Step::Scroll { dx: 0, dy: 3 },
@@ -5751,6 +5802,43 @@ mod tests {
         );
         s.set("macros", &Value::Macro(0, m(vec![]))).unwrap();
         assert_eq!(st.borrow().sectors[&6], sealed_macro(&[]));
+    }
+
+    /// A macro that encodes to End only (a zero scroll writes no op) empties the slot just as
+    /// no steps do, so a bound slot refuses it too; after an unsaved unbind, the refusal says
+    /// to save it first (#222 fix check).
+    #[test]
+    fn a_bound_macro_refuses_anything_that_encodes_empty() {
+        let (mut s, st, _tmp) = session("bound-empty");
+        let key = |down| Step::Key {
+            usage: 0x0007_0004,
+            down,
+        };
+        let m = |steps| Macro {
+            name: "Macro 1".into(),
+            repeat: None,
+            steps: Some(steps),
+            bound: false,
+        };
+        s.set_macro(0, &m(vec![key(true), key(false)])).unwrap();
+        let macro_1 = actions_names().len();
+        s.set("buttons", &Value::Action(8, Action::Named(macro_1)))
+            .unwrap();
+        s.set("save", &Value::Trigger).unwrap();
+        let written = st.borrow().sectors[&6];
+        for steps in [vec![], vec![Step::Scroll { dx: 0, dy: 0 }]] {
+            let e = s.set_macro(0, &m(steps.clone())).unwrap_err().to_string();
+            assert!(e.contains("unbind it before emptying"), "{steps:?}: {e}");
+        }
+        let battery = actions_names()
+            .iter()
+            .position(|n| n == "Battery indicator")
+            .unwrap();
+        s.set("buttons", &Value::Action(8, Action::Named(battery)))
+            .unwrap();
+        let e = s.set_macro(0, &m(vec![])).unwrap_err().to_string();
+        assert!(e.contains("save the unbinding first"), "{e}");
+        assert_eq!(st.borrow().sectors[&6], written, "nothing written");
     }
 
     /// Save rescans: a macro binding staged while its slot held a macro is refused once the
