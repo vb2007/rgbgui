@@ -766,6 +766,17 @@ pub trait Device: Send {
     fn watcher(&mut self) -> Option<Watcher> {
         None
     }
+    /// One slice of idle-time work (#239), such as loading keymaps that take minutes. The
+    /// worker calls it only while no command is queued and no scene runs, after the queue has
+    /// been quiet for half a second, taking turns between the devices with work left. Return
+    /// about when `budget` is used (finish a unit that can't be split), and return at once,
+    /// between two transfers, when `stop()` is true: a command is waiting. `Ok(true)`: it did
+    /// work, so the worker reads `controls` (keep that cheap: no loading there), sends the
+    /// state and calls again. `Ok(false)`: nothing to do; not called again until after the next
+    /// command or pushed event. An error is logged and counts as nothing to do.
+    fn background(&mut self, _budget: Duration, _stop: &dyn Fn() -> bool) -> io::Result<bool> {
+        Ok(false)
+    }
 }
 
 /// See `Device::watcher`.
