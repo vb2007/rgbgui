@@ -359,7 +359,7 @@ pub(crate) mod tests {
     /// with the backend's `set` for 10 s (read every 0.5 s, to show whether the speed ramps or
     /// jumps), then back to the driver's default with the backend's `restore` (the helper's
     /// release path). The hand-back guard exists the moment the write succeeds, and also runs
-    /// on a panic, Ctrl-C, SIGTERM or SIGHUP. Writes need root with CAP_SYS_ADMIN.
+    /// on a panic, Ctrl-C, Ctrl-\\, SIGTERM or SIGHUP. Writes need root with CAP_SYS_ADMIN.
     ///
     /// `RGBGUI_FAN_STEP=read`: the read-only phase only (for the unit's sandbox, step (d)).
     /// `RGBGUI_FAN_STEP=restore`: only hand the fan back, for a one-line fix.
@@ -381,7 +381,7 @@ pub(crate) mod tests {
         }
         // an interrupt ends the watch early (or stops before the write), and the guard still
         // hands the fan back
-        for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+        for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT] {
             // SAFETY: a handler that only stores to an atomic; sigaction is zero-initialised.
             unsafe {
                 let mut action: libc::sigaction = std::mem::zeroed();
@@ -398,6 +398,11 @@ pub(crate) mod tests {
         const FAN: u32 = 0;
         let id = format!("nvml@{GPU}/fan{FAN}");
         let step = std::env::var("RGBGUI_FAN_STEP").unwrap_or_default();
+        // a mistyped mode must never fall through to the write
+        assert!(
+            matches!(step.as_str(), "" | "read" | "restore"),
+            "RGBGUI_FAN_STEP={step:?}: use read, restore or nothing; nothing written"
+        );
 
         // the shipped stack: everything the helper itself reads and writes goes through here
         let mut fans = Nvidia::new(NvmlGpu::load().expect("NVML"));
@@ -413,21 +418,13 @@ pub(crate) mod tests {
                 diag.temperature(GPU).ok(),
             ))
         };
-        let offered = fans.fans();
-        say(&format!("offered: {offered:?}"));
-        say(&format!("sensors: {:?}", fans.sensors()));
-        say(&format!("read {id}: {:?}", fans.read(&id, None)));
-        assert!(offered.iter().any(|(f, _)| *f == id), "{id} not offered");
-        show("before");
-        if step == "read" {
-            return;
-        }
-        let saved = fans.save(&id).expect("save");
+        // the emergency hand-back first, before anything that could stop it: it needs only the
+        // handle and the backend's restore
         if step == "restore" {
             say(&format!(
-                "hand back: restore({id}, {saved:?}) -> nvmlDeviceSetDefaultFanSpeed_v2({GPU}, {FAN})"
+                "hand back: restore({id}, \"default\") -> nvmlDeviceSetDefaultFanSpeed_v2({GPU}, {FAN})"
             ));
-            say(&format!("-> {:?}", fans.restore(&id, &saved)));
+            say(&format!("-> {:?}", fans.restore(&id, "default")));
             show("after");
             assert_eq!(
                 diag.fan_policy(GPU, FAN).ok(),
@@ -436,6 +433,25 @@ pub(crate) mod tests {
             );
             return;
         }
+        let offered = fans.fans();
+        say(&format!("offered: {offered:?}"));
+        say(&format!("sensors: {:?}", fans.sensors()));
+        say(&format!("read {id}: {:?}", fans.read(&id, None)));
+        // offered with the card's own minimum (GetMinMaxFanSpeed), which the floor builds on
+        let card_min = diag
+            .min_max_fan_duty(GPU)
+            .ok()
+            .map(|(lo, _)| lo.min(100) as u8);
+        let kind = offered.iter().find(|(f, _)| *f == id).map(|(_, k)| *k);
+        assert!(kind.is_some(), "{id} not offered");
+        if let Some(min) = card_min {
+            assert_eq!(kind, Some(FanKind::Gpu { card_min: min }), "{id}");
+        }
+        show("before");
+        if step == "read" {
+            return;
+        }
+        let saved = fans.save(&id).expect("save");
         if STOP.load(Ordering::SeqCst) {
             say("interrupted before the write: nothing written");
             return;
@@ -496,6 +512,11 @@ pub(crate) mod tests {
                     policy => {
                         say(&format!("policy reads {policy:?}: handing the fan back"));
                         say(&format!("-> {:?}", fans.restore(&id, &saved)));
+                        assert_eq!(
+                            diag.fan_policy(GPU, FAN).ok(),
+                            Some(0),
+                            "not back to the driver's control"
+                        );
                     }
                 }
                 show("after the refused write");
