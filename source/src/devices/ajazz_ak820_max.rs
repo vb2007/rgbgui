@@ -3404,7 +3404,11 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
                 *m = decode_keymap(&pages).ok_or_else(|| io::Error::other("a short layer"))?;
             }
             let picture = match state.led.mode {
-                13 => read_picture(link).ok().and_then(|p| p.try_into().ok()),
+                13 => Some(
+                    read_picture(link)?
+                        .try_into()
+                        .map_err(|_| io::Error::other("the per-key picture read back short"))?,
+                ),
                 _ => None,
             };
             Ok((state, extra, picture))
@@ -3420,14 +3424,26 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
             .iter()
             .cloned()
             .collect::<Option<Vec<_>>>();
+        let settings = settings_frames(&state)
+            .into_iter()
+            .map(|(name, frame)| {
+                let frame = frame.ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        format!(
+                            "the {name} setting can't be backed up as read, so no reset was \
+                             sent: change it first"
+                        ),
+                    )
+                })?;
+                Ok((name.to_string(), frame))
+            })
+            .collect::<io::Result<Vec<_>>>()?;
         let backup = ResetBackup {
             layers,
             extra,
             macros: macros.ok_or_else(loading)?,
-            settings: settings_frames(&state)
-                .into_iter()
-                .filter_map(|(name, frame)| Some((name.to_string(), frame?)))
-                .collect(),
+            settings,
             picture,
         };
         let secs = std::time::SystemTime::now()
@@ -6181,6 +6197,40 @@ mod tests {
         assert!(sim_sets(&dev).is_empty() && dev.link.is_some());
         let _ = std::fs::remove_file(blocker);
         let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    /// A part the backup can't hold refuses the reset, nothing sent: lighting that doesn't
+    /// encode (a music effect, 20), and in picture mode a picture that can't be read.
+    #[test]
+    fn a_reset_refuses_a_backup_with_a_part_missing() {
+        let extra_layers = || {
+            let mut r = vec![];
+            for _ in 5..=7 {
+                r.push("80010d");
+                r.extend(["", ""].repeat(usize::from(KEYMAP_PAGES)));
+            }
+            r
+        };
+        let mut music = PASS.to_vec();
+        music[0] = "8714020402b4b4b4";
+        music.extend(extra_layers());
+        let mut dev = sim_loaded(&music);
+        let e = dev.set("factory_reset", &Value::Trigger).unwrap_err();
+        assert!(e.to_string().contains("lighting setting"), "{e}");
+        assert!(sim_sets(&dev).is_empty());
+        assert!(latest_reset_backup(&dev.reset_root).is_none());
+        let mut picture = PASS.to_vec();
+        picture[0] = "870d020402b4b4b4";
+        picture.extend(extra_layers()); // then no reply to the picture read
+        let mut dev = sim_loaded(&picture);
+        assert!(dev.set("factory_reset", &Value::Trigger).is_err());
+        assert!(dev.link.is_none(), "dropped, as for the other backup reads");
+        assert!(latest_reset_backup(&dev.reset_root).is_none());
+        assert_ne!(
+            dev.pacing.quiet_until,
+            dev.pacing.last_transfer + RESET_QUIET,
+            "no reset went out"
+        );
     }
 
     /// A backup of `state` with empty keymaps and macros.
