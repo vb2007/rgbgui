@@ -13,8 +13,9 @@
 //! within [`READ_WAIT`] is refused. Empty (EOF, or nothing within the wait, as from launches
 //! before #143) is the show request above. `scene <arg>` asks for a lighting scene: a scene
 //! written out, or the name of a saved one (#172). It is answered `s` once queued, `n` for a
-//! name with no saved scene behind it, and `r` when the saved scenes can't be read. Anything
-//! else is answered `r`.
+//! name with no saved scene behind it, and `r` when the saved scenes can't be read. `apply`
+//! asks to restore the saved settings (#82), answered `s` once queued. Anything else is
+//! answered `r`.
 
 use crate::scene::SceneArg;
 use std::ffi::OsString;
@@ -99,6 +100,8 @@ pub enum Request {
     /// [`Ack::queued`]; [`Ack::unknown`] for a name nothing is saved under, and
     /// [`Ack::refused`] when the saved scenes can't be read.
     Scene(SceneArg, Ack),
+    /// `rgbgui --apply`: queue a restore of the saved settings, then [`Ack::queued`].
+    Apply(Ack),
 }
 
 /// What a request line asks for, before it has its [`Ack`].
@@ -106,6 +109,7 @@ pub enum Request {
 enum Asked {
     Show,
     Scene(SceneArg),
+    Apply,
 }
 
 /// One request line, without its newline. The word dispatch for every request.
@@ -116,6 +120,7 @@ fn asked(line: &str) -> Option<Asked> {
     };
     match (word, arg) {
         ("scene", Some(arg)) => crate::scene::parse_arg(arg).ok().map(Asked::Scene),
+        ("apply", None) => Some(Asked::Apply),
         _ => None,
     }
 }
@@ -200,7 +205,18 @@ pub fn start(dir: &Path, name: &str) -> io::Result<Start> {
     start_within(dir, name, WAIT)
 }
 
-fn start_within(dir: &Path, name: &str, wait: Duration) -> io::Result<Start> {
+/// Takes the lock if no instance holds it, without asking or waiting: `None` when one does.
+/// For `rgbgui --apply` (#82), which asks a running instance by a request line instead.
+pub fn try_start(dir: &Path, name: &str) -> io::Result<Option<Guard>> {
+    let (lock, path) = open_lock(dir, name)?;
+    match lock.try_lock() {
+        Ok(()) => listen(lock, dir, name).map(Some),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(e)) => Err(at(&path, e)),
+    }
+}
+
+fn open_lock(dir: &Path, name: &str) -> io::Result<(File, PathBuf)> {
     let path = dir.join(format!("{name}.lock"));
     let lock = File::options()
         .create(true)
@@ -213,24 +229,33 @@ fn start_within(dir: &Path, name: &str, wait: Duration) -> io::Result<Start> {
                 .map_err(|ro| io::Error::new(ro.kind(), format!("{rw}; read-only: {ro}")))
         })
         .map_err(|e| at(&path, e))?;
+    Ok((lock, path))
+}
+
+/// With the lock taken: listens on the socket.
+fn listen(lock: File, dir: &Path, name: &str) -> io::Result<Guard> {
+    let socket = dir.join(format!("{name}.sock"));
+    // the lock is ours, so a socket file still here is left from a crashed run
+    match fs::remove_file(&socket) {
+        Err(e) if e.kind() != ErrorKind::NotFound => return Err(at(&socket, e)),
+        _ => {}
+    }
+    let listener = UnixListener::bind(&socket).map_err(|e| at(&socket, e))?;
+    Ok(Guard {
+        _lock: lock,
+        listener,
+        closing: Arc::default(),
+    })
+}
+
+fn start_within(dir: &Path, name: &str, wait: Duration) -> io::Result<Start> {
+    let (lock, path) = open_lock(dir, name)?;
     let socket = dir.join(format!("{name}.sock"));
     let deadline = Instant::now() + wait;
     let mut told = false;
     loop {
         let why = match lock.try_lock() {
-            Ok(()) => {
-                // the lock is ours, so a socket file still here is left from a crashed run
-                match fs::remove_file(&socket) {
-                    Err(e) if e.kind() != ErrorKind::NotFound => return Err(at(&socket, e)),
-                    _ => {}
-                }
-                let listener = UnixListener::bind(&socket).map_err(|e| at(&socket, e))?;
-                return Ok(Start::First(Guard {
-                    _lock: lock,
-                    listener,
-                    closing: Arc::default(),
-                }));
-            }
+            Ok(()) => return listen(lock, dir, name).map(Start::First),
             Err(TryLockError::WouldBlock) => match ask(&socket) {
                 Ok(SHOWN) => return Ok(Start::Shown),
                 Ok(CLOSING) => Err("it is closing".to_string()),
@@ -359,6 +384,7 @@ impl Guard {
                         .spawn(move || match read_request(&stream) {
                             Some(Asked::Show) => handle(Request::Show(Ack(stream))),
                             Some(Asked::Scene(scene)) => handle(Request::Scene(scene, Ack(stream))),
+                            Some(Asked::Apply) => handle(Request::Apply(Ack(stream))),
                             None => {
                                 let _ = (&stream).write_all(&[REFUSED]);
                             }
@@ -447,7 +473,7 @@ mod tests {
     fn show(f: impl Fn(Ack) + Send + Sync + 'static) -> impl Fn(Request) + Send + Sync + 'static {
         move |request| match request {
             Request::Show(ack) => f(ack),
-            Request::Scene(..) => panic!("a scene request where a show was expected"),
+            Request::Scene(..) | Request::Apply(_) => panic!("a request where a show was expected"),
         }
     }
 
@@ -633,6 +659,7 @@ mod tests {
                     ack.queued();
                 }
                 Request::Show(ack) => ack.shown(),
+                Request::Apply(_) => panic!("an apply where a scene was expected"),
             })
             .unwrap();
         (guard, rx)
@@ -660,7 +687,7 @@ mod tests {
         guard
             .on_request(move |request| match request {
                 Request::Scene(scene, ack) => tx.send((scene, ack)).unwrap(),
-                Request::Show(_) => panic!("a show where a scene was expected"),
+                Request::Show(_) | Request::Apply(_) => panic!("not the scene expected"),
             })
             .unwrap();
         let client = {
@@ -691,7 +718,7 @@ mod tests {
             b"scene static:ff0000 \n",
             b"scene  off\n",
             b"Scene off\n",
-            b"apply\n",
+            b"apply x\n",
             b"show\n",
             b"\n",
             b"scene off", // no newline
@@ -825,7 +852,7 @@ mod tests {
         let guard = first(&dir);
         guard
             .on_request(|request| match request {
-                Request::Show(ack) | Request::Scene(_, ack) => ack.shown(),
+                Request::Show(ack) | Request::Scene(_, ack) | Request::Apply(ack) => ack.shown(),
             })
             .unwrap();
         assert!(send(&dir, "t", line).unwrap_err().contains("too old"));
@@ -876,6 +903,7 @@ mod tests {
                 Request::Scene(SceneArg::Name(_), ack) => ack.unknown(),
                 Request::Scene(_, ack) => ack.queued(),
                 Request::Show(ack) => ack.shown(),
+                Request::Apply(_) => panic!("an apply where a scene was expected"),
             })
             .unwrap();
         assert_eq!(
@@ -907,8 +935,52 @@ mod tests {
             "scene Evening",
             "scene a:b",
             "scene -x",
+            "apply ",
+            "APPLY",
         ] {
             assert_eq!(asked(bad), None, "{bad:?}");
         }
+        assert_eq!(asked("apply"), Some(Asked::Apply));
+    }
+
+    #[test]
+    fn an_apply_request_is_answered_once_queued() {
+        let dir = temp_dir();
+        let guard = first(&dir);
+        let (tx, rx) = mpsc::channel();
+        guard
+            .on_request(move |request| match request {
+                Request::Apply(ack) => {
+                    tx.send(()).unwrap();
+                    ack.queued();
+                }
+                _ => panic!("not the apply expected"),
+            })
+            .unwrap();
+        assert_eq!(send(&dir, "t", "apply\n"), Ok(()));
+        assert_eq!(rx.try_recv(), Ok(()));
+        drop(guard);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn try_start_takes_a_free_lock_and_never_asks_a_running_instance() {
+        let dir = temp_dir();
+        let guard = try_start(&dir, "t").unwrap().expect("free");
+        // a show would come to this handler: none may
+        let asked = Arc::new(AtomicBool::new(false));
+        let flag = asked.clone();
+        guard
+            .on_request(move |_| flag.store(true, Ordering::Release))
+            .unwrap();
+        assert!(try_start(&dir, "t").unwrap().is_none(), "held");
+        std::thread::sleep(READ_WAIT);
+        assert!(
+            !asked.load(Ordering::Acquire),
+            "try_start asked the running instance"
+        );
+        drop(guard);
+        assert!(try_start(&dir, "t").unwrap().is_some(), "free again");
+        fs::remove_dir_all(dir).unwrap();
     }
 }

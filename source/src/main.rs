@@ -47,6 +47,14 @@ fn main() -> Result<(), Box<dyn Error>> {
     {
         std::process::exit(scene_command(&args, instance::runtime_dir));
     }
+    if args
+        .iter()
+        .any(|a| a.to_string_lossy().starts_with("--apply"))
+    {
+        let mock = std::env::var_os("RGBGUI_MOCK").is_some();
+        let here = || rgbgui::worker::apply(rgbgui::devices::detect());
+        std::process::exit(apply_command(&args, mock, instance::runtime_dir, here));
+    }
     // One instance per user (#105). Mock runs drive no hardware, so they skip the guard and
     // never meet a real instance or each other.
     let guard = if std::env::var_os("RGBGUI_MOCK").is_some() {
@@ -115,9 +123,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-/// Answers the instance socket's requests (#105, #143): a later launch brings the window
-/// forward, a scene is queued through the Link. Once `closer` is set, both hear that rgbgui
-/// is closing.
+/// Answers the instance socket's requests (#105, #143, #82): a later launch brings the
+/// window forward, a scene or a restore is queued through the Link. Once `closer` is set,
+/// they all hear that rgbgui is closing.
 fn request_handler(
     window: slint::Weak<AppWindow>,
     closer: instance::Closer,
@@ -127,8 +135,11 @@ fn request_handler(
         let ack = match request {
             Request::Show(ack) => ack,
             // quitting already: like a show, the client hears that rgbgui is closing
-            Request::Scene(_, ack) if closer.is_closing() => return ack.closing(),
+            Request::Scene(_, ack) | Request::Apply(ack) if closer.is_closing() => {
+                return ack.closing();
+            }
             Request::Scene(arg, ack) => return handle_scene(&send, arg, ack),
+            Request::Apply(ack) => return queue(&send, Command::Restore, ack),
         };
         let window = window.clone();
         let closer = closer.clone();
@@ -171,17 +182,70 @@ fn handle_scene(send: &impl Fn(Command) -> bool, arg: SceneArg, ack: instance::A
         },
     };
     match scene {
-        Some(scene) => queue_scene(send, scene, ack),
+        Some(scene) => queue(send, Command::Scene(scene), ack),
         None => ack.unknown(),
     }
 }
 
-/// Queues a `rgbgui --scene` request through the Link, like the tray's scenes, and answers
-/// once it is queued. Once `finish` has closed the channel nothing is queued or answered, so
-/// the client reports no answer instead of success.
-fn queue_scene(send: &impl Fn(Command) -> bool, scene: rgbgui::model::Scene, ack: instance::Ack) {
-    if send(Command::Scene(scene)) {
+/// Queues a request's command through the Link, like the tray's scenes, and answers once it
+/// is queued. Once `finish` has closed the channel nothing is queued or answered, so the
+/// client reports no answer instead of success.
+fn queue(send: &impl Fn(Command) -> bool, command: Command, ack: instance::Ack) {
+    if send(command) {
         ack.queued();
+    }
+}
+
+/// `rgbgui --apply` (#82): restores the saved settings of each device whose "Restore on
+/// reconnect" is on, and returns the exit code. A running instance is asked to, so no second
+/// worker starts beside it; with none, `here` restores them in this process, holding the
+/// instance lock meanwhile. Mock runs drive no hardware and skip the lock, as the window does.
+fn apply_command(
+    args: &[std::ffi::OsString],
+    mock: bool,
+    runtime_dir: impl FnOnce() -> std::io::Result<std::path::PathBuf>,
+    here: impl FnOnce(),
+) -> i32 {
+    if args != ["--apply"] {
+        eprintln!("usage: rgbgui --apply");
+        return 2;
+    }
+    if mock {
+        here();
+        return 0;
+    }
+    let dir = match runtime_dir() {
+        Ok(dir) => dir,
+        Err(e) => {
+            eprintln!("rgbgui: {e}");
+            return 1;
+        }
+    };
+    match instance::try_start(&dir, "rgbgui") {
+        Ok(Some(guard)) => {
+            // a launch meanwhile hears that rgbgui is closing, and waits for the lock
+            guard.closing();
+            if let Err(e) = guard.on_request(drop) {
+                eprintln!("rgbgui: {e}");
+            }
+            here();
+            0
+        }
+        Ok(None) => match instance::send(&dir, "rgbgui", "apply\n") {
+            Ok(()) => {
+                eprintln!("rgbgui: asked the running rgbgui to restore the saved settings");
+                0
+            }
+            // these messages already name rgbgui
+            Err(e) => {
+                eprintln!("{e}");
+                1
+            }
+        },
+        Err(e) => {
+            eprintln!("rgbgui: {e}");
+            1
+        }
     }
 }
 
@@ -269,7 +333,7 @@ mod tests {
         guard
             .on_request(move |request| match request {
                 Request::Scene(arg, ack) => handle_scene(&|c| tx.send(c).is_ok(), arg, ack),
-                Request::Show(_) => panic!("a show where a scene was expected"),
+                Request::Show(_) | Request::Apply(_) => panic!("not the scene expected"),
             })
             .unwrap();
         let rainbow = args(&["--scene", "rainbow"]);
@@ -281,6 +345,49 @@ mod tests {
         // closing: 1
         guard.closing();
         assert_eq!(scene_command(&off, || Ok(dir.clone())), 1, "closing");
+        drop(guard);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn apply_command_asks_a_running_instance_or_restores_here() {
+        let never = || -> std::io::Result<PathBuf> { panic!("looked for the instance") };
+        for bad in [&["--apply", "x"][..], &["--apply=1"], &["x", "--apply"]] {
+            assert_eq!(apply_command(&args(bad), false, never, || ()), 2, "{bad:?}");
+        }
+        let apply = args(&["--apply"]);
+        let ran = std::cell::Cell::new(false);
+        assert_eq!(apply_command(&apply, true, never, || ran.set(true)), 0);
+        assert!(ran.take(), "mock: restored here, with no lock");
+        // nothing running: restored here, holding the lock meanwhile
+        let dir = temp_dir("apply");
+        let here = || {
+            assert!(instance::try_start(&dir, "rgbgui").unwrap().is_none());
+            ran.set(true);
+        };
+        assert_eq!(apply_command(&apply, false, || Ok(dir.clone()), here), 0);
+        assert!(ran.take());
+        // running: asked to restore through the Link, never restored here
+        let guard = match instance::start(&dir, "rgbgui").unwrap() {
+            instance::Start::First(guard) => guard,
+            instance::Start::Shown => panic!("the lock was released"),
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (window_closer, closer) = (guard.closer(), guard.closer());
+        let send = move |c| tx.send(c).is_ok();
+        guard
+            .on_request(move |request| match request {
+                Request::Apply(ack) if closer.is_closing() => ack.closing(),
+                Request::Apply(ack) => queue(&send, Command::Restore, ack),
+                _ => panic!("not the apply expected"),
+            })
+            .unwrap();
+        let here = || panic!("restored beside a running instance");
+        assert_eq!(apply_command(&apply, false, || Ok(dir.clone()), here), 0);
+        assert_eq!(rx.try_recv(), Ok(Command::Restore));
+        // closing: 1
+        window_closer.close();
+        assert_eq!(apply_command(&apply, false, || Ok(dir.clone()), here), 1);
         drop(guard);
         std::fs::remove_dir_all(dir).unwrap();
     }
