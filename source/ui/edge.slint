@@ -69,7 +69,8 @@ export component ScrollThumb {
     private property <length> scrollable: root.content-height - root.visible-height;
     private property <length> length: max(16px, root.track * root.visible-height / root.content-height);
 
-    if root.scrollable > 0: Rectangle {
+    // more than half a pixel (#278): rows in rem can add up a few µpx past the view in f32
+    if root.scrollable > 0.5px: Rectangle {
         width: 6px;
         height: root.length;
         x: parent.width - 4px - self.width;

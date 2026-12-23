@@ -123,6 +123,8 @@ async fn scenario() {
     let closed = || mode().accessible_expanded() == Some(false);
     set(&ui, "mock:keyboard/mode", "Ripple");
     until("Ripple", || mode_is(4)).await;
+    // whole pixels (#278), so what follows it in a row stays on the pixel grid
+    assert_eq!(mode().size().width.fract(), 0.0, "{:?}", mode().size());
     // a click opens the whole list: every row lies inside it
     mode().single_click(PointerEventButton::Left).await;
     until("opened by a click", opened).await;
