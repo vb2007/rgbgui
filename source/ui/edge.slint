@@ -5,21 +5,15 @@ import { Theme } from "theme.slint";
 // the dark scheme, and their palette can't be overridden (#146). These draw the app's own parts
 // at Theme.border, at least 3:1 against the page in both schemes.
 
-// Set while a drop-down's list is open (FitComboBox). The list is as wide as the box inside the
-// ring, so the rings of the drop-downs under it would show as slivers along both its edges.
-export global Rings {
-    in-out property <bool> hidden;
-}
-
 // A 1 px ring around its parent's edge.
 export component Edge inherits Rectangle {
     border-width: 1px;
     border-radius: 5px;
-    border-color: Rings.hidden ? transparent : Theme.border;
+    border-color: Theme.border;
 }
 
-// Rings a LineEdit or SpinBox (drop-downs ring themselves: FitComboBox), 1 px outside it: clear of the field's own focus ring,
-// and inside the wrapper, so a scroll view can't clip it.
+// Rings a LineEdit or SpinBox (drop-downs ring themselves: FitComboBox), 1 px outside it: clear
+// of the field's own focus ring, and inside the wrapper, so a scroll view can't clip it.
 export component Edged inherits Rectangle {
     HorizontalLayout {
         padding: 1px;

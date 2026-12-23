@@ -536,7 +536,7 @@ async fn scenario() {
         "Pulse"
     );
     // The mock's long fourth Effect option makes the drop-down (FitComboBox) wider than its
-    // 200 px floor, so no option is cut off in the box or its list.
+    // 200 px floor.
     let width = element(&ui, "mock:motherboard/effect").size().width;
     assert!(
         width > 200.0,
