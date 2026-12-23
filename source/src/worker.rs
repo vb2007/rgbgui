@@ -241,7 +241,8 @@ pub fn run_until(
     serve(devices, commands, send, stop, Instant::now);
 }
 
-/// Whether to print where startup and scenes spend their time (#198, #226) on stderr.
+/// Whether to print where startup (#226) and each scene (#198) spend their time on stderr:
+/// `RGBGUI_SCENE_TIMING` is set.
 fn timing() -> bool {
     std::env::var_os("RGBGUI_SCENE_TIMING").is_some()
 }
@@ -454,7 +455,7 @@ fn restore_reconnected(slots: &mut [Slot], done: u64, send: &impl Fn(Update), no
     }
 }
 
-/// Plans `scene` on every device, applies the plans slow devices last, and sends each written
+/// Plans `scene` on every device, applies the plans cheapest first by `cost`, and sends each written
 /// device's new state, numbered `seq` like the scene. One device failing, or its driver
 /// panicking while planning or writing, doesn't stop the others: it reports the error and,
 /// like a failed write, sends its error state.
@@ -480,7 +481,7 @@ fn show_scene(
         .iter()
         .map(|p| p.as_ref().map_or(Duration::ZERO, |p| p.cost))
         .collect();
-    let mut timing = vec![format!("planned in {:?}", start.elapsed())];
+    let mut lines = vec![format!("planned in {:?}", start.elapsed())];
     let mut results = Vec::new();
     for i in scene::order(&cost).into_iter().filter(|&i| lit[i]) {
         let slot = &mut slots[i];
@@ -549,7 +550,7 @@ fn show_scene(
             }
             send(Update::Device(DeviceState { seq, ..state }));
         }
-        timing.push(format!(
+        lines.push(format!(
             "{} at +{at:.1?}: wrote {wrote:.1?}, read {read:.1?}",
             slot.id
         ));
@@ -559,10 +560,10 @@ fn show_scene(
             error,
         });
     }
-    // #198: where a scene's time goes, per device, when RGBGUI_SCENE_TIMING is set
-    if std::env::var_os("RGBGUI_SCENE_TIMING").is_some() {
-        timing.push(format!("done at +{:.1?}", start.elapsed()));
-        eprintln!("rgbgui: scene {seq} timing: {}", timing.join("; "));
+    // #198: where a scene's time goes, per device
+    if timing() {
+        lines.push(format!("done at +{:.1?}", start.elapsed()));
+        eprintln!("rgbgui: scene {seq} timing: {}", lines.join("; "));
     }
     results
 }

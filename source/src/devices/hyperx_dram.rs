@@ -888,7 +888,7 @@ fn update(
 
 /// A scene on every detected DIMM, brightness first (a scene is meant to be seen) and the
 /// mode last, so the final write carries the whole look. Off is the Off mode (E3←01, dark on
-/// both DIMMs by eye in #8). Every change goes out twice (`send_repeated`), so the plan is slow.
+/// both DIMMs by eye in #8). Every change goes out twice (`send_repeated`), which its `cost` counts.
 /// From a per-LED mode (`current`), the scene starts with Off: there every LED colour and the
 /// brightness would each resend the whole per-LED frame, and in Off they're only kept.
 fn scene_plan(scene: &Scene, blocks: &[u8], current: Option<usize>) -> ScenePlan {

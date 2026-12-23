@@ -1,6 +1,6 @@
-//! Replaying control changes through `Device::set`, and showing a lighting scene on every
-//! device (#76). #82 (reapply at login and on reconnect) replays its saved changes through
-//! `replay` too, so both paths report failures the same way.
+//! Showing a lighting scene on every device (#76) through `Device::apply_scene` (one `set` per
+//! change unless the driver writes a whole look at once, #198), and replaying control changes
+//! through `Device::set`, which #82 (reapply at login and on reconnect) uses for saved changes.
 
 use crate::model::{Device, Fit, Scene, ScenePlan, Value};
 use std::collections::BTreeMap;
