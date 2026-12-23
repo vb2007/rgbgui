@@ -67,8 +67,6 @@ struct Plan {
     prepare: fn(&[Control]) -> Vec<(String, Value)>,
     /// Reported when the restore writes went through ("restored", "turned off (...)").
     restored: &'static str,
-    /// Reported when there is nothing to restore: what the user is left with.
-    left: &'static str,
     /// Whether the device can show the test now (enabled, writable). Else it's skipped.
     ready: fn(&[Control]) -> Result<(), String>,
 }
@@ -511,7 +509,6 @@ const PLANS: [Plan; 7] = [
         ready: g733_ready,
         prepare: no_prepare,
         restored: "turned off (its earlier lighting can't be read back)",
-        left: "headset lights turned off: they come back at the headset's next power cycle, or pick an effect in the app",
     },
     Plan {
         prefix: "hyperx_dram:",
@@ -522,7 +519,6 @@ const PLANS: [Plan; 7] = [
         ready: hyperx_ready,
         prepare: no_prepare,
         restored: "turned off (its earlier lighting can't be read back)",
-        left: "",
     },
     Plan {
         prefix: "gigabyte_fusion2:",
@@ -533,7 +529,6 @@ const PLANS: [Plan; 7] = [
         ready: fusion2_ready,
         prepare: no_prepare,
         restored: "turned off (its earlier lighting can't be read back): pick an effect in the app",
-        left: "",
     },
     Plan {
         prefix: "steam_controller:",
@@ -544,7 +539,6 @@ const PLANS: [Plan; 7] = [
         ready: steam_ready,
         prepare: steam_prepare,
         restored: "light on at 100 (its old level can't be read back); hold released if taken",
-        left: "",
     },
     Plan {
         prefix: "g502:",
@@ -555,7 +549,6 @@ const PLANS: [Plan; 7] = [
         ready: g502_ready,
         prepare: no_prepare,
         restored: "restored (stored profile shown again)",
-        left: "",
     },
     Plan {
         prefix: "ajazz_ak820_max:",
@@ -566,7 +559,6 @@ const PLANS: [Plan; 7] = [
         ready: ak820_ready,
         prepare: no_prepare,
         restored: "restored",
-        left: "",
     },
     Plan {
         prefix: "gigabyte_rtx4060ti:",
@@ -577,7 +569,6 @@ const PLANS: [Plan; 7] = [
         ready: gpu_ready,
         prepare: no_prepare,
         restored: "turned off (its earlier lighting can't be read back; nothing saved to the card)",
-        left: "",
     },
 ];
 
@@ -608,7 +599,7 @@ fn restore_note(plan: &Plan) -> String {
         "ajazz_ak820_max:" => {
             "writes back effect, colour_mode or colour, brightness and backlight as read before step 1".into()
         }
-        _ => format!("none: {}", plan.left),
+        _ => "none".into(),
     }
 }
 
@@ -780,7 +771,6 @@ struct Touched {
     device: Box<dyn Device>,
     restore: Vec<(String, Value)>,
     restored: &'static str,
-    left: &'static str,
 }
 
 fn run_live() -> Vec<String> {
@@ -858,7 +848,6 @@ fn run_with(
                     device,
                     restore,
                     restored: plan.restored,
-                    left: plan.left,
                 });
             }
             break 'devices;
@@ -881,7 +870,6 @@ fn run_with(
                         device,
                         restore,
                         restored: plan.restored,
-                        left: plan.left,
                     });
                 }
                 break 'devices;
@@ -900,7 +888,6 @@ fn run_with(
                         device,
                         restore,
                         restored: plan.restored,
-                        left: plan.left,
                     });
                     break 'devices;
                 }
@@ -910,13 +897,12 @@ fn run_with(
             device,
             restore,
             restored: plan.restored,
-            left: plan.left,
         });
     }
     for t in &mut touched {
         let id = t.device.id();
         if t.restore.is_empty() {
-            report.push(format!("{id}: {}", t.left));
+            report.push(format!("{id}: nothing to restore"));
             continue;
         }
         match apply(t.device.as_mut(), &t.restore) {
