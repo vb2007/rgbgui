@@ -2938,9 +2938,10 @@ pub struct ResetBackup {
     picture: Option<[[u8; 3]; 128]>,
 }
 
-/// The settings a backup holds, in the order a restore writes them; the active layer last.
+/// The settings a backup holds, in the order a restore writes them: the active layer before
+/// the switch preset, which belongs to a layer and is written for layer 0 only.
 const SETTINGS: [&str; 6] = [
-    "lighting", "options", "debounce", "sleep", "preset", "layer",
+    "lighting", "options", "debounce", "sleep", "layer", "preset",
 ];
 
 /// Each of `SETTINGS`' write frames for `s`; `None` where its value doesn't encode.
@@ -2951,8 +2952,8 @@ fn settings_frames(s: &State) -> Vec<(&'static str, Option<Report>)> {
         Some(packet(op::SET_KBOPTION, &options)),
         encode_debounce(s.debounce),
         encode_sleep(s.sleep),
-        encode_hall_preset(s.hall_preset),
         encode_layer(s.profile),
+        encode_hall_preset(s.hall_preset),
     ];
     SETTINGS.into_iter().zip(frames).collect()
 }
@@ -3162,8 +3163,9 @@ enum RestoreWrite {
 }
 
 /// What a restore writes to bring the board from `now` (and the keymaps and macros loaded
-/// since the reset) back to `backup`, and what it can't put back. Settings first, then the
-/// keymaps, macros and picture, the active layer last.
+/// since the reset) back to `backup`, and what it can't put back. Settings first, in
+/// `SETTINGS` order, then the keymaps, macros and picture. The switch preset goes only when
+/// the backup's layer is 0 (`layer_guard`), after the layer frame has put the board there.
 /// shortcut: the rows of mod-tap and DKS keys (layers 1..3, 5..7) aren't restored, as no key is
 /// in those modes after a reset; set the modes again, then the rows.
 fn plan_restore(
@@ -3174,18 +3176,27 @@ fn plan_restore(
     let mut writes = Vec::new();
     let mut skipped = Vec::new();
     let current: Vec<_> = settings_frames(now);
-    let mut last = None;
+    let same = |name: &str, frame: &Report| {
+        current
+            .iter()
+            .any(|(n, f)| *n == name && *f == Some(*frame))
+    };
+    let layer = backup.settings.iter().find(|(n, _)| n == "layer");
+    let layer_moves = layer.is_some_and(|(n, f)| !same(n, f));
     for (name, frame) in &backup.settings {
-        let same = current.iter().any(|(n, f)| n == name && *f == Some(*frame));
-        if same {
+        if name == "preset" {
+            if layer.is_none_or(|(_, f)| f[1] != 0) {
+                skipped.push("switch preset (key layer 2)".into());
+                continue;
+            }
+            // after a layer change, the preset read now was another layer's
+            if same(name, frame) && !layer_moves {
+                continue;
+            }
+        } else if same(name, frame) {
             continue;
         }
-        let write = RestoreWrite::Frame(name.clone(), *frame);
-        if name == "layer" {
-            last = Some(write);
-        } else {
-            writes.push(write);
-        }
+        writes.push(RestoreWrite::Frame(name.clone(), *frame));
     }
     for layer in [Layer::Base1, Layer::Base2, Layer::Fn] {
         let Some(map) = stored.layers[layer.index()] else {
@@ -3216,7 +3227,6 @@ fn plan_restore(
     if let Some(p) = backup.picture {
         writes.push(RestoreWrite::Picture(Box::new(p)));
     }
-    writes.extend(last);
     (writes, skipped)
 }
 
@@ -6206,12 +6216,7 @@ mod tests {
         assert_eq!(backup.layers[Layer::Base1.index()][61], [0, 0, 0x44, 0]);
         assert_eq!(backup.macros.len(), usize::from(MACRO_SLOTS));
         let names: Vec<_> = backup.settings.iter().map(|(n, _)| n.as_str()).collect();
-        assert_eq!(
-            names,
-            [
-                "lighting", "options", "debounce", "sleep", "preset", "layer"
-            ]
-        );
+        assert_eq!(names, SETTINGS);
         // resting: no reopen until the quiet is over
         assert_eq!(dev.link().err().unwrap().kind(), io::ErrorKind::WouldBlock);
         dev.clock.0.set(dev.clock.0.get() + RESET_QUIET);
@@ -6422,7 +6427,7 @@ mod tests {
     }
 
     #[test]
-    fn a_restore_writes_only_what_differs_with_the_layer_last() {
+    fn a_restore_writes_only_what_differs_the_layer_before_the_preset() {
         let state = captured_state();
         let mut was = state.clone();
         was.debounce = state.debounce + 1;
@@ -6465,8 +6470,41 @@ mod tests {
                 RestoreWrite::Picture(_) => "picture".into(),
             })
             .collect();
-        assert_eq!(kinds, ["debounce", "keymap_1 60", "macro 0", "layer"]);
-        assert_eq!(skipped, ["key-mode rows"]);
+        assert_eq!(kinds, ["debounce", "layer", "keymap_1 60", "macro 0"]);
+        // a backup taken on key layer 2 holds layer 2's preset, which is never written
+        assert_eq!(skipped, ["switch preset (key layer 2)", "key-mode rows"]);
+        let names = |writes: &[RestoreWrite]| -> Vec<String> {
+            let frame = |w: &RestoreWrite| match w {
+                RestoreWrite::Frame(n, _) => Some(n.clone()),
+                _ => None,
+            };
+            writes.iter().filter_map(frame).collect()
+        };
+        let frames = |st: &State| -> Vec<(String, Report)> {
+            settings_frames(st)
+                .into_iter()
+                .map(|(n, f)| (n.to_string(), f.unwrap()))
+                .collect()
+        };
+        // on layer 0 in the backup, the board now on layer 2: the layer, then the preset,
+        // though the preset read on layer 2 looks the same
+        let mut on2 = state.clone();
+        on2.profile = 4;
+        let layer0 = ResetBackup {
+            settings: frames(&state),
+            ..backup_of(&state)
+        };
+        assert_eq!(
+            names(&plan_restore(&layer0, &on2, &stored).0),
+            ["layer", "preset"]
+        );
+        // both on layer 0: a changed preset goes alone
+        let mut comfort = state.clone();
+        comfort.hall_preset = (state.hall_preset + 1) % 4;
+        assert_eq!(
+            names(&plan_restore(&layer0, &comfort, &stored).0),
+            ["preset"]
+        );
         // nothing differs: nothing to write
         let mut same = backup.clone();
         same.settings = settings_frames(&state)
