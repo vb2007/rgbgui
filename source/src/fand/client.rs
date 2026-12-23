@@ -17,6 +17,8 @@ pub fn socket() -> PathBuf {
 
 /// The whole exchange: the helper answers between its 1 s ticks.
 const DEADLINE: Duration = Duration::from_secs(3);
+/// The shortest wait set on the socket: zero would mean no timeout at all.
+const MIN_WAIT: Duration = Duration::from_millis(1);
 /// The longest reply taken, as the helper caps a request (`REQUEST_MAX`).
 const REPLY_MAX: usize = 64 * 1024;
 
@@ -28,11 +30,8 @@ pub fn request(socket: &Path, req: &Json) -> io::Result<Json> {
 
 pub(crate) fn exchange(socket: &Path, req: &Json, deadline: Duration) -> io::Result<Json> {
     let end = Instant::now() + deadline;
-    let left = || {
-        let left = end.saturating_duration_since(Instant::now());
-        // a zero timeout means "none": an expired deadline still waits only a millisecond
-        Some(left.max(Duration::from_millis(1)))
-    };
+    // a zero timeout means "none": an expired deadline still waits only a millisecond
+    let left = || end.saturating_duration_since(Instant::now()).max(MIN_WAIT);
     let timed_out = |e: io::Error| match e.kind() {
         io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => io::Error::new(
             io::ErrorKind::TimedOut,
@@ -43,8 +42,8 @@ pub(crate) fn exchange(socket: &Path, req: &Json, deadline: Duration) -> io::Res
         ),
         _ => e,
     };
-    let mut stream = connect(socket, left().unwrap_or_default()).map_err(timed_out)?;
-    stream.set_write_timeout(left())?;
+    let mut stream = connect(socket, left()).map_err(timed_out)?;
+    stream.set_write_timeout(Some(left()))?;
     stream
         .write_all(format!("{req}\n").as_bytes())
         .map_err(timed_out)?;
@@ -57,7 +56,7 @@ pub(crate) fn exchange(socket: &Path, req: &Json, deadline: Duration) -> io::Res
         if line.len() > REPLY_MAX {
             return Err(io::Error::other("the fan helper's reply is too long"));
         }
-        stream.set_read_timeout(left())?;
+        stream.set_read_timeout(Some(left()))?;
         match stream.read(&mut buf).map_err(timed_out)? {
             0 => break,
             n => line.extend_from_slice(&buf[..n]),
@@ -83,6 +82,13 @@ pub(crate) fn address(path: &Path) -> io::Result<(libc::sockaddr_un, libc::sockl
     let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
     addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
     let bytes = path.as_os_str().as_bytes();
+    if bytes.is_empty() {
+        // a leading NUL would name an abstract socket instead
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "no socket path",
+        ));
+    }
     if bytes.len() >= addr.sun_path.len() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -107,15 +113,23 @@ pub(crate) fn unix_socket() -> io::Result<OwnedFd> {
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
+/// A socket timeout of at least `MIN_WAIT`: {0, 0}, from zero or a sub-microsecond rest,
+/// would mean wait for ever.
+fn timeval(timeout: Duration) -> libc::timeval {
+    let t = timeout.max(MIN_WAIT);
+    libc::timeval {
+        tv_sec: t.as_secs() as libc::time_t,
+        tv_usec: t.subsec_micros() as libc::suseconds_t,
+    }
+}
+
 /// `UnixStream::connect` with a timeout, which std lacks: a helper that hangs without
 /// accepting fills its queue, and a plain connect would then block the device worker for good.
 /// Linux gives up after SO_SNDTIMEO with EAGAIN.
 fn connect(path: &Path, timeout: Duration) -> io::Result<UnixStream> {
+    let (addr, len) = address(path)?;
     let fd = unix_socket()?;
-    let tv = libc::timeval {
-        tv_sec: timeout.as_secs() as libc::time_t,
-        tv_usec: timeout.subsec_micros() as libc::suseconds_t,
-    };
+    let tv = timeval(timeout);
     // SAFETY: tv outlives the call, and its size is passed with it.
     let r = unsafe {
         libc::setsockopt(
@@ -129,7 +143,6 @@ fn connect(path: &Path, timeout: Duration) -> io::Result<UnixStream> {
     if r < 0 {
         return Err(io::Error::last_os_error());
     }
-    let (addr, len) = address(path)?;
     // SAFETY: addr outlives the call, and len is its filled length.
     let r = unsafe { libc::connect(fd.as_raw_fd(), (&raw const addr).cast(), len) };
     if r < 0 {
@@ -141,6 +154,20 @@ fn connect(path: &Path, timeout: Duration) -> io::Result<UnixStream> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_socket_timeout_is_never_zero_and_an_empty_path_is_refused() {
+        for d in [Duration::ZERO, Duration::from_nanos(999)] {
+            let tv = timeval(d);
+            assert_eq!((tv.tv_sec, tv.tv_usec), (0, 1000), "{d:?}");
+        }
+        let tv = timeval(Duration::from_millis(2500));
+        assert_eq!((tv.tv_sec, tv.tv_usec), (2, 500_000));
+        let e = address(Path::new("")).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
+        let e = request(Path::new(""), &serde_json::json!({"cmd": "status"})).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
+    }
 
     /// A helper that hung without accepting: a listening socket whose queue is full.
     #[test]
