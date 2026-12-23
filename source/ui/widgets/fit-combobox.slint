@@ -1,6 +1,6 @@
 import { ComboBox } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
-import { Edge } from "../edge.slint";
+import { Edge, Rings } from "../edge.slint";
 
 // The house drop-down (#201), used in place of the std ComboBox. Fluent sizes its box to the
 // current option only, and its list is exactly as wide as the box, so longer options were cut
@@ -56,6 +56,12 @@ export component FitComboBox inherits Rectangle {
         }
         selected(v) => {
             root.selected(v);
+        }
+        // Fluent's ComboBox reports its list open through this.
+        // shortcut: a box destroyed with its list open (its row rebuilt by a refresh) leaves the
+        // rings hidden until a list opens and closes again; count open lists if that shows up.
+        changed accessible-expanded => {
+            Rings.hidden = self.accessible-expanded;
         }
     }
 
