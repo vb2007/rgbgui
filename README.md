@@ -41,9 +41,11 @@ sudo ./install.sh
 
 The installer puts the app in `/usr/local/bin`, its menu entry and icon in `/usr/local/share`, and the [device rules](#device-permissions) in `/usr/local/lib/udev/rules.d` and `/usr/local/lib/modules-load.d`, leaving `/etc` to you. Then it loads `i2c-dev` and reloads the udev rules. Log out and back in, or reboot, so your user can open the devices. `--prefix /usr` installs under `/usr` instead. Running it again upgrades in place.
 
+Run in a terminal, the installer also asks whether to restore your saved device settings at login. Yes puts `rgbgui-apply.desktop`, which runs `rgbgui --apply`, in your autostart folder (`$XDG_CONFIG_HOME/autostart`, by default `~/.config/autostart`). GNOME, KDE and Xfce run it; Hyprland doesn't, so add `exec-once = rgbgui --apply` there instead. `--autostart` or `--no-autostart` answers without asking. Without a terminal or either option, it's off on a first install, and a reinstall keeps your choice.
+
 RGB GUI runs once per user, so two copies never drive the same devices at the same time. Starting it again, from the app menu or a terminal, brings the running window forward instead of opening a second one. On Wayland the compositor decides whether that focuses the window or only marks it as wanting attention; on Hyprland, `misc:focus_on_activate` makes it focus. Demo mode (`RGBGUI_MOCK=1`) doesn't take part.
 
-To remove it, run `sudo ./uninstall.sh` from the same folder, with the same `--prefix` if you gave one. It keeps your settings in `~/.config/rgbgui` unless you add `--purge`.
+To remove it, run `sudo ./uninstall.sh` from the same folder, with the same `--prefix` if you gave one. It removes the login autostart, and keeps your settings in `~/.config/rgbgui` unless you add `--purge`.
 
 ## Scenes
 

@@ -3,16 +3,22 @@
 set -eu
 
 usage() {
-    echo "Usage: sudo ./install.sh [--prefix DIR]"
+    echo "Usage: sudo ./install.sh [--prefix DIR] [--autostart | --no-autostart]"
     echo "Installs everything under DIR (default /usr/local). udev and modules-load.d read"
     echo "only /usr and /usr/local, so pick one of those for the device rules to work."
+    echo "--autostart restores your saved device settings at login (rgbgui --apply), through"
+    echo "your XDG autostart folder; --no-autostart removes that. Without either it asks in a"
+    echo "terminal, and otherwise leaves it as it was (off on a first install)."
 }
 
 prefix=/usr/local
+autostart=
 while [ $# -gt 0 ]; do
     case $1 in
         --prefix) prefix=${2:?--prefix needs a directory}; shift 2 ;;
         --prefix=*) prefix=${1#--prefix=}; shift ;;
+        --autostart) autostart=yes; shift ;;
+        --no-autostart) autostart=no; shift ;;
         -h | --help) usage; exit 0 ;;
         *) usage >&2; exit 2 ;;
     esac
@@ -63,6 +69,56 @@ for f in /etc/udev/rules.d/70-rgbgui.rules /etc/modules-load.d/rgbgui-i2c.conf; 
     fi
 done
 
+# The login autostart belongs to the user who ran sudo, not root, and is written as that user,
+# so a link planted in their folder can't make root overwrite another file.
+user=${SUDO_USER:-root}
+home=$(getent passwd "$user" | cut -d: -f6)
+case ${XDG_CONFIG_HOME:-} in
+    /*) config=$XDG_CONFIG_HOME ;;
+    *) config=$home/.config ;;
+esac
+entry=$config/autostart/rgbgui-apply.desktop
+as_user() { if [ "$user" = root ]; then "$@"; else runuser -u "$user" -- "$@"; fi; }
+if [ -z "$home" ]; then
+    echo "warning: no home folder for $user; skipped the login autostart" >&2
+    autostart=
+elif [ -z "$autostart" ] && [ -t 0 ]; then
+    if [ -e "$entry" ]; then choices=Y/n; else choices=y/N; fi
+    printf "Restore your saved device settings at login (rgbgui --apply)? [%s] " "$choices"
+    read -r answer || answer=
+    case $answer in
+        [Yy]*) autostart=yes ;;
+        [Nn]*) autostart=no ;;
+    esac
+fi
+off="No login autostart: run sudo ./install.sh --autostart to restore saved settings at login."
+# Kept as it was, but rewritten so it runs this install's copy.
+if [ -z "$autostart" ] && [ -n "$home" ] && [ -e "$entry" ]; then autostart=yes; fi
+case $autostart in
+    yes)
+        if as_user mkdir -p "$config/autostart" && as_user sh -c 'cat >"$1"' sh "$entry" <<ENTRY
+[Desktop Entry]
+Type=Application
+Name=RGB GUI: restore settings
+Comment=Writes back the saved settings of devices whose "Restore on reconnect" is on
+Exec=$prefix/bin/rgbgui --apply
+Icon=$app
+Terminal=false
+ENTRY
+        then
+            login="At login, $entry restores your saved device settings. Desktops that
+follow XDG autostart (GNOME, KDE, Xfce) run it; on Hyprland and other compositors that
+don't, add exec-once = rgbgui --apply to their config instead, or use --no-autostart."
+        else
+            echo "warning: couldn't write $entry as $user; no login autostart" >&2
+            login=$off
+        fi ;;
+    no)
+        as_user rm -f "$entry" || echo "warning: couldn't remove $entry as $user" >&2
+        login=$off ;;
+    *) login=$off ;;
+esac
+
 cat <<MSG
 
 RGB GUI is installed in $prefix/bin/rgbgui.
@@ -72,4 +128,5 @@ such as OpenRGB's rules, stays until the device node is recreated: a reboot is s
 Note: the I2C rule gives the logged-in user the whole chipset SMBus, including the
 RAM sticks' SPD EEPROMs, as the README explains.
 Start it from your app menu, or run: rgbgui
+$login
 MSG

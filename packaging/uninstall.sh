@@ -74,6 +74,17 @@ try udevadm trigger --subsystem-match=hidraw --subsystem-match=i2c-dev
 # Under sudo, ~ is root's home: the settings belong to the user who ran sudo.
 user=${SUDO_USER:-root}
 home=$(getent passwd "$user" | cut -d: -f6)
+
+# install.sh --autostart's entry, removed as that user, like it was written.
+case ${XDG_CONFIG_HOME:-} in
+    /*) entry=$XDG_CONFIG_HOME/autostart/rgbgui-apply.desktop ;;
+    *) entry=$home/.config/autostart/rgbgui-apply.desktop ;;
+esac
+if [ -n "$home" ] && [ -e "$entry" ]; then
+    if [ "$user" = root ]; then rm -f "$entry"; else runuser -u "$user" -- rm -f "$entry"; fi
+    echo "Removed the login autostart $entry."
+fi
+
 config=$home/.config/rgbgui
 if [ -n "$purge" ]; then
     if [ -n "$home" ] && [ -d "$config" ]; then
