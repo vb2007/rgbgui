@@ -340,4 +340,102 @@ pub(crate) mod tests {
         assert!(n.read(&id, Some(60)).unwrap().foreign);
         assert!(!n.read(&id, None).unwrap().foreign);
     }
+
+    /// #195's first live step, run by the user who watches and listens: GPU `0000:01:00.0`'s
+    /// fan 0 to 100 % for 10 s, then back to the driver's default. It prints each reading
+    /// (policy, target, duty, RPM, temperature) every 0.5 s, to show whether the speed ramps or
+    /// jumps. Writes need root with CAP_SYS_ADMIN; without it the set fails cleanly and nothing
+    /// changes. The default is written back by a guard, also on a panic, Ctrl-C or SIGTERM.
+    /// With `RGBGUI_FAN_STEP=restore` it only hands the fan back (SetDefault), for a one-line
+    /// fix if anything ever went wrong.
+    ///
+    /// `RGBGUI_LIVE_WRITE=fand::gpu::tests::fan_live <test binary> fand::gpu::tests::fan_live --exact --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn fan_live() {
+        use crate::nvml::Api;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        if !crate::devices::live_write_opt_in("fand::gpu::tests::fan_live") {
+            return;
+        }
+        static STOP: AtomicBool = AtomicBool::new(false);
+        extern "C" fn on_signal(_: libc::c_int) {
+            STOP.store(true, Ordering::SeqCst);
+        }
+        // Ctrl-C or SIGTERM ends the watch early, and the guard still sends SetDefault
+        for sig in [libc::SIGINT, libc::SIGTERM] {
+            // SAFETY: a handler that only stores to an atomic; sigaction is zero-initialised.
+            unsafe {
+                let mut action: libc::sigaction = std::mem::zeroed();
+                action.sa_sigaction = on_signal as *const () as usize;
+                libc::sigemptyset(&mut action.sa_mask);
+                libc::sigaction(sig, &action, std::ptr::null_mut());
+            }
+        }
+        const GPU: &str = "0000:01:00.0";
+        const FAN: u32 = 0;
+        let nvml = crate::nvml::load().expect("NVML");
+        let show = |when: &str| {
+            println!(
+                "{when}: policy {:?}, target {:?} %, duty {:?} %, rpm {:?}, {:?} °C",
+                nvml.fan_policy(GPU, FAN).ok(),
+                nvml.target_fan_duty(GPU, FAN).ok(),
+                nvml.fan_duty(GPU, FAN).ok(),
+                nvml.fan_rpm(GPU, FAN).ok(),
+                nvml.temperature(GPU).ok(),
+            )
+        };
+        println!(
+            "{GPU} {:?}: {:?} fans, min/max {:?} %",
+            nvml.name(GPU).ok(),
+            nvml.num_fans(GPU).ok(),
+            nvml.min_max_fan_duty(GPU).ok()
+        );
+        show("before");
+        if std::env::var("RGBGUI_FAN_STEP").as_deref() == Ok("restore") {
+            println!("write: nvmlDeviceSetDefaultFanSpeed_v2({GPU}, {FAN})");
+            println!("-> {:?}", nvml.set_default_fan_duty(GPU, FAN));
+            show("after");
+            assert_eq!(
+                nvml.fan_policy(GPU, FAN).ok(),
+                Some(0),
+                "not back to the driver's control"
+            );
+            return;
+        }
+        println!("write: nvmlDeviceSetFanSpeed_v2({GPU}, {FAN}, 100)");
+        if let Err(e) = nvml.set_fan_duty(GPU, FAN, 100) {
+            println!("-> refused, nothing changed: {e}");
+            show("after the refused write");
+            return;
+        }
+        println!("-> ok");
+        struct HandBack<'a>(&'a crate::nvml::Nvml);
+        impl Drop for HandBack<'_> {
+            fn drop(&mut self) {
+                println!("write: nvmlDeviceSetDefaultFanSpeed_v2({GPU}, {FAN})");
+                println!("-> {:?}", self.0.set_default_fan_duty(GPU, FAN));
+            }
+        }
+        let back = HandBack(&nvml);
+        let start = std::time::Instant::now();
+        for _ in 0..20 {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            if STOP.load(Ordering::SeqCst) {
+                println!("interrupted: handing the fan back now");
+                break;
+            }
+            show(&format!("{:4.1} s", start.elapsed().as_secs_f32()));
+        }
+        drop(back);
+        for _ in 0..6 {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            show(&format!("{:4.1} s", start.elapsed().as_secs_f32()));
+        }
+        assert_eq!(
+            nvml.fan_policy(GPU, FAN).ok(),
+            Some(0),
+            "not back to the driver's control"
+        );
+    }
 }
