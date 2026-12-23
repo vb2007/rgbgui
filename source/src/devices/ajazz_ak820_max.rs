@@ -2905,10 +2905,17 @@ fn reset_controls(
             "Lost for good",
             "Pairings, switch values, maybe screen pictures".into(),
         ),
+        readout(
+            "reset_also_lost",
+            "Also lost",
+            "Other per-key pictures, other effects' colours".into(),
+        ),
         action("factory_reset", "Factory reset", loaded && !unrestored).confirm(
-            "This erases the keyboard's Bluetooth and 2.4 GHz pairings and the Custom preset's \
-             switch values, and may erase its screen pictures; it can't be undone. Keymaps, \
-             macros and settings are backed up first.",
+            "This erases the keyboard's Bluetooth and 2.4 GHz pairings, and it can't be undone. \
+             Keymaps, macros, settings and the current lighting are backed up first, for \
+             \"Restore from backup\". Not backed up: the Custom preset's switch values, the other \
+             effects' colours, the per-key pictures not shown now, and the screen pictures, which \
+             may be erased. Key modes (toggle, mod-tap, DKS) may be reset, and aren't restored.",
         ),
         readout(
             "reset_backup",
@@ -2927,10 +2934,10 @@ fn reset_controls(
     ];
     if unrestored {
         let why = "Restore the last backup first".into();
-        v.insert(1, readout("reset_wait", "Factory reset", why));
+        v.insert(2, readout("reset_wait", "Factory reset", why));
     } else if !loaded {
         let why = "Waits until keymaps and macros have loaded".into();
-        v.insert(1, readout("reset_wait", "Factory reset", why));
+        v.insert(2, readout("reset_wait", "Factory reset", why));
     }
     if !note.is_empty() {
         v.push(readout("restore_note", "Restore", note.into()));
@@ -3220,8 +3227,9 @@ enum RestoreWrite {
 /// since the reset) back to `backup`, and what it can't put back. Settings first, in
 /// `SETTINGS` order, then the keymaps, macros and picture. The switch preset goes only when
 /// the backup's layer is 0 (`layer_guard`), after the layer frame has put the board there.
-/// shortcut: the rows of mod-tap and DKS keys (layers 1..3, 5..7) aren't restored, as no key is
-/// in those modes after a reset; set the modes again, then the rows.
+/// shortcut: the rows of mod-tap and DKS keys (layers 1..3, 5..7) aren't restored, and whether
+/// a reset clears the key modes is unverified until #183's sitting; set the modes again, then
+/// the rows. Restore them once the sitting shows what the reset keeps.
 fn plan_restore(
     backup: &ResetBackup,
     now: &State,
