@@ -252,6 +252,8 @@ const DEFAULT_RGB: Rgb = [0xFF, 0xFF, 0xFF];
 const DEFAULT_PERIOD_MS: u16 = 5000;
 const DEFAULT_INTENSITY: u8 = 100;
 const EFFECTS: [&str; 4] = ["Off", "Static", "Breathing", "Colour cycle"];
+/// The colour cycle's index in `EFFECTS`, and the factory lighting (#38).
+const CYCLE: u8 = 3;
 /// (zone, control id, label). The firmware calls zone 0 "Logo" and zone 1 "Primary", but
 /// on the headset they are the bottom and top LED of each ear cup's 2-LED strip (live, #38).
 const ZONES: [(u8, &str, &str); 2] = [
@@ -383,8 +385,10 @@ pub struct G733<T: Read + Write> {
     /// A Colour cycle the app wrote read back with its parameters, so a cycle read back
     /// without any is the factory one: a reboot (#213).
     cycle_echo: bool,
-    /// Lights the app wrote were forgotten on a lost link, and no factory cycle has been
-    /// read since: one now is a reboot (#213).
+    /// Lights the app wrote, not both Colour cycles, were forgotten on a lost link, and no
+    /// factory cycle has been read since: one now is a reboot (#213). Two cycles don't count:
+    /// without a lasting echo they read like the factory one, so every timeout would cost a
+    /// false restore.
     forgotten: bool,
     /// A lighting write since the last read: that read doesn't teach `cycle_echo`.
     fresh: bool,
@@ -435,7 +439,10 @@ impl<T: Read + Write> G733<T> {
         let result = f(self);
         if matches!(result, Err(hidpp::Error::Io(_) | hidpp::Error::Timeout)) {
             self.session = None;
-            self.forgotten |= self.lights.iter().any(|l| l.effect.is_some());
+            self.forgotten |= self
+                .lights
+                .iter()
+                .any(|l| l.effect.is_some_and(|e| e != CYCLE));
             self.lights = Default::default();
             self.lost = true;
             // A lost node, not a lone timeout: a flaky link mustn't count as a power cycle.
@@ -490,7 +497,6 @@ impl<T: Read + Write> G733<T> {
             // to one zone can move the other. It counts when a zone was last written
             // otherwise, or as a cycle whose parameters the headset kept reading back (so a
             // factory one can't pass for it), or when the lights were forgotten on a lost link.
-            const CYCLE: u8 = 3;
             // not from the read right after a write: an echo that fades would pass for one
             // that lasts, and every later read would then look like a reboot
             for (r, l) in read.iter().zip(&self.lights) {
@@ -1944,8 +1950,8 @@ mod driver_tests {
         assert_eq!(d.take_reconnected(), None);
     }
 
-    /// Writes a Colour cycle with its own speed to both zones, and reads.
-    /// and reads, as the worker does after a write, then once more, as the timed refresh does.
+    /// Writes a Colour cycle with its own speed to both zones, and reads as the worker does
+    /// after a write, then once more, as the timed refresh does.
     fn custom_cycle(d: &mut G733<Link>) {
         for zone in ["logo", "primary"] {
             d.set(&format!("{zone}.effect"), &Value::Index(3)).unwrap();
@@ -2009,6 +2015,21 @@ mod driver_tests {
         sim.lock().unwrap().reboot();
         d.controls().unwrap();
         assert_eq!(d.take_reconnected(), Some(Reconnect::Diverged));
+    }
+
+    #[test]
+    fn a_lone_timeout_on_the_apps_own_cycles_is_no_reboot() {
+        // with no echo, the app's cycles read exactly like the factory ones
+        let (mut d, sim) = g733(Sim {
+            no_echo: true,
+            ..baseline()
+        });
+        d.controls().unwrap();
+        d.take_reconnected();
+        custom_cycle(&mut d);
+        time_out(&mut d, &sim);
+        d.controls().unwrap();
+        assert_eq!(d.take_reconnected(), None);
     }
 
     #[test]
