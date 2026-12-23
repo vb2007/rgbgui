@@ -8169,8 +8169,9 @@ mod tests {
 
     /// Live #183, one step per run, named by `RGBGUI_AK820_STEP`:
     /// - `reset`: the backup, then the factory reset (the Bluetooth and 2.4 GHz pairings go)
-    /// - `check`: reads only, after the reset: is the board alive (layer 1's Esc and Fn, the Fn
-    ///   layer populated), and the restore's writes printed as frames for the byte check
+    /// - `check`: reads only (it writes no frame), after the reset: is the board alive (layer 1's
+    ///   Esc and Fn, the Fn layer populated), and every restore frame, whole, into
+    ///   `restore-plan.txt` in the backup folder for the byte check
     /// - `restore`: those writes
     ///
     /// `reset` and `restore` run only when `RGBGUI_LIVE_WRITE` names this test.
@@ -8207,27 +8208,39 @@ mod tests {
                 let now = read_state(link).unwrap();
                 eprintln!("now: {now:?}");
                 let (writes, skipped) = plan_restore(&backup, &now, &dev.stored);
+                // every frame whole, one per line, for the byte check: `name hex64`
+                let mut lines = Vec::new();
                 for write in &writes {
                     match write {
-                        RestoreWrite::Frame(name, f) => eprintln!("{name}: {}", to_hex(&f[..16])),
+                        RestoreWrite::Frame(name, f) => lines.push(format!("{name} {}", to_hex(f))),
                         RestoreWrite::Slot(layer, slot, code) => {
                             let f = layer.write(*slot, *code).expect("encodes");
-                            eprintln!("{} slot {slot}: {}", layer.id(), to_hex(&f[..12]));
+                            lines.push(format!("{} slot {slot} {}", layer.id(), to_hex(&f)));
                         }
                         RestoreWrite::Macro(slot, repeat, steps) => {
                             let blob = encode_macro_steps(*repeat, steps).unwrap();
                             for page in encode_macro(*slot, &blob).unwrap() {
-                                eprintln!("macro {}: {}", slot + 1, to_hex(&page[..16]));
+                                lines.push(format!("macro-{:02} {}", slot + 1, to_hex(&page)));
                             }
                         }
                         RestoreWrite::Picture(colors) => {
                             for page in encode_userpic(colors) {
-                                eprintln!("picture: {}", to_hex(&page[..16]));
+                                lines.push(format!("picture {}", to_hex(&page)));
                             }
                         }
                     }
                 }
-                eprintln!("{} writes; not restored: {skipped:?}", writes.len());
+                let plan = dir.join("restore-plan.txt");
+                std::fs::write(&plan, lines.join("\n") + "\n").unwrap();
+                for line in &lines {
+                    eprintln!("{}", &line[..line.len().min(60)]);
+                }
+                eprintln!(
+                    "{} writes, {} frames in {}; not restored: {skipped:?}",
+                    writes.len(),
+                    lines.len(),
+                    plan.display()
+                );
             }
             "restore" => {
                 dev.set("factory_restore", &Value::Trigger)
