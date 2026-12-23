@@ -8,6 +8,7 @@ mkdir -p /tmp/stub && for c in udevadm modprobe; do printf "#!/bin/sh\necho stub
 export PATH="/tmp/stub:$PATH"
 useradd -m tester
 mkdir -p /home/tester/.config/rgbgui && echo x >/home/tester/.config/rgbgui/calibration.conf
+chown -R tester:tester /home/tester/.config # the user's own, as in a real home
 mkdir /t && tar xzf /pkg/rgbgui-*-x86_64-linux.tar.gz -C /t && cd /t/rgbgui-*-x86_64-linux
 echo "== ldd"; ldd ./rgbgui | sed 's/ (0x[0-9a-f]*)//'
 echo "== runtime packages"; sh -c "$PREP" >/dev/null 2>&1; ldd ./rgbgui | grep "not found" || echo "all libraries found"
@@ -37,3 +38,105 @@ done
 echo "== custom prefix /opt/rgbgui"; snap >/tmp/before5
 ./install.sh --prefix /opt/rgbgui >/dev/null 2>&1; ./uninstall.sh --prefix /opt/rgbgui >/dev/null 2>&1; snap >/tmp/after5
 echo "left behind:"; comm -3 /tmp/before5 /tmp/after5 | grep -v '/home/tester/.config' || true
+echo "== login autostart (#257)"
+a=/home/tester/.config/autostart/rgbgui-apply.desktop
+on() { if test -e "$a"; then echo "$1"; else echo "$2"; fi; }
+prompt() { grep -ao 'Restore your saved[^]]*]' || echo "(no question)"; }
+SUDO_USER=tester ./install.sh >/dev/null 2>&1; on "CREATED WITHOUT ASKING" "no terminal, no flag: off"
+SUDO_USER=tester ./install.sh --autostart 2>&1 | tail -3
+stat -c '%U:%G %a %n' /home/tester/.config/autostart "$a"
+grep -E '^(Try)?Exec=' "$a"
+if command -v desktop-file-validate >/dev/null; then desktop-file-validate "$a" && echo "desktop-file-validate OK"; fi
+SUDO_USER=tester ./install.sh >/dev/null 2>&1; on "kept on reinstall" "LOST ON REINSTALL"
+SUDO_USER=tester ./install.sh --prefix /usr >/dev/null 2>&1; echo "reinstalled under /usr: $(grep '^Exec=' "$a")"
+SUDO_USER=tester ./uninstall.sh --prefix /usr >/dev/null 2>&1; on "LEFT BY UNINSTALL" "removed by uninstall"
+SUDO_USER=tester ./install.sh --autostart >/dev/null 2>&1
+SUDO_USER=tester ./install.sh --no-autostart 2>&1 | tail -1; on "LEFT BY --no-autostart" "removed by --no-autostart"
+SUDO_USER=tester ./install.sh --prefix /opt/rgbgui 2>&1 | tail -1; ./uninstall.sh --prefix /opt/rgbgui >/dev/null 2>&1
+echo "-- at the prompt (a terminal through script)"
+printf 'y\n' | SUDO_USER=tester script -qec ./install.sh /dev/null | prompt; on "y: on" "Y DIDN'T TURN IT ON"
+printf '\n' | SUDO_USER=tester script -qec ./install.sh /dev/null | prompt; on "Enter: kept on" "ENTER TURNED IT OFF"
+printf 'n\n' | SUDO_USER=tester script -qec ./install.sh /dev/null >/dev/null; on "N LEFT IT ON" "n: off"
+printf '\n' | SUDO_USER=tester script -qec ./install.sh /dev/null >/dev/null; on "ENTER TURNED IT ON" "Enter: kept off"
+printf 'y\n' | SUDO_USER=tester script -qec './install.sh >/tmp/out 2>&1' /dev/null >/dev/null
+prompt </tmp/out; on "ASKED WITH OUTPUT REDIRECTED" "output to a file: not asked, off"
+echo "-- turned off in the desktop (Hidden=true)"
+SUDO_USER=tester ./install.sh --autostart >/dev/null 2>&1
+runuser -u tester -- sh -c "echo Hidden=true >>$a"
+SUDO_USER=tester ./install.sh 2>&1 | tail -1
+grep -q '^Hidden=true$' "$a" && echo "still Hidden=true" || echo "TURNED BACK ON"
+printf '\n' | SUDO_USER=tester script -qec ./install.sh /dev/null | prompt
+grep -q '^Hidden=true$' "$a" && echo "Enter: still Hidden=true" || echo "ENTER TURNED IT BACK ON"
+SUDO_USER=tester ./install.sh --autostart >/dev/null 2>&1; grep -q Hidden "$a" && echo "STILL HIDDEN" || echo "--autostart: on again"
+rm -f "$a"
+echo "-- a link planted in the user's folder isn't followed as root"
+echo original >/etc/rgbgui-victim
+runuser -u tester -- ln -s /etc/rgbgui-victim "$a"
+SUDO_USER=tester ./install.sh --autostart 2>&1 | grep -E "warning|autostart"
+echo "victim: $(cat /etc/rgbgui-victim)"
+echo "-- nor as plain root with the user's XDG_CONFIG_HOME (su without -)"
+XDG_CONFIG_HOME=/home/tester/.config ./install.sh >/dev/null 2>&1
+XDG_CONFIG_HOME=/home/tester/.config ./install.sh --autostart 2>&1 | tail -3 | head -1
+XDG_CONFIG_HOME=/home/tester/.config ./uninstall.sh 2>&1 | grep autostart
+echo "victim: $(cat /etc/rgbgui-victim); link still there: $(test -L "$a" && echo yes || echo no)"
+rm -f "$a" /etc/rgbgui-victim
+echo "-- doas: DOAS_USER"
+DOAS_USER=tester ./install.sh --autostart >/dev/null 2>&1; stat -c '%U:%G %n' "$a"
+DOAS_USER=tester ./uninstall.sh 2>&1 | grep autostart
+echo "-- XDG_CONFIG_HOME passed through sudo"
+SUDO_USER=tester XDG_CONFIG_HOME=/home/tester/xdg ./install.sh --autostart >/dev/null 2>&1
+stat -c '%U:%G %n' /home/tester/xdg/autostart/rgbgui-apply.desktop
+on "ALSO IN ~/.config" "not in ~/.config"
+SUDO_USER=tester ./install.sh --autostart >/dev/null 2>&1
+SUDO_USER=tester XDG_CONFIG_HOME=/home/tester/xdg ./uninstall.sh 2>&1 | grep autostart
+echo "-- uninstall --purge"
+SUDO_USER=tester ./install.sh --autostart >/dev/null 2>&1
+runuser -u tester -- mkdir -p /home/tester/.config/rgbgui
+SUDO_USER=tester ./uninstall.sh --purge 2>&1 | grep -E "autostart|settings"
+on "LEFT BY --purge" "removed by --purge"
+echo "-- an entry the user can't remove: a warning, and --purge still runs"
+SUDO_USER=tester ./install.sh --autostart >/dev/null 2>&1
+runuser -u tester -- sh -c 'mkdir -p ~/.config/rgbgui && chmod 555 ~/.config/autostart'
+if SUDO_USER=tester ./uninstall.sh --purge >/tmp/out 2>&1; then echo "uninstall finished"; else echo "UNINSTALL STOPPED: rc=$?"; fi
+grep -E "warning|settings" /tmp/out
+runuser -u tester -- chmod 755 /home/tester/.config/autostart; rm -f "$a"
+echo "-- --purge removes as the user: a linked ~/.config isn't followed"
+useradd -m tester2; mkdir -p /etc/rgbgui-victimdir/rgbgui && echo keep >/etc/rgbgui-victimdir/rgbgui/keep
+runuser -u tester2 -- ln -s /etc/rgbgui-victimdir /home/tester2/.config
+SUDO_USER=tester2 ./uninstall.sh --purge 2>&1 | grep -E "warning|settings"
+echo "victim dir: $(cat /etc/rgbgui-victimdir/rgbgui/keep)"
+echo "-- as root without sudo: root's own folder"
+./install.sh --autostart >/dev/null 2>&1; stat -c '%U:%G %a %n' /root/.config/autostart/rgbgui-apply.desktop
+./uninstall.sh >/dev/null 2>&1; test -e /root/.config/autostart/rgbgui-apply.desktop && echo "LEFT FOR ROOT" || echo "removed for root"
+echo "-- a link at root's autostart into a user's folder"
+rm -rf /root/.config/autostart && runuser -u tester -- mkdir -p /home/tester/.config/autostart
+ln -s /home/tester/.config/autostart /root/.config/autostart
+./install.sh --autostart 2>&1 | grep warning
+on "ROOT WROTE THROUGH THE LINK" "nothing written through the link"
+runuser -u tester -- sh -c 'echo x >~/.config/autostart/rgbgui-apply.desktop'
+./uninstall.sh 2>&1 | grep warning
+on "kept: root removes nothing through the link" "ROOT REMOVED THROUGH THE LINK"
+rm -f /root/.config/autostart "$a"
+echo "-- XDG_CONFIG_HOME with a space"
+SUDO_USER=tester XDG_CONFIG_HOME="/home/tester/my config" ./install.sh --autostart >/dev/null 2>&1
+stat -c '%U %n' "/home/tester/my config/autostart/rgbgui-apply.desktop"
+SUDO_USER=tester XDG_CONFIG_HOME="/home/tester/my config" ./uninstall.sh 2>&1 | grep autostart
+test -e "/home/tester/my config/autostart/rgbgui-apply.desktop" && echo "LEFT WITH A SPACE" || echo "removed with a space"
+echo "-- other spellings of off"
+for off in 'Hidden = true' "$(printf 'Hidden=true\r')" 'X-MATE-Autostart-enabled=false' ' X-GNOME-Autostart-enabled = false'; do
+    SUDO_USER=tester ./install.sh --autostart >/dev/null 2>&1
+    runuser -u tester -- sh -c 'printf "%s\n" "$1" >>"$2"' sh "$off" "$a"
+    SUDO_USER=tester ./install.sh >/dev/null 2>&1
+    shown=$(printf '%s' "$off" | awk '{gsub(/\r/, "<CR>")} 1')
+    if grep -qF -- "$off" "$a"; then echo "kept off: $shown"; else echo "TURNED BACK ON: $shown"; fi
+done
+rm -f "$a"
+echo "-- a folder at the entry's path"
+runuser -u tester -- mkdir -p "$a"
+SUDO_USER=tester ./install.sh 2>&1 | grep -E "warning|turned off"
+rmdir "$a"
+echo "-- pam_env's XDG_CONFIG_HOME=/root/.config under sudo"
+SUDO_USER=tester XDG_CONFIG_HOME=/root/.config ./install.sh --autostart >/dev/null 2>&1
+on "made in the user's ~/.config" "NOT MADE"
+test -e /root/.config/autostart/rgbgui-apply.desktop && echo "WRITTEN TO ROOT'S" || echo "nothing in root's"
+SUDO_USER=tester XDG_CONFIG_HOME=/root/.config ./uninstall.sh 2>&1 | grep autostart

@@ -71,14 +71,48 @@ try() { "$@" || echo "warning: '$*' failed; reboot to drop the device access" >&
 try udevadm control --reload
 try udevadm trigger --subsystem-match=hidraw --subsystem-match=i2c-dev
 
-# Under sudo, ~ is root's home: the settings belong to the user who ran sudo.
-user=${SUDO_USER:-root}
+# Under sudo (or doas), ~ is root's home: the settings belong to the user who ran it. What's in
+# their folder is removed as that user, so a link planted there can't make root delete
+# something else.
+user=${SUDO_USER:-${DOAS_USER:-root}}
 home=$(getent passwd "$user" | cut -d: -f6)
+as_user() { if [ "$user" = root ]; then "$@"; else runuser -u "$user" -- "$@"; fi; }
+
+# install.sh --autostart's entry: in ~/.config, and in XDG_CONFIG_HOME when it was passed through
+# to the user's own write, inside their home. As root, only from folders that are root's.
+remove_entry() {
+    entry=$1/autostart/rgbgui-apply.desktop
+    [ -e "$entry" ] || [ -L "$entry" ] || return 0
+    for d in "$1" "$1/autostart"; do
+        if [ "$user" = root ] && [ "$(stat -L -c %u -- "$d" 2>/dev/null)" != 0 ]; then
+            echo "warning: $d isn't root's; left $entry" >&2
+            return 0
+        fi
+    done
+    if as_user rm -f "$entry"; then
+        echo "Removed the login autostart $entry."
+    else
+        echo "warning: couldn't remove $entry as $user" >&2
+    fi
+}
+if [ -n "$home" ]; then
+    remove_entry "$home/.config"
+    if [ "$user" != root ] && [ -n "${XDG_CONFIG_HOME:-}" ]; then
+        case $(realpath -ms -- "$XDG_CONFIG_HOME") in
+            "$home"/.config) ;;
+            "$home"/*) remove_entry "$XDG_CONFIG_HOME" ;;
+        esac
+    fi
+fi
+
 config=$home/.config/rgbgui
 if [ -n "$purge" ]; then
     if [ -n "$home" ] && [ -d "$config" ]; then
-        rm -rf -- "$config"
-        echo "Deleted your settings in $config."
+        if as_user rm -rf -- "$config"; then
+            echo "Deleted your settings in $config."
+        else
+            echo "warning: couldn't delete $config as $user; if it's really yours, run: sudo rm -rf $config" >&2
+        fi
     fi
 elif [ -n "$home" ] && [ -d "$config" ]; then
     echo "Kept your settings in $config; run with --purge to delete them."

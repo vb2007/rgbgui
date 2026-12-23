@@ -41,9 +41,11 @@ sudo ./install.sh
 
 The installer puts the app in `/usr/local/bin`, its menu entry and icon in `/usr/local/share`, and the [device rules](#device-permissions) in `/usr/local/lib/udev/rules.d` and `/usr/local/lib/modules-load.d`, leaving `/etc` to you. Then it loads `i2c-dev` and reloads the udev rules. Log out and back in, or reboot, so your user can open the devices. `--prefix /usr` installs under `/usr` instead. Running it again upgrades in place.
 
+Run in a terminal, the installer also asks whether to restore your saved device settings at login. Yes puts `rgbgui-apply.desktop`, which runs `rgbgui --apply`, in `~/.config/autostart` of the user who ran `sudo` (or in `$XDG_CONFIG_HOME/autostart`, if you pass that variable through `sudo`). The file is written as that user. GNOME, KDE and Xfce run it, and so does Hyprland when started with uwsm; otherwise add `exec-once = rgbgui --apply` to Hyprland's config instead. `--autostart` or `--no-autostart` answers without asking. Without a terminal or either option, it's off on a first install, and a reinstall keeps your choice, including an entry you turned off in your desktop's settings.
+
 RGB GUI runs once per user, so two copies never drive the same devices at the same time. Starting it again, from the app menu or a terminal, brings the running window forward instead of opening a second one. On Wayland the compositor decides whether that focuses the window or only marks it as wanting attention; on Hyprland, `misc:focus_on_activate` makes it focus. Demo mode (`RGBGUI_MOCK=1`) doesn't take part.
 
-To remove it, run `sudo ./uninstall.sh` from the same folder, with the same `--prefix` if you gave one. It keeps your settings in `~/.config/rgbgui` unless you add `--purge`.
+To remove it, run `sudo ./uninstall.sh` from the same folder, with the same `--prefix` if you gave one. It removes the login autostart, and keeps your settings in `~/.config/rgbgui` unless you add `--purge`.
 
 ## Scenes
 
@@ -63,7 +65,7 @@ Before 0.55, `hyprland.conf` takes the same binds as `bind = SUPER, F9, exec, rg
 
 ## Restoring settings at login
 
-`rgbgui --apply` writes back the saved settings of each device whose "Restore on reconnect" switch is on, then exits. If the app runs, it asks the app to do it. Otherwise it does it itself, with no window. It exits 0 once that's done or queued, 1 if the running app didn't take it, and 2 for any other arguments. Run it at login to get your settings back after a cold boot without opening the window. For example, add `exec-once = rgbgui --apply` to `hyprland.conf`, or put a `.desktop` file with `Exec=rgbgui --apply` in `~/.config/autostart/`. The running app also writes them back after a suspend. It learns of the wake-up from logind, or, without logind, from the clocks within 30 s. A device that is off when asked is left alone, and while the app runs, its settings come back when it comes back on.
+`rgbgui --apply` writes back the saved settings of each device whose "Restore on reconnect" switch is on, then exits. If the app runs, it asks the app to do it. Otherwise it does it itself, with no window. It exits 0 once that's done or queued, 1 if the running app didn't take it, and 2 for any other arguments. Run it at login to get your settings back after a cold boot without opening the window. For example, add `exec-once = rgbgui --apply` to `hyprland.conf`. On a desktop that runs XDG autostart, `sudo ./install.sh --autostart` sets it up for you ([Install from a release](#install-from-a-release)). The running app also writes them back after a suspend. It learns of the wake-up from logind, or, without logind, from the clocks within 30 s. A device that is off when asked is left alone, and while the app runs, its settings come back when it comes back on.
 
 ## Tray and notifications
 
