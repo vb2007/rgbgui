@@ -409,17 +409,29 @@ export component ControlRow inherits VerticalLayout {
             Backend.set-text(device, control.id, b, t);
         }
     }
-    if control.kind == ControlKind.macros: MacroEditor {
-        aid: root.aid;
-        device: root.device;
-        control: control.id;
-        label: control.label;
-        enabled: root.enabled;
-        slots: control.slots;
-        kinds: control.step-kinds;
-        move-limit: control.move-limit;
-        buttons: control.buttons;
-        max-bytes: control.max;
-        max-total: control.max-total;
+    // In a row of its own, which it fills up to its max-width: as a conditional child of this
+    // VerticalLayout, Slint 1.19 measured its wrapped text at the column's full width, so a
+    // wrapped line pushed its last row over the next heading (#275).
+    // shortcut: a Slint 1.19 layout bug (#277); recheck on a Slint upgrade.
+    if control.kind == ControlKind.macros: HorizontalLayout {
+        MacroEditor {
+            horizontal-stretch: 1;
+            aid: root.aid;
+            device: root.device;
+            control: control.id;
+            label: control.label;
+            enabled: root.enabled;
+            slots: control.slots;
+            kinds: control.step-kinds;
+            move-limit: control.move-limit;
+            buttons: control.buttons;
+            max-bytes: control.max;
+            max-total: control.max-total;
+        }
+
+        // takes the width past the editor's max-width
+        Rectangle {
+            horizontal-stretch: 0;
+        }
     }
 }
