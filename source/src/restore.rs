@@ -119,7 +119,8 @@ impl Restore {
     }
 
     /// Restore at the next check, like after a power-on (`rgbgui --apply`, a resume). Within
-    /// the gap after a restore it is dropped instead of waiting: that restore just ran.
+    /// the gap after a restore it is dropped instead of waiting, and arms nothing: that
+    /// restore just ran.
     pub fn ask(&mut self) {
         self.asked = true;
     }
@@ -134,20 +135,24 @@ impl Restore {
     pub fn due(&mut self, why: Option<Reconnect>, now: Instant) -> bool {
         let why = why.or(self.pending.take());
         let asked = std::mem::take(&mut self.asked);
-        if why == Some(Reconnect::PoweredOn) || asked {
+        if why == Some(Reconnect::PoweredOn) {
             self.arm();
         }
         let retry = self.second_try.is_some_and(|t| now >= t);
         if retry {
             self.second_try = None;
         }
-        let reason = retry || self.armed && (why.is_some() || asked);
+        let reason = retry || asked || self.armed && why.is_some();
         if !self.on || self.saved.is_empty() || !reason {
             return false;
         }
         if !retry && self.last.is_some_and(|t| now.duration_since(t) < MIN_GAP) {
             self.pending = why;
             return false;
+        }
+        if asked {
+            // with a retry of its own, like a power-on; a dropped ask gets none
+            self.tried_twice = false;
         }
         self.last = Some(now);
         self.armed = false;
@@ -393,7 +398,8 @@ mod tests {
         r.ask();
         assert!(!r.due(None, s(5)));
         assert!(!r.due(None, s(30)));
-        // it arms like a power-on: after a restore that didn't stick and its retry
+        // like a power-on, past a restore that didn't stick and its used-up retry, with a
+        // retry of its own
         r.ask();
         assert!(r.due(None, s(40)));
         r.restored(Some(Diverged), s(40));
@@ -402,10 +408,18 @@ mod tests {
         assert!(!r.due(Some(Diverged), s(60)), "used up");
         r.ask();
         assert!(r.due(None, s(70)), "asked again");
+        r.restored(Some(Diverged), s(70));
+        assert!(r.due(None, s(73)), "its own retry");
+        r.restored(Some(Diverged), s(73));
+        // a dropped ask arms nothing: no third write of a value that won't stick
+        r.ask();
+        assert!(!r.due(None, s(75)));
+        assert!(!r.due(Some(Diverged), s(90)));
         // a power-on held back by the gap still waits its turn
         r.ask();
-        assert!(!r.due(Some(PoweredOn), s(75)));
-        assert!(r.due(None, s(81)));
+        assert!(r.due(None, s(100)));
+        assert!(!r.due(Some(PoweredOn), s(105)));
+        assert!(r.due(None, s(111)));
     }
 
     #[test]
