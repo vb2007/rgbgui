@@ -44,10 +44,16 @@ fn arg(args: &[String], name: &str) -> Option<PathBuf> {
     args.get(i + 1).map(PathBuf::from)
 }
 
-fn backends(hwmon: &Path) -> Vec<Box<dyn Backend>> {
+/// `threaded`: temperatures on reader threads, for the running helper. `--restore` needs no
+/// temperatures and must exit promptly, so it reads nothing in the background.
+fn backends(hwmon: &Path, threaded: bool) -> Vec<Box<dyn Backend>> {
     // headers stay off until the user decides on it87 (#75 §1); temperatures only.
     // shortcut: no GPU backend until the shared NVML loader and its write calls are reviewed
-    vec![Box::new(Hwmon::threaded(hwmon, false))]
+    let hwmon = match threaded {
+        true => Hwmon::threaded(hwmon, false),
+        false => Hwmon::new(hwmon, false),
+    };
+    vec![Box::new(hwmon)]
 }
 
 fn run() -> io::Result<()> {
@@ -57,7 +63,7 @@ fn run() -> io::Result<()> {
     let hwmon = arg(&args, "--hwmon").unwrap_or_else(|| HWMON.into());
     if args.iter().any(|a| a == "--restore") {
         // never gated on other instances: this is what runs after one was killed
-        let failed = restore_file(&mut backends(&hwmon), &state)?;
+        let failed = restore_file(&mut backends(&hwmon, false), &state)?;
         for f in &failed {
             eprintln!("rgbgui-fand --restore: {f}");
         }
@@ -84,7 +90,7 @@ fn run() -> io::Result<()> {
             libc::sigaction(sig, &action, std::ptr::null_mut());
         }
     }
-    let mut helper = Helper::start(backends(&hwmon), &state, &conf);
+    let mut helper = Helper::start(backends(&hwmon, true), &state, &conf);
     notify("READY=1");
     let start = Instant::now();
     let mut next = 0.0;

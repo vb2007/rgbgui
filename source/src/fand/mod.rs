@@ -917,9 +917,10 @@ mod tests {
         let fifo = std::ffi::CString::new(cpu.to_str().unwrap()).unwrap();
         // SAFETY: a valid NUL-terminated path.
         assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o644) }, 0);
+        let fed = cpu.clone();
         let late = std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(200));
-            fs::write(&cpu, "45000\n").unwrap();
+            fs::write(&fed, "45000\n").unwrap();
         });
         let mut h = Helper::start(
             vec![Box::new(Hwmon::threaded(&root, true))],
@@ -929,6 +930,8 @@ mod tests {
         assert!(h.ctl.fans().contains_key(id), "{:?}", h.take_log());
         assert!(!h.take_log().iter().any(|l| l.contains("not taken back")));
         late.join().unwrap();
+        drop(h);
+        hwmon::tests::release_fifo(&cpu); // the reader is blocked on the FIFO again
     }
 
     /// A restore that fails keeps the original entry; enabling the fan again must not replace

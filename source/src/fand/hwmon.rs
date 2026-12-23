@@ -19,8 +19,10 @@ use std::time::{Duration, Instant};
 const MAX_AGE: Duration = Duration::from_secs(2);
 /// With the 1 s loop, a limit crossed is acted on within 1.25 s.
 const READ_EVERY: Duration = Duration::from_millis(250);
-/// How long the threaded backend waits at start for every chip's first values.
+/// How long the threaded backend waits for new readers' first values: at start, and on a
+/// later scan that found a chip (appeared, or moved to another hwmonN).
 const FIRST_PASS: Duration = Duration::from_secs(1);
+const NEW_PASS: Duration = Duration::from_millis(300);
 
 type Slot = Arc<Mutex<Option<(Instant, Vec<Sensor>)>>>;
 
@@ -41,6 +43,7 @@ struct Reader {
     dir: PathBuf,
     stop: Arc<AtomicBool>,
     slot: Slot,
+    thread: std::thread::JoinHandle<()>,
 }
 
 impl Drop for Sampler {
@@ -84,24 +87,15 @@ impl Hwmon {
             sampler: Some(sampler),
             ..Hwmon::new(root, headers)
         };
-        h.scan();
-        let start = Instant::now();
-        let read = |h: &Hwmon| {
-            h.sampler.as_ref().is_none_or(|s| {
-                (s.readers.values())
-                    .all(|r| r.slot.lock().unwrap_or_else(|e| e.into_inner()).is_some())
-            })
-        };
-        while !read(&h) && start.elapsed() < FIRST_PASS {
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        h.scan(FIRST_PASS);
         h
     }
 
-    /// Every call: stops the readers whose chip isn't in their directory any more, and starts
-    /// one for each chip that has none. Only sysfs names and links are read here, never a
-    /// chip's sensors, so this can't block.
-    fn scan(&mut self) {
+    /// Every call: stops the readers whose chip isn't in their directory any more (and drops
+    /// any whose thread ended), and starts one for each chip that has none, waiting up to
+    /// `wait` for the new ones' first values. Only sysfs names and links are read here, never
+    /// a chip's sensors, so only that bounded wait can hold the loop.
+    fn scan(&mut self, wait: Duration) {
         let named = self.named();
         let Some(s) = self.sampler.as_mut() else {
             return;
@@ -111,26 +105,35 @@ impl Hwmon {
             if !here {
                 r.stop.store(true, Ordering::SeqCst);
             }
-            here
+            here && !r.thread.is_finished()
         });
+        let mut new = Vec::new();
         for (dir, chip) in named {
             if s.readers.contains_key(&chip) {
                 continue;
             }
-            let reader = Reader {
-                dir: dir.clone(),
-                stop: Arc::default(),
-                slot: Slot::default(),
-            };
-            let (all, own, slot) = (s.stop.clone(), reader.stop.clone(), reader.slot.clone());
-            let name = chip.clone();
+            let (stop, slot) = (Arc::<AtomicBool>::default(), Slot::default());
+            let (all, own, theirs) = (s.stop.clone(), stop.clone(), slot.clone());
+            let (at, name) = (dir.clone(), chip.clone());
             let spawned = std::thread::Builder::new()
                 .name(format!("hwmon {chip}"))
-                .spawn(move || read_chip(&dir, &name, &slot, &all, &own));
-            // that chip reads as missing, and is tried again at the next scan
-            if spawned.is_ok() {
+                .spawn(move || read_chip(&at, &name, &theirs, &all, &own));
+            // on a failed spawn the chip reads as missing, and is tried again at the next scan
+            if let Ok(thread) = spawned {
+                new.push(slot.clone());
+                let reader = Reader {
+                    dir,
+                    stop,
+                    slot,
+                    thread,
+                };
                 s.readers.insert(chip, reader);
             }
+        }
+        let start = Instant::now();
+        let read = |slot: &Slot| slot.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+        while !new.iter().all(read) && start.elapsed() < wait {
+            std::thread::sleep(Duration::from_millis(5));
         }
     }
 
@@ -161,21 +164,19 @@ impl Hwmon {
     }
 }
 
-/// A reader's loop. It checks the chip is still the one it was started for before and after
-/// each read, and stops (its slot empty) as soon as it isn't.
+/// A reader's loop, until `scan` stops it. It checks the chip is still the one it was started
+/// for before and after each read: while it isn't (gone, or another chip took the directory)
+/// it publishes nothing, and it reads again if the chip comes back to the same directory.
 fn read_chip(dir: &Path, chip: &str, slot: &Slot, all: &AtomicBool, own: &AtomicBool) {
     let publish = |v| *slot.lock().unwrap_or_else(|e| e.into_inner()) = v;
     while !all.load(Ordering::SeqCst) && !own.load(Ordering::SeqCst) {
         // the time the read started: a slow read mustn't make its values look newer
         let at = Instant::now();
-        if identity(dir) != chip {
-            break;
+        let values = (identity(dir) == chip).then(|| chip_sensors(dir, chip));
+        match values {
+            Some(v) if identity(dir) == chip => publish(Some((at, v))),
+            _ => publish(None),
         }
-        let values = chip_sensors(dir, chip);
-        if identity(dir) != chip {
-            break;
-        }
-        publish(Some((at, values)));
         std::thread::sleep(READ_EVERY);
     }
     publish(None);
@@ -278,7 +279,7 @@ impl Backend for Hwmon {
     /// Threaded: the readers' latest values, unreadable once older than `MAX_AGE`; a chip
     /// whose reader never got a value through isn't listed.
     fn sensors(&mut self) -> Vec<Sensor> {
-        self.scan();
+        self.scan(NEW_PASS);
         let Some(s) = &self.sampler else {
             return (self.named().iter())
                 .flat_map(|(dir, chip)| chip_sensors(dir, chip))
@@ -424,7 +425,7 @@ pub(crate) mod tests {
 
     /// Opens a FIFO for writing and closes it, without blocking: a reader stuck in its open
     /// gets EOF and moves on; with no reader there, nothing happens.
-    fn release_fifo(path: &Path) {
+    pub(crate) fn release_fifo(path: &Path) {
         use std::os::unix::fs::OpenOptionsExt;
         let _ = fs::OpenOptions::new()
             .write(true)
@@ -622,6 +623,30 @@ pub(crate) mod tests {
         drop(h);
         // the reader is blocked on the FIFO again: let it go
         release_fifo(&slow);
+    }
+
+    /// A chip that leaves and comes back under the same hwmonN between two loop ticks is read
+    /// again (its reader waits, it isn't left dead).
+    #[test]
+    fn a_chip_that_leaves_and_returns_between_ticks_is_read_again() {
+        let root = fake("outandback");
+        let mut h = Hwmon::threaded(&root, false);
+        let nvme = |s: &[Sensor]| {
+            s.iter()
+                .find(|s| s.id == "nvme@nvme0/temp1")
+                .and_then(|s| s.celsius)
+        };
+        assert_eq!(nvme(&h.sensors()), Some(38.85));
+        // between two ticks: no sensors() call while it's away
+        fs::rename(root.join("hwmon2"), root.join("away")).unwrap();
+        std::thread::sleep(READ_EVERY * 3);
+        fs::rename(root.join("away"), root.join("hwmon2")).unwrap();
+        fs::write(root.join("hwmon2/temp1_input"), "80000").unwrap();
+        let start = Instant::now();
+        while nvme(&h.sensors()) != Some(80.0) {
+            assert!(start.elapsed() < Duration::from_secs(2), "never read again");
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     /// The NVMe leaves hwmon2 for hwmon7 (hot), and drivetemp takes hwmon2: each chip's
