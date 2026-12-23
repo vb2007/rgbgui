@@ -2938,17 +2938,23 @@ pub struct ResetBackup {
     picture: Option<[[u8; 3]; 128]>,
 }
 
-/// The settings a restore writes back, in order; the active layer last.
+/// The settings a backup holds, in the order a restore writes them; the active layer last.
+const SETTINGS: [&str; 6] = [
+    "lighting", "options", "debounce", "sleep", "preset", "layer",
+];
+
+/// Each of `SETTINGS`' write frames for `s`; `None` where its value doesn't encode.
 fn settings_frames(s: &State) -> Vec<(&'static str, Option<Report>)> {
     let options = [0, s.options[0], s.options[1], s.options[2]];
-    vec![
-        ("lighting", encode_ledparam(&s.led)),
-        ("options", Some(packet(op::SET_KBOPTION, &options))),
-        ("debounce", encode_debounce(s.debounce)),
-        ("sleep", encode_sleep(s.sleep)),
-        ("preset", encode_hall_preset(s.hall_preset)),
-        ("layer", encode_layer(s.profile)),
-    ]
+    let frames = [
+        encode_ledparam(&s.led),
+        Some(packet(op::SET_KBOPTION, &options)),
+        encode_debounce(s.debounce),
+        encode_sleep(s.sleep),
+        encode_hall_preset(s.hall_preset),
+        encode_layer(s.profile),
+    ];
+    SETTINGS.into_iter().zip(frames).collect()
 }
 
 fn to_hex(b: &[u8]) -> String {
@@ -2968,34 +2974,70 @@ fn from_hex(s: &str) -> Option<Vec<u8>> {
 }
 
 impl ResetBackup {
+    /// Writes the backup to `dir` durably: into a hidden `.<name>.partial` folder beside it,
+    /// every file and the folder synced, then renamed into place and the parent synced. A
+    /// failed save removes the partial folder, which `latest_reset_backup` never picks.
     fn save(&self, dir: &std::path::Path) -> io::Result<()> {
+        let no_name = || io::Error::other("a backup folder needs a name and a parent");
+        let parent = dir.parent().ok_or_else(no_name)?;
+        let name = dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(no_name)?;
+        let partial = parent.join(format!(".{name}.partial"));
+        let _ = std::fs::remove_dir_all(&partial);
+        let saved = self.write_parts(&partial).and_then(|()| {
+            std::fs::rename(&partial, dir)?;
+            std::fs::File::open(parent)?.sync_all()
+        });
+        if saved.is_err() {
+            let _ = std::fs::remove_dir_all(&partial);
+        }
+        saved
+    }
+
+    fn write_parts(&self, dir: &std::path::Path) -> io::Result<()> {
+        use std::io::Write;
         std::fs::create_dir_all(dir)?;
+        let put = |name: &str, bytes: &[u8]| -> io::Result<()> {
+            let mut file = std::fs::File::create(dir.join(name))?;
+            file.write_all(bytes)?;
+            file.sync_all()
+        };
         let flat = |m: &Keymap| m.iter().flatten().copied().collect::<Vec<u8>>();
         for layer in Layer::ALL {
-            std::fs::write(
-                dir.join(format!("{}.bin", layer.id())),
-                flat(&self.layers[layer.index()]),
+            put(
+                &format!("{}.bin", layer.id()),
+                &flat(&self.layers[layer.index()]),
             )?;
         }
         for (i, m) in self.extra.iter().enumerate() {
-            std::fs::write(dir.join(format!("layer{}.bin", i + 5)), flat(m))?;
+            put(&format!("layer{}.bin", i + 5), &flat(m))?;
         }
         for (i, m) in self.macros.iter().enumerate() {
-            std::fs::write(dir.join(format!("macro-{:02}.bin", i + 1)), m)?;
+            put(&format!("macro-{:02}.bin", i + 1), m)?;
         }
-        let lines: String = self
+        let mut lines: String = self
             .settings
             .iter()
             .map(|(name, r)| format!("{name} {}\n", to_hex(r)))
             .collect();
-        std::fs::write(dir.join("settings.txt"), lines)?;
+        // the picture's line says whether it was backed up, so a lost picture.bin is noticed
+        lines += if self.picture.is_some() {
+            "picture yes\n"
+        } else {
+            "picture no\n"
+        };
+        put("settings.txt", lines.as_bytes())?;
         if let Some(p) = &self.picture {
-            std::fs::write(dir.join("picture.bin"), p.concat())?;
+            put("picture.bin", &p.concat())?;
         }
-        Ok(())
+        std::fs::File::open(dir)?.sync_all()
     }
 
-    /// Reads a backup back, refusing one with a missing or wrong-sized part.
+    /// Reads a backup back, refusing one with a missing, wrong-sized or extra part: every
+    /// keymap and macro, the six `SETTINGS` in order, and the picture its line names. Other
+    /// files (`restore-plan.txt`, the restored mark) are ignored.
     fn load(dir: &std::path::Path) -> io::Result<Self> {
         let bad = |what: &str| {
             io::Error::new(
@@ -3032,26 +3074,31 @@ impl ResetBackup {
             .collect::<io::Result<Vec<_>>>()?;
         let text =
             std::fs::read_to_string(dir.join("settings.txt")).map_err(|_| bad("settings.txt"))?;
-        let settings = text
-            .lines()
-            .map(|line| {
-                let (name, hex) = line.split_once(' ')?;
+        let mut lines = text.lines();
+        let settings = SETTINGS
+            .iter()
+            .map(|want| {
+                let (name, hex) = lines.next()?.split_once(' ')?;
                 let r: Report = from_hex(hex)?.try_into().ok()?;
-                Some((name.to_string(), r))
+                (name == *want).then(|| (name.to_string(), r))
             })
             .collect::<Option<Vec<_>>>()
             .ok_or_else(|| bad("settings.txt"))?;
-        let picture = match std::fs::read(dir.join("picture.bin")) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-            Err(_) => return Err(bad("picture.bin")),
-            Ok(b) if b.len() == 384 => {
+        let has_picture = match (lines.next(), lines.next()) {
+            (Some("picture yes"), None) => true,
+            (Some("picture no"), None) => false,
+            _ => return Err(bad("settings.txt")),
+        };
+        let picture = match has_picture.then(|| std::fs::read(dir.join("picture.bin"))) {
+            None => None,
+            Some(Ok(b)) if b.len() == USERPIC_BYTES => {
                 let mut p = [[0; 3]; 128];
                 for (c, rgb) in p.iter_mut().zip(b.chunks(3)) {
                     c.copy_from_slice(rgb);
                 }
                 Some(p)
             }
-            Ok(_) => return Err(bad("picture.bin")),
+            Some(_) => return Err(bad("picture.bin")),
         };
         Ok(Self {
             layers,
@@ -3386,7 +3433,14 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
         let secs = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
-        backup.save(&self.reset_root.join(format!("{RESET_DIR}{secs}")))?;
+        let dir = self.reset_root.join(format!("{RESET_DIR}{secs}"));
+        backup.save(&dir)?;
+        if ResetBackup::load(&dir)? != backup {
+            return Err(io::Error::other(format!(
+                "{}: the backup reads back differently, so no reset was sent",
+                dir.display()
+            )));
+        }
         let (link, _) = self.link()?;
         let sent = link.factory_reset();
         self.drop_link();
@@ -6188,13 +6242,51 @@ mod tests {
         backup.save(&new).unwrap();
         assert_eq!(latest_reset_backup(&root), Some(new.clone()));
         assert_eq!(ResetBackup::load(&new).unwrap(), backup);
-        std::fs::write(new.join("layer6.bin"), [0; 10]).unwrap();
-        assert_eq!(
-            ResetBackup::load(&new).unwrap_err().kind(),
-            io::ErrorKind::InvalidData
-        );
-        std::fs::remove_file(new.join("macro-50.bin")).unwrap();
-        assert!(ResetBackup::load(&new).is_err());
+        // a folder in the way: the save fails and leaves no partial folder behind
+        assert!(backup.save(&new).is_err());
+        let left: Vec<_> = std::fs::read_dir(&root).unwrap().flatten().collect();
+        assert_eq!(left.len(), 2, "{left:?}");
+        // each damaged or missing part is named, one at a time, from a whole backup
+        let settings = std::fs::read_to_string(new.join("settings.txt")).unwrap();
+        let cut = settings.lines().take(6).collect::<Vec<_>>().join("\n") + "\n";
+        let damage: [(&str, &dyn Fn()); 6] = [
+            ("layer6.bin", &|| {
+                std::fs::write(new.join("layer6.bin"), [0; 10]).unwrap()
+            }),
+            ("macro-50.bin", &|| {
+                std::fs::remove_file(new.join("macro-50.bin")).unwrap()
+            }),
+            ("settings.txt", &|| {
+                std::fs::write(new.join("settings.txt"), "").unwrap()
+            }),
+            ("settings.txt", &|| {
+                std::fs::write(new.join("settings.txt"), &cut).unwrap()
+            }),
+            ("settings.txt", &|| {
+                let extra = settings.clone() + "debounce 1100\n";
+                std::fs::write(new.join("settings.txt"), extra).unwrap()
+            }),
+            ("picture.bin", &|| {
+                std::fs::remove_file(new.join("picture.bin")).unwrap()
+            }),
+        ];
+        for (part, harm) in damage {
+            let _ = std::fs::remove_dir_all(&new);
+            backup.save(&new).unwrap();
+            harm();
+            let e = ResetBackup::load(&new).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{part}");
+            assert!(e.to_string().contains(part), "{part}: {e}");
+        }
+        // without a picture, its line says so and no picture.bin is needed
+        let none = ResetBackup {
+            picture: None,
+            ..backup.clone()
+        };
+        let _ = std::fs::remove_dir_all(&new);
+        none.save(&new).unwrap();
+        assert!(!new.join("picture.bin").exists());
+        assert_eq!(ResetBackup::load(&new).unwrap(), none);
         let _ = std::fs::remove_dir_all(root);
     }
 
