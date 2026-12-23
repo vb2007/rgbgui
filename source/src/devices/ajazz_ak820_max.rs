@@ -6017,6 +6017,7 @@ mod tests {
                         replies: all.iter().map(|r| hex(r)).collect(),
                         log: vec![],
                         frames: vec![],
+                        board_led: None,
                         now: now.clone(),
                     }
                 })
