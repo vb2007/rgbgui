@@ -2895,8 +2895,9 @@ struct Ak820Max<T: Transport, C: Clock> {
     backup_dir: Option<std::path::PathBuf>,
     /// The items (layers, macro slots) already saved there.
     backed_up: Vec<String>,
-    /// The next `controls()` loads no keymap slice: the first one (detection) and the worker's
-    /// read-back after a `set`, so neither holds the worker (#227).
+    /// The next `controls()` loads no keymap slice unless it's behind `load_target`: the first
+    /// one (detection) and the worker's read-back after a `set`, so neither holds the worker
+    /// (#227).
     skip_load: bool,
     /// The most layers and macros loaded when any `set` began: while fewer are loaded (a set
     /// un-loaded something, or a reopen emptied it all), read-backs load too, so the rest of
@@ -3493,7 +3494,14 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
                 // nothing: into an advanced mode, its tentative mark (not over a landed one of
                 // the same mode: the board is in it either way); out of one, the landed mark
                 // goes tentative, as the board may have left that mode
-                let current = self.marks.map(|m| m[usize::from(slot)]).unwrap_or_default();
+                // read fresh, as `mark()` does: another board or a restored .bak may have
+                // changed it. Unreadable, a key this run doesn't know can't leave its mode
+                // either: its old mark couldn't be made tentative first (#243)
+                let current = match load_marks(&self.modes_key) {
+                    Some(marks) => marks[usize::from(slot)],
+                    None if self.host.hall[usize::from(slot)].is_some() => Mark::default(),
+                    None => return Err(unreadable_marks(&self.modes_key)),
+                };
                 let same = current
                     == Mark {
                         mode: key.mode,
@@ -3522,8 +3530,9 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
                 let (link, _) = self.link()?;
                 link.write(&report).inspect_err(|_| self.drop_link())?;
                 self.host.hall[usize::from(slot)] = Some(key); // the board switches to custom (3)
-                // the record landed: the mark says so, or goes for Normal and rapid trigger; a
-                // failed save leaves the key counted as maybe advanced, which only blocks Fn
+                // the record landed: the mark says so, or goes for Normal and rapid trigger. A
+                // failed save leaves the tentative mark, which blocks Fn and, after a restart,
+                // a tap, a DKS row or a non-mode change until the key's mode is set again
                 let landed = Mark {
                     mode: if ADVANCED.contains(&key.mode) {
                         key.mode
@@ -6080,6 +6089,100 @@ mod tests {
             dev.stored.layers[Layer::Base2.index()].is_some(),
             "its read-back loaded layer 2"
         );
+    }
+
+    /// #243: the mark step reads the file fresh, and with the file unreadable a key this run
+    /// doesn't know can't leave its mode (its old mark couldn't be made tentative first).
+    #[test]
+    fn mode_changes_read_the_marks_fresh_and_refuse_when_unreadable() {
+        let f10 = format!("{}00004300", "0".repeat(96));
+        let to_normal = |tap: bool| {
+            let mut r = vec!["8500", "9d03"];
+            r.extend(page_reads(&f10));
+            if tap {
+                r.extend(page_reads(&f10)); // layer 1 holds a tap at F10
+            } else {
+                r.extend(page_reads(""));
+            }
+            r.extend(page_reads(""));
+            r.extend(page_reads(""));
+            r
+        };
+        // unreadable, and F10 unknown this run: refused after the reads, nothing sent
+        let key = format!("edges-unreadable-{}", std::process::id());
+        let bad = [("60".to_string(), "zz".to_string())].into_iter().collect();
+        crate::config::save_in(KEY_MODES, &key, &bad).unwrap();
+        let mut dev = restarted(&key, &to_normal(false));
+        let e = dev.set("hall_mode", &Value::KeyValue(60, 0.0)).unwrap_err();
+        assert!(e.to_string().contains(".bak"), "{e}");
+        assert!(sim_sets(&dev).is_empty());
+        // known this run (Normal): it goes through, the clear's failed save is harmless
+        let mut dev = restarted(&key, &to_normal(false));
+        dev.host.hall[60] = Some(HALL_DEFAULT);
+        dev.set("hall_mode", &Value::KeyValue(60, 0.0)).unwrap();
+        assert_eq!(sim_sets(&dev), [op::SET_HALL_KEY]);
+        // fresh: a landed mark another board saved after this one loaded is downgraded first
+        let key = format!("edges-fresh-{}", std::process::id());
+        let mut dev = restarted(&key, &to_normal(true));
+        let tapped = Mark {
+            mode: MOD_TAP,
+            landed: true,
+        };
+        restarted(&key, &[]).mark(60, tapped).unwrap(); // the other board
+        assert_eq!(
+            dev.marks.unwrap()[60],
+            Mark::default(),
+            "this one loaded before"
+        );
+        let mut taps = [[0u8; 4]; 128];
+        taps[60] = [0, 0, 0x43, 0];
+        dev.stored.layers[Layer::Tap1.index()] = Some(taps);
+        let blocker =
+            std::env::temp_dir().join(format!("rgbgui-test-edges-{}", std::process::id()));
+        std::fs::write(&blocker, b"").unwrap();
+        dev.backup_dir = Some(blocker.join("inside-a-file"));
+        assert!(dev.set("hall_mode", &Value::KeyValue(60, 0.0)).is_err()); // at the tap's backup
+        assert!(sim_sets(&dev).is_empty());
+        let downgraded = Mark {
+            landed: false,
+            ..tapped
+        };
+        assert_eq!(load_marks(&key).unwrap()[60], downgraded);
+        let _ = std::fs::remove_file(blocker);
+    }
+
+    /// The macro half of the read-back's catch-up: a macro write whose read-back fails
+    /// un-loads its slot, and the set's own read-back reloads it at once (#243).
+    #[test]
+    fn a_read_back_reloads_a_macro_its_set_unloaded() {
+        let mut replies: Vec<&'static str> = vec!["80010d", "01", "02"]; // unreliable page 0
+        replies.extend(PASS); // the set's read-back
+        replies.extend(["80010d", "", ""]); // slot 4's page 0, empty: no more pages
+        let mut dev = sim_reopening(vec![Some(replies)]);
+        dev.link().unwrap();
+        load_everything(&mut dev);
+        let dir = std::env::temp_dir().join(format!(
+            "rgbgui-test-macro-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dev.backup_dir = Some(dir.clone());
+        let press = |down| Step::Key {
+            usage: 0x0007_0004,
+            down,
+        };
+        let m = Macro {
+            name: "Macro 4".into(),
+            repeat: Some(1),
+            steps: Some(vec![press(true), press(false)]),
+            bound: false,
+        };
+        let e = dev.set("macros", &Value::Macro(3, m)).unwrap_err();
+        assert!(dev.stored.macros[3].is_none() && dev.link.is_some(), "{e}");
+        dev.controls().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(dev.stored.macros[3].is_some(), "reloaded at once");
     }
 
     /// A read-back that fails (its state read, or its open) leaves no skip behind: the next
