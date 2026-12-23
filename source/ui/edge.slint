@@ -53,18 +53,19 @@ export component Rail {
 // can (content − visible). It runs from 0 at the top to the whole free track at the bottom.
 // Credit: to sit exactly on the std thumb, it takes these from Fluent 1.19's scroll bar
 // (Slint's widgets/fluent/scrollview.slint): the track ending 16 px short of each end, the
-// 4 px right margin, the 16 px minimum length and the 6 px width of its hovered thumb.
-// shortcut: those are Fluent 1.19's; recheck on a Slint upgrade. It assumes no horizontal bar:
-// when one shows (only through a page that overflows sideways), the std track is 14 px shorter
-// and this thumb drifts up to about 11 px from it.
+// 4 px right margin, the 16 px minimum length, the 6 px width of its hovered thumb, and the
+// 14 px horizontal bar, which shortens the vertical one while it shows (a page wider than the
+// view, as the keyboard at a large font).
+// shortcut: those are Fluent 1.19's; recheck on a Slint upgrade.
 export component ScrollThumb {
     in property <length> visible-height;
     in property <length> content-height;
     in property <length> content-y;
+    in property <bool> h-bar; // the view's horizontal bar shows
     width: 100%;
     height: 100%;
     private property <length> end: 16px;
-    private property <length> track: root.height - 2 * root.end;
+    private property <length> track: root.height - (root.h-bar ? 14px : 0px) - 2 * root.end;
     private property <length> scrollable: root.content-height - root.visible-height;
     private property <length> length: max(16px, root.track * root.visible-height / root.content-height);
 
@@ -94,5 +95,7 @@ export component ScrollPane inherits Rectangle {
         visible-height: view.visible-height;
         content-height: view.content-height;
         content-y: view.content-y;
+        // Fluent's own test for its horizontal bar
+        h-bar: view.content-width > view.visible-width;
     }
 }
