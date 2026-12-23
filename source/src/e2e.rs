@@ -85,9 +85,8 @@ async fn scenario() {
     assert!(text.contains("Permission denied"), "banner says {text}");
 
     // A drop-down shows every option (#232): the mock keyboard's Mode has 11, past the 6
-    // Fluent's own list showed. A pick that changes which controls a device shows rebuilds its
-    // rows (and the focus with them), so the focus checks step among Ripple to Flash, which
-    // show the same controls.
+    // Fluent's own list showed. (Its Mode also shows or hides Colour and Speed: Static hides
+    // Speed, Wave hides Colour, Off hides both, the rest show both.)
     select(&ui, "mock:keyboard").await;
     let effects = [
         "Static",
@@ -181,17 +180,51 @@ async fn scenario() {
     until("Down after a pick", || mode_is(10)).await;
     key(&ui, &keys(slint::platform::Key::UpArrow));
     until("Up after a pick", || mode_is(9)).await;
-    // a rebuild of the rows while the list is open (the mode changing to one that shows
-    // other controls) leaves no stale list, and the new box opens and closes
-    mode().single_click(PointerEventButton::Left).await;
-    until("open before the rebuild", opened).await;
+    // A pick that shows other controls keeps the focus on Mode (#272): Static to Snake by
+    // keyboard adds Speed, and Up and Down then still step Mode
     set(&ui, "mock:keyboard/mode", "Static");
-    until("rebuilt on Static", || mode_is(0)).await;
-    until("no list left over", || open_list().is_none()).await;
+    until("Static", || mode_is(0)).await;
     mode().single_click(PointerEventButton::Left).await;
-    until("the new box opens", opened).await;
-    key(&ui, "\u{1b}");
-    until("and closes", closed).await;
+    until("open on Static", opened).await;
+    key(&ui, &keys(slint::platform::Key::End));
+    key(&ui, &keys(slint::platform::Key::UpArrow));
+    key(&ui, "\n");
+    until("Snake, with Speed shown", || {
+        mode_is(9)
+            && controls(&ui, "mock:keyboard")
+                .iter()
+                .any(|c| c.id == "speed")
+    })
+    .await;
+    key(&ui, &keys(slint::platform::Key::DownArrow));
+    until("Down still on Mode", || mode_is(10)).await;
+    key(&ui, &keys(slint::platform::Key::UpArrow));
+    until("Up still on Mode", || mode_is(9)).await;
+    // a change of the controls shown while the list is open keeps the box and its list,
+    // which still picks: Flash brings Colour back
+    mode().single_click(PointerEventButton::Left).await;
+    until("open before the change", opened).await;
+    set(&ui, "mock:keyboard/mode", "Wave");
+    until("Wave, Colour gone", || {
+        mode_is(2)
+            && !controls(&ui, "mock:keyboard")
+                .iter()
+                .any(|c| c.id == "color")
+    })
+    .await;
+    assert!(opened(), "the box and its list stay");
+    key(&ui, &keys(slint::platform::Key::End));
+    key(&ui, "\n");
+    until("Flash picked from the kept list", || {
+        mode_is(10) && closed()
+    })
+    .await;
+    // a box that goes while its list is open (another device's page) leaves no list behind
+    mode().single_click(PointerEventButton::Left).await;
+    until("open before leaving", opened).await;
+    press(&ui, "device:mock:mouse");
+    until("no list left over", || open_list().is_none()).await;
+    select(&ui, "mock:keyboard").await;
     set(&ui, "mock:keyboard/mode", "Snake");
     until("back on Snake", || mode_is(9)).await;
     // near the window's bottom it opens above the box: a press just above the box lands on a
