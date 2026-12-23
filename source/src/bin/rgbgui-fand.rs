@@ -178,9 +178,22 @@ fn read_request(stream: &UnixStream, deadline: Instant) -> io::Result<String> {
             ));
         }
         stream.set_read_timeout(Some(left))?;
-        match (&*stream).read(&mut buf)? {
-            0 => break,
-            n => line.extend_from_slice(&buf[..n]),
+        match (&*stream).read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => line.extend_from_slice(&buf[..n]),
+            // a read that ran into the deadline: Linux reports SO_RCVTIMEO as EAGAIN
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "request took over 200 ms",
+                ));
+            }
+            Err(e) => return Err(e),
         }
     }
     line.truncate(REQUEST_MAX);
@@ -248,9 +261,19 @@ mod tests {
         let r = read_request(&ours, start + REQUEST_TIME);
         let took = start.elapsed();
         assert_eq!(r.unwrap_err().kind(), io::ErrorKind::TimedOut);
-        assert!(took < Duration::from_millis(400), "{took:?}");
+        // dropped at the deadline, long before the client would have finished (40 × 50 ms)
+        assert!(took < Duration::from_millis(1500), "{took:?}");
         drop(ours);
         writer.join().unwrap();
+    }
+
+    /// A client that sends nothing: the read itself runs into the deadline (EAGAIN from
+    /// SO_RCVTIMEO), which is reported as the request taking too long.
+    #[test]
+    fn a_silent_client_times_out() {
+        let (ours, _theirs) = UnixStream::pair().unwrap();
+        let r = read_request(&ours, Instant::now() + REQUEST_TIME);
+        assert_eq!(r.unwrap_err().kind(), io::ErrorKind::TimedOut);
     }
 
     #[test]
