@@ -4,8 +4,9 @@ set -eu
 
 usage() {
     echo "Usage: sudo ./install.sh [--prefix DIR] [--autostart | --no-autostart]"
-    echo "Installs everything under DIR (default /usr/local). udev and modules-load.d read"
-    echo "only /usr and /usr/local, so pick one of those for the device rules to work."
+    echo "Installs everything under DIR (default /usr/local). udev, modules-load.d and systemd"
+    echo "read only /usr and /usr/local, so pick one of those for the device rules and the fan"
+    echo "helper's units to work. The fan helper (rgbgui-fand) is installed but not enabled."
     echo "--autostart restores your saved device settings at login (rgbgui --apply), through"
     echo "your autostart folder; --no-autostart removes that. Without either it asks in a"
     echo "terminal, and otherwise leaves it as it was (off on a first install)."

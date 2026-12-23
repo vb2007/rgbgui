@@ -32,7 +32,9 @@ snap >/tmp/after3
 echo "== left behind vs before"; comm -3 /tmp/before /tmp/after3
 test -f /home/tester/.config/rgbgui/calibration.conf && echo "settings kept"
 getent group rgbgui >/dev/null && echo "rgbgui group kept" || echo "GROUP REMOVED without --purge"
+mkdir -p /etc/rgbgui && echo x >/etc/rgbgui/fans.conf  # curves the helper would have saved
 echo "== uninstall --purge"; SUDO_USER=tester ./uninstall.sh --purge 2>&1
+test -e /etc/rgbgui && echo "FAN CURVES STILL THERE" || echo "fan curves purged"
 test -e /home/tester/.config/rgbgui && echo "SETTINGS STILL THERE" || echo "settings purged"
 getent group rgbgui >/dev/null && echo "GROUP STILL THERE" || echo "rgbgui group purged"
 echo "== --prefix /usr/ (normalised to /usr)"; ./install.sh --prefix /usr/ >/dev/null 2>&1; ls /usr/bin/rgbgui /usr/lib/udev/rules.d/70-rgbgui.rules /usr/lib/modules-load.d/rgbgui-i2c.conf /usr/lib/rgbgui/rgbgui-fand /usr/lib/systemd/system/rgbgui-fand.socket; grep -h "^ExecStart=" /usr/lib/systemd/system/rgbgui-fand.service; ./uninstall.sh --prefix /usr/ >/dev/null 2>&1; snap >/tmp/after4; echo "left behind after prefix round:"; comm -3 /tmp/after3 /tmp/after4 | grep -v '/home/tester/.config' || true

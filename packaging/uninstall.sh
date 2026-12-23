@@ -5,7 +5,9 @@ set -eu
 usage() {
     echo "Usage: sudo ./uninstall.sh [--prefix DIR] [--purge]"
     echo "Use the same --prefix as for install.sh (default /usr/local)."
-    echo "--purge also deletes your settings in ~/.config/rgbgui."
+    echo "It stops the fan helper first, which hands its fans back."
+    echo "--purge also deletes your settings in ~/.config/rgbgui, the fan helper's curves in"
+    echo "/etc/rgbgui and the rgbgui group."
 }
 
 prefix=/usr/local
@@ -122,6 +124,11 @@ fi
 config=$home/.config/rgbgui
 if [ -n "$purge" ]; then
     groupdel rgbgui 2>/dev/null || true
+    # the helper's curves and state: a reinstall would otherwise bring old curves back
+    if [ -d /etc/rgbgui ]; then
+        rm -rf /etc/rgbgui /run/rgbgui-fand
+        echo "Deleted the fan helper's curves in /etc/rgbgui."
+    fi
     if [ -n "$home" ] && [ -d "$config" ]; then
         if as_user rm -rf -- "$config"; then
             echo "Deleted your settings in $config."
