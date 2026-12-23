@@ -2,7 +2,7 @@
 //! Slint event loop.
 
 use crate::devices;
-use crate::model::{Control, Device, DeviceKind, Fit, Kind, Scene, ScenePlan, Value};
+use crate::model::{Control, Device, DeviceKind, Fit, Kind, Scene, ScenePlan, Value, Watcher};
 use crate::restore::{self, Restore};
 use crate::scene::{self, SceneResult};
 use std::io;
@@ -10,7 +10,7 @@ use std::mem::discriminant;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -62,6 +62,111 @@ pub enum Update {
     /// After a `Scene`, once every device's own update is out: what each device could show,
     /// in the order they were written. `seq` numbers the scene like `DeviceState::seq`.
     Scene { seq: u64, results: Vec<SceneResult> },
+    /// A device's state after it pushed an event (`Device::watcher`). It answers no command:
+    /// `seq` is the last one finished, and an error in it is no refused write.
+    Pushed(DeviceState),
+}
+
+/// What the worker waits for: commands, and, while any device has a watcher, its events.
+enum In {
+    Command(Command),
+    /// The slot whose watcher returned, and its flag that a wake is queued: the worker clears
+    /// it before the read, so each device has at most one wake waiting, however fast it pushes.
+    Pushed(usize, Arc<AtomicBool>),
+    /// Every command Sender is gone.
+    Closed,
+}
+
+/// The commands alone, or merged with the watchers' events by a forwarding thread. Only a
+/// device with a watcher costs a thread, and without one commands batch exactly as before.
+enum Inbox {
+    Commands(Receiver<Command>),
+    Merged(Receiver<In>),
+}
+
+impl Inbox {
+    /// The next item; None when `wait` passed first. With no `wait`, it waits as long as it takes.
+    fn next(&self, wait: Option<Duration>) -> Option<In> {
+        let next = match self {
+            Inbox::Commands(rx) => receive(rx, wait).map(In::Command),
+            Inbox::Merged(rx) => receive(rx, wait),
+        };
+        match next {
+            Ok(item) => Some(item),
+            Err(RecvTimeoutError::Timeout) => None,
+            Err(RecvTimeoutError::Disconnected) => Some(In::Closed),
+        }
+    }
+
+    /// An item that is already waiting.
+    fn queued(&self) -> Option<In> {
+        match self {
+            Inbox::Commands(rx) => rx.try_recv().ok().map(In::Command),
+            Inbox::Merged(rx) => rx.try_recv().ok(),
+        }
+    }
+}
+
+fn receive<T>(rx: &Receiver<T>, wait: Option<Duration>) -> Result<T, RecvTimeoutError> {
+    match wait {
+        Some(wait) => rx.recv_timeout(wait),
+        None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
+    }
+}
+
+/// Starts each watcher on a thread of its own, and a thread that forwards the commands, all
+/// into one channel. None of them is joined: a watcher blocked in a read must never hold up
+/// the exit, and once the worker is gone its next send fails and it ends. Returns each
+/// watcher's queued flag too, for the worker to clear when it ends (`unblock`).
+fn merge(
+    commands: Receiver<Command>,
+    watchers: Vec<(usize, String, Watcher)>,
+) -> (Inbox, Vec<Arc<AtomicBool>>) {
+    if watchers.is_empty() {
+        return (Inbox::Commands(commands), Vec::new());
+    }
+    let (tx, rx) = mpsc::channel();
+    let mut flags = Vec::new();
+    for (slot, id, mut watch) in watchers {
+        let tx = tx.clone();
+        let queued = Arc::new(AtomicBool::new(false));
+        flags.push(queued.clone());
+        let watching = move || loop {
+            match watch() {
+                // the wake already waiting reads this event too
+                Ok(()) if queued.swap(true, Ordering::AcqRel) => {}
+                Ok(()) if tx.send(In::Pushed(slot, queued.clone())).is_ok() => {}
+                Ok(()) => return,
+                // the timed refresh still reads the device
+                Err(e) => return eprintln!("{id}: no longer watching for events: {e}"),
+            }
+        };
+        if let Err(e) = thread::Builder::new()
+            .name("watcher".into())
+            .spawn(watching)
+        {
+            eprintln!("worker: no watcher thread: {e}");
+        }
+    }
+    thread::spawn(move || {
+        for command in commands {
+            if tx.send(In::Command(command)).is_err() {
+                return;
+            }
+        }
+        let _ = tx.send(In::Closed);
+    });
+    (Inbox::Merged(rx), flags)
+}
+
+/// When the worker ends: a wake still queued (dropped at a stop, or after `Closed`) would keep
+/// its watcher from ever sending again, and so from finding the worker gone. Dropping the
+/// channel first, then clearing the flags, makes each watcher's next send fail, and it ends.
+fn unblock(inbox: Inbox, queued: &[Arc<AtomicBool>]) {
+    drop(inbox);
+    queued
+        .iter()
+        .for_each(|q| q.store(false, Ordering::Release));
 }
 
 /// The worker thread. It ends once every Sender is dropped and the queued commands are done,
@@ -168,32 +273,43 @@ fn serve(
                 .collect(),
         )
     };
+    let watchers = slots
+        .iter_mut()
+        .enumerate()
+        .filter_map(|(i, s)| Some((i, s.id.clone(), s.call(|d| Ok(d.watcher())).ok()??)))
+        .collect();
+    let (inbox, queued) = merge(commands, watchers);
     send(refresh(&mut slots, 0));
     restore_reconnected(&mut slots, 0, &send, clock());
     let mut received = 0;
     'run: loop {
-        let first = if slots.iter().any(|s| s.restore.wants_save()) {
-            match commands.recv_timeout(SAVE_AFTER) {
-                Ok(c) => c,
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    slots.iter_mut().for_each(|s| s.restore.save(&s.id));
-                    continue;
-                }
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            }
-        } else {
-            match commands.recv() {
-                Ok(c) => c,
-                Err(_) => break,
-            }
+        let save = slots.iter().any(|s| s.restore.wants_save());
+        let retry = slots.iter().filter_map(|s| s.restore.second_try()).min();
+        let retry = retry.map(|t| t.saturating_duration_since(clock()));
+        let wait = [save.then_some(SAVE_AFTER), retry]
+            .into_iter()
+            .flatten()
+            .min();
+        let Some(first) = inbox.next(wait) else {
+            slots.iter_mut().for_each(|s| s.restore.save(&s.id));
+            // a retry that came due; numbered like the last command, as after it
+            restore_reconnected(&mut slots, received, &send, clock());
+            continue;
         };
-        let batch: Vec<_> = std::iter::once(first)
-            .chain(commands.try_iter())
-            .map(|c| {
-                received += 1;
-                (received, c)
-            })
-            .collect();
+        let (mut batch, mut pushed, mut closed) = (Vec::new(), Vec::new(), false);
+        for item in std::iter::once(first).chain(std::iter::from_fn(|| inbox.queued())) {
+            match item {
+                In::Command(c) => {
+                    received += 1;
+                    batch.push((received, c));
+                }
+                In::Pushed(slot, queued) => pushed.push((slot, queued)),
+                In::Closed => {
+                    closed = true;
+                    break;
+                }
+            }
+        }
         slots.iter_mut().for_each(|s| s.restore.retry());
         for (seq, command) in coalesce_by(batch, |(_, c)| c) {
             if stop.load(Ordering::Acquire) {
@@ -243,7 +359,24 @@ fn serve(
             // after the command, so a reconnect its read saw replays what it just wrote
             restore_reconnected(&mut slots, seq, &send, clock());
         }
+        // after the batch, so `received` is the last command finished (#56)
+        for (i, queued) in pushed {
+            if stop.load(Ordering::Acquire) {
+                break 'run;
+            }
+            // before the read, so an event during it wakes the worker again
+            queued.store(false, Ordering::Release);
+            send(Update::Pushed(DeviceState {
+                seq: received,
+                ..slots[i].state(Ok(()))
+            }));
+            restore_reconnected(&mut slots, received, &send, clock());
+        }
+        if closed {
+            break;
+        }
     }
+    unblock(inbox, &queued);
     // shortcut: when the window's "Close anyway" stops waiting for the worker, the process can
     // exit before this save ends; the file stays whole (temp + rename) but the last changes are
     // lost. Fine while closing mid-write is rare; save from the UI thread if it isn't.
@@ -272,13 +405,18 @@ fn restore_reconnected(slots: &mut [Slot], done: u64, send: &impl Fn(Update), no
                 _ => Ok(()),
             }
         });
+        let written = written.and_then(|w| w);
+        // stopped by the device (a timeout from a headset not yet awake, say): didn't stick
+        let stopped = written
+            .is_err()
+            .then_some(crate::model::Reconnect::Diverged);
         send(Update::Device(DeviceState {
             seq: done,
-            ..slot.state(written.and_then(|w| w))
+            ..slot.state(written)
         }));
         // what the read in state() saw: whether the restore stuck
         let after = slot.call(|d| Ok(d.take_reconnected())).ok().flatten();
-        slot.restore.restored(after);
+        slot.restore.restored(after.or(stopped), now);
     }
 }
 
@@ -292,6 +430,7 @@ fn show_scene(
     seq: u64,
     send: &impl Fn(Update),
 ) -> Vec<SceneResult> {
+    let start = Instant::now();
     // a driver that already panicked (in an earlier call) isn't called again
     let stopped: Vec<bool> = slots.iter().map(|s| s.panicked.is_some()).collect();
     // devices without lights aren't part of a scene at all, nor asked for a plan
@@ -303,13 +442,15 @@ fn show_scene(
             false => Ok(ScenePlan::unsupported("no lights")),
         })
         .collect();
-    let slow: Vec<bool> = plans
+    let cost: Vec<Duration> = plans
         .iter()
-        .map(|p| p.as_ref().is_ok_and(|p| p.slow))
+        .map(|p| p.as_ref().map_or(Duration::ZERO, |p| p.cost))
         .collect();
+    let mut timing = vec![format!("planned in {:?}", start.elapsed())];
     let mut results = Vec::new();
-    for i in scene::order(&slow).into_iter().filter(|&i| lit[i]) {
+    for i in scene::order(&cost).into_iter().filter(|&i| lit[i]) {
         let slot = &mut slots[i];
+        let (at, mut wrote, mut read) = (start.elapsed(), Duration::ZERO, Duration::ZERO);
         // the list the plan was made from, and the changes that reached the device
         let (mut before, mut accepted) = (Vec::new(), Vec::new());
         // (fit, what reached the device and the report's error), None when nothing was sent
@@ -329,7 +470,9 @@ fn show_scene(
             Ok(plan) if plan.changes.is_empty() => (plan.fit.clone(), None),
             Ok(plan) => {
                 before = slot.cache.clone();
+                let t = Instant::now();
                 let ran = slot.call(|d| Ok(scene::run(d, plan)));
+                wrote = t.elapsed();
                 // the changes before the one that failed reached the device; none when the
                 // plan was refused for a press
                 let press = plan.changes.iter().any(|(_, v)| *v == Value::Trigger);
@@ -364,17 +507,28 @@ fn show_scene(
         let mut error = None;
         if let Some((written, e)) = outcome {
             error = e;
+            let t = Instant::now();
             let state = slot.state(written);
+            read = t.elapsed();
             for (control, value) in &accepted {
                 slot.record(control, value, &before);
             }
             send(Update::Device(DeviceState { seq, ..state }));
         }
+        timing.push(format!(
+            "{} at +{at:.1?}: wrote {wrote:.1?}, read {read:.1?}",
+            slot.id
+        ));
         results.push(SceneResult {
             device: slot.id.clone(),
             fit,
             error,
         });
+    }
+    // #198: where a scene's time goes, per device, when RGBGUI_SCENE_TIMING is set
+    if std::env::var_os("RGBGUI_SCENE_TIMING").is_some() {
+        timing.push(format!("done at +{:.1?}", start.elapsed()));
+        eprintln!("rgbgui: scene {seq} timing: {}", timing.join("; "));
     }
     results
 }
@@ -892,7 +1046,7 @@ mod tests {
     #[test]
     fn a_slow_device_listed_first_is_written_last() {
         let mut plan = one_change();
-        plan.slow = true;
+        plan.cost = Duration::from_secs(1);
         let updates = scene_updates(vec![Scripted::boxed("test:slow", plan)]);
         let (slow_at, _) = device_update(&updates, "test:slow");
         for id in ["mock:keyboard", "mock:mouse", "mock:motherboard"] {
@@ -1058,7 +1212,7 @@ mod tests {
         run(devices, rx, |u| utx.send(u).unwrap());
         let updates: Vec<_> = urx.try_iter().collect();
         let panicky_state = |u: &Update| match u {
-            Update::Device(d) => d.clone(),
+            Update::Device(d) | Update::Pushed(d) => d.clone(),
             Update::Devices(all) => all.iter().find(|d| d.id == "test:panicky").unwrap().clone(),
             Update::Scene { .. } => panic!("no scene was sent"),
         };
@@ -1237,11 +1391,214 @@ mod tests {
             .try_iter()
             .map(|u| match u {
                 Update::Devices(all) => all[0].seq,
-                Update::Device(d) => d.seq,
+                Update::Device(d) | Update::Pushed(d) => d.seq,
                 Update::Scene { seq, .. } => seq,
             })
             .collect();
         assert_eq!(seqs, vec![0, 2, 3, 4]);
+    }
+
+    /// A device that pushes an event whenever `events` gets one, and whose writes can be held
+    /// at a gate. Its readout counts the reads.
+    struct Pushing {
+        reads: usize,
+        events: Option<Receiver<()>>,
+        /// (entered, gate): a write says it started, then waits for the gate.
+        gate: Option<(Sender<()>, Receiver<()>)>,
+    }
+
+    impl Device for Pushing {
+        fn id(&self) -> String {
+            "test:pushing".into()
+        }
+        fn name(&self) -> String {
+            "Pushing".into()
+        }
+        fn kind(&self) -> DeviceKind {
+            DeviceKind::Headset
+        }
+        fn controls(&mut self) -> io::Result<Vec<Control>> {
+            self.reads += 1;
+            let reads = Kind::Readout(self.reads.to_string());
+            Ok(vec![Control::new("reads", "Reads", reads)])
+        }
+        fn set(&mut self, _: &str, _: &Value) -> io::Result<()> {
+            if let Some((entered, gate)) = &self.gate {
+                entered.send(()).unwrap();
+                gate.recv().unwrap();
+            }
+            Ok(())
+        }
+        fn watcher(&mut self) -> Option<Watcher> {
+            let events = self.events.take()?;
+            Some(Box::new(move || events.recv().map_err(io::Error::other)))
+        }
+    }
+
+    #[test]
+    fn a_pushed_event_is_read_once_and_takes_no_command_number() {
+        let (push, events) = mpsc::channel();
+        let ((entered, started), (open, gate)) = (mpsc::channel(), mpsc::channel());
+        let device = Pushing {
+            reads: 0,
+            events: Some(events),
+            gate: Some((entered, gate)),
+        };
+        let (tx, rx) = mpsc::channel();
+        let (utx, updates) = mpsc::channel();
+        let worker =
+            thread::spawn(move || run(vec![Box::new(device)], rx, |u| utx.send(u).unwrap()));
+        let next = || updates.recv_timeout(Duration::from_secs(5)).unwrap();
+        let reads = |d: &DeviceState| d.controls[0].kind.clone();
+        let Update::Devices(all) = next() else {
+            panic!("detection first")
+        };
+        assert_eq!(reads(&all[0]), Kind::Readout("1".into()));
+        let quiet = || updates.recv_timeout(Duration::from_millis(100)).is_err();
+        assert!(quiet(), "nothing pushed, nothing read");
+
+        push.send(()).unwrap();
+        let Update::Pushed(d) = next() else {
+            panic!("a pushed read")
+        };
+        assert_eq!((d.seq, reads(&d)), (0, Kind::Readout("2".into())));
+
+        // two events while a write runs: one read once it's done, numbered after it
+        tx.send(Command::Set {
+            device: "test:pushing".into(),
+            control: "x".into(),
+            value: Value::Bool(true),
+        })
+        .unwrap(); // #1
+        started.recv_timeout(Duration::from_secs(5)).unwrap();
+        push.send(()).unwrap();
+        push.send(()).unwrap();
+        thread::sleep(Duration::from_millis(100));
+        open.send(()).unwrap();
+        let Update::Device(d) = next() else {
+            panic!("the write's reply")
+        };
+        assert_eq!((d.seq, reads(&d)), (1, Kind::Readout("3".into())));
+        let Update::Pushed(d) = next() else {
+            panic!("a pushed read")
+        };
+        assert_eq!(
+            d.seq, 1,
+            "the last command finished, not a number of its own"
+        );
+        assert_eq!(reads(&d), Kind::Readout("4".into()));
+        assert!(quiet(), "one read for both events");
+
+        // a watcher that fails ends alone: commands are still served
+        drop(push);
+        assert!(quiet(), "a watcher that ends wakes nothing");
+        tx.send(Command::Refresh).unwrap(); // #2
+        let Update::Devices(all) = next() else {
+            panic!("the refresh")
+        };
+        assert_eq!(all[0].seq, 2);
+        drop(tx);
+        worker.join().unwrap();
+    }
+
+    /// A device whose watcher returns at once, every time: a broken driver, or a flood. Its
+    /// flag is set once the watcher (and with it its thread) is gone.
+    struct Spinning(Arc<AtomicBool>);
+
+    /// Sets its flag when dropped.
+    struct Dropped(Arc<AtomicBool>);
+
+    impl Drop for Dropped {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    impl Device for Spinning {
+        fn id(&self) -> String {
+            "test:spinning".into()
+        }
+        fn name(&self) -> String {
+            "Spinning".into()
+        }
+        fn kind(&self) -> DeviceKind {
+            DeviceKind::Headset
+        }
+        fn controls(&mut self) -> io::Result<Vec<Control>> {
+            Ok(Vec::new())
+        }
+        fn set(&mut self, _: &str, _: &Value) -> io::Result<()> {
+            Ok(())
+        }
+        fn watcher(&mut self) -> Option<Watcher> {
+            let dropped = Dropped(self.0.clone());
+            Some(Box::new(move || {
+                let _alive = &dropped;
+                Ok(())
+            }))
+        }
+    }
+
+    #[test]
+    fn a_watcher_that_never_blocks_does_not_starve_the_commands() {
+        let (tx, rx) = mpsc::channel();
+        let (utx, updates) = mpsc::channel();
+        let (done, finished) = mpsc::channel();
+        let gone = Arc::new(AtomicBool::new(false));
+        let device = Spinning(gone.clone());
+        thread::spawn(move || {
+            run(vec![Box::new(device)], rx, |u| utx.send(u).unwrap());
+            done.send(()).unwrap();
+        });
+        let replied = |seq| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                if let Ok(Update::Device(d)) = updates.recv_timeout(Duration::from_millis(100))
+                    && d.seq == seq
+                {
+                    return true;
+                }
+            }
+            false
+        };
+        for seq in 1..=3 {
+            tx.send(Command::Set {
+                device: "test:spinning".into(),
+                control: "x".into(),
+                value: Value::Bool(true),
+            })
+            .unwrap();
+            assert!(replied(seq), "command #{seq} answered");
+        }
+        drop(tx);
+        assert!(
+            finished.recv_timeout(Duration::from_secs(5)).is_ok(),
+            "and it ends"
+        );
+        // and its watcher's thread with it, though a wake was likely still queued
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !gone.load(Ordering::Acquire) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(gone.load(Ordering::Acquire), "the watcher's thread ended");
+    }
+
+    #[test]
+    fn a_watcher_blocked_in_a_read_does_not_hold_up_the_exit() {
+        let (_never, events) = mpsc::channel();
+        let device = Pushing {
+            reads: 0,
+            events: Some(events),
+            gate: None,
+        };
+        let (tx, rx) = mpsc::channel();
+        let (done, finished) = mpsc::channel();
+        thread::spawn(move || {
+            run(vec![Box::new(device)], rx, |_| {});
+            done.send(()).unwrap();
+        });
+        drop(tx);
+        assert!(finished.recv_timeout(Duration::from_secs(5)).is_ok());
     }
 
     #[test]
@@ -1512,11 +1869,24 @@ mod tests {
     }
 
     #[test]
-    fn a_device_that_never_reads_back_what_was_written_is_restored_once() {
+    fn a_restore_the_device_stopped_is_retried_once() {
+        use crate::model::Reconnect::PoweredOn;
+        let id = "test:restore-timed-out";
+        save_forgetful(id);
+        let refresh = || [Command::Refresh, set_on("none", "x", Value::Trigger)];
+        let commands = [refresh(), refresh(), refresh()].concat();
+        let timed_out = Some(("fx", io::ErrorKind::TimedOut));
+        let (writes, _) = run_refusing(id, &[Some(PoweredOn)], commands, timed_out);
+        assert_eq!(writes.len(), 2, "the restore and its retry: {writes:?}");
+        saved_keys(id);
+    }
+
+    #[test]
+    fn a_device_that_never_reads_back_what_was_written_is_restored_once_and_retried_once() {
         use crate::model::Reconnect::Diverged;
         let id = "test:restore-never-matches";
         save_forgetful(id);
-        // diverged on every read: no restore until a write arms it, then one
+        // diverged on every read: no restore until a write arms it, then one and its retry
         let mut commands = vec![Command::Refresh, set_on(id, "fx", Value::Index(1))];
         for _ in 0..4 {
             commands.push(Command::Refresh);
@@ -1526,8 +1896,8 @@ mod tests {
         let (writes, _) = run_forgetful(id, &[Some(Diverged); 12], commands);
         assert_eq!(
             writes.len(),
-            3,
-            "the write, then fx and colour once: {writes:?}"
+            5,
+            "the write, then fx and colour, once more for the retry, never again: {writes:?}"
         );
         crate::config::save_in(crate::config::SETTINGS, id, &Default::default()).unwrap();
     }
@@ -1615,7 +1985,7 @@ mod tests {
             Some(Diverged),
         ];
         let (writes, _) = run_device(id, &reads, refresh(), None, 0);
-        assert_eq!(writes.len(), 2, "one restore: {writes:?}");
+        assert_eq!(writes.len(), 4, "one restore and its one retry: {writes:?}");
         saved_keys(id);
         // the read after it is clean (stuck): a later unseen reboot is restored again
         let id = "test:restore-stuck";

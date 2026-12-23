@@ -207,6 +207,57 @@ async fn scenario() {
         control(&ui, "mock:keyboard", "presses").text == "3"
     })
     .await;
+    // An action that can't be undone asks first (#190). A click on Cancel, Return (Cancel has
+    // the focus) and Escape each close it and send nothing; Confirm sends exactly one trigger.
+    // Presses are never merged, and the barrier waits out anything sent before it, so the
+    // counts are exact.
+    let asking = || find(&ui, "mock:keyboard/reset/confirm").is_some();
+    let presses = || control(&ui, "mock:keyboard", "presses").text.to_string();
+    for close in [None, Some("\n"), Some("\u{1b}")] {
+        press(&ui, "mock:keyboard/reset");
+        assert!(asking(), "no confirmation");
+        assert_eq!(
+            find(&ui, "mock:keyboard/reset/cancel")
+                .and_then(|e| e.accessible_description())
+                .as_deref(),
+            Some(
+                "Factory reset? Every setting on the keyboard goes back to its default. \
+                 This can't be undone."
+            ),
+        );
+        match close {
+            None => press(&ui, "mock:keyboard/reset/cancel"),
+            Some(k) => key(&ui, k),
+        }
+        assert!(!asking(), "{close:?} left it open");
+    }
+    barrier(&ui).await;
+    assert_eq!(presses(), "3", "a cancelled reset was sent");
+    // Keys and assistive tech confirm at once, with no wait.
+    press(&ui, "mock:keyboard/reset");
+    press(&ui, "mock:keyboard/reset/confirm");
+    assert!(!asking(), "an immediate confirm left it open");
+    barrier(&ui).await;
+    assert_eq!(presses(), "4", "an immediate confirm sent no reset");
+    // The popup opens over its button, so a quick second click (of a double-click) may land
+    // on Confirm: the pointer does nothing there until 500 ms have passed.
+    element(&ui, "mock:keyboard/reset")
+        .single_click(PointerEventButton::Left)
+        .await;
+    assert!(asking(), "no confirmation from a click");
+    element(&ui, "mock:keyboard/reset/confirm")
+        .single_click(PointerEventButton::Left)
+        .await;
+    assert!(asking(), "a click right after opening closed it");
+    barrier(&ui).await;
+    assert_eq!(presses(), "4", "a click right after opening confirmed");
+    sleep(Duration::from_millis(500)).await;
+    element(&ui, "mock:keyboard/reset/confirm")
+        .single_click(PointerEventButton::Left)
+        .await;
+    assert!(!asking(), "confirm left it open");
+    barrier(&ui).await;
+    assert_eq!(presses(), "5", "one confirm, one reset");
 
     // Key map: select two keys, pick an action, Apply; exactly those keys change. A save in
     // front (100 ms on the mock) keeps the writes queued, so the keys show as pending first.
@@ -221,7 +272,7 @@ async fn scenario() {
     let pending = |pos: usize| {
         element(&ui, &format!("mock:keyboard/layer1/{pos}"))
             .accessible_description()
-            .is_some_and(|d| d == "being written")
+            .is_some_and(|d| d.ends_with(", being written"))
     };
     let before: Vec<String> = (0..6).map(action).collect();
     press(&ui, "mock:keyboard/layer1/2");
@@ -544,6 +595,37 @@ async fn scenario() {
         key.known && key.value == 0.0 && value(&ui, "mock:keyboard/key-mode/2") == "Normal"
     })
     .await;
+    // one value for several keys is one batch: the mock refuses Fn's key mode, and the next
+    // key's success doesn't hide that refusal from the banner
+    let modes = control(&ui, "mock:keyboard", "key-mode").keys;
+    let fn_led = modes.iter().find(|k| k.label == "Fn").unwrap().led;
+    let after = modes
+        .iter()
+        .map(|k| k.led)
+        .filter(|l| *l > fn_led)
+        .min()
+        .unwrap();
+    press(&ui, &format!("mock:keyboard/key-mode/{fn_led}"));
+    press(&ui, &format!("mock:keyboard/key-mode/{after}"));
+    by_label(&ui, "Apply Key mode to selected keys").invoke_accessible_default_action();
+    until("the key after Fn applied", || {
+        value(&ui, &format!("mock:keyboard/key-mode/{after}")) == "Normal"
+    })
+    .await;
+    let kb = devices(&ui)
+        .into_iter()
+        .find(|d| d.id == "mock:keyboard")
+        .unwrap();
+    assert_eq!(
+        kb.state,
+        crate::DeviceState::Error,
+        "Fn's refusal left the banner"
+    );
+    assert!(
+        kb.message.contains("Fn's key mode"),
+        "banner says {}",
+        kb.message
+    );
     // set-choice: click the ComboBox, Down, Enter (500 Hz → 1000 Hz)
     select(&ui, "mock:mouse").await;
     let down: slint::SharedString = slint::platform::Key::DownArrow.into();
@@ -1116,6 +1198,14 @@ async fn select(ui: &AppWindow, device: &str) {
         Some(id) => until(&format!("{device} page"), || find(ui, &id).is_some()).await,
         None => sleep(Duration::from_millis(50)).await,
     }
+}
+
+/// Waits until the worker has run every command sent before this: commands run in order, so
+/// the reply to a toggle of the mock keyboard's N-key rollover comes after theirs.
+async fn barrier(ui: &AppWindow) {
+    let on = control(ui, "mock:keyboard", "nkro").on;
+    press(ui, "mock:keyboard/nkro");
+    until("barrier", || control(ui, "mock:keyboard", "nkro").on != on).await;
 }
 
 /// Waits up to 3 s for `cond`, letting the event loop deliver worker updates meanwhile.

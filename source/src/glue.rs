@@ -9,6 +9,7 @@ use crate::{
     AppWindow, Backend, Binding, Control, ControlKind, Device, DeviceState, Key, SavedScene,
     SceneRow, Tray,
 };
+use rgbgui::config;
 use rgbgui::model::Fit;
 use rgbgui::model::{self, Kind, Rgb, Scene, Value};
 use rgbgui::scene::SceneResult;
@@ -109,18 +110,20 @@ fn quick_scene(i: i32) -> Option<Scene> {
 /// How long the tray-host check may take.
 const TRAY_HOST_TIMEOUT: Duration = Duration::from_secs(1);
 
-/// Whether the StatusNotifierItem watcher answers on the session bus within
-/// `TRAY_HOST_TIMEOUT`. Slint registers the tray on the UI thread with blocking D-Bus calls
+/// Whether a tray host is there: the StatusNotifierItem watcher answers on the session bus
+/// within `TRAY_HOST_TIMEOUT` and says a host is registered (a watcher can be up before any
+/// host, an exec-once race on Hyprland, and then no icon shows). Asked again when the window
+/// closes (#231), since a host can go away while the app runs. Slint registers the tray on the UI thread with blocking D-Bus calls
 /// and no timeout, so a watcher that's running but frozen (a hung waybar) would hang startup
 /// before the first frame, with the instance lock held. No watcher at all fails fast.
 // shortcut: a watcher that freezes between this check and Slint's registration still hangs
 // startup; closing that needs Slint to register off the UI thread or with a timeout.
-fn tray_host_ready() -> bool {
-    let answer = || -> zbus::Result<()> {
+pub(crate) fn tray_host_ready() -> bool {
+    let answer = || -> zbus::Result<bool> {
         let bus = zbus::blocking::connection::Builder::session()?
             .method_timeout(TRAY_HOST_TIMEOUT)
             .build()?;
-        bus.call_method(
+        let reply = bus.call_method(
             Some("org.kde.StatusNotifierWatcher"),
             "/StatusNotifierWatcher",
             Some("org.freedesktop.DBus.Properties"),
@@ -130,9 +133,10 @@ fn tray_host_ready() -> bool {
                 "IsStatusNotifierHostRegistered",
             ),
         )?;
-        Ok(())
+        let value: zbus::zvariant::OwnedValue = reply.body().deserialize()?;
+        Ok(bool::try_from(value)?)
     };
-    answer().is_ok()
+    answer().unwrap_or(false)
 }
 
 /// Brings the window forward from minimized, hidden or another workspace: un-minimize, show,
@@ -163,6 +167,25 @@ fn focus(ui: &AppWindow) -> Option<()> {
     })
 }
 
+/// App-level settings in settings.conf: a section no device id can take (ids have a colon).
+const APP_SECTION: &str = "app";
+const KEEP_RUNNING: &str = "keep_running";
+
+/// Whether closing the window leaves the app in the tray (#231): on unless the user switched
+/// it off, so a missing or unreadable setting means on.
+fn keep_running() -> bool {
+    let app = config::load_in(config::SETTINGS, APP_SECTION);
+    app.get(KEEP_RUNNING).is_none_or(|v| v != "off")
+}
+
+/// Saves the tray's keep-running choice, keeping the section's other values.
+fn save_keep_running(on: bool) -> std::io::Result<()> {
+    let mut app = config::load_in(config::SETTINGS, APP_SECTION);
+    let v = if on { "on" } else { "off" };
+    app.insert(KEEP_RUNNING.into(), v.into());
+    config::save_in(config::SETTINGS, APP_SECTION, &app)
+}
+
 /// Creates the tray icon and wires it to the window and the worker. `None` when no tray host
 /// answers in time (see `tray_host_ready`) or the icon can't be made: the app then runs as
 /// usual. `quit` is the app's one quit path (it marks the instance closing first).
@@ -172,6 +195,12 @@ pub fn tray(ui: &AppWindow, connection: &Connection, quit: Rc<dyn Fn()>) -> Opti
         return None;
     }
     let tray = Tray::new().ok()?;
+    tray.set_close_to_tray(keep_running());
+    tray.on_close_to_tray_changed(|on| {
+        if let Err(e) = save_keep_running(on) {
+            eprintln!("rgbgui: keep running when the window closes: {e}");
+        }
+    });
     let names: Vec<SharedString> = QUICK_SCENES.iter().map(|(n, _)| (*n).into()).collect();
     tray.set_scenes(ModelRc::new(VecModel::from(names)));
     let send = connection.sender();
@@ -202,8 +231,9 @@ pub fn tray(ui: &AppWindow, connection: &Connection, quit: Rc<dyn Fn()>) -> Opti
     Some(tray)
 }
 
-/// Closing the window hides it and calls `quit`, unless `close_to_tray` says the user opted
-/// in (the tray menu's "Keep running when the window closes", off on every start).
+/// Closing the window hides it and calls `quit`, unless `close_to_tray` says to keep running
+/// (the tray menu's "Keep running when the window closes": on unless switched off, kept in
+/// settings.conf's [app]; and a tray host still shows the icon, #231).
 ///
 /// Without the tray's keep-running, closing waits for device writes still queued (slow flash
 /// writes take seconds each): the window stays with "Finishing device writes…" until a Refresh
@@ -533,12 +563,9 @@ pub fn connect(ui: &AppWindow) -> Connection {
         };
         match update {
             Update::Devices(list) => sync_devices(devices, list.into_iter().map(device).collect()),
-            Update::Device(state) => {
-                let new = device(state);
-                if let Some(i) = devices.iter().position(|d| d.id == new.id) {
-                    sync_device(devices, i, new, true);
-                }
-            }
+            Update::Device(state) => sync_one(devices, state, true),
+            // a pushed event syncs like a refresh: a failed read in it is no refused write
+            Update::Pushed(state) => sync_one(devices, state, false),
             // The rows go to the Scenes page, the summary to the tray tooltip and stderr; each
             // written device already updated above.
             Update::Scene { results, .. } => {
@@ -711,14 +738,18 @@ pub fn connect(ui: &AppWindow) -> Connection {
             }
         }
     });
-    let (s, f) = (send.clone(), found.clone());
+    let (l, f) = (link.clone(), found.clone());
     backend.on_set_selected_keys(move |d, c, v| {
         let keys = f(&d, &c)
             .map(|c| c.keys.iter().collect())
             .unwrap_or(Vec::<Key>::new());
+        // one batch, so a key's refusal stays on the banner past the next key's success
+        let mut link = l.lock().unwrap();
+        let first = link.sent + 1;
         for k in keys.iter().filter(|k| k.selected) {
-            s(d.clone(), c.clone(), Value::KeyValue(index(k.led), v));
+            link.set(&d, &c, Value::KeyValue(index(k.led), v));
         }
+        link.batch(&d, first);
     });
     let (l, weak) = (link.clone(), ui.as_weak());
     backend.on_apply_action(move |d, c, named, chord| {
@@ -891,7 +922,7 @@ struct Link {
     /// (device, control, key position) → the number of the last key-map action sent to that
     /// key, until it has run: the key shows as pending meanwhile.
     actions: HashMap<(String, String, usize), u64>,
-    /// device → the key-map batch last applied to it: its last command's number, and the
+    /// device → the per-key batch last applied to it: its last command's number, and the
     /// first refusal among its replies, which the banner keeps (see `Batch`).
     batches: HashMap<String, Batch>,
     /// The highest command number a reply has answered: below `written`, writes are queued.
@@ -905,7 +936,8 @@ struct Link {
     abandon: bool,
 }
 
-/// One "Apply to selected keys": a run of key-map writes to one device. A refusal in it stays
+/// One "Apply to selected keys": a run of per-key writes to one device (key-map actions, or
+/// one value for several keys). A refusal in it stays
 /// on the banner while the rest of the batch runs, and until a later command or refresh after
 /// the batch replies, so the next key's success doesn't hide it.
 #[derive(Default)]
@@ -1014,6 +1046,8 @@ impl Link {
             Update::Devices(all) => all.first().map_or(self.sent, |d| d.seq),
             Update::Device(d) => d.seq,
             Update::Scene { seq, .. } => *seq,
+            // answers no command: its number is one already answered
+            Update::Pushed(_) => return,
         };
         self.answered = self.answered.max(seq);
         // a batch's refusal holds until something after the batch has replied
@@ -1036,11 +1070,12 @@ impl Link {
                     }
                 }
             }
+            Update::Pushed(_) => {}
         }
         let ran = match update {
             Update::Device(d) => d.seq,
             Update::Scene { seq, .. } => *seq,
-            Update::Devices(_) => return,
+            Update::Devices(_) | Update::Pushed(_) => return,
         };
         for pending in self.counts.values_mut() {
             pending.retain(|&(seq, _)| seq > ran);
@@ -1300,6 +1335,13 @@ fn ink(c: Rgb) -> Color {
     }
 }
 
+/// An action button's caption: its label without the note in brackets. Buttons neither wrap
+/// nor elide, so a long caption ran past the page at a large font (#201); the label column
+/// beside the button shows the whole label.
+fn caption(label: &str) -> &str {
+    label.split_once(" (").map_or(label, |(name, _)| name)
+}
+
 /// Accessible text for a colour; transparent is how the UI marks a colour the device can't report.
 fn hex(c: Color) -> String {
     if c.alpha() == 0 {
@@ -1375,6 +1417,13 @@ fn sync_devices(devices: &VecModel<Device>, new: Vec<Device>) {
     }
     for (i, d) in new.into_iter().enumerate() {
         sync_device(devices, i, d, false);
+    }
+}
+
+fn sync_one(devices: &VecModel<Device>, state: worker::DeviceState, after_write: bool) {
+    let new = device(state);
+    if let Some(i) = devices.iter().position(|d| d.id == new.id) {
+        sync_device(devices, i, new, after_write);
     }
 }
 
@@ -1492,6 +1541,7 @@ fn control(c: model::Control) -> Control {
         label: c.label.into(),
         group: c.group.unwrap_or_default().into(),
         disabled: !c.enabled,
+        confirm: c.confirm.unwrap_or_default().into(),
         ..Default::default()
     };
     match c.kind {
@@ -1522,7 +1572,10 @@ fn control(c: model::Control) -> Control {
             out.on = on.unwrap_or(false);
             out.unknown = on.is_none();
         }
-        Kind::Action => out.kind = ControlKind::Action,
+        Kind::Action => {
+            out.kind = ControlKind::Action;
+            out.text = caption(&out.label).into();
+        }
         Kind::Readout(text) => {
             out.kind = ControlKind::Readout;
             out.text = text.into();
@@ -1685,6 +1738,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn action_captions_drop_the_note_in_brackets() {
+        assert_eq!(
+            caption("Reset lighting (all effects and per-LED mode off)"),
+            "Reset lighting"
+        );
+        assert_eq!(caption("Save to card"), "Save to card");
+    }
+
+    #[test]
     fn the_scenes_page_kinds_map_to_scenes() {
         let (a, b) = ([1, 2, 3], [4, 5, 6]);
         assert_eq!(scene_from(0, a, b), Some(Scene::Off));
@@ -1741,6 +1803,26 @@ mod tests {
         ];
         assert_eq!(results_summary(&all), "Shown on 2 of 4 devices");
         assert_eq!(results_summary(&all[..1]), "Shown on 1 of 1 device");
+    }
+
+    #[test]
+    fn the_keep_running_choice_holds_across_launches_and_defaults_to_on() {
+        crate::private_test_env();
+        // another value in the app section stays when the choice is saved
+        let other = config::Settings::from([("x".to_string(), "1".to_string())]);
+        config::save_in(config::SETTINGS, APP_SECTION, &config::Settings::new()).unwrap();
+        assert!(keep_running(), "absent: on");
+        config::save_in(config::SETTINGS, APP_SECTION, &other).unwrap();
+        save_keep_running(false).unwrap();
+        assert!(
+            !keep_running(),
+            "switched off: stays off at the next launch"
+        );
+        let app = config::load_in(config::SETTINGS, APP_SECTION);
+        assert_eq!(app.get("x").map(String::as_str), Some("1"));
+        save_keep_running(true).unwrap();
+        assert!(keep_running());
+        config::save_in(config::SETTINGS, APP_SECTION, &config::Settings::new()).unwrap();
     }
 
     #[test]
@@ -2305,7 +2387,7 @@ mod tests {
             self.link.replied(&update);
             let states = match &update {
                 Update::Devices(all) => all.clone(),
-                Update::Device(d) => vec![d.clone()],
+                Update::Device(d) | Update::Pushed(d) => vec![d.clone()],
                 Update::Scene { .. } => vec![],
             };
             for d in states.iter().filter(|d| d.id == MB) {
@@ -2431,7 +2513,7 @@ mod tests {
             .try_iter()
             .map(|u| match u {
                 Update::Devices(all) => all[0].seq,
-                Update::Device(d) => d.seq,
+                Update::Device(d) | Update::Pushed(d) => d.seq,
                 Update::Scene { seq, .. } => seq,
             })
             .collect();
@@ -2496,7 +2578,7 @@ mod tests {
                     assert_eq!(results.len(), 4);
                     break;
                 }
-                Update::Devices(_) => panic!("no refresh was sent"),
+                Update::Devices(_) | Update::Pushed(_) => panic!("no refresh was sent"),
             }
         }
         assert_eq!(device_replies, 3); // keyboard, mouse, motherboard; the RAM has no plan

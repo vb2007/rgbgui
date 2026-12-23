@@ -93,7 +93,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         &connection,
         move || {
             let tray = close_to_tray.as_ref().and_then(|t| t.upgrade());
-            tray.is_some_and(|t| t.get_close_to_tray())
+            // and a host still shows the icon (#231): if it went away (waybar quit), hiding
+            // the window would leave the app running invisibly, so close quits as usual
+            tray.is_some_and(|t| t.get_close_to_tray()) && glue::tray_host_ready()
         },
         move || quit(),
     );

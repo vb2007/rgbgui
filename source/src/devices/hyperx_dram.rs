@@ -926,7 +926,14 @@ fn scene_plan(scene: &Scene, blocks: &[u8], current: Option<usize>) -> ScenePlan
     if *scene != Scene::Off && matches!(current, Some(PER_LED | PER_LED_BLINK)) {
         plan.changes.insert(0, mode(OFF));
     }
-    plan.slow = true;
+    // each sent change is a double send, about 100 ms on the bus (live, 2026-12-22); strip
+    // colours are kept until the mode write, so they cost nothing
+    let sent = plan
+        .changes
+        .iter()
+        .filter(|(id, _)| !id.starts_with("slot"))
+        .count();
+    plan.cost = Duration::from_millis(100) * sent as u32;
     plan
 }
 
@@ -1769,7 +1776,13 @@ mod tests {
         ] {
             for current in [None, Some(STATIC), Some(PER_LED), Some(PER_LED_BLINK)] {
                 let plan = scene_plan(&sc, &[1, 3], current);
-                assert!(plan.slow, "{sc:?}");
+                assert!(!plan.cost.is_zero(), "{sc:?}");
+                // below the board's cheapest scene (0.5 s), so the RAM goes first (#198)
+                assert!(
+                    plan.cost < Duration::from_millis(500),
+                    "{sc:?}: {:?}",
+                    plan.cost
+                );
                 crate::scene::check_plan(&state(), &plan).unwrap_or_else(|e| panic!("{sc:?}: {e}"));
                 assert_eq!(plan.changes.last().unwrap().0, "mode", "{sc:?}: mode last");
                 let off_first = plan.changes[0] == ("mode".to_string(), Value::Index(OFF));

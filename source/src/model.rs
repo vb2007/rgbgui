@@ -1,6 +1,7 @@
 //! Device model: every driver describes what its device can do as a list of typed controls.
 
 use std::io;
+use std::time::Duration;
 
 pub type Rgb = [u8; 3];
 
@@ -234,6 +235,9 @@ pub struct Control {
     pub group: Option<String>,
     pub enabled: bool,
     pub kind: Kind,
+    /// For an irreversible Action: what it does that can't be undone. The UI asks before it
+    /// sends the trigger.
+    pub confirm: Option<String>,
 }
 
 impl Control {
@@ -244,11 +248,17 @@ impl Control {
             group: None,
             enabled: true,
             kind,
+            confirm: None,
         }
     }
 
     pub fn group(mut self, group: &str) -> Self {
         self.group = Some(group.into());
+        self
+    }
+
+    pub fn confirm(mut self, consequence: &str) -> Self {
+        self.confirm = Some(consequence.into());
         self
     }
 
@@ -665,8 +675,9 @@ pub enum Fit {
 pub struct ScenePlan {
     pub changes: Vec<(String, Value)>,
     pub fit: Fit,
-    /// The device paces its writes (seconds apart), so scenes apply it after the others.
-    pub slow: bool,
+    /// About how long the device paces this plan's writes (zero for one that doesn't): a
+    /// scene applies the cheaper plans first, so a quick device never waits behind a slow one.
+    pub cost: Duration,
 }
 
 impl ScenePlan {
@@ -674,7 +685,7 @@ impl ScenePlan {
         Self {
             changes,
             fit: Fit::Exact,
-            slow: false,
+            cost: Duration::ZERO,
         }
     }
     pub fn close(changes: Vec<(String, Value)>, why: &str) -> Self {
@@ -709,6 +720,16 @@ pub trait Device: Send {
     fn scene(&self, _scene: &Scene) -> ScenePlan {
         ScenePlan::unsupported("no scene support yet")
     }
+    /// Shows a scene's planned changes (#198). Default: one `set` per change, in order, stopping
+    /// at the first failure. A driver that can write a whole look at once overrides it, with the
+    /// same contract: on `Err((i, e))`, exactly `changes[..i]` reached the device, and `e` is the
+    /// device's own error. Presses never reach it (`scene::run` refuses them first).
+    fn apply_scene(&mut self, changes: &[(String, Value)]) -> Result<(), (usize, io::Error)> {
+        for (i, (control, value)) in changes.iter().enumerate() {
+            self.set(control, value).map_err(|e| (i, e))?;
+        }
+        Ok(())
+    }
     /// Whether the device has lights at all. Scenes leave out a device without them (the
     /// sensors), rather than listing it as "not shown".
     fn has_lighting(&self) -> bool {
@@ -725,7 +746,20 @@ pub trait Device: Send {
     fn take_reconnected(&mut self) -> Option<Reconnect> {
         None
     }
+    /// A blocking wait for the device's next pushed event, such as a headset coming back on
+    /// (#98). The worker calls it over and over on a thread of its own and reads the device
+    /// after each `Ok`, so it must use its own handle, never the one the worker reads through,
+    /// and return only for an event that changes what a read shows. A handle on the same node
+    /// also gets the replies to the worker's own requests: skip them, or every read would wake
+    /// the worker again. An error ends the watching: the device is then read only at the UI's
+    /// timed refresh. Most devices push nothing, and have no watcher.
+    fn watcher(&mut self) -> Option<Watcher> {
+        None
+    }
 }
+
+/// See `Device::watcher`.
+pub type Watcher = Box<dyn FnMut() -> io::Result<()> + Send>;
 
 /// Why a device may need its saved settings back.
 #[derive(Clone, Copy, Debug, PartialEq)]
