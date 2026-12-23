@@ -775,8 +775,8 @@ pub trait Device: Send {
     /// be stopped, so it must not repeat transfers for state the driver already holds (no
     /// loading there). `Ok(false)`: it did nothing; not called again until after the next
     /// command or pushed event. A slice cut short by `stop()` that did any work still returns
-    /// `Ok(true)`: the worker reads it once the command has run. An error is logged and counts
-    /// as nothing done.
+    /// `Ok(true)`: the worker reads it on the device's next idle turn, after the command, the
+    /// quiet time and one more call. An error is logged and counts as nothing done.
     fn background(&mut self, _budget: Duration, _stop: &dyn Fn() -> bool) -> io::Result<bool> {
         Ok(false)
     }
