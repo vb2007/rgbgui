@@ -1508,8 +1508,8 @@ impl Device for Fusion2 {
 /// A scene on every zone, each zone's mode before its colour (the colour control exists only
 /// in a colour mode). A header with its calibration ruler or colour test on would stay in
 /// per-LED mode, so those go off first. Sends no save command; whether the controller keeps
-/// effect slots across a power-off is open (#74). Effect writes are paced 100 ms apart, so
-/// the plan is marked slow.
+/// effect slots across a power-off is open (#74). Effect writes are paced 100 ms apart
+/// (EFFECT_INTERVAL), which is the plan's cost.
 fn scene_plan(scene: &Scene, headers: &[HeaderState; 2]) -> ScenePlan {
     use EffectKind::*;
     let mut changes = Vec::new();
@@ -1557,7 +1557,7 @@ fn scene_plan(scene: &Scene, headers: &[HeaderState; 2]) -> ScenePlan {
             "zones alternate between the two colours, each pulsing",
         ),
     };
-    plan.slow = true;
+    plan.cost = EFFECT_INTERVAL * plan.changes.len() as u32;
     plan
 }
 
@@ -2098,9 +2098,24 @@ mod tests {
             Scene::Rainbow,
             Scene::TwoColour([255, 0, 0], [0, 0, 255]),
         ];
+        // with a header's calibration on, a scene has two more changes
+        let mut calibrating = driver();
+        calibrating
+            .plan("d_led1.ruler", &Value::Bool(true))
+            .unwrap();
+        calibrating
+            .plan("d_led2.order_test", &Value::Bool(true))
+            .unwrap();
         for s in &scenes {
+            // after the RAM (under 0.5 s) and before one keyboard SET (2 s), in either state (#198)
+            for headers in [&driver().headers, &calibrating.headers] {
+                let cost = scene_plan(s, headers).cost;
+                assert!(
+                    cost >= EFFECT_INTERVAL * 5 && cost < Duration::from_secs(2),
+                    "{s:?}"
+                );
+            }
             let plan = scene_plan(s, &driver().headers);
-            assert!(plan.slow);
             // `plan` re-renders the controls before each change, as `set` does, so a colour
             // before its mode or a value out of range fails here.
             let mut d = driver();

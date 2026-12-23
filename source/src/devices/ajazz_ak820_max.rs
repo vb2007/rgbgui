@@ -3188,7 +3188,8 @@ fn effect_index(name: &str) -> usize {
         .expect("a known effect name")
 }
 
-/// A scene in at most three SETs, each paced 2 s apart, so the plan is marked slow: the
+/// A scene in at most three SETs, back to back POST_SET (2 s) apart, plus PRE_SET after a read;
+/// its cost is the upper bound, 2.5 s per SET: the
 /// backlight if it must change, then the effect, then its colour. Only the writes the lighting
 /// controls use (LEDPARAM 0x07, the backlight option), never the per-key picture upload; the
 /// board may keep LEDPARAM across a power-off (unverified). `state` is the last read, if any.
@@ -3221,7 +3222,7 @@ fn scene_plan(scene: &Scene, state: Option<&State>) -> ScenePlan {
         None => ScenePlan::exact(changes),
         Some(why) => ScenePlan::close(changes, why),
     };
-    plan.slow = true;
+    plan.cost = (PRE_SET + POST_SET) * plan.changes.len() as u32;
     plan
 }
 
@@ -3799,7 +3800,12 @@ mod tests {
         ];
         for sc in &scenes {
             let plan = scene_plan(sc, None);
-            assert!(plan.slow && plan.changes.len() <= 3, "{sc:?}");
+            // at least one POST_SET per change, so the keyboard goes after the board (#198)
+            assert!(plan.cost >= POST_SET * plan.changes.len() as u32, "{sc:?}");
+            assert!(
+                !plan.changes.is_empty() && plan.changes.len() <= 3,
+                "{sc:?}"
+            );
             let mut state = captured_state();
             let modes = vec![None; usize::from(MAX_MODE) + 1];
             for (id, v) in &plan.changes {
