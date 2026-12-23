@@ -212,28 +212,32 @@ component DevicePage inherits VerticalLayout {
             wrap: word-wrap;
         }
 
-        // the sidebar cuts long ids short: here they show whole, a long token broken anywhere
-        Text {
-            text: device.detail;
-            color: Theme.muted;
-            wrap: word-wrap;
-            min-width: 0;
+        // no spacing (the default) here, so the reading line below costs nothing while empty
+        VerticalLayout {
+
+            // the sidebar cuts long ids short: here they show whole, a long token broken anywhere
+            Text {
+                text: device.detail;
+                color: Theme.muted;
+                wrap: word-wrap;
+                min-width: 0;
+            }
+
+            // Always there, so a screen reader announces the change (#226); no height when empty.
+            Text {
+                text: device.reading ? "Reading the device…" : "";
+                accessible-id: "reading:" + device.id;
+                height: device.reading ? self.preferred-height : 0px;
+                color: Theme.muted;
+                accessible-role: text;
+                accessible-label: self.text;
+                accessible-live-region: polite;
+            }
         }
     }
 
     if device.state != DeviceState.ok: StateBanner {
         device: root.device;
-    }
-
-    // Always there, so a screen reader announces the change (#226); no height when empty.
-    Text {
-        text: device.reading ? "Reading the device…" : "";
-        accessible-id: "reading:" + device.id;
-        height: device.reading ? self.preferred-height : 0px;
-        color: Theme.muted;
-        accessible-role: text;
-        accessible-label: self.text;
-        accessible-live-region: polite;
     }
 
     ScrollView {

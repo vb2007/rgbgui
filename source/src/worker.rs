@@ -55,9 +55,10 @@ pub struct DeviceState {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Update {
-    /// After detection and after each `Refresh`.
+    /// After detection, unread (no controls yet, #226), and after each `Refresh`, read.
     Devices(Vec<DeviceState>),
-    /// After each `Set`, whether it worked or not, and after a scene for each device it wrote.
+    /// After each `Set`, whether it worked or not, after a scene for each device it wrote, and
+    /// at startup for each device as it's read, after the detection list (seq 0).
     Device(DeviceState),
     /// After a `Scene`, once every device's own update is out: what each device could show,
     /// in the order they were written. `seq` numbers the scene like `DeviceState::seq`.

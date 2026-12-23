@@ -571,15 +571,10 @@ pub fn connect(ui: &AppWindow) -> Connection {
         };
         match update {
             Update::Devices(list) => {
-                // the worker's first list comes before any device is read (#226); each one's own
-                // update then brings its controls and clears the mark
+                // any list, an empty one too, ends "Looking for devices…"
                 let first = !ui.global::<Backend>().get_devices_listed();
                 ui.global::<Backend>().set_devices_listed(true);
-                let listed = list.into_iter().map(|d| Device {
-                    reading: first,
-                    ..device(d)
-                });
-                sync_devices(devices, listed.collect())
+                sync_devices(devices, rows(list, first))
             }
             Update::Device(state) => sync_one(devices, state, true),
             // a pushed event syncs like a refresh: a failed read in it is no refused write
@@ -1543,6 +1538,16 @@ fn status(s: &Status) -> (DeviceState, String) {
     }
 }
 
+/// A device list's rows. The worker's first list comes before any device is read (#226), so
+/// its rows are marked reading; each device's own update then brings its controls and clears it.
+fn rows(list: Vec<worker::DeviceState>, first: bool) -> Vec<Device> {
+    let row = |d| Device {
+        reading: first,
+        ..device(d)
+    };
+    list.into_iter().map(row).collect()
+}
+
 fn device(d: worker::DeviceState) -> Device {
     let (state, message) = status(&d.status);
     Device {
@@ -2110,6 +2115,22 @@ mod tests {
         let kept = update_rows(&old, new, |o, n| n.selected = o.selected);
         assert!(kept == old, "keys model was replaced");
         assert!(kept.row_data(0).unwrap().selected);
+    }
+
+    #[test]
+    fn only_the_first_lists_rows_are_marked_reading() {
+        let state = |id: &str| worker::DeviceState {
+            id: id.into(),
+            name: id.into(),
+            kind: model::DeviceKind::Other,
+            status: worker::Status::Ok,
+            controls: Vec::new(),
+            seq: 0,
+        };
+        let list = || vec![state("a"), state("b")];
+        assert!(rows(list(), true).iter().all(|d| d.reading));
+        assert!(rows(list(), false).iter().all(|d| !d.reading));
+        assert!(rows(Vec::new(), true).is_empty());
     }
 
     #[test]

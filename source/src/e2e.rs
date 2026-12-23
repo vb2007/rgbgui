@@ -1,6 +1,7 @@
 //! End-to-end: the real UI and worker on the mock backend, headless through Slint's testing
 //! backend. Tests find elements by `accessible-id` and drive them through accessibility actions:
-//! `device:<device>` (sidebar), `status:<device>` (banner), `<device>/<control>` (control),
+//! `device:<device>` (sidebar), `status:<device>` (banner), `reading:<device>` (the page's
+//! reading status), `no-devices` (the empty window's text), `<device>/<control>` (control),
 //! `<device>/<control>/<index|count|fill>` (key, LED, button row, LED count, "Fill all").
 //!
 //! One `#[test]`, because the platform can only be set once per process.
