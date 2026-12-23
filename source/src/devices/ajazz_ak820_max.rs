@@ -2898,13 +2898,14 @@ fn reset_controls(
             .parse::<u64>()
             .ok()
     });
+    let unrestored = latest.is_some_and(|p| !p.join(RESTORED).exists());
     let mut v = vec![
         readout(
             "reset_lost",
             "Lost for good",
             "Pairings, switch values, maybe screen pictures".into(),
         ),
-        action("factory_reset", "Factory reset", loaded).confirm(
+        action("factory_reset", "Factory reset", loaded && !unrestored).confirm(
             "This erases the keyboard's Bluetooth and 2.4 GHz pairings and the Custom preset's \
              switch values, and may erase its screen pictures; it can't be undone. Keymaps, \
              macros and settings are backed up first.",
@@ -2912,7 +2913,11 @@ fn reset_controls(
         readout(
             "reset_backup",
             "Last backup",
-            backup.map_or("None yet".into(), |secs| format!("{RESET_DIR}{secs}")),
+            match (backup, unrestored) {
+                (None, _) => "None yet".into(),
+                (Some(secs), false) => format!("{RESET_DIR}{secs}"),
+                (Some(secs), true) => format!("{RESET_DIR}{secs} (not restored)"),
+            },
         ),
         action(
             "factory_restore",
@@ -2920,7 +2925,10 @@ fn reset_controls(
             loaded && backup.is_some(),
         ),
     ];
-    if !loaded {
+    if unrestored {
+        let why = "Restore the last backup first".into();
+        v.insert(1, readout("reset_wait", "Factory reset", why));
+    } else if !loaded {
         let why = "Waits until keymaps and macros have loaded".into();
         v.insert(1, readout("reset_wait", "Factory reset", why));
     }
@@ -2961,7 +2969,13 @@ fn restore_item(write: &RestoreWrite) -> String {
 }
 
 /// The folders a factory reset's backup goes in: `ak820max-reset-<unix secs>`.
+/// shortcut: one folder series for every AK820 MAX; add the board's USB path to the name if
+/// two are ever plugged in, so one's restore can't pick the other's backup.
 const RESET_DIR: &str = "ak820max-reset-";
+
+/// The mark a restore that ran to the end leaves in its backup folder. Until it's there, a new
+/// reset is refused: its backup of the factory state would become the newest and hide this one.
+const RESTORED: &str = "restored";
 
 /// What a factory reset loses that this driver can read, saved just before it so a restore
 /// finds it after a restart too. Layers by `Layer::index`; `extra` is device layers 5..7 (UI
@@ -3472,6 +3486,19 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
     /// for `RESET_QUIET`. The key-mode marks stay: whether the reset clears the per-key modes
     /// isn't known, and a mark only blocks Fn until the key is set to Normal.
     fn factory_reset(&mut self) -> io::Result<()> {
+        if let Some(dir) =
+            latest_reset_backup(&self.reset_root).filter(|d| !d.join(RESTORED).exists())
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!(
+                    "the last reset's backup ({}) hasn't been restored: restore it first, or \
+                     move that folder out of {} to reset anyway",
+                    dir.file_name().unwrap_or_default().to_string_lossy(),
+                    self.reset_root.display()
+                ),
+            ));
+        }
         let loading = || {
             io::Error::other("the keymaps and macros are still loading, and the backup needs them")
         };
@@ -3552,7 +3579,10 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
         self.backed_up.clear();
         self.restore_note.clear();
         self.reset_until = Some(self.clock.now() + RESET_QUIET);
-        sent
+        sent.map_err(|e| {
+            let why = format!("the reset was sent, and the keyboard may have reset anyway ({e})");
+            io::Error::new(e.kind(), why)
+        })
     }
 
     /// Writes back what the newest reset backup has and the board now lacks (`plan_restore`),
@@ -3612,7 +3642,8 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
             std::fs::write(list, left.join("\n") + "\n")
         };
         self.restore_left = left_readout(&left);
-        Ok(())
+        // ran to the end: a new reset may now back up over this one
+        std::fs::write(dir.join(RESTORED), b"")
     }
 
     /// One write of a restore; `false` when the board already had it. A reopen midway empties
@@ -6426,6 +6457,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
         backup.save(&dir).unwrap();
         dev.set("factory_restore", &Value::Trigger).unwrap();
+        assert!(dir.join(RESTORED).exists(), "ran to the end");
         assert_eq!(dev.restore_note, "Restored 1 writes, 1 refused");
         assert_eq!(sim_sets(&dev), [op::SET_DEBOUNCE]);
         let left = "key-mode rows, macro 4, F10 (Layer 1)";
@@ -6452,6 +6484,7 @@ mod tests {
         assert!(e.to_string().contains("no more replies"), "{e}");
         assert_eq!(dev2.restore_note, "Stopped after 1 writes");
         assert!(dev2.restore_left.is_empty());
+        assert!(!dir.join(RESTORED).exists(), "stopped: not marked");
         // only rows it can't put back: no write, and never "Nothing differs"
         let mut rows = backup_of(&state);
         rows.layers[Layer::Base1.index()][60] = [0, 0, 0x43, 0]; // as the sim's F10
@@ -6508,6 +6541,41 @@ mod tests {
         assert_eq!(left_readout(&left[..2]), left[..2].join(", "));
     }
 
+    /// A second reset before a restore would back up the factory state over the real backup:
+    /// refused, nothing read or sent, and the UI says why, until a restore runs to the end.
+    #[test]
+    fn a_reset_waits_until_the_last_backup_is_restored() {
+        let mut dev = sim_loaded(&[]);
+        let dir = dev.reset_root.join(format!("{RESET_DIR}100"));
+        backup_of(&captured_state()).save(&dir).unwrap();
+        let log =
+            |dev: &Ak820Max<Fake, FakeClock>| dev.link.as_ref().unwrap().0.transport.log.len();
+        let before = log(&dev);
+        let e = dev.set("factory_reset", &Value::Trigger).unwrap_err();
+        assert!(e.to_string().contains("hasn't been restored"), "{e}");
+        assert!(e.to_string().contains(&format!("{RESET_DIR}100")), "{e}");
+        assert_eq!(log(&dev), before, "nothing read or sent");
+        let c = reset_controls(true, Some(&dir), "", "");
+        let find = |id: &str| c.iter().find(|c| c.id == id).unwrap();
+        assert!(!find("factory_reset").enabled && find("factory_restore").enabled);
+        assert_eq!(
+            find("reset_wait").kind,
+            Kind::Readout("Restore the last backup first".into())
+        );
+        let last = format!("{RESET_DIR}100 (not restored)");
+        assert_eq!(find("reset_backup").kind, Kind::Readout(last));
+        // restored: the reset goes ahead to its reads (none scripted here)
+        std::fs::write(dir.join(RESTORED), b"").unwrap();
+        assert!(
+            reset_controls(true, Some(&dir), "", "")
+                .iter()
+                .any(|c| c.id == "factory_reset" && c.enabled)
+        );
+        let e = dev.set("factory_reset", &Value::Trigger).unwrap_err();
+        assert!(!e.to_string().contains("hasn't been restored"), "{e}");
+        let _ = std::fs::remove_dir_all(&dev.reset_root);
+    }
+
     /// A backup of `state` with empty keymaps and macros.
     fn backup_of(state: &State) -> ResetBackup {
         ResetBackup {
@@ -6530,9 +6598,9 @@ mod tests {
         dev.link().unwrap();
         dev.reset_root =
             std::env::temp_dir().join(format!("rgbgui-test-reopen-{}", std::process::id()));
-        backup_of(&captured_state())
-            .save(&dev.reset_root.join(format!("{RESET_DIR}100")))
-            .unwrap();
+        let dir = dev.reset_root.join(format!("{RESET_DIR}100"));
+        backup_of(&captured_state()).save(&dir).unwrap();
+        std::fs::write(dir.join(RESTORED), b"").unwrap(); // so a reset may go ahead
         for id in ["factory_reset", "factory_restore"] {
             load_everything(&mut dev);
             dev.drop_link(); // as a raw OS error does
@@ -6761,15 +6829,22 @@ mod tests {
                 .confirm
                 .is_none()
         );
-        let dir = std::path::PathBuf::from(format!("/x/{RESET_DIR}1797960000"));
-        let c = reset_controls(true, Some(&dir), "Restored 3 writes", "");
+        let root = std::env::temp_dir().join(format!("rgbgui-test-rc-{}", std::process::id()));
+        let dir = root.join(format!("{RESET_DIR}1797960000"));
+        std::fs::create_dir_all(&dir).unwrap();
+        // unrestored, then restored: every readout fits its 52 characters
+        let left = left_readout(&vec!["key-mode rows".to_string(); 9]);
+        let unrestored = reset_controls(true, Some(&dir), "Restored 3 writes", &left);
+        std::fs::write(dir.join(RESTORED), b"").unwrap();
+        let c = reset_controls(true, Some(&dir), "Restored 3 writes", &left);
         assert!(enabled(&c, "factory_reset") && enabled(&c, "factory_restore"));
         assert!(!c.iter().any(|c| c.id == "reset_wait"));
-        for c in &c {
+        for c in c.iter().chain(&unrestored) {
             if let Kind::Readout(t) = &c.kind {
                 assert!(t.len() <= 52, "{}: {t}", c.id);
             }
         }
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
