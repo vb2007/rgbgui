@@ -482,7 +482,7 @@ export component MacroEditor inherits VerticalLayout {
             forward-focus: keep;
 
             confirm-body := ConfirmBody {
-                Text {
+                consequence := Text {
                     text: Backend.macro-edit.name + " is bound to a key or button. Saving it empty leaves that key doing nothing.";
                     wrap: word-wrap;
                     color: Theme.text;
@@ -493,8 +493,11 @@ export component MacroEditor inherits VerticalLayout {
                     spacing: Theme.gap;
                     alignment: end;
 
+                    // the consequence again, so a screen reader says it with the focus
                     keep := Button {
                         text: "Keep the macro";
+                        accessible-id: root.aid + "/keep";
+                        accessible-description: consequence.text;
                         clicked => {
                             confirm.close();
                         }

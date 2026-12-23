@@ -354,7 +354,7 @@ export component ScenesPage inherits Rectangle {
         forward-focus: cancel;
 
         confirm-body := ConfirmBody {
-            Text {
+            question := Text {
                 text: root.confirm-delete ? "Delete the scene \"" + root.confirm-name + "\"?" : "Replace the scene \"" + root.confirm-name + "\"?";
                 font-weight: 700;
                 wrap: word-wrap;
@@ -372,6 +372,8 @@ export component ScenesPage inherits Rectangle {
                 cancel := Button {
                     text: "Cancel";
                     accessible-id: "scenes/cancel";
+                    // the question again, so a screen reader says it with the focus
+                    accessible-description: question.text;
                     clicked => {
                         confirm.close();
                         if root.confirm-delete {

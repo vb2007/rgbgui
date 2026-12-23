@@ -427,6 +427,26 @@ async fn scenario() {
         0x0007_0004,
         "Discard kept the pick"
     );
+    // Emptying a macro a key is bound to asks first, and Keep, which has the focus, says
+    // why (#237).
+    for _ in 0..e.steps.row_count() {
+        by_label(&ui, "Delete Macro 1 step 1").invoke_accessible_default_action();
+    }
+    assert_eq!(ui.global::<Backend>().get_macro_edit().steps.row_count(), 0);
+    press(&ui, "mock:keyboard/macros/save");
+    assert_eq!(
+        find(&ui, "mock:keyboard/macros/keep")
+            .and_then(|e| e.accessible_description())
+            .as_deref(),
+        Some("Macro 1 is bound to a key or button. Saving it empty leaves that key doing nothing."),
+    );
+    press(&ui, "mock:keyboard/macros/keep");
+    assert!(
+        find(&ui, "mock:keyboard/macros/keep").is_none(),
+        "Keep left it open"
+    );
+    by_label(&ui, "Discard the changes to Macro 1").invoke_accessible_default_action();
+    assert!(!ui.global::<Backend>().get_macro_edit().dirty);
 
     // A write-only controller: everything reads "unknown" until the user sets it, and one
     // write never makes up values for the others.
@@ -705,6 +725,15 @@ async fn scenario() {
         by_label(&ui, "Upload the picture to Picture 1").invoke_accessible_default_action();
         assert!(shown("Upload and replace Picture 1"), "no confirmation");
         assert!(!backend.get_picture().uploading, "sent without confirming");
+        assert_eq!(
+            find(&ui, "mock:keyboard/screen/cancel")
+                .and_then(|e| e.accessible_description())
+                .as_deref(),
+            Some(
+                "Replace Picture 1 on the device? The picture stored in Picture 1 is \
+                 overwritten, and it can't be read back from the device."
+            ),
+        );
         key(&ui, close);
         assert!(
             !shown("Upload and replace Picture 1"),
@@ -956,6 +985,11 @@ async fn scenario() {
     );
     press(&ui, "scenes/saved/0/delete");
     until("confirm", || find(&ui, "scenes/confirm").is_some()).await;
+    // Cancel has the focus and says the question again (#237).
+    assert_eq!(
+        description("scenes/cancel").as_deref(),
+        Some("Delete the scene \"e2e-dark\"?")
+    );
     press(&ui, "scenes/confirm");
     until("deleted", || find(&ui, "scenes/saved/0/apply").is_none()).await;
     assert!(rgbgui::scene::load_saved().is_empty());

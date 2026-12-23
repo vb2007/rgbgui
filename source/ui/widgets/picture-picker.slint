@@ -190,14 +190,14 @@ export component PicturePicker inherits VerticalLayout {
         forward-focus: cancel;
 
         confirm-body := ConfirmBody {
-            Text {
+            question := Text {
                 text: "Replace " + root.slot-name + " on the device?";
                 font-weight: 700;
                 color: Theme.text;
                 wrap: word-wrap;
             }
 
-            Text {
+            consequence := Text {
                 text: "The picture stored in " + root.slot-name + " is overwritten, and it can't be read back from the device.";
                 wrap: word-wrap;
                 color: Theme.text;
@@ -207,8 +207,11 @@ export component PicturePicker inherits VerticalLayout {
                 spacing: Theme.gap;
                 alignment: end;
 
+                // the question and the consequence again, so a screen reader says them with the focus
                 cancel := Button {
                     text: "Cancel";
+                    accessible-id: root.aid + "/cancel";
+                    accessible-description: question.text + " " + consequence.text;
                     clicked => {
                         confirm.close();
                         upload.focus();
