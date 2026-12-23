@@ -261,7 +261,9 @@ pub fn run_until(
         commands,
         send,
         stop,
-        Instant::now,
+        // counting the time asleep, so a restore just before a suspend can't hold back the
+        // one after it by the 10 s gap
+        || Instant::now() + crate::resume::asleep(),
         devices::live_test_running,
     );
 }
@@ -420,7 +422,19 @@ fn serve(
                     let results = show_scene(&mut slots, &scene, seq, &send);
                     send(Update::Scene { seq, results });
                 }
-                Command::Restore => slots.iter_mut().for_each(|s| s.restore.ask()),
+                Command::Restore => {
+                    // read first: the list may date from before a suspend, and a device that is
+                    // off now can't take the writes
+                    for slot in slots.iter_mut().filter(|s| !s.volatile.is_empty()) {
+                        let state = slot.state(Ok(()));
+                        let volatile = slot.volatile;
+                        let shown = state.controls.iter().any(|c| volatile.contains(&&*c.id));
+                        if state.status == Status::Ok && shown {
+                            slot.restore.ask();
+                        }
+                        send(Update::Device(DeviceState { seq, ..state }));
+                    }
+                }
             }
             // after the command, so a reconnect its read saw replays what it just wrote
             restore(&mut slots, seq);
@@ -2262,16 +2276,25 @@ mod tests {
         };
         assert_eq!(last.seq, 2, "the Restore's own number");
         saved_keys(id);
-        // toggle off: no write and no reply
+        // values saved, but the toggle off: no write
         let id = "test:restore-asked-off";
-        let (writes, updates) = run_forgetful(id, &[], vec![Command::Restore]);
+        let section = [("fx", "choice:Static"), ("color", "color:0000ff")];
+        let section = section.map(|(k, v)| (k.to_string(), v.to_string())).into();
+        crate::config::save_in(crate::config::SETTINGS, id, &section).unwrap();
+        let (writes, _) = run_forgetful(id, &[], vec![Command::Restore]);
         assert_eq!(writes, []);
-        assert!(
-            !updates
-                .iter()
-                .any(|u| matches!(u, Update::Device(d) if d.seq == 1)),
-            "{updates:?}"
-        );
+        saved_keys(id);
+        // on, but the device is off when asked (read off at startup and by the Restore): no
+        // write, and its row shows the fresh read
+        let id = "test:restore-asked-device-off";
+        save_forgetful(id);
+        let (writes, updates) = run_device(id, &[], vec![Command::Restore], None, 2, false);
+        assert_eq!(writes, []);
+        let Some(Update::Device(last)) = updates.last() else {
+            panic!("{updates:?}")
+        };
+        assert_eq!((last.seq, last.controls.len()), (1, 1), "only the toggle");
+        saved_keys(id);
     }
 
     #[test]
