@@ -58,6 +58,12 @@ impl Drop for Connection {
 }
 
 impl Connection {
+    /// Stops the 30 s refresh, so an e2e wait can only pass through the path it checks.
+    #[cfg(test)]
+    pub(crate) fn stop_refresh(&self) {
+        self._refresh.stop();
+    }
+
     /// Sends a command through the Link, numbered like every other command, so its replies
     /// settle what was sent before it. Returns whether it was queued: not once `finish` has
     /// closed the channel. Callable from any thread (#143's socket requests).

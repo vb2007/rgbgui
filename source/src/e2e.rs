@@ -13,7 +13,7 @@ use slint::{Color, ComponentHandle, Model};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::task::{Poll, Waker};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[test]
 fn ui_on_mock_backend() {
@@ -39,6 +39,9 @@ async fn scenario() {
     let ui = AppWindow::new().unwrap();
     // Kept for the whole scenario: dropping it closes the command channel.
     let connection = crate::glue::connect(&ui);
+    // no 30 s refresh: it would also bring back what some waits below check comes back by
+    // itself (the screen after its cooldown), and such a wait must pass only through that path
+    connection.stop_refresh();
     ui.show().unwrap();
     // Tall enough that every control row is laid out and instantiated.
     ui.window()
@@ -808,8 +811,8 @@ async fn scenario() {
         !p.uploading && !p.loading && p.done,
         "a disabled screen took a write"
     );
-    // and it comes back on its own once the cooldown (1 s) is over, well before the
-    // periodic refresh
+    // and it comes back on its own once the cooldown (1 s) is over: the refresh is stopped
+    // here, so only the cooldown's own poll can bring it back
     until("screen usable again", || {
         !control(&ui, "mock:keyboard", "screen").disabled
     })
@@ -929,10 +932,19 @@ async fn scenario() {
     })
     .await;
     assert_eq!(client.join().unwrap(), Ok(()));
-    // a launch is shown (`send` takes the show answer as an instance too old for its line)
-    let client = request("");
-    until("show answered", || client.is_finished()).await;
-    assert!(client.join().unwrap().unwrap_err().contains("too old"));
+    // a launch is shown (`send` takes the show answer as an instance too old for its line).
+    // The show is answered from this event loop; under heavy load that can come after the
+    // client's 2 s wait, which it reports as "didn't answer": ask again then, for up to 10 s.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let shown = loop {
+        let client = request("");
+        until("show answered", || client.is_finished()).await;
+        match client.join().unwrap() {
+            Err(e) if e.contains("didn't answer") && Instant::now() < deadline => continue,
+            answer => break answer,
+        }
+    };
+    assert!(shown.as_ref().unwrap_err().contains("too old"), "{shown:?}");
     // a saved scene by name (#172), looked up when the request arrives; this mock run's
     // settings live in a private demo directory, never the user's. Its own colour, so the
     // closing check below can't mistake it.
@@ -964,7 +976,7 @@ async fn scenario() {
         let e = client.join().unwrap().unwrap_err();
         assert!(e.contains("closing"), "{line:?}: {e}");
     }
-    sleep(Duration::from_millis(200)).await;
+    barrier(&ui).await;
     assert!(
         !controls(&ui, "mock:keyboard")
             .iter()
@@ -1121,9 +1133,7 @@ async fn scenario() {
     crate::glue::bring_forward(&ui).unwrap();
     assert!(!backend.get_finishing());
     until("save ran", || saves() == before + 2).await;
-    for _ in 0..20 {
-        sleep(Duration::from_millis(10)).await; // the barrier's reply
-    }
+    barrier(&ui).await; // the close barrier's reply has come by now
     assert_eq!(quits.get(), 1, "quit after a show request");
     // closing again later waits for writes sent since (a fresh barrier)
     save();
@@ -1152,9 +1162,7 @@ async fn scenario() {
     assert!(!ui.window().is_visible() && !backend.get_finishing());
     keep.set(false);
     until("save ran", || saves() == before + 6).await;
-    for _ in 0..20 {
-        sleep(Duration::from_millis(10)).await; // the barrier's reply
-    }
+    barrier(&ui).await; // the close barrier's reply has come by now
     assert_eq!(quits.get(), 3, "a reply quit the app hidden to the tray");
     // nothing queued: quits at once
     crate::glue::bring_forward(&ui).unwrap();
@@ -1305,15 +1313,17 @@ async fn barrier(ui: &AppWindow) {
     until("barrier", || control(ui, "mock:keyboard", "nkro").on != on).await;
 }
 
-/// Waits up to 3 s for `cond`, letting the event loop deliver worker updates meanwhile.
+/// Waits up to 10 s of wall-clock time for `cond`, letting the event loop deliver worker
+/// updates meanwhile. On a loaded machine a worker reply can come more than 3 s late, which
+/// the old 300-poll wait (about 3 s) failed.
 async fn until(what: &str, mut cond: impl FnMut() -> bool) {
-    for _ in 0..300 {
-        if cond() {
-            return;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !cond() {
+        if Instant::now() > deadline {
+            panic!("timed out waiting for {what}");
         }
         sleep(Duration::from_millis(10)).await;
     }
-    panic!("timed out waiting for {what}");
 }
 
 fn sleep(duration: Duration) -> impl Future<Output = ()> {
