@@ -2527,8 +2527,6 @@ impl Stored {
 
 /// Raw pages after one 0x80 sentinel, each read twice; a page that differs between its reads
 /// or equals the sentinel or its own request is refused.
-/// shortcut: outside tests only the factory reset (#224) calls it; drop the allow once that's in.
-#[cfg_attr(not(test), allow(dead_code))]
 fn read_pages<T: Transport, C: Clock>(
     link: &mut Link<T, C>,
     opcode: u8,
@@ -2927,9 +2925,12 @@ struct Ak820Max<T: Transport, C: Clock> {
     backup_dir: Option<std::path::PathBuf>,
     /// The items (layers, macro slots) already saved there.
     backed_up: Vec<String>,
-    /// A `background` slice loaded something and nothing was written since: the next
-    /// `controls()` serves the cached state, with no transfer (#255).
+    /// A `background` slice loaded something, ran to its end (no command cut it short), and
+    /// nothing was written since: the next `controls()` serves the cached state, with no
+    /// transfer (#255).
     cached: bool,
+    /// Why the last `background` slice stopped with an error, until a slice loads again.
+    load_error: Option<String>,
     /// Whether the first `controls()` (detection) has run; it skips the stored-picture read.
     detected: bool,
     /// This board's section in `KEY_MODES`, and its marks (`load_marks`).
@@ -2954,6 +2955,7 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
             backup_dir: None,
             backed_up: Vec::new(),
             cached: false,
+            load_error: None,
             detected: false,
             modes_key: KEY_MODES_ID.into(),
             marks: load_marks(KEY_MODES_ID),
@@ -3128,7 +3130,41 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
         self.host.layers_same = layers_same(&self.stored);
         let mut controls = controls_for(revision, state, &self.host);
         controls.extend(keymap_controls(&self.stored, &mut self.actions));
+        if let Some(why) = &self.load_error {
+            let stopped = format!("Loading stopped: {why}; tries again after the next command");
+            for c in controls.iter_mut().filter(|c| c.id == "keymap_state") {
+                c.kind = Kind::Readout(stopped.clone());
+            }
+        }
         controls
+    }
+
+    /// A layer as loaded, or read now inside the command if it isn't: a batch that un-loaded
+    /// it (a refused pre-read, a failed read-back, a reopen) goes on, at ~1.7 s, rather than
+    /// waiting for idle time, which runs only after the batch.
+    fn load_layer(&mut self, layer: Layer) -> io::Result<Keymap> {
+        if let Some(map) = self.stored.layers[layer.index()] {
+            return Ok(map);
+        }
+        let (link, _) = self.link()?;
+        let (opcode, a) = layer.read();
+        let pages =
+            read_pages(link, opcode, a, 0..KEYMAP_PAGES).inspect_err(|_| self.drop_link())?;
+        let map = decode_keymap(&pages).ok_or_else(|| io::Error::other("a short layer"))?;
+        self.stored.layers[layer.index()] = Some(map);
+        Ok(map)
+    }
+
+    /// A macro slot as loaded, or read now inside the command if it isn't (`load_layer`).
+    fn load_macro(&mut self, slot: u8) -> io::Result<Vec<u8>> {
+        if let Some(blob) = &self.stored.macros[usize::from(slot)] {
+            return Ok(blob.clone());
+        }
+        let (link, _) = self.link()?;
+        let blob = read_macro(link, slot, &|| false).inspect_err(|_| self.drop_link())?;
+        let blob = blob.expect("never stopped");
+        self.stored.macros[usize::from(slot)] = Some(blob.clone());
+        Ok(blob)
     }
 
     /// The binding writes a key mode needs before its record (the vendor's order), decided from
@@ -3167,8 +3203,7 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
             .map(|((layer, want), _)| (layer, want))
             .collect();
         for (layer, _) in &needed {
-            let cached = self.stored.layers[layer.index()]
-                .ok_or_else(|| io::Error::other(format!("{} is still loading", layer.label())))?;
+            let cached = self.load_layer(*layer)?;
             let fresh = k[layer.index() - Layer::Tap1.index() + 1];
             if cached[i] != fresh {
                 self.stored.layers[layer.index()] = None;
@@ -3192,16 +3227,11 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
         forget: Option<u8>,
     ) -> io::Result<()> {
         let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "bad keymap slot");
-        self.link()?; // a reopen reloads, so check what's loaded after it
-        if self.stored.layers[layer.index()].is_some_and(|m| m[usize::from(slot)] == code) {
+        self.link()?; // a reopen empties the caches, so check what's loaded after it
+        let map = self.load_layer(layer)?;
+        if map[usize::from(slot)] == code {
             return Ok(()); // already so
         }
-        let Some(map) = self.stored.layers[layer.index()] else {
-            return Err(io::Error::other(format!(
-                "{} is still loading",
-                layer.label()
-            )));
-        };
         let report = layer.write(slot, code).ok_or_else(invalid)?;
         layer.write_ok(&report)?; // a refused write leaves no backup file
         let bytes: Vec<u8> = map.iter().flatten().copied().collect();
@@ -3384,11 +3414,16 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
                 Ok(false) => break,
                 Err(e) => {
                     self.drop_link();
+                    self.load_error = Some(e.to_string());
                     return Err(e);
                 }
             }
         }
-        self.cached = loaded;
+        if loaded {
+            self.load_error = None;
+        }
+        // a command that cut the slice may be a refresh: it reads the board
+        self.cached = loaded && !stop();
         Ok(loaded)
     }
 
@@ -3648,13 +3683,8 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
                 for page in encode_macro(slot, &encoded).ok_or_else(invalid)? {
                     allowed(&page, WRITES)?;
                 }
-                self.link()?; // a reopen reloads, so check what's loaded after it
-                let Some(blob) = self.stored.macros[usize::from(slot)].clone() else {
-                    return Err(io::Error::other(format!(
-                        "macro {} is still loading",
-                        slot + 1
-                    )));
-                };
+                self.link()?; // a reopen empties the caches, so check what's loaded after it
+                let blob = self.load_macro(slot)?;
                 self.backup_item(&format!("macro-{:02}", slot + 1), &blob)?;
                 self.link()?;
                 let (link, _) = self.link.as_mut().expect("opened above");
@@ -5617,18 +5647,18 @@ mod tests {
             replies.extend(page_reads(""));
         }
         let mut dev = sim_with_layers(&replies);
-        dev.stored.layers[Layer::Tap1.index()] = None; // still loading
+        dev.stored.layers[Layer::Tap1.index()] = None; // not loaded, and no reply to load it now
         let custom = HallKey {
             actuation: 5,
             ..HALL_DEFAULT
         };
         dev.host.hall[60] = Some(custom);
         assert!(dev.set("hall_mode", &Value::KeyValue(60, 4.0)).is_err());
-        assert!(sim_sets(&dev).is_empty());
+        assert!(dev.link.is_none(), "the failed read drops the link");
         assert_eq!(
             dev.host.hall[60],
             Some(custom),
-            "nothing sent, nothing forgotten"
+            "nothing sent (a SET forgets them first), nothing forgotten"
         );
         // the cached tap layer disagrees with the fresh read: refused and reloaded, nothing sent
         let mut replies = vec!["8500", "9d03"];
@@ -6180,6 +6210,224 @@ mod tests {
             "no reply to the sentinel"
         );
         assert!(dev.link.is_none() && !dev.cached);
+    }
+
+    /// #270's review: a command that cut a slice after a unit landed may be a refresh, so the
+    /// `controls()` it brings reads the board, not the cache.
+    #[test]
+    fn controls_after_a_cut_slice_reads_the_board() {
+        let mut replies = PASS.to_vec(); // detection
+        replies.extend(["80010d", "", ""]); // macro 48 (slot index): empty, one page
+        let mut changed = PASS.to_vec();
+        changed[0] = "8701020202b4b4b4"; // brightness 2 on the board now
+        replies.extend(changed);
+        let mut dev = sim(&replies);
+        dev.controls().unwrap();
+        load_everything(&mut dev);
+        dev.stored.macros[48] = None; // empty on the board: one page
+        dev.stored.macros[49] = None; // the unit the Refresh cuts
+        // the Refresh arrives after macro 48's three reads, at macro 49's first check
+        let asked = std::cell::Cell::new(0);
+        let stop = || {
+            asked.set(asked.get() + 1);
+            asked.get() > 3
+        };
+        assert!(dev.background(Duration::from_millis(500), &stop).unwrap());
+        let log =
+            |dev: &Ak820Max<Fake, FakeClock>| dev.link.as_ref().unwrap().0.transport.log.len();
+        let before = log(&dev);
+        // the worker doesn't read after a cut slice; this is the Refresh's read
+        let _ = dev.controls().unwrap();
+        assert!(
+            log(&dev) > before,
+            "the Refresh after a cut slice made no transfer"
+        );
+    }
+
+    /// Parks on its `at`-th GET until the test lets it go; counts GETs.
+    struct Gated {
+        inner: Fake,
+        gets: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        at: usize,
+        reached: std::sync::mpsc::Sender<()>,
+        go: std::sync::mpsc::Receiver<()>,
+    }
+
+    impl Transport for Gated {
+        fn set(&mut self, report: &Report) -> io::Result<()> {
+            self.inner.set(report)
+        }
+        fn get(&mut self) -> io::Result<Report> {
+            let n = self.gets.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            if n == self.at {
+                self.reached.send(()).unwrap();
+                self.go.recv().unwrap();
+            }
+            self.inner.get()
+        }
+    }
+
+    /// End to end through the real worker: the UI's Refresh arrives while the gate holds GET
+    /// number `at`; the Refresh's list should show the board's new brightness (2), not the one
+    /// read at detection (4).
+    fn refresh_during_get(mut replies: Vec<&'static str>, at: usize) {
+        use crate::worker::{Command, Update};
+        let mut changed = PASS.to_vec();
+        changed[0] = "8701020202b4b4b4"; // brightness 2 on the board now
+        replies.extend(changed);
+        let now = Now::default();
+        let gets = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (reached_tx, reached) = std::sync::mpsc::channel();
+        let (go, go_rx) = std::sync::mpsc::channel();
+        let mut once = Some(Gated {
+            inner: Fake {
+                replies: replies.iter().map(|r| hex(r)).collect(),
+                log: vec![],
+                frames: vec![],
+                board_led: None,
+                now: now.clone(),
+            },
+            gets: gets.clone(),
+            at,
+            reached: reached_tx,
+            go: go_rx,
+        });
+        let open = Box::new(move || once.take().ok_or_else(|| io::Error::other("reopened")));
+        let mut dev = Ak820Max::new("sim".into(), open, FakeClock(now));
+        dev.modes_key = format!("refresh-during-{}", std::process::id());
+        dev.marks = load_marks(&dev.modes_key);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (utx, updates) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            crate::worker::run(vec![Box::new(dev)], rx, move |u| {
+                let _ = utx.send(u);
+            })
+        });
+        reached
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the gate");
+        tx.send(Command::Refresh).unwrap();
+        go.send(()).unwrap();
+        let list = loop {
+            match updates.recv_timeout(Duration::from_secs(20)).unwrap() {
+                Update::Devices(list) if list.iter().any(|d| d.seq > 0) => break list,
+                _ => {}
+            }
+        };
+        let gets_at_refresh = gets.load(std::sync::atomic::Ordering::SeqCst);
+        drop(tx);
+        let brightness = list[0]
+            .controls
+            .iter()
+            .find(|c| c.id == "brightness")
+            .map(|c| c.kind.clone());
+        let _ = worker.join();
+        assert!(
+            matches!(brightness, Some(Kind::Slider { value, .. }) if value == 2.0),
+            "the Refresh showed the old brightness: {brightness:?}, GETs {gets_at_refresh}"
+        );
+    }
+
+    /// Through the worker: a Refresh cuts a slice in its second unit (macro 2) after macro 1
+    /// landed, and shows the board's new brightness.
+    #[test]
+    fn a_refresh_cutting_a_slice_shows_the_board() {
+        let mut replies: Vec<&'static str> = IDENTIFY.to_vec();
+        replies.extend(PASS); // detection: brightness 4
+        replies.extend(layer_replies(6)); // six slices, a layer each
+        replies.extend(["80010d", "", ""]); // macro 1, empty: the slice goes on to macro 2
+        replies.push("80010d"); // macro 2's sentinel, where the gate parks
+        refresh_during_get(replies, 2 + 8 + 6 * 17 + 3 + 1);
+    }
+
+    /// Through the worker: a Refresh arriving during the last transfer of a one-layer slice (no
+    /// unit cut at all) shows the board's new brightness.
+    #[test]
+    fn a_refresh_during_a_slices_last_transfer_shows_the_board() {
+        let mut replies: Vec<&'static str> = IDENTIFY.to_vec();
+        replies.extend(PASS); // detection: brightness 4
+        replies.extend(layer_replies(1)); // layer 1: the gate parks in its 17th GET
+        refresh_during_get(replies, 2 + 8 + 17);
+    }
+
+    /// A write ends the cache: the `controls()` after a set reads the board, even for a change
+    /// that sent nothing.
+    #[test]
+    fn a_set_ends_the_cached_controls() {
+        let mut replies = PASS.to_vec();
+        replies.extend(layer_replies(1));
+        replies.extend(PASS);
+        let mut dev = sim(&replies);
+        dev.controls().unwrap();
+        assert!(
+            dev.background(Duration::from_millis(500), &|| false)
+                .unwrap()
+        );
+        dev.set("keys", &Value::LedColor(0, [1, 2, 3])).unwrap();
+        let log =
+            |dev: &Ak820Max<Fake, FakeClock>| dev.link.as_ref().unwrap().0.transport.log.len();
+        let before = log(&dev);
+        dev.controls().unwrap();
+        assert!(log(&dev) > before, "read the board after a set");
+    }
+
+    /// #270's review: a key whose layer a batch un-loaded (a refused pre-read, a failed read-
+    /// back, a reopen) loads that layer inside its own command and is written, rather than
+    /// refused until idle time, which runs only after the batch.
+    #[test]
+    fn a_key_after_an_unload_mid_batch_is_written() {
+        let f10 = format!("{}00004300", "0".repeat(96)); // page 3: F10 at slot 60
+        let f11 = format!("{f10}00004400"); // and F11 at slot 61
+        let mut replies = vec!["80010d"]; // layer 1, read whole inside the command
+        for page in 0..8 {
+            let p = if page == 3 { f10.as_str() } else { "" };
+            replies.extend([p, p]);
+        }
+        replies.extend(page_reads(&f10)); // write_key_slot's pre-read
+        replies.extend(page_reads(&f11)); // and its read-back
+        let mut dev = sim_with_layers(&replies);
+        std::fs::create_dir_all(dev.backup_dir.as_ref().unwrap()).unwrap();
+        dev.stored.layers[Layer::Base1.index()] = None; // un-loaded by the batch's last key
+        let k = keymap_keys().iter().position(|(_, s)| *s == 61).unwrap();
+        let f11_named = dev.actions.decode([0, 0, 0x44, 0], Layer::Base1, 61);
+        dev.set("keymap_1", &Value::Action(k, f11_named)).unwrap();
+        assert_eq!(sim_sets(&dev), [op::SET_KEY_SLOT]);
+        assert_eq!(
+            dev.stored.layers[Layer::Base1.index()].unwrap()[61],
+            [0, 0, 0x44, 0]
+        );
+        let _ = std::fs::remove_dir_all(dev.backup_dir.as_ref().unwrap());
+    }
+
+    /// A slice that stops with an error says so in the keymap readout, until a slice loads.
+    #[test]
+    fn a_load_error_shows_until_a_slice_loads() {
+        let mut dev = sim(&PASS);
+        dev.controls().unwrap();
+        let state = dev.state.clone().unwrap();
+        assert!(
+            dev.background(Duration::from_millis(500), &|| false)
+                .is_err()
+        );
+        let readout = |dev: &mut Ak820Max<Fake, FakeClock>| {
+            let c = dev.assemble("1.13", &state);
+            c.into_iter().find(|c| c.id == "keymap_state").unwrap().kind
+        };
+        let Kind::Readout(text) = readout(&mut dev) else {
+            panic!("a readout")
+        };
+        assert!(text.starts_with("Loading stopped: "), "{text}");
+        assert!(
+            text.ends_with("tries again after the next command"),
+            "{text}"
+        );
+        let mut dev2 = sim_with_layers(&layer_replies(1));
+        dev2.load_error = dev.load_error.clone();
+        assert!(
+            dev2.background(Duration::from_millis(500), &|| false)
+                .unwrap()
+        );
+        assert_eq!(dev2.load_error, None);
     }
 
     fn load_everything(dev: &mut Ak820Max<Fake, FakeClock>) {
