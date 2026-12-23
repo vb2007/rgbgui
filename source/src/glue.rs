@@ -1487,7 +1487,12 @@ fn sync_device(devices: &VecModel<Device>, row: usize, mut new: Device, after_wr
                 if old.step_kinds.iter().eq(c.step_kinds.iter()) {
                     c.step_kinds = old.step_kinds;
                 }
-                c.slots = update_rows(&old.slots, c.slots, |_, _| {});
+                // Slot names (a macro's "4 steps") only change after a write: a new model then,
+                // as the closed drop-down shows the text it copied when picked, and an in-place
+                // row update left it stale (#276).
+                if old.slots.iter().eq(c.slots.iter()) {
+                    c.slots = old.slots;
+                }
                 // a key grid's names and rules don't change; its cells update in place
                 (c.grid_rows, c.grid_cols, c.grid_allowed) =
                     (old.grid_rows, old.grid_cols, old.grid_allowed.clone());
@@ -2234,6 +2239,51 @@ mod tests {
         let after = devices.row_data(0).unwrap().controls.row_data(0).unwrap();
         assert!(before == after.options, "options model was replaced");
         assert_eq!(after.index, 1);
+    }
+
+    /// Slot names keep their model while unchanged, and get a new one when a save changes them,
+    /// so the closed Slot drop-down shows the new summary (#276).
+    #[test]
+    fn slot_names_get_a_new_model_only_when_they_change() {
+        let macros = |steps: usize| model::Kind::Macros {
+            macros: vec![model::Macro {
+                name: "Macro 1".into(),
+                repeat: None,
+                steps: Some(vec![model::Step::Delay(1); steps]),
+                bound: false,
+            }],
+            steps: vec![model::StepKind::Delay],
+            buttons: 5,
+            max_bytes: 64,
+            max_total: 64,
+            size: model::MacroSize(|s| s.len()),
+        };
+        let dev = |steps| Device {
+            id: "d".into(),
+            controls: model([control(model::Control::new(
+                "macros",
+                "Macros",
+                macros(steps),
+            ))]),
+            ..Default::default()
+        };
+        let slots =
+            |d: &VecModel<Device>| d.row_data(0).unwrap().controls.row_data(0).unwrap().slots;
+        let devices = VecModel::from(vec![dev(3)]);
+        let before = slots(&devices);
+        sync_devices(&devices, vec![dev(3)]);
+        assert!(
+            before == slots(&devices),
+            "unchanged names keep their model"
+        );
+        sync_devices(&devices, vec![dev(4)]);
+        let after = slots(&devices);
+        assert!(before != after, "new names, new model");
+        assert!(
+            after.row_data(0).unwrap().contains("4 steps"),
+            "{:?}",
+            after.row_data(0)
+        );
     }
 
     #[test]
