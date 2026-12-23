@@ -75,7 +75,8 @@ component StepRow inherits Rectangle {
             number := Text {
                 // a rem floor keeps the column aligned from row 10 on, and at least its text:
                 // "10" wrapped "1" over "0" under a fixed 28 px (#246)
-                min-width: max(28px, 1.4rem, self.preferred-width);
+                // whole pixels: this column sets the x of every ring after it in the row
+                min-width: max(28px, Math.ceil(1.4rem / 1px) * 1px, Math.ceil(self.preferred-width / 1px) * 1px);
                 // as tall as ↑ ↓ ✕, which are centred on this line when they fit on it
                 min-height: moves.preferred-height;
                 text: root.index + 1;
