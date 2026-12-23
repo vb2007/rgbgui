@@ -929,10 +929,19 @@ async fn scenario() {
     })
     .await;
     assert_eq!(client.join().unwrap(), Ok(()));
-    // a launch is shown (`send` takes the show answer as an instance too old for its line)
-    let client = request("");
-    until("show answered", || client.is_finished()).await;
-    assert!(client.join().unwrap().unwrap_err().contains("too old"));
+    // a launch is shown (`send` takes the show answer as an instance too old for its line).
+    // The show is answered from this event loop; under heavy load that can come after the
+    // client's 2 s wait, which it reports as "didn't answer": ask again then, for up to 10 s.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let shown = loop {
+        let client = request("");
+        until("show answered", || client.is_finished()).await;
+        match client.join().unwrap() {
+            Err(e) if e.contains("didn't answer") && Instant::now() < deadline => continue,
+            answer => break answer,
+        }
+    };
+    assert!(shown.as_ref().unwrap_err().contains("too old"), "{shown:?}");
     // a saved scene by name (#172), looked up when the request arrives; this mock run's
     // settings live in a private demo directory, never the user's. Its own colour, so the
     // closing check below can't mistake it.
