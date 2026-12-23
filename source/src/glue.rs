@@ -2280,28 +2280,39 @@ mod tests {
         assert!(before != kinds_model(&devices), "a changed list is new");
     }
 
-    /// A stand-in worker taking `ms` per command and honouring `stop` between commands, like
-    /// worker::run_until. Returns the Connection and (commands started, commands finished).
+    /// A stand-in worker that runs `work` for each of `queued` commands, given the stop flag,
+    /// and honours `stop` between commands, like worker::run_until. Returns the Connection,
+    /// (commands started, commands finished), and when the worker ended.
     type Counts = std::sync::Arc<(
         std::sync::atomic::AtomicUsize,
         std::sync::atomic::AtomicUsize,
     )>;
 
-    fn stand_in(ms: u64, queued: usize) -> (Connection, Arc<Mutex<Link>>, Counts) {
+    fn stand_in(
+        queued: usize,
+        work: impl Fn(&std::sync::atomic::AtomicBool) + Send + 'static,
+    ) -> (
+        Connection,
+        Arc<Mutex<Link>>,
+        Counts,
+        std::sync::mpsc::Receiver<Instant>,
+    ) {
         use std::sync::atomic::{AtomicBool, AtomicUsize};
         let (tx, rx) = std::sync::mpsc::channel::<Command>();
+        let (ended_tx, ended) = std::sync::mpsc::channel();
         let counts = std::sync::Arc::new((AtomicUsize::new(0), AtomicUsize::new(0)));
         let stop = std::sync::Arc::new(AtomicBool::new(false));
         let (c, flag) = (counts.clone(), stop.clone());
         let handle = thread::spawn(move || {
             for _ in rx {
                 if flag.load(Ordering::Acquire) {
-                    return;
+                    break;
                 }
                 c.0.fetch_add(1, Ordering::SeqCst);
-                thread::sleep(Duration::from_millis(ms));
+                work(&flag);
                 c.1.fetch_add(1, Ordering::SeqCst);
             }
+            let _ = ended_tx.send(Instant::now());
         });
         let link = Arc::new(Mutex::new(Link {
             tx: Some(tx),
@@ -2316,33 +2327,61 @@ mod tests {
             worker: Some(worker::Worker { handle, stop }),
             tray: Default::default(),
         };
-        (connection, link, counts)
+        (connection, link, counts, ended)
+    }
+
+    /// How long a command of the stand-in worker takes in the tests that time nothing.
+    fn quick(_: &std::sync::atomic::AtomicBool) {
+        thread::sleep(Duration::from_millis(5));
     }
 
     #[test]
     fn finish_drains_the_queue_and_returns_without_waiting_for_the_deadline() {
-        let (connection, slot, counts) = stand_in(5, 20);
+        let (connection, slot, counts, ended) = stand_in(20, quick);
         // A callback still holding the slot must not keep the channel open.
         let _callback = slot;
-        let started = Instant::now();
-        connection.finish(Duration::from_secs(10));
+        connection.finish(Duration::from_secs(60));
+        let returned = Instant::now();
         assert_eq!(counts.1.load(Ordering::SeqCst), 20, "queue not drained");
+        // timed from the worker's end, so a slow drain under load doesn't count: finish polls
+        // every 20 ms, so it returns soon after, nowhere near the 60 s deadline
+        let ended = ended.try_recv().expect("the worker ended");
         assert!(
-            started.elapsed() < Duration::from_secs(5),
+            returned - ended < Duration::from_secs(20),
             "waited for the deadline"
         );
     }
 
     #[test]
     fn finish_at_the_deadline_completes_the_command_in_flight_and_drops_the_rest() {
-        let (connection, _slot, counts) = stand_in(150, 20);
-        connection.finish(Duration::from_millis(400));
+        use std::sync::atomic::AtomicBool;
+        let (began, first_began) = std::sync::mpsc::channel();
+        let first = AtomicBool::new(true);
+        // The first command is in flight until finish gives up and sets stop (30 s at most, if
+        // it never does); the others are quick, so any that run show.
+        let work = move |stop: &AtomicBool| {
+            if first.swap(false, Ordering::SeqCst) {
+                let _ = began.send(());
+                let until = Instant::now() + Duration::from_secs(30);
+                while !stop.load(Ordering::Acquire) && Instant::now() < until {
+                    thread::sleep(Duration::from_millis(1));
+                }
+            }
+        };
+        let (connection, _slot, counts, _) = stand_in(20, work);
+        first_began
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the first command began");
+        connection.finish(Duration::from_millis(100));
         let (started, finished) = (
             counts.0.load(Ordering::SeqCst),
             counts.1.load(Ordering::SeqCst),
         );
         assert_eq!(started, finished, "a command was cut off");
-        assert!((2..20).contains(&finished), "{finished} of 20 ran");
+        assert_eq!(
+            finished, 1,
+            "{finished} of 20 ran, not only the one in flight"
+        );
     }
 
     #[test]
@@ -2787,10 +2826,11 @@ mod tests {
     /// drains and ends, though another holder of the Link (the worker's reply closure) remains.
     #[test]
     fn dropping_a_connection_lets_the_worker_end() {
-        let (mut connection, link, counts) = stand_in(5, 3);
+        let (mut connection, link, counts, _) = stand_in(3, quick);
         let handle = connection.worker.take().unwrap().handle;
         drop(connection);
-        let deadline = Instant::now() + Duration::from_secs(5);
+        // headroom for a loaded machine: it ends in milliseconds, and only a hang uses this
+        let deadline = Instant::now() + Duration::from_secs(30);
         while !handle.is_finished() && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(10));
         }
