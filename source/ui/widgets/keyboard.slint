@@ -5,6 +5,7 @@ import { ColorSwatch } from "../color-picker.slint";
 import { ActionPicker } from "action-picker.slint";
 import { FocusRing } from "../focus-ring.slint";
 import { FitComboBox } from "fit-combobox.slint";
+import { Rail } from "../edge.slint";
 
 // The keyboard's real layout, in one of two modes:
 // colours: click a key to paint it with the brush;
@@ -186,6 +187,10 @@ export component KeyboardEditor inherits VerticalLayout {
                     width: 260px;
                     min-height: value-slider.min-height;
                     preferred-height: value-slider.preferred-height;
+
+                    Rail {
+                        enabled: root.enabled;
+                    }
 
                     value-slider := Slider {
                         width: parent.width;

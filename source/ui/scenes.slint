@@ -1,4 +1,5 @@
-import { Button, LineEdit, ScrollView } from "std-widgets.slint";
+import { Button, LineEdit } from "std-widgets.slint";
+import { Edged, ScrollPane } from "edge.slint";
 import { Theme } from "theme.slint";
 import { ConfirmBody } from "confirm-popup.slint";
 import { Backend, SavedScene, SceneRow } from "model.slint";
@@ -46,7 +47,7 @@ export component ScenesPage inherits Rectangle {
         }
     }
 
-    ScrollView {
+    ScrollPane {
         VerticalLayout {
             // as on the device page: the preferred height keeps every wrapped line
             min-height: self.preferred-height;
@@ -219,15 +220,19 @@ export component ScenesPage inherits Rectangle {
 
                 // In rem, so it grows with the font and the placeholder fits. A name wider than
                 // the field, such as 24 w's, scrolls inside it; the saved list shows it whole.
-                name := LineEdit {
-                    width: 17rem;
-                    placeholder-text: "Name, for example evening";
-                    accessible-id: "scenes/save-name";
-                    accessible-label: "Scene name";
-                    accessible-description: root.name-error;
-                    accepted => {
-                        if self.text != "" && root.name-error == "" {
-                            root.save();
+                Edged {
+                    // 17rem, rounded to whole pixels so the ring's right side stays sharp
+                    width: ceil(17rem / 1px) * 1px + 2px;
+
+                    name := LineEdit {
+                        placeholder-text: "Name, for example evening";
+                        accessible-id: "scenes/save-name";
+                        accessible-label: "Scene name";
+                        accessible-description: root.name-error;
+                        accepted => {
+                            if self.text != "" && root.name-error == "" {
+                                root.save();
+                            }
                         }
                     }
                 }

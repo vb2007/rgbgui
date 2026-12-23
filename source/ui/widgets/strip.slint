@@ -3,6 +3,7 @@ import { Theme } from "../theme.slint";
 import { Backend } from "../model.slint";
 import { ColorSwatch } from "../color-picker.slint";
 import { FocusRing } from "../focus-ring.slint";
+import { Edge } from "../edge.slint";
 
 // ARGB strip: LED count plus one dot per LED; click a dot to paint it with the brush colour.
 export component StripEditor inherits VerticalLayout {
@@ -75,12 +76,15 @@ export component StripEditor inherits VerticalLayout {
         // space, so it can't widen the row or re-wrap the LEDs at narrow widths.
         Rectangle {
             width: 5.5rem;
-            min-height: count-edit.min-height;
-            preferred-height: count-edit.preferred-height;
+            min-height: count-edit.min-height + 2px;
+            preferred-height: count-edit.preferred-height + 2px;
 
             count-edit := LineEdit {
-                width: parent.width;
-                height: parent.height;
+                x: 1px;
+                y: 1px;
+                // inset by 1 px on each side, inside the edge
+                width: parent.width - 2 * self.x;
+                height: parent.height - 2 * self.y;
                 input-type: number;
                 text: root.count;
                 enabled: root.enabled;
@@ -106,6 +110,8 @@ export component StripEditor inherits VerticalLayout {
                     reject
                 }
             }
+
+            Edge { }
 
             if root.pending-count: Text {
                 x: 2px;

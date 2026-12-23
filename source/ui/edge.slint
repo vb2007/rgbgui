@@ -1,0 +1,101 @@
+import { Palette, ScrollView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+
+// The Fluent std widgets draw field edges, the slider rail and the scroll bar at 1.1 to 1.3:1 in
+// the dark scheme, and their palette can't be overridden (#146). These draw the app's own parts
+// at Theme.border, at least 3:1 against the page in both schemes.
+
+// A 1 px ring around its parent's edge.
+export component Edge inherits Rectangle {
+    border-width: 1px;
+    border-radius: 5px;
+    border-color: Theme.border;
+}
+
+// Rings a LineEdit or SpinBox (drop-downs ring themselves: FitComboBox), 1 px outside it: clear
+// of the field's own focus ring, and inside the wrapper, so a scroll view can't clip it.
+export component Edged inherits Rectangle {
+    HorizontalLayout {
+        padding: 1px;
+        @children
+    }
+
+    Edge { }
+}
+
+// A slider rail, placed before a Slider of the same size: the std track and thumb paint over it.
+// Only in the dark scheme, where the std rail is nearly transparent; in the light one it is 3.35:1.
+// Credit: the 10 px inset (half of Fluent 1.19's 20 px slider thumb), the 4 px height and the
+// 2 px radius come from Fluent's slider (Slint's widgets/fluent/slider.slint), so it lies under
+// the std rail.
+// shortcut: those are Fluent 1.19's; recheck on a Slint upgrade.
+export component Rail {
+    in property <bool> enabled: true;
+    width: 100%;
+    height: 100%;
+
+    Rectangle {
+        x: 10px;
+        width: parent.width - 20px;
+        height: 4px;
+        border-radius: 2px;
+        background: root.enabled && Palette.color-scheme == ColorScheme.dark ? Theme.border : transparent;
+    }
+}
+
+// A vertical scroll thumb over a ScrollView or ListView of the same size. It takes no input,
+// so the std bar under it still scrolls.
+//
+// The thumb stands for the visible part of the content, along a track:
+//   length = track × visible / content (at least 16 px)
+//   offset = (track − length) × scrolled / scrollable,
+// where scrolled is how far the content has moved up (−content-y) and scrollable how far it
+// can (content − visible). It runs from 0 at the top to the whole free track at the bottom.
+// Credit: to sit exactly on the std thumb, it takes these from Fluent 1.19's scroll bar
+// (Slint's widgets/fluent/scrollview.slint): the track ending 16 px short of each end, the
+// 4 px right margin, the 16 px minimum length, the 6 px width of its hovered thumb, and the
+// 14 px horizontal bar, which shortens the vertical one while it shows (a page wider than the
+// view, as the keyboard at a large font).
+// shortcut: those are Fluent 1.19's; recheck on a Slint upgrade.
+export component ScrollThumb {
+    in property <length> visible-height;
+    in property <length> content-height;
+    in property <length> content-y;
+    in property <bool> h-bar; // the view's horizontal bar shows
+    width: 100%;
+    height: 100%;
+    private property <length> end: 16px;
+    private property <length> track: root.height - (root.h-bar ? 14px : 0px) - 2 * root.end;
+    private property <length> scrollable: root.content-height - root.visible-height;
+    private property <length> length: max(16px, root.track * root.visible-height / root.content-height);
+
+    if root.scrollable > 0: Rectangle {
+        width: 6px;
+        height: root.length;
+        x: parent.width - 4px - self.width;
+        y: root.end + (root.track - root.length) * (-root.content-y / root.scrollable);
+        border-radius: 3px;
+        background: Theme.border;
+        // in the page colour, so the thumb stands out from a list's accent-filled pick too
+        border-width: 1px;
+        border-color: Theme.page;
+    }
+}
+
+// A ScrollView with the thumb above.
+export component ScrollPane inherits Rectangle {
+    horizontal-stretch: 1;
+    vertical-stretch: 1;
+
+    view := ScrollView {
+        @children
+    }
+
+    ScrollThumb {
+        visible-height: view.visible-height;
+        content-height: view.content-height;
+        content-y: view.content-y;
+        // Fluent's own test for its horizontal bar
+        h-bar: view.content-width > view.visible-width;
+    }
+}

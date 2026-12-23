@@ -612,6 +612,13 @@ async fn scenario() {
             .unwrap_or_default(),
         "Pulse"
     );
+    // The mock's long fourth Effect option makes the drop-down (FitComboBox) wider than its
+    // 200 px floor.
+    let width = element(&ui, "mock:motherboard/effect").size().width;
+    assert!(
+        width > 200.0,
+        "the drop-down is {width} px, no wider than its floor"
+    );
     set(&ui, "mock:motherboard/speed", "5");
     // the device's reply, not the slider's own state: known and 5 in the model
     until("speed known", || {
