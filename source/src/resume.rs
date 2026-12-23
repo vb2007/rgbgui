@@ -31,16 +31,24 @@ pub fn watch(resumed: impl Fn() -> bool + Send + 'static) {
     }
 }
 
-/// logind's `PrepareForSleep` signals on `bus`, subscribed before this returns.
+/// logind's `PrepareForSleep` signals on `bus`, subscribed before this returns. An error when
+/// nothing owns logind's name (a seatd system, elogind not running): the bus accepts the
+/// subscription anyway, and no signal would ever come.
 fn sleep_signals(bus: &Connection) -> zbus::Result<MessageIterator> {
+    const LOGIND: &str = "org.freedesktop.login1";
     let rule = zbus::MatchRule::builder()
         .msg_type(zbus::message::Type::Signal)
-        .sender("org.freedesktop.login1")?
+        .sender(LOGIND)?
         .path("/org/freedesktop/login1")?
         .interface("org.freedesktop.login1.Manager")?
         .member("PrepareForSleep")?
         .build();
-    MessageIterator::for_match_rule(rule, bus, None)
+    let signals = MessageIterator::for_match_rule(rule, bus, None)?;
+    // after subscribing, so a logind that starts in between isn't missed
+    if !zbus::blocking::fdo::DBusProxy::new(bus)?.name_has_owner(LOGIND.try_into()?)? {
+        return Err(zbus::Error::Failure(format!("nothing owns {LOGIND}")));
+    }
+    Ok(signals)
 }
 
 /// Calls `resumed` for each `PrepareForSleep(false)` in `signals`: Ok once it returns false,
@@ -50,7 +58,15 @@ fn follow(
     resumed: &impl Fn() -> bool,
 ) -> zbus::Result<()> {
     for signal in signals {
-        let sleeping: bool = signal?.body().deserialize()?;
+        let signal = signal?;
+        // logind broadcasts it: one sent to this app alone is someone else's, and so is a body
+        // that isn't a bool
+        if signal.header().destination().is_some() {
+            continue;
+        }
+        let Ok(sleeping) = signal.body().deserialize::<bool>() else {
+            continue;
+        };
         if !sleeping {
             thread::sleep(SETTLE);
             if !resumed() {
@@ -83,7 +99,7 @@ fn woke(before: Duration, now: Duration) -> bool {
 }
 
 /// The time spent asleep since boot.
-fn asleep() -> Duration {
+pub(crate) fn asleep() -> Duration {
     clock(libc::CLOCK_BOOTTIME).saturating_sub(clock(libc::CLOCK_MONOTONIC))
 }
 
@@ -180,10 +196,15 @@ mod tests {
             eprintln!("skipped: no dbus-daemon to stand in for the system bus");
             return;
         };
+        let app = bus.connect();
+        let Err(e) = sleep_signals(&app) else {
+            panic!("subscribed with no logind")
+        };
+        assert!(e.to_string().contains("nothing owns"), "{e}");
         let logind = bus.connect();
         logind.request_name("org.freedesktop.login1").unwrap();
         let impostor = bus.connect();
-        let signals = sleep_signals(&bus.connect()).unwrap();
+        let signals = sleep_signals(&app).unwrap();
         let (tx, rx) = mpsc::channel();
         let follower = thread::spawn(move || {
             // the second resume says the app is closing
@@ -201,6 +222,19 @@ mod tests {
                 .unwrap();
         };
         let wait = Duration::from_secs(5);
+        let path = "/org/freedesktop/login1";
+        let interface = "org.freedesktop.login1.Manager";
+        // sent to the app alone, as anyone may: ignored, and so is a body that isn't a bool
+        let to_app = app.unique_name().unwrap().to_owned();
+        impostor
+            .emit_signal(Some(&to_app), path, interface, "PrepareForSleep", &false)
+            .unwrap();
+        logind
+            .emit_signal(Some(&to_app), path, interface, "PrepareForSleep", &false)
+            .unwrap();
+        logind
+            .emit_signal(None::<&str>, path, interface, "PrepareForSleep", &"no")
+            .unwrap();
         emit(&logind, true);
         emit(&impostor, false);
         assert!(
