@@ -39,9 +39,10 @@ export component KeyboardEditor inherits VerticalLayout {
     callback set-selected(float); // value for every selected key
     callback select-all(bool);
     private property <color> brush: #00c8ff;
-    // keys shrink with the page so the layout fits a narrow window, but not below two lines
-    // of cap text (2.4rem; 28 px at least): past that the page scrolls sideways instead
-    private property <length> unit-size: Math.min(44px, grid.width / Math.max(1, root.cols));
+    // A key unit is 3rem (44 px at the desktop's 14.67 px font) and grows with the font (#147).
+    // Keys shrink with the page so the layout fits a narrow window, but not below two lines
+    // of cap text (2.4rem; 28 px at least): past that the page scrolls sideways instead.
+    private property <length> unit-size: Math.min(3rem, grid.width / Math.max(1, root.cols));
     private property <int> cursor; // the key the keyboard cursor is on (index into keys)
     private property <int> hovered: -1; // the key under the pointer, if any
     // what the line under the keyboard is about: the hovered key, else the cursor's
@@ -260,8 +261,8 @@ export component KeyboardEditor inherits VerticalLayout {
     // paints the key (colours) or toggles its selection (values).
     grid := FocusScope {
         min-width: root.cols * Math.max(28px, 2.4rem);
-        preferred-width: root.cols * 44px;
-        max-width: root.cols * 44px;
+        preferred-width: root.cols * 3rem;
+        max-width: root.cols * 3rem;
         height: root.rows * root.unit-size;
         accessible-role: list;
         accessible-label: root.label;
