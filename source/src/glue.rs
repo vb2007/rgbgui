@@ -110,18 +110,20 @@ fn quick_scene(i: i32) -> Option<Scene> {
 /// How long the tray-host check may take.
 const TRAY_HOST_TIMEOUT: Duration = Duration::from_secs(1);
 
-/// Whether the StatusNotifierItem watcher answers on the session bus within
-/// `TRAY_HOST_TIMEOUT`. Slint registers the tray on the UI thread with blocking D-Bus calls
+/// Whether a tray host is there: the StatusNotifierItem watcher answers on the session bus
+/// within `TRAY_HOST_TIMEOUT` and says a host is registered (a watcher can be up before any
+/// host, an exec-once race on Hyprland, and then no icon shows). Asked again when the window
+/// closes (#231), since a host can go away while the app runs. Slint registers the tray on the UI thread with blocking D-Bus calls
 /// and no timeout, so a watcher that's running but frozen (a hung waybar) would hang startup
 /// before the first frame, with the instance lock held. No watcher at all fails fast.
 // shortcut: a watcher that freezes between this check and Slint's registration still hangs
 // startup; closing that needs Slint to register off the UI thread or with a timeout.
-fn tray_host_ready() -> bool {
-    let answer = || -> zbus::Result<()> {
+pub(crate) fn tray_host_ready() -> bool {
+    let answer = || -> zbus::Result<bool> {
         let bus = zbus::blocking::connection::Builder::session()?
             .method_timeout(TRAY_HOST_TIMEOUT)
             .build()?;
-        bus.call_method(
+        let reply = bus.call_method(
             Some("org.kde.StatusNotifierWatcher"),
             "/StatusNotifierWatcher",
             Some("org.freedesktop.DBus.Properties"),
@@ -131,9 +133,10 @@ fn tray_host_ready() -> bool {
                 "IsStatusNotifierHostRegistered",
             ),
         )?;
-        Ok(())
+        let value: zbus::zvariant::OwnedValue = reply.body().deserialize()?;
+        Ok(bool::try_from(value)?)
     };
-    answer().is_ok()
+    answer().unwrap_or(false)
 }
 
 /// Brings the window forward from minimized, hidden or another workspace: un-minimize, show,
@@ -164,9 +167,6 @@ fn focus(ui: &AppWindow) -> Option<()> {
     })
 }
 
-/// Creates the tray icon and wires it to the window and the worker. `None` when no tray host
-/// answers in time (see `tray_host_ready`) or the icon can't be made: the app then runs as
-/// usual. `quit` is the app's one quit path (it marks the instance closing first).
 /// App-level settings in settings.conf: a section no device id can take (ids have a colon).
 const APP_SECTION: &str = "app";
 const KEEP_RUNNING: &str = "keep_running";
@@ -186,6 +186,9 @@ fn save_keep_running(on: bool) -> std::io::Result<()> {
     config::save_in(config::SETTINGS, APP_SECTION, &app)
 }
 
+/// Creates the tray icon and wires it to the window and the worker. `None` when no tray host
+/// answers in time (see `tray_host_ready`) or the icon can't be made: the app then runs as
+/// usual. `quit` is the app's one quit path (it marks the instance closing first).
 pub fn tray(ui: &AppWindow, connection: &Connection, quit: Rc<dyn Fn()>) -> Option<Tray> {
     if !tray_host_ready() {
         eprintln!("rgbgui: no tray host answered within {TRAY_HOST_TIMEOUT:?}; no tray icon");
@@ -229,7 +232,8 @@ pub fn tray(ui: &AppWindow, connection: &Connection, quit: Rc<dyn Fn()>) -> Opti
 }
 
 /// Closing the window hides it and calls `quit`, unless `close_to_tray` says to keep running
-/// (the tray menu's "Keep running when the window closes", on at every start; #231).
+/// (the tray menu's "Keep running when the window closes": on unless switched off, kept in
+/// settings.conf's [app]; and a tray host still shows the icon, #231).
 ///
 /// Without the tray's keep-running, closing waits for device writes still queued (slow flash
 /// writes take seconds each): the window stays with "Finishing device writes…" until a Refresh

@@ -1,10 +1,12 @@
-//! Per-device files in `$XDG_CONFIG_HOME/rgbgui/`:
+//! Files in `$XDG_CONFIG_HOME/rgbgui/`, one section per device id unless noted:
 //! - `calibration.conf`: what the hardware can't detect or store (for example the ARGB LED
 //!   count per header). A driver calls `load(&id)` when it creates its device and
 //!   `save(&id, &settings)` when the user changes a calibration value.
 //! - `settings.conf` (`SETTINGS`): the settings the worker restores when a device reconnects
 //!   (#82), through `load_in` and `save_in`. Each save first copies the old file to
-//!   `settings.conf.bak`.
+//!   `settings.conf.bak`. Its `[app]` section holds app-level settings, so far `keep_running`
+//!   (the tray's "Keep running when the window closes", #231); device ids always contain a
+//!   colon, so none can take that name.
 //! - `scenes.conf` (`SCENES`): the named scenes saved on the Scenes page (#172), in one
 //!   `[scenes]` section of `name=scene` lines, through `try_load_in` and `save_in`, with the same
 //!   `.bak`. A file of its own, so a bad hand edit there can't void the restore settings.
@@ -13,7 +15,7 @@
 //!   `save_in`.
 //!
 //! Run one instance at a time: with two, the last save wins.
-//! Each file is one section per device id:
+//! Each file is sections of `key=value` lines:
 //!
 //! ```text
 //! [z790:048d:5702]

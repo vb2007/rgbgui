@@ -12,7 +12,8 @@ export component Tray inherits SystemTrayIcon {
     // Saved scenes' names (the first few; the rest are on the Scenes page), after the quick ones.
     in property <[string]> saved;
     // On unless the user switched it off (#231: they expected closing the window to keep the
-    // app in the tray); set from settings.conf, and the icon is there to bring the window back.
+    // app in the tray); set from settings.conf. Closing hides the window only while a host
+    // still shows the icon (checked again then), so the icon can bring the window back.
     in-out property <bool> close-to-tray: true;
     // The user switched it: saved, so it holds at the next launch.
     callback close-to-tray-changed(bool);
