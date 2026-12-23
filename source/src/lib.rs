@@ -9,6 +9,7 @@ pub mod model;
 pub mod notify;
 pub mod nvml;
 pub mod restore;
+pub mod resume;
 pub mod scene;
 pub mod transport;
 pub mod worker;

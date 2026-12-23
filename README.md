@@ -61,6 +61,10 @@ hl.bind("SUPER + F11", hl.dsp.exec_cmd("rgbgui --scene rainbow"))
 
 Before 0.55, `hyprland.conf` takes the same binds as `bind = SUPER, F9, exec, rgbgui --scene off`.
 
+## Restoring settings at login
+
+`rgbgui --apply` writes back the saved settings of each device whose "Restore on reconnect" switch is on, then exits. If the app runs, it asks the app to do it. Otherwise it does it itself, with no window. It exits 0 once that's done or queued, 1 if the running app didn't take it, and 2 for any other arguments. Run it at login to get your settings back after a cold boot without opening the window. For example, add `exec-once = rgbgui --apply` to `hyprland.conf`, or put a `.desktop` file with `Exec=rgbgui --apply` in `~/.config/autostart/`. The running app also writes them back after a suspend. It learns of the wake-up from logind, or, without logind, from the clocks within 30 s. A device that is off when asked is left alone, and while the app runs, its settings come back when it comes back on.
+
 ## Tray and notifications
 
 On a desktop with a tray (a StatusNotifierItem host, such as KDE's or waybar's), RGB GUI shows an icon. Its tooltip counts the devices and those that need attention, and says what the last scene did. Its menu has three quick scenes (Rainbow, All white and All off), the first 10 saved scenes, Show window, "Keep running when the window closes: on" (or off) and Quit. A click on the icon also shows the window. Closing the window leaves the app running in the tray; choose that menu item to switch it off, and closing the window then quits. The choice is kept in `settings.conf` for the next launch. With no tray, the app runs as usual.
@@ -110,7 +114,7 @@ Then reboot. Replugging refreshes only the USB devices, and permissions set by o
 ### Files the app writes
 
 - `$XDG_CONFIG_HOME/rgbgui/calibration.conf` (default `~/.config/rgbgui/calibration.conf`): settings the hardware can't detect or store, such as the LED count and colour order of a motherboard ARGB header, and each motherboard zone's white balance.
-- `$XDG_CONFIG_HOME/rgbgui/settings.conf`: for each device whose "Restore on reconnect" switch is on, the settings it forgets when it powers off (so far the G733's lighting), as you last set them in the app. They're written back when the device comes back on, and once more 3 s later if that didn't take, never on a timer. Its `[app]` section keeps app settings, so far `keep_running=off` once you switch off the tray's "Keep running when the window closes". Each save first copies the old file to `settings.conf.bak`.
+- `$XDG_CONFIG_HOME/rgbgui/settings.conf`: for each device whose "Restore on reconnect" switch is on, the settings it forgets when it powers off (so far the G733's lighting), as you last set them in the app. They're written back when the device comes back on, after a suspend and by `rgbgui --apply`, never on a timer. While the app runs, a write-back that didn't take is tried once more 3 s later. `rgbgui --apply` with no app running tries once. Its `[app]` section keeps app settings, so far `keep_running=off` once you switch off the tray's "Keep running when the window closes". Each save first copies the old file to `settings.conf.bak`.
 - `$XDG_CONFIG_HOME/rgbgui/scenes.conf`: the scenes saved on the Scenes page, one `name=scene` line each under a `[scenes]` header (such as `[scenes]` then `evening=static:ff8000`). Each save first copies the old file to `scenes.conf.bak`. A line that isn't valid is skipped with a warning; a line without `=` makes the whole file unreadable, and saved scenes then start empty.
 - `$XDG_CONFIG_HOME/rgbgui/key-modes.conf`: the AK820 MAX keys this app put in a toggle, mod-tap or DKS mode, which the keyboard can't report back. Each save first copies the old file to `key-modes.conf.bak`. If it can't be read, the app refuses toggle, mod-tap and DKS, Fn remaps, and key-mode or switch changes on keys whose mode it can't tell or that it put in those modes; fix it or restore `key-modes.conf.bak` (removing it forgets which keys are in those modes). A fixed file counts without a restart.
 - `$XDG_DATA_HOME/rgbgui/backup/` (default `~/.local/share/rgbgui/backup/`): before the first flash write of a session, the G502 driver saves all the mouse's profile sectors here, and the AK820 MAX driver saves each key layer and macro before its first change on each connection.
@@ -152,7 +156,7 @@ cargo clippy --all-targets --locked -- -D warnings
 cargo test --locked
 ```
 
-Tests that need real hardware are `#[ignore]`d. A read-only hardware test runs with `--ignored`. **A test that writes to a device also needs `RGBGUI_LIVE_WRITE` set to that test's full path, as `cargo test` prints it**, so a plain `cargo test -- --ignored` can never write anything. For example:
+Tests that need real hardware are `#[ignore]`d. A read-only hardware test runs with `--ignored`. **A test that writes to a device also needs `RGBGUI_LIVE_WRITE` set to that test's full path, as `cargo test` prints it**, so a plain `cargo test -- --ignored` can never write anything. While it runs, it holds `rgbgui-live.lock` in `$XDG_RUNTIME_DIR`, and the app restores no settings meanwhile. For example:
 
 ```sh
 RGBGUI_LIVE_WRITE=devices::g733::live::sidetone_and_auto_off_round_trip \
