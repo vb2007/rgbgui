@@ -68,6 +68,13 @@ const ALLOWED: &[(&str, &str, &str, &str)] = &[
          and the label column beside it shows the whole name",
     ),
     (
+        "controls.slint",
+        "button",
+        "action.text",
+        "the confirm button repeats the action button's caption (glue.rs caption); the label \
+         column beside the action shows the whole name",
+    ),
+    (
         "widgets/macro-editor.slint",
         "button",
         "(at >= 0 ? names[at] : \"Pick a key\") + \"  ▾\"",
