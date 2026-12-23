@@ -130,8 +130,8 @@ impl Device for Mock {
                 "Fn can't be remapped on this keyboard",
             ));
         }
-        // Fn's key mode is fixed, like Esc's and Fn's on the AK820: a refusal for one key of a
-        // multi-key apply
+        // the mock refuses any key mode on Fn (the AK820 takes only Normal or rapid trigger on
+        // Esc and Fn), so a multi-key apply has one refusal to show
         if let Value::KeyValue(i, _) = value
             && self.state.iter().any(|c| {
                 c.id == control

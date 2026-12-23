@@ -486,6 +486,21 @@ pub struct KeyCap {
     pub led_index: u8,
 }
 
+/// A key's name for messages: `The "F10" key`, with left or right where two keys share a label
+/// (Shift, Ctrl, Alt); `This key` for a slot that isn't a key.
+fn key_name(slot: usize) -> String {
+    let Some(k) = KEYS.iter().find(|k| usize::from(k.led_index) == slot) else {
+        return "This key".into();
+    };
+    let twins: Vec<_> = KEYS.iter().filter(|o| o.label == k.label).collect();
+    let side = match twins.len() {
+        2 if twins.iter().all(|o| o.x >= k.x) => "left ",
+        2 => "right ",
+        _ => "",
+    };
+    format!("The {side}\"{}\" key", k.label)
+}
+
 const fn k(label: &'static str, x: f32, y: f32, w: f32, led_index: u8) -> KeyCap {
     KeyCap {
         label,
@@ -3377,21 +3392,28 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
                         .iter()
                         .position(|m| *m == mode)
                         .map_or("an advanced mode", |n| HALL_MODES[n]);
-                    let key = KEYS
-                        .iter()
-                        .find(|k| usize::from(k.led_index) == *slot)
-                        .map_or("This key", |k| k.label);
-                    let was = if landed { "was set to" } else { "may be in" };
+                    let key = key_name(*slot);
+                    let was = if landed {
+                        format!("was set to {name} before")
+                    } else {
+                        format!("may be in {name}")
+                    };
                     let (lost, then) = match mode {
-                        MOD_TAP => ("its hold time", " (the hold time then starts from 200 ms)"),
-                        DKS => ("its grid", " (the grid then starts from the starting grid)"),
-                        _ => ("its settings", ""),
+                        MOD_TAP => (
+                            "its hold time isn't",
+                            " (the hold time then starts from 200 ms)",
+                        ),
+                        DKS => (
+                            "its grid isn't",
+                            " (the grid then starts from the starting grid)",
+                        ),
+                        _ => ("its settings aren't", ""),
                     };
                     return Err(io::Error::new(
                         io::ErrorKind::Unsupported,
                         format!(
-                            "{key} {was} {name} before, and {lost} isn't known any more: pick its \
-                             Key mode again first{then}"
+                            "{key} {was}, and {lost} known any more: pick its Key mode again \
+                             first{then}"
                         ),
                     ));
                 }
@@ -4965,8 +4987,8 @@ mod tests {
             .unwrap_err();
         assert_eq!(
             e.to_string(),
-            "F10 was set to Mod-tap before, and its hold time isn't known any more: pick its \
-             Key mode again first (the hold time then starts from 200 ms)"
+            "The \"F10\" key was set to Mod-tap before, and its hold time isn't known any more: \
+             pick its Key mode again first (the hold time then starts from 200 ms)"
         );
         assert!(
             run4.link.as_ref().unwrap().0.transport.frames.len() <= 2,
@@ -5033,7 +5055,35 @@ mod tests {
         let e = restarted(&key, &[])
             .set("hall_actuation", &Value::KeyValue(60, 1.5))
             .unwrap_err();
-        assert!(e.to_string().starts_with("F10 may be in Mod-tap"), "{e}");
+        assert_eq!(
+            e.to_string(),
+            "The \"F10\" key may be in Mod-tap, and its hold time isn't known any more: pick its \
+             Key mode again first (the hold time then starts from 200 ms)"
+        );
+        // names: quoted, and left or right where two keys share a label
+        assert_eq!(key_name(58), "The \",\" key");
+        assert_eq!(
+            (key_name(4), key_name(76)),
+            (
+                "The left \"Shift\" key".into(),
+                "The right \"Shift\" key".into()
+            )
+        );
+        assert_eq!(
+            (key_name(5), key_name(71)),
+            (
+                "The left \"Ctrl\" key".into(),
+                "The right \"Ctrl\" key".into()
+            )
+        );
+        assert_eq!(
+            (key_name(23), key_name(59)),
+            (
+                "The left \"Alt\" key".into(),
+                "The right \"Alt\" key".into()
+            )
+        );
+        assert_eq!(key_name(127), "This key");
         assert!(fn_remap_refused(&mut restarted(&key, &[])));
         let _ = std::fs::remove_file(blocker);
         restarted(&key, &[]).mark(60, Mark::default()).unwrap();
