@@ -108,6 +108,12 @@ plasma_notice() {
     printf '\n================================================================================\n'
     printf 'SIL Open Font License 1.1 (OFL-1.1)\n\n'
     cat packaging/cantarell-OFL-1.1.txt
+    printf '\n================================================================================\n'
+    printf 'Tux by Larry Ewing (lewing@isc.tamu.edu), created with The GIMP\n\n'
+    printf 'Used by: the app icon (rgbgui.svg, rgbgui-48.png) and the tray icon built into the\n'
+    printf 'binary, which are based on Tux. Larry Ewing'"'"'s terms:\n\n'
+    printf 'Permission to use and/or modify this image is granted provided you acknowledge me\n'
+    printf 'lewing@isc.tamu.edu and The GIMP if someone asks.\n'
 } >>"$out/THIRD-PARTY-LICENSES"
 if grep -nE '<copyright holders>|<owner>|<copyright notice>' "$out/THIRD-PARTY-LICENSES" >&2; then
     echo "THIRD-PARTY-LICENSES has a bare licence template; clarify that crate in packaging/about.toml" >&2
