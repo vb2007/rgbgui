@@ -467,6 +467,29 @@ async fn scenario() {
     by_label(&ui, "Discard the changes to Macro 1").invoke_accessible_default_action();
     assert!(!ui.global::<Backend>().get_macro_edit().dirty);
 
+    // #245: a step's kind drop-down shows that step's kind after a move and the periodic
+    // refresh, which used to hand every row a new step-kind list.
+    ui.global::<Backend>()
+        .invoke_macro_open("mock:keyboard".into(), "macros".into(), 0);
+    let kind_of = |n: usize| {
+        by_label(&ui, &format!("Macro 1 step {n} kind"))
+            .accessible_value()
+            .unwrap_or_default()
+            .to_string()
+    };
+    assert_eq!((kind_of(1), kind_of(2)), ("Key".into(), "Delay".into()));
+    by_label(&ui, "Move Macro 1 step 2 up").invoke_accessible_default_action();
+    assert_eq!((kind_of(1), kind_of(2)), ("Delay".into(), "Key".into()));
+    connection.sender()(rgbgui::worker::Command::Refresh);
+    sleep(Duration::from_millis(500)).await;
+    by_label(&ui, "Move Macro 1 step 2 up").invoke_accessible_default_action();
+    // the rows follow once the event loop has run their change handlers
+    until("each kind drop-down showing its own step's kind", || {
+        (kind_of(1), kind_of(2)) == ("Key".into(), "Delay".into())
+    })
+    .await;
+    by_label(&ui, "Discard the changes to Macro 1").invoke_accessible_default_action();
+
     // A write-only controller: everything reads "unknown" until the user sets it, and one
     // write never makes up values for the others.
     select(&ui, "mock:motherboard").await;

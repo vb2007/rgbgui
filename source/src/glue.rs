@@ -1480,6 +1480,12 @@ fn sync_device(devices: &VecModel<Device>, row: usize, mut new: Device, after_wr
                 // a rebuilt row loses keyboard focus and closes its popup. A ComboBox given a
                 // new model would also reset an unknown (-1) selection to the first option.
                 c.options = old.options;
+                // A macro's step kinds feed every step row's kind drop-down: a new list made
+                // a ComboBox reassign its index, which broke the row's binding, so after a
+                // move it showed the old step's kind (#245).
+                if old.step_kinds.iter().eq(c.step_kinds.iter()) {
+                    c.step_kinds = old.step_kinds;
+                }
                 c.slots = update_rows(&old.slots, c.slots, |_, _| {});
                 // a key grid's names and rules don't change; its cells update in place
                 (c.grid_rows, c.grid_cols, c.grid_allowed) =
