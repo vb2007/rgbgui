@@ -1851,7 +1851,16 @@ impl<T: Read + Write> Session<T> {
             enabled: dirty || self.read_only.is_some(),
             ..Control::new("discard", "Discard changes", Kind::Action).group("Profile")
         });
-        v.push(Control::new("factory", "Load factory settings", Kind::Action).group("Profile"));
+        v.push(
+            Control::new("factory", "Load factory settings", Kind::Action)
+                .confirm(
+                    "This replaces the shown profile's settings (report rate, DPI levels, \
+                     buttons, G-Shift buttons, lighting and name) with the factory settings. \
+                     Nothing is written to the mouse until Save to mouse; Discard changes \
+                     undoes it.",
+                )
+                .group("Profile"),
+        );
 
         let (min, max, step) = self.dpi_range;
         let labels = |p: &Profile| -> Vec<String> {
@@ -3107,6 +3116,29 @@ mod tests {
     #[test]
     fn factory_settings_stage_the_rom_profile() {
         let (mut s, st, _tmp) = session("factory");
+        // The UI asks first, naming what it replaces and that Save writes it (#241).
+        let c = s.controls().unwrap();
+        let ask = c
+            .iter()
+            .find(|c| c.id == "factory")
+            .unwrap()
+            .confirm
+            .clone();
+        let ask = ask.expect("a confirm");
+        // The whole ROM sector is staged: rate (byte 0), DPI, both banks, name, lighting.
+        for what in [
+            "report rate",
+            "DPI levels",
+            "G-Shift buttons",
+            "lighting",
+            "name",
+        ] {
+            assert!(ask.contains(what), "{what}: {ask}");
+        }
+        assert!(
+            ask.contains("Save to mouse") && ask.contains("Discard"),
+            "{ask}"
+        );
         s.set("factory", &Value::Trigger).unwrap();
         assert_eq!(s.staged.0[..253], P2[..253]);
         s.save().unwrap();

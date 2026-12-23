@@ -570,7 +570,7 @@ mod tests {
             Scene::Rainbow,
             Scene::TwoColour(red, red),
         ];
-        assert!(all.iter().all(|s| !scene_plan(s).slow));
+        assert!(all.iter().all(|s| scene_plan(s).cost.is_zero()));
         assert!(
             all.iter()
                 .flat_map(|s| scene_plan(s).changes)
