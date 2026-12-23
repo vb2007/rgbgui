@@ -3680,8 +3680,9 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
             }
             RestoreWrite::Picture(colors) => {
                 let (link, _) = self.link()?;
-                // the backup's lighting frame, before it, shows this picture: read it first
-                if read_picture(link).is_ok_and(|p| p[..] == colors[..]) {
+                // the backup's lighting frame, before it, shows this picture: read it first, and
+                // upload only one that was read and differs
+                if read_picture(link)?[..] == colors[..] {
                     return Ok(false);
                 }
                 link.write_pages(&encode_userpic(&colors))?;
@@ -6534,10 +6535,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dev.reset_root);
     }
 
-    /// A restored picture that differs is uploaded after the lighting frame that shows it,
-    /// and the page's key colours become it, so the next upload doesn't put the old ones back.
+    /// The restore reads the picture back after the lighting frame that shows it: the same one
+    /// isn't uploaded; one that differs is, and the page's key colours become it, so the next
+    /// upload doesn't put the old ones back; a picture that can't be read stops the restore.
     #[test]
-    fn a_restored_picture_becomes_the_key_colours() {
+    fn a_restored_picture_goes_only_when_read_and_different() {
         let state = captured_state();
         let mut shown = state.clone();
         shown.led.mode = 13;
@@ -6550,20 +6552,42 @@ mod tests {
         };
         backup.picture = Some([[1, 2, 3]; 128]);
         backup.layers[Layer::Base1.index()][60] = [0, 0, 0x43, 0]; // as the sim's F10
-        let mut dev = sim_loaded(&PASS); // then no reply: the picture can't be read, so it goes
-        backup
-            .save(&dev.reset_root.join(format!("{RESET_DIR}100")))
-            .unwrap();
-        dev.host.picture = vec![Some([9, 9, 9]); 128];
-        dev.host.unsaved = true;
-        dev.set("factory_restore", &Value::Trigger).unwrap();
+        // the six raw 0x8C pages of a picture, each read twice after its sentinel
+        let pages = |rgb: [u8; 3]| -> Vec<String> {
+            rgb.repeat(128).chunks(REPORT_LEN).map(to_hex).collect()
+        };
+        let (same, other) = (pages([1, 2, 3]), pages([7, 7, 7]));
+        let run = |board: &[String]| {
+            let mut replies: Vec<&str> = PASS.to_vec();
+            for page in board {
+                replies.extend(["80010d", page, page]);
+            }
+            let mut dev = sim_loaded(&replies);
+            backup
+                .save(&dev.reset_root.join(format!("{RESET_DIR}100")))
+                .unwrap();
+            dev.host.picture = vec![Some([9, 9, 9]); 128];
+            dev.host.unsaved = true;
+            let r = dev.set("factory_restore", &Value::Trigger);
+            let _ = std::fs::remove_dir_all(&dev.reset_root);
+            (r, dev)
+        };
+        let (r, dev) = run(&same);
+        r.unwrap();
+        assert_eq!(sim_sets(&dev), [op::SET_LEDPARAM], "the same picture stays");
+        assert_eq!(dev.restore_note, "Restored 1 writes");
+        let (r, dev) = run(&other);
+        r.unwrap();
         let mut sets = vec![op::SET_LEDPARAM];
         sets.extend([op::SET_USERPIC; 7]);
         assert_eq!(sim_sets(&dev), sets);
         assert_eq!(dev.host.picture, vec![Some([1, 2, 3]); 128]);
         assert!(!dev.host.unsaved && dev.picture_read);
         assert_eq!(dev.restore_note, "Restored 2 writes");
-        let _ = std::fs::remove_dir_all(&dev.reset_root);
+        let (r, dev) = run(&[]); // no reply: unread, so nothing uploaded
+        assert!(r.is_err());
+        assert_eq!(sim_sets(&dev), [op::SET_LEDPARAM]);
+        assert_eq!(dev.restore_note, "Stopped after 1 writes");
     }
 
     /// A list too long for the readout's 52 characters: how many, and the file with them all.
