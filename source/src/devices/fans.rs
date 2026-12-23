@@ -203,7 +203,9 @@ fn why(e: &io::Error) -> String {
         io::ErrorKind::PermissionDenied => {
             "join the rgbgui group, then log in again: sudo usermod -aG rgbgui $USER".into()
         }
-        _ => e.to_string(),
+        // the helper's own refusal, or a timeout that already says so
+        io::ErrorKind::Other | io::ErrorKind::TimedOut => e.to_string(),
+        _ => format!("the fan helper didn't answer: {e}"),
     }
 }
 
@@ -313,15 +315,11 @@ fn fan_control(socket: &Path) -> Vec<Control> {
         }
         let note = fan["note"].as_str();
         let state = if fan["controlled"] != true && !fan["curve"].is_null() {
-            // its curve is kept, but the card or the BIOS runs it again until a new pick
-            let to = if fan["kind"] == "gpu" {
-                "the card"
-            } else {
-                "the BIOS"
-            };
+            // its curve is kept, but the helper doesn't run it (handed back, left to another
+            // program, or a restore that failed): the note says which
             Some(match note {
-                Some(n) => format!("handed back to {to}: {n}"),
-                None => format!("handed back to {to}"),
+                Some(n) => format!("not following its curve: {n}"),
+                None => "not following its curve".into(),
             })
         } else {
             note.or(fan["phase"].as_str()).map(|state| {
@@ -1191,7 +1189,7 @@ mod tests {
                 row(
                     "GPU fan 2",
                     "State",
-                    "handed back to the card: stalled: 0 RPM at 30 %"
+                    "not following its curve: stalled: 0 RPM at 30 %"
                 ),
             ]
         );
@@ -1385,7 +1383,7 @@ mod tests {
     }
 
     #[test]
-    fn a_fan_the_real_helper_hands_back_says_so_and_keeps_its_curve() {
+    fn a_fan_the_real_helper_stops_running_says_so_and_keeps_its_curve() {
         // writes that change nothing: the helper hands the fan back, with its reason
         let sock = real_helper("handed-back", true, 3.0);
         let path = sock.path();
@@ -1401,14 +1399,14 @@ mod tests {
                 .into_iter()
                 .filter(|r| r.0 == "GPU fan 1")
                 .collect();
-            if shown.iter().any(|r| r.2.starts_with("handed back")) {
+            if shown.iter().any(|r| r.2.starts_with("not following")) {
                 break;
             }
         }
         assert_eq!(shown[0], row("GPU fan 1", "Curve", "Quiet"), "{shown:?}");
         assert!(
             shown[1..].iter().any(|r| r.1 == "State"
-                && r.2.starts_with("handed back to the card: ")
+                && r.2.starts_with("not following its curve: ")
                 && r.2.len() > 25),
             "{shown:?}"
         );
