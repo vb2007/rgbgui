@@ -6315,9 +6315,11 @@ mod tests {
         assert!(sim_sets(&dev).is_empty());
         // loaded: the state, layers 5..7, the backup, then the reset; every cache goes
         let mut replies = PASS.to_vec();
-        for _ in 5..=7 {
+        for layer in 5..=7 {
             replies.push("80010d"); // one sentinel per layer, then each page twice
-            replies.extend(["", ""].repeat(usize::from(KEYMAP_PAGES)));
+            let first = ["00000400", "00000500", "00000600"][layer - 5]; // A, B, C at slot 0
+            replies.extend([first, first]);
+            replies.extend(["", ""].repeat(usize::from(KEYMAP_PAGES) - 1));
         }
         let mut dev = sim_loaded(&replies);
         let mut base = dev.stored.layers[Layer::Base1.index()].unwrap();
@@ -6325,10 +6327,21 @@ mod tests {
         dev.stored.layers[Layer::Base1.index()] = Some(base);
         dev.set("factory_reset", &Value::Trigger).unwrap();
         assert!(dev.link.is_none() && dev.state.is_none());
+        // only the reset's own path leaves this quiet, after the backup was saved
+        assert_eq!(
+            dev.pacing.quiet_until,
+            dev.pacing.last_transfer + RESET_QUIET
+        );
         assert_eq!(dev.stored.loaded(), (0, 0));
         let dir = latest_reset_backup(&dev.reset_root).expect("a backup");
         let backup = ResetBackup::load(&dir).unwrap();
         assert_eq!(backup.layers[Layer::Base1.index()][61], [0, 0, 0x44, 0]);
+        let firsts: Vec<_> = backup.extra.iter().map(|m| m[0]).collect();
+        assert_eq!(
+            firsts,
+            [[0, 0, 4, 0], [0, 0, 5, 0], [0, 0, 6, 0]],
+            "layers 5..7 read"
+        );
         assert_eq!(backup.macros.len(), usize::from(MACRO_SLOTS));
         let names: Vec<_> = backup.settings.iter().map(|(n, _)| n.as_str()).collect();
         assert_eq!(names, SETTINGS);
@@ -8857,7 +8870,7 @@ mod tests {
             "restore" => {
                 dev.set("factory_restore", &Value::Trigger)
                     .expect("restore stopped");
-                eprintln!("{}", dev.restore_note);
+                eprintln!("{}; not restored: {}", dev.restore_note, dev.restore_left);
             }
             other => panic!("unknown step {other}"),
         }
