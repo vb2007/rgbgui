@@ -27,6 +27,9 @@
 //! `RGBGUI_LIVE_WRITE=devices::smoke::tests::smoke_live cargo test devices::smoke::tests::smoke_live -- --exact --ignored --nocapture`
 
 use crate::model::{Control, Device, Kind, Value};
+// every driver call goes through it, as in the app's worker: a driver panic becomes an error,
+// and the run still restores what it touched
+use crate::worker::guarded;
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -763,10 +766,9 @@ fn ask(text: &str) -> Answer {
 /// read, and some controls only exist after the one before).
 fn apply(device: &mut dyn Device, writes: &[(String, Value)]) -> io::Result<()> {
     for (id, value) in writes {
-        device
-            .set(id, value)
+        guarded(|| device.set(id, value))
             .map_err(|e| io::Error::new(e.kind(), format!("{id}: {e}")))?;
-        device.controls()?;
+        guarded(|| device.controls())?;
     }
     Ok(())
 }
@@ -808,14 +810,13 @@ fn run_with(
         // `written`: whether this run wrote to the device yet (the prepare, or a step began);
         // only a written device gets a restore
         let (restore, mut written) = loop {
-            let ready = device
-                .controls()
+            let ready = guarded(|| device.controls())
                 .map_err(|e| format!("can't read it: {e}"))
                 .and_then(|before| {
                     let restore = (plan.restore)(&before);
                     let prepare = (plan.prepare)(&before);
                     let ready = apply(device.as_mut(), &prepare)
-                        .and_then(|()| device.controls())
+                        .and_then(|()| guarded(|| device.controls()))
                         .map_err(|e| e.to_string())
                         .and_then(|now| (plan.ready)(&now));
                     if ready.is_err() && !prepare.is_empty() {
@@ -1270,6 +1271,48 @@ mod tests {
                 .push(format!("{control}={value:?}"));
             Ok(())
         }
+    }
+
+    /// A G502 whose driver panics on its first write.
+    struct Panics(Box<dyn Device>);
+
+    impl Device for Panics {
+        fn id(&self) -> String {
+            self.0.id()
+        }
+        fn name(&self) -> String {
+            self.0.name()
+        }
+        fn kind(&self) -> crate::model::DeviceKind {
+            self.0.kind()
+        }
+        fn controls(&mut self) -> io::Result<Vec<Control>> {
+            self.0.controls()
+        }
+        fn set(&mut self, _: &str, _: &Value) -> io::Result<()> {
+            panic!("driver bug");
+        }
+    }
+
+    /// A driver panic is a failed step, not the end of the run: what was touched is restored.
+    #[test]
+    fn a_driver_panic_still_restores_what_was_touched() {
+        let (first, writes) = fake(true);
+        let (second, _) = fake(true);
+        let report = run_with(
+            vec![first, Box::new(Panics(second))],
+            |_| Answer::Yes,
+            &AtomicBool::new(false),
+        );
+        assert!(
+            report.iter().any(|l| l.contains("driver panicked")),
+            "{report:?}"
+        );
+        assert_eq!(
+            writes.lock().unwrap().last().unwrap(),
+            "discard=Trigger",
+            "{report:?}"
+        );
     }
 
     /// Ctrl-C right after the first device's last answer: the second device was only read,
