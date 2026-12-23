@@ -272,7 +272,7 @@ async fn scenario() {
     let pending = |pos: usize| {
         element(&ui, &format!("mock:keyboard/layer1/{pos}"))
             .accessible_description()
-            .is_some_and(|d| d == "being written")
+            .is_some_and(|d| d.ends_with(", being written"))
     };
     let before: Vec<String> = (0..6).map(action).collect();
     press(&ui, "mock:keyboard/layer1/2");

@@ -1,4 +1,4 @@
-import { Slider, Switch, ComboBox, Button } from "std-widgets.slint";
+import { Slider, Switch, Button } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { Backend, Control, ControlKind } from "model.slint";
 import { ColorSwatch } from "color-picker.slint";
@@ -9,6 +9,7 @@ import { ButtonMapEditor } from "widgets/button-map.slint";
 import { PicturePicker } from "widgets/picture-picker.slint";
 import { MacroEditor } from "widgets/macro-editor.slint";
 import { KeyGridEditor } from "widgets/key-grid.slint";
+import { FitComboBox } from "widgets/fit-combobox.slint";
 
 // Renders any driver control: a label on the left, the matching widget on the right.
 // The large widgets (per-key, strip, button map) take the full width under their label.
@@ -33,18 +34,20 @@ export component ControlRow inherits VerticalLayout {
 
     if wide && control.label != control.group: Text {
         text: control.label;
+        wrap: word-wrap;
         color: Theme.text;
     }
     if !wide: HorizontalLayout {
         spacing: Theme.gap;
         min-height: 32px;
 
+        // Long labels wrap: the reason a control is off is often at the end.
         Text {
             width: Theme.label-width;
             text: control.label;
             vertical-alignment: center;
             color: Theme.text;
-            overflow: elide;
+            wrap: word-wrap;
         }
 
         if control.kind == ControlKind.color: HorizontalLayout {
@@ -75,37 +78,23 @@ export component ControlRow inherits VerticalLayout {
                 combo.current-index = current;
             }
 
-            // A Rectangle, so the "—" for an unknown choice can sit over the empty ComboBox.
-            Rectangle {
-                min-width: 200px;
-                min-height: combo.min-height;
-                preferred-height: combo.preferred-height;
-
-                // The ComboBox takes focus, so it carries the name. AT-SPI drops string values,
-                // so the description says the choice too ("unknown" when the value is "").
-                combo := ComboBox {
-                    width: parent.width;
-                    height: parent.height;
-                    accessible-id: root.aid;
-                    accessible-label: control.label;
-                    accessible-description: self.current-index < 0 ? "unknown" : self.current-value;
-                    accessible-action-set-value(v) => {
-                        if root.enabled {
-                            Backend.set-text(device, control.id, -1, v);
-                        }
-                    }
-                    enabled: root.enabled;
-                    model: control.options;
-                    current-index: control.index;
-                    selected => {
-                        Backend.set-choice(device, control.id, self.current-index);
+            // The drop-down takes focus, so it carries the name. AT-SPI drops string values,
+            // so the description says the choice too ("unknown" when the value is "").
+            combo := FitComboBox {
+                floor: 200px;
+                aid: root.aid;
+                label: control.label;
+                description: self.current-index < 0 ? "unknown" : self.current-value;
+                set-value(v) => {
+                    if root.enabled {
+                        Backend.set-text(device, control.id, -1, v);
                     }
                 }
-
-                if combo.current-index < 0: Text {
-                    x: 12px;
-                    text: "—";
-                    color: Theme.muted;
+                enabled: root.enabled;
+                model: control.options;
+                current-index: control.index;
+                selected => {
+                    Backend.set-choice(device, control.id, self.current-index);
                 }
             }
         }
@@ -160,11 +149,13 @@ export component ControlRow inherits VerticalLayout {
                 }
             }
 
+            // In rem, so "25600 DPI" fits at any font size; one width while dragging.
             Text {
-                width: 80px;
+                min-width: 5.5rem;
                 text: control.unknown && !touched ? "—" : root.fixed(slider.value) + (control.unit == "" ? "" : " " + control.unit);
                 vertical-alignment: center;
                 color: Theme.muted;
+                wrap: word-wrap;
             }
         }
         if control.kind == ControlKind.toggle: HorizontalLayout {
@@ -230,99 +221,106 @@ export component ControlRow inherits VerticalLayout {
                 color: Theme.muted;
             }
         }
-        if control.kind == ControlKind.action: HorizontalLayout {
-            alignment: start;
-            // The popup opens over its own button (and is pushed up near the window's bottom
-            // edge), so the second click of a double-click could land on the confirm button.
-            // It ignores the pointer until a double-click is over; keys work at once.
-            property <bool> armed;
+        // centred, at its own height, beside a label that wraps
+        if control.kind == ControlKind.action: VerticalLayout {
+            alignment: center;
 
-            action := Button {
-                accessible-id: root.aid;
-                enabled: root.enabled;
-                text: control.text == "" ? control.label : control.text;
-                clicked => {
-                    if control.confirm == "" {
-                        Backend.trigger(device, control.id);
-                    } else {
-                        armed = false;
-                        ask.show();
+            HorizontalLayout {
+                alignment: start;
+                // The popup opens over its own button (and is pushed up near the window's bottom
+                // edge), so the second click of a double-click could land on the confirm button.
+                // It ignores the pointer until a double-click is over; keys work at once.
+                property <bool> armed;
+
+                action := Button {
+                    accessible-id: root.aid;
+                    // the caption may be short; the name is the whole label
+                    accessible-label: control.label;
+                    enabled: root.enabled;
+                    text: control.text == "" ? control.label : control.text;
+                    clicked => {
+                        if control.confirm == "" {
+                            Backend.trigger(device, control.id);
+                        } else {
+                            armed = false;
+                            ask.show();
+                        }
                     }
                 }
-            }
 
-            // An action that can't be undone asks first. Cancel has the focus, so Return or a
-            // stray Space cancels, and so does Escape or a click outside.
-            ask := PopupWindow {
-                width: max(26rem, ask-body.min-width);
-                height: ask-body.preferred-height;
-                close-policy: close-on-click-outside;
-                forward-focus: cancel;
+                // An action that can't be undone asks first. Cancel has the focus, so Return or a
+                // stray Space cancels, and so does Escape or a click outside.
+                ask := PopupWindow {
+                    width: max(26rem, ask-body.min-width);
+                    height: ask-body.preferred-height;
+                    close-policy: close-on-click-outside;
+                    forward-focus: cancel;
 
-                Rectangle {
-                    background: Theme.page;
-                    border-radius: Theme.radius;
-                    border-width: 1px;
-                    border-color: Theme.border;
-                }
-
-                ask-body := VerticalLayout {
-                    padding: 16px;
-                    spacing: Theme.gap;
-
-                    Text {
-                        text: action.text + "?";
-                        font-weight: 700;
-                        wrap: word-wrap;
-                        color: Theme.text;
+                    Rectangle {
+                        background: Theme.page;
+                        border-radius: Theme.radius;
+                        border-width: 1px;
+                        border-color: Theme.border;
                     }
 
-                    Text {
-                        text: control.confirm;
-                        wrap: word-wrap;
-                        color: Theme.text;
-                    }
-
-                    HorizontalLayout {
+                    ask-body := VerticalLayout {
+                        padding: 16px;
                         spacing: Theme.gap;
-                        alignment: end;
 
-                        // the question and the consequence again, so a screen reader says them
-                        // with the focus
-                        cancel := Button {
-                            text: "Cancel";
-                            accessible-id: root.aid + "/cancel";
-                            accessible-description: action.text + "? " + control.confirm;
-                            clicked => {
-                                ask.close();
-                                action.focus();
-                            }
+                        Text {
+                            text: action.text + "?";
+                            font-weight: 700;
+                            wrap: word-wrap;
+                            color: Theme.text;
                         }
 
-                        Button {
-                            text: action.text;
-                            accessible-id: root.aid + "/confirm";
-                            accessible-label: "Confirm: " + action.text;
-                            enabled: root.enabled;
-                            clicked => {
-                                Backend.trigger(device, control.id);
-                                ask.close();
-                                action.focus();
+                        Text {
+                            text: control.confirm;
+                            wrap: word-wrap;
+                            color: Theme.text;
+                        }
+
+                        HorizontalLayout {
+                            spacing: Theme.gap;
+                            alignment: end;
+
+                            // the question and the consequence again, so a screen reader says them
+                            // with the focus
+                            cancel := Button {
+                                text: "Cancel";
+                                accessible-id: root.aid + "/cancel";
+                                accessible-description: action.text + "? " + control.confirm;
+                                clicked => {
+                                    ask.close();
+                                    action.focus();
+                                }
+                            }
+
+                            Button {
+                                text: action.text;
+                                accessible-id: root.aid + "/confirm";
+                                accessible-label: "Confirm: " + action.text;
+                                enabled: root.enabled;
+                                clicked => {
+                                    Backend.trigger(device, control.id);
+                                    ask.close();
+                                    action.focus();
+                                }
                             }
                         }
                     }
-                }
 
-                Timer {
-                    interval: 500ms;
-                    running: !armed;
-                    triggered => {
-                        armed = true;
+                    Timer {
+                        interval: 500ms;
+                        running: !armed;
+                        triggered => {
+                            armed = true;
+                        }
                     }
-                }
 
-                // takes the pointer while unarmed, so the buttons under it don't get it
-                if !armed: TouchArea { }
+                    // takes the pointer while unarmed, so the buttons under it don't get it
+                    if !armed: TouchArea { }
+                }
             }
         }
         if control.kind == ControlKind.readout: Text {
@@ -334,6 +332,10 @@ export component ControlRow inherits VerticalLayout {
             vertical-alignment: center;
             color: Theme.text;
             font-weight: 600;
+            // wraps in the value column instead of widening the page
+            wrap: word-wrap;
+            min-width: 0;
+            horizontal-stretch: 1;
         }
     }
 
