@@ -467,6 +467,80 @@ async fn scenario() {
     by_label(&ui, "Discard the changes to Macro 1").invoke_accessible_default_action();
     assert!(!ui.global::<Backend>().get_macro_edit().dirty);
 
+    // #245: a step's kind drop-down shows that step's kind after a move and the periodic
+    // refresh, which used to hand every row a new step-kind list.
+    ui.global::<Backend>()
+        .invoke_macro_open("mock:keyboard".into(), "macros".into(), 0);
+    let kind_of = |n: usize| {
+        by_label(&ui, &format!("Macro 1 step {n} kind"))
+            .accessible_value()
+            .unwrap_or_default()
+            .to_string()
+    };
+    assert_eq!((kind_of(1), kind_of(2)), ("Key".into(), "Delay".into()));
+    by_label(&ui, "Move Macro 1 step 2 up").invoke_accessible_default_action();
+    assert_eq!((kind_of(1), kind_of(2)), ("Delay".into(), "Key".into()));
+    connection.sender()(rgbgui::worker::Command::Refresh);
+    barrier(&ui).await; // the refresh's reply has landed
+    by_label(&ui, "Move Macro 1 step 2 up").invoke_accessible_default_action();
+    // the rows follow once the event loop has run their change handlers
+    until("each kind drop-down showing its own step's kind", || {
+        (kind_of(1), kind_of(2)) == ("Key".into(), "Delay".into())
+    })
+    .await;
+    by_label(&ui, "Discard the changes to Macro 1").invoke_accessible_default_action();
+
+    // The Press/Release box follows its step after a pick too (#251 review): a pick replaced
+    // its binding, so a move or Discard left it showing the other step's direction, and a
+    // save could store a key-up before its key-down.
+    let dir_of = |n: usize| {
+        by_label(&ui, &format!("Macro 1 step {n} press or release"))
+            .accessible_value()
+            .unwrap_or_default()
+            .to_string()
+    };
+    let pick = |n: usize, item: &'static str| {
+        let ui = &ui;
+        async move {
+            by_label(ui, &format!("Macro 1 step {n} press or release"))
+                .single_click(PointerEventButton::Left)
+                .await;
+            ElementHandle::find_by_accessible_label(ui, item)
+                .find(|e| {
+                    e.accessible_role() == Some(i_slint_backend_testing::AccessibleRole::ListItem)
+                })
+                .expect("no list item")
+                .single_click(PointerEventButton::Left)
+                .await;
+        }
+    };
+    // Macro 1 is a down, delay, a up, and the key added above (a press).
+    assert_eq!((dir_of(3), dir_of(4)), ("Release".into(), "Press".into()));
+    pick(3, "Press").await;
+    pick(4, "Release").await;
+    assert_eq!((dir_of(3), dir_of(4)), ("Press".into(), "Release".into()));
+    by_label(&ui, "Move Macro 1 step 4 up").invoke_accessible_default_action();
+    let steps = ui.global::<Backend>().get_macro_edit().steps;
+    assert_eq!(
+        (
+            steps.row_data(2).unwrap().down,
+            steps.row_data(3).unwrap().down
+        ),
+        (false, true)
+    );
+    until(
+        "each Press/Release box showing its own step after a move",
+        || (dir_of(3), dir_of(4)) == ("Release".into(), "Press".into()),
+    )
+    .await;
+    pick(3, "Press").await;
+    by_label(&ui, "Discard the changes to Macro 1").invoke_accessible_default_action();
+    until(
+        "each Press/Release box showing the device's step after Discard",
+        || (dir_of(3), dir_of(4)) == ("Release".into(), "Press".into()),
+    )
+    .await;
+
     // A write-only controller: everything reads "unknown" until the user sets it, and one
     // write never makes up values for the others.
     select(&ui, "mock:motherboard").await;
