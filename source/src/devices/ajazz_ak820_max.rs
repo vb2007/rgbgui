@@ -7840,6 +7840,322 @@ mod tests {
         assert_eq!(dev2.load_error, None);
     }
 
+    /// The inline loads #270 added, pinned by its fix check: a batch after a refused pre-read
+    /// or a reopen, a used macro read and backed up inline, a failed inline read dropping
+    /// the link and backing up nothing, a mode change through an inline tap-layer read.
+    mod inline_loads {
+        use super::*;
+
+        const F10: [u8; 4] = [0, 0, 0x43, 0];
+        const F11: [u8; 4] = [0, 0, 0x44, 0];
+        const F12: [u8; 4] = [0, 0, 0x45, 0];
+
+        /// Page 3 (slots 48..64) as hex, with `entries` set.
+        fn page3(entries: &[(u8, [u8; 4])]) -> String {
+            let mut bytes = [0u8; 64];
+            for (slot, code) in entries {
+                let off = usize::from(slot - 48) * 4;
+                bytes[off..off + 4].copy_from_slice(code);
+            }
+            bytes.iter().map(|b| format!("{b:02x}")).collect()
+        }
+
+        /// A whole layer read: the sentinel, then each page twice; page 3 is `p3`, page 0 is `p0`.
+        fn whole_layer<'a>(p0: &'a str, p3: &'a str) -> Vec<&'a str> {
+            let mut r = vec!["80010d"];
+            for page in 0..8 {
+                let p = match page {
+                    0 => p0,
+                    3 => p3,
+                    _ => "",
+                };
+                r.extend([p, p]);
+            }
+            r
+        }
+
+        fn key(slot: u8) -> usize {
+            keymap_keys().iter().position(|(_, s)| *s == slot).unwrap()
+        }
+
+        /// Finding 2, the real sequence: key A's pre-read finds the page changed (layer 1 un-loaded),
+        /// the worker's read-back reads the board (and loads nothing), then key B is written.
+        #[test]
+        fn refused_pre_read_then_read_back_then_next_key_is_written() {
+            let changed = page3(&[(60, F10), (61, F11)]); // F11 appeared at 61 on the keyboard
+            let after_b = page3(&[(60, F10), (61, F12)]);
+            let mut replies: Vec<&str> = Vec::new();
+            replies.extend(page_reads(&changed)); // key A's pre-read: differs from the cache
+            replies.extend(PASS); // the worker's read-back after key A
+            replies.extend(whole_layer("", &changed)); // key B: layer 1 read whole in the command
+            replies.extend(page_reads(&changed)); // key B's pre-read
+            replies.extend(page_reads(&after_b)); // and its read-back
+            let mut dev = sim_with_layers(&replies);
+            std::fs::create_dir_all(dev.backup_dir.as_ref().unwrap()).unwrap();
+            let a = dev.actions.decode(F12, Layer::Base1, 60);
+            let e = dev.set("keymap_1", &Value::Action(key(60), a)).unwrap_err();
+            assert!(e.to_string().contains("reloading"), "{e}");
+            assert!(dev.stored.layers[Layer::Base1.index()].is_none());
+            dev.controls().unwrap();
+            assert!(
+                dev.stored.layers[Layer::Base1.index()].is_none(),
+                "a refresh never loads"
+            );
+            let b = dev.actions.decode(F12, Layer::Base1, 61);
+            dev.set("keymap_1", &Value::Action(key(61), b)).unwrap();
+            assert_eq!(sim_sets(&dev), [op::SET_KEY_SLOT], "only key B's SET");
+            let map = dev.stored.layers[Layer::Base1.index()].unwrap();
+            assert_eq!((map[60], map[61]), (F10, F12));
+            let _ = std::fs::remove_dir_all(dev.backup_dir.as_ref().unwrap());
+        }
+
+        /// Finding 2 after a reopen: key A's SET fails with an OS error (link dropped), the read-back
+        /// reopens (caches emptied, backup folder forgotten), and key B loads layer 1 inline, backs it
+        /// up whole into a new folder and is written. Runs only with XDG_DATA_HOME on the scratchpad,
+        /// as `backup_root()` isn't test-isolated.
+        #[test]
+        fn a_reopen_mid_batch_then_the_next_key_is_written() {
+            let scratch = "/tmp/claude-1000/s/830032553955/scratchpad/fixcheck-pr270/xdg-data";
+            if std::env::var_os("XDG_DATA_HOME").as_deref() != Some(std::ffi::OsStr::new(scratch)) {
+                eprintln!("skipped: XDG_DATA_HOME isn't the scratch folder");
+                return;
+            }
+            let base_s: &'static str = Box::leak(page3(&[(60, F10)]).into_boxed_str());
+            let after_s: &'static str = Box::leak(page3(&[(60, F10), (61, F12)]).into_boxed_str());
+            let first: Vec<&'static str> = page_reads(base_s).to_vec(); // key A's pre-read, then its SET fails
+            let mut second: Vec<&'static str> = PASS.to_vec(); // the read-back after the reopen
+            second.extend(whole_layer("", base_s));
+            second.extend(page_reads(base_s));
+            second.extend(page_reads(after_s));
+            let mut dev = sim_reopening(vec![Some(first), Some(second)]);
+            dev.link().unwrap();
+            let mut map = [[0u8; 4]; 128];
+            map[60] = F10;
+            dev.stored.layers[Layer::Base1.index()] = Some(map);
+            let dir1 = std::path::PathBuf::from(scratch)
+                .join(format!("first-{:?}", std::thread::current().id()));
+            std::fs::create_dir_all(&dir1).unwrap();
+            dev.backup_dir = Some(dir1.clone());
+            FAIL_SET.with(|f| f.set(Some(op::SET_KEY_SLOT)));
+            let a = dev.actions.decode(F12, Layer::Base1, 60);
+            let e = dev.set("keymap_1", &Value::Action(key(60), a)).unwrap_err();
+            FAIL_SET.with(|f| f.set(None));
+            assert!(e.raw_os_error().is_some(), "{e}");
+            assert!(dev.link.is_none(), "an OS error drops the link");
+            dev.controls().unwrap(); // the read-back reopens
+            assert!(dev.backup_dir.is_none() && dev.stored.loaded() == (0, 0));
+            let b = dev.actions.decode(F12, Layer::Base1, 61);
+            dev.set("keymap_1", &Value::Action(key(61), b)).unwrap();
+            assert_eq!(sim_sets(&dev), [op::SET_KEY_SLOT]);
+            let dir2 = dev.backup_dir.clone().unwrap();
+            assert!(dir2.starts_with(scratch), "{}", dir2.display());
+            let saved = std::fs::read(dir2.join(format!("{}.bin", Layer::Base1.id()))).unwrap();
+            assert_eq!(saved.len(), 512, "the whole layer, as read inline");
+            assert_eq!(
+                &saved[240..244],
+                &F10,
+                "slot 60 as the board had it before key B"
+            );
+            let _ = std::fs::remove_dir_all(&dir1);
+            let _ = std::fs::remove_dir_all(&dir2);
+        }
+
+        /// Finding 2, the macro write: a used (four-page) macro not loaded yet is read whole inside
+        /// the command, backed up whole, then written.
+        #[test]
+        fn a_macro_write_loads_a_used_macro_inline() {
+            let used = format!("{:0<128}", "010004b2043200000000");
+            let zero = "00".repeat(64);
+            let press = |down| Step::Key {
+                usage: 0x0007_0004,
+                down,
+            };
+            let steps = vec![press(true), press(false)];
+            let blob = encode_macro_steps(1, &steps).unwrap();
+            let mut full = blob.clone();
+            full.resize(MACRO_BYTES, 0);
+            let pages: Vec<String> = (0..4)
+                .map(|p| {
+                    full[p * 64..p * 64 + 64]
+                        .iter()
+                        .map(|b| format!("{b:02x}"))
+                        .collect()
+                })
+                .collect();
+            let mut replies: Vec<&str> = vec!["80010d", &used, &used, "80010d"];
+            replies.extend([zero.as_str(); 6]);
+            for p in &pages {
+                replies.extend(["80010d", p.as_str(), p.as_str()]);
+            }
+            let mut dev = sim_with_layers(&replies);
+            let dir = dev.backup_dir.clone().unwrap();
+            std::fs::create_dir_all(&dir).unwrap();
+            assert!(dev.stored.macros[7].is_none());
+            let m = Macro {
+                name: "Macro 8".into(),
+                repeat: Some(1),
+                steps: Some(steps.clone()),
+                bound: false,
+            };
+            dev.set("macros", &Value::Macro(7, m)).unwrap();
+            assert!(
+                sim_sets(&dev).iter().all(|op| *op == op::SET_MACRO) && !sim_sets(&dev).is_empty()
+            );
+            let saved = std::fs::read(dir.join("macro-08.bin")).unwrap();
+            assert_eq!(saved.len(), MACRO_BYTES, "backed up whole");
+            assert_eq!(
+                &saved[..10],
+                &hex("010004b2043200000000")[..10],
+                "the old macro"
+            );
+            assert_eq!(
+                decode_macro_steps(dev.stored.macros[7].as_ref().unwrap())
+                    .unwrap()
+                    .1
+                    .len(),
+                2
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        /// Finding 2, the macro write's inline read failing: refused, the link dropped, nothing
+        /// backed up, the slot still not loaded.
+        #[test]
+        fn a_failed_inline_macro_read_drops_the_link_and_backs_up_nothing() {
+            let mut dev = sim_with_layers(&["80010d", "01", "02"]); // page 0 differs between reads
+            let dir = dev.backup_dir.clone().unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let press = |down| Step::Key {
+                usage: 0x0007_0004,
+                down,
+            };
+            let m = Macro {
+                name: "Macro 8".into(),
+                repeat: Some(1),
+                steps: Some(vec![press(true), press(false)]),
+                bound: false,
+            };
+            let e = dev.set("macros", &Value::Macro(7, m)).unwrap_err();
+            assert!(e.to_string().contains("no reply to 0x8b"), "{e}");
+            assert!(dev.link.is_none(), "dropped");
+            assert!(dev.stored.macros[7].is_none());
+            assert_eq!(
+                std::fs::read_dir(&dir).unwrap().count(),
+                0,
+                "nothing backed up"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        /// Finding 2 through `plan_bindings`: a mod-tap change with the tap layer not loaded reads it
+        /// inside the command and goes on, the binding write then using that read (no second read).
+        #[test]
+        fn a_mode_change_loads_the_tap_layer_inline() {
+            let tapped = format!("{}00004300", "0".repeat(96)); // page 3 with F10 at slot 60
+            let mut replies = vec!["8500", "9d03"];
+            replies.extend(page_reads(&tapped)); // layer 0: F10
+            for _ in 1..=3 {
+                replies.extend(page_reads("")); // the auxiliary slots, empty
+            }
+            replies.extend(whole_layer("", "")); // the tap layer, read whole inside the command
+            replies.extend(page_reads("")); // the binding write's pre-read
+            replies.extend(page_reads(&tapped)); // and its read-back
+            let mut dev = sim_with_layers(&replies);
+            dev.stored.layers[Layer::Tap1.index()] = None;
+            std::fs::create_dir_all(dev.backup_dir.as_ref().unwrap()).unwrap();
+            dev.set("hall_mode", &Value::KeyValue(60, 4.0)).unwrap();
+            assert_eq!(sim_sets(&dev), [op::SET_KEY_SLOT, op::SET_HALL_KEY]);
+            let mut want = F10_LAYERS_0_TO_3.to_vec();
+            for p in 0..KEYMAP_PAGES {
+                want.extend([(1, p), (1, p)]);
+            }
+            want.extend([(1, 3); 4]);
+            assert_eq!(page_requests(&dev), want);
+            assert_eq!(dev.host.hall[60].map(|k| k.mode), Some(MOD_TAP));
+            assert_eq!(dev.stored.layers[Layer::Tap1.index()].unwrap()[60], F10);
+            let _ = std::fs::remove_dir_all(dev.backup_dir.as_ref().unwrap());
+        }
+
+        /// The load-error readout on the real path: a slice fails (link dropped), the next refresh
+        /// reopens and shows it, a slice that loads clears it.
+        #[test]
+        fn the_load_error_shows_after_a_reopen_and_clears_on_a_load() {
+            let mut second = PASS.to_vec();
+            second.extend(layer_replies(1));
+            let mut dev = sim_reopening(vec![Some(PASS.to_vec()), Some(second)]);
+            dev.controls().unwrap();
+            assert!(
+                dev.background(Duration::from_millis(500), &|| false)
+                    .is_err()
+            );
+            assert!(dev.link.is_none());
+            let readout = |c: Vec<Control>| match c
+                .into_iter()
+                .find(|c| c.id == "keymap_state")
+                .unwrap()
+                .kind
+            {
+                Kind::Readout(t) => t,
+                k => panic!("{k:?}"),
+            };
+            let shown = readout(dev.controls().unwrap()); // reopens
+            eprintln!("readout after the error: {shown:?}");
+            assert!(shown.starts_with("Loading stopped: "), "{shown}");
+            assert!(
+                dev.background(Duration::from_millis(500), &|| false)
+                    .unwrap()
+            );
+            let shown = readout(dev.controls().unwrap()); // cached, after a slice that loaded
+            eprintln!("readout after a load: {shown:?}");
+            assert!(!shown.starts_with("Loading stopped"), "{shown}");
+        }
+
+        /// A slice cut mid-layer leaves nothing half-loaded: the key write after it reads the layer
+        /// whole inside the command, and only that read lands in the cache and the backup.
+        #[test]
+        fn a_cut_slice_leaves_no_half_layer_for_a_write() {
+            let p0a = "aa".repeat(64);
+            let p0b = "bb".repeat(64);
+            let p3 = page3(&[(60, F10)]);
+            let after = page3(&[(60, F10), (61, F12)]);
+            let mut replies: Vec<&str> = vec!["80010d", &p0a, &p0a, "", ""]; // cut after page 1
+            replies.extend(whole_layer(&p0b, &p3));
+            replies.extend(page_reads(&p3));
+            replies.extend(page_reads(&after));
+            let mut dev = sim(&replies);
+            dev.link().unwrap();
+            let dir = std::env::temp_dir().join(format!(
+                "rgbgui-fixcheck-{}-{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            dev.backup_dir = Some(dir.clone());
+            let asked = std::cell::Cell::new(0);
+            let stop = || {
+                asked.set(asked.get() + 1);
+                asked.get() > 5
+            };
+            assert!(!dev.background(Duration::from_millis(500), &stop).unwrap());
+            assert_eq!(
+                dev.stored.loaded(),
+                (0, 0),
+                "the half-read layer is dropped"
+            );
+            let b = dev.actions.decode(F12, Layer::Base1, 61);
+            dev.set("keymap_1", &Value::Action(key(61), b)).unwrap();
+            let map = dev.stored.layers[Layer::Base1.index()].unwrap();
+            assert_eq!(
+                map[0], [0xbb; 4],
+                "page 0 from the whole read, not the cut one"
+            );
+            let saved = std::fs::read(dir.join(format!("{}.bin", Layer::Base1.id()))).unwrap();
+            assert_eq!(&saved[..4], &[0xbb; 4]);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
     fn load_everything(dev: &mut Ak820Max<Fake, FakeClock>) {
         for layer in Layer::ALL {
             dev.stored.layers[layer.index()].get_or_insert([[0; 4]; 128]);
