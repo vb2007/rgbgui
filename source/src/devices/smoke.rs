@@ -784,11 +784,16 @@ fn run_live() -> Vec<String> {
         return vec![format!("refused: stop {} first", tools.join(", "))];
     }
     catch_ctrl_c();
-    run_with(super::detect(), ask)
+    run_with(super::detect(), ask, &INTERRUPTED)
 }
 
 /// The test proper, with the devices and the question passed in so it can run on fakes.
-fn run_with(devices: Vec<Box<dyn Device>>, mut ask: impl FnMut(&str) -> Answer) -> Vec<String> {
+/// `interrupted`: Ctrl-C was pressed (the live run's `INTERRUPTED`; tests pass their own).
+fn run_with(
+    devices: Vec<Box<dyn Device>>,
+    mut ask: impl FnMut(&str) -> Answer,
+    interrupted: &AtomicBool,
+) -> Vec<String> {
     let mut report = Vec::new();
     let mut touched: Vec<Touched> = Vec::new();
     let mut stopped = false;
@@ -800,7 +805,9 @@ fn run_with(devices: Vec<Box<dyn Device>>, mut ask: impl FnMut(&str) -> Answer) 
         };
         // a device that isn't ready (a controller that switched itself off) can be fixed and
         // tried again, as often as the user likes
-        let restore = loop {
+        // `written`: whether this run wrote to the device yet (the prepare, or a step began);
+        // only a written device gets a restore
+        let (restore, mut written) = loop {
             let ready = device
                 .controls()
                 .map_err(|e| format!("can't read it: {e}"))
@@ -814,10 +821,10 @@ fn run_with(devices: Vec<Box<dyn Device>>, mut ask: impl FnMut(&str) -> Answer) 
                     if ready.is_err() && !prepare.is_empty() {
                         let _ = apply(device.as_mut(), &restore); // undo it, e.g. release the hold
                     }
-                    ready.map(|()| restore)
+                    ready.map(|()| (restore, !prepare.is_empty()))
                 });
             let why = match ready {
-                Ok(restore) => break restore,
+                Ok(ready) => break ready,
                 Err(why) => why,
             };
             let retry = format!(
@@ -835,22 +842,42 @@ fn run_with(devices: Vec<Box<dyn Device>>, mut ask: impl FnMut(&str) -> Answer) 
             }
             continue 'devices;
         };
-        println!("\n== {} — look at {}", device.name(), plan.what);
-        for look in LOOKS {
-            let writes = (plan.writes)(look);
-            if writes.is_empty() {
-                continue;
-            }
-            if INTERRUPTED.load(Ordering::SeqCst) {
-                stopped = true;
+        if interrupted.load(Ordering::SeqCst) {
+            stopped = true;
+            if written {
                 touched.push(Touched {
                     device,
                     restore,
                     restored: plan.restored,
                     left: plan.left,
                 });
+            }
+            break 'devices;
+        }
+        let _ = writeln!(
+            io::stdout(),
+            "\n== {} — look at {}",
+            device.name(),
+            plan.what
+        );
+        for look in LOOKS {
+            let writes = (plan.writes)(look);
+            if writes.is_empty() {
+                continue;
+            }
+            if interrupted.load(Ordering::SeqCst) {
+                stopped = true;
+                if written {
+                    touched.push(Touched {
+                        device,
+                        restore,
+                        restored: plan.restored,
+                        left: plan.left,
+                    });
+                }
                 break 'devices;
             }
+            written = true;
             if let Err(e) = apply(device.as_mut(), &writes) {
                 report.push(format!("{id}: {look:?} failed: {e}"));
                 break;
@@ -1159,7 +1186,11 @@ mod tests {
     fn a_stop_restores_what_was_touched() {
         let (device, writes) = fake(true);
         let mut answers = [Answer::Yes, Answer::No, Answer::Stop].into_iter();
-        let report = run_with(vec![device], |_| answers.next().unwrap_or(Answer::Stop));
+        let report = run_with(
+            vec![device],
+            |_| answers.next().unwrap_or(Answer::Stop),
+            &AtomicBool::new(false),
+        );
         let writes = writes.lock().unwrap();
         // red, green, blue: two writes per zone each, then the restore
         assert_eq!(writes.len(), 3 * 4 + 1, "{writes:?}");
@@ -1183,7 +1214,11 @@ mod tests {
         let (device, writes) = fake(false);
         // two retries, then skip: none of them writes
         let mut answers = [Answer::Yes, Answer::Yes, Answer::No].into_iter();
-        let report = run_with(vec![device], |_| answers.next().unwrap_or(Answer::Stop));
+        let report = run_with(
+            vec![device],
+            |_| answers.next().unwrap_or(Answer::Stop),
+            &AtomicBool::new(false),
+        );
         assert!(writes.lock().unwrap().is_empty());
         assert!(report.iter().any(|l| l.contains("skipped")), "{report:?}");
     }
@@ -1237,6 +1272,37 @@ mod tests {
         }
     }
 
+    /// Ctrl-C right after the first device's last answer: the second device was only read,
+    /// so it gets no restore either.
+    #[test]
+    fn ctrl_c_between_devices_restores_only_what_was_written() {
+        let (first, first_writes) = fake(true);
+        let (second, second_writes) = fake(true);
+        let interrupted = AtomicBool::new(false);
+        let mut asked = 0;
+        let report = run_with(
+            vec![first, second],
+            |_| {
+                asked += 1;
+                if asked == LOOKS.len() {
+                    interrupted.store(true, Ordering::SeqCst); // Ctrl-C after the last answer
+                }
+                Answer::Yes
+            },
+            &interrupted,
+        );
+        assert!(!first_writes.lock().unwrap().is_empty());
+        assert!(second_writes.lock().unwrap().is_empty(), "{report:?}");
+        assert_eq!(
+            report
+                .iter()
+                .filter(|l| l.contains("turned off") || l.contains("restored"))
+                .count(),
+            1,
+            "{report:?}"
+        );
+    }
+
     /// Off at its step (a controller asleep): the user wakes it and answers y, and the step
     /// runs; a n skips the device.
     #[test]
@@ -1248,11 +1314,15 @@ mod tests {
             off: off.clone(),
         });
         let mut asked = Vec::new();
-        let report = run_with(vec![device], |q| {
-            asked.push(q.to_string());
-            off.store(false, Ordering::SeqCst); // the user switches it on
-            Answer::Yes
-        });
+        let report = run_with(
+            vec![device],
+            |q| {
+                asked.push(q.to_string());
+                off.store(false, Ordering::SeqCst); // the user switches it on
+                Answer::Yes
+            },
+            &AtomicBool::new(false),
+        );
         assert!(
             asked[0].contains("isn't ready (can't read it: controller off)"),
             "{asked:?}"
@@ -1267,7 +1337,7 @@ mod tests {
             held: false,
             off: std::sync::Arc::new(AtomicBool::new(true)),
         });
-        let report = run_with(vec![device], |_| Answer::No);
+        let report = run_with(vec![device], |_| Answer::No, &AtomicBool::new(false));
         assert_eq!(
             report,
             ["steam_controller:28de:1304: skipped, can't read it: controller off"]
@@ -1282,7 +1352,7 @@ mod tests {
             held: false,
             off: Default::default(),
         });
-        let report = run_with(vec![device], |_| Answer::Yes);
+        let report = run_with(vec![device], |_| Answer::Yes, &AtomicBool::new(false));
         assert_eq!(
             *writes.lock().unwrap(),
             [
@@ -1321,7 +1391,11 @@ mod tests {
     #[test]
     fn a_device_without_a_plan_is_reported() {
         let mut mock = crate::devices::mock::probe().unwrap();
-        let report = run_with(vec![mock.remove(0)], |_| Answer::Yes);
+        let report = run_with(
+            vec![mock.remove(0)],
+            |_| Answer::Yes,
+            &AtomicBool::new(false),
+        );
         assert!(
             report.iter().any(|l| l.contains("no smoke-test plan")),
             "{report:?}"
