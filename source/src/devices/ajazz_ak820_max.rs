@@ -7915,15 +7915,9 @@ mod tests {
 
         /// Finding 2 after a reopen: key A's SET fails with an OS error (link dropped), the read-back
         /// reopens (caches emptied, backup folder forgotten), and key B loads layer 1 inline, backs it
-        /// up whole into a new folder and is written. Runs only with XDG_DATA_HOME on the scratchpad,
-        /// as `backup_root()` isn't test-isolated.
+        /// up whole into a new folder under the sim's own data folder, and is written.
         #[test]
         fn a_reopen_mid_batch_then_the_next_key_is_written() {
-            let scratch = "/tmp/claude-1000/s/830032553955/scratchpad/fixcheck-pr270/xdg-data";
-            if std::env::var_os("XDG_DATA_HOME").as_deref() != Some(std::ffi::OsStr::new(scratch)) {
-                eprintln!("skipped: XDG_DATA_HOME isn't the scratch folder");
-                return;
-            }
             let base_s: &'static str = Box::leak(page3(&[(60, F10)]).into_boxed_str());
             let after_s: &'static str = Box::leak(page3(&[(60, F10), (61, F12)]).into_boxed_str());
             let first: Vec<&'static str> = page_reads(base_s).to_vec(); // key A's pre-read, then its SET fails
@@ -7936,8 +7930,7 @@ mod tests {
             let mut map = [[0u8; 4]; 128];
             map[60] = F10;
             dev.stored.layers[Layer::Base1.index()] = Some(map);
-            let dir1 = std::path::PathBuf::from(scratch)
-                .join(format!("first-{:?}", std::thread::current().id()));
+            let dir1 = dev.reset_root.join("first");
             std::fs::create_dir_all(&dir1).unwrap();
             dev.backup_dir = Some(dir1.clone());
             FAIL_SET.with(|f| f.set(Some(op::SET_KEY_SLOT)));
@@ -7952,7 +7945,7 @@ mod tests {
             dev.set("keymap_1", &Value::Action(key(61), b)).unwrap();
             assert_eq!(sim_sets(&dev), [op::SET_KEY_SLOT]);
             let dir2 = dev.backup_dir.clone().unwrap();
-            assert!(dir2.starts_with(scratch), "{}", dir2.display());
+            assert!(dir2.starts_with(&dev.reset_root), "{}", dir2.display());
             let saved = std::fs::read(dir2.join(format!("{}.bin", Layer::Base1.id()))).unwrap();
             assert_eq!(saved.len(), 512, "the whole layer, as read inline");
             assert_eq!(
@@ -7960,8 +7953,7 @@ mod tests {
                 &F10,
                 "slot 60 as the board had it before key B"
             );
-            let _ = std::fs::remove_dir_all(&dir1);
-            let _ = std::fs::remove_dir_all(&dir2);
+            let _ = std::fs::remove_dir_all(&dev.reset_root);
         }
 
         /// Finding 2, the macro write: a used (four-page) macro not loaded yet is read whole inside
