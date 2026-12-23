@@ -2291,4 +2291,27 @@ mod tests {
         assert_eq!(writes.len(), 2, "{writes:?}");
         saved_keys(id);
     }
+
+    #[test]
+    fn apply_restores_once_and_returns() {
+        let id = "test:restore-apply";
+        save_forgetful(id);
+        let writes = Arc::default();
+        let device = Forgetful {
+            id,
+            reads: Default::default(),
+            reconnected: None,
+            writes: Arc::clone(&writes),
+            refuse: None,
+            off_reads: 0,
+        };
+        apply(vec![Box::new(device)]);
+        let writes = std::mem::take(&mut *writes.lock().unwrap());
+        let restored = [
+            ("fx".into(), Value::Index(1)),
+            ("color".into(), Value::Color([0, 0, 255])),
+        ];
+        assert_eq!(writes, restored);
+        saved_keys(id);
+    }
 }
