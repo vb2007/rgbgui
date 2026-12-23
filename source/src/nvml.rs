@@ -1,6 +1,7 @@
 //! NVIDIA's NVML (`libnvidia-ml.so.1`, shipped with the driver), loaded at run time with
-//! `dlopen` (#185), so the app still runs where the NVIDIA driver isn't installed. Read-only here;
-//! #75's fan helper adds its write symbols the same way.
+//! `dlopen` (#185), so the app still runs where the NVIDIA driver isn't installed. The `Api`
+//! trait is read-only; the two fan writes are inherent methods on `Nvml`, used only by the fan
+//! helper (`rgbgui-fand`, #195), which runs as root.
 //!
 //! Prototypes follow NVIDIA's `nvml.h` (NVML 13.5); every symbol used is exported by driver
 //! 620.85. A GPU is named by its PCI bus id, as `/proc/driver/nvidia/gpus` lists it
@@ -79,6 +80,10 @@ pub struct Nvml {
     target_fan_speed: Option<GetFan>,
     min_max_fan_speed: Option<unsafe extern "C" fn(Handle, *mut c_uint, *mut c_uint) -> Ret>,
     fan_control_policy: Option<GetFan>,
+    // The fan helper's writes (#195). `nvmlDeviceSetFanSpeed_v2` switches the fan to manual;
+    // `nvmlDeviceSetDefaultFanSpeed_v2` hands it back to the driver's own control.
+    set_fan_speed: Option<unsafe extern "C" fn(Handle, c_uint, c_uint) -> Ret>,
+    set_default_fan_speed: Option<unsafe extern "C" fn(Handle, c_uint) -> Ret>,
 }
 
 // SAFETY: NVML is thread-safe, and `Nvml` holds only function pointers into it.
@@ -114,6 +119,8 @@ fn load_from(soname: &CStr) -> io::Result<Nvml> {
             target_fan_speed: sym(lib, c"nvmlDeviceGetTargetFanSpeed"),
             min_max_fan_speed: sym(lib, c"nvmlDeviceGetMinMaxFanSpeed"),
             fan_control_policy: sym(lib, c"nvmlDeviceGetFanControlPolicy_v2"),
+            set_fan_speed: sym(lib, c"nvmlDeviceSetFanSpeed_v2"),
+            set_default_fan_speed: sym(lib, c"nvmlDeviceSetDefaultFanSpeed_v2"),
         }
     };
     // Checked by hand: on failure there is no init to undo, so `nvml` must not drop into Shutdown.
@@ -239,6 +246,26 @@ impl Api for Nvml {
     fn fan_policy(&self, gpu: &str, fan: u32) -> io::Result<u32> {
         let f = self.fan_control_policy.ok_or_else(unsupported)?;
         self.get(gpu, |h, v| unsafe { f(h, fan, v) })
+    }
+}
+
+/// The fan helper's writes. Not on `Api`: the app's readout never writes.
+impl Nvml {
+    /// `nvmlDeviceSetFanSpeed_v2(device, fan, percent)`: the fan goes to manual at `percent`.
+    /// Needs root with CAP_SYS_ADMIN (else NVML_ERROR_NO_PERMISSION).
+    pub fn set_fan_duty(&self, gpu: &str, fan: u32, percent: u32) -> io::Result<()> {
+        let f = self.set_fan_speed.ok_or_else(unsupported)?;
+        let h = self.device(gpu)?;
+        // SAFETY: a handle from `device`; plain integer arguments.
+        self.check(unsafe { f(h, fan, percent) })
+    }
+
+    /// `nvmlDeviceSetDefaultFanSpeed_v2(device, fan)`: back to the driver's own control.
+    pub fn set_default_fan_duty(&self, gpu: &str, fan: u32) -> io::Result<()> {
+        let f = self.set_default_fan_speed.ok_or_else(unsupported)?;
+        let h = self.device(gpu)?;
+        // SAFETY: a handle from `device`; a plain integer argument.
+        self.check(unsafe { f(h, fan) })
     }
 }
 
