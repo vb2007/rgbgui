@@ -612,6 +612,13 @@ async fn scenario() {
         summary().contains("4 steps") && !e.dirty && !e.saving
     })
     .await;
+    // #276: the closed Slot box shows the saved summary too, not the one from before the save
+    until("the Slot box showing the saved summary", || {
+        by_label(&ui, "Macros slot")
+            .accessible_value()
+            .is_some_and(|v| v == summary())
+    })
+    .await;
     // A click on a key in a step's list takes that key, though the popup closes at once.
     by_label(&ui, "Macro 1 step 1 key").invoke_accessible_default_action();
     // the list item, not the "B" keycap's text
