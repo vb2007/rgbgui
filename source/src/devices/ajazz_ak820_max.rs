@@ -2894,11 +2894,15 @@ struct Ak820Max<T: Transport, C: Clock> {
     backup_dir: Option<std::path::PathBuf>,
     /// The items (layers, macro slots) already saved there.
     backed_up: Vec<String>,
-    /// The next `controls()` reads the state only (no keymap slice, no stored-picture read):
-    /// the first one (detection) and the worker's read-back after a `set`, so neither holds the
-    /// worker (#227). Holds how much was loaded when the `set` began: if the set un-loaded
-    /// something (a reload after a mismatch, a reopen), the read-back loads after all.
-    skip_load: Option<(usize, usize)>,
+    /// The next `controls()` loads no keymap slice: the first one (detection) and the worker's
+    /// read-back after a `set`, so neither holds the worker (#227).
+    skip_load: bool,
+    /// The most layers and macros loaded when any `set` began: while fewer are loaded (a set
+    /// un-loaded something, or a reopen emptied it all), read-backs load too, so the rest of
+    /// a batch isn't refused until a plain refresh.
+    load_target: (usize, usize),
+    /// Whether the first `controls()` (detection) has run; it skips the stored-picture read.
+    detected: bool,
     /// This board's section in `KEY_MODES`, and its marks (`load_marks`).
     modes_key: String,
     marks: Option<[Mark; 128]>,
@@ -2920,7 +2924,9 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
             actions: Actions::default(),
             backup_dir: None,
             backed_up: Vec::new(),
-            skip_load: Some((0, 0)),
+            skip_load: true,
+            load_target: (0, 0),
+            detected: false,
             modes_key: KEY_MODES_ID.into(),
             marks: load_marks(KEY_MODES_ID),
         }
@@ -3247,7 +3253,8 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
 
     fn controls(&mut self) -> io::Result<Vec<Control>> {
         // taken first, so a failed read-back doesn't make the next refresh skip too
-        let skip = self.skip_load.take();
+        let skip = std::mem::take(&mut self.skip_load);
+        let detection = !std::mem::replace(&mut self.detected, true);
         let (link, revision) = self.link()?;
         let revision = revision.clone();
         let state = read_state(link).inspect_err(|_| self.drop_link())?;
@@ -3266,7 +3273,7 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
         }
         // in picture mode 0x8C reads the stored picture back (seen on this board); once per
         // link, and only into slots the user hasn't set, so unsaved edits survive
-        if state.led.mode == 13 && !self.picture_read && skip.is_none() {
+        if state.led.mode == 13 && !self.picture_read && !detection {
             self.picture_read = true;
             let (link, _) = self.link()?;
             if let Ok(stored) = read_picture(link) {
@@ -3274,10 +3281,12 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
             }
         }
         self.host.upload_ready = self.upload_ready();
-        // shortcut: keymaps and macros load only in plain refreshes (every 30 s), so a busy user
-        // waits longer for them; move this to worker idle time (#239)
+        // shortcut: keymaps and macros load in plain refreshes (every 30 s), and in read-backs
+        // only to get back what was loaded before, so a busy user waits longer for a first
+        // full load; move this to worker idle time (#239)
         let (layers, macros) = self.stored.loaded(); // after link(), which may have reopened
-        if skip.is_none_or(|(l, m)| layers < l || macros < m) {
+        let behind = layers < self.load_target.0 || macros < self.load_target.1;
+        if !skip || behind {
             let clock = self.clock.clone();
             self.link()?;
             let (link, _) = self.link.as_mut().expect("opened above");
@@ -3292,7 +3301,12 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
     }
 
     fn set(&mut self, control: &str, value: &Value) -> io::Result<()> {
-        self.skip_load = Some(self.stored.loaded()); // the worker reads back right after
+        let (layers, macros) = self.stored.loaded();
+        self.load_target = (
+            self.load_target.0.max(layers),
+            self.load_target.1.max(macros),
+        );
+        self.skip_load = true; // the worker reads back right after
         if self.marks.is_none() {
             // a fixed or restored file counts without a restart
             self.marks = load_marks(&self.modes_key);
@@ -5805,6 +5819,130 @@ mod tests {
             "read the picture"
         );
         assert!(!dev.picture_read, "left for a plain refresh");
+    }
+
+    /// A sim whose link can reopen: each open takes the next reply list (IDENTIFY first); a
+    /// `None` entry makes that open fail.
+    fn sim_reopening(links: Vec<Option<Vec<&'static str>>>) -> Ak820Max<Fake, FakeClock> {
+        let now = Now::default();
+        let mut fakes: Vec<Option<Fake>> = links
+            .into_iter()
+            .map(|l| {
+                l.map(|replies| {
+                    let mut all: Vec<&str> = IDENTIFY.to_vec();
+                    all.extend_from_slice(&replies);
+                    Fake {
+                        replies: all.iter().map(|r| hex(r)).collect(),
+                        log: vec![],
+                        frames: vec![],
+                        now: now.clone(),
+                    }
+                })
+            })
+            .collect();
+        fakes.reverse();
+        let open = Box::new(move || match fakes.pop() {
+            Some(Some(f)) => Ok(f),
+            Some(None) => Err(io::Error::other("open failed once")),
+            None => Err(io::Error::other("no more opens")),
+        });
+        let mut dev = Ak820Max::new("sim".into(), open, FakeClock(now));
+        dev.state = Some(captured_state());
+        dev.detected = true;
+        static SIMS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = SIMS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        dev.modes_key = format!("reopening-{n}");
+        dev.marks = load_marks(&dev.modes_key);
+        dev
+    }
+
+    /// Replies for `layers` whole keymap layers: one sentinel, then each page twice.
+    fn layer_replies(layers: usize) -> Vec<&'static str> {
+        let mut r = Vec::new();
+        for _ in 0..layers {
+            r.push("80010d");
+            r.extend(["", ""].repeat(usize::from(KEYMAP_PAGES)));
+        }
+        r
+    }
+
+    fn load_everything(dev: &mut Ak820Max<Fake, FakeClock>) {
+        for layer in Layer::ALL {
+            dev.stored.layers[layer.index()].get_or_insert([[0; 4]; 128]);
+        }
+        dev.stored.macros = vec![Some(vec![0; MACRO_BYTES]); usize::from(MACRO_SLOTS)];
+    }
+
+    /// #228's fix check: a reopen mid-batch empties everything; the read-backs keep loading
+    /// until what was loaded before is back, so a batch on layer 2 isn't refused for long.
+    #[test]
+    fn read_backs_load_until_a_reopen_is_made_up() {
+        let mut second = PASS.to_vec();
+        second.extend(layer_replies(2)); // the read-back after the reopen: layer 1 + Fn
+        second.extend(PASS); // the next key's read-back: still behind, so layer 2 + taps
+        second.extend(layer_replies(2));
+        let mut dev = sim_reopening(vec![Some(vec![]), Some(second)]);
+        dev.link().unwrap();
+        load_everything(&mut dev);
+        let _ = dev.set("no_such_control", &Value::Bool(true)); // the target: everything
+        dev.drop_link(); // as a raw OS error does
+        dev.controls().unwrap();
+        assert_eq!(dev.stored.loaded(), (2, 0));
+        let k = keymap_keys().iter().position(|(_, s)| *s == 60).unwrap();
+        let action = Value::Action(k, Action::Keys(vec![0x0007_0073]));
+        let e = dev.set("keymap_2", &action).unwrap_err();
+        assert!(e.to_string().contains("still loading"), "{e}");
+        dev.controls().unwrap();
+        assert!(
+            dev.stored.layers[Layer::Base2.index()].is_some(),
+            "its read-back loaded layer 2"
+        );
+    }
+
+    /// A read-back that fails (its state read, or its open) leaves no skip behind: the next
+    /// plain refresh loads.
+    #[test]
+    fn a_failed_read_back_leaves_no_skip() {
+        let mut second = PASS.to_vec();
+        second.extend(layer_replies(2));
+        let mut dev = sim_reopening(vec![Some(vec![]), Some(second)]);
+        dev.link().unwrap();
+        let _ = dev.set("no_such_control", &Value::Bool(true));
+        assert!(dev.controls().is_err(), "the read-back's state read fails");
+        dev.controls().unwrap(); // reopens: a plain refresh
+        assert_eq!(dev.stored.loaded(), (2, 0), "the plain refresh loaded");
+        // the open itself fails in the read-back
+        let mut third = PASS.to_vec();
+        third.extend(layer_replies(2));
+        let mut dev = sim_reopening(vec![Some(vec![]), None, Some(third)]);
+        dev.link().unwrap();
+        let _ = dev.set("no_such_control", &Value::Bool(true));
+        dev.drop_link();
+        assert!(dev.controls().is_err(), "the read-back can't open");
+        dev.controls().unwrap();
+        assert_eq!(dev.stored.loaded(), (2, 0), "the plain refresh loaded");
+    }
+
+    /// The read-back after a set that switched to picture mode reads the stored picture, so
+    /// the per-key grid fills at once; only detection skips it.
+    #[test]
+    fn a_read_back_into_picture_mode_reads_the_picture() {
+        let mut replies = PASS.to_vec(); // detection, static
+        let mut picture = PASS.to_vec();
+        picture[0] = "870d020400000000";
+        replies.extend(picture); // the read-back, now picture mode
+        replies.push("80010d"); // the picture read's sentinel; its pages then run out
+        let mut dev = sim_reopening(vec![Some(replies)]);
+        dev.detected = false;
+        dev.controls().unwrap();
+        let _ = dev.set("no_such_control", &Value::Bool(true)); // stands in for the effect
+        dev.controls().unwrap();
+        let frames = &dev.link.as_ref().unwrap().0.transport.frames;
+        assert!(
+            frames.iter().any(|f| f[0] == op::GET_USERPIC),
+            "no picture read"
+        );
+        assert!(dev.picture_read);
     }
 
     /// #228's review: a set that un-loads a layer (here a pre-read that no longer matches)
