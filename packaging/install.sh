@@ -91,7 +91,9 @@ done
 user=${SUDO_USER:-${DOAS_USER:-root}}
 # the fan helper's socket group (#195): the user joins it (from their next login)
 if [ "$user" != root ]; then
-    usermod -aG rgbgui "$user"
+    # a user usermod can't edit (LDAP, SSSD, homed) mustn't stop the install half-way
+    usermod -aG rgbgui "$user" ||
+        echo "warning: couldn't add $user to the rgbgui group; to use the fan helper: sudo usermod -aG rgbgui $user" >&2
 fi
 home=$(getent passwd "$user" | cut -d: -f6)
 config=$home/.config

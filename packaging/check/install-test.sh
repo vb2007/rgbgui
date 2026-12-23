@@ -12,7 +12,7 @@ chown -R tester:tester /home/tester/.config # the user's own, as in a real home
 mkdir /t && tar xzf /pkg/rgbgui-*-x86_64-linux.tar.gz -C /t && cd /t/rgbgui-*-x86_64-linux
 echo "== ldd"; ldd ./rgbgui | sed 's/ (0x[0-9a-f]*)//'
 echo "== ldd rgbgui-fand"; ldd ./rgbgui-fand | sed 's/ (0x[0-9a-f]*)//'
-echo "== fan helper --restore with no state (no NVML here: expect a 'no GPU fans' note, exit 0)"
+echo "== fan helper --restore with no state (nothing to hand back: exits 0 without loading NVML)"
 ./rgbgui-fand --restore --state /tmp/no-such-state --hwmon /tmp/no-such-hwmon 2>&1 && echo "rc=0" || echo "rc=$?"
 echo "== runtime packages"; sh -c "$PREP" >/dev/null 2>&1; ldd ./rgbgui | grep "not found" || echo "all libraries found"
 echo "== start (no display: expect a platform error, not a loader error)"; RGBGUI_MOCK=1 timeout 10 ./rgbgui 2>&1 | head -3 || true
@@ -38,6 +38,10 @@ test -e /etc/rgbgui && echo "FAN CURVES STILL THERE" || echo "fan curves purged"
 test -e /home/tester/.config/rgbgui && echo "SETTINGS STILL THERE" || echo "settings purged"
 getent group rgbgui >/dev/null && echo "GROUP STILL THERE" || echo "rgbgui group purged"
 echo "== --prefix /usr/ (normalised to /usr)"; ./install.sh --prefix /usr/ >/dev/null 2>&1; ls /usr/bin/rgbgui /usr/lib/udev/rules.d/70-rgbgui.rules /usr/lib/modules-load.d/rgbgui-i2c.conf /usr/lib/rgbgui/rgbgui-fand /usr/lib/systemd/system/rgbgui-fand.socket; grep -h "^ExecStart=" /usr/lib/systemd/system/rgbgui-fand.service; ./uninstall.sh --prefix /usr/ >/dev/null 2>&1; snap >/tmp/after4; echo "left behind after prefix round:"; comm -3 /tmp/after3 /tmp/after4 | grep -v '/home/tester/.config' || true
+echo "== a user usermod can't add to the group (SUDO_USER=ghost): warns, still installs"
+if SUDO_USER=ghost ./install.sh >/tmp/ghost.log 2>&1; then echo "installed"; else echo "INSTALL FAILED rc=$?"; fi
+grep "rgbgui group" /tmp/ghost.log || true
+./uninstall.sh >/dev/null 2>&1
 echo "== bad args"; ./install.sh --prefix relative || echo "rc=$?"
 echo "== refused prefixes"
 for p in / /. /usr/..; do
