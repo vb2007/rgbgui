@@ -535,23 +535,13 @@ async fn scenario() {
             .unwrap_or_default(),
         "Pulse"
     );
-    // A long choice widens the drop-down (FitComboBox) past its 200 px floor, so it isn't cut off.
-    set(
-        &ui,
-        "mock:motherboard/effect",
-        "Colour cycle across every zone",
-    );
-    until("long effect", || {
-        value(&ui, "mock:motherboard/effect") == "Colour cycle across every zone"
-    })
-    .await;
+    // The mock's long fourth Effect option makes the drop-down (FitComboBox) wider than its
+    // 200 px floor, so no option is cut off in the box or its list.
     let width = element(&ui, "mock:motherboard/effect").size().width;
-    assert!(width > 200.0, "the long choice is cut off at {width} px");
-    set(&ui, "mock:motherboard/effect", "Pulse");
-    until("effect back", || {
-        value(&ui, "mock:motherboard/effect") == "Pulse"
-    })
-    .await;
+    assert!(
+        width > 200.0,
+        "the drop-down is {width} px, no wider than its floor"
+    );
     set(&ui, "mock:motherboard/speed", "5");
     // the device's reply, not the slider's own state: known and 5 in the model
     until("speed known", || {
