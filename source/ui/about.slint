@@ -31,6 +31,7 @@ export component AboutPanel inherits Rectangle {
         Text {
             text: "Version " + Backend.version;
             color: Theme.muted;
+            wrap: word-wrap;
         }
 
         Text {
@@ -39,15 +40,16 @@ export component AboutPanel inherits Rectangle {
             color: Theme.text;
         }
 
-        HorizontalLayout {
-            spacing: Theme.gap;
+        // its own line, so the button beside it can't squeeze it short
+        Text {
+            text: root.repository;
+            color: Theme.text;
+            wrap: word-wrap;
+            min-width: 0;
+        }
 
-            Text {
-                text: root.repository;
-                vertical-alignment: center;
-                color: Theme.text;
-                overflow: elide;
-            }
+        HorizontalLayout {
+            alignment: start;
 
             Button {
                 text: "Open repository";
