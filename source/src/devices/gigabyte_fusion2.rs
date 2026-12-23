@@ -1528,6 +1528,8 @@ impl Device for Fusion2 {
             }
         }
         if let Some((i, e)) = refused {
+            // changes[..i] were sent: keep their calibration, as set() would have (#247).
+            self.save_calibration_if_changed().map_err(|e| (i, e))?;
             return Err((i, e));
         }
         self.save_calibration_if_changed()
@@ -1589,6 +1591,13 @@ fn coalesce(packets: Vec<(usize, Packet)>) -> Vec<(usize, Packet)> {
             {
                 keep[k + 1] = false;
             }
+        }
+    }
+    // A kept effect's apply stands in for the dropped ones' applies too (#247).
+    for m in 0..n.saturating_sub(1) {
+        let (p, a) = (&packets[m].1, &packets[m + 1].1);
+        if keep[m] && keep[m + 1] && effect(p) && a[1] == CMD_APPLY && a[2..6] == p[2..6] {
+            first[m + 1] = first[m + 1].min(first[m]);
         }
     }
     packets
@@ -3398,6 +3407,57 @@ mod tests {
             .unwrap();
         let p = last_effects(&log)[&0x22].clone();
         assert_eq!((p[11], p[12]), (1, 0xff));
+    }
+
+    #[test]
+    fn a_failed_apply_in_a_batch_names_the_first_change_it_stands_for() {
+        // #247: LED_C1's mode and colour writes are merged into one effect; its apply stands in
+        // for both, so a failing apply means change 0 never fully reached the board.
+        let changes = driver().scene(&Scene::Static([9, 9, 9])).changes;
+        let failing = || {
+            Box::new(FakeIo {
+                reply_len: 64,
+                fail_cmd: Some(CMD_APPLY),
+            })
+        };
+        let (mut d, _) = logged_driver();
+        d.dev = Some(failing());
+        let (i, _) = d.apply_scene(&changes).unwrap_err();
+        let (mut one, _) = logged_driver();
+        one.dev = Some(failing());
+        let j = changes
+            .iter()
+            .position(|(id, v)| one.set(id, v).is_err())
+            .unwrap();
+        assert_eq!((i, j), (0, 0), "the same as one set at a time");
+    }
+
+    #[test]
+    fn a_batch_saves_the_calibration_even_when_a_change_is_refused() {
+        // An LED count edit whose own send failed wasn't saved; the next scene saves it, on
+        // success and on a refusal alike (#247). cfg(test) keeps the store in a private dir.
+        for refuse in [false, true] {
+            let (mut d, _) = logged_driver();
+            d.save_calibration = true;
+            d.headers[1].leds = vec![None; 7];
+            assert_ne!(d.settings(), d.saved, "an unsaved edit");
+            let mut changes = d.scene(&Scene::Static([1, 2, 3])).changes;
+            if refuse {
+                let bad = changes
+                    .iter()
+                    .position(|(id, _)| id == "accent.brightness")
+                    .unwrap();
+                changes[bad].1 = Value::Number(999.0);
+                assert!(d.apply_scene(&changes).is_err());
+            } else {
+                d.apply_scene(&changes).unwrap();
+            }
+            assert_eq!(
+                d.saved.get("d_led2.leds.count").map(String::as_str),
+                Some("7"),
+                "refused: {refuse}"
+            );
+        }
     }
 
     #[test]
