@@ -3394,7 +3394,8 @@ struct Ak820Max<T: Transport, C: Clock> {
     /// This board's section in `KEY_MODES`, and its marks (`load_marks`).
     modes_key: String,
     marks: Option<[Mark; 128]>,
-    /// Where factory-reset backups go (`backup_root()`; a scratch folder in tests).
+    /// Where backups go (`backup_root()`; a scratch folder in tests): each link's keymap and
+    /// macro backups, and a factory reset's folders.
     reset_root: std::path::PathBuf,
     /// No reopen before this, after a factory reset (the board is busy, may re-enumerate).
     reset_until: Option<Duration>,
@@ -3976,7 +3977,7 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
                 let secs = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_or(0, |d| d.as_secs());
-                let dir = backup_root().join(format!("ak820max-{secs}"));
+                let dir = self.reset_root.join(format!("ak820max-{secs}"));
                 std::fs::create_dir_all(&dir)?;
                 self.backup_dir = Some(dir.clone());
                 dir
@@ -5409,6 +5410,7 @@ mod tests {
         let open = Box::new(move || once.take().ok_or_else(|| io::Error::other("reopened")));
         let mut dev = Ak820Max::new("sim".into(), open, FakeClock(now));
         dev.state = Some(captured_state());
+        dev.reset_root = scratch_root(); // never the user's data folder
         // its own marks, so tests running at once can't see each other's key modes
         static SIMS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let n = SIMS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -6280,11 +6282,15 @@ mod tests {
             dev.stored.layers[layer.index()].get_or_insert([[0; 4]; 128]);
         }
         dev.stored.macros = vec![Some(vec![0; MACRO_BYTES]); usize::from(MACRO_SLOTS)];
-        static RESETS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let n = RESETS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        dev.reset_root =
-            std::env::temp_dir().join(format!("rgbgui-test-reset-{}-{n}", std::process::id()));
         dev
+    }
+
+    /// A data folder of its own for each simulated keyboard, so no test reads or writes the
+    /// user's backups, or sees another test's.
+    fn scratch_root() -> std::path::PathBuf {
+        static ROOTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = ROOTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        std::env::temp_dir().join(format!("rgbgui-test-data-{}-{n}", std::process::id()))
     }
 
     #[test]
@@ -7450,6 +7456,7 @@ mod tests {
         });
         let mut dev = Ak820Max::new("sim".into(), open, FakeClock(now));
         dev.state = Some(captured_state());
+        dev.reset_root = scratch_root();
         dev.detected = true;
         static SIMS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let n = SIMS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
