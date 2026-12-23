@@ -114,10 +114,12 @@ const PRESETS: [(&str, &[(f32, u8)]); 5] = [
 const FAN: &str = "fand:";
 const CURVE: &str = ".curve";
 
-/// The preset a fan runs: Automatic while the helper doesn't control it, None for a curve that
-/// is none of them (written into fans.conf by hand).
+/// The preset a fan is set to: Automatic while the helper keeps no curve for it, None for a
+/// curve that is none of them (written into fans.conf by hand). A fan the helper handed back
+/// (a stall, a failed write) keeps its curve and shows it, with the note saying why, so
+/// picking Automatic is what clears it.
 fn preset_of(fan: &Json) -> Option<usize> {
-    if fan["controlled"] != true {
+    if fan["curve"].is_null() {
         return Some(0);
     }
     let points: Vec<(f64, u64)> = fan["curve"]
@@ -998,18 +1000,21 @@ mod tests {
                 "the fan helper is off: sudo systemctl enable --now rgbgui-fand.socket"
             )]
         );
-        // a socket we may not open: not in the rgbgui group
-        let (path, _) = canned("denied", status(json!([]), false));
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
-        assert_eq!(
-            shown_fans(&fan_control(&path)),
-            [row(
-                "Fan control",
-                "Fan control",
-                "join the rgbgui group, then log in again: sudo usermod -aG rgbgui $USER"
-            )]
-        );
+        // a socket we may not open: not in the rgbgui group (root may open any)
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } != 0 {
+            let (path, _) = canned("denied", status(json!([]), false));
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+            assert_eq!(
+                shown_fans(&fan_control(&path)),
+                [row(
+                    "Fan control",
+                    "Fan control",
+                    "join the rgbgui group, then log in again: sudo usermod -aG rgbgui $USER"
+                )]
+            );
+        }
         let (path, _) = canned("none", status(json!([]), false));
         assert_eq!(
             shown_fans(&fan_control(&path)),
@@ -1056,7 +1061,7 @@ mod tests {
                     {"id": "nvml@0000:01:00.0/fan0", "kind": "gpu", "controlled": true,
                      "phase": "running", "duty": 100, "curve": [[50.0, 60]]},
                     {"id": "nvml@0000:01:00.0/fan1", "kind": "gpu", "controlled": false,
-                     "note": "handed back: stalled"},
+                     "note": "handed back: stalled", "curve": [[40.0, 30], [60.0, 40], [75.0, 70], [85.0, 100]]},
                 ]),
                 true,
             ),
@@ -1073,7 +1078,7 @@ mod tests {
                 row("GPU fan 1", "Custom curve", "from fans.conf: 50 °C → 60 %"),
                 row("GPU fan 1", "Duty", "100 %"),
                 row("GPU fan 1", "State", "running"),
-                row("GPU fan 2", "Curve", "Automatic"),
+                row("GPU fan 2", "Curve", "Quiet"),
                 row("GPU fan 2", "State", "handed back: stalled"),
             ]
         );
@@ -1185,6 +1190,11 @@ mod tests {
                 row("GPU fan 1", "State", "proving: full speed, about 10 s"),
             ]
         );
+        // every preset is a curve the helper takes, and reads back as itself
+        for (i, (name, _)) in PRESETS.iter().enumerate().skip(1) {
+            f.set(fan0, &Value::Index(i)).unwrap();
+            assert_eq!(curve(&fan_control(&path)), *name);
+        }
         f.set(fan0, &Value::Index(0)).unwrap();
         assert_eq!(curve(&fan_control(&path)), "Automatic");
     }
