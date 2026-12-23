@@ -37,11 +37,16 @@ export component OptionList inherits Rectangle {
         root.move(root.cursor);
     }
 
+    // the list as screen readers see it: the focus is on its highlighted row
     keys := FocusScope {
         x: 1px;
         y: 1px;
         width: parent.width - 2px;
         height: parent.height - 2px;
+        accessible-role: list;
+        accessible-label: root.label;
+        accessible-delegate-focus: root.cursor;
+        accessible-item-count: root.model.length;
         key-pressed(e) => {
             if e.text == Key.UpArrow {
                 root.move(root.cursor - 1);
@@ -71,14 +76,17 @@ export component OptionList inherits Rectangle {
         }
 
         entries := ListView {
-            accessible-role: list;
-            accessible-label: root.label;
+            accessible-role: none;
             for option[i] in root.model: Rectangle {
                 height: root.row-height;
                 background: i == root.cursor ? Palette.accent-background : row.has-hover ? Theme.selected : transparent;
                 accessible-role: list-item;
                 accessible-label: option;
+                // selectable, or the selection isn't passed on; the index, since rows out of
+                // view don't exist
+                accessible-item-selectable: true;
                 accessible-item-selected: i == root.cursor;
+                accessible-item-index: i;
                 accessible-action-default => {
                     root.activated(i);
                 }
@@ -276,9 +284,12 @@ export component FitComboBox inherits Rectangle {
             row-height: root.row-height;
             // set before closing: the popup's own change callbacks don't outlive it
             // the box takes the focus before the list closes, whichever way it was opened
+            // a box disabled while its list was open takes no pick
             activated(i) => {
-                root.current-index = i;
-                root.selected(root.model[i]);
+                if root.enabled {
+                    root.current-index = i;
+                    root.selected(root.model[i]);
+                }
                 combo.focus();
                 list.close();
             }

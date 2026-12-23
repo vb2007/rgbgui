@@ -133,6 +133,14 @@ async fn scenario() {
             "{o} shows without scrolling"
         );
     }
+    // screen readers get which row is highlighted: selectable, and selected
+    let ripple = list_item(&ui, "Ripple");
+    assert_eq!(ripple.accessible_item_selectable(), Some(true));
+    assert_eq!(ripple.accessible_item_selected(), Some(true));
+    assert_eq!(
+        list_item(&ui, "Flash").accessible_item_selected(),
+        Some(false)
+    );
     // Escape closes it and the focus is back on the box, where Up and Down still step
     key(&ui, "\u{1b}");
     until("closed by Escape", closed).await;
@@ -184,40 +192,61 @@ async fn scenario() {
     until("and closes", closed).await;
     set(&ui, "mock:keyboard/mode", "Snake");
     until("back on Snake", || mode_is(9)).await;
-    // near the window's bottom it opens above the box, inside the window
-    let (top, height) = (mode().absolute_position().y, mode().size().height);
-    let low = top + height + 40.0;
+    // near the window's bottom it opens above the box: a press just above the box lands on a
+    // list row and picks it (window coordinates; a popup's elements measure from the popup).
+    // With Static, the first option, the list shows from the top, so that row isn't Static.
+    set(&ui, "mock:keyboard/mode", "Static");
+    until("Static", || mode_is(0)).await;
+    let (pos, height) = (mode().absolute_position(), mode().size().height);
+    let low = pos.y + height + 40.0;
     ui.window().set_size(slint::LogicalSize::new(1400.0, low));
     until("the drop-downs know the low window", || {
-        ui.global::<crate::DropDowns>().get_window_height() <= low
+        ui.global::<crate::DropDowns>().get_window_height() == low
     })
     .await;
     mode().invoke_accessible_expand_action();
     until("open above", opened).await;
-    let list = open_list().expect("the list above");
-    let (lp, ls) = (list.absolute_position(), list.size());
-    assert!(
-        lp.y + ls.height <= top + 0.5,
-        "above the box: {lp:?} {ls:?}, box at {top}"
-    );
-    assert!(lp.y >= -0.5, "inside the window: {lp:?}");
-    key(&ui, "\u{1b}");
-    until("closed", closed).await;
+    let above = slint::LogicalPosition::new(pos.x + 20.0, pos.y - 6.0);
+    for event in [
+        slint::platform::WindowEvent::PointerPressed {
+            position: above,
+            button: PointerEventButton::Left,
+        },
+        slint::platform::WindowEvent::PointerReleased {
+            position: above,
+            button: PointerEventButton::Left,
+        },
+    ] {
+        ui.window().dispatch_event(event);
+    }
+    until("a row above the box picked", || {
+        closed() && mode().accessible_value().is_some_and(|v| v != "Static")
+    })
+    .await;
+    set(&ui, "mock:keyboard/mode", "Snake");
+    until("back on Snake", || mode_is(9)).await;
     // in a short window the list fits the room and scrolls, the pick in view; Home scrolls to
     // the top, and Escape closes it without a change
     ui.window().set_size(slint::LogicalSize::new(1400.0, 300.0));
     until("the drop-downs know the short window", || {
-        ui.global::<crate::DropDowns>().get_window_height() <= 300.0
+        ui.global::<crate::DropDowns>().get_window_height() == 300.0
     })
     .await;
     mode().invoke_accessible_expand_action();
     until("open in the short window", opened).await;
     let list = open_list().expect("the open list");
     // a list view makes only the rows in view, so measure one that is
-    let full = list_item(&ui, "Snake").size().height * effects.len() as f32;
+    let row = list_item(&ui, "Snake").size().height;
+    let full = row * effects.len() as f32;
+    // the room on the side it opened, at least 3 rows, as FitComboBox works it out
+    let (pos, height) = (mode().absolute_position(), mode().size().height);
+    let room = (300.0 - pos.y - height - 8.0)
+        .max(pos.y - 8.0)
+        .max(3.0 * row + 2.0);
+    assert!(list.size().height < full, "it scrolls: {:?}", list.size());
     assert!(
-        list.size().height < full,
-        "it fits the window: {:?}",
+        list.size().height <= room + 0.5,
+        "it fits the room {room}: {:?}",
         list.size()
     );
     assert!(
