@@ -931,7 +931,8 @@ mod tests {
         assert!(!h.take_log().iter().any(|l| l.contains("not taken back")));
         late.join().unwrap();
         drop(h);
-        hwmon::tests::release_fifo(&cpu); // the reader is blocked on the FIFO again
+        // in case the reader is blocked on the FIFO again (else it's asleep and stops on drop)
+        hwmon::tests::release_fifo(&cpu);
     }
 
     /// A restore that fails keeps the original entry; enabling the fan again must not replace

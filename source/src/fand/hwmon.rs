@@ -17,7 +17,8 @@ use std::time::{Duration, Instant};
 
 /// A chip's temperatures older than this are unreadable: its reader is stuck.
 const MAX_AGE: Duration = Duration::from_secs(2);
-/// With the 1 s loop, a limit crossed is acted on within 1.25 s.
+/// With the 1 s loop, a limit crossed is acted on within 1.25 s; up to about 1.55 s on a tick
+/// where a chip (re)appears with a slow first read (that tick waits up to `NEW_PASS` for it).
 const READ_EVERY: Duration = Duration::from_millis(250);
 /// How long the threaded backend waits for new readers' first values: at start, and on a
 /// later scan that found a chip (appeared, or moved to another hwmonN).
@@ -621,7 +622,7 @@ pub(crate) mod tests {
         };
         assert_eq!(cpu.celsius, None, "a 2.5 s old reading counted as fresh");
         drop(h);
-        // the reader is blocked on the FIFO again: let it go
+        // in case the reader is blocked on the FIFO again (else it's asleep and stops on drop)
         release_fifo(&slow);
     }
 
