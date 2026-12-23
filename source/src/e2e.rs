@@ -84,6 +84,150 @@ async fn scenario() {
     // the banner capitalises the driver's message
     assert!(text.contains("Permission denied"), "banner says {text}");
 
+    // A drop-down shows every option (#232): the mock keyboard's Mode has 11, past the 6
+    // Fluent's own list showed. A pick that changes which controls a device shows rebuilds its
+    // rows (and the focus with them), so the focus checks step among Ripple to Flash, which
+    // show the same controls.
+    select(&ui, "mock:keyboard").await;
+    let effects = [
+        "Static",
+        "Breathing",
+        "Wave",
+        "Off",
+        "Ripple",
+        "Reactive",
+        "Spectrum",
+        "Rain",
+        "Starlight",
+        "Snake",
+        "Flash",
+    ];
+    let mode = || element(&ui, "mock:keyboard/mode");
+    let mode_is = |i: i32| {
+        controls(&ui, "mock:keyboard")
+            .iter()
+            .any(|c| c.id == "mode" && c.index == i)
+    };
+    let name = mode().accessible_label().unwrap_or_default();
+    let open_list = || {
+        ElementHandle::find_by_accessible_label(&ui, &name)
+            .find(|e| e.accessible_role() == Some(i_slint_backend_testing::AccessibleRole::List))
+    };
+    let inside = |e: &ElementHandle, list: &ElementHandle| {
+        let (p, s) = (e.absolute_position(), e.size());
+        let (lp, ls) = (list.absolute_position(), list.size());
+        p.y >= lp.y - 0.5 && p.y + s.height <= lp.y + ls.height + 0.5
+    };
+    let keys = |k: slint::platform::Key| char::from(k).to_string();
+    let opened = || mode().accessible_expanded() == Some(true);
+    let closed = || mode().accessible_expanded() == Some(false);
+    set(&ui, "mock:keyboard/mode", "Ripple");
+    until("Ripple", || mode_is(4)).await;
+    // a click opens the whole list: every row lies inside it
+    mode().single_click(PointerEventButton::Left).await;
+    until("opened by a click", opened).await;
+    let list = open_list().expect("the list a click opened");
+    for o in effects {
+        assert!(
+            inside(&list_item(&ui, o), &list),
+            "{o} shows without scrolling"
+        );
+    }
+    // Escape closes it and the focus is back on the box, where Up and Down still step
+    key(&ui, "\u{1b}");
+    until("closed by Escape", closed).await;
+    key(&ui, &keys(slint::platform::Key::DownArrow));
+    until("Down on the box", || mode_is(5)).await;
+    key(&ui, &keys(slint::platform::Key::UpArrow));
+    until("Up on the box", || mode_is(4)).await;
+    // a click on the box closes an open list, and it stays closed
+    mode().single_click(PointerEventButton::Left).await;
+    until("opened again", opened).await;
+    mode().single_click(PointerEventButton::Left).await;
+    until("closed by a click", closed).await;
+    sleep(std::time::Duration::from_millis(100)).await;
+    assert!(closed(), "and stays closed");
+    // Enter and Space open our list from the box; Escape closes it
+    for open_key in ["\n", " "] {
+        key(&ui, open_key);
+        until("opened by a key", opened).await;
+        assert!(open_list().is_some(), "our list, not Fluent's");
+        key(&ui, "\u{1b}");
+        until("closed by Escape", closed).await;
+    }
+    // the accessible expand action opens it too; picked by keyboard (End, Up, Enter), the box
+    // shows it, the list closes, and the focus is back on the box
+    mode().invoke_accessible_expand_action();
+    until("opened by the expand action", opened).await;
+    key(&ui, &keys(slint::platform::Key::End));
+    key(&ui, &keys(slint::platform::Key::UpArrow));
+    key(&ui, "\n");
+    until("Snake picked", || {
+        mode().accessible_value().as_deref() == Some("Snake") && closed()
+    })
+    .await;
+    until("the device has it", || mode_is(9)).await;
+    key(&ui, &keys(slint::platform::Key::DownArrow));
+    until("Down after a pick", || mode_is(10)).await;
+    key(&ui, &keys(slint::platform::Key::UpArrow));
+    until("Up after a pick", || mode_is(9)).await;
+    // near the window's bottom it opens above the box, inside the window
+    let (top, height) = (mode().absolute_position().y, mode().size().height);
+    let low = top + height + 40.0;
+    ui.window().set_size(slint::LogicalSize::new(1400.0, low));
+    until("the drop-downs know the low window", || {
+        ui.global::<crate::DropDowns>().get_window_height() <= low
+    })
+    .await;
+    mode().invoke_accessible_expand_action();
+    until("open above", opened).await;
+    let list = open_list().expect("the list above");
+    let (lp, ls) = (list.absolute_position(), list.size());
+    assert!(
+        lp.y + ls.height <= top + 0.5,
+        "above the box: {lp:?} {ls:?}, box at {top}"
+    );
+    assert!(lp.y >= -0.5, "inside the window: {lp:?}");
+    key(&ui, "\u{1b}");
+    until("closed", closed).await;
+    // in a short window the list fits the room and scrolls, the pick in view; Home scrolls to
+    // the top, and Escape closes it without a change
+    ui.window().set_size(slint::LogicalSize::new(1400.0, 300.0));
+    until("the drop-downs know the short window", || {
+        ui.global::<crate::DropDowns>().get_window_height() <= 300.0
+    })
+    .await;
+    mode().invoke_accessible_expand_action();
+    until("open in the short window", opened).await;
+    let list = open_list().expect("the open list");
+    // a list view makes only the rows in view, so measure one that is
+    let full = list_item(&ui, "Snake").size().height * effects.len() as f32;
+    assert!(
+        list.size().height < full,
+        "it fits the window: {:?}",
+        list.size()
+    );
+    assert!(
+        inside(&list_item(&ui, "Snake"), &list),
+        "the pick is in view"
+    );
+    key(&ui, &keys(slint::platform::Key::Home));
+    until("scrolled to the top", || {
+        ElementHandle::find_by_accessible_label(&ui, "Static")
+            .filter(|e| {
+                e.accessible_role() == Some(i_slint_backend_testing::AccessibleRole::ListItem)
+            })
+            .any(|e| inside(&e, &list))
+    })
+    .await;
+    key(&ui, "\u{1b}");
+    until("closed", closed).await;
+    assert_eq!(mode().accessible_value().as_deref(), Some("Snake"));
+    ui.window()
+        .set_size(slint::LogicalSize::new(1400.0, 6000.0));
+    set(&ui, "mock:keyboard/mode", "Static");
+    until("back to Static", || mode_is(0)).await;
+
     // Every control of every device renders, whatever its kind.
     let mut kinds = Vec::new();
     for id in ["mock:keyboard", "mock:mouse", "mock:motherboard"] {
