@@ -6,6 +6,29 @@ import { Backend, MacroStep } from "../model.slint";
 import { SearchList } from "search-list.slint";
 import { FitComboBox } from "fit-combobox.slint";
 
+// A key or button step's Press/Release drop-down. It follows the step after a pick replaced
+// its binding, as the SpinBoxes do: else a move or Discard left it showing the old step's
+// direction.
+component PressBox inherits FitComboBox {
+    in property <MacroStep> step;
+    callback set-step(MacroStep);
+    description: self.current-value;
+    model: ["Press", "Release"];
+    current-index: root.step.down ? 0 : 1;
+    property <int> current: root.step.down ? 0 : 1;
+    changed current => {
+        self.current-index = current;
+    }
+    selected => {
+        root.set-step({
+            kind: root.step.kind,
+            usage: root.step.usage,
+            button: root.step.button,
+            down: self.current-index == 0,
+        });
+    }
+}
+
 // One step: its kind, its fields, and move/delete. Each field follows the step again after
 // an edit (a SpinBox's own binding is replaced when the user types into it). ↑ ↓ ✕ end the
 // line, or get a line of their own under it when they don't fit beside the fields: at a
@@ -23,7 +46,12 @@ component StepRow inherits Rectangle {
     private property <string> name: "step " + (index + 1);
     // ↑ ↓ ✕ are placed by hand: in a layout, the row's min width would depend on where they
     // go, and so on its own width, a binding loop
-    private property <bool> one-line: self.width >= fields.preferred-width + 6px + moves.preferred-width;
+    // Press/Release (key and button steps) is placed by hand too: beside the fields when it
+    // fits, else on a line of its own under the key or button (a large font, #246)
+    private property <bool> has-press: root.step.kind <= 2;
+    private property <bool> stack-press: root.has-press && self.width < fields.preferred-width + 6px + press-ruler.min-width;
+    private property <length> first-line: fields.preferred-width + (root.has-press && !root.stack-press ? 6px + press-ruler.min-width : 0px);
+    private property <bool> one-line: self.width >= root.first-line + 6px + moves.preferred-width;
 
     function set(s: MacroStep) {
         Backend.macro-set-step(root.index, s);
@@ -37,15 +65,18 @@ component StepRow inherits Rectangle {
     }
 
     VerticalLayout {
-        // room for ↑ ↓ ✕ under the fields
-        padding-bottom: root.one-line ? 0 : 6px + moves.preferred-height;
+        // room under the fields for Press/Release and ↑ ↓ ✕, when they go there
+        padding-bottom: root.stack-press || !root.one-line ? 6px + max(root.stack-press ? press-ruler.preferred-height : 0px, root.one-line ? 0px : moves.preferred-height) : 0px;
 
         fields := HorizontalLayout {
             spacing: 6px;
             alignment: start;
 
-            Text {
-                min-width: 28px;
+            number := Text {
+                // a rem floor keeps the column aligned from row 10 on, and at least its text:
+                // "10" wrapped "1" over "0" under a fixed 28 px (#246)
+                // whole pixels: this column sets the x of every ring after it in the row
+                min-width: max(28px, Math.ceil(1.4rem / 1px) * 1px, Math.ceil(self.preferred-width / 1px) * 1px);
                 // as tall as ↑ ↓ ✕, which are centred on this line when they fit on it
                 min-height: moves.preferred-height;
                 text: root.index + 1;
@@ -74,13 +105,15 @@ component StepRow inherits Rectangle {
 
             // the key: a button that opens a searchable list; a pick is staged like any edit
             if step.kind <= 1: VerticalLayout {
-                width: 140px;
+                // as wide as the button's caption, never narrower (#246)
+                min-width: max(140px, key-button.min-width);
+                horizontal-stretch: 0;
                 property <int> at: Backend.usage-index(root.step.usage);
 
                 property <[string]> names: root.step.kind == 0 ? Backend.keyboard-names : Backend.consumer-names;
                 property <[int]> codes: root.step.kind == 0 ? Backend.keyboard-codes : Backend.consumer-codes;
 
-                Button {
+                key-button := Button {
                     enabled: root.enabled;
                     text: (at >= 0 ? names[at] : "Pick a key") + "  ▾";
                     accessible-label: root.label + " " + root.name + " key";
@@ -137,7 +170,10 @@ component StepRow inherits Rectangle {
 
             if step.kind == 2: Edged {
                 SpinBox {
-                    width: 90px;
+                    // each SpinBox: room for its widest value at this font, plus Fluent's
+                    // chrome (12 + 4 + 28 + 4 + 28 + 2 = 78 px) (#246)
+                    // (whole pixels: a fractional width blurred #189's ring to under 3:1)
+                    width: Math.ceil((1.4rem + 78px) / 1px) * 1px;
                     enabled: root.enabled;
                     accessible-label: root.label + " " + root.name + " button (1 is left)";
                     accessible-id: root.aid + "/button";
@@ -153,34 +189,12 @@ component StepRow inherits Rectangle {
                     }
                 }
             }
-            if step.kind <= 2: FitComboBox {
-                enabled: root.enabled;
-                label: root.label + " " + root.name + " press or release";
-                aid: root.aid + "/press";
-                description: self.current-value;
-                model: ["Press", "Release"];
-                current-index: root.step.down ? 0 : 1;
-                // follows the step after a pick replaced the binding above, as the SpinBoxes
-                // do: else a move or Discard left the box showing the old step's direction
-                property <int> current: root.step.down ? 0 : 1;
-                changed current => {
-                    self.current-index = current;
-                }
-                selected => {
-                    root.set({
-                        kind: root.step.kind,
-                        usage: root.step.usage,
-                        button: root.step.button,
-                        down: self.current-index == 0,
-                    });
-                }
-            }
             if step.kind == 3: HorizontalLayout {
                 spacing: 6px;
 
                 Edged {
                     SpinBox {
-                        width: 100px;
+                        width: Math.ceil((3.2rem + 78px) / 1px) * 1px; // 60000
                         enabled: root.enabled;
                         accessible-label: root.label + " " + root.name + " delay in milliseconds";
                         accessible-id: root.aid + "/delay";
@@ -204,21 +218,30 @@ component StepRow inherits Rectangle {
                     color: Theme.muted;
                 }
             }
-            if step.kind >= 4: motion := HorizontalLayout {
+            // move and scroll: one line each way, so a step stays inside the editor at any
+            // font (#246)
+            if step.kind >= 4: motion := GridLayout {
                 spacing: 6px;
                 horizontal-stretch: 0;
                 // move: right and down are positive; scroll: up is positive
                 property <int> limit: root.step.kind == 4 ? root.move-limit : 127;
+                // -32768 for a move, -128 for a scroll, plus Fluent's chrome
+                property <length> field: Math.ceil(((root.step.kind == 4 ? 3.6rem : 2.4rem) + 78px) / 1px) * 1px;
 
                 Text {
+                    row: 0;
+                    col: 0;
                     text: root.step.kind == 4 ? "right" : "horizontal";
                     vertical-alignment: center;
                     color: Theme.muted;
                 }
 
                 Edged {
+                    row: 0;
+                    col: 1;
+
                     SpinBox {
-                        width: 100px;
+                        width: motion.field;
                         enabled: root.enabled;
                         accessible-label: root.label + " " + root.name + (root.step.kind == 4 ? " move right" : " scroll right");
                         accessible-id: root.aid + "/dx";
@@ -236,14 +259,19 @@ component StepRow inherits Rectangle {
                 }
 
                 Text {
+                    row: 1;
+                    col: 0;
                     text: root.step.kind == 4 ? "down" : "up";
                     vertical-alignment: center;
                     color: Theme.muted;
                 }
 
                 Edged {
+                    row: 1;
+                    col: 1;
+
                     SpinBox {
-                        width: 100px;
+                        width: motion.field;
                         enabled: root.enabled;
                         accessible-label: root.label + " " + root.name + (root.step.kind == 4 ? " move down" : " scroll up");
                         accessible-id: root.aid + "/dy";
@@ -263,9 +291,32 @@ component StepRow inherits Rectangle {
         }
     }
 
+    // beside the fields, centred on their line; or under the key or button, on the bottom line
+    if root.has-press: PressBox {
+        x: root.stack-press ? number.width + kind-box.width + 2 * 6px : fields.preferred-width + 6px;
+        y: root.stack-press ? root.height - self.height : (fields.height - self.height) / 2;
+        width: self.min-width;
+        height: self.preferred-height;
+        enabled: root.enabled;
+        label: root.label + " " + root.name + " press or release";
+        aid: root.aid + "/press";
+        step: root.step;
+        set-step(s) => {
+            root.set(s);
+        }
+    }
+
+    // measures the Press/Release box for stack-press and first-line: hidden
+    press-ruler := PressBox {
+        visible: false;
+        x: 0;
+        y: 0;
+    }
+
     moves := HorizontalLayout {
         x: root.width - self.width;
-        y: root.one-line ? (root.height - self.height) / 2 : root.height - self.height;
+        // centred on the fields' line, or on the bottom line
+        y: root.one-line ? (fields.height - self.height) / 2 : root.height - self.height;
         width: self.preferred-width;
         height: self.preferred-height;
         spacing: 6px;
@@ -425,32 +476,34 @@ export component MacroEditor inherits VerticalLayout {
                     Backend.macro-insert(Backend.macro-edit.steps.length, root.kinds[add.current-index]);
                 }
             }
+        }
 
-            if Backend.macro-edit.repeat >= 0: HorizontalLayout {
-                spacing: 6px;
+        // a line of its own: beside Add step it ran past the page at a large font (#246)
+        if Backend.macro-edit.repeat >= 0: HorizontalLayout {
+            spacing: 6px;
+            alignment: start;
 
-                Text {
-                    text: "Repeat";
-                    vertical-alignment: center;
-                    color: Theme.muted;
-                }
+            Text {
+                text: "Repeat";
+                vertical-alignment: center;
+                color: Theme.muted;
+            }
 
-                Edged {
-                    SpinBox {
-                        width: 90px;
-                        enabled: root.can-edit;
-                        accessible-label: Backend.macro-edit.name + " repeat count";
-                        accessible-id: root.aid + "/repeat";
-                        minimum: 1;
-                        maximum: 65535;
-                        property <int> current: Backend.macro-edit.repeat;
-                        changed current => {
-                            self.value = current;
-                        }
-                        value: Backend.macro-edit.repeat;
-                        edited(v) => {
-                            Backend.macro-repeat(v);
-                        }
+            Edged {
+                SpinBox {
+                    width: Math.ceil((3.2rem + 78px) / 1px) * 1px; // 65535
+                    enabled: root.can-edit;
+                    accessible-label: Backend.macro-edit.name + " repeat count";
+                    accessible-id: root.aid + "/repeat";
+                    minimum: 1;
+                    maximum: 65535;
+                    property <int> current: Backend.macro-edit.repeat;
+                    changed current => {
+                        self.value = current;
+                    }
+                    value: Backend.macro-edit.repeat;
+                    edited(v) => {
+                        Backend.macro-repeat(v);
                     }
                 }
             }
