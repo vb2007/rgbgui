@@ -3784,8 +3784,9 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
         Ok(needed)
     }
 
-    /// Writes one keymap slot unless it already holds `code`: the layer is backed up before its
-    /// first write on this link, and the write is verified by `write_key_slot`.
+    /// Writes one keymap slot unless it already holds `code`: Fn onto a layer-1 key that may
+    /// latch is refused, the layer is backed up before its first write on this link, and the
+    /// write is verified by `write_key_slot`.
     /// `forget`: a key whose Hall values become unknown just before the SET goes out.
     fn write_slot(
         &mut self,
@@ -3795,6 +3796,17 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
         forget: Option<u8>,
     ) -> io::Result<()> {
         let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "bad keymap slot");
+        // here, so every path that makes a layer-1 key Fn (a restore too) has the check
+        if layer == Layer::Base1 && fn_action(code) && self.marks.is_none() {
+            return Err(unreadable_marks(&self.modes_key));
+        }
+        if layer == Layer::Base1 && fn_action(code) && self.maybe_advanced(slot) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "this key may be in a toggle, mod-tap or DKS mode: set its Key mode to Normal \
+                 before making it Fn (a latched Fn would act as Fn combos)",
+            ));
+        }
         self.link()?; // a reopen empties the caches, so check what's loaded after it
         let map = self.load_layer(layer)?;
         if map[usize::from(slot)] == code {
@@ -4211,16 +4223,6 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
                 let layer = Layer::from_id(id).expect("matched");
                 let slot = keymap_keys().get(*i).ok_or_else(invalid)?.1;
                 let code = self.actions.encode(action, layer, slot)?;
-                if layer == Layer::Base1 && fn_action(code) && self.marks.is_none() {
-                    return Err(unreadable_marks(&self.modes_key));
-                }
-                if layer == Layer::Base1 && fn_action(code) && self.maybe_advanced(slot) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::Unsupported,
-                        "this key may be in a toggle, mod-tap or DKS mode: set its Key mode to \
-                         Normal before making it Fn (a latched Fn would act as Fn combos)",
-                    ));
-                }
                 let mode = self.known_mode(slot);
                 let uses = match layer {
                     Layer::Tap1 => mode == Some(MOD_TAP) || mode == Some(DKS),
@@ -6282,6 +6284,29 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A restore's keymap writes pass write_slot's Fn guard: F10 = Fn in the backup, onto a
+    /// key marked as maybe in mod-tap, is refused and counted, with nothing sent.
+    #[test]
+    fn a_restore_refuses_fn_onto_a_key_that_may_latch() {
+        let mut dev = sim_loaded(&PASS);
+        dev.modes_key = format!("restore-fn-{}", std::process::id());
+        let tentative = Mark {
+            mode: MOD_TAP,
+            landed: false,
+        };
+        dev.mark(60, tentative).unwrap();
+        let mut backup = backup_of(&captured_state());
+        backup.layers[Layer::Base1.index()][60] = [0x0A, 0x01, 0, 0];
+        backup
+            .save(&dev.reset_root.join(format!("{RESET_DIR}100")))
+            .unwrap();
+        dev.set("factory_restore", &Value::Trigger).unwrap();
+        assert_eq!(dev.restore_note, "Restored 0 writes, 1 refused");
+        assert!(sim_sets(&dev).is_empty());
+        let _ = dev.mark(60, Mark::default());
+        let _ = std::fs::remove_dir_all(&dev.reset_root);
     }
 
     /// A backup of `state` with empty keymaps and macros.
