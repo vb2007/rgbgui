@@ -586,7 +586,9 @@ fn watch(
         if let Some(c) = parse_wireless(&report) {
             connected = Some(c);
             if !c {
-                return (connected, None); // nothing follows a disconnect
+                // Nothing follows a disconnect. shortcut: a 0x79 01 then 0x79 02 within one
+                // window reads off until the next poll; listen on if a quick reconnect matters.
+                return (connected, None);
             }
         }
         if let Some(b) = parse_battery(&report) {
@@ -1390,8 +1392,6 @@ mod tests {
         /// Other settings the controller holds, and the setting the last query asked for.
         values: std::collections::BTreeMap<u8, u16>,
         asked: u8,
-        /// The longest timeout any read was given.
-        longest_read: Duration,
         /// Reports due at a time on a simulated clock: a read gets the next one if it's due
         /// within its timeout, and nothing otherwise. Takes over from `reads` while not empty.
         timed: std::collections::VecDeque<(Duration, Vec<u8>)>,
@@ -1456,7 +1456,6 @@ mod tests {
         }
         fn read_timeout(&self, buf: &mut [u8], timeout: Duration) -> io::Result<usize> {
             let mut s = self.0.lock().unwrap();
-            s.longest_read = s.longest_read.max(timeout);
             if s.dead {
                 return Err(io::Error::from_raw_os_error(libc::ENODEV));
             }
@@ -1873,6 +1872,18 @@ mod tests {
                 "{cap} {volt} {status}"
             );
         }
+    }
+
+    #[test]
+    fn a_placeholder_at_the_first_poll_reads_connected() {
+        // hid-steam shows one only for a controller it believes is connected.
+        let mut r = Rig::new("rig-placeholder-first", "Y");
+        r.battery_files("100", "3000000", "Unknown");
+        r.d.poll().unwrap();
+        assert_eq!(
+            (r.d.status.connected, r.d.status.battery),
+            (Some(true), None)
+        );
     }
 
     #[test]
