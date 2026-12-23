@@ -773,7 +773,7 @@ mod tests {
     #[test]
     fn poll_noise_gives_one_notification_through_the_worker() {
         // 30 s refreshes of a voltage estimate wobbling around 15 %, then a charge, then low
-        // again: two episodes, so exactly two notifications.
+        // again: two episodes, so exactly two low notifications, and "charging" between them.
         let script = [
             "16%",
             "14%",
@@ -818,7 +818,14 @@ mod tests {
             with_battery_watch(|_| {}, show, clock),
         );
         assert_eq!(tick.get(), reads as u64, "one check per refresh");
-        assert_eq!(*shown.borrow(), ["Test Headset: battery low"; 2]);
+        assert_eq!(
+            *shown.borrow(),
+            [
+                "Test Headset: battery low",
+                "Test Headset: charging",
+                "Test Headset: battery low"
+            ]
+        );
     }
 
     fn set(control: &str, value: Value) -> Command {

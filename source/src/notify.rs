@@ -2,7 +2,8 @@
 //!
 //! The worker calls [`BatteryWatch::check`] after each refresh. A device notifies once when it
 //! stays below [`LOW`] for [`HOLD`] (so one noisy reading doesn't fire), and again only after
-//! it charged or climbed back to [`LOW`] + [`HYSTERESIS`].
+//! it charged or climbed back to [`LOW`] + [`HYSTERESIS`]. A device that notified says so once
+//! more when it starts charging.
 
 use crate::model::{Control, Kind};
 use crate::worker::{DeviceState, Status};
@@ -11,8 +12,10 @@ use std::time::{Duration, Instant};
 
 /// Percent below which a device counts as low.
 pub const LOW: u8 = 15;
-/// Points above `LOW` a device must reach (or charge) before it can notify again.
-pub const HYSTERESIS: u8 = 5;
+/// Points above `LOW` a device must reach (or charge) before it can notify again: 10, so a
+/// device that reports in 10 % steps (the G502's estimate) bouncing between 10 % and 20 %
+/// doesn't notify on each dip (#136).
+pub const HYSTERESIS: u8 = 10;
 /// How long a device must stay low: two 30 s refreshes.
 pub const HOLD: Duration = Duration::from_secs(60);
 
@@ -78,7 +81,19 @@ impl BatteryWatch {
             };
             let w = self.devices.entry(d.id.clone()).or_default();
             match b.percent {
-                _ if b.charging => *w = Watch::default(),
+                _ if b.charging => {
+                    // after a low warning, say that it's charging now
+                    if w.notified {
+                        out.push(Notification {
+                            summary: format!("{}: charging", d.name),
+                            body: match b.percent {
+                                Some(p) => format!("Charging from {p} %."),
+                                None => "Charging.".into(),
+                            },
+                        });
+                    }
+                    *w = Watch::default();
+                }
                 Some(p) if p >= LOW + HYSTERESIS => *w = Watch::default(),
                 Some(p) if p < LOW => {
                     let since = *w.low_since.get_or_insert(now);
@@ -181,7 +196,8 @@ mod tests {
                 charging: true
             }
         );
-        // G502: only its cable is driven today; the percentage form is for its receiver later
+        // G502: on its cable it reports external power; through its receiver (#136) a 10 %-step
+        // estimate
         assert_eq!(
             b("50 % (3825 mV)"),
             Battery {
@@ -268,7 +284,7 @@ mod tests {
             (120, Some("13%")),
             (150, Some("14%")), // 60 s low: notify
             (180, Some("12%")),
-            (210, Some("16%")), // still below 20: no reset
+            (210, Some("16%")), // still below 25: no reset
             (240, Some("13%")),
             (270, Some("12%")),
             (300, Some("11%")),
@@ -288,27 +304,68 @@ mod tests {
     fn charging_or_recovering_rearms_it() {
         let series = [
             (0, Some("10%")),
-            (60, Some("10%")), // notify
-            (90, Some("10% (estimate), charging")),
+            (60, Some("10%")),                      // notify
+            (90, Some("10% (estimate), charging")), // "charging" after the warning
             (120, Some("10%")),
             (180, Some("9%")),  // a new episode: notify again
-            (210, Some("25%")), // recovered past 20: rearmed
+            (210, Some("25%")), // recovered to 25: rearmed
             (240, Some("14%")),
             (300, Some("14%")), // notify again
         ];
-        assert_eq!(run(&series), [60, 180, 300]);
+        assert_eq!(run(&series), [60, 90, 180, 300]);
+    }
+
+    /// The G502's estimate moves in 10 % steps, so it never lands in [15, 25): a level bouncing
+    /// between 10 % and 20 % notifies once, and only 30 % (or a charge) rearms it (#136).
+    #[test]
+    fn a_ten_percent_step_bounce_notifies_once() {
+        let series = [
+            (0, Some("10 % (3560 mV)")),
+            (60, Some("10 % (3560 mV)")), // notify
+            (90, Some("20 % (3630 mV)")),
+            (120, Some("10 % (3560 mV)")),
+            (180, Some("10 % (3560 mV)")),
+            (210, Some("20 % (3630 mV)")),
+            (240, Some("10 % (3560 mV)")),
+            (300, Some("10 % (3560 mV)")),
+            (330, Some("30 % (3700 mV)")), // rearmed
+            (360, Some("10 % (3560 mV)")),
+            (420, Some("10 % (3560 mV)")), // notify again
+        ];
+        assert_eq!(run(&series), [60, 420]);
+    }
+
+    /// After a low warning, the start of charging is said once; charging without a warning
+    /// before it says nothing.
+    #[test]
+    fn charging_after_a_warning_is_said_once() {
+        let start = Instant::now();
+        let mut w = BatteryWatch::default();
+        let mut at = |s, r| w.check(&[device("a", Some(r))], start + Duration::from_secs(s));
+        assert!(at(0, "40%, charging").is_empty(), "no warning before it");
+        assert!(at(30, "10%").is_empty());
+        assert_eq!(at(90, "10%").len(), 1, "the low warning");
+        assert_eq!(
+            at(120, "11% (estimate, 3600 mV), charging"),
+            [Notification {
+                summary: "Device a: charging".into(),
+                body: "Charging from 11 %.".into()
+            }]
+        );
+        assert!(at(150, "12% (estimate), charging").is_empty(), "said once");
+        assert!(at(180, "full (4215 mV)").is_empty());
     }
 
     #[test]
     fn missing_readouts_and_wired_mice_stay_quiet() {
         let series = [
             (0, Some("10%")),
-            (30, None),        // headset off or out of range: nothing changes
-            (60, Some("10%")), // still the same low streak: notify
-            (90, Some("full (4215 mV)")),
+            (30, None),                   // headset off or out of range: nothing changes
+            (60, Some("10%")),            // still the same low streak: notify
+            (90, Some("full (4215 mV)")), // on external power after the warning: said once
             (999, Some("full (4215 mV)")),
         ];
-        assert_eq!(run(&series), [60]);
+        assert_eq!(run(&series), [60, 90]);
     }
 
     #[test]
