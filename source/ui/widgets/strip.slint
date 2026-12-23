@@ -181,6 +181,7 @@ export component StripEditor inherits VerticalLayout {
             accessible-label: "LED " + (i + 1);
             accessible-id: root.aid + "/" + i;
             accessible-value: Backend.color-hex(root.colors[i]);
+            accessible-description: Backend.color-hex(root.colors[i]); // AT-SPI drops string values (#151)
             accessible-enabled: root.enabled;
             accessible-action-default => {
                 root.paint(i);

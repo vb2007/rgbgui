@@ -6,12 +6,15 @@ import { FocusRing } from "focus-ring.slint";
 // Escape asks to close the picker.
 component PickerArea inherits FocusScope {
     in property <string> label;
+    // a bare number where it can be: AT-SPI drops a non-numeric value (#151), descriptions arrive
     in property <string> value-text;
+    in property <string> description;
     callback step(float, float); // (dx, dy) in arrow-key steps; up is +dy
     callback close();
     accessible-role: slider;
     accessible-label: label;
     accessible-value: value-text;
+    accessible-description: description;
     accessible-action-increment => {
         root.step(0, 1);
     }
@@ -107,6 +110,7 @@ component ColorPanel inherits Rectangle {
             sv := PickerArea {
                 label: "Saturation and brightness";
                 value-text: "saturation " + round(s * 100) + " %, brightness " + round(v * 100) + " %";
+                description: self.value-text; // two numbers in one value: it stays text
                 step(dx, dy) => {
                     s = clamp(s + dx * 0.05, 0, 1);
                     v = clamp(v + dy * 0.05, 0, 1);
@@ -161,7 +165,11 @@ component ColorPanel inherits Rectangle {
 
             hue := PickerArea {
                 label: "Hue";
-                value-text: round(h) + "°";
+                value-text: round(h);
+                description: "degrees";
+                accessible-value-minimum: 0;
+                accessible-value-maximum: 360;
+                accessible-value-step: 5;
                 step(dx, dy) => {
                     h = mod(h + (dx + dy) * 5 + 360, 360);
                     emit();
@@ -286,6 +294,7 @@ export component ColorSwatch inherits Rectangle {
         accessible-id: root.aid;
         accessible-label: root.label;
         accessible-value: Backend.color-hex(root.value);
+        accessible-description: Backend.color-hex(root.value); // AT-SPI drops string values (#151)
         accessible-enabled: root.enabled;
         accessible-action-default => {
             root.open();
