@@ -39,6 +39,9 @@ async fn scenario() {
     let ui = AppWindow::new().unwrap();
     // Kept for the whole scenario: dropping it closes the command channel.
     let connection = crate::glue::connect(&ui);
+    // no 30 s refresh: it would also bring back what some waits below check comes back by
+    // itself (the screen after its cooldown), and such a wait must pass only through that path
+    connection.stop_refresh();
     ui.show().unwrap();
     // Tall enough that every control row is laid out and instantiated.
     ui.window()
@@ -808,8 +811,8 @@ async fn scenario() {
         !p.uploading && !p.loading && p.done,
         "a disabled screen took a write"
     );
-    // and it comes back on its own once the cooldown (1 s) is over, well before the
-    // periodic refresh
+    // and it comes back on its own once the cooldown (1 s) is over: the refresh is stopped
+    // here, so only the cooldown's own poll can bring it back
     until("screen usable again", || {
         !control(&ui, "mock:keyboard", "screen").disabled
     })
