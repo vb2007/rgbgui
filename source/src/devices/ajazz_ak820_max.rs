@@ -2906,8 +2906,8 @@ fn reset_controls(
             "Pairings, switch values, maybe screen pictures".into(),
         ),
         readout(
-            "reset_also_lost",
-            "Also lost",
+            "reset_not_backed_up",
+            "Not backed up",
             "Other per-key pictures, other effects' colours".into(),
         ),
         action("factory_reset", "Factory reset", loaded && !unrestored).confirm(
