@@ -221,8 +221,10 @@ export component ScenesPage inherits Rectangle {
                 // In rem, so it grows with the font and the placeholder fits. A name wider than
                 // the field, such as 24 w's, scrolls inside it; the saved list shows it whole.
                 Edged {
+                    // 17rem, rounded to whole pixels so the ring's right side stays sharp
+                    width: ceil(17rem / 1px) * 1px + 2px;
+
                     name := LineEdit {
-                        width: 17rem;
                         placeholder-text: "Name, for example evening";
                         accessible-id: "scenes/save-name";
                         accessible-label: "Scene name";
