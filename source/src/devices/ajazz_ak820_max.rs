@@ -3665,8 +3665,9 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
         std::fs::write(dir.join(RESTORED), b"")
     }
 
-    /// One write of a restore; `false` when the board already had it. A reopen midway empties
-    /// the caches, which stops the restore rather than writing a macro without its backup.
+    /// One write of a restore; `false` when the board already had it. A macro a reopen
+    /// un-loaded midway is read again first (`load_macro`, reads only), so it's backed up
+    /// before its write and the writes stay those of the plan.
     fn restore_write(&mut self, write: RestoreWrite) -> io::Result<bool> {
         match write {
             RestoreWrite::Frame(name, frame) => {
@@ -3680,10 +3681,8 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
             }
             RestoreWrite::Slot(layer, slot, code) => self.write_slot(layer, slot, code, None)?,
             RestoreWrite::Macro(slot, repeat, steps) => {
-                self.link()?;
-                let blob = self.stored.macros[usize::from(slot)]
-                    .clone()
-                    .ok_or_else(|| io::Error::other("the macros are still loading"))?;
+                self.link()?; // a reopen empties the caches, so check what's loaded after it
+                let blob = self.load_macro(slot)?;
                 self.backup_item(&format!("macro-{:02}", slot + 1), &blob)?;
                 self.link()?;
                 let (link, _) = self.link.as_mut().expect("opened above");
