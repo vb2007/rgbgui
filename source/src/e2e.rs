@@ -258,6 +258,18 @@ async fn scenario() {
     assert!(!asking(), "confirm left it open");
     barrier(&ui).await;
     assert_eq!(presses(), "5", "one confirm, one reset");
+    // It opens unarmed every time, not only the first (#237).
+    element(&ui, "mock:keyboard/reset")
+        .single_click(PointerEventButton::Left)
+        .await;
+    element(&ui, "mock:keyboard/reset/confirm")
+        .single_click(PointerEventButton::Left)
+        .await;
+    assert!(asking(), "a reopened popup took a click at once");
+    key(&ui, "\u{1b}");
+    assert!(!asking(), "Escape left the reopened popup open");
+    barrier(&ui).await;
+    assert_eq!(presses(), "5", "a click right after reopening confirmed");
 
     // Key map: select two keys, pick an action, Apply; exactly those keys change. A save in
     // front (100 ms on the mock) keeps the writes queued, so the keys show as pending first.
@@ -415,6 +427,26 @@ async fn scenario() {
         0x0007_0004,
         "Discard kept the pick"
     );
+    // Emptying a macro a key is bound to asks first, and Keep, which has the focus, says
+    // why (#237).
+    for _ in 0..e.steps.row_count() {
+        by_label(&ui, "Delete Macro 1 step 1").invoke_accessible_default_action();
+    }
+    assert_eq!(ui.global::<Backend>().get_macro_edit().steps.row_count(), 0);
+    press(&ui, "mock:keyboard/macros/save");
+    assert_eq!(
+        find(&ui, "mock:keyboard/macros/keep")
+            .and_then(|e| e.accessible_description())
+            .as_deref(),
+        Some("Macro 1 is bound to a key or button. Saving it empty leaves that key doing nothing."),
+    );
+    press(&ui, "mock:keyboard/macros/keep");
+    assert!(
+        find(&ui, "mock:keyboard/macros/keep").is_none(),
+        "Keep left it open"
+    );
+    by_label(&ui, "Discard the changes to Macro 1").invoke_accessible_default_action();
+    assert!(!ui.global::<Backend>().get_macro_edit().dirty);
 
     // A write-only controller: everything reads "unknown" until the user sets it, and one
     // write never makes up values for the others.
@@ -693,6 +725,15 @@ async fn scenario() {
         by_label(&ui, "Upload the picture to Picture 1").invoke_accessible_default_action();
         assert!(shown("Upload and replace Picture 1"), "no confirmation");
         assert!(!backend.get_picture().uploading, "sent without confirming");
+        assert_eq!(
+            find(&ui, "mock:keyboard/screen/cancel")
+                .and_then(|e| e.accessible_description())
+                .as_deref(),
+            Some(
+                "Replace Picture 1 on the device? The picture stored in Picture 1 is \
+                 overwritten, and it can't be read back from the device."
+            ),
+        );
         key(&ui, close);
         assert!(
             !shown("Upload and replace Picture 1"),
@@ -700,6 +741,24 @@ async fn scenario() {
         );
         assert!(!backend.get_picture().uploading, "{close:?} sent it");
     }
+    // A pointer click on Upload right after the confirm opens does nothing (#237).
+    by_label(&ui, "Upload the picture to Picture 1").invoke_accessible_default_action();
+    by_label(&ui, "Upload and replace Picture 1")
+        .single_click(PointerEventButton::Left)
+        .await;
+    assert!(
+        shown("Upload and replace Picture 1"),
+        "a click right after opening closed it"
+    );
+    assert!(
+        !backend.get_picture().uploading,
+        "a click right after opening sent it"
+    );
+    key(&ui, "\u{1b}");
+    assert!(
+        !shown("Upload and replace Picture 1"),
+        "Escape left it open"
+    );
     // The slot is kept by the glue: the page rebuilt (another device and back) still shows
     // Picture 3, and that's where the upload goes.
     backend.invoke_picture_choose("mock:keyboard".into(), "screen".into(), 2);
@@ -942,6 +1001,28 @@ async fn scenario() {
             rgbgui::model::Scene::Static([10, 11, 12])
         )]
     );
+    press(&ui, "scenes/saved/0/delete");
+    until("confirm", || find(&ui, "scenes/confirm").is_some()).await;
+    // Cancel has the focus and says the question again; a pointer click on Delete right after
+    // the confirm opens does nothing (#237).
+    assert_eq!(
+        description("scenes/cancel").as_deref(),
+        Some("Delete the scene \"e2e-dark\"?")
+    );
+    element(&ui, "scenes/confirm")
+        .single_click(PointerEventButton::Left)
+        .await;
+    assert!(
+        find(&ui, "scenes/confirm").is_some(),
+        "a click right after opening closed it"
+    );
+    assert_eq!(
+        rgbgui::scene::load_saved().len(),
+        1,
+        "a click right after opening deleted it"
+    );
+    key(&ui, "\u{1b}");
+    assert!(find(&ui, "scenes/confirm").is_none(), "Escape left it open");
     press(&ui, "scenes/saved/0/delete");
     until("confirm", || find(&ui, "scenes/confirm").is_some()).await;
     press(&ui, "scenes/confirm");

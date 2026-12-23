@@ -1,5 +1,6 @@
 import { Button, LineEdit, ScrollView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
+import { ConfirmBody } from "confirm-popup.slint";
 import { Backend, SavedScene, SceneRow } from "model.slint";
 import { ColorSwatch } from "color-picker.slint";
 import { FitComboBox } from "widgets/fit-combobox.slint";
@@ -347,23 +348,13 @@ export component ScenesPage inherits Rectangle {
     confirm := PopupWindow {
         x: (root.width - self.width) / 2;
         y: (root.height - self.height) / 3;
-        width: 380px;
+        width: max(26rem, confirm-body.min-width);
         height: confirm-body.preferred-height;
         close-policy: close-on-click-outside;
         forward-focus: cancel;
 
-        Rectangle {
-            background: Theme.page;
-            border-radius: Theme.radius;
-            border-width: 1px;
-            border-color: Theme.border;
-        }
-
-        confirm-body := VerticalLayout {
-            padding: 16px;
-            spacing: Theme.gap;
-
-            Text {
+        confirm-body := ConfirmBody {
+            question := Text {
                 text: root.confirm-delete ? "Delete the scene \"" + root.confirm-name + "\"?" : "Replace the scene \"" + root.confirm-name + "\"?";
                 font-weight: 700;
                 wrap: word-wrap;
@@ -381,6 +372,8 @@ export component ScenesPage inherits Rectangle {
                 cancel := Button {
                     text: "Cancel";
                     accessible-id: "scenes/cancel";
+                    // the question again, so a screen reader says it with the focus
+                    accessible-description: question.text;
                     clicked => {
                         confirm.close();
                         if root.confirm-delete {
