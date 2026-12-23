@@ -61,6 +61,13 @@ const ALLOWED: &[(&str, &str, &str, &str)] = &[
         "measures the widest option on one line; hidden",
     ),
     (
+        "widgets/fit-combobox.slint",
+        "elide",
+        "option",
+        "an open list's row: FitComboBox is as wide as its widest option plus its arrow, so it \
+         never elides; the row's accessible label has the whole option",
+    ),
+    (
         "controls.slint",
         "button",
         "control.text == \"\" ? control.label : control.text",

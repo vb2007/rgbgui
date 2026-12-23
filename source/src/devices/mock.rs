@@ -292,7 +292,23 @@ fn keyboard() -> Vec<Control> {
         Control::new(
             "mode",
             "Mode",
-            choice(&["Static", "Breathing", "Wave", "Off"], 0),
+            // 11, more than Fluent's list showed (#232); the first four's indices are the scenes'
+            choice(
+                &[
+                    "Static",
+                    "Breathing",
+                    "Wave",
+                    "Off",
+                    "Ripple",
+                    "Reactive",
+                    "Spectrum",
+                    "Rain",
+                    "Starlight",
+                    "Snake",
+                    "Flash",
+                ],
+                0,
+            ),
         )
         .group("Lighting"),
         Control::new("color", "Colour", Kind::Color(Some([0, 128, 255]))).group("Lighting"),

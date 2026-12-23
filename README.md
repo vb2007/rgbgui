@@ -77,7 +77,7 @@ When a wireless device's battery stays below 15 % for a minute, RGB GUI shows a 
 
 ## Accessibility
 
-The window follows the desktop's light or dark scheme and its font size. It works from the keyboard: Tab goes through the device list, the About button and then the page from top to bottom, a focus ring shows where you are, and popups close with Escape. Controls have names for screen readers, and a readout's name says what it shows, such as "Battery: 85 %". Known gaps: Linux screen readers get colours, key actions and choices in each control's description rather than as its value, since AccessKit doesn't pass text values yet ([#151](https://github.com/vb2007/rgbgui/issues/151)); the device list keeps its width at large fonts, though names wrap rather than being cut ([#147](https://github.com/vb2007/rgbgui/issues/147)); and the scroll bar inside an open drop-down's list is below 3:1 contrast in the dark scheme ([#206](https://github.com/vb2007/rgbgui/issues/206)).
+The window follows the desktop's light or dark scheme and its font size. It works from the keyboard: Tab goes through the device list, the About button and then the page from top to bottom, a focus ring shows where you are, and popups close with Escape. Controls have names for screen readers, and a readout's name says what it shows, such as "Battery: 85 %". Known gaps: Linux screen readers get colours, key actions and choices in each control's description rather than as its value, since AccessKit doesn't pass text values yet ([#151](https://github.com/vb2007/rgbgui/issues/151)); and the device list keeps its width at large fonts, though names wrap rather than being cut ([#147](https://github.com/vb2007/rgbgui/issues/147)).
 
 ## Build from source
 
