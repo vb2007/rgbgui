@@ -1,11 +1,14 @@
-import { Button, ComboBox, SpinBox } from "std-widgets.slint";
+import { Button, SpinBox } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
 import { Backend, MacroStep } from "../model.slint";
 import { SearchList } from "search-list.slint";
+import { FitComboBox } from "fit-combobox.slint";
 
 // One step: its kind, its fields, and move/delete. Each field follows the step again after
-// an edit (a SpinBox's own binding is replaced when the user types into it).
-component StepRow inherits HorizontalLayout {
+// an edit (a SpinBox's own binding is replaced when the user types into it). ↑ ↓ ✕ end the
+// line, or get a line of their own under it when they don't fit beside the fields: at a
+// large font, a step was wider than the page, which then scrolled sideways (#201).
+component StepRow inherits Rectangle {
     in property <MacroStep> step;
     in property <int> index;
     in property <int> count;
@@ -16,242 +19,262 @@ component StepRow inherits HorizontalLayout {
     in property <string> label; // e.g. "Macro 1", for accessible names
     in property <string> aid; // accessible-id prefix: <device>/<control>/step/<index>
     private property <string> name: "step " + (index + 1);
-    spacing: 6px;
+    // ↑ ↓ ✕ are placed by hand: in a layout, the row's min width would depend on where they
+    // go, and so on its own width, a binding loop
+    private property <bool> one-line: self.width >= fields.preferred-width + 6px + moves.preferred-width;
 
     function set(s: MacroStep) {
         Backend.macro-set-step(root.index, s);
     }
 
-    Text {
-        width: 28px;
-        text: root.index + 1;
-        vertical-alignment: center;
-        color: Theme.muted;
-    }
+    VerticalLayout {
+        // room for ↑ ↓ ✕ under the fields
+        padding-bottom: root.one-line ? 0 : 6px + moves.preferred-height;
 
-    // changing the kind starts a fresh step of that kind in the same place
-    ComboBox {
-        width: 125px;
-        enabled: root.enabled;
-        // AT-SPI drops a ComboBox's value on Linux (Slint 1.19), so the choice goes in the description
-        accessible-label: root.label + " " + root.name + " kind";
-        accessible-id: root.aid + "/kind";
-        accessible-description: self.current-value;
-        // only the kinds the device stores
-        model: Backend.kind-names(root.kinds);
-        current-index: Backend.position(root.kinds, root.step.kind);
-        selected => {
-            if root.kinds[self.current-index] != root.step.kind {
-                Backend.macro-remove(root.index);
-                Backend.macro-insert(root.index, root.kinds[self.current-index]);
-            }
-        }
-    }
+        fields := HorizontalLayout {
+            spacing: 6px;
+            alignment: start;
 
-    // the key: a button that opens a searchable list; a pick is staged like any edit
-    if step.kind <= 1: VerticalLayout {
-        width: 140px;
-        property <int> at: Backend.usage-index(root.step.usage);
-
-        property <[string]> names: root.step.kind == 0 ? Backend.keyboard-names : Backend.consumer-names;
-        property <[int]> codes: root.step.kind == 0 ? Backend.keyboard-codes : Backend.consumer-codes;
-
-        Button {
-            enabled: root.enabled;
-            text: (at >= 0 ? names[at] : "Pick a key") + "  ▾";
-            accessible-label: root.label + " " + root.name + " key";
-            accessible-id: root.aid + "/key";
-            clicked => {
-                keys.show();
-            }
-        }
-
-        keys := PopupWindow {
-            y: 36px;
-            width: 300px;
-            height: list-box.preferred-height;
-            close-policy: close-on-click-outside;
-            forward-focus: search;
-
-            Rectangle {
-                background: Theme.page;
-                border-radius: Theme.radius;
-                border-width: 1px;
-                border-color: Theme.border;
+            Text {
+                min-width: 28px;
+                // as tall as ↑ ↓ ✕, which are centred on this line when they fit on it
+                min-height: moves.preferred-height;
+                text: root.index + 1;
+                vertical-alignment: center;
+                color: Theme.muted;
+                wrap: word-wrap;
             }
 
-            list-box := VerticalLayout {
-                padding: 8px;
+            // changing the kind starts a fresh step of that kind in the same place
+            FitComboBox {
+                enabled: root.enabled;
+                // AT-SPI drops a ComboBox's value on Linux (Slint 1.19), so the choice goes in the description
+                label: root.label + " " + root.name + " kind";
+                aid: root.aid + "/kind";
+                description: self.current-value;
+                // only the kinds the device stores
+                model: Backend.kind-names(root.kinds);
+                current-index: Backend.position(root.kinds, root.step.kind);
+                selected => {
+                    if root.kinds[self.current-index] != root.step.kind {
+                        Backend.macro-remove(root.index);
+                        Backend.macro-insert(root.index, root.kinds[self.current-index]);
+                    }
+                }
+            }
 
-                search := SearchList {
-                    items: names;
-                    label: root.label + " " + root.name + " keys";
-                    picked: at;
-                    changed picked => {
-                        if self.picked >= 0 && self.picked != at {
-                            root.set({
-                                kind: root.step.kind,
-                                usage: codes[self.picked],
-                                down: root.step.down,
-                            });
+            // the key: a button that opens a searchable list; a pick is staged like any edit
+            if step.kind <= 1: VerticalLayout {
+                width: 140px;
+                property <int> at: Backend.usage-index(root.step.usage);
+
+                property <[string]> names: root.step.kind == 0 ? Backend.keyboard-names : Backend.consumer-names;
+                property <[int]> codes: root.step.kind == 0 ? Backend.keyboard-codes : Backend.consumer-codes;
+
+                Button {
+                    enabled: root.enabled;
+                    text: (at >= 0 ? names[at] : "Pick a key") + "  ▾";
+                    accessible-label: root.label + " " + root.name + " key";
+                    accessible-id: root.aid + "/key";
+                    clicked => {
+                        keys.show();
+                    }
+                }
+
+                keys := PopupWindow {
+                    y: 36px;
+                    width: 300px;
+                    height: list-box.preferred-height;
+                    close-policy: close-on-click-outside;
+                    forward-focus: search;
+
+                    Rectangle {
+                        background: Theme.page;
+                        border-radius: Theme.radius;
+                        border-width: 1px;
+                        border-color: Theme.border;
+                    }
+
+                    list-box := VerticalLayout {
+                        padding: 8px;
+
+                        search := SearchList {
+                            items: names;
+                            label: root.label + " " + root.name + " keys";
+                            picked: at;
+                            changed picked => {
+                                if self.picked >= 0 && self.picked != at {
+                                    root.set({
+                                        kind: root.step.kind,
+                                        usage: codes[self.picked],
+                                        down: root.step.down,
+                                    });
+                                }
+                            }
+                            activated(item) => {
+                                if item != at {
+                                    root.set({
+                                        kind: root.step.kind,
+                                        usage: codes[item],
+                                        down: root.step.down,
+                                    });
+                                }
+                                keys.close();
+                            }
                         }
                     }
-                    activated(item) => {
-                        if item != at {
-                            root.set({
-                                kind: root.step.kind,
-                                usage: codes[item],
-                                down: root.step.down,
-                            });
-                        }
-                        keys.close();
+                }
+            }
+
+            if step.kind == 2: SpinBox {
+                width: 90px;
+                enabled: root.enabled;
+                accessible-label: root.label + " " + root.name + " button (1 is left)";
+                accessible-id: root.aid + "/button";
+                minimum: 1;
+                maximum: max(1, root.buttons);
+                property <int> current: root.step.button;
+                changed current => {
+                    self.value = current;
+                }
+                value: root.step.button;
+                edited(v) => {
+                    root.set({ kind: 2, button: v, down: root.step.down });
+                }
+            }
+            if step.kind <= 2: FitComboBox {
+                enabled: root.enabled;
+                label: root.label + " " + root.name + " press or release";
+                aid: root.aid + "/press";
+                description: self.current-value;
+                model: ["Press", "Release"];
+                current-index: root.step.down ? 0 : 1;
+                selected => {
+                    root.set({
+                        kind: root.step.kind,
+                        usage: root.step.usage,
+                        button: root.step.button,
+                        down: self.current-index == 0,
+                    });
+                }
+            }
+            if step.kind == 3: HorizontalLayout {
+                spacing: 6px;
+
+                SpinBox {
+                    width: 100px;
+                    enabled: root.enabled;
+                    accessible-label: root.label + " " + root.name + " delay in milliseconds";
+                    accessible-id: root.aid + "/delay";
+                    minimum: 0;
+                    maximum: 60000;
+                    step-size: 10;
+                    property <int> current: root.step.ms;
+                    changed current => {
+                        self.value = current;
+                    }
+                    value: root.step.ms;
+                    edited(v) => {
+                        root.set({ kind: 3, ms: v });
+                    }
+                }
+
+                Text {
+                    text: "ms";
+                    vertical-alignment: center;
+                    color: Theme.muted;
+                }
+            }
+            if step.kind >= 4: HorizontalLayout {
+                spacing: 6px;
+                horizontal-stretch: 0;
+                // move: right and down are positive; scroll: up is positive
+                property <int> limit: root.step.kind == 4 ? root.move-limit : 127;
+
+                Text {
+                    text: root.step.kind == 4 ? "right" : "horizontal";
+                    vertical-alignment: center;
+                    color: Theme.muted;
+                }
+
+                SpinBox {
+                    width: 100px;
+                    enabled: root.enabled;
+                    accessible-label: root.label + " " + root.name + (root.step.kind == 4 ? " move right" : " scroll right");
+                    accessible-id: root.aid + "/dx";
+                    minimum: -parent.limit - 1;
+                    maximum: parent.limit;
+                    property <int> current: root.step.dx;
+                    changed current => {
+                        self.value = current;
+                    }
+                    value: root.step.dx;
+                    edited(v) => {
+                        root.set({ kind: root.step.kind, dx: v, dy: root.step.dy });
+                    }
+                }
+
+                Text {
+                    text: root.step.kind == 4 ? "down" : "up";
+                    vertical-alignment: center;
+                    color: Theme.muted;
+                }
+
+                SpinBox {
+                    width: 100px;
+                    enabled: root.enabled;
+                    accessible-label: root.label + " " + root.name + (root.step.kind == 4 ? " move down" : " scroll up");
+                    accessible-id: root.aid + "/dy";
+                    minimum: -parent.limit - 1;
+                    maximum: parent.limit;
+                    property <int> current: root.step.dy;
+                    changed current => {
+                        self.value = current;
+                    }
+                    value: root.step.dy;
+                    edited(v) => {
+                        root.set({ kind: root.step.kind, dx: root.step.dx, dy: v });
                     }
                 }
             }
         }
     }
 
-    if step.kind == 2: SpinBox {
-        width: 90px;
-        enabled: root.enabled;
-        accessible-label: root.label + " " + root.name + " button (1 is left)";
-        accessible-id: root.aid + "/button";
-        minimum: 1;
-        maximum: max(1, root.buttons);
-        property <int> current: root.step.button;
-        changed current => {
-            self.value = current;
-        }
-        value: root.step.button;
-        edited(v) => {
-            root.set({ kind: 2, button: v, down: root.step.down });
-        }
-    }
-    if step.kind <= 2: ComboBox {
-        width: 95px;
-        enabled: root.enabled;
-        accessible-label: root.label + " " + root.name + " press or release";
-        accessible-id: root.aid + "/press";
-        accessible-description: self.current-value;
-        model: ["Press", "Release"];
-        current-index: root.step.down ? 0 : 1;
-        selected => {
-            root.set({
-                kind: root.step.kind,
-                usage: root.step.usage,
-                button: root.step.button,
-                down: self.current-index == 0,
-            });
-        }
-    }
-    if step.kind == 3: HorizontalLayout {
+    moves := HorizontalLayout {
+        x: root.width - self.width;
+        y: root.one-line ? (root.height - self.height) / 2 : root.height - self.height;
+        width: self.preferred-width;
+        height: self.preferred-height;
         spacing: 6px;
 
-        SpinBox {
-            width: 100px;
+        Button {
+            text: "↑";
+            accessible-label: "Move " + root.label + " " + root.name + " up";
+            accessible-id: root.aid + "/up";
+            enabled: root.enabled && root.index > 0;
+            clicked => {
+                Backend.macro-move(root.index, -1);
+            }
+        }
+
+        Button {
+            text: "↓";
+            accessible-label: "Move " + root.label + " " + root.name + " down";
+            accessible-id: root.aid + "/down";
+            enabled: root.enabled && root.index + 1 < root.count;
+            clicked => {
+                Backend.macro-move(root.index, 1);
+            }
+        }
+
+        Button {
+            text: "✕";
+            accessible-label: "Delete " + root.label + " " + root.name;
+            accessible-id: root.aid + "/delete";
             enabled: root.enabled;
-            accessible-label: root.label + " " + root.name + " delay in milliseconds";
-            accessible-id: root.aid + "/delay";
-            minimum: 0;
-            maximum: 60000;
-            step-size: 10;
-            property <int> current: root.step.ms;
-            changed current => {
-                self.value = current;
+            clicked => {
+                Backend.macro-remove(root.index);
             }
-            value: root.step.ms;
-            edited(v) => {
-                root.set({ kind: 3, ms: v });
-            }
-        }
-
-        Text {
-            text: "ms";
-            vertical-alignment: center;
-            color: Theme.muted;
-        }
-    }
-    if step.kind >= 4: HorizontalLayout {
-        spacing: 6px;
-        horizontal-stretch: 0;
-        // move: right and down are positive; scroll: up is positive
-        property <int> limit: root.step.kind == 4 ? root.move-limit : 127;
-
-        Text {
-            text: root.step.kind == 4 ? "right" : "horizontal";
-            vertical-alignment: center;
-            color: Theme.muted;
-        }
-
-        SpinBox {
-            width: 100px;
-            enabled: root.enabled;
-            accessible-label: root.label + " " + root.name + (root.step.kind == 4 ? " move right" : " scroll right");
-            accessible-id: root.aid + "/dx";
-            minimum: -parent.limit - 1;
-            maximum: parent.limit;
-            property <int> current: root.step.dx;
-            changed current => {
-                self.value = current;
-            }
-            value: root.step.dx;
-            edited(v) => {
-                root.set({ kind: root.step.kind, dx: v, dy: root.step.dy });
-            }
-        }
-
-        Text {
-            text: root.step.kind == 4 ? "down" : "up";
-            vertical-alignment: center;
-            color: Theme.muted;
-        }
-
-        SpinBox {
-            width: 100px;
-            enabled: root.enabled;
-            accessible-label: root.label + " " + root.name + (root.step.kind == 4 ? " move down" : " scroll up");
-            accessible-id: root.aid + "/dy";
-            minimum: -parent.limit - 1;
-            maximum: parent.limit;
-            property <int> current: root.step.dy;
-            changed current => {
-                self.value = current;
-            }
-            value: root.step.dy;
-            edited(v) => {
-                root.set({ kind: root.step.kind, dx: root.step.dx, dy: v });
-            }
-        }
-    }
-    Rectangle { }
-
-    Button {
-        text: "↑";
-        accessible-label: "Move " + root.label + " " + root.name + " up";
-        accessible-id: root.aid + "/up";
-        enabled: root.enabled && root.index > 0;
-        clicked => {
-            Backend.macro-move(root.index, -1);
-        }
-    }
-
-    Button {
-        text: "↓";
-        accessible-label: "Move " + root.label + " " + root.name + " down";
-        accessible-id: root.aid + "/down";
-        enabled: root.enabled && root.index + 1 < root.count;
-        clicked => {
-            Backend.macro-move(root.index, 1);
-        }
-    }
-
-    Button {
-        text: "✕";
-        accessible-label: "Delete " + root.label + " " + root.name;
-        accessible-id: root.aid + "/delete";
-        enabled: root.enabled;
-        clicked => {
-            Backend.macro-remove(root.index);
         }
     }
 }
@@ -287,12 +310,12 @@ export component MacroEditor inherits VerticalLayout {
             color: Theme.muted;
         }
 
-        ComboBox {
-            min-width: 280px;
-            accessible-id: root.aid;
+        FitComboBox {
+            floor: 280px;
+            aid: root.aid;
             // AT-SPI drops a ComboBox's value on Linux (Slint 1.19), so the choice goes in the description
-            accessible-label: root.label + " slot";
-            accessible-description: self.current-index < 0 ? "none picked" : self.current-value;
+            label: root.label + " slot";
+            description: self.current-index < 0 ? "none picked" : self.current-value;
             model: root.slots;
             // opening a slot, here or on another device, would drop staged edits
             enabled: !Backend.macro-edit.dirty;
@@ -305,16 +328,17 @@ export component MacroEditor inherits VerticalLayout {
                 Backend.macro-open(root.device, root.control, self.current-index);
             }
         }
-
-        if Backend.macro-edit.dirty: Text {
-            text: root.dirty ? "Save or discard the changes to pick another slot." : "Save or discard the changes to " + Backend.macro-edit.name + " first.";
-            vertical-alignment: center;
-            color: Theme.muted;
-        }
+    }
+    // under the slot, not beside it: beside it, it ran past the page's edge at 960 px
+    if Backend.macro-edit.dirty: Text {
+        text: root.dirty ? "Save or discard the changes to pick another slot." : "Save or discard the changes to " + Backend.macro-edit.name + " first.";
+        wrap: word-wrap;
+        color: Theme.muted;
     }
 
     if !editing: Text {
         text: "Pick a slot to see or edit its steps.";
+        wrap: word-wrap;
         color: Theme.muted;
     }
     if editing && !root.enabled: Text {
@@ -330,6 +354,7 @@ export component MacroEditor inherits VerticalLayout {
             font-size: 1.25rem;
             font-weight: 700;
             color: Theme.text;
+            wrap: word-wrap;
         }
 
         if Backend.macro-edit.unread: Text {
@@ -359,12 +384,11 @@ export component MacroEditor inherits VerticalLayout {
             spacing: Theme.gap;
             alignment: start;
 
-            add := ComboBox {
-                width: 150px;
+            add := FitComboBox {
                 enabled: root.can-edit;
-                accessible-label: "Kind of step to add to " + Backend.macro-edit.name;
-                accessible-id: root.aid + "/add-kind";
-                accessible-description: self.current-value;
+                label: "Kind of step to add to " + Backend.macro-edit.name;
+                aid: root.aid + "/add-kind";
+                description: self.current-value;
                 model: Backend.kind-names(root.kinds);
                 current-index: 0;
             }
@@ -410,6 +434,7 @@ export component MacroEditor inherits VerticalLayout {
         Text {
             // i32::MAX: a step the device can't encode at all
             text: Backend.macro-edit.bytes == 2147483647 ? "A step is too large for the device to store" : Backend.macro-edit.bytes + " of " + root.max-bytes + " bytes · all macros " + Backend.macro-edit.total + " of " + root.max-total;
+            wrap: word-wrap;
             color: Backend.macro-edit.bytes > root.max-bytes || Backend.macro-edit.total > root.max-total ? Theme.danger : Theme.muted;
         }
 
@@ -471,7 +496,8 @@ export component MacroEditor inherits VerticalLayout {
                         color: Theme.text;
                     }
 
-                    HorizontalLayout {
+                    // wraps at a large font rather than run past the popup's edge
+                    FlexboxLayout {
                         spacing: Theme.gap;
                         alignment: end;
 
