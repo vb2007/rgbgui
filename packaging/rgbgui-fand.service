@@ -30,8 +30,9 @@ ProtectHome=yes
 PrivateTmp=yes
 PrivateNetwork=yes
 NoNewPrivileges=yes
-DeviceAllow=/dev/nvidiactl rw
-DeviceAllow=/dev/nvidia0 rw
+# NVML talks to the driver through its char devices (major 195: nvidiactl, nvidia0,
+# nvidia-modeset); nothing else under /dev (not nvidia-uvm, which is CUDA's)
+DeviceAllow=char-nvidia rw
 # NVIDIA's kernel module grants root-level calls (fan speed writes) only with CAP_SYS_ADMIN,
 # not to uid 0 as such (open-gpu-kernel-modules f6913565e860):
 #   src/nvidia/arch/nvalloc/unix/src/escape.c:

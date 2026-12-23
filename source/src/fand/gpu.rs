@@ -41,6 +41,8 @@ pub struct NvmlGpu {
     /// Per fan, whether it has an RPM read; decided at its first read, so one fan's readings
     /// are never a mix of RPM and %.
     rpm: std::collections::BTreeMap<(String, u32), bool>,
+    /// GPUs whose fan list failed, each noted once.
+    noted: std::collections::BTreeSet<String>,
 }
 
 impl NvmlGpu {
@@ -50,6 +52,7 @@ impl NvmlGpu {
             nvml: crate::nvml::load()?,
             fans: None,
             rpm: Default::default(),
+            noted: Default::default(),
         })
     }
 }
@@ -62,11 +65,19 @@ impl Gpu for NvmlGpu {
         }
         let dir = std::path::Path::new(crate::devices::fans::NVIDIA_GPUS);
         let mut out = Vec::new();
+        // one GPU's error skips that GPU only; the list is kept once every GPU has answered
+        let mut all = true;
         for pci in crate::devices::fans::gpus(dir) {
             let n = match self.nvml.num_fans(&pci) {
                 Ok(n) => n,
                 Err(e) if e.kind() == io::ErrorKind::Unsupported => 0, // fanless
-                Err(e) => return Err(e),
+                Err(e) => {
+                    if self.noted.insert(pci.clone()) {
+                        eprintln!("rgbgui-fand: GPU {pci} skipped for now: {e}");
+                    }
+                    all = false;
+                    continue;
+                }
             };
             // unknown: the hard floor (30 %) applies, and a write below the card's own minimum
             // fails, which releases the fan
@@ -77,7 +88,9 @@ impl Gpu for NvmlGpu {
                 min: u8::try_from(min.min(100)).unwrap_or(100),
             }));
         }
-        self.fans = Some(out.clone());
+        if all {
+            self.fans = Some(out.clone());
+        }
         Ok(out)
     }
     fn temperature(&mut self, pci: &str) -> io::Result<u32> {

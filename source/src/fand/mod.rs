@@ -363,8 +363,12 @@ impl Helper {
             return;
         };
         let Some(b) = self.backend(id) else {
-            self.log
-                .push(format!("{id}: no backend to restore it; entry kept"));
+            // retried every second: log it once, not each time
+            let msg = "no backend to restore it; entry kept".to_string();
+            if self.notes.get(id) != Some(&msg) {
+                self.log.push(format!("{id}: {msg}"));
+                self.notes.insert(id.into(), msg);
+            }
             return;
         };
         match b.restore(id, &saved) {

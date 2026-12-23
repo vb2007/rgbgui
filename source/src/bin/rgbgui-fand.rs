@@ -69,6 +69,9 @@ fn run() -> io::Result<()> {
     let hwmon = arg(&args, "--hwmon").unwrap_or_else(|| HWMON.into());
     if args.iter().any(|a| a == "--restore") {
         // never gated on other instances: this is what runs after one was killed
+        if !state.exists() {
+            return Ok(()); // nothing was ever saved: no need to load NVML at all
+        }
         let failed = restore_file(&mut backends(&hwmon, false), &state)?;
         for f in &failed {
             eprintln!("rgbgui-fand --restore: {f}");
