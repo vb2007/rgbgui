@@ -6,10 +6,12 @@ import { AboutPanel } from "about.slint";
 import { Button } from "std-widgets.slint";
 import { Tray } from "tray.slint";
 import { ScenesPage } from "scenes.slint";
+import { DropDowns } from "widgets/fit-combobox.slint";
 
 export {
     Backend,
     Tray,
+    DropDowns,
 }
 // The "Scenes" entry at the top of the device list (#76), styled like a device item.
 component ScenesItem inherits Rectangle {
@@ -282,7 +284,10 @@ export component AppWindow inherits Window {
     min-width: 960px;
     min-height: 520px;
     background: Theme.page;
-
+    // where a drop-down's list has room (#232)
+    init => {
+        DropDowns.window-height = self.height;
+    }
     HorizontalLayout {
         Rectangle {
             width: Theme.sidebar-width;
@@ -388,6 +393,7 @@ export component AppWindow inherits Window {
     }
     changed height => {
         about.close();
+        DropDowns.window-height = self.height;
     }
 
     about := PopupWindow {
