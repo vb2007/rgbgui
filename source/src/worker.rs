@@ -18,6 +18,10 @@ use std::time::{Duration, Instant};
 /// in one save.
 const SAVE_AFTER: Duration = Duration::from_millis(500);
 
+/// What one call of `Device::background` may take (#239). The queue must also have been quiet
+/// for `SAVE_AFTER` before the first call, so idle work never mixes into a colour drag.
+const IDLE_SLICE: Duration = Duration::from_millis(500);
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
     /// Re-read every device, for example to update battery levels.
@@ -68,7 +72,8 @@ pub enum Update {
     /// After a `Scene`, once every device's own update is out: what each device could show,
     /// in the order they were written. `seq` numbers the scene like `DeviceState::seq`.
     Scene { seq: u64, results: Vec<SceneResult> },
-    /// A device's state after it pushed an event (`Device::watcher`). It answers no command:
+    /// A device's state after it pushed an event (`Device::watcher`) or did idle work
+    /// (`Device::background`, #239). It answers no command:
     /// `seq` is the last one finished, and an error in it is no refused write.
     Pushed(DeviceState),
 }
@@ -305,6 +310,8 @@ fn serve(
                 device,
                 cache: Vec::new(),
                 panicked: None,
+                idle: true,
+                unsent: false,
             }
         })
         .collect();
@@ -350,18 +357,31 @@ fn serve(
     };
     restore(&mut slots, 0);
     let mut received = 0;
+    // #239: an item that arrived during idle work, taken before the queue is read again
+    let stash = std::cell::RefCell::new(None);
+    let (mut quiet_since, mut turn) = (Instant::now(), 0);
     'run: loop {
         let save = slots.iter().any(|s| s.restore.wants_save());
         let retry = slots.iter().filter_map(|s| s.restore.second_try()).min();
         let retry = retry.map(|t| t.saturating_duration_since(clock()));
-        let wait = [save.then_some(SAVE_AFTER), retry]
+        let idle = !stop.load(Ordering::Acquire) && slots.iter().any(|s| s.idle || s.unsent);
+        let idle =
+            idle.then(|| (quiet_since + SAVE_AFTER).saturating_duration_since(Instant::now()));
+        let wait = [save.then_some(SAVE_AFTER), retry, idle]
             .into_iter()
             .flatten()
             .min();
-        let Some(first) = inbox.next(wait) else {
-            slots.iter_mut().for_each(|s| s.restore.save(&s.id));
+        let Some(first) = stash.borrow_mut().take().or_else(|| inbox.next(wait)) else {
+            // only a due save: a failed one waits for the next command, not each idle slice
+            let due = slots.iter_mut().filter(|s| s.restore.wants_save());
+            due.for_each(|s| s.restore.save(&s.id));
             // a retry that came due; numbered like the last command, as after it
             restore(&mut slots, received);
+            if idle.is_some_and(|w| w.is_zero()) {
+                turn = idle_slice(
+                    &mut slots, turn, &inbox, &stash, stop, received, &send, &restore,
+                );
+            }
             continue;
         };
         let (mut batch, mut pushed, mut closed) = (Vec::new(), Vec::new(), false);
@@ -456,12 +476,67 @@ fn serve(
         if closed {
             break;
         }
+        // whatever the commands changed may give a device idle work again
+        quiet_since = Instant::now();
+        slots.iter_mut().for_each(|s| s.idle = s.panicked.is_none());
     }
     unblock(inbox, &queued);
     // shortcut: when the window's "Close anyway" stops waiting for the worker, the process can
     // exit before this save ends; the file stays whole (temp + rename) but the last changes are
     // lost. Fine while closing mid-write is rare; save from the UI thread if it isn't.
     slots.iter_mut().for_each(|s| s.restore.save(&s.id));
+}
+
+/// Gives the next device with idle work, from `turn` on, one `Device::background` call, and
+/// returns the turn after it. Its `stop()` is true once an item waits (kept in `stash` for the
+/// loop) or the worker is stopping; the read after the work then waits for a later slice, so
+/// the item is served first.
+#[allow(clippy::too_many_arguments)]
+fn idle_slice(
+    slots: &mut [Slot],
+    turn: usize,
+    inbox: &Inbox,
+    stash: &std::cell::RefCell<Option<In>>,
+    stop: &AtomicBool,
+    done: u64,
+    send: &impl Fn(Update),
+    restore: &impl Fn(&mut [Slot], u64),
+) -> usize {
+    let n = slots.len();
+    let Some(i) = (turn..turn + n)
+        .map(|i| i % n)
+        .find(|&i| slots[i].idle || slots[i].unsent)
+    else {
+        return turn;
+    };
+    let waiting = || {
+        if stop.load(Ordering::Acquire) || stash.borrow().is_some() {
+            return true;
+        }
+        // a zero wait, not `queued()`, so a closed channel shows as `Closed` too
+        let next = inbox.next(Some(Duration::ZERO));
+        let found = next.is_some();
+        *stash.borrow_mut() = next;
+        found
+    };
+    let slot = &mut slots[i];
+    let worked = slot.call(|d| d.background(IDLE_SLICE, &waiting));
+    let worked = worked.unwrap_or_else(|e| {
+        eprintln!("{}: idle work: {e}", slot.id);
+        false
+    });
+    slot.idle = worked;
+    slot.unsent |= worked;
+    if slot.unsent && !waiting() {
+        slot.unsent = false;
+        send(Update::Pushed(DeviceState {
+            seq: done,
+            ..slot.state(Ok(()))
+        }));
+        // #258's restore: it skips while a live hardware test runs
+        restore(slots, done);
+    }
+    i + 1
 }
 
 /// Restores the saved settings of each device that reported a reconnect since the last read
@@ -650,6 +725,10 @@ struct Slot {
     /// `Device::volatile_controls`: empty for a device that doesn't restore.
     volatile: &'static [&'static str],
     restore: Restore,
+    /// Whether to call `Device::background` (#239): until it says it has nothing to do.
+    idle: bool,
+    /// Idle work done whose state wasn't sent yet, because a command came first.
+    unsent: bool,
 }
 
 impl Slot {
@@ -2365,5 +2444,384 @@ mod tests {
         apply(vec![Box::new(device)]);
         assert_eq!(*writes.lock().unwrap(), []);
         saved_keys(id);
+    }
+
+    /// A device with `left` slices of idle work (#239) that logs each call to `log`. `spin`:
+    /// a slice that does nothing but last until `stop()`; `hold`: one that does its slice, then
+    /// lasts until `stop()`; `gate`: while closed, those slices don't look at `stop()` yet;
+    /// `panic`: idle work that panics.
+    struct Idler {
+        id: &'static str,
+        left: usize,
+        spin: bool,
+        hold: bool,
+        gate: Arc<AtomicBool>,
+        panic: bool,
+        log: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl Idler {
+        fn boxed(
+            id: &'static str,
+            left: usize,
+            log: &Arc<std::sync::Mutex<Vec<String>>>,
+        ) -> Box<Self> {
+            Box::new(Idler {
+                id,
+                left,
+                spin: false,
+                hold: false,
+                gate: Arc::new(AtomicBool::new(true)),
+                panic: false,
+                log: log.clone(),
+            })
+        }
+        fn note(&self, what: &str) {
+            self.log.lock().unwrap().push(format!("{what} {}", self.id));
+        }
+    }
+
+    impl Device for Idler {
+        fn id(&self) -> String {
+            self.id.into()
+        }
+        fn name(&self) -> String {
+            self.id.into()
+        }
+        fn kind(&self) -> DeviceKind {
+            DeviceKind::Other
+        }
+        fn controls(&mut self) -> io::Result<Vec<Control>> {
+            self.note("read");
+            Ok(vec![Control::new(
+                "left",
+                "Left",
+                Kind::Readout(self.left.to_string()),
+            )])
+        }
+        fn set(&mut self, control: &str, _: &Value) -> io::Result<()> {
+            self.note(&format!("set:{control}"));
+            Ok(())
+        }
+        fn scene(&self, _: &Scene) -> ScenePlan {
+            one_change()
+        }
+        fn background(&mut self, budget: Duration, stop: &dyn Fn() -> bool) -> io::Result<bool> {
+            assert_eq!(budget, IDLE_SLICE);
+            self.note("bg");
+            if self.panic {
+                panic!("idle work exploded");
+            }
+            let worked = !self.spin && self.left > 0;
+            if worked {
+                self.left -= 1;
+            }
+            if self.spin || self.hold && worked {
+                while !(self.gate.load(Ordering::SeqCst) && stop()) {
+                    thread::sleep(Duration::from_millis(1));
+                }
+            }
+            Ok(self.spin || worked)
+        }
+    }
+
+    type Log = Arc<std::sync::Mutex<Vec<String>>>;
+
+    /// Starts a worker over `devices`; returns its command sender, updates and thread.
+    fn idle_worker(
+        devices: Vec<Box<dyn Device>>,
+    ) -> (Sender<Command>, Receiver<Update>, JoinHandle<()>) {
+        let (tx, rx) = mpsc::channel();
+        let (utx, urx) = mpsc::channel();
+        let worker = thread::spawn(move || run(devices, rx, move |u| utx.send(u).unwrap()));
+        (tx, urx, worker)
+    }
+
+    /// Waits (10 s at most) until `log` has `n` entries starting with `what`.
+    fn wait_for(log: &Log, what: &str, n: usize) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while entries(log, what).len() < n && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(entries(log, what).len() >= n, "no {what} ×{n}: {log:?}");
+    }
+
+    fn entries(log: &Log, what: &str) -> Vec<String> {
+        let log = log.lock().unwrap();
+        log.iter()
+            .filter(|e| e.starts_with(what))
+            .cloned()
+            .collect()
+    }
+
+    #[test]
+    fn idle_work_takes_turns_and_each_slice_is_sent() {
+        let log = Log::default();
+        let (tx, updates, worker) =
+            idle_worker(vec![Idler::boxed("a", 2, &log), Idler::boxed("b", 2, &log)]);
+        let pushed: Vec<(String, String)> = (0..4)
+            .map(|_| {
+                loop {
+                    match updates.recv_timeout(Duration::from_secs(5)).unwrap() {
+                        Update::Pushed(d) => break (d.id, d.controls[0].kind.clone()),
+                        _ => continue,
+                    }
+                }
+            })
+            .map(|(id, kind)| match kind {
+                Kind::Readout(left) => (id, left),
+                k => panic!("{k:?}"),
+            })
+            .collect();
+        let want = [("a", "1"), ("b", "1"), ("a", "0"), ("b", "0")];
+        assert_eq!(pushed, want.map(|(i, l)| (i.to_string(), l.to_string())));
+        // each says once that it's done; then nothing until a command
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while entries(&log, "bg").len() < 6 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        drop(tx);
+        worker.join().unwrap();
+        assert_eq!(
+            entries(&log, "bg"),
+            ["bg a", "bg b", "bg a", "bg b", "bg a", "bg b"]
+        );
+        assert!(
+            updates.try_iter().all(|u| !matches!(u, Update::Pushed(_))),
+            "nothing after the no-op calls"
+        );
+    }
+
+    #[test]
+    fn a_command_stops_idle_work_at_once_and_goes_first() {
+        let log = Log::default();
+        let mut spinner = Idler::boxed("spin", 0, &log);
+        spinner.spin = true;
+        let (tx, updates, worker) = idle_worker(vec![spinner]);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while entries(&log, "bg").is_empty() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        tx.send(set_on("spin", "x", Value::Trigger)).unwrap();
+        // the slice only ends through stop(), so this update proves it stopped mid-call
+        let reply = loop {
+            match updates.recv_timeout(Duration::from_secs(5)).unwrap() {
+                Update::Pushed(d) => panic!("idle work was read before the command: {d:?}"),
+                Update::Device(d) if d.seq == 1 => break d,
+                _ => continue,
+            }
+        };
+        assert_eq!(reply.status, Status::Ok);
+        // re-armed by the command, but idle work waits for the queue to be quiet first
+        thread::sleep(SAVE_AFTER / 2);
+        assert_eq!(
+            entries(&log, "bg").len(),
+            1,
+            "idle work right after a command"
+        );
+        let log_now = log.lock().unwrap().clone();
+        assert_eq!(
+            log_now[..4],
+            ["read spin", "bg spin", "set:x spin", "read spin"]
+        );
+        // a closed queue stops a slice too: dropped in the middle of the next one, the worker
+        // still ends (in milliseconds; 10 s is headroom for a loaded machine)
+        wait_for(&log, "bg", 2);
+        drop(tx);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !worker.is_finished() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(worker.is_finished(), "a closed queue didn't stop the slice");
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn a_cut_slice_that_did_work_is_read_after_the_command() {
+        let log = Log::default();
+        let mut cut = Idler::boxed("cut", 1, &log);
+        cut.hold = true;
+        let (tx, updates, worker) = idle_worker(vec![cut, Idler::boxed("other", 0, &log)]);
+        wait_for(&log, "bg cut", 1);
+        // the command to the other device cuts the slice, which did its work and says so
+        tx.send(set_on("other", "x", Value::Trigger)).unwrap();
+        let mut order = Vec::new();
+        while order.len() < 2 {
+            match updates.recv_timeout(Duration::from_secs(10)).unwrap() {
+                Update::Device(d) if d.seq == 1 => order.push(format!("reply {}", d.id)),
+                Update::Pushed(d) => {
+                    let Kind::Readout(left) = &d.controls[0].kind else {
+                        panic!("{d:?}")
+                    };
+                    order.push(format!("pushed {} left {left}", d.id));
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(order, ["reply other", "pushed cut left 0"]);
+        drop(tx);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn the_command_that_cut_a_slice_keeps_its_place_in_the_queue() {
+        let log = Log::default();
+        let gate = Arc::new(AtomicBool::new(false));
+        let mut spinner = Idler::boxed("spin", 0, &log);
+        spinner.spin = true;
+        spinner.gate = gate.clone();
+        let (tx, updates, worker) = idle_worker(vec![spinner]);
+        wait_for(&log, "bg spin", 1);
+        // all five are queued before the slice looks: the first is the one stop() takes
+        for c in [
+            set_on("spin", "dpi", Value::Number(1.0)),
+            set_on("spin", "dpi", Value::Number(2.0)),
+            set_on("spin", "press", Value::Trigger),
+            set_on("spin", "press", Value::Trigger),
+            Command::Refresh,
+        ] {
+            tx.send(c).unwrap();
+        }
+        gate.store(true, Ordering::SeqCst);
+        drop(tx);
+        worker.join().unwrap();
+        let refresh = updates.try_iter().find_map(|u| match u {
+            Update::Devices(list) if list[0].seq > 0 => Some(list[0].seq),
+            _ => None,
+        });
+        assert_eq!(refresh, Some(5), "the taken command ran first, as number 1");
+    }
+
+    #[test]
+    fn idle_work_never_runs_inside_a_scene() {
+        let log = Log::default();
+        let (tx, updates, worker) = idle_worker(vec![
+            Idler::boxed("a", 1000, &log),
+            Idler::boxed("b", 1000, &log),
+        ]);
+        // let idle work start, so the scene arrives in the middle of it
+        loop {
+            if let Update::Pushed(_) = updates.recv_timeout(Duration::from_secs(5)).unwrap() {
+                break;
+            }
+        }
+        tx.send(Command::Scene(Scene::Rainbow)).unwrap();
+        loop {
+            if let Update::Scene { .. } = updates.recv_timeout(Duration::from_secs(5)).unwrap() {
+                break;
+            }
+        }
+        drop(tx);
+        worker.join().unwrap();
+        let log = log.lock().unwrap();
+        let first = log.iter().position(|e| e.starts_with("set")).unwrap();
+        let last = log.iter().rposition(|e| e.starts_with("set")).unwrap();
+        // each device's write, then its read: nothing else in between
+        assert_eq!(
+            log[first..=last + 1],
+            ["set:c a", "read a", "set:c b", "read b"]
+        );
+    }
+
+    #[test]
+    fn idle_work_that_panics_or_has_nothing_to_do_costs_nothing_later() {
+        let log = Log::default();
+        let mut bad = Idler::boxed("bad", 5, &log);
+        bad.panic = true;
+        let (tx, updates, worker) = idle_worker(vec![bad, Idler::boxed("none", 0, &log)]);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while entries(&log, "bg").len() < 2 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        tx.send(Command::Refresh).unwrap();
+        loop {
+            if let Update::Devices(_) = updates.recv_timeout(Duration::from_secs(5)).unwrap() {
+                break;
+            }
+        }
+        // past the quiet time after the refresh, so a re-armed device would have been called
+        thread::sleep(SAVE_AFTER * 2);
+        drop(tx);
+        worker.join().unwrap();
+        // the panicked driver is never called again; the idle one only asked, never read for it
+        assert_eq!(
+            entries(&log, "bg"),
+            ["bg bad", "bg none", "bg none"].map(String::from)
+        );
+        assert_eq!(
+            entries(&log, "read none").len(),
+            2,
+            "startup and the refresh only"
+        );
+    }
+
+    /// A `Forgetful` with one slice of idle work (#239), the second field.
+    struct IdleForgetful(Forgetful, bool);
+
+    impl Device for IdleForgetful {
+        fn id(&self) -> String {
+            self.0.id()
+        }
+        fn name(&self) -> String {
+            self.0.name()
+        }
+        fn kind(&self) -> DeviceKind {
+            self.0.kind()
+        }
+        fn controls(&mut self) -> io::Result<Vec<Control>> {
+            self.0.controls()
+        }
+        fn set(&mut self, control: &str, value: &Value) -> io::Result<()> {
+            self.0.set(control, value)
+        }
+        fn volatile_controls(&self) -> &'static [&'static str] {
+            self.0.volatile_controls()
+        }
+        fn take_reconnected(&mut self) -> Option<crate::model::Reconnect> {
+            self.0.take_reconnected()
+        }
+        fn background(&mut self, _: Duration, _: &dyn Fn() -> bool) -> io::Result<bool> {
+            Ok(std::mem::take(&mut self.1))
+        }
+    }
+
+    #[test]
+    fn a_restore_after_idle_work_skips_while_a_live_test_runs() {
+        use crate::model::Reconnect::PoweredOn;
+        for (live_test, want) in [(true, 0), (false, 2)] {
+            let id = "test:restore-after-idle";
+            save_forgetful(id);
+            let writes = Arc::default();
+            // the startup read is clean; the read after the idle slice sees it power on
+            let device = Forgetful {
+                id,
+                reads: [None, Some(PoweredOn)].into(),
+                reconnected: None,
+                writes: Arc::clone(&writes),
+                refuse: None,
+                off_reads: 0,
+                ok_reads: usize::MAX,
+            };
+            let devices: Vec<Box<dyn Device>> = vec![Box::new(IdleForgetful(device, true))];
+            let (tx, rx) = mpsc::channel::<Command>();
+            let (utx, updates) = mpsc::channel();
+            let worker = thread::spawn(move || {
+                let stop = AtomicBool::new(false);
+                let send = |u| utx.send(u).unwrap();
+                serve(devices, rx, send, &stop, Instant::now, || live_test);
+            });
+            // the restore runs right after the slice's read, before the worker looks at the queue
+            loop {
+                match updates.recv_timeout(Duration::from_secs(10)).unwrap() {
+                    Update::Pushed(_) => break,
+                    _ => continue,
+                }
+            }
+            drop(tx);
+            worker.join().unwrap();
+            let writes = writes.lock().unwrap().len();
+            assert_eq!(writes, want, "live test {live_test}");
+            saved_keys(id);
+        }
     }
 }
