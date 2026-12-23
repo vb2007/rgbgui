@@ -2196,6 +2196,14 @@ mod tests {
         let rows = VecModel::from(vec![choice(&["a", "b"])]);
         assert!(reshape(&rows, vec![choice(&["a", "b", "c"])]));
         assert_eq!(rows.row_data(0).unwrap().options.row_count(), 3);
+        // a staying row is kept, not rebuilt: its nested model is the same one after another
+        // control was inserted before it
+        let kept = rows.row_data(0).unwrap().options;
+        assert!(reshape(&rows, vec![c("speed"), choice(&["a", "b", "c"])]));
+        assert!(
+            rows.row_data(1).unwrap().options == kept,
+            "the staying row kept its model"
+        );
     }
 
     #[test]

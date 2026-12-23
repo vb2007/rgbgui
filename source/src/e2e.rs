@@ -86,7 +86,7 @@ async fn scenario() {
 
     // A drop-down shows every option (#232): the mock keyboard's Mode has 11, past the 6
     // Fluent's own list showed. (Its Mode also shows or hides Colour and Speed: Static hides
-    // Speed, Wave and Off hide Colour, the rest show both.)
+    // Speed, Wave hides Colour, Off hides both, the rest show both.)
     select(&ui, "mock:keyboard").await;
     let effects = [
         "Static",
@@ -201,7 +201,7 @@ async fn scenario() {
     key(&ui, &keys(slint::platform::Key::UpArrow));
     until("Up still on Mode", || mode_is(9)).await;
     // a change of the controls shown while the list is open keeps the box and its list,
-    // which still closes and picks
+    // which still picks: Flash brings Colour back
     mode().single_click(PointerEventButton::Left).await;
     until("open before the change", opened).await;
     set(&ui, "mock:keyboard/mode", "Wave");
@@ -213,8 +213,12 @@ async fn scenario() {
     })
     .await;
     assert!(opened(), "the box and its list stay");
-    key(&ui, "\u{1b}");
-    until("closes", closed).await;
+    key(&ui, &keys(slint::platform::Key::End));
+    key(&ui, "\n");
+    until("Flash picked from the kept list", || {
+        mode_is(10) && closed()
+    })
+    .await;
     // a box that goes while its list is open (another device's page) leaves no list behind
     mode().single_click(PointerEventButton::Left).await;
     until("open before leaving", opened).await;
