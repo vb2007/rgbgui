@@ -488,19 +488,24 @@ pub struct KeyCap {
     pub led_index: u8,
 }
 
-/// A key's name for messages: `The "F10" key`, with left or right where two keys share a label
-/// (Shift, Ctrl, Alt); `This key` for a slot that isn't a key.
-fn key_name(slot: usize) -> String {
-    let Some(k) = KEYS.iter().find(|k| usize::from(k.led_index) == slot) else {
-        return "This key".into();
-    };
+/// A key's side and label: left or right where two keys share a label (Shift, Ctrl, Alt).
+fn key_label(slot: usize) -> Option<(&'static str, &'static str)> {
+    let k = KEYS.iter().find(|k| usize::from(k.led_index) == slot)?;
     let twins: Vec<_> = KEYS.iter().filter(|o| o.label == k.label).collect();
     let side = match twins.len() {
         2 if twins.iter().all(|o| o.x >= k.x) => "left ",
         2 => "right ",
         _ => "",
     };
-    format!("The {side}\"{}\" key", k.label)
+    Some((side, k.label))
+}
+
+/// A key's name for messages: `The "F10" key`, `The left "Shift" key`; `This key` for a slot
+/// that isn't a key.
+fn key_name(slot: usize) -> String {
+    key_label(slot).map_or("This key".into(), |(side, label)| {
+        format!("The {side}\"{label}\" key")
+    })
 }
 
 const fn k(label: &'static str, x: f32, y: f32, w: f32, led_index: u8) -> KeyCap {
@@ -2873,7 +2878,12 @@ fn backup_root() -> std::path::PathBuf {
 
 /// The factory reset and its restore (#183). The reset waits for a full keymap and macro load,
 /// as its backup needs them; the restore for a backup and a full load after the reset.
-fn reset_controls(loaded: bool, latest: Option<&std::path::Path>, note: &str) -> Vec<Control> {
+fn reset_controls(
+    loaded: bool,
+    latest: Option<&std::path::Path>,
+    note: &str,
+    left: &str,
+) -> Vec<Control> {
     let group = "Factory reset";
     let readout =
         |id, label, text: String| Control::new(id, label, Kind::Readout(text)).group(group);
@@ -2917,7 +2927,37 @@ fn reset_controls(loaded: bool, latest: Option<&std::path::Path>, note: &str) ->
     if !note.is_empty() {
         v.push(readout("restore_note", "Restore", note.into()));
     }
+    if !left.is_empty() {
+        v.push(readout("restore_left", "Not restored", left.into()));
+    }
     v
+}
+
+/// The file in the backup folder listing what the last restore left out, one item a line.
+const NOT_RESTORED: &str = "not-restored.txt";
+
+/// The "Not restored" readout: the items, or when they don't fit its 52 characters, how many
+/// and the file that lists them all.
+fn left_readout(left: &[String]) -> String {
+    let all = left.join(", ");
+    if all.len() <= 52 {
+        all
+    } else {
+        format!("{} items, listed in {NOT_RESTORED}", left.len())
+    }
+}
+
+/// A refused restore write, named for the "Not restored" list.
+fn restore_item(write: &RestoreWrite) -> String {
+    match write {
+        RestoreWrite::Frame(name, _) => name.clone(),
+        RestoreWrite::Slot(layer, slot, _) => match key_label(usize::from(*slot)) {
+            Some((side, label)) => format!("{side}{label} ({})", layer.label()),
+            None => format!("slot {slot} ({})", layer.label()),
+        },
+        RestoreWrite::Macro(slot, ..) => format!("macro {}", slot + 1),
+        RestoreWrite::Picture(_) => "per-key picture".into(),
+    }
 }
 
 /// The folders a factory reset's backup goes in: `ak820max-reset-<unix secs>`.
@@ -3340,6 +3380,8 @@ struct Ak820Max<T: Transport, C: Clock> {
     reset_until: Option<Duration>,
     /// What the last restore did, for its readout.
     restore_note: String,
+    /// What the last restore left out (`left_readout`).
+    restore_left: String,
 }
 
 impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
@@ -3366,6 +3408,7 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
             reset_root: backup_root(),
             reset_until: None,
             restore_note: String::new(),
+            restore_left: String::new(),
         }
     }
 
@@ -3519,6 +3562,7 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
     /// worker (and every other device) for seconds per key; split it if that ever matters.
     fn restore(&mut self) -> io::Result<()> {
         self.restore_note.clear();
+        self.restore_left.clear();
         let dir = latest_reset_backup(&self.reset_root)
             .ok_or_else(|| io::Error::other("no factory-reset backup to restore from"))?;
         let backup = ResetBackup::load(&dir)?;
@@ -3528,13 +3572,24 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
         }
         let (link, _) = self.link.as_mut().expect("opened above");
         let now = read_state(link).inspect_err(|_| self.drop_link())?;
-        let (writes, _) = plan_restore(&backup, &now, &self.stored);
+        let (writes, mut left) = plan_restore(&backup, &now, &self.stored);
         let (mut done, mut refused) = (0, 0);
         for write in writes {
+            let item = restore_item(&write);
             match self.restore_write(write) {
-                Ok(()) => done += 1,
-                Err(e) if e.raw_os_error().is_none() && e.kind() != io::ErrorKind::Other => {
-                    refused += 1
+                Ok(written) => done += usize::from(written),
+                // a guard's refusal: counted and named, and the restore goes on
+                Err(e)
+                    if e.raw_os_error().is_none()
+                        && matches!(
+                            e.kind(),
+                            io::ErrorKind::Unsupported
+                                | io::ErrorKind::InvalidInput
+                                | io::ErrorKind::PermissionDenied
+                        ) =>
+                {
+                    refused += 1;
+                    left.push(item);
                 }
                 Err(e) => {
                     if e.raw_os_error().is_some() {
@@ -3546,24 +3601,30 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
             }
         }
         self.restore_note = match (done, refused) {
-            (0, 0) => "Nothing differs from the backup".into(),
+            (0, 0) if left.is_empty() => "Nothing differs from the backup".into(),
             (done, 0) => format!("Restored {done} writes"),
             (done, refused) => format!("Restored {done} writes, {refused} refused"),
         };
+        let list = dir.join(NOT_RESTORED);
+        let _ = if left.is_empty() {
+            std::fs::remove_file(list)
+        } else {
+            std::fs::write(list, left.join("\n") + "\n")
+        };
+        self.restore_left = left_readout(&left);
         Ok(())
     }
 
-    /// One write of a restore. A reopen midway empties the caches, which stops the restore
-    /// rather than writing a macro without its backup.
-    fn restore_write(&mut self, write: RestoreWrite) -> io::Result<()> {
+    /// One write of a restore; `false` when the board already had it. A reopen midway empties
+    /// the caches, which stops the restore rather than writing a macro without its backup.
+    fn restore_write(&mut self, write: RestoreWrite) -> io::Result<bool> {
         match write {
             RestoreWrite::Frame(_, frame) => {
                 let (link, _) = self.link()?;
                 link.write(&frame)?;
                 self.remember(&frame); // the cache follows every SET that lands (#234)
-                Ok(())
             }
-            RestoreWrite::Slot(layer, slot, code) => self.write_slot(layer, slot, code, None),
+            RestoreWrite::Slot(layer, slot, code) => self.write_slot(layer, slot, code, None)?,
             RestoreWrite::Macro(slot, repeat, steps) => {
                 self.link()?;
                 let blob = self.stored.macros[usize::from(slot)]
@@ -3572,13 +3633,21 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
                 self.backup_item(&format!("macro-{:02}", slot + 1), &blob)?;
                 self.link()?;
                 let (link, _) = self.link.as_mut().expect("opened above");
-                write_macro(link, &mut self.stored, slot, repeat, &steps)
+                write_macro(link, &mut self.stored, slot, repeat, &steps)?;
             }
             RestoreWrite::Picture(colors) => {
                 let (link, _) = self.link()?;
-                link.write_pages(&encode_userpic(&colors))
+                // the backup's lighting frame, before it, shows this picture: read it first
+                if read_picture(link).is_ok_and(|p| p[..] == colors[..]) {
+                    return Ok(false);
+                }
+                link.write_pages(&encode_userpic(&colors))?;
+                self.host.picture = colors.iter().map(|c| Some(*c)).collect();
+                self.host.unsaved = false;
+                self.picture_read = true; // the page shows what's on the board now
             }
         }
+        Ok(true)
     }
 
     fn link(&mut self) -> io::Result<&mut (Link<T, C>, String)> {
@@ -3720,6 +3789,7 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
             loaded,
             latest.as_deref(),
             &self.restore_note,
+            &self.restore_left,
         ));
         controls
     }
@@ -6321,6 +6391,123 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dev.reset_root);
     }
 
+    /// restore() end to end on the sim. A damaged backup sends nothing; a whole one writes what
+    /// differs, counts a guard's refusal and names everything it leaves out, in the readout
+    /// and in not-restored.txt; an error from the board stops it, and the note says where.
+    #[test]
+    fn a_restore_writes_counts_and_names_what_it_leaves_out() {
+        let state = captured_state();
+        let mut was = state.clone();
+        was.debounce = state.debounce + 1;
+        let mut backup = ResetBackup {
+            settings: settings_frames(&was)
+                .into_iter()
+                .map(|(n, f)| (n.to_string(), f.unwrap()))
+                .collect(),
+            ..backup_of(&state)
+        };
+        backup.layers[Layer::Base1.index()][60] = [0x0A, 0x01, 0, 0]; // Fn, refused below
+        backup.layers[Layer::Tap1.index()][60] = [0, 0, 0x43, 0]; // a key-mode row
+        backup.macros[3][..4].copy_from_slice(&hex("0100ee80")[..4]); // unreadable
+        let mut dev = sim_loaded(&PASS);
+        dev.modes_key = format!("restore-left-{}", std::process::id());
+        let tentative = Mark {
+            mode: MOD_TAP,
+            landed: false,
+        };
+        dev.mark(60, tentative).unwrap();
+        let dir = dev.reset_root.join(format!("{RESET_DIR}100"));
+        // damaged: refused before anything is read or sent
+        backup.save(&dir).unwrap();
+        std::fs::write(dir.join("settings.txt"), "").unwrap();
+        assert!(dev.set("factory_restore", &Value::Trigger).is_err());
+        assert!(sim_sets(&dev).is_empty() && dev.restore_note.is_empty());
+        // whole: the debounce goes, Fn is refused, and three items are left out
+        std::fs::remove_dir_all(&dir).unwrap();
+        backup.save(&dir).unwrap();
+        dev.set("factory_restore", &Value::Trigger).unwrap();
+        assert_eq!(dev.restore_note, "Restored 1 writes, 1 refused");
+        assert_eq!(sim_sets(&dev), [op::SET_DEBOUNCE]);
+        let left = "key-mode rows, macro 4, F10 (Layer 1)";
+        assert_eq!(dev.restore_left, left);
+        let listed = std::fs::read_to_string(dir.join(NOT_RESTORED)).unwrap();
+        assert_eq!(listed, left.replace(", ", "\n") + "\n");
+        let shown = |dev: &mut Ak820Max<Fake, FakeClock>, id: &str| {
+            let c = reset_controls(true, Some(&dir), &dev.restore_note, &dev.restore_left);
+            c.into_iter().find(|c| c.id == id).map(|c| c.kind)
+        };
+        assert_eq!(
+            shown(&mut dev, "restore_left"),
+            Some(Kind::Readout(left.into()))
+        );
+        // a key the board doesn't verify stops it, after the debounce, and says so
+        let _ = dev.mark(60, Mark::default());
+        backup.layers[Layer::Base1.index()][60] = [0, 0, 0x44, 0]; // F11: no reply to verify
+        std::fs::remove_dir_all(&dir).unwrap();
+        backup.save(&dir).unwrap();
+        let mut dev2 = sim_loaded(&PASS);
+        dev2.reset_root = dev.reset_root.clone();
+        std::fs::create_dir_all(dev2.backup_dir.as_ref().unwrap()).unwrap();
+        let e = dev2.set("factory_restore", &Value::Trigger).unwrap_err();
+        assert!(e.to_string().contains("no more replies"), "{e}");
+        assert_eq!(dev2.restore_note, "Stopped after 1 writes");
+        assert!(dev2.restore_left.is_empty());
+        // only rows it can't put back: no write, and never "Nothing differs"
+        let mut rows = backup_of(&state);
+        rows.layers[Layer::Base1.index()][60] = [0, 0, 0x43, 0]; // as the sim's F10
+        rows.layers[Layer::Tap1.index()][60] = [0, 0, 0x43, 0];
+        std::fs::remove_dir_all(&dir).unwrap();
+        rows.save(&dir).unwrap();
+        let mut dev3 = sim_loaded(&PASS);
+        dev3.reset_root = dev.reset_root.clone();
+        dev3.set("factory_restore", &Value::Trigger).unwrap();
+        assert_eq!(dev3.restore_note, "Restored 0 writes");
+        assert_eq!(dev3.restore_left, "key-mode rows");
+        let _ = std::fs::remove_dir_all(&dev.reset_root);
+    }
+
+    /// A restored picture that differs is uploaded after the lighting frame that shows it,
+    /// and the page's key colours become it, so the next upload doesn't put the old ones back.
+    #[test]
+    fn a_restored_picture_becomes_the_key_colours() {
+        let state = captured_state();
+        let mut shown = state.clone();
+        shown.led.mode = 13;
+        let mut backup = ResetBackup {
+            settings: settings_frames(&shown)
+                .into_iter()
+                .map(|(n, f)| (n.to_string(), f.unwrap()))
+                .collect(),
+            ..backup_of(&state)
+        };
+        backup.picture = Some([[1, 2, 3]; 128]);
+        backup.layers[Layer::Base1.index()][60] = [0, 0, 0x43, 0]; // as the sim's F10
+        let mut dev = sim_loaded(&PASS); // then no reply: the picture can't be read, so it goes
+        backup
+            .save(&dev.reset_root.join(format!("{RESET_DIR}100")))
+            .unwrap();
+        dev.host.picture = vec![Some([9, 9, 9]); 128];
+        dev.host.unsaved = true;
+        dev.set("factory_restore", &Value::Trigger).unwrap();
+        let mut sets = vec![op::SET_LEDPARAM];
+        sets.extend([op::SET_USERPIC; 7]);
+        assert_eq!(sim_sets(&dev), sets);
+        assert_eq!(dev.host.picture, vec![Some([1, 2, 3]); 128]);
+        assert!(!dev.host.unsaved && dev.picture_read);
+        assert_eq!(dev.restore_note, "Restored 2 writes");
+        let _ = std::fs::remove_dir_all(&dev.reset_root);
+    }
+
+    /// A list too long for the readout's 52 characters: how many, and the file with them all.
+    #[test]
+    fn a_long_not_restored_list_points_at_its_file() {
+        let left = vec!["right Shift (Layer 2)".to_string(); 384];
+        let shown = left_readout(&left);
+        assert_eq!(shown, "384 items, listed in not-restored.txt");
+        assert!(shown.len() <= 52);
+        assert_eq!(left_readout(&left[..2]), left[..2].join(", "));
+    }
+
     /// A backup of `state` with empty keymaps and macros.
     fn backup_of(state: &State) -> ResetBackup {
         ResetBackup {
@@ -6553,7 +6740,7 @@ mod tests {
 
     #[test]
     fn the_reset_controls_wait_for_a_load_and_a_backup() {
-        let c = reset_controls(false, None, "");
+        let c = reset_controls(false, None, "", "");
         let enabled = |c: &[Control], id: &str| c.iter().find(|c| c.id == id).unwrap().enabled;
         assert!(!enabled(&c, "factory_reset") && !enabled(&c, "factory_restore"));
         assert!(
@@ -6575,7 +6762,7 @@ mod tests {
                 .is_none()
         );
         let dir = std::path::PathBuf::from(format!("/x/{RESET_DIR}1797960000"));
-        let c = reset_controls(true, Some(&dir), "Restored 3 writes");
+        let c = reset_controls(true, Some(&dir), "Restored 3 writes", "");
         assert!(enabled(&c, "factory_reset") && enabled(&c, "factory_restore"));
         assert!(!c.iter().any(|c| c.id == "reset_wait"));
         for c in &c {
