@@ -8900,9 +8900,13 @@ mod tests {
         let id = format!("live:{}", node.phys);
         let open = Box::new(move || reopen(&node));
         let mut dev = Ak820Max::new(id, open, SystemClock(Instant::now()));
-        while !dev.all_loaded() {
-            dev.controls().expect("read failed: stop");
-        }
+        // a refresh opens the link and reads the state; keymaps and macros load in idle time
+        dev.controls().expect("read failed: stop");
+        while dev
+            .background(Duration::from_secs(5), &|| false)
+            .expect("load failed: stop")
+        {}
+        assert!(dev.all_loaded());
         dev
     }
 
