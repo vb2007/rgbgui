@@ -13,7 +13,7 @@ use crate::model::{
 use crate::transport::hidraw;
 use std::fs::File;
 use std::io::{self, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Feature IDs used by this driver; nothing else is ever sent to the mouse.
 pub const F_BATTERY_VOLTAGE: u16 = 0x1001;
@@ -2427,25 +2427,96 @@ fn read_firmware<T: Read + Write>(h: &mut Hidpp<T>) -> io::Result<String> {
 const VID: u16 = 0x046D;
 const PID: u16 = 0xC08D;
 
-pub fn probe() -> io::Result<Vec<Box<dyn Device>>> {
-    Ok(hidraw::find(VID, PID)
-        .into_iter()
-        // HID++ is the interface whose descriptor starts on the vendor page 0xFF00.
-        .filter(|n| {
-            n.report_descriptor()
-                .is_ok_and(|d| d.starts_with(&[0x06, 0x00, 0xFF]))
-        })
-        .map(|node| {
-            Box::new(G502 {
-                node,
-                session: None,
-            }) as Box<dyn Device>
-        })
-        .collect())
+/// The kernel's HID device for the G502 behind its LIGHTSPEED receiver: wireless ID 0x407F
+/// (the kernel's, libratbag's and Solaar's tables agree), `0003:046D:407F.<n>` (#136).
+const RECEIVER_CHILD: &str = "0003:046D:407F.";
+
+/// The cable's HID++ node: the interface whose descriptor starts on the vendor page 0xFF00.
+fn wired_node() -> Option<hidraw::HidrawNode> {
+    hidraw::find(VID, PID).into_iter().find(|n| {
+        n.report_descriptor()
+            .is_ok_and(|d| d.starts_with(&[0x06, 0x00, 0xFF]))
+    })
 }
 
+/// Whether the kernel has the G502 behind its receiver (paired; it may be off or asleep).
+fn receiver_child(sys: &Path) -> bool {
+    std::fs::read_dir(sys.join("bus/hid/devices"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|e| e.file_name().to_string_lossy().starts_with(RECEIVER_CHILD))
+}
+
+/// The G502's battery through its receiver, as the kernel's hid-logitech-hidpp publishes it
+/// (`class/power_supply/hidpp_battery_N`, its device the receiver child): nothing is sent to
+/// the receiver or the mouse. In the forms the low-battery watch reads. `None` (unknown) when
+/// there's no such entry, it's offline (the mouse off, asleep or out of range) or an
+/// attribute can't be read: never a stale capacity.
+fn receiver_battery(sys: &Path) -> Option<String> {
+    let dir = std::fs::read_dir(sys.join("class/power_supply"))
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| {
+            read_attr(p, "type").as_deref() == Some("Battery")
+                && std::fs::canonicalize(p.join("device")).is_ok_and(|d| {
+                    d.file_name()
+                        .is_some_and(|n| n.to_string_lossy().starts_with(RECEIVER_CHILD))
+                })
+        })?;
+    if read_attr(&dir, "online")? != "1" {
+        return None;
+    }
+    let pct: u8 = read_attr(&dir, "capacity")?
+        .parse()
+        .ok()
+        .filter(|&p| p <= 100)?;
+    let mv = read_attr(&dir, "voltage_now")?.parse::<u32>().ok()? / 1000;
+    Some(match read_attr(&dir, "status")?.as_str() {
+        "Charging" => format!("{pct} % ({mv} mV), charging"),
+        "Full" => format!("{pct} % ({mv} mV), full"),
+        _ => format!("{pct} % ({mv} mV)"),
+    })
+}
+
+fn read_attr(dir: &Path, name: &str) -> Option<String> {
+    std::fs::read_to_string(dir.join(name))
+        .ok()
+        .map(|s| s.trim().to_string())
+}
+
+/// What the page shows while the cable is out and the receiver has the mouse: its battery
+/// only. Settings need the cable (driving them over wireless is out of scope, #136).
+fn wireless_controls(sys: &Path) -> io::Result<Vec<Control>> {
+    if !receiver_child(sys) {
+        return Err(io::ErrorKind::NotFound.into());
+    }
+    let battery = receiver_battery(sys)
+        .unwrap_or_else(|| "unknown: the mouse is off, asleep or out of range".into());
+    Ok(vec![
+        Control::new("battery", "Battery", Kind::Readout(battery)).group("Device"),
+        Control::new(
+            "connection",
+            "Connection",
+            Kind::Readout("through its receiver: connect the cable to change settings".into()),
+        )
+        .group("Device"),
+    ])
+}
+
+pub fn probe() -> io::Result<Vec<Box<dyn Device>>> {
+    let sys = PathBuf::from("/sys");
+    if wired_node().is_none() && !receiver_child(&sys) {
+        return Ok(vec![]);
+    }
+    Ok(vec![Box::new(G502 { sys, session: None })])
+}
+
+/// One G502, on its cable or behind its receiver. The cable is authoritative: it's looked for
+/// on every open, and the receiver's battery is used only while the cable is out.
 struct G502 {
-    node: hidraw::HidrawNode,
+    sys: PathBuf,
     session: Option<Session<File>>,
 }
 
@@ -2460,9 +2531,11 @@ fn backup_root() -> PathBuf {
 impl G502 {
     fn with<R>(&mut self, f: impl FnOnce(&mut Session<File>) -> io::Result<R>) -> io::Result<R> {
         if self.session.is_none() {
-            let file = hidpp::open_hidraw(&self.node.dev)?;
+            // Scanned on every open: the cable may have been plugged in since.
+            let node = wired_node().ok_or(io::ErrorKind::NotFound)?;
+            let file = hidpp::open_hidraw(&node.dev)?;
             // The node number may now belong to another device after an unplug.
-            hidraw::verify(&file, &self.node)?;
+            hidraw::verify(&file, &node)?;
             self.session = Some(Session::open(file, backup_root())?);
         }
         let r = f(self.session.as_mut().unwrap());
@@ -2485,9 +2558,15 @@ impl Device for G502 {
         DeviceKind::Mouse
     }
     fn controls(&mut self) -> io::Result<Vec<Control>> {
+        if self.session.is_none() && wired_node().is_none() {
+            return wireless_controls(&self.sys); // the cable is out
+        }
         self.with(|s| s.controls())
     }
     fn set(&mut self, control: &str, value: &Value) -> io::Result<()> {
+        if self.session.is_none() && wired_node().is_none() {
+            return Err(refuse("connect the mouse's cable to change its settings"));
+        }
         self.with(|s| s.set(control, value))
     }
     fn scene(&self, scene: &Scene) -> ScenePlan {
@@ -6742,5 +6821,100 @@ mod tests {
                 println!(">>> Sector {sector} holds an empty macro now (sealed).");
             }
         }
+    }
+
+    /// A fake sysfs for the receiver path (#136): a power supply whose `device` links to a HID
+    /// device directory named `hid`, which `bus/hid/devices` lists too.
+    fn fake_sys(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("rgbgui-g502-sys-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("class/power_supply")).unwrap();
+        std::fs::create_dir_all(d.join("bus/hid/devices")).unwrap();
+        d
+    }
+
+    fn fake_psy(sys: &Path, name: &str, hid: &str, attrs: &[(&str, &str)]) {
+        let dev = sys.join("devices/usb1/1-2/1-2:1.2").join(hid);
+        std::fs::create_dir_all(&dev).unwrap();
+        let p = sys.join("class/power_supply").join(name);
+        std::fs::create_dir_all(&p).unwrap();
+        std::os::unix::fs::symlink(&dev, p.join("device")).unwrap();
+        std::os::unix::fs::symlink(&dev, sys.join("bus/hid/devices").join(hid)).unwrap();
+        for (k, v) in attrs {
+            std::fs::write(p.join(k), format!("{v}\n")).unwrap();
+        }
+    }
+
+    const ONLINE_57: &[(&str, &str)] = &[
+        ("type", "Battery"),
+        ("online", "1"),
+        ("capacity", "57"),
+        ("voltage_now", "3912000"),
+        ("status", "Discharging"),
+    ];
+
+    #[test]
+    fn the_receiver_battery_comes_from_the_kernels_power_supply() {
+        let sys = fake_sys("present");
+        fake_psy(&sys, "hidpp_battery_7", "0003:046D:407F.0031", ONLINE_57);
+        assert_eq!(receiver_battery(&sys).as_deref(), Some("57 % (3912 mV)"));
+        let c = wireless_controls(&sys).unwrap();
+        let b = crate::notify::battery(&c).unwrap();
+        assert_eq!(
+            (b.percent, b.charging),
+            (Some(57), false),
+            "the watch reads it"
+        );
+        assert!(c.iter().any(|c| c.id == "connection"));
+        let psy = sys.join("class/power_supply/hidpp_battery_7");
+        for (status, want) in [
+            ("Charging", "57 % (3912 mV), charging"),
+            ("Full", "57 % (3912 mV), full"),
+        ] {
+            std::fs::write(psy.join("status"), status).unwrap();
+            assert_eq!(receiver_battery(&sys).as_deref(), Some(want));
+        }
+        std::fs::remove_dir_all(&sys).unwrap();
+    }
+
+    /// Offline, missing or unreadable: unknown, never a stale capacity.
+    #[test]
+    fn an_offline_or_missing_receiver_battery_is_unknown() {
+        let sys = fake_sys("offline");
+        let mut offline = ONLINE_57.to_vec();
+        offline[1] = ("online", "0");
+        fake_psy(&sys, "hidpp_battery_7", "0003:046D:407F.0031", &offline);
+        assert_eq!(receiver_battery(&sys), None);
+        let c = wireless_controls(&sys).unwrap();
+        let b = crate::notify::battery(&c).unwrap();
+        assert_eq!((b.percent, b.charging), (None, false));
+        // online again, but capacity unreadable
+        let psy = sys.join("class/power_supply/hidpp_battery_7");
+        std::fs::write(psy.join("online"), "1").unwrap();
+        std::fs::remove_file(psy.join("capacity")).unwrap();
+        assert_eq!(receiver_battery(&sys), None);
+        std::fs::remove_dir_all(&sys).unwrap();
+        // no receiver child at all: the device is gone, not "unknown"
+        let sys = fake_sys("none");
+        assert_eq!(receiver_battery(&sys), None);
+        let e = wireless_controls(&sys).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::NotFound);
+        std::fs::remove_dir_all(&sys).unwrap();
+    }
+
+    /// The cable's own power supply (the kernel registers one for 046D:C08D too) is never
+    /// taken for the receiver's: only the 407F child counts.
+    #[test]
+    fn the_cables_power_supply_isnt_the_receivers() {
+        let sys = fake_sys("both");
+        let mut wired = ONLINE_57.to_vec();
+        wired[2] = ("capacity", "99");
+        wired[4] = ("status", "Charging");
+        fake_psy(&sys, "hidpp_battery_4", "0003:046D:C08D.0028", &wired);
+        assert_eq!(receiver_battery(&sys), None, "the cable's only");
+        assert!(!receiver_child(&sys));
+        fake_psy(&sys, "hidpp_battery_7", "0003:046D:407F.0031", ONLINE_57);
+        assert_eq!(receiver_battery(&sys).as_deref(), Some("57 % (3912 mV)"));
+        std::fs::remove_dir_all(&sys).unwrap();
     }
 }
