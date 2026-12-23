@@ -73,8 +73,9 @@ component StepRow inherits Rectangle {
             alignment: start;
 
             number := Text {
-                // at least its text: "10" wrapped "1" over "0" under a fixed 28 px (#246)
-                min-width: max(28px, self.preferred-width);
+                // a rem floor keeps the column aligned from row 10 on, and at least its text:
+                // "10" wrapped "1" over "0" under a fixed 28 px (#246)
+                min-width: max(28px, 1.4rem, self.preferred-width);
                 // as tall as ↑ ↓ ✕, which are centred on this line when they fit on it
                 min-height: moves.preferred-height;
                 text: root.index + 1;
@@ -170,7 +171,8 @@ component StepRow inherits Rectangle {
                 SpinBox {
                     // each SpinBox: room for its widest value at this font, plus Fluent's
                     // chrome (12 + 4 + 28 + 4 + 28 + 2 = 78 px) (#246)
-                    width: 1.4rem + 78px;
+                    // (whole pixels: a fractional width blurred #189's ring to under 3:1)
+                    width: Math.ceil((1.4rem + 78px) / 1px) * 1px;
                     enabled: root.enabled;
                     accessible-label: root.label + " " + root.name + " button (1 is left)";
                     accessible-id: root.aid + "/button";
@@ -191,7 +193,7 @@ component StepRow inherits Rectangle {
 
                 Edged {
                     SpinBox {
-                        width: 3.2rem + 78px; // 60000
+                        width: Math.ceil((3.2rem + 78px) / 1px) * 1px; // 60000
                         enabled: root.enabled;
                         accessible-label: root.label + " " + root.name + " delay in milliseconds";
                         accessible-id: root.aid + "/delay";
@@ -223,7 +225,7 @@ component StepRow inherits Rectangle {
                 // move: right and down are positive; scroll: up is positive
                 property <int> limit: root.step.kind == 4 ? root.move-limit : 127;
                 // -32768 for a move, -128 for a scroll, plus Fluent's chrome
-                property <length> field: (root.step.kind == 4 ? 3.6rem : 2.4rem) + 78px;
+                property <length> field: Math.ceil(((root.step.kind == 4 ? 3.6rem : 2.4rem) + 78px) / 1px) * 1px;
 
                 Text {
                     row: 0;
@@ -488,7 +490,7 @@ export component MacroEditor inherits VerticalLayout {
 
             Edged {
                 SpinBox {
-                    width: 3.2rem + 78px; // 65535
+                    width: Math.ceil((3.2rem + 78px) / 1px) * 1px; // 65535
                     enabled: root.can-edit;
                     accessible-label: Backend.macro-edit.name + " repeat count";
                     accessible-id: root.aid + "/repeat";
