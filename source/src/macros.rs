@@ -319,7 +319,7 @@ impl MacroState {
     pub fn observe(&mut self, update: &Update) {
         let states: Vec<&worker::DeviceState> = match update {
             Update::Devices(all) => all.iter().collect(),
-            Update::Device(d) => vec![d],
+            Update::Device(d) | Update::Pushed(d) => vec![d],
             // a scene's device changes come as Device updates of their own
             Update::Scene { .. } => vec![],
         };

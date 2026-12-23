@@ -1,7 +1,8 @@
 //! Restoring the settings a device forgets when it powers off (#82). The worker records each
 //! value the user set (or a scene applied) on a control the driver lists in
 //! `Device::volatile_controls`, saves them in `config::SETTINGS` while the device's toggle is
-//! on, and replays them through `set` when the driver reports a `Reconnect`. Never on a timer.
+//! on, and replays them through `set` when the driver reports a `Reconnect`. Never on a timer,
+//! but for the one retry of a restore that didn't stick.
 
 use crate::config::{self, Settings};
 use crate::model::{Control, Kind, Reconnect, Value};
@@ -13,6 +14,9 @@ use std::time::{Duration, Instant};
 pub const TOGGLE: &str = "rgbgui:restore";
 /// At most one restore per device in this time, so a flapping link writes once.
 const MIN_GAP: Duration = Duration::from_secs(10);
+/// A restore that didn't stick is tried once more after this, for a device that took a
+/// moment longer to wake than its event suggested.
+const SECOND_TRY: Duration = Duration::from_secs(3);
 
 /// One device's restore state.
 #[derive(Debug, Default)]
@@ -26,11 +30,16 @@ pub struct Restore {
     /// The last save failed: the next one waits for the next command, or the exit.
     failed: bool,
     /// A `Diverged` restores only while armed. A user write, a power-on and a restore that
-    /// stuck arm it; a restore disarms it. So a value that won't stick is restored once.
+    /// stuck arm it; a restore disarms it. So a value that won't stick is restored once, and
+    /// retried once.
     armed: bool,
     last: Option<Instant>,
     /// A reconnect held back by `MIN_GAP`, retried at the next check after it.
     pending: Option<Reconnect>,
+    /// When the one retry of a restore that didn't stick is due.
+    second_try: Option<Instant>,
+    /// That retry is used up, until something arms the restore again.
+    tried_twice: bool,
 }
 
 impl Restore {
@@ -61,7 +70,7 @@ impl Restore {
         };
         self.saved.insert(control.to_string(), text);
         self.dirty |= self.on;
-        self.armed = true;
+        self.arm();
     }
 
     pub fn set_on(&mut self, on: bool) {
@@ -99,20 +108,34 @@ impl Restore {
         }
     }
 
-    /// Whether to restore now, for a device that reported `why` (or nothing) at `now`.
+    /// A user write, a power-on, or a restore that stuck: the next reconnect restores, and
+    /// gets its own retry.
+    fn arm(&mut self) {
+        self.armed = true;
+        self.tried_twice = false;
+    }
+
+    /// When the worker must check again for the retry of a restore that didn't stick.
+    pub fn second_try(&self) -> Option<Instant> {
+        self.second_try
+    }
+
+    /// Whether to restore now, for a device that reported `why` (or nothing) at `now`. The
+    /// retry of a restore that didn't stick is due at its time, past the gap and the latch.
     pub fn due(&mut self, why: Option<Reconnect>, now: Instant) -> bool {
-        let pending = self.pending.take();
-        let Some(why) = why.or(pending) else {
-            return false;
-        };
-        if why == Reconnect::PoweredOn {
-            self.armed = true;
+        let why = why.or(self.pending.take());
+        if why == Some(Reconnect::PoweredOn) {
+            self.arm();
         }
-        if !self.on || self.saved.is_empty() || !self.armed {
+        let retry = self.second_try.is_some_and(|t| now >= t);
+        if retry {
+            self.second_try = None;
+        }
+        if !self.on || self.saved.is_empty() || !(retry || self.armed && why.is_some()) {
             return false;
         }
-        if self.last.is_some_and(|t| now.duration_since(t) < MIN_GAP) {
-            self.pending = Some(why);
+        if !retry && self.last.is_some_and(|t| now.duration_since(t) < MIN_GAP) {
+            self.pending = why;
             return false;
         }
         self.last = Some(now);
@@ -120,12 +143,17 @@ impl Restore {
         true
     }
 
-    /// After a restore, with what the read that followed it reported: nothing means it stuck,
-    /// so a later unseen reboot is restored too; a power-on during it waits its turn.
-    pub fn restored(&mut self, after: Option<Reconnect>) {
+    /// After a restore at `now`, with what the read that followed it reported: nothing means
+    /// it stuck, so a later unseen reboot is restored too; a power-on during it waits its
+    /// turn; diverged means it didn't stick, and it is tried once more `SECOND_TRY` later.
+    pub fn restored(&mut self, after: Option<Reconnect>, now: Instant) {
         match after {
-            None => self.armed = true,
+            None => self.arm(),
             Some(Reconnect::PoweredOn) => self.pending = Some(Reconnect::PoweredOn),
+            Some(Reconnect::Diverged) if !self.tried_twice => {
+                self.tried_twice = true;
+                self.second_try = Some(now + SECOND_TRY);
+            }
             Some(Reconnect::Diverged) => {}
         }
     }
@@ -301,14 +329,23 @@ mod tests {
         assert!(!r.due(Some(PoweredOn), s(0)), "toggle off");
         r.set_on(true);
         assert!(r.due(Some(PoweredOn), s(0)));
-        // the restore disarmed it: a value that won't stick reads back diverged
-        r.restored(Some(Diverged));
+        // the restore disarmed it: a value that won't stick reads back diverged, and is tried
+        // once more 3 s later, past the gap
+        r.restored(Some(Diverged), s(0));
+        assert!(!r.due(None, s(2)));
+        assert_eq!(r.second_try(), Some(s(3)));
+        assert!(r.due(None, s(3)), "the one retry");
+        r.restored(Some(Diverged), s(3));
+        assert_eq!(r.second_try(), None, "never a second retry");
         assert!(!r.due(Some(Diverged), s(20)));
         assert!(!r.due(None, s(40)));
-        // a user write arms it again; a restore that stuck keeps it armed
+        // a user write arms it again, with a retry of its own; a restore that stuck keeps it
+        // armed
         r.record(&["a"], "a", &Value::Bool(false), &[]);
         assert!(r.due(Some(Diverged), s(60)));
-        r.restored(None);
+        r.restored(Some(Diverged), s(60));
+        assert!(r.due(None, s(63)), "a retry again");
+        r.restored(None, s(63));
         assert!(r.due(Some(Diverged), s(80)), "a second unseen reboot");
     }
 
@@ -321,11 +358,11 @@ mod tests {
         r.record(&["a"], "a", &Value::Bool(true), &[]);
         r.set_on(true);
         assert!(r.due(Some(PoweredOn), s(0)));
-        r.restored(None);
+        r.restored(None, s(0));
         assert!(!r.due(Some(PoweredOn), s(5)), "within 10 s");
         assert!(!r.due(None, s(8)));
         assert!(r.due(None, s(11)), "retried once the gap has passed");
-        r.restored(None);
+        r.restored(None, s(11));
         assert!(!r.due(None, s(30)), "and only once");
     }
 
