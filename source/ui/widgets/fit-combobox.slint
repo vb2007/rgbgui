@@ -256,10 +256,12 @@ export component FitComboBox inherits Rectangle {
         accessible-role: none;
     }
 
+    // the whole drop-down's width, ring columns included, so the rings of drop-downs under it
+    // never show beside it
     list := PopupWindow {
-        x: combo.x;
+        x: 0;
         y: root.below ? combo.y + combo.height + 2px : combo.y - root.list-height - 2px;
-        width: combo.width;
+        width: root.width;
         height: root.list-height;
         // not on any click: a drag on the scroll thumb would close it
         close-policy: close-on-click-outside;
