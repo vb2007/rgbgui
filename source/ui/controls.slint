@@ -4,6 +4,7 @@ import { Backend, Control, ControlKind } from "model.slint";
 import { ColorSwatch } from "color-picker.slint";
 import { FocusRing } from "focus-ring.slint";
 import { ConfirmBody } from "confirm-popup.slint";
+import { Rail } from "edge.slint";
 import { KeyboardEditor } from "widgets/keyboard.slint";
 import { StripEditor } from "widgets/strip.slint";
 import { ButtonMapEditor } from "widgets/button-map.slint";
@@ -115,6 +116,10 @@ export component ControlRow inherits VerticalLayout {
                 min-height: slider.min-height;
                 preferred-height: slider.preferred-height;
                 horizontal-stretch: 1;
+
+                Rail {
+                    enabled: root.enabled;
+                }
 
                 slider := Slider {
                     accessible-id: root.aid;

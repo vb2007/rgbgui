@@ -1,5 +1,6 @@
 import { Button, SpinBox } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
+import { Edged } from "../edge.slint";
 import { ConfirmBody } from "../confirm-popup.slint";
 import { Backend, MacroStep } from "../model.slint";
 import { SearchList } from "search-list.slint";
@@ -28,6 +29,13 @@ component StepRow inherits Rectangle {
         Backend.macro-set-step(root.index, s);
     }
 
+    // The kind drop-down follows the step by assignment too: the ComboBox writes its own
+    // current-index (on a model change, and when it looks its value up), which replaces the
+    // binding below, and after a move ↑ or ↓ the row showed the old step's kind (#245).
+    changed step => {
+        kind-box.current-index = Backend.position(root.kinds, root.step.kind);
+    }
+
     VerticalLayout {
         // room for ↑ ↓ ✕ under the fields
         padding-bottom: root.one-line ? 0 : 6px + moves.preferred-height;
@@ -47,7 +55,7 @@ component StepRow inherits Rectangle {
             }
 
             // changing the kind starts a fresh step of that kind in the same place
-            FitComboBox {
+            kind-box := FitComboBox {
                 enabled: root.enabled;
                 // AT-SPI drops a ComboBox's value on Linux (Slint 1.19), so the choice goes in the description
                 label: root.label + " " + root.name + " kind";
@@ -127,20 +135,22 @@ component StepRow inherits Rectangle {
                 }
             }
 
-            if step.kind == 2: SpinBox {
-                width: 90px;
-                enabled: root.enabled;
-                accessible-label: root.label + " " + root.name + " button (1 is left)";
-                accessible-id: root.aid + "/button";
-                minimum: 1;
-                maximum: max(1, root.buttons);
-                property <int> current: root.step.button;
-                changed current => {
-                    self.value = current;
-                }
-                value: root.step.button;
-                edited(v) => {
-                    root.set({ kind: 2, button: v, down: root.step.down });
+            if step.kind == 2: Edged {
+                SpinBox {
+                    width: 90px;
+                    enabled: root.enabled;
+                    accessible-label: root.label + " " + root.name + " button (1 is left)";
+                    accessible-id: root.aid + "/button";
+                    minimum: 1;
+                    maximum: max(1, root.buttons);
+                    property <int> current: root.step.button;
+                    changed current => {
+                        self.value = current;
+                    }
+                    value: root.step.button;
+                    edited(v) => {
+                        root.set({ kind: 2, button: v, down: root.step.down });
+                    }
                 }
             }
             if step.kind <= 2: FitComboBox {
@@ -150,6 +160,12 @@ component StepRow inherits Rectangle {
                 description: self.current-value;
                 model: ["Press", "Release"];
                 current-index: root.step.down ? 0 : 1;
+                // follows the step after a pick replaced the binding above, as the SpinBoxes
+                // do: else a move or Discard left the box showing the old step's direction
+                property <int> current: root.step.down ? 0 : 1;
+                changed current => {
+                    self.current-index = current;
+                }
                 selected => {
                     root.set({
                         kind: root.step.kind,
@@ -162,21 +178,23 @@ component StepRow inherits Rectangle {
             if step.kind == 3: HorizontalLayout {
                 spacing: 6px;
 
-                SpinBox {
-                    width: 100px;
-                    enabled: root.enabled;
-                    accessible-label: root.label + " " + root.name + " delay in milliseconds";
-                    accessible-id: root.aid + "/delay";
-                    minimum: 0;
-                    maximum: 60000;
-                    step-size: 10;
-                    property <int> current: root.step.ms;
-                    changed current => {
-                        self.value = current;
-                    }
-                    value: root.step.ms;
-                    edited(v) => {
-                        root.set({ kind: 3, ms: v });
+                Edged {
+                    SpinBox {
+                        width: 100px;
+                        enabled: root.enabled;
+                        accessible-label: root.label + " " + root.name + " delay in milliseconds";
+                        accessible-id: root.aid + "/delay";
+                        minimum: 0;
+                        maximum: 60000;
+                        step-size: 10;
+                        property <int> current: root.step.ms;
+                        changed current => {
+                            self.value = current;
+                        }
+                        value: root.step.ms;
+                        edited(v) => {
+                            root.set({ kind: 3, ms: v });
+                        }
                     }
                 }
 
@@ -186,7 +204,7 @@ component StepRow inherits Rectangle {
                     color: Theme.muted;
                 }
             }
-            if step.kind >= 4: HorizontalLayout {
+            if step.kind >= 4: motion := HorizontalLayout {
                 spacing: 6px;
                 horizontal-stretch: 0;
                 // move: right and down are positive; scroll: up is positive
@@ -198,20 +216,22 @@ component StepRow inherits Rectangle {
                     color: Theme.muted;
                 }
 
-                SpinBox {
-                    width: 100px;
-                    enabled: root.enabled;
-                    accessible-label: root.label + " " + root.name + (root.step.kind == 4 ? " move right" : " scroll right");
-                    accessible-id: root.aid + "/dx";
-                    minimum: -parent.limit - 1;
-                    maximum: parent.limit;
-                    property <int> current: root.step.dx;
-                    changed current => {
-                        self.value = current;
-                    }
-                    value: root.step.dx;
-                    edited(v) => {
-                        root.set({ kind: root.step.kind, dx: v, dy: root.step.dy });
+                Edged {
+                    SpinBox {
+                        width: 100px;
+                        enabled: root.enabled;
+                        accessible-label: root.label + " " + root.name + (root.step.kind == 4 ? " move right" : " scroll right");
+                        accessible-id: root.aid + "/dx";
+                        minimum: -motion.limit - 1;
+                        maximum: motion.limit;
+                        property <int> current: root.step.dx;
+                        changed current => {
+                            self.value = current;
+                        }
+                        value: root.step.dx;
+                        edited(v) => {
+                            root.set({ kind: root.step.kind, dx: v, dy: root.step.dy });
+                        }
                     }
                 }
 
@@ -221,20 +241,22 @@ component StepRow inherits Rectangle {
                     color: Theme.muted;
                 }
 
-                SpinBox {
-                    width: 100px;
-                    enabled: root.enabled;
-                    accessible-label: root.label + " " + root.name + (root.step.kind == 4 ? " move down" : " scroll up");
-                    accessible-id: root.aid + "/dy";
-                    minimum: -parent.limit - 1;
-                    maximum: parent.limit;
-                    property <int> current: root.step.dy;
-                    changed current => {
-                        self.value = current;
-                    }
-                    value: root.step.dy;
-                    edited(v) => {
-                        root.set({ kind: root.step.kind, dx: root.step.dx, dy: v });
+                Edged {
+                    SpinBox {
+                        width: 100px;
+                        enabled: root.enabled;
+                        accessible-label: root.label + " " + root.name + (root.step.kind == 4 ? " move down" : " scroll up");
+                        accessible-id: root.aid + "/dy";
+                        minimum: -motion.limit - 1;
+                        maximum: motion.limit;
+                        property <int> current: root.step.dy;
+                        changed current => {
+                            self.value = current;
+                        }
+                        value: root.step.dy;
+                        edited(v) => {
+                            root.set({ kind: root.step.kind, dx: root.step.dx, dy: v });
+                        }
                     }
                 }
             }
@@ -413,20 +435,22 @@ export component MacroEditor inherits VerticalLayout {
                     color: Theme.muted;
                 }
 
-                SpinBox {
-                    width: 90px;
-                    enabled: root.can-edit;
-                    accessible-label: Backend.macro-edit.name + " repeat count";
-                    accessible-id: root.aid + "/repeat";
-                    minimum: 1;
-                    maximum: 65535;
-                    property <int> current: Backend.macro-edit.repeat;
-                    changed current => {
-                        self.value = current;
-                    }
-                    value: Backend.macro-edit.repeat;
-                    edited(v) => {
-                        Backend.macro-repeat(v);
+                Edged {
+                    SpinBox {
+                        width: 90px;
+                        enabled: root.can-edit;
+                        accessible-label: Backend.macro-edit.name + " repeat count";
+                        accessible-id: root.aid + "/repeat";
+                        minimum: 1;
+                        maximum: 65535;
+                        property <int> current: Backend.macro-edit.repeat;
+                        changed current => {
+                            self.value = current;
+                        }
+                        value: Backend.macro-edit.repeat;
+                        edited(v) => {
+                            Backend.macro-repeat(v);
+                        }
                     }
                 }
             }

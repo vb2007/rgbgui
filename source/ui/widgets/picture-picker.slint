@@ -1,6 +1,7 @@
 import { Button, LineEdit } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
 import { ConfirmBody } from "../confirm-popup.slint";
+import { Edged } from "../edge.slint";
 import { Backend } from "../model.slint";
 import { FitComboBox } from "fit-combobox.slint";
 
@@ -109,15 +110,17 @@ export component PicturePicker inherits VerticalLayout {
     HorizontalLayout {
         spacing: Theme.gap;
 
-        path := LineEdit {
-            placeholder-text: "Path to a PNG or JPEG file";
-            accessible-label: root.label + " file path";
-            enabled: root.enabled && !root.uploading;
-            text: root.mine ? Backend.picture.path : "";
-            accepted(t) => {
-                // like the Load button: one decode at a time
-                if !root.loading && !root.uploading {
-                    Backend.picture-load(root.device, root.control, t);
+        Edged {
+            path := LineEdit {
+                placeholder-text: "Path to a PNG or JPEG file";
+                accessible-label: root.label + " file path";
+                enabled: root.enabled && !root.uploading;
+                text: root.mine ? Backend.picture.path : "";
+                accepted(t) => {
+                    // like the Load button: one decode at a time
+                    if !root.loading && !root.uploading {
+                        Backend.picture-load(root.device, root.control, t);
+                    }
                 }
             }
         }

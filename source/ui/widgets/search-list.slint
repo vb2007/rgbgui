@@ -1,6 +1,7 @@
 import { LineEdit, ListView, Palette } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
 import { Backend } from "../model.slint";
+import { Edged, ScrollThumb } from "../edge.slint";
 
 // A filterable list: type to narrow it; Up and Down (or a click) pick, as in a list box, so the
 // pick is what screen readers announce and what the accent fill shows. Picking only stages.
@@ -41,79 +42,90 @@ export component SearchList inherits VerticalLayout {
         }
     }
 
-    search := LineEdit {
-        enabled: root.enabled;
-        placeholder-text: "Search";
-        accessible-label: "Search " + root.label;
-        edited(t) => {
-            root.query = t;
-            // the first Down picks the first match
-            root.cursor = -1;
-        }
-        key-pressed(e) => {
-            if e.text == Key.DownArrow {
-                root.pick(min(root.cursor + 1, root.shown.length - 1));
-                return accept;
+    Edged {
+        search := LineEdit {
+            enabled: root.enabled;
+            placeholder-text: "Search";
+            accessible-label: "Search " + root.label;
+            edited(t) => {
+                root.query = t;
+                // the first Down picks the first match
+                root.cursor = -1;
             }
-            if e.text == Key.UpArrow {
-                root.pick(max(root.cursor - 1, 0));
-                return accept;
-            }
-            if e.text == "\n" {
-                root.pick(root.cursor);
-                if root.cursor >= 0 {
-                    root.activated(root.shown[root.cursor]);
+            key-pressed(e) => {
+                if e.text == Key.DownArrow {
+                    root.pick(min(root.cursor + 1, root.shown.length - 1));
+                    return accept;
                 }
-                return accept;
+                if e.text == Key.UpArrow {
+                    root.pick(max(root.cursor - 1, 0));
+                    return accept;
+                }
+                if e.text == "\n" {
+                    root.pick(root.cursor);
+                    if root.cursor >= 0 {
+                        root.activated(root.shown[root.cursor]);
+                    }
+                    return accept;
+                }
+                reject
             }
-            reject
         }
     }
 
-    entries := ListView {
+    Rectangle {
         height: 6 * root.row-height;
-        accessible-role: list;
-        accessible-label: root.label;
-        for idx[i] in root.shown: Rectangle {
-            height: root.row-height;
-            // the pick is filled with the accent colour, at least 3:1 against the list
-            background: idx == root.picked ? Palette.accent-background : transparent;
-            accessible-role: list-item;
-            accessible-label: root.items[idx];
-            accessible-item-selected: idx == root.picked;
-            accessible-action-default => {
-                root.pick(i);
-            }
 
-            // while the search has focus (where Up and Down act), an inner ring in the pick's
-            // text colour, which contrasts with the fill in both themes
-            if search.has-focus && idx == root.picked: Rectangle {
-                x: 2px;
-                y: 2px;
-                width: parent.width - 4px;
-                height: parent.height - 4px;
-                border-width: 1.5px;
-                border-color: Palette.accent-foreground;
-            }
-
-            HorizontalLayout {
-                padding-left: 8px;
-
-                Text {
-                    text: root.items[idx];
-                    vertical-alignment: center;
-                    color: idx == root.picked ? Palette.accent-foreground : Theme.text;
-                    overflow: elide;
-                }
-            }
-
-            TouchArea {
-                enabled: root.enabled;
-                clicked => {
+        entries := ListView {
+            accessible-role: list;
+            accessible-label: root.label;
+            for idx[i] in root.shown: Rectangle {
+                height: root.row-height;
+                // the pick is filled with the accent colour, at least 3:1 against the list
+                background: idx == root.picked ? Palette.accent-background : transparent;
+                accessible-role: list-item;
+                accessible-label: root.items[idx];
+                accessible-item-selected: idx == root.picked;
+                accessible-action-default => {
                     root.pick(i);
-                    root.activated(idx);
+                }
+
+                // while the search has focus (where Up and Down act), an inner ring in the pick's
+                // text colour, which contrasts with the fill in both themes
+                if search.has-focus && idx == root.picked: Rectangle {
+                    x: 2px;
+                    y: 2px;
+                    width: parent.width - 4px;
+                    height: parent.height - 4px;
+                    border-width: 1.5px;
+                    border-color: Palette.accent-foreground;
+                }
+
+                HorizontalLayout {
+                    padding-left: 8px;
+
+                    Text {
+                        text: root.items[idx];
+                        vertical-alignment: center;
+                        color: idx == root.picked ? Palette.accent-foreground : Theme.text;
+                        overflow: elide;
+                    }
+                }
+
+                TouchArea {
+                    enabled: root.enabled;
+                    clicked => {
+                        root.pick(i);
+                        root.activated(idx);
+                    }
                 }
             }
+        }
+
+        ScrollThumb {
+            visible-height: entries.visible-height;
+            content-height: entries.content-height;
+            content-y: entries.content-y;
         }
     }
 

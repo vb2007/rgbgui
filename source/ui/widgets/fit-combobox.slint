@@ -1,10 +1,12 @@
 import { ComboBox } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
+import { Edge } from "../edge.slint";
 
 // The house drop-down (#201), used in place of the std ComboBox. Fluent sizes its box to the
 // current option only, and its list is exactly as wide as the box, so longer options were cut
 // short in the list. This one is as wide as its widest option, at any font size. The ComboBox
-// inside takes the focus and carries the accessible name, description and id.
+// inside takes the focus and carries the accessible name, description and id. A 1 px ring at
+// Theme.border marks its edge, which Fluent draws at 1.1:1 in the dark scheme (#146).
 export component FitComboBox inherits Rectangle {
     in property <[string]> model;
     in-out property <int> current-index;
@@ -19,9 +21,10 @@ export component FitComboBox inherits Rectangle {
     callback set-value(string);
     forward-focus: combo;
     // 48 px: Fluent's list rows inset their text by 46 (popup 4 + 4, row 6, text 16 + 16)
-    min-width: max(root.floor, widest.preferred-width + 48px);
-    min-height: combo.min-height;
-    preferred-height: combo.preferred-height;
+    // 2 px: the ring, 1 px each side
+    min-width: max(root.floor, widest.preferred-width + 48px + 2px);
+    min-height: combo.min-height + 2px;
+    preferred-height: combo.preferred-height + 2px;
     horizontal-stretch: 0;
     vertical-stretch: 0;
 
@@ -38,7 +41,8 @@ export component FitComboBox inherits Rectangle {
 
     // its own height, centred: a row beside a label that wraps is taller than a drop-down
     combo := ComboBox {
-        width: 100%;
+        x: 1px;
+        width: parent.width - 2 * self.x;
         height: self.min-height;
         y: (parent.height - self.height) / 2;
         model: root.model;
@@ -55,9 +59,17 @@ export component FitComboBox inherits Rectangle {
         }
     }
 
+    // the ring hugs the box, not the row it is centred in
+    Edge {
+        x: combo.x - 1px;
+        y: combo.y - 1px;
+        width: combo.width + 2px;
+        height: combo.height + 2px;
+    }
+
     // nothing picked, or the device can't tell: a dash, not an empty box
     if root.current-index < 0: Text {
-        x: 12px;
+        x: combo.x + 12px;
         text: "—";
         vertical-alignment: center;
         color: Theme.muted;
