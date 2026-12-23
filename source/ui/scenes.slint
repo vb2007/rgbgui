@@ -1,7 +1,8 @@
-import { Button, ComboBox, LineEdit, ScrollView } from "std-widgets.slint";
+import { Button, LineEdit, ScrollView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { Backend, SavedScene, SceneRow } from "model.slint";
 import { ColorSwatch } from "color-picker.slint";
+import { FitComboBox } from "widgets/fit-combobox.slint";
 
 // A solid swatch for a saved scene's colour: no gradients or animation (the user's eyesight).
 component Chip inherits Rectangle {
@@ -46,6 +47,8 @@ export component ScenesPage inherits Rectangle {
 
     ScrollView {
         VerticalLayout {
+            // as on the device page: the preferred height keeps every wrapped line
+            min-height: self.preferred-height;
             padding: Theme.pad;
             spacing: Theme.gap;
             alignment: start;
@@ -72,15 +75,16 @@ export component ScenesPage inherits Rectangle {
                     text: "Scene";
                     vertical-alignment: center;
                     color: Theme.text;
+                    wrap: word-wrap;
                 }
 
                 // AT-SPI drops ComboBox values, so the description says the choice too.
-                ComboBox {
-                    width: 240px;
-                    accessible-id: "scenes/kind";
-                    accessible-label: "Scene";
-                    accessible-description: self.current-value;
-                    accessible-action-set-value(v) => {
+                FitComboBox {
+                    floor: 240px;
+                    aid: "scenes/kind";
+                    label: "Scene";
+                    description: self.current-value;
+                    set-value(v) => {
                         Backend.scene-kind-text(v);
                     }
                     model: ["Off", "One colour", "Rainbow", "Two colours"];
@@ -97,6 +101,7 @@ export component ScenesPage inherits Rectangle {
                     text: Backend.scene-kind == 3 ? "Colours" : "Colour";
                     vertical-alignment: center;
                     color: Theme.text;
+                    wrap: word-wrap;
                 }
 
                 ColorSwatch {
@@ -155,6 +160,7 @@ export component ScenesPage inherits Rectangle {
             // Announced after Show, so a screen reader hears the outcome without looking for it.
             if Backend.scene-summary != "": Text {
                 text: Backend.scene-summary;
+                wrap: word-wrap;
                 color: Theme.text;
                 accessible-role: text;
                 accessible-label: self.text;
@@ -179,11 +185,12 @@ export component ScenesPage inherits Rectangle {
                         background: Theme.state-color(r.state);
                     }
 
+                    // Names wrap: nothing else on this page shows them.
                     Text {
                         width: Theme.label-width - 20px;
                         text: r.name;
                         font-weight: 600;
-                        overflow: elide;
+                        wrap: word-wrap;
                         color: Theme.text;
                     }
 
@@ -209,8 +216,10 @@ export component ScenesPage inherits Rectangle {
                 spacing: Theme.gap;
                 alignment: start;
 
+                // In rem, so it grows with the font and the placeholder fits. A name wider than
+                // the field, such as 24 w's, scrolls inside it; the saved list shows it whole.
                 name := LineEdit {
-                    width: 240px;
+                    width: 17rem;
                     placeholder-text: "Name, for example evening";
                     accessible-id: "scenes/save-name";
                     accessible-label: "Scene name";
@@ -267,12 +276,13 @@ export component ScenesPage inherits Rectangle {
                     }
                 }
 
+                // A name has no spaces; a fixed width breaks a long one anywhere.
                 Text {
                     width: Theme.label-width;
                     text: s.name;
                     font-weight: 600;
                     vertical-alignment: center;
-                    overflow: elide;
+                    wrap: word-wrap;
                     color: Theme.text;
                 }
 
@@ -295,29 +305,39 @@ export component ScenesPage inherits Rectangle {
                     }
                 }
 
+                // wraps rather than drop the second colour's code, which the chips don't show
                 Text {
                     width: 200px;
                     text: s.text;
                     vertical-alignment: center;
-                    overflow: elide;
+                    wrap: word-wrap;
                     color: Theme.muted;
                 }
 
-                Button {
-                    text: "Show";
-                    accessible-id: "scenes/saved/" + i + "/apply";
-                    accessible-label: "Show " + s.name;
-                    clicked => {
-                        Backend.apply-saved(i);
-                    }
-                }
+                // centred, at their own height, beside a name that wraps
+                VerticalLayout {
+                    alignment: center;
 
-                delete := Button {
-                    text: "Delete";
-                    accessible-id: "scenes/saved/" + i + "/delete";
-                    accessible-label: "Delete " + s.name;
-                    clicked => {
-                        root.ask-delete(i);
+                    HorizontalLayout {
+                        spacing: Theme.gap;
+
+                        Button {
+                            text: "Show";
+                            accessible-id: "scenes/saved/" + i + "/apply";
+                            accessible-label: "Show " + s.name;
+                            clicked => {
+                                Backend.apply-saved(i);
+                            }
+                        }
+
+                        delete := Button {
+                            text: "Delete";
+                            accessible-id: "scenes/saved/" + i + "/delete";
+                            accessible-label: "Delete " + s.name;
+                            clicked => {
+                                root.ask-delete(i);
+                            }
+                        }
                     }
                 }
             }

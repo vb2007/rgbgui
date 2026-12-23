@@ -1305,6 +1305,13 @@ fn ink(c: Rgb) -> Color {
     }
 }
 
+/// An action button's caption: its label without the note in brackets. Buttons neither wrap
+/// nor elide, so a long caption ran past the page at a large font (#201); the label column
+/// beside the button shows the whole label.
+fn caption(label: &str) -> &str {
+    label.split_once(" (").map_or(label, |(name, _)| name)
+}
+
 /// Accessible text for a colour; transparent is how the UI marks a colour the device can't report.
 fn hex(c: Color) -> String {
     if c.alpha() == 0 {
@@ -1535,7 +1542,10 @@ fn control(c: model::Control) -> Control {
             out.on = on.unwrap_or(false);
             out.unknown = on.is_none();
         }
-        Kind::Action => out.kind = ControlKind::Action,
+        Kind::Action => {
+            out.kind = ControlKind::Action;
+            out.text = caption(&out.label).into();
+        }
         Kind::Readout(text) => {
             out.kind = ControlKind::Readout;
             out.text = text.into();
@@ -1696,6 +1706,15 @@ fn extent(keys: &[model::Key]) -> (f32, f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn action_captions_drop_the_note_in_brackets() {
+        assert_eq!(
+            caption("Reset lighting (all effects and per-LED mode off)"),
+            "Reset lighting"
+        );
+        assert_eq!(caption("Save to card"), "Save to card");
+    }
 
     #[test]
     fn the_scenes_page_kinds_map_to_scenes() {
