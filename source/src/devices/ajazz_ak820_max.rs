@@ -2957,6 +2957,28 @@ fn settings_frames(s: &State) -> Vec<(&'static str, Option<Report>)> {
     SETTINGS.into_iter().zip(frames).collect()
 }
 
+/// A backed-up settings frame rebuilt through its encoder from its own bytes; equal to it only
+/// if it's exactly what `settings_frames` writes under that name (opcode, ranges, checksum).
+fn rebuild_setting(name: &str, r: &Report) -> Option<Report> {
+    match name {
+        "lighting" => encode_ledparam(&LedParam {
+            mode: r[1],
+            speed: r[2],
+            brightness: r[3],
+            flags: r[4],
+            rgb: [r[5], r[6], r[7]],
+        }),
+        "options" => Some(packet(op::SET_KBOPTION, &[0, r[2], r[3], r[4]])),
+        "debounce" => encode_debounce(r[2]),
+        "sleep" => {
+            encode_sleep([0, 1, 2, 3].map(|i| u16::from_le_bytes([r[8 + 2 * i], r[9 + 2 * i]])))
+        }
+        "preset" => encode_hall_preset(r[1]),
+        "layer" => encode_layer(r[1]),
+        _ => None,
+    }
+}
+
 fn to_hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
@@ -3080,7 +3102,9 @@ impl ResetBackup {
             .map(|want| {
                 let (name, hex) = lines.next()?.split_once(' ')?;
                 let r: Report = from_hex(hex)?.try_into().ok()?;
-                (name == *want).then(|| (name.to_string(), r))
+                // only the frame its own encoder builds goes out under that name
+                (name == *want && rebuild_setting(name, &r) == Some(r))
+                    .then(|| (name.to_string(), r))
             })
             .collect::<Option<Vec<_>>>()
             .ok_or_else(|| bad("settings.txt"))?;
@@ -3518,7 +3542,9 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
         match write {
             RestoreWrite::Frame(_, frame) => {
                 let (link, _) = self.link()?;
-                link.write(&frame)
+                link.write(&frame)?;
+                self.remember(&frame); // the cache follows every SET that lands (#234)
+                Ok(())
             }
             RestoreWrite::Slot(layer, slot, code) => self.write_slot(layer, slot, code, None),
             RestoreWrite::Macro(slot, repeat, steps) => {
@@ -6233,6 +6259,31 @@ mod tests {
         );
     }
 
+    /// Each setting's frame rebuilds only from its own bytes and name: a changed opcode or
+    /// checksum, or another setting's name, doesn't.
+    #[test]
+    fn settings_frames_rebuild_only_under_their_own_name() {
+        let frames = settings_frames(&captured_state());
+        for (name, frame) in &frames {
+            let frame = frame.unwrap();
+            assert_eq!(rebuild_setting(name, &frame), Some(frame), "{name}");
+            let mut keymap = frame;
+            keymap[0] = op::SET_KEY_SLOT;
+            assert_ne!(rebuild_setting(name, &keymap), Some(keymap), "{name}");
+            let mut sum = frame;
+            let at = if *name == "lighting" { 8 } else { 7 };
+            sum[at] ^= 1;
+            assert_ne!(rebuild_setting(name, &sum), Some(sum), "{name}");
+            for (other, _) in frames.iter().filter(|(n, _)| n != name) {
+                assert_ne!(
+                    rebuild_setting(other, &frame),
+                    Some(frame),
+                    "{name} as {other}"
+                );
+            }
+        }
+    }
+
     /// A backup of `state` with empty keymaps and macros.
     fn backup_of(state: &State) -> ResetBackup {
         ResetBackup {
@@ -6299,7 +6350,7 @@ mod tests {
         // each damaged or missing part is named, one at a time, from a whole backup
         let settings = std::fs::read_to_string(new.join("settings.txt")).unwrap();
         let cut = settings.lines().take(6).collect::<Vec<_>>().join("\n") + "\n";
-        let damage: [(&str, &dyn Fn()); 6] = [
+        let damage: [(&str, &dyn Fn()); 7] = [
             ("layer6.bin", &|| {
                 std::fs::write(new.join("layer6.bin"), [0; 10]).unwrap()
             }),
@@ -6318,6 +6369,11 @@ mod tests {
             }),
             ("picture.bin", &|| {
                 std::fs::remove_file(new.join("picture.bin")).unwrap()
+            }),
+            ("settings.txt", &|| {
+                // debounce's opcode flipped to a keymap write (0x13)
+                let flipped = settings.replace("debounce 11", "debounce 13");
+                std::fs::write(new.join("settings.txt"), flipped).unwrap()
             }),
         ];
         for (part, harm) in damage {
