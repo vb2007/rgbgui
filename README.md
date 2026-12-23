@@ -63,7 +63,7 @@ Before 0.55, `hyprland.conf` takes the same binds as `bind = SUPER, F9, exec, rg
 
 ## Restoring settings at login
 
-`rgbgui --apply` writes back the saved settings of each device whose "Restore on reconnect" switch is on, then exits. If the app runs, it asks the app to do it. Otherwise it does it itself, with no window. It exits 0 once that's done or queued, 1 if the running app didn't take it, and 2 for any other arguments. Run it at login to get your settings back after a cold boot without opening the window. For example, add `exec-once = rgbgui --apply` to `hyprland.conf`, or put a `.desktop` file with `Exec=rgbgui --apply` in `~/.config/autostart/`. The running app also writes them back after a suspend. It learns of the wake-up from logind, or, without logind, from the clocks within 30 s. A device that is off when asked is left alone, and its settings come back when it comes back on.
+`rgbgui --apply` writes back the saved settings of each device whose "Restore on reconnect" switch is on, then exits. If the app runs, it asks the app to do it. Otherwise it does it itself, with no window. It exits 0 once that's done or queued, 1 if the running app didn't take it, and 2 for any other arguments. Run it at login to get your settings back after a cold boot without opening the window. For example, add `exec-once = rgbgui --apply` to `hyprland.conf`, or put a `.desktop` file with `Exec=rgbgui --apply` in `~/.config/autostart/`. The running app also writes them back after a suspend. It learns of the wake-up from logind, or, without logind, from the clocks within 30 s. A device that is off when asked is left alone, and while the app runs, its settings come back when it comes back on.
 
 ## Tray and notifications
 

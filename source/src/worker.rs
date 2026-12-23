@@ -30,8 +30,9 @@ pub enum Command {
     /// Shows a lighting scene on every device (#76).
     Scene(Scene),
     /// Restores the saved settings of every device whose "Restore on reconnect" is on, as
-    /// after a power-on (#82): `rgbgui --apply`, a resume from suspend. Only a device it
-    /// restores replies.
+    /// after a power-on (#82): `rgbgui --apply`, a resume from suspend. Each device that can
+    /// restore replies with a fresh read, toggle on or off, numbered like the command; with no
+    /// such device nothing replies.
     Restore,
 }
 
@@ -1885,6 +1886,8 @@ mod tests {
         refuse: Option<(&'static str, io::ErrorKind)>,
         /// Reads that show nothing, like a headset that is off.
         off_reads: usize,
+        /// Reads that work: every one after them times out.
+        ok_reads: usize,
     }
 
     impl Device for Forgetful {
@@ -1899,6 +1902,10 @@ mod tests {
         }
         fn controls(&mut self) -> io::Result<Vec<Control>> {
             self.reconnected = self.reads.pop_front().flatten();
+            if self.ok_reads == 0 {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            self.ok_reads -= 1;
             if self.off_reads > 0 {
                 self.off_reads -= 1;
                 return Ok(Vec::new());
@@ -1978,6 +1985,7 @@ mod tests {
             writes: Arc::clone(&writes),
             refuse,
             off_reads,
+            ok_reads: usize::MAX,
         };
         let (tx, rx) = mpsc::channel();
         commands.into_iter().for_each(|c| tx.send(c).unwrap());
@@ -2327,6 +2335,7 @@ mod tests {
             writes: Arc::clone(&writes),
             refuse: None,
             off_reads: 0,
+            ok_reads: usize::MAX,
         };
         apply(vec![Box::new(device)]);
         let writes = std::mem::take(&mut *writes.lock().unwrap());
@@ -2335,6 +2344,26 @@ mod tests {
             ("color".into(), Value::Color([0, 0, 255])),
         ];
         assert_eq!(writes, restored);
+        saved_keys(id);
+    }
+
+    #[test]
+    fn a_restore_asked_of_a_device_that_no_longer_answers_writes_nothing() {
+        // read at startup, then gone by the time it is asked: its list from before is stale
+        let id = "test:restore-asked-stale";
+        save_forgetful(id);
+        let writes = Arc::default();
+        let device = Forgetful {
+            id,
+            reads: Default::default(),
+            reconnected: None,
+            writes: Arc::clone(&writes),
+            refuse: None,
+            off_reads: 0,
+            ok_reads: 1,
+        };
+        apply(vec![Box::new(device)]);
+        assert_eq!(*writes.lock().unwrap(), []);
         saved_keys(id);
     }
 }

@@ -970,7 +970,7 @@ struct Batch {
 
 impl Link {
     fn send(&mut self, command: Command) -> Option<u64> {
-        // a Restore replies only from a device it restores, so nothing may wait on it
+        // a Restore gets no reply when no device can restore, so nothing may wait on it
         let write = !matches!(command, Command::Refresh | Command::Restore);
         self.tx.as_ref()?.send(command).ok()?;
         self.sent += 1;
