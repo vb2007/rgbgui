@@ -18,7 +18,8 @@ export component StripEditor inherits VerticalLayout {
     callback fill(color);
     callback led-text(int, string); // (led index, "#rrggbb")
     private property <color> brush: #ff0000;
-    private property <length> dot: 22px;
+    // 22 px at the desktop's 14.67 px font, growing with it (#147)
+    private property <length> dot: 1.5rem;
     private property <int> per-row: max(1, (self.width / (dot + 6px)).floor());
     private property <int> cursor; // the LED the keyboard cursor is on
 
@@ -29,7 +30,8 @@ export component StripEditor inherits VerticalLayout {
         }
     }
     // room under the controls for the hint below the LED count field
-    spacing: Theme.gap + 6px;
+    // at least the hint's height (0.9rem, with some room), so the Brush row never covers it
+    spacing: max(Theme.gap + 6px, 1.2rem + 2px);
     // The count is typed into a field and only sent on Enter, focus loss or an accessibility
     // set-value: every count sent truncates or extends the strip on the device, so neither the
     // digits of "45" nor mouse-wheel steps may reach it one by one.
@@ -72,7 +74,7 @@ export component StripEditor inherits VerticalLayout {
         // The field, with the "Enter to apply" hint drawn under it: the hint takes no layout
         // space, so it can't widen the row or re-wrap the LEDs at narrow widths.
         Rectangle {
-            width: 80px;
+            width: 5.5rem;
             min-height: count-edit.min-height;
             preferred-height: count-edit.preferred-height;
 
@@ -122,6 +124,12 @@ export component StripEditor inherits VerticalLayout {
                 root.commit(root.pending + step);
             }
         }
+    }
+
+    // the brush on a line of its own: beside the count it ran past the page at a large font (#147)
+    HorizontalLayout {
+        spacing: Theme.gap;
+        alignment: start;
 
         Text {
             text: "Brush";
