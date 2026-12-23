@@ -79,22 +79,30 @@ home=$(getent passwd "$user" | cut -d: -f6)
 as_user() { if [ "$user" = root ]; then "$@"; else runuser -u "$user" -- "$@"; fi; }
 
 # install.sh --autostart's entry: in ~/.config, and in XDG_CONFIG_HOME when it was passed through
-# to the user's own write.
-if [ -n "$home" ]; then
-    places=$home/.config
-    case ${XDG_CONFIG_HOME:-} in
-        /*) if [ "$user" != root ]; then places="$places $XDG_CONFIG_HOME"; fi ;;
-    esac
-    for c in $places; do
-        entry=$c/autostart/rgbgui-apply.desktop
-        if [ -e "$entry" ] || [ -L "$entry" ]; then
-            if as_user rm -f "$entry"; then
-                echo "Removed the login autostart $entry."
-            else
-                echo "warning: couldn't remove $entry as $user" >&2
-            fi
+# to the user's own write, inside their home. As root, only from folders that are root's.
+remove_entry() {
+    entry=$1/autostart/rgbgui-apply.desktop
+    [ -e "$entry" ] || [ -L "$entry" ] || return 0
+    for d in "$1" "$1/autostart"; do
+        if [ "$user" = root ] && [ "$(stat -L -c %u -- "$d" 2>/dev/null)" != 0 ]; then
+            echo "warning: $d isn't root's; left $entry" >&2
+            return 0
         fi
     done
+    if as_user rm -f "$entry"; then
+        echo "Removed the login autostart $entry."
+    else
+        echo "warning: couldn't remove $entry as $user" >&2
+    fi
+}
+if [ -n "$home" ]; then
+    remove_entry "$home/.config"
+    if [ "$user" != root ] && [ -n "${XDG_CONFIG_HOME:-}" ]; then
+        case $(realpath -ms -- "$XDG_CONFIG_HOME") in
+            "$home"/.config) ;;
+            "$home"/*) remove_entry "$XDG_CONFIG_HOME" ;;
+        esac
+    fi
 fi
 
 config=$home/.config/rgbgui

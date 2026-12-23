@@ -72,19 +72,31 @@ done
 # The login autostart belongs to the user who ran sudo (or doas), not root, and is written as
 # that user, so a link planted in their folder can't make root overwrite another file. Plain
 # root (su without -, or no sudo) writes only into root's own ~/.config, never a path from the
-# environment: XDG_CONFIG_HOME counts only when the write drops to the user.
+# environment: XDG_CONFIG_HOME counts only when the write drops to the user, and only inside
+# their home (pam_env can set root's own under plain sudo).
 user=${SUDO_USER:-${DOAS_USER:-root}}
 home=$(getent passwd "$user" | cut -d: -f6)
 config=$home/.config
-case ${XDG_CONFIG_HOME:-} in
-    /*) if [ "$user" != root ]; then config=$XDG_CONFIG_HOME; fi ;;
-esac
+if [ "$user" != root ] && [ -n "${XDG_CONFIG_HOME:-}" ]; then
+    case $(realpath -ms -- "$XDG_CONFIG_HOME") in
+        "$home"/*) config=$XDG_CONFIG_HOME ;;
+    esac
+fi
 entry=$config/autostart/rgbgui-apply.desktop
 as_user() { if [ "$user" = root ]; then "$@"; else runuser -u "$user" -- "$@"; fi; }
-# Turned off in the desktop's own settings (KDE and Xfce write Hidden=true): counts as off.
-enabled() { as_user test -f "$entry" && ! as_user grep -qsxE 'Hidden=true|X-GNOME-Autostart-enabled=false' "$entry"; }
+# Turned off in the desktop's own settings (KDE and Xfce write Hidden=true, GNOME and MATE
+# their Autostart-enabled=false), however it's spaced or line-ended: counts as off.
+off_in_desktop() {
+    as_user grep -qsE '^[[:space:]]*(Hidden[[:space:]]*=[[:space:]]*true|X-(GNOME|MATE)-Autostart-enabled[[:space:]]*=[[:space:]]*false)[[:space:]]*$' "$entry"
+}
+enabled() { as_user test -f "$entry" && ! off_in_desktop; }
+if [ "$user" != root ] && ! command -v runuser >/dev/null; then
+    echo "warning: runuser (util-linux) isn't installed; skipped the login autostart" >&2
+    home=
+fi
 for d in "$config" "$config/autostart"; do
-    if [ "$user" = root ] && [ -e "$d" ] && [ "$(stat -c %u -- "$d")" != 0 ]; then
+    # -L: a link counts by what it points to, so a link into a user's folder isn't root's
+    if [ "$user" = root ] && [ -e "$d" ] && [ "$(stat -L -c %u -- "$d")" != 0 ]; then
         echo "warning: $d isn't root's; skipped the login autostart" >&2
         home=
     fi
@@ -129,9 +141,15 @@ other compositors add exec-once = rgbgui --apply to their config, or use --no-au
     no)
         as_user rm -f "$entry" || echo "warning: couldn't remove $entry as $user" >&2
         login=$off ;;
-    *) if [ -n "$home" ] && [ -e "$entry" ]; then
+    *) if [ -z "$home" ] || [ ! -e "$entry" ]; then
+        login=$off
+    elif [ -d "$entry" ]; then
+        echo "warning: $entry is a folder, not an autostart entry; left as it is" >&2
+        login=$off
+    elif off_in_desktop; then
         login="The login autostart $entry is turned off in your desktop's settings; kept as it is."
     else
+        echo "warning: couldn't read $entry as $user; left as it is" >&2
         login=$off
     fi ;;
 esac

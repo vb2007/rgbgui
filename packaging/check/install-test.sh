@@ -108,3 +108,35 @@ echo "victim dir: $(cat /etc/rgbgui-victimdir/rgbgui/keep)"
 echo "-- as root without sudo: root's own folder"
 ./install.sh --autostart >/dev/null 2>&1; stat -c '%U:%G %a %n' /root/.config/autostart/rgbgui-apply.desktop
 ./uninstall.sh >/dev/null 2>&1; test -e /root/.config/autostart/rgbgui-apply.desktop && echo "LEFT FOR ROOT" || echo "removed for root"
+echo "-- a link at root's autostart into a user's folder"
+rm -rf /root/.config/autostart && runuser -u tester -- mkdir -p /home/tester/.config/autostart
+ln -s /home/tester/.config/autostart /root/.config/autostart
+./install.sh --autostart 2>&1 | grep warning
+on "ROOT WROTE THROUGH THE LINK" "nothing written through the link"
+runuser -u tester -- sh -c 'echo x >~/.config/autostart/rgbgui-apply.desktop'
+./uninstall.sh 2>&1 | grep warning
+on "kept: root removes nothing through the link" "ROOT REMOVED THROUGH THE LINK"
+rm -f /root/.config/autostart "$a"
+echo "-- XDG_CONFIG_HOME with a space"
+SUDO_USER=tester XDG_CONFIG_HOME="/home/tester/my config" ./install.sh --autostart >/dev/null 2>&1
+stat -c '%U %n' "/home/tester/my config/autostart/rgbgui-apply.desktop"
+SUDO_USER=tester XDG_CONFIG_HOME="/home/tester/my config" ./uninstall.sh 2>&1 | grep autostart
+test -e "/home/tester/my config/autostart/rgbgui-apply.desktop" && echo "LEFT WITH A SPACE" || echo "removed with a space"
+echo "-- other spellings of off"
+for off in 'Hidden = true' "$(printf 'Hidden=true\r')" 'X-MATE-Autostart-enabled=false' ' X-GNOME-Autostart-enabled = false'; do
+    SUDO_USER=tester ./install.sh --autostart >/dev/null 2>&1
+    runuser -u tester -- sh -c 'printf "%s\n" "$1" >>"$2"' sh "$off" "$a"
+    SUDO_USER=tester ./install.sh >/dev/null 2>&1
+    shown=$(printf '%s' "$off" | awk '{gsub(/\r/, "<CR>")} 1')
+    if grep -qF -- "$off" "$a"; then echo "kept off: $shown"; else echo "TURNED BACK ON: $shown"; fi
+done
+rm -f "$a"
+echo "-- a folder at the entry's path"
+runuser -u tester -- mkdir -p "$a"
+SUDO_USER=tester ./install.sh 2>&1 | grep -E "warning|turned off"
+rmdir "$a"
+echo "-- pam_env's XDG_CONFIG_HOME=/root/.config under sudo"
+SUDO_USER=tester XDG_CONFIG_HOME=/root/.config ./install.sh --autostart >/dev/null 2>&1
+on "made in the user's ~/.config" "NOT MADE"
+test -e /root/.config/autostart/rgbgui-apply.desktop && echo "WRITTEN TO ROOT'S" || echo "nothing in root's"
+SUDO_USER=tester XDG_CONFIG_HOME=/root/.config ./uninstall.sh 2>&1 | grep autostart
