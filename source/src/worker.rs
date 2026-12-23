@@ -269,6 +269,7 @@ fn serve(
                 name: device.name(),
                 kind: device.kind(),
                 lighting: device.has_lighting(),
+                slow_read: device.slow_read(),
                 volatile,
                 device,
                 cache: Vec::new(),
@@ -293,12 +294,15 @@ fn serve(
         .filter_map(|(i, s)| Some((i, s.id.clone(), s.call(|d| Ok(d.watcher())).ok()??)))
         .collect();
     let (inbox, queued) = merge(commands, watchers);
-    // #226: every device is listed before any is read, then each arrives as it's read, so one
-    // slow read (the AK820's, seconds) never keeps the window empty
+    // #226: every device is listed before any is read, then each arrives as it's read, the
+    // slow readers (the AK820, about 1 s) last, so none waits behind them
     let start = Instant::now();
     send(Update::Devices(slots.iter().map(Slot::listed).collect()));
+    let mut order: Vec<usize> = (0..slots.len()).collect();
+    order.sort_by_key(|&i| slots[i].slow_read);
     let mut reads = Vec::new();
-    for slot in slots.iter_mut() {
+    for i in order {
+        let slot = &mut slots[i];
         let t = Instant::now();
         send(Update::Device(slot.state(Ok(()))));
         reads.push(format!("{} read in {:.1?}", slot.id, t.elapsed()));
@@ -572,6 +576,8 @@ struct Slot {
     kind: DeviceKind,
     /// `Device::has_lighting`: a scene leaves the device out when false.
     lighting: bool,
+    /// `Device::slow_read`: read after the others at startup.
+    slow_read: bool,
     /// The last controls read from the device: kept when a read fails.
     cache: Vec<Control>,
     /// Set once the driver panicked. Its state may be torn mid-call, so it is never called
@@ -1376,6 +1382,92 @@ mod tests {
         );
     }
 
+    /// Reads fine only once `listed` is set (the list went out), after waiting on `gate`.
+    struct Reader {
+        id: &'static str,
+        slow: bool,
+        listed: Arc<AtomicBool>,
+        gate: Option<Receiver<()>>,
+    }
+
+    impl Device for Reader {
+        fn id(&self) -> String {
+            self.id.into()
+        }
+        fn name(&self) -> String {
+            self.id.into()
+        }
+        fn kind(&self) -> DeviceKind {
+            DeviceKind::Other
+        }
+        fn controls(&mut self) -> io::Result<Vec<Control>> {
+            if let Some(gate) = &self.gate {
+                let _ = gate.recv_timeout(Duration::from_secs(5));
+            }
+            if !self.listed.load(Ordering::Acquire) {
+                return Err(io::Error::other("read before the list went out"));
+            }
+            Ok(vec![Control::new("x", "X", Kind::Readout("1".into()))])
+        }
+        fn set(&mut self, _: &str, _: &Value) -> io::Result<()> {
+            Ok(())
+        }
+        fn slow_read(&self) -> bool {
+            self.slow
+        }
+    }
+
+    #[test]
+    fn startup_reads_after_listing_and_a_slow_reader_last() {
+        let listed = Arc::new(AtomicBool::new(false));
+        let (open, gate) = mpsc::channel();
+        let reader = |id, slow, gate| -> Box<dyn Device> {
+            Box::new(Reader {
+                id,
+                slow,
+                listed: listed.clone(),
+                gate,
+            })
+        };
+        // the slow one is listed first, as the AK820 is
+        let devices = vec![
+            reader("test:slow", true, Some(gate)),
+            reader("test:quick", false, None),
+        ];
+        let (tx, rx) = mpsc::channel::<Command>();
+        let (utx, updates) = mpsc::channel();
+        let seen = listed.clone();
+        let worker = thread::spawn(move || {
+            run(devices, rx, |u| {
+                if matches!(u, Update::Devices(_)) {
+                    seen.store(true, Ordering::Release);
+                }
+                utx.send(u).unwrap()
+            })
+        });
+        let next = || updates.recv_timeout(Duration::from_secs(5)).unwrap();
+        let Update::Devices(list) = next() else {
+            panic!("the list first")
+        };
+        let ids: Vec<&str> = list.iter().map(|d| d.id.as_str()).collect();
+        assert_eq!(ids, ["test:slow", "test:quick"], "the list keeps its order");
+        // the quick one is read while the slow one still waits on its gate
+        let Update::Device(quick) = next() else {
+            panic!("a read")
+        };
+        assert_eq!(
+            (quick.id.as_str(), &quick.status),
+            ("test:quick", &Status::Ok)
+        );
+        open.send(()).unwrap();
+        let Update::Device(slow) = next() else {
+            panic!("a read")
+        };
+        assert_eq!((slow.id.as_str(), &slow.status), ("test:slow", &Status::Ok));
+        drop(tx);
+        worker.join().unwrap();
+    }
+
     #[test]
     fn startup_lists_every_device_before_reading_any() {
         let (tx, rx) = mpsc::channel::<Command>();
@@ -1543,10 +1635,12 @@ mod tests {
             thread::spawn(move || run(vec![Box::new(device)], rx, |u| utx.send(u).unwrap()));
         let next = || updates.recv_timeout(Duration::from_secs(5)).unwrap();
         let reads = |d: &DeviceState| d.controls[0].kind.clone();
-        let Update::Devices(all) = next() else {
-            panic!("detection first")
+        assert!(matches!(next(), Update::Devices(_)), "detection first");
+        // then the device as it's read (#226)
+        let Update::Device(d) = next() else {
+            panic!("the startup read")
         };
-        assert_eq!(reads(&all[0]), Kind::Readout("1".into()));
+        assert_eq!(reads(&d), Kind::Readout("1".into()));
         let quiet = || updates.recv_timeout(Duration::from_millis(100)).is_err();
         assert!(quiet(), "nothing pushed, nothing read");
 

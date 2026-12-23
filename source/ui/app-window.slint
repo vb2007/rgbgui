@@ -77,9 +77,9 @@ component DeviceItem inherits Rectangle {
     border-color: Theme.focus;
     accessible-role: list-item;
     accessible-label: device.name;
-    // The dot shows the state only in colour; say it in words too, and the id, which the
-    // item may cut short.
-    accessible-description: Theme.state-text(device.state) + ", " + device.detail;
+    // The dot shows the state only in colour; say it in words too (or that it's still being
+    // read), and the id, which the item may cut short.
+    accessible-description: (device.reading ? "Reading the device" : Theme.state-text(device.state)) + ", " + device.detail;
     accessible-item-selected: selected;
     accessible-id: "device:" + device.id;
     accessible-action-default => {
@@ -138,7 +138,7 @@ component DeviceItem inherits Rectangle {
             width: 10px;
             height: 10px;
             border-radius: 5px;
-            background: Theme.state-color(device.state);
+            background: device.reading ? Theme.idle : Theme.state-color(device.state);
         }
 
         VerticalLayout {
@@ -225,9 +225,15 @@ component DevicePage inherits VerticalLayout {
         device: root.device;
     }
 
-    if device.reading: Text {
-        text: "Reading the device…";
+    // Always there, so a screen reader announces the change (#226); no height when empty.
+    Text {
+        text: device.reading ? "Reading the device…" : "";
+        accessible-id: "reading:" + device.id;
+        height: device.reading ? self.preferred-height : 0px;
         color: Theme.muted;
+        accessible-role: text;
+        accessible-label: self.text;
+        accessible-live-region: polite;
     }
 
     ScrollView {
@@ -359,7 +365,11 @@ export component AppWindow inherits Window {
         if Backend.scenes-page: ScenesPage { }
         if !Backend.scenes-page && Backend.devices.length == 0: Text {
             text: Backend.devices-listed ? "No devices found." : "Looking for devices…";
+            accessible-id: "no-devices";
             color: Theme.muted;
+            accessible-role: text;
+            accessible-label: self.text;
+            accessible-live-region: polite;
             horizontal-alignment: center;
             vertical-alignment: center;
         }

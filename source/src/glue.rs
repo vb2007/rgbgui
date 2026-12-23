@@ -325,9 +325,17 @@ fn devices(n: usize) -> String {
 
 /// The tray tooltip: the app's status (devices, and how many need attention) and the last
 /// scene's summary.
-fn tray_status(devices: &[(SharedString, DeviceState)], scene: Option<&str>) -> String {
+/// `reading`: devices listed at startup but not read yet (#226).
+fn tray_status(
+    devices: &[(SharedString, DeviceState)],
+    reading: usize,
+    scene: Option<&str>,
+) -> String {
     let attention = devices.iter().filter(|d| d.1 != DeviceState::Ok).count();
     let mut s = format!("RGB GUI · {}", self::devices(devices.len()));
+    if reading > 0 {
+        s += &format!(" · {reading} being read");
+    }
     if attention > 0 {
         s += &format!(" · {attention} need attention");
     }
@@ -607,8 +615,9 @@ pub fn connect(ui: &AppWindow) -> Connection {
         }
         let state = t.lock().unwrap();
         if let Some(tray) = state.tray.as_ref().and_then(|w| w.upgrade()) {
+            let reading = devices.iter().filter(|d| d.reading).count();
             let list: Vec<_> = devices.iter().map(|d| (d.name, d.state)).collect();
-            tray.set_status(tray_status(&list, state.scene.as_deref()).into());
+            tray.set_status(tray_status(&list, reading, state.scene.as_deref()).into());
         }
         drop(state);
         follow_grid(&ui, &mut gs.lock().unwrap());
@@ -1914,11 +1923,15 @@ mod tests {
             d("mouse", DeviceState::Disconnected),
         ];
         assert_eq!(
-            tray_status(&all, None),
+            tray_status(&all, 0, None),
             "RGB GUI · 3 devices · 2 need attention"
         );
         assert_eq!(
-            tray_status(&all[..1], Some("Last scene: shown on 1 of 1 device")),
+            tray_status(&all, 1, None),
+            "RGB GUI · 3 devices · 1 being read · 2 need attention"
+        );
+        assert_eq!(
+            tray_status(&all[..1], 0, Some("Last scene: shown on 1 of 1 device")),
             "RGB GUI · 1 device\nLast scene: shown on 1 of 1 device"
         );
     }
@@ -2101,24 +2114,24 @@ mod tests {
 
     #[test]
     fn a_devices_own_update_clears_its_reading_mark() {
-        let listed = Device {
+        // as the worker sends them: listed (no controls), then read, here also with none
+        let state = |status| worker::DeviceState {
             id: "d".into(),
-            reading: true,
-            ..Default::default()
+            name: "D".into(),
+            kind: model::DeviceKind::Other,
+            status,
+            controls: Vec::new(),
+            seq: 0,
         };
-        let devices = VecModel::from(vec![listed]);
-        let read = Device {
-            id: "d".into(),
-            controls: model([control(model::Control::new(
-                "t",
-                "T",
-                Kind::Toggle(Some(true)),
-            ))]),
-            ..Default::default()
-        };
-        sync_device(&devices, 0, read, true);
-        let d = devices.row_data(0).unwrap();
-        assert!(!d.reading && d.controls.row_count() == 1);
+        for read in [worker::Status::Ok, worker::Status::Error("gone".into())] {
+            let listed = Device {
+                reading: true,
+                ..device(state(worker::Status::Ok))
+            };
+            let devices = VecModel::from(vec![listed]);
+            sync_device(&devices, 0, device(state(read.clone())), true);
+            assert!(!devices.row_data(0).unwrap().reading, "{read:?}");
+        }
     }
 
     #[test]
