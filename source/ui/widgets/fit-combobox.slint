@@ -156,7 +156,9 @@ export component FitComboBox inherits Rectangle {
     // 48 px: the list's rows inset their text by 12 each side, plus its edge and room for the
     // scroll thumb; Fluent's box insets the same text by about as much
     // 2 px: the ring, 1 px each side
-    min-width: max(root.floor, widest.preferred-width + 48px + 2px);
+    // whole pixels (#278): the width sets the x of what follows in a row, so a fraction would
+    // put the rings beside it between pixels
+    min-width: Math.ceil(max(root.floor, widest.preferred-width + 48px + 2px) / 1px) * 1px;
     min-height: combo.min-height + 2px;
     preferred-height: combo.preferred-height + 2px;
     horizontal-stretch: 0;
