@@ -613,6 +613,10 @@ fn dry_run_text() -> String {
         if plan.prefix == "steam_controller:" {
             out += "  first: set hold = Bool(true) when the hold is offered (lizard_mode=Y)\n";
         }
+        if plan.prefix == "gigabyte_fusion2:" {
+            out += "  note: colours go out as shown: the test's private config dir stores no white \
+                    balance (the app scales each zone by its stored preset)\n";
+        }
         for look in LOOKS {
             let writes = (plan.writes)(look);
             if writes.is_empty() {
@@ -1036,6 +1040,14 @@ mod tests {
                 assert_eq!(f.matches("(+50 ms)").count(), PASSES - 1, "{f}");
             }
         }
+    }
+
+    /// Pinned to the byte-checked text: any change to a planned write or frame fails here
+    /// until the fixture is updated, and so checked again.
+    #[test]
+    fn the_dry_run_is_the_byte_checked_one() {
+        let checked = include_str!("../../tests/fixtures/smoke-dry-run.txt");
+        assert_eq!(dry_run_text(), checked);
     }
 
     #[test]
