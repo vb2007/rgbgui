@@ -937,6 +937,39 @@ fn scene_plan(scene: &Scene, blocks: &[u8], current: Option<usize>) -> ScenePlan
     plan
 }
 
+/// What each `set` would send, without a bus, from the state a fresh probe starts with: the
+/// smoke test's dry run (#63) prints these through [`schedule`].
+#[cfg(test)]
+pub(crate) struct Planner {
+    state: Vec<Control>,
+    blocks: Vec<u8>,
+}
+
+#[cfg(test)]
+impl Planner {
+    pub(crate) fn new(blocks: &[u8]) -> Self {
+        let adapter = Adapter {
+            dev: "/dev/null".into(),
+            name: "dry run".into(),
+            pci: None,
+        };
+        Planner {
+            state: HyperxDram::new(adapter, blocks).state,
+            blocks: blocks.to_vec(),
+        }
+    }
+
+    /// Like `set` minus the bus: the checked writes this change sends, if any.
+    pub(crate) fn set(&mut self, control: &str, value: &Value) -> io::Result<Option<Vec<Write>>> {
+        let (next, writes) = update(&self.state, &self.blocks, control, value)?;
+        if let Some(w) = &writes {
+            check(w)?;
+        }
+        self.state = next;
+        Ok(writes)
+    }
+}
+
 /// How a send failed: before any write landed (opening the bus, the echo check, or the first
 /// write itself), or once one had, so the DIMMs may show part of the change.
 enum Failed {
