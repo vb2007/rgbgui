@@ -3341,12 +3341,14 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
     /// for `RESET_QUIET`. The key-mode marks stay: whether the reset clears the per-key modes
     /// isn't known, and a mark only blocks Fn until the key is set to Normal.
     fn factory_reset(&mut self) -> io::Result<()> {
+        let loading = || {
+            io::Error::other("the keymaps and macros are still loading, and the backup needs them")
+        };
+        self.link()?; // a reopen empties the caches, so check what's loaded after it
         if !self.all_loaded() {
-            return Err(io::Error::other(
-                "the keymaps and macros are still loading, and the backup needs them",
-            ));
+            return Err(loading());
         }
-        let (link, _) = self.link()?;
+        let (link, _) = self.link.as_mut().expect("opened above");
         let read = (|| -> io::Result<_> {
             let state = read_state(link)?;
             let mut extra = [[[0; 4]; 128]; 3];
@@ -3363,17 +3365,18 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
         let (state, extra, picture) = read.inspect_err(|_| self.drop_link())?;
         let mut layers = [[[0; 4]; 128]; 6];
         for layer in Layer::ALL {
-            layers[layer.index()] = self.stored.layers[layer.index()].expect("all loaded");
+            layers[layer.index()] = self.stored.layers[layer.index()].ok_or_else(loading)?;
         }
+        let macros = self
+            .stored
+            .macros
+            .iter()
+            .cloned()
+            .collect::<Option<Vec<_>>>();
         let backup = ResetBackup {
             layers,
             extra,
-            macros: self
-                .stored
-                .macros
-                .iter()
-                .map(|m| m.clone().expect("all loaded"))
-                .collect(),
+            macros: macros.ok_or_else(loading)?,
             settings: settings_frames(&state)
                 .into_iter()
                 .filter_map(|(name, frame)| Some((name.to_string(), frame?)))
@@ -3404,37 +3407,20 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
     /// shortcut: the whole restore is one command, so a large keymap difference holds the
     /// worker (and every other device) for seconds per key; split it if that ever matters.
     fn restore(&mut self) -> io::Result<()> {
+        self.restore_note.clear();
         let dir = latest_reset_backup(&self.reset_root)
             .ok_or_else(|| io::Error::other("no factory-reset backup to restore from"))?;
         let backup = ResetBackup::load(&dir)?;
+        self.link()?; // a reopen empties the caches, so check what's loaded after it
         if !self.all_loaded() {
             return Err(io::Error::other("the keymaps and macros are still loading"));
         }
-        let (link, _) = self.link()?;
+        let (link, _) = self.link.as_mut().expect("opened above");
         let now = read_state(link).inspect_err(|_| self.drop_link())?;
         let (writes, _) = plan_restore(&backup, &now, &self.stored);
         let (mut done, mut refused) = (0, 0);
         for write in writes {
-            let result = match write {
-                RestoreWrite::Frame(_, frame) => {
-                    let (link, _) = self.link()?;
-                    link.write(&frame)
-                }
-                RestoreWrite::Slot(layer, slot, code) => self.write_slot(layer, slot, code, None),
-                RestoreWrite::Macro(slot, repeat, steps) => {
-                    if let Some(blob) = self.stored.macros[usize::from(slot)].clone() {
-                        self.backup_item(&format!("macro-{:02}", slot + 1), &blob)?;
-                    }
-                    self.link()?;
-                    let (link, _) = self.link.as_mut().expect("opened above");
-                    write_macro(link, &mut self.stored, slot, repeat, &steps)
-                }
-                RestoreWrite::Picture(colors) => {
-                    let (link, _) = self.link()?;
-                    link.write_pages(&encode_userpic(&colors))
-                }
-            };
-            match result {
+            match self.restore_write(write) {
                 Ok(()) => done += 1,
                 Err(e) if e.raw_os_error().is_none() && e.kind() != io::ErrorKind::Other => {
                     refused += 1
@@ -3454,6 +3440,32 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
             (done, refused) => format!("Restored {done} writes, {refused} refused"),
         };
         Ok(())
+    }
+
+    /// One write of a restore. A reopen midway empties the caches, which stops the restore
+    /// rather than writing a macro without its backup.
+    fn restore_write(&mut self, write: RestoreWrite) -> io::Result<()> {
+        match write {
+            RestoreWrite::Frame(_, frame) => {
+                let (link, _) = self.link()?;
+                link.write(&frame)
+            }
+            RestoreWrite::Slot(layer, slot, code) => self.write_slot(layer, slot, code, None),
+            RestoreWrite::Macro(slot, repeat, steps) => {
+                self.link()?;
+                let blob = self.stored.macros[usize::from(slot)]
+                    .clone()
+                    .ok_or_else(|| io::Error::other("the macros are still loading"))?;
+                self.backup_item(&format!("macro-{:02}", slot + 1), &blob)?;
+                self.link()?;
+                let (link, _) = self.link.as_mut().expect("opened above");
+                write_macro(link, &mut self.stored, slot, repeat, &steps)
+            }
+            RestoreWrite::Picture(colors) => {
+                let (link, _) = self.link()?;
+                link.write_pages(&encode_userpic(&colors))
+            }
+        }
     }
 
     fn link(&mut self) -> io::Result<&mut (Link<T, C>, String)> {
@@ -6115,6 +6127,41 @@ mod tests {
         assert!(sim_sets(&dev).is_empty() && dev.link.is_some());
         let _ = std::fs::remove_file(blocker);
         let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    /// A backup of `state` with empty keymaps and macros.
+    fn backup_of(state: &State) -> ResetBackup {
+        ResetBackup {
+            layers: [[[0; 4]; 128]; 6],
+            extra: [[[0; 4]; 128]; 3],
+            macros: vec![vec![0; MACRO_BYTES]; usize::from(MACRO_SLOTS)],
+            settings: settings_frames(state)
+                .into_iter()
+                .map(|(n, f)| (n.to_string(), f.unwrap()))
+                .collect(),
+            picture: None,
+        }
+    }
+
+    /// With the link down and the caches full, a reset or a restore reopens first, which
+    /// empties the caches: both refuse as still loading, with nothing sent (#183's review).
+    #[test]
+    fn a_reopen_before_a_reset_or_restore_refuses_while_loading() {
+        let mut dev = sim_reopening(vec![Some(vec![]), Some(vec![]), Some(vec![])]);
+        dev.link().unwrap();
+        dev.reset_root =
+            std::env::temp_dir().join(format!("rgbgui-test-reopen-{}", std::process::id()));
+        backup_of(&captured_state())
+            .save(&dev.reset_root.join(format!("{RESET_DIR}100")))
+            .unwrap();
+        for id in ["factory_reset", "factory_restore"] {
+            load_everything(&mut dev);
+            dev.drop_link(); // as a raw OS error does
+            let e = dev.set(id, &Value::Trigger).unwrap_err();
+            assert!(e.to_string().contains("still loading"), "{id}: {e}");
+            assert!(sim_sets(&dev).is_empty(), "{id}");
+        }
+        let _ = std::fs::remove_dir_all(&dev.reset_root);
     }
 
     #[test]
