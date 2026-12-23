@@ -71,25 +71,40 @@ try() { "$@" || echo "warning: '$*' failed; reboot to drop the device access" >&
 try udevadm control --reload
 try udevadm trigger --subsystem-match=hidraw --subsystem-match=i2c-dev
 
-# Under sudo, ~ is root's home: the settings belong to the user who ran sudo.
-user=${SUDO_USER:-root}
+# Under sudo (or doas), ~ is root's home: the settings belong to the user who ran it. What's in
+# their folder is removed as that user, so a link planted there can't make root delete
+# something else.
+user=${SUDO_USER:-${DOAS_USER:-root}}
 home=$(getent passwd "$user" | cut -d: -f6)
+as_user() { if [ "$user" = root ]; then "$@"; else runuser -u "$user" -- "$@"; fi; }
 
-# install.sh --autostart's entry, removed as that user, like it was written.
-case ${XDG_CONFIG_HOME:-} in
-    /*) entry=$XDG_CONFIG_HOME/autostart/rgbgui-apply.desktop ;;
-    *) entry=$home/.config/autostart/rgbgui-apply.desktop ;;
-esac
-if [ -n "$home" ] && [ -e "$entry" ]; then
-    if [ "$user" = root ]; then rm -f "$entry"; else runuser -u "$user" -- rm -f "$entry"; fi
-    echo "Removed the login autostart $entry."
+# install.sh --autostart's entry: in ~/.config, and in XDG_CONFIG_HOME when it was passed through
+# to the user's own write.
+if [ -n "$home" ]; then
+    places=$home/.config
+    case ${XDG_CONFIG_HOME:-} in
+        /*) if [ "$user" != root ]; then places="$places $XDG_CONFIG_HOME"; fi ;;
+    esac
+    for c in $places; do
+        entry=$c/autostart/rgbgui-apply.desktop
+        if [ -e "$entry" ] || [ -L "$entry" ]; then
+            if as_user rm -f "$entry"; then
+                echo "Removed the login autostart $entry."
+            else
+                echo "warning: couldn't remove $entry as $user" >&2
+            fi
+        fi
+    done
 fi
 
 config=$home/.config/rgbgui
 if [ -n "$purge" ]; then
     if [ -n "$home" ] && [ -d "$config" ]; then
-        rm -rf -- "$config"
-        echo "Deleted your settings in $config."
+        if as_user rm -rf -- "$config"; then
+            echo "Deleted your settings in $config."
+        else
+            echo "warning: couldn't delete $config as $user; if it's really yours, run: sudo rm -rf $config" >&2
+        fi
     fi
 elif [ -n "$home" ] && [ -d "$config" ]; then
     echo "Kept your settings in $config; run with --purge to delete them."

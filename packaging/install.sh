@@ -7,7 +7,7 @@ usage() {
     echo "Installs everything under DIR (default /usr/local). udev and modules-load.d read"
     echo "only /usr and /usr/local, so pick one of those for the device rules to work."
     echo "--autostart restores your saved device settings at login (rgbgui --apply), through"
-    echo "your XDG autostart folder; --no-autostart removes that. Without either it asks in a"
+    echo "your autostart folder; --no-autostart removes that. Without either it asks in a"
     echo "terminal, and otherwise leaves it as it was (off on a first install)."
 }
 
@@ -69,21 +69,30 @@ for f in /etc/udev/rules.d/70-rgbgui.rules /etc/modules-load.d/rgbgui-i2c.conf; 
     fi
 done
 
-# The login autostart belongs to the user who ran sudo, not root, and is written as that user,
-# so a link planted in their folder can't make root overwrite another file.
-user=${SUDO_USER:-root}
+# The login autostart belongs to the user who ran sudo (or doas), not root, and is written as
+# that user, so a link planted in their folder can't make root overwrite another file. Plain
+# root (su without -, or no sudo) writes only into root's own ~/.config, never a path from the
+# environment: XDG_CONFIG_HOME counts only when the write drops to the user.
+user=${SUDO_USER:-${DOAS_USER:-root}}
 home=$(getent passwd "$user" | cut -d: -f6)
+config=$home/.config
 case ${XDG_CONFIG_HOME:-} in
-    /*) config=$XDG_CONFIG_HOME ;;
-    *) config=$home/.config ;;
+    /*) if [ "$user" != root ]; then config=$XDG_CONFIG_HOME; fi ;;
 esac
 entry=$config/autostart/rgbgui-apply.desktop
 as_user() { if [ "$user" = root ]; then "$@"; else runuser -u "$user" -- "$@"; fi; }
+# Turned off in the desktop's own settings (KDE and Xfce write Hidden=true): counts as off.
+enabled() { as_user test -f "$entry" && ! as_user grep -qsxE 'Hidden=true|X-GNOME-Autostart-enabled=false' "$entry"; }
+for d in "$config" "$config/autostart"; do
+    if [ "$user" = root ] && [ -e "$d" ] && [ "$(stat -c %u -- "$d")" != 0 ]; then
+        echo "warning: $d isn't root's; skipped the login autostart" >&2
+        home=
+    fi
+done
 if [ -z "$home" ]; then
-    echo "warning: no home folder for $user; skipped the login autostart" >&2
     autostart=
-elif [ -z "$autostart" ] && [ -t 0 ]; then
-    if [ -e "$entry" ]; then choices=Y/n; else choices=y/N; fi
+elif [ -z "$autostart" ] && [ -t 0 ] && [ -t 1 ]; then
+    if enabled; then choices=Y/n; else choices=y/N; fi
     printf "Restore your saved device settings at login (rgbgui --apply)? [%s] " "$choices"
     read -r answer || answer=
     case $answer in
@@ -91,9 +100,12 @@ elif [ -z "$autostart" ] && [ -t 0 ]; then
         [Nn]*) autostart=no ;;
     esac
 fi
-off="No login autostart: run sudo ./install.sh --autostart to restore saved settings at login."
-# Kept as it was, but rewritten so it runs this install's copy.
-if [ -z "$autostart" ] && [ -n "$home" ] && [ -e "$entry" ]; then autostart=yes; fi
+again="sudo ./install.sh --autostart"
+if [ "$prefix" != /usr/local ]; then again="sudo ./install.sh --prefix $prefix --autostart"; fi
+off="No login autostart: run $again to restore saved settings at login."
+# Kept as it was: an entry that's on is rewritten so it runs this install's copy, and one turned
+# off in the desktop is left alone.
+if [ -z "$autostart" ] && [ -n "$home" ] && enabled; then autostart=yes; fi
 case $autostart in
     yes)
         if as_user mkdir -p "$config/autostart" && as_user sh -c 'cat >"$1"' sh "$entry" <<ENTRY
@@ -101,14 +113,15 @@ case $autostart in
 Type=Application
 Name=RGB GUI: restore settings
 Comment=Writes back the saved settings of devices whose "Restore on reconnect" is on
+TryExec=$prefix/bin/rgbgui
 Exec=$prefix/bin/rgbgui --apply
 Icon=$app
 Terminal=false
 ENTRY
         then
             login="At login, $entry restores your saved device settings. Desktops that
-follow XDG autostart (GNOME, KDE, Xfce) run it; on Hyprland and other compositors that
-don't, add exec-once = rgbgui --apply to their config instead, or use --no-autostart."
+follow XDG autostart (GNOME, KDE, Xfce, and Hyprland when started with uwsm) run it; on
+other compositors add exec-once = rgbgui --apply to their config, or use --no-autostart."
         else
             echo "warning: couldn't write $entry as $user; no login autostart" >&2
             login=$off
@@ -116,7 +129,11 @@ don't, add exec-once = rgbgui --apply to their config instead, or use --no-autos
     no)
         as_user rm -f "$entry" || echo "warning: couldn't remove $entry as $user" >&2
         login=$off ;;
-    *) login=$off ;;
+    *) if [ -n "$home" ] && [ -e "$entry" ]; then
+        login="The login autostart $entry is turned off in your desktop's settings; kept as it is."
+    else
+        login=$off
+    fi ;;
 esac
 
 cat <<MSG
