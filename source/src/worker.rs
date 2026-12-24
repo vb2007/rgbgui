@@ -1169,7 +1169,9 @@ mod tests {
     /// Each write, and whether it got through.
     type Writes = Vec<(Value, bool)>;
 
-    const SWITCHES: [Value; 2] = [Value::Bool(true), Value::Bool(false)];
+    /// A control and its value; two controls, so the writes don't merge into one.
+    type Write = (&'static str, Value);
+    const SWITCHES: [Write; 2] = [("c", Value::Bool(true)), ("d", Value::Bool(false))];
 
     /// Replugged just before its call number `dies_at`: that one finds the handle dead and closes
     /// it, as the drivers do, and the next one opens the device again.
@@ -1219,7 +1221,7 @@ mod tests {
     }
 
     /// Every state and write of a device replugged before its call `dies_at`, given two writes.
-    fn replugged(dies_at: usize, tells: bool, writes: [Value; 2]) -> (Vec<(u64, Status)>, Writes) {
+    fn replugged(dies_at: usize, tells: bool, writes: [Write; 2]) -> (Vec<(u64, Status)>, Writes) {
         let log = std::sync::Arc::default();
         let device = Replugged {
             dies_at,
@@ -1228,8 +1230,7 @@ mod tests {
             log: std::sync::Arc::clone(&log),
         };
         let (tx, rx) = mpsc::channel();
-        // two controls, so the writes don't merge into one
-        for (control, value) in ["c", "d"].into_iter().zip(writes) {
+        for (control, value) in writes {
             tx.send(Command::Set {
                 device: device.id(),
                 control: control.into(),
@@ -1259,11 +1260,18 @@ mod tests {
     /// #367: call 2 is the first write, or the scene's.
     #[test]
     fn the_first_change_after_a_replug_reaches_the_device() {
-        for writes in [SWITCHES, [Value::Trigger, Value::Trigger]] {
+        let presses = || [("c", Value::Trigger), ("c", Value::Trigger)];
+        for writes in [SWITCHES, presses()] {
             let (states, log) = replugged(2, true, writes.clone());
             assert!(states.iter().all(|s| s.1 == Status::Ok), "{states:?}");
-            assert_eq!(log, writes.map(|w| (w, true)), "each sent once");
+            assert_eq!(log, writes.map(|(_, w)| (w, true)), "each sent once");
         }
+        // it went away during the first press: the one waiting behind isn't sent (#379), and
+        // both are answered with why, not with "Disconnected", as the device is back
+        let (states, log) = replugged(2, false, presses());
+        assert_eq!(log, [(Value::Trigger, false)]);
+        let back = || Status::Error(BACK.into());
+        assert_eq!(states, [(0, Status::Ok), (1, back()), (2, back())]);
 
         let log: std::sync::Arc<std::sync::Mutex<Writes>> = Default::default();
         let updates = scene_updates(vec![Box::new(Replugged {

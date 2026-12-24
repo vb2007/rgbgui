@@ -207,7 +207,7 @@ Through its receiver (USB `046d:0afe`).
 
 **Good to know**
 
-- With "Restore on reconnect" on, the lighting comes back as soon as the headset reports that it's on again. After the receiver was unplugged, the app looks for it every 30 s, and hears the headset again from then on.
+- With "Restore on reconnect" on, the lighting comes back as soon as the headset reports that it's on again. After the receiver was unplugged, the app looks for it every 30 s and at each change you make, and hears the headset again from then on.
 - One exception: the headset is switched off and on so quickly that the app never loses contact. A Colour cycle with its own speed or brightness then comes back only if the headset is confirmed to report the cycle, and only the first time in each run of the app ([#213](https://github.com/vb2007/rgbgui/issues/213)).
 - The headset's own equalizer can't be changed: it refuses every known write format ([#37](https://github.com/vb2007/rgbgui/issues/37)).
 
