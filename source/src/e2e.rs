@@ -1662,10 +1662,10 @@ async fn scenario() {
     assert_eq!(quits.get(), 5);
     backend.invoke_close_now();
     assert_eq!(quits.get(), 6);
-    // nothing queued: at once, without showing the window
+    // (the app would be gone now) nothing queued: at once, without showing the window
+    crate::glue::bring_forward(&ui).unwrap();
     until("save ran", || saves() == before + 10).await;
     barrier(&ui).await;
-    crate::glue::bring_forward(&ui).unwrap();
     close();
     assert!(!ui.window().is_visible());
     quit();
