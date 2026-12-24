@@ -31,6 +31,8 @@ component Arrow inherits TouchArea {
 // wheel, even without the focus. Here the wheel scrolls the page. Typing, Up and Down, and the
 // arrow buttons change the number, always within its limits. It looks like FitComboBox, and is
 // as wide as its widest limit at any font size.
+// Credit: its spacing and behaviour follow Fluent's SpinBox (Slint 1.19's
+// widgets/fluent/spinbox.slint and widgets/common/spinbox-base.slint); the code is our own.
 export component NumberBox inherits Rectangle {
     // the caller's to set: an edit only reports, and the box follows this
     in property <int> value;
