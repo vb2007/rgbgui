@@ -155,8 +155,8 @@ Terminal=false
 ENTRY
         then
             login="At login, $entry restores your saved device settings. Desktops that
-follow XDG autostart (GNOME, KDE, Xfce, and Hyprland when started with uwsm) run it; on
-other compositors add exec-once = rgbgui --apply to their config, or use --no-autostart."
+follow XDG autostart (GNOME, KDE, Xfce, and Hyprland when started with uwsm) run it; with
+others, run rgbgui --apply from their own config (the README has the lines for Hyprland)."
         else
             echo "warning: couldn't write $entry as $user; no login autostart" >&2
             login=$off
@@ -184,8 +184,17 @@ esac
 # With pipefail, the grep -q on the maps could miss a match (the printf's SIGPIPE): don't set it.
 unit() { systemctl show -p "$1" --value "rgbgui-fand.$2" 2>/dev/null || true; }
 units="rgbgui-fand.socket rgbgui-fand.service"
-fand="The fan helper is installed but off; to turn it on, now and at every boot:
-sudo systemctl enable --now $units"
+beside="It doesn't start while CoolerControl or fancontrol runs."
+real=$(realpath -m -- "$prefix")
+if [ "$real" = "$(realpath -m /usr)" ] || [ "$real" = "$(realpath -m /usr/local)" ]; then
+    read_here=1
+    fand="The fan helper is installed but off; to turn it on, now and at every boot:
+sudo systemctl enable --now $units
+$beside"
+else
+    read_here=
+    fand="The fan helper can't run from $prefix: systemd reads only /usr and /usr/local."
+fi
 case $(unit ActiveState service) in
     active | activating | reloading)
         pid=$(unit MainPID service)
@@ -209,12 +218,15 @@ one stays loud or the PC gets hot, reboot. To see why it didn't start:
 sudo journalctl -b -u rgbgui-fand.service"
         fi ;;
     # its socket may be stopping too, still "active" until then
-    deactivating) fand="The fan helper is stopping. The next time it starts, it's the new version." ;;
-    *) if [ "$(unit ActiveState socket)" = active ]; then
+    deactivating) [ -z "$read_here" ] || fand="The fan helper is stopping. The next time it starts, it's the new version." ;;
+    *) if [ -z "$read_here" ]; then
+        : # what systemd knows is another install's helper
+    elif [ "$(unit ActiveState socket)" = active ]; then
         fand="The fan helper isn't running; the new version starts when the app next asks for it."
     elif [ "$(unit UnitFileState service)" = enabled ] || [ "$(unit UnitFileState socket)" = enabled ]; then
         fand="The fan helper is stopped, but turned on for the next boot. To start it now:
-sudo systemctl start $units"
+sudo systemctl start $units
+$beside"
     fi ;;
 esac
 
