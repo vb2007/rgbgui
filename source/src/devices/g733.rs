@@ -466,6 +466,8 @@ impl<T: Read + Write> G733<T> {
         };
         if self.echo != Some(now) {
             if now == FACTORY && self.echo.is_some() {
+                // logged, so an echo that fades instead would be noticed
+                eprintln!("G733: reads back its factory lighting, so it restarted");
                 self.reconnected.get_or_insert(Reconnect::Diverged);
             }
             self.lights = Default::default();
