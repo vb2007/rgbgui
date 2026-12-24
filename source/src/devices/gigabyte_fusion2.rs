@@ -1016,7 +1016,9 @@ impl Fusion2 {
     fn roll_back(&mut self, (zones, headers): ([ZoneState; 5], [HeaderState; 2])) {
         self.zones = zones;
         for (h, old) in self.headers.iter_mut().zip(headers) {
-            let painted = std::mem::replace(h, old).leds;
+            // a part of a longer frame may be lit: the next one has to darken it
+            let lit = h.lit.max(old.lit);
+            let painted = std::mem::replace(h, HeaderState { lit, ..old }).leds;
             if painted.len() == h.leds.len() {
                 h.leds = painted;
             }
@@ -2933,6 +2935,31 @@ mod tests {
         }
         sim.lock().unwrap().sent = 0;
         (d, sim)
+    }
+
+    /// A part of a longer frame may be on the strip when its change fails: the old, shorter
+    /// count again still darkens what lies past it.
+    #[test]
+    fn after_a_failed_longer_count_the_old_one_leaves_nothing_lit_past_it() {
+        for (few, many) in [(10, 200), (100, 300)] {
+            let start = || sim_board(few, &[("d_led1.ruler", Value::Bool(true))]);
+            let longer = Value::LedCount(many);
+            let (mut d, sim) = start();
+            d.set("d_led1.leds", &longer).unwrap();
+            let frames = sim.lock().unwrap().sent;
+            assert!(frames > 3, "{frames}");
+            for k in 0..frames {
+                let (mut d, sim) = start();
+                sim.lock().unwrap().fail_at = Some(k);
+                d.set("d_led1.leds", &longer).unwrap_err();
+                d.attach(Box::new(Sim(sim.clone())), Settings::new).unwrap();
+                d.set("d_led1.leds", &Value::LedCount(few)).unwrap();
+                // 0xaa: never written
+                let past = &sim.lock().unwrap().frames[0][few * 3..];
+                let lit = past.iter().filter(|b| ![0, 0xaa].contains(*b)).count();
+                assert_eq!(lit, 0, "{few} to {many} LEDs, failed at frame {k}");
+            }
+        }
     }
 
     /// The same for a scene: the page shows the changes before the failed one, and the scene
