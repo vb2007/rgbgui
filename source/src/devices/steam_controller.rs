@@ -830,7 +830,7 @@ impl SteamController {
         };
         let connection = match s.connected {
             Some(true) => "Connected",
-            Some(false) => "Not connected (off, out of range, or Linux is older than 7.3)",
+            Some(false) => "Not connected (off or out of range)",
             None => "Unknown",
         };
         let battery = match s.battery {
@@ -847,7 +847,8 @@ impl SteamController {
         };
         let mut out = vec![
             Control::new("steam", "Steam client", Kind::Readout(steam.into())),
-            Control::new("connection", "Controller", Kind::Readout(connection.into())),
+            Control::new("connection", "Controller", Kind::Readout(connection.into()))
+                .help("Needs Linux 7.3 or newer."),
             Control::new("battery", "Battery", Kind::Readout(battery)),
             Control::new("buzz", "Test buzz (right pad)", Kind::Action)
                 .group("Actions")

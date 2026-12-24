@@ -918,10 +918,6 @@ fn device_gone(e: &io::Error) -> bool {
 }
 
 /// Refusals of a request: the session stays usable.
-/// What `usages_binding` takes.
-const KEYS_HELP: &str = "A key combination is one key with any of Ctrl, Shift, Alt and Super, or \
-                         a single media key.";
-
 fn refuse(msg: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, msg.into())
 }
@@ -2806,15 +2802,15 @@ impl<T: Read + Write> Session<T> {
 
         // The buttons as key maps, the G-Shift bank (what each button does while a "G-Shift"
         // button is held) only on a mouse that has one, then the macro slots they can run.
-        let buttons = Control::new("buttons", "Buttons", self.key_map(false))
-            .group("Buttons")
-            .help(KEYS_HELP);
+        let buttons = Control::new("buttons", "Buttons", self.key_map(false)).group("Buttons");
         // the Status that says so is at the top, out of view here
-        v.push(buttons.help("Changes wait until you press Save to mouse at the top of the page."));
+        v.push(buttons.help(
+            "Changes wait until you press Save to mouse at the top of the page. A key combination \
+             is one key with any of Ctrl, Shift, Alt and Super, or a single media key.",
+        ));
         if self.gshift {
             let bank = self.key_map(true);
-            let bank = Control::new("gshift_buttons", "G-Shift buttons", bank);
-            v.push(bank.group("Buttons").help(KEYS_HELP));
+            v.push(Control::new("gshift_buttons", "G-Shift buttons", bank).group("Buttons"));
         }
         let macros = self.macros_kind()?;
         if let Kind::Macros { macros, .. } = &macros {
@@ -3983,6 +3979,13 @@ mod tests {
         assert_eq!(name(8), "Battery indicator");
         assert_eq!(name(5), "DPI shift");
         assert!(!options.iter().any(|o| o.starts_with("Custom")));
+        // a second `help` would replace the first
+        let help = c.iter().find(|c| c.id == "buttons").unwrap().help.clone();
+        let help = help.unwrap();
+        assert!(
+            help.contains("Save to mouse") && help.contains("A key combination is one key"),
+            "{help}"
+        );
         let Kind::Macros { macros, steps, .. } = find(&c, "macros") else {
             panic!()
         };
