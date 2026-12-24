@@ -10,20 +10,18 @@ It talks to each device directly, through its own drivers. It needs no OpenRGB o
 
 The app reads each device's settings back where the device allows it. A value the device can't report shows as "—" until you set it; the app never invents one.
 
-| Device | Controls |
+| Device | What you can control |
 |---|---|
-| **AJAZZ AK820 MAX** keyboard (magnetic switches; USB `3151:4015`, wired) | Lighting: 19 effects, brightness, speed, colour (7 presets, custom or rainbow) and direction · per-key colour picture, saved to the keyboard with "Apply key colours", and the choice of stored picture 1, 2 or 3 · screen: a still picture from a PNG or JPEG file, uploaded to stored picture 1–5 (it overwrites that picture, and pictures can't be read back) and the clock synced to this PC ([#184](https://github.com/vb2007/rgbgui/issues/184), [#131](https://github.com/vb2007/rgbgui/issues/131)) · backlight on/off · Windows-key lock · switches: preset (comfort, sensitive, gaming, custom) and, in the Custom preset, per-key actuation point, release point and rapid trigger; all four presets and the actuation point are verified on the board, and the keyboard takes the rapid-trigger setting, but a first try by feel was inconclusive ([#45](https://github.com/vb2007/rgbgui/issues/45)) · key modes, in the Custom preset on key layer 1: toggle (hold or connect the dots), mod-tap (hold and tap actions, hold time) and DKS (start point and a 4×4 trigger grid); all three tried on the board ([#137](https://github.com/vb2007/rgbgui/issues/137)) · active key layer (1 or 2) · debounce · light-sleep times (Bluetooth, 2.4 GHz) · switch settings apply to key layer 1 only (backlight and Windows-key lock are one setting for both key layers) · key maps for layers 1 and 2, the Fn layer and the extra actions that mod-tap and DKS use: a key can be a key or a combination of up to 3 keys, a mouse button, Fn, power or sleep, a macro (repeat, toggle or while held) and more · 50 macros of key presses, mouse buttons, delays and mouse moves, up to 248 bytes each, with a repeat count · read-only: firmware, deep-sleep times, report rate, automatic OS detection |
-| **Logitech G502 LIGHTSPEED** mouse (`046d:c08d`, on its cable) | Edits the active onboard profile, kept until "Save to mouse": 5 DPI levels, the default and sniper level, report rate, lighting for the DPI lights and logo (effect, colour, period, brightness), the 11 button bindings and, where the mouse reports a G-Shift bank, the "G-Shift buttons": what each button does while a button set to G-Shift is held · button actions include mouse buttons, DPI and profile functions, G-Shift, media, browser and system keys (such as browser back, calculator and lock screen) and shortcuts (such as copy, Alt+Tab and new tab), a key with modifiers, or one of the macros 1–10 · the macros, each written to the mouse as soon as it's applied, with the step kinds tried on the mouse: keys, media keys, delays, vertical scrolling and pointer moves · the current DPI level, which applies at once · switch profiles, discard changes or load the factory settings · battery, firmware |
-| **Logitech G733** headset (`046d:0afe`, through its receiver) | Lighting for both zones (effect, colour, period, brightness), restored as soon as the headset reports it is back on, if you turn on "Restore on reconnect" (a Colour cycle with its own speed or brightness after a power cycle so quick that the app never lost contact: only once the headset is confirmed to read the cycle back, and only the first such power cycle each time the app runs, [#213](https://github.com/vb2007/rgbgui/issues/213)) · sidetone · auto power-off · battery · equalizer (read-only) · firmware |
-| **Kingston HyperX Fury / FURY Beast DDR4 RGB** (SMBus address `0x27`) | Effects (static, blink, heartbeat, comet, comet in random colours, bounce, cycle, rainbow, off) with colour, brightness and timings · per-LED colour and per-LED blink for each stick · reset to factory · each change is sent twice, because one stick sometimes misses part of a write ([#64](https://github.com/vb2007/rgbgui/issues/64)). The sticks don't keep their lighting: after a full power-off they start in the factory rainbow ([#43](https://github.com/vb2007/rgbgui/issues/43)) |
-| **Gigabyte Z790 AORUS ELITE DDR4** motherboard, RGB Fusion 2 (USB `048d:5702`) | For each zone (LED_C1, LED_C2, D_LED1, D_LED2 and the chipset accent): mode (off, static, pulse, flash, double flash, colour cycle, random, or per LED on the ARGB headers), colour, brightness, speed and the effect's own options · ARGB headers: LED count and colour order, with a calibration ruler and a colour-order test, kept in `calibration.conf` · white balance per zone (None, Light, Medium, Strong; colours the board picks itself in cycle, random and palette effects aren't corrected) · reset lighting · firmware. After a full power-off the D_LED2 header came back white, not in its last colour; whether the chipset accent keeps its lighting is still open ([#74](https://github.com/vb2007/rgbgui/issues/74)) |
-| **Gigabyte GeForce RTX 4060 Ti Gaming OC 16G** graphics card, RGB Fusion logo (I2C `0x71` on the NVIDIA adapter; PCI `10de:2805`, subsystem `1458:4112`) | Effect (static, pulse, flash, double flash, cycle, off), colour, brightness and speed, all verified on the card · colours are scaled the way Gigabyte's own app does it, with a raw-colour switch · "Save to card", which keeps the lighting through a full power-off (changes you don't save are lost) · controller firmware. The card can't report its lighting, so each value shows "—" until you set it ([#7](https://github.com/vb2007/rgbgui/issues/7)) |
-| **Valve Steam Controller** through its wireless puck (`28de:1304`) | Steam-button LED brightness · auto power-off after idle (in seconds) · the trackpads' haptic ticks on/off · a test buzz on the right trackpad · turn the controller off (after a confirmation) · battery and connection · whether Steam is running. Nothing is sent while Steam runs. To change the LED, the auto power-off or the haptic ticks, turn on "Hold the controller": they last while it's on, and meanwhile the controller isn't a gamepad outside Steam, only a desktop mouse. To keep them without holding, the page's "Advanced" section has commands that turn off the controller's mouse mode (`lizard_mode`). You run those yourself; the app never asks for root |
-| **Fans and temperatures** (the kernel's sensors, and NVIDIA's driver for its graphics cards) | Temperatures (CPU, motherboard, NVMe, network adapter), fan speeds and PWM channels with their mode, wherever the kernel has a driver for them · an NVIDIA GPU's temperature and fan speeds · a curve for each NVIDIA GPU fan (Automatic, Quiet, Balanced, Performance or Full speed), through the optional [fan helper](#fan-helper). Every fan stays on Automatic until you pick a curve. **Only NVIDIA GPU fans can be controlled:** CPU and case fans on the motherboard's headers are read-only. Setting a speed and handing the fan back are verified on GPU fan 1 of the RTX 4060 Ti ([#195](https://github.com/vb2007/rgbgui/issues/195)); its GPU fan 2 and a running curve are still untried. A blocked GPU fan may go unnoticed: NVIDIA documents the speed it reports as the intended one, not a measurement |
+| [AJAZZ AK820 MAX](#keyboard-ajazz-ak820-max) keyboard | Lighting, per-key colours, key actions, macros, switch settings, screen picture and clock |
+| [Logitech G502 LIGHTSPEED](#mouse-logitech-g502-lightspeed) mouse | DPI, report rate, lighting, buttons, macros, profiles |
+| [Logitech G733](#headset-logitech-g733) headset | Lighting, sidetone, auto power-off, an equalizer; shows the battery |
+| [Kingston FURY DDR4 RGB](#ram-kingston-fury-ddr4-rgb) RAM | Effects and colours, down to each LED |
+| [Gigabyte Z790 AORUS ELITE DDR4](#motherboard-gigabyte-z790-aorus-elite-ddr4) motherboard | Lighting of each zone and ARGB header, white balance |
+| [Gigabyte GeForce RTX 4060 Ti Gaming OC 16G](#graphics-card-gigabyte-geforce-rtx-4060-ti-gaming-oc-16g) graphics card | Logo lighting, saved to the card if you want |
+| [Valve Steam Controller](#steam-controller) | Button light, haptics, auto power-off, turning it off; shows the battery |
+| [Fans and temperatures](#fans-and-temperatures) | Speed curves for NVIDIA GPU fans; shows temperatures and fan speeds |
 
-Still open: controlling the fans on the motherboard's headers ([#75](https://github.com/vb2007/rgbgui/issues/75)). The Xbox 360 wireless receiver ([#13](https://github.com/vb2007/rgbgui/issues/13)) was evaluated and set aside, and so was the G733 equalizer write ([#37](https://github.com/vb2007/rgbgui/issues/37)): the headset refuses every known write format, so its equalizer runs [on this PC](#headset-equalizer) instead.
-
-Planned per device: the G502's remaining macro steps (mouse buttons and sideways scrolling; [#24](https://github.com/vb2007/rgbgui/issues/24)), the AK820 MAX's screen GIFs ([#42](https://github.com/vb2007/rgbgui/issues/42)) and its remaining settings ([#45](https://github.com/vb2007/rgbgui/issues/45)), the RAM's remaining protocol experiments ([#71](https://github.com/vb2007/rgbgui/issues/71)), and restoring the RAM's and motherboard's lighting after a cold boot ([#287](https://github.com/vb2007/rgbgui/issues/287)).
+Each name leads to the details: every setting, the limits and what's still planned. The Xbox 360 wireless receiver was evaluated and set aside ([#13](https://github.com/vb2007/rgbgui/issues/13)).
 
 ## Install from a release
 
@@ -113,6 +111,156 @@ The entry "G733 sound (on this PC)" appears while the G733's receiver is plugged
 While it's on, RGB GUI runs PipeWire's own filter as a child process, and WirePlumber puts it in front of the headset's output only. The default output and your volume settings stay as they are. The sound gets up to 10 dB quieter, so that nothing distorts. If you turned the volume up, turn it down before you switch the equalizer off. It works while RGB GUI runs, also in the tray. When RGB GUI ends, even by a crash, the headset plays as usual again. A filter that ends, freezes or hangs is replaced, and after three failures within 10 minutes it stays off and the page says why.
 
 ![The headset equalizer's page in demo mode](docs/screenshots/headset-equalizer.png)
+
+## Devices in detail
+
+### Keyboard: AJAZZ AK820 MAX
+
+The version with magnetic switches, on its cable (USB `3151:4015`).
+
+**Lighting**
+
+- 19 effects, with brightness, speed, direction and colour (7 presets, custom or rainbow)
+- A colour for each key, saved to the keyboard with "Apply key colours", and the choice of stored picture 1, 2 or 3
+- Backlight on or off
+
+**Screen**
+
+- A still picture from a PNG or JPEG file, uploaded to stored picture 1–5. It overwrites that picture, and pictures can't be read back.
+- The clock, set to this PC's time
+
+**Switches**
+
+- A preset: comfort, sensitive, gaming or custom
+- In the Custom preset, for each key: actuation point, release point and rapid trigger
+- In the Custom preset, a key mode for each key: toggle (hold or connect the dots), mod-tap (hold and tap actions, hold time) or DKS (start point and a 4×4 trigger grid)
+
+**Keys and macros**
+
+- Key maps for key layers 1 and 2, the Fn layer and the extra actions that mod-tap and DKS use. A key can be a key or a combination of up to 3 keys, a mouse button, Fn, power or sleep, a macro (repeat, toggle or while held) and more.
+- 50 macros of key presses, mouse buttons, delays and mouse moves, up to 248 bytes each, with a repeat count
+
+**Other settings**
+
+- Active key layer (1 or 2), Windows-key lock, debounce, and light-sleep times for Bluetooth and 2.4 GHz
+- Read-only: firmware, deep-sleep times, report rate and automatic OS detection
+
+**Good to know**
+
+- Switch settings apply to key layer 1 only. The backlight and the Windows-key lock are one setting for both key layers.
+- The four presets, the actuation point and the three key modes were tried on the keyboard and work. It takes the rapid-trigger setting, but a first try by feel was inconclusive ([#45](https://github.com/vb2007/rgbgui/issues/45)).
+
+**Planned:** GIFs on the screen ([#42](https://github.com/vb2007/rgbgui/issues/42)) and the remaining settings ([#45](https://github.com/vb2007/rgbgui/issues/45)).
+
+### Mouse: Logitech G502 LIGHTSPEED
+
+On its cable (USB `046d:c08d`).
+
+- The active onboard profile: 5 DPI levels, the default and sniper level, report rate, the lighting of the DPI lights and the logo (effect, colour, period, brightness) and the 11 buttons
+- "G-Shift buttons": what each button does while a button set to G-Shift is held, where the mouse reports them
+- Button actions: mouse buttons, DPI and profile functions, G-Shift, media, browser and system keys (such as browser back, calculator and lock screen), shortcuts (such as copy, Alt+Tab and new tab), a key with modifiers, or one of the macros 1–10
+- Macros of keys, media keys, delays, vertical scrolling and pointer moves, all tried on the mouse
+- The current DPI level, switching profiles and loading the factory settings
+- Read-only: battery and firmware
+
+**Good to know**
+
+- Changes to the profile wait until you press "Save to mouse"; "Discard changes" drops them.
+- The current DPI level and the macros don't wait: each is written to the mouse as soon as you apply it.
+
+**Planned:** mouse buttons and sideways scrolling in macros ([#24](https://github.com/vb2007/rgbgui/issues/24)).
+
+### Headset: Logitech G733
+
+Through its receiver (USB `046d:0afe`).
+
+- Lighting for each of the two zones: effect, colour, period and brightness
+- Sidetone and auto power-off
+- An equalizer and a bass boost that run on this PC, not in the headset ([Headset equalizer](#headset-equalizer))
+- Read-only: battery, the headset's own equalizer and firmware
+
+**Good to know**
+
+- With "Restore on reconnect" on, the lighting comes back as soon as the headset reports that it's on again.
+- One exception: the headset is switched off and on so quickly that the app never loses contact. A Colour cycle with its own speed or brightness then comes back only if the headset is confirmed to report the cycle, and only the first time in each run of the app ([#213](https://github.com/vb2007/rgbgui/issues/213)).
+- The headset's own equalizer can't be changed: it refuses every known write format ([#37](https://github.com/vb2007/rgbgui/issues/37)).
+
+### RAM: Kingston FURY DDR4 RGB
+
+HyperX Fury and FURY Beast DDR4 RGB sticks (SMBus address `0x27`).
+
+- Effects: static, blink, heartbeat, comet, comet in random colours, bounce, cycle, rainbow or off, with colour, brightness and timings
+- A colour or a blink for each LED of each stick
+- Reset to factory
+
+**Good to know**
+
+- The sticks don't keep their lighting: after a full power-off they start in the factory rainbow ([#43](https://github.com/vb2007/rgbgui/issues/43)). Restoring it is planned ([#287](https://github.com/vb2007/rgbgui/issues/287)).
+- Each change is sent twice, because one stick sometimes misses part of a write ([#64](https://github.com/vb2007/rgbgui/issues/64)).
+
+**Planned:** the remaining protocol experiments ([#71](https://github.com/vb2007/rgbgui/issues/71)).
+
+### Motherboard: Gigabyte Z790 AORUS ELITE DDR4
+
+Its RGB Fusion 2 lighting (USB `048d:5702`).
+
+- For each zone (LED_C1, LED_C2, D_LED1, D_LED2 and the chipset accent): the mode, colour, brightness, speed and the effect's own options
+- Modes: off, static, pulse, flash, double flash, colour cycle, random and, on the ARGB headers, per LED
+- For the ARGB headers: LED count and colour order, with a calibration ruler and a colour-order test. They're kept in [`calibration.conf`](#files-the-app-writes).
+- White balance for each zone: None, Light, Medium or Strong
+- Reset lighting
+- Read-only: firmware
+
+**Good to know**
+
+- White balance doesn't correct colours the board picks itself, in the cycle, random and palette effects.
+- The two zones that could be checked don't keep their lighting: after a full power-off, the D_LED2 header came back white and the chipset accent orange-ish ([#74](https://github.com/vb2007/rgbgui/issues/74)). Restoring it is planned ([#287](https://github.com/vb2007/rgbgui/issues/287)).
+
+### Graphics card: Gigabyte GeForce RTX 4060 Ti Gaming OC 16G
+
+Its RGB Fusion logo (I2C `0x71` on the NVIDIA adapter; PCI `10de:2805`, subsystem `1458:4112`).
+
+- Effect (static, pulse, flash, double flash, cycle or off), colour, brightness and speed, all tried on the card
+- "Save to card", which keeps the lighting through a full power-off
+- A raw-colour switch: without it, colours are scaled the way Gigabyte's own app does it
+- Read-only: controller firmware
+
+**Good to know**
+
+- Changes you don't save to the card are lost at power-off.
+- The card can't report its lighting, so each value shows "—" until you set it.
+
+Its temperature and fans are under [Fans and temperatures](#fans-and-temperatures).
+
+### Steam Controller
+
+Valve's Steam Controller, through its wireless puck (USB `28de:1304`).
+
+- Brightness of the light in the Steam button
+- Auto power-off after a time without use, in seconds
+- The trackpads' haptic ticks, on or off
+- A test buzz on the right trackpad
+- Turning the controller off, after a confirmation
+- Read-only: battery, connection and whether Steam is running
+
+**Good to know**
+
+- Nothing is sent to the controller while Steam runs.
+- To change the light, the auto power-off or the haptic ticks, turn on "Hold the controller". They last while it's on. Meanwhile the controller isn't a gamepad outside Steam, only a desktop mouse.
+- To keep them without holding, the page's "Advanced" section has commands that turn off the controller's mouse mode (`lizard_mode`). You run those yourself; the app never asks for root.
+
+### Fans and temperatures
+
+- Temperatures of the CPU, motherboard, NVMe drives and network adapter, fan speeds, and PWM channels with their mode, wherever the kernel has a driver for them
+- The temperature and fan speeds of an NVIDIA graphics card, through NVIDIA's driver
+- A curve for each NVIDIA GPU fan: Automatic, Quiet, Balanced, Performance or Full speed. It needs the optional [fan helper](#fan-helper).
+
+**Good to know**
+
+- **Only NVIDIA GPU fans can be controlled.** CPU and case fans on the motherboard's headers are read-only; controlling them is still open ([#75](https://github.com/vb2007/rgbgui/issues/75)).
+- Every fan stays on Automatic until you pick a curve.
+- Setting a speed and handing the fan back were tried on GPU fan 1 of the RTX 4060 Ti ([#195](https://github.com/vb2007/rgbgui/issues/195)). Its GPU fan 2 and a running curve are still untried.
+- A blocked GPU fan may go unnoticed: NVIDIA documents the speed it reports as the intended one, not a measurement.
 
 ## Accessibility
 
