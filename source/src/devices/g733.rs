@@ -252,9 +252,9 @@ const ERR_NOT_ALLOWED: u8 = 0x05;
 const DEFAULT_RGB: Rgb = [0xFF, 0xFF, 0xFF];
 const DEFAULT_PERIOD_MS: u16 = 5000;
 const DEFAULT_INTENSITY: u8 = 100;
-/// Why the headset's own equalizer is off; the sound page's works on this PC.
-const EQ_REFUSED: &str =
-    "the headset refuses changes to it; G733 sound (on this PC) has one that works";
+/// Why the headset's own equalizer is off (#37). It doesn't name the sound page's equalizer,
+/// which may be missing or off itself.
+const EQ_REFUSED: &str = "the headset refuses changes to it";
 const EFFECTS: [&str; 4] = ["Off", "Static", "Breathing", "Colour cycle"];
 /// The colour cycle's index in `EFFECTS`, and the factory lighting (#38).
 const CYCLE: u8 = 3;
