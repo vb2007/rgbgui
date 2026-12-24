@@ -89,11 +89,6 @@ impl Restore {
         self.on = on;
     }
 
-    /// Whether a value for `control` is remembered.
-    pub fn has(&self, control: &str) -> bool {
-        self.saved.contains_key(control)
-    }
-
     /// Whether an idle save is due: changed, and the last save didn't just fail.
     pub fn wants_save(&self) -> bool {
         self.dirty && !self.failed

@@ -365,6 +365,9 @@ pub struct G733<T: Read + Write> {
     open: Box<dyn FnMut() -> io::Result<T> + Send>,
     session: Option<Session<T>>,
     lights: [Light; 2],
+    /// The user's colour, period and brightness for each zone, kept when `lights` is forgotten
+    /// or the effect doesn't use them: never shown, but sent with the next effect (#380).
+    own: [Light; 2],
     /// The last read found the headset on.
     on: bool,
     /// For `take_reconnected`.
@@ -403,6 +406,7 @@ impl<T: Read + Write> G733<T> {
             open: Box::new(open),
             session: None,
             lights: [Light::default(); 2],
+            own: [Light::default(); 2],
             on: false,
             reconnected: None,
             watch: None,
@@ -613,7 +617,10 @@ impl<T: Read + Write> G733<T> {
                 return Err(hidpp::Error::BadParams);
             }
             // Changes go into a copy, kept only once the headset accepted them.
-            let mut next = self.lights[zone];
+            let mut next = Light {
+                effect: self.lights[zone].effect,
+                ..self.own[zone]
+            };
             let index = match (field, value) {
                 ("effect", Value::Index(i)) if *i < EFFECTS.len() => *i as u8,
                 (_, _) => {
@@ -638,7 +645,7 @@ impl<T: Read + Write> G733<T> {
                     };
                     if !uses {
                         // not sent, but kept for when an effect that uses it is chosen (#380)
-                        self.lights[zone] = next;
+                        self.own[zone] = next;
                         return Err(hidpp::Error::BadParams);
                     }
                     effect
@@ -653,7 +660,7 @@ impl<T: Read + Write> G733<T> {
                 &set_zone_effect(ZONES[zone].0, &effect, false),
             )?;
             next.remember(&effect);
-            self.lights[zone] = next;
+            (self.lights[zone], self.own[zone]) = (next, next);
             // known again: the cycle check can see a reboot
             self.lost = false;
             self.forgotten = false;
@@ -1219,6 +1226,7 @@ mod tests {
 #[cfg(test)]
 mod driver_tests {
     use super::*;
+    use crate::worker::{Command, Update};
     use std::collections::VecDeque;
     use std::sync::{Arc, Mutex};
 
@@ -1698,72 +1706,151 @@ mod driver_tests {
         assert_eq!(lighting, d.volatile_controls());
     }
 
+    /// One start of the app on `sim`, through the worker: each step runs its closure on the
+    /// headset, then sends the command. Returns the last page.
+    fn app_run(sim: &Arc<Mutex<Sim>>, given: Vec<(fn(&mut Sim), Command)>) -> Vec<Control> {
+        let shared = sim.clone();
+        let d = G733::new(move || {
+            Ok(Link {
+                sim: shared.clone(),
+                queue: VecDeque::new(),
+            })
+        });
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (utx, urx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            crate::worker::run(vec![Box::new(d)], rx, move |u| utx.send(u).unwrap())
+        });
+        let mut page = Vec::new();
+        // the start's own reads and restore are done once the first refresh is answered
+        let first: (fn(&mut Sim), Command) = (|_| {}, Command::Refresh);
+        for (n, (before, command)) in std::iter::once(first).chain(given).enumerate() {
+            before(&mut sim.lock().unwrap());
+            tx.send(command).unwrap();
+            loop {
+                let state = match urx.recv_timeout(Duration::from_secs(5)).unwrap() {
+                    Update::Devices(mut all) => all.remove(0),
+                    Update::Device(d) | Update::Pushed(d) => d,
+                    Update::Scene { .. } => continue,
+                };
+                let done = state.seq == n as u64 + 1;
+                page = state.controls;
+                if done {
+                    break;
+                }
+            }
+        }
+        drop(tx);
+        worker.join().unwrap();
+        // a restore after the last command shows on the page too
+        for u in urx.try_iter() {
+            if let Update::Device(d) = u {
+                page = d.controls;
+            }
+        }
+        page
+    }
+
     #[test]
-    fn an_effect_starts_again_with_the_values_it_was_shown_with() {
-        use crate::worker::{self, Command, Update};
+    fn an_effect_comes_with_the_users_own_values() {
         let _config = CONFIG.lock().unwrap_or_else(|e| e.into_inner());
         let id = "g733:046d:0afe";
-        let sim = g733(baseline()).1;
-        // one start of the app: sends `steps`, then returns the page and the lighting frames
-        let start = |steps: &[(&str, Value)]| {
-            sim.lock().unwrap().log.clear();
-            let shared = sim.clone();
-            let d = G733::new(move || {
-                Ok(Link {
-                    sim: shared.clone(),
-                    queue: VecDeque::new(),
-                })
-            });
-            let (tx, rx) = std::sync::mpsc::channel();
-            for (control, value) in steps {
-                tx.send(Command::Set {
-                    device: id.into(),
-                    control: control.to_string(),
-                    value: value.clone(),
-                })
-                .unwrap();
-            }
-            drop(tx);
-            let page = std::cell::RefCell::new(Vec::new());
-            worker::run(vec![Box::new(d)], rx, |u| {
-                if let Update::Device(d) = u {
-                    *page.borrow_mut() = d.controls;
-                }
-            });
-            let writes = sim.lock().unwrap().writes();
-            (page.into_inner(), writes)
+        let set = |control: &str, value| Command::Set {
+            device: id.into(),
+            control: control.into(),
+            value,
+        };
+        let as_is: fn(&mut Sim) = |_| {};
+        let answer: fn(&mut Sim) = |s| s.mute_after = None;
+        // the next command's first request is answered, or its first two, then nothing is
+        let mute_1: fn(&mut Sim) = |s| s.mute_after = Some(s.log.len() + 1);
+        let mute_2: fn(&mut Sim) = |s| s.mute_after = Some(s.log.len() + 2);
+        let off: fn(&mut Sim) = |s| s.off = true;
+        let on: fn(&mut Sim) = |s| {
+            s.off = false;
+            s.reboot();
+        };
+        let (fixed, breathing, cycle) = (Value::Index(1), Value::Index(2), Value::Index(3));
+        let save = |values: &[(&str, &str)]| {
+            let mut all: crate::config::Settings = values
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            all.insert(crate::restore::TOGGLE.into(), "on".into());
+            crate::config::save_in(crate::config::SETTINGS, id, &all).unwrap();
+        };
+        let saved = |control: &str| {
+            crate::config::load_in(crate::config::SETTINGS, id)
+                .remove(control)
+                .unwrap_or_default()
         };
         let period = |page: &[Control]| match find(page, "logo.period") {
             Kind::Slider { value, .. } => *value,
             _ => panic!(),
         };
-        let restore = |on| (crate::restore::TOGGLE, Value::Bool(on));
-        let (fixed, cycle) = (Value::Index(1), Value::Index(3));
-        start(&[
-            ("logo.effect", cycle.clone()),
-            ("logo.period", Value::Number(3.0)),
-            ("logo.effect", fixed.clone()),
-            restore(true),
-        ]);
-        // back on the cycle after a restart: the user's 3 s, sent in one frame
-        let before = start(&[]).1.len();
-        let (page, writes) = start(&[("logo.effect", cycle.clone())]);
+        let blue_fixed = [
+            ("logo.effect", "choice:Static"),
+            ("logo.color", "color:0000ff"),
+            ("logo.period", "number:3"),
+        ];
+        let blue = Kind::Color(Some([0, 0, 255]));
+
+        // after a start on Static, the cycle comes with the 3 s from before, in one frame
+        save(&blue_fixed);
+        let sim = g733(baseline()).1;
+        app_run(&sim, vec![]);
+        let at_start = sim.lock().unwrap().writes().len();
+        sim.lock().unwrap().log.clear();
+        let page = app_run(&sim, vec![(as_is, set("logo.effect", cycle.clone()))]);
         assert_eq!(period(&page), 3.0);
-        assert_eq!(writes.len(), before + 1, "nothing extra is sent");
-        assert_eq!(period(&start(&[]).0), 3.0);
-        // the headset restarts while restoring is off: the cycle picked then comes with 5 s,
-        // and that is what the next start gives, not the 3 s from before
-        start(&[restore(false)]);
-        sim.lock().unwrap().reboot();
-        crate::config::save_in(
-            crate::config::SETTINGS,
-            id,
-            &[("logo.period".to_string(), "number:3".to_string())].into(),
-        )
-        .unwrap();
-        let (page, _) = start(&[("logo.effect", cycle), restore(true)]);
-        assert_eq!(period(&page), 5.0);
-        assert_eq!(period(&start(&[]).0), 5.0);
+        assert_eq!(sim.lock().unwrap().writes().len(), at_start + 1);
+        assert_eq!(
+            period(&app_run(&sim, vec![])),
+            3.0,
+            "and so at the next start"
+        );
+
+        // a refresh that timed out in between: the driver forgot what the headset shows
+        save(&blue_fixed);
+        let steps = vec![
+            (mute_1, Command::Refresh),
+            (answer, set("logo.effect", breathing.clone())),
+        ];
+        let page = app_run(&g733(baseline()).1, steps);
+        assert_eq!((period(&page), find(&page, "logo.color")), (3.0, &blue));
+        assert_eq!(saved("logo.color"), "color:0000ff");
+
+        // the headset off at the start, or later, and an effect chosen before the app has read
+        // that it's back on
+        let rainbow = Command::Scene(Scene::Rainbow);
+        for command in [set("logo.effect", cycle.clone()), rainbow] {
+            for off_at_start in [true, false] {
+                save(&blue_fixed);
+                let sim = g733(baseline()).1;
+                sim.lock().unwrap().off = off_at_start;
+                let steps = vec![(off, Command::Refresh), (on, command.clone())];
+                assert_eq!(period(&app_run(&sim, steps)), 3.0);
+                assert_eq!(saved("logo.period"), "number:3");
+            }
+        }
+
+        // two changes accepted whose reads both failed: the later value is the one kept
+        save(&[
+            ("logo.effect", "choice:Colour cycle"),
+            ("logo.period", "number:3"),
+        ]);
+        let steps = vec![
+            (mute_2, set("logo.period", Value::Number(8.0))),
+            (
+                |s: &mut Sim| s.mute_after = Some(s.log.len() + 3),
+                set("logo.effect", breathing),
+            ),
+            (answer, set("logo.effect", fixed)),
+            (as_is, set("logo.effect", cycle)),
+        ];
+        let page = app_run(&g733(baseline()).1, steps);
+        assert_eq!(saved("logo.period"), "number:8");
+        assert_eq!(period(&page), 8.0);
         crate::config::save_in(crate::config::SETTINGS, id, &Default::default()).unwrap();
     }
 
