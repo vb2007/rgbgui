@@ -184,7 +184,7 @@ fn note_unread(path: &Path, e: &io::Error, backup: bool) {
 fn notice(path: &Path, problem: &str, backup: bool, now: &Path) -> String {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let what = match &*name {
-        CALIBRATION => " (LED strip setup)",
+        CALIBRATION => " (LED strip setup and white balance)",
         SETTINGS => " (settings to restore)",
         SCENES => " (saved scenes)",
         SOUND => " (equalizer)",

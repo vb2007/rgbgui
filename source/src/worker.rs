@@ -988,7 +988,9 @@ impl Slot {
         if !self.volatile.is_empty() {
             let label = "Restore on reconnect";
             let toggle = Control::new(restore::TOGGLE, label, Kind::Toggle(Some(self.restore.on)));
-            controls.push(toggle.group("Restore"));
+            let help = "Writes your settings back when the device comes back on. Only what you set \
+                        while this is on, or since RGB GUI started, is kept.";
+            controls.push(toggle.group("Restore").help(help));
         }
         let state = DeviceState {
             id: self.id.clone(),

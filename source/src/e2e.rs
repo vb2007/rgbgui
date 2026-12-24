@@ -862,7 +862,9 @@ async fn scenario() {
         find(&ui, "mock:keyboard/macros/keep")
             .and_then(|e| e.accessible_description())
             .as_deref(),
-        Some("Macro 1 is bound to a key or button. Saving it empty leaves that key doing nothing."),
+        Some(
+            "Macro 1 is bound to a key or button. Saving it empty, if the device allows it, leaves that key doing nothing."
+        ),
     );
     press(&ui, "mock:keyboard/macros/keep");
     assert!(
