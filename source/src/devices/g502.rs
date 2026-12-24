@@ -4953,7 +4953,7 @@ mod tests {
             assert_eq!(answers.get_mut().len(), 1);
             let told = &answers.get_mut()[0];
             assert!(
-                matches!(told, Status::Error(e) if e.contains(why)),
+                matches!(told, Status::Refused(e) if e.contains(why)),
                 "{told:?}"
             );
         }

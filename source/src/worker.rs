@@ -884,7 +884,7 @@ impl Slot {
             _ if seen < self.contents && !at_once(value) => CONTENTS,
             _ => return None,
         };
-        Some(io::Error::other(why))
+        Some(model::refusal(io::ErrorKind::Other, why))
     }
 
     /// Remembers a value the device accepted, for restoring it later. Call it after the read
@@ -3961,7 +3961,7 @@ mod tests {
             };
             let error = match d.status {
                 Status::Ok => String::new(),
-                Status::Error(e) => e,
+                Status::Refused(e) | Status::Error(e) => e,
                 s => format!("{s:?}"),
             };
             answers.borrow_mut().push((d.seq, error, d.version));
