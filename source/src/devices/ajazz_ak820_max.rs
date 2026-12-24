@@ -3777,9 +3777,8 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
         std::fs::write(dir.join(RESTORED), b"")
     }
 
-    /// One write of a restore; `false` when the board already had it. A macro a reopen
-    /// un-loaded midway is read again first (`load_macro`, reads only), so it's backed up
-    /// before its write and the writes stay those of the plan.
+    /// One write of a restore; `false` when the board already had it. A macro is read right
+    /// before its write, so what it replaces is backed up (#335).
     fn restore_write(&mut self, write: RestoreWrite) -> io::Result<bool> {
         match write {
             RestoreWrite::Frame(name, frame) => {
@@ -3793,11 +3792,11 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
             }
             RestoreWrite::Slot(layer, slot, code) => self.write_slot(layer, slot, code, None)?,
             RestoreWrite::Macro(slot, repeat, steps) => {
-                self.link()?; // a reopen empties the caches, so check what's loaded after it
-                let blob = self.load_macro(slot)?;
-                self.backup_item(&format!("macro-{:02}", slot + 1), &blob)?;
-                self.link()?;
-                let (link, _) = self.link.as_mut().expect("opened above");
+                let now = self.read_macro_now(slot)?;
+                if !macro_is_empty(&now) {
+                    self.backup_again(&format!("macro-{:02}", slot + 1), &now)?;
+                }
+                let (link, _) = self.link.as_mut().expect("just read");
                 write_macro(link, &mut self.stored, slot, repeat, &steps)?;
             }
             RestoreWrite::Picture(number, colors) => {
@@ -4005,12 +4004,8 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
         Ok(map)
     }
 
-    /// A macro slot as the board holds it now, for the write that follows. Refused, and loaded
-    /// for the page, if a save would replace something else than the page showed (#335): another
-    /// program may have changed it, or the link was reopened since. `None` if the slot already
-    /// holds `new`.
-    fn macro_to_replace(&mut self, slot: u8, new: &[u8]) -> io::Result<Option<Vec<u8>>> {
-        let i = usize::from(slot);
+    /// A macro slot as the board holds it now, whatever was loaded before.
+    fn read_macro_now(&mut self, slot: u8) -> io::Result<Vec<u8>> {
         let (link, _) = self.link()?;
         let read = read_macro(link, slot, &|| false).inspect_err(|e| {
             if e.raw_os_error().is_some() {
@@ -4018,8 +4013,17 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
             }
         });
         let now = read?.expect("never stopped");
-        self.stored.macros[i] = Some(now.clone());
-        let why = match &self.shown_macros[i] {
+        self.stored.macros[usize::from(slot)] = Some(now.clone());
+        Ok(now)
+    }
+
+    /// A macro slot as the board holds it now, for the write that follows. Refused, and loaded
+    /// for the page, if a save would replace something else than the page showed (#335): another
+    /// program may have changed it, or the link was reopened since. `None` if the slot already
+    /// holds `new`.
+    fn macro_to_replace(&mut self, slot: u8, new: &[u8]) -> io::Result<Option<Vec<u8>>> {
+        let now = self.read_macro_now(slot)?;
+        let why = match &self.shown_macros[usize::from(slot)] {
             _ if same_macro(new, &now) => return Ok(None),
             _ if macro_is_empty(&now) => return Ok(Some(now)), // nothing to lose
             Some(shown) if same_macro(shown, &now) => return Ok(Some(now)),
@@ -8552,10 +8556,10 @@ mod tests {
             let _ = std::fs::remove_dir_all(&dev.reset_root);
         }
 
-        /// Finding 2, the macro write: a used (four-page) macro not loaded yet is read whole inside
-        /// the command, backed up whole, then written.
+        /// #335: a restore reads a used (four-page) macro right before it replaces it, and backs up
+        /// that one whole, not the one loaded before.
         #[test]
-        fn a_macro_write_loads_a_used_macro_inline() {
+        fn a_restored_macro_backs_up_what_it_replaces() {
             let used = format!("{:0<128}", "010004b2043200000000");
             let zero = "00".repeat(64);
             let press = |down| Step::Key {
@@ -8582,14 +8586,8 @@ mod tests {
             let mut dev = sim_with_layers(&replies);
             let dir = dev.backup_dir.clone().unwrap();
             std::fs::create_dir_all(&dir).unwrap();
-            assert!(dev.stored.macros[7].is_none());
-            let m = Macro {
-                name: "Macro 8".into(),
-                repeat: Some(1),
-                steps: Some(steps.clone()),
-                bound: false,
-            };
-            dev.set("macros", &Value::Macro(7, m)).unwrap();
+            dev.stored.macros[7] = Some(vec![0; MACRO_BYTES]); // empty when it was loaded
+            assert!(dev.restore_write(RestoreWrite::Macro(7, 1, steps)).unwrap());
             assert!(
                 sim_sets(&dev).iter().all(|op| *op == op::SET_MACRO) && !sim_sets(&dev).is_empty()
             );
@@ -8610,10 +8608,10 @@ mod tests {
             let _ = std::fs::remove_dir_all(&dir);
         }
 
-        /// Finding 2, the macro write's inline read failing: refused, the link dropped, nothing
-        /// backed up, the slot still not loaded.
+        /// Finding 2, the macro write's inline read failing: refused, nothing sent or backed up, the
+        /// slot still not loaded.
         #[test]
-        fn a_failed_inline_macro_read_drops_the_link_and_backs_up_nothing() {
+        fn a_failed_inline_macro_read_writes_and_backs_up_nothing() {
             let mut dev = sim_with_layers(&["80010d", "01", "02"]); // page 0 differs between reads
             let dir = dev.backup_dir.clone().unwrap();
             let _ = std::fs::remove_dir_all(&dir);
@@ -8630,7 +8628,7 @@ mod tests {
             };
             let e = dev.set("macros", &Value::Macro(7, m)).unwrap_err();
             assert!(e.to_string().contains("no reply to 0x8b"), "{e}");
-            assert!(dev.link.is_none(), "dropped");
+            assert!(sim_sets(&dev).is_empty(), "nothing sent");
             assert!(dev.stored.macros[7].is_none());
             assert_eq!(
                 std::fs::read_dir(&dir).unwrap().count(),
