@@ -33,9 +33,9 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, ErrorKind::NotFound, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, SystemTime};
 
 /// Serialises every save in the process: each one reads, changes and replaces the whole file,
 /// so two at once would drop one device's section.
@@ -198,7 +198,8 @@ fn notice(path: &Path, problem: &str, backup: bool, now: &Path) -> String {
     format!("{name}{what} {problem}. {instead} You can find the file at {now}")
 }
 
-pub(crate) fn file_path(file: &str) -> io::Result<PathBuf> {
+/// Where `file` is: in the config directory.
+pub fn file_path(file: &str) -> io::Result<PathBuf> {
     dir().map(|d| d.join(file)).ok_or_else(|| {
         io::Error::other(format!(
             "{file} not saved: no absolute XDG_CONFIG_HOME or HOME"
@@ -212,15 +213,23 @@ fn dir() -> Option<PathBuf> {
 }
 
 /// Unit tests and demo mode (`RGBGUI_MOCK`, which skips the single-instance guard) get a
-/// private per-process directory for `what`, so neither can overwrite the user's real files.
+/// private directory for `what`, so neither can overwrite the user's real files. Its name has
+/// the time too: process numbers come round again, and an older run's files would be found.
 pub(crate) fn private_dir(what: &str) -> Option<PathBuf> {
     let private = match () {
         _ if cfg!(test) => "test",
         _ if std::env::var_os("RGBGUI_MOCK").is_some() => "demo",
         _ => return None,
     };
-    let pid = std::process::id();
-    Some(std::env::temp_dir().join(format!("rgbgui-{private}-{what}-{pid}/rgbgui")))
+    static RUN: LazyLock<String> = LazyLock::new(|| {
+        let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+        format!(
+            "{}-{}",
+            std::process::id(),
+            now.unwrap_or_default().as_nanos()
+        )
+    });
+    Some(std::env::temp_dir().join(format!("rgbgui-{private}-{what}-{}/rgbgui", *RUN)))
 }
 
 fn user_dir() -> Option<PathBuf> {
