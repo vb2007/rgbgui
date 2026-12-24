@@ -554,6 +554,7 @@ mod tests {
             unsaved: None,
             controls: vec![model::Control::new("macros", "Macros", kind)],
             seq,
+            version: 0,
         })
     }
 

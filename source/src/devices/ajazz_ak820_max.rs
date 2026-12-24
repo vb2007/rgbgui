@@ -792,10 +792,12 @@ impl<T: Transport, C: Clock> Link<T, C> {
     pub fn query(&mut self, request: &Report) -> io::Result<Report> {
         allowed(request, READS)?;
         self.wait_until(self.pacing.quiet_until);
-        self.transport.set(request)?;
-        self.clock.sleep(REPLY_DELAY);
-        let reply = self.transport.get()?;
-        self.pacing.last_transfer = self.clock.now();
+        let reply = self.transport.set(request).and_then(|()| {
+            self.clock.sleep(REPLY_DELAY);
+            self.transport.get()
+        });
+        self.pacing.last_transfer = self.clock.now(); // a failed read counts too (#461)
+        let reply = reply?;
         self.clock.sleep(GAP);
         Ok(reply)
     }
@@ -9221,6 +9223,16 @@ mod tests {
             write_key_slot(&mut l, &mut stored, Layer::Base1, 60, [0, 0, 0x73, 0]).unwrap_err();
         assert!(err.to_string().contains("[61]"), "{err}");
         assert_eq!(stored.layers[0], None, "61 isn't replaced unseen (#445)");
+    }
+
+    /// #461: the write after a read whose reply failed keeps its distance from that read.
+    #[test]
+    fn a_failed_read_counts_for_the_pacing() {
+        let mut l = link(&[]);
+        assert!(l.query(&packet(op::GET_LEDPARAM, &[])).is_err());
+        let failed = l.clock.now();
+        l.write(&packet(op::SET_DEBOUNCE, &[0, 1])).unwrap();
+        assert_eq!(l.transport.log.last().unwrap().0, failed + PRE_SET);
     }
 
     #[test]

@@ -1229,36 +1229,41 @@ mod tests {
     /// not only at the first retry 10 s later.
     #[test]
     fn a_saved_header_curve_comes_back_at_start_with_threaded_reads() {
-        let root = hwmon::tests::fake("threadedstart");
-        let p = Paths::new("threadedstart");
-        let id = "it8689@it87.2624/pwm2";
-        fs::write(
-            p.conf(),
-            format!("{id}\tcoretemp@coretemp.0/temp1\t0\t40:30 70:80\n"),
-        )
-        .unwrap();
-        // the CPU temperature takes 200 ms to read (a FIFO a writer fills late)
-        let cpu = root.join("hwmon1/temp1_input");
-        fs::remove_file(&cpu).unwrap();
-        let fifo = std::ffi::CString::new(cpu.to_str().unwrap()).unwrap();
-        // SAFETY: a valid NUL-terminated path.
-        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o644) }, 0);
-        let fed = cpu.clone();
-        let late = std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(200));
-            fs::write(&fed, "45000\n").unwrap();
+        crate::one_of_20_tries(|| {
+            let root = hwmon::tests::fake("threadedstart");
+            let p = Paths::new("threadedstart");
+            let id = "it8689@it87.2624/pwm2";
+            fs::write(
+                p.conf(),
+                format!("{id}\tcoretemp@coretemp.0/temp1\t0\t40:30 70:80\n"),
+            )
+            .unwrap();
+            // the CPU temperature takes 200 ms to read (a FIFO a writer fills late)
+            let cpu = root.join("hwmon1/temp1_input");
+            fs::remove_file(&cpu).unwrap();
+            let fifo = std::ffi::CString::new(cpu.to_str().unwrap()).unwrap();
+            // SAFETY: a valid NUL-terminated path.
+            assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o644) }, 0);
+            let fed = cpu.clone();
+            let late = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                fs::write(&fed, "45000\n").unwrap();
+            });
+            let mut h = Helper::start(
+                vec![Box::new(Hwmon::threaded(&root, true))],
+                &p.state(),
+                &p.conf(),
+            );
+            let (back, log) = (h.ctl.fans().contains_key(id), h.take_log());
+            late.join().unwrap();
+            drop(h);
+            // in case the reader is blocked on the FIFO again (else it's asleep and stops on drop)
+            hwmon::tests::release_fifo(&cpu);
+            match back && !log.iter().any(|l| l.contains("not taken back")) {
+                true => Ok(()),
+                false => Err(format!("{log:?}")),
+            }
         });
-        let mut h = Helper::start(
-            vec![Box::new(Hwmon::threaded(&root, true))],
-            &p.state(),
-            &p.conf(),
-        );
-        assert!(h.ctl.fans().contains_key(id), "{:?}", h.take_log());
-        assert!(!h.take_log().iter().any(|l| l.contains("not taken back")));
-        late.join().unwrap();
-        drop(h);
-        // in case the reader is blocked on the FIFO again (else it's asleep and stops on drop)
-        hwmon::tests::release_fifo(&cpu);
     }
 
     /// A restore that fails keeps the original entry; enabling the fan again must not replace

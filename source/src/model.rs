@@ -731,6 +731,15 @@ impl ScenePlan {
     }
 }
 
+/// What a read found that this app didn't write (`Device::take_changed`), the graver one last.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Changed {
+    /// Something stored on the device isn't what its page showed.
+    Contents,
+    /// Another unit is connected now, or one that can't be told from another.
+    OtherDevice,
+}
+
 /// One connected device. Drivers are created by `devices::detect` and then used only
 /// from the I/O worker thread.
 pub trait Device: Send {
@@ -743,9 +752,10 @@ pub trait Device: Send {
     /// error shows on the device instead of hiding it.
     fn controls(&mut self) -> io::Result<Vec<Control>>;
     /// Whether the device behind the open handle was unplugged: that handle never works again,
-    /// even with the device back (#367). Sends and opens nothing; false without an open handle.
+    /// even with the device back (#367). Sends and opens nothing. Without an open handle it's true
+    /// for a driver that `tells_changes`: `set` would open whatever is connected by now.
     /// The worker asks before a scene and before a change that takes effect at once, and calls
-    /// `controls` first when it's true; a save or press fails instead (`worker::read_first`).
+    /// `controls` first when it's true; a save or press fails instead (`worker::at_once`).
     fn gone(&self) -> bool {
         false
     }
@@ -791,6 +801,18 @@ pub trait Device: Send {
     /// Whether the device came back, or lost what was written, since the last call, and how.
     /// The worker asks after each read and may then restore the saved settings.
     fn take_reconnected(&mut self) -> Option<Reconnect> {
+        None
+    }
+    /// Whether this driver reports through `take_changed`. The worker then reads before any
+    /// change sent to a dead or closed handle, not only before one that takes effect at once.
+    /// The AK820 doesn't: it compares a key, macro or picture right before replacing it (#411).
+    fn tells_changes(&self) -> bool {
+        false
+    }
+    /// What the reads since the last call found changed on the device. The driver's own writes
+    /// don't count, nor does what is loaded for the first time. The worker asks after each read,
+    /// also a failed one, and refuses the commands sent before the page showed the change (#411).
+    fn take_changed(&mut self) -> Option<Changed> {
         None
     }
     /// A blocking wait for the device's next pushed event, such as a headset coming back on

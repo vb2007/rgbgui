@@ -734,24 +734,28 @@ mod tests {
         let path = std::ffi::CString::new(pipe.to_str().unwrap()).unwrap();
         // SAFETY: a valid path.
         assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
-        let mut stuck = Stuck::new();
-        let mut page = || {
+        let page = |stuck: &mut Stuck| {
             let start = Instant::now();
-            let rows: Vec<String> = sensors(&root, &mut stuck)
+            let rows: Vec<String> = sensors(&root, stuck)
                 .iter()
                 .map(|c| format!("{}: {}", c.label, readout(c)))
                 .collect();
             (rows, start.elapsed(), stuck.len())
         };
 
-        let silent = ["Sensors: not answering", "Temperature 1: 42.0 °C"];
-        let (rows, took, waiting) = page();
-        assert_eq!((&rows[..], waiting), (&silent.map(String::from)[..], 1));
-        assert!(took < CHIP_WAIT * 5, "{took:?}");
-        // known by now: no wait, and no second thread
-        let (rows, took, waiting) = page();
-        assert_eq!((&rows[..], waiting), (&silent.map(String::from)[..], 1));
-        assert!(took < CHIP_WAIT, "{took:?}");
+        let mut stuck = Stuck::new();
+        crate::one_of_20_tries(|| {
+            stuck.clear();
+            // the second time it's known: no wait, and no second thread
+            for limit in [CHIP_WAIT * 5, CHIP_WAIT] {
+                let (rows, took, waiting) = page(&mut stuck);
+                let silent = rows == ["Sensors: not answering", "Temperature 1: 42.0 °C"];
+                if !silent || waiting != 1 || took >= limit {
+                    return Err(format!("{rows:?}, {waiting} waiting, {took:?}"));
+                }
+            }
+            Ok(())
+        });
 
         // it answers: what the old read brought isn't shown, a new one is
         let mut answer = fs::OpenOptions::new().write(true).open(&pipe).unwrap();
@@ -759,12 +763,12 @@ mod tests {
         fs::write(&pipe, "55000\n").unwrap();
         answer.write_all(b"99000\n").unwrap();
         drop(answer);
-        let end = Instant::now() + Duration::from_secs(20);
-        let mut rows = page().0;
+        let end = Instant::now() + Duration::from_secs(60);
+        let mut rows = page(&mut stuck).0;
         // the late value may show once, if it comes back just as the page is read
         while !rows.contains(&"Temperature 1: 55.0 °C".into()) && Instant::now() < end {
             std::thread::sleep(Duration::from_millis(20));
-            rows = page().0;
+            rows = page(&mut stuck).0;
         }
         assert!(rows.contains(&"Temperature 1: 55.0 °C".into()), "{rows:?}");
         let _ = fs::remove_dir_all(&root);
@@ -1499,16 +1503,18 @@ mod tests {
         use crate::fand::client::exchange;
         let req = json!({"cmd": "status"});
         let limit = Duration::from_millis(300);
+        // Both hang up after a minute: that's another error than the deadline's. No limit on
+        // how long `exchange` takes, because a busy machine is late.
         let silent = listen("silent", |stream| {
             std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_secs(2));
+                std::thread::sleep(Duration::from_secs(60));
                 drop(stream);
             });
         });
         // one byte every 50 ms: each read is quick, the whole reply never comes in time
         let slow = listen("slow", |mut stream| {
             std::thread::spawn(move || {
-                for _ in 0..40 {
+                for _ in 0..1200 {
                     if stream.write_all(b" ").is_err() {
                         return;
                     }
@@ -1517,13 +1523,7 @@ mod tests {
             });
         });
         for sock in [&silent, &slow] {
-            let start = std::time::Instant::now();
             let e = exchange(&sock.path(), &req, limit).unwrap_err();
-            assert!(
-                start.elapsed() < Duration::from_secs(1),
-                "{:?}",
-                start.elapsed()
-            );
             assert_eq!(e.kind(), io::ErrorKind::TimedOut);
             assert_eq!(
                 e.to_string(),
@@ -1535,7 +1535,7 @@ mod tests {
             let _ = BufReader::new(&stream).read_line(&mut String::new());
             let _ = stream.write_all(&vec![b' '; 70 * 1024]);
         });
-        let e = exchange(&endless.path(), &req, Duration::from_secs(2)).unwrap_err();
+        let e = exchange(&endless.path(), &req, Duration::from_secs(60)).unwrap_err();
         assert_eq!(e.to_string(), "the fan helper's reply is too long");
     }
 

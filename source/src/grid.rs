@@ -186,6 +186,7 @@ mod tests {
             unsaved: None,
             controls: vec![],
             seq,
+            version: 0,
         })
     }
 

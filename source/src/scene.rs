@@ -210,15 +210,17 @@ pub fn load_saved() -> Vec<(String, Scene)> {
     saved
 }
 
-/// Changes the app's scenes in `scenes.conf` from `old` to `new` (with a `.bak` of the file
-/// before) and returns the ones it holds now. Every other entry stays as it is there: one that
-/// can't be used, or was added or changed by hand since (#405). Refused when the file has
-/// something else than `old` under a name this adds, changes or deletes, or can't be read.
-/// A scene of `old` that's missing in the file comes back: that repairs a file emptied or cut
-/// short while the app runs, but also undoes a delete by hand.
+/// Saves `scene` as `name` in `scenes.conf`, or deletes it with `None` (with a `.bak` of the
+/// file before), and returns the scenes the file holds now. `page` is what the app showed so
+/// far. Every other entry stays as it is there: one that can't be used, or was added or changed
+/// by hand since (#405). Refused when the file has another scene under `name` than the page, even
+/// if that one is saved again unchanged (#453), or can't be read.
+/// Another scene of `page` that's missing in the file comes back: that repairs a file emptied or
+/// cut short while the app runs, but also undoes a delete by hand.
 pub fn store_saved(
-    old: &[(String, Scene)],
-    new: &[(String, Scene)],
+    page: &[(String, Scene)],
+    name: &str,
+    scene: Option<Scene>,
 ) -> io::Result<Vec<(String, Scene)>> {
     use crate::config::{SCENES, file_path, load_in, save_in, try_load_in};
     let mut section = match try_load_in(SCENES, SAVED_SECTION) {
@@ -230,24 +232,22 @@ pub fn store_saved(
         // has count instead of its older ones (#432).
         _ => {
             let mut section = load_in(SCENES, SAVED_SECTION);
-            section.extend(saved_to(old));
+            section.extend(saved_to(page));
             section
         }
     };
-    // what this save adds, changes or deletes must be in the file as the page knew it
-    let known = |name: &str| old.iter().find(|(n, _)| n == name).map(|(_, s)| *s);
-    let touched = |(name, scene): &&(String, Scene)| known(name) != Some(*scene);
-    let deleted = old.iter().filter(|(n, _)| new.iter().all(|(m, _)| m != n));
-    for (name, _) in new.iter().filter(touched).chain(deleted) {
-        let now = section.remove(name);
-        if now.is_some_and(|text| parse(&text).map_or(true, |s| known(name) != Some(s))) {
-            return Err(io::Error::other(format!(
-                "Nothing was changed: {SCENES} has another scene {name:?} than this page. Restart RGB GUI to see it, or use another name."
-            )));
-        }
+    let known = page.iter().find(|(n, _)| n == name).map(|(_, s)| *s);
+    let now = section.remove(name);
+    if now.is_some_and(|text| parse(&text).map_or(true, |s| known != Some(s))) {
+        return Err(io::Error::other(format!(
+            "Nothing was changed: {SCENES} has another scene {name:?} than this page. Restart RGB GUI to see it, or use another name."
+        )));
     }
-    for (name, text) in saved_to(new) {
-        section.entry(name).or_insert(text); // an untouched one stays as the file has it
+    for (other, text) in saved_to(page).into_iter().filter(|(n, _)| n != name) {
+        section.entry(other).or_insert(text);
+    }
+    if let Some(scene) = scene {
+        section.insert(name.to_string(), to_text(&scene));
     }
     save_in(SCENES, SAVED_SECTION, &section)?;
     Ok(saved_from(&section).0)
@@ -418,7 +418,8 @@ mod tests {
             ("day".to_string(), Scene::Rainbow),
             ("night".to_string(), Scene::TwoColour([1, 2, 3], [4, 5, 6])),
         ];
-        assert_eq!(store_saved(&[], &saved).unwrap(), saved);
+        let clear = || crate::config::save_in(crate::config::SCENES, SAVED_SECTION, &[].into());
+        crate::config::save_in(crate::config::SCENES, SAVED_SECTION, &saved_to(&saved)).unwrap();
         assert_eq!(load_saved(), saved);
         let raw = crate::config::load_in(crate::config::SCENES, SAVED_SECTION);
         assert_eq!(raw["night"], "two:010203,040506");
@@ -441,7 +442,7 @@ mod tests {
             crate::config::load_in(crate::config::SETTINGS, "dev:1"),
             settings
         );
-        store_saved(&saved, &[]).unwrap();
+        clear().unwrap();
         assert!(load_saved().is_empty());
         assert!(!crate::config::notices().contains("can't use these saved scenes"));
 
@@ -458,9 +459,7 @@ mod tests {
         }
         crate::config::dismiss_notices();
         let save = |list: &mut Vec<_>, name: &str| {
-            let old = list.clone();
-            save_named(list, name, Scene::Off).unwrap();
-            store_saved(&old, list).map(|now| *list = now)
+            store_saved(list, name, Some(Scene::Off)).map(|now| *list = now)
         };
         for name in ["new", "newer"] {
             save(&mut list, name).unwrap();
@@ -468,9 +467,7 @@ mod tests {
         // a scene added by hand while the app runs stays too, and is used from then on
         let text = std::fs::read_to_string(&path).unwrap();
         std::fs::write(&path, format!("{text}by-hand=off\n")).unwrap();
-        let old = list.clone();
-        list.retain(|(name, _)| name != "new");
-        list = store_saved(&old, &list).unwrap();
+        list = store_saved(&list, "new", None).unwrap();
         let names: Vec<&str> = list.iter().map(|s| s.0.as_str()).collect();
         assert_eq!(names, ["by-hand", "day", "newer"]);
         let e = save(&mut list.clone(), "later").unwrap_err().to_string();
@@ -499,9 +496,7 @@ mod tests {
         );
         assert!(told.contains("\nand 4 more\n"), "{told}");
         for left in (0..27).rev() {
-            let old = list.clone();
-            list.remove(0);
-            list = store_saved(&old, &list).unwrap();
+            list = store_saved(&list, &list[0].0, None).unwrap();
             assert_eq!(list.len(), left.min(MAX_SAVED));
             assert_eq!(load_saved(), list);
         }
@@ -516,7 +511,9 @@ mod tests {
             let e = save(&mut list.clone(), name).unwrap_err().to_string();
             assert!(e.contains(name), "{e}");
         }
-        assert!(store_saved(&list, &[]).is_err(), "a delete");
+        assert!(store_saved(&list, "day", None).is_err(), "a delete");
+        let same = store_saved(&list, "day", Some(Scene::Rainbow));
+        assert!(same.is_err(), "saved again as the page has it");
         for name in ["new", "newer"] {
             save(&mut list, name).unwrap();
         }
@@ -537,9 +534,7 @@ mod tests {
             write("evening=static:ff0000\nMovie-Night=off\n");
             let mut list = load_saved();
             for scene in [Scene::Rainbow, Scene::Static([0, 0, 255])] {
-                let old = list.clone();
-                save_named(&mut list, "evening", scene).unwrap();
-                list = store_saved(&old, &list).unwrap();
+                list = store_saved(&list, "evening", Some(scene)).unwrap();
             }
             write("evening=static:0000ff\nbroken line\n");
             if moved {
@@ -555,7 +550,7 @@ mod tests {
             write("broken line\n");
             save(&mut list, "evening").unwrap();
             write("broken line\n");
-            assert_eq!(store_saved(&list, &list[1..]).unwrap(), list[1..]);
+            assert_eq!(store_saved(&list, "evening", None).unwrap(), list[1..]);
         }
 
         // emptied while the app runs: the page's scenes come back
@@ -577,8 +572,7 @@ mod tests {
         );
         std::fs::remove_file(&path).unwrap();
         std::fs::write(&path, bytes).unwrap();
-        let list = load_saved();
-        store_saved(&list, &[]).unwrap();
+        clear().unwrap();
         crate::config::dismiss_notices();
     }
 
