@@ -847,9 +847,9 @@ pub struct Fusion2 {
     headers: [HeaderState; 2],
     /// The `0x32` bits as last sent; `None` until then, since the register can't be read back.
     direct: [Option<bool>; 2],
-    /// [`ACCENT_CLEARS`] were sent in this session and no send has failed since. A suspend isn't
-    /// noticed: if the board loses its lighting there, this stays `true` and the accent may stay
-    /// stuck until Reset lighting.
+    /// [`ACCENT_CLEARS`] were sent in this session, and no send has failed and no restore begun
+    /// since. With the restore switch off a suspend isn't noticed: if the board loses its
+    /// lighting there, this stays `true` and the accent may stay stuck until Reset lighting.
     accent_freed: bool,
     /// User calibration as last saved to the config store (#22).
     saved: Settings,
@@ -3798,16 +3798,25 @@ mod tests {
             &sim,
             vec![
                 set(crate::restore::TOGGLE, Value::Bool(true)),
+                mode(Accent, Static),
                 mode(DLed2, Static),
                 Command::Refresh,
                 Command::Restore,
             ],
         );
-        assert_eq!(
-            slots(&sim.lock().unwrap().log, false),
-            2,
-            "once by hand, once restored"
-        );
+        // once by hand, once restored: the accent's clears (#292), its effect, then `cc 32` and
+        // the header's effect, so nothing the app sent before the suspend counts as still there
+        let log = std::mem::take(&mut sim.lock().unwrap().log);
+        let mut once = accent_clears();
+        let white = |zone| encode_effect(zone, &Effect::default());
+        let strong = WhiteBalance::Strong.scale([255; 3]);
+        let accent = Effect {
+            color: strong,
+            ..Effect::default()
+        };
+        once.extend([encode_effect(Accent, &accent), apply(Accent.mask())]);
+        once.extend([direct_mode(false, false), white(DLed2), apply(DLed2.mask())]);
+        assert_eq!(log, [once.clone(), once].concat());
 
         // a reset leaves nothing to restore
         let sim = powered_on();
