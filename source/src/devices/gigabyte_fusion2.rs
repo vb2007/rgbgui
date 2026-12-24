@@ -1529,6 +1529,7 @@ impl Device for Fusion2 {
         }
         if let Some((i, e)) = refused {
             // changes[..i] were sent: keep their calibration, as set() would have (#247).
+            // If that save fails, its error is reported in place of the refusal.
             self.save_calibration_if_changed().map_err(|e| (i, e))?;
             return Err((i, e));
         }
@@ -1610,9 +1611,10 @@ fn coalesce(packets: Vec<(usize, Packet)>) -> Vec<(usize, Packet)> {
 
 /// A scene on every zone, each zone's mode before its colour (the colour control exists only
 /// in a colour mode). A header with its calibration ruler or colour test on would stay in
-/// per-LED mode, so those go off first. Sends no save command; whether the controller keeps
-/// effect slots across a power-off is open (#74). Effect writes are paced 100 ms apart
-/// (EFFECT_INTERVAL); [`Fusion2`]'s `apply_scene` sends one per zone, which is the plan's cost.
+/// per-LED mode, so those go off first. Sends no save command: D_LED2 came back white
+/// after a full power-off; whether the accent keeps its effect is open (#74). Effect writes are
+/// paced 100 ms apart (EFFECT_INTERVAL); [`Fusion2`]'s `apply_scene` sends one per zone, which
+/// is the plan's cost.
 /// `brightness` is each zone's stored brightness: pulse's cap of 100 is only raised to, never
 /// stored over a brighter one, so a later static white still goes out at 255.
 fn scene_plan(scene: &Scene, headers: &[HeaderState; 2], brightness: [u8; 5]) -> ScenePlan {
