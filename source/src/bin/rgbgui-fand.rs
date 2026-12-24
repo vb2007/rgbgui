@@ -46,21 +46,33 @@ fn arg(args: &[String], name: &str) -> Option<PathBuf> {
     args.get(i + 1).map(PathBuf::from)
 }
 
+/// GPU fans through NVML (#195); an error while the NVIDIA driver isn't up.
+fn gpu() -> io::Result<Box<dyn Backend>> {
+    Ok(Box::new(Nvidia::new(NvmlGpu::load()?)))
+}
+
 /// `threaded`: temperatures on reader threads, for the running helper. `--restore` needs no
 /// temperatures and must exit promptly, so it reads nothing in the background.
-fn backends(hwmon: &Path, threaded: bool) -> Vec<Box<dyn Backend>> {
+/// Also why there is no GPU backend, if there is none.
+fn backends(hwmon: &Path, threaded: bool) -> (Vec<Box<dyn Backend>>, Option<String>) {
     // headers stay off until the user decides on it87 (#75 §1); temperatures only
     let hwmon = match threaded {
         true => Hwmon::threaded(hwmon, false),
         false => Hwmon::new(hwmon, false),
     };
     let mut b: Vec<Box<dyn Backend>> = vec![Box::new(hwmon)];
-    // GPU fans through NVML (#195); --restore needs it too, to hand GPU fans back
-    match NvmlGpu::load() {
-        Ok(gpu) => b.push(Box::new(Nvidia::new(gpu))),
-        Err(e) => eprintln!("rgbgui-fand: no GPU fans: {e}"),
-    }
-    b
+    // --restore needs the GPU too, to hand its fans back
+    let no_gpu = match gpu() {
+        Ok(gpu) => {
+            b.push(gpu);
+            None
+        }
+        Err(e) => {
+            eprintln!("rgbgui-fand: no GPU fans: {e}");
+            Some(e.to_string())
+        }
+    };
+    (b, no_gpu)
 }
 
 fn run() -> io::Result<()> {
@@ -73,7 +85,7 @@ fn run() -> io::Result<()> {
         if !state.exists() {
             return Ok(()); // nothing was ever saved: no need to load NVML at all
         }
-        let failed = restore_file(&mut backends(&hwmon, false), &state)?;
+        let failed = restore_file(&mut backends(&hwmon, false).0, &state)?;
         for f in &failed {
             eprintln!("rgbgui-fand --restore: {f}");
         }
@@ -100,18 +112,29 @@ fn run() -> io::Result<()> {
             libc::sigaction(sig, &action, std::ptr::null_mut());
         }
     }
-    let backends = backends(&hwmon, true);
-    let no_gpu = !backends.iter().any(|b| b.owns("nvml@"));
+    let (backends, no_gpu) = backends(&hwmon, true);
     let mut helper = Helper::start(backends, &state, &conf);
-    if no_gpu {
-        helper.add_when_ready(|| {
+    if let Some(mut last) = no_gpu {
+        helper.add_when_ready(move || {
             // without the driver's list of GPUs NVML can't start: don't even load it
             if !Path::new(NVIDIA_GPUS).exists() {
                 return None;
             }
-            let gpu = NvmlGpu::load().ok()?;
-            eprintln!("rgbgui-fand: the NVIDIA driver is up now: GPU fans added");
-            Some(Box::new(Nvidia::new(gpu)))
+            match gpu() {
+                Ok(gpu) => {
+                    eprintln!("rgbgui-fand: the NVIDIA driver is up now: GPU fans added");
+                    Some(gpu)
+                }
+                Err(e) => {
+                    // tried every 10 s: log a failure once, not each time
+                    let e = e.to_string();
+                    if e != last {
+                        eprintln!("rgbgui-fand: still no GPU fans: {e}");
+                        last = e;
+                    }
+                    None
+                }
+            }
         });
     }
     notify("READY=1");
