@@ -195,7 +195,9 @@ fn sensor_for(fan: &str, status: &Json) -> Option<String> {
 
 /// What the user reads when the helper can't be reached or refuses.
 fn why(e: &io::Error) -> String {
-    why_beside(e, &other_talkers(Path::new("/proc")))
+    // the tests' results mustn't depend on what this PC runs
+    let proc = if cfg!(test) { "/dev/null" } else { "/proc" };
+    why_beside(e, &other_talkers(Path::new(proc)))
 }
 
 /// `others`: the fan programs root runs now. The helper refuses to start beside them, but its
