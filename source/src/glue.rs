@@ -800,7 +800,7 @@ pub fn connect(ui: &AppWindow) -> Connection {
         drop(link);
         // A screen cooling down after an upload reads as disabled; ask again shortly rather
         // than at the next periodic refresh, so it's usable as soon as it is (for 30 s after
-        // an upload, so a screen disabled for another reason isn't polled for ever).
+        // a write, so a screen disabled for another reason isn't polled for ever).
         let cooling = model.iter().any(|d| {
             d.controls
                 .iter()

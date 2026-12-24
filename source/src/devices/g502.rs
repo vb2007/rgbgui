@@ -8068,7 +8068,8 @@ mod tests {
             let (mut s, st, _tmp) = session_with(name, |f| {
                 f.sectors.insert(6, bytes);
             });
-            let Kind::Macros { macros, .. } = s.macros_kind().unwrap() else {
+            let kind = s.macros_kind().unwrap();
+            let Kind::Macros { macros, .. } = &kind else {
                 panic!()
             };
             assert!(macros.iter().all(|m| m.steps.is_none()), "{name}");
@@ -8078,6 +8079,10 @@ mod tests {
                 steps: Some(vec![]),
                 bound: false,
             };
+            // what the editor says before anything is sent (#500)
+            let page = Control::new("macros", "Macros", kind).apply(&Value::Macro(1, m.clone()));
+            let e = page.unwrap_err().to_string();
+            assert!(e.contains("can't read any macro"), "{name}: {e}");
             let e = s.set_macro(1, &m).unwrap_err().to_string();
             let why = match name {
                 "bad-crc" => "Macro 1 on the mouse is damaged",

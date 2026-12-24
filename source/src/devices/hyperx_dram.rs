@@ -617,7 +617,7 @@ impl HyperxDram {
         for &b in blocks {
             let kind = Kind::Strip {
                 led_count: 5,
-                max_leds: 5,
+                max_leds: 0, // always 5: the page shows no LED count
                 colors: vec![None; 5],
             };
             // Checked by eye on this board: block = SPD index (SPD 0x51, slot 2 near the CPU, lit
@@ -2109,6 +2109,12 @@ mod tests {
                 io::ErrorKind::InvalidInput
             );
         }
+        // so the page shows no LED count (#498)
+        let strips = s.iter().filter_map(|c| match c.kind {
+            Kind::Strip { max_leds, .. } => Some(max_leds),
+            _ => None,
+        });
+        assert_eq!(strips.collect::<Vec<_>>(), [0, 0]);
     }
 
     #[test]

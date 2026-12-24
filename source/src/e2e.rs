@@ -2010,9 +2010,31 @@ async fn scenario() {
     // Only the clicks meant for the pause after a move fell into it: one after Dismiss, one each
     // after the banner came and went. Any other would have tested nothing.
     assert_eq!(ui.get_ignored_presses(), 3, "presses lost in the pause");
-    // the end of the app with About open over a text field: no panic (#470, see main)
     crate::glue::bring_forward(&ui).unwrap();
     select(&ui, "mock:motherboard").await;
+    // a strip whose LED count is fixed (RAM) has no count to edit; one at its maximum has (#498)
+    let strip = control(&ui, "mock:motherboard", "dled1");
+    for (max, editable) in [(0.0, false), (strip.value, true), (strip.max, true)] {
+        let strip = Control {
+            max,
+            ..strip.clone()
+        };
+        replace(&ui, "mock:motherboard", strip);
+        assert!(find(&ui, "mock:motherboard/dled1/fill").is_some());
+        let count = find(&ui, "mock:motherboard/dled1/count");
+        assert_eq!(count.is_some(), editable, "of at most {max}");
+    }
+    // "Fill all" is off with no LEDs to fill
+    for (value, on) in [(0.0, false), (strip.value, true)] {
+        let strip = Control {
+            value,
+            ..strip.clone()
+        };
+        replace(&ui, "mock:motherboard", strip);
+        let fill = element(&ui, "mock:motherboard/dled1/fill");
+        assert_eq!(fill.accessible_enabled(), Some(on), "{value} LEDs");
+    }
+    // the end of the app with About open over a text field: no panic (#470, see main)
     element(&ui, "mock:motherboard/dled1/count")
         .single_click(PointerEventButton::Left)
         .await;
@@ -2193,6 +2215,13 @@ fn layer_off(ui: &AppWindow, off: bool) {
     }
     .into();
     rows.set_row_data(i, c);
+}
+
+/// Puts `c` in place of the device's control of that id, until the device's next update.
+fn replace(ui: &AppWindow, device: &str, c: Control) {
+    let device = devices(ui).into_iter().find(|d| d.id == device).unwrap();
+    let i = device.controls.iter().position(|x| x.id == c.id).unwrap();
+    device.controls.set_row_data(i, c);
 }
 
 /// Gives a control another label (and an action its caption, the key modes the AK820's longest),
