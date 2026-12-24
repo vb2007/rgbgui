@@ -7554,7 +7554,7 @@ mod tests {
     /// before anything else, after the 2 s silence, and the SET isn't sent a second time.
     #[test]
     fn a_replugged_board_is_identified_first_and_after_the_silence() {
-        let mut dev = sim_reopening(vec![Some(vec![]), Some(PASS.to_vec())]);
+        let mut dev = sim_reopening(vec![Some(vec![PASS[0]]), Some(PASS.to_vec())]);
         dev.link().unwrap();
         FAIL_SET.with(|f| f.set(Some(op::SET_LEDPARAM)));
         let e = dev.set("brightness", &Value::Number(3.0));
