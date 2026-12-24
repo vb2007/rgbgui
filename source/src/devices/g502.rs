@@ -4841,6 +4841,114 @@ mod tests {
         }
     }
 
+    /// What the page's read found, as the worker asks it.
+    fn found(m: &mut Cabled) -> Option<Changed> {
+        m.page();
+        m.session.as_mut().unwrap().changed.take()
+    }
+
+    /// Profile 1 with another first DPI step, as another program would save it.
+    fn other_profile() -> [u8; SECTOR_SIZE] {
+        let mut p = Profile(P1.try_into().unwrap());
+        p.set_dpi(0, 2500);
+        p.sealed()
+    }
+
+    #[test]
+    fn the_apps_own_writes_are_no_change() {
+        let [a, b] = [4, 5].map(|k| one_key(0x0007_0000 + k));
+        let mut m = Cabled::new("own-writes");
+        assert_eq!(found(&mut m), None, "the first read");
+        for v in [a.0, b.0] {
+            m.press("macros", v).unwrap();
+            assert_eq!(found(&mut m), None, "a macro");
+        }
+        m.press("dpi1@1", Value::Number(1200.0)).unwrap();
+        assert_eq!(found(&mut m), None, "an edit");
+        m.press("save@1", Value::Trigger).unwrap();
+        assert_eq!(found(&mut m), None, "a Save");
+        for profile in [1, 0] {
+            m.press("profile", Value::Index(profile)).unwrap();
+            assert_eq!(found(&mut m), None, "a switch to another profile");
+        }
+        m.drop_out(|_| ());
+        assert_eq!(found(&mut m), None, "a replug");
+        // a Save that got through although its answer was lost
+        let mut m = cut_off_save("own-lost-answer", |f, new| {
+            f.sectors.insert(1, new);
+        });
+        assert_eq!(found(&mut m), None, "a lost answer");
+    }
+
+    #[test]
+    fn another_programs_writes_are_a_change_once() {
+        let [a, b] = [4, 5].map(|k| one_key(0x0007_0000 + k).1);
+        let writes = [(6, b), (1, other_profile())];
+        for (sector, bytes) in writes {
+            for replug in [true, false] {
+                let mut m = Cabled::new(&format!("others-{sector}-{replug}"));
+                m.mouse.0.borrow_mut().sectors.insert(6, a);
+                assert_eq!(found(&mut m), None);
+                let write = |f: &mut State| drop(f.sectors.insert(sector, bytes));
+                if replug {
+                    m.drop_out(write);
+                } else {
+                    write(&mut m.mouse.0.borrow_mut());
+                    m.session.as_mut().unwrap().reload().unwrap();
+                }
+                let what = format!("sector {sector}, replug {replug}");
+                assert_eq!(found(&mut m), Some(Changed::Contents), "{what}");
+                assert_eq!(found(&mut m), None, "{what}: told once");
+            }
+        }
+    }
+
+    /// The page keeps its macro scan until something reloads it, so the change can be old.
+    #[test]
+    fn a_save_finds_the_macro_another_program_changed_long_before() {
+        let [a, b] = [4, 5].map(|k| one_key(0x0007_0000 + k).1);
+        let mut m = Cabled::new("old-scan");
+        m.mouse.0.borrow_mut().sectors.insert(6, a);
+        m.page();
+        m.mouse.0.borrow_mut().sectors.insert(6, b);
+        for _ in 0..3 {
+            m.page();
+        }
+        m.press("dpi1@1", Value::Number(1200.0)).unwrap();
+        m.session.as_mut().unwrap().changed = None;
+        m.press("save@1", Value::Trigger).unwrap();
+        assert_eq!(found(&mut m), Some(Changed::Contents));
+    }
+
+    #[test]
+    fn another_mouse_on_the_port_is_told_and_nothing_is_compared_with_the_last() {
+        // units of zeros can't be told apart, so each reopening counts
+        for (first, then) in [([1, 2, 3, 4], [9; 4]), ([0; 4], [0; 4])] {
+            let mut m = Cabled::new(&format!("other-unit-{}", first[0]));
+            m.mouse.0.borrow_mut().unit = first;
+            assert_eq!(found(&mut m), None, "the first one is no other");
+            m.drop_out(|f| f.unit = then);
+            assert_eq!(found(&mut m), Some(Changed::OtherDevice));
+            assert_eq!(found(&mut m), None, "told once");
+        }
+    }
+
+    #[test]
+    fn the_page_says_where_the_backup_is() {
+        let mut m = Cabled::new("backup-line");
+        let line = |m: &mut Cabled| m.page().into_iter().find(|c| c.id == "backup");
+        assert!(line(&mut m).is_none(), "nothing was replaced yet");
+        for k in [4, 5] {
+            m.page();
+            m.press("macros", one_key(0x0007_0000 + k).0).unwrap();
+        }
+        let dir = m.session.as_ref().unwrap().backup_dir.clone().unwrap();
+        let Some(Kind::Readout(text)) = line(&mut m).map(|c| c.kind) else {
+            panic!("no line");
+        };
+        assert!(text.contains(dir.to_str().unwrap()), "{text}");
+    }
+
     #[test]
     fn every_replaced_macro_is_in_a_backup() {
         let mut m = Cabled::new("macro-backups");

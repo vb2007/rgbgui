@@ -3124,6 +3124,39 @@ mod tests {
         assert_eq!(h.finish(), 0);
     }
 
+    /// #454: whichever kind of update brought the page its state.
+    #[test]
+    fn a_change_carries_the_version_its_page_shows() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut link = Link {
+            tx: Some(tx),
+            ..Default::default()
+        };
+        let state = |id: &str, version| worker::DeviceState {
+            id: id.into(),
+            name: String::new(),
+            kind: rgbgui::model::DeviceKind::Mouse,
+            status: Status::Ok,
+            controls: vec![],
+            seq: 0,
+            version,
+        };
+        let mut seen = |update: Option<Update>| {
+            update.iter().for_each(|u| link.replied(u));
+            link.set("b", "save", Value::Trigger);
+            match rx.try_recv().unwrap() {
+                Command::Set { seen, .. } => seen,
+                c => panic!("{c:?}"),
+            }
+        };
+        assert_eq!(seen(None), 0);
+        assert_eq!(seen(Some(Update::Device(state("b", 1)))), 1);
+        assert_eq!(seen(Some(Update::Device(state("a", 7)))), 1, "another's");
+        assert_eq!(seen(Some(Update::Pushed(state("b", 2)))), 2);
+        let all = vec![state("a", 8), state("b", 3)];
+        assert_eq!(seen(Some(Update::Devices(all))), 3);
+    }
+
     /// A scene that writes no device still answers, with its number: that settles the counts,
     /// the key-map actions and the batches (#115) up to it, and none after it.
     #[test]
