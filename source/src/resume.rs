@@ -143,6 +143,11 @@ mod tests {
 
     impl Bus {
         fn start() -> Option<Bus> {
+            // the daemon hangs up on a user without an account (`docker run --user 1000`)
+            // SAFETY: the entry is only compared with null, never read
+            if unsafe { libc::getpwuid(libc::geteuid()) }.is_null() {
+                return None;
+            }
             let dir = std::env::temp_dir().join(format!("rgbgui-resume-{}", std::process::id()));
             std::fs::create_dir_all(&dir).unwrap();
             let config = dir.join("bus.conf");
@@ -193,7 +198,7 @@ mod tests {
     #[test]
     fn a_resume_from_logind_is_one_call_and_going_to_sleep_none() {
         let Some(bus) = Bus::start() else {
-            eprintln!("skipped: no dbus-daemon to stand in for the system bus");
+            eprintln!("skipped: needs dbus-daemon, and an account for this user");
             return;
         };
         let app = bus.connect();
