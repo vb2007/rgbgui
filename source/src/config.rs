@@ -3,19 +3,21 @@
 //!   count per header). A driver calls `load(&id)` when it creates its device and
 //!   `save(&id, &settings)` when the user changes a calibration value.
 //! - `settings.conf` (`SETTINGS`): the settings the worker restores when a device reconnects
-//!   (#82), through `load_in` and `save_in`. Each save first copies the old file to
-//!   `settings.conf.bak`. Its `[app]` section holds app-level settings, so far `keep_running`
+//!   (#82), through `load_in` and `save_in`. Its `[app]` section holds app-level settings, so far `keep_running`
 //!   (the tray's "Keep running when the window closes", #231); device ids always contain a
 //!   colon, so none can take that name.
 //! - `scenes.conf` (`SCENES`): the named scenes saved on the Scenes page (#172), in one
-//!   `[scenes]` section of `name=scene` lines, through `try_load_in` and `save_in`, with the same
-//!   `.bak`. A file of its own, so a bad hand edit there can't void the restore settings.
+//!   `[scenes]` section of `name=scene` lines, through `read_in` and `save_in`. A file of its
+//!   own, so a bad hand edit there can't void the restore settings.
 //! - `key-modes.conf`: the AK820 MAX keys this app put in a toggle, mod-tap or DKS mode,
 //!   which the board can't report back (`devices::ajazz_ak820_max`), through `try_load_in` and
 //!   `save_in`.
 //! - `sound.conf` (`SOUND`): the headset equalizer done on this PC (`devices::g733_sound`),
 //!   through `load_in` and `save_in`.
 //!
+//! Each save first copies the old file to `<file>.bak`, unless it is empty or damaged. A file
+//! that can't be read counts as its `.bak` (not for `try_load_in`), and `notices` tells the
+//! user; the next save keeps a damaged one as `<file>.bad.<number>` (#357).
 //! Run one instance at a time: with two, the last save wins.
 //! Each file is sections of `key=value` lines:
 //!
@@ -34,8 +36,21 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 /// Serialises every save in the process: each one reads, changes and replaces the whole file,
 /// so two at once would drop one device's section.
 static SAVING: Mutex<()> = Mutex::new(());
+/// The files that couldn't be read.
+static UNREAD: Mutex<BTreeMap<PathBuf, Unread>> = Mutex::new(BTreeMap::new());
 /// Makes each temp file name unique, even within one process.
 static TEMP_SEQ: AtomicUsize = AtomicUsize::new(0);
+
+struct Unread {
+    /// What the user is told, until dismissed.
+    notice: Option<String>,
+    problem: String,
+    /// Its `.bak` was used instead.
+    backup: bool,
+    /// No copy under a name of its own yet: the next save makes one, even when the file can
+    /// be read again by then, because what the app holds didn't come from it.
+    keep: bool,
+}
 
 pub type Settings = BTreeMap<String, String>;
 type Sections = BTreeMap<String, Settings>;
@@ -44,7 +59,7 @@ const CALIBRATION: &str = "calibration.conf";
 /// The settings restored on reconnect (#82).
 pub const SETTINGS: &str = "settings.conf";
 
-/// The device's calibration. A missing, unreadable or corrupt file means no calibration.
+/// The device's calibration. A missing file means no calibration.
 pub fn load(device_id: &str) -> Settings {
     load_in(CALIBRATION, device_id)
 }
@@ -52,7 +67,7 @@ pub fn load(device_id: &str) -> Settings {
 /// Replaces the device's calibration (an empty map removes it) and writes the file atomically.
 /// Errors are `ErrorKind::Other`, so they never read as a missing or forbidden device.
 pub fn save(device_id: &str, settings: &Settings) -> io::Result<()> {
-    save_with(&file_path(CALIBRATION)?, device_id, settings, false)
+    save_in(CALIBRATION, device_id, settings)
 }
 
 /// The equalizer done on this PC (#311).
@@ -61,8 +76,8 @@ pub const SOUND: &str = "sound.conf";
 /// The saved scenes' file (#172).
 pub const SCENES: &str = "scenes.conf";
 
-/// Like `load_in`, but a file that can't be read or isn't a settings file is an error
-/// instead of an empty section (a missing file is still empty).
+/// The section from exactly this file: one that can't be read or isn't a settings file is an
+/// error, whatever its `.bak` holds (a missing file is still empty).
 pub fn try_load_in(file: &str, device_id: &str) -> io::Result<Settings> {
     let dir = dir().ok_or_else(|| io::Error::other("no absolute XDG_CONFIG_HOME or HOME"))?;
     let path = dir.join(file);
@@ -74,17 +89,82 @@ fn at(path: &Path, e: io::Error) -> io::Error {
     io::Error::new(e.kind(), format!("{}: {e}", path.display()))
 }
 
-/// `load` from `file` in the config directory.
+/// `read_in`, with an unreadable file that has no good `.bak` read as an empty section.
 pub fn load_in(file: &str, device_id: &str) -> Settings {
-    dir()
-        .map(|d| load_from(&d.join(file), device_id))
-        .unwrap_or_default()
+    read_in(file, device_id).unwrap_or_default()
+}
+
+/// The section from `file` in the config directory, or from its `.bak` when the file can't be
+/// read, which `notices` then tells.
+pub fn read_in(file: &str, device_id: &str) -> io::Result<Settings> {
+    let dir = dir().ok_or_else(|| io::Error::other("no absolute XDG_CONFIG_HOME or HOME"))?;
+    read_from(&dir.join(file), device_id)
 }
 
 /// `save` to `file` in the config directory, after copying the old file to `<file>.bak`
 /// (one generation: the file as it was before this save). A failed copy fails the save.
 pub fn save_in(file: &str, device_id: &str, settings: &Settings) -> io::Result<()> {
-    save_with(&file_path(file)?, device_id, settings, true)
+    save_to(&file_path(file)?, device_id, settings)
+}
+
+/// What the window tells about files that couldn't be read, a paragraph each, or "".
+pub fn notices() -> String {
+    let notices: Vec<_> = unread().values().filter_map(|u| u.notice.clone()).collect();
+    notices.join("\n\n")
+}
+
+/// The user has read them.
+pub fn dismiss_notices() {
+    unread().values_mut().for_each(|u| u.notice = None);
+}
+
+fn unread() -> std::sync::MutexGuard<'static, BTreeMap<PathBuf, Unread>> {
+    UNREAD.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Notes that `path` can't be read, and whether its `.bak` is used instead.
+fn note_unread(path: &Path, e: &io::Error, backup: bool) {
+    let problem = match e.kind() {
+        io::ErrorKind::InvalidData => "is damaged".into(),
+        _ => format!("can't be read: {e}"),
+    };
+    let text = notice(path, &problem, backup, path);
+    let mut unread = unread();
+    // told once, not at each load
+    if unread
+        .get(path)
+        .is_none_or(|u| !u.keep || u.problem != problem || u.backup != backup)
+    {
+        eprintln!("rgbgui: {text}");
+        let (notice, keep) = (Some(text), true);
+        unread.insert(
+            path.into(),
+            Unread {
+                notice,
+                problem,
+                backup,
+                keep,
+            },
+        );
+    }
+}
+
+/// What the user is told about `path`, which is `now` there.
+fn notice(path: &Path, problem: &str, backup: bool, now: &Path) -> String {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let what = match &*name {
+        CALIBRATION => " (LED strip setup)",
+        SETTINGS => " (settings to restore)",
+        SCENES => " (saved scenes)",
+        SOUND => " (equalizer)",
+        _ => "",
+    };
+    let instead = match backup {
+        true => "RGB GUI uses its backup, which can lack your last change.",
+        false => "It has no good backup, so RGB GUI starts without it.",
+    };
+    let now = now.display();
+    format!("{name}{what} {problem}. {instead} You can find the file at {now}")
 }
 
 pub(crate) fn file_path(file: &str) -> io::Result<PathBuf> {
@@ -117,54 +197,49 @@ fn user_dir() -> Option<PathBuf> {
     Some(base.join("rgbgui"))
 }
 
-fn load_from(path: &Path, device_id: &str) -> Settings {
-    match read(path) {
-        Ok(mut sections) => sections.remove(device_id).unwrap_or_default(),
-        Err(e) => {
-            eprintln!("{}: ignoring it: {e}", path.display());
-            Settings::new()
-        }
-    }
+fn read_from(path: &Path, device_id: &str) -> io::Result<Settings> {
+    let mut sections = read_current(path).or_else(|e| {
+        let backup = read_backup(path).unwrap_or_default();
+        note_unread(path, &e, backup.is_some());
+        backup.ok_or_else(|| at(path, e))
+    })?;
+    Ok(sections.remove(device_id).unwrap_or_default())
 }
 
-#[cfg(test)]
 fn save_to(path: &Path, device_id: &str, settings: &Settings) -> io::Result<()> {
-    save_with(path, device_id, settings, false)
-}
-
-fn save_with(path: &Path, device_id: &str, settings: &Settings, backup: bool) -> io::Result<()> {
     // a panic while holding the lock leaves no half state behind (writes go via rename)
     let _saving = SAVING
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    write_section(path, device_id, settings, backup).map_err(|e| {
+    write_section(path, device_id, settings).map_err(|e| {
         let what = path.file_stem().unwrap_or_default().to_string_lossy();
         io::Error::other(format!("{what} not saved: {}: {e}", path.display()))
     })
 }
 
-fn write_section(
-    path: &Path,
-    device_id: &str,
-    settings: &Settings,
-    backup: bool,
-) -> io::Result<()> {
+fn write_section(path: &Path, device_id: &str, settings: &Settings) -> io::Result<()> {
     check(device_id, settings)?;
-    let mut sections = match read(path) {
+    let mut sections = match read_current(path) {
         Ok(sections) => sections,
-        // Corrupt: keep it for the user as .bad instead of overwriting it, then start fresh.
         Err(e) if e.kind() == io::ErrorKind::InvalidData => {
-            // a fresh name each time, so an earlier .bad file is never overwritten
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default();
-            let bad = path.with_extension(format!("conf.bad.{}", now.as_nanos()));
-            fs::rename(path, &bad)?;
-            eprintln!("{}: {e}; moved to {}", path.display(), bad.display());
-            Sections::new()
+            let backup = read_backup(path)?;
+            note_unread(path, &e, backup.is_some());
+            backup.unwrap_or_default()
         }
-        // Unreadable right now (EACCES, EIO): writing would erase the other devices.
+        // Unreadable right now (EACCES, EIO), like a .bak above: writing would erase the
+        // other devices.
         Err(e) => return Err(e),
+    };
+    // The copy of the old file. One that couldn't be read gets a fresh name, so neither a good
+    // .bak nor an earlier .bad is overwritten. An empty one isn't worth the .bak's place.
+    let keep = unread().get(path).is_some_and(|u| u.keep);
+    let copy = if keep {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        Some(path.with_extension(format!("conf.bad.{}", now.as_nanos())))
+    } else {
+        (!sections.is_empty()).then(|| backup_path(path))
     };
     if settings.is_empty() {
         sections.remove(device_id);
@@ -173,29 +248,74 @@ fn write_section(
     }
     let dir = path.parent().unwrap_or(Path::new("."));
     fs::create_dir_all(dir)?;
-    if backup && path.exists() {
-        // the file before this save (a corrupt one went to .bad above), one generation only
-        let bak = backup_path(path);
-        fs::copy(path, &bak)?;
-        fs::File::open(&bak)?.sync_all()?;
+    // The new file is whole on the disk before anything is replaced, and the old one stays
+    // until the last rename: a crash or a full disk loses neither it nor its .bak.
+    let new = write_temp(path, format(&sections).as_bytes())?;
+    let copy = copy.filter(|_| path.exists());
+    let copied = match &copy {
+        Some(copy) => fs::read(path)
+            .and_then(|old| write_temp(copy, &old))
+            .and_then(|tmp| put(&tmp, copy)),
+        None => Ok(()),
+    };
+    if let Err(e) = copied {
+        let _ = fs::remove_file(&new);
+        return Err(e);
     }
-    // Write a temp file beside it and rename over it, so a crash leaves the old file or the new one.
-    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let name = path.file_name().unwrap_or_default().to_string_lossy();
-    let tmp = dir.join(format!(".{name}.{}.{seq}", std::process::id()));
-    let written = fs::File::create(&tmp).and_then(|mut file| {
-        file.write_all(format(&sections).as_bytes())?;
-        file.sync_all()?;
-        fs::rename(&tmp, path)
-    });
-    if written.is_err() {
-        let _ = fs::remove_file(&tmp);
-        return written;
+    put(&new, path)?;
+    if let (true, Some(u)) = (keep, unread().get_mut(path)) {
+        u.keep = false;
+        // no copy: the user moved the file away, so they know where it is
+        u.notice = copy.map(|copy| notice(path, &u.problem, u.backup, &copy));
     }
-    // Make the renames (this one and any move to .bad) durable. The error is ignored: the
-    // file is already replaced, and a failed directory fsync can't be undone here.
+    // Make the renames durable. The error is ignored: the file is already replaced, and a
+    // failed directory fsync can't be undone here.
     let _ = fs::File::open(dir).and_then(|d| d.sync_all());
     Ok(())
+}
+
+/// Writes a temp file beside `path`, to be renamed over it.
+fn write_temp(path: &Path, bytes: &[u8]) -> io::Result<PathBuf> {
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let tmp = path.with_file_name(format!(".{name}.{}.{seq}", std::process::id()));
+    let written = fs::File::create(&tmp).and_then(|mut file| {
+        file.write_all(bytes)?;
+        file.sync_all()
+    });
+    if let Err(e) = written {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(tmp)
+}
+
+/// Renames a temp file over `path`.
+fn put(tmp: &Path, path: &Path) -> io::Result<()> {
+    fs::rename(tmp, path).inspect_err(|_| {
+        let _ = fs::remove_file(tmp);
+    })
+}
+
+/// What `path`'s `.bak` holds: nothing when it is missing, empty or damaged itself, an error
+/// when it can't be read right now, since it may be good.
+fn read_backup(path: &Path) -> io::Result<Option<Sections>> {
+    let bak = backup_path(path);
+    match read(&bak) {
+        Ok(sections) => Ok(Some(sections).filter(|s| !s.is_empty())),
+        Err(e) if e.kind() == io::ErrorKind::InvalidData => Ok(None),
+        Err(e) => Err(at(&bak, e)),
+    }
+}
+
+/// `read`, but a file that couldn't be read and was then moved away isn't a first start: what
+/// the app holds came from the `.bak`, so that counts until a save.
+fn read_current(path: &Path) -> io::Result<Sections> {
+    let unread = unread().get(path).is_some_and(|u| u.keep);
+    match unread && !path.exists() {
+        true => Ok(read_backup(path)?.unwrap_or_default()),
+        false => read(path),
+    }
 }
 
 fn backup_path(path: &Path) -> PathBuf {
@@ -281,6 +401,10 @@ mod tests {
         d
     }
 
+    fn load_from(path: &Path, device_id: &str) -> Settings {
+        read_from(path, device_id).unwrap_or_default()
+    }
+
     fn settings(pairs: &[(&str, &str)]) -> Settings {
         pairs
             .iter()
@@ -304,7 +428,11 @@ mod tests {
         save_to(&path, "gpu:i2c", &Settings::new()).unwrap();
         assert_eq!(load_from(&path, "gpu:i2c"), Settings::new());
         assert_eq!(load_from(&path, "z790:048d:5702"), z790);
-        assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
+        assert_eq!(
+            fs::read_dir(path.parent().unwrap()).unwrap().count(),
+            2,
+            "the file and its .bak"
+        );
         fs::remove_dir_all(&d).unwrap();
     }
 
@@ -432,12 +560,12 @@ mod tests {
         let path = d.join("settings.conf");
         let one = settings(&[("logo.effect", "choice:Static")]);
         let two = settings(&[("logo.effect", "choice:Off")]);
-        save_with(&path, "dev", &one, true).unwrap();
+        save_to(&path, "dev", &one).unwrap();
         assert!(
             !d.join("settings.conf.bak").exists(),
             "nothing to back up yet"
         );
-        save_with(&path, "dev", &two, true).unwrap();
+        save_to(&path, "dev", &two).unwrap();
         assert_eq!(load_from(&path, "dev"), two);
         assert_eq!(load_from(&d.join("settings.conf.bak"), "dev"), one);
         // appended, whatever the extension
@@ -447,6 +575,194 @@ mod tests {
         save_in(SETTINGS, "test:backup", &one).unwrap();
         save_in(SETTINGS, "test:backup", &Settings::new()).unwrap();
         assert!(backup_path(&shared).exists());
+    }
+
+    #[test]
+    fn a_damaged_file_counts_as_its_backup_and_every_copy_is_kept() {
+        for (file, damaged) in [
+            (SETTINGS, "[dev]\nlogo.effect=choice:Static\nlogo.co"),
+            (CALIBRATION, "[dev]\nd_led1.leds.cou"),
+        ] {
+            let d = dir(&format!("damaged-{file}"));
+            let path = d.join(file);
+            let good = settings(&[("d_led1.leds.count", "60")]);
+            save_to(&path, "dev", &good).unwrap();
+            save_to(&path, "app", &settings(&[("a", "1")])).unwrap();
+            let bak = fs::read_to_string(backup_path(&path)).unwrap();
+            fs::write(&path, damaged).unwrap();
+
+            // reading uses the backup, says so and changes no file
+            assert_eq!(load_from(&path, "dev"), good);
+            let told = |at: &Path| {
+                let told = notices();
+                let mut lines = told.lines();
+                let at = format!("You can find the file at {}", at.display());
+                lines.any(|l| {
+                    l.starts_with(file) && l.contains("uses its backup") && l.ends_with(&at)
+                })
+            };
+            assert!(told(&path), "{}", notices());
+            assert_eq!(fs::read_to_string(&path).unwrap(), damaged);
+
+            // the first save keeps both the damaged file and the backup
+            save_to(&path, "app", &settings(&[("a", "2")])).unwrap();
+            let bad = fs::read_dir(&d).unwrap().map(|f| f.unwrap().path());
+            let bad: Vec<_> = bad
+                .filter(|p| p.display().to_string().contains(".bad."))
+                .collect();
+            assert_eq!(bad.len(), 1);
+            assert_eq!(fs::read_to_string(&bad[0]).unwrap(), damaged);
+            assert_eq!(fs::read_to_string(backup_path(&path)).unwrap(), bak);
+            assert!(told(&bad[0]), "{}", notices());
+
+            // and the good settings are in the new file, so later saves can't lose them
+            save_to(&path, "app", &settings(&[("a", "3")])).unwrap();
+            assert_eq!(load_from(&path, "dev"), good);
+            assert_eq!(load_from(&backup_path(&path), "dev"), good);
+            fs::remove_dir_all(&d).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_file_that_can_be_read_again_is_kept_before_a_save_replaces_it() {
+        let d = dir("read-again");
+        let path = d.join("scenes.conf");
+        let two = settings(&[("day", "rainbow"), ("night", "off")]);
+        save_to(&path, "scenes", &two).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+        let loaded = load_from(&path, "scenes");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        if loaded.is_empty() {
+            // not as root: the app holds no scenes, and saves the list it has, twice
+            for new in ["off", "rainbow"] {
+                save_to(&path, "scenes", &settings(&[("new", new)])).unwrap();
+            }
+            let files = fs::read_dir(&d).unwrap().map(|f| f.unwrap().path());
+            let kept = files.filter(|f| load_from(f, "scenes") == two);
+            let kept = kept.map(|f| f.display().to_string()).collect::<Vec<_>>();
+            assert_eq!(kept.len(), 1, "{kept:?}");
+            assert!(notices().contains(&kept[0]), "{}", notices());
+        }
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_damaged_file_moved_away_while_the_app_runs_loses_nothing() {
+        let d = dir("moved-away");
+        let path = d.join("settings.conf");
+        fs::write(&path, "damaged").unwrap();
+        fs::write(backup_path(&path), "[dev]\na=1\n\n[other]\nb=2\n").unwrap();
+        assert_eq!(load_from(&path, "dev"), settings(&[("a", "1")]));
+        fs::rename(&path, d.join("mine")).unwrap();
+        for v in ["1", "2"] {
+            save_to(&path, "app", &settings(&[("x", v)])).unwrap();
+            for file in [&path, &backup_path(&path)] {
+                assert_eq!(load_from(file, "dev"), settings(&[("a", "1")]), "save {v}");
+                assert_eq!(
+                    load_from(file, "other"),
+                    settings(&[("b", "2")]),
+                    "save {v}"
+                );
+            }
+            // no .bad was made, so none is named
+            let here = d.display().to_string();
+            assert!(!notices().contains(&here), "{}", notices());
+        }
+        // removed again later: that is a fresh start
+        fs::remove_file(&path).unwrap();
+        assert_eq!(load_from(&path, "dev"), Settings::new());
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_save_is_refused_while_the_backup_of_a_damaged_file_cant_be_read() {
+        let d = dir("backup-unread");
+        let path = d.join("settings.conf");
+        let bak = backup_path(&path);
+        fs::write(&path, "damaged").unwrap();
+        fs::write(&bak, "[dev]\na=1\n").unwrap();
+        fs::set_permissions(&bak, fs::Permissions::from_mode(0o000)).unwrap();
+        let new = settings(&[("x", "1")]);
+        let saved = save_to(&path, "app", &new);
+        let files = fs::read_dir(&d).unwrap().count();
+        fs::set_permissions(&bak, fs::Permissions::from_mode(0o600)).unwrap();
+        if let Err(e) = saved {
+            // not as root: refused, naming the .bak, and nothing changed
+            assert!(e.to_string().contains("settings.conf.bak: "), "{e}");
+            assert_eq!(
+                (files, &*fs::read_to_string(&path).unwrap()),
+                (2, "damaged")
+            );
+            save_to(&path, "app", &new).unwrap();
+            assert_eq!(load_from(&path, "dev"), settings(&[("a", "1")]));
+        }
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_strict_load_never_uses_the_backup() {
+        // key-modes.conf: an old copy could be wrong about which keys are in a special mode
+        let path = file_path("strict.conf").unwrap();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "damaged").unwrap();
+        fs::write(backup_path(&path), "[dev]\na=1\n").unwrap();
+        assert!(try_load_in("strict.conf", "dev").is_err());
+        assert!(!notices().contains("strict.conf"), "{}", notices());
+        assert_eq!(load_in("strict.conf", "dev"), settings(&[("a", "1")]));
+    }
+
+    #[test]
+    fn a_failed_save_leaves_the_backup() {
+        let d = dir("unsaved-backup");
+        let path = d.join("settings.conf");
+        for v in ["1", "2"] {
+            save_to(&path, "dev", &settings(&[("a", v)])).unwrap();
+        }
+        fs::set_permissions(&d, fs::Permissions::from_mode(0o500)).unwrap();
+        let saved = save_to(&path, "dev", &settings(&[("a", "3")]));
+        fs::set_permissions(&d, fs::Permissions::from_mode(0o700)).unwrap();
+        if saved.is_err() {
+            assert_eq!(load_from(&path, "dev"), settings(&[("a", "2")]));
+            assert_eq!(
+                load_from(&backup_path(&path), "dev"),
+                settings(&[("a", "1")])
+            );
+        }
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn an_empty_file_is_no_damage_and_never_replaces_the_backup() {
+        // the app itself leaves an empty file when the last section goes
+        let d = dir("empty");
+        let path = d.join("settings.conf");
+        let good = settings(&[("logo.effect", "choice:Static")]);
+        save_to(&path, "dev", &good).unwrap();
+        save_to(&path, "dev", &Settings::new()).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "");
+        assert_eq!(load_from(&path, "dev"), Settings::new());
+        save_to(&path, "app", &settings(&[("a", "1")])).unwrap();
+        assert_eq!(load_from(&path, "dev"), Settings::new());
+        assert_eq!(load_from(&backup_path(&path), "dev"), good);
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_save_that_fails_leaves_the_damaged_file_and_the_backup() {
+        let d = dir("damaged-unsaved");
+        let path = d.join("settings.conf");
+        fs::write(&path, "damaged").unwrap();
+        fs::write(backup_path(&path), "[dev]\na=1\n").unwrap();
+        fs::set_permissions(&d, fs::Permissions::from_mode(0o500)).unwrap();
+        let saved = save_to(&path, "app", &settings(&[("a", "1")]));
+        fs::set_permissions(&d, fs::Permissions::from_mode(0o700)).unwrap();
+        if saved.is_err() {
+            // not as root, whom permissions don't stop
+            assert_eq!(fs::read_to_string(&path).unwrap(), "damaged");
+            assert_eq!(load_from(&path, "dev"), settings(&[("a", "1")]));
+            assert_eq!(fs::read_dir(&d).unwrap().count(), 2);
+        }
+        fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]
@@ -480,7 +796,7 @@ mod tests {
         }
         assert_eq!(
             fs::read_dir(&d).unwrap().count(),
-            1,
+            2,
             "a temp file was left behind"
         );
         fs::remove_dir_all(&d).unwrap();
