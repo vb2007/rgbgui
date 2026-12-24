@@ -324,6 +324,9 @@ mod tests {
         // demo mode's own directory, which comes before XDG_CONFIG_HOME
         let demo = temp.join(format!("rgbgui-demo-config-{}", std::process::id()));
         assert!(demo.join("rgbgui/forgot.conf").exists());
+        // and a driver's backups (#371)
+        let backup = rgbgui::devices::backup_root();
+        assert!(backup.starts_with(&temp), "{}", backup.display());
     }
 
     #[test]
