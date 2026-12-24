@@ -67,6 +67,7 @@ impl Filter {
     ) -> io::Result<()> {
         let mut state = self.0.lock();
         if state.running {
+            state.want = true;
             return Ok(());
         }
         let shared = self.0.clone();
@@ -104,6 +105,11 @@ impl Filter {
     /// The running process.
     pub fn pid(&self) -> Option<u32> {
         self.0.lock().pid
+    }
+
+    /// It runs, or waits for its next try.
+    pub fn running(&self) -> bool {
+        self.0.lock().running
     }
 
     /// Why it gave up.
@@ -388,6 +394,43 @@ mod tests {
         let start = Instant::now();
         f.stop();
         assert!(start.elapsed() < Duration::from_secs(1));
+    }
+
+    /// The app's side of `the_filter_ends_with_a_killed_app`: does nothing in a normal run.
+    #[test]
+    fn killed_app() {
+        if std::env::var_os("RGBGUI_TEST_KILLED_APP").is_none() {
+            return;
+        }
+        let f = Filter::default();
+        f.start(sh("exec sleep 60"), || None).unwrap();
+        until("started", || f.pid().is_some());
+        println!("filter={}", f.pid().unwrap());
+        std::thread::sleep(Duration::from_secs(60));
+    }
+
+    #[test]
+    fn the_filter_ends_with_a_killed_app() {
+        use std::io::BufRead;
+        let mut app = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "filter::tests::killed_app", "--nocapture"])
+            .env("RGBGUI_TEST_KILLED_APP", "1")
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let out = io::BufReader::new(app.stdout.take().unwrap());
+        let pid: u32 = out
+            .lines()
+            .find_map(|l| l.unwrap().split("filter=").nth(1)?.trim().parse().ok())
+            .expect("the filter's pid");
+        assert!(alive(pid));
+        app.kill().unwrap(); // SIGKILL
+        app.wait().unwrap();
+        // gone, or a zombie that this machine's init hasn't collected yet
+        until("the filter ended too", || {
+            std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                .map_or(true, |s| s.contains(") Z "))
+        });
     }
 
     #[test]

@@ -27,7 +27,6 @@ const USB_ID: &str = "046d:0afe";
 /// it whole (read on the live node, 2026-12-24).
 const COMPONENTS: &str = "USB046d:0afe";
 const NODE: &str = "rgbgui_g733_eq";
-const NODE_OUT: &str = "rgbgui_g733_eq_out";
 
 /// A PipeWire tool answers within milliseconds.
 const LIMIT: Duration = Duration::from_secs(2);
@@ -125,7 +124,8 @@ impl Eq {
             .map(|rate| impulse(&bands, rate).iter().map(|v| v.abs()).sum::<f64>())
             .into_iter()
             .fold(1.0, f64::max);
-        1.0 / worst
+        // PipeWire computes in 32-bit floats: a square wave went 0.0002 over the exact bound
+        if worst > 1.0 { 0.998 / worst } else { 1.0 }
     }
 
     /// Everything that can change while the filter runs, for `pw-cli set-param`.
@@ -193,7 +193,7 @@ context.modules = [
       state.restore-props = false
     }}
     playback.props = {{
-      node.name = "{NODE_OUT}"
+      node.name = "{NODE}_out"
       node.passive = true
       node.dont-fallback = true
       node.linger = true
@@ -386,31 +386,25 @@ struct Look {
     found: bool,
     /// Sound goes through it now.
     running: bool,
-    /// Its output is linked to the headset.
-    linked: bool,
+    /// The headset's own output is there.
+    headset: bool,
 }
 
-fn look(dump: &str) -> Look {
-    let objects: Vec<Json> = serde_json::from_str(dump).unwrap_or_default();
-    let of = |kind: &'static str| {
-        objects
-            .iter()
-            .filter(move |o| o["type"].as_str().is_some_and(|t| t.ends_with(kind)))
+/// None when `dump` isn't a list of objects.
+fn look(dump: &str) -> Option<Look> {
+    let objects: Vec<Json> = serde_json::from_str(dump).ok()?;
+    let node = |test: &dyn Fn(&Json) -> bool| {
+        objects.iter().find(|o| {
+            o["type"].as_str().is_some_and(|t| t.ends_with(":Node")) && test(&o["info"]["props"])
+        })
     };
-    let node = |test: &dyn Fn(&Json) -> bool| of(":Node").find(|o| test(&o["info"]["props"]));
     let filter = node(&|p| p["node.name"] == NODE);
-    let out = node(&|p| p["node.name"] == NODE_OUT);
-    let headset = node(&|p| p["alsa.components"] == COMPONENTS && p["media.class"] == "Audio/Sink");
-    Look {
+    Some(Look {
         found: filter.is_some(),
         running: filter.is_some_and(|f| f["info"]["state"] == "running"),
-        linked: out.zip(headset).is_some_and(|(out, headset)| {
-            of(":Link").any(|l| {
-                l["info"]["output-node-id"] == out["id"]
-                    && l["info"]["input-node-id"] == headset["id"]
-            })
-        }),
-    }
+        headset: node(&|p| p["alsa.components"] == COMPONENTS && p["media.class"] == "Audio/Sink")
+            .is_some(),
+    })
 }
 
 /// The CPU time of the filter's threads besides the main one: its sound thread. It runs in
@@ -457,10 +451,11 @@ impl Checker {
         }
         // two looks in a row, so a start or a stop of the sound in between can't pass for a hang
         for _ in 0..2 {
-            let Ok(dump) = (self.tools.run)("pw-dump", &[]) else {
+            let dump = (self.tools.run)("pw-dump", &[]);
+            // it can't tell: no reason to replace anything
+            let Some(look) = dump.ok().and_then(|d| look(&d)) else {
                 return Some(Status::NoPipeWire);
             };
-            let look = look(&dump);
             if !look.found {
                 self.filter.replace(pid, "PipeWire no longer knows it");
                 return Some(Status::Starting);
@@ -472,7 +467,7 @@ impl Checker {
             }
             if !look.running || before.is_none() || sound_time(pid) != before {
                 self.filter.healthy(pid);
-                return Some(match look.linked {
+                return Some(match look.headset {
                     true => Status::On,
                     false => Status::Waiting,
                 });
@@ -482,7 +477,8 @@ impl Checker {
         Some(Status::Starting)
     }
 
-    /// `check` on a thread of its own, after `wait`. The page hears of a change at once.
+    /// `check` on a thread of its own, after `wait`, and again until the filter works or has
+    /// given up. The page hears of a change at once.
     fn spawn(&self, wait: Duration) {
         if self.busy.swap(true, Ordering::AcqRel) {
             return;
@@ -490,13 +486,20 @@ impl Checker {
         let me = self.clone();
         let checking = move || {
             std::thread::sleep(wait);
-            let status = me.check();
-            me.busy.store(false, Ordering::Release);
-            if let Some(status) = status
-                && std::mem::replace(&mut *me.status.lock().unwrap(), status) != status
-            {
-                me.filter.tell();
+            loop {
+                let status = me.check();
+                if let Some(status) = status
+                    && std::mem::replace(&mut *me.status.lock().unwrap(), status) != status
+                {
+                    me.filter.tell();
+                }
+                let settled = !matches!(status, None | Some(Status::Starting));
+                if settled || !me.filter.running() {
+                    break;
+                }
+                std::thread::sleep(SETTLE);
             }
+            me.busy.store(false, Ordering::Release);
         };
         if std::thread::Builder::new().spawn(checking).is_err() {
             self.busy.store(false, Ordering::Release);
@@ -508,7 +511,6 @@ struct Sound {
     checker: Checker,
     /// Why it can't work here; None until the first read.
     missing: Option<Option<String>>,
-    started: bool,
     checked: Option<Instant>,
 }
 
@@ -523,7 +525,6 @@ impl Sound {
                 busy: Arc::default(),
             },
             missing: None,
-            started: false,
             checked: None,
         }
     }
@@ -536,7 +537,6 @@ impl Sound {
         let (eq, tools) = (self.checker.eq.clone(), self.checker.tools.clone());
         let log = tools.log();
         *self.checker.status.lock().unwrap() = Status::Starting;
-        self.started = true;
         self.checked = Some(Instant::now());
         self.checker.filter.start(
             move || tools.command(&eq.lock().unwrap()),
@@ -546,8 +546,7 @@ impl Sound {
         Ok(())
     }
 
-    fn stop(&mut self) {
-        self.started = false;
+    fn stop(&self) {
         self.checker.filter.stop();
     }
 
@@ -636,7 +635,8 @@ impl Device for Sound {
             self.missing = Some(self.checker.tools.missing());
         }
         if self.eq().on && self.missing == Some(None) {
-            if !self.started {
+            let filter = &self.checker.filter;
+            if !filter.running() && filter.error().is_none() {
                 self.start()?;
             } else if self.checked.is_none_or(|t| t.elapsed() >= CHECK_EVERY) {
                 self.checked = Some(Instant::now());
@@ -647,6 +647,9 @@ impl Device for Sound {
     }
 
     fn set(&mut self, control: &str, value: &Value) -> io::Result<()> {
+        if let Some(Some(why)) = &self.missing {
+            return Err(io::Error::other(why.clone()));
+        }
         apply(&mut self.page(), control, value)?;
         let (before, eq) = {
             let mut eq = self.checker.eq.lock().unwrap();
@@ -687,5 +690,231 @@ impl Device for Sound {
 impl Drop for Sound {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+#[cfg(test)]
+mod sandbox;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn eq(preset: usize, bass: f32) -> Eq {
+        Eq {
+            on: true,
+            preset,
+            bass,
+        }
+    }
+
+    /// The curve's gain at `freq`, in dB, with the level before the bands.
+    pub fn gain(eq: &Eq, freq: f64) -> f64 {
+        let (mut re, mut im) = (0.0, 0.0);
+        for (n, v) in impulse(&eq.bands(), 48000.0).iter().enumerate() {
+            let (sin, cos) = (std::f64::consts::TAU * freq * n as f64 / 48000.0).sin_cos();
+            re += v * cos;
+            im -= v * sin;
+        }
+        20.0 * (re.hypot(im) * eq.level()).log10()
+    }
+
+    fn near(a: f64, b: f64, by: f64) {
+        assert!((a - b).abs() <= by, "{a} is not within {by} of {b}");
+    }
+
+    #[test]
+    fn the_curves_boost_what_they_say_and_never_clip() {
+        assert_eq!(eq(0, 0.0).level(), 1.0, "Flat changes nothing");
+        near(gain(&eq(0, 0.0), 1000.0), 0.0, 1e-9);
+        for preset in 0..PRESETS.len() {
+            for bass in 0..=MAX_BASS as usize {
+                let eq = eq(preset, bass as f32);
+                let sum: f64 = impulse(&eq.bands(), 48000.0).iter().map(|v| v.abs()).sum();
+                assert!(sum * eq.level() <= 1.0 + 1e-9, "{eq:?}");
+            }
+        }
+        // against the band at 1 kHz: bass up at the bottom, each preset in its own direction
+        let tilt = |e: &Eq, f| gain(e, f) - gain(e, 1000.0);
+        near(tilt(&eq(0, 10.0), 20.0), 10.0, 0.3);
+        near(tilt(&eq(0, 10.0), 100.0), 5.0, 0.3);
+        assert!(tilt(&eq(1, 0.0), 60.0) > 2.0 && tilt(&eq(1, 0.0), 15000.0) < -1.5);
+        assert!(tilt(&eq(2, 0.0), 15000.0) > 2.0);
+        assert!(tilt(&eq(3, 0.0), 2500.0) > 1.0 && tilt(&eq(3, 0.0), 60.0) < -4.0);
+    }
+
+    #[test]
+    fn settings_survive_and_bad_ones_are_the_default() {
+        for e in [eq(3, 7.0), Eq::default(), eq(1, 0.0)] {
+            assert_eq!(Eq::from_settings(&e.settings()), e);
+        }
+        assert_eq!(Eq::from_settings(&config::Settings::new()), Eq::default());
+        for (preset, bass) in [("Loud", "11"), ("", "-1"), ("4", "NaN")] {
+            let bad = [("equalizer", "yes"), ("preset", preset), ("bass", bass)];
+            let bad = bad.map(|(k, v)| (k.to_string(), v.to_string())).into();
+            assert_eq!(Eq::from_settings(&bad), Eq::default());
+        }
+    }
+
+    #[test]
+    fn the_config_targets_only_the_headset() {
+        let text = eq(2, 5.0).config();
+        assert!(
+            text.contains(r#"{ "alsa.components" = "USB046d:0afe" "media.class" = "Audio/Sink" }"#)
+        );
+        assert!(text.contains(r#"input = "treble:In""#));
+        assert_eq!(text.matches('{').count(), text.matches('}').count());
+        assert!(!text.contains("volume"), "never the volume");
+        assert!(
+            eq(2, 5.0)
+                .params()
+                .contains(r#""bass:Gain" 5.00 "low:Gain" -1.00"#)
+        );
+    }
+
+    #[test]
+    fn versions_and_errors_are_read() {
+        let v = |t| wireplumber_version(t);
+        assert_eq!(
+            v(
+                "wireplumber\nCompiled with libwireplumber 0.5.21\nLinked with libwireplumber 0.5.21\n"
+            ),
+            Some((0, 5))
+        );
+        assert_eq!(v("Linked with libwireplumber 0.4.17"), Some((0, 4)));
+        assert_eq!(v("something else"), None);
+        let log = "[E][00:00:00.1] mod.rt       | [ module-rt.c:  330 translate_error()] RTKit error\n\
+                   [E][00:00:00.2] mod.filter-chain | [ filter-graph.c:  999 load_node()] cannot create label\n\
+                   [E][00:00:00.3] mod.rt       | [ module-rt.c:  330 translate_error()] RTKit error\n";
+        assert_eq!(last_error(log).as_deref(), Some("cannot create label"));
+        assert_eq!(last_error("[W] fine\n"), None);
+    }
+
+    #[test]
+    fn the_card_is_found_by_its_usb_id() {
+        let dir = std::env::temp_dir().join(format!("rgbgui-test-asound-{}", std::process::id()));
+        fs::create_dir_all(dir.join("card1")).unwrap();
+        fs::write(dir.join("card1/usbid"), "046d:0aaa\n").unwrap();
+        assert!(!card_present(&dir));
+        fs::create_dir_all(dir.join("card2")).unwrap();
+        fs::write(dir.join("card2/usbid"), "046d:0afe\n").unwrap();
+        assert!(card_present(&dir));
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(!card_present(&dir));
+    }
+
+    fn tools(run: impl Fn(&str) -> io::Result<String> + Send + Sync + 'static) -> Tools {
+        Tools {
+            run: Box::new(move |program, _| run(program)),
+            pipewire: "/nonexistent",
+            dir: std::env::temp_dir().join(format!("rgbgui-test-sound-{}", std::process::id())),
+        }
+    }
+
+    #[test]
+    fn what_is_missing_is_named_and_nothing_starts() {
+        let version = |v: &'static str| {
+            tools(move |p| {
+                Ok(if p == "wireplumber" {
+                    v.into()
+                } else {
+                    String::new()
+                })
+            })
+            .missing()
+        };
+        assert_eq!(version("Linked with libwireplumber 0.5.0"), None);
+        assert_eq!(version("Linked with libwireplumber 1.0.0"), None);
+        let old = version("Linked with libwireplumber 0.4.17").unwrap();
+        assert!(
+            old.contains("0.5 or newer") && old.contains("has 0.4"),
+            "{old}"
+        );
+        let none = tools(|_| Err(io::ErrorKind::NotFound.into()));
+        let mut sound = Sound::new(eq(0, 0.0), none);
+        let controls = sound.controls().unwrap();
+        let why = controls[1].unavailable.as_deref().unwrap();
+        assert!(why.contains("pipewire isn't installed"), "{why}");
+        assert!(sound.set("equalizer", &Value::Bool(true)).is_err());
+        assert!(!sound.checker.filter.running());
+    }
+
+    #[test]
+    fn a_start_that_fails_says_so_and_off_clears_it() {
+        let version = "Linked with libwireplumber 0.5.21";
+        let mut sound = Sound::new(Eq::default(), tools(move |_| Ok(version.into())));
+        sound.controls().unwrap();
+        assert!(!sound.checker.filter.running(), "off by default");
+        sound.set("equalizer", &Value::Bool(true)).unwrap();
+        let start = Instant::now();
+        while sound.checker.filter.error().is_none() {
+            assert!(start.elapsed() < Duration::from_secs(20));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let status = |s: &mut Sound| match &s.controls().unwrap()[0].kind {
+            Kind::Readout(text) => text.clone(),
+            other => panic!("{other:?}"),
+        };
+        let text = status(&mut sound);
+        assert!(
+            text.starts_with("Stopped after 3 failures: it didn't start"),
+            "{text}"
+        );
+        assert_eq!(status(&mut sound), text, "a refresh doesn't start it again");
+        sound.set("equalizer", &Value::Bool(false)).unwrap();
+        assert_eq!(status(&mut sound), "Off: the headset plays as usual");
+        assert_eq!(config::load_in(config::SOUND, ID)["equalizer"], "off");
+    }
+
+    const FILTER: &str = r#"{"type":"PipeWire:Interface:Node","info":{"state":"idle","props":{"node.name":"rgbgui_g733_eq"}}}"#;
+    const HEADSET: &str = r#"{"type":"PipeWire:Interface:Node","info":{"state":"idle","props":{"alsa.components":"USB046d:0afe","media.class":"Audio/Sink"}}}"#;
+
+    /// What the check says and whether it replaced the process, for what the tools answer.
+    fn checked(cli: Option<io::ErrorKind>, dump: Option<String>) -> (Option<Status>, bool) {
+        let tools = tools(move |program| match (program, cli, &dump) {
+            ("pw-cli", Some(e), _) => Err(e.into()),
+            ("pw-cli", None, _) => Ok(String::new()),
+            (_, _, Some(dump)) => Ok(dump.clone()),
+            _ => Err(io::Error::other("pw-dump ended with 1")),
+        });
+        let checker = Sound::new(eq(0, 0.0), tools).checker.clone();
+        let command = || {
+            let mut c = Command::new("sleep");
+            c.arg("60");
+            Ok(c)
+        };
+        checker.filter.start(command, || None).unwrap();
+        while checker.filter.pid().is_none() {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let pid = checker.filter.pid();
+        let status = checker.check();
+        std::thread::sleep(Duration::from_millis(50));
+        let replaced = checker.filter.pid() != pid;
+        checker.filter.stop();
+        (status, replaced)
+    }
+
+    #[test]
+    fn only_a_broken_filter_is_replaced() {
+        let dump = |nodes: &[&str]| Some(format!("[{}]", nodes.join(",")));
+        let hung = Some(io::ErrorKind::TimedOut);
+        let both = || dump(&[FILTER, HEADSET]);
+        assert_eq!(checked(None, both()), (Some(Status::On), false));
+        assert_eq!(
+            checked(None, dump(&[FILTER])),
+            (Some(Status::Waiting), false)
+        );
+        assert_eq!(checked(hung, both()), (Some(Status::Starting), true));
+        assert_eq!(
+            checked(None, dump(&[HEADSET])),
+            (Some(Status::Starting), true)
+        );
+        // these say nothing about the filter
+        assert_eq!(checked(None, None), (Some(Status::NoPipeWire), false));
+        assert_eq!(
+            checked(None, Some("[{".into())),
+            (Some(Status::NoPipeWire), false)
+        );
     }
 }
