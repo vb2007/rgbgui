@@ -104,7 +104,8 @@ pub enum Kind {
         /// Encoded bytes one macro may use.
         max_bytes: usize,
         /// Encoded bytes all macros together may use. Unread slots count as 0 here, so a
-        /// driver with a shared pool subtracts their bytes from this itself.
+        /// driver with a shared pool subtracts their bytes from this itself. 0: no slot can be
+        /// read, so none can be changed.
         max_total: usize,
         /// The driver's encoder size, for a live "N of M bytes" while editing.
         size: MacroSize,
@@ -417,7 +418,12 @@ impl Control {
                             .fold(0usize, usize::saturating_add);
                         // saturating: a driver's size fn must not be able to panic apply
                         let total = others.saturating_add(bytes);
-                        if bytes > *max_bytes {
+                        if *max_total == 0 {
+                            Some(
+                                "the app can't read any macro on this device, so it changes none"
+                                    .to_string(),
+                            )
+                        } else if bytes > *max_bytes {
                             Some(format!("{bytes} bytes, the limit is {max_bytes}"))
                         } else if total > *max_total {
                             Some(format!(
@@ -1079,6 +1085,30 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(e.contains("Scroll steps aren't supported"), "{e}");
+    }
+
+    /// #500: not "8 bytes in all macros, the limit is 0".
+    #[test]
+    fn macros_that_cant_be_read_are_the_reason_not_a_limit_of_0() {
+        let mut c = macro_slots();
+        if let Kind::Macros {
+            macros, max_total, ..
+        } = &mut c.kind
+        {
+            macros[0].steps = None;
+            *max_total = 0;
+        }
+        for steps in [vec![], vec![Step::Delay(1)], vec![Step::Delay(1); 9]] {
+            let new = Macro {
+                name: "New".into(),
+                repeat: Some(1),
+                steps: Some(steps),
+                bound: false,
+            };
+            let e = c.apply(&Value::Macro(1, new)).unwrap_err().to_string();
+            assert!(e.contains("can't read any macro"), "{e}");
+            assert!(!e.contains("limit"), "{e}");
+        }
     }
 
     #[test]
