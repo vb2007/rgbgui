@@ -912,7 +912,13 @@ pub fn connect(ui: &AppWindow) -> Connection {
     // run (see `Link::led_fits`). `shown` is the count the UI shows, for strips only.
     let shown = |c: &Control| (c.kind == ControlKind::Strip).then_some(c.value as usize);
     let s = send.clone();
-    backend.on_set_led_count(move |d, c, n| s(d, c, Value::LedCount(index(n))));
+    let (l, weak) = (link.clone(), ui.as_weak());
+    backend.on_set_led_count(move |d, c, n| {
+        s(d, c, Value::LedCount(index(n)));
+        if let Some(ui) = weak.upgrade() {
+            mark_pending(&ui.global::<Backend>().get_devices(), &l.lock().unwrap());
+        }
+    });
     let (f, l) = (found.clone(), link.clone());
     backend.on_set_led_color(move |d, c, i, v| {
         if let Some(control) = f(&d, &c) {
@@ -1480,9 +1486,21 @@ fn hold_batch_errors(devices: &VecModel<Device>, link: &Link) {
     }
 }
 
-/// Marks each key-map key whose action the worker hasn't run yet (see `Link::actions`).
+/// Marks each key-map key whose action the worker hasn't run yet (see `Link::actions`), and
+/// gives each strip the LED count sent last, which its buttons count from (#508).
 fn mark_pending(devices: &ModelRc<Device>, link: &Link) {
     for d in devices.iter() {
+        for (row, mut c) in d.controls.iter().enumerate() {
+            if c.kind == ControlKind::Strip {
+                let key = (d.id.to_string(), c.id.to_string());
+                let sent = link.counts.get(&key).and_then(|counts| counts.last());
+                let count = sent.map_or(c.value as i32, |&(_, n)| n as i32);
+                if c.sent_count != count {
+                    c.sent_count = count;
+                    d.controls.set_row_data(row, c);
+                }
+            }
+        }
         let per_key = |c: &Control| matches!(c.kind, ControlKind::KeyMap | ControlKind::KeyGrid);
         for c in d.controls.iter().filter(per_key) {
             for row in 0..c.keys.row_count() {
@@ -1912,6 +1930,7 @@ fn control(c: model::Control) -> Control {
         } => {
             out.kind = ControlKind::Strip;
             out.value = led_count as f32;
+            out.sent_count = led_count as i32; // until mark_pending
             out.max = max_leds as f32;
             out.colors = model(colors.into_iter().map(maybe));
         }
