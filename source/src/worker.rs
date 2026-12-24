@@ -664,7 +664,7 @@ fn show_scene(
                     // the report names the control as the app shows it, not by its id
                     Ok(Err((i, e))) => {
                         let id = &plan.changes[i].0;
-                        let label = before.iter().find(|c| c.id == *id).map(|c| &c.label);
+                        let label = planned(&before, id).map(|c| &c.label);
                         let error = match label {
                             Some(l) => format!("{l} failed: {e}"),
                             None => e.to_string(),
@@ -706,6 +706,13 @@ fn show_scene(
         eprintln!("rgbgui: scene {seq} timing: {}", lines.join("; "));
     }
     results
+}
+
+/// The control a scene's change is for. A plan leaves out what a page's id may add after an
+/// "@": the G502's profile, as in "led0_effect@1".
+fn planned<'a>(list: &'a [Control], id: &str) -> Option<&'a Control> {
+    let named = |c: &&Control| c.id == id || c.id.split_once('@').is_some_and(|(n, _)| n == id);
+    list.iter().find(named)
 }
 
 /// One device and what the worker knows about it.
@@ -771,7 +778,13 @@ impl Slot {
     }
 
     fn state(&mut self, written: io::Result<()>) -> DeviceState {
-        let read = self.call(|d| d.controls()).map(|c| self.cache = c);
+        let mut read = self.call(|d| d.controls());
+        // the handle died with an unplug, and the driver closed it: the device may be back
+        // already, under another number (#341). Only a read is ever repeated, never a write
+        if matches!(&read, Err(e) if e.raw_os_error() == Some(libc::ENODEV)) {
+            read = self.call(|d| d.controls());
+        }
+        let read = read.map(|c| self.cache = c);
         let status = match written.and(read) {
             // a panic outranks any other error: the device stays dead from now on
             _ if self.panicked.is_some() => {
@@ -1074,6 +1087,97 @@ mod tests {
         }
     }
 
+    /// Each write, and whether it got through.
+    type Writes = Vec<(Value, bool)>;
+
+    /// Replugged just before its call number `dies_at`: that one finds the handle dead and closes
+    /// it, as the drivers do, and the next one opens the device again.
+    struct Replugged {
+        dies_at: usize,
+        calls: usize,
+        log: std::sync::Arc<std::sync::Mutex<Writes>>,
+    }
+
+    impl Replugged {
+        fn open(&mut self) -> io::Result<()> {
+            self.calls += 1;
+            match self.calls == self.dies_at {
+                true => Err(io::Error::from_raw_os_error(libc::ENODEV)),
+                false => Ok(()),
+            }
+        }
+    }
+
+    impl Device for Replugged {
+        fn id(&self) -> String {
+            "test:replugged".into()
+        }
+        fn name(&self) -> String {
+            self.id()
+        }
+        fn kind(&self) -> DeviceKind {
+            DeviceKind::Other
+        }
+        fn controls(&mut self) -> io::Result<Vec<Control>> {
+            self.open()?;
+            Ok(vec![Control::new("c", "C", Kind::Toggle(None))])
+        }
+        fn set(&mut self, _: &str, value: &Value) -> io::Result<()> {
+            let open = self.open();
+            self.log.lock().unwrap().push((value.clone(), open.is_ok()));
+            open
+        }
+    }
+
+    /// Every state and write of a device replugged before its call `dies_at`, given two writes.
+    fn replugged(dies_at: usize) -> (Vec<(u64, Status)>, Writes) {
+        let log = std::sync::Arc::default();
+        let device = Replugged {
+            dies_at,
+            calls: 0,
+            log: std::sync::Arc::clone(&log),
+        };
+        let (tx, rx) = mpsc::channel();
+        // two controls, so the writes don't merge into one
+        for (control, on) in [("c", true), ("d", false)] {
+            tx.send(Command::Set {
+                device: device.id(),
+                control: control.into(),
+                value: Value::Bool(on),
+            })
+            .unwrap();
+        }
+        drop(tx);
+        let states = std::cell::RefCell::new(Vec::new());
+        run(vec![Box::new(device)], rx, |u| {
+            if let Update::Device(d) = u {
+                states.borrow_mut().push((d.seq, d.status));
+            }
+        });
+        let log = log.lock().unwrap().clone();
+        (states.into_inner(), log)
+    }
+
+    /// #341
+    #[test]
+    fn a_read_finds_a_replugged_device_at_once() {
+        let (states, log) = replugged(1); // the first read
+        assert!(states.iter().all(|s| s.1 == Status::Ok), "{states:?}");
+        assert_eq!(log, [(Value::Bool(true), true), (Value::Bool(false), true)]);
+    }
+
+    /// #341: the lost write is told and never repeated, and the one queued behind it goes on.
+    #[test]
+    fn a_queued_write_that_meets_a_replug_fails_alone_and_isnt_repeated() {
+        let (states, log) = replugged(2); // the first write
+        let told = [Status::Ok, Status::Disconnected, Status::Ok];
+        assert_eq!(states, (0..).zip(told).collect::<Vec<_>>());
+        assert_eq!(
+            log,
+            [(Value::Bool(true), false), (Value::Bool(false), true)]
+        );
+    }
+
     fn one_change() -> ScenePlan {
         ScenePlan::exact(vec![("c".into(), Value::Color([1, 2, 3]))])
     }
@@ -1146,6 +1250,16 @@ mod tests {
                 .is_some_and(|e| e.starts_with("Colour failed: ")),
             "{r:?}"
         );
+    }
+
+    #[test]
+    fn a_planned_change_finds_its_control_on_a_page_of_a_profile() {
+        let control = |id: &str| Control::new(id, id, Kind::Action);
+        let list = ["led0", "led0_effect@1", "colour"].map(control);
+        let found = |id| planned(&list, id).map(|c| c.id.as_str());
+        assert_eq!(found("led0_effect"), Some("led0_effect@1"));
+        assert_eq!(found("colour"), Some("colour"));
+        assert_eq!(found("led1_effect"), None);
     }
 
     #[test]

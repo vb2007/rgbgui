@@ -45,6 +45,8 @@ Run in a terminal, the installer also asks whether to restore your saved device 
 
 RGB GUI runs once per user, so two copies never drive the same devices at the same time. Starting it again, from the app menu or a terminal, brings the running window forward instead of opening a second one. On Wayland the compositor decides whether that focuses the window or only marks it as wanting attention; on Hyprland, `misc:focus_on_activate` makes it focus. Demo mode (`RGBGUI_MOCK=1`) doesn't take part.
 
+RGB GUI looks for devices only when it starts, so quit it and start it again after you plug in a new device or move one to another USB port.
+
 To remove it, run `sudo ./uninstall.sh` from the same folder, with the same `--prefix` if you gave one. It stops the fan helper first, which hands its fans back, and removes the login autostart. It keeps your settings in `~/.config/rgbgui` unless you add `--purge`, which also deletes the fan helper's curves in `/etc/rgbgui` and the `rgbgui` group.
 
 ### Fan helper
@@ -70,7 +72,7 @@ Good to know:
 
 ## Scenes
 
-The **Scenes** page, at the top of the device list, shows one lighting look on every device at once: off, one colour, a rainbow or two colours. Each device shows it the closest way it can, and the page lists what each one did. On the G502 a scene is an unsaved change: "Save to mouse" keeps it, and "Discard changes" or a replug undoes it. The Steam Controller doesn't take part: its light has only a brightness, no colour. Up to 20 scenes can be saved under a name; saved scenes also show in the tray menu (the first 10) and work from the command line.
+The **Scenes** page, at the top of the device list, shows one lighting look on every device at once: off, one colour, a rainbow or two colours. Each device shows it the closest way it can, and the page lists what each one did. On the G502 a scene is an unsaved change: "Save to mouse" keeps it, and "Discard changes" undoes it. After a replug the change is still on the page as unsaved, but the lights may be the saved ones again. The Steam Controller doesn't take part: its light has only a brightness, no colour. Up to 20 scenes can be saved under a name; saved scenes also show in the tray menu (the first 10) and work from the command line.
 
 ## Scenes from the command line
 
@@ -302,12 +304,14 @@ Then reboot, or log out and back in. A reboot is surest: permissions set by othe
 
 ### Files the app writes
 
+Each save of a `.conf` file first copies the old one to `<file>.bak`. If a file is damaged or can't be read, the app uses its `.bak` instead (`key-modes.conf` is different, see below), and the window says so and where the file is. The next save keeps a damaged file as `<file>.bad.<number>`. An empty file is not damaged: it means nothing is saved.
+
 - `$XDG_CONFIG_HOME/rgbgui/calibration.conf` (default `~/.config/rgbgui/calibration.conf`): settings the hardware can't detect or store, such as the LED count and colour order of a motherboard ARGB header, and each motherboard zone's white balance.
-- `$XDG_CONFIG_HOME/rgbgui/settings.conf`: for each device whose "Restore on reconnect" switch is on, the settings it forgets when it powers off (so far the G733's lighting), as you last set them in the app. They're written back when the device comes back on, after a suspend and by `rgbgui --apply`, never on a timer. While the app runs, a write-back that didn't take is tried once more 3 s later. `rgbgui --apply` with no app running tries once. Its `[app]` section keeps app settings, so far `keep_running=off` once you switch off the tray's "Keep running when the window closes". Each save first copies the old file to `settings.conf.bak`.
-- `$XDG_CONFIG_HOME/rgbgui/sound.conf`: the [headset equalizer](#headset-equalizer)'s switch, preset and bass boost. Each save first copies the old file to `sound.conf.bak`. While the equalizer is on, its filter's configuration and log are in `$XDG_RUNTIME_DIR/rgbgui/`.
-- `$XDG_CONFIG_HOME/rgbgui/scenes.conf`: the scenes saved on the Scenes page, one `name=scene` line each under a `[scenes]` header (such as `[scenes]` then `evening=static:ff8000`). Each save first copies the old file to `scenes.conf.bak`. A line that isn't valid is skipped with a warning; a line without `=` makes the whole file unreadable, and saved scenes then start empty.
-- `$XDG_CONFIG_HOME/rgbgui/key-modes.conf`: the AK820 MAX keys this app put in a toggle, mod-tap or DKS mode, which the keyboard can't report back. Each save first copies the old file to `key-modes.conf.bak`. If it can't be read, the app refuses toggle, mod-tap and DKS, Fn remaps, and key-mode or switch changes on keys whose mode it can't tell or that it put in those modes; fix it or restore `key-modes.conf.bak` (removing it forgets which keys are in those modes). A fixed file counts without a restart.
-- `$XDG_DATA_HOME/rgbgui/backup/` (default `~/.local/share/rgbgui/backup/`): before the first flash write of a session, the G502 driver saves all the mouse's profile sectors here, and the AK820 MAX driver saves each key layer and macro before its first change on each connection.
+- `$XDG_CONFIG_HOME/rgbgui/settings.conf`: for each device whose "Restore on reconnect" switch is on, the settings it forgets when it powers off (so far the G733's lighting), as you last set them in the app. They're written back when the device comes back on, after a suspend and by `rgbgui --apply`, never on a timer. While the app runs, a write-back that didn't take is tried once more 3 s later. `rgbgui --apply` with no app running tries once. Its `[app]` section keeps app settings, so far `keep_running=off` once you switch off the tray's "Keep running when the window closes".
+- `$XDG_CONFIG_HOME/rgbgui/sound.conf`: the [headset equalizer](#headset-equalizer)'s switch, preset and bass boost. While the equalizer is on, its filter's configuration and log are in `$XDG_RUNTIME_DIR/rgbgui/`.
+- `$XDG_CONFIG_HOME/rgbgui/scenes.conf`: the scenes saved on the Scenes page, one `name=scene` line each under a `[scenes]` header (such as `[scenes]` then `evening=static:ff8000`). A line that isn't valid is skipped with a warning; a line without `=` makes the whole file count as damaged.
+- `$XDG_CONFIG_HOME/rgbgui/key-modes.conf`: the AK820 MAX keys this app put in a toggle, mod-tap or DKS mode, which the keyboard can't report back. If it can't be read, the app refuses toggle, mod-tap and DKS, Fn remaps, and key-mode or switch changes on keys whose mode it can't tell or that it put in those modes; fix it or restore `key-modes.conf.bak` (removing it forgets which keys are in those modes). A fixed file counts without a restart.
+- `$XDG_DATA_HOME/rgbgui/backup/` (default `~/.local/share/rgbgui/backup/`): before the first flash write of a session, the G502 driver saves all the mouse's profile sectors here, and the AK820 MAX driver saves each key layer before its first change on each connection and again if something else changed it since, and a macro each time before it is replaced.
 
 ## How it works
 

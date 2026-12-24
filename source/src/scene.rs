@@ -183,9 +183,10 @@ pub const SAVED_SECTION: &str = "scenes";
 
 /// The saved scenes from `scenes.conf`. Each invalid entry (a line edited by hand) is
 /// dropped with one line on stderr and the valid ones kept. A file that can't be read, or
-/// isn't a settings file at all (a line without `=`), is an error.
+/// isn't a settings file at all (a line without `=`), counts as its `.bak`; without a good
+/// one it is an error.
 pub fn try_load_saved() -> io::Result<Vec<(String, Scene)>> {
-    let section = crate::config::try_load_in(crate::config::SCENES, SAVED_SECTION)?;
+    let section = crate::config::read_in(crate::config::SCENES, SAVED_SECTION)?;
     let (saved, dropped) = saved_from(&section);
     for d in dropped {
         eprintln!("rgbgui: {d}");
@@ -193,12 +194,9 @@ pub fn try_load_saved() -> io::Result<Vec<(String, Scene)>> {
     Ok(saved)
 }
 
-/// `try_load_saved`, with an unreadable file reported on stderr and read as no scenes.
+/// `try_load_saved`, with an unreadable file read as no scenes (`config::notices` tells).
 pub fn load_saved() -> Vec<(String, Scene)> {
-    try_load_saved().unwrap_or_else(|e| {
-        eprintln!("rgbgui: saved scenes not read: {e}");
-        Vec::new()
-    })
+    try_load_saved().unwrap_or_default()
 }
 
 /// Writes the saved scenes to `scenes.conf` (with its `.bak` of the file before).
@@ -363,7 +361,7 @@ mod tests {
     // One test for everything that touches this process's scenes.conf: two would race on it
     // (tests run in parallel and a hand-written file bypasses config's save lock).
     #[test]
-    fn saved_scenes_round_trip_through_scenes_conf_and_a_broken_file_is_an_error() {
+    fn saved_scenes_round_trip_through_scenes_conf_and_a_broken_file_counts_as_its_backup() {
         // under test, config writes to a private directory of this process
         let saved = vec![
             ("day".to_string(), Scene::Rainbow),
@@ -383,8 +381,11 @@ mod tests {
             "[scenes]\njust words\n",
         )
         .unwrap();
-        assert!(try_load_saved().is_err());
+        assert!(try_load_saved().is_err(), "no backup yet");
         assert!(load_saved().is_empty());
+        let bak = crate::config::file_path("scenes.conf.bak").unwrap();
+        std::fs::write(&bak, "[scenes]\nday=rainbow\n").unwrap();
+        assert_eq!(load_saved(), saved[..1]);
         assert_eq!(
             crate::config::load_in(crate::config::SETTINGS, "dev:1"),
             settings

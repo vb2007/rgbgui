@@ -98,10 +98,46 @@ struct DevInfo {
     product: i16,
 }
 
+/// The path `node`'s device has now: after a replug it can have another number (#341). The kernel
+/// keeps the old one while anyone still has it open. Matched by what the device is: VID:PID,
+/// interface, and `HID_PHYS` (bus path and port). Never a guess: two matches are an error.
+pub fn locate(node: &HidrawNode) -> io::Result<PathBuf> {
+    // <sys>/class/hidraw/hidrawN
+    let sys = node.sysfs.ancestors().nth(3).unwrap_or(Path::new(""));
+    let same = |n: &HidrawNode| {
+        (n.vid, n.pid, n.interface, &n.phys) == (node.vid, node.pid, node.interface, &node.phys)
+    };
+    let mut found = enumerate(sys).into_iter().filter(same);
+    match (found.next(), found.next()) {
+        (Some(n), None) => Ok(node
+            .dev
+            .with_file_name(n.dev.file_name().unwrap_or_default())),
+        (None, _) => Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("{} isn't plugged in", node.name),
+        )),
+        _ => Err(io::Error::other(format!(
+            "two devices look like {}: unplug one",
+            node.name
+        ))),
+    }
+}
+
+/// Opens `node`'s device with `open`, wherever it is now, and checks that it is that device.
+/// The only way a driver opens a node.
+pub fn open_with(
+    node: &HidrawNode,
+    open: impl FnOnce(&Path) -> io::Result<File>,
+) -> io::Result<File> {
+    let file = open(&locate(node)?)?;
+    verify(&file, node)?;
+    Ok(file)
+}
+
 /// Checks that an open hidraw fd is still the device `node` describes: same VID:PID, and the
-/// same bus path and interface (`HID_PHYS`). After an unplug the kernel reuses the node
-/// number, so a stored path can lead to another device. A mismatch is NotFound, which the
-/// worker shows as Disconnected. Call it after every open, also when not using `Hidraw`.
+/// same bus path and interface (`HID_PHYS`). The kernel reuses node numbers, so the path can
+/// lead to another device by the time it's opened. A mismatch is NotFound, which the worker
+/// shows as Disconnected.
 pub fn verify(fd: &impl AsRawFd, node: &HidrawNode) -> io::Result<()> {
     let mut info = DevInfo::default();
     ioctl(fd, HIDIOCGRAWINFO, &mut info)?;
@@ -137,9 +173,13 @@ pub struct Hidraw {
 impl Hidraw {
     /// Opens `node` and checks it is still that device (see `verify`).
     pub fn open(node: &HidrawNode) -> io::Result<Self> {
-        let file = OpenOptions::new().read(true).write(true).open(&node.dev)?;
-        verify(&file, node)?;
+        let file = open_with(node, |p| OpenOptions::new().read(true).write(true).open(p))?;
         Ok(Self { file })
+    }
+
+    /// Whether the device was unplugged since the open; this handle then never works again.
+    pub fn gone(&self) -> bool {
+        gone(&self.file)
     }
 
     /// Sends one output report.
@@ -195,6 +235,17 @@ impl Hidraw {
     }
 }
 
+/// The kernel reports a hang-up on a handle whose device is gone. Sends nothing.
+fn gone(fd: &impl AsRawFd) -> bool {
+    let mut pfd = libc::pollfd {
+        fd: fd.as_raw_fd(),
+        events: 0,
+        revents: 0,
+    };
+    // SAFETY: one valid pollfd.
+    unsafe { libc::poll(&mut pfd, 1, 0) > 0 && pfd.revents & (libc::POLLHUP | libc::POLLERR) != 0 }
+}
+
 fn check_len(len: usize) -> io::Result<()> {
     if len == 0 || len >= 1 << 14 {
         return Err(io::Error::new(
@@ -206,7 +257,7 @@ fn check_len(len: usize) -> io::Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -282,7 +333,121 @@ mod tests {
             phys: String::new(),
             sysfs: PathBuf::new(),
         };
-        assert!(Hidraw::open(&node).is_err());
+        assert!(verify(&File::open(&node.dev).unwrap(), &node).is_err());
+    }
+
+    /// A sysfs tree of its own with `/dev` beside it; removed when dropped.
+    pub(crate) struct Tree(PathBuf);
+
+    impl Tree {
+        pub(crate) fn new(name: &str) -> Self {
+            let root = std::env::temp_dir().join(format!("rgbgui-{name}-{}", std::process::id()));
+            fs::create_dir_all(root.join("sys/class/hidraw")).unwrap();
+            fs::create_dir_all(root.join("dev")).unwrap();
+            Self(root)
+        }
+
+        /// Plugs a G502 in at `port`, interface 2, as hidraw`n`. Its node is a plain file.
+        pub(crate) fn plug(&self, n: u8, port: &str) {
+            let sys = self.0.join("sys");
+            let hid = sys.join(format!("devices/{port}-{n}:1.2/0003:046D:C08D.{n:04}"));
+            let node = hid.join(format!("hidraw/hidraw{n}"));
+            fs::create_dir_all(&node).unwrap();
+            fs::write(hid.join("../bInterfaceNumber"), "02\n").unwrap();
+            let uevent = format!(
+                "HID_ID=0003:0000046D:0000C08D\nHID_NAME=G502\nHID_PHYS=usb-{port}/input2\n"
+            );
+            fs::write(hid.join("uevent"), uevent).unwrap();
+            std::os::unix::fs::symlink("../..", node.join("device")).unwrap();
+            let class = sys.join(format!("class/hidraw/hidraw{n}"));
+            std::os::unix::fs::symlink(&node, class).unwrap();
+            fs::write(self.0.join(format!("dev/hidraw{n}")), "").unwrap();
+        }
+
+        pub(crate) fn unplug(&self, n: u8) {
+            fs::remove_file(self.0.join(format!("sys/class/hidraw/hidraw{n}"))).unwrap();
+            fs::remove_file(self.0.join(format!("dev/hidraw{n}"))).unwrap();
+        }
+
+        /// The one node there is, as `find` gives it at startup.
+        pub(crate) fn found(&self) -> HidrawNode {
+            let mut nodes = enumerate(&self.0.join("sys"));
+            assert_eq!(nodes.len(), 1);
+            let node = nodes.remove(0);
+            HidrawNode {
+                dev: self.0.join("dev").join(node.dev.file_name().unwrap()),
+                ..node
+            }
+        }
+
+        fn number(&self, node: &HidrawNode) -> io::Result<String> {
+            let dev = locate(node)?;
+            Ok(dev.file_name().unwrap().to_str().unwrap().to_string())
+        }
+    }
+
+    impl Drop for Tree {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// #341: a device replugged while its old handle is open comes back under another number.
+    #[test]
+    fn a_replugged_device_is_found_under_its_new_number() {
+        let t = Tree::new("replug");
+        t.plug(3, "11");
+        let node = t.found();
+        assert_eq!(t.number(&node).unwrap(), "hidraw3");
+        t.unplug(3);
+        assert_eq!(t.number(&node).unwrap_err().kind(), io::ErrorKind::NotFound);
+        // an equal one at another port takes the old number: not ours
+        t.plug(3, "12");
+        assert_eq!(t.number(&node).unwrap_err().kind(), io::ErrorKind::NotFound);
+        t.plug(5, "11");
+        assert_eq!(t.number(&node).unwrap(), "hidraw5");
+        // and the open goes there: this one is a plain file, so the check after it refuses
+        let mut opened = None;
+        let open = |p: &Path| {
+            opened = Some(p.to_path_buf());
+            File::open(p)
+        };
+        let e = open_with(&node, open).unwrap_err();
+        assert_eq!(e.raw_os_error(), Some(libc::ENOTTY), "{e}");
+        assert_eq!(opened, Some(t.0.join("dev/hidraw5")));
+    }
+
+    #[test]
+    fn two_equal_devices_that_swap_numbers_keep_their_own() {
+        let t = Tree::new("swap");
+        t.plug(3, "11");
+        let a = t.found();
+        t.unplug(3);
+        t.plug(5, "12");
+        let b = t.found();
+        t.unplug(5);
+        t.plug(5, "11");
+        t.plug(3, "12");
+        assert_eq!(t.number(&a).unwrap(), "hidraw5");
+        assert_eq!(t.number(&b).unwrap(), "hidraw3");
+    }
+
+    #[test]
+    fn two_equal_devices_are_never_guessed_between() {
+        let t = Tree::new("equal");
+        t.plug(3, "11");
+        let node = t.found();
+        t.plug(5, "11");
+        let e = t.number(&node).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::Other, "shown with its reason: {e}");
+    }
+
+    #[test]
+    fn a_handle_is_gone_only_after_a_hang_up() {
+        let (a, b) = std::os::unix::net::UnixStream::pair().unwrap();
+        assert!(!gone(&a));
+        drop(b);
+        assert!(gone(&a));
     }
 
     /// Reads the live /sys only (opens no node). Run it alone, never all ignored tests:
