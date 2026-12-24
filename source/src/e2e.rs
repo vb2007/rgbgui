@@ -1118,6 +1118,77 @@ async fn scenario() {
         "banner says {}",
         kb.message
     );
+    // A refused write rebuilds the page's rows. A popup open meanwhile closes with its row, and
+    // the focus it gives back must not be in another row: Slint would read the list of rows
+    // while changing it, and panic (#435). So each takes the focus before it opens.
+    ui.global::<Backend>()
+        .invoke_macro_open("mock:keyboard".into(), "macros".into(), 0);
+    const SEARCH: &str = "Search Layer 1 actions";
+    let popups = [
+        ("mock:keyboard/reset", "Confirm: Factory reset"),
+        ("mock:keyboard/color", "Preset #ff0000"),
+        (
+            "mock:keyboard/macros/step/0/key",
+            "Search Macro 1 step 1 keys",
+        ),
+        ("mock:keyboard/macros/save", "Keep the macro"),
+        // a Slint text field's own menu
+        (SEARCH, "Select All"),
+    ];
+    let keyboard_state = || {
+        let all = devices(&ui);
+        all.iter().find(|d| d.id == "mock:keyboard").unwrap().state
+    };
+    // the colour shows in Static, among others
+    let effect = value(&ui, "mock:keyboard/mode");
+    set(&ui, "mock:keyboard/mode", "Static");
+    until("a colour", || find(&ui, "mock:keyboard/color").is_some()).await;
+    for (opener, inside) in popups {
+        if opener.ends_with("/save") {
+            // emptied, so saving it asks
+            while ui.global::<Backend>().get_macro_edit().steps.row_count() > 0 {
+                by_label(&ui, "Delete Macro 1 step 1").invoke_accessible_default_action();
+            }
+        }
+        let open = || {
+            ElementHandle::find_by_accessible_label(&ui, inside)
+                .next()
+                .is_some()
+        };
+        // the crash needs the banner to appear, so from a device without an error
+        connection.sender()(rgbgui::worker::Command::Refresh);
+        until("no error", || keyboard_state() == crate::DeviceState::Ok).await;
+        // a row further down the page
+        by_label(&ui, "Screen picture file path")
+            .single_click(PointerEventButton::Left)
+            .await;
+        if opener == SEARCH {
+            by_label(&ui, opener)
+                .single_click(PointerEventButton::Right)
+                .await;
+        } else {
+            press(&ui, opener);
+        }
+        assert!(open(), "{opener} opened nothing");
+        ui.global::<Backend>().invoke_set_text(
+            "mock:keyboard".into(),
+            "key-mode".into(),
+            fn_led,
+            "Normal".into(),
+        );
+        until("closed with its row", || {
+            // updates the rows as a frame would; a search alone still holds the old ones, and
+            // they'd go too late to show the crash
+            let position = slint::LogicalPosition::new(1.0, 1.0);
+            let moved = slint::platform::WindowEvent::PointerMoved { position };
+            ui.window().dispatch_event(moved);
+            !open()
+        })
+        .await;
+    }
+    set(&ui, "mock:keyboard/mode", &effect);
+    by_label(&ui, "Discard the changes to Macro 1").invoke_accessible_default_action();
+
     // set-choice: click the ComboBox, Down, Enter (500 Hz → 1000 Hz)
     select(&ui, "mock:mouse").await;
     let down: slint::SharedString = slint::platform::Key::DownArrow.into();
