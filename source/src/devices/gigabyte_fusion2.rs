@@ -1611,8 +1611,8 @@ fn coalesce(packets: Vec<(usize, Packet)>) -> Vec<(usize, Packet)> {
 
 /// A scene on every zone, each zone's mode before its colour (the colour control exists only
 /// in a colour mode). A header with its calibration ruler or colour test on would stay in
-/// per-LED mode, so those go off first. Sends no save command: D_LED2 came back white
-/// after a full power-off; whether the accent keeps its effect is open (#74). Effect writes are
+/// per-LED mode, so those go off first. Sends no save command, so nothing here survives a full
+/// power-off: D_LED2 came back white and the accent orange-ish (#74). Effect writes are
 /// paced 100 ms apart (EFFECT_INTERVAL); [`Fusion2`]'s `apply_scene` sends one per zone, which
 /// is the plan's cost.
 /// `brightness` is each zone's stored brightness: pulse's cap of 100 is only raised to, never
