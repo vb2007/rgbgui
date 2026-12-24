@@ -89,8 +89,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         let send = connection.sender();
         rgbgui::resume::watch(move || send(Command::Restore));
     }
-    // The one way the app quits (closing the window, the tray's Quit, a signal): it marks the instance
-    // closing inside the loop, before the loop stops, so a launch whose show arrives
+    // The one way the app quits (closing the window, the tray's Quit, a signal): it marks the
+    // instance closing inside the loop, before the loop stops, so a launch whose show arrives
     // meanwhile gets no ack and waits for the lock instead of trusting a vanishing window.
     // A visible tray icon keeps the loop running, so closing the window must quit explicitly.
     let quit = move || {
