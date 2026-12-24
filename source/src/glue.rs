@@ -31,7 +31,6 @@ pub struct Connection {
     // the window, and its callbacks, still exist.
     link: Arc<Mutex<Link>>,
     _refresh: Timer,
-    /// Taken by `finish`.
     /// Taken by the one who waits for it to end: `finish`, or `on_exit`.
     worker: Arc<Mutex<Option<worker::Worker>>>,
     /// What the tray shows; Arc/Mutex because the worker's reply closure updates it.
