@@ -233,6 +233,12 @@ fn why_beside(e: &io::Error, others: &[String]) -> String {
         }
         // a timeout already says so
         io::ErrorKind::TimedOut => e.to_string(),
+        io::ErrorKind::UnexpectedEof
+        | io::ErrorKind::ConnectionReset
+        | io::ErrorKind::BrokenPipe => {
+            "the fan helper closed the connection before it answered (a change may still apply)"
+                .into()
+        }
         _ => format!("the fan helper didn't answer: {e}"),
     }
 }
@@ -1154,7 +1160,13 @@ mod tests {
         let cooler = "only one program can control the fans. Running now: CoolerControl. To use the fan helper instead, once it's installed: sudo systemctl disable --now coolercontrold; sudo systemctl enable --now rgbgui-fand.socket rgbgui-fand.service";
         use io::ErrorKind::*;
         // no socket, a dead one, one that closes on us, and one nobody answers
-        for kind in [NotFound, ConnectionRefused, ConnectionReset, TimedOut] {
+        for kind in [
+            NotFound,
+            ConnectionRefused,
+            ConnectionReset,
+            UnexpectedEof,
+            TimedOut,
+        ] {
             assert_eq!(why(kind, &["coolercontrold"]), cooler, "{kind:?}");
         }
         let both = why(NotFound, &["coolercontrold", "fancontrol"]);
@@ -1354,6 +1366,30 @@ mod tests {
         });
         let e = set_curve(&sock.path(), "nvml@0000:01:00.0/fan0", 2).unwrap_err();
         assert_eq!(e.to_string(), "not a fan this helper can control");
+    }
+
+    /// #390: it ends before the request is read, after it, or halfway through its reply.
+    #[test]
+    fn a_helper_that_closes_without_an_answer_is_told_in_plain_words() {
+        let closed =
+            "the fan helper closed the connection before it answered (a change may still apply)";
+        let read = |stream: &mut std::os::unix::net::UnixStream| {
+            let _ = io::Read::read(stream, &mut [0; 512]);
+        };
+        let unread = listen("closes-unread", drop);
+        let silent = listen("closes", move |mut stream| read(&mut stream));
+        let half = listen("closes-half", move |mut stream| {
+            read(&mut stream);
+            let _ = stream.write_all(br#"{"ok":tr"#);
+        });
+        for sock in [&unread, &silent, &half] {
+            assert_eq!(
+                shown_fans(&fan_control(&sock.path())),
+                [row("Fan control", "Fan control", closed)]
+            );
+            let e = set_curve(&sock.path(), "nvml@0000:01:00.0/fan0", 0).unwrap_err();
+            assert_eq!(e.to_string(), closed);
+        }
     }
 
     #[test]
