@@ -1277,6 +1277,13 @@ impl Host {
         known(&self.hall).or_else(|| known(&self.hall_last))
     }
 
+    /// One switch value of every key, by slot, to show: NaN for a key never set with this app.
+    fn hall_values(&self, value: impl Fn(&HallKey) -> f32) -> Vec<f32> {
+        (0..self.hall.len())
+            .map(|slot| self.hall_key(slot).as_ref().map_or(f32::NAN, &value))
+            .collect()
+    }
+
     /// The picture shown changed since its last upload.
     fn unsaved(&self) -> bool {
         self.edits.contains_key(&self.picture_number)
@@ -1296,9 +1303,7 @@ fn per_key_value(
 ) -> Kind {
     Kind::PerKeyValue {
         keys: keys(),
-        values: (0..host.hall.len())
-            .map(|slot| host.hall_key(slot).as_ref().map_or(f32::NAN, &value))
-            .collect(),
+        values: host.hall_values(value),
         min,
         max,
         step: 0.1,
@@ -1600,11 +1605,7 @@ fn all_controls(revision: &str, state: &State, host: &Host) -> Vec<Control> {
             "Mod-tap hold time",
             Kind::PerKeyValue {
                 keys: keys(),
-                values: host
-                    .hall
-                    .iter()
-                    .map(|k| k.map_or(f32::NAN, |k| f32::from(k.mod_tap) * 10.0))
-                    .collect(),
+                values: host.hall_values(|k| f32::from(k.mod_tap) * 10.0),
                 min: 10.0,
                 max: 1000.0,
                 step: 10.0,
@@ -6518,6 +6519,53 @@ mod tests {
         let mut dev = restarted(&key, &["8500", "9d03"]);
         dev.set("hall_rt_press", &Value::KeyValue(60, 0.5)).unwrap();
         assert_eq!(frame(&dev), (op::SET_HALL_KEY, 0, 7, 30));
+    }
+
+    /// #475: after a restart every per-key control shows the remembered value.
+    #[test]
+    fn every_remembered_switch_value_is_shown_after_a_restart() {
+        let key = format!("shown-{}", std::process::id());
+        let record = |mode| HallKey {
+            mode,
+            actuation: 7,
+            release: 5,
+            rt_press: 4,
+            rt_release: 3,
+            mod_tap: 30,
+            dks_start: 9,
+            ..HALL_DEFAULT
+        };
+        for (slot, mode) in [(60, MOD_TAP), (62, DKS)] {
+            let mut run1 = restarted(&key, &[]);
+            run1.mark(slot, Mark { mode, landed: true }).unwrap();
+            run1.keep_hall(slot, record(mode));
+        }
+        let mut run2 = restarted(&key, &[]);
+        let state = run2.state.clone().unwrap();
+        let shown: Vec<_> = run2
+            .assemble("1.13", &state)
+            .into_iter()
+            .filter_map(|c| match c.kind {
+                Kind::PerKeyValue { values, .. } => {
+                    assert!(values[61].is_nan(), "{}: never set", c.id);
+                    Some((c.id, [values[60], values[62]].map(|v| format!("{v:.1}"))))
+                }
+                _ => None,
+            })
+            .collect();
+        let want = [
+            ("hall_mode", ["4.0", "5.0"]),
+            ("hall_mt_time", ["300.0", "300.0"]),
+            ("hall_dks_start", ["NaN", "1.1"]), // only a DKS key has one
+            ("hall_actuation", ["0.8", "0.8"]),
+            ("hall_release", ["0.6", "0.6"]),
+            ("hall_rt_press", ["0.4", "0.4"]),
+            ("hall_rt_release", ["0.3", "0.3"]),
+        ];
+        assert_eq!(
+            shown,
+            want.map(|(id, v)| (id.to_string(), v.map(String::from)))
+        );
     }
 
     /// #429: the DKS grid can be changed after a restart, from the one set before.

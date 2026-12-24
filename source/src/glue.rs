@@ -324,6 +324,12 @@ pub fn ask_to_quit(ui: &AppWindow, connection: &Connection) -> impl Fn() + 'stat
     }
 }
 
+/// Closes every open pop-up, menu and drop-down list. Slint has no public call for it; one that
+/// goes missing in an upgrade stops the build.
+pub fn close_popups(ui: &AppWindow) {
+    slint::private_unstable_api::re_exports::WindowInner::from_pub(ui.window()).close_all_popups();
+}
+
 /// Closing the window hides it and calls `quit`, unless `close_to_tray` says to keep running
 /// (the tray menu's "Keep running when the window closes": on unless switched off, kept in
 /// settings.conf's [app]; and a tray host still shows the icon, #231).
