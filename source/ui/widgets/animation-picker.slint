@@ -1,0 +1,212 @@
+import { Button, LineEdit, ProgressIndicator } from "std-widgets.slint";
+import { Theme } from "../theme.slint";
+import { ConfirmBody } from "../confirm-popup.slint";
+import { Edged } from "../edge.slint";
+import { Backend } from "../model.slint";
+
+// Picks a GIF for a screen, plays exactly what will be sent, and uploads it after a
+// confirmation. An upload takes minutes: the device reports how far it is, and can cancel it.
+export component AnimationPicker inherits VerticalLayout {
+    in property <string> device;
+    in property <string> control;
+    in property <string> label;
+    in property <int> pic-width;
+    in property <int> pic-height;
+    in property <int> max-frames;
+    in property <bool> enabled: true;
+    in property <string> aid;
+    // the device's: an upload runs, how much of it is sent (0 to 1), and how it goes or ended
+    in property <bool> running;
+    in property <float> progress;
+    in property <string> status;
+    // what an upload costs, asked before it starts
+    in property <string> consequence;
+    private property <bool> mine: Backend.animation.device == root.device && Backend.animation.control == root.control;
+    private property <int> count: mine ? Backend.animation.count : 0;
+    private property <bool> loading: mine && Backend.animation.loading;
+    // sent, and not answered by the device yet
+    private property <bool> starting: mine && Backend.animation.starting;
+    private property <bool> free: root.enabled && !root.running && !root.starting;
+    private property <length> side: max(root.pic-width, root.pic-height) * 1px;
+    spacing: Theme.gap;
+    max-width: 640px;
+
+    Text {
+        text: root.pic-width + " × " + root.pic-height + " pixels, up to " + root.max-frames + " frames";
+        color: Theme.muted;
+        wrap: word-wrap;
+    }
+
+    HorizontalLayout {
+        spacing: Theme.gap;
+
+        Edged {
+            path := LineEdit {
+                placeholder-text: "Path to a GIF file";
+                accessible-label: root.label + " file path";
+                accessible-id: root.aid + "/path";
+                enabled: root.free;
+                text: root.mine ? Backend.animation.path : "";
+                accepted(t) => {
+                    if root.free && !root.loading {
+                        Backend.animation-load(root.device, root.control, t);
+                    }
+                }
+            }
+        }
+
+        Button {
+            text: "Load";
+            accessible-label: "Load the file for " + root.label;
+            enabled: root.free && !root.loading && path.text != "";
+            clicked => {
+                Backend.animation-load(root.device, root.control, path.text);
+            }
+        }
+    }
+
+    if root.mine && Backend.animation.error != "": Text {
+        text: Backend.animation.error;
+        wrap: word-wrap;
+        color: Theme.danger;
+    }
+
+    HorizontalLayout {
+        spacing: 16px;
+
+        VerticalLayout {
+            alignment: start;
+
+            Rectangle {
+                width: root.side + 2px;
+                height: root.side + 2px;
+                border-width: 1px;
+                border-color: Theme.border;
+
+                if root.count > 0: Image {
+                    private property <int> frame;
+                    width: root.side;
+                    height: root.side;
+                    source: Backend.animation.frames[self.frame];
+                    image-rendering: pixelated;
+                    image-fit: contain;
+                    accessible-role: image;
+                    accessible-label: "The animation to upload, cropped and scaled to " + root.pic-width + " × " + root.pic-height;
+
+                    Timer {
+                        interval: Backend.animation.delay;
+                        running: root.count > 0;
+                        triggered => {
+                            parent.frame = mod(parent.frame + 1, max(1, root.count));
+                        }
+                    }
+                }
+                if root.count == 0: Text {
+                    width: root.side - 16px;
+                    text: root.loading ? "Loading…" : "No file loaded";
+                    wrap: word-wrap;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                    color: Theme.muted;
+                }
+            }
+        }
+
+        VerticalLayout {
+            alignment: start;
+            spacing: Theme.gap;
+            horizontal-stretch: 1;
+
+            if root.count > 0: Text {
+                text: Backend.animation.facts;
+                wrap: word-wrap;
+                color: Theme.text;
+            }
+
+            if root.count > 0 && !root.running: Text {
+                text: "The upload takes " + Backend.animation.time + ".";
+                wrap: word-wrap;
+                color: Theme.text;
+            }
+
+            if root.running: ProgressIndicator {
+                progress: root.progress;
+                accessible-label: root.label + " upload";
+                accessible-description: root.status;
+            }
+
+            if root.starting || root.status != "": Text {
+                text: root.starting ? "Starting…" : root.status;
+                wrap: word-wrap;
+                color: Theme.text;
+            }
+        }
+    }
+
+    HorizontalLayout {
+        alignment: start;
+
+        // one button for both, so the focus stays when an upload starts or ends
+        upload := Button {
+            text: root.running ? "Cancel upload" : "Upload…";
+            accessible-label: root.running ? "Cancel the animation upload" : "Upload the animation";
+            accessible-id: root.aid + "/upload";
+            enabled: root.running || (root.enabled && root.count > 0);
+            clicked => {
+                if root.running {
+                    Backend.trigger(root.device, root.control);
+                } else if !root.starting {
+                    confirm.show();
+                }
+            }
+        }
+    }
+
+    confirm := PopupWindow {
+        width: max(26rem, confirm-body.min-width);
+        height: confirm-body.preferred-height;
+        close-policy: close-on-click-outside;
+        forward-focus: cancel;
+
+        confirm-body := ConfirmBody {
+            question := Text {
+                text: "Upload this animation?";
+                font-weight: 700;
+                color: Theme.text;
+                wrap: word-wrap;
+            }
+
+            cost := Text {
+                text: "It takes " + Backend.animation.time + ". " + root.consequence;
+                wrap: word-wrap;
+                color: Theme.text;
+            }
+
+            HorizontalLayout {
+                spacing: Theme.gap;
+                alignment: end;
+
+                // the question and the cost again, so a screen reader says them with the focus
+                cancel := Button {
+                    text: "Cancel";
+                    accessible-id: root.aid + "/cancel";
+                    accessible-description: question.text + " " + cost.text;
+                    clicked => {
+                        confirm.close();
+                        upload.focus();
+                    }
+                }
+
+                Button {
+                    text: "Upload";
+                    accessible-label: "Upload and replace the animation";
+                    clicked => {
+                        Backend.animation-upload(root.device, root.control);
+                        confirm.close();
+                        upload.focus();
+                    }
+                }
+            }
+        }
+    }
+}

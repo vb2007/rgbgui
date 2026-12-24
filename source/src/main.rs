@@ -9,6 +9,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 // needs Slint debug info, which only debug builds carry (build.rs)
+mod animation;
 #[cfg(all(test, debug_assertions))]
 mod e2e;
 mod glue;

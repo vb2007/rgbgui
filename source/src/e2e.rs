@@ -357,6 +357,7 @@ async fn scenario() {
         ControlKind::ButtonMap,
         ControlKind::KeyMap,
         ControlKind::Picture,
+        ControlKind::Animation,
         ControlKind::Macros,
         ControlKind::KeyGrid,
     ] {
@@ -1198,6 +1199,8 @@ async fn scenario() {
     })
     .await;
 
+    animation(&ui).await;
+
     // Key grid (DKS): pick a key, stage cells, Apply; the key shows as pending behind a slow
     // save, then the device's reply carries the cells. A cell left unknown is written as its
     // column's first choice, and the last column offers only None and Tap.
@@ -1724,6 +1727,103 @@ async fn select(ui: &AppWindow, device: &str) {
         Some(id) => until(&format!("{device} page"), || find(ui, &id).is_some()).await,
         None => sleep(Duration::from_millis(50)).await,
     }
+}
+
+/// The animation picker (#319): nothing is sent unasked, an upload shows its progress and can be
+/// cancelled, other devices take changes meanwhile, and quitting asks first.
+async fn animation(ui: &AppWindow) {
+    const ID: &str = "mock:keyboard/animation";
+    let backend = ui.global::<Backend>();
+    let now = || control(ui, "mock:keyboard", "animation");
+    let gif = std::env::temp_dir().join(format!("rgbgui-e2e-{}.gif", std::process::id()));
+    {
+        use image::{Delay, Frame, Rgba, RgbaImage, codecs::gif::GifEncoder};
+        let mut encoder = GifEncoder::new(std::fs::File::create(&gif).unwrap());
+        for c in [[255, 0, 0, 255], [0, 0, 255, 255], [0, 255, 0, 255]] {
+            let picture = RgbaImage::from_pixel(8, 8, Rgba(c));
+            let delay = Delay::from_numer_denom_ms(200, 1);
+            let frame = Frame::from_parts(picture, 0, 0, delay);
+            encoder.encode_frame(frame).unwrap();
+        }
+    }
+    let load = |path: &str| {
+        backend.invoke_animation_load("mock:keyboard".into(), "animation".into(), path.into())
+    };
+    load("/no/such.gif");
+    until("a load error", || !backend.get_animation().error.is_empty()).await;
+    assert!(
+        !element(ui, &format!("{ID}/upload"))
+            .accessible_enabled()
+            .unwrap()
+    );
+    load(gif.to_str().unwrap());
+    until("animation loaded", || backend.get_animation().count == 3).await;
+    std::fs::remove_file(&gif).unwrap();
+    let edit = backend.get_animation();
+    assert_eq!(
+        (&*edit.facts, &*edit.time),
+        ("All 3 frames are used.", "about 3 seconds")
+    );
+
+    // the time and what it costs are named before anything is sent; Return cancels
+    let ask = || press(ui, &format!("{ID}/upload"));
+    ask();
+    let cost = element(ui, &format!("{ID}/cancel"))
+        .accessible_description()
+        .unwrap();
+    for part in ["about 3 seconds", "Pictures 1 to 5", "cable plugged in"] {
+        assert!(cost.contains(part), "{cost:?} lacks {part:?}");
+    }
+    key(ui, "\n");
+    assert!(
+        !backend.get_animation().starting && !now().on,
+        "sent unasked"
+    );
+
+    let send =
+        || by_label(ui, "Upload and replace the animation").invoke_accessible_default_action();
+    ask();
+    send();
+    until("progress", || now().on && now().value > 0.05).await;
+    assert!(
+        now().text.starts_with("Frame 1 of 3, about "),
+        "{}",
+        now().text
+    );
+    // another device takes a change while it runs
+    backend.invoke_set_value("mock:mouse".into(), "dpi".into(), 1600.0);
+    until("a change on the mouse", || {
+        control(ui, "mock:mouse", "dpi").value == 1600.0
+    })
+    .await;
+    assert!(now().on, "the change ended the upload");
+
+    // quitting asks; staying keeps the upload, and the question goes once it's over
+    ui.window()
+        .dispatch_event(slint::platform::WindowEvent::CloseRequested);
+    assert!(backend.get_ask_quit() && ui.window().is_visible());
+    by_label(ui, "Keep uploading").invoke_accessible_default_action();
+    assert!(!backend.get_ask_quit() && now().on);
+    ui.window()
+        .dispatch_event(slint::platform::WindowEvent::CloseRequested);
+    assert!(backend.get_ask_quit());
+    until("the upload to finish", || !now().on).await;
+    assert_eq!(now().text, "Sent 3 frames.");
+    assert!(
+        !backend.get_ask_quit(),
+        "a question with nothing to cut short"
+    );
+
+    // the same button cancels, and says what is left on the keyboard
+    ask();
+    send();
+    until("a second upload", || now().on).await;
+    ask();
+    until("the cancel", || !now().on).await;
+    assert_eq!(
+        now().text,
+        "Upload stopped. The animation on the keyboard is incomplete. Upload again to replace it."
+    );
 }
 
 /// Waits until the worker has run every command sent before this: commands run in order, so

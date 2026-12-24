@@ -52,11 +52,9 @@ pub fn fit(src: &[u8], sw: usize, sh: usize, w: usize, h: usize) -> Vec<Rgb> {
     out
 }
 
-/// The picture at `path` (a leading "~/" is the home folder) as `w` × `h` pixels (see
-/// `fit`), turned upright by its EXIF orientation, or a message saying why not. Only a
-/// regular file, and within the limits above: a pipe or a device would never end.
-pub fn load(path: &str, w: usize, h: usize) -> Result<Vec<Rgb>, String> {
-    let path = path.trim();
+/// The file at `path` (a leading "~/" is the home folder), if it's a regular file within
+/// `MAX_FILE`: a pipe or a device would never end.
+pub fn regular_file(path: &str) -> Result<PathBuf, String> {
     let file = match path.strip_prefix("~/") {
         Some(rest) => {
             std::env::var_os("HOME").map_or(PathBuf::from(path), |h| PathBuf::from(h).join(rest))
@@ -70,7 +68,16 @@ pub fn load(path: &str, w: usize, h: usize) -> Result<Vec<Rgb>, String> {
     if meta.len() > MAX_FILE {
         return Err(format!("{path} is larger than {} MB.", MAX_FILE >> 20));
     }
-    let no = |e: image::ImageError| format!("Couldn't read {path} as a PNG or JPEG picture ({e}).");
+    Ok(file)
+}
+
+/// The picture at `path` (a leading "~/" is the home folder) as `w` × `h` pixels (see
+/// `fit`), turned upright by its EXIF orientation, or a message saying why not. Of a GIF, its
+/// first frame.
+pub fn load(path: &str, w: usize, h: usize) -> Result<Vec<Rgb>, String> {
+    let path = path.trim();
+    let file = regular_file(path)?;
+    let no = |e: image::ImageError| format!("Couldn't read {path} as a PNG, JPEG or GIF ({e}).");
     let mut reader = ImageReader::open(&file)
         .map_err(|e| format!("Couldn't open {path}: {e}."))?
         .with_guessed_format()

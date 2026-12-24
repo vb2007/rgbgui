@@ -418,6 +418,74 @@ export component AppWindow inherits Window {
         }
     }
 
+    // Quitting would cut an animation upload short (see glue::may_quit).
+    if Backend.ask-quit: Rectangle {
+        background: Theme.page.with-alpha(0.85);
+
+        TouchArea { } // swallows clicks on the page behind
+
+        FocusScope {
+            key-pressed(e) => {
+                if e.text == Key.Escape {
+                    Backend.ask-quit = false;
+                }
+                accept // and keys for the page behind
+            }
+
+            Rectangle {
+                width: 26rem;
+                height: ask-body.preferred-height;
+                background: Theme.page;
+                border-radius: Theme.radius;
+                border-width: 1px;
+                border-color: Theme.border;
+
+                ask-body := VerticalLayout {
+                    padding: 20px;
+                    spacing: Theme.gap;
+
+                    ask-title := Text {
+                        text: "An animation is still uploading";
+                        font-size: 1.25rem;
+                        font-weight: 700;
+                        color: Theme.text;
+                        wrap: word-wrap;
+                    }
+
+                    ask-text := Text {
+                        text: "If you quit now, the animation on the keyboard stays incomplete until you upload it again.";
+                        wrap: word-wrap;
+                        color: Theme.text;
+                    }
+
+                    HorizontalLayout {
+                        spacing: Theme.gap;
+                        alignment: end;
+
+                        stay := Button {
+                            text: "Keep uploading";
+                            accessible-description: ask-title.text + ". " + ask-text.text;
+                            clicked => {
+                                Backend.ask-quit = false;
+                            }
+                        }
+
+                        Button {
+                            text: "Quit anyway";
+                            clicked => {
+                                Backend.quit-now();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        init => {
+            stay.focus();
+        }
+    }
+
     // Shown while closing waits for queued device writes (see glue::on_close).
     if Backend.finishing: Rectangle {
         background: Theme.page.with-alpha(0.85);

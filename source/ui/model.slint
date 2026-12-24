@@ -15,6 +15,7 @@ export enum ControlKind {
     button-map,
     key-map,
     picture,
+    animation,
     macros,
     key-grid }
 
@@ -135,6 +136,23 @@ export struct PictureEdit {
         done: bool,
     }
 
+// The GIF read for an animation upload (see src/animation.rs): the frames that are sent, how
+// long each shows, what was dropped, and how long the upload takes. The control itself says how
+// an upload goes: on (running), value (0 to 1) and text.
+export struct AnimationEdit {
+        device: string,
+        control: string,
+        path: string,
+        error: string,
+        loading: bool,
+        starting: bool, // sent, and not answered by the device yet
+        count: int,
+        frames: [image],
+        delay: duration,
+        facts: string,
+        time: string,
+    }
+
 // The key-grid key being edited (see src/grid.rs): its staged cells, -1 for unknown.
 export struct GridEdit {
         device: string,
@@ -228,6 +246,10 @@ export global Backend {
     callback picture-choose(string, string, int);
         pure callback picture-slot(string, string, int) -> int;
         pure callback picture-sent(string, string, int, int) -> image;
+    // Animations: load a GIF for a control and upload it; `trigger` cancels the upload.
+    in property <AnimationEdit> animation;
+        callback animation-load(string, string, string);
+        callback animation-upload(string, string);
     // Macros: the macro being edited and the edits; the glue keeps the staged macro.
     in property <MacroEdit> macro-edit;
         callback macro-open(string, string, int); // (device, control, slot)
@@ -251,6 +273,9 @@ export global Backend {
     // Closing: device writes are still running; "Close anyway" calls close-now.
     in property <bool> finishing;
         callback close-now();
+    // Quitting during an animation upload: asked first, as stopping leaves it incomplete.
+    in-out property <bool> ask-quit;
+        callback quit-now();
     // Key grids (DKS): pick a key, stage a cell's option, apply the key or discard its edits.
     in property <GridEdit> grid-edit;
         callback grid-pick(string, string, int); // (device, control, key)

@@ -25,7 +25,7 @@ fn log(dev: &Ak820Max<Fake, FakeClock>) -> Vec<(Duration, char, u8)> {
     log.iter().skip_while(opening).copied().collect()
 }
 
-fn shown(dev: &mut Ak820Max<Fake, FakeClock>) -> (Option<(usize, usize)>, String) {
+fn shown(dev: &mut Ak820Max<Fake, FakeClock>) -> (Option<(usize, usize, usize)>, String) {
     let controls = dev.controls().unwrap();
     match &controls.iter().find(|c| c.id == ID).unwrap().kind {
         Kind::Animation { progress, note, .. } => (*progress, note.clone()),
@@ -93,13 +93,13 @@ fn only_a_whole_animation_within_the_limits_counts() {
 #[test]
 fn slices_send_every_page_with_the_gap_and_nothing_between() {
     let mut dev = started(&["a501"]);
-    assert_eq!(shown(&mut dev), (Some((0, 1172)), String::new()));
+    assert_eq!(shown(&mut dev), (Some((0, 1172, 2)), String::new()));
     let mut slices = 0;
     while dev.animation.is_some() {
         assert!(dev.background(SLICE, &|| false).unwrap());
         slices += 1;
         let (progress, _) = shown(&mut dev);
-        assert!(progress.is_none_or(|(sent, all)| sent > 0 && sent < all));
+        assert!(progress.is_none_or(|(sent, all, _)| sent > 0 && sent < all));
     }
     assert!(slices > 40, "{slices} slices of 0.5 s");
     let log = log(&dev);
@@ -227,15 +227,35 @@ fn a_screen_that_never_answers_gets_no_frame() {
     assert!(note.ends_with("No frame was sent."), "{note}");
 }
 
-/// The frame list for the byte check: `RGBGUI_FRAME_LIST` names the file it writes.
-#[test]
-#[ignore = "writes a file"]
-fn two_colour_frame_list() {
-    let path = std::env::var("RGBGUI_FRAME_LIST").expect("set RGBGUI_FRAME_LIST");
-    let up = two_colours();
+/// The two-colour upload as text, one report a line in hex.
+fn frame_list(up: &animation::Animation) -> String {
     let line = |r: &Report| r.iter().map(|b| format!("{b:02x}")).collect::<String>() + "\n";
-    let lines = std::iter::once(&up.start).chain(&up.pages).map(line);
-    std::fs::write(path, lines.collect::<String>()).unwrap();
+    std::iter::once(&up.start)
+        .chain(&up.pages)
+        .map(line)
+        .collect()
+}
+
+/// Exactly the reports that passed the byte check (#319): a change needs a new check.
+fn assert_checked(up: &animation::Animation) {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let mut sum = Command::new("sha256sum")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = sum.stdin.take().unwrap();
+    stdin.write_all(frame_list(up).as_bytes()).unwrap();
+    drop(stdin);
+    let out = String::from_utf8(sum.wait_with_output().unwrap().stdout).unwrap();
+    let checked = "0057f7b48ed424d3012cfe611b654cf4834791f254c7dce4f810f19f31e3b724";
+    assert_eq!(out.split(' ').next(), Some(checked));
+}
+
+#[test]
+fn the_live_test_sends_the_reports_that_were_checked() {
+    assert_checked(&two_colours());
 }
 
 /// Live #319: a red and a blue frame, 250 apart, about 24 s. It may replace Picture 1 to 5
@@ -250,7 +270,7 @@ fn ak820_live_screen_animation() {
         return;
     }
     let mut up = two_colours();
-    assert!(up.whole());
+    assert_checked(&up);
     let mut link = live_link();
     let state = read_state(&mut link).unwrap();
     up.send_whole(&mut link)

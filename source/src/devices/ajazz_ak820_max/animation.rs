@@ -202,7 +202,10 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
     /// Adds the animation control after the stored pictures. While an upload runs, everything
     /// else on this keyboard is greyed.
     pub(super) fn animation_control(&self, controls: &mut Vec<Control>) {
-        let progress = self.animation.as_ref().map(|up| (up.sent, up.pages.len()));
+        let progress = self
+            .animation
+            .as_ref()
+            .map(|up| (up.sent, up.pages.len(), up.pages.len() / FRAME_PAGES));
         if progress.is_some() {
             for c in controls.iter_mut() {
                 c.enabled = false;
@@ -226,12 +229,17 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
                 },
             )
         }
-        .group("Screen");
+        .group("Screen")
+        .confirm(REPLACES);
         let at = controls.iter().position(|c| c.id == "screen_state");
         controls.insert(at.map_or(controls.len(), |i| i + 1), control);
     }
 }
 
+/// What the user agrees to. Whether the pictures survive is unknown (#319): an animation's first
+/// frames have the same numbers as the pictures' slots.
+const REPLACES: &str = "It replaces the animation on the keyboard and may overwrite Pictures 1 to 5. \
+     They can't be read back. Keep the cable plugged in until the upload is done.";
 /// Why the keyboard takes nothing else during an upload.
 pub(super) const BUSY: &str = "an animation is uploading; wait for it or cancel it";
 pub(super) const INCOMPLETE: &str =

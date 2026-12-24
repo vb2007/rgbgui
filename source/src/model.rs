@@ -124,8 +124,8 @@ pub enum Kind {
         /// Most frames one upload may have, and about how long each takes.
         max_frames: usize,
         frame_time: Duration,
-        /// While an upload runs: how much is sent, and of how much.
-        progress: Option<(usize, usize)>,
+        /// While an upload runs: how much is sent, of how much, and how many frames that is.
+        progress: Option<(usize, usize, usize)>,
         /// How the last upload ended; empty before the first.
         note: String,
     },
