@@ -305,6 +305,33 @@ async fn scenario() {
     set(&ui, "mock:keyboard/mode", "Static");
     until("back to Static", || mode_is(0)).await;
 
+    // The mouse wheel over a drop-down scrolls the page and never changes it, focused or not
+    // (#296). Another page and back takes the focus off it first.
+    select(&ui, "mock:mouse").await;
+    select(&ui, "mock:keyboard").await;
+    ui.window().set_size(slint::LogicalSize::new(1400.0, 700.0));
+    until("the drop-downs know the scrolling window", || {
+        ui.global::<crate::DropDowns>().get_window_height() == 700.0
+    })
+    .await;
+    wheel_over(&ui, "mock:keyboard/mode").await;
+    // a pick leaves the focus on it
+    mode().single_click(PointerEventButton::Left).await;
+    until("open for a pick", opened).await;
+    key(&ui, &keys(slint::platform::Key::DownArrow));
+    key(&ui, "\n");
+    until("Breathing picked", || closed() && mode_is(1)).await;
+    wheel_over(&ui, "mock:keyboard/mode").await;
+    // still focused, and the arrow keys still step it, by one
+    key(&ui, &keys(slint::platform::Key::DownArrow));
+    until("Down steps to Wave", || mode_is(2)).await;
+    key(&ui, &keys(slint::platform::Key::UpArrow));
+    until("Up steps back", || mode_is(1)).await;
+    ui.window()
+        .set_size(slint::LogicalSize::new(1400.0, 6000.0));
+    set(&ui, "mock:keyboard/mode", "Static");
+    until("Static again", || mode_is(0)).await;
+
     // Every control of every device renders, whatever its kind.
     let mut kinds = Vec::new();
     for id in ["mock:keyboard", "mock:mouse", "mock:motherboard"] {
@@ -1589,6 +1616,47 @@ fn key(ui: &AppWindow, text: &str) {
         .dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
     ui.window()
         .dispatch_event(WindowEvent::KeyReleased { text });
+}
+
+/// Turns the mouse wheel over a drop-down, a little down and back up, then with a button held:
+/// the page scrolls, and the drop-down keeps its value and never reads as disabled.
+async fn wheel_over(ui: &AppWindow, id: &str) {
+    use slint::platform::WindowEvent;
+    let combo = || element(ui, id);
+    let middle = || {
+        let (p, s) = (combo().absolute_position(), combo().size());
+        slint::LogicalPosition::new(p.x + s.width / 2.0, p.y + s.height / 2.0)
+    };
+    let value = combo().accessible_value();
+    let turn = |delta_y: f32| {
+        ui.window().dispatch_event(WindowEvent::PointerScrolled {
+            position: middle(),
+            delta_x: 0.0,
+            delta_y,
+        });
+        // at once: a screen reader's update comes later, from the event loop
+        assert_eq!(combo().accessible_enabled(), Some(true), "enabled: {id}");
+        assert_eq!(combo().accessible_value(), value, "the wheel changed {id}");
+    };
+    let top = combo().absolute_position().y;
+    // each after a pause: for 0.8 s after a scroll the page takes the wheel before the box
+    for (delta, y) in [(-20.0, top - 20.0), (20.0, top)] {
+        sleep(Duration::from_millis(900)).await;
+        turn(delta);
+        until("the page scrolled", || {
+            (combo().absolute_position().y - y).abs() < 0.5
+        })
+        .await;
+    }
+    // the right button, which doesn't open the list
+    sleep(Duration::from_millis(900)).await;
+    let (position, button) = (middle(), PointerEventButton::Right);
+    ui.window()
+        .dispatch_event(WindowEvent::PointerPressed { position, button });
+    turn(-20.0);
+    ui.window()
+        .dispatch_event(WindowEvent::PointerReleased { position, button });
+    assert_eq!(combo().accessible_enabled(), Some(true), "enabled: {id}");
 }
 
 fn element(ui: &AppWindow, id: &str) -> ElementHandle {
