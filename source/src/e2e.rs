@@ -95,8 +95,22 @@ async fn scenario() {
     let end = dismiss.absolute_position().y + dismiss.size().height;
     let tall = element(&ui, "file-notice").size().height;
     assert!(short < tall && end < 300.0, "{short} {tall} {end}");
+    sleep(PAUSE).await; // the window has shown it, and the pause for its coming is over
     press(&ui, "file-notice/dismiss");
+    // the page moves up: a second click there presses nothing for half a second (#436)
+    let nkro = || control(&ui, "mock:keyboard", "nkro").on;
+    let on = nkro();
     until("no notice", || find(&ui, "file-notice/dismiss").is_none()).await;
+    let at = middle(&element(&ui, "mock:keyboard/nkro"));
+    mouse(&ui, at, true);
+    mouse(&ui, at, false);
+    sleep(PAUSE).await; // the device's reply would be here by now
+    assert_eq!(nkro(), on, "a click right after Dismiss switched it");
+    mouse(&ui, at, true);
+    mouse(&ui, at, false);
+    until("a click after the pause", || nkro() != on).await;
+    sleep(PAUSE).await; // the switch follows the reply
+    barrier(&ui).await;
     assert_eq!(element(&ui, "file-notice").accessible_label().unwrap(), "");
     select(&ui, "mock:ram").await;
     // read: its page no longer says it's reading
@@ -1118,6 +1132,134 @@ async fn scenario() {
         "banner says {}",
         kb.message
     );
+    // A refused write rebuilds the page's rows. A popup open meanwhile closes with its row, and
+    // the focus it gives back must not be in another row: Slint would read the list of rows
+    // while changing it, and panic (#435). So each takes the focus before it opens.
+    ui.global::<Backend>()
+        .invoke_macro_open("mock:keyboard".into(), "macros".into(), 0);
+    const SEARCH: &str = "Search Layer 1 actions";
+    let popups = [
+        ("mock:keyboard/reset", "Confirm: Factory reset"),
+        ("mock:keyboard/color", "Preset #ff0000"),
+        (
+            "mock:keyboard/macros/step/0/key",
+            "Search Macro 1 step 1 keys",
+        ),
+        ("mock:keyboard/macros/save", "Keep the macro"),
+        // a Slint text field's own menu
+        (SEARCH, "Select All"),
+    ];
+    let keyboard_state = || {
+        let all = devices(&ui);
+        all.iter().find(|d| d.id == "mock:keyboard").unwrap().state
+    };
+    // the colour shows in Static, among others
+    let effect = value(&ui, "mock:keyboard/mode");
+    set(&ui, "mock:keyboard/mode", "Static");
+    until("a colour", || find(&ui, "mock:keyboard/color").is_some()).await;
+    // Updates the rows as a frame would, before a search does: a search alone still holds the old
+    // ones, and they'd go too late to show the crash.
+    let frame = || {
+        let position = slint::LogicalPosition::new(1.0, 1.0);
+        let moved = slint::platform::WindowEvent::PointerMoved { position };
+        ui.window().dispatch_event(moved);
+    };
+    for (opener, inside) in popups {
+        if opener.ends_with("/save") {
+            // emptied, so saving it asks
+            while ui.global::<Backend>().get_macro_edit().steps.row_count() > 0 {
+                by_label(&ui, "Delete Macro 1 step 1").invoke_accessible_default_action();
+            }
+        }
+        let open = || {
+            ElementHandle::find_by_accessible_label(&ui, inside)
+                .next()
+                .is_some()
+        };
+        // the crash needs the banner to appear, so from a device without an error
+        connection.sender()(rgbgui::worker::Command::Refresh);
+        until("no error", || keyboard_state() == crate::DeviceState::Ok).await;
+        // the banner that went moves the page at the next frame; the pause after it: see below
+        frame();
+        sleep(PAUSE).await;
+        // a row further down the page
+        by_label(&ui, "Screen picture file path")
+            .single_click(PointerEventButton::Left)
+            .await;
+        if opener == SEARCH {
+            by_label(&ui, opener)
+                .single_click(PointerEventButton::Right)
+                .await;
+        } else {
+            press(&ui, opener);
+        }
+        assert!(open(), "{opener} opened nothing");
+        ui.global::<Backend>().invoke_set_text(
+            "mock:keyboard".into(),
+            "key-mode".into(),
+            fn_led,
+            "Normal".into(),
+        );
+        until("closed with its row", || {
+            frame();
+            !open()
+        })
+        .await;
+    }
+    set(&ui, "mock:keyboard/mode", &effect);
+    by_label(&ui, "Discard the changes to Macro 1").invoke_accessible_default_action();
+
+    // A banner that comes or goes moves the controls, so for half a second the mouse presses
+    // nothing there (#436). Refused, then read again without an error; each time a click where
+    // a key is now, and a last one after the pause, which paints.
+    let led = |i: usize| {
+        control(&ui, "mock:keyboard", "keys")
+            .keys
+            .row_data(i)
+            .unwrap()
+    };
+    let refuse = || {
+        ui.global::<Backend>().invoke_set_text(
+            "mock:keyboard".into(),
+            "key-mode".into(),
+            fn_led,
+            "Normal".into(),
+        )
+    };
+    let red = Color::from_rgb_u8(0xff, 0, 0);
+    let key_id = |i: usize| format!("mock:keyboard/keys/{}", led(i).led);
+    let at = |i: usize| middle(&element(&ui, &key_id(i)));
+    connection.sender()(rgbgui::worker::Command::Refresh);
+    until("no error", || keyboard_state() == crate::DeviceState::Ok).await;
+    set(&ui, &key_id(20), "#ff0000");
+    barrier(&ui).await;
+    sleep(PAUSE).await;
+    for (state, change) in [
+        (crate::DeviceState::Error, &refuse as &dyn Fn()),
+        (crate::DeviceState::Ok, &|| {
+            connection.sender()(rgbgui::worker::Command::Refresh);
+        }),
+    ] {
+        // a press from before the move isn't a click on what moved under it either
+        let before = at(20);
+        let painted: Vec<Color> = (0..40).map(|i| led(i).color).collect();
+        mouse(&ui, before, true);
+        change();
+        until("the banner came or went", || keyboard_state() == state).await;
+        assert_ne!(at(20), before, "the page didn't move");
+        mouse(&ui, before, false);
+        // and a click right after it, where the key is now
+        mouse(&ui, at(20), true);
+        mouse(&ui, at(20), false);
+        let now: Vec<Color> = (0..40).map(|i| led(i).color).collect();
+        assert_eq!(now, painted, "a click painted while the page moved");
+        sleep(PAUSE).await;
+    }
+    mouse(&ui, at(20), true);
+    mouse(&ui, at(20), false);
+    assert_ne!(led(20).color, red, "the pause doesn't end");
+    barrier(&ui).await;
+
     // set-choice: click the ComboBox, Down, Enter (500 Hz → 1000 Hz)
     select(&ui, "mock:mouse").await;
     let down: slint::SharedString = slint::platform::Key::DownArrow.into();
@@ -1738,6 +1880,9 @@ async fn scenario() {
     assert_eq!(quits.get(), 8);
     by_label(&ui, "Quit anyway").invoke_accessible_default_action();
     assert_eq!(quits.get(), 9);
+    // Only the clicks meant for the pause after a move fell into it: one after Dismiss, one each
+    // after the banner came and went. Any other would have tested nothing.
+    assert_eq!(ui.get_ignored_presses(), 3, "presses lost in the pause");
     connection.finish(Duration::from_secs(5));
     drop(keepalive);
     DONE.set(true);
@@ -2098,6 +2243,25 @@ async fn wheel_over(ui: &AppWindow, id: &str) {
     ui.window()
         .dispatch_event(WindowEvent::PointerReleased { position, button });
     assert_eq!(combo().accessible_enabled(), Some(true), "enabled: {id}");
+}
+
+/// Longer than the mouse's pause after the page moved (app-window.slint, `pause`).
+const PAUSE: Duration = Duration::from_millis(700);
+
+fn middle(e: &ElementHandle) -> slint::LogicalPosition {
+    let (at, size) = (e.absolute_position(), e.size());
+    slint::LogicalPosition::new(at.x + size.width / 2.0, at.y + size.height / 2.0)
+}
+
+/// Moves the pointer to `position` and presses or releases the left button there, at once.
+fn mouse(ui: &AppWindow, position: slint::LogicalPosition, down: bool) {
+    use slint::platform::WindowEvent::{PointerMoved, PointerPressed, PointerReleased};
+    let button = PointerEventButton::Left;
+    ui.window().dispatch_event(PointerMoved { position });
+    ui.window().dispatch_event(match down {
+        true => PointerPressed { position, button },
+        false => PointerReleased { position, button },
+    });
 }
 
 fn element(ui: &AppWindow, id: &str) -> ElementHandle {
