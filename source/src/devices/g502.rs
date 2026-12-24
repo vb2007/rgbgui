@@ -5,7 +5,7 @@
 //! active profile and keeps every byte it doesn't understand. Protocol notes and the
 //! live feature table are in the research dossier on issue #9.
 
-use super::backup_root;
+use super::{backup_root, write_backup};
 use crate::hidpp::{self, DEVICE_INDEX_WIRED, Hidpp};
 use crate::model::{
     Action, Control, Device, DeviceKind, Key, Kind, Macro, MacroSize, Scene, ScenePlan, Step,
@@ -1491,7 +1491,7 @@ impl<T: Read + Write> Session<T> {
             )));
         }
         self.check_writable()?;
-        self.backup_macro(sector, original)?;
+        self.backup_sector(sector, original)?;
         self.check_writable()?;
         if self.read_sector(sector)? != *original {
             return Err(refuse(format!(
@@ -1564,7 +1564,7 @@ impl<T: Read + Write> Session<T> {
     /// Where the newest intact copy of `sector` from this mouse is, for the end of a text: in a
     /// folder `backup` made, in this run of the app or an earlier one. Without one, the newest
     /// that can't be told from another G502's: an older app didn't record the mouse, and a unit
-    /// id of zeros tells nothing (#402). A macro's copy may be in a later file (`backup_macro`).
+    /// id of zeros tells nothing (#402). The copy may be in a later file (`backup_sector`).
     fn last_backup(&self, sector: u16) -> String {
         let made = |p: &PathBuf| -> Option<u64> {
             let name = p.file_name()?.to_str()?;
@@ -1635,15 +1635,11 @@ impl<T: Read + Write> Session<T> {
         for s in sectors {
             data.push((s, self.read_sector(s)?));
         }
-        let write = || -> io::Result<()> {
-            std::fs::create_dir_all(&dir)?;
-            std::fs::write(dir.join(UNIT_FILE), self.unit)?;
-            for (s, d) in &data {
-                std::fs::write(dir.join(format!("sector-{s:04X}.bin")), d)?;
-            }
-            Ok(())
-        };
-        write().map_err(|e| {
+        let files = data
+            .iter()
+            .map(|(s, d)| (format!("sector-{s:04X}.bin"), &d[..]));
+        let files = files.chain([(UNIT_FILE.to_string(), &self.unit[..])]);
+        write_backup(&dir, files).map_err(|e| {
             io::Error::other(format!(
                 "backing up the mouse to {} failed ({e}); nothing was written",
                 dir.display()
@@ -1653,28 +1649,26 @@ impl<T: Read + Write> Session<T> {
         Ok(())
     }
 
-    /// `backup`, and makes sure it holds what a macro write is about to replace: the session's
-    /// backup may be older than that (#365). A newer one goes into a file of its own beside it.
-    fn backup_macro(&mut self, sector: u16, original: &[u8; SECTOR_SIZE]) -> io::Result<()> {
+    /// `backup`, and makes sure it holds what a write is about to replace: the session's backup
+    /// may be older than that (#365, #410). A newer one goes into a file of its own beside it.
+    fn backup_sector(&mut self, sector: u16, original: &[u8; SECTOR_SIZE]) -> io::Result<()> {
         self.backup()?;
         let dir = self.backup_dir.clone().unwrap_or_default();
-        let mut file = dir.join(format!("sector-{sector:04X}.bin"));
+        let mut file = format!("sector-{sector:04X}.bin");
         let mut n = 1;
-        while file.exists() {
-            if std::fs::read(&file).is_ok_and(|d| d == original) {
+        while dir.join(&file).exists() {
+            if std::fs::read(dir.join(&file)).is_ok_and(|d| d == original) {
                 return Ok(());
             }
             n += 1;
-            file = dir.join(format!("sector-{sector:04X}-{n}.bin"));
+            file = format!("sector-{sector:04X}-{n}.bin");
         }
-        std::fs::create_dir_all(&dir)
-            .and_then(|()| std::fs::write(&file, original))
-            .map_err(|e| {
-                io::Error::other(format!(
-                    "backing up the macro to {} failed ({e}); nothing was written",
-                    file.display()
-                ))
-            })
+        write_backup(&dir, [(&file, original)]).map_err(|e| {
+            io::Error::other(format!(
+                "backing up to {} failed ({e}); nothing was written",
+                dir.join(&file).display()
+            ))
+        })
     }
 
     fn validate(&self, p: &Profile) -> io::Result<()> {
@@ -1899,7 +1893,9 @@ impl<T: Read + Write> Session<T> {
         // the slot changed after the binding was staged.
         self.check_new_macro_bindings()?;
         self.check_unchanged()?;
-        self.backup()?;
+        // `flash` is what gets replaced: checked against the mouse again below
+        let original = self.flash.0;
+        self.backup_sector(self.active, &original)?;
         // The slots again after the backup, then the mode and the profile right before
         // writing (the backup and the rescan take ~290 and ~256 reads), to keep the window
         // for another tool small.
@@ -1907,7 +1903,6 @@ impl<T: Read + Write> Session<T> {
         self.check_writable()?;
         self.check_unchanged()?;
         let data = self.staged.sealed();
-        let original = self.flash.0;
         self.write_or_restore(self.active, &data, &original, "saving the profile")?;
         self.flash = Profile(data);
         self.staged = self.flash.clone();
@@ -1944,6 +1939,7 @@ impl<T: Read + Write> Session<T> {
             enable_in_directory(&mut dir, sector)?;
             // Another tool may have enabled it during the backup.
             if dir != original {
+                self.backup_sector(0, &original)?;
                 self.write_or_restore(0, &dir, &original, "enabling the profile")?;
             }
         }
@@ -4473,6 +4469,11 @@ mod tests {
 
     /// The backed-up copies of the first macro sector, by file name.
     fn macro_backups(m: &Cabled) -> Vec<(String, Vec<u8>)> {
+        copies(m, 6)
+    }
+
+    /// Every backed up copy of `sector`: file name and contents.
+    fn copies(m: &Cabled, sector: u16) -> Vec<(String, Vec<u8>)> {
         let dirs = std::fs::read_dir(&m.dir.0).unwrap();
         let mut v: Vec<_> = dirs
             .flat_map(|d| std::fs::read_dir(d.unwrap().path()).unwrap())
@@ -4481,7 +4482,7 @@ mod tests {
                 let name = f.file_name().unwrap().to_str().unwrap().to_string();
                 (name, std::fs::read(f).unwrap())
             })
-            .filter(|(name, _)| name.starts_with("sector-0006"))
+            .filter(|(name, _)| name.starts_with(&format!("sector-{sector:04X}")))
             .collect();
         v.sort();
         v
@@ -4686,6 +4687,48 @@ mod tests {
         let from = sent(&m);
         let e = m.press("macros", a.0.clone()).unwrap_err().to_string();
         assert!(e.contains("nothing was written"), "{e}");
+        assert_eq!(writes(&m, from), []);
+    }
+
+    #[test]
+    fn every_replaced_profile_and_directory_is_in_a_backup() {
+        let mut m = Cabled::new("profile-backups");
+        let save = |m: &mut Cabled, dpi| {
+            m.press("dpi1@1", Value::Number(dpi)).unwrap();
+            m.press("save@1", Value::Trigger)
+        };
+        save(&mut m, 1200.0).unwrap(); // makes the backup
+        // another program changes the profile and turns profile 3 on; the page shows it
+        let (profile, dir) = {
+            let mut f = m.mouse.0.borrow_mut();
+            let mut p = Profile(f.sectors[&1]);
+            p.set_dpi(1, 4450);
+            f.sectors.insert(1, p.sealed());
+            enable_in_directory(f.sectors.get_mut(&0).unwrap(), 3).unwrap();
+            (f.sectors[&1], f.sectors[&0])
+        };
+        m.press("discard", Value::Trigger).unwrap();
+        save(&mut m, 1300.0).unwrap();
+        m.press("profile", Value::Index(1)).unwrap();
+        for (sector, replaced) in [(1, profile), (0, dir)] {
+            let kept = copies(&m, sector);
+            assert!(kept.iter().any(|k| k.1 == replaced), "sector {sector}");
+            assert_eq!(kept.len(), 2, "sector {sector}: the first one stays");
+        }
+        // no backup, no write
+        m.press("profile", Value::Index(0)).unwrap();
+        let folder = m.session.as_ref().unwrap().backup_dir.clone().unwrap();
+        std::fs::remove_dir_all(&folder).unwrap();
+        std::fs::write(&folder, "not a folder").unwrap();
+        let from = sent(&m);
+        for e in [
+            save(&mut m, 1400.0),
+            m.press("discard", Value::Trigger)
+                .and_then(|()| m.press("profile", Value::Index(3))),
+        ] {
+            let e = e.unwrap_err().to_string();
+            assert!(e.contains("nothing was written"), "{e}");
+        }
         assert_eq!(writes(&m, from), []);
     }
 
