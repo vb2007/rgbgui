@@ -89,13 +89,33 @@ export component ControlRow inherits VerticalLayout {
         if control.kind == ControlKind.slider: HorizontalLayout {
             max-width: 480px;
             spacing: Theme.gap;
+            // Moved, and not sent yet. Until it is, a reply to an earlier move doesn't put the
+            // slider back.
+            property <bool> moved;
             property <float> current: control.value;
             changed current => {
-                slider.value = current;
+                if !moved {
+                    slider.value = current;
+                }
             }
 
             // Unknown until the device reports a value, or the user moves it.
             property <bool> touched;
+
+            // Snap to the step, and send a move once: when the key or button is let go, or when
+            // the focus leaves first, as the release then goes elsewhere (#486).
+            function send() {
+                if moved {
+                    moved = false;
+                    if root.enabled {
+                        slider.value = root.snap(slider.value);
+                        Backend.set-value(device, control.id, slider.value);
+                    } else {
+                        slider.value = control.value;
+                        touched = false;
+                    }
+                }
+            }
 
             // The std Slider shows focus only as a slightly smaller thumb dot; ring it.
             Rectangle {
@@ -114,18 +134,19 @@ export component ControlRow inherits VerticalLayout {
                     accessible-description: root.described(control.unknown && !touched ? "unknown" : ""); // as for toggles
                     changed => {
                         touched = true;
+                        moved = true;
                     }
                     enabled: root.enabled;
                     minimum: control.min;
                     maximum: control.max;
                     step: control.step;
                     value: control.value;
-                    // Snap to the step; send on release so a drag is one device write. A press and
-                    // release that didn't move an unknown slider must not write its minimum.
-                    released(v) => {
-                        if !control.unknown || touched {
-                            self.value = root.snap(v);
-                            Backend.set-value(device, control.id, self.value);
+                    released => {
+                        send();
+                    }
+                    changed has-focus => {
+                        if !self.has-focus {
+                            send();
                         }
                     }
                     width: parent.width;

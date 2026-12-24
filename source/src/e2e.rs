@@ -1874,9 +1874,152 @@ async fn scenario() {
     // Only the clicks meant for the pause after a move fell into it: one after Dismiss, one each
     // after the banner came and went. Any other would have tested nothing.
     assert_eq!(ui.get_ignored_presses(), 3, "presses lost in the pause");
+    crate::glue::bring_forward(&ui).unwrap();
+    sliders(&ui).await;
     connection.finish(Duration::from_secs(5));
     drop(keepalive);
     DONE.set(true);
+}
+
+/// What a slider sends, and when (#486). Last, as it takes the worker's place: it notes
+/// each value sent, and changes the page as a device's reply would.
+async fn sliders(ui: &AppWindow) {
+    use slint::platform::{Key, WindowEvent};
+    select(ui, "mock:keyboard").await;
+    set(ui, "mock:keyboard/mode", "Wave");
+    until("speed", || find(ui, "mock:keyboard/speed").is_some()).await;
+    let sent = Rc::new(RefCell::new(Vec::new()));
+    let log = sent.clone();
+    ui.global::<Backend>()
+        .on_set_value(move |_, control, v| log.borrow_mut().push((control.to_string(), v)));
+    let sent = async || {
+        sleep(Duration::from_millis(50)).await; // `changed` handlers run on the next turn
+        sent.take()
+    };
+    let speed = |v: f32| vec![("speed".to_string(), v)];
+    // the device's value, NaN for unknown
+    let reply = async |v: f32| {
+        let rows = devices(ui).into_iter().find(|d| d.id == "mock:keyboard");
+        let rows = rows.unwrap().controls;
+        let i = rows.iter().position(|c| c.id == "speed").unwrap();
+        let mut c = rows.row_data(i).unwrap();
+        c.unknown = v.is_nan();
+        c.value = if v.is_nan() { c.min } else { v };
+        rows.set_row_data(i, c);
+        sleep(Duration::from_millis(50)).await;
+    };
+    let send = |k: Key, down: bool| {
+        let text: slint::SharedString = k.into();
+        ui.window().dispatch_event(match down {
+            true => WindowEvent::KeyPressed { text },
+            false => WindowEvent::KeyReleased { text },
+        });
+    };
+    let id = "mock:keyboard/speed";
+    let shown = || value(ui, id);
+    let slider = || {
+        let e = element(ui, id);
+        let (at, size) = (e.absolute_position(), e.size());
+        let y = at.y + size.height / 2.0;
+        // where the thumb's middle is for `v` of 1 to 5; the thumb is 20 px wide
+        move |v: f32| {
+            slint::LogicalPosition::new(at.x + 10.0 + (size.width - 20.0) * (v - 1.0) / 4.0, y)
+        }
+    };
+    let click = |v: f32| {
+        mouse(ui, slider()(v), true);
+        mouse(ui, slider()(v), false);
+    };
+    reply(3.0).await;
+    sleep(PAUSE).await;
+
+    // a click on the thumb moves nothing, so it sends nothing; it gives the slider the focus
+    click(3.0);
+    assert_eq!((sent().await, shown()), (vec![], "3".into()));
+    // a held key sends once, when it's let go
+    send(Key::RightArrow, true);
+    send(Key::RightArrow, true);
+    assert_eq!((sent().await, shown()), (vec![], "5".into()));
+    send(Key::RightArrow, false);
+    assert_eq!(sent().await, speed(5.0));
+    for (k, v) in [(Key::Home, 1.0), (Key::End, 5.0), (Key::LeftArrow, 4.0)] {
+        send(k, true);
+        send(k, false);
+        assert_eq!(sent().await, speed(v));
+    }
+    // a screen reader's set value and its steps
+    set(ui, id, "2");
+    assert_eq!(sent().await, speed(2.0));
+    element(ui, id).invoke_accessible_increment_action();
+    assert_eq!(sent().await, speed(3.0));
+    // a drag sends once, at its end
+    reply(4.0).await;
+    reply(3.0).await;
+    mouse(ui, slider()(3.0), true);
+    let to = |v: f32| {
+        let position = slider()(v);
+        ui.window()
+            .dispatch_event(WindowEvent::PointerMoved { position });
+    };
+    to(4.0);
+    to(5.0);
+    assert_eq!((sent().await, shown()), (vec![], "5".into()));
+    mouse(ui, slider()(5.0), false);
+    assert_eq!(sent().await, speed(5.0));
+
+    // the window loses the focus during a drag: what's reached goes out, and the rest at the end
+    let active = |on: bool| {
+        ui.window()
+            .dispatch_event(WindowEvent::WindowActiveChanged(on));
+    };
+    mouse(ui, slider()(5.0), true);
+    to(4.0);
+    active(false);
+    assert_eq!(sent().await, speed(4.0));
+    to(3.0);
+    to(2.0);
+    mouse(ui, slider()(2.0), false);
+    assert_eq!((sent().await, shown()), (speed(2.0), "2".into()));
+    active(true);
+    set(ui, id, "5");
+    assert_eq!(sent().await, speed(5.0));
+
+    // Tab before the arrow key is let go: the value still goes out, and the release sends
+    // nothing from the next slider, which gets it
+    click(5.0);
+    assert_eq!(sent().await, vec![]);
+    send(Key::LeftArrow, true);
+    send(Key::Tab, true);
+    send(Key::LeftArrow, false);
+    send(Key::Tab, false);
+    assert_eq!((sent().await, shown()), (speed(4.0), "4".into()));
+    // the window loses the focus while the key is down, and nobody sees its release
+    click(4.0);
+    send(Key::LeftArrow, true);
+    active(false);
+    assert_eq!((sent().await, shown()), (speed(3.0), "3".into()));
+    active(true);
+    assert_eq!(sent().await, vec![]);
+
+    // the reply to one tap comes while the next key is down: that step isn't lost
+    send(Key::RightArrow, true);
+    reply(2.0).await;
+    send(Key::RightArrow, false);
+    assert_eq!((sent().await, shown()), (speed(4.0), "4".into()));
+    // with nothing unsent, the slider follows the device
+    reply(5.0).await;
+    assert_eq!(shown(), "5");
+
+    // An unknown value shows as unknown, and a click that moves nothing doesn't send the
+    // lowest one
+    reply(f32::NAN).await;
+    assert!(reads_unknown(ui, id));
+    click(1.0);
+    assert_eq!(sent().await, vec![]);
+    assert!(reads_unknown(ui, id));
+    send(Key::RightArrow, true);
+    send(Key::RightArrow, false);
+    assert_eq!((sent().await, shown()), (speed(2.0), "2".into()));
 }
 
 /// Every page fits the narrowest window at twice the usual desktop font (#376): nothing runs
