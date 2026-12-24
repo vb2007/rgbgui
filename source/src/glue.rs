@@ -1601,14 +1601,31 @@ fn rows(list: Vec<worker::DeviceState>, first: bool) -> Vec<Device> {
 
 fn device(d: worker::DeviceState) -> Device {
     let (state, message) = status(&d.status);
+    let mut controls: Vec<Control> = d.controls.into_iter().map(control).collect();
+    note_unavailable(&mut controls);
     Device {
         detail: d.id.clone().into(),
         id: d.id.into(),
         name: d.name.into(),
         state,
         message: message.into(),
-        controls: model(d.controls.into_iter().map(control)),
+        controls: model(controls),
         reading: false,
+    }
+}
+
+/// Puts why a group's controls are off on its first row, each reason once: the page shows it
+/// under the heading.
+fn note_unavailable(controls: &mut [Control]) {
+    for group in controls.chunk_by_mut(|a, b| a.group == b.group) {
+        let mut notes: Vec<String> = Vec::new();
+        for c in group.iter().filter(|c| !c.unavailable.is_empty()) {
+            let note = format!("Unavailable: {}", c.unavailable);
+            if !notes.contains(&note) {
+                notes.push(note);
+            }
+        }
+        group[0].group_note = notes.join("\n").into();
     }
 }
 
@@ -1618,6 +1635,8 @@ fn control(c: model::Control) -> Control {
         label: c.label.into(),
         group: c.group.unwrap_or_default().into(),
         disabled: !c.enabled,
+        unavailable: c.unavailable.unwrap_or_default().into(),
+        help: c.help.unwrap_or_default().into(),
         confirm: c.confirm.unwrap_or_default().into(),
         ..Default::default()
     };
@@ -2242,6 +2261,32 @@ mod tests {
             sync_device(&devices, 0, device(state(read.clone())), true);
             assert!(!devices.row_data(0).unwrap().reading, "{read:?}");
         }
+    }
+
+    /// Why controls are off shows once per group, on its first row, whichever controls they are.
+    #[test]
+    fn a_group_shows_each_reason_once_on_its_first_row() {
+        let c = |id: &str, group: &str, why| {
+            control(
+                model::Control::new(id, id, Kind::Action)
+                    .group(group)
+                    .unavailable(why),
+            )
+        };
+        let mut rows = [
+            c("a", "one", None),
+            c("b", "one", Some("x")),
+            c("c", "one", Some("x")),
+            c("d", "one", Some("y")),
+            c("e", "two", Some("x")),
+            c("f", "three", None),
+        ];
+        note_unavailable(&mut rows);
+        let notes: Vec<_> = rows.iter().map(|r| r.group_note.as_str()).collect();
+        let both = "Unavailable: x\nUnavailable: y";
+        assert_eq!(notes, [both, "", "", "", "Unavailable: x", ""]);
+        let off: Vec<_> = rows.iter().map(|r| r.disabled).collect();
+        assert_eq!(off, [false, true, true, true, true, false]);
     }
 
     #[test]
