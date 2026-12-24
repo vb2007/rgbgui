@@ -83,6 +83,8 @@ The entry "G733 sound (on this PC)" appears while the G733's receiver is plugged
 
 While it's on, RGB GUI runs PipeWire's own filter as a child process, and WirePlumber puts it in front of the headset's output only. The default output and your volume settings stay as they are. The sound gets a bit quieter, so that boosted parts can't distort. It works while RGB GUI runs, also in the tray. When RGB GUI ends, even by a crash, the headset plays as usual again. A filter that ends, freezes or hangs is replaced, and after three failures in a row it stays off and the page says why.
 
+![The headset equalizer's page in demo mode](docs/screenshots/headset-equalizer.png)
+
 ## Accessibility
 
 The window follows the desktop's light or dark scheme and its font size. It works from the keyboard: Tab goes through the device list, the About button and then the page from top to bottom, a focus ring shows where you are, and popups close with Escape. Controls have names for screen readers, and a readout's name says what it shows, such as "Battery: 85 %". Known gaps: Linux screen readers get colours, key actions and choices in each control's description rather than as its value, since AccessKit doesn't pass text values yet ([#151](https://github.com/vb2007/rgbgui/issues/151)); and the device list keeps its width at large fonts, though names wrap rather than being cut ([#147](https://github.com/vb2007/rgbgui/issues/147)).

@@ -282,9 +282,11 @@ fn impulse(bands: &[Band], rate: f64) -> Vec<f64> {
     signal
 }
 
+type Run = dyn Fn(&str, &[&str]) -> io::Result<String> + Send + Sync;
+
 /// The programs it uses, and the files its child gets: tests put others here.
 struct Tools {
-    run: Box<dyn Fn(&str, &[&str]) -> io::Result<String> + Send + Sync>,
+    run: Box<Run>,
     /// The filter's program, started with `-c <config>`.
     pipewire: &'static str,
     dir: PathBuf,
@@ -360,12 +362,11 @@ fn wireplumber_version(text: &str) -> Option<(u32, u32)> {
     Some((parts.next()??, parts.next()??))
 }
 
-/// The last error in the child's log, without its source position. Real-time priority is
-/// optional, so its errors never explain an end.
-fn last_error(log: &str) -> Option<String> {
+/// The first error in the child's log, without its source position: the later ones only follow
+/// from it. Real-time priority is optional, so its errors never explain an end.
+fn first_error(log: &str) -> Option<String> {
     let line = log
         .lines()
-        .rev()
         .find(|l| l.starts_with("[E]") && !l.contains("mod.rt"))?;
     Some(line.rsplit("()] ").next()?.trim().to_string())
 }
@@ -540,7 +541,7 @@ impl Sound {
         self.checked = Some(Instant::now());
         self.checker.filter.start(
             move || tools.command(&eq.lock().unwrap()),
-            move || last_error(&fs::read_to_string(&log).ok()?),
+            move || first_error(&fs::read_to_string(&log).ok()?),
         )?;
         self.checker.spawn(SETTLE);
         Ok(())
@@ -783,11 +784,18 @@ mod tests {
         );
         assert_eq!(v("Linked with libwireplumber 0.4.17"), Some((0, 4)));
         assert_eq!(v("something else"), None);
-        let log = "[E][00:00:00.1] mod.rt       | [ module-rt.c:  330 translate_error()] RTKit error\n\
-                   [E][00:00:00.2] mod.filter-chain | [ filter-graph.c:  999 load_node()] cannot create label\n\
-                   [E][00:00:00.3] mod.rt       | [ module-rt.c:  330 translate_error()] RTKit error\n";
-        assert_eq!(last_error(log).as_deref(), Some("cannot create label"));
-        assert_eq!(last_error("[W] fine\n"), None);
+        // PipeWire 1.6.12 with a plugin it doesn't have
+        let log = "\
+[E][06:07:07.009805] mod.rt       | [     module-rt.c:  295 pw_rtkit_bus_get()] Failed to connect to system bus
+[W][06:07:07.009807] mod.rt       | [     module-rt.c:  975 rtkit_get_bus()] Realtime scheduling disabled
+[E][06:07:07.010569] spa.filter-graph | [  filter-graph.c: 1021 descriptor_load()] cannot create label no_such
+[E][06:07:07.010700] default      | [      pipewire.c:  124 main()] failed to create context: No such file or directory
+";
+        assert_eq!(
+            first_error(log).as_deref(),
+            Some("cannot create label no_such")
+        );
+        assert_eq!(first_error("[W] fine\n"), None);
     }
 
     #[test]

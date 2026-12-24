@@ -88,9 +88,10 @@ fn record(during: impl FnOnce()) -> Vec<f32> {
     recorder.wait().unwrap();
     let bytes = fs::read(file).unwrap();
     let data = bytes.windows(4).position(|w| w == b"data").unwrap() + 8;
-    let left = bytes[data..].chunks_exact(8);
-    let all: Vec<f32> = left
-        .map(|c| f32::from_le_bytes(c[..4].try_into().unwrap()))
+    let (samples, _) = bytes[data..].as_chunks::<8>();
+    let all: Vec<f32> = samples
+        .iter()
+        .map(|&[a, b, c, d, ..]| f32::from_le_bytes([a, b, c, d]))
         .collect();
     let from = all.iter().position(|v| v.abs() > 0.001).expect("silence");
     all[from + RATE / 5..].to_vec()
@@ -281,7 +282,7 @@ fn in_the_sandbox() {
     let dump = filter::run("pw-dump", &[], LIMIT).unwrap();
     assert!(!look(&dump).unwrap().found, "off takes it out");
 
-    // the log's last error is what the page shows
+    // the log's first error is what the page shows
     let tools = Tools::system().unwrap();
     let mut bad = tools.command(&eq_with_bad_plugin()).unwrap();
     let config = tools.dir.join("g733-sound.conf");
@@ -290,11 +291,11 @@ fn in_the_sandbox() {
         .replace("bq_peaking", "no_such");
     fs::write(&config, text).unwrap();
     assert!(!bad.status().unwrap().success());
-    let why = last_error(&fs::read_to_string(tools.log()).unwrap());
-    eprintln!(
-        "ok: a missing plugin reads as {:?}",
-        why.expect("an error in the log")
-    );
+    let why = first_error(&fs::read_to_string(tools.log()).unwrap());
+    let why = why.expect("an error in the log");
+    // "cannot create" in PipeWire 1.6, "cannot find" in 1.4
+    assert!(why.ends_with("label no_such"), "{why}");
+    eprintln!("ok: a missing plugin is named");
 }
 
 fn eq_with_bad_plugin() -> Eq {
