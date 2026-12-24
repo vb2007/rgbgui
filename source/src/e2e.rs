@@ -17,8 +17,6 @@ use std::time::{Duration, Instant};
 
 #[test]
 fn ui_on_mock_backend() {
-    // demo mode, and the config away from the user's, before the worker starts
-    crate::private_test_env();
     i_slint_backend_testing::init_integration_test_with_system_time();
     slint::spawn_local(async {
         scenario().await;
