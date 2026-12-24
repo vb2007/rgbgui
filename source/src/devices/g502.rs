@@ -1119,6 +1119,9 @@ pub struct Session<T: Read + Write> {
     /// The active profile as it is in flash, and with the user's unsaved edits.
     flash: Profile,
     staged: Profile,
+    /// Zones whose unsaved look a lost connection may have ended on the mouse: the page keeps
+    /// it (`resume`), but nothing sends it again before the next edit of the zone or Save.
+    unlit: [bool; ZONES],
     /// Why the mouse is read-only right now, if it is: a bad CRC, a failed read, host mode,
     /// or no current user profile.
     read_only: Option<String>,
@@ -1132,7 +1135,50 @@ pub struct Session<T: Read + Write> {
     customs: Vec<[u8; 4]>,
 }
 
+/// The shown profile with its unsaved edits, kept while the mouse can't be reached (#342).
+struct Unsaved {
+    active: u16,
+    flash: Profile,
+    staged: Profile,
+    customs: Vec<[u8; 4]>,
+}
+
 impl<T: Read + Write> Session<T> {
+    /// The unsaved edits, if there are any, to `resume` in the next session.
+    fn unsaved(self) -> Option<Unsaved> {
+        self.dirty().then_some(Unsaved {
+            active: self.active,
+            flash: self.flash,
+            staged: self.staged,
+            customs: self.customs,
+        })
+    }
+
+    /// Shows the profile and the edits of the session before, whatever the mouse runs now. The
+    /// old `flash` comes along, so Save refuses if that profile was changed meanwhile. Nothing
+    /// to resume if a Save got through and only its answer was lost.
+    fn resume(&mut self, u: Unsaved) {
+        if self.active == u.active && self.flash.0 == u.staged.sealed() {
+            return;
+        }
+        // another profile's damage doesn't keep this one from being saved
+        let other = format!("profile {} ", self.active);
+        let why = self.read_only.as_deref();
+        if self.active != u.active && why.is_some_and(|w| w.starts_with(&other)) {
+            self.read_only = None;
+        }
+        self.active = u.active;
+        self.flash = u.flash;
+        self.staged = u.staged;
+        self.customs = u.customs;
+        self.unlit = self.unsaved_lights();
+    }
+
+    /// The zones whose lighting has unsaved edits.
+    fn unsaved_lights(&self) -> [bool; ZONES] {
+        std::array::from_fn(|z| self.staged.led_bytes(z) != self.flash.led_bytes(z))
+    }
+
     pub fn open(io: T, backup_root: PathBuf) -> io::Result<Self> {
         let mut h = Hidpp::new(io, DEVICE_INDEX_WIRED);
         let firmware = read_firmware(&mut h)?;
@@ -1172,6 +1218,7 @@ impl<T: Read + Write> Session<T> {
             active: 0,
             flash: blank.clone(),
             staged: blank,
+            unlit: [false; ZONES],
             read_only: None,
             reload_pending: false,
             backup_root,
@@ -1212,7 +1259,15 @@ impl<T: Read + Write> Session<T> {
         self.read_only = if !crc_ok(&dir) {
             Some("the profile directory's CRC is wrong".into())
         } else if !crc_ok(&flash.0) {
-            Some(format!("profile {active}'s CRC is wrong"))
+            let backup = match self.last_backup(active) {
+                Some(dir) => format!(" A backup is in {}", dir.display()),
+                None => String::new(),
+            };
+            Some(format!(
+                "profile {active} on the mouse is damaged (its CRC is wrong), perhaps by a Save \
+                 that was cut off, and the app can't repair it. To go on, discard any changes and \
+                 pick another profile on the mouse itself.{backup}"
+            ))
         } else if host {
             // Solaar's "Onboard Profiles: Disabled" (host mode) does this.
             Some(HOST_MODE.into())
@@ -1225,6 +1280,7 @@ impl<T: Read + Write> Session<T> {
         self.active = active;
         self.staged = flash.clone();
         self.flash = flash;
+        self.unlit = [false; ZONES];
         self.reload_pending = matches!(self.read_only.as_deref(), Some(HOST_MODE | NO_PROFILE));
         self.sector_cache.clear();
         Ok(())
@@ -1416,6 +1472,22 @@ impl<T: Read + Write> Session<T> {
         Ok(())
     }
 
+    /// The newest folder `backup` made, in this run of the app or an earlier one, that holds
+    /// an intact copy of `profile`.
+    fn last_backup(&self, profile: u16) -> Option<PathBuf> {
+        let made = |p: &PathBuf| -> Option<u64> {
+            let name = p.file_name()?.to_str()?;
+            name.strip_prefix("g502-")?.rsplit('-').next()?.parse().ok()
+        };
+        let intact = |p: &PathBuf| {
+            std::fs::read(p.join(format!("sector-{profile:04X}.bin"))).is_ok_and(|d| crc_ok(&d))
+        };
+        let dirs = std::fs::read_dir(&self.backup_root).ok()?;
+        dirs.filter_map(|d| Some(d.ok()?.path()))
+            .filter(intact)
+            .max_by_key(made)
+    }
+
     /// Saves every user and ROM sector to disk once per session, before the first write.
     fn backup(&mut self) -> io::Result<()> {
         if self.backed_up {
@@ -1562,6 +1634,7 @@ impl<T: Read + Write> Session<T> {
         self.write_or_restore(self.active, &data, &original, "saving the profile")?;
         self.flash = Profile(data);
         self.staged = self.flash.clone();
+        self.unlit = [false; ZONES];
         // The firmware reloads the active profile after a write and keeps the current DPI
         // level (live test live_save_active_profile), so no reselect is needed.
         Ok(())
@@ -1624,7 +1697,11 @@ impl<T: Read + Write> Session<T> {
             zone as u8,
             &self.effect_ids[zone],
         ) {
-            Some(p) => self.call(F_COLOR_LED_EFFECTS, 3, &p).map(drop),
+            Some(p) => {
+                self.call(F_COLOR_LED_EFFECTS, 3, &p)?;
+                self.unlit[zone] = false;
+                Ok(())
+            }
             None => Err(io::Error::other(format!(
                 "zone {zone} has an effect this mouse lacks"
             ))),
@@ -2070,6 +2147,7 @@ impl<T: Read + Write> Session<T> {
         let (mv, charge) = decode_battery(&self.call(F_BATTERY_VOLTAGE, 0, &[])?);
         let p = &self.staged;
         let dirty = self.dirty();
+        let lights = self.unsaved_lights();
         let mut v = Vec::new();
 
         let profiles = (1..=self.profiles)
@@ -2088,6 +2166,17 @@ impl<T: Read + Write> Session<T> {
         );
         let status = match (&self.read_only, dirty) {
             (Some(why), _) => format!("Read-only: {why}"),
+            // why the lights differ from the page, when they do
+            (None, true) if in_range && current != self.active && lights.contains(&true) => {
+                format!(
+                    "Unsaved changes; the mouse is on profile {current}, so its lights don't show them"
+                )
+            }
+            (None, true) if self.unlit.contains(&true) => {
+                "Unsaved changes; the connection was lost, so the lights may not show them until \
+                 you save"
+                    .into()
+            }
             (None, true) => "Unsaved changes".into(),
             (None, false) => "Saved".into(),
         };
@@ -2502,6 +2591,7 @@ pub fn probe() -> io::Result<Vec<Box<dyn Device>>> {
             Box::new(G502 {
                 node,
                 session: None,
+                unsaved: None,
             }) as Box<dyn Device>
         })
         .collect())
@@ -2510,6 +2600,7 @@ pub fn probe() -> io::Result<Vec<Box<dyn Device>>> {
 struct G502 {
     node: hidraw::HidrawNode,
     session: Option<Session<File>>,
+    unsaved: Option<Unsaved>,
 }
 
 fn backup_root() -> PathBuf {
@@ -2522,17 +2613,39 @@ fn backup_root() -> PathBuf {
 
 impl G502 {
     fn with<R>(&mut self, f: impl FnOnce(&mut Session<File>) -> io::Result<R>) -> io::Result<R> {
-        if self.session.is_none() {
-            let file = hidraw::open_with(&self.node, |p| hidpp::open_hidraw(p))?;
-            self.session = Some(Session::open(file, backup_root())?);
-        }
-        let r = f(self.session.as_mut().unwrap());
-        // Reopen next time only when the device is gone; any other error keeps the staged edits.
-        if r.as_ref().is_err_and(device_gone) {
-            self.session = None;
-        }
-        r
+        with_session(
+            &mut self.session,
+            &mut self.unsaved,
+            || {
+                let file = hidraw::open_with(&self.node, |p| hidpp::open_hidraw(p))?;
+                Session::open(file, backup_root())
+            },
+            f,
+        )
     }
+}
+
+/// Runs `f` on the open session. Opens it first if there is none, with the edits that were
+/// `unsaved` when the last one was dropped.
+fn with_session<T: Read + Write, R>(
+    session: &mut Option<Session<T>>,
+    unsaved: &mut Option<Unsaved>,
+    open: impl FnOnce() -> io::Result<Session<T>>,
+    f: impl FnOnce(&mut Session<T>) -> io::Result<R>,
+) -> io::Result<R> {
+    if session.is_none() {
+        let mut new = open()?;
+        if let Some(u) = unsaved.take() {
+            new.resume(u);
+        }
+        *session = Some(new);
+    }
+    let r = f(session.as_mut().unwrap());
+    // Reopen next time only when the device is gone.
+    if r.as_ref().is_err_and(device_gone) {
+        *unsaved = session.take().and_then(Session::unsaved);
+    }
+    r
 }
 
 impl Device for G502 {
@@ -2572,7 +2685,7 @@ fn scene_plan(scene: &Scene, read_only: Option<&str>) -> ScenePlan {
     if let Some(why) = read_only {
         return ScenePlan::unsupported(&format!("the mouse can't show changes now: {why}"));
     }
-    const UNSAVED: &str = "shown, not saved to the mouse: Save or Discard before switching profiles; a replug or Discard reverts it";
+    const UNSAVED: &str = "shown, not saved to the mouse: Save or Discard before switching profiles; after a replug the change is still unsaved, but the lights may be the saved ones again";
     let mut changes = Vec::new();
     for z in 0..ZONES {
         let (effect, color) = match *scene {
@@ -3068,6 +3181,8 @@ mod tests {
         trigger: Option<(u16, Trigger)>,
         pending: Option<(u16, Vec<u8>)>,
         corrupt_next_write: bool,
+        /// A `Cable` is lost at the next memoryWrite frame, so a Save is cut off.
+        cut_writes: bool,
         /// Refuses every memoryAddrWrite (error 5), so nothing gets written.
         fail_writes: bool,
         /// (feature, function, params) of every request.
@@ -3103,6 +3218,7 @@ mod tests {
             trigger: None,
             pending: None,
             corrupt_next_write: false,
+            cut_writes: false,
             fail_writes: false,
             log: vec![],
             out: VecDeque::new(),
@@ -3647,6 +3763,268 @@ mod tests {
         assert!(!s.dirty());
         assert!(s.set("profile", &Value::Index(5)).is_err());
         assert!(s.set("profile", &Value::Index(usize::MAX)).is_err());
+    }
+
+    /// The fake mouse behind a cable: while `lost`, every write fails as after an unplug.
+    struct Cable(Fake, Rc<std::cell::Cell<bool>>);
+
+    impl Write for Cable {
+        fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+            if self.0.0.borrow().cut_writes && b[3] >> 4 == 7 {
+                self.1.set(true);
+            }
+            match self.1.get() {
+                true => Err(io::Error::from_raw_os_error(libc::ENODEV)),
+                false => self.0.write(b),
+            }
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Read for Cable {
+        fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
+            self.0.read(b)
+        }
+    }
+
+    /// The driver's session and what it keeps between two, on a mouse whose cable can go.
+    struct Cabled {
+        session: Option<Session<Cable>>,
+        unsaved: Option<Unsaved>,
+        mouse: Fake,
+        lost: Rc<std::cell::Cell<bool>>,
+        dir: TmpDir,
+    }
+
+    impl Cabled {
+        fn new(name: &str) -> Cabled {
+            let (session, unsaved, lost) = (None, None, Default::default());
+            Cabled {
+                session,
+                unsaved,
+                mouse: fake(),
+                lost,
+                dir: tmp(name),
+            }
+        }
+        fn with<R>(
+            &mut self,
+            f: impl FnOnce(&mut Session<Cable>) -> io::Result<R>,
+        ) -> io::Result<R> {
+            let open = || {
+                let cable = Cable(self.mouse.clone(), self.lost.clone());
+                Session::open(cable, self.dir.0.clone())
+            };
+            with_session(&mut self.session, &mut self.unsaved, open, f)
+        }
+        fn page(&mut self) -> Vec<Control> {
+            self.with(|s| s.page()).unwrap()
+        }
+        fn press(&mut self, id: &str, value: Value) -> io::Result<()> {
+            self.with(|s| s.command(id, &value))
+        }
+        /// Two refreshes without the mouse, `meanwhile`, then it answers again.
+        fn drop_out(&mut self, meanwhile: impl FnOnce(&mut State)) {
+            self.lost.set(true);
+            assert!(self.with(|s| s.page()).is_err());
+            assert!(self.with(|s| s.page()).is_err(), "nor can it be reopened");
+            meanwhile(&mut self.mouse.0.borrow_mut());
+            self.lost.set(false);
+        }
+        fn dpi1(&self, profile: u16) -> u16 {
+            Profile(self.mouse.0.borrow().sectors[&profile]).dpi(0)
+        }
+    }
+
+    fn status(page: &[Control]) -> &Kind {
+        find(page, "status")
+    }
+
+    #[test]
+    fn unsaved_edits_survive_a_lost_connection() {
+        let mut m = Cabled::new("lost-edits");
+        m.press("dpi1@1", Value::Number(1200.0)).unwrap();
+        m.drop_out(|_| {});
+        let page = m.page();
+        assert_eq!(status(&page), &Kind::Readout("Unsaved changes".into()));
+        assert!(
+            matches!(find(&page, "dpi1@1"), Kind::Slider { value, .. } if *value == 1200.0),
+            "the edit is still shown"
+        );
+        assert_ne!(m.dpi1(1), 1200);
+        m.press("save@1", Value::Trigger).unwrap();
+        assert_eq!(m.dpi1(1), 1200);
+        assert_eq!(status(&m.page()), &Kind::Readout("Saved".into()));
+        // saved, so the next dropout has nothing to bring back
+        m.drop_out(|_| {});
+        m.page();
+        assert!(!m.session.as_ref().unwrap().dirty());
+    }
+
+    #[test]
+    fn a_save_queued_over_a_lost_connection_really_saves() {
+        let mut m = Cabled::new("lost-save");
+        m.press("dpi1@1", Value::Number(1200.0)).unwrap();
+        m.drop_out(|_| {});
+        m.press("save@1", Value::Trigger).unwrap(); // before any read
+        assert_eq!(m.dpi1(1), 1200);
+    }
+
+    #[test]
+    fn unsaved_edits_stay_with_their_profile_when_the_mouse_returns_on_another() {
+        let mut m = Cabled::new("lost-other");
+        m.press("dpi1@1", Value::Number(1200.0)).unwrap();
+        m.drop_out(|f| f.current = 2);
+        let two = m.mouse.0.borrow().sectors[&2];
+        assert_eq!(status(&m.page()), &Kind::Readout("Unsaved changes".into()));
+        m.press("save@1", Value::Trigger).unwrap();
+        assert_eq!(m.dpi1(1), 1200);
+        assert_eq!(m.mouse.0.borrow().sectors[&2], two);
+    }
+
+    #[test]
+    fn a_damaged_other_profile_doesnt_stop_a_save_of_the_kept_one() {
+        let mut m = Cabled::new("lost-damaged");
+        m.press("dpi1@1", Value::Number(1200.0)).unwrap();
+        m.drop_out(|f| {
+            f.current = 2;
+            f.sectors.get_mut(&2).unwrap()[100] ^= 1;
+        });
+        let two = m.mouse.0.borrow().sectors[&2];
+        assert_eq!(status(&m.page()), &Kind::Readout("Unsaved changes".into()));
+        m.press("save@1", Value::Trigger).unwrap();
+        assert_eq!(m.dpi1(1), 1200);
+        // the page follows the mouse again, and that profile stays read-only
+        let page = m.page();
+        assert!(
+            matches!(status(&page), Kind::Readout(t) if t.contains("profile 2") && t.contains("damaged"))
+        );
+        m.press("dpi1@2", Value::Number(1200.0)).unwrap();
+        m.press("save@2", Value::Trigger).unwrap_err();
+        assert_eq!(m.mouse.0.borrow().sectors[&2], two);
+        // a damaged directory still stops everything
+        let mut m = Cabled::new("lost-directory");
+        m.press("dpi1@1", Value::Number(1200.0)).unwrap();
+        m.drop_out(|f| {
+            f.current = 2;
+            f.sectors.get_mut(&0).unwrap()[200] ^= 1;
+        });
+        m.press("save@1", Value::Trigger).unwrap_err();
+        assert_ne!(m.dpi1(1), 1200);
+    }
+
+    #[test]
+    fn a_profile_changed_during_the_dropout_isnt_overwritten() {
+        let mut m = Cabled::new("lost-changed");
+        m.press("dpi1@1", Value::Number(1200.0)).unwrap();
+        m.drop_out(|f| {
+            let mut p = Profile(f.sectors[&1]);
+            p.set_dpi(1, 900);
+            f.sectors.insert(1, p.sealed());
+        });
+        let theirs = m.mouse.0.borrow().sectors[&1];
+        let e = m.press("save@1", Value::Trigger).unwrap_err();
+        assert!(e.to_string().contains("changed on the mouse"), "{e}");
+        assert_eq!(m.mouse.0.borrow().sectors[&1], theirs);
+        assert_eq!(status(&m.page()), &Kind::Readout("Unsaved changes".into()));
+        m.press("discard", Value::Trigger).unwrap(); // the way out
+        assert!(matches!(find(&m.page(), "dpi2@1"), Kind::Slider { value, .. } if *value == 900.0));
+    }
+
+    #[test]
+    fn the_status_says_why_the_lights_differ_from_the_page() {
+        let says = |m: &mut Cabled, what: &str| match status(&m.page()) {
+            Kind::Readout(t) => assert!(t.contains(what), "{t}"),
+            k => panic!("{k:?}"),
+        };
+        let mut m = Cabled::new("lost-lights");
+        m.press("led0_effect@1", Value::Index(1)).unwrap();
+        m.press("led1_effect@1", Value::Index(1)).unwrap();
+        assert_eq!(status(&m.page()), &Kind::Readout("Unsaved changes".into()));
+        m.drop_out(|_| {});
+        let sent = led_frames(&m.mouse.0);
+        says(&mut m, "connection was lost");
+        assert_eq!(led_frames(&m.mouse.0), sent, "nothing sent by itself");
+        // each zone shows again with its next edit; the reason goes with the last one
+        m.press("led0_effect@1", Value::Index(2)).unwrap();
+        says(&mut m, "connection was lost");
+        m.press("led1_effect@1", Value::Index(2)).unwrap();
+        assert_eq!(status(&m.page()), &Kind::Readout("Unsaved changes".into()));
+        m.mouse.0.borrow_mut().current = 2;
+        says(&mut m, "on profile 2");
+        m.mouse.0.borrow_mut().current = 1;
+        m.drop_out(|_| {});
+        m.press("save@1", Value::Trigger).unwrap();
+        assert_eq!(status(&m.page()), &Kind::Readout("Saved".into()));
+    }
+
+    /// The connection goes in the middle of a Save, so the old contents can't go back either.
+    fn cut_off_save(name: &str, after: impl FnOnce(&mut State, [u8; SECTOR_SIZE])) -> Cabled {
+        let mut m = Cabled::new(name);
+        m.press("dpi1@1", Value::Number(1200.0)).unwrap();
+        let new = m.session.as_ref().unwrap().staged.sealed();
+        m.mouse.0.borrow_mut().cut_writes = true;
+        let e = m.press("save@1", Value::Trigger).unwrap_err();
+        assert!(e.to_string().contains("a backup is in"), "{e}");
+        m.mouse.0.borrow_mut().cut_writes = false;
+        m.drop_out(|f| after(f, new));
+        m
+    }
+
+    #[test]
+    fn a_cut_off_save_that_left_the_old_profile_can_be_saved_again() {
+        let mut m = cut_off_save("cut-old", |_, _| {});
+        assert_eq!(status(&m.page()), &Kind::Readout("Unsaved changes".into()));
+        m.press("save@1", Value::Trigger).unwrap();
+        assert_eq!(m.dpi1(1), 1200);
+    }
+
+    #[test]
+    fn a_half_written_profile_says_what_to_do_and_where_the_backup_is() {
+        let mut m = cut_off_save("cut-half", |f, new| {
+            f.sectors.get_mut(&1).unwrap()[..128].copy_from_slice(&new[..128]);
+        });
+        let backup = std::fs::read_dir(&m.dir.0).unwrap().next().unwrap();
+        let backup = backup.unwrap().path();
+        // a newer one of the damaged profile isn't named
+        let newer = m.dir.0.join("g502-x-99999999999");
+        std::fs::create_dir(&newer).unwrap();
+        std::fs::write(newer.join("sector-0001.bin"), [0; SECTOR_SIZE]).unwrap();
+        assert!(crc_ok(
+            &std::fs::read(backup.join("sector-0001.bin")).unwrap()
+        ));
+        let Kind::Readout(says) = status(&m.page()).clone() else {
+            panic!()
+        };
+        for part in [
+            "profile 1",
+            "damaged",
+            "discard",
+            &backup.display().to_string(),
+        ] {
+            assert!(says.contains(part), "no {part:?}: {says}");
+        }
+        let before = m.mouse.0.borrow().sectors[&1];
+        assert!(m.press("save@1", Value::Trigger).is_err());
+        assert_eq!(m.mouse.0.borrow().sectors[&1], before, "left as it is");
+        // what it says to do works
+        m.press("discard", Value::Trigger).unwrap();
+        m.mouse.0.borrow_mut().current = 2;
+        assert_eq!(status(&m.page()), &Kind::Readout("Saved".into()));
+        m.press("dpi1@2", Value::Number(1200.0)).unwrap();
+        m.press("save@2", Value::Trigger).unwrap();
+        assert_eq!(m.dpi1(2), 1200);
+    }
+
+    #[test]
+    fn a_save_whose_answer_was_lost_counts_as_saved() {
+        let mut m = Cabled::new("lost-answer");
+        m.press("dpi1@1", Value::Number(1200.0)).unwrap();
+        let saved = m.session.as_ref().unwrap().staged.sealed();
+        m.drop_out(|f| *f.sectors.get_mut(&1).unwrap() = saved);
+        assert_eq!(status(&m.page()), &Kind::Readout("Saved".into()));
     }
 
     #[test]
