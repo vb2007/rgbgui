@@ -3837,7 +3837,7 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
         if let Some(dir) =
             latest_reset_backup(&self.reset_root).filter(|d| !d.join(RESTORED).exists())
         {
-            return Err(io::Error::new(
+            return Err(refusal(
                 io::ErrorKind::Unsupported,
                 format!(
                     "the last reset's backup ({}) hasn't been restored: restore it first, or \
@@ -3848,7 +3848,10 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
             ));
         }
         let loading = || {
-            io::Error::other("the keymaps and macros are still loading, and the backup needs them")
+            refusal(
+                io::ErrorKind::Other,
+                "the keymaps and macros are still loading, and the backup needs them",
+            )
         };
         self.link()?; // a reopen empties the caches, so check what's loaded after it
         if !self.all_loaded() {
@@ -3870,7 +3873,8 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
                     // the pages don't say whose they are (#327)
                     let now = decode_ledparam(&get(link, op::GET_LEDPARAM)?);
                     if now.is_none_or(|l| l.mode != 13 || l.flags >> 4 != state.led.flags >> 4) {
-                        return Err(io::Error::other(
+                        return Err(refusal(
+                            io::ErrorKind::Other,
                             "the keyboard's picture changed during the backup, so no reset was \
                              sent: try again",
                         ));
@@ -3896,7 +3900,7 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
             .into_iter()
             .map(|(name, frame)| {
                 let frame = frame.ok_or_else(|| {
-                    io::Error::new(
+                    refusal(
                         io::ErrorKind::Unsupported,
                         format!(
                             "the {name} setting can't be backed up as read, so no reset was \
@@ -3960,12 +3964,19 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
     fn restore(&mut self) -> io::Result<()> {
         self.restore_note.clear();
         self.restore_left.clear();
-        let dir = latest_reset_backup(&self.reset_root)
-            .ok_or_else(|| io::Error::other("no factory-reset backup to restore from"))?;
+        let dir = latest_reset_backup(&self.reset_root).ok_or_else(|| {
+            refusal(
+                io::ErrorKind::Other,
+                "no factory-reset backup to restore from",
+            )
+        })?;
         let backup = ResetBackup::load(&dir)?;
         self.link()?; // a reopen empties the caches, so check what's loaded after it
         if !self.all_loaded() {
-            return Err(io::Error::other("the keymaps and macros are still loading"));
+            return Err(refusal(
+                io::ErrorKind::Other,
+                "the keymaps and macros are still loading",
+            ));
         }
         let (link, _) = self.link.as_mut().expect("opened above");
         let now = read_state(link).inspect_err(|_| self.drop_link())?;
@@ -3993,7 +4004,7 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
                         self.drop_link();
                     }
                     self.restore_note = format!("Stopped after {done} writes");
-                    return Err(e);
+                    return Err(if done > 0 { after_write(e) } else { e });
                 }
             }
         }
@@ -7611,6 +7622,7 @@ mod tests {
         let mut dev = sim_with_layers(&[]);
         let e = dev.set("factory_reset", &Value::Trigger).unwrap_err();
         assert!(e.to_string().contains("still loading"), "{e}");
+        assert!(is_refusal(&e));
         assert!(sim_sets(&dev).is_empty());
         // loaded: the state, layers 5..7, the backup, then the reset; every cache goes
         let mut replies = PASS.to_vec();
@@ -7664,6 +7676,7 @@ mod tests {
         let e = dev.set("factory_reset", &Value::Trigger).unwrap_err();
         FAIL_SET.set(None);
         assert!(e.to_string().contains("may have reset anyway"), "{e}");
+        assert!(!is_refusal(&e));
         assert_eq!(known(&dev), [false; 3]);
         let _ = std::fs::remove_dir_all(&dev.reset_root);
         // a backup that can't be written refuses the reset: nothing sent
@@ -7699,6 +7712,7 @@ mod tests {
         let mut dev = sim_loaded(&music);
         let e = dev.set("factory_reset", &Value::Trigger).unwrap_err();
         assert!(e.to_string().contains("lighting setting"), "{e}");
+        assert!(is_refusal(&e));
         assert!(sim_sets(&dev).is_empty());
         assert!(latest_reset_backup(&dev.reset_root).is_none());
         // a part that saves but doesn't read back (a short macro blob): its folder goes too
@@ -7730,6 +7744,7 @@ mod tests {
         replies.extend([hex(PICTURE_2)]);
         let e = dev.set("factory_reset", &Value::Trigger).unwrap_err();
         assert!(e.to_string().contains("changed during the backup"), "{e}");
+        assert!(is_refusal(&e));
         let after = dev.pacing.last_transfer + RESET_QUIET;
         assert_ne!(dev.pacing.quiet_until, after, "no reset went out");
         assert!(latest_reset_backup(&dev.reset_root).is_none());
@@ -7846,6 +7861,16 @@ mod tests {
         assert_eq!(dev2.restore_note, "Stopped after 1 writes");
         assert!(dev2.restore_left.is_empty());
         assert!(!dir.join(RESTORED).exists(), "stopped: not marked");
+        // the key's page isn't as loaded: refused, but after the debounce, so not "Not changed"
+        let mut replies = PASS.to_vec();
+        let changed = format!("{}0000040000000000", "0".repeat(88)); // slot 59 now holds A
+        replies.extend(page_reads(&changed));
+        let mut changed = sim_loaded(&replies);
+        changed.reset_root = dev.reset_root.clone();
+        let e = changed.set("factory_restore", &Value::Trigger).unwrap_err();
+        assert!(e.to_string().contains("changed on the keyboard"), "{e}");
+        assert_eq!(changed.restore_note, "Stopped after 1 writes");
+        assert!(!is_refusal(&e));
         // only rows it can't put back: no write, and never "Nothing differs"
         let mut rows = backup_of(&state);
         rows.layers[Layer::Base1.index()][60] = [0, 0, 0x43, 0]; // as the sim's F10
@@ -7952,6 +7977,7 @@ mod tests {
         let before = log(&dev);
         let e = dev.set("factory_reset", &Value::Trigger).unwrap_err();
         assert!(e.to_string().contains("hasn't been restored"), "{e}");
+        assert!(is_refusal(&e));
         assert!(e.to_string().contains(&format!("{RESET_DIR}100")), "{e}");
         assert_eq!(log(&dev), before, "nothing read or sent");
         let c = reset_controls(true, Some(&dir), "", "");
@@ -8063,6 +8089,7 @@ mod tests {
             dev.drop_link(); // as a raw OS error does
             let e = dev.set(id, &Value::Trigger).unwrap_err();
             assert!(e.to_string().contains("still loading"), "{id}: {e}");
+            assert!(is_refusal(&e), "{id}");
             assert!(sim_sets(&dev).is_empty(), "{id}");
         }
         let _ = std::fs::remove_dir_all(&dev.reset_root);
