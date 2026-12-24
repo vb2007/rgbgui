@@ -2510,6 +2510,19 @@ pub fn decode_macro_steps(blob: &[u8]) -> Option<(u16, Vec<Step>)> {
     }
 }
 
+/// Whether two blobs play the same. Bytes past the end marker don't count: they are left over
+/// from longer macros, or the firmware's own (126 and 127).
+fn same_macro(a: &[u8], b: &[u8]) -> bool {
+    match (decode_macro_steps(a), decode_macro_steps(b)) {
+        (None, None) => a == b,
+        (a, b) => a == b,
+    }
+}
+
+fn macro_is_empty(blob: &[u8]) -> bool {
+    decode_macro_steps(blob).is_some_and(|(_, steps)| steps.is_empty())
+}
+
 /// The encoder's byte count, for the model's size checks (unencodable steps count as too big).
 fn macro_size(steps: &[Step]) -> usize {
     encode_macro_steps(1, steps).map_or(usize::MAX, |b| b.len())
@@ -2983,6 +2996,8 @@ struct Ak820Max<T: Transport, C: Clock> {
     picture_read: bool,
     /// Keymaps and macros read so far on this link.
     stored: Stored,
+    /// The macros as last given to the page, so a save can't replace one it never showed.
+    shown_macros: Vec<Option<Vec<u8>>>,
     /// The keymap action list; append-only for the device's lifetime (survives reopens).
     actions: Actions,
     /// This link's backup directory, made on its first keymap or macro write.
@@ -3015,6 +3030,7 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
             pacing: Pacing::default(),
             picture_read: false,
             stored: Stored::new(),
+            shown_macros: Stored::new().macros,
             actions: Actions::default(),
             backup_dir: None,
             backed_up: Vec::new(),
@@ -3200,6 +3216,7 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
         self.host.layers_same = layers_same(&self.stored);
         let mut controls = controls_for(revision, state, &self.host);
         controls.extend(keymap_controls(&self.stored, &mut self.actions));
+        self.shown_macros.clone_from(&self.stored.macros);
         if let Some(why) = &self.load_error {
             let stopped = format!("Loading stopped: {why}; tries again after the next command");
             for c in controls.iter_mut().filter(|c| c.id == "keymap_state") {
@@ -3225,16 +3242,56 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
         Ok(map)
     }
 
-    /// A macro slot as loaded, or read now inside the command if it isn't (`load_layer`).
-    fn load_macro(&mut self, slot: u8) -> io::Result<Vec<u8>> {
-        if let Some(blob) = &self.stored.macros[usize::from(slot)] {
-            return Ok(blob.clone());
-        }
+    /// A macro slot as the board holds it now, for the write that follows. Refused, and loaded
+    /// for the page, if a save would replace something else than the page showed (#335): another
+    /// program may have changed it, or the link was reopened since. `None` if the slot already
+    /// holds `new`.
+    fn macro_to_replace(&mut self, slot: u8, new: &[u8]) -> io::Result<Option<Vec<u8>>> {
+        let i = usize::from(slot);
         let (link, _) = self.link()?;
-        let blob = read_macro(link, slot, &|| false).inspect_err(|_| self.drop_link())?;
-        let blob = blob.expect("never stopped");
-        self.stored.macros[usize::from(slot)] = Some(blob.clone());
-        Ok(blob)
+        let read = read_macro(link, slot, &|| false).inspect_err(|e| {
+            if e.raw_os_error().is_some() {
+                self.drop_link()
+            }
+        });
+        let now = read?.expect("never stopped");
+        self.stored.macros[i] = Some(now.clone());
+        let why = match &self.shown_macros[i] {
+            _ if same_macro(new, &now) => return Ok(None),
+            _ if macro_is_empty(&now) => return Ok(Some(now)), // nothing to lose
+            Some(shown) if same_macro(shown, &now) => return Ok(Some(now)),
+            Some(_) => "has changed on the keyboard",
+            None => "wasn't loaded yet",
+        };
+        Err(io::Error::other(format!(
+            "macro {} {why}, so nothing was saved; save again to replace it, or discard your \
+             changes to see it",
+            slot + 1
+        )))
+    }
+
+    /// Saves what a macro write is about to replace, unless this slot's newest backup on this
+    /// link holds the same. Each goes into a file of its own; a failed backup refuses the write.
+    fn backup_macro(&mut self, slot: u8, blob: &[u8]) -> io::Result<()> {
+        if macro_is_empty(blob) {
+            return Ok(());
+        }
+        let first = format!("macro-{:02}", slot + 1);
+        let name = |n: usize| match n {
+            0 => first.clone(),
+            n => format!("{first}-{}", n + 1),
+        };
+        let n = (0..)
+            .position(|n| !self.backed_up.contains(&name(n)))
+            .expect("endless");
+        let newest = n
+            .checked_sub(1)
+            .zip(self.backup_dir.as_ref())
+            .and_then(|(n, dir)| std::fs::read(dir.join(format!("{}.bin", name(n)))).ok());
+        if newest.as_deref() == Some(blob) {
+            return Ok(());
+        }
+        self.backup_item(&name(n), blob)
     }
 
     /// The binding writes a key mode needs before its record (the vendor's order), decided from
@@ -3785,11 +3842,11 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
                 for page in encode_macro(slot, &encoded).ok_or_else(invalid)? {
                     allowed(&page, WRITES)?;
                 }
-                self.link()?; // a reopen empties the caches, so check what's loaded after it
-                let blob = self.load_macro(slot)?;
-                self.backup_item(&format!("macro-{:02}", slot + 1), &blob)?;
-                self.link()?;
-                let (link, _) = self.link.as_mut().expect("opened above");
+                let Some(now) = self.macro_to_replace(slot, &encoded)? else {
+                    return Ok(());
+                };
+                self.backup_macro(slot, &now)?;
+                let (link, _) = self.link.as_mut().expect("just read");
                 let written =
                     write_macro(link, &mut self.stored, slot, m.repeat.unwrap_or(1), steps);
                 written.inspect_err(|e| {
@@ -3836,6 +3893,8 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
 
 #[cfg(test)]
 mod tests {
+    mod macros;
+
     use super::*;
 
     fn hex(s: &str) -> Report {
@@ -6727,6 +6786,7 @@ mod tests {
             dev.stored.layers[layer.index()].get_or_insert([[0; 4]; 128]);
         }
         dev.stored.macros = vec![Some(vec![0; MACRO_BYTES]); usize::from(MACRO_SLOTS)];
+        dev.shown_macros = dev.stored.macros.clone();
     }
 
     /// #243: the mark step reads the file fresh, and with the file unreadable a key this run
@@ -6834,7 +6894,8 @@ mod tests {
     /// set doesn't reload it, the next idle slice does (#255).
     #[test]
     fn idle_time_reloads_a_macro_its_set_unloaded() {
-        let mut replies: Vec<&'static str> = vec!["80010d", "01", "02"]; // unreliable page 0
+        let mut replies: Vec<&'static str> = vec!["80010d", "", ""]; // empty, as loaded
+        replies.extend(["80010d", "01", "02"]); // the read-back: unreliable page 0
         replies.extend(PASS); // the set's read-back
         replies.extend(["80010d", "", ""]); // slot 4's page 0, empty: no more pages
         let mut dev = sim_reopening(vec![Some(replies)]);

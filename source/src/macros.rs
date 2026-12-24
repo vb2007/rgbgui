@@ -170,6 +170,8 @@ pub struct Editor {
     pub slot: usize,
     pub steps: Vec<Step>,
     pub repeat: Option<u16>,
+    /// The steps and repeat count the editing started from.
+    base: (Option<Vec<Step>>, Option<u16>),
     pub dirty: bool,
     /// The number of the Save command still in flight, if any.
     pub saving: Option<u64>,
@@ -188,6 +190,7 @@ impl Editor {
             slot,
             steps: m.steps.clone().unwrap_or_default(),
             repeat: m.repeat,
+            base: (m.steps.clone(), m.repeat),
             dirty: false,
             saving: None,
         })
@@ -258,6 +261,10 @@ impl Editor {
             name: m.name.as_str().into(),
             bound: m.bound,
             unread: m.steps.is_none(),
+            changed: self.dirty
+                && m.steps.is_some()
+                && (&m.steps, m.repeat) != (&self.base.0, self.base.1)
+                && (m.steps.as_ref(), m.repeat) != (Some(&self.steps), self.repeat),
             steps: ModelRc::new(VecModel::from_iter(self.steps.iter().map(to_ui))),
             repeat: self.repeat.map_or(-1, i32::from),
             // a step the device can't encode sizes as usize::MAX: clamp, so it reads as over
@@ -651,11 +658,25 @@ mod tests {
         s.editor.as_mut().unwrap().insert(0, Step::Delay(1));
         s.observe(&reply(2, Status::Ok, read(vec![])));
         assert_eq!(s.view().steps.row_count(), 2);
+        // the device has other steps by now: said, until they're what is staged, or discarded
+        assert!(s.view().changed);
+        s.observe(&reply(
+            3,
+            Status::Ok,
+            read(vec![Step::Delay(1), Step::Delay(9)]),
+        ));
+        assert!(!s.view().changed);
+        s.observe(&reply(4, Status::Ok, read(vec![Step::Delay(9)])));
+        assert!(!s.view().changed, "what the editing started from");
+        s.observe(&reply(5, Status::Ok, read(vec![])));
+        assert!(s.view().changed);
         s.open("d", "macros", 0);
         assert_eq!(
             s.editor.as_ref().unwrap().slot,
             1,
             "opened over unsaved edits"
         );
+        s.discard();
+        assert!(!s.view().changed && s.view().steps.row_count() == 0);
     }
 }

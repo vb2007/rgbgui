@@ -401,6 +401,12 @@ export component MacroEditor inherits VerticalLayout {
             color: Theme.muted;
         }
 
+        if Backend.macro-edit.changed: Text {
+            text: "This macro has changed on the device since you opened it. Saving replaces it. Discard changes shows what the device has now.";
+            wrap: word-wrap;
+            color: Theme.warn;
+        }
+
         if Backend.macro-edit.steps.length == 0: Text {
             text: "No steps.";
             color: Theme.muted;
