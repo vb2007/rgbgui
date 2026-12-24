@@ -168,11 +168,10 @@ component DeviceItem inherits Rectangle {
     }
 }
 
-// A tinted box with a title and a text.
+// A tinted box with a title.
 component Banner inherits Rectangle {
     in property <color> tint;
     in property <string> title;
-    in property <string> text;
     border-radius: Theme.radius;
     background: tint.with-alpha(0.15);
     border-width: 1px;
@@ -190,13 +189,6 @@ component Banner inherits Rectangle {
             wrap: word-wrap;
         }
 
-        Text {
-            text: root.text;
-            color: Theme.text;
-            wrap: word-wrap;
-            min-width: 0; // a long path breaks anywhere
-        }
-
         @children
     }
 }
@@ -206,10 +198,15 @@ component StateBanner inherits Banner {
     in property <Device> device;
     tint: Theme.state-color(device.state);
     title: Theme.state-text(device.state);
-    text: device.message;
     accessible-role: text;
     accessible-id: "status:" + device.id;
     accessible-label: device.message == "" ? self.title : self.title + ": " + device.message;
+
+    Text {
+        text: device.message;
+        color: Theme.text;
+        wrap: word-wrap;
+    }
 }
 
 component DevicePage inherits VerticalLayout {
@@ -409,7 +406,24 @@ export component AppWindow inherits Window {
                     Banner {
                         tint: Theme.warn;
                         title: root.notice-title;
-                        text: Backend.file-notice;
+
+                        // several files at a large font scroll, so Dismiss stays in the window
+                        ScrollPane {
+                            height: min(notice-text.preferred-height, 160px);
+
+                            notice-text := VerticalLayout {
+                                // see the device page: the preferred height keeps every line
+                                min-height: self.preferred-height;
+                                padding-right: Theme.pad;
+
+                                Text {
+                                    text: Backend.file-notice;
+                                    color: Theme.text;
+                                    wrap: word-wrap;
+                                    min-width: 0; // a long path breaks anywhere
+                                }
+                            }
+                        }
 
                         HorizontalLayout {
                             alignment: end;

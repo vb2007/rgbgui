@@ -87,6 +87,14 @@ async fn scenario() {
         told.contains("damaged.conf is damaged") && told.ends_with(damaged.to_str().unwrap()),
         "{told}"
     );
+    // many files scroll, so Dismiss stays inside a 520 px window
+    let short = element(&ui, "file-notice").size().height;
+    let backend = ui.global::<Backend>();
+    backend.set_file_notice([told.as_str(); 40].join("\n\n").into());
+    let dismiss = element(&ui, "file-notice/dismiss");
+    let end = dismiss.absolute_position().y + dismiss.size().height;
+    let tall = element(&ui, "file-notice").size().height;
+    assert!(short < tall && end < 300.0, "{short} {tall} {end}");
     press(&ui, "file-notice/dismiss");
     until("no notice", || find(&ui, "file-notice/dismiss").is_none()).await;
     assert_eq!(element(&ui, "file-notice").accessible_label().unwrap(), "");
