@@ -212,7 +212,8 @@ pub fn tray(ui: &AppWindow, connection: &Connection, quit: Rc<dyn Fn()>) -> Opti
     tray.on_close_to_tray_changed(move |on| {
         if let Err(e) = save_keep_running(on) {
             eprintln!("rgbgui: keep running when the window closes: {e}");
-            config::note_unsaved(APP_SECTION, &e);
+            let what = "\"Keep running when the window closes\" couldn't be changed";
+            config::note_unsaved(APP_SECTION, format!("{what}: {e}"));
             // back to what the next start will find
             icon.upgrade()
                 .inspect(|t| t.set_close_to_tray(keep_running()));

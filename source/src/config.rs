@@ -115,10 +115,15 @@ pub fn save_in(file: &str, device_id: &str, settings: &Settings) -> io::Result<(
     Ok(())
 }
 
-/// Tells the user that a change to `device_id`'s section of `SETTINGS` couldn't be saved.
-pub fn note_unsaved(device_id: &str, e: &io::Error) {
-    let text = format!("The next start won't have your latest changes: {e}");
+/// Tells the user what couldn't be saved in `device_id`'s section of `SETTINGS`.
+pub fn note_unsaved(device_id: &str, text: String) {
     unsaved().insert(device_id.into(), text);
+}
+
+/// `dismiss_notices` for one section, so tests running at once keep theirs.
+#[cfg(test)]
+pub(crate) fn dismiss_unsaved(device_id: &str) {
+    unsaved().remove(device_id);
 }
 
 fn unsaved() -> std::sync::MutexGuard<'static, BTreeMap<String, String>> {
