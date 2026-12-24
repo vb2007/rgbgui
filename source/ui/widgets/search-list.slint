@@ -17,7 +17,7 @@ export component SearchList inherits VerticalLayout {
     private property <string> query;
     private property <[int]> shown: Backend.filter(root.items, root.query);
     private property <int> cursor: -1; // index into shown; -1 before the first pick
-    private property <length> row-height: 26px;
+    private property <length> row-height: max(26px, 1.6rem); // whole letters at a large font (#376)
     spacing: 4px;
     forward-focus: search;
 

@@ -51,6 +51,12 @@ const ALLOWED: &[(&str, &str, &str, &str)] = &[
          cursor key's value in full, and so does the key's accessible description",
     ),
     (
+        "widgets/keyboard.slint",
+        "scroll-height",
+        "ScrollView",
+        "the keyboard picture: its keys have set heights and no wrapped text (#376)",
+    ),
+    (
         "widgets/search-list.slint",
         "elide",
         "root.items[idx]",

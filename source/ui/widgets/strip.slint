@@ -62,9 +62,11 @@ export component StripEditor inherits VerticalLayout {
         count-edit.text = root.count;
     }
 
-    HorizontalLayout {
-        spacing: Theme.gap;
-        alignment: start;
+    // The step buttons go under the count where they don't fit beside it (#376), with room for
+    // the field's hint between them.
+    FlexboxLayout {
+        spacing-horizontal: Theme.gap;
+        spacing-vertical: root.spacing;
 
         Text {
             text: "LED count";
@@ -122,12 +124,16 @@ export component StripEditor inherits VerticalLayout {
             }
         }
 
-        for step in [-10, -1, 1, 10]: Button {
-            text: step < 0 ? "−" + (-step) : "+" + step;
-            accessible-label: root.label + (step < 0 ? ": decrease LED count by " : ": increase LED count by ") + abs(step);
-            enabled: root.enabled && (step < 0 ? root.pending > 0 : root.pending < root.max-count);
-            clicked => {
-                root.commit(root.pending + step);
+        HorizontalLayout {
+            spacing: Theme.gap;
+
+            for step in [-10, -1, 1, 10]: Button {
+                text: step < 0 ? "−" + (-step) : "+" + step;
+                accessible-label: root.label + (step < 0 ? ": decrease LED count by " : ": increase LED count by ") + abs(step);
+                enabled: root.enabled && (step < 0 ? root.pending > 0 : root.pending < root.max-count);
+                clicked => {
+                    root.commit(root.pending + step);
+                }
             }
         }
     }
