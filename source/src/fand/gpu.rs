@@ -65,9 +65,11 @@ impl Gpu for NvmlGpu {
         }
         let dir = std::path::Path::new(crate::devices::fans::NVIDIA_GPUS);
         let mut out = Vec::new();
-        // one GPU's error skips that GPU only; the list is kept once every GPU has answered
-        let mut all = true;
-        for pci in crate::devices::fans::gpus(dir) {
+        let gpus = crate::devices::fans::gpus(dir);
+        // one GPU's error skips that GPU only; the list is kept once every GPU has answered (an
+        // empty one never: the driver may still be adding its GPUs)
+        let mut all = !gpus.is_empty();
+        for pci in gpus {
             let n = match self.nvml.num_fans(&pci) {
                 Ok(n) => n,
                 Err(e) if e.kind() == io::ErrorKind::Unsupported => 0, // fanless

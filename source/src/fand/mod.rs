@@ -137,6 +137,9 @@ fn conf_text<'a>(settings: impl Iterator<Item = (&'a String, &'a Setting)>) -> S
         .collect()
 }
 
+/// Gives the backend once it's ready.
+type Late = Box<dyn FnMut() -> Option<Box<dyn Backend>>>;
+
 pub struct Helper {
     backends: Vec<Box<dyn Backend>>,
     ctl: Controller,
@@ -147,6 +150,8 @@ pub struct Helper {
     /// retried, dropped only by an explicit release.
     pending: BTreeMap<String, Setting>,
     last_retry: f64,
+    /// Makes a backend that wasn't ready at start (`add_when_ready`).
+    late: Option<Late>,
     /// Why each fan last left control, or what went wrong with it.
     notes: BTreeMap<String, String>,
     sensors: Vec<Sensor>,
@@ -165,6 +170,7 @@ impl Helper {
             settings: BTreeMap::new(),
             pending: BTreeMap::new(),
             last_retry: f64::NEG_INFINITY,
+            late: None,
             notes: BTreeMap::new(),
             sensors: Vec::new(),
             log: Vec::new(),
@@ -182,12 +188,22 @@ impl Helper {
         h
     }
 
+    /// `make` is tried with the pending curves until it gives a backend: at boot the helper can
+    /// start before the NVIDIA driver is up (#301).
+    pub fn add_when_ready(&mut self, make: impl FnMut() -> Option<Box<dyn Backend>> + 'static) {
+        self.late = Some(Box::new(make));
+    }
+
     /// Tries the pending curves again, at most every `RETRY_EVERY` seconds.
     fn retry_pending(&mut self, now: f64, log: bool) {
         if now - self.last_retry < RETRY_EVERY {
             return;
         }
         self.last_retry = now;
+        if let Some(b) = self.late.as_mut().and_then(|make| make()) {
+            self.backends.push(b);
+            self.late = None;
+        }
         // each stays in `pending` (and so in fans.conf) until its enable succeeds
         for (id, s) in self.pending.clone() {
             if let Err(e) = self.enable(&id, s)
@@ -814,6 +830,38 @@ mod tests {
         assert!(fs::read_to_string(p.conf()).unwrap().contains(&other));
         h.handle(r#"{"cmd":"release","channel":"nvml@0000:02:00.0/fan0"}"#);
         assert!(!fs::read_to_string(p.conf()).unwrap().contains(&other));
+    }
+
+    /// At boot, before the NVIDIA driver is up, there is no GPU backend at all (#301).
+    #[test]
+    fn a_saved_curve_waits_for_a_backend_that_comes_late() {
+        let (g, p) = (FakeGpu::new(50), Paths::new("late"));
+        let line = format!("{}\tnvml@{PCI}/temp\t0\t40:30 70:80\n", fan0());
+        fs::write(p.conf(), &line).unwrap();
+        let mut h = Helper::start(Vec::new(), &p.state(), &p.conf());
+        let up = std::rc::Rc::new(std::cell::Cell::new(false));
+        let (ready, gpu) = (up.clone(), g.clone());
+        h.add_when_ready(move || {
+            ready
+                .get()
+                .then(|| Box::new(Nvidia::new(gpu.clone())) as Box<dyn Backend>)
+        });
+        for t in 0..=20 {
+            h.tick(f64::from(t));
+        }
+        assert!(h.ctl.fans().is_empty() && !p.state().exists());
+        assert_eq!(fs::read_to_string(p.conf()).unwrap(), line, "kept");
+        up.set(true);
+        for t in 21..=30 {
+            h.tick(f64::from(t));
+        }
+        assert!(h.ctl.fans().contains_key(&fan0()), "taken on the retry");
+        assert_eq!(g.s.borrow().fans[0], (POLICY_MANUAL, 100), "proving");
+        assert_eq!(fs::read_to_string(p.conf()).unwrap(), line);
+        for t in 31..=50 {
+            h.tick(f64::from(t));
+        }
+        assert_eq!(h.backends.len(), 1, "added once");
     }
 
     #[test]

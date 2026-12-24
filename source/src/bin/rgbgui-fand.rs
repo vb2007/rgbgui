@@ -11,6 +11,7 @@
 //! A panic unwinds through `Helper`'s Drop, which hands the fans back: never build this
 //! with `panic = "abort"`.
 
+use rgbgui::devices::fans::NVIDIA_GPUS;
 use rgbgui::fand::gpu::{Nvidia, NvmlGpu};
 use rgbgui::fand::hwmon::Hwmon;
 use rgbgui::fand::{Backend, Helper, restore_file};
@@ -99,7 +100,20 @@ fn run() -> io::Result<()> {
             libc::sigaction(sig, &action, std::ptr::null_mut());
         }
     }
-    let mut helper = Helper::start(backends(&hwmon, true), &state, &conf);
+    let backends = backends(&hwmon, true);
+    let no_gpu = !backends.iter().any(|b| b.owns("nvml@"));
+    let mut helper = Helper::start(backends, &state, &conf);
+    if no_gpu {
+        helper.add_when_ready(|| {
+            // without the driver's list of GPUs NVML can't start: don't even load it
+            if !Path::new(NVIDIA_GPUS).exists() {
+                return None;
+            }
+            let gpu = NvmlGpu::load().ok()?;
+            eprintln!("rgbgui-fand: the NVIDIA driver is up now: GPU fans added");
+            Some(Box::new(Nvidia::new(gpu)))
+        });
+    }
     notify("READY=1");
     let start = Instant::now();
     let mut next = 0.0;
