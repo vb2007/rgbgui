@@ -65,7 +65,7 @@ The app itself never controls a fan. A small service that runs as root, `rgbgui-
 Good to know:
 
 - It leaves every fan alone until you pick a curve. A curve never goes below a minimum speed, and if something gets too hot, the fan runs at full speed.
-- Your curves are saved and run from boot, without the app. After a boot, each of those fans runs at full speed for about 5 s, as the helper checks that it obeys.
+- Your curves are saved and run from boot, without the app. After a boot, and when you pick a curve for a fan on Automatic, the fan runs at full speed for about 5 s, as the helper checks that it obeys.
 - When the helper stops, it hands every fan back to its firmware. After an NVIDIA driver update, reboot before the helper starts again: until then it can't hand the GPU's fans back.
 - It reads the GPU's temperature every second, which can keep a laptop's NVIDIA GPU from going to sleep.
 - It doesn't start while CoolerControl's service or `fancontrol` runs, so that two programs never drive the same fan. To use it, turn the other one off, for example with `sudo systemctl disable --now coolercontrold` (or `fancontrol`), then repeat step 1.
@@ -106,8 +106,8 @@ Before 0.55, `hyprland.conf` takes the same binds as `bind = SUPER, F9, exec, rg
 
 - If the app runs, it asks the app to do it. Otherwise it does it itself, with no window.
 - A device that is off when asked is left alone. While the app runs, its settings come back when it comes back on.
-- The running app also writes them back after a suspend. It learns of the wake-up from logind, or, without logind, from the clocks within 30 s.
-- Its exit code is 0 once that's done or queued, 1 if the running app didn't take it, and 2 for any other arguments.
+- The app also writes them back when it starts, and after a suspend. It learns of the wake-up from logind, or, without logind, from the clocks within 30 s.
+- Its exit code is 0 once it has tried or the app has queued it, even if a device couldn't be restored; 1 if the running app didn't take it or `--apply` couldn't start; and 2 for any other arguments.
 
 On a desktop that runs XDG autostart, `sudo ./install.sh --autostart` sets it up for you ([Install from a release](#install-from-a-release)). In Hyprland 0.55 and later, add this to `~/.config/hypr/hyprland.lua`:
 
@@ -131,7 +131,7 @@ When a wireless device's battery stays below 15 % for a minute, RGB GUI shows a 
 
 ## Headset equalizer
 
-The entry "G733 sound (on this PC)" appears while the G733's receiver is plugged in. It has an equalizer (off by default) with four presets, Flat, Warm, Bright and Voice, and a bass boost of 0 to 6 dB. It needs PipeWire and WirePlumber 0.5 or newer; otherwise the page says what's missing.
+The entry "G733 sound (on this PC)" is there if the G733's receiver was plugged in when the app started, or if the equalizer is on. It has an equalizer (off by default) with four presets, Flat, Warm, Bright and Voice, and a bass boost of 0 to 6 dB. It needs PipeWire and WirePlumber 0.5 or newer; otherwise the page says what's missing.
 
 While it's on, RGB GUI runs PipeWire's own filter as a child process, and WirePlumber puts it in front of the headset's output only. The default output and your volume settings stay as they are. The sound gets up to 10 dB quieter, so that nothing distorts. If you turned the volume up, turn it down before you switch the equalizer off. It works while RGB GUI runs, also in the tray. When RGB GUI ends, even by a crash, the headset plays as usual again. A filter that ends, freezes or hangs is replaced, and after three failures within 10 minutes it stays off and the page says why.
 
@@ -158,11 +158,11 @@ The version with magnetic switches, on its cable (USB `3151:4015`).
 
 - A preset: comfort, sensitive, gaming or custom
 - In the Custom preset, for each key: actuation point, release point and rapid trigger
-- In the Custom preset, a key mode for each key: toggle (hold or connect the dots), mod-tap (hold and tap actions, hold time) or DKS (start point and a 4×4 trigger grid)
+- In the Custom preset, a key mode for each key: toggle (hold or connect the dots), mod-tap (hold and tap actions, hold time) or DKS (start point and a 4×4 trigger grid). Switching a key to another mode clears the extra actions (mod-tap's tap, DKS actions 2 to 4) that the new mode doesn't use.
 
 **Keys and macros**
 
-- Key maps for key layers 1 and 2, the Fn layer and the extra actions that mod-tap and DKS use. A key can be a key or a combination of up to 3 keys, a mouse button, Fn, power or sleep, a macro (repeat, toggle or while held) and more.
+- Key maps for key layers 1 and 2, the Fn layer and the extra actions that mod-tap and DKS use. A key can be a key or a combination of up to 3 keys, a mouse button, Fn, power or sleep, a macro (repeat, toggle or while held) and more. Esc and Fn keep their own actions on key layers 1 and 2, as Fn and the knob's turns do on the Fn layer.
 - 50 macros of key presses, mouse buttons, delays and mouse moves, up to 248 bytes each, with a repeat count
 
 **Other settings**
@@ -172,7 +172,7 @@ The version with magnetic switches, on its cable (USB `3151:4015`).
 
 **Good to know**
 
-- The keyboard can't report the switch values of single keys, so the app shows the ones it last set. A key it never set shows "—", and changing one of its values sets the others to the defaults. After a factory reset on the keyboard itself, close the app and delete the section ending in `/values` from `key-modes.conf`; until then it goes on using the old values. With two AK820 MAX on one PC, the app can't tell them apart and shows the values it last set on either: before you use the other keyboard, close the app and delete that section too.
+- The keyboard can't report the switch values of single keys, so the app shows the ones it last set. A key it never set shows "—", and changing one of its values sets the others to the defaults. After a factory reset on the keyboard itself, quit the app and delete the section ending in `/values` from `key-modes.conf`; until then it goes on using the old values. With two AK820 MAX on one PC, the app can't tell them apart and shows the values it last set on either: before you use the other keyboard, quit the app and delete that section too.
 - Switch settings apply to key layer 1 only. The backlight and the Windows-key lock are one setting for both key layers.
 - The four presets, the actuation point and the three key modes were tried on the keyboard and work. It takes the rapid-trigger setting, but a first try by feel was inconclusive ([#45](https://github.com/vb2007/rgbgui/issues/45)).
 
@@ -182,7 +182,7 @@ The version with magnetic switches, on its cable (USB `3151:4015`).
 
 On its cable (USB `046d:c08d`).
 
-- The active onboard profile: 5 DPI levels, the default and sniper level, report rate, the lighting of the DPI lights and the logo (effect, colour, period, brightness) and the 11 buttons
+- The active onboard profile: 5 DPI levels, the default and sniper level, report rate, the lighting of the DPI lights and the logo (effect, colour, period, brightness) and the 11 buttons (left click stays left click; only its G-Shift action can change)
 - "G-Shift buttons": what each button does while a button set to G-Shift is held, where the mouse reports them
 - Button actions: mouse buttons, DPI and profile functions, G-Shift, media, browser and system keys (such as browser back, calculator and lock screen), shortcuts (such as copy, Alt+Tab and new tab), a key with modifiers, or one of the macros 1–10
 - Macros of keys, media keys, delays, vertical scrolling and pointer moves, all tried on the mouse
@@ -210,13 +210,13 @@ Through its receiver (USB `046d:0afe`).
 
 **Good to know**
 
-- With "Restore on reconnect" on, the lighting comes back as soon as the headset reports that it's on again. After the receiver was unplugged, the app looks for it every 30 s and at each change you make, and hears the headset again from then on.
+- With "Restore on reconnect" on, the lighting comes back as soon as the headset reports that it's on again. Turning it on saves only what you set since the app started, so if your lighting is older, set it once more. After the receiver was unplugged, the app looks for it every 30 s and at each change you make, and hears the headset again from then on.
 - One exception: the headset is switched off and on so quickly that the app never loses contact. A Colour cycle with its own speed or brightness then comes back only if the headset is confirmed to report the cycle, and only the first time in each run of the app ([#213](https://github.com/vb2007/rgbgui/issues/213)).
 - The headset's own equalizer can't be changed: it refuses every known write format ([#37](https://github.com/vb2007/rgbgui/issues/37)).
 
 ### RAM: Kingston FURY DDR4 RGB
 
-HyperX Fury and FURY Beast DDR4 RGB sticks (SMBus address `0x27`).
+HyperX Fury and FURY Beast DDR4 RGB sticks (SMBus address `0x27`), on a board with an Intel 700-series chipset.
 
 - Effects: static, blink, heartbeat, comet, comet in random colours, bounce, cycle, rainbow or off, with colour, brightness and timings
 - A colour or a blink for each LED of each stick
@@ -235,13 +235,14 @@ Its RGB Fusion 2 lighting (USB `048d:5702`).
 
 - For each zone (LED_C1, LED_C2, D_LED1, D_LED2 and the chipset accent): the mode, colour, brightness, speed and the effect's own options
 - Modes: off, static, pulse, flash, double flash, colour cycle, random and, on the ARGB headers, per LED
-- For the ARGB headers: LED count and colour order, with a calibration ruler and a colour-order test. They're kept in [`calibration.conf`](#files-the-app-writes).
+- For the ARGB headers: LED count and colour order, with a calibration ruler and a colour-order test. They're kept in [`calibration.conf`](#files-the-app-writes). The board's own effects use the colour order stored on the board, which "Use this order for hardware effects too" changes.
 - White balance for each zone: None, Light, Medium or Strong
 - Reset lighting
 - Read-only: firmware
 
 **Good to know**
 
+- In the per LED mode, an LED that shows "—" is off. The colours you paint aren't kept when the app quits.
 - White balance doesn't correct colours the board picks itself, in the cycle, random and palette effects.
 - The two zones that could be checked don't keep their lighting: after a full power-off, the D_LED2 header came back white and the chipset accent orange-ish ([#74](https://github.com/vb2007/rgbgui/issues/74)). Restoring it is planned ([#287](https://github.com/vb2007/rgbgui/issues/287)).
 
@@ -257,7 +258,7 @@ Its RGB Fusion logo (I2C `0x71` on the NVIDIA adapter; PCI `10de:2805`, subsyste
 **Good to know**
 
 - Changes you don't save to the card are lost at power-off.
-- The card can't report its lighting, so each value shows "—" until you set it.
+- The card can't report its lighting, so each value shows "—" until your first change; the colour does until you pick one. The first change also sets the effect to static and the brightness to full, unless you set those yourself.
 
 Its temperature and fans are under [Fans and temperatures](#fans-and-temperatures).
 
@@ -274,9 +275,10 @@ Valve's Steam Controller, through its wireless puck (USB `28de:1304`).
 
 **Good to know**
 
-- Nothing is sent to the controller while Steam runs.
-- To change the light, the auto power-off or the haptic ticks, turn on "Hold the controller". They last while it's on. Meanwhile the controller isn't a gamepad outside Steam, only a desktop mouse.
-- To keep them without holding, the page's "Advanced" section has commands that turn off the controller's mouse mode (`lizard_mode`). You run those yourself; the app never asks for root.
+- It needs Linux 7.3 or newer: the `hid-steam` driver of older kernels doesn't know this controller, so the page shows it as not connected unless Steam runs.
+- Nothing is sent to the controller while Steam runs or another program has it open.
+- To change the light, the auto power-off or the haptic ticks, turn on "Hold the controller". They last while it's on, until the controller powers off. Meanwhile the controller isn't a gamepad outside Steam, only a desktop mouse.
+- To keep them until then without holding, the page's "Advanced" section has commands that turn off the controller's mouse mode (`lizard_mode`). You run those yourself; the app never asks for root.
 
 ### Fans and temperatures
 
@@ -332,7 +334,7 @@ sudo udevadm control --reload
 sudo udevadm trigger --subsystem-match=hidraw --subsystem-match=i2c-dev
 ```
 
-Then reboot, or log out and back in. A reboot is surest: permissions set by other tools' rules stay until the device node is recreated, and replugging does that only for USB devices. To check, run `getfacl /dev/hidrawN /dev/i2c-N`: your user should be listed. A device the app can't open shows "No permission" with the reason. If you later install a release, delete the two files from `/etc` first, because files there override the installer's copies.
+Then reboot, or log out and back in. A reboot is surest: permissions set by other tools' rules stay until the device node is recreated, and replugging does that only for USB devices. To check, run `getfacl /dev/hidrawN /dev/i2c-N`: your user should be listed. A device the app can't open shows "No permission" with the reason; the graphics card's lighting shows it only at your first change. If you later install a release, delete the two files from `/etc` first, because files there override the installer's copies.
 
 ![A device without permission](docs/screenshots/permission.png)
 
@@ -342,8 +344,8 @@ Each save of a `.conf` file first copies the old one to `<file>.bak`. If a file 
 
 The app reads `calibration.conf`, `settings.conf` and `sound.conf` only when it starts. Quit it before you edit or restore one of them, or the next change of such a setting in the app replaces that device's section.
 
-- `$XDG_CONFIG_HOME/rgbgui/calibration.conf` (default `~/.config/rgbgui/calibration.conf`): settings the hardware can't detect or store, such as the LED count and colour order of a motherboard ARGB header, and each motherboard zone's white balance.
-- `$XDG_CONFIG_HOME/rgbgui/settings.conf`: for each device whose "Restore on reconnect" switch is on, the settings it forgets when it powers off (so far the G733's lighting), as you last set them in the app. They're written back when the device comes back on, after a suspend and by `rgbgui --apply`, never on a timer. While the app runs, a write-back that didn't take is tried once more 3 s later. `rgbgui --apply` with no app running tries once. Its `[app]` section keeps app settings, so far `keep_running=off` once you switch off the tray's "Keep running when the window closes".
+- `$XDG_CONFIG_HOME/rgbgui/calibration.conf` (default `~/.config/rgbgui/calibration.conf`): settings the hardware can't detect or store (the LED count of each motherboard ARGB header and each motherboard zone's white balance), and each header's colour order.
+- `$XDG_CONFIG_HOME/rgbgui/settings.conf`: for each device whose "Restore on reconnect" switch is on, the settings it forgets when it powers off (so far the G733's lighting), as you last set them in the app while the switch was on, or before that in the same run. They're written back when the app starts, when the device comes back on, after a suspend and by `rgbgui --apply`, never on a timer. While the app runs, a write-back that didn't take is tried once more 3 s later. `rgbgui --apply` with no app running tries once. Its `[app]` section keeps app settings, so far `keep_running=off` once you switch off the tray's "Keep running when the window closes".
 - `$XDG_CONFIG_HOME/rgbgui/sound.conf`: the [headset equalizer](#headset-equalizer)'s switch, preset and bass boost. While the equalizer is on, its filter's configuration and log are in `$XDG_RUNTIME_DIR/rgbgui/`.
 - `$XDG_CONFIG_HOME/rgbgui/scenes.conf`: the scenes saved on the Scenes page, one `name=scene` line each under a `[scenes]` header (such as `[scenes]` then `evening=static:ff8000`). A scene the app can't use (an invalid name or scene, or more than 20) is named in a notice at the start and stays in the file; a line without `=` makes the whole file count as damaged. If two lines have the same name, the last one counts and the next save removes the other. A scene deleted there by hand while the app runs comes back at the next save: delete it on the page, or quit the app first.
 - `$XDG_CONFIG_HOME/rgbgui/key-modes.conf`: the AK820 MAX keys this app put in a toggle, mod-tap or DKS mode, and the switch values it last set for each key. The keyboard can't report either back. If it can't be read, the app refuses toggle, mod-tap and DKS, Fn remaps, and key-mode or switch changes on keys whose mode it can't tell or that it put in those modes; fix it or restore `key-modes.conf.bak` (removing it forgets which keys are in those modes). A fixed file counts without a restart.
@@ -352,7 +354,7 @@ The app reads `calibration.conf`, `settings.conf` and `sound.conf` only when it 
 ## How it works
 
 - The drivers reach the devices through the kernel's `hidraw` and `i2c-dev` interfaces, and read sensors from its hwmon files.
-- An NVIDIA GPU's temperature and fans are read through NVML (`libnvidia-ml.so.1`), the library that ships with NVIDIA's driver; on Arch it's in `nvidia-utils`, which every NVIDIA driver package pulls in. Without it the app still runs and says what to install. On a laptop, a sleeping GPU isn't woken for readings: the page says "GPU asleep". Once it's awake, the readings every 30 s, which go on while the window is hidden in the tray, can keep it from going back to sleep.
+- An NVIDIA GPU's temperature and fans are read through NVML (`libnvidia-ml.so.1`), the library that ships with NVIDIA's driver; on Arch it's in `nvidia-utils`, which every NVIDIA driver package pulls in. Without it the app still runs and says what to install; restart the app after that. On a laptop, a sleeping GPU isn't woken for readings: the page says "GPU asleep". Once it's awake, the readings every 30 s, which go on while the window is hidden in the tray, can keep it from going back to sleep.
 - Protocol facts come from the devices themselves, from public projects, and for the keyboard from a static analysis of the vendor's Windows app, which was never run. All of these were read for facts only, never copied.
 - Each driver describes its device as a list of typed controls: choices, sliders, colours, toggles, readouts, LED strips, per-key colours, values and grids, button and key maps, macros, screen pictures and actions. One generic page renders them all, so a new device needs no UI code.
 - Device I/O runs on a worker thread, so a slow or unplugged device never blocks the window.
