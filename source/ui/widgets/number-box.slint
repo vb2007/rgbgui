@@ -104,6 +104,11 @@ export component NumberBox inherits Rectangle {
         }
     }
 
+    // a save disables the box: no empty box or "-" beside the number being saved
+    changed enabled => {
+        root.show();
+    }
+
     // the limits, to measure the wider one: hidden, with no height
     low := Text {
         visible: false;
@@ -139,14 +144,19 @@ export component NumberBox inherits Rectangle {
                 color: root.enabled ? Theme.text : Theme.text.with-alpha(0.36);
                 selection-background-color: Palette.selection-background;
                 selection-foreground-color: Palette.selection-foreground;
-                // only a whole number within the limits counts; "-" or 70000 for a delay just
-                // stands there
+                // Only a whole number within the limits counts, and anything else goes back at
+                // once, so the box never shows a number it doesn't hold. An empty box or a "-"
+                // stands until Enter, or until the focus leaves.
+                // shortcut: with a minimum above 9, its first digit would be refused; none is
                 edited => {
-                    if self.text.is-float() && self.text.to-float() == Math.round(self.text.to-float()) && self.text.to-float() >= root.minimum && self.text.to-float() <= root.maximum && self.text.to-float() != root.value {
-                        root.edited(self.text.to-float());
+                    if self.text.is-float() && self.text.to-float() == Math.round(self.text.to-float()) && self.text.to-float() >= root.minimum && self.text.to-float() <= root.maximum {
+                        if self.text.to-float() != root.value {
+                            root.edited(self.text.to-float());
+                        }
+                    } else if self.text != "" && self.text != "-" {
+                        root.show();
                     }
                 }
-                // and Enter, or leaving the box, brings the last good number back
                 accepted => {
                     root.show();
                 }

@@ -1825,11 +1825,10 @@ async fn number_boxes(ui: &AppWindow) {
         key(ui, typed);
         assert_eq!(value(delay), holds);
     }
+    // 70000 is past the limit: the last digit isn't taken, so a digit less than what's shown
+    // is 700
     key(ui, "0");
-    assert_eq!(value(delay), "7000", "70000 is past the limit");
-    key(ui, "x");
-    // Enter shows the number it holds again: a digit less than 7000 is 700
-    key(ui, "\n");
+    assert_eq!(value(delay), "7000");
     press_key(Key::Backspace);
     assert_eq!(value(delay), "700");
     press_key(Key::UpArrow);
@@ -1855,6 +1854,11 @@ async fn number_boxes(ui: &AppWindow) {
     assert_eq!(value(dy), "0");
     key(ui, "5");
     assert_eq!(value(dy), "-5");
+    // but only in front: "-5-" isn't a number, so one digit less is "-"
+    key(ui, "-");
+    press_key(Key::Backspace);
+    key(ui, "7");
+    assert_eq!(value(dy), "-7");
 
     // the arrow buttons, stopping at the limits
     let button = &boxes[2].0;
@@ -1883,13 +1887,43 @@ async fn number_boxes(ui: &AppWindow) {
     );
     assert_eq!(
         (motion.dx, motion.dy, press.button, pause.ms, e.repeat),
-        (0, -5, 4, 61, 65535)
+        (0, -7, 4, 61, 65535)
     );
     by_label(ui, "Discard the changes to Macro 1").invoke_accessible_default_action();
     assert_eq!(value(&id("step/1/delay")), "50");
     assert_eq!(value(repeat), "1");
     ui.window()
         .set_size(slint::LogicalSize::new(1400.0, 6000.0));
+
+    // The box shows what Save writes, also when the click on Save leaves the focus in the box:
+    // with one digit less than the 7000 saved, it holds 700.
+    let delay = &id("step/1/delay");
+    let save = async || {
+        by_label(ui, "Save Macro 1 to the device")
+            .single_click(PointerEventButton::Left)
+            .await;
+        until("the macro saved", || {
+            let e = backend.get_macro_edit();
+            !e.saving && !e.dirty
+        })
+        .await;
+    };
+    let saved = || backend.get_macro_edit().steps.row_data(1).unwrap().ms;
+    click(at(delay, 40.0));
+    press_key(Key::Backspace);
+    press_key(Key::Backspace);
+    ["7", "0", "0", "0", "0"].map(|k| key(ui, k));
+    save().await;
+    assert_eq!(saved(), 7000);
+    press_key(Key::Backspace);
+    assert_eq!(
+        value(delay),
+        "700",
+        "the box showed another number than the saved one"
+    );
+    set(ui, delay, "50");
+    save().await;
+    assert_eq!(saved(), 50);
 }
 
 /// Waits until the worker has run every command sent before this: commands run in order, so
