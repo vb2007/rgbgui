@@ -512,6 +512,11 @@ fn clear_slots(slots: impl IntoIterator<Item = u8>) -> impl Iterator<Item = Pack
 /// the rest of what Reset lighting sends.
 const ACCENT_CLEARS: [u8; 4] = [0, 3, 7, Zone::ChipsetAccent.slot()];
 
+/// What goes out before the accent's first effect; the smoke test's dry run lists it too.
+pub fn accent_clears() -> Vec<Packet> {
+    clear_slots(ACCENT_CLEARS).collect()
+}
+
 /// `cc 28`: apply the staged effects of every zone in `mask`.
 pub fn apply(mask: u32) -> Packet {
     let mut p = packet(CMD_APPLY);
@@ -1472,7 +1477,7 @@ impl Fusion2 {
             if self.zones[zi].sent != Some(p) {
                 self.zones[zi].sent = Some(p);
                 if zone == Zone::ChipsetAccent && !std::mem::replace(&mut self.accent_freed, true) {
-                    out.extend(clear_slots(ACCENT_CLEARS));
+                    out.extend(accent_clears());
                 }
                 out.push(p);
                 out.push(apply(zone.mask())); // exactly the slot just written
