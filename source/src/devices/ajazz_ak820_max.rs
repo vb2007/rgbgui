@@ -2818,7 +2818,7 @@ fn read_unchanged<T: Transport, C: Clock>(
     layer: Layer,
     slot: u8,
 ) -> io::Result<Report> {
-    let map = stored.layers[layer.index()].ok_or_else(|| not_loaded(layer))?;
+    let map = stored.layers[layer.index()].ok_or_else(|| not_loaded(layer, None))?;
     let (opcode, a) = layer.read();
     let page = slot / 16;
     let fresh = read_page(link, opcode, a, page)?;
@@ -2829,11 +2829,17 @@ fn read_unchanged<T: Transport, C: Clock>(
     Ok(fresh)
 }
 
-fn not_loaded(layer: Layer) -> io::Error {
-    io::Error::other(format!(
-        "{} isn't loaded yet: try again once its keys show their actions",
-        layer.label()
-    ))
+/// `why` the loading stopped, if it did.
+fn not_loaded(layer: Layer, why: Option<&str>) -> io::Error {
+    io::Error::other(match why {
+        Some(why) => format!(
+            "{} isn't loaded. Loading stopped: {why}; it's tried again now",
+            layer.label()
+        ),
+        None => "Key layers are still loading: try again when \"Keymap and macros\" shows 6 of 6 \
+                 layers"
+            .into(),
+    })
 }
 
 /// Writes one keymap slot: re-reads its page first (refusing if the board changed since it was
@@ -2858,7 +2864,7 @@ pub fn write_key_slot_then<T: Transport, C: Clock>(
     code: [u8; 4],
     before_set: impl FnOnce(),
 ) -> io::Result<()> {
-    let map = stored.layers[layer.index()].ok_or_else(|| not_loaded(layer))?;
+    let map = stored.layers[layer.index()].ok_or_else(|| not_loaded(layer, None))?;
     let report = layer
         .write(slot, code)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "bad slot"))?;
@@ -2881,14 +2887,6 @@ pub fn write_key_slot_then<T: Transport, C: Clock>(
     for (i, c) in after.chunks(4).enumerate() {
         map[usize::from(page) * 16 + i] = [c[0], c[1], c[2], c[3]];
     }
-    stored.layers[layer.index()] = Some(map);
-    let landed = map[usize::from(slot)];
-    if landed != code {
-        return Err(io::Error::other(format!(
-            "the keyboard kept {landed:02x?} in {} slot {slot}, not {code:02x?}",
-            layer.label()
-        )));
-    }
     let moved: Vec<usize> = (0..16)
         .map(|i| usize::from(page) * 16 + i)
         .filter(|&i| {
@@ -2897,8 +2895,15 @@ pub fn write_key_slot_then<T: Transport, C: Clock>(
         })
         .collect();
     if !moved.is_empty() {
+        // the page hasn't shown those, so the batch's next key mustn't replace one
+        let e = stored.changed(layer);
+        return Err(io::Error::other(format!("{e} (slots {moved:?})")));
+    }
+    stored.layers[layer.index()] = Some(map);
+    let landed = map[usize::from(slot)];
+    if landed != code {
         return Err(io::Error::other(format!(
-            "{} slots {moved:?} changed too",
+            "the keyboard kept {landed:02x?} in {} slot {slot}, not {code:02x?}",
             layer.label()
         )));
     }
@@ -3449,11 +3454,15 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
         if let Some(map) = self.stored.layers[layer.index()] {
             return Ok(map);
         }
-        let (before, slot) = self.stored.unsure[layer.index()].ok_or_else(|| not_loaded(layer))?;
+        let (before, slot) = self.stored.unsure[layer.index()]
+            .ok_or_else(|| not_loaded(layer, self.load_error.as_deref()))?;
         let (link, _) = self.link()?;
         let (opcode, a) = layer.read();
-        let pages =
-            read_pages(link, opcode, a, 0..KEYMAP_PAGES).inspect_err(|_| self.drop_link())?;
+        let pages = read_pages(link, opcode, a, 0..KEYMAP_PAGES).inspect_err(|e| {
+            if e.raw_os_error().is_some() {
+                self.drop_link()
+            }
+        })?;
         let map = decode_keymap(&pages).ok_or_else(|| io::Error::other("a short layer"))?;
         if (0..map.len()).any(|i| i != usize::from(slot) && map[i] != before[i]) {
             return Err(self.stored.changed(layer));
@@ -3772,7 +3781,11 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
                 Ok(true) => loaded = true,
                 Ok(false) => break,
                 Err(e) => {
-                    self.drop_link();
+                    // a page that can't be read costs only its own layer or macro: a reopen
+                    // forgets the loaded ones, and changes to them are refused then (#445)
+                    if e.raw_os_error().is_some() {
+                        self.drop_link();
+                    }
                     self.load_error = Some(e.to_string());
                     return Err(e);
                 }
@@ -6059,7 +6072,7 @@ mod tests {
         let transfers = page_requests(&dev).len();
         for slot in [62, 63] {
             let e = write(&mut dev, slot, 0x46).unwrap_err();
-            assert!(e.to_string().contains("isn't loaded yet"), "{e}");
+            assert!(e.to_string().contains("still loading"), "{e}");
         }
         assert_eq!(page_requests(&dev).len(), transfers);
         // idle time loads the layer for the page; the next press goes through
@@ -6737,7 +6750,7 @@ mod tests {
         };
         dev.host.hall[60] = Some(custom);
         let e = dev.set("hall_mode", &Value::KeyValue(60, 4.0)).unwrap_err();
-        assert!(e.to_string().contains("isn't loaded yet"), "{e}");
+        assert!(e.to_string().contains("still loading"), "{e}");
         assert!(sim_sets(&dev).is_empty());
         assert_eq!(
             dev.host.hall[60],
@@ -7290,11 +7303,22 @@ mod tests {
         assert!(!dev.background(half, &|| false).unwrap());
         assert!(dev.link.is_none(), "not opened by idle time");
         dev.controls().unwrap();
+        load_everything(&mut dev);
+        dev.stored.macros[30] = None;
         assert!(
             dev.background(half, &|| false).is_err(),
             "no reply to the sentinel"
         );
-        assert!(dev.link.is_none() && !dev.cached);
+        // one macro that can't be read forgets nothing, and layer 1's keys can be changed (#445)
+        assert!(dev.link.is_some() && !dev.cached);
+        assert_eq!(dev.stored.loaded(), (6, 49));
+        FAIL_SET.set(Some(op::GET_REV));
+        let lost = dev.background(half, &|| false);
+        FAIL_SET.set(None);
+        assert!(
+            lost.is_err() && dev.link.is_none(),
+            "a lost connection is dropped"
+        );
     }
 
     /// #270's review: a command that cut a slice after a unit landed may be a refresh, so the
@@ -7563,6 +7587,12 @@ mod tests {
         assert!(
             text.ends_with("tries again after the next command"),
             "{text}"
+        );
+        // a change to a layer behind the one that failed says so too
+        let e = dev.load_layer(Layer::Base2).unwrap_err().to_string();
+        assert!(
+            e.starts_with("Layer 2 isn't loaded. Loading stopped: "),
+            "{e}"
         );
         let mut dev2 = sim_with_layers(&layer_replies(1));
         dev2.load_error = dev.load_error.clone();
@@ -9182,6 +9212,7 @@ mod tests {
         let err =
             write_key_slot(&mut l, &mut stored, Layer::Base1, 60, [0, 0, 0x73, 0]).unwrap_err();
         assert!(err.to_string().contains("[61]"), "{err}");
+        assert_eq!(stored.layers[0], None, "61 isn't replaced unseen (#445)");
     }
 
     #[test]
