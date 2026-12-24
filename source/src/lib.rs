@@ -3,6 +3,7 @@
 pub mod config;
 pub mod devices;
 pub mod fand;
+pub mod filter;
 pub mod hidpp;
 pub mod instance;
 pub mod model;

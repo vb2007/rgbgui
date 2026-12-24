@@ -151,6 +151,9 @@ component DeviceItem inherits Rectangle {
                 color: Theme.text;
                 font-weight: 600;
                 wrap: word-wrap;
+                // else the longest word sets every row's width, past the sidebar at a large font
+                // (#322); a word breaks only if it doesn't fit alone
+                min-width: 0;
             }
 
             // An id is one long token, so it stays on one line; the tooltip, the device
