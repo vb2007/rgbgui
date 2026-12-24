@@ -285,6 +285,7 @@ export component KeyboardEditor inherits VerticalLayout {
             content-height: self.height;
 
             grid := FocusScope {
+                y: 0; // at the top: the bar goes under the keys
                 width: root.cols * root.unit-size;
                 height: root.rows * root.unit-size;
                 accessible-role: list;
