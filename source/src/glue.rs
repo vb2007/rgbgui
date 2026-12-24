@@ -496,6 +496,11 @@ fn devices(n: usize) -> String {
     format!("{n} device{}", if n == 1 { "" } else { "s" })
 }
 
+/// Whether the device itself is fine: a refused change says nothing about it.
+fn fine(state: DeviceState) -> bool {
+    matches!(state, DeviceState::Ok | DeviceState::Refused)
+}
+
 /// The tray tooltip: the app's status (devices, and how many need attention) and the last
 /// scene's summary.
 /// `reading`: devices listed at startup but not read yet (#226).
@@ -504,8 +509,6 @@ fn tray_status(
     reading: usize,
     scene: Option<&str>,
 ) -> String {
-    // a refused change says nothing about the device
-    let fine = |s| matches!(s, DeviceState::Ok | DeviceState::Refused);
     let attention = devices.iter().filter(|d| !fine(d.1)).count();
     let mut s = format!("RGB GUI · {}", self::devices(devices.len()));
     if reading > 0 {
@@ -1322,9 +1325,7 @@ impl Link {
                         // the first one, but a device error outranks a refusal
                         let first = match b.error {
                             None => state != DeviceState::Ok,
-                            Some((DeviceState::Refused, _)) => {
-                                !matches!(state, DeviceState::Ok | DeviceState::Refused)
-                            }
+                            Some((DeviceState::Refused, _)) => !fine(state),
                             _ => false,
                         };
                         if first {
@@ -1519,7 +1520,9 @@ fn hold_batch_errors(devices: &VecModel<Device>, link: &Link) {
             .batches
             .get(d.id.as_str())
             .and_then(|b| b.error.clone());
+        // a refusal doesn't hide what a read found meanwhile
         if let Some((state, message)) = held
+            && (state != DeviceState::Refused || fine(d.state))
             && (d.state != state || d.message != message.as_str())
         {
             (d.state, d.message) = (state, message.into());
@@ -3656,7 +3659,15 @@ mod tests {
             ..Default::default()
         }]);
         hold_batch_errors(&devices, &h.link);
-        assert_eq!(devices.row_data(0).unwrap().state, DeviceState::Refused);
+        let mut row = devices.row_data(0).unwrap();
+        assert_eq!(row.state, DeviceState::Refused);
+        row.state = DeviceState::Disconnected;
+        devices.set_row_data(0, row);
+        hold_batch_errors(&devices, &h.link);
+        assert_eq!(
+            devices.row_data(0).unwrap().state,
+            DeviceState::Disconnected
+        );
 
         // a device error later in the batch isn't hidden by it, and then stays (#511)
         let mut link = Link::default();
