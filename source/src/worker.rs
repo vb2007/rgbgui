@@ -246,6 +246,12 @@ pub fn run(devices: Vec<Box<dyn Device>>, commands: Receiver<Command>, send: imp
 /// A device its first read finds back on is restored by that read, and the `Restore` then
 /// meets the 10 s gap, so nothing is written twice.
 pub fn apply(devices: Vec<Box<dyn Device>>) {
+    let ids: Vec<String> = devices.iter().map(|d| d.id()).collect();
+    for id in crate::config::ids_with(crate::config::SETTINGS, restore::TOGGLE, "on") {
+        if !ids.contains(&id) {
+            eprintln!("{id}: not restored: device not found");
+        }
+    }
     let (tx, rx) = mpsc::channel();
     let _ = tx.send(Command::Restore);
     drop(tx);
@@ -307,6 +313,7 @@ fn serve(
                 lighting: device.has_lighting(),
                 slow_read: device.slow_read(),
                 volatile,
+                write_only: device.write_only(),
                 device,
                 cache: Vec::new(),
                 panicked: None,
@@ -434,9 +441,8 @@ fn serve(
                         (written, accepted)
                     };
                     let state = slot.state(written);
-                    if accepted {
-                        slot.record(&control, &value, &before);
-                    }
+                    let change = [(control, value)];
+                    slot.record_all(&change[..usize::from(accepted)], accepted, &before);
                     send(Update::Device(DeviceState { seq, ..state }));
                 }
                 Command::Scene(scene) => {
@@ -452,6 +458,8 @@ fn serve(
                         let shown = state.controls.iter().any(|c| volatile.contains(&&*c.id));
                         if state.status == Status::Ok && shown {
                             slot.restore.ask();
+                        } else if state.status != Status::Ok && slot.restore.on {
+                            eprintln!("{}: not restored: {:?}", slot.id, state.status);
                         }
                         send(Update::Device(DeviceState { seq, ..state }));
                     }
@@ -563,18 +571,20 @@ fn restore_reconnected(
             continue;
         }
         let changes = slot.restore.changes(slot.volatile, &slot.cache);
-        let replay = slot.call(|d| Ok(scene::replay(d, &changes, restore::keep_going)));
-        let written = replay.map(|r| {
-            for (i, e) in &r.failed {
-                eprintln!("{}: not restored: {}: {e}", slot.id, changes[*i].0);
-            }
-            // the device's own error when it stopped the restore, so a lost one reads as such
-            match r.failed.into_iter().last() {
-                Some((_, e)) if !restore::keep_going(&e) => Err(e),
-                _ => Ok(()),
-            }
+        let mut written = slot.call(|d| {
+            d.forget_shown();
+            Ok(())
         });
-        let written = written.and_then(|w| w);
+        written = written.and_then(|()| slot.replay(&changes));
+        // a choice is saved by its label, and the Z790 shows a zone's speeds only once its mode
+        // is set; a device that reads back shows its choices from the start
+        if slot.write_only && written.is_ok() {
+            written = slot.call(|d| d.controls()).and_then(|shown| {
+                let mut late = slot.restore.changes(slot.volatile, &shown);
+                late.retain(|(id, _)| !changes.iter().any(|(done, _)| done == id));
+                slot.replay(&late)
+            });
+        }
         // stopped by the device (a timeout from a headset not yet awake, say): didn't stick
         let stopped = written
             .is_err()
@@ -683,9 +693,7 @@ fn show_scene(
             let t = Instant::now();
             let state = slot.state(written);
             read = t.elapsed();
-            for (control, value) in &accepted {
-                slot.record(control, value, &before);
-            }
+            slot.record_all(&accepted, error.is_none(), &before);
             send(Update::Device(DeviceState { seq, ..state }));
         }
         lines.push(format!(
@@ -724,6 +732,8 @@ struct Slot {
     panicked: Option<String>,
     /// `Device::volatile_controls`: empty for a device that doesn't restore.
     volatile: &'static [&'static str],
+    /// `Device::write_only`: what it shows is what gets saved.
+    write_only: bool,
     restore: Restore,
     /// Whether to call `Device::background` (#239): until it says it has nothing to do.
     idle: bool,
@@ -742,6 +752,37 @@ impl Slot {
             self.panicked = Some(message.clone());
             Err(io::Error::other(message))
         })
+    }
+
+    /// Sends a restore's `changes`, telling each failure on stderr. The error is the device's
+    /// own when it stopped the restore, so a lost one reads as such.
+    fn replay(&mut self, changes: &[(String, Value)]) -> io::Result<()> {
+        let r = self.call(|d| Ok(scene::replay(d, changes, restore::keep_going)))?;
+        for (i, e) in &r.failed {
+            eprintln!("{}: not restored: {}: {e}", self.id, changes[*i].0);
+        }
+        match r.failed.into_iter().last() {
+            Some((_, e)) if !restore::keep_going(&e) => Err(e),
+            _ => Ok(()),
+        }
+    }
+
+    /// Remembers what a write (a `Set` or a scene) changed, for restoring it later: `accepted`
+    /// reached the device, all of the write when `complete`.
+    fn record_all(&mut self, accepted: &[(String, Value)], complete: bool, before: &[Control]) {
+        if !self.write_only {
+            for (control, value) in accepted {
+                self.record(control, value, before);
+            }
+            return;
+        }
+        // both such drivers' "reset" is the whole look, also of controls they don't show yet
+        if accepted.iter().any(|(id, _)| id == "reset") {
+            self.restore.clear();
+        }
+        let written = |id: &str| complete || accepted.iter().any(|(c, _)| c == id);
+        self.restore
+            .record_shown(self.volatile, before, &self.cache, written);
     }
 
     /// Remembers a value the device accepted, for restoring it later. Call it after the read

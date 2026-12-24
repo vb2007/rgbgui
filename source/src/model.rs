@@ -751,6 +751,15 @@ pub trait Device: Send {
     fn volatile_controls(&self) -> &'static [&'static str] {
         &[]
     }
+    /// Whether `controls` shows what the app last wrote, because the device can't be read back
+    /// (#287). After each write its saved settings are then taken from what `controls` shows, so
+    /// they follow what a write changed besides its own control: a new mode's timers, a reset.
+    fn write_only(&self) -> bool {
+        false
+    }
+    /// Called right before a restore: the device may have lost power, so forget what the driver
+    /// assumes it still shows, or it would skip writes as already done (#287). Sends no writes.
+    fn forget_shown(&mut self) {}
     /// Whether the device came back, or lost what was written, since the last call, and how.
     /// The worker asks after each read and may then restore the saved settings.
     fn take_reconnected(&mut self) -> Option<Reconnect> {

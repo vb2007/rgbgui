@@ -76,6 +76,37 @@ impl Restore {
         self.arm();
     }
 
+    /// `record` for a device that can't be read back (`Device::write_only`), after any write:
+    /// keeps what it shows now (`after`) for the controls `written` names. A value it showed
+    /// `before` and doesn't any more (gone with its mode, or unknown after a failed write) is
+    /// dropped. One it never showed stays: a device the app only just opened shows nothing.
+    pub fn record_shown(
+        &mut self,
+        volatile: &[&str],
+        before: &[Control],
+        after: &[Control],
+        written: impl Fn(&str) -> bool,
+    ) {
+        let shown = |list: &[Control], id| list.iter().find(|c| c.id == id).and_then(encode_shown);
+        for &id in volatile {
+            let changed = match shown(after, id) {
+                Some(text) if written(id) => {
+                    self.saved.insert(id.to_string(), text.clone()) != Some(text)
+                }
+                None if shown(before, id).is_some() => self.saved.remove(id).is_some(),
+                _ => false,
+            };
+            self.dirty |= self.on && changed;
+        }
+        self.arm();
+    }
+
+    /// Drops every saved value: the device was reset.
+    pub fn clear(&mut self) {
+        self.dirty |= self.on && !self.saved.is_empty();
+        self.saved.clear();
+    }
+
     pub fn set_on(&mut self, on: bool) {
         self.dirty |= self.on != on;
         self.on = on;
@@ -181,8 +212,14 @@ impl Restore {
             .iter()
             .filter_map(|&id| {
                 let control = controls.iter().find(|c| c.id == id);
-                Some((id.to_string(), decode(self.saved.get(id)?, control)?))
+                let text = self.saved.get(id)?;
+                let values = match text.strip_prefix("strip:") {
+                    Some(leds) => decode_strip(leds),
+                    None => vec![decode(text, control)?],
+                };
+                Some(values.into_iter().map(|v| (id.to_string(), v)))
             })
+            .flatten()
             .collect()
     }
 }
@@ -204,9 +241,39 @@ fn encode(value: &Value, control: Option<&Control>) -> Option<String> {
             _ => return None,
         },
         // shortcut: LED, key and binding values aren't kept; add them when a strip or keyboard
-        // driver lists volatile controls.
+        // driver that can be read back lists volatile controls (`encode_shown` keeps strips).
         _ => return None,
     })
+}
+
+/// The value `control` shows, as `encode` writes it, or None while it is unknown. A strip is
+/// `strip:` and a colour per LED, `-` for an unknown one.
+fn encode_shown(control: &Control) -> Option<String> {
+    let value = match &control.kind {
+        Kind::Color(c) => Value::Color((*c)?),
+        Kind::Slider { value, .. } => Value::Number(*value),
+        Kind::Toggle(on) => Value::Bool((*on)?),
+        Kind::Choice { index, .. } => Value::Index((*index)?),
+        Kind::Strip { colors, .. } if colors.iter().any(Option::is_some) => {
+            let led = |c: &Option<crate::model::Rgb>| match c {
+                Some([r, g, b]) => format!("{r:02x}{g:02x}{b:02x}"),
+                None => "-".to_string(),
+            };
+            let leds: Vec<String> = colors.iter().map(led).collect();
+            return Some(format!("strip:{}", leds.join(",")));
+        }
+        _ => return None,
+    };
+    encode(&value, Some(control))
+}
+
+/// The known LEDs of a saved strip, one change each; the driver refuses an LED it doesn't have.
+fn decode_strip(leds: &str) -> Vec<Value> {
+    let led = |(i, hex): (usize, &str)| match decode(&format!("color:{hex}"), None)? {
+        Value::Color(c) => Some(Value::LedColor(i, c)),
+        _ => None,
+    };
+    leds.split(',').enumerate().filter_map(led).collect()
 }
 
 /// The value `text` encodes, checked against `control` when the device shows it now, since
@@ -332,6 +399,43 @@ mod tests {
             .map(|(id, _)| id)
             .collect();
         assert_eq!(ids, volatile);
+    }
+
+    #[test]
+    fn a_shown_state_is_kept_where_known_and_dropped_where_lost() {
+        let strip = |colors: Vec<Option<[u8; 3]>>| {
+            let (led_count, max_leds) = (colors.len(), colors.len());
+            let kind = Kind::Strip {
+                led_count,
+                max_leds,
+                colors,
+            };
+            Control::new("leds", "LEDs", kind)
+        };
+        let color = |c| Control::new("color", "Colour", Kind::Color(c));
+        let volatile = ["leds", "color", "other"];
+        let mut r = Restore::default();
+        // from an earlier run, on a control the app doesn't show yet
+        r.saved.insert("other".into(), "bool:true".into());
+        let first = [strip(vec![Some([255, 0, 0]), None]), color(Some([1, 2, 3]))];
+        r.record_shown(&volatile, &[], &first, |_| true);
+        assert_eq!(r.saved["leds"], "strip:ff0000,-");
+        let ids_and_values = [
+            ("leds".into(), Value::LedColor(0, [255, 0, 0])),
+            ("color".into(), Value::Color([1, 2, 3])),
+            ("other".into(), Value::Bool(true)),
+        ];
+        assert_eq!(r.changes(&volatile, &[]), ids_and_values, "no unknown LED");
+        // a write that failed part-way: the strip is unknown now, the colour wasn't written
+        let after = [strip(vec![None, None]), color(Some([9, 9, 9]))];
+        r.record_shown(&volatile, &first, &after, |_| false);
+        assert_eq!(r.saved.keys().collect::<Vec<_>>(), ["color", "other"]);
+        assert_eq!(r.saved["color"], "color:010203");
+        // a hand-edited strip: only what reads as a colour
+        r.saved
+            .insert("leds".into(), "strip:,zz,00ff00,+12345".into());
+        let leds = r.changes(&["leds"], &[]);
+        assert_eq!(leds, [("leds".into(), Value::LedColor(2, [0, 255, 0]))]);
     }
 
     #[test]
