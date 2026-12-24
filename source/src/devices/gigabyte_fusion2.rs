@@ -1293,6 +1293,14 @@ impl Fusion2 {
                 z.e.colors = 0; // palette counts mean different things per effect
             }
             ("color", Value::Color(c)) => z.e.color = *c,
+            // 100 is all Pulse shows of a brighter stored value: writing it back must not dim a
+            // later Static (#200)
+            ("brightness", Value::Number(b)) if z.mode == Mode::Effect(EffectKind::Pulse) => {
+                let b = *b as u8;
+                if z.e.brightness.min(MAX_PULSE_BRIGHTNESS) != b {
+                    z.e.brightness = b;
+                }
+            }
             ("brightness", Value::Number(b)) => z.e.brightness = *b as u8,
             ("speed", Value::Index(i)) => z.e.speed = SPEEDS[*i].0,
             ("colors", Value::Number(n)) => z.e.colors = *n as u8,
@@ -3544,6 +3552,20 @@ mod tests {
                 "refused: {refuse}"
             );
         }
+    }
+
+    #[test]
+    fn writing_back_a_capped_pulse_keeps_the_brighter_value_under_it() {
+        let (mut d, log) = logged_driver();
+        let mode = |k| mode_index(Zone::ChipsetAccent, Mode::Effect(k));
+        d.set("accent.mode", &mode(EffectKind::Pulse)).unwrap();
+        d.set("accent.brightness", &Value::Number(100.0)).unwrap();
+        d.set("accent.mode", &mode(EffectKind::Static)).unwrap();
+        assert_eq!(last_effects(&log)[&0x22][12], 0xff);
+        d.set("accent.mode", &mode(EffectKind::Pulse)).unwrap();
+        d.set("accent.brightness", &Value::Number(40.0)).unwrap();
+        d.set("accent.mode", &mode(EffectKind::Static)).unwrap();
+        assert_eq!(last_effects(&log)[&0x22][12], 40);
     }
 
     #[test]
