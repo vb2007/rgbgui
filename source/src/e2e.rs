@@ -56,7 +56,7 @@ async fn scenario() {
     // access shows its banner.
     until("mock devices, read", || {
         let all = devices(&ui);
-        all.len() == 4 && all.iter().all(|d| !d.reading)
+        all.len() == 5 && all.iter().all(|d| !d.reading)
     })
     .await;
     for id in [
@@ -64,6 +64,7 @@ async fn scenario() {
         "mock:mouse",
         "mock:motherboard",
         "mock:ram",
+        "mock:sound",
     ] {
         assert!(
             find(&ui, &format!("device:{id}")).is_some(),

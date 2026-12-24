@@ -245,7 +245,9 @@ pub fn run(devices: Vec<Box<dyn Device>>, commands: Receiver<Command>, send: imp
 /// window (`rgbgui --apply`, #82), and returns once done: the worker loop over one `Restore`.
 /// A device its first read finds back on is restored by that read, and the `Restore` then
 /// meets the 10 s gap, so nothing is written twice.
-pub fn apply(devices: Vec<Box<dyn Device>>) {
+pub fn apply(mut devices: Vec<Box<dyn Device>>) {
+    // the others have nothing to restore, and reading them can start things (#311)
+    devices.retain(|d| !d.volatile_controls().is_empty());
     let (tx, rx) = mpsc::channel();
     let _ = tx.send(Command::Restore);
     drop(tx);
@@ -2424,6 +2426,32 @@ mod tests {
         ];
         assert_eq!(writes, restored);
         saved_keys(id);
+    }
+
+    #[test]
+    fn apply_never_reads_a_device_with_nothing_to_restore() {
+        struct Untouched(Arc<AtomicBool>);
+        impl Device for Untouched {
+            fn id(&self) -> String {
+                "test:restore-untouched".into()
+            }
+            fn name(&self) -> String {
+                self.id()
+            }
+            fn kind(&self) -> DeviceKind {
+                DeviceKind::Other
+            }
+            fn controls(&mut self) -> io::Result<Vec<Control>> {
+                self.0.store(true, Ordering::Relaxed);
+                Ok(Vec::new())
+            }
+            fn set(&mut self, _: &str, _: &Value) -> io::Result<()> {
+                unreachable!()
+            }
+        }
+        let read = Arc::new(AtomicBool::new(false));
+        apply(vec![Box::new(Untouched(read.clone()))]);
+        assert!(!read.load(Ordering::Relaxed));
     }
 
     #[test]
