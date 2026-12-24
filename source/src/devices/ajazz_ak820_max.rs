@@ -700,11 +700,18 @@ const OPT_KEYBOARD_LOCK: u8 = 0x80;
 
 /// Raw feature-report access to the vendor interface.
 pub trait Transport {
+    /// The keyboard was unplugged since the open.
+    fn gone(&self) -> bool {
+        false
+    }
     fn set(&mut self, report: &Report) -> io::Result<()>;
     fn get(&mut self) -> io::Result<Report>;
 }
 
 impl Transport for Hidraw {
+    fn gone(&self) -> bool {
+        Hidraw::gone(self)
+    }
     fn set(&mut self, report: &Report) -> io::Result<()> {
         let mut buf = [0u8; REPORT_LEN + 1]; // report id 0, then the 64 bytes
         buf[1..].copy_from_slice(report);
@@ -3504,6 +3511,10 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
     }
     fn kind(&self) -> DeviceKind {
         DeviceKind::Keyboard
+    }
+    fn gone(&self) -> bool {
+        let link = self.link.as_ref();
+        link.is_some_and(|(link, _)| link.transport.gone())
     }
 
     fn controls(&mut self) -> io::Result<Vec<Control>> {

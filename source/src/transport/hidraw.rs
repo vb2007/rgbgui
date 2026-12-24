@@ -236,7 +236,7 @@ impl Hidraw {
 }
 
 /// The kernel reports a hang-up on a handle whose device is gone. Sends nothing.
-fn gone(fd: &impl AsRawFd) -> bool {
+pub fn gone(fd: &impl AsRawFd) -> bool {
     let mut pfd = libc::pollfd {
         fd: fd.as_raw_fd(),
         events: 0,

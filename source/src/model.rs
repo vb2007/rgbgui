@@ -742,6 +742,12 @@ pub trait Device: Send {
     /// Open the device node here or in `set`, not in `probe`, so that a permission
     /// error shows on the device instead of hiding it.
     fn controls(&mut self) -> io::Result<Vec<Control>>;
+    /// Whether the device behind the open handle was unplugged: that handle never works again,
+    /// even with the device back (#367). Sends and opens nothing; false without an open handle.
+    /// The worker asks before each change and scene, and calls `controls` first when it's true.
+    fn gone(&self) -> bool {
+        false
+    }
     /// Writes one change. The worker calls `controls` afterwards.
     fn set(&mut self, control: &str, value: &Value) -> io::Result<()>;
     /// The changes that show `scene` here, through `set`. Never an `Action` control (save,

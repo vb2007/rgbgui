@@ -201,6 +201,10 @@ pub struct Hidpp<T: Read + Write> {
 }
 
 impl<T: Read + Write> Hidpp<T> {
+    pub fn io(&self) -> &T {
+        &self.io
+    }
+
     /// `io` should return `WouldBlock` when no report is waiting (open hidraw with
     /// [`open_hidraw`]); a blocking handle works, but then the timeout can't fire.
     pub fn new(io: T, device_index: u8) -> Self {

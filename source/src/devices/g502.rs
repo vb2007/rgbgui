@@ -2906,6 +2906,10 @@ impl Device for G502 {
     fn controls(&mut self) -> io::Result<Vec<Control>> {
         self.with(|s| s.page())
     }
+    fn gone(&self) -> bool {
+        let session = self.session.as_ref();
+        session.is_some_and(|s| hidraw::gone(s.h.io()))
+    }
     fn set(&mut self, control: &str, value: &Value) -> io::Result<()> {
         self.with(|s| s.command(control, value))
     }
