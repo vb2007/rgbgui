@@ -1188,6 +1188,9 @@ struct Kept {
     cut_macros: CutMacros,
 }
 
+/// In a backup folder: the `unit` of the mouse it's from. Never shown.
+const UNIT_FILE: &str = "unit-id.bin";
+
 const KEPT_FOR_OTHER: &str = "the unsaved changes are for the G502 that was connected before, and are kept until it's back \
      or you discard them";
 
@@ -1319,10 +1322,7 @@ impl<T: Read + Write> Session<T> {
         self.read_only = if !crc_ok(&dir) {
             Some("the profile directory's CRC is wrong".into())
         } else if !crc_ok(&flash.0) {
-            let backup = match self.last_backup(active) {
-                Some(dir) => format!(" A backup is in {}", dir.display()),
-                None => String::new(),
-            };
+            let backup = self.last_backup(active);
             Some(format!(
                 "profile {active} on the mouse is damaged (its CRC is wrong), perhaps by a Save \
                  that was cut off, and the app can't repair it. To go on, discard any changes and \
@@ -1561,9 +1561,11 @@ impl<T: Read + Write> Session<T> {
         Ok(())
     }
 
-    /// The newest folder `backup` made, in this run of the app or an earlier one, that holds
-    /// an intact copy of `sector`; a macro's may be in a later file (`backup_macro`).
-    fn last_backup(&self, sector: u16) -> Option<PathBuf> {
+    /// Where the newest intact copy of `sector` from this mouse is, for the end of a text: in a
+    /// folder `backup` made, in this run of the app or an earlier one. Without one, the newest
+    /// that can't be told from another G502's: an older app didn't record the mouse, and a unit
+    /// id of zeros tells nothing (#402). A macro's copy may be in a later file (`backup_macro`).
+    fn last_backup(&self, sector: u16) -> String {
         let made = |p: &PathBuf| -> Option<u64> {
             let name = p.file_name()?.to_str()?;
             name.strip_prefix("g502-")?.rsplit('-').next()?.parse().ok()
@@ -1579,10 +1581,27 @@ impl<T: Read + Write> Session<T> {
                 })
             })
         };
-        let dirs = std::fs::read_dir(&self.backup_root).ok()?;
-        dirs.filter_map(|d| Some(d.ok()?.path()))
+        // whether it's surely this mouse's; `None` for another one's
+        let mine = |p: &PathBuf| match std::fs::read(p.join(UNIT_FILE)) {
+            Ok(unit) if unit.len() == self.unit.len() => {
+                (unit == self.unit).then_some(self.unit != [0; 4])
+            }
+            _ => Some(false),
+        };
+        let dirs = std::fs::read_dir(&self.backup_root).into_iter().flatten();
+        let best = dirs
+            .filter_map(|d| Some(d.ok()?.path()))
             .filter(intact)
-            .max_by_key(made)
+            .filter_map(|p| Some((mine(&p)?, made(&p), p)))
+            .max();
+        match best {
+            Some((true, _, dir)) => format!(" A backup is in {}", dir.display()),
+            Some((false, _, dir)) => format!(
+                " A backup, which may be from another G502, is in {}",
+                dir.display()
+            ),
+            None => String::new(),
+        }
     }
 
     /// Saves every user and ROM sector to disk once per session, before the first write.
@@ -1618,6 +1637,7 @@ impl<T: Read + Write> Session<T> {
         }
         let write = || -> io::Result<()> {
             std::fs::create_dir_all(&dir)?;
+            std::fs::write(dir.join(UNIT_FILE), self.unit)?;
             for (s, d) in &data {
                 std::fs::write(dir.join(format!("sector-{s:04X}.bin")), d)?;
             }
@@ -2200,10 +2220,7 @@ impl<T: Read + Write> Session<T> {
                     n + 1
                 ),
             };
-            let backup = match self.last_backup(sector) {
-                Some(dir) => format!(" A backup is in {}", dir.display()),
-                None => String::new(),
-            };
+            let backup = self.last_backup(sector);
             // one that stops every slot comes first
             if self.macro_note.is_none() || !ours {
                 self.macro_note = Some((what + &backup, ours));
@@ -3880,6 +3897,8 @@ mod tests {
             .map(|e| e.unwrap().file_name().into_string().unwrap())
             .collect();
         names.sort();
+        assert_eq!(names.pop().unwrap(), UNIT_FILE);
+        assert_eq!(std::fs::read(dir.join(UNIT_FILE)).unwrap(), [1, 2, 3, 4]);
         assert_eq!(names.len(), 18, "16 flash sectors and 2 ROM");
         assert_eq!(names[0], "sector-0000.bin");
         assert_eq!(names[15], "sector-000F.bin");
@@ -5266,6 +5285,85 @@ mod tests {
         m.press("dpi1@2", Value::Number(1200.0)).unwrap();
         m.press("save@2", Value::Trigger).unwrap();
         assert_eq!(m.dpi1(2), 1200);
+    }
+
+    /// #402
+    #[test]
+    fn a_backup_is_only_named_as_this_mouses_own_if_it_is() {
+        let maybe = "may be from another G502";
+        // the damaged profile's text and the damaged macro's
+        let texts = |m: &mut Cabled| [says(m), macro_page(m).1.unwrap()];
+        let mut m = cut_off_save("backup-whose", half);
+        half_macro(&mut m.mouse.0.borrow_mut(), 0);
+        m.kept = Kept::default();
+        let good = PathBuf::from(backups(&m).remove(0).0);
+        // the first macro slot is erased on the simulated mouse, which is no copy of a macro
+        std::fs::write(good.join("sector-0006.bin"), sealed_macro(&TYPE_A)).unwrap();
+        let copy = |name: &str, unit: Option<&[u8]>| {
+            let dir = good.with_file_name(name);
+            std::fs::create_dir(&dir).unwrap();
+            for f in ["sector-0001.bin", "sector-0006.bin"] {
+                std::fs::copy(good.join(f), dir.join(f)).unwrap();
+            }
+            if let Some(unit) = unit {
+                std::fs::write(dir.join(UNIT_FILE), unit).unwrap();
+            }
+            dir.display().to_string()
+        };
+        // newer ones: another mouse's, one of an older app, one whose record is cut short
+        let other = copy("g502-x-99999999999", Some(&[9; 4]));
+        let old = copy("g502-x-99999999997", None);
+        copy("g502-x-99999999996", Some(&[]));
+        let own = format!(" A backup is in {}", good.display());
+        for t in texts(&mut m) {
+            assert!(t.ends_with(&own) && !t.contains(maybe), "{t}");
+        }
+        // without an own one, the newest that may be; never the one that's surely another's
+        std::fs::remove_dir_all(&good).unwrap();
+        m.drop_out(|_| {});
+        for t in texts(&mut m) {
+            assert!(t.ends_with(&old) && t.contains(maybe), "{t}");
+        }
+        // an id of zeros matches itself, but tells nothing
+        m.drop_out(|f| f.unit = [0; 4]);
+        std::fs::write(PathBuf::from(&other).join(UNIT_FILE), [0; 4]).unwrap();
+        for t in texts(&mut m) {
+            assert!(t.ends_with(&other) && t.contains(maybe), "{t}");
+        }
+        // only another mouse's: nothing is said
+        m.drop_out(|f| f.unit = [7; 4]);
+        for dir in backups(&m) {
+            std::fs::write(PathBuf::from(&dir.0).join(UNIT_FILE), [9; 4]).unwrap();
+        }
+        for t in texts(&mut m) {
+            assert!(!t.contains("ackup"), "{t}");
+        }
+    }
+
+    #[test]
+    fn a_backup_that_cant_record_its_mouse_stops_the_save() {
+        let mut m = Cabled::new("backup-no-record");
+        m.press("dpi1@1", Value::Number(1200.0)).unwrap();
+        // once the backup has its name, and before it's on disk: the record can't be a file there
+        let root = m.dir.0.clone();
+        let block = move |_: &mut State| {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs();
+            for secs in now - 9..=now {
+                let dir = root.join(format!("g502-MPM-17.00-B0008-{secs}"));
+                std::fs::create_dir_all(dir.join(UNIT_FILE)).unwrap();
+            }
+        };
+        m.mouse.0.borrow_mut().trigger = Some((0x0101, Box::new(block)));
+        let from = sent(&m);
+        let e = m.press("save@1", Value::Trigger).unwrap_err().to_string();
+        assert!(
+            e.contains("backing up") && e.contains("nothing was written"),
+            "{e}"
+        );
+        assert_eq!(writes(&m, from), []);
     }
 
     #[test]
