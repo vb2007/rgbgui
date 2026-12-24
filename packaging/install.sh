@@ -205,6 +205,8 @@ run at full speed for a few seconds first."
 one stays loud or the PC gets hot, reboot. To see why it didn't start:
 sudo journalctl -b -u rgbgui-fand.service"
         fi ;;
+    # its socket may be stopping too, still "active" until then
+    deactivating) fand="The fan helper is stopping. The next time it starts, it's the new version." ;;
     *) if [ "$(unit ActiveState socket)" = active ]; then
         fand="The fan helper isn't running; the new version starts when the app next asks for it."
     elif [ "$(unit UnitFileState service)" = enabled ] || [ "$(unit UnitFileState socket)" = enabled ]; then
