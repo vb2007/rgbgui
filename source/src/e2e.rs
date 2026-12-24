@@ -1598,6 +1598,7 @@ async fn scenario() {
 /// past the page's right edge, or out of its own row, but the keys of a keyboard picture,
 /// which scrolls in a box of its own.
 async fn large_font(ui: &AppWindow) {
+    use slint::platform::WindowEvent;
     let desktop_font = |px: Option<f32>| {
         let size = px.map(i_slint_core::lengths::LogicalLength::new);
         i_slint_core::with_existing_context(|c| c.set_platform_default_font_size(size)).unwrap();
@@ -1610,6 +1611,7 @@ async fn large_font(ui: &AppWindow) {
         for (id, label) in [
             ("layer1", "Layer 1 taps (mod-tap), DKS action 2"),
             ("save", "Use this order for hardware effects too"),
+            ("key-mode", "Key mode"),
         ] {
             relabel(ui, device, id, label);
         }
@@ -1636,9 +1638,13 @@ async fn large_font(ui: &AppWindow) {
             fits(ui, &format!("{device} at {font} px, {width} wide"));
         }
     }
-    // every key of a picture wider than its box can be reached: the arrow keys scroll it, and
-    // the wheel over it still scrolls the page
+    // built at the last size, and again after a device's reply
     select(ui, "mock:keyboard").await;
+    fits(ui, "mock:keyboard, built anew");
+    barrier(ui).await;
+    fits(ui, "mock:keyboard, after a reply");
+    // every key of a picture wider than its box can be reached: the arrow keys, a sideways
+    // wheel and a drag on its bar scroll it, and the wheel over it still scrolls the page
     let first = || {
         ElementHandle::find_by_element_id(ui, "KeyboardEditor::box")
             .next()
@@ -1666,6 +1672,35 @@ async fn large_font(ui: &AppWindow) {
     resize(960.0, 40000.0);
     (0..13).for_each(|_| key(ui, &left));
     until("Escape scrolled back", || whole("mock:keyboard/keys/0")).await;
+    first().scroll(-2000.0, 0.0);
+    until("the wheel to the right", || whole("mock:keyboard/keys/13")).await;
+    set(ui, "mock:keyboard/keys/13", "#010203");
+    let painted = || value(ui, "mock:keyboard/keys/13");
+    until("a colour", || painted() == "#010203").await;
+    element(ui, "mock:keyboard/keys/13").mock_single_click(PointerEventButton::Left);
+    until("painted by the click", || painted() == "#00c8ff").await;
+    first().scroll(2000.0, 0.0);
+    until("the wheel to the left", || whole("mock:keyboard/keys/0")).await;
+    // its bar is the box's last 14 px
+    let (at, size) = (first().absolute_position(), first().size());
+    let bar = |x: f32| slint::LogicalPosition::new(at.x + x, at.y + size.height - 6.0);
+    let button = PointerEventButton::Left;
+    for event in [
+        WindowEvent::PointerPressed {
+            position: bar(60.0),
+            button,
+        },
+        WindowEvent::PointerMoved {
+            position: bar(size.width),
+        },
+        WindowEvent::PointerReleased {
+            position: bar(size.width),
+            button,
+        },
+    ] {
+        ui.window().dispatch_event(event);
+    }
+    until("the bar to the right", || whole("mock:keyboard/keys/13")).await;
     // a page that scrolls: 6 px down over the picture
     resize(960.0, 700.0);
     let y = || first().absolute_position().y;
@@ -1693,7 +1728,8 @@ async fn large_font(ui: &AppWindow) {
     resize(1400.0, 6000.0);
 }
 
-/// Gives a control another label (and an action its caption), until its device's next update.
+/// Gives a control another label (and an action its caption, the key modes the AK820's longest),
+/// until its device's next update.
 fn relabel(ui: &AppWindow, device: &str, id: &str, label: &str) {
     let device = devices(ui).into_iter().find(|d| d.id == device).unwrap();
     for (i, mut c) in device.controls.iter().enumerate() {
@@ -1701,6 +1737,10 @@ fn relabel(ui: &AppWindow, device: &str, id: &str, label: &str) {
             c.label = label.into();
             if c.kind == ControlKind::Action {
                 c.text = label.into();
+            }
+            if id == "key-mode" {
+                let modes = ["Normal", "Toggle (connect the dots)", "DKS"];
+                c.options = slint::ModelRc::from(modes.map(slint::SharedString::from));
             }
             device.controls.set_row_data(i, c);
         }
@@ -1718,8 +1758,8 @@ fn fits(ui: &AppWindow, at: &str) {
     let y = |e: &ElementHandle| e.absolute_position().y;
     let right = |e: &ElementHandle| e.absolute_position().x + e.size().width;
     let bottom = |e: &ElementHandle| y(e) + e.size().height;
-    // the sidebar scrolls too
-    let page = find_all("ScrollPane").iter().map(right).fold(0.0, f32::max);
+    // the sidebar scrolls too; 16 px: the page's own margin
+    let page = find_all("ScrollPane").iter().map(right).fold(0.0, f32::max) - 16.0;
     // a keyboard picture's keys may be past its box's right edge
     let boxes: Vec<_> = ElementHandle::find_by_element_id(ui, "KeyboardEditor::box").collect();
     let scrolled = |e: &ElementHandle| {
@@ -1728,6 +1768,14 @@ fn fits(ui: &AppWindow, at: &str) {
             .any(|b| e.id() != b.id() && y(e) >= y(b) && bottom(e) <= bottom(b))
     };
     let mut out = Vec::new();
+    // stretched by a row that is too tall: their own text never wraps
+    let line = by_label(ui, "About RGB GUI").size().height;
+    for e in ["FitComboBox", "Button"].into_iter().flat_map(find_all) {
+        if e.size().height > 1.5 * line {
+            let (name, tall) = (e.accessible_label().unwrap_or_default(), e.size().height);
+            out.push(format!("{tall} px tall: {name:?}"));
+        }
+    }
     let mut rows = find_all("ControlRow");
     assert!(!rows.is_empty());
     rows.sort_by(|a, b| y(a).total_cmp(&y(b)));
