@@ -15,7 +15,9 @@ use rgbgui::model::{self, Kind, Rgb, Scene, Value};
 use rgbgui::scene::SceneResult;
 use rgbgui::worker::{self, Command, Status, Update};
 use slint::winit_030::{WinitWindowAccessor, winit::window::UserAttentionType};
-use slint::{Color, ComponentHandle, Model, ModelRc, SharedString, Timer, TimerMode, VecModel};
+use slint::{
+    Color, ComponentHandle, Model, ModelExt, ModelRc, SharedString, Timer, TimerMode, VecModel,
+};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
@@ -900,6 +902,10 @@ pub fn connect(ui: &AppWindow) -> Connection {
         )
     });
     macro_callbacks(ui, &link, &macro_state);
+    backend.on_selected_count(|keys| {
+        let selected = |i: &usize| keys.row_data_tracked(*i).is_some_and(|k| k.selected);
+        (0..keys.row_count()).filter(selected).count() as i32
+    });
     backend.on_neighbour(|keys, i, dx, dy| neighbour(&keys.iter().collect::<Vec<_>>(), i, dx, dy));
 
     // The callbacks below act on what the UI currently shows, so they look the control up.
@@ -1800,6 +1806,11 @@ fn update_rows<T: Clone + PartialEq + 'static>(
     old.clone()
 }
 
+/// What to do about a device this user may not open (README, "Device permissions").
+const NO_PERMISSION: &str = "If you have just installed RGB GUI, reboot, or log out and back in. \
+     If that doesn't help, the device rules are missing: see \"Device permissions\" in the README \
+     (\"Open repository\" under About RGB GUI).";
+
 /// The banner's state and message. Drivers write messages in lowercase ("set the key's mode
 /// to DKS first"), and the banner shows them as a sentence.
 fn status(s: &Status) -> (DeviceState, String) {
@@ -1811,6 +1822,11 @@ fn status(s: &Status) -> (DeviceState, String) {
     match s {
         Status::Ok => (DeviceState::Ok, String::new()),
         Status::Error(m) => (DeviceState::Error, sentence(m)),
+        // only the system's own error: a driver's guard may refuse with the same kind
+        Status::PermissionDenied(m) if m.contains("(os error") => (
+            DeviceState::Permission,
+            format!("{}.\n{NO_PERMISSION}", sentence(m)),
+        ),
         Status::PermissionDenied(m) => (DeviceState::Permission, sentence(m)),
         Status::Disconnected => (DeviceState::Disconnected, String::new()),
     }
@@ -1830,6 +1846,8 @@ fn device(d: worker::DeviceState) -> Device {
     let (state, message) = status(&d.status);
     let mut controls: Vec<Control> = d.controls.into_iter().map(control).collect();
     note_unavailable(&mut controls);
+    let of_buttons = d.kind == model::DeviceKind::Mouse;
+    controls.iter_mut().for_each(|c| c.of_buttons = of_buttons);
     Device {
         detail: d.id.clone().into(),
         id: d.id.into(),
@@ -1842,12 +1860,13 @@ fn device(d: worker::DeviceState) -> Device {
 }
 
 /// Puts why a group's controls are off on its first row, each reason once: the page shows it
-/// under the heading. A key map says it under its own keys, where there's always a line: a note
-/// that comes and goes while the layers load would move the page (#469).
+/// under the heading. A key map and a key grid say it under their own keys, where there's always a
+/// line: a note that comes and goes while the layers load would move the page (#469).
 fn note_unavailable(controls: &mut [Control]) {
     for group in controls.chunk_by_mut(|a, b| a.group == b.group) {
         let mut notes: Vec<String> = Vec::new();
-        let noted = |c: &&Control| !c.unavailable.is_empty() && c.kind != ControlKind::KeyMap;
+        let own_line = |c: &Control| matches!(c.kind, ControlKind::KeyMap | ControlKind::KeyGrid);
+        let noted = |c: &&Control| !c.unavailable.is_empty() && !own_line(c);
         for c in group.iter().filter(noted) {
             let note = format!("Unavailable: {}", c.unavailable);
             if !notes.contains(&note) {
@@ -2514,10 +2533,12 @@ mod tests {
         let notes: Vec<_> = rows.iter().map(|r| r.group_note.as_str()).collect();
         let both = "Unavailable: x\nUnavailable: y";
         assert_eq!(notes, [both, "", "", "", "Unavailable: x", ""]);
-        // a key map says it under its own keys (#469)
-        rows[4].kind = ControlKind::KeyMap;
-        note_unavailable(&mut rows);
-        assert_eq!(rows[4].group_note, "");
+        // a key map and a key grid say it under their own keys (#469)
+        for kind in [ControlKind::KeyMap, ControlKind::KeyGrid] {
+            rows[4].kind = kind;
+            note_unavailable(&mut rows);
+            assert_eq!(rows[4].group_note, "");
+        }
         let off: Vec<_> = rows.iter().map(|r| r.disabled).collect();
         assert_eq!(off, [false, true, true, true, true, false]);
     }
@@ -3771,5 +3792,31 @@ mod tests {
         let (_, m) = status(&Status::Error("set the key's mode to DKS first".into()));
         assert_eq!(m, "Set the key's mode to DKS first");
         assert_eq!(status(&Status::Error(String::new())).1, "");
+        let denied = Status::PermissionDenied("Permission denied (os error 13)".into());
+        let (state, m) = status(&denied);
+        assert_eq!(state, DeviceState::Permission);
+        assert!(m.starts_with("Permission denied (os error 13).\nIf you have just"));
+        // a driver's own guard: rebooting wouldn't help
+        let guard = "opcode 0x1b is not allowed on this keyboard";
+        let (_, m) = status(&Status::PermissionDenied(guard.into()));
+        assert_eq!(m, "Opcode 0x1b is not allowed on this keyboard");
+    }
+
+    #[test]
+    fn only_a_mouses_keys_are_called_buttons() {
+        for kind in [model::DeviceKind::Mouse, model::DeviceKind::Keyboard] {
+            let d = device(worker::DeviceState {
+                id: "d".into(),
+                name: "D".into(),
+                kind,
+                status: Status::Ok,
+                controls: vec![model::Control::new("map", "Map", Kind::Action)],
+                unsaved: None,
+                seq: 0,
+                version: 0,
+            });
+            let buttons = d.controls.row_data(0).unwrap().of_buttons;
+            assert_eq!(buttons, kind == model::DeviceKind::Mouse);
+        }
     }
 }

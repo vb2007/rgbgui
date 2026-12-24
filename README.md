@@ -174,7 +174,7 @@ The version with magnetic switches, on its cable (USB `3151:4015`).
 
 **Good to know**
 
-- The keyboard can't report the switch values of single keys, so the app shows the ones it last set. A key it never set shows "—", and changing one of its values sets the others to the defaults. After a factory reset on the keyboard itself, quit the app and delete the section ending in `/values` from `key-modes.conf`; until then it goes on using the old values. With two AK820 MAX on one PC, the app can't tell them apart and shows the values it last set on either: before you use the other keyboard, quit the app and delete that section too.
+- The keyboard can't report the switch values of single keys, so the app shows the ones it last set. A key it never set shows "—", and changing one of its values sets the others to the defaults. If they were changed in any other way (a factory reset on the keyboard itself, another program, another PC, or RGB GUI 1.2.0), quit the app and delete the section ending in `/values` from `key-modes.conf`. Until then it shows the old values, and changing one value of a key writes that key's other old values back. With two AK820 MAX on one PC, the app can't tell them apart and shows the values it last set on either: before you use the other keyboard, quit the app and delete that section too.
 - Switch settings apply to key layer 1 only. The backlight and the Windows-key lock are one setting for both key layers.
 - The four presets, the actuation point and the three key modes were tried on the keyboard and work. It takes the rapid-trigger setting, but a first try by feel was inconclusive ([#45](https://github.com/vb2007/rgbgui/issues/45)).
 
@@ -336,7 +336,7 @@ sudo udevadm control --reload
 sudo udevadm trigger --subsystem-match=hidraw --subsystem-match=i2c-dev
 ```
 
-Then reboot, or log out and back in. A reboot is surest: permissions set by other tools' rules stay until the device node is recreated, and replugging does that only for USB devices. To check, run `getfacl /dev/hidrawN /dev/i2c-N`: your user should be listed. A device the app can't open shows "No permission" with the reason; the graphics card's lighting shows it only at your first change. If you later install a release, delete the two files from `/etc` first, because files there override the installer's copies.
+Then reboot, or log out and back in. A reboot is surest: permissions set by other tools' rules stay until the device node is recreated, and replugging does that only for USB devices. To check, run `getfacl /dev/hidrawN /dev/i2c-N`: your user should be listed. A device the app can't open shows "No permission", with the reason and what to do; the graphics card's lighting shows it only at your first change. If you later install a release, delete the two files from `/etc` first, because files there override the installer's copies.
 
 ![A device without permission](docs/screenshots/permission.png)
 

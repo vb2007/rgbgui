@@ -123,6 +123,16 @@ async fn scenario() {
         .unwrap_or_default();
     // the banner capitalises the driver's message
     assert!(text.contains("Permission denied"), "banner says {text}");
+    // it says what to do, whether the rules are missing or not active yet (#502)
+    assert!(
+        text.contains("reboot") && text.contains("Device permissions"),
+        "banner says {text}"
+    );
+    let empty = "This device has no controls to show.";
+    assert_eq!(
+        ElementHandle::find_by_accessible_label(&ui, empty).count(),
+        0
+    );
 
     // A drop-down shows every option (#232): the mock keyboard's Effect has 11, past the 6
     // Fluent's own list showed. (Its Effect also shows or hides Colour and Speed: Static hides
@@ -1125,8 +1135,33 @@ async fn scenario() {
             .color,
         rgb(0, 0xc8, 0xff)
     );
+    // nothing to apply to: the button is off, and the line under it says why (#502)
+    let apply = || by_label(&ui, "Apply Key mode to selected keys").accessible_enabled();
+    let says = |line: &str| ElementHandle::find_by_accessible_label(&ui, line).count();
+    let none = says("No keys selected");
+    assert_eq!((apply(), says("1 key selected")), (Some(false), 0));
     // set-selected-keys: select a key-mode key, then "Apply" writes the staged option (Normal)
     press(&ui, "mock:keyboard/key-mode/2");
+    assert_eq!((apply(), says("1 key selected")), (Some(true), 1));
+    assert_eq!(says("No keys selected"), none - 1);
+    // a mouse's keys are buttons (#502)
+    let rows = devices(&ui)
+        .into_iter()
+        .find(|d| d.id == "mock:keyboard")
+        .unwrap()
+        .controls;
+    let at = rows.iter().position(|c| c.id == "key-mode").unwrap();
+    let keys = rows.row_data(at).unwrap();
+    rows.set_row_data(
+        at,
+        Control {
+            of_buttons: true,
+            ..keys.clone()
+        },
+    );
+    by_label(&ui, "Apply Key mode to selected buttons");
+    assert_eq!(says("1 button selected"), 1);
+    rows.set_row_data(at, keys);
     by_label(&ui, "Apply Key mode to selected keys").invoke_accessible_default_action();
     until("key mode applied", || {
         let key = control(&ui, "mock:keyboard", "key-mode")
@@ -1650,6 +1685,20 @@ async fn scenario() {
         "{:?}",
         description("scenes/result/mock:ram")
     );
+    // at twice the font, a name still breaks between words: two lines, not three (#502)
+    let font = |px: Option<f32>| {
+        let size = px.map(i_slint_core::lengths::LogicalLength::new);
+        i_slint_core::with_existing_context(|c| c.set_platform_default_font_size(size)).unwrap();
+    };
+    font(Some(29.33));
+    sleep(Duration::from_millis(50)).await;
+    let names = ElementHandle::find_by_element_id(&ui, "ScenesPage::result-name");
+    let tall: Vec<_> = names.map(|n| n.size().height).collect();
+    assert!(
+        !tall.is_empty() && tall.iter().all(|h| *h < 80.0),
+        "{tall:?}"
+    );
+    font(None);
     set(&ui, "scenes/save-name", "Bad Name");
     until("name refused", || {
         description("scenes/save-name").is_some_and(|d| d.contains("isn't a scene name"))

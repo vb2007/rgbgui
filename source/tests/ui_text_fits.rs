@@ -111,6 +111,13 @@ const ALLOWED: &[(&str, &str, &str, &str)] = &[
          the 636 px editor of a 960 px window, Press/Release moves under the key (#246)",
     ),
     (
+        "widgets/keyboard.slint",
+        "button",
+        "\"Apply to selected \" + root.noun + \"s\"",
+        "\"keys\" or \"buttons\": 25 characters at most, which fit the page of a 960 px window \
+         at twice the usual font",
+    ),
+    (
         "widgets/strip.slint",
         "button",
         "step < 0 ? \"−\" + (-step) : \"+\" + step",

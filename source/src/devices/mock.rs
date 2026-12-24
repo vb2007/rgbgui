@@ -96,7 +96,7 @@ impl Mock {
         if self.denied {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                "permission denied: /dev/mock (udev rules missing?)",
+                "Permission denied (os error 13)", // as a real device says it
             ));
         }
         Ok(())

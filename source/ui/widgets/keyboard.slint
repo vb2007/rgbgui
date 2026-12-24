@@ -18,6 +18,7 @@ export component KeyboardEditor inherits VerticalLayout {
     in property <string> unavailable;
     in property <string> aid; // accessible-id prefix: <device>/<control>
     in property <string> label; // the control's label, for accessible names
+    in property <string> noun: "key"; // "button" for a mouse's
     in property <float> cols: 16; // layout extent in key units
     in property <float> rows: 6.25;
     // Value mode: the range, or option names when the value is an option index.
@@ -41,6 +42,8 @@ export component KeyboardEditor inherits VerticalLayout {
     callback key-text(int, string); // (led index, "#rrggbb", a number or an option name)
     callback set-selected(float); // value for every selected key
     callback select-all(bool);
+    private property <int> selected: value-mode || action-mode ? Backend.selected-count(keys) : 0;
+    private property <string> selected-text: (selected == 0 ? "No" : selected) + " " + noun + (selected == 1 ? "" : "s") + " selected";
     private property <color> brush: #00c8ff;
     // A key unit is 3rem (44 px at the desktop's 14.67 px font) and grows with the font (#147).
     // Keys shrink with the page so the layout fits a narrow window, but not below two lines
@@ -130,15 +133,16 @@ export component KeyboardEditor inherits VerticalLayout {
             options: root.options;
             max-keys: root.max-keys;
             label: root.label;
+            noun: root.noun;
         }
 
         FlexboxLayout {
             spacing: Theme.gap;
 
             Button {
-                text: "Apply to selected keys";
-                accessible-label: "Apply the picked action to the keys selected in " + root.label;
-                enabled: root.enabled && picker.ready;
+                text: "Apply to selected " + root.noun + "s";
+                accessible-label: "Apply the picked action to the " + root.noun + "s selected in " + root.label;
+                enabled: root.enabled && picker.ready && root.selected > 0;
                 clicked => {
                     root.apply-action(picker.named, picker.chord);
                 }
@@ -146,7 +150,7 @@ export component KeyboardEditor inherits VerticalLayout {
 
             Button {
                 text: "Select all";
-                accessible-label: "Select all keys for " + root.label;
+                accessible-label: "Select all " + root.noun + "s for " + root.label;
                 enabled: root.enabled;
                 clicked => {
                     root.select-all(true);
@@ -155,12 +159,19 @@ export component KeyboardEditor inherits VerticalLayout {
 
             Button {
                 text: "Clear selection";
-                accessible-label: "Clear the key selection for " + root.label;
+                accessible-label: "Clear the " + root.noun + " selection for " + root.label;
                 enabled: root.enabled;
                 clicked => {
                     root.select-all(false);
                 }
             }
+        }
+
+        // why Apply is off; a line of its own, so the keys below stay put as it changes
+        Text {
+            text: root.selected-text + (picker.ready ? "" : ", no action picked");
+            color: Theme.muted;
+            wrap: word-wrap;
         }
     }
     // two rows, so the buttons stay in view at narrow widths
@@ -245,9 +256,9 @@ export component KeyboardEditor inherits VerticalLayout {
             spacing: Theme.gap;
 
             Button {
-                text: "Apply to selected keys";
-                accessible-label: "Apply " + root.label + " to selected keys";
-                enabled: root.enabled;
+                text: "Apply to selected " + root.noun + "s";
+                accessible-label: "Apply " + root.label + " to selected " + root.noun + "s";
+                enabled: root.enabled && root.selected > 0;
                 clicked => {
                     root.set-selected(root.options.length > 0 ? root.pending : root.snap(root.pending));
                 }
@@ -255,7 +266,7 @@ export component KeyboardEditor inherits VerticalLayout {
 
             Button {
                 text: "Select all";
-                accessible-label: "Select all keys for " + root.label;
+                accessible-label: "Select all " + root.noun + "s for " + root.label;
                 enabled: root.enabled;
                 clicked => {
                     root.select-all(true);
@@ -264,12 +275,19 @@ export component KeyboardEditor inherits VerticalLayout {
 
             Button {
                 text: "Clear selection";
-                accessible-label: "Clear the key selection for " + root.label;
+                accessible-label: "Clear the " + root.noun + " selection for " + root.label;
                 enabled: root.enabled;
                 clicked => {
                     root.select-all(false);
                 }
             }
+        }
+
+        // why Apply is off; a line of its own, so the keys below stay put as it changes
+        Text {
+            text: root.selected-text;
+            color: Theme.muted;
+            wrap: word-wrap;
         }
     }
 
@@ -334,7 +352,7 @@ export component KeyboardEditor inherits VerticalLayout {
                     border-width: 1px;
                     border-color: Theme.border;
                     accessible-role: button;
-                    accessible-label: "Key " + k.label;
+                    accessible-label: (root.noun == "key" ? "Key " : "Button ") + k.label;
                     accessible-id: root.aid + "/" + k.led;
                     accessible-value: root.value-of(k);
                     // AT-SPI drops string values (#151), so the description says the value too.

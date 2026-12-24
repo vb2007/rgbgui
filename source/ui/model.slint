@@ -82,8 +82,8 @@ export struct Control {
         kind: ControlKind,
         disabled: bool,
     // why it's disabled: spoken with its name, and shown once per group, through the
-    // group-note on the group's first control (glue.rs note_unavailable); a key-map shows it
-    // under its keys instead
+    // group-note on the group's first control (glue.rs note_unavailable); a key-map and a
+    // key-grid show it under their keys instead
         unavailable: string,
         group-note: string,
     // what it does or costs, shown under its row
@@ -102,6 +102,7 @@ export struct Control {
     // an Action that can't be undone: what it does, asked before the trigger is sent
         confirm: string,
         keys: [Key],
+        of-buttons: bool, // the keys are a mouse's buttons, and called that
     // macros: a summary of each slot (kept in place across updates, unlike options, so a
     // changed summary doesn't rebuild the page), the step kinds the device stores, buttons
     // 1..=buttons, the byte limits per macro (max) and for all macros (max-total), and the
@@ -205,6 +206,8 @@ export global Backend {
     // Keyboard navigation on a key layout: the key nearest to key `index` in direction
     // (dx, dy), or `index` itself if there is none.
     pure callback neighbour([Key], int, int, int) -> int;
+    // How many keys are selected; follows each key's `selected`.
+    pure callback selected-count([Key]) -> int;
     // Black or white, whichever contrasts more with a colour (WCAG relative luminance, in the
     // glue). The body here is only a fallback for previews without the Rust side.
     pure callback ink(color) -> color;
