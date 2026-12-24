@@ -30,6 +30,8 @@ pub struct Restore {
     dirty: bool,
     /// The last save failed: the next one waits for the next command, or the exit.
     failed: bool,
+    /// The user was told about it, and changed nothing since: a retry that fails says nothing.
+    told: bool,
     /// A `Diverged` restores only while armed. A user write, a power-on and a restore that
     /// stuck arm it; a restore disarms it. So a value that won't stick is restored once, and
     /// retried once.
@@ -73,11 +75,13 @@ impl Restore {
         };
         self.saved.insert(control.to_string(), text);
         self.dirty |= self.on;
+        self.told = false;
         self.arm();
     }
 
     pub fn set_on(&mut self, on: bool) {
         self.dirty |= self.on != on;
+        self.told = false;
         self.on = on;
     }
 
@@ -92,7 +96,8 @@ impl Restore {
     }
 
     /// Writes the section when it changed: the values and the toggle while on, none while off.
-    /// A failed save stays due.
+    /// A failed save puts the toggle back to what the next start will find; while that is on,
+    /// the save stays due.
     pub fn save(&mut self, device_id: &str) {
         if !self.dirty {
             return;
@@ -107,6 +112,11 @@ impl Restore {
             Err(e) => {
                 eprintln!("{device_id}: {e}");
                 self.failed = true;
+                if !std::mem::replace(&mut self.told, true) {
+                    config::note_unsaved(device_id, &e);
+                }
+                self.on = Self::load(device_id).on;
+                self.dirty = self.on;
             }
         }
     }

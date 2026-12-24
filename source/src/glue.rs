@@ -208,10 +208,14 @@ pub fn tray(ui: &AppWindow, connection: &Connection, quit: Rc<dyn Fn()>) -> Opti
     }
     let tray = Tray::new().ok()?;
     tray.set_close_to_tray(keep_running());
-    let window = ui.as_weak();
+    let (window, icon) = (ui.as_weak(), tray.as_weak());
     tray.on_close_to_tray_changed(move |on| {
         if let Err(e) = save_keep_running(on) {
             eprintln!("rgbgui: keep running when the window closes: {e}");
+            config::note_unsaved(APP_SECTION, &e);
+            // back to what the next start will find
+            icon.upgrade()
+                .inspect(|t| t.set_close_to_tray(keep_running()));
         }
         window.upgrade().inspect(show_file_notices);
     });
