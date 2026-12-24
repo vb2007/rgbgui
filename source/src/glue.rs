@@ -966,6 +966,9 @@ struct Batch {
     first: u64,
     last: u64,
     error: Option<(DeviceState, String)>,
+    /// Its writes' command numbers, and how many of them the device took.
+    writes: Vec<u64>,
+    done: usize,
 }
 
 impl Link {
@@ -1016,14 +1019,13 @@ impl Link {
             .batches
             .remove(device)
             .filter(|b| b.last > self.answered);
-        self.batches.insert(
-            device.into(),
-            Batch {
-                first: old.as_ref().map_or(first, |b| b.first),
-                last: self.sent,
-                error: old.and_then(|b| b.error),
-            },
-        );
+        let mut batch = old.unwrap_or(Batch {
+            first,
+            ..Default::default()
+        });
+        batch.last = self.sent;
+        batch.writes.extend(first..=self.sent);
+        self.batches.insert(device.into(), batch);
     }
 
     fn action_pending(&self, device: &str, control: &str, key: usize) -> bool {
@@ -1081,13 +1083,13 @@ impl Link {
             Update::Scene { seq, .. } => self.batches.retain(|_, b| !after(b, *seq)),
             Update::Device(d) => {
                 if let Some(b) = self.batches.get_mut(&d.id) {
+                    let (state, message) = status(&d.status);
                     if after(b, d.seq) {
                         self.batches.remove(&d.id);
+                    } else if state == DeviceState::Ok {
+                        b.done += usize::from(b.writes.contains(&d.seq));
                     } else if b.error.is_none() && d.seq >= b.first {
-                        let (state, message) = status(&d.status);
-                        if state != DeviceState::Ok {
-                            b.error = Some((state, message));
-                        }
+                        b.error = Some((state, message));
                     }
                 }
             }
@@ -1272,10 +1274,15 @@ fn picture_callbacks(
 /// and message change, so nothing is rebuilt.
 fn hold_batch_errors(devices: &VecModel<Device>, link: &Link) {
     for (row, mut d) in devices.iter().enumerate() {
-        let held = link
-            .batches
-            .get(d.id.as_str())
-            .and_then(|b| b.error.clone());
+        let held = link.batches.get(d.id.as_str()).and_then(|b| {
+            let (state, mut message) = b.error.clone()?;
+            // once it has run, not at each reply: a screen reader reads the banner at each change
+            if b.last <= link.answered && b.writes.len() > 1 {
+                let all = b.writes.len();
+                message += &format!(" ({} of {all} changes made)", b.done);
+            }
+            Some((state, message))
+        });
         if let Some((state, message)) = held
             && (d.state != state || d.message != message.as_str())
         {
@@ -2785,7 +2792,7 @@ mod tests {
             Batch {
                 first: 1,
                 last: 1,
-                error: None,
+                ..Default::default()
             },
         );
         link.batches.insert(
@@ -2793,7 +2800,7 @@ mod tests {
             Batch {
                 first: 3,
                 last: 3,
-                error: None,
+                ..Default::default()
             },
         );
         link.replied(&Update::Scene {
@@ -2986,9 +2993,21 @@ mod tests {
         h.link
             .set(KB, "layer1", Value::Action(fn_key, model::Action::Named(1))); // #5 refused
         h.link.batch(KB, 1);
-        for _ in 0..5 {
+        let devices = VecModel::from(vec![Device {
+            id: KB.into(),
+            ..Default::default()
+        }]);
+        let banner = |link: &Link| {
+            hold_batch_errors(&devices, link);
+            devices.row_data(0).unwrap()
+        };
+        for _ in 0..4 {
             h.reply();
         }
+        let running = banner(&h.link);
+        assert_eq!(running.state, DeviceState::Error);
+        assert!(!running.message.contains("changes made"), "{running:?}");
+        h.reply();
         let held = h.link.batches.get(KB).and_then(|b| b.error.clone());
         let Some((DeviceState::Error, first)) = held else {
             panic!("the refusal wasn't kept")
@@ -2998,13 +3017,10 @@ mod tests {
             "a later refusal replaced the first: {first}"
         );
 
-        // the banner shows it, though the last reply was Ok
-        let devices = VecModel::from(vec![Device {
-            id: KB.into(),
-            ..Default::default()
-        }]);
-        hold_batch_errors(&devices, &h.link);
-        assert_eq!(devices.row_data(0).unwrap().state, DeviceState::Error);
+        // the banner shows it, though most replies were Ok, and now says how much was changed
+        let over = banner(&h.link);
+        assert_eq!(over.state, DeviceState::Error);
+        assert_eq!(over.message, format!("{first} (3 of 5 changes made)"));
 
         // a later command's reply ends the batch
         h.link.set(KB, "nkro", Value::Bool(false));
