@@ -2429,6 +2429,32 @@ mod tests {
     }
 
     #[test]
+    fn apply_never_reads_a_device_with_nothing_to_restore() {
+        struct Untouched(Arc<AtomicBool>);
+        impl Device for Untouched {
+            fn id(&self) -> String {
+                "test:restore-untouched".into()
+            }
+            fn name(&self) -> String {
+                self.id()
+            }
+            fn kind(&self) -> DeviceKind {
+                DeviceKind::Other
+            }
+            fn controls(&mut self) -> io::Result<Vec<Control>> {
+                self.0.store(true, Ordering::Relaxed);
+                Ok(Vec::new())
+            }
+            fn set(&mut self, _: &str, _: &Value) -> io::Result<()> {
+                unreachable!()
+            }
+        }
+        let read = Arc::new(AtomicBool::new(false));
+        apply(vec![Box::new(Untouched(read.clone()))]);
+        assert!(!read.load(Ordering::Relaxed));
+    }
+
+    #[test]
     fn a_restore_asked_of_a_device_that_no_longer_answers_writes_nothing() {
         // read at startup, then gone by the time it is asked: its list from before is stale
         let id = "test:restore-asked-stale";
