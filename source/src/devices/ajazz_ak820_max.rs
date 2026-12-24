@@ -603,6 +603,7 @@ pub const KEYS: &[KeyCap] = &[
 
 // ---- Driver ----------------------------------------------------------------------------
 
+use super::backup_root;
 use crate::model::{
     Action, Control, Device, DeviceKind, Key, Kind, Macro, MacroSize, Rgb, Scene, ScenePlan, Step,
     StepKind, Value,
@@ -2900,17 +2901,6 @@ pub fn keymap_controls(stored: &Stored, actions: &mut Actions) -> Vec<Control> {
 /// number, and the board refuses screen uploads over Bluetooth and 2.4 GHz.
 fn is_vendor_node(interface: Option<u8>, descriptor: &[u8]) -> bool {
     interface == Some(2) && descriptor.starts_with(&[0x06, 0xFF, 0xFF, 0x09, 0x02])
-}
-
-/// `$XDG_DATA_HOME/rgbgui/backup` (or `~/.local/share/rgbgui/backup`), as the G502 driver uses.
-fn backup_root() -> std::path::PathBuf {
-    std::env::var_os("XDG_DATA_HOME")
-        .map(std::path::PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".local/share"))
-        })
-        .unwrap_or_else(std::env::temp_dir)
-        .join("rgbgui/backup")
 }
 
 pub fn probe() -> io::Result<Vec<Box<dyn Device>>> {
