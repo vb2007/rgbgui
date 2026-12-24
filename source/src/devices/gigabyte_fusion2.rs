@@ -630,7 +630,7 @@ pub fn ruler_frame(n: usize, len: usize) -> Vec<Rgb> {
 // ---------------------------------------------------------------------------------------
 
 use crate::config::{self, Settings};
-use crate::model::{self, Control, Device, DeviceKind, Kind, Scene, ScenePlan, Value};
+use crate::model::{self, Control, Device, DeviceKind, Kind, Reconnect, Scene, ScenePlan, Value};
 use crate::transport::hidraw::{self, Hidraw, HidrawNode};
 use std::io;
 use std::time::{Duration, Instant};
@@ -840,6 +840,8 @@ pub struct Fusion2 {
     /// Saved calibration is applied on the first open only: re-opening after a failed send
     /// must not reset the user's painted per-LED colours.
     calibration_loaded: bool,
+    /// Not reported to `take_reconnected` yet: the board may have booted into its own lighting.
+    fresh: bool,
     info: Option<Info>,
     zones: [ZoneState; 5],
     headers: [HeaderState; 2],
@@ -891,6 +893,7 @@ impl Fusion2 {
             node,
             dev: None,
             calibration_loaded: false,
+            fresh: true,
             info: None,
             zones: std::array::from_fn(|_| ZoneState {
                 wb: WhiteBalance::None,
@@ -1602,6 +1605,67 @@ impl Device for Fusion2 {
             return Err(e);
         }
         self.save_calibration_if_changed()
+    }
+
+    /// Each zone's mode before its parameters, which `plan` refuses without it; a header's LED
+    /// colours before it, so per-LED mode starts with one whole frame. The firmware can't save
+    /// any of this (`support_cmd_flag` 0). The calibration isn't listed: `calibration.conf`
+    /// keeps it.
+    fn volatile_controls(&self) -> &'static [&'static str] {
+        &[
+            "led_c1.mode",
+            "led_c1.brightness",
+            "led_c1.color",
+            "led_c1.speed",
+            "led_c1.colors",
+            "led_c1.flashes",
+            "led_c1.fade",
+            "accent.mode",
+            "accent.brightness",
+            "accent.color",
+            "accent.speed",
+            "accent.colors",
+            "accent.flashes",
+            "accent.fade",
+            "led_c2.mode",
+            "led_c2.brightness",
+            "led_c2.color",
+            "led_c2.speed",
+            "led_c2.colors",
+            "led_c2.flashes",
+            "led_c2.fade",
+            "d_led1.leds",
+            "d_led1.mode",
+            "d_led1.brightness",
+            "d_led1.color",
+            "d_led1.speed",
+            "d_led1.colors",
+            "d_led1.flashes",
+            "d_led1.fade",
+            "d_led2.leds",
+            "d_led2.mode",
+            "d_led2.brightness",
+            "d_led2.color",
+            "d_led2.speed",
+            "d_led2.colors",
+            "d_led2.flashes",
+            "d_led2.fade",
+        ]
+    }
+    fn write_only(&self) -> bool {
+        true
+    }
+    fn forget_shown(&mut self) {
+        self.forget_hardware_state();
+        // the length classes went with the power too; a lost node is opened again
+        match self.dev.as_deref().map(read_info) {
+            Some(Ok(info)) => self.set_info(info),
+            _ => self.dev = None,
+        }
+    }
+    /// Once, when the node first opens: nothing says whether the board lost power since.
+    fn take_reconnected(&mut self) -> Option<Reconnect> {
+        (self.dev.is_some() && std::mem::take(&mut self.fresh)).then_some(Reconnect::PoweredOn)
     }
 }
 
@@ -3552,6 +3616,211 @@ mod tests {
                 "refused: {refuse}"
             );
         }
+    }
+
+    /// A simulated board just powered on: nothing shown, default length classes.
+    fn powered_on() -> std::sync::Arc<std::sync::Mutex<SimState>> {
+        std::sync::Arc::new(std::sync::Mutex::new(SimState {
+            mask: 0,
+            lengths: [0; 3],
+            staged: [None; 8],
+            applied: [None; 8],
+            frames: [vec![0; 3072], vec![0; 3072]],
+            fail_at: None,
+            sent: 0,
+            log: Vec::new(),
+        }))
+    }
+
+    /// Runs the app's worker over `commands` on a fresh driver for `sim`, with the
+    /// calibration verified on this PC: accent Strong, D_LED2 24 LEDs in GRB order.
+    fn run_worker(
+        sim: &std::sync::Arc<std::sync::Mutex<SimState>>,
+        commands: Vec<crate::worker::Command>,
+    ) {
+        let mut d = Fusion2::new(None);
+        d.save_calibration = false;
+        d.sleep = |_| {};
+        let calibration = [
+            ("accent.white_balance.value", "Strong"),
+            ("d_led2.leds.count", "24"),
+            ("d_led2.order.value", "GRB"),
+        ];
+        let calibration = calibration.map(|(k, v)| (k.into(), v.into())).into();
+        d.attach(Box::new(Sim(sim.clone())), || calibration)
+            .unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        commands.into_iter().for_each(|c| tx.send(c).unwrap());
+        drop(tx);
+        crate::worker::run(vec![Box::new(d)], rx, |_| {});
+    }
+
+    /// One test for every look: the driver has one id, so one saved section.
+    #[test]
+    fn a_restore_brings_back_the_last_look_with_one_effect_write_per_zone() {
+        use crate::config::{SETTINGS, load_in, save_in};
+        use crate::worker::Command;
+        let id = Fusion2::new(None).id();
+        let set = |control: &str, value| Command::Set {
+            device: id.clone(),
+            control: control.into(),
+            value,
+        };
+        let mode = |zone: Zone, k| {
+            let id = format!("{}.mode", ZONE_KEYS[zone_index(zone)]);
+            set(&id, mode_index(zone, Mode::Effect(k)))
+        };
+        use EffectKind::*;
+        use Zone::{ChipsetAccent as Accent, DLed2};
+        let red = Value::Color([255, 0, 0]);
+        let speed = |s| Value::Index(SPEEDS.iter().position(|x| x.0 == s).unwrap());
+        // slots given an effect, or emptied (type 0)
+        let slots = |log: &[Packet], emptied: bool| {
+            let slot = |p: &&Packet| {
+                (CMD_EFFECT_BASE..CMD_APPLY).contains(&p[1]) && (p[11] == 0) == emptied
+            };
+            log.iter().filter(slot).count()
+        };
+        // (look, what the user does, effect writes a restore takes)
+        let looks = [
+            (
+                "accent static red",
+                vec![mode(Accent, Static), set("accent.color", red.clone())],
+                1,
+            ),
+            (
+                "D_LED2 static red",
+                vec![mode(DLed2, Static), set("d_led2.color", red.clone())],
+                1,
+            ),
+            (
+                "D_LED2 per LED",
+                vec![
+                    set("d_led2.mode", mode_index(DLed2, Mode::Direct)),
+                    set("d_led2.leds", Value::LedColor(0, [255, 0, 0])),
+                    set("d_led2.leds", Value::LedColor(2, [0, 0, 255])),
+                    set("d_led2.leds", Value::LedColor(23, [0, 255, 0])),
+                ],
+                0,
+            ),
+            // Flash's palette count and the colour must not follow into the cycle. The speed is
+            // resolved by its label once the mode is set, which takes a second write.
+            (
+                "a fast colour cycle over a flash",
+                vec![
+                    mode(DLed2, Flash),
+                    set("d_led2.color", red.clone()),
+                    set("d_led2.colors", Value::Number(3.0)),
+                    mode(DLed2, ColorCycle),
+                    set("d_led2.speed", speed(Speed::Ludicrous)),
+                ],
+                2,
+            ),
+            (
+                "D_LED2 fast red pulse",
+                vec![
+                    mode(DLed2, Pulse),
+                    set("d_led2.color", red.clone()),
+                    set("d_led2.speed", speed(Speed::Fastest)),
+                ],
+                2,
+            ),
+            (
+                "a scene over static red",
+                vec![
+                    mode(DLed2, Static),
+                    set("d_led2.color", red.clone()),
+                    Command::Scene(Scene::TwoColour([255, 0, 0], [0, 0, 255])),
+                ],
+                5,
+            ),
+        ];
+        for (look, commands, writes) in looks {
+            let hand = powered_on();
+            let on = set(crate::restore::TOGGLE, Value::Bool(true));
+            run_worker(&hand, [vec![on], commands].concat());
+            // the next app start after a power-off, however often it refreshes or is asked
+            let restored = powered_on();
+            let start = vec![Command::Refresh, Command::Restore, Command::Refresh];
+            run_worker(&restored, start);
+            let (h, r) = (hand.lock().unwrap(), restored.lock().unwrap());
+            println!("Z790, {look}");
+            for (who, log) in [("by hand", &h.log), ("restored", &r.log)] {
+                for p in log {
+                    let end = match p[1] {
+                        0x58 | 0x59 => 5 + usize::from(p[4]), // LED data in full
+                        _ => p.iter().rposition(|&b| b != 0).unwrap() + 1,
+                    };
+                    println!(" {who}: {:02x?}", &p[..end]);
+                }
+            }
+            assert_eq!(r.applied, h.applied, "{look}: effects");
+            assert_eq!((r.mask, &r.lengths), (h.mask, &h.lengths), "{look}");
+            assert_eq!(r.frames, h.frames, "{look}: per-LED frames");
+            assert_eq!(slots(&r.log, false), writes, "{look}: effect writes");
+            // the accent is freed first, once (#292); without it no slot is emptied
+            let accent = r.applied[2].map_or(0, |_| ACCENT_CLEARS.len());
+            assert_eq!(slots(&r.log, true), accent, "{look}: slots emptied");
+            // every packet but LED data is one the look set by hand sends too
+            let is_leds = |p: &&Packet| matches!(p[1], 0x58 | 0x59);
+            let mut rest = r.log.iter().filter(|p| !is_leds(p));
+            assert!(rest.all(|p| h.log.contains(p)), "{look}");
+            // LED data: by hand the strip goes dark in one full write and then gets each colour;
+            // a restore sends the same full write (command, offset, length) with the colours in
+            let leds = |s: &SimState| s.log.iter().filter(is_leds).copied().collect::<Vec<_>>();
+            let (by_hand, sent) = (leds(&h), leds(&r));
+            assert!(
+                sent.len() <= by_hand.len()
+                    && sent.iter().zip(&by_hand).all(|(a, b)| a[..5] == b[..5]),
+                "{look}: the full-strip write"
+            );
+            if look == "D_LED2 per LED" {
+                let data: Vec<u8> = sent
+                    .iter()
+                    .flat_map(|p| p[5..5 + usize::from(p[4])].to_vec())
+                    .collect();
+                let mut want = vec![0; 24 * 3];
+                want[..3].copy_from_slice(&[0, 255, 0]); // red, in the saved GRB order
+                want[6..9].copy_from_slice(&[0, 0, 255]); // blue
+                want[69..].copy_from_slice(&[255, 0, 0]); // green, the last LED
+                let (strip, past) = data.split_at(want.len());
+                assert_eq!(strip, want);
+                assert!(past.iter().all(|&b| b == 0), "dark past the saved count");
+            } else {
+                assert!(sent.is_empty(), "{look}");
+            }
+            save_in(SETTINGS, &id, &Default::default()).unwrap();
+        }
+
+        // asked while running (a resume, --apply): written again though nothing changed here
+        let sim = powered_on();
+        run_worker(
+            &sim,
+            vec![
+                set(crate::restore::TOGGLE, Value::Bool(true)),
+                mode(DLed2, Static),
+                Command::Refresh,
+                Command::Restore,
+            ],
+        );
+        assert_eq!(
+            slots(&sim.lock().unwrap().log, false),
+            2,
+            "once by hand, once restored"
+        );
+
+        // a reset leaves nothing to restore
+        let sim = powered_on();
+        run_worker(
+            &sim,
+            vec![mode(DLed2, Static), set("reset", Value::Trigger)],
+        );
+        let saved = load_in(SETTINGS, &id);
+        assert_eq!(
+            saved.into_keys().collect::<Vec<_>>(),
+            [crate::restore::TOGGLE]
+        );
+        save_in(SETTINGS, &id, &Default::default()).unwrap();
     }
 
     #[test]
