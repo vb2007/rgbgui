@@ -8,8 +8,8 @@
 use super::{backup_root, write_backup};
 use crate::hidpp::{self, DEVICE_INDEX_WIRED, Hidpp};
 use crate::model::{
-    Action, Control, Device, DeviceKind, Key, Kind, Macro, MacroSize, Scene, ScenePlan, Step,
-    StepKind, Value, valid_usage,
+    Action, Changed, Control, Device, DeviceKind, Key, Kind, Macro, MacroSize, Scene, ScenePlan,
+    Step, StepKind, Value, valid_usage,
 };
 use crate::transport::hidraw;
 use std::collections::{HashMap, HashSet};
@@ -1156,6 +1156,10 @@ pub struct Session<T: Read + Write> {
     /// Bindings read from the mouse that have no name, in the order first seen: the KeyMap
     /// options after the named actions and macro slots (append-only, as the model requires).
     customs: Vec<[u8; 4]>,
+    /// The profiles and macro sectors as a page last showed them or this app wrote them.
+    on_page: HashMap<u16, [u8; SECTOR_SIZE]>,
+    /// For `take_changed`.
+    changed: Option<Changed>,
 }
 
 /// A Save that failed, and whose old contents couldn't be written back (#352): what must still
@@ -1189,6 +1193,10 @@ type CutSectors = HashMap<([u8; 4], u16), Vec<[u8; SECTOR_SIZE]>>;
 struct Kept {
     unsaved: Option<Unsaved>,
     cut_sectors: CutSectors,
+    /// The last mouse, with its `on_page` and `changed`.
+    unit: Option<[u8; 4]>,
+    on_page: HashMap<u16, [u8; SECTOR_SIZE]>,
+    changed: Option<Changed>,
 }
 
 /// In a backup folder: the `unit` of the mouse it's from. Never shown.
@@ -1292,6 +1300,8 @@ impl<T: Read + Write> Session<T> {
             macro_note: None,
             waiting: None,
             customs: Vec::new(),
+            on_page: HashMap::new(),
+            changed: None,
         };
         s.reload()?;
         Ok(s)
@@ -1610,6 +1620,7 @@ impl<T: Read + Write> Session<T> {
                 "sector {sector:#06X} read back differently"
             )));
         }
+        self.on_page.insert(sector, *data);
         Ok(())
     }
 
@@ -1843,6 +1854,7 @@ impl<T: Read + Write> Session<T> {
             self.read_only = None; // it's whole again
         }
         if now == self.staged.sealed() {
+            self.on_page.insert(self.active, now);
             self.flash = Profile(now);
             self.staged = self.flash.clone();
             self.unlit = [false; ZONES];
@@ -1863,6 +1875,7 @@ impl<T: Read + Write> Session<T> {
         }
         self.settle()?;
         if self.cut.is_none() {
+            self.changed = self.changed.max(Some(Changed::Contents));
             return Err(refuse(
                 "the mouse changed meanwhile, so nothing was written; look at the page again",
             ));
@@ -1872,6 +1885,7 @@ impl<T: Read + Write> Session<T> {
         let kept = std::fs::read(dir.join(format!("sector-{:04X}.bin", self.active)))?;
         if self.read_sector(self.active)?[..] != kept[..] {
             self.backup_dir = None; // the next try makes a new one
+            self.changed = self.changed.max(Some(Changed::Contents));
             return Err(refuse(
                 "the profile changed on the mouse meanwhile, so nothing was written; save again",
             ));
@@ -2380,6 +2394,27 @@ impl<T: Read + Write> Session<T> {
         })
     }
 
+    /// Notes whether something else changed what the page is about to show (`take_changed`):
+    /// the shown profile or a macro sector, against what a page showed or this app wrote last.
+    /// Reads nothing. A sector no page showed yet is no change; one our own write left half
+    /// written is, so nothing that waits is saved before the page tells it.
+    fn compare_with_page(&mut self) {
+        let macros = self.macro_slot_sectors();
+        let scanned = macros.filter_map(|s| Some((s, *self.sector_cache.get(&s)?)));
+        for (sector, now) in scanned
+            .chain([(self.active, self.flash.0)])
+            .collect::<Vec<_>>()
+        {
+            if self
+                .on_page
+                .insert(sector, now)
+                .is_some_and(|old| old != now)
+            {
+                self.changed = self.changed.max(Some(Changed::Contents));
+            }
+        }
+    }
+
     /// The macro slots, scanned from the mouse now (the scan cache cleared first).
     fn macro_slots(&mut self) -> io::Result<Vec<Macro>> {
         self.sector_cache.clear();
@@ -2777,11 +2812,19 @@ impl<T: Read + Write> Session<T> {
         if let Kind::Macros { macros, .. } = &macros {
             self.shown_macros = macros.iter().map(|m| m.steps.clone()).collect();
         }
+        self.compare_with_page();
         if let Some((note, _)) = self.macro_note.clone() {
             let note = Control::new("macro_note", "Status", Kind::Readout(note));
             v.push(note.group("Macros"));
         }
         v.push(Control::new("macros", "Macros", macros).group("Macros"));
+        if let Some(dir) = &self.backup_dir {
+            let text = format!(
+                "What your changes replaced on the mouse is in {}",
+                dir.display()
+            );
+            v.push(Control::new("backup", "Backup", Kind::Readout(text)).group("Macros"));
+        }
 
         let battery = match charge {
             Some(state) => format!("{state} ({mv} mV)"),
@@ -3089,6 +3132,14 @@ fn with_session<T: Read + Write, R>(
 ) -> io::Result<R> {
     if session.is_none() {
         let mut new = open()?;
+        // units of zeros can't be told apart
+        if kept.unit.is_some_and(|u| u != new.unit || u == [0; 4]) {
+            new.changed = Some(Changed::OtherDevice);
+        } else {
+            new.on_page = std::mem::take(&mut kept.on_page);
+            new.changed = kept.changed.take();
+        }
+        kept.unit = Some(new.unit);
         new.cut_sectors = std::mem::take(&mut kept.cut_sectors);
         if new.cut_sectors.contains_key(&(new.unit, 0)) {
             let _ = new.reload(); // `open` didn't know that the directory is ours to repair
@@ -3104,6 +3155,8 @@ fn with_session<T: Read + Write, R>(
         && let Some(mut old) = session.take()
     {
         kept.cut_sectors = std::mem::take(&mut old.cut_sectors);
+        kept.on_page = std::mem::take(&mut old.on_page);
+        kept.changed = old.changed;
         kept.unsaved = old.unsaved();
     }
     r
@@ -3124,7 +3177,13 @@ impl Device for G502 {
     }
     fn gone(&self) -> bool {
         let session = self.session.as_ref();
-        session.is_some_and(|s| hidraw::gone(s.h.io()))
+        session.is_none_or(|s| hidraw::gone(s.h.io()))
+    }
+    fn tells_changes(&self) -> bool {
+        true
+    }
+    fn take_changed(&mut self) -> Option<Changed> {
+        self.session.as_mut()?.changed.take()
     }
     fn set(&mut self, control: &str, value: &Value) -> io::Result<()> {
         self.with(|s| s.command(control, value))
@@ -4764,6 +4823,7 @@ mod tests {
                 device: port.id(),
                 control: "macros".into(),
                 value: mine.0.clone(),
+                seen: 0,
             })
             .unwrap();
             drop(tx);
