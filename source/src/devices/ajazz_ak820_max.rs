@@ -4062,6 +4062,7 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
                 }
                 self.host.picture = colors.iter().map(|c| Some(*c)).collect();
                 self.host.picture_number = number;
+                self.host.picture_stored = Some(colors.to_vec()); // so Apply finds it as shown (#364)
                 self.host.edits.remove(&number);
                 self.picture_read = true; // the page shows what's on the board now
             }
