@@ -3114,24 +3114,28 @@ mod tests {
     #[test]
     fn a_click_after_the_refusal_or_after_a_success_runs() {
         let apply = || set_on("doubtful", "apply", Value::Trigger);
-        // call 4 is the read after the edit: the refusal has been shown by then
-        let edit = set_on("doubtful", "key", Value::LedColor(1, [1; 3]));
-        let (tx, rx) = mpsc::channel();
-        let writes = Arc::default();
-        let device = Doubtful {
-            refuse: 1,
-            at: 4,
-            clicks: vec![apply()],
-            calls: 0,
-            tx: Some(tx.clone()),
-            writes: Arc::clone(&writes),
-        };
-        for c in [apply(), edit] {
-            tx.send(c).unwrap();
+        let edit = || set_on("doubtful", "key", Value::LedColor(1, [1; 3]));
+        let discard = || set_on("doubtful", "discard", Value::Trigger);
+        // clicked during the second command, so after the first one's refusal was sent; when
+        // that one is a refused press, the click joins the same batch
+        for (second, name, refuse) in [(edit(), "key", 1), (discard(), "discard", 2)] {
+            let (tx, rx) = mpsc::channel();
+            let writes = Arc::default();
+            let device = Doubtful {
+                refuse,
+                at: 3,
+                clicks: vec![apply()],
+                calls: 0,
+                tx: Some(tx.clone()),
+                writes: Arc::clone(&writes),
+            };
+            for c in [apply(), second] {
+                tx.send(c).unwrap();
+            }
+            drop(tx);
+            run(vec![Box::new(device)], rx, |_| {});
+            assert_eq!(*writes.lock().unwrap(), ["apply", name, "apply"]);
         }
-        drop(tx);
-        run(vec![Box::new(device)], rx, |_| {});
-        assert_eq!(*writes.lock().unwrap(), ["apply", "key", "apply"]);
         // nothing was refused: two presses stay two
         let (writes, _) = click(0, apply(), 1, vec![apply()]);
         assert_eq!(writes, ["apply", "apply"]);
