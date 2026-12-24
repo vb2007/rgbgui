@@ -95,9 +95,9 @@ mkdir /opt/linked/share/applications && chmod 2775 /opt/linked/share/application
 for d in bin share/icons; do if test -L /opt/linked/$d; then echo "$d is still a link"; else echo "LINK REPLACED: $d"; fi; done
 if cmp -s rgbgui /opt/real/bin/rgbgui && test -e /opt/real/hicolor/48x48/apps/io.github.vb2007.rgbgui.png; then echo "installed through them"; else echo "NOT INSTALLED THROUGH THEM"; fi
 echo "rights that were there: $(stat -c %a /opt/linked/share/applications)"
-closed=$(find /opt/linked/ /opt/real/hicolor -type d ! -perm -755); if test -z "$closed"; then echo "umask 077: no closed folder"; else echo "CLOSED FOLDERS: $closed"; fi
+closed=$(find /opt/linked/ /opt/real/hicolor -type d ! -perm -755 2>/dev/null) || true; if test -z "$closed"; then echo "umask 077: no closed folder"; else echo "CLOSED FOLDERS: $closed"; fi
 umask 077; SUDO_USER=tester ./install.sh --prefix /opt/linked --autostart >/dev/null 2>&1; umask 022
-stat -c 'the user'"'"'s entry follows the umask: %a' /home/tester/.config/autostart/rgbgui-apply.desktop
+stat -c 'the user'"'"'s entry, with umask 077: %a' /home/tester/.config/autostart/rgbgui-apply.desktop
 SUDO_USER=tester ./uninstall.sh --prefix /opt/linked >/dev/null 2>&1
 if test -L /opt/linked/bin && test -e /opt/real/bin/mine && ! test -e /opt/real/bin/rgbgui; then echo "uninstalled through them"; else echo "UNINSTALL BROKE A LINK"; fi
 rm -rf /opt/linked /opt/real /home/tester/.config/autostart
