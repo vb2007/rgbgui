@@ -9,7 +9,7 @@ usage() {
     echo "Use the same --prefix as for install.sh (default /usr/local)."
     echo "It stops the fan helper first, which hands its fans back."
     echo "--purge also deletes your settings in ~/.config/rgbgui, the fan helper's curves in"
-    echo "/etc/rgbgui and the rgbgui group."
+    echo "/etc/rgbgui and the rgbgui group, unless another install still uses them."
 }
 
 prefix=/usr/local
@@ -47,9 +47,18 @@ fi
 # another install (a second --prefix): its helper, curves and group stay (#428).
 fand=$prefix/lib/rgbgui/rgbgui-fand
 units="rgbgui-fand.socket rgbgui-fand.service"
+# The helper that runs, as install.sh asks, else the one the unit starts: a second copy's unit can
+# hide the running one's, and a unit edited by hand can start it through another program. Only an
+# rgbgui-fand that is still there counts.
 unit_program() {
-    systemctl show -p ExecStart --value rgbgui-fand.service 2>/dev/null |
-        sed -n 's/^{ path=\([^ ;]*\) .*/\1/p'
+    pid=$(systemctl show -p MainPID --value rgbgui-fand.service 2>/dev/null) || pid=
+    program=$(readlink "/proc/$pid/exe" 2>/dev/null) || program=$(
+        systemctl show -p ExecStart --value rgbgui-fand.service 2>/dev/null |
+            sed -n 's/^{ path=\([^ ;]*\) .*/\1/p')
+    program=${program% (deleted)} # updated since it started
+    case $program in
+        */rgbgui-fand) if [ -x "$program" ]; then echo "$program"; fi ;;
+    esac
 }
 other=$(unit_program)
 if [ -n "$other" ] && [ "$(realpath -m -- "$other")" != "$(realpath -m -- "$fand")" ]; then
@@ -148,16 +157,14 @@ if [ -n "$home" ]; then
 fi
 
 config=$home/.config/rgbgui
-if [ -n "$purge" ]; then
-    if [ -n "$other" ]; then
-        echo "Kept the fan curves in /etc/rgbgui and the rgbgui group for the other install."
-    else
-        groupdel rgbgui 2>/dev/null || true
-        # the helper's curves and state: a reinstall would otherwise bring old curves back
-        if [ -d /etc/rgbgui ]; then
-            rm -rf /etc/rgbgui /run/rgbgui-fand
-            echo "Deleted the fan helper's curves in /etc/rgbgui."
-        fi
+if [ -n "$purge" ] && [ -n "$other" ]; then
+    echo "Kept your settings, the fan curves and the rgbgui group: the other install uses them."
+elif [ -n "$purge" ]; then
+    groupdel rgbgui 2>/dev/null || true
+    # the helper's curves and state: a reinstall would otherwise bring old curves back
+    if [ -d /etc/rgbgui ]; then
+        rm -rf /etc/rgbgui /run/rgbgui-fand
+        echo "Deleted the fan helper's curves in /etc/rgbgui."
     fi
     if [ -n "$home" ] && [ -d "$config" ]; then
         if as_user rm -rf -- "$config"; then

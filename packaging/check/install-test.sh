@@ -103,15 +103,19 @@ STUB
 helper() { # what the last uninstall did, from its output
     if grep -q "systemctl disable" /tmp/out; then echo "helper turned off"; else echo "helper left alone"; fi
     if test -e /etc/rgbgui/fans.conf && getent group rgbgui >/dev/null; then echo "curves and group kept"; else echo "curves and group gone"; fi
+    if test -e /home/tester/.config/rgbgui/scenes.conf; then echo "settings kept"; else echo "settings gone"; fi
     grep -E "another install|other install|no RGB GUI" /tmp/out || true
 }
 ./install.sh >/dev/null 2>&1; ./install.sh --prefix /opt/rgbgui >/dev/null 2>&1
 mkdir -p /etc/rgbgui && echo x >/etc/rgbgui/fans.conf
+runuser -u tester -- sh -c 'mkdir -p ~/.config/rgbgui && echo x >~/.config/rgbgui/scenes.conf'
+export SUDO_USER=tester
 echo "-- a second copy goes"; ./uninstall.sh --prefix /opt/rgbgui --purge >/tmp/out 2>&1; helper
 echo "-- the wrong prefix"; ./uninstall.sh --prefix /usr >/tmp/out 2>&1; helper
 echo "-- moved to /usr, the old copy goes"
 ./install.sh --prefix /usr >/dev/null 2>&1; ./uninstall.sh --purge >/tmp/out 2>&1; helper
 echo "-- the last one goes"; ./uninstall.sh --prefix /usr --purge >/tmp/out 2>&1; helper
+unset SUDO_USER
 mv /tmp/stub-systemctl /tmp/stub/systemctl
 echo "== login autostart (#257)"
 a=/home/tester/.config/autostart/rgbgui-apply.desktop
