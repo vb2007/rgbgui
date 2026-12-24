@@ -85,7 +85,7 @@ for p in / /. /usr/..; do
     done
 done
 echo "== custom prefix /opt/rgbgui"; snap >/tmp/before5
-./install.sh --prefix /opt/rgbgui >/dev/null 2>&1; ./uninstall.sh --prefix /opt/rgbgui >/dev/null 2>&1; snap >/tmp/after5
+./install.sh --prefix /opt/rgbgui 2>&1 | grep "fan helper"; ./uninstall.sh --prefix /opt/rgbgui >/dev/null 2>&1; snap >/tmp/after5
 echo "left behind:"; comm -3 /tmp/before5 /tmp/after5 | grep -v '/home/tester/.config' || true
 echo "== another install's fan helper, its curves and the group stay (#428)"
 cp /tmp/stub/systemctl /tmp/stub-systemctl
