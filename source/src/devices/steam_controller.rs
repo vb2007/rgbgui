@@ -666,8 +666,6 @@ impl SteamController {
         }
     }
 
-    /// The cheap checks, run on every poll and again right before every write: Steam, and
-    /// hid-steam's `lizard_mode`. Lets go of a held slot when it must.
     /// The slots' paths now: after a replug the old ones can be other devices (#341). An empty
     /// path is a slot that isn't there.
     fn locate_slots(&mut self) {
@@ -676,6 +674,8 @@ impl SteamController {
         }
     }
 
+    /// The cheap checks, run on every poll and again right before every write: Steam, and
+    /// hid-steam's `lizard_mode`. Lets go of a held slot when it must.
     fn refresh_guards(&mut self) {
         self.locate_slots();
         let steam = self.steam_now();
