@@ -136,7 +136,7 @@ export component KeyGridEditor inherits VerticalLayout {
         }
 
         if Backend.position(Backend.grid-edit.cells, -1) >= 0: Text {
-            text: "Cells showing — are unknown; Apply writes them as the first choice their column allows.";
+            text: "Cells showing — are unknown; Apply writes them as the first choice their column allows, if the device accepts it.";
             wrap: word-wrap;
             color: Theme.muted;
         }

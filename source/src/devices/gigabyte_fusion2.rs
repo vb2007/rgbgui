@@ -1212,7 +1212,11 @@ impl Fusion2 {
                 max_leds: MAX_ARGB_LEDS,
                 colors: hs.leds.clone(),
             };
-            out.push(Control::new(&id("leds"), "LEDs", strip).group(group));
+            out.push(
+                Control::new(&id("leds"), "LEDs", strip)
+                    .group(group)
+                    .help("These colours show only in the Per LED mode."),
+            );
             out.push(
                 Control::new(
                     &id("ruler"),
