@@ -73,6 +73,8 @@ struct Mock {
     /// When the last picture upload went out: like the AK820, the screen takes no other for a
     /// while (`COOLDOWN`), and its control reads as disabled meanwhile.
     uploaded: Option<std::time::Instant>,
+    /// Changed since "Save to device", see `Device::unsaved`.
+    unsaved: bool,
 }
 
 const COOLDOWN: std::time::Duration = std::time::Duration::from_secs(1);
@@ -86,6 +88,7 @@ impl Mock {
             state,
             denied: false,
             uploaded: None,
+            unsaved: false,
         }
     }
 
@@ -182,6 +185,13 @@ impl Device for Mock {
             ));
         }
         apply(&mut self.state, control, value)?;
+        // as on the G502, whose lighting doesn't count, and the AK820's key colours
+        self.unsaved = match (self.id, control, value) {
+            (_, "save", _) => false,
+            ("mock:mouse", c, _) if c != "color" => true,
+            ("mock:keyboard", _, Value::LedColor(..)) => true,
+            _ => self.unsaved,
+        };
         // Count presses in a readout, so tests can see that no press was lost.
         if *value == Value::Trigger {
             // as slow as a real save to flash, so later commands queue up behind it
@@ -193,6 +203,13 @@ impl Device for Mock {
             }
         }
         Ok(())
+    }
+
+    fn unsaved(&self) -> Option<String> {
+        self.unsaved.then(|| match self.kind {
+            DeviceKind::Mouse => "changes not saved to the mouse".into(),
+            _ => "key colours not applied".into(),
+        })
     }
 
     /// The mouse's logo colour, so the restore switch (#82) shows and can be tested.
@@ -446,6 +463,8 @@ fn mouse() -> Vec<Control> {
         )
         .group("Buttons"),
         Control::new("battery", "Battery", Kind::Readout("85 %".into())).group("Info"),
+        // last, so the e2e focus walks above it keep their Tab order
+        Control::new("save", "Save to mouse", Kind::Action),
     ]
 }
 
