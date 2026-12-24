@@ -58,7 +58,8 @@ pub(crate) fn exchange(socket: &Path, req: &Json, deadline: Duration) -> io::Res
         }
         stream.set_read_timeout(Some(left()))?;
         match stream.read(&mut buf).map_err(timed_out)? {
-            0 => break,
+            // it ended or gave up on us: whatever came is no whole reply
+            0 => return Err(io::ErrorKind::UnexpectedEof.into()),
             n => line.extend_from_slice(&buf[..n]),
         }
     }
