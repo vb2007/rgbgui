@@ -21,7 +21,7 @@ use std::{
 };
 
 const HWMON: &str = "/sys/class/hwmon";
-pub(crate) const NVIDIA_GPUS: &str = "/proc/driver/nvidia/gpus";
+pub const NVIDIA_GPUS: &str = "/proc/driver/nvidia/gpus";
 
 /// One device for every hwmon chip (and NVIDIA GPU) on the machine. Probing only lists sysfs.
 pub fn probe() -> io::Result<Vec<Box<dyn Device>>> {
@@ -197,7 +197,7 @@ fn why(e: &io::Error) -> String {
     match e.kind() {
         io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => {
             "the fan helper isn't running; once it's installed: \
-             sudo systemctl enable --now rgbgui-fand.socket"
+             sudo systemctl enable --now rgbgui-fand.socket rgbgui-fand.service"
                 .into()
         }
         io::ErrorKind::PermissionDenied => {
@@ -1083,7 +1083,7 @@ mod tests {
         (group.into(), label.into(), value.into())
     }
 
-    const NOT_RUNNING: &str = "the fan helper isn't running; once it's installed: sudo systemctl enable --now rgbgui-fand.socket";
+    const NOT_RUNNING: &str = "the fan helper isn't running; once it's installed: sudo systemctl enable --now rgbgui-fand.socket rgbgui-fand.service";
     const NO_GROUP: &str =
         "join the rgbgui group, then log in again: sudo usermod -aG rgbgui $USER";
 
