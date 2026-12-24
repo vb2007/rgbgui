@@ -1714,7 +1714,6 @@ impl<T: Read + Write> Session<T> {
         self.write_sector(self.active, &data).map_err(|e| {
             // the next try backs up what this one left
             self.backup_dir = None;
-            self.stuck();
             io::Error::other(format!(
                 "repairing profile {} failed: {e}; your changes are kept, so you can save again or discard them",
                 self.active
@@ -1731,14 +1730,11 @@ impl<T: Read + Write> Session<T> {
         let checked = self.validate(&self.staged);
         let checked = checked.and_then(|()| self.check_new_macro_bindings());
         checked.map_err(|e| match e.kind() {
-            io::ErrorKind::InvalidInput => {
-                self.stuck();
-                refuse(format!(
-                    "{e}. Profile {} isn't repaired yet: give the button that runs the macro \
-                     another action, or discard the changes",
-                    self.active
-                ))
-            }
+            io::ErrorKind::InvalidInput => refuse(format!(
+                "{e}. Profile {} isn't repaired yet: give the button that runs the macro \
+                 another action, or discard the changes",
+                self.active
+            )),
             _ => e,
         })
     }
@@ -1784,7 +1780,8 @@ impl<T: Read + Write> Session<T> {
     pub fn save(&mut self) -> io::Result<()> {
         self.settle()?;
         if self.cut.is_some() {
-            return self.repair();
+            // whatever stopped it, Discard opens: nobody is trapped
+            return self.repair().inspect_err(|_| self.stuck());
         }
         if self.waiting.is_some() && !self.dirty() {
             return Err(refuse(KEPT_FOR_OTHER));
@@ -4446,6 +4443,23 @@ mod tests {
         assert_eq!(writes(&m, from), []);
         let text = says(&mut m);
         assert!(text.contains("damaged") && text.contains(&good), "{text}");
+    }
+
+    #[test]
+    fn a_repair_without_a_backup_writes_nothing_and_can_be_given_up() {
+        let mut m = cut_off_save("cut-no-backup", half);
+        m.page();
+        let root = m.session.as_ref().unwrap().backup_root.clone();
+        let aside = root.with_extension("aside");
+        std::fs::rename(&root, &aside).unwrap();
+        std::fs::write(&root, "not a folder").unwrap();
+        let from = sent(&m);
+        m.press("save@1", Value::Trigger).unwrap_err();
+        assert_eq!(writes(&m, from), []);
+        std::fs::remove_file(&root).unwrap();
+        std::fs::rename(&aside, &root).unwrap();
+        m.press("discard", Value::Trigger).unwrap();
+        assert!(says(&mut m).contains("damaged"));
     }
 
     #[test]
