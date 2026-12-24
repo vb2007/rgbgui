@@ -43,6 +43,11 @@ export component SearchList inherits VerticalLayout {
     }
 
     Edged {
+        takes-press: root.enabled && !search.has-focus;
+        focus-field => {
+            search.focus();
+        }
+
         search := LineEdit {
             enabled: root.enabled;
             placeholder-text: "Search";

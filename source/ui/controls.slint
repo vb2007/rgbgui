@@ -291,6 +291,8 @@ export component ControlRow inherits VerticalLayout {
                         if control.confirm == "" {
                             Backend.trigger(device, control.id);
                         } else {
+                            // the focus comes from this row: see fit-combobox.slint, show-list
+                            action.focus();
                             ask.show();
                         }
                     }

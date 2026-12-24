@@ -272,6 +272,7 @@ export component ColorSwatch inherits Rectangle {
 
     function open() {
         if root.enabled {
+            fs.focus(); // see fit-combobox.slint, show-list
             popup.show();
         }
     }
@@ -317,7 +318,6 @@ export component ColorSwatch inherits Rectangle {
             enabled: root.enabled;
             mouse-cursor: pointer;
             clicked => {
-                fs.focus();
                 root.open();
             }
         }

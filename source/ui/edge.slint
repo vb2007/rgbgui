@@ -12,12 +12,37 @@ export component Edge inherits Rectangle {
     border-color: Theme.border;
 }
 
+// Placed over a LineEdit in a row that can go: Slint 1.19 opens the field's own right-click menu
+// without giving the field the focus (#435; see fit-combobox.slint, show-list). Enabled only while
+// the field has no focus: focusing it on the press turns this off, and Slint passes the same press
+// on to the field.
+export component FocusOnPress inherits TouchArea {
+    callback focus-field();
+    mouse-cursor: text;
+    pointer-event(e) => {
+        if e.kind == PointerEventKind.down {
+            root.focus-field();
+        }
+    }
+}
+
 // Rings a LineEdit (FitComboBox and NumberBox ring themselves), 1 px outside it: clear
 // of the field's own focus ring, and inside the wrapper, so a scroll view can't clip it.
 export component Edged inherits Rectangle {
+    // see FocusOnPress
+    in property <bool> takes-press;
+    callback focus-field();
+
     HorizontalLayout {
         padding: 1px;
         @children
+    }
+
+    FocusOnPress {
+        enabled: root.takes-press;
+        focus-field => {
+            root.focus-field();
+        }
     }
 
     Edge { }
