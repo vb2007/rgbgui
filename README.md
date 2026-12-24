@@ -37,7 +37,7 @@ cd "rgbgui-$v-x86_64-linux"
 sudo ./install.sh
 ```
 
-The installer puts the app in `/usr/local/bin`, its menu entry and icon in `/usr/local/share`, and the [device rules](#device-permissions) in `/usr/local/lib/udev/rules.d` and `/usr/local/lib/modules-load.d`, leaving `/etc` to you. Then it loads `i2c-dev` and reloads the udev rules. After that, reboot, or log out and back in, so your user can open the devices. A reboot is surest: permissions set by other tools' rules, such as OpenRGB's, stay until the device node is recreated. `--prefix /usr` installs under `/usr` instead; any other prefix works for the app, but udev, modules-load.d and systemd read only `/usr` and `/usr/local`. Running it again upgrades in place.
+The installer puts the app in `/usr/local/bin`, its menu entry and icon in `/usr/local/share`, and the [device rules](#device-permissions) in `/usr/local/lib/udev/rules.d` and `/usr/local/lib/modules-load.d`, leaving `/etc` to you. Then it loads `i2c-dev` and reloads the udev rules. After that, reboot, or log out and back in, so your user can open the devices. A reboot is surest: permissions set by other tools' rules, such as OpenRGB's, stay until the device node is recreated. `--prefix /usr` installs under `/usr` instead; any other prefix works for the app, but udev, modules-load.d and systemd read only `/usr` and `/usr/local`. Running it again upgrades in place, and restarts the [fan helper](#fan-helper) if it's running. After an NVIDIA driver update it leaves the old helper running instead, until you reboot.
 
 From v1.3.0 on, it also installs the [fan helper](#fan-helper), turned off.
 
