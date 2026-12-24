@@ -184,19 +184,32 @@ fn a_cancel_says_what_is_left_on_the_keyboard() {
     dev.set(ID, &Value::Trigger).unwrap();
 }
 
+/// A failed page, then the keyboard back as a new USB node: nothing more goes to the old one,
+/// and the new one is identified first, after the silence.
 #[test]
-fn a_failed_page_ends_the_upload_without_a_retry() {
-    let mut dev = started(&["a501"]);
+fn a_failed_page_ends_the_upload_and_the_link() {
+    let mut dev = sim_reopening(vec![Some(vec!["a501"]), None, Some(PASS.to_vec())]);
+    dev.set(ID, &Value::Animation(plain(&[RED, BLUE]), 250))
+        .unwrap();
     dev.background(SLICE, &|| false).unwrap();
-    let before = log(&dev).len();
     FAIL_SET.with(|f| f.set(Some(op::SCREEN_DATA)));
     assert!(
         dev.background(SLICE, &|| false).unwrap(),
         "so the UI hears of it"
     );
     FAIL_SET.with(|f| f.set(None));
-    assert_eq!(log(&dev).len(), before + 1);
+    assert!(dev.link.is_none(), "the old node is closed");
+    let failed = dev.pacing.last_transfer;
     let (progress, note) = shown(&mut dev);
+    assert!(dev.link.is_none(), "shown from memory");
+    assert!(!dev.background(SLICE, &|| false).unwrap());
+    assert!(dev.controls().is_err(), "not back yet");
+    let back = shown(&mut dev);
+    assert_eq!(back, (None, note.clone()), "still says how it ended");
+    let new = &dev.link.as_ref().unwrap().0.transport.log;
+    assert_eq!((new[0].1, new[0].2), ('S', op::IDENTIFY));
+    assert!(new[0].0 >= failed + POST_SET);
+    assert!(new.iter().all(|e| e.2 != op::SCREEN_DATA));
     assert_eq!(progress, None);
     assert!(
         note.starts_with("Upload stopped: ") && note.ends_with(INCOMPLETE),
@@ -206,22 +219,145 @@ fn a_failed_page_ends_the_upload_without_a_retry() {
 
 #[test]
 fn a_suspend_ends_the_upload() {
+    // before the first slice (no announce either), and between two
+    for (slices, left) in [(0, "No frame was sent."), (1, INCOMPLETE)] {
+        let mut dev = started(&["a501"]);
+        for _ in 0..slices {
+            dev.background(SLICE, &|| false).unwrap();
+        }
+        let last = dev.link.as_ref().unwrap().0.pacing().last_transfer;
+        ASLEEP.with(|a| a.set(Duration::from_secs(60)));
+        dev.background(SLICE, &|| false).unwrap();
+        ASLEEP.with(|a| a.set(Duration::ZERO));
+        assert_eq!(dev.pacing.last_transfer, last, "sent something");
+        let note = format!("Upload stopped: the computer was suspended. {left}");
+        assert_eq!(shown(&mut dev), (None, note));
+    }
+}
+
+/// What goes out has passed `whole`, whatever `start_animation` was given.
+#[test]
+fn an_animation_that_is_not_whole_is_never_announced() {
     let mut dev = started(&["a501"]);
+    let last = dev.link.as_ref().unwrap().0.pacing().last_transfer;
+    dev.animation.as_mut().unwrap().pages[7] = packet(0xAC, &[]);
     dev.background(SLICE, &|| false).unwrap();
-    let before = log(&dev).len();
-    ASLEEP.with(|a| a.set(Duration::from_secs(60)));
+    assert_eq!(dev.pacing.last_transfer, last, "sent something");
+    let note = "Upload stopped: not a whole animation. No frame was sent.";
+    assert_eq!(shown(&mut dev), (None, note.into()));
+}
+
+#[test]
+fn the_announce_waits_out_the_silence_after_a_write() {
+    let mut dev = started(&["a501"]);
+    let link = &mut dev.link().unwrap().0;
+    link.write(&packet(op::SET_LEDPARAM, &[1])).unwrap();
+    let wrote = link.pacing().last_transfer;
     dev.background(SLICE, &|| false).unwrap();
-    ASLEEP.with(|a| a.set(Duration::ZERO));
-    assert_eq!(log(&dev).len(), before);
-    let note = format!("Upload stopped: the computer was suspended. {INCOMPLETE}");
-    assert_eq!(shown(&mut dev), (None, note));
+    assert!(log(&dev)[0].0 >= wrote + POST_SET);
+}
+
+/// Any write, not only an upload: the next start's first read must not come too soon.
+#[test]
+fn closing_waits_out_the_silence() {
+    let mut dev = sim(&[]);
+    let clock = dev.clock.clone();
+    let link = &mut dev.link().unwrap().0;
+    link.write(&packet(op::SET_LEDPARAM, &[1])).unwrap();
+    let quiet = link.pacing().quiet_until;
+    dev.drop_link();
+    drop(dev);
+    assert_eq!(clock.now(), quiet);
+    // and no longer than that
+    let dev = sim(&[]);
+    let clock = dev.clock.clone();
+    drop(dev);
+    assert_eq!(clock.now(), Duration::ZERO);
+}
+
+/// The simulated keyboard seen from outside the worker, in real time.
+#[derive(Clone, Default)]
+struct Wire(std::sync::Arc<std::sync::Mutex<Vec<(Instant, Report)>>>);
+
+impl Transport for Wire {
+    fn set(&mut self, r: &Report) -> io::Result<()> {
+        self.0.lock().unwrap().push((Instant::now(), *r));
+        Ok(())
+    }
+    fn get(&mut self) -> io::Result<Report> {
+        let asked = self.0.lock().unwrap().last().unwrap().1;
+        let mut known = IDENTIFY
+            .iter()
+            .chain(&PASS)
+            .chain(&["a501"])
+            .map(|r| hex(r));
+        Ok(known.find(|r| r[0] == asked[0]).unwrap_or(asked))
+    }
+}
+
+/// The real worker, with commands queued during the upload and then a quit (r5's review).
+#[test]
+fn quitting_sends_no_more_pages_and_waits_out_the_silence() {
+    use crate::worker::{Command, run};
+    let wire = Wire::default();
+    let opened = wire.clone();
+    let open = Box::new(move || Ok(opened.clone()));
+    let mut dev = Ak820Max::new("quit:kb".into(), open, SystemClock(Instant::now()));
+    dev.modes_key = "quit-kb".into();
+    dev.marks = load_marks(&dev.modes_key);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || run(vec![Box::new(dev)], rx, |_| {}));
+    let set = |control: &str, value| Command::Set {
+        device: "quit:kb".into(),
+        control: control.into(),
+        value,
+    };
+    let until = |n: usize| {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let pages = || {
+            wire.0
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|e| e.1[0] == op::SCREEN_DATA)
+                .count()
+        };
+        while pages() < n {
+            assert!(Instant::now() < deadline, "no page {n}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    tx.send(set(ID, Value::Animation(plain(&[RED, BLUE]), 250)))
+        .unwrap();
+    until(10);
+    for command in [
+        Command::Refresh,
+        set("backlight", Value::Bool(false)),
+        Command::Scene(Scene::Off),
+        Command::Restore,
+    ] {
+        tx.send(command).unwrap();
+    }
+    until(15);
+    drop(tx);
+    worker.join().unwrap();
+    let ended = Instant::now();
+    let log = wire.0.lock().unwrap();
+    let from = log.iter().position(|e| e.1[0] == op::SCREEN_START).unwrap();
+    let (up, sent) = (two_colours(), &log[from + 1..]);
+    assert!(sent.len() < 100, "went on after the quit");
+    assert!(sent.iter().zip(&up.pages).all(|(e, page)| e.1 == *page));
+    assert!(sent.windows(2).all(|w| w[1].0 - w[0].0 >= SCREEN_GAP));
+    assert!(ended - sent.last().unwrap().0 >= POST_SET);
 }
 
 #[test]
 fn a_screen_that_never_answers_gets_no_frame() {
+    let mut l = link(&["a500"; 10]);
+    two_colours().send_until(&mut l, usize::MAX).unwrap_err();
+    assert_eq!(sent(&l), [op::SCREEN_START; 10]);
     let mut dev = started(&["a500"; 10]);
     dev.background(SLICE, &|| false).unwrap();
-    assert!(log(&dev).iter().all(|e| e.2 != op::SCREEN_DATA));
     let (progress, note) = shown(&mut dev);
     assert_eq!(progress, None);
     assert!(note.ends_with("No frame was sent."), "{note}");

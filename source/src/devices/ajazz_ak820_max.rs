@@ -2939,6 +2939,8 @@ struct Ak820Max<T: Transport, C: Clock> {
     clock: C,
     /// The open link and the firmware revision it identified.
     link: Option<(Link<T, C>, String)>,
+    /// The last link's firmware revision, for a cached state shown after it dropped.
+    revision: String,
     state: Option<State>,
     host: Host,
     /// Pacing kept across links (see `Pacing`).
@@ -2955,7 +2957,7 @@ struct Ak820Max<T: Transport, C: Clock> {
     backed_up: Vec<String>,
     /// A `background` slice loaded something, ran to its end (no command cut it short), and
     /// nothing was written since: the next `controls()` serves the cached state, with no
-    /// transfer (#255).
+    /// transfer (#255). Also after an animation ended, however it did, so its outcome shows.
     cached: bool,
     /// Why the last `background` slice stopped with an error, until a slice loads again.
     load_error: Option<String>,
@@ -2969,6 +2971,18 @@ struct Ak820Max<T: Transport, C: Clock> {
     animation_note: String,
 }
 
+/// Waits out the silence after the last write, as the next start knows nothing of it: its first
+/// read, too soon, could stall the endpoint until a replug (#11).
+impl<T: Transport, C: Clock> Drop for Ak820Max<T, C> {
+    fn drop(&mut self) {
+        let pacing = self.link.as_ref().map_or(self.pacing, |(l, _)| l.pacing());
+        let left = pacing.quiet_until.saturating_sub(self.clock.now());
+        if !left.is_zero() {
+            self.clock.sleep(left);
+        }
+    }
+}
+
 impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
     fn new(id: String, open: Box<dyn FnMut() -> io::Result<T> + Send>, clock: C) -> Self {
         Self {
@@ -2977,6 +2991,7 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
             open,
             clock,
             link: None,
+            revision: String::new(),
             state: None,
             host: Host::default(),
             pacing: Pacing::default(),
@@ -3049,6 +3064,7 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
             let mut link = Link::resume((self.open)()?, self.clock.clone(), self.pacing);
             let revision = identify(&mut link)?;
             self.name = "AJAZZ AK820 MAX".into();
+            self.revision = revision.clone();
             self.link = Some((link, revision));
             self.picture_read = false;
             // the board may have changed while the link was down (another tool, a replug)
@@ -3400,9 +3416,9 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
         // right after a slice that only loaded keymaps or macros, the state read before holds;
         // and no read goes between an animation's pages
         if (std::mem::take(&mut self.cached) || self.animation.is_some())
-            && let (Some(state), Some((_, revision))) = (self.state.clone(), &self.link)
+            && let Some(state) = self.state.clone()
         {
-            let revision = revision.clone();
+            let revision = self.revision.clone();
             return Ok(self.assemble(&revision, &state));
         }
         let detection = !std::mem::replace(&mut self.detected, true);

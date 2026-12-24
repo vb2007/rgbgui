@@ -72,6 +72,14 @@ impl Animation {
             })
     }
 
+    /// The keyboard may have lost power, and with it the frames so far.
+    fn not_suspended(&self, clock: &impl Clock) -> io::Result<()> {
+        if clock.asleep().saturating_sub(self.asleep) > Duration::from_millis(100) {
+            return Err(io::Error::other("the computer was suspended"));
+        }
+        Ok(())
+    }
+
     /// The upload up to page `end`, for the live test.
     #[cfg(test)]
     pub(super) fn send_until<T: Transport, C: Clock>(
@@ -118,6 +126,7 @@ impl<T: Transport, C: Clock> Link<T, C> {
             if stop() {
                 return Ok(());
             }
+            up.not_suspended(&self.clock)?;
             let ready = self.announce_screen(&up.start);
             self.page_sent();
             ready?;
@@ -127,9 +136,7 @@ impl<T: Transport, C: Clock> Link<T, C> {
         while up.sent < up.pages.len() && self.clock.now() - begin < budget && !stop() {
             self.wait_until(self.pacing.last_transfer + SCREEN_GAP);
             // after the wait, which a suspend may have stretched
-            if self.clock.asleep().saturating_sub(up.asleep) > Duration::from_millis(100) {
-                return Err(io::Error::other("the computer was suspended"));
-            }
+            up.not_suspended(&self.clock)?;
             let sent = self.transport.set(&up.pages[up.sent]);
             self.page_sent();
             sent?;
@@ -185,7 +192,11 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
         };
         let frames = up.pages.len() / FRAME_PAGES;
         match link.send_animation(up, budget, stop) {
-            Err(e) => self.end_animation(Some(&e.to_string())),
+            // the next command identifies the board again
+            Err(e) => {
+                self.drop_link();
+                self.end_animation(Some(&e.to_string()));
+            }
             Ok(()) if up.sent == up.pages.len() => {
                 self.animation = None;
                 self.animation_note = format!("Sent {frames} frames.");
