@@ -9,8 +9,8 @@ use rgbgui::instance::{self, Request};
 use rgbgui::scene::SceneArg;
 use rgbgui::worker::Command;
 use std::error::Error;
-use std::rc::Rc;
-use std::time::Duration;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 // needs Slint debug info, which only debug builds carry (build.rs)
 #[cfg(all(test, debug_assertions))]
@@ -57,7 +57,11 @@ fn main() -> Result<(), Box<dyn Error>> {
         .any(|a| a.to_string_lossy().starts_with("--apply"))
     {
         let mock = std::env::var_os("RGBGUI_MOCK").is_some();
-        let here = || rgbgui::worker::apply(rgbgui::devices::detect());
+        let stop = Arc::new(AtomicBool::new(false));
+        let hurry = stop.clone();
+        // the process ends by itself once the restore is done
+        end_on_signals(|| (), move || hurry.store(true, Ordering::Release));
+        let here = || rgbgui::worker::apply(rgbgui::devices::detect(), &stop);
         std::process::exit(apply_command(&args, mock, instance::runtime_dir, here));
     }
     // One instance per user (#105). Mock runs drive no hardware, so they skip the guard and
@@ -78,6 +82,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     slint::set_xdg_app_id("io.github.vb2007.rgbgui")?;
     let closer = guard.as_ref().map(|g| g.closer());
     let connection = glue::connect(&ui);
+    connection.finish_at_exit(closer.clone());
     // shortcut: the socket is bound in `instance::start`, before the window and the worker
     // exist; a request in that cold start waits in the backlog until this handler runs. A
     // `--scene` client gives up after 2 s ("didn't answer"), yet its scene still applies once
@@ -92,17 +97,22 @@ fn main() -> Result<(), Box<dyn Error>> {
         let send = connection.sender();
         rgbgui::resume::watch(move || send(Command::Restore));
     }
-    // The one way the app quits (closing the window, the tray's Quit): it marks the instance
-    // closing inside the loop, before the loop stops, so a launch whose show arrives
+    // The one way the app quits (closing the window, the tray's Quit, a signal): it marks the
+    // instance closing inside the loop, before the loop stops, so a launch whose show arrives
     // meanwhile gets no ack and waits for the lock instead of trusting a vanishing window.
     // A visible tray icon keeps the loop running, so closing the window must quit explicitly.
-    let quit: Rc<dyn Fn()> = Rc::new(move || {
+    let quit = move || {
         if let Some(closer) = &closer {
             closer.close();
         }
         let _ = slint::quit_event_loop();
-    });
-    let tray = glue::tray(&ui, &connection, quit.clone());
+    };
+    let ended = quit.clone();
+    let ended = move || {
+        let _ = slint::invoke_from_event_loop(ended);
+    };
+    end_on_signals(ended, connection.hurry());
+    let tray = glue::tray(&ui, &connection);
     let close_to_tray = tray.as_ref().map(|t| t.as_weak());
     glue::on_close(
         &ui,
@@ -113,7 +123,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             // the window would leave the app running invisibly, so close quits as usual
             tray.is_some_and(|t| t.get_close_to_tray()) && glue::tray_host_ready()
         },
-        move || quit(),
+        quit,
     );
     let run = ui.run();
     // shortcut: a launch whose show is already queued when the loop stops some other way (the
@@ -124,11 +134,26 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     // no live menu while the queued writes drain
     drop(tray);
-    run?;
-    connection.finish(Duration::from_secs(15));
+    end(run, connection, guard)
+}
+
+/// After the event loop: lets the queued device writes finish, also when the loop ended with
+/// an error (the compositor went away, #427), then returns that error.
+fn end(
+    run: Result<(), slint::PlatformError>,
+    connection: glue::Connection,
+    guard: Option<instance::Guard>,
+) -> Result<(), Box<dyn Error>> {
+    connection.finish(glue::DRAIN);
     // released only now, after the worker has finished with the devices
     drop(guard);
-    Ok(())
+    Ok(run?)
+}
+
+fn end_on_signals(ended: impl FnOnce() + Send + 'static, hurry: impl FnOnce() + Send + 'static) {
+    if let Err(e) = rgbgui::signals::on_end(ended, hurry) {
+        eprintln!("rgbgui: a shutdown or Ctrl+C may cut off a device write: {e}");
+    }
 }
 
 /// Answers the instance socket's requests (#105, #143, #82): a later launch brings the
