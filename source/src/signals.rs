@@ -21,8 +21,8 @@ extern "C" fn on_signal(_: libc::c_int) {
 /// doesn't: systemd sends one right behind the SIGTERM when it stops a login session.
 /// A signal that is ignored already (nohup) stays ignored. Call it once.
 ///
-/// systemd waits 90 s before it kills what is left of a session, longer than
-/// `Connection::finish` and the longest single write take together.
+/// systemd waits 90 s before it kills what is left of a session. `Connection::finish` takes up
+/// to 15 s plus the command in progress, at most 40 s in tests with very slow devices.
 pub fn on_end(ended: impl FnOnce() + Send + 'static) -> io::Result<()> {
     // SAFETY: no pointers.
     let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC) };
@@ -71,24 +71,25 @@ mod tests {
     /// The app's side of the tests below: does nothing in a normal run.
     #[test]
     fn ending_app() {
-        if std::env::var_os("RGBGUI_TEST_ENDING").is_none() {
+        let Ok(write) = std::env::var("RGBGUI_TEST_ENDING") else {
             return;
-        }
+        };
         let (tx, rx) = std::sync::mpsc::channel();
         on_end(move || tx.send(()).unwrap()).unwrap();
         println!("\nready");
         rx.recv_timeout(Duration::from_secs(20)).unwrap();
         println!("asked");
         // the write in progress
-        std::thread::sleep(Duration::from_millis(500));
+        std::thread::sleep(Duration::from_millis(write.parse().unwrap()));
         println!("finished");
     }
 
-    fn app(ignoring: Option<i32>) -> (Child, Lines<BufReader<ChildStdout>>) {
+    /// `write`: how long its write in progress takes, in ms.
+    fn app(write: &str, ignoring: Option<i32>) -> (Child, Lines<BufReader<ChildStdout>>) {
         let mut command = Command::new(std::env::current_exe().unwrap());
         command
             .args(["--exact", "signals::tests::ending_app", "--nocapture"])
-            .env("RGBGUI_TEST_ENDING", "1")
+            .env("RGBGUI_TEST_ENDING", write)
             .stdout(Stdio::piped());
         if let Some(signal) = ignoring {
             // SAFETY: signal() is allowed between fork and exec.
@@ -119,7 +120,7 @@ mod tests {
     #[test]
     fn each_signal_lets_the_write_in_progress_finish() {
         for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
-            let mut app = app(None);
+            let mut app = app("500", None);
             send(&app, signal);
             // as systemd does at a shutdown
             send(&app, libc::SIGHUP);
@@ -133,7 +134,7 @@ mod tests {
     #[test]
     fn a_second_ctrl_c_ends_it_at_once() {
         for signal in [libc::SIGTERM, libc::SIGINT] {
-            let mut app = app(None);
+            let mut app = app("30000", None);
             send(&app, signal);
             wait_for(&mut app, "asked");
             send(&app, signal);
@@ -143,7 +144,7 @@ mod tests {
 
     #[test]
     fn a_hangup_ignored_by_nohup_stays_ignored() {
-        let mut app = app(Some(libc::SIGHUP));
+        let mut app = app("500", Some(libc::SIGHUP));
         let status = std::fs::read_to_string(format!("/proc/{}/status", app.0.id())).unwrap();
         let mask = |name: &str| {
             let line = status.lines().find_map(|l| l.strip_prefix(name)).unwrap();
