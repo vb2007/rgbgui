@@ -1567,15 +1567,27 @@ async fn scenario() {
     assert!(backend.get_ask_quit(), "asked once only");
     key(&ui, "\u{1b}");
     assert!(!backend.get_ask_quit() && quits.get() == 4, "Escape stays");
+    // Tab and Shift+Tab reach both buttons and nothing behind them
+    for tabs in [&["\t"][..], &["\u{19}"], &["\t", "\t", "\u{19}"]] {
+        let before = quits.get();
+        close();
+        tabs.iter().for_each(|t| key(&ui, t));
+        key(&ui, "\n");
+        assert_eq!(quits.get(), before + 1, "{tabs:?} then Return");
+        backend.set_ask_quit(false);
+    }
+    close();
+    ["\t", "\t", "\n"].iter().for_each(|k| key(&ui, k));
+    assert!(!backend.get_ask_quit() && quits.get() == 7, "back to stay");
     // once the upload is over, there is nothing left to ask
     close();
     until("the upload to finish", || !uploading()).await;
-    assert!(!backend.get_ask_quit() && quits.get() == 4);
+    assert!(!backend.get_ask_quit() && quits.get() == 7);
     upload();
     until("another upload", uploading).await;
     close();
     by_label(&ui, "Quit anyway").invoke_accessible_default_action();
-    assert_eq!(quits.get(), 5);
+    assert_eq!(quits.get(), 8);
     // hidden to the tray, the upload goes on and nothing asks
     backend.set_ask_quit(false);
     keep.set(true);
@@ -1588,7 +1600,7 @@ async fn scenario() {
     save();
     close();
     assert!(
-        !ui.window().is_visible() && quits.get() == 5,
+        !ui.window().is_visible() && quits.get() == 8,
         "keep-running quit"
     );
     connection.finish(Duration::from_secs(5));

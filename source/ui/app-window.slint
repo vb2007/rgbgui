@@ -431,6 +431,13 @@ export component AppWindow inherits Window {
             key-pressed(e) => {
                 if e.text == Key.Escape {
                     Backend.ask-quit = false;
+                } else if e.text == Key.Tab || e.text == Key.Backtab {
+                    // between the two buttons, never to the page behind
+                    if stay.has-focus {
+                        leave.focus();
+                    } else {
+                        stay.focus();
+                    }
                 }
                 accept // and keys for the page behind
             }
@@ -473,7 +480,7 @@ export component AppWindow inherits Window {
                             }
                         }
 
-                        Button {
+                        leave := Button {
                             text: "Quit anyway";
                             clicked => {
                                 Backend.quit-now();

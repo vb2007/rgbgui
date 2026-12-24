@@ -30,6 +30,8 @@ pub struct Gif {
     pub total: usize,
     /// The delay can't be as long as the file asks.
     pub faster: bool,
+    /// Some frames show at least twice as long as others in the file; here all show equally long.
+    pub uneven: bool,
 }
 
 /// The GIF at `path` as at most `max` frames of `w` × `h` pixels, or a message saying why not.
@@ -39,7 +41,9 @@ pub fn load(path: &str, (w, h): (usize, usize), max: usize) -> Result<Gif, Strin
     let file =
         File::open(regular_file(path)?).map_err(|e| format!("Couldn't open {path}: {e}."))?;
     let no = |e: image::ImageError| {
-        format!("Couldn't read {path}: it isn't a GIF, is damaged, or is too large ({e}).")
+        format!(
+            "Couldn't read {path}: it isn't a GIF, is damaged, or is larger than {MAX_SIDE} × {MAX_SIDE} pixels ({e})."
+        )
     };
     let mut decoder = GifDecoder::new(BufReader::new(file)).map_err(no)?;
     let mut limits = Limits::default();
@@ -50,6 +54,7 @@ pub fn load(path: &str, (w, h): (usize, usize), max: usize) -> Result<Gif, Strin
         return Err(format!("{path} has no pixels."));
     }
     let (mut frames, mut length) = (Vec::new(), 0);
+    let (mut shortest, mut longest) = (u32::MAX, 0);
     for frame in decoder.into_frames() {
         let frame = frame.map_err(no)?;
         if frames.len() == MAX_SOURCE {
@@ -58,7 +63,9 @@ pub fn load(path: &str, (w, h): (usize, usize), max: usize) -> Result<Gif, Strin
         let (num, den) = frame.delay().numer_denom_ms();
         let ms = num / den.max(1);
         // as browsers do: 10 ms or less means the file doesn't say
-        length += u64::from(if ms <= 10 { 100 } else { ms });
+        let ms = if ms <= 10 { 100 } else { ms };
+        length += u64::from(ms);
+        (shortest, longest) = (shortest.min(ms), longest.max(ms));
         let picture = frame.buffer();
         let (sw, sh) = (picture.width() as usize, picture.height() as usize);
         frames.push(fit(picture.as_raw(), sw, sh, w, h));
@@ -89,6 +96,7 @@ pub fn load(path: &str, (w, h): (usize, usize), max: usize) -> Result<Gif, Strin
         delay: delay.clamp(1, 255) as u8,
         total,
         faster: delay > 255,
+        uneven: longest / 2 >= shortest,
     })
 }
 
@@ -213,6 +221,9 @@ fn facts(gif: &Gif) -> String {
     if gif.faster {
         text += " It will play faster than the file.";
     }
+    if gif.uneven {
+        text += " Each frame shows equally long, unlike in the file.";
+    }
     text
 }
 
@@ -245,9 +256,12 @@ mod tests {
 
     /// `n` plain frames of 8 × 8, grey level = the frame's number, `ms` each.
     fn gif(n: usize, ms: u32) -> Vec<u8> {
+        timed(&vec![ms; n])
+    }
+    fn timed(times: &[u32]) -> Vec<u8> {
         let mut bytes = Vec::new();
         let mut encoder = GifEncoder::new(&mut bytes);
-        for i in 0..n {
+        for (i, &ms) in times.iter().enumerate() {
             let v = i as u8;
             let picture = RgbaImage::from_pixel(8, 8, Rgba([v, v, v, 255]));
             let delay = Delay::from_numer_denom_ms(ms, 1);
@@ -267,6 +281,15 @@ mod tests {
         );
         assert_eq!(g.frames[2], vec![[2; 3]; 16]);
         assert_eq!(facts(&g), "All 3 frames are used.");
+    }
+
+    #[test]
+    fn a_pause_on_one_frame_is_lost_and_said() {
+        let g = Temp::new(&timed(&[2000, 50, 50, 50])).load().unwrap();
+        assert!(facts(&g).ends_with("Each frame shows equally long, unlike in the file."));
+        // rounding to hundredths of a second doesn't count
+        let g = Temp::new(&timed(&[30, 40, 30, 40])).load().unwrap();
+        assert_eq!(facts(&g), "All 4 frames are used.");
     }
 
     #[test]
@@ -332,7 +355,7 @@ mod tests {
         // a header claiming 65535 × 65535, and one of 0 × 0
         let mut huge = whole.clone();
         huge[6..10].copy_from_slice(&[0xFF; 4]);
-        assert!(e(&huge).contains("too large"), "{}", e(&huge));
+        assert!(e(&huge).contains("larger than 2048 × 2048"), "{}", e(&huge));
         let mut empty = whole.clone();
         empty[6..10].copy_from_slice(&[0; 4]);
         e(&empty);
