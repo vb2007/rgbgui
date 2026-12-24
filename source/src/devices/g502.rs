@@ -2766,7 +2766,9 @@ impl<T: Read + Write> Session<T> {
 
         // The buttons as key maps, the G-Shift bank (what each button does while a "G-Shift"
         // button is held) only on a mouse that has one, then the macro slots they can run.
-        v.push(Control::new("buttons", "Buttons", self.key_map(false)).group("Buttons"));
+        let buttons = Control::new("buttons", "Buttons", self.key_map(false)).group("Buttons");
+        // the Status that says so is at the top, out of view here
+        v.push(buttons.help("Changes wait until you press Save to mouse at the top of the page."));
         if self.gshift {
             let bank = self.key_map(true);
             v.push(Control::new("gshift_buttons", "G-Shift buttons", bank).group("Buttons"));
