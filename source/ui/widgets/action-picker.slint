@@ -45,6 +45,9 @@ export component ActionPicker inherits VerticalLayout {
 
             selected(value) => {
                 root.chord-mode = value == "A key combination";
+                // the other list starts at its top, where the pick may not show (#438)
+                root.picked = -1;
+                root.usage = -1;
             }
         }
     }
