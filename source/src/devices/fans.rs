@@ -1393,6 +1393,8 @@ mod tests {
             );
         }
         let endless = listen("endless", |mut stream| {
+            // hanging up on an unread request would fail the client's write instead
+            let _ = BufReader::new(&stream).read_line(&mut String::new());
             let _ = stream.write_all(&vec![b' '; 70 * 1024]);
         });
         let e = exchange(&endless.path(), &req, Duration::from_secs(2)).unwrap_err();
