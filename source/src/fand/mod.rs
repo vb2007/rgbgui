@@ -1159,6 +1159,53 @@ mod tests {
         assert_eq!(g.s.borrow().fans.map(|f| f.1), [100, 100]);
     }
 
+    /// #481, from the sensor file to the fan: a board chip also lists the processor, open inputs
+    /// and nonsense. None of them makes a cool card too hot, and its own heat still counts.
+    #[test]
+    fn a_board_chips_inputs_dont_make_a_cool_card_too_hot() {
+        for (chip, n, label, value) in [
+            ("gigabyte_wmi", 3, None, 87.0),          // the processor
+            ("gigabyte_wmi", 4, None, 100.0),         // nonsense
+            ("nct6798", 3, Some("AUXTIN0"), 91.0f32), // nothing connected
+        ] {
+            let name = format!("{chip}-{n}");
+            let (root, g, p) = (
+                hwmon::tests::fake(&name),
+                FakeGpu::new(50),
+                Paths::new(&name),
+            );
+            let d = root.join("hwmon4");
+            fs::create_dir_all(&d).unwrap();
+            fs::write(d.join("name"), chip).unwrap();
+            fs::write(
+                d.join(format!("temp{n}_input")),
+                format!("{}", value * 1000.0),
+            )
+            .unwrap();
+            if let Some(l) = label {
+                fs::write(d.join(format!("temp{n}_label")), l).unwrap();
+            }
+            let backends: Vec<Box<dyn Backend>> = vec![
+                Box::new(Hwmon::new(&root, false)),
+                Box::new(Nvidia::new(g.clone())),
+            ];
+            let mut h = Helper::start(backends, &p.state(), &p.conf());
+            h.handle(&curve_req());
+            for t in 0..=60 {
+                h.tick(f64::from(t));
+            }
+            let seen = h.sensors.iter().any(|s| {
+                s.id.starts_with(chip) && s.class.limit() == Some(85.0) && s.celsius == Some(value)
+            });
+            assert!(seen, "{name}: {:?}", h.sensors);
+            assert!(!h.ctl.in_failsafe(), "{name}");
+            assert_eq!(g.s.borrow().fans[0], (POLICY_MANUAL, 47), "{name}");
+            g.s.borrow_mut().temp = 86;
+            h.tick(61.0);
+            assert_eq!(g.s.borrow().fans[0], (POLICY_MANUAL, 100), "{name}");
+        }
+    }
+
     #[test]
     fn a_gpu_fan_that_ignores_writes_is_handed_back() {
         let (g, p) = (FakeGpu::new(50), Paths::new("stuck"));
