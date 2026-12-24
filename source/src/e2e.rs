@@ -1673,6 +1673,22 @@ async fn large_font(ui: &AppWindow) {
     first().scroll(0.0, -6.0);
     until("the page scrolled", || (y() - top + 6.0).abs() < 0.5).await;
     assert_eq!(at.width, first().size().width);
+    // About fits the smallest window: what it can't show at once scrolls, Close stays in view
+    resize(960.0, 520.0);
+    by_label(ui, "About RGB GUI").invoke_accessible_default_action();
+    let end = |label: &str| {
+        let e = by_label(ui, label);
+        e.absolute_position().y + e.size().height
+    };
+    until("About", || {
+        ElementHandle::find_by_accessible_label(ui, "Close")
+            .next()
+            .is_some()
+    })
+    .await;
+    assert!(end("Close") < 520.0, "Close ends at {}", end("Close"));
+    assert!(end("Open repository") < end("Close"));
+    by_label(ui, "Close").invoke_accessible_default_action();
     desktop_font(None);
     resize(1400.0, 6000.0);
 }
