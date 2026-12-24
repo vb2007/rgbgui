@@ -7550,6 +7550,24 @@ mod tests {
         );
     }
 
+    /// #341: the cable goes during a SET and is back at once. The board is identified again
+    /// before anything else, after the 2 s silence, and the SET isn't sent a second time.
+    #[test]
+    fn a_replugged_board_is_identified_first_and_after_the_silence() {
+        let mut dev = sim_reopening(vec![Some(vec![]), Some(PASS.to_vec())]);
+        dev.link().unwrap();
+        FAIL_SET.with(|f| f.set(Some(op::SET_LEDPARAM)));
+        let e = dev.set("brightness", &Value::Number(3.0));
+        FAIL_SET.with(|f| f.set(None));
+        assert!(e.is_err() && dev.link.is_none(), "the dead link is closed");
+        let silent_until = dev.pacing.last_transfer + POST_SET;
+        dev.controls().unwrap(); // the worker's read after the write
+        let log = &dev.link.as_ref().unwrap().0.transport.log;
+        assert_eq!(log[0].2, op::IDENTIFY);
+        assert!(log[0].0 >= silent_until, "{log:?}");
+        assert!(log.iter().all(|t| t.2 != op::SET_LEDPARAM), "{log:?}");
+    }
+
     #[test]
     fn a_resumed_link_keeps_the_pacing() {
         let now = Now::default();

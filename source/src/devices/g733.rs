@@ -261,7 +261,7 @@ const ZONES: [(u8, &str, &str); 2] = [
     (ZONE_PRIMARY, "primary", "Top LEDs"),
 ];
 /// Auto power-off choices in minutes; 0 is never. A value the headset reports outside this
-/// list is added to it.
+/// list is added at its end: a choice arrives as a position, so these must keep theirs (#337).
 const AUTO_OFF_MINUTES: [u8; 6] = [0, 5, 10, 15, 30, 60];
 
 /// Finds the G733's HID++ node (vendor page 0xFF43) without opening it.
@@ -274,16 +274,11 @@ pub fn probe() -> io::Result<Vec<Box<dyn Device>>> {
         })
         .map(|node| {
             let watched = node.clone();
-            let open = move || {
-                let file = hidpp::open_hidraw(&node.dev)?;
-                hidraw::verify(&file, &node)?;
-                Ok(file)
-            };
+            let open = move || hidraw::open_with(&node, |p| hidpp::open_hidraw(p));
             // a handle of its own, read-only and blocking: hidraw gives every open handle its
             // own copy of each report, so the worker's replies stay where they are
             let watch = move || {
-                let file = std::fs::File::open(&watched.dev)?;
-                hidraw::verify(&file, &watched)?;
+                let file = hidraw::open_with(&watched, |p| std::fs::File::open(p))?;
                 Ok(Box::new(file) as Box<dyn Read + Send>)
             };
             Box::new(G733::new(open).watching(watch)) as Box<dyn Device>
@@ -961,7 +956,6 @@ fn auto_off_choices(current: u8) -> Vec<u8> {
     let mut v = AUTO_OFF_MINUTES.to_vec();
     if !v.contains(&current) {
         v.push(current);
-        v.sort_unstable();
     }
     v
 }
@@ -1781,6 +1775,30 @@ mod driver_tests {
         let s = sim.lock().unwrap();
         assert_eq!((s.sidetone, s.auto_off), (42, 15));
         assert_eq!(s.writes().len(), 2);
+    }
+
+    /// Another program's 20 minutes is on the page, and the time changes before the choice arrives:
+    /// the choice made is written, or nothing (#337).
+    #[test]
+    fn auto_off_sets_the_choice_shown_after_the_time_changed() {
+        for (now, usual) in [(5, true), (25, true), (5, false)] {
+            let (mut d, sim) = g733(Sim {
+                auto_off: 20,
+                ..baseline()
+            });
+            let c = d.controls().unwrap();
+            let Kind::Choice { options, index } = find(&c, "auto_off") else {
+                panic!()
+            };
+            assert_eq!(options[index.unwrap()], "20 min");
+            let label = if usual { "30 min" } else { "20 min" };
+            let at = options.iter().position(|o| o == label).unwrap();
+            sim.lock().unwrap().auto_off = now;
+            let set = d.set("auto_off", &Value::Index(at));
+            assert_eq!(set.is_ok(), usual, "{label} over {now} min: {set:?}");
+            let minutes = sim.lock().unwrap().auto_off;
+            assert_eq!(minutes, if usual { 30 } else { now });
+        }
     }
 
     #[test]
