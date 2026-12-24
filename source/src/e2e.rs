@@ -1888,6 +1888,16 @@ async fn scenario() {
         let count = find(&ui, "mock:motherboard/dled1/count");
         assert_eq!(count.is_some(), editable, "of at most {max}");
     }
+    // "Fill all" is off with no LEDs to fill
+    for (value, on) in [(0.0, false), (strip.value, true)] {
+        let strip = Control {
+            value,
+            ..strip.clone()
+        };
+        replace(&ui, "mock:motherboard", strip);
+        let fill = element(&ui, "mock:motherboard/dled1/fill");
+        assert_eq!(fill.accessible_enabled(), Some(on), "{value} LEDs");
+    }
     // the end of the app with About open over a text field: no panic (#470, see main)
     element(&ui, "mock:motherboard/dled1/count")
         .single_click(PointerEventButton::Left)

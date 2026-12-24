@@ -170,6 +170,7 @@ export component StripEditor inherits VerticalLayout {
     HorizontalLayout {
         spacing: Theme.gap;
         alignment: start;
+        cross-axis-alignment: center;
 
         Text {
             text: "Brush";
@@ -187,7 +188,7 @@ export component StripEditor inherits VerticalLayout {
             accessible-id: root.aid + "/fill";
             text: "Fill all";
             accessible-label: "Fill all " + root.label + " LEDs";
-            enabled: root.enabled;
+            enabled: root.enabled && root.count > 0;
             clicked => {
                 root.fill(root.brush);
             }
