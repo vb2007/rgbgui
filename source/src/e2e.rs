@@ -1391,10 +1391,8 @@ async fn scenario() {
     // closing check below can't mistake it.
     rgbgui::scene::store_saved(
         &[],
-        &[(
-            "e2e-evening".to_string(),
-            rgbgui::model::Scene::Static([7, 8, 10]),
-        )],
+        "e2e-evening",
+        Some(rgbgui::model::Scene::Static([7, 8, 10])),
     )
     .unwrap();
     let client = request("scene e2e-evening\n");
@@ -1411,7 +1409,7 @@ async fn scenario() {
         unknown.join().unwrap(),
         Err("rgbgui has no saved scene \"nosuch\"".into())
     );
-    rgbgui::scene::store_saved(&rgbgui::scene::load_saved(), &[]).unwrap();
+    rgbgui::config::save_in(rgbgui::config::SCENES, "scenes", &Default::default()).unwrap();
     // quitting: a show and a scene both hear that rgbgui is closing, and the scene isn't sent
     closer.close();
     for line in ["", "scene static:070809\n"] {
@@ -1547,7 +1545,7 @@ async fn scenario() {
         description("scenes/save-name").as_deref() == Some("")
     })
     .await;
-    rgbgui::scene::store_saved(&rgbgui::scene::load_saved(), &[]).unwrap();
+    rgbgui::config::save_in(rgbgui::config::SCENES, "scenes", &Default::default()).unwrap();
     // back to a device page, as the rest of the run expects
     press(&ui, "device:mock:keyboard");
     until("device page", || find(&ui, "scenes/kind").is_none()).await;

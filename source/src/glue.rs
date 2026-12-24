@@ -521,10 +521,10 @@ fn scenes_page(ui: &AppWindow, link: &Arc<Mutex<Link>>, state: &Arc<Mutex<TraySt
         ) else {
             return;
         };
-        let old = st.lock().unwrap().saved.clone();
-        let mut list = old.clone();
-        let saved = rgbgui::scene::save_named(&mut list, &name, scene)
-            .and_then(|()| rgbgui::scene::store_saved(&old, &list).map_err(|e| e.to_string()));
+        let page = st.lock().unwrap().saved.clone();
+        let saved = rgbgui::scene::save_named(&mut page.clone(), &name, scene).and_then(|()| {
+            rgbgui::scene::store_saved(&page, &name, Some(scene)).map_err(|e| e.to_string())
+        });
         match saved {
             Ok(list) => {
                 st.lock().unwrap().saved = list;
@@ -537,13 +537,11 @@ fn scenes_page(ui: &AppWindow, link: &Arc<Mutex<Link>>, state: &Arc<Mutex<TraySt
     let (weak, st, r) = (ui.as_weak(), state.clone(), refresh.clone());
     backend.on_delete_saved(move |i| {
         let Some(ui) = weak.upgrade() else { return };
-        let old = st.lock().unwrap().saved.clone();
-        if index(i) >= old.len() {
+        let page = st.lock().unwrap().saved.clone();
+        let Some((name, _)) = page.get(index(i)) else {
             return;
-        }
-        let mut list = old.clone();
-        list.remove(index(i));
-        match rgbgui::scene::store_saved(&old, &list) {
+        };
+        match rgbgui::scene::store_saved(&page, name, None) {
             Ok(list) => {
                 st.lock().unwrap().saved = list;
                 ui.global::<Backend>()
