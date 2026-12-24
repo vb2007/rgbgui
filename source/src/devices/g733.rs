@@ -12,6 +12,7 @@ use crate::transport::hidraw;
 use std::io::{self, Read, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::mpsc::{SyncSender, sync_channel};
 use std::time::Duration;
 
 /// How long the watcher waits after the headset's event before the worker reads it, so a
@@ -370,6 +371,9 @@ pub struct G733<T: Read + Write> {
     reconnected: Option<Reconnect>,
     /// Opens the watcher's handle; taken when the worker asks for the watcher.
     watch: Option<WatchOpen>,
+    /// Tells a watcher whose handle died that the headset was reached again. No buffer, so
+    /// only a watcher waiting for it right then is told.
+    reached: Option<SyncSender<()>>,
     /// The watcher saw a 1F20 event since the last full read.
     pushed: Arc<AtomicBool>,
     /// The 1F20 feature index, for the watcher; 0 until a read has used it.
@@ -391,7 +395,7 @@ pub struct G733<T: Read + Write> {
     echo_spent: bool,
 }
 
-type WatchOpen = Box<dyn FnOnce() -> io::Result<Box<dyn Read + Send>> + Send>;
+type WatchOpen = Box<dyn FnMut() -> io::Result<Box<dyn Read + Send>> + Send>;
 
 impl<T: Read + Write> G733<T> {
     pub fn new(open: impl FnMut() -> io::Result<T> + Send + 'static) -> Self {
@@ -402,6 +406,7 @@ impl<T: Read + Write> G733<T> {
             on: false,
             reconnected: None,
             watch: None,
+            reached: None,
             pushed: Arc::default(),
             adc: Arc::default(),
             lost: false,
@@ -415,7 +420,7 @@ impl<T: Read + Write> G733<T> {
     /// With a watcher that reads the headset's events through the handle `open` gives.
     pub fn watching(
         mut self,
-        open: impl FnOnce() -> io::Result<Box<dyn Read + Send>> + Send + 'static,
+        open: impl FnMut() -> io::Result<Box<dyn Read + Send>> + Send + 'static,
     ) -> Self {
         self.watch = Some(Box::new(open));
         self
@@ -446,6 +451,9 @@ impl<T: Read + Write> G733<T> {
             // shortcut: without a watcher (its handle didn't open) a power cycle seen only as
             // a timeout is restored at the next off read; fine while the handle opens.
             self.on &= !matches!(result, Err(hidpp::Error::Io(_)));
+        }
+        if let (Some(_), Some(reached)) = (&self.session, &self.reached) {
+            let _ = reached.try_send(());
         }
         result.map_err(to_io)
     }
@@ -797,25 +805,32 @@ impl<T: Read + Write + Send> Device for G733<T> {
     /// nothing when it goes off). Any other report is skipped, and every report until a read
     /// has found the 1F20 index (the app may start while the headset is off).
     fn watcher(&mut self) -> Option<Watcher> {
-        let open = self.watch.take()?;
+        let mut open = self.watch.take()?;
         // without a watcher the timed refresh still reads the headset
         let mut port = open()
             .map_err(|e| eprintln!("G733: not watching for events: {e}"))
             .ok()?;
         let (pushed, adc) = (self.pushed.clone(), self.adc.clone());
-        // shortcut: a read error (the receiver unplugged, maybe a USB reset on resume) ends the
-        // watching for good, and a replugged receiver is read at the timed refresh only;
-        // watch again from the worker if replugging turns out common.
+        // After a read error (the receiver unplugged, maybe a USB reset on resume) it waits,
+        // without polling, until the worker has reached the headset again, and then opens its
+        // handle anew (#370). It ends with the worker, which drops this device.
+        let (reached, back) = sync_channel(0);
+        self.reached = Some(reached);
         Some(Box::new(move || {
             let mut report = [0u8; 64];
             loop {
                 let len = match port.read(&mut report) {
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                    read => read?,
+                    Ok(0) | Err(_) => {
+                        back.recv().map_err(|_| io::ErrorKind::BrokenPipe)?;
+                        match open() {
+                            Ok(p) => port = p,
+                            Err(e) => eprintln!("G733: not watching for events: {e}"),
+                        }
+                        continue;
+                    }
+                    Ok(len) => len,
                 };
-                if len == 0 {
-                    return Err(io::ErrorKind::UnexpectedEof.into());
-                }
                 let event = hidpp::decode_notification(&report[..len], hidpp::DEVICE_INDEX_WIRED);
                 let index = adc.load(Ordering::Acquire);
                 if index != 0 && event.is_some_and(|n| n.feature_index == index && n.event == 0) {
@@ -1871,7 +1886,11 @@ mod driver_tests {
     ) {
         let (d, sim) = g733(sim);
         let (reports, rx) = std::sync::mpsc::channel();
-        let d = d.watching(move || Ok(Box::new(Port(rx)) as Box<dyn Read + Send>));
+        let mut rx = Some(rx);
+        let d = d.watching(move || {
+            let rx = rx.take().ok_or(io::ErrorKind::NotFound)?;
+            Ok(Box::new(Port(rx)) as Box<dyn Read + Send>)
+        });
         (d, sim, reports)
     }
 
@@ -1887,6 +1906,7 @@ mod driver_tests {
         let mut watch = d.watcher().expect("a watcher, even before any read");
         reports.send(event(&[0x0F, 0x59, 0x01])).unwrap();
         drop(reports);
+        drop(d);
         assert!(watch().is_err(), "the event was skipped");
 
         let (mut d, _, reports) = watched(baseline());
@@ -1904,13 +1924,58 @@ mod driver_tests {
         reports.send(event(&[0x0F, 0x59, 0x01])).unwrap();
         watch().unwrap();
         assert!(d.pushed.load(Ordering::Acquire));
+        assert!(d.watcher().is_none(), "one watcher");
         reports.send(vec![0x02, 0xE9, 0x00]).unwrap();
         drop(reports);
+        drop(d);
         assert!(
             watch().is_err(),
-            "only the event woke it, and a closed handle ends it"
+            "only the event woke it, and it ends with the device"
         );
-        assert!(d.watcher().is_none(), "one watcher");
+    }
+
+    #[test]
+    fn a_replugged_receiver_is_watched_again_once_a_read_reached_it() {
+        use std::sync::mpsc::{Receiver, channel};
+        let (d, _) = g733(baseline());
+        let (first, rx1) = channel();
+        let (second, rx2) = channel();
+        let (opened, opens) = channel();
+        let mut ports: VecDeque<Option<Receiver<Vec<u8>>>> = [Some(rx1), None, Some(rx2)].into();
+        let mut d = d.watching(move || {
+            opened.send(()).unwrap();
+            let rx = ports.pop_front().flatten().ok_or(io::ErrorKind::NotFound)?;
+            Ok(Box::new(Port(rx)) as Box<dyn Read + Send>)
+        });
+        let mut watch = d.watcher().unwrap();
+        opens.try_recv().unwrap();
+        d.controls().unwrap();
+        let (woke, wakes) = channel();
+        let watching = std::thread::spawn(move || {
+            while watch().is_ok() {
+                woke.send(()).unwrap();
+            }
+        });
+        // unplugged: nothing is opened until a read reaches the headset
+        drop(first);
+        let wait = Duration::from_millis(200);
+        assert!(opens.recv_timeout(wait).is_err(), "no polling");
+        // reads that do, until it opened twice: the first open fails, the second works
+        for _ in 0..2 {
+            let mut reads = 0..100;
+            while opens.recv_timeout(Duration::from_millis(50)).is_err() {
+                assert!(reads.next().is_some(), "never opened again");
+                d.controls().unwrap();
+            }
+        }
+        second.send(event(&[0x0F, 0x59, 0x01])).unwrap();
+        wakes.recv_timeout(Duration::from_secs(5)).unwrap();
+        d.controls().unwrap();
+        assert!(opens.recv_timeout(wait).is_err(), "one handle at a time");
+        // unplugged for good, and the worker ends: so does the watching
+        drop(second);
+        drop(d);
+        watching.join().unwrap();
     }
 
     #[test]
