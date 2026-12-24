@@ -3324,6 +3324,41 @@ mod tests {
         assert_eq!(h.finish(), 1, "the speed of 100 is refused");
     }
 
+    /// A scene sent after a change shows its own values, and one sent before it the change's.
+    #[test]
+    fn a_scene_and_a_kept_value_each_show_when_they_come_last() {
+        for scene_last in [true, false] {
+            let mut h = Harness::new();
+            h.link.set(MB, "speed", Value::Number(3.0));
+            h.busy();
+            let pulse = |h: &mut Harness| h.link.set(MB, "effect", Value::Index(1));
+            if scene_last {
+                pulse(&mut h);
+            }
+            let scene = h.link.send(Command::Scene(model::Scene::Rainbow)).unwrap();
+            if !scene_last {
+                pulse(&mut h);
+            }
+            h.gate = None; // everything runs
+            let mut seen = Vec::new();
+            while seen.last().is_none_or(|&(seq, _)| seq < 3) {
+                for d in h.reply().into_iter().filter(|d| d.id == MB) {
+                    let c = d.controls.iter().find(|c| c.id == "effect").unwrap();
+                    let Kind::Choice { index, .. } = c.kind else {
+                        panic!()
+                    };
+                    seen.push((d.seq, index));
+                }
+            }
+            let (pulse, cycle) = (Some(1), Some(2));
+            let want = match scene_last {
+                true => [(1, pulse), (2, pulse), (scene, cycle)],
+                false => [(1, pulse), (scene, pulse), (3, pulse)],
+            };
+            assert_eq!(seen, want, "scene last: {scene_last}");
+        }
+    }
+
     /// #454: whichever kind of update brought the page its state.
     #[test]
     fn a_change_carries_the_version_its_page_shows() {
