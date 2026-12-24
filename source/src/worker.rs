@@ -376,8 +376,18 @@ fn serve(
             .min();
         let Some(first) = stash.borrow_mut().take().or_else(|| inbox.next(wait)) else {
             // only a due save: a failed one waits for the next command, not each idle slice
-            let due = slots.iter_mut().filter(|s| s.restore.wants_save());
-            due.for_each(|s| s.restore.save(&s.id));
+            for s in slots.iter_mut().filter(|s| s.restore.wants_save()) {
+                let shown = (s.restore.on, crate::config::notices());
+                s.restore.save(&s.id);
+                // a failed save can put the toggle back and has a notice (#356)
+                if shown != (s.restore.on, crate::config::notices()) {
+                    let state = s.state(Ok(()));
+                    send(Update::Pushed(DeviceState {
+                        seq: received,
+                        ..state
+                    }));
+                }
+            }
             // a retry that came due; numbered like the last command, as after it
             restore(&mut slots, received);
             if idle.is_some_and(|w| w.is_zero()) {
@@ -2312,6 +2322,53 @@ mod tests {
         );
         assert_eq!(writes[3], ("fx".into(), Value::Index(1)), "{writes:?}");
         crate::config::save_in(crate::config::SETTINGS, id, &Default::default()).unwrap();
+    }
+
+    #[test]
+    fn a_toggle_that_cant_be_saved_goes_back_with_a_notice() {
+        // config refuses this id, so no save of it works and the shared file stays whole
+        let id = "test:unsaved]";
+        let d = Forgetful {
+            id,
+            reads: Default::default(),
+            reconnected: None,
+            writes: Arc::default(),
+            refuse: None,
+            off_reads: 0,
+            ok_reads: usize::MAX,
+        };
+        let (tx, rx) = mpsc::channel();
+        let (utx, urx) = mpsc::channel();
+        let worker =
+            std::thread::spawn(move || run(vec![Box::new(d)], rx, move |u| utx.send(u).unwrap()));
+        let told = || {
+            let notices = crate::config::notices();
+            let mut lines = notices.lines();
+            lines.any(|l| l.contains("Restore on reconnect") && l.contains("test:unsaved]"))
+        };
+        // the toggle in the first pushed update, or None if there is none in time
+        let pushed = || {
+            let end = Instant::now() + Duration::from_secs(10);
+            loop {
+                let left = end.saturating_duration_since(Instant::now());
+                if let Update::Pushed(d) = urx.recv_timeout(left).ok()? {
+                    assert_eq!(d.status, Status::Ok, "no device error");
+                    let mut controls = d.controls.into_iter();
+                    break controls.find(|c| c.id == restore::TOGGLE).map(|c| c.kind);
+                }
+            }
+        };
+        tx.send(set_on(id, restore::TOGGLE, Value::Bool(true)))
+            .unwrap();
+        assert_eq!(pushed(), Some(Kind::Toggle(Some(false))));
+        assert!(told(), "{}", crate::config::notices());
+        // the same again: the notice is there already, the toggle still goes back
+        tx.send(set_on(id, restore::TOGGLE, Value::Bool(true)))
+            .unwrap();
+        assert_eq!(pushed(), Some(Kind::Toggle(Some(false))));
+        drop(tx);
+        worker.join().unwrap();
+        crate::config::dismiss_unsaved(id);
     }
 
     #[test]

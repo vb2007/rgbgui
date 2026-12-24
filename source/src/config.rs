@@ -41,6 +41,10 @@ static UNREAD: Mutex<BTreeMap<PathBuf, Unread>> = Mutex::new(BTreeMap::new());
 /// Makes each temp file name unique, even within one process.
 static TEMP_SEQ: AtomicUsize = AtomicUsize::new(0);
 
+/// Why the last change to a section of `SETTINGS` isn't saved, per section, until a save of
+/// it works or the user dismisses it (#356).
+static UNSAVED: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
+
 struct Unread {
     /// What the user is told, until dismissed.
     notice: Option<String>,
@@ -104,18 +108,39 @@ pub fn read_in(file: &str, device_id: &str) -> io::Result<Settings> {
 /// `save` to `file` in the config directory, after copying the old file to `<file>.bak`
 /// (one generation: the file as it was before this save). A failed copy fails the save.
 pub fn save_in(file: &str, device_id: &str, settings: &Settings) -> io::Result<()> {
-    save_to(&file_path(file)?, device_id, settings)
+    save_to(&file_path(file)?, device_id, settings)?;
+    if file == SETTINGS {
+        dismiss_unsaved(device_id);
+    }
+    Ok(())
 }
 
-/// What the window tells about files that couldn't be read, a paragraph each, or "".
+/// Tells the user what couldn't be saved in `device_id`'s section of `SETTINGS`.
+pub fn note_unsaved(device_id: &str, text: String) {
+    unsaved().insert(device_id.into(), text);
+}
+
+/// Nothing in this section is unsaved any more.
+pub fn dismiss_unsaved(device_id: &str) {
+    unsaved().remove(device_id);
+}
+
+fn unsaved() -> std::sync::MutexGuard<'static, BTreeMap<String, String>> {
+    UNSAVED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// What the window tells about files that couldn't be read or saved, a paragraph each, or "".
 pub fn notices() -> String {
-    let notices: Vec<_> = unread().values().filter_map(|u| u.notice.clone()).collect();
+    let mut notices: Vec<_> = unread().values().filter_map(|u| u.notice.clone()).collect();
+    notices.extend(unsaved().values().cloned());
+    notices.dedup(); // once, however many devices a full disk stops
     notices.join("\n\n")
 }
 
 /// The user has read them.
 pub fn dismiss_notices() {
     unread().values_mut().for_each(|u| u.notice = None);
+    unsaved().clear();
 }
 
 fn unread() -> std::sync::MutexGuard<'static, BTreeMap<PathBuf, Unread>> {
