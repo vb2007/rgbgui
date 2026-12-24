@@ -363,7 +363,9 @@ impl MacroState {
     /// Drops the staged edits and starts again from what the device holds. Not through
     /// `open`, which refuses while there are unsaved edits.
     pub fn discard(&mut self) {
-        let Some(e) = self.editor.take() else { return };
+        let Some(e) = self.editor.take_if(|e| e.saving.is_none()) else {
+            return;
+        };
         self.open(&e.device, &e.control, e.slot);
     }
 
@@ -572,6 +574,18 @@ mod tests {
         s.observe(&reply(7, Status::Error("refused".into()), kind()));
         let e = s.editor.as_ref().unwrap();
         assert!(e.saving.is_none() && e.dirty && e.steps.len() == 3);
+        // refused because the slot had changed: the edits stay, it's said, and Save works again;
+        // while a save runs, not even Discard frees it
+        s.editor.as_mut().unwrap().saving = Some(7);
+        s.discard();
+        assert!(s.save_value().is_none());
+        let mut other = kind();
+        if let Kind::Macros { macros, .. } = &mut other {
+            macros[0].steps = Some(vec![Step::Delay(1)]);
+        }
+        s.observe(&reply(7, Status::Error("changed".into()), other));
+        assert!(s.view().changed && s.editor.as_ref().unwrap().steps.len() == 3);
+        assert!(s.save_value().is_some());
         // saved: the editor starts again from what the device now holds
         let Value::Macro(_, saved) = value else {
             panic!()
