@@ -2,6 +2,7 @@
 
 pub mod hidraw;
 pub mod i2c;
+pub mod uevent;
 
 use std::io;
 use std::os::fd::AsRawFd;
