@@ -274,7 +274,8 @@ pub fn run_until(
     );
 }
 
-/// Whether to print where startup (#226) and each scene (#198) spend their time on stderr:
+/// Whether to print where startup (#226) and each scene (#198) spend their time, and when a
+/// pushed event's read is done (#294), on stderr:
 /// `RGBGUI_SCENE_TIMING` is set.
 fn timing() -> bool {
     std::env::var_os("RGBGUI_SCENE_TIMING").is_some()
@@ -467,10 +468,21 @@ fn serve(
             }
             // before the read, so an event during it wakes the worker again
             queued.store(false, Ordering::Release);
+            let t = Instant::now();
             send(Update::Pushed(DeviceState {
                 seq: received,
                 ..slots[i].state(Ok(()))
             }));
+            if timing() {
+                // Unix time, to compare with the kernel's log (`journalctl -k -o short-unix`)
+                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+                eprintln!(
+                    "rgbgui: event timing: {} read in {:.1?}, sent at {:.3}",
+                    slots[i].id,
+                    t.elapsed(),
+                    now.unwrap_or_default().as_secs_f64()
+                );
+            }
             restore(&mut slots, received);
         }
         if closed {
