@@ -800,7 +800,7 @@ const BACK: &str = "the device was disconnected and is back, so this change may 
 
 /// The answers to a command sent before the page showed what a read found (`Slot::stale`).
 const CONTENTS: &str = "something stored on the device had changed before this was sent, so nothing was done: check what the page shows, then try again";
-const OTHER_DEVICE: &str = "another device is connected now, so nothing was done: check what the page shows, then try again";
+const OTHER_DEVICE: &str = "another device may be connected now, so nothing was done: check what the page shows, then try again";
 
 /// Whether `value` may be sent right behind a read that the user hasn't seen (#367): only a
 /// setting that takes effect at once. Anything else can replace something stored on the device,

@@ -4817,7 +4817,7 @@ mod tests {
         // the same mouse, its macro changed on another PC; another G502 on the same port
         for (unit, why) in [
             ([1, 2, 3, 4], "something stored on the device had changed"),
-            ([9; 4], "another device is connected"),
+            ([9; 4], "another device may be connected"),
         ] {
             let dir = tmp(&format!("replug-macro-{}", unit[0]));
             let mouse = fake();
