@@ -12,6 +12,7 @@ use crate::model::{
     StepKind, Value, valid_usage,
 };
 use crate::transport::hidraw;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
@@ -1139,6 +1140,12 @@ pub struct Session<T: Read + Write> {
     backup_dir: Option<PathBuf>,
     /// Our Save left the shown profile half written on the mouse: only Save works until then.
     cut: Option<Cut>,
+    /// The macro sectors our own save left half written (#391): only these are written although
+    /// their CRC is wrong. In memory only, like `cut`.
+    cut_macros: CutMacros,
+    /// What the page says about a macro slot whose CRC is wrong, from the last scan, and
+    /// whether our own save left it so.
+    macro_note: Option<(String, bool)>,
     /// Edits kept for another G502, which this one took the place of.
     /// shortcut: one mouse's only, so unsaved edits here replace them when this one goes too;
     /// keep them by unit if anyone swaps two mice with unsaved changes.
@@ -1168,6 +1175,17 @@ struct Unsaved {
     staged: Profile,
     customs: Vec<[u8; 4]>,
     cut: Option<Cut>,
+}
+
+/// By the mouse's `unit` and the sector: every content our writes can have left there, for
+/// `is_cut`.
+type CutMacros = HashMap<([u8; 4], u16), Vec<[u8; SECTOR_SIZE]>>;
+
+/// What outlives a session while the mouse can't be reached.
+#[derive(Default)]
+struct Kept {
+    unsaved: Option<Unsaved>,
+    cut_macros: CutMacros,
 }
 
 const KEPT_FOR_OTHER: &str = "the unsaved changes are for the G502 that was connected before, and are kept until it's back \
@@ -1262,6 +1280,8 @@ impl<T: Read + Write> Session<T> {
             shown_macros: Vec::new(),
             backup_dir: None,
             cut: None,
+            cut_macros: HashMap::new(),
+            macro_note: None,
             waiting: None,
             customs: Vec::new(),
         };
@@ -1424,11 +1444,23 @@ impl<T: Read + Write> Session<T> {
         sector > self.profiles && sector < self.sectors
     }
 
+    /// Whether our own save can have left `now` in this macro sector: each byte is one that was
+    /// there or was sent. Anything else is someone else's damage.
+    /// FF counts too: a sector is erased to it before it's written.
+    fn is_cut(&self, sector: u16, now: &[u8; SECTOR_SIZE]) -> bool {
+        let known = self.cut_macros.get(&(self.unit, sector));
+        known.is_some_and(|k| {
+            (0..SECTOR_SIZE).all(|i| now[i] == 0xFF || k.iter().any(|d| d[i] == now[i]))
+        })
+    }
+
     /// Writes one macro sector, sealed, over `original` (the bytes read from the mouse just
     /// before). Backs up first, and refuses if the sector changed on the mouse, in host mode,
-    /// or when `original` is neither sealed nor erased. If the write fails it writes `original`
-    /// back, an erased one as the sealed empty macro: nothing here writes a sector without a
-    /// CRC (#24 caution 5). If that fails too, the error says what the sector holds now.
+    /// or when `original` is neither sealed nor erased, unless our own save left it so
+    /// (`cut_macros`). If the write fails it writes `original` back, an erased one as the
+    /// sealed empty macro: nothing here writes a sector without a CRC (#24 caution 5), so a
+    /// half-written one never goes back. If that fails too, the error says what the sector
+    /// holds now, and the next save may repair it.
     /// `set_macro` calls it, after its own checks.
     pub fn write_macro_sector(
         &mut self,
@@ -1451,7 +1483,9 @@ impl<T: Read + Write> Session<T> {
             return Err(refuse("macro sectors are written sealed (CRC)"));
         }
         let erased = original.iter().all(|&b| b == 0xFF);
-        if !crc_ok(original) && !erased {
+        let repair = !crc_ok(original) && !erased;
+        let ours = (self.unit, sector);
+        if repair && !self.is_cut(sector, original) {
             return Err(refuse(format!(
                 "macro sector {sector}'s CRC is wrong; it stays as it is"
             )));
@@ -1467,12 +1501,26 @@ impl<T: Read + Write> Session<T> {
         let Err(e) = self.write_raw(sector, data) else {
             return Ok(());
         };
+        if repair {
+            // what this try sent and left is ours too
+            let left = self.read_sector(sector).ok();
+            let known = self.cut_macros.entry(ours).or_default();
+            known.extend([*data].into_iter().chain(left));
+            return Err(io::Error::other(format!(
+                "repairing macro sector {sector} failed: {e}; save the macro again to retry"
+            )));
+        }
         let back = if erased { sealed_macro(&[]) } else { *original };
         let restore = match self.write_raw(sector, &back) {
             Ok(()) if erased => "it holds an empty macro again".to_string(),
             Ok(()) => "the old contents were written back".to_string(),
             Err(r) => {
-                let now = match self.read_sector(sector) {
+                // the next scan forgets it if the sector turns out whole
+                let left = self.read_sector(sector);
+                let mut known = vec![*original, back, *data];
+                known.extend(left.as_ref().ok());
+                self.cut_macros.insert(ours, known);
+                let now = match left {
                     Ok(d) if d == *original => "its old contents",
                     Ok(d) if d == back => "an empty macro",
                     Ok(_) => "something else",
@@ -1514,14 +1562,22 @@ impl<T: Read + Write> Session<T> {
     }
 
     /// The newest folder `backup` made, in this run of the app or an earlier one, that holds
-    /// an intact copy of `profile`.
-    fn last_backup(&self, profile: u16) -> Option<PathBuf> {
+    /// an intact copy of `sector`; a macro's may be in a later file (`backup_macro`).
+    fn last_backup(&self, sector: u16) -> Option<PathBuf> {
         let made = |p: &PathBuf| -> Option<u64> {
             let name = p.file_name()?.to_str()?;
             name.strip_prefix("g502-")?.rsplit('-').next()?.parse().ok()
         };
+        let copy = format!("sector-{sector:04X}");
         let intact = |p: &PathBuf| {
-            std::fs::read(p.join(format!("sector-{profile:04X}.bin"))).is_ok_and(|d| crc_ok(&d))
+            std::fs::read_dir(p).is_ok_and(|mut files| {
+                files.any(|f| {
+                    f.is_ok_and(|f| {
+                        f.file_name().to_string_lossy().starts_with(&copy)
+                            && std::fs::read(f.path()).is_ok_and(|d| crc_ok(&d))
+                    })
+                })
+            })
         };
         let dirs = std::fs::read_dir(&self.backup_root).ok()?;
         dirs.filter_map(|d| Some(d.ok()?.path()))
@@ -2117,9 +2173,45 @@ impl<T: Read + Write> Session<T> {
             data.insert(sector, self.cached_sector(sector)?);
         }
         let usable = |d: &[u8; SECTOR_SIZE]| crc_ok(d) || d.iter().all(|&b| b == 0xFF);
+        // A slot our own save left half written stands in as an empty macro (#391): what it held
+        // was whole and is being replaced by a macro of one sector, so no walk goes on from it.
+        self.macro_note = None;
+        for (n, sector) in slots.clone().enumerate() {
+            let cut = (self.unit, sector);
+            if usable(&data[&sector]) {
+                self.cut_macros.remove(&cut);
+                continue;
+            }
+            let ours = self.is_cut(sector, &data[&sector]);
+            if ours {
+                data.insert(sector, sealed_macro(&[]));
+            }
+            let what = match ours {
+                true => format!(
+                    "The last save of Macro {0} was cut off, so it's incomplete on the mouse. \
+                     Save Macro {0} again to repair it.",
+                    n + 1
+                ),
+                false => format!(
+                    "Macro {} on the mouse is damaged (its CRC is wrong), and the app can't \
+                     repair it. It leaves all macros as they are, because the damaged one may \
+                     be part of another. To go on, write the macros again with another program, \
+                     such as Logitech G HUB.",
+                    n + 1
+                ),
+            };
+            let backup = match self.last_backup(sector) {
+                Some(dir) => format!(" A backup is in {}", dir.display()),
+                None => String::new(),
+            };
+            // one that stops every slot comes first
+            if self.macro_note.is_none() || !ours {
+                self.macro_note = Some((what + &backup, ours));
+            }
+        }
         let sector_bytes = |s: u16| data.get(&s).filter(|d| usable(d)).copied();
         // Sectors holding part of some other macro: a jump target, or a start past offset 0.
-        let mut shared = std::collections::HashSet::new();
+        let mut shared = HashSet::new();
         // Walks that don't reach a clean End (an unknown op, a bad CRC, a jump loop) may hide
         // where some macro continues (#24 caution 3): (sector, the scan's own slot walk).
         let mut failed = Vec::new();
@@ -2334,11 +2426,17 @@ impl<T: Read + Write> Session<T> {
         }
         match now.steps {
             None => {
-                return Err(refuse(
-                    "this macro slot holds bytes the app can't read; it stays as it is",
-                ));
+                // someone else's damage stops every slot; ours is never why one can't be read
+                let why = self.macro_note.clone().filter(|(_, ours)| !ours);
+                return Err(refuse(why.map_or_else(
+                    || "this macro slot holds bytes the app can't read; it stays as it is".into(),
+                    |(note, _)| note,
+                )));
             }
-            Some(old) if old == steps => return Ok(()),
+            // a half-written slot only stands in as an empty macro
+            Some(old) if old == steps && !self.cut_macros.contains_key(&(self.unit, sector)) => {
+                return Ok(());
+            }
             Some(_) => {}
         }
         let original = self.cached_sector(sector)?; // read by the scan just now
@@ -2577,6 +2675,10 @@ impl<T: Read + Write> Session<T> {
         let macros = self.macros_kind()?;
         if let Kind::Macros { macros, .. } = &macros {
             self.shown_macros = macros.iter().map(|m| m.steps.clone()).collect();
+        }
+        if let Some((note, _)) = self.macro_note.clone() {
+            let note = Control::new("macro_note", "Status", Kind::Readout(note));
+            v.push(note.group("Macros"));
         }
         v.push(Control::new("macros", "Macros", macros).group("Macros"));
 
@@ -2844,7 +2946,7 @@ pub fn probe() -> io::Result<Vec<Box<dyn Device>>> {
             Box::new(G502 {
                 node,
                 session: None,
-                unsaved: None,
+                kept: Kept::default(),
             }) as Box<dyn Device>
         })
         .collect())
@@ -2853,14 +2955,14 @@ pub fn probe() -> io::Result<Vec<Box<dyn Device>>> {
 struct G502 {
     node: hidraw::HidrawNode,
     session: Option<Session<File>>,
-    unsaved: Option<Unsaved>,
+    kept: Kept,
 }
 
 impl G502 {
     fn with<R>(&mut self, f: impl FnOnce(&mut Session<File>) -> io::Result<R>) -> io::Result<R> {
         with_session(
             &mut self.session,
-            &mut self.unsaved,
+            &mut self.kept,
             || {
                 let file = hidraw::open_with(&self.node, |p| hidpp::open_hidraw(p))?;
                 Session::open(file, backup_root())
@@ -2870,25 +2972,29 @@ impl G502 {
     }
 }
 
-/// Runs `f` on the open session. Opens it first if there is none, with the edits that were
-/// `unsaved` when the last one was dropped.
+/// Runs `f` on the open session. Opens it first if there is none, with what was `kept` when the
+/// last one was dropped.
 fn with_session<T: Read + Write, R>(
     session: &mut Option<Session<T>>,
-    unsaved: &mut Option<Unsaved>,
+    kept: &mut Kept,
     open: impl FnOnce() -> io::Result<Session<T>>,
     f: impl FnOnce(&mut Session<T>) -> io::Result<R>,
 ) -> io::Result<R> {
     if session.is_none() {
         let mut new = open()?;
-        if let Some(u) = unsaved.take() {
+        if let Some(u) = kept.unsaved.take() {
             new.resume(u);
         }
+        new.cut_macros = std::mem::take(&mut kept.cut_macros);
         *session = Some(new);
     }
     let r = f(session.as_mut().unwrap());
     // Reopen next time only when the device is gone.
-    if r.as_ref().is_err_and(device_gone) {
-        *unsaved = session.take().and_then(Session::unsaved);
+    if r.as_ref().is_err_and(device_gone)
+        && let Some(mut old) = session.take()
+    {
+        kept.cut_macros = std::mem::take(&mut old.cut_macros);
+        kept.unsaved = old.unsaved();
     }
     r
 }
@@ -4043,7 +4149,7 @@ mod tests {
     /// The driver's session and what it keeps between two, on a mouse whose cable can go.
     struct Cabled {
         session: Option<Session<Cable>>,
-        unsaved: Option<Unsaved>,
+        kept: Kept,
         mouse: Fake,
         lost: Rc<std::cell::Cell<bool>>,
         dir: TmpDir,
@@ -4051,10 +4157,10 @@ mod tests {
 
     impl Cabled {
         fn new(name: &str) -> Cabled {
-            let (session, unsaved, lost) = (None, None, Default::default());
+            let (session, kept, lost) = (None, Kept::default(), Default::default());
             Cabled {
                 session,
-                unsaved,
+                kept,
                 mouse: fake(),
                 lost,
                 dir: tmp(name),
@@ -4068,7 +4174,7 @@ mod tests {
                 let cable = Cable(self.mouse.clone(), self.lost.clone());
                 Session::open(cable, self.dir.0.clone())
             };
-            with_session(&mut self.session, &mut self.unsaved, open, f)
+            with_session(&mut self.session, &mut self.kept, open, f)
         }
         fn page(&mut self) -> Vec<Control> {
             self.with(|s| s.page()).unwrap()
@@ -4443,7 +4549,7 @@ mod tests {
     /// is dead for good, and `gone` tells it, as with a real hidraw handle.
     struct Port {
         session: Option<Session<Cable>>,
-        unsaved: Option<Unsaved>,
+        kept: Kept,
         mouse: Fake,
         /// The open handle's own.
         dead: Rc<std::cell::Cell<bool>>,
@@ -4464,7 +4570,7 @@ mod tests {
                 *dead = Default::default();
                 Session::open(Cable(mouse, dead.clone()), dir)
             };
-            with_session(&mut self.session, &mut self.unsaved, open, f)
+            with_session(&mut self.session, &mut self.kept, open, f)
         }
     }
 
@@ -4509,7 +4615,7 @@ mod tests {
             mouse.0.borrow_mut().sectors.insert(6, shown.1);
             let port = Port {
                 session: None,
-                unsaved: None,
+                kept: Kept::default(),
                 mouse: mouse.clone(),
                 dead: Default::default(),
                 dir: dir.0.clone(),
@@ -4562,6 +4668,304 @@ mod tests {
         let e = m.press("macros", a.0.clone()).unwrap_err().to_string();
         assert!(e.contains("nothing was written"), "{e}");
         assert_eq!(writes(&m, from), []);
+    }
+
+    fn macro_page(m: &mut Cabled) -> (Vec<Option<usize>>, Option<String>) {
+        let page = m.page();
+        let Kind::Macros { macros, .. } = find(&page, "macros") else {
+            panic!("no macros");
+        };
+        let note = page.iter().find(|c| c.id == "macro_note").map(|c| &c.kind);
+        (
+            (macros.iter().map(|x| x.steps.as_ref().map(Vec::len))).collect(),
+            note.map(|k| match k {
+                Kind::Readout(t) => t.clone(),
+                k => panic!("{k:?}"),
+            }),
+        )
+    }
+
+    /// Macro 1 holds `a`; the connection goes while `b` is saved over it, `after` changes the
+    /// mouse, and it's back.
+    fn cut_off_macro(name: &str, after: impl FnOnce(&mut State)) -> (Cabled, [Value; 2]) {
+        let mut m = Cabled::new(name);
+        let [a, b] = [4, 5].map(|k| one_key(0x0007_0000 + k).0);
+        m.press("macros", a.clone()).unwrap();
+        m.page();
+        m.mouse.0.borrow_mut().cut_writes = true;
+        let e = m.press("macros", b.clone()).unwrap_err().to_string();
+        assert!(e.contains("a backup is in"), "{e}");
+        m.mouse.0.borrow_mut().cut_writes = false;
+        m.drop_out(after);
+        (m, [a, b])
+    }
+
+    /// Macro slot `n`'s sector as a write that was cut off may leave it.
+    fn half_macro(f: &mut State, n: u16) {
+        f.sectors.get_mut(&(6 + n)).unwrap()[..4].copy_from_slice(&[0x43, 0x00, 0x05, 0x44]);
+        assert!(!crc_ok(&f.sectors[&(6 + n)]));
+    }
+
+    /// A macro that goes on in the second slot, with a wrong CRC.
+    fn broken_jump() -> [u8; SECTOR_SIZE] {
+        let (mut d, mut bytes) = ([0xFF; SECTOR_SIZE], vec![]);
+        TYPE_A[0].encode(&mut bytes);
+        let (sector, offset) = (7, 0);
+        MacroOp::Jump { sector, offset }.encode(&mut bytes);
+        d[..bytes.len()].copy_from_slice(&bytes);
+        d
+    }
+
+    /// Macro 4 can't be read because Macro 3 goes on in it: that's told, not Macro 1's cut-off.
+    #[test]
+    fn a_half_written_macro_isnt_the_reason_for_another_slot() {
+        let (mut m, [_, new]) = cut_off_macro("cut-macro-reason", |f| {
+            half_macro(f, 0);
+            let mut jump = broken_jump();
+            jump[5] = 9; // the sector it goes on in
+            seal(&mut jump);
+            f.sectors.extend([(8, jump), (9, sealed_macro(&TYPE_A))]);
+        });
+        let (slots, _) = macro_page(&mut m);
+        assert_eq!((slots[0], slots[3], slots[4]), (Some(0), None, Some(0)));
+        let Value::Macro(_, new) = new else { panic!() };
+        let from = sent(&m);
+        let e = m.press("macros", Value::Macro(3, new)).unwrap_err();
+        assert!(e.to_string().contains("can't read"), "{e}");
+        assert_eq!(writes(&m, from), []);
+    }
+
+    /// #391
+    #[test]
+    fn a_half_written_macro_is_repaired_by_saving_again() {
+        let mut normal = Cabled::new("cut-macro-normal");
+        let [a, b] = [4, 5].map(|k| one_key(0x0007_0000 + k));
+        normal.press("macros", a.0).unwrap();
+        normal.page();
+        let from = sent(&normal);
+        normal.press("macros", b.0).unwrap();
+        let normal = writes(&normal, from);
+        assert_eq!(normal.len(), 18);
+
+        let (mut m, [_, new]) = cut_off_macro("cut-macro-again", |f| half_macro(f, 0));
+        // unsaved changes of the profile don't matter, and neither does another dropout
+        m.press("dpi1@1", Value::Number(1200.0)).unwrap();
+        m.drop_out(|_| {});
+        let (slots, note) = macro_page(&mut m);
+        assert_eq!(slots, [Some(0); 10], "the other slots still work");
+        let note = note.unwrap();
+        let folder = m.dir.0.display().to_string();
+        for part in ["Macro 1", "cut off", "again to repair", &folder] {
+            assert!(note.contains(part), "no {part:?}: {note}");
+        }
+        let broken = m.mouse.0.borrow().sectors[&6];
+        // no button can get it before that
+        let kind = find(&m.page(), "buttons@1").clone();
+        let run = |k: &Kind| match k {
+            Kind::KeyMap { options, .. } => options.iter().position(|o| o == "Macro 1").unwrap(),
+            k => panic!("{k:?}"),
+        };
+        let bind = Value::Action(5, Action::Named(run(&kind)));
+        assert!(m.press("buttons@1", bind).is_err());
+        let from = sent(&m);
+        m.press("macros", new.clone()).unwrap();
+        assert_eq!(writes(&m, from), normal, "the frames of a normal save");
+        assert_eq!(m.mouse.0.borrow().sectors[&6], b.1);
+        let kept = macro_backups(&m);
+        assert!(kept.iter().any(|k| k.1 == broken), "backed up first");
+        assert!(
+            kept.iter().any(|k| k.1 == a.1),
+            "and the one before is kept"
+        );
+        let (slots, note) = macro_page(&mut m);
+        assert_eq!((slots[0], note), (Some(2), None));
+        assert_eq!(says(&mut m), "Unsaved changes");
+        // from here on it's a macro like any other: damaged by someone else, it's left alone
+        m.mouse.0.borrow_mut().sectors.get_mut(&6).unwrap()[9] ^= 1;
+        let from = sent(&m);
+        m.press("macros", new).unwrap_err();
+        assert_eq!(writes(&m, from), []);
+    }
+
+    #[test]
+    fn a_damaged_macro_is_only_repaired_after_our_own_save_on_the_same_mouse() {
+        type Change = fn(&mut State);
+        let changes: [(&str, Change, &str); 5] = [
+            (
+                "one byte that isn't ours",
+                |f| f.sectors.get_mut(&6).unwrap()[9] = 0x20,
+                "Macro 1",
+            ),
+            // it goes on in Macro 2, which must not be writable either
+            (
+                "another tool's macro",
+                |f| {
+                    f.sectors
+                        .extend([(6, broken_jump()), (7, sealed_macro(&TYPE_A))])
+                },
+                "Macro 1",
+            ),
+            ("another mouse", |f| f.unit = [9; 4], "Macro 1"),
+            ("another slot too", |f| half_macro(f, 3), "Macro 4"),
+            ("another tool's save", |f| f.fail_writes = false, "Macro 1"),
+        ];
+        for (what, change, named) in changes {
+            let ours = what != "another tool's save";
+            let (mut m, [_, new]) = cut_off_macro("cut-macro-other", |f| {
+                if ours {
+                    half_macro(f, 0);
+                }
+                change(f);
+            });
+            if !ours {
+                // whole when the page read it; whatever broke it after that wasn't our save
+                m.page();
+                half_macro(&mut m.mouse.0.borrow_mut(), 0);
+                m.press("macros", new.clone()).unwrap_err(); // reads the slots again
+            }
+            let (before, from) = (m.mouse.0.borrow().sectors.clone(), sent(&m));
+            let (slots, note) = macro_page(&mut m);
+            assert_eq!(slots, [None; 10], "{what}");
+            let note = note.unwrap();
+            for part in [named, "damaged", "another program"] {
+                assert!(note.contains(part), "{what}, no {part:?}: {note}");
+            }
+            let e = m.press("macros", new).unwrap_err().to_string();
+            assert_eq!(e, note, "{what}");
+            assert_eq!(writes(&m, from), [], "{what}");
+            assert!(m.mouse.0.borrow().sectors == before, "{what}");
+        }
+        // nor after a restart of the app
+        let (mut m, [_, new]) = cut_off_macro("cut-macro-restart", |f| half_macro(f, 0));
+        m.kept = Kept::default();
+        let from = sent(&m);
+        let e = m.press("macros", new).unwrap_err().to_string();
+        assert!(e.contains("damaged") && e.contains("A backup is in"), "{e}");
+        assert_eq!(writes(&m, from), []);
+    }
+
+    /// What our writes can have left counts as ours: erased bytes, those of a failed try, and
+    /// whatever the mouse read back right after one.
+    #[test]
+    fn every_way_our_own_writes_can_leave_a_macro_is_repaired() {
+        let (mut m, [_, b]) = cut_off_macro("cut-macro-erased", |f| {
+            f.sectors.get_mut(&6).unwrap()[4..].fill(0xFF);
+        });
+        assert_eq!(macro_page(&mut m).0, [Some(0); 10], "the rest is erased");
+        // another macro, cut off as well
+        let (c, sector) = one_key(0x0007_0006);
+        m.mouse.0.borrow_mut().cut_writes = true;
+        m.press("macros", c).unwrap_err();
+        m.mouse.0.borrow_mut().cut_writes = false;
+        m.drop_out(|f| f.sectors.get_mut(&6).unwrap()[..4].copy_from_slice(&sector[..4]));
+        assert_eq!(
+            macro_page(&mut m).0,
+            [Some(0); 10],
+            "half of the second try"
+        );
+        m.press("macros", b.clone()).unwrap();
+        // with the connection still up: the save reads back wrong, and the write-back is refused
+        let (d, _) = one_key(0x0007_0007);
+        m.page();
+        // the third read of the slot is the read-back
+        m.mouse.0.borrow_mut().trigger = Some((
+            6,
+            Box::new(|f: &mut State| {
+                f.trigger = Some((
+                    6,
+                    Box::new(|f: &mut State| {
+                        f.corrupt_next_write = true;
+                        f.trigger = Some((6, Box::new(|f: &mut State| f.fail_writes = true)));
+                    }),
+                ));
+            }),
+        ));
+        let e = m.press("macros", d).unwrap_err().to_string();
+        assert!(e.contains("something else"), "{e}");
+        m.mouse.0.borrow_mut().fail_writes = false;
+        assert_eq!(m.mouse.0.borrow().sectors[&6][100], 0, "a byte nobody sent");
+        assert_eq!(macro_page(&mut m).0, [Some(0); 10]);
+        m.press("macros", b).unwrap();
+        assert_eq!(macro_page(&mut m).1, None);
+    }
+
+    /// Its unit id doesn't tell the second mouse from the first, but its bytes do.
+    #[test]
+    fn another_mouse_without_a_unit_id_keeps_its_damaged_macro() {
+        let mut m = Cabled::new("cut-macro-zero-id");
+        m.mouse.0.borrow_mut().unit = [0; 4];
+        let [a, b] = [4, 5].map(|k| one_key(0x0007_0000 + k).0);
+        m.press("macros", a).unwrap();
+        m.page();
+        m.mouse.0.borrow_mut().cut_writes = true;
+        m.press("macros", b.clone()).unwrap_err();
+        m.mouse.0.borrow_mut().cut_writes = false;
+        m.drop_out(|f| half_macro(f, 0));
+        assert_eq!(macro_page(&mut m).0, [Some(0); 10], "the first one");
+        m.drop_out(|_| {});
+        m.mouse = fake();
+        {
+            let mut second = m.mouse.0.borrow_mut();
+            second.unit = [0; 4];
+            second.sectors.get_mut(&6).unwrap()[..4].copy_from_slice(&[0x43, 0x00, 0x09, 0x44]);
+        }
+        let (before, from) = (m.mouse.0.borrow().sectors.clone(), sent(&m));
+        let (slots, note) = macro_page(&mut m);
+        assert_eq!(slots, [None; 10]);
+        assert!(note.unwrap().contains("Macro 1 on the mouse is damaged"));
+        m.press("macros", b).unwrap_err();
+        assert_eq!(writes(&m, from), []);
+        assert!(m.mouse.0.borrow().sectors == before);
+    }
+
+    #[test]
+    fn a_macro_repair_writes_once_each_time_and_only_over_what_it_backed_up() {
+        let (mut m, [_, new]) = cut_off_macro("cut-macro-tries", |f| half_macro(f, 0));
+        m.mouse.0.borrow_mut().onboard_mode = 2;
+        let from = sent(&m);
+        let e = m.press("macros", new.clone()).unwrap_err().to_string();
+        assert!(e.contains("host mode"), "{e}");
+        m.mouse.0.borrow_mut().onboard_mode = 1;
+        // changes while the backup is made
+        let change = |f: &mut State| f.sectors.get_mut(&6).unwrap()[5] = 5;
+        m.mouse.0.borrow_mut().trigger = Some((0x0101, Box::new(change)));
+        let e = m.press("macros", new.clone()).unwrap_err().to_string();
+        assert!(e.contains("changed on the mouse"), "{e}");
+        assert_eq!(writes(&m, from), []);
+        // no backup, no write
+        let root = m.session.as_ref().unwrap().backup_dir.clone().unwrap();
+        let aside = root.with_extension("aside");
+        std::fs::rename(&root, &aside).unwrap();
+        std::fs::write(&root, "not a folder").unwrap();
+        let e = m.press("macros", new.clone()).unwrap_err().to_string();
+        assert!(e.contains("nothing was written"), "{e}");
+        assert_eq!(writes(&m, from), []);
+        std::fs::remove_file(&root).unwrap();
+        std::fs::rename(&aside, &root).unwrap();
+        // a failed one, and one cut off: the damaged bytes never go back
+        for cut in [false, true] {
+            let from = sent(&m);
+            {
+                let mut f = m.mouse.0.borrow_mut();
+                (f.corrupt_next_write, f.cut_writes) = (!cut, cut);
+            }
+            let e = m.press("macros", new.clone()).unwrap_err().to_string();
+            assert!(e.contains("save the macro again"), "{e}");
+            let starts = writes(&m, from).iter().filter(|w| w.0 == 6).count();
+            assert_eq!(starts, 1, "one try each time it's saved");
+            m.mouse.0.borrow_mut().cut_writes = false;
+            if cut {
+                m.drop_out(|_| {});
+            }
+        }
+        // an empty macro repairs it too
+        let mut empty = new;
+        if let Value::Macro(_, e) = &mut empty {
+            e.steps = Some(vec![]);
+        }
+        m.press("macros", empty).unwrap();
+        assert_eq!(m.mouse.0.borrow().sectors[&6], sealed_macro(&[]));
+        assert_eq!(macro_page(&mut m), (vec![Some(0); 10], None));
     }
 
     // Save rescans the macros for a new binding: the broken profile mustn't stop that
@@ -4841,7 +5245,7 @@ mod tests {
     #[test]
     fn after_a_restart_a_half_written_profile_says_what_to_do_and_where_the_backup_is() {
         let mut m = cut_off_save("cut-restart", half);
-        m.unsaved = None;
+        m.kept = Kept::default();
         let good = backups(&m).remove(0).0;
         // a newer one of the damaged profile isn't named
         let newer = m.dir.0.join("g502-x-99999999999");
@@ -6670,7 +7074,11 @@ mod tests {
                 bound: false,
             };
             let e = s.set_macro(1, &m).unwrap_err().to_string();
-            assert!(e.contains("can't read"), "{name}: {e}");
+            let why = match name {
+                "bad-crc" => "Macro 1 on the mouse is damaged",
+                _ => "can't read",
+            };
+            assert!(e.contains(why), "{name}: {e}");
             assert!(no_writes(&st), "{name}");
         }
     }
