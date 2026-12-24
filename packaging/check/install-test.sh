@@ -115,8 +115,27 @@ echo "-- the wrong prefix"; ./uninstall.sh --prefix /usr >/tmp/out 2>&1; helper
 echo "-- moved to /usr, the old copy goes"
 ./install.sh --prefix /usr >/dev/null 2>&1; ./uninstall.sh --purge >/tmp/out 2>&1; helper
 echo "-- the last one goes"; ./uninstall.sh --prefix /usr --purge >/tmp/out 2>&1; helper
+echo "== --purge keeps the settings for a copy that systemd doesn't name (#476)"
+both() { # a copy in each prefix, with settings and curves
+    ./install.sh >/dev/null 2>&1; ./install.sh --prefix /usr >/dev/null 2>&1
+    mkdir -p /etc/rgbgui && echo x >/etc/rgbgui/fans.conf
+    runuser -u tester -- sh -c 'mkdir -p ~/.config/rgbgui && echo x >~/.config/rgbgui/scenes.conf'
+}
+for p in /usr/local /usr; do
+    if [ $p = /usr ]; then q=/usr/local; else q=/usr; fi
+    echo "-- one without a helper, as v1.2.0, stays in $p"
+    both; rm -r $p/lib/rgbgui $p/lib/systemd/system/rgbgui-fand.*
+    ./uninstall.sh --prefix $q --purge >/tmp/out 2>&1; helper
+    ./uninstall.sh --prefix $p --purge >/tmp/out 2>&1; echo "then it goes too:"; helper
+done
+mv /tmp/stub-systemctl /tmp/stub/systemctl # names no unit's program, as without a running systemd
+for p in /usr/local /usr; do
+    if [ $p = /usr ]; then q=/usr/local; else q=/usr; fi
+    echo "-- no systemd, the copy in $p stays"
+    both; ./uninstall.sh --prefix $q --purge >/tmp/out 2>&1; helper
+    ./uninstall.sh --prefix $p --purge >/tmp/out 2>&1; echo "then it goes too:"; helper
+done
 unset SUDO_USER
-mv /tmp/stub-systemctl /tmp/stub/systemctl
 echo "== login autostart (#257)"
 a=/home/tester/.config/autostart/rgbgui-apply.desktop
 on() { if test -e "$a"; then echo "$1"; else echo "$2"; fi; }
