@@ -773,6 +773,19 @@ impl Slot {
             false => &self.cache,
         };
         self.restore.record(self.volatile, control, value, shown);
+        // an effect comes with values of its own (a cycle's period): save those shown now, or
+        // the next start brings back older ones (#380)
+        let Some(zone) = control.strip_suffix("effect") else {
+            return;
+        };
+        for c in self.cache.iter().filter(|c| c.id.starts_with(zone)) {
+            let value = match c.kind {
+                Kind::Color(Some(rgb)) => Value::Color(rgb),
+                Kind::Slider { value, .. } => Value::Number(value),
+                _ => continue,
+            };
+            self.restore.record(self.volatile, &c.id, &value, &[]);
+        }
     }
 
     /// The device as listed before its first read: no controls yet (the page says it's reading).

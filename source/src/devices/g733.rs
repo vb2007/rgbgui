@@ -629,6 +629,8 @@ impl<T: Read + Write> G733<T> {
                         _ => matches!(effect, 2 | 3),
                     };
                     if !uses {
+                        // not sent, but kept for when an effect that uses it is chosen (#380)
+                        self.lights[zone] = next;
                         return Err(hidpp::Error::BadParams);
                     }
                     effect
@@ -1679,6 +1681,75 @@ mod driver_tests {
             .map(|c| c.id.as_str())
             .collect();
         assert_eq!(lighting, d.volatile_controls());
+    }
+
+    #[test]
+    fn an_effect_starts_again_with_the_values_it_was_shown_with() {
+        use crate::worker::{self, Command, Update};
+        let _config = CONFIG.lock().unwrap_or_else(|e| e.into_inner());
+        let id = "g733:046d:0afe";
+        let sim = g733(baseline()).1;
+        // one start of the app: sends `steps`, then returns the page and the lighting frames
+        let start = |steps: &[(&str, Value)]| {
+            sim.lock().unwrap().log.clear();
+            let shared = sim.clone();
+            let d = G733::new(move || {
+                Ok(Link {
+                    sim: shared.clone(),
+                    queue: VecDeque::new(),
+                })
+            });
+            let (tx, rx) = std::sync::mpsc::channel();
+            for (control, value) in steps {
+                tx.send(Command::Set {
+                    device: id.into(),
+                    control: control.to_string(),
+                    value: value.clone(),
+                })
+                .unwrap();
+            }
+            drop(tx);
+            let page = std::cell::RefCell::new(Vec::new());
+            worker::run(vec![Box::new(d)], rx, |u| {
+                if let Update::Device(d) = u {
+                    *page.borrow_mut() = d.controls;
+                }
+            });
+            let writes = sim.lock().unwrap().writes();
+            (page.into_inner(), writes)
+        };
+        let period = |page: &[Control]| match find(page, "logo.period") {
+            Kind::Slider { value, .. } => *value,
+            _ => panic!(),
+        };
+        let restore = |on| (crate::restore::TOGGLE, Value::Bool(on));
+        let (fixed, cycle) = (Value::Index(1), Value::Index(3));
+        start(&[
+            ("logo.effect", cycle.clone()),
+            ("logo.period", Value::Number(3.0)),
+            ("logo.effect", fixed.clone()),
+            restore(true),
+        ]);
+        // back on the cycle after a restart: the user's 3 s, sent in one frame
+        let before = start(&[]).1.len();
+        let (page, writes) = start(&[("logo.effect", cycle.clone())]);
+        assert_eq!(period(&page), 3.0);
+        assert_eq!(writes.len(), before + 1, "nothing extra is sent");
+        assert_eq!(period(&start(&[]).0), 3.0);
+        // the headset restarts while restoring is off: the cycle picked then comes with 5 s,
+        // and that is what the next start gives, not the 3 s from before
+        start(&[restore(false)]);
+        sim.lock().unwrap().reboot();
+        crate::config::save_in(
+            crate::config::SETTINGS,
+            id,
+            &[("logo.period".to_string(), "number:3".to_string())].into(),
+        )
+        .unwrap();
+        let (page, _) = start(&[("logo.effect", cycle), restore(true)]);
+        assert_eq!(period(&page), 5.0);
+        assert_eq!(period(&start(&[]).0), 5.0);
+        crate::config::save_in(crate::config::SETTINGS, id, &Default::default()).unwrap();
     }
 
     #[test]
