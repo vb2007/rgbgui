@@ -1264,6 +1264,25 @@ impl<T: Read + Write> Session<T> {
         Ok((onboard, current))
     }
 
+    /// `check_writable`, and refuses when the mouse runs another profile than the shown one:
+    /// it was changed on the mouse since the last read (#334). For what acts on the running
+    /// profile; edits and Save go to the shown profile's sector whatever the mouse runs.
+    fn check_shown(&mut self) -> io::Result<()> {
+        let (_, current) = self.refresh_mode()?;
+        self.writable()?;
+        if current != self.active {
+            let first = if self.dirty() {
+                format!("; save or discard profile {}'s changes first", self.active)
+            } else {
+                String::new()
+            };
+            return Err(refuse(format!(
+                "the mouse changed to profile {current}, so nothing was changed{first}"
+            )));
+        }
+        Ok(())
+    }
+
     fn writable(&self) -> io::Result<()> {
         match &self.read_only {
             Some(why) => Err(refuse(format!("read-only: {why}"))),
@@ -1612,11 +1631,11 @@ impl<T: Read + Write> Session<T> {
         }
     }
 
-    /// True when it's fine to drive the LEDs: writable, with the mode read just now. In
-    /// host mode another tool owns the lighting, and a bad-CRC profile's LED bytes can't
-    /// be trusted.
+    /// True when it's fine to drive the LEDs: writable and on the shown profile, with the mode
+    /// read just now. In host mode another tool owns the lighting, and a bad-CRC profile's LED
+    /// bytes can't be trusted.
     fn may_drive_leds(&mut self) -> bool {
-        self.refresh_mode().is_ok() && self.read_only.is_none()
+        self.check_shown().is_ok()
     }
 
     /// Shows a zone's staged effect right away, without touching flash (best effort;
@@ -2250,6 +2269,39 @@ impl<T: Read + Write> Session<T> {
         Ok(v)
     }
 
+    /// `controls()` for the page: the id of a control that acts on the shown profile names it
+    /// ("dpi1@2"), so a command still queued when the page moves to another profile, by a
+    /// re-read or a reconnect, can't act on that one (#334).
+    fn page(&mut self) -> io::Result<Vec<Control>> {
+        let mut controls = self.controls()?;
+        for c in &mut controls {
+            if of_profile(&c.id) {
+                c.id = format!("{}@{}", c.id, self.active);
+            }
+        }
+        Ok(controls)
+    }
+
+    /// Runs a command by its id on the page (see `page`). A scene's lighting ids name no
+    /// profile: it has to show now, so it's refused unless the mouse runs the shown profile.
+    fn command(&mut self, id: &str, value: &Value) -> io::Result<()> {
+        let Some((control, profile)) = id.split_once('@') else {
+            if id.starts_with("led") {
+                self.check_shown()?;
+            } else if of_profile(id) {
+                return Err(refuse(format!("{id} names no profile")));
+            }
+            return self.set(id, value);
+        };
+        if profile != self.active.to_string() {
+            return Err(refuse(format!(
+                "the mouse changed to profile {}, so this change to profile {profile} wasn't made",
+                self.active
+            )));
+        }
+        self.set(control, value)
+    }
+
     pub fn set(&mut self, control: &str, value: &Value) -> io::Result<()> {
         let bad = || refuse(format!("{value:?} is not valid for {control}"));
         match (control, value) {
@@ -2268,7 +2320,7 @@ impl<T: Read + Write> Session<T> {
             }
             ("factory", Value::Trigger) => self.stage_factory(),
             ("dpi_active", Value::Index(i)) if *i < DPI_LEVELS => {
-                self.check_writable()?;
+                self.check_shown()?;
                 // The mouse runs the saved levels, not the staged ones.
                 if self.flash.dpi(*i) == 0 {
                     return Err(bad());
@@ -2397,6 +2449,17 @@ impl<T: Read + Write> Session<T> {
     }
 }
 
+/// Whether a control acts on the shown profile. The others act on the whole mouse, and
+/// Discard only re-reads it.
+fn of_profile(id: &str) -> bool {
+    id.starts_with("dpi")
+        || id.starts_with("led")
+        || matches!(
+            id,
+            "rate" | "buttons" | "gshift_buttons" | "factory" | "save"
+        )
+}
+
 fn choice(options: Vec<String>, index: usize) -> Kind {
     Kind::Choice {
         options,
@@ -2483,10 +2546,10 @@ impl Device for G502 {
         DeviceKind::Mouse
     }
     fn controls(&mut self) -> io::Result<Vec<Control>> {
-        self.with(|s| s.controls())
+        self.with(|s| s.page())
     }
     fn set(&mut self, control: &str, value: &Value) -> io::Result<()> {
-        self.with(|s| s.set(control, value))
+        self.with(|s| s.command(control, value))
     }
     fn scene(&self, scene: &Scene) -> ScenePlan {
         // Not open yet, or dropped after an error: whether the mouse can show changes is
@@ -2536,6 +2599,127 @@ fn scene_plan(scene: &Scene, read_only: Option<&str>) -> ScenePlan {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // the profile button since the last refresh: the page shows profile 1, the mouse runs 2
+    #[test]
+    fn current_level_is_refused_on_another_profile() {
+        let (mut s, st, _tmp) = session_with("other-level", |f| {
+            let mut p = Profile(f.sectors[&2]);
+            p.set_dpi(0, 1000);
+            f.sectors.insert(2, p.sealed());
+        });
+        s.controls().unwrap();
+        st.borrow_mut().current = 2;
+        let r = s.set("dpi_active", &Value::Index(0));
+        assert!(
+            r.is_err(),
+            "profile 2 now on level {}",
+            st.borrow().dpi_index
+        );
+        // with unsaved edits the page stays on profile 1, so the message says the way out
+        s.set("dpi1", &Value::Number(500.0)).unwrap();
+        let e = s.set("dpi_active", &Value::Index(0)).unwrap_err();
+        assert!(e.to_string().contains("save or discard profile 1"), "{e}");
+        assert_eq!(st.borrow().dpi_index, 2);
+    }
+    #[test]
+    fn a_preview_leaves_another_profiles_lights() {
+        let (mut s, st, _tmp) = session("other-led");
+        s.controls().unwrap();
+        st.borrow_mut().current = 2;
+        s.set("led1_effect", &Value::Index(1)).unwrap();
+        assert_eq!(led_frames(&st), 0, "profile 1's light shown on profile 2");
+    }
+    #[test]
+    fn save_goes_to_the_shown_profile() {
+        let (mut s, st, _tmp) = session("other-save");
+        s.controls().unwrap();
+        st.borrow_mut().current = 2;
+        let two = st.borrow().sectors[&2];
+        s.set("dpi1", &Value::Number(500.0)).unwrap();
+        s.controls().unwrap();
+        s.set("save", &Value::Trigger).unwrap();
+        assert_eq!(st.borrow().sectors[&2], two);
+        assert_eq!(Profile(st.borrow().sectors[&1]).dpi(0), 500);
+        assert_eq!(led_frames(&st), 0, "nor its lights");
+    }
+    // the mouse was gone for a moment and came back on profile 2, with an edit and Save queued
+    #[test]
+    fn edits_queued_over_a_replug_stay_with_their_profile() {
+        let (mut s, st, tmp) = session("replug");
+        let shown = s.page().unwrap(); // profile 1
+        drop(s);
+        st.borrow_mut().current = 2;
+        let two = st.borrow().sectors[&2];
+        let mut s = Session::open(Fake(st.clone()), tmp.0.clone()).unwrap();
+        queued_edits_are_refused(&mut s, &shown);
+        assert_eq!(st.borrow().sectors[&2], two);
+    }
+    // no replug: a refused Current level makes the worker re-read, which moves the page on
+    #[test]
+    fn edits_queued_over_a_reread_stay_with_their_profile() {
+        let (mut s, st, _tmp) = session("reread");
+        let shown = s.page().unwrap();
+        st.borrow_mut().current = 2;
+        let two = st.borrow().sectors[&2];
+        queued_edits_are_refused(&mut s, &shown);
+        assert_eq!(st.borrow().sectors[&2], two);
+        // the page now shows profile 2, and its own ids work
+        let now = s.page().unwrap();
+        s.command(id_on(&now, "dpi1"), &Value::Number(500.0))
+            .unwrap();
+        s.command(id_on(&now, "save"), &Value::Trigger).unwrap();
+        assert_eq!(Profile(st.borrow().sectors[&2]).dpi(0), 500);
+        assert_eq!(st.borrow().sectors[&1], P1, "profile 1 untouched");
+    }
+
+    fn id_on<'a>(page: &'a [Control], name: &str) -> &'a str {
+        let named = |c: &&Control| c.id.split('@').next() == Some(name);
+        &page.iter().find(named).unwrap().id
+    }
+
+    /// Runs every kind of command a page of another profile can have queued, each followed by
+    /// the worker's read: all are refused, with nothing staged.
+    fn queued_edits_are_refused(s: &mut Session<Fake>, shown: &[Control]) {
+        let key = Value::Action(3, Action::Keys(vec![0x0007_0004]));
+        for (name, value) in [
+            ("dpi_active", Value::Index(0)),
+            ("dpi1", Value::Number(500.0)),
+            ("dpi_default", Value::Index(0)),
+            ("dpi_shift", Value::Index(0)),
+            ("rate", Value::Index(0)),
+            ("led0_effect", Value::Index(1)),
+            ("buttons", key.clone()),
+            ("gshift_buttons", key),
+            ("factory", Value::Trigger),
+            ("save", Value::Trigger),
+        ] {
+            let e = s.command(id_on(shown, name), &value).unwrap_err();
+            assert!(
+                e.to_string().contains("changed to profile 2"),
+                "{name}: {e}"
+            );
+            s.page().unwrap();
+            assert!(!s.dirty(), "{name} staged");
+        }
+    }
+
+    #[test]
+    fn a_scene_is_refused_on_another_profile() {
+        let (mut s, st, _tmp) = session("scene-profile");
+        s.page().unwrap();
+        st.borrow_mut().current = 2;
+        let plan = scene_plan(&Scene::Off, None);
+        let (id, value) = &plan.changes[0];
+        let e = s.command(id, value).unwrap_err();
+        assert!(e.to_string().contains("changed to profile 2"), "{e}");
+        assert!(!s.dirty() && led_frames(&st) == 0);
+        s.page().unwrap(); // the worker's read: profile 2 is shown now, so again works
+        for (id, value) in &plan.changes {
+            s.command(id, value).unwrap();
+        }
+        assert_eq!(led_frames(&st), ZONES);
+    }
 
     #[test]
     fn scene_plans_only_preview_and_never_save() {
