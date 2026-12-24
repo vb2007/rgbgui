@@ -698,7 +698,8 @@ async fn scenario() {
     for pos in (0..9).filter(|&p| p != 7) {
         assert_eq!(action(pos), before[pos], "key {pos} changed");
     }
-    // a pick that a new search hides is dropped, so it can't be added or applied unseen (#418)
+    // a new search and a switch of the kind drop the pick, so it can't be added or applied
+    // unseen: the list can still have it, but further down (#418, #438)
     let add = || by_label(&ui, "Add the picked key to the Layer 1 key combination");
     assert_eq!(add().accessible_enabled(), Some(true), "X is picked");
     set_by_label(&ui, "Search Layer 1 keys", "l shift");
@@ -710,16 +711,22 @@ async fn scenario() {
             "Apply the picked action to the keys selected in Layer 1",
         )
     };
+    for query in ["vol", ""] {
+        list_item(&ui, "Vol -").invoke_accessible_default_action();
+        assert_eq!(apply().accessible_enabled(), Some(true), "picked");
+        set_by_label(&ui, "Search Layer 1 actions", query);
+        until("Vol - dropped by a search", || {
+            apply().accessible_enabled() == Some(false)
+        })
+        .await;
+    }
     list_item(&ui, "Vol -").invoke_accessible_default_action();
-    set_by_label(&ui, "Search Layer 1 actions", "vol");
-    assert_eq!(apply().accessible_enabled(), Some(true), "still shown");
-    set_by_label(&ui, "Search Layer 1 actions", "mute");
-    until("Vol - dropped", || {
+    by_label(&ui, "A key combination").invoke_accessible_default_action();
+    by_label(&ui, "An action").invoke_accessible_default_action();
+    until("Vol - dropped by the switch", || {
         apply().accessible_enabled() == Some(false)
     })
     .await;
-    set_by_label(&ui, "Search Layer 1 actions", "");
-    assert_eq!(apply().accessible_enabled(), Some(false), "and stays so");
 
     // The mock refuses to remap Fn. In a batch of Fn and Menu after it, Menu's success
     // doesn't hide Fn's refusal: the banner keeps it while the batch runs.
