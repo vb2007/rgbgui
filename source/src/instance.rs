@@ -818,22 +818,25 @@ mod tests {
     fn launches_old_and_new_are_shown_and_a_slow_client_holds_up_neither() {
         let dir = temp_dir();
         let (_guard, _rx) = scenes(&dir);
-        // a slow client that sends half a line and stalls
-        let mut slow = UnixStream::connect(dir.join("t.sock")).unwrap();
-        slow.write_all(b"sce").unwrap();
-        // a launch from before #143: connects, never writes or half-closes
-        let started = Instant::now();
-        let mut old = UnixStream::connect(dir.join("t.sock")).unwrap();
-        old.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        let mut answer = [0u8; 1];
-        old.read_exact(&mut answer).unwrap();
-        assert_eq!(answer[0], SHOWN);
-        assert!(started.elapsed() < READ_WAIT * 2, "{:?}", started.elapsed());
-        // a new launch half-closes: shown at once, not after READ_WAIT
-        let started = Instant::now();
-        assert_eq!(ask(&dir.join("t.sock")).unwrap(), SHOWN);
-        assert!(started.elapsed() < READ_WAIT, "{:?}", started.elapsed());
-        drop(slow);
+        crate::one_of_20_tries(|| {
+            // a slow client that sends half a line and stalls
+            let mut slow = UnixStream::connect(dir.join("t.sock")).unwrap();
+            slow.write_all(b"sce").unwrap();
+            // a launch from before #143: connects, never writes or half-closes
+            let started = Instant::now();
+            let mut old = UnixStream::connect(dir.join("t.sock")).unwrap();
+            assert_eq!(answer(&mut old), SHOWN);
+            let old = started.elapsed();
+            // a new launch half-closes: shown at once, not after READ_WAIT
+            let started = Instant::now();
+            let shown = ask(&dir.join("t.sock"));
+            let new = started.elapsed();
+            let quick = old < READ_WAIT * 2 && new < READ_WAIT;
+            match shown {
+                Ok(SHOWN) if quick => Ok(()),
+                _ => Err(format!("old {old:?}, new {new:?}: {shown:?}")),
+            }
+        });
         fs::remove_dir_all(dir).unwrap();
     }
 

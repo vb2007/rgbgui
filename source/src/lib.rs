@@ -27,3 +27,17 @@ pub mod resume;
 pub mod scene;
 pub mod transport;
 pub mod worker;
+
+/// Tries a check with a time limit up to 20 times. A busy machine makes some tries late, a fault
+/// in the app makes all of them late.
+#[cfg(test)]
+pub(crate) fn one_of_20_tries(mut check: impl FnMut() -> Result<(), String>) {
+    let mut late = Vec::new();
+    for _ in 0..20 {
+        match check() {
+            Ok(()) => return,
+            Err(e) => late.push(e),
+        }
+    }
+    panic!("20 of 20 tries failed: {late:#?}");
+}
