@@ -50,7 +50,9 @@ app=io.github.vb2007.rgbgui
 # mkdir, not install's -D and -d (#518): on Ubuntu 26.04 (uutils) -D replaces a folder that is a link
 # with an empty one, and -d resets the rights of a folder that exists. New folders are for everyone,
 # whatever root's umask; the user's own files, below, follow it again.
-put() { mkdir -p "${3%/*}" && install -m "$1" "$2" "$3"; }
+put() {
+    mkdir -p "${3%/*}" && install -m "$1" "$2" "$3" || { echo "couldn't install $3" >&2; exit 1; }
+}
 umask=$(umask)
 umask 022
 put 755 rgbgui "$prefix/bin/rgbgui"
