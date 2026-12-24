@@ -192,6 +192,8 @@ pub struct Helper {
     conf: PathBuf,
     /// fans.conf couldn't be read at the start: its curves aren't known, so it isn't overwritten.
     unread: bool,
+    /// fans.conf doesn't hold what runs: it couldn't be read or saved.
+    unsaved: bool,
     settings: BTreeMap<String, Setting>,
     /// Curves from fans.conf whose fan or sensor isn't there (yet): kept in the file and
     /// retried, dropped only by an explicit release.
@@ -222,6 +224,7 @@ impl Helper {
             state,
             conf: conf.into(),
             unread: curves.is_none(),
+            unsaved: curves.is_none(),
             settings: BTreeMap::new(),
             pending: BTreeMap::new(),
             last_retry: f64::NEG_INFINITY,
@@ -329,6 +332,11 @@ impl Helper {
     pub fn release(&mut self, id: &str) -> Result<(), String> {
         if !self.state.saved.contains_key(id) {
             if !self.settings.contains_key(id) && !self.pending.contains_key(id) {
+                // the app takes "not controlled" for done, so an earlier change that isn't in
+                // the file yet has to get there first
+                if self.unsaved {
+                    self.save_conf()?;
+                }
                 return Err("not controlled".into());
             }
             // left to another program (D2), but now it's to be automatic; a card that isn't
@@ -372,6 +380,7 @@ impl Helper {
             )),
             false => write_atomic(&self.conf, &text),
         };
+        self.unsaved = saved.is_err();
         saved.map_err(|e| {
             let why = format!("can't save {}: {e}", self.conf.display());
             self.log.push(why.clone());
@@ -986,6 +995,11 @@ mod tests {
         let release = format!(r#"{{"cmd":"release","channel":"{}"}}"#, fan0());
         unsaved(h.handle(&release));
         assert_eq!(g.s.borrow().fans[0], (0, 40), "handed back");
+        unsaved(h.handle(&release)); // the file may still have its old curve
+        fs::create_dir(conf.parent().unwrap()).unwrap();
+        assert!(h.handle(&release).contains("not controlled"));
+        assert_eq!(fs::read_to_string(&conf).unwrap(), "", "saved on the way");
+        fs::remove_dir_all(conf.parent().unwrap()).unwrap();
         unsaved(h.handle(&curve_req()));
         unsaved(h.handle(r#"{"cmd":"release-all"}"#));
         assert!(h.ctl.fans().is_empty());
