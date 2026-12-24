@@ -95,8 +95,22 @@ async fn scenario() {
     let end = dismiss.absolute_position().y + dismiss.size().height;
     let tall = element(&ui, "file-notice").size().height;
     assert!(short < tall && end < 300.0, "{short} {tall} {end}");
+    sleep(PAUSE).await; // the window has shown it, and the pause for its coming is over
     press(&ui, "file-notice/dismiss");
+    // the page moves up: a second click there presses nothing for half a second (#436)
+    let nkro = || control(&ui, "mock:keyboard", "nkro").on;
+    let on = nkro();
     until("no notice", || find(&ui, "file-notice/dismiss").is_none()).await;
+    let at = middle(&element(&ui, "mock:keyboard/nkro"));
+    mouse(&ui, at, true);
+    mouse(&ui, at, false);
+    sleep(PAUSE).await; // the device's reply would be here by now
+    assert_eq!(nkro(), on, "a click right after Dismiss switched it");
+    mouse(&ui, at, true);
+    mouse(&ui, at, false);
+    until("a click after the pause", || nkro() != on).await;
+    sleep(PAUSE).await; // the switch follows the reply
+    barrier(&ui).await;
     assert_eq!(element(&ui, "file-notice").accessible_label().unwrap(), "");
     select(&ui, "mock:ram").await;
     // read: its page no longer says it's reading
@@ -1143,6 +1157,13 @@ async fn scenario() {
     let effect = value(&ui, "mock:keyboard/mode");
     set(&ui, "mock:keyboard/mode", "Static");
     until("a colour", || find(&ui, "mock:keyboard/color").is_some()).await;
+    // Updates the rows as a frame would, before a search does: a search alone still holds the old
+    // ones, and they'd go too late to show the crash.
+    let frame = || {
+        let position = slint::LogicalPosition::new(1.0, 1.0);
+        let moved = slint::platform::WindowEvent::PointerMoved { position };
+        ui.window().dispatch_event(moved);
+    };
     for (opener, inside) in popups {
         if opener.ends_with("/save") {
             // emptied, so saving it asks
@@ -1158,6 +1179,9 @@ async fn scenario() {
         // the crash needs the banner to appear, so from a device without an error
         connection.sender()(rgbgui::worker::Command::Refresh);
         until("no error", || keyboard_state() == crate::DeviceState::Ok).await;
+        // the banner that went moves the page at the next frame; the pause after it: see below
+        frame();
+        sleep(PAUSE).await;
         // a row further down the page
         by_label(&ui, "Screen picture file path")
             .single_click(PointerEventButton::Left)
@@ -1177,17 +1201,64 @@ async fn scenario() {
             "Normal".into(),
         );
         until("closed with its row", || {
-            // updates the rows as a frame would; a search alone still holds the old ones, and
-            // they'd go too late to show the crash
-            let position = slint::LogicalPosition::new(1.0, 1.0);
-            let moved = slint::platform::WindowEvent::PointerMoved { position };
-            ui.window().dispatch_event(moved);
+            frame();
             !open()
         })
         .await;
     }
     set(&ui, "mock:keyboard/mode", &effect);
     by_label(&ui, "Discard the changes to Macro 1").invoke_accessible_default_action();
+
+    // A banner that comes or goes moves the controls, so for half a second the mouse presses
+    // nothing there (#436). Refused, then read again without an error; each time a click where
+    // a key is now, and a last one after the pause, which paints.
+    let led = |i: usize| {
+        control(&ui, "mock:keyboard", "keys")
+            .keys
+            .row_data(i)
+            .unwrap()
+    };
+    let refuse = || {
+        ui.global::<Backend>().invoke_set_text(
+            "mock:keyboard".into(),
+            "key-mode".into(),
+            fn_led,
+            "Normal".into(),
+        )
+    };
+    let red = Color::from_rgb_u8(0xff, 0, 0);
+    let key_id = |i: usize| format!("mock:keyboard/keys/{}", led(i).led);
+    let at = |i: usize| middle(&element(&ui, &key_id(i)));
+    connection.sender()(rgbgui::worker::Command::Refresh);
+    until("no error", || keyboard_state() == crate::DeviceState::Ok).await;
+    set(&ui, &key_id(20), "#ff0000");
+    barrier(&ui).await;
+    sleep(PAUSE).await;
+    for (state, change) in [
+        (crate::DeviceState::Error, &refuse as &dyn Fn()),
+        (crate::DeviceState::Ok, &|| {
+            connection.sender()(rgbgui::worker::Command::Refresh);
+        }),
+    ] {
+        // a press from before the move isn't a click on what moved under it either
+        let before = at(20);
+        let painted: Vec<Color> = (0..40).map(|i| led(i).color).collect();
+        mouse(&ui, before, true);
+        change();
+        until("the banner came or went", || keyboard_state() == state).await;
+        assert_ne!(at(20), before, "the page didn't move");
+        mouse(&ui, before, false);
+        // and a click right after it, where the key is now
+        mouse(&ui, at(20), true);
+        mouse(&ui, at(20), false);
+        let now: Vec<Color> = (0..40).map(|i| led(i).color).collect();
+        assert_eq!(now, painted, "a click painted while the page moved");
+        sleep(PAUSE).await;
+    }
+    mouse(&ui, at(20), true);
+    mouse(&ui, at(20), false);
+    assert_ne!(led(20).color, red, "the pause doesn't end");
+    barrier(&ui).await;
 
     // set-choice: click the ComboBox, Down, Enter (500 Hz → 1000 Hz)
     select(&ui, "mock:mouse").await;
@@ -1712,6 +1783,43 @@ async fn scenario() {
         !ui.window().is_visible() && quits.get() == 4,
         "keep-running quit"
     );
+    until("save ran", || saves() == before + 7).await;
+    barrier(&ui).await;
+    // the tray's Quit (#427), with keep-running on and the window hidden: it comes forward,
+    // waits for the write, then quits
+    let quit = crate::glue::ask_to_quit(&ui, &connection);
+    save();
+    quit();
+    assert!(ui.window().is_visible() && backend.get_finishing());
+    assert_eq!(quits.get(), 4, "quit with a write queued");
+    until("quit after the write", || quits.get() == 5).await;
+    assert_eq!(saves(), before + 8);
+    // a show request cancels it: the write's reply doesn't quit, and a close hides again
+    crate::glue::bring_forward(&ui).unwrap();
+    save();
+    quit();
+    crate::glue::bring_forward(&ui).unwrap();
+    until("save ran", || saves() == before + 9).await;
+    barrier(&ui).await;
+    close();
+    assert!(!ui.window().is_visible() && quits.get() == 5);
+    // "Close anyway" doesn't wait
+    save();
+    quit();
+    assert_eq!(quits.get(), 5);
+    backend.invoke_close_now();
+    assert_eq!(quits.get(), 6);
+    // (the app would be gone now) nothing queued: at once, without showing the window
+    crate::glue::bring_forward(&ui).unwrap();
+    until("save ran", || saves() == before + 10).await;
+    barrier(&ui).await;
+    close();
+    assert!(!ui.window().is_visible());
+    quit();
+    assert!(!ui.window().is_visible() && quits.get() == 7);
+    // Only the clicks meant for the pause after a move fell into it: one after Dismiss, one each
+    // after the banner came and went. Any other would have tested nothing.
+    assert_eq!(ui.get_ignored_presses(), 3, "presses lost in the pause");
     connection.finish(Duration::from_secs(5));
     drop(keepalive);
     DONE.set(true);
@@ -2072,6 +2180,25 @@ async fn wheel_over(ui: &AppWindow, id: &str) {
     ui.window()
         .dispatch_event(WindowEvent::PointerReleased { position, button });
     assert_eq!(combo().accessible_enabled(), Some(true), "enabled: {id}");
+}
+
+/// Longer than the mouse's pause after the page moved (app-window.slint, `pause`).
+const PAUSE: Duration = Duration::from_millis(700);
+
+fn middle(e: &ElementHandle) -> slint::LogicalPosition {
+    let (at, size) = (e.absolute_position(), e.size());
+    slint::LogicalPosition::new(at.x + size.width / 2.0, at.y + size.height / 2.0)
+}
+
+/// Moves the pointer to `position` and presses or releases the left button there, at once.
+fn mouse(ui: &AppWindow, position: slint::LogicalPosition, down: bool) {
+    use slint::platform::WindowEvent::{PointerMoved, PointerPressed, PointerReleased};
+    let button = PointerEventButton::Left;
+    ui.window().dispatch_event(PointerMoved { position });
+    ui.window().dispatch_event(match down {
+        true => PointerPressed { position, button },
+        false => PointerReleased { position, button },
+    });
 }
 
 fn element(ui: &AppWindow, id: &str) -> ElementHandle {

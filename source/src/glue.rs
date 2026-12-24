@@ -31,10 +31,51 @@ pub struct Connection {
     // the window, and its callbacks, still exist.
     link: Arc<Mutex<Link>>,
     _refresh: Timer,
-    /// Taken by `finish`.
-    worker: Option<worker::Worker>,
+    /// Taken by the one who waits for it to end: `finish`, or `on_exit`.
+    worker: Arc<Mutex<Option<worker::Worker>>>,
     /// What the tray shows; Arc/Mutex because the worker's reply closure updates it.
     tray: Arc<Mutex<TrayState>>,
+}
+
+type AtExit = (
+    Arc<Mutex<Link>>,
+    Arc<Mutex<Option<worker::Worker>>>,
+    Option<rgbgui::instance::Closer>,
+);
+/// See `Connection::finish_at_exit`.
+static AT_EXIT: std::sync::OnceLock<AtExit> = std::sync::OnceLock::new();
+
+extern "C" fn on_exit() {
+    let Some((link, worker, closer)) = AT_EXIT.get() else {
+        return;
+    };
+    // never a blocking lock: this thread may hold it, as Xlib exits from wherever it was
+    let Some(worker) = worker.try_lock().ok().and_then(|mut w| w.take()) else {
+        return;
+    };
+    if let Some(closer) = closer {
+        closer.close();
+    }
+    if let Ok(mut link) = link.try_lock() {
+        link.tx.take();
+    }
+    if !ends_within(&worker, DRAIN) {
+        worker.stop.store(true, Ordering::Release);
+        // no message (the terminal may be gone), and a limit: nothing else ends this process
+        ends_within(&worker, Duration::from_secs(45));
+    }
+}
+
+/// How long the queued writes may take once the app ends.
+pub const DRAIN: Duration = Duration::from_secs(15);
+
+/// Waits for the worker to end; false if it still runs after `limit`.
+fn ends_within(worker: &worker::Worker, limit: Duration) -> bool {
+    let deadline = Instant::now() + limit;
+    while !worker.handle.is_finished() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
+    worker.handle.is_finished()
 }
 
 /// The tray icon, once created, and the last scene's summary for its tooltip.
@@ -72,10 +113,26 @@ impl Connection {
         move |c| link.lock().unwrap().send(c).is_some()
     }
 
+    /// Makes the worker drop what is still queued, from any thread: for a signal, whose sender
+    /// doesn't wait long. The command in progress still finishes.
+    pub fn hurry(&self) -> impl FnOnce() + Send + 'static {
+        let stop = self.worker.lock().unwrap().as_ref().unwrap().stop.clone();
+        move || stop.store(true, Ordering::Release)
+    }
+
+    /// Lets the queue drain, too, when something ends the process without coming back to
+    /// `main`: Xlib calls `exit` when the X server goes away (#427). `finish` leaves nothing to
+    /// do. `closer` marks the instance closing, as the app's own quit does. Call it once.
+    pub fn finish_at_exit(&self, closer: Option<rgbgui::instance::Closer>) {
+        let _ = AT_EXIT.set((self.link.clone(), self.worker.clone(), closer));
+        // SAFETY: a plain function, which doesn't unwind.
+        unsafe { libc::atexit(on_exit) };
+    }
+
     /// Closes the command channel and lets the worker drain it. After `limit`, the worker
     /// drops what is still queued but finishes the command in flight, so no device is left
     /// with half a write; then this returns.
-    pub fn finish(mut self, limit: Duration) {
+    pub fn finish(self, limit: Duration) {
         self._refresh.stop();
         let limit = {
             let mut link = self.link.lock().unwrap();
@@ -83,14 +140,10 @@ impl Connection {
             // "Close anyway": stop at the next command boundary
             if link.abandon { Duration::ZERO } else { limit }
         };
-        let Some(worker) = self.worker.take() else {
+        let Some(worker) = self.worker.lock().unwrap().take() else {
             return;
         };
-        let deadline = Instant::now() + limit;
-        while !worker.handle.is_finished() && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(20));
-        }
-        if !worker.handle.is_finished() {
+        if !ends_within(&worker, limit) {
             eprintln!(
                 "rgbgui: device writes still queued after {limit:?}; finishing the current one"
             );
@@ -200,8 +253,8 @@ fn show_file_notices(ui: &AppWindow) {
 
 /// Creates the tray icon and wires it to the window and the worker. `None` when no tray host
 /// answers in time (see `tray_host_ready`) or the icon can't be made: the app then runs as
-/// usual. `quit` is the app's one quit path (it marks the instance closing first).
-pub fn tray(ui: &AppWindow, connection: &Connection, quit: Rc<dyn Fn()>) -> Option<Tray> {
+/// usual.
+pub fn tray(ui: &AppWindow, connection: &Connection) -> Option<Tray> {
     if !tray_host_ready() {
         eprintln!("rgbgui: no tray host answered within {TRAY_HOST_TIMEOUT:?}; no tray icon");
         return None;
@@ -241,13 +294,34 @@ pub fn tray(ui: &AppWindow, connection: &Connection, quit: Rc<dyn Fn()>) -> Opti
             let _ = bring_forward(&ui);
         }
     });
-    tray.on_quit(move || quit());
+    tray.on_quit(ask_to_quit(ui, connection));
     let mut state = connection.tray.lock().unwrap();
     state.tray = Some(tray.as_weak());
     tray.set_saved(ModelRc::new(VecModel::from(tray_names(&state.saved))));
     drop(state);
     tray.show().ok()?;
     Some(tray)
+}
+
+/// The tray's Quit: closes the window as if keep-running were off. With device writes still
+/// queued the window comes forward, says so, and offers "Close anyway" (#427).
+pub fn ask_to_quit(ui: &AppWindow, connection: &Connection) -> impl Fn() + 'static {
+    let (weak, l) = (ui.as_weak(), connection.link.clone());
+    move || {
+        let Some(ui) = weak.upgrade() else { return };
+        let idle = l.lock().unwrap().idle();
+        if !idle {
+            let _ = bring_forward(&ui);
+        }
+        ui.global::<Backend>().set_finishing(true);
+        {
+            let mut link = l.lock().unwrap();
+            link.quitting = true;
+            link.closing = None; // a barrier from before may not cover the latest writes
+        }
+        ui.window()
+            .dispatch_event(slint::platform::WindowEvent::CloseRequested);
+    }
 }
 
 /// Closing the window hides it and calls `quit`, unless `close_to_tray` says to keep running
@@ -269,7 +343,16 @@ pub fn on_close(
     let quit = Rc::new(quit);
     let (weak, l, q) = (ui.as_weak(), connection.link.clone(), quit.clone());
     ui.window().on_close_requested(move || {
-        if close_to_tray() {
+        let quitting = {
+            let mut link = l.lock().unwrap();
+            // a show request meanwhile cancels the tray's Quit too
+            let on = weak
+                .upgrade()
+                .is_some_and(|ui| ui.global::<Backend>().get_finishing());
+            link.quitting &= on;
+            link.quitting
+        };
+        if !quitting && close_to_tray() {
             // hidden to the tray: a close waiting on writes is off, or a later reply would
             // quit the app once keep-running is switched off again
             if let Some(ui) = weak.upgrade() {
@@ -839,7 +922,7 @@ pub fn connect(ui: &AppWindow) -> Connection {
     Connection {
         link,
         _refresh: refresh,
-        worker: Some(worker),
+        worker: Arc::new(Mutex::new(Some(worker))),
         tray: tray_state,
     }
 }
@@ -972,6 +1055,8 @@ struct Link {
     /// While closing: the number of the Refresh sent as a barrier. Its list means every
     /// earlier command has run, including writes to a device that never replies.
     closing: Option<u64>,
+    /// The tray's Quit asked for the close, so keep-running doesn't hold it back.
+    quitting: bool,
     /// "Close anyway": `finish` then stops at the next command boundary instead of draining.
     abandon: bool,
 }
@@ -1969,7 +2054,7 @@ mod tests {
         let connection = Connection {
             link: link.clone(),
             _refresh: Timer::default(),
-            worker: None,
+            worker: Default::default(),
             tray: Default::default(),
         };
         let send = connection.sender();
@@ -2517,7 +2602,7 @@ mod tests {
         let connection = Connection {
             link: link.clone(),
             _refresh: Timer::default(),
-            worker: Some(worker::Worker { handle, stop }),
+            worker: Arc::new(Mutex::new(Some(worker::Worker { handle, stop }))),
             tray: Default::default(),
         };
         (connection, link, counts, ended)
@@ -2543,6 +2628,66 @@ mod tests {
             returned - ended < Duration::from_secs(20),
             "waited for the deadline"
         );
+    }
+
+    /// The app's side of the test below: does nothing in a normal run.
+    #[test]
+    fn exiting_app() {
+        if std::env::var_os("RGBGUI_TEST_EXITING").is_none() {
+            return;
+        }
+        let (connection, ..) = stand_in(20, |_| {
+            quick(&Default::default());
+            println!("\nwritten");
+        });
+        connection.finish_at_exit(None);
+        // SAFETY: what Xlib does when the X server is gone.
+        unsafe { libc::exit(3) }
+    }
+
+    #[test]
+    fn a_lost_x_server_still_drains_the_queue() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "glue::tests::exiting_app", "--nocapture"])
+            .env("RGBGUI_TEST_EXITING", "1")
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(
+            text.matches("\nwritten").count(),
+            20,
+            "queue cut off: {text}"
+        );
+        assert_eq!(out.status.code(), Some(3));
+    }
+
+    #[test]
+    fn a_signal_drops_the_queue_but_not_the_command_in_progress() {
+        let (began, first) = std::sync::mpsc::channel();
+        let (connection, _slot, counts, _) = stand_in(20, move |stop| {
+            let _ = began.send(());
+            let until = Instant::now() + Duration::from_secs(30);
+            while !stop.load(Ordering::Acquire) && Instant::now() < until {
+                thread::sleep(Duration::from_millis(1));
+            }
+        });
+        first.recv_timeout(Duration::from_secs(30)).unwrap();
+        connection.hurry()();
+        connection.finish(Duration::from_secs(60));
+        let ran = (
+            counts.0.load(Ordering::SeqCst),
+            counts.1.load(Ordering::SeqCst),
+        );
+        assert_eq!(ran, (1, 1));
+    }
+
+    #[test]
+    fn a_lost_display_still_drains_the_queue() {
+        let (connection, _slot, counts, _) = stand_in(20, quick);
+        let lost = Err(slint::PlatformError::Other("the compositor is gone".into()));
+        let ended = crate::end(lost, connection, None);
+        assert_eq!(counts.1.load(Ordering::SeqCst), 20, "queue cut off");
+        assert!(ended.unwrap_err().to_string().contains("compositor"));
     }
 
     #[test]
@@ -3032,8 +3177,8 @@ mod tests {
     /// drains and ends, though another holder of the Link (the worker's reply closure) remains.
     #[test]
     fn dropping_a_connection_lets_the_worker_end() {
-        let (mut connection, link, counts, _) = stand_in(3, quick);
-        let handle = connection.worker.take().unwrap().handle;
+        let (connection, link, counts, _) = stand_in(3, quick);
+        let handle = connection.worker.lock().unwrap().take().unwrap().handle;
         drop(connection);
         // headroom for a loaded machine: it ends in milliseconds, and only a hang uses this
         let deadline = Instant::now() + Duration::from_secs(30);
