@@ -184,7 +184,9 @@ export component FitComboBox inherits Rectangle {
     function show-list() {
         if root.enabled && root.model.length > 0 {
             root.cursor = max(0, root.current-index);
-            // focused first, so a click outside or the window's own Escape leave it there
+            // focused first, so a click outside or the window's own Escape leave it there. Every
+            // popup in a row of the device page needs this: Slint 1.19 gives the focus back when a
+            // popup's row goes, and panics if that is in another row of the list it changes (#435)
             combo.focus();
             list.show();
         }

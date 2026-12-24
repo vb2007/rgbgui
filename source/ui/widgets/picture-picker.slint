@@ -179,6 +179,7 @@ export component PicturePicker inherits VerticalLayout {
             enabled: root.enabled && root.loaded;
             clicked => {
                 if !root.uploading {
+                    upload.focus(); // see fit-combobox.slint, show-list
                     confirm.show();
                 }
             }
