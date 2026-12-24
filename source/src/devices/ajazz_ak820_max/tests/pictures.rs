@@ -166,3 +166,20 @@ fn another_picture_can_be_chosen_with_unsaved_key_colours() {
     refresh(&mut dev, PICTURE_1, [1; 3], PICTURE_1);
     assert_eq!(dev.host.picture, with_red([1; 3]).map(Some));
 }
+
+/// Picture 2 was chosen but couldn't be read for the page: it isn't compared with picture 1.
+#[test]
+fn a_picture_is_never_compared_with_another_ones_colours() {
+    let mut dev = showing([1; 3]);
+    refresh(&mut dev, PICTURE_2, [9; 3], PICTURE_1); // changed during the read: dropped
+    dev.set("keys@2", &Value::LedColor(5, RED)).unwrap();
+    dev.clock.sleep(UPLOAD_INTERVAL);
+    apply_answers(&mut dev, [9; 3], PICTURE_2);
+    let replies = &mut dev.link.as_mut().unwrap().0.transport.replies;
+    let shown = replies.len() - 2;
+    (replies[0], replies[shown]) = (hex(PICTURE_2), hex(PICTURE_2));
+    dev.set("keys_apply@2", &Value::Trigger).unwrap();
+    assert_eq!(uploaded(&dev), encode_userpic(&with_red([9; 3])));
+    let saved = backups(dev.backup_dir.take().unwrap());
+    assert_eq!(saved, [("picture-2.bin".into(), [9; 3 * 128].to_vec())]);
+}
