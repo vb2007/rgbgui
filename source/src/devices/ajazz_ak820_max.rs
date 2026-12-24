@@ -3721,6 +3721,10 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
     fn scene(&self, scene: &Scene) -> ScenePlan {
         scene_plan(scene)
     }
+    fn unsaved(&self) -> Option<String> {
+        let pictures: Vec<_> = self.host.edits.keys().map(|n| picture_name(*n)).collect();
+        (!pictures.is_empty()).then(|| format!("key colours not applied ({})", pictures.join(", ")))
+    }
     fn id(&self) -> String {
         self.id.clone()
     }
@@ -4711,6 +4715,7 @@ mod tests {
                 off,
             );
             crate::scene::run(&mut dev, &scene_plan(&scene)).unwrap();
+            assert_eq!(dev.unsaved(), None, "a scene isn't an edit to lose (#447)");
             sim_sets(&dev)
         };
         let (on, off) = ("8600000000000079", "8600100000000069");
@@ -5408,7 +5413,7 @@ mod tests {
         let frames = &dev.link.as_ref().unwrap().0.transport.frames;
         let pages: Vec<_> = frames.iter().filter(|f| f[0] == op::SET_USERPIC).collect();
         assert_eq!(pages, encode_userpic(&colors).iter().collect::<Vec<_>>());
-        assert!(!dev.host.unsaved());
+        assert!(!dev.host.unsaved() && dev.unsaved().is_none());
         backups(dev.backup_dir.take().unwrap());
     }
 
@@ -5459,6 +5464,9 @@ mod tests {
         assert!(e.to_string().contains("during the upload"), "{e}");
         assert_eq!(sim_sets(&dev), [op::SET_USERPIC; 7]);
         assert!(dev.host.unsaved(), "kept to be applied again");
+        // asked about before quitting (#447)
+        let lost = dev.unsaved().unwrap();
+        assert_eq!(lost, "key colours not applied (Picture 1)");
         backups(dev.backup_dir.take().unwrap());
     }
 

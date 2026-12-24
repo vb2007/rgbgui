@@ -171,6 +171,7 @@ mod tests {
             name: format!("Device {id}"),
             kind: DeviceKind::Headset,
             status: Status::Ok,
+            unsaved: None,
             controls: readout
                 .map(|t| vec![Control::new("battery", "Battery", Kind::Readout(t.into()))])
                 .unwrap_or_default(),

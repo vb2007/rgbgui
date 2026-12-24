@@ -209,6 +209,7 @@ pub(crate) fn tray_host_ready() -> bool {
 pub fn bring_forward(ui: &AppWindow) -> Result<(), slint::PlatformError> {
     // asked for while closing waits on device writes: stay (see `on_close`)
     ui.global::<Backend>().set_finishing(false);
+    ui.global::<Backend>().set_unsaved("".into());
     ui.window().set_minimized(false);
     ui.show()?;
     if focus(ui).is_none() {
@@ -297,7 +298,7 @@ pub fn tray(ui: &AppWindow, connection: &Connection) -> Option<Tray> {
             let _ = bring_forward(&ui);
         }
     });
-    tray.on_quit(ask_to_quit(ui, connection));
+    tray.on_quit(ask_to_quit(ui, connection, false));
     let mut state = connection.tray.lock().unwrap();
     state.tray = Some(tray.as_weak());
     tray.set_saved(ModelRc::new(VecModel::from(tray_names(&state.saved))));
@@ -308,7 +309,11 @@ pub fn tray(ui: &AppWindow, connection: &Connection) -> Option<Tray> {
 
 /// The tray's Quit: closes the window as if keep-running were off. With device writes still
 /// queued the window comes forward, says so, and offers "Close anyway" (#427).
-pub fn ask_to_quit(ui: &AppWindow, connection: &Connection) -> impl Fn() + 'static {
+pub fn ask_to_quit(
+    ui: &AppWindow,
+    connection: &Connection,
+    drop_edits: bool,
+) -> impl Fn() + 'static {
     let (weak, l) = (ui.as_weak(), connection.link.clone());
     move || {
         let Some(ui) = weak.upgrade() else { return };
@@ -320,6 +325,7 @@ pub fn ask_to_quit(ui: &AppWindow, connection: &Connection) -> impl Fn() + 'stat
         {
             let mut link = l.lock().unwrap();
             link.quitting = true;
+            link.drop_edits = drop_edits;
             link.closing = None; // a barrier from before may not cover the latest writes
         }
         ui.window()
@@ -333,6 +339,32 @@ pub fn close_popups(ui: &AppWindow) {
     slint::private_unstable_api::re_exports::WindowInner::from_pub(ui.window()).close_all_popups();
 }
 
+/// What quitting now would lose, one line each (#447): the drivers' unsaved edits, and the
+/// macro and the key being edited here.
+fn unsaved(ui: &AppWindow, drivers: &HashMap<String, String>) -> String {
+    let backend = ui.global::<Backend>();
+    let devices: Vec<Device> = backend.get_devices().iter().collect();
+    let on = |id: &SharedString, what: &str| {
+        let name = devices.iter().find(|d| d.id == *id).map_or(id, |d| &d.name);
+        format!("• {name}: {what}")
+    };
+    let edits = |d: &Device| Some(on(&d.id, drivers.get(d.id.as_str())?));
+    let mut lost: Vec<String> = devices.iter().filter_map(edits).collect();
+    let edit = backend.get_macro_edit();
+    if edit.dirty {
+        lost.push(on(&edit.device, &format!("changes to {}", edit.name)));
+    }
+    let edit = backend.get_grid_edit();
+    if edit.dirty
+        && let Some(grid) = find(&backend.get_devices(), &edit.device, &edit.control)
+    {
+        let key = grid.keys.row_data(index(edit.key)).unwrap_or_default();
+        let what = format!("changes to {}, key {}", grid.label, key.label);
+        lost.push(on(&edit.device, &what));
+    }
+    lost.join("\n")
+}
+
 /// Closing the window hides it and calls `quit`, unless `close_to_tray` says to keep running
 /// (the tray menu's "Keep running when the window closes": on unless switched off, kept in
 /// settings.conf's [app]; and a tray host still shows the icon, #231).
@@ -343,6 +375,9 @@ pub fn close_popups(ui: &AppWindow) {
 /// to close again. "Close anyway" quits at once and makes `Connection::finish` drop the rest
 /// of the queue. A show request meanwhile (`bring_forward`) cancels the close. `quit` stays
 /// the only way out, so the instance is marked closing before the loop stops (#107).
+///
+/// Before quitting it asks about edits that would be lost (`unsaved`, #447). "Close anyway", a
+/// signal and a lost display don't ask.
 pub fn on_close(
     ui: &AppWindow,
     connection: &Connection,
@@ -359,6 +394,7 @@ pub fn on_close(
                 .upgrade()
                 .is_some_and(|ui| ui.global::<Backend>().get_finishing());
             link.quitting &= on;
+            link.drop_edits &= link.quitting;
             link.quitting
         };
         if !quitting && close_to_tray() {
@@ -366,12 +402,28 @@ pub fn on_close(
             // quit the app once keep-running is switched off again
             if let Some(ui) = weak.upgrade() {
                 ui.global::<Backend>().set_finishing(false);
+                ui.global::<Backend>().set_unsaved("".into());
             }
             return slint::CloseRequestResponse::HideWindow;
         }
         let mut link = l.lock().unwrap();
         if link.idle() || link.drained() {
             link.closing = None;
+            let ask = !link.drop_edits;
+            let drivers = link.unsaved.clone();
+            drop(link);
+            // only now, with every write done: a save still queued isn't lost, an edit is known
+            if ask
+                && let Some(ui) = weak.upgrade()
+                && let lost = unsaved(&ui, &drivers)
+                && !lost.is_empty()
+            {
+                // first, as each gives the focus back to the page: the question takes it last
+                close_popups(&ui);
+                let _ = bring_forward(&ui);
+                ui.global::<Backend>().set_unsaved(lost.into());
+                return slint::CloseRequestResponse::KeepWindowShown;
+            }
             q();
             return slint::CloseRequestResponse::HideWindow;
         }
@@ -387,6 +439,14 @@ pub fn on_close(
             ui.global::<Backend>().set_finishing(true);
         }
         slint::CloseRequestResponse::KeepWindowShown
+    });
+    // the answer drops the edits, not a write sent since, such as a scene from the tray
+    let (weak, close) = (ui.as_weak(), ask_to_quit(ui, connection, true));
+    ui.global::<Backend>().on_quit_anyway(move || {
+        if let Some(ui) = weak.upgrade() {
+            ui.global::<Backend>().set_unsaved("".into());
+        }
+        close();
     });
     let l = connection.link.clone();
     ui.global::<Backend>().on_close_now(move || {
@@ -1052,6 +1112,9 @@ struct Link {
     /// device → the `DeviceState::version` its page has: each change goes with it, so the worker
     /// can refuse one made before the page showed what it would replace (#411).
     seen: HashMap<String, u64>,
+    /// device → what quitting would lose there, by its last state (`Device::unsaved`). Not in its
+    /// row, which is only written when something on the page changes.
+    unsaved: HashMap<String, String>,
     /// (device, control) → the LedCounts sent and not run yet: (number, count)
     counts: HashMap<(String, String), Vec<(u64, usize)>>,
     /// (device, control, key position) → the number of the last key-map action sent to that
@@ -1069,6 +1132,8 @@ struct Link {
     closing: Option<u64>,
     /// The tray's Quit asked for the close, so keep-running doesn't hold it back.
     quitting: bool,
+    /// "Quit anyway" was the answer about unsaved edits: `quitting` doesn't ask again.
+    drop_edits: bool,
     /// "Close anyway": `finish` then stops at the next command boundary instead of draining.
     abandon: bool,
 }
@@ -1186,6 +1251,10 @@ impl Link {
         };
         for d in states {
             self.seen.insert(d.id.clone(), d.version);
+            match &d.unsaved {
+                Some(what) => self.unsaved.insert(d.id.clone(), what.clone()),
+                None => self.unsaved.remove(&d.id),
+            };
         }
         let seq = match update {
             // shortcut: an empty list carries no number; with no devices nothing can be
@@ -2359,6 +2428,7 @@ mod tests {
             name: id.into(),
             kind: model::DeviceKind::Other,
             status: worker::Status::Ok,
+            unsaved: None,
             controls: Vec::new(),
             seq: 0,
             version: 0,
@@ -2377,6 +2447,7 @@ mod tests {
             name: "D".into(),
             kind: model::DeviceKind::Other,
             status,
+            unsaved: None,
             controls: Vec::new(),
             seq: 0,
             version: 0,
@@ -3116,6 +3187,7 @@ mod tests {
             name: "Restored".into(),
             kind: model::DeviceKind::Headset,
             status: Status::Ok,
+            unsaved: None,
             controls: Vec::new(),
             seq: 1,
             version: 0,
@@ -3181,6 +3253,7 @@ mod tests {
             name: String::new(),
             kind: rgbgui::model::DeviceKind::Mouse,
             status: Status::Ok,
+            unsaved: None,
             controls: vec![],
             seq: 0,
             version,

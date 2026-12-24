@@ -3,6 +3,7 @@ import { Theme } from "theme.slint";
 import { Backend, Device, DeviceState } from "model.slint";
 import { ControlRow } from "controls.slint";
 import { AboutPanel } from "about.slint";
+import { QuitQuestion } from "quit-question.slint";
 import { Button } from "std-widgets.slint";
 import { Tray } from "tray.slint";
 import { ScenesPage } from "scenes.slint";
@@ -523,6 +524,13 @@ export component AppWindow inherits Window {
             close => {
                 about.close();
             }
+        }
+    }
+
+    if Backend.unsaved != "": QuitQuestion {
+        keep-open => {
+            Backend.unsaved = "";
+            device-list.focus();
         }
     }
 

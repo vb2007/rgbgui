@@ -1184,6 +1184,30 @@ struct Unsaved {
     cut: Option<Cut>,
 }
 
+impl Unsaved {
+    fn more_than_lights(&self) -> bool {
+        self.cut.is_some() || differ_beyond_lights(&self.flash, &self.staged)
+    }
+}
+
+/// Whether two profiles differ in more than the lighting (each zone's LED and its alternate
+/// slot, see `Profile::set_led`) and the CRC.
+fn differ_beyond_lights(a: &Profile, b: &Profile) -> bool {
+    let lights = P_LEDS..P_LEDS + 2 * 11 * ZONES;
+    (0..SECTOR_SIZE - 2).any(|i| !lights.contains(&i) && a.0[i] != b.0[i])
+}
+
+/// See `Device::unsaved`. Edits also wait in `kept` while the mouse can't be reached, and in
+/// `waiting` while another one is connected.
+fn unsaved<T: Read + Write>(session: &Option<Session<T>>, kept: &Kept) -> Option<String> {
+    let kept = match session {
+        Some(s) if s.cut.is_some() || differ_beyond_lights(&s.flash, &s.staged) => true,
+        Some(s) => s.waiting.as_ref().is_some_and(Unsaved::more_than_lights),
+        None => kept.unsaved.as_ref().is_some_and(Unsaved::more_than_lights),
+    };
+    kept.then(|| "changes not saved to the mouse".into())
+}
+
 /// By the mouse's `unit` and the sector: every content our writes can have left there, for
 /// `is_cut`. The directory's first one is the intact one from before.
 type CutSectors = HashMap<([u8; 4], u16), Vec<[u8; SECTOR_SIZE]>>;
@@ -3175,6 +3199,9 @@ impl Device for G502 {
     fn controls(&mut self) -> io::Result<Vec<Control>> {
         self.with(|s| s.page())
     }
+    fn unsaved(&self) -> Option<String> {
+        unsaved(&self.session, &self.kept)
+    }
     fn gone(&self) -> bool {
         let session = self.session.as_ref();
         session.is_none_or(|s| hidraw::gone(s.h.io()))
@@ -4443,6 +4470,67 @@ mod tests {
         assert_ne!(m.dpi1(1), 1200);
     }
 
+    /// #447
+    #[test]
+    fn edits_count_as_unsaved_but_lights_dont() {
+        let lost = |m: &Cabled| unsaved(&m.session, &m.kept).is_some();
+        let mut m = Cabled::new("quit-unsaved");
+        // the alternate LED slots in use, which every LED change writes too
+        let mut p = Profile(m.mouse.0.borrow().sectors[&1]);
+        p.0[P_LEDS + 11 * ZONES..P_LEDS + 2 * 11 * ZONES].fill(1);
+        m.mouse.0.borrow_mut().sectors.insert(1, p.sealed());
+        m.page();
+        for scene in [
+            Scene::Off,
+            Scene::Static([1, 2, 3]),
+            Scene::Rainbow,
+            Scene::TwoColour([1, 2, 3], [4, 5, 6]),
+        ] {
+            for (control, value) in scene_plan(&scene, None).changes {
+                m.press(&control, value).unwrap();
+            }
+            assert!(
+                m.session.as_ref().unwrap().dirty() && !lost(&m),
+                "{scene:?}"
+            );
+        }
+        m.press("dpi1@1", Value::Number(1200.0)).unwrap();
+        assert!(lost(&m));
+        // unplugged: the edits are kept, so quitting still loses them
+        m.lost.set(true);
+        assert!(m.with(|s| s.page()).is_err());
+        assert!(m.session.is_none() && lost(&m));
+        m.lost.set(false);
+        m.press("save@1", Value::Trigger).unwrap();
+        assert!(!lost(&m));
+        // each other kind of edit, until it's saved or discarded
+        let key = || Value::Action(5, Action::Keys(vec![0x0007_0004]));
+        for (control, value) in [
+            ("rate@1", Value::Index(3)),
+            ("buttons@1", key()),
+            ("gshift_buttons@1", key()),
+        ] {
+            for end in ["discard", "save@1"] {
+                m.press(control, value.clone()).unwrap();
+                assert!(lost(&m), "{control}");
+                m.press(end, Value::Trigger).unwrap();
+                assert!(!lost(&m), "{control} after {end}");
+            }
+        }
+    }
+
+    /// #447
+    #[test]
+    fn a_half_written_profile_counts_as_unsaved_until_its_repaired() {
+        let lost = |m: &Cabled| unsaved(&m.session, &m.kept).is_some();
+        let mut m = cut_off_save("quit-cut", half);
+        assert!(lost(&m), "while it's unplugged");
+        m.page();
+        assert!(lost(&m));
+        m.press("save@1", Value::Trigger).unwrap();
+        assert!(!lost(&m));
+    }
+
     #[test]
     fn a_profile_changed_during_the_dropout_isnt_overwritten() {
         let mut m = Cabled::new("lost-changed");
@@ -4790,6 +4878,9 @@ mod tests {
         fn tells_changes(&self) -> bool {
             true
         }
+        fn unsaved(&self) -> Option<String> {
+            unsaved(&self.session, &self.kept)
+        }
         fn take_changed(&mut self) -> Option<Changed> {
             self.session.as_mut()?.changed.take()
         }
@@ -4854,6 +4945,57 @@ mod tests {
                 matches!(told, Status::Error(e) if e.contains(why)),
                 "{told:?}"
             );
+        }
+    }
+
+    /// A Save and then Quit's Refresh, both sent before the page showed the replug: a Save that
+    /// is refused (#454) leaves its edits, so quitting asks about them (#447).
+    #[test]
+    fn a_save_refused_after_a_replug_is_still_named_by_quit() {
+        use crate::worker::{Command, Update, run};
+        let [old, new] = [4, 5].map(|k| one_key(0x0007_0000 + k).1);
+        // unchanged; its macro changed on another PC; another G502 on the same port
+        for (macros, unit, saved) in [
+            (old, [1, 2, 3, 4], true),
+            (new, [1, 2, 3, 4], false),
+            (old, [9; 4], false),
+        ] {
+            let dir = tmp(&format!("replug-quit-{}-{saved}", unit[0]));
+            let mouse = fake();
+            mouse.0.borrow_mut().sectors.insert(6, old);
+            let mut port = Port {
+                session: None,
+                kept: Kept::default(),
+                mouse: mouse.clone(),
+                dead: Default::default(),
+                dir: dir.0.clone(),
+                after: None,
+            };
+            port.controls().unwrap();
+            port.set("dpi1@1", &Value::Number(1200.0)).unwrap();
+            port.after = Some((macros, unit));
+            let (tx, rx) = std::sync::mpsc::channel();
+            tx.send(Command::Set {
+                device: port.id(),
+                control: "save@1".into(),
+                value: Value::Trigger,
+                seen: 0,
+            })
+            .unwrap();
+            tx.send(Command::Refresh).unwrap();
+            drop(tx);
+            let lost = std::cell::RefCell::new(Vec::new());
+            run(vec![Box::new(port)], rx, |u| match u {
+                Update::Device(d) if d.seq > 0 => lost.borrow_mut().push(d.unsaved.is_some()),
+                Update::Devices(all) if all[0].seq > 0 => {
+                    lost.borrow_mut().push(all[0].unsaved.is_some())
+                }
+                _ => (),
+            });
+            let what = format!("unit {unit:?}, saved {saved}");
+            assert_eq!(lost.into_inner(), [!saved; 2], "{what}");
+            let dpi = Profile(mouse.0.borrow().sectors[&1]).dpi(0);
+            assert_eq!(dpi == 1200, saved, "{what}");
         }
     }
 
