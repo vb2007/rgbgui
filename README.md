@@ -60,7 +60,7 @@ The app itself never controls a fan. A small service that runs as root, `rgbgui-
    ```
 
 2. Log out and back in. The installer added your user to the `rgbgui` group, which may use the helper, and that counts from your next login.
-3. In the app, open "Fans and temperatures" and pick a curve for a fan under "Fan control".
+3. In the app, open "Fans and temperatures" and pick a curve under "GPU fan 1" (each fan has its own heading).
 
 Good to know:
 
