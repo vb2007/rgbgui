@@ -89,11 +89,14 @@ struct TrayState {
 
 /// Dropping a Connection without `finish` (tests do) still closes the channel, so the worker
 /// drains what is queued and ends instead of waiting for commands forever: its reply closure
-/// holds the Link, and with it the Sender.
+/// holds the Link, and with it the Sender. The app's own one also waits for the worker: a panic
+/// in `main` skips `finish`, and the instance lock goes right after this (#487).
 impl Drop for Connection {
     fn drop(&mut self) {
-        if let Ok(mut link) = self.link.lock() {
-            link.tx.take();
+        let link = self.link.lock();
+        link.unwrap_or_else(|e| e.into_inner()).tx.take();
+        if AT_EXIT.get().is_some_and(|a| Arc::ptr_eq(&a.0, &self.link)) {
+            on_exit();
         }
     }
 }
@@ -2679,6 +2682,37 @@ mod tests {
             "queue cut off: {text}"
         );
         assert_eq!(out.status.code(), Some(3));
+    }
+
+    /// #487. The only test that calls `finish_at_exit` in this process: it counts once.
+    #[test]
+    fn a_panic_keeps_the_instance_lock_until_the_worker_has_ended() {
+        use rgbgui::instance::{Start, start, try_start};
+        let dir = std::env::temp_dir().join(format!("rgbgui-panic-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let at = dir.clone();
+        let main = thread::spawn(move || {
+            // main's locals, in main's order
+            let Start::First(_guard) = start(&at, "panic").unwrap() else {
+                unreachable!()
+            };
+            let (connection, link, counts, ended) = stand_in(20, quick);
+            connection.finish_at_exit(None);
+            tx.send((counts, ended)).unwrap();
+            let _held = link.lock().unwrap(); // the worst moment: it's poisoned
+            panic!("expected: a panic in the event loop");
+        });
+        assert!(main.join().is_err());
+        // what a relaunch does first
+        let free = try_start(&dir, "panic").unwrap().is_some();
+        let (counts, ended) = rx.recv().unwrap();
+        assert!(
+            free && ended.try_recv().is_ok(),
+            "the lock is free, the worker runs"
+        );
+        assert_eq!(counts.1.load(Ordering::SeqCst), 20, "queue cut off");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
