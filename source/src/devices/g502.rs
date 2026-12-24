@@ -5807,6 +5807,25 @@ mod tests {
         assert_eq!(says(&mut m), "Saved");
     }
 
+    /// #425: whichever read fails during a repair, a whole profile isn't called damaged.
+    #[test]
+    fn a_repair_whose_check_failed_isnt_called_damaged() {
+        let mut whole = 0;
+        for n in 0..450 {
+            let mut m = cut_off_save("repair-check", half);
+            m.page();
+            m.mouse.0.borrow_mut().fail_after_reads = Some((n, BUSY));
+            let _ = m.press("save@1", Value::Trigger);
+            m.mouse.0.borrow_mut().fail_after_reads = None;
+            if m.dpi1(1) == 1200 && crc_ok(&m.mouse.0.borrow().sectors[&1]) {
+                whole += 1;
+                let text = says(&mut m);
+                assert!(!text.contains("damaged"), "{n}: {text}");
+            }
+        }
+        assert!(whole > 0);
+    }
+
     /// #402
     #[test]
     fn a_backup_is_only_named_as_this_mouses_own_if_it_is() {
