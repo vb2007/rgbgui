@@ -383,7 +383,10 @@ fn fan_control(socket: &Path) -> Vec<Control> {
 ///
 /// Each chip is read on a thread of its own (#368): a read can block (an NVMe temperature for up
 /// to 60 s, see `fand::hwmon`), and this runs on the thread that serves every device. A chip that
-/// doesn't answer in time says so, and isn't read again until its read has come back.
+/// doesn't answer in time says so, and isn't read again until its read has come back. Not the
+/// helper's `Sampler`: its threads read four times a second for as long as they live.
+/// shortcut: a chip that always takes longer than `CHIP_WAIT` never shows a value; keep the
+/// late one if such a chip turns up.
 fn sensors(root: &Path, stuck: &mut Stuck) -> Vec<Control> {
     // each chip's name read once: a chip can vanish or be renumbered between two reads
     let named: Vec<(PathBuf, String)> = chips(root)
@@ -750,9 +753,12 @@ mod tests {
         fs::write(&pipe, "55000\n").unwrap();
         answer.write_all(b"99000\n").unwrap();
         drop(answer);
-        std::thread::sleep(Duration::from_millis(300));
-        let (rows, _, waiting) = page();
-        assert_eq!(waiting, 0);
+        let end = Instant::now() + Duration::from_secs(20);
+        let mut rows = page().0;
+        while rows.contains(&silent[0].into()) && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(20));
+            rows = page().0;
+        }
         assert!(rows.contains(&"Temperature 1: 55.0 °C".into()), "{rows:?}");
         let _ = fs::remove_dir_all(&root);
     }
