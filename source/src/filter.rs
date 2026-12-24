@@ -2,7 +2,8 @@
 //!
 //! The rule: sound must never end up silent or stuck. WirePlumber links apps straight to the
 //! real output when the filter is gone, so a filter that misbehaves is killed (about 30 ms of
-//! silence) and started again. After [`TRIES`] failures in a row it stays off, with the reason.
+//! silence) and started again. After [`TRIES`] failures within [`WINDOW`] it stays off, with the
+//! reason.
 //! A filter holds no state worth saving, so ending it is always SIGKILL, which also ends a
 //! frozen one. It ends with the app too, however the app ends (`PR_SET_PDEATHSIG`).
 
@@ -11,10 +12,12 @@ use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-/// Failures in a row before it gives up.
-pub const TRIES: u32 = 3;
+/// Failures within `WINDOW` before it gives up: ones at the start, and hangs of a filter that
+/// worked in between.
+pub const TRIES: usize = 3;
+const WINDOW: Duration = Duration::from_secs(600);
 /// The wait before the next start, times the failures so far.
 const RETRY: Duration = Duration::from_secs(2);
 
@@ -24,7 +27,8 @@ struct State {
     /// The supervising thread runs.
     running: bool,
     pid: Option<u32>,
-    failures: u32,
+    /// When the failures of the last `WINDOW` happened.
+    failures: Vec<Instant>,
     /// Why `replace` killed it.
     reason: Option<String>,
     error: Option<String>,
@@ -56,7 +60,7 @@ impl Filter {
         command: impl Fn() -> io::Result<Command> + Send + 'static,
         why: impl Fn() -> Option<String> + Send + 'static,
     ) -> io::Result<()> {
-        self.start_with(command, why, RETRY)
+        self.start_with(command, why, RETRY, WINDOW)
     }
 
     fn start_with(
@@ -64,6 +68,7 @@ impl Filter {
         command: impl Fn() -> io::Result<Command> + Send + 'static,
         why: impl Fn() -> Option<String> + Send + 'static,
         retry: Duration,
+        window: Duration,
     ) -> io::Result<()> {
         let mut state = self.0.lock();
         if state.running {
@@ -75,7 +80,7 @@ impl Filter {
         // the thread that started the child ends, not the process
         std::thread::Builder::new()
             .name("filter".into())
-            .spawn(move || supervise(&shared, command, why, retry))?;
+            .spawn(move || supervise(&shared, command, why, retry, window))?;
         *state = State {
             want: true,
             running: true,
@@ -117,14 +122,6 @@ impl Filter {
         self.0.lock().error.clone()
     }
 
-    /// It does its work: earlier failures no longer count.
-    pub fn healthy(&self, pid: u32) {
-        let mut state = self.0.lock();
-        if state.pid == Some(pid) {
-            state.failures = 0;
-        }
-    }
-
     /// Kills process `pid`, if it's still the one running, so that a new one takes its place.
     pub fn replace(&self, pid: u32, why: &str) {
         let mut state = self.0.lock();
@@ -160,6 +157,7 @@ fn supervise(
     command: impl Fn() -> io::Result<Command>,
     why: impl Fn() -> Option<String>,
     retry: Duration,
+    window: Duration,
 ) {
     loop {
         let mut state = shared.lock();
@@ -188,16 +186,15 @@ fn supervise(
         if !state.want {
             break;
         }
-        state.failures += 1;
-        eprintln!(
-            "rgbgui: a sound filter ended ({} of {TRIES}): {failure}",
-            state.failures
-        );
-        if state.failures >= TRIES {
+        state.failures.retain(|t| t.elapsed() < window);
+        state.failures.push(Instant::now());
+        let failures = state.failures.len();
+        eprintln!("rgbgui: a sound filter ended ({failures} of {TRIES}): {failure}");
+        if failures >= TRIES {
             state.error = Some(failure);
             break;
         }
-        let wait = retry * state.failures;
+        let wait = retry * failures as u32;
         drop(
             shared
                 .changed
@@ -285,7 +282,6 @@ pub fn run(program: &str, args: &[&str], limit: Duration) -> io::Result<String> 
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU32, Ordering};
-    use std::time::Instant;
 
     fn sh(script: &'static str) -> impl Fn() -> io::Result<Command> + Send {
         move || {
@@ -332,11 +328,16 @@ mod tests {
             count.fetch_add(1, Ordering::Relaxed);
             sh("exit 3")()
         };
-        f.start_with(command, || Some("no such plugin".into()), Duration::ZERO)
-            .unwrap();
+        f.start_with(
+            command,
+            || Some("no such plugin".into()),
+            Duration::ZERO,
+            WINDOW,
+        )
+        .unwrap();
         f.wait_news();
         assert_eq!(f.error().as_deref(), Some("no such plugin"));
-        assert_eq!(starts.load(Ordering::Relaxed), TRIES);
+        assert_eq!(starts.load(Ordering::Relaxed), TRIES as u32);
         // the user's off and on tries again
         f.stop();
         assert_eq!(f.error(), None);
@@ -348,8 +349,13 @@ mod tests {
     #[test]
     fn a_missing_program_is_a_failure() {
         let f = Filter::default();
-        f.start_with(|| Ok(Command::new("/nonexistent")), || None, Duration::ZERO)
-            .unwrap();
+        f.start_with(
+            || Ok(Command::new("/nonexistent")),
+            || None,
+            Duration::ZERO,
+            WINDOW,
+        )
+        .unwrap();
         f.wait_news();
         assert!(f.error().unwrap().contains("didn't start"));
     }
@@ -357,7 +363,7 @@ mod tests {
     #[test]
     fn a_frozen_process_is_replaced() {
         let f = Filter::default();
-        f.start_with(sh("exec sleep 60"), || None, Duration::ZERO)
+        f.start_with(sh("exec sleep 60"), || None, Duration::ZERO, WINDOW)
             .unwrap();
         until("started", || f.pid().is_some());
         let first = f.pid().unwrap();
@@ -367,30 +373,40 @@ mod tests {
         f.stop();
     }
 
+    /// Kills the running process as the health check does, and waits until it's gone.
+    fn hang(f: &Filter) {
+        until("running", || f.pid().is_some());
+        let pid = f.pid().unwrap();
+        f.replace(pid + 1, "another process"); // not ours: nothing happens
+        assert_eq!(f.pid(), Some(pid));
+        f.replace(pid, "it hung");
+        until("replaced", || f.pid() != Some(pid));
+    }
+
     #[test]
-    fn health_resets_the_count_and_replace_names_its_process() {
+    fn repeated_hangs_count_only_within_the_window() {
         let f = Filter::default();
-        f.start_with(sh("exec sleep 60"), || None, Duration::ZERO)
+        f.start_with(sh("exec sleep 60"), || None, Duration::ZERO, WINDOW)
             .unwrap();
-        for _ in 0..2 * TRIES {
-            until("running", || f.pid().is_some());
-            let pid = f.pid().unwrap();
-            f.replace(pid + 1, "another process"); // not ours: nothing happens
-            assert_eq!(f.pid(), Some(pid));
-            f.healthy(pid);
-            f.replace(pid, "test");
-            until("replaced", || f.pid() != Some(pid));
-        }
-        assert_eq!(f.error(), None, "never three in a row");
+        (0..TRIES).for_each(|_| hang(&f));
+        f.wait_news();
+        assert_eq!(f.error().as_deref(), Some("it hung"));
+        assert!(!f.running());
+        // each one long after the last
+        f.start_with(sh("exec sleep 60"), || None, Duration::ZERO, Duration::ZERO)
+            .unwrap();
+        (0..2 * TRIES).for_each(|_| hang(&f));
+        until("running", || f.pid().is_some());
+        assert_eq!(f.error(), None);
         f.stop();
     }
 
     #[test]
     fn a_stop_cuts_the_wait_before_a_retry() {
         let f = Filter::default();
-        f.start_with(sh("exit 1"), || None, Duration::from_secs(60))
+        f.start_with(sh("exit 1"), || None, Duration::from_secs(60), WINDOW)
             .unwrap();
-        until("failed once", || f.0.lock().failures == 1);
+        until("failed once", || f.0.lock().failures.len() == 1);
         let start = Instant::now();
         f.stop();
         assert!(start.elapsed() < Duration::from_secs(1));

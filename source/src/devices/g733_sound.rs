@@ -27,6 +27,7 @@ const USB_ID: &str = "046d:0afe";
 /// it whole (read on the live node, 2026-12-24).
 const COMPONENTS: &str = "USB046d:0afe";
 const NODE: &str = "rgbgui_g733_eq";
+const NODE_OUT: &str = "rgbgui_g733_eq_out";
 
 /// A PipeWire tool answers within milliseconds.
 const LIMIT: Duration = Duration::from_secs(2);
@@ -66,7 +67,7 @@ pub struct Eq {
     pub bass: f32,
 }
 
-pub const MAX_BASS: f32 = 10.0;
+pub const MAX_BASS: f32 = 6.0;
 
 /// Gains in dB for the bands below the bass boost: low, low-mid, presence, treble.
 const PRESETS: [(&str, [f32; 4]); 4] = [
@@ -193,7 +194,7 @@ context.modules = [
       state.restore-props = false
     }}
     playback.props = {{
-      node.name = "{NODE}_out"
+      node.name = "{NODE_OUT}"
       node.passive = true
       node.dont-fallback = true
       node.linger = true
@@ -368,7 +369,10 @@ fn first_error(log: &str) -> Option<String> {
     let line = log
         .lines()
         .find(|l| l.starts_with("[E]") && !l.contains("mod.rt"))?;
-    Some(line.rsplit("()] ").next()?.trim().to_string())
+    let text = line.rsplit("()] ").next()?.trim();
+    // some start with a pointer: "0x55c969d14650: could not load ..."
+    let (first, rest) = text.split_once(": ").unwrap_or(("", text));
+    Some(if first.starts_with("0x") { rest } else { text }.to_string())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -377,6 +381,8 @@ pub enum Status {
     On,
     /// The headset's output isn't there.
     Waiting,
+    /// WirePlumber hasn't linked it to the headset, so it does nothing.
+    Unlinked,
     /// PipeWire itself doesn't answer.
     NoPipeWire,
 }
@@ -389,22 +395,31 @@ struct Look {
     running: bool,
     /// The headset's own output is there.
     headset: bool,
+    /// The filter plays into it. WirePlumber links them even while nothing plays.
+    linked: bool,
 }
 
 /// None when `dump` isn't a list of objects.
 fn look(dump: &str) -> Option<Look> {
     let objects: Vec<Json> = serde_json::from_str(dump).ok()?;
-    let node = |test: &dyn Fn(&Json) -> bool| {
-        objects.iter().find(|o| {
-            o["type"].as_str().is_some_and(|t| t.ends_with(":Node")) && test(&o["info"]["props"])
-        })
+    let of = |kind: &'static str| {
+        let is = move |o: &&Json| o["type"].as_str().is_some_and(|t| t.ends_with(kind));
+        objects.iter().filter(is)
     };
+    let node = |test: &dyn Fn(&Json) -> bool| of(":Node").find(|o| test(&o["info"]["props"]));
     let filter = node(&|p| p["node.name"] == NODE);
+    let out = node(&|p| p["node.name"] == NODE_OUT);
+    let headset = node(&|p| p["alsa.components"] == COMPONENTS && p["media.class"] == "Audio/Sink");
     Some(Look {
         found: filter.is_some(),
         running: filter.is_some_and(|f| f["info"]["state"] == "running"),
-        headset: node(&|p| p["alsa.components"] == COMPONENTS && p["media.class"] == "Audio/Sink")
-            .is_some(),
+        headset: headset.is_some(),
+        linked: out.zip(headset).is_some_and(|(out, headset)| {
+            of(":Link").any(|l| {
+                l["info"]["output-node-id"] == out["id"]
+                    && l["info"]["input-node-id"] == headset["id"]
+            })
+        }),
     })
 }
 
@@ -447,6 +462,10 @@ impl Checker {
         if let Err(e) = self.send_params()
             && e.kind() == io::ErrorKind::TimedOut
         {
+            // pw-dump asks only PipeWire: when that hangs too, it isn't the filter's fault
+            if (self.tools.run)("pw-dump", &[]).is_err() {
+                return Some(Status::NoPipeWire);
+            }
             self.filter.replace(pid, "it no longer answers");
             return Some(Status::Starting);
         }
@@ -467,10 +486,10 @@ impl Checker {
                 std::thread::sleep(Duration::from_millis(300));
             }
             if !look.running || before.is_none() || sound_time(pid) != before {
-                self.filter.healthy(pid);
-                return Some(match look.headset {
-                    true => Status::On,
-                    false => Status::Waiting,
+                return Some(match (look.headset, look.linked) {
+                    (false, _) => Status::Waiting,
+                    (true, false) => Status::Unlinked,
+                    (true, true) => Status::On,
                 });
             }
         }
@@ -570,15 +589,16 @@ pub fn page(eq: &Eq, status: Status, error: Option<&str>, missing: Option<&str>)
         (Status::Starting, _) => "Starting".into(),
         (Status::On, _) => "On".into(),
         (Status::Waiting, _) => "On, waiting for the headset's sound output".into(),
+        (Status::Unlinked, _) => "On, but WirePlumber hasn't connected it to the headset".into(),
         (Status::NoPipeWire, _) => "PipeWire doesn't answer; trying again".into(),
     };
     vec![
         Control::new("status", "Status", Kind::Readout(text)),
         Control::new("equalizer", "Equalizer", Kind::Toggle(Some(eq.on)))
             .help(
-                "Works while RGB GUI runs, also in the tray. The sound gets a bit quieter \
-                 while it's on, so that boosted parts can't distort. Your volume settings \
-                 don't change.",
+                "Makes everything up to 10 dB quieter, so that nothing distorts. If you turned the \
+                 volume up, turn it down before you switch this off. Works while RGB GUI runs, \
+                 also in the tray.",
             )
             .unavailable(missing),
         Control::new(
@@ -735,10 +755,14 @@ mod tests {
                 assert!(sum * eq.level() <= 1.0 + 1e-9, "{eq:?}");
             }
         }
+        // the help text's "up to 10 dB quieter"
+        let quietest = (0..PRESETS.len()).map(|p| eq(p, MAX_BASS).level());
+        let drop = -20.0 * quietest.fold(1.0, f64::min).log10();
+        assert!((9.0..10.0).contains(&drop), "{drop}");
         // against the band at 1 kHz: bass up at the bottom, each preset in its own direction
         let tilt = |e: &Eq, f| gain(e, f) - gain(e, 1000.0);
-        near(tilt(&eq(0, 10.0), 20.0), 10.0, 0.3);
-        near(tilt(&eq(0, 10.0), 100.0), 5.0, 0.3);
+        near(tilt(&eq(0, 6.0), 20.0), 6.0, 0.3);
+        near(tilt(&eq(0, 6.0), 100.0), 3.0, 0.3);
         assert!(tilt(&eq(1, 0.0), 60.0) > 2.0 && tilt(&eq(1, 0.0), 15000.0) < -1.5);
         assert!(tilt(&eq(2, 0.0), 15000.0) > 2.0);
         assert!(tilt(&eq(3, 0.0), 2500.0) > 1.0 && tilt(&eq(3, 0.0), 60.0) < -4.0);
@@ -746,11 +770,11 @@ mod tests {
 
     #[test]
     fn settings_survive_and_bad_ones_are_the_default() {
-        for e in [eq(3, 7.0), Eq::default(), eq(1, 0.0)] {
+        for e in [eq(3, 5.0), Eq::default(), eq(1, 0.0)] {
             assert_eq!(Eq::from_settings(&e.settings()), e);
         }
         assert_eq!(Eq::from_settings(&config::Settings::new()), Eq::default());
-        for (preset, bass) in [("Loud", "11"), ("", "-1"), ("4", "NaN")] {
+        for (preset, bass) in [("Loud", "7"), ("", "-1"), ("4", "NaN")] {
             let bad = [("equalizer", "yes"), ("preset", preset), ("bass", bass)];
             let bad = bad.map(|(k, v)| (k.to_string(), v.to_string())).into();
             assert_eq!(Eq::from_settings(&bad), Eq::default());
@@ -794,6 +818,11 @@ mod tests {
         assert_eq!(
             first_error(log).as_deref(),
             Some("cannot create label no_such")
+        );
+        let log = "[E][06:07:07.0] pw.conf | [ conf.c:  607 load_module()] 0x558227b1b650: could not load it: No such file";
+        assert_eq!(
+            first_error(log).as_deref(),
+            Some("could not load it: No such file")
         );
         assert_eq!(first_error("[W] fine\n"), None);
     }
@@ -874,8 +903,9 @@ mod tests {
         assert_eq!(config::load_in(config::SOUND, ID)["equalizer"], "off");
     }
 
-    const FILTER: &str = r#"{"type":"PipeWire:Interface:Node","info":{"state":"idle","props":{"node.name":"rgbgui_g733_eq"}}}"#;
-    const HEADSET: &str = r#"{"type":"PipeWire:Interface:Node","info":{"state":"idle","props":{"alsa.components":"USB046d:0afe","media.class":"Audio/Sink"}}}"#;
+    const FILTER: &str = r#"{"id":1,"type":"PipeWire:Interface:Node","info":{"state":"idle","props":{"node.name":"rgbgui_g733_eq"}}},{"id":2,"type":"PipeWire:Interface:Node","info":{"props":{"node.name":"rgbgui_g733_eq_out"}}}"#;
+    const HEADSET: &str = r#"{"id":3,"type":"PipeWire:Interface:Node","info":{"state":"idle","props":{"alsa.components":"USB046d:0afe","media.class":"Audio/Sink"}}}"#;
+    const LINK: &str = r#"{"id":4,"type":"PipeWire:Interface:Link","info":{"output-node-id":2,"input-node-id":3}}"#;
 
     /// What the check says and whether it replaced the process, for what the tools answer.
     fn checked(cli: Option<io::ErrorKind>, dump: Option<String>) -> (Option<Status>, bool) {
@@ -907,7 +937,7 @@ mod tests {
     fn only_a_broken_filter_is_replaced() {
         let dump = |nodes: &[&str]| Some(format!("[{}]", nodes.join(",")));
         let hung = Some(io::ErrorKind::TimedOut);
-        let both = || dump(&[FILTER, HEADSET]);
+        let both = || dump(&[FILTER, HEADSET, LINK]);
         assert_eq!(checked(None, both()), (Some(Status::On), false));
         assert_eq!(
             checked(None, dump(&[FILTER])),
@@ -918,7 +948,12 @@ mod tests {
             checked(None, dump(&[HEADSET])),
             (Some(Status::Starting), true)
         );
+        assert_eq!(
+            checked(None, dump(&[FILTER, HEADSET])),
+            (Some(Status::Unlinked), false)
+        );
         // these say nothing about the filter
+        assert_eq!(checked(hung, None), (Some(Status::NoPipeWire), false));
         assert_eq!(checked(None, None), (Some(Status::NoPipeWire), false));
         assert_eq!(
             checked(None, Some("[{".into())),

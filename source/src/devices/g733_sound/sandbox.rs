@@ -235,6 +235,17 @@ fn in_the_sandbox() {
     same(&sound, "an app plays to the speakers");
     drop(player);
 
+    // PipeWire itself hangs: the filter isn't blamed
+    let pipewire: i32 = std::env::var("PIPEWIRE_PID").unwrap().parse().unwrap();
+    // SAFETY: plain syscalls on the sandbox's own PipeWire.
+    unsafe { libc::kill(pipewire, libc::SIGSTOP) };
+    let status = sound.checker.check();
+    unsafe { libc::kill(pipewire, libc::SIGCONT) };
+    assert_eq!(status, Some(Status::NoPipeWire));
+    sleep(500);
+    assert_eq!(sound.checker.check(), Some(Status::On));
+    same(&sound, "PipeWire froze");
+
     // a sound thread that hangs is replaced, and the sound comes back
     let player = Player::start("/tmp/tones.wav", &[]);
     let thread = fs::read_dir(format!("/proc/{pid}/task"))

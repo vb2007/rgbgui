@@ -21,6 +21,7 @@ context.objects = [
 ]
 CONF
   pipewire 2> /tmp/pipewire.log &
+  export PIPEWIRE_PID=$!
   sleep 1
   wireplumber -p policy 2> /tmp/wireplumber.log &
   sleep 2
