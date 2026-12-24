@@ -1529,6 +1529,7 @@ impl Device for Fusion2 {
         }
         if let Some((i, e)) = refused {
             // changes[..i] were sent: keep their calibration, as set() would have (#247).
+            // If that save fails, its error is reported in place of the refusal.
             self.save_calibration_if_changed().map_err(|e| (i, e))?;
             return Err((i, e));
         }
