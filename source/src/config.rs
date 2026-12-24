@@ -110,7 +110,7 @@ pub fn read_in(file: &str, device_id: &str) -> io::Result<Settings> {
 pub fn save_in(file: &str, device_id: &str, settings: &Settings) -> io::Result<()> {
     save_to(&file_path(file)?, device_id, settings)?;
     if file == SETTINGS {
-        unsaved().remove(device_id);
+        dismiss_unsaved(device_id);
     }
     Ok(())
 }
@@ -120,9 +120,8 @@ pub fn note_unsaved(device_id: &str, text: String) {
     unsaved().insert(device_id.into(), text);
 }
 
-/// `dismiss_notices` for one section, so tests running at once keep theirs.
-#[cfg(test)]
-pub(crate) fn dismiss_unsaved(device_id: &str) {
+/// Nothing in this section is unsaved any more.
+pub fn dismiss_unsaved(device_id: &str) {
     unsaved().remove(device_id);
 }
 
