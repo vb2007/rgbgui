@@ -4,7 +4,7 @@
 
 use crate::PictureEdit;
 use image::{DynamicImage, ImageDecoder, ImageReader, Limits};
-use rgbgui::model::{Rgb, Value};
+use rgbgui::model::{Control, Kind, Rgb, Value};
 use rgbgui::worker::{Status, Update};
 use slint::{Image, Rgb8Pixel, SharedPixelBuffer};
 use std::collections::HashMap;
@@ -127,8 +127,8 @@ pub struct PictureState {
     chosen: HashMap<(String, String), usize>,
     /// Loads started so far: a load's result counts only if it's still the latest.
     loads: u64,
-    /// When the last upload went out: the screen may be cooling down for a while after.
-    uploaded: Option<std::time::Instant>,
+    /// When a write last left a screen disabled: it may be cooling down for a while after.
+    disabled: Option<std::time::Instant>,
     /// A cooldown poll (a Refresh a second later) is scheduled; see glue's reply closure.
     pub polling: bool,
     /// Bumped on each new sent picture or slot choice, so the UI asks for them again.
@@ -202,16 +202,15 @@ impl PictureState {
         })
     }
 
-    /// Whether an upload went out in the last 30 s, so a disabled screen is likely cooling
-    /// down and worth asking again soon.
+    /// Whether a write left a screen disabled in the last 30 s, so it's likely cooling down and
+    /// worth asking again soon. Any write: the AK820's key colours start its cooldown too (#499).
     pub fn cooling(&self) -> bool {
-        self.uploaded
+        self.disabled
             .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(30))
     }
 
     /// The upload went out as command `seq`.
     pub fn sending(&mut self, seq: u64) {
-        self.uploaded = Some(std::time::Instant::now());
         let Some(slot) = self
             .staged
             .as_ref()
@@ -228,6 +227,10 @@ impl PictureState {
     /// recorded; on a refusal the banner says why and the picture stays staged.
     pub fn observe(&mut self, update: &Update) {
         let Update::Device(d) = update else { return };
+        let screen = |c: &Control| matches!(c.kind, Kind::Picture { .. }) && !c.enabled;
+        if d.controls.iter().any(screen) {
+            self.disabled = Some(std::time::Instant::now());
+        }
         let Some(s) = &mut self.staged else { return };
         let Some((slot, seq)) = s.uploading else {
             return;
@@ -284,7 +287,7 @@ impl PictureState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rgbgui::model::{self, Control, DeviceKind, Kind};
+    use rgbgui::model::{self, DeviceKind};
     use rgbgui::worker::DeviceState;
 
     #[test]
@@ -406,6 +409,21 @@ mod tests {
             seq,
             version: 0,
         })
+    }
+
+    /// #499: the AK820's key colours start the screen's cooldown too, with no picture sent.
+    #[test]
+    fn any_write_that_leaves_the_screen_disabled_starts_the_cooldown_poll() {
+        let mut s = PictureState::default();
+        let mut after = reply(1, Status::Ok);
+        s.observe(&after);
+        assert!(!s.cooling(), "the screen takes a picture");
+        let Update::Device(d) = &mut after else {
+            unreachable!()
+        };
+        d.controls[0].enabled = false;
+        s.observe(&after);
+        assert!(s.cooling());
     }
 
     #[test]

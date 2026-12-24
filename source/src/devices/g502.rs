@@ -844,11 +844,11 @@ pub fn decode_battery(p: &[u8]) -> (u16, Option<&'static str>) {
     let mv = u16::from_be_bytes([p[0], p[1]]);
     let flags = p[2];
     let state = (flags & 0x80 != 0).then_some(match flags & 0x07 {
-        0 if flags & 0x10 != 0 => "trickle charging",
-        0 => "charging",
-        1 => "full",
-        2 => "not charging",
-        _ => "charge error",
+        0 if flags & 0x10 != 0 => "Trickle charging",
+        0 => "Charging",
+        1 => "Full",
+        2 => "Not charging",
+        _ => "Charge error",
     });
     (mv, state)
 }
@@ -3666,18 +3666,18 @@ mod tests {
 
     #[test]
     fn decodes_getters_from_the_live_mouse() {
-        assert_eq!(decode_battery(&[0x10, 0x77, 0x81]), (4215, Some("full")));
+        assert_eq!(decode_battery(&[0x10, 0x77, 0x81]), (4215, Some("Full")));
         assert_eq!(
             decode_battery(&[0x0F, 0xA0, 0x80]),
-            (4000, Some("charging"))
+            (4000, Some("Charging"))
         );
         assert_eq!(
             decode_battery(&[0x0F, 0xA0, 0x90]),
-            (4000, Some("trickle charging"))
+            (4000, Some("Trickle charging"))
         );
         assert_eq!(
             decode_battery(&[0x0F, 0xA0, 0x82]),
-            (4000, Some("not charging"))
+            (4000, Some("Not charging"))
         );
         // Without external power the low bits mean nothing.
         assert_eq!(decode_battery(&[0x0E, 0xD8, 0x01]), (3800, None));
@@ -3972,7 +3972,7 @@ mod tests {
         assert_eq!(s.firmware, "MPM 17.00 B0008");
         assert_eq!(s.effect_ids, [vec![0, 1, 3, 0x0A], vec![0, 1, 3, 0x0A]]);
         let c = s.controls().unwrap();
-        assert_eq!(find(&c, "battery"), &Kind::Readout("full (4215 mV)".into()));
+        assert_eq!(find(&c, "battery"), &Kind::Readout("Full (4215 mV)".into()));
         assert!(matches!(
             find(&c, "dpi3"),
             Kind::Slider {
@@ -8068,7 +8068,8 @@ mod tests {
             let (mut s, st, _tmp) = session_with(name, |f| {
                 f.sectors.insert(6, bytes);
             });
-            let Kind::Macros { macros, .. } = s.macros_kind().unwrap() else {
+            let kind = s.macros_kind().unwrap();
+            let Kind::Macros { macros, .. } = &kind else {
                 panic!()
             };
             assert!(macros.iter().all(|m| m.steps.is_none()), "{name}");
@@ -8078,6 +8079,10 @@ mod tests {
                 steps: Some(vec![]),
                 bound: false,
             };
+            // what the editor says before anything is sent (#500)
+            let page = Control::new("macros", "Macros", kind).apply(&Value::Macro(1, m.clone()));
+            let e = page.unwrap_err().to_string();
+            assert!(e.contains("can't read any macro"), "{name}: {e}");
             let e = s.set_macro(1, &m).unwrap_err().to_string();
             let why = match name {
                 "bad-crc" => "Macro 1 on the mouse is damaged",

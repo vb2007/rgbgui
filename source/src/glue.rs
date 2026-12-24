@@ -734,8 +734,12 @@ pub fn connect(ui: &AppWindow) -> Connection {
         macro_state.clone(),
         grid.clone(),
     );
-    let (tx, worker) = worker::spawn(move |update| {
-        l.lock().unwrap().replied(&update);
+    let (tx, worker) = worker::spawn(move |mut update| {
+        {
+            let mut link = l.lock().unwrap();
+            link.replied(&update);
+            link.keep_open_values(&mut update);
+        }
         ps.lock().unwrap().observe(&update);
         gs.lock().unwrap().observe(&update);
         ms.lock().unwrap().observe(&update);
@@ -800,7 +804,7 @@ pub fn connect(ui: &AppWindow) -> Connection {
         drop(link);
         // A screen cooling down after an upload reads as disabled; ask again shortly rather
         // than at the next periodic refresh, so it's usable as soon as it is (for 30 s after
-        // an upload, so a screen disabled for another reason isn't polled for ever).
+        // a write, so a screen disabled for another reason isn't polled for ever).
         let cooling = model.iter().any(|d| {
             d.controls
                 .iter()
@@ -1117,6 +1121,9 @@ struct Link {
     unsaved: HashMap<String, String>,
     /// (device, control) → the LedCounts sent and not run yet: (number, count)
     counts: HashMap<(String, String), Vec<(u64, usize)>>,
+    /// (device, control) → the last value sent to a slider, a switch, a drop-down or a colour,
+    /// with its number, until it has run: see `keep_open_values`.
+    values: HashMap<(String, String), (u64, Value)>,
     /// (device, control, key position) → the number of the last key-map action sent to that
     /// key, until it has run: the key shows as pending meanwhile.
     actions: HashMap<(String, String, usize), u64>,
@@ -1171,6 +1178,9 @@ impl Link {
             Value::Action(i, _) | Value::KeyGrid(i, _) => Some(i),
             _ => None,
         };
+        use Value::{Bool, Color, Index, Number};
+        let open =
+            matches!(value, Number(_) | Bool(_) | Index(_) | Color(_)).then(|| value.clone());
         let command = Command::Set {
             device: device.into(),
             control: control.into(),
@@ -1186,6 +1196,27 @@ impl Link {
         }
         if let Some(i) = action_key {
             self.actions.insert((device.into(), control.into(), i), seq);
+        }
+        if let Some(value) = open {
+            let key = (device.into(), control.into());
+            self.values.insert(key, (seq, value));
+        }
+    }
+
+    /// An update from before the last value sent to a control still has the old one. On the
+    /// page it would put the widget back, and the next step from there would send a wrong value
+    /// (#501). So the control keeps what was sent, until that has run. Call it after `replied`.
+    fn keep_open_values(&self, update: &mut Update) {
+        let states = match update {
+            Update::Devices(all) => &mut all[..],
+            Update::Device(d) | Update::Pushed(d) => std::slice::from_mut(d),
+            Update::Scene { .. } => return,
+        };
+        for ((device, control), (_, value)) in &self.values {
+            if let Some(d) = states.iter_mut().find(|d| d.id == *device) {
+                // the control may be gone meanwhile, or have other options
+                let _ = model::apply(&mut d.controls, control, value);
+            }
         }
     }
 
@@ -1298,6 +1329,7 @@ impl Link {
         }
         self.counts.retain(|_, pending| !pending.is_empty());
         self.actions.retain(|_, &mut seq| seq > ran);
+        self.values.retain(|_, (seq, _)| *seq > ran);
     }
 }
 
@@ -2032,10 +2064,7 @@ mod tests {
 
     #[test]
     fn action_captions_drop_the_note_in_brackets() {
-        assert_eq!(
-            caption("Reset lighting (all effects and per-LED mode off)"),
-            "Reset lighting"
-        );
+        assert_eq!(caption("Test buzz (right pad)"), "Test buzz");
         assert_eq!(caption("Save to card"), "Save to card");
     }
 
@@ -3112,18 +3141,20 @@ mod tests {
         }
 
         /// Lets one write finish and handles its reply as the UI would.
-        fn step(&mut self) {
+        fn step(&mut self) -> Vec<worker::DeviceState> {
             self.gate.as_ref().unwrap().send(()).unwrap();
-            self.reply();
+            self.reply()
         }
 
-        fn reply(&mut self) {
-            let update = (self.updates.recv_timeout(Duration::from_secs(10)))
+        /// The states as they go to the page.
+        fn reply(&mut self) -> Vec<worker::DeviceState> {
+            let mut update = (self.updates.recv_timeout(Duration::from_secs(10)))
                 .expect("no reply within 10 s: is the write still gated?");
             self.link.replied(&update);
-            let states = match &update {
-                Update::Devices(all) => all.clone(),
-                Update::Device(d) | Update::Pushed(d) => vec![d.clone()],
+            self.link.keep_open_values(&mut update);
+            let states = match update {
+                Update::Devices(all) => all,
+                Update::Device(d) | Update::Pushed(d) => vec![d],
                 Update::Scene { .. } => vec![],
             };
             for d in states.iter().filter(|d| d.id == MB) {
@@ -3136,6 +3167,7 @@ mod tests {
                     }
                 }
             }
+            states
         }
 
         /// Opens the gate, lets everything queued run, and returns the motherboard errors.
@@ -3338,6 +3370,90 @@ mod tests {
         h.reply(); // #3 runs
         assert!(h.link.counts.is_empty());
         assert_eq!(h.finish(), 0);
+    }
+
+    /// #501: until the last value sent to a control has run, no other update puts it back.
+    #[test]
+    fn a_late_reply_doesnt_put_a_control_back() {
+        let mut h = Harness::new();
+        let shown = |all: Vec<worker::DeviceState>| {
+            let d = all.into_iter().find(|d| d.id == MB).unwrap();
+            let kind = |id: &str| d.controls.iter().find(|c| c.id == id).unwrap().kind.clone();
+            match (
+                kind("speed"),
+                kind("effect"),
+                kind("enabled"),
+                kind("chipset"),
+            ) {
+                (
+                    Kind::Slider { value, .. },
+                    Kind::Choice { index, .. },
+                    Kind::Toggle(on),
+                    Kind::Color(c),
+                ) => (value, index, on, c),
+                other => panic!("{other:?}"),
+            }
+        };
+        let (red, blue) = ([255, 0, 0], [0, 0, 255]);
+        let sets = |h: &mut Harness, speed, effect, on, colour| {
+            h.link.set(MB, "speed", Value::Number(speed));
+            h.link.set(MB, "effect", Value::Index(effect));
+            h.link.set(MB, "enabled", Value::Bool(on));
+            h.link.set(MB, "chipset", Value::Color(colour));
+        };
+        sets(&mut h, 3.0, 1, true, red);
+        h.busy();
+        h.link.send(Command::Refresh).unwrap();
+        sets(&mut h, 7.0, 2, false, blue);
+        // the first four replies, and the list the Refresh brings, which has all the old values
+        let last = (7.0, Some(2), Some(false), Some(blue));
+        for _ in 0..4 {
+            assert_eq!(shown(h.step()), last);
+        }
+        assert_eq!(shown(h.reply()), last);
+        // then it's the device's word again, also for a value that it doesn't take as sent
+        h.link.set(MB, "speed", Value::Number(100.0));
+        for _ in 0..4 {
+            assert_eq!(shown(h.step()), last);
+        }
+        assert_eq!(shown(h.step()), last);
+        assert!(h.link.values.is_empty());
+        assert_eq!(h.finish(), 1, "the speed of 100 is refused");
+    }
+
+    /// A scene sent after a change shows its own values, and one sent before it the change's.
+    #[test]
+    fn a_scene_and_a_kept_value_each_show_when_they_come_last() {
+        for scene_last in [true, false] {
+            let mut h = Harness::new();
+            h.link.set(MB, "speed", Value::Number(3.0));
+            h.busy();
+            let pulse = |h: &mut Harness| h.link.set(MB, "effect", Value::Index(1));
+            if scene_last {
+                pulse(&mut h);
+            }
+            let scene = h.link.send(Command::Scene(model::Scene::Rainbow)).unwrap();
+            if !scene_last {
+                pulse(&mut h);
+            }
+            h.gate = None; // everything runs
+            let mut seen = Vec::new();
+            while seen.last().is_none_or(|&(seq, _)| seq < 3) {
+                for d in h.reply().into_iter().filter(|d| d.id == MB) {
+                    let c = d.controls.iter().find(|c| c.id == "effect").unwrap();
+                    let Kind::Choice { index, .. } = c.kind else {
+                        panic!()
+                    };
+                    seen.push((d.seq, index));
+                }
+            }
+            let (pulse, cycle) = (Some(1), Some(2));
+            let want = match scene_last {
+                true => [(1, pulse), (2, pulse), (scene, cycle)],
+                false => [(1, pulse), (scene, pulse), (3, pulse)],
+            };
+            assert_eq!(seen, want, "scene last: {scene_last}");
+        }
     }
 
     /// #454: whichever kind of update brought the page its state.

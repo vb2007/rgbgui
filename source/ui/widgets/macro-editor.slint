@@ -476,9 +476,9 @@ export component MacroEditor inherits VerticalLayout {
 
         Text {
             // i32::MAX: a step the device can't encode at all
-            text: Backend.macro-edit.bytes == 2147483647 ? "A step is too large for the device to store" : Backend.macro-edit.bytes + " of " + root.max-bytes + " bytes · all macros " + Backend.macro-edit.total + " of " + root.max-total;
+            text: Backend.macro-edit.bytes == 2147483647 ? "A step is too large for the device to store" : Backend.macro-edit.bytes + " of " + root.max-bytes + " bytes" + (root.max-total > 0 ? " · all macros " + Backend.macro-edit.total + " of " + root.max-total : "");
             wrap: word-wrap;
-            color: Backend.macro-edit.bytes > root.max-bytes || Backend.macro-edit.total > root.max-total ? Theme.danger : Theme.muted;
+            color: Backend.macro-edit.bytes > root.max-bytes || (root.max-total > 0 && Backend.macro-edit.total > root.max-total) ? Theme.danger : Theme.muted;
         }
 
         if Backend.macro-edit.dirty && Backend.macro-edit.problem != "": Text {

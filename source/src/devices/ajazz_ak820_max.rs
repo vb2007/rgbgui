@@ -1530,7 +1530,7 @@ fn all_controls(revision: &str, state: &State, host: &Host) -> Vec<Control> {
                 let now = if host.unsaved() {
                     "Unsaved changes"
                 } else {
-                    "Saved"
+                    "Nothing to apply"
                 };
                 let others = host.edits.keys().filter(|n| **n != host.picture_number);
                 let others: Vec<_> = others.map(|n| picture_name(*n)).collect();
@@ -1599,7 +1599,8 @@ fn all_controls(revision: &str, state: &State, host: &Host) -> Vec<Control> {
                 &HALL_MODES,
             ),
         )
-        .group("Switches"),
+        .group("Switches")
+        .help("DKS (dynamic keystroke) gives a key up to 4 actions along its travel."),
         Control::new(
             "hall_mt_time",
             "Mod-tap hold time",
@@ -1647,7 +1648,7 @@ fn all_controls(revision: &str, state: &State, host: &Host) -> Vec<Control> {
         .group("Switches"),
         Control::new(
             "debounce",
-            "Debounce (1 fast, 10 slow)",
+            "Debounce",
             Kind::Slider {
                 value: if (1..=10).contains(&state.debounce) {
                     f32::from(state.debounce)
@@ -1660,7 +1661,8 @@ fn all_controls(revision: &str, state: &State, host: &Host) -> Vec<Control> {
                 unit: String::new(),
             },
         )
-        .group("System"),
+        .group("System")
+        .help("1 is the fastest, 10 the slowest."),
         readout("report_rate", "Report rate", rate, "System"),
         readout(
             "auto_os",
@@ -5596,7 +5598,7 @@ mod tests {
             dev.set("keys", &Value::LedColor(slot, red)).unwrap();
             let c = refresh(&mut dev, PICTURE_2, [9; 3], PICTURE_2);
             assert!(c.iter().any(|c| c.id == "keys_apply@2"));
-            assert_eq!(state(&c), "Saved. Other unsaved: Picture 1");
+            assert_eq!(state(&c), "Nothing to apply. Other unsaved: Picture 1");
         }
         answers(&mut dev, &[PICTURE_2]);
         dev.set("keys_apply", &Value::Trigger).unwrap_err();

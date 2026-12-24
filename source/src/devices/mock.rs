@@ -336,7 +336,7 @@ fn keyboard() -> Vec<Control> {
     vec![
         Control::new(
             "mode",
-            "Mode",
+            "Effect",
             // 11, more than Fluent's list showed (#232); the first four's indices are the scenes'
             choice(
                 &[
@@ -403,7 +403,8 @@ fn keyboard() -> Vec<Control> {
                     .to_vec(),
             },
         )
-        .group("Keys"),
+        .group("Keys")
+        .help("DKS (dynamic keystroke) gives a key up to 4 actions along its travel."),
         Control::new("nkro", "N-key rollover", Kind::Toggle(Some(true))).group("Keyboard"),
         Control::new("save", "Save to device", Kind::Action),
         Control::new("reset", "Factory reset", Kind::Action).confirm(
@@ -412,7 +413,7 @@ fn keyboard() -> Vec<Control> {
         Control::new("presses", "Presses", Kind::Readout("0".into())).group("Info"),
         Control::new("firmware", "Firmware", Kind::Readout("1.0.4".into())).group("Info"),
         Control::new("layer1", "Layer 1", keymap()).group("Keymap"),
-        Control::new("dks", "Dynamic keystroke", key_grid()).group("Keymap"),
+        Control::new("dks", "DKS actions", key_grid()).group("Keymap"),
         Control::new("macros", "Macros", macros()).group("Keymap"),
         Control::new(
             "screen",

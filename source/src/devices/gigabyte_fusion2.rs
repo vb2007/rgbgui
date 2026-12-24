@@ -1109,12 +1109,9 @@ impl Fusion2 {
                     .group("Controller"),
             );
             out.push(
-                Control::new(
-                    "reset",
-                    "Reset lighting (all effects and per-LED mode off)",
-                    Kind::Action,
-                )
-                .group("Controller"),
+                Control::new("reset", "Reset lighting", Kind::Action)
+                    .group("Controller")
+                    .help("Turns every zone's effect off, Per LED too."),
             );
         }
         for (zi, zone) in Zone::ALL.into_iter().enumerate() {
@@ -1126,7 +1123,7 @@ impl Fusion2 {
             out.push(
                 Control::new(
                     &id("mode"),
-                    "Mode",
+                    "Effect",
                     Kind::Choice {
                         options: labels,
                         index,
@@ -1183,12 +1180,8 @@ impl Fusion2 {
                     unit: String::new(),
                 };
                 if matches!(k, Pulse | Flash | DoubleFlash) {
-                    let c = Control::new(
-                        &id("colors"),
-                        "Palette colours (0 = this colour)",
-                        slider(z.e.colors, 0.0),
-                    );
-                    out.push(c.group(group));
+                    let c = Control::new(&id("colors"), "Palette colours", slider(z.e.colors, 0.0));
+                    out.push(c.group(group).help("At 0, only the colour above is used."));
                 }
                 if k == ColorCycle {
                     let n = if z.e.colors == 0 { 7 } else { z.e.colors };
@@ -1221,7 +1214,7 @@ impl Fusion2 {
             out.push(
                 Control::new(&id("leds"), "LEDs", strip)
                     .group(group)
-                    .help("These colours show only in the Per LED mode."),
+                    .help("These colours show only with the effect Per LED."),
             );
             out.push(
                 Control::new(
@@ -1229,7 +1222,11 @@ impl Fusion2 {
                     "Calibration ruler",
                     Kind::Toggle(Some(hs.ruler)),
                 )
-                .group(group),
+                .group(group)
+                .help(
+                    "Lights LEDs up to the LED count: every 10th is blue, the last is red, the \
+                     others are dim white. The count is right when the strip's last LED is red.",
+                ),
             );
             let options = ColorOrder::ALL
                 .iter()
@@ -1250,7 +1247,11 @@ impl Fusion2 {
                     "Test colour order",
                     Kind::Toggle(Some(hs.order_test)),
                 )
-                .group(group),
+                .group(group)
+                .help(
+                    "Lights the first two LEDs. Choose the colours you see, and the colour order \
+                     is set.",
+                ),
             );
             // The firmware's own effects use the controller's stored order, not ours.
             let mut write = Control::new(

@@ -253,9 +253,9 @@ const ERR_NOT_ALLOWED: u8 = 0x05;
 const DEFAULT_RGB: Rgb = [0xFF, 0xFF, 0xFF];
 const DEFAULT_PERIOD_MS: u16 = 5000;
 const DEFAULT_INTENSITY: u8 = 100;
-/// Why the headset's own equalizer is off (#37). It doesn't name the sound page's equalizer,
-/// which may be missing or off itself.
-const EQ_REFUSED: &str = "the headset refuses changes to it";
+/// Why the headset's own equalizer is off (#37), and where the one that works is.
+const EQ_REFUSED: &str =
+    "the headset refuses changes to it. Use the page \"G733 sound (on this PC)\" instead";
 const EFFECTS: [&str; 4] = ["Off", "Static", "Breathing", "Colour cycle"];
 /// The colour cycle's index in `EFFECTS`, and the factory lighting (#38).
 const CYCLE: u8 = 3;
@@ -506,7 +506,7 @@ impl<T: Read + Write> G733<T> {
             "battery",
             "Battery",
             Kind::Readout(format!(
-                "{}% (estimate, {} mV){}",
+                "{} % (estimate, {} mV){}",
                 battery.percent,
                 battery.millivolts,
                 if battery.charging { ", charging" } else { "" }
@@ -1469,7 +1469,7 @@ mod driver_tests {
         let c = d.controls().unwrap();
         assert_eq!(
             find(&c, "battery"),
-            &Kind::Readout("38% (estimate, 3769 mV)".into())
+            &Kind::Readout("38 % (estimate, 3769 mV)".into())
         );
         assert_eq!(find(&c, "firmware"), &Kind::Readout("U2 00.06".into()));
         let Kind::Choice { index, .. } = find(&c, "logo.effect") else {
