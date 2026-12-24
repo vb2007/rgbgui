@@ -451,7 +451,8 @@ impl<T: Read + Write> G733<T> {
             // shortcut: without a watcher (its handle didn't open) a power cycle seen only as
             // a timeout is restored at the next off read; fine while the handle opens.
             self.on &= !matches!(result, Err(hidpp::Error::Io(_)));
-        } else if let Some(reached) = &self.reached {
+        }
+        if let (Some(_), Some(reached)) = (&self.session, &self.reached) {
             let _ = reached.try_send(());
         }
         result.map_err(to_io)
