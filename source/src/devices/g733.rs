@@ -6,7 +6,7 @@
 
 use crate::hidpp::{self, Hidpp};
 use crate::model::{
-    Control, Device, DeviceKind, Kind, Reconnect, Rgb, Scene, ScenePlan, Value, Watcher,
+    Control, Device, DeviceKind, Kind, Reconnect, Rgb, Scene, ScenePlan, Value, Watcher, refusal,
 };
 use crate::transport::hidraw;
 use std::io::{self, Read, Write};
@@ -1022,7 +1022,7 @@ fn to_io(e: hidpp::Error) -> io::Error {
             io::Error::other("the headset is off or out of range")
         }
         hidpp::Error::BadParams => {
-            io::Error::new(io::ErrorKind::InvalidInput, "invalid G733 control value")
+            refusal(io::ErrorKind::InvalidInput, "invalid G733 control value")
         }
         e => io::Error::other(e.to_string()),
     }

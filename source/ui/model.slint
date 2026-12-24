@@ -1,6 +1,7 @@
 // The UI's view of the device model (#3); src/glue.rs converts the worker's devices into it.
 
-export enum DeviceState { ok, error, permission, disconnected }
+// refused: the last change wasn't made, but the device is fine
+export enum DeviceState { ok, refused, error, permission, disconnected }
 
 export enum ControlKind {
     color,

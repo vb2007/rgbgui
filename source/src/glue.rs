@@ -502,7 +502,9 @@ fn tray_status(
     reading: usize,
     scene: Option<&str>,
 ) -> String {
-    let attention = devices.iter().filter(|d| d.1 != DeviceState::Ok).count();
+    // a refused change says nothing about the device
+    let fine = |s| matches!(s, DeviceState::Ok | DeviceState::Refused);
+    let attention = devices.iter().filter(|d| !fine(d.1)).count();
     let mut s = format!("RGB GUI · {}", self::devices(devices.len()));
     if reading > 0 {
         s += &format!(" · {reading} being read");
@@ -1278,9 +1280,17 @@ impl Link {
                 if let Some(b) = self.batches.get_mut(&d.id) {
                     if after(b, d.seq) {
                         self.batches.remove(&d.id);
-                    } else if b.error.is_none() && d.seq >= b.first {
+                    } else if d.seq >= b.first {
                         let (state, message) = status(&d.status);
-                        if state != DeviceState::Ok {
+                        // the first one, but a device error outranks a refusal
+                        let first = match b.error {
+                            None => state != DeviceState::Ok,
+                            Some((DeviceState::Refused, _)) => {
+                                !matches!(state, DeviceState::Ok | DeviceState::Refused)
+                            }
+                            _ => false,
+                        };
+                        if first {
                             b.error = Some((state, message));
                         }
                     }
@@ -1778,6 +1788,7 @@ fn status(s: &Status) -> (DeviceState, String) {
     };
     match s {
         Status::Ok => (DeviceState::Ok, String::new()),
+        Status::Refused(m) => (DeviceState::Refused, sentence(m)),
         Status::Error(m) => (DeviceState::Error, sentence(m)),
         Status::PermissionDenied(m) => (DeviceState::Permission, sentence(m)),
         Status::Disconnected => (DeviceState::Disconnected, String::new()),
@@ -2189,14 +2200,15 @@ mod tests {
             d("kb", DeviceState::Ok),
             d("ram", DeviceState::Permission),
             d("mouse", DeviceState::Disconnected),
+            d("fans", DeviceState::Refused), // the device is fine
         ];
         assert_eq!(
             tray_status(&all, 0, None),
-            "RGB GUI · 3 devices · 2 need attention"
+            "RGB GUI · 4 devices · 2 need attention"
         );
         assert_eq!(
             tray_status(&all, 1, None),
-            "RGB GUI · 3 devices · 1 being read · 2 need attention"
+            "RGB GUI · 4 devices · 1 being read · 2 need attention"
         );
         assert_eq!(
             tray_status(&all[..1], 0, Some("Last scene: shown on 1 of 1 device")),
@@ -3024,7 +3036,7 @@ mod tests {
                 Update::Scene { .. } => vec![],
             };
             for d in states.iter().filter(|d| d.id == MB) {
-                if matches!(d.status, Status::Error(_)) {
+                if matches!(d.status, Status::Error(_) | Status::Refused(_)) {
                     self.errors += 1;
                 }
                 for c in &d.controls {
@@ -3042,7 +3054,7 @@ mod tests {
             self.worker.join().unwrap();
             while let Ok(update) = self.updates.try_recv() {
                 if let Update::Device(d) = update {
-                    self.errors += (d.id == MB && matches!(d.status, Status::Error(_))) as usize;
+                    self.errors += (d.id == MB && d.status != Status::Ok) as usize;
                 }
             }
             self.errors
@@ -3490,7 +3502,7 @@ mod tests {
             h.reply();
         }
         let held = h.link.batches.get(KB).and_then(|b| b.error.clone());
-        let Some((DeviceState::Error, first)) = held else {
+        let Some((DeviceState::Refused, first)) = held else {
             panic!("the refusal wasn't kept")
         };
         assert!(
@@ -3504,7 +3516,34 @@ mod tests {
             ..Default::default()
         }]);
         hold_batch_errors(&devices, &h.link);
-        assert_eq!(devices.row_data(0).unwrap().state, DeviceState::Error);
+        assert_eq!(devices.row_data(0).unwrap().state, DeviceState::Refused);
+
+        // a device error later in the batch isn't hidden by it, and then stays (#511)
+        let mut link = Link::default();
+        let error = Some((DeviceState::Refused, first));
+        link.batches.insert(
+            KB.into(),
+            Batch {
+                first: 1,
+                last: 5,
+                error,
+            },
+        );
+        for status in ["gone", "gone again"].map(|e| Status::Error(e.into())) {
+            let update = Update::Device(worker::DeviceState {
+                id: KB.into(),
+                name: KB.into(),
+                kind: model::DeviceKind::Keyboard,
+                status,
+                controls: vec![],
+                unsaved: None,
+                seq: 5,
+                version: 0,
+            });
+            link.replied(&update);
+        }
+        let held = link.batches[KB].error.clone();
+        assert_eq!(held, Some((DeviceState::Error, "Gone".into())));
 
         // a later command's reply ends the batch
         h.link.set(KB, "nkro", Value::Bool(false));
@@ -3590,7 +3629,7 @@ mod tests {
         h.reply(); // #2's success
         let held = h.link.batches.get(KB).and_then(|b| b.error.clone());
         assert!(
-            matches!(held, Some((DeviceState::Error, _))),
+            matches!(held, Some((DeviceState::Refused, _))),
             "the first refusal was dropped"
         );
         // once both have run, a new batch starts clean

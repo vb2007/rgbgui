@@ -606,7 +606,7 @@ pub const KEYS: &[KeyCap] = &[
 use super::{backup_root, write_backup};
 use crate::model::{
     Action, Control, Device, DeviceKind, Key, Kind, Macro, MacroSize, Rgb, Scene, ScenePlan, Step,
-    StepKind, Value,
+    StepKind, Value, after_write, refusal,
 };
 use crate::transport::hidraw::{self, Hidraw};
 use std::collections::BTreeMap;
@@ -1718,7 +1718,7 @@ pub fn encode_change(
     value: &Value,
 ) -> io::Result<Report> {
     let bad = || {
-        io::Error::new(
+        refusal(
             io::ErrorKind::InvalidInput,
             format!("{control}: {value:?} not valid"),
         )
@@ -1823,7 +1823,7 @@ pub fn encode_change(
         // the options (0x06/0x86) are one set for both key layers, so they work on either
         // (verified live 2026-12-22, ak820_live_layer2_options)
         if options[0] & OPT_KEYBOARD_LOCK != 0 {
-            return Err(io::Error::new(
+            return Err(refusal(
                 io::ErrorKind::Unsupported,
                 "the keyboard is locked, so its options can't be changed",
             ));
@@ -1872,7 +1872,7 @@ pub fn layer_guard(state: &State, what: &str) -> io::Result<()> {
     if state.profile == 0 {
         return Ok(());
     }
-    Err(io::Error::new(
+    Err(refusal(
         io::ErrorKind::Unsupported,
         format!("{what} can be changed on Layer 1 only: pick it under \"Active key layer\" first"),
     ))
@@ -2073,7 +2073,7 @@ fn load_marks(id: &str) -> Option<[Mark; 128]> {
 /// The refusal while `KEY_MODES` can't be read, with why (`read_marks`).
 fn unreadable_marks(id: &str) -> io::Error {
     let why = read_marks(id).err().unwrap_or_default();
-    io::Error::new(
+    refusal(
         io::ErrorKind::Unsupported,
         format!(
             "the key-mode marks file can't be read ({why}), so any key may be in toggle, mod-tap \
@@ -2122,14 +2122,14 @@ pub fn encode_hall_change(
     v: f32,
 ) -> io::Result<(u8, HallKey, Report)> {
     let bad = || {
-        io::Error::new(
+        refusal(
             io::ErrorKind::InvalidInput,
             format!("{control}: slot {slot}, {v} not valid"),
         )
     };
     layer_guard(state, "switch settings")?;
     if state.hall_preset != CUSTOM_PRESET {
-        return Err(io::Error::new(
+        return Err(refusal(
             io::ErrorKind::Unsupported,
             "per-key switch values apply in the Custom preset only: choose Custom first",
         ));
@@ -2145,14 +2145,14 @@ pub fn encode_hall_change(
         .flatten()
         .unwrap_or(HALL_DEFAULT);
     if control == "hall_dks_start" && key.mode != DKS {
-        return Err(io::Error::new(
+        return Err(refusal(
             io::ErrorKind::Unsupported,
             "set the key's mode to DKS first",
         ));
     }
     let key = hall_change(key, control, v).ok_or_else(bad)?;
     if [0, 65].contains(&slot) && key.mode & 0x7F != 0 {
-        return Err(io::Error::new(
+        return Err(refusal(
             io::ErrorKind::Unsupported,
             "Esc and Fn keep the Normal or rapid-trigger mode",
         ));
@@ -2313,7 +2313,7 @@ impl Layer {
                 "Esc, Fn and the knob take no extra actions, and an extra action can't be Fn"
             }
         };
-        io::Error::new(io::ErrorKind::Unsupported, why)
+        refusal(io::ErrorKind::Unsupported, why)
     }
 
     /// Checks a write for this layer against the path it will take.
@@ -2477,8 +2477,7 @@ impl Actions {
     /// The code for an action in `layer` at `slot`, or `InvalidInput` for one this keyboard
     /// can't store there.
     pub fn encode(&self, action: &Action, layer: Layer, slot: u8) -> io::Result<[u8; 4]> {
-        let bad =
-            |why: &str| io::Error::new(io::ErrorKind::InvalidInput, format!("{action:?}: {why}"));
+        let bad = |why: &str| refusal(io::ErrorKind::InvalidInput, format!("{action:?}: {why}"));
         match action {
             Action::Named(DISABLED) if layer == Layer::Fn => Err(bad(
                 "an empty Fn-layer slot falls through to the base layer; pick \"Base layer\"",
@@ -2537,7 +2536,7 @@ impl Actions {
 /// a move is `F9 flags dx dy` (plus a u16 delay when flags is 0), a lone delay `00 00 lo hi`.
 /// Zero delays are dropped: a zero lone delay would read as the end.
 pub fn encode_macro_steps(repeat: u16, steps: &[Step]) -> io::Result<Vec<u8>> {
-    let bad = |why: String| io::Error::new(io::ErrorKind::InvalidInput, why);
+    let bad = |why: String| refusal(io::ErrorKind::InvalidInput, why);
     let lone = |out: &mut Vec<u8>, mut ms: u32| {
         while ms > 0 {
             let d = ms.min(0xFFFF) as u16;
@@ -2707,10 +2706,10 @@ impl Stored {
     fn changed(&mut self, layer: Layer) -> io::Error {
         self.layers[layer.index()] = None;
         self.unsure[layer.index()] = None;
-        io::Error::other(format!(
-            "{} changed on the keyboard; reloading",
-            layer.label()
-        ))
+        refusal(
+            io::ErrorKind::Other,
+            format!("{} changed on the keyboard; reloading", layer.label()),
+        )
     }
 
     fn loaded(&self) -> (usize, usize) {
@@ -2850,15 +2849,18 @@ fn read_unchanged<T: Transport, C: Clock>(
 
 /// `why` the loading stopped, if it did.
 fn not_loaded(layer: Layer, why: Option<&str>) -> io::Error {
-    io::Error::other(match why {
-        Some(why) => format!(
+    match why {
+        // the read that failed is the reason, so not a refusal
+        Some(why) => io::Error::other(format!(
             "{} isn't loaded. Loading stopped: {why}; it's tried again now",
             layer.label()
+        )),
+        None => refusal(
+            io::ErrorKind::Other,
+            "Key layers are still loading: try again when \"Keymap and macros\" shows 6 of 6 \
+             layers",
         ),
-        None => "Key layers are still loading: try again when \"Keymap and macros\" shows 6 of 6 \
-                 layers"
-            .into(),
-    })
+    }
 }
 
 /// Writes one keymap slot: re-reads its page first (refusing if the board changed since it was
@@ -2886,7 +2888,7 @@ pub fn write_key_slot_then<T: Transport, C: Clock>(
     let map = stored.layers[layer.index()].ok_or_else(|| not_loaded(layer, None))?;
     let report = layer
         .write(slot, code)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "bad slot"))?;
+        .ok_or_else(|| refusal(io::ErrorKind::InvalidInput, "bad slot"))?;
     layer.write_ok(&report)?; // before the pre-read, so a refused write changes nothing
     let (opcode, a) = layer.read();
     let page = slot / 16;
@@ -2943,14 +2945,14 @@ pub fn write_macro<T: Transport, C: Clock>(
     // a repeat count of 0 has unknown firmware behaviour: write 1
     let blob = encode_macro_steps(repeat.max(1), steps)?;
     if blob.len() > MACRO_MAX_BYTES {
-        return Err(io::Error::new(
+        return Err(refusal(
             io::ErrorKind::InvalidInput,
             format!("{} bytes, the limit is {MACRO_MAX_BYTES}", blob.len()),
         ));
     }
     let want = decode_macro_steps(&blob).expect("own encoding decodes");
     let pages = encode_macro(slot, &blob)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "bad macro slot"))?;
+        .ok_or_else(|| refusal(io::ErrorKind::InvalidInput, "bad macro slot"))?;
     stored.macros[usize::from(slot)] = None; // unknown until the read-back succeeds
     for page in &pages {
         link.write(page)?;
@@ -3090,7 +3092,7 @@ pub fn probe() -> io::Result<Vec<Box<dyn Device>>> {
 }
 
 fn fn_keeps_normal() -> io::Error {
-    io::Error::new(
+    refusal(
         io::ErrorKind::Unsupported,
         "Fn and Right Fn keep Normal or rapid trigger (a latched Fn would act as Fn combos)",
     )
@@ -3125,7 +3127,7 @@ fn picture_name(number: u8) -> String {
 /// A change meant for the effect the page showed.
 fn effect_changed(mode: u8) -> io::Error {
     let name = EFFECTS.iter().find(|e| e.0 == mode);
-    io::Error::new(
+    refusal(
         io::ErrorKind::InvalidInput,
         format!(
             "the keyboard now shows {}, so this wasn't changed",
@@ -3136,7 +3138,7 @@ fn effect_changed(mode: u8) -> io::Error {
 
 fn picture_changed(number: u8) -> io::Error {
     let name = picture_name(number);
-    io::Error::new(
+    refusal(
         io::ErrorKind::Unsupported,
         format!(
             "the keyboard's picture has changed, so the colours for {name} weren't uploaded: \
@@ -3521,11 +3523,14 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
             Some(_) => "has changed on the keyboard",
             None => "wasn't loaded yet",
         };
-        Err(io::Error::other(format!(
-            "macro {} {why}, so nothing was saved; save again to replace it, or discard your \
+        Err(refusal(
+            io::ErrorKind::Other,
+            format!(
+                "macro {} {why}, so nothing was saved; save again to replace it, or discard your \
              changes to see it",
-            slot + 1
-        )))
+                slot + 1
+            ),
+        ))
     }
 
     /// Saves what a write is about to replace, unless this item's newest backup on this link
@@ -3846,7 +3851,7 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
             return Err(io::Error::other("state not read yet"));
         }
         let invalid = || {
-            io::Error::new(
+            refusal(
                 io::ErrorKind::InvalidInput,
                 format!("{control}: {value:?} not valid"),
             )
@@ -3868,10 +3873,7 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
             }
             ("keys_apply", Value::Trigger) => {
                 if !self.upload_ready() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::WouldBlock,
-                        "one upload per 10 s",
-                    ));
+                    return Err(refusal(io::ErrorKind::WouldBlock, "one upload per 10 s"));
                 }
                 // the pages carry no picture number: they land on the selected one, so it's read
                 // before the first write, right before the first page and after the last
@@ -3883,6 +3885,9 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
                 if [selected, self.host.picture_number] != [picture; 2] {
                     return Err(picture_changed(picture));
                 }
+                // once the effect is switched, what follows is no refusal any more
+                let switched = select.is_some();
+                let no = |e| if switched { after_write(e) } else { e };
                 if let Some(select) = select {
                     let (link, _) = self.link()?;
                     link.write(&select).inspect_err(|_| self.drop_link())?;
@@ -3892,7 +3897,7 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
                 let (link, _) = self.link()?;
                 let stored = read_picture(link).inspect_err(|_| self.drop_link())?;
                 if !self.picture_selected(picture)? {
-                    return Err(picture_changed(picture));
+                    return Err(no(picture_changed(picture)));
                 }
                 let shown = self.host.picture_stored.take();
                 self.show_picture(stored.clone());
@@ -3905,10 +3910,13 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
                     return Ok(());
                 }
                 if shown.is_some_and(|shown| !same_keys(&shown, &stored)) {
-                    return Err(io::Error::other(format!(
-                        "{} has changed on the keyboard, so your key colours weren't uploaded; \
-                         apply them again to replace it",
-                        picture_name(picture)
+                    return Err(no(refusal(
+                        io::ErrorKind::Other,
+                        format!(
+                            "{} has changed on the keyboard, so your key colours weren't uploaded; \
+                             apply them again to replace it",
+                            picture_name(picture)
+                        ),
                     )));
                 }
                 self.backup_again(&format!("picture-{}", picture + 1), &stored.concat())?;
@@ -3934,10 +3942,7 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
                 let slot = u8::try_from(*slot).ok().ok_or_else(invalid)?;
                 let (start, pages) = encode_still(slot, pixels).ok_or_else(invalid)?;
                 if !self.upload_ready() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::WouldBlock,
-                        "one upload per 10 s",
-                    ));
+                    return Err(refusal(io::ErrorKind::WouldBlock, "one upload per 10 s"));
                 }
                 let (link, _) = self.link()?;
                 link.upload_screen(&start, &pages)
@@ -3952,12 +3957,12 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
             ("hall_dks", Value::KeyGrid(i, cells)) => {
                 let slot = KEYS.get(*i).ok_or_else(invalid)?.led_index;
                 let maps = dks_maps(cells)
-                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, HOLD_MUST_END))?;
+                    .ok_or_else(|| refusal(io::ErrorKind::InvalidInput, HOLD_MUST_END))?;
                 let state = self.fresh_switches()?;
                 layer_guard(&state, "switch settings")?;
                 let dks = self.host.hall_key(slot.into()).filter(|k| k.mode == DKS);
                 let (true, Some(key)) = (state.hall_preset == CUSTOM_PRESET, dks) else {
-                    return Err(io::Error::new(
+                    return Err(refusal(
                         io::ErrorKind::Unsupported,
                         "set the key's mode to DKS (in the Custom preset) first",
                     ));
@@ -4020,7 +4025,7 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
                         ),
                         _ => ("its settings aren't", String::new()),
                     };
-                    return Err(io::Error::new(
+                    return Err(refusal(
                         io::ErrorKind::Unsupported,
                         format!(
                             "{key} {was}, and {lost} known any more: pick its Key mode again \
@@ -4080,8 +4085,9 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
                     self.mark(slot, leaving)?;
                 }
                 // the key's mode is unknown from the first SET until its record lands
-                for (layer, want) in needed {
-                    self.write_slot(layer, slot, want, Some(slot))?;
+                for (n, (layer, want)) in needed.into_iter().enumerate() {
+                    let wrote = self.write_slot(layer, slot, want, Some(slot));
+                    wrote.map_err(|e| if n > 0 { after_write(e) } else { e })?;
                 }
                 // unknown until the write is known to have landed; a failed write may have
                 // landed partly, so the key goes back to unknown
@@ -4112,7 +4118,7 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
                     return Err(unreadable_marks(&self.modes_key));
                 }
                 if layer == Layer::Base1 && fn_action(code) && self.maybe_advanced(slot) {
-                    return Err(io::Error::new(
+                    return Err(refusal(
                         io::ErrorKind::Unsupported,
                         "this key may be in a toggle, mod-tap or DKS mode: set its Key mode to \
                          Normal before making it Fn (a latched Fn would act as Fn combos)",
@@ -4125,7 +4131,7 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
                     _ => true,
                 };
                 if code != [0; 4] && !uses {
-                    return Err(io::Error::new(
+                    return Err(refusal(
                         io::ErrorKind::Unsupported,
                         if layer == Layer::Tap1 {
                             "this action needs the key in Mod-tap or DKS mode (set with this app)"
@@ -4207,6 +4213,7 @@ mod tests {
     mod pictures;
 
     use super::*;
+    use crate::model::is_refusal;
 
     fn hex(s: &str) -> Report {
         let mut r = [0u8; REPORT_LEN];
@@ -5445,6 +5452,7 @@ mod tests {
             answers(&mut dev, &[board]);
             let e = dev.set(id, &Value::Trigger).unwrap_err();
             assert!(e.to_string().contains(&picture_name(shown)), "{e}");
+            assert!(is_refusal(&e));
             assert!(sim_sets(&dev).is_empty());
         }
         // the board shows Wave, and picture mode would come back with picture 2
@@ -5459,8 +5467,9 @@ mod tests {
         replies.extend(["80010d", "0102", "0102"].repeat(6));
         replies.push(PICTURE_2);
         answers(&mut dev, &replies);
-        dev.set("keys_apply", &Value::Trigger).unwrap_err();
+        let e = dev.set("keys_apply", &Value::Trigger).unwrap_err();
         assert_eq!(sim_sets(&dev), [op::SET_LEDPARAM]);
+        assert!(!is_refusal(&e), "the effect has changed: {e}");
         // changed while the stored colours were read: those may be picture 2's
         let mut dev = sim_picture();
         dev.host.picture[7] = None;
@@ -5468,8 +5477,8 @@ mod tests {
         replies.extend(["80010d", "0102", "0102"].repeat(6));
         replies.push(PICTURE_2);
         answers(&mut dev, &replies);
-        dev.set("keys_apply", &Value::Trigger).unwrap_err();
-        assert!(sim_sets(&dev).is_empty());
+        let e = dev.set("keys_apply", &Value::Trigger).unwrap_err();
+        assert!(sim_sets(&dev).is_empty() && is_refusal(&e));
         assert_eq!(dev.host.picture[7], None);
     }
 
@@ -6994,8 +7003,34 @@ mod tests {
         dev.host.hall[60] = Some(custom);
         let e = dev.set("hall_mode", &Value::KeyValue(60, 4.0)).unwrap_err();
         assert!(e.to_string().contains("changed on the keyboard"), "{e}");
-        assert!(sim_sets(&dev).is_empty());
+        assert!(sim_sets(&dev).is_empty() && is_refusal(&e));
         assert_eq!(dev.host.hall[60], Some(custom), "pre-read mismatch");
+        let _ = std::fs::remove_dir_all(dev.backup_dir.clone().unwrap());
+    }
+
+    /// #511: the same mismatch at the key's second binding, after the first was written.
+    #[test]
+    fn a_key_mode_stopped_halfway_is_no_refusal() {
+        let f10 = format!("{}00004300", "0".repeat(96));
+        let changed = format!("{}0000040000004300", "0".repeat(88));
+        let mut replies = vec!["8500", "9d03"];
+        for page in [&*f10, &f10, &f10, ""] {
+            replies.extend(page_reads(page)); // layers 0..3: F10 in the first three
+        }
+        replies.extend(page_reads(&f10)); // layer 1's pre-read
+        replies.extend(page_reads("")); // and read-back: emptied
+        replies.extend(page_reads(&changed)); // layer 2's pre-read
+        let mut dev = sim_with_layers(&replies);
+        let mut keys = [[0u8; 4]; 128];
+        keys[60] = [0, 0, 0x43, 0];
+        for layer in [Layer::Tap1, Layer::Dks3] {
+            dev.stored.layers[layer.index()] = Some(keys);
+        }
+        std::fs::create_dir_all(dev.backup_dir.as_ref().unwrap()).unwrap();
+        let e = dev.set("hall_mode", &Value::KeyValue(60, 0.0)).unwrap_err();
+        assert!(e.to_string().contains("changed on the keyboard"), "{e}");
+        assert_eq!(sim_sets(&dev), [op::SET_KEY_SLOT]);
+        assert!(!is_refusal(&e));
         let _ = std::fs::remove_dir_all(dev.backup_dir.clone().unwrap());
     }
 

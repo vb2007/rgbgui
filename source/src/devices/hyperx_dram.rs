@@ -8,7 +8,7 @@
 //! Safety: `encode` only emits registers on the allowlist (`writable`), and the driver refuses
 //! to send anything else. Readback isn't known to work, so the state lives on the host.
 
-use crate::model::{Control, Device, DeviceKind, Kind, Scene, ScenePlan, Value, apply};
+use crate::model::{Control, Device, DeviceKind, Kind, Scene, ScenePlan, Value, apply, refusal};
 use crate::transport::i2c::{self, Adapter, I2c};
 use std::{fs, io, thread, time::Duration};
 
@@ -843,7 +843,7 @@ fn update(
     value: &Value,
 ) -> io::Result<(Vec<Control>, Option<Vec<Write>>)> {
     if matches!(value, Value::LedCount(_)) {
-        return Err(io::Error::new(
+        return Err(refusal(
             io::ErrorKind::InvalidInput,
             "each DIMM has exactly 5 LEDs",
         ));

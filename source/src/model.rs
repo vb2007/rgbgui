@@ -683,7 +683,39 @@ pub fn apply(controls: &mut [Control], id: &str, value: &Value) -> io::Result<()
 }
 
 fn invalid(msg: String) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidInput, msg)
+    refusal(io::ErrorKind::InvalidInput, msg)
+}
+
+/// Marks an error as a refusal: the change wasn't made, and the device is fine (#511).
+#[derive(Debug)]
+struct Refusal(String);
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Refusal {}
+
+/// The error for a change a driver refuses. The page shows it as "Not changed", not as a device
+/// error, so use it only where nothing was written to the device for this change yet; after a
+/// write, see `after_write`. The driver's guards against its own mistakes aren't refusals.
+pub fn refusal(kind: io::ErrorKind, why: impl Into<String>) -> io::Error {
+    io::Error::new(kind, Refusal(why.into()))
+}
+
+/// Whether `refusal` made `e`. Its kind says nothing: the system's own errors have the same.
+pub fn is_refusal(e: &io::Error) -> bool {
+    e.get_ref().is_some_and(|e| e.is::<Refusal>())
+}
+
+/// `e` where something was already written for the same change: no longer a refusal.
+pub fn after_write(e: io::Error) -> io::Error {
+    match is_refusal(&e) {
+        true => io::Error::new(e.kind(), e.to_string()),
+        false => e,
+    }
 }
 
 /// A lighting scene shown on every device at once (#76). `TwoColour` is a loop between two

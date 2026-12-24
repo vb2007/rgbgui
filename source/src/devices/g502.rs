@@ -9,7 +9,7 @@ use super::{backup_root, write_backup};
 use crate::hidpp::{self, DEVICE_INDEX_WIRED, Hidpp};
 use crate::model::{
     Action, Changed, Control, Device, DeviceKind, Key, Kind, Macro, MacroSize, Scene, ScenePlan,
-    Step, StepKind, Value, valid_usage,
+    Step, StepKind, Value, refusal, valid_usage,
 };
 use crate::transport::hidraw;
 use std::collections::{HashMap, HashSet};
@@ -919,7 +919,7 @@ fn device_gone(e: &io::Error) -> bool {
 
 /// Refusals of a request: the session stays usable.
 fn refuse(msg: impl Into<String>) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidInput, msg.into())
+    refusal(io::ErrorKind::InvalidInput, msg)
 }
 
 /// The actions a button can be bound to, in the order the UI lists them.

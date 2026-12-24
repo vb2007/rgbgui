@@ -12,7 +12,7 @@
 
 use crate::fand::client::{request as fand, socket as fand_socket};
 use crate::fand::other_talkers;
-use crate::model::{Control, Device, DeviceKind, Kind, Value};
+use crate::model::{Control, Device, DeviceKind, Kind, Value, is_refusal, refusal};
 use crate::nvml;
 use serde_json::{Value as Json, json};
 use std::collections::HashMap;
@@ -109,7 +109,7 @@ impl Device for Fans {
             value,
         ) {
             (Some(fan), Value::Index(i)) => set_curve(&self.fand, fan, *i),
-            _ => Err(io::Error::new(
+            _ => Err(refusal(
                 io::ErrorKind::Unsupported,
                 "only the fan curves can be set",
             )),
@@ -265,13 +265,16 @@ fn why_beside(e: &io::Error, others: &[String]) -> String {
 /// Errors carry the same words as the section, as `Other`: a missing helper isn't a
 /// disconnected device, nor a missing device permission.
 fn set_curve(socket: &Path, fan: &str, preset: usize) -> io::Result<()> {
-    send_curve(socket, fan, preset).map_err(|e| io::Error::other(why(&e)))
+    send_curve(socket, fan, preset).map_err(|e| match is_refusal(&e) {
+        true => e,
+        false => io::Error::other(why(&e)),
+    })
 }
 
 fn send_curve(socket: &Path, fan: &str, preset: usize) -> io::Result<()> {
     let (_, points) = PRESETS
         .get(preset)
-        .ok_or_else(|| io::Error::other("no such curve"))?;
+        .ok_or_else(|| refusal(io::ErrorKind::Other, "no such curve"))?;
     if points.is_empty() {
         return match fand(socket, &json!({"cmd": "release", "channel": fan})) {
             // nothing to hand back: it already runs on its own
@@ -280,8 +283,12 @@ fn send_curve(socket: &Path, fan: &str, preset: usize) -> io::Result<()> {
         };
     }
     let status = fand(socket, &json!({"cmd": "status"}))?;
-    let sensor = sensor_for(fan, &status)
-        .ok_or_else(|| io::Error::other("no CPU temperature for this fan to follow"))?;
+    let sensor = sensor_for(fan, &status).ok_or_else(|| {
+        refusal(
+            io::ErrorKind::Other,
+            "no CPU temperature for this fan to follow",
+        )
+    })?;
     let points: Vec<_> = points.iter().map(|(t, d)| json!([t, d])).collect();
     fand(
         socket,

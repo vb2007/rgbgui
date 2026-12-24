@@ -3,7 +3,8 @@
 
 use crate::devices;
 use crate::model::{
-    Changed, Control, Device, DeviceKind, Fit, Kind, Reconnect, Scene, ScenePlan, Value, Watcher,
+    self, Changed, Control, Device, DeviceKind, Fit, Kind, Reconnect, Scene, ScenePlan, Value,
+    Watcher,
 };
 use crate::restore::{self, Restore};
 use crate::scene::{self, SceneResult};
@@ -48,6 +49,9 @@ pub enum Command {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Status {
     Ok,
+    /// The last change was refused before anything was written (`model::refusal`); the device
+    /// itself is fine.
+    Refused(String),
     Error(String),
     PermissionDenied(String),
     Disconnected,
@@ -648,7 +652,7 @@ fn restore_reconnected(
             }
             // the device's own error when it stopped the restore, so a lost one reads as such
             match r.failed.into_iter().last() {
-                Some((_, e)) if !restore::keep_going(&e) => Err(e),
+                Some((_, e)) if !restore::keep_going(&e) => Err(model::after_write(e)),
                 _ => Ok(()),
             }
         });
@@ -751,6 +755,8 @@ fn show_scene(
                             Some(l) => format!("{l} failed: {e}"),
                             None => e.to_string(),
                         };
+                        // the changes before this one reached the device
+                        let e = if i > 0 { model::after_write(e) } else { e };
                         (Err(e), Some(error))
                     }
                     Err(e) => {
@@ -963,12 +969,19 @@ impl Slot {
             }
         }
         let lost = |e: &io::Error| e.raw_os_error() == Some(libc::ENODEV);
-        let status = match written.and(read) {
+        // a read that fails tells more about the device than a refused change
+        let refused = back && matches!(&written, Err(e) if model::is_refusal(e));
+        let result = match &written {
+            Err(e) if model::is_refusal(e) => read.and(written),
+            _ => written.and(read),
+        };
+        let status = match result {
             // a panic outranks any other error: the device stays dead from now on
             _ if self.panicked.is_some() => {
                 Status::Error(self.panicked.clone().unwrap_or_default())
             }
             Ok(()) => Status::Ok,
+            Err(e) if refused => Status::Refused(e.to_string()),
             Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
                 Status::PermissionDenied(e.to_string())
             }
@@ -1010,7 +1023,7 @@ impl Slot {
 fn unread(status: &Status) -> io::Error {
     match status {
         Status::PermissionDenied(e) => io::Error::new(io::ErrorKind::PermissionDenied, e.clone()),
-        Status::Error(e) => io::Error::other(e.clone()),
+        Status::Refused(e) | Status::Error(e) => io::Error::other(e.clone()),
         Status::Ok | Status::Disconnected => io::Error::from_raw_os_error(libc::ENODEV),
     }
 }
@@ -1019,6 +1032,7 @@ fn unread(status: &Status) -> io::Error {
 fn same_error(e: &io::Error) -> io::Error {
     match e.raw_os_error() {
         Some(n) => io::Error::from_raw_os_error(n),
+        None if model::is_refusal(e) => model::refusal(e.kind(), e.to_string()),
         None => io::Error::new(e.kind(), e.to_string()),
     }
 }
@@ -1773,11 +1787,129 @@ mod tests {
         let Update::Device(mouse) = &updates[2] else {
             panic!()
         };
-        assert!(matches!(mouse.status, Status::Error(_)));
+        assert!(matches!(mouse.status, Status::Refused(_)));
         assert!(matches!(
             mouse.controls[0].kind,
             Kind::Slider { value: 3200.0, .. }
         ));
+    }
+
+    /// #511: only a marked error is shown as refused, whatever its kind.
+    #[test]
+    fn a_refusal_is_told_by_its_mark_not_by_its_kind() {
+        use io::ErrorKind::*;
+        /// Answers a write with `.0`, and with `.1` the read after it.
+        struct Answers(Option<io::Error>, Option<io::Error>);
+        impl Device for Answers {
+            fn id(&self) -> String {
+                "test:answers".into()
+            }
+            fn name(&self) -> String {
+                self.id()
+            }
+            fn kind(&self) -> DeviceKind {
+                DeviceKind::Other
+            }
+            fn controls(&mut self) -> io::Result<Vec<Control>> {
+                match self.0 {
+                    None => self.1.take().map_or(Ok(vec![]), Err),
+                    Some(_) => Ok(vec![]),
+                }
+            }
+            fn set(&mut self, _: &str, _: &Value) -> io::Result<()> {
+                Err(self.0.take().unwrap())
+            }
+        }
+        // two presses: the second gets a copy of the first one's answer (#379)
+        let told = |write: io::Error, read: Option<io::Error>| {
+            let (tx, rx) = mpsc::channel();
+            for _ in 0..2 {
+                tx.send(Command::Set {
+                    device: "test:answers".into(),
+                    control: "c".into(),
+                    value: Value::Trigger,
+                    seen: 0,
+                })
+                .unwrap();
+            }
+            drop(tx);
+            let updates = std::sync::Mutex::new(Vec::new());
+            let device = Box::new(Answers(Some(write), read));
+            run(vec![device], rx, |u| updates.lock().unwrap().push(u));
+            let all = updates.into_inner().unwrap().into_iter();
+            all.filter_map(|u| match u {
+                Update::Device(d) if d.seq > 0 => Some(d.status),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+        };
+        for kind in [
+            InvalidInput,
+            Unsupported,
+            WouldBlock,
+            PermissionDenied,
+            Other,
+        ] {
+            let refused = Status::Refused("no".into());
+            let marked = told(model::refusal(kind, "no"), None);
+            assert_eq!(marked, [refused.clone(), refused.clone()], "{kind:?}");
+            let plain = told(io::Error::new(kind, "no"), None);
+            assert!(!plain.contains(&refused), "{kind:?}: {plain:?}");
+            // a read that fails after it wins, also one with a mark
+            for e in [io::Error::other("gone"), model::refusal(kind, "gone")] {
+                let read = told(model::refusal(kind, "no"), Some(e));
+                assert!(
+                    matches!(&read[0], Status::Error(m) | Status::PermissionDenied(m) if m == "gone"),
+                    "{kind:?}: {read:?}"
+                );
+            }
+        }
+        let read = told(
+            model::refusal(Other, "no"),
+            Some(io::Error::from_raw_os_error(libc::ENOENT)),
+        );
+        assert_eq!(read[0], Status::Disconnected);
+    }
+
+    /// #511: a scene's first change can be refused; after one that was written, it's an error.
+    #[test]
+    fn a_scene_stopped_after_a_write_is_no_refusal() {
+        /// Refuses everything but "ok".
+        struct Picky(Vec<(String, Value)>);
+        impl Device for Picky {
+            fn id(&self) -> String {
+                "test:picky".into()
+            }
+            fn name(&self) -> String {
+                self.id()
+            }
+            fn kind(&self) -> DeviceKind {
+                DeviceKind::Other
+            }
+            fn controls(&mut self) -> io::Result<Vec<Control>> {
+                Ok(vec![])
+            }
+            fn set(&mut self, control: &str, _: &Value) -> io::Result<()> {
+                match control {
+                    "ok" => Ok(()),
+                    _ => Err(model::refusal(io::ErrorKind::InvalidInput, "no")),
+                }
+            }
+            fn scene(&self, _: &Scene) -> ScenePlan {
+                ScenePlan::exact(self.0.clone())
+            }
+        }
+        let status = |controls: &[&str]| {
+            let plan = controls.iter().map(|c| (c.to_string(), Value::Bool(true)));
+            let updates = scene_updates(vec![Box::new(Picky(plan.collect()))]);
+            let status = updates.into_iter().find_map(|u| match u {
+                Update::Device(d) if d.id == "test:picky" && d.seq > 0 => Some(d.status),
+                _ => None,
+            });
+            status.unwrap()
+        };
+        assert_eq!(status(&["bad"]), Status::Refused("no".into()));
+        assert_eq!(status(&["ok", "bad"]), Status::Error("no".into()));
     }
 
     /// Panics in `set`. Its `controls` keep working and change after the panic, so a test can
