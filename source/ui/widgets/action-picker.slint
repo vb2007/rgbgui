@@ -76,9 +76,8 @@ export component ActionPicker inherits VerticalLayout {
         }
 
         // left-aligned under the list, so they stay in view at narrow widths
-        HorizontalLayout {
+        FlexboxLayout {
             spacing: 6px;
-            alignment: start;
 
             Button {
                 text: "Add key";
