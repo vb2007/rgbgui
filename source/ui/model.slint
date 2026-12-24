@@ -289,7 +289,7 @@ export global Backend {
         callback apply-saved(int);
         callback delete-saved(int);
 
-        // Settings files that couldn't be read and what is used instead, a paragraph each, or "" (#357).
+        // Settings files that couldn't be read or saved, a paragraph each, or "" (#357, #356).
         in property <string> file-notice;
         callback dismiss-file-notice();
 
