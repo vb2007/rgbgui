@@ -2670,6 +2670,8 @@ pub struct Stored {
     pub layers: [Option<Keymap>; 6],
     /// Each layer as this driver's last verified write on this link left it.
     left: [Option<Keymap>; 6],
+    /// A layer our own write un-loaded: as it was before, and the slot written.
+    unsure: [Option<(Keymap, u8)>; 6],
     /// Raw 256-byte blobs by slot (`None` = not read yet).
     pub macros: Vec<Option<Vec<u8>>>,
 }
@@ -2679,8 +2681,19 @@ impl Stored {
         Self {
             layers: [None; 6],
             left: [None; 6],
+            unsure: [None; 6],
             macros: vec![None; usize::from(MACRO_SLOTS)],
         }
+    }
+
+    /// Drops a layer something else changed, to be loaded again in idle time (`background`).
+    fn changed(&mut self, layer: Layer) -> io::Error {
+        self.layers[layer.index()] = None;
+        self.unsure[layer.index()] = None;
+        io::Error::other(format!(
+            "{} changed on the keyboard; reloading",
+            layer.label()
+        ))
     }
 
     fn loaded(&self) -> (usize, usize) {
@@ -2800,6 +2813,37 @@ pub fn load_next<T: Transport, C: Clock>(
     Ok(true)
 }
 
+/// The slot's page, read now. Refused if it isn't as loaded.
+fn read_unchanged<T: Transport, C: Clock>(
+    link: &mut Link<T, C>,
+    stored: &mut Stored,
+    layer: Layer,
+    slot: u8,
+) -> io::Result<Report> {
+    let map = stored.layers[layer.index()].ok_or_else(|| not_loaded(layer, None))?;
+    let (opcode, a) = layer.read();
+    let page = slot / 16;
+    let fresh = read_page(link, opcode, a, page)?;
+    let cached = map[usize::from(page) * 16..usize::from(page) * 16 + 16].as_flattened();
+    if fresh[..] != *cached {
+        return Err(stored.changed(layer));
+    }
+    Ok(fresh)
+}
+
+/// `why` the loading stopped, if it did.
+fn not_loaded(layer: Layer, why: Option<&str>) -> io::Error {
+    io::Error::other(match why {
+        Some(why) => format!(
+            "{} isn't loaded. Loading stopped: {why}; it's tried again now",
+            layer.label()
+        ),
+        None => "Key layers are still loading: try again when \"Keymap and macros\" shows 6 of 6 \
+                 layers"
+            .into(),
+    })
+}
+
 /// Writes one keymap slot: re-reads its page first (refusing if the board changed since it was
 /// loaded), writes, then re-reads the page and fills `stored` from that read only, failing if
 /// the slot doesn't hold the new code. A write the firmware drops is an error, never a success.
@@ -2822,30 +2866,18 @@ pub fn write_key_slot_then<T: Transport, C: Clock>(
     code: [u8; 4],
     before_set: impl FnOnce(),
 ) -> io::Result<()> {
-    let map = stored.layers[layer.index()]
-        .ok_or_else(|| io::Error::other(format!("{} not loaded yet", layer.label())))?;
+    let map = stored.layers[layer.index()].ok_or_else(|| not_loaded(layer, None))?;
     let report = layer
         .write(slot, code)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "bad slot"))?;
     layer.write_ok(&report)?; // before the pre-read, so a refused write changes nothing
     let (opcode, a) = layer.read();
     let page = slot / 16;
-    let fresh = read_page(link, opcode, a, page)?;
-    let cached: Vec<u8> = map[usize::from(page) * 16..usize::from(page) * 16 + 16]
-        .iter()
-        .flatten()
-        .copied()
-        .collect();
-    if fresh[..] != cached[..] {
-        stored.layers[layer.index()] = None; // reloaded in idle time (`background`)
-        return Err(io::Error::other(format!(
-            "{} changed on the keyboard; reloading",
-            layer.label()
-        )));
-    }
+    let fresh = read_unchanged(link, stored, layer, slot)?;
     // unknown from here until a read-back succeeds: a failed one must not leave the old
     // value looking current
     stored.layers[layer.index()] = None;
+    stored.unsure[layer.index()] = Some((map, slot));
     before_set();
     if layer.aux() {
         link.write_binding(&report)?;
@@ -2857,14 +2889,6 @@ pub fn write_key_slot_then<T: Transport, C: Clock>(
     for (i, c) in after.chunks(4).enumerate() {
         map[usize::from(page) * 16 + i] = [c[0], c[1], c[2], c[3]];
     }
-    stored.layers[layer.index()] = Some(map);
-    let landed = map[usize::from(slot)];
-    if landed != code {
-        return Err(io::Error::other(format!(
-            "the keyboard kept {landed:02x?} in {} slot {slot}, not {code:02x?}",
-            layer.label()
-        )));
-    }
     let moved: Vec<usize> = (0..16)
         .map(|i| usize::from(page) * 16 + i)
         .filter(|&i| {
@@ -2873,8 +2897,15 @@ pub fn write_key_slot_then<T: Transport, C: Clock>(
         })
         .collect();
     if !moved.is_empty() {
+        // the page hasn't shown those, so the batch's next key mustn't replace one
+        let e = stored.changed(layer);
+        return Err(io::Error::other(format!("{e} (slots {moved:?})")));
+    }
+    stored.layers[layer.index()] = Some(map);
+    let landed = map[usize::from(slot)];
+    if landed != code {
         return Err(io::Error::other(format!(
-            "{} slots {moved:?} changed too",
+            "the keyboard kept {landed:02x?} in {} slot {slot}, not {code:02x?}",
             layer.label()
         )));
     }
@@ -3416,18 +3447,28 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
         controls
     }
 
-    /// A layer as loaded, or read now inside the command if it isn't: a batch that un-loaded
-    /// it (a refused pre-read, a failed read-back, a reopen) goes on, at ~1.7 s, rather than
-    /// waiting for idle time, which runs only after the batch.
+    /// A layer as loaded. One that isn't is refused, as the page hasn't shown what a write would
+    /// replace: idle time loads it right after the batch. Only one our own write un-loaded (its
+    /// read-back failed) is read here, at ~1.7 s, so the rest of the batch goes on; refused if
+    /// anything but the slot written is different now.
     fn load_layer(&mut self, layer: Layer) -> io::Result<Keymap> {
+        self.link()?; // a reopen empties the caches
         if let Some(map) = self.stored.layers[layer.index()] {
             return Ok(map);
         }
+        let (before, slot) = self.stored.unsure[layer.index()]
+            .ok_or_else(|| not_loaded(layer, self.load_error.as_deref()))?;
         let (link, _) = self.link()?;
         let (opcode, a) = layer.read();
-        let pages =
-            read_pages(link, opcode, a, 0..KEYMAP_PAGES).inspect_err(|_| self.drop_link())?;
+        let pages = read_pages(link, opcode, a, 0..KEYMAP_PAGES).inspect_err(|e| {
+            if e.raw_os_error().is_some() {
+                self.drop_link()
+            }
+        })?;
         let map = decode_keymap(&pages).ok_or_else(|| io::Error::other("a short layer"))?;
+        if (0..map.len()).any(|i| i != usize::from(slot) && map[i] != before[i]) {
+            return Err(self.stored.changed(layer));
+        }
         self.stored.layers[layer.index()] = Some(map);
         Ok(map)
     }
@@ -3520,11 +3561,7 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
             let cached = self.load_layer(*layer)?;
             let fresh = k[layer.index() - Layer::Tap1.index() + 1];
             if cached[i] != fresh {
-                self.stored.layers[layer.index()] = None;
-                return Err(io::Error::other(format!(
-                    "{} changed on the keyboard; reloading",
-                    layer.label()
-                )));
+                return Err(self.stored.changed(*layer));
             }
         }
         Ok(needed)
@@ -3542,10 +3579,16 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
         forget: Option<u8>,
     ) -> io::Result<()> {
         let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "bad keymap slot");
-        self.link()?; // a reopen empties the caches, so check what's loaded after it
         let map = self.load_layer(layer)?;
         if map[usize::from(slot)] == code {
-            return Ok(()); // already so
+            // already so, if the keyboard agrees
+            let (link, _) = self.link.as_mut().expect("opened above");
+            let read = read_unchanged(link, &mut self.stored, layer, slot);
+            return read.map(drop).inspect_err(|e| {
+                if e.raw_os_error().is_some() {
+                    self.drop_link()
+                }
+            });
         }
         let report = layer.write(slot, code).ok_or_else(invalid)?;
         layer.write_ok(&report)?; // a refused write leaves no backup file
@@ -3740,7 +3783,11 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
                 Ok(true) => loaded = true,
                 Ok(false) => break,
                 Err(e) => {
-                    self.drop_link();
+                    // a page that can't be read costs only its own layer or macro: a reopen
+                    // forgets the loaded ones, and changes to them are refused then (#445)
+                    if e.raw_os_error().is_some() {
+                        self.drop_link();
+                    }
                     self.load_error = Some(e.to_string());
                     return Err(e);
                 }
@@ -6013,15 +6060,27 @@ mod tests {
         let mut dev = sim_with_layers(&replies);
         let dir = dev.backup_dir.clone().unwrap();
         std::fs::create_dir_all(&dir).unwrap();
-        let mut write = |slot, code| dev.write_slot(Layer::Base1, slot, [0, 0, code, 0], None);
-        write(61, 0x44).unwrap();
+        let write = |dev: &mut Ak820Max<Fake, FakeClock>, slot, code| {
+            dev.write_slot(Layer::Base1, slot, [0, 0, code, 0], None)
+        };
+        write(&mut dev, 61, 0x44).unwrap();
         let saved = std::fs::read(dir.join("keymap_1.bin")).unwrap();
-        write(61, 0x45).unwrap();
+        write(&mut dev, 61, 0x45).unwrap();
         let again = dir.join("keymap_1-2.bin");
         assert!(!again.exists(), "our own change needs no backup");
-        let e = write(62, 0x46).unwrap_err();
+        let e = write(&mut dev, 62, 0x46).unwrap_err();
         assert!(e.to_string().contains("changed on the keyboard"), "{e}");
-        write(62, 0x46).unwrap();
+        // #445: the press's other keys, and a quick second press, are refused with no transfer
+        let transfers = page_requests(&dev).len();
+        for slot in [62, 63] {
+            let e = write(&mut dev, slot, 0x46).unwrap_err();
+            assert!(e.to_string().contains("still loading"), "{e}");
+        }
+        assert_eq!(page_requests(&dev).len(), transfers);
+        // idle time loads the layer for the page; the next press goes through
+        dev.background(Duration::from_millis(500), &|| false)
+            .unwrap();
+        write(&mut dev, 62, 0x46).unwrap();
         assert_eq!(
             std::fs::read(&again).unwrap()[61 * 4..63 * 4],
             hex("0000450000004400")[..8]
@@ -6686,14 +6745,15 @@ mod tests {
             replies.extend(page_reads(""));
         }
         let mut dev = sim_with_layers(&replies);
-        dev.stored.layers[Layer::Tap1.index()] = None; // not loaded, and no reply to load it now
+        dev.stored.layers[Layer::Tap1.index()] = None; // not loaded yet
         let custom = HallKey {
             actuation: 5,
             ..HALL_DEFAULT
         };
         dev.host.hall[60] = Some(custom);
-        assert!(dev.set("hall_mode", &Value::KeyValue(60, 4.0)).is_err());
-        assert!(dev.link.is_none(), "the failed read drops the link");
+        let e = dev.set("hall_mode", &Value::KeyValue(60, 4.0)).unwrap_err();
+        assert!(e.to_string().contains("still loading"), "{e}");
+        assert!(sim_sets(&dev).is_empty());
         assert_eq!(
             dev.host.hall[60],
             Some(custom),
@@ -7245,11 +7305,22 @@ mod tests {
         assert!(!dev.background(half, &|| false).unwrap());
         assert!(dev.link.is_none(), "not opened by idle time");
         dev.controls().unwrap();
+        load_everything(&mut dev);
+        dev.stored.macros[30] = None;
         assert!(
             dev.background(half, &|| false).is_err(),
             "no reply to the sentinel"
         );
-        assert!(dev.link.is_none() && !dev.cached);
+        // one macro that can't be read forgets nothing, and layer 1's keys can be changed (#445)
+        assert!(dev.link.is_some() && !dev.cached);
+        assert_eq!(dev.stored.loaded(), (6, 49));
+        FAIL_SET.set(Some(op::GET_REV));
+        let lost = dev.background(half, &|| false);
+        FAIL_SET.set(None);
+        assert!(
+            lost.is_err() && dev.link.is_none(),
+            "a lost connection is dropped"
+        );
     }
 
     /// #270's review: a command that cut a slice after a unit landed may be a refresh, so the
@@ -7412,9 +7483,9 @@ mod tests {
         assert!(log(&dev) > before, "read the board after a set");
     }
 
-    /// #270's review: a key whose layer a batch un-loaded (a refused pre-read, a failed read-
-    /// back, a reopen) loads that layer inside its own command and is written, rather than
-    /// refused until idle time, which runs only after the batch.
+    /// #270's review: a key whose layer our own write un-loaded (its read-back failed) loads that
+    /// layer inside its own command and is written, rather than refused until idle time, which
+    /// runs only after the batch. Not if anything else in the layer changed (#445).
     #[test]
     fn a_key_after_an_unload_mid_batch_is_written() {
         let f10 = format!("{}00004300", "0".repeat(96)); // page 3: F10 at slot 60
@@ -7426,18 +7497,75 @@ mod tests {
         }
         replies.extend(page_reads(&f10)); // write_key_slot's pre-read
         replies.extend(page_reads(&f11)); // and its read-back
+        let mut before = [[0; 4]; 128];
+        before[60] = [0, 0, 0x73, 0]; // the batch's last key, as it was before its write
+        let mut other = before;
+        other[90] = [0, 0, 0x04, 0]; // something else has changed this one since
+        for (before, ok) in [(before, true), (other, false)] {
+            let mut dev = sim_with_layers(&replies);
+            std::fs::create_dir_all(dev.backup_dir.as_ref().unwrap()).unwrap();
+            dev.stored.layers[Layer::Base1.index()] = None;
+            dev.stored.unsure[Layer::Base1.index()] = Some((before, 60));
+            let k = keymap_keys().iter().position(|(_, s)| *s == 61).unwrap();
+            let f11_named = dev.actions.decode([0, 0, 0x44, 0], Layer::Base1, 61);
+            let r = dev.set("keymap_1", &Value::Action(k, f11_named));
+            if ok {
+                r.unwrap();
+                assert_eq!(sim_sets(&dev), [op::SET_KEY_SLOT]);
+                assert_eq!(
+                    dev.stored.layers[Layer::Base1.index()].unwrap()[61],
+                    [0, 0, 0x44, 0]
+                );
+            } else {
+                let e = r.unwrap_err().to_string();
+                assert!(e.contains("changed on the keyboard"), "{e}");
+                assert!(sim_sets(&dev).is_empty());
+                assert_eq!(dev.stored.unsure[Layer::Base1.index()], None);
+            }
+            let _ = std::fs::remove_dir_all(dev.backup_dir.as_ref().unwrap());
+        }
+    }
+
+    /// #445: a failed read-back is what lets the next key read the layer itself.
+    #[test]
+    fn a_failed_read_back_lets_the_batch_go_on() {
+        let page = |code: &str| format!("{}{code}", "0".repeat(96)); // slot 60
+        let (f10, f11) = (page("00004300"), page("0000430000004400"));
+        let f24 = page("0000730000004400");
+        let mut replies = page_reads(&f10).to_vec(); // the first write's pre-read
+        replies.extend(["80010d", &f11, &f10]); // its read-back, not the same twice
+        replies.push("80010d"); // the layer, whole
+        for n in 0..8 {
+            let p = if n == 3 { f11.as_str() } else { "" };
+            replies.extend([p, p]);
+        }
+        replies.extend(page_reads(&f11));
+        replies.extend(page_reads(&f24));
         let mut dev = sim_with_layers(&replies);
-        std::fs::create_dir_all(dev.backup_dir.as_ref().unwrap()).unwrap();
-        dev.stored.layers[Layer::Base1.index()] = None; // un-loaded by the batch's last key
-        let k = keymap_keys().iter().position(|(_, s)| *s == 61).unwrap();
-        let f11_named = dev.actions.decode([0, 0, 0x44, 0], Layer::Base1, 61);
-        dev.set("keymap_1", &Value::Action(k, f11_named)).unwrap();
-        assert_eq!(sim_sets(&dev), [op::SET_KEY_SLOT]);
-        assert_eq!(
-            dev.stored.layers[Layer::Base1.index()].unwrap()[61],
-            [0, 0, 0x44, 0]
-        );
-        let _ = std::fs::remove_dir_all(dev.backup_dir.as_ref().unwrap());
+        let dir = dev.backup_dir.clone().unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = dev.write_slot(Layer::Base1, 61, [0, 0, 0x44, 0], None);
+        assert!(first.unwrap_err().to_string().contains("no reliable reply"));
+        dev.write_slot(Layer::Base1, 60, [0, 0, 0x73, 0], None)
+            .unwrap();
+        assert_eq!(sim_sets(&dev), [op::SET_KEY_SLOT; 2]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// #445: the keyboard is read before an action it should have already is called done.
+    #[test]
+    fn an_action_that_is_already_so_is_read_first() {
+        let page = |code: &str| format!("{}{code}", "0".repeat(96)); // slot 60
+        for (now, same) in [("00004300", true), ("00007300", false)] {
+            let now = page(now);
+            let mut dev = sim_with_layers(&page_reads(&now)); // the page shows F10
+            let r = dev.write_slot(Layer::Base1, 60, [0, 0, 0x43, 0], None);
+            assert_eq!(r.is_ok(), same, "{r:?}");
+            assert_eq!(page_requests(&dev).len(), 2);
+            assert!(sim_sets(&dev).is_empty());
+            let loaded = dev.stored.layers[Layer::Base1.index()].is_some();
+            assert_eq!(loaded, same, "another one is loaded again for the page");
+        }
     }
 
     /// A slice that stops with an error says so in the keymap readout, until a slice loads.
@@ -7461,6 +7589,12 @@ mod tests {
         assert!(
             text.ends_with("tries again after the next command"),
             "{text}"
+        );
+        // a change to a layer behind the one that failed says so too
+        let e = dev.load_layer(Layer::Base2).unwrap_err().to_string();
+        assert!(
+            e.starts_with("Layer 2 isn't loaded. Loading stopped: "),
+            "{e}"
         );
         let mut dev2 = sim_with_layers(&layer_replies(1));
         dev2.load_error = dev.load_error.clone();
@@ -9080,6 +9214,7 @@ mod tests {
         let err =
             write_key_slot(&mut l, &mut stored, Layer::Base1, 60, [0, 0, 0x73, 0]).unwrap_err();
         assert!(err.to_string().contains("[61]"), "{err}");
+        assert_eq!(stored.layers[0], None, "61 isn't replaced unseen (#445)");
     }
 
     /// #461: the write after a read whose reply failed keeps its distance from that read.

@@ -249,7 +249,8 @@ pub fn run(devices: Vec<Box<dyn Device>>, commands: Receiver<Command>, send: imp
 /// window (`rgbgui --apply`, #82), and returns once done: the worker loop over one `Restore`.
 /// A device its first read finds back on is restored by that read, and the `Restore` then
 /// meets the 10 s gap, so nothing is written twice.
-pub fn apply(mut devices: Vec<Box<dyn Device>>) {
+/// Once `stop` is set, the devices not restored yet are left out.
+pub fn apply(mut devices: Vec<Box<dyn Device>>, stop: &AtomicBool) {
     // the others have nothing to restore, and reading them can start things (#311)
     devices.retain(|d| !d.volatile_controls().is_empty());
     let (tx, rx) = mpsc::channel();
@@ -257,7 +258,7 @@ pub fn apply(mut devices: Vec<Box<dyn Device>>) {
     drop(tx);
     // shortcut: the loop ends with its one command, so the 3 s retry of a restore that didn't
     // stick never runs here; wait for it if a device needs that at login.
-    run(devices, rx, |_| {});
+    run_until(devices, rx, |_| {}, stop);
 }
 
 /// `run`, but once `stop` is set it returns before the next command: the command in flight
@@ -361,7 +362,7 @@ fn serve(
         );
     }
     let restore = |slots: &mut [Slot], done| {
-        restore_reconnected(slots, done, &send, clock(), &live_test);
+        restore_reconnected(slots, done, &send, clock(), &live_test, stop);
     };
     restore(&mut slots, 0);
     let mut received = 0;
@@ -601,8 +602,13 @@ fn restore_reconnected(
     send: &impl Fn(Update),
     now: Instant,
     live_test: &impl Fn() -> bool,
+    stop: &AtomicBool,
 ) {
     for slot in slots.iter_mut().filter(|s| !s.volatile.is_empty()) {
+        // between two devices nothing is half written
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
         // none now may still find a reconnect held back by the 10 s gap
         let why = slot.reconnected.take();
         if !slot.restore.due(why, now) {
@@ -2787,7 +2793,7 @@ mod tests {
             off_reads: 0,
             ok_reads: usize::MAX,
         };
-        apply(vec![Box::new(device)]);
+        apply(vec![Box::new(device)], &AtomicBool::new(false));
         let writes = std::mem::take(&mut *writes.lock().unwrap());
         let restored = [
             ("fx".into(), Value::Index(1)),
@@ -2795,6 +2801,54 @@ mod tests {
         ];
         assert_eq!(writes, restored);
         saved_keys(id);
+    }
+
+    /// #427: a signal comes during the first device's restore.
+    #[test]
+    fn a_stopped_apply_finishes_the_device_it_is_at_and_leaves_out_the_next() {
+        struct Stopping(Forgetful, Arc<AtomicBool>);
+        impl Device for Stopping {
+            fn id(&self) -> String {
+                self.0.id()
+            }
+            fn name(&self) -> String {
+                self.0.name()
+            }
+            fn kind(&self) -> DeviceKind {
+                self.0.kind()
+            }
+            fn controls(&mut self) -> io::Result<Vec<Control>> {
+                self.0.controls()
+            }
+            fn set(&mut self, control: &str, value: &Value) -> io::Result<()> {
+                self.1.store(true, Ordering::Release);
+                self.0.set(control, value)
+            }
+            fn volatile_controls(&self) -> &'static [&'static str] {
+                self.0.volatile_controls()
+            }
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let ids = ["test:restore-stop-1", "test:restore-stop-2"];
+        let writes = ids.map(|_| Arc::default());
+        let devices = [0, 1].map(|i| {
+            save_forgetful(ids[i]);
+            let device = Forgetful {
+                id: ids[i],
+                reads: Default::default(),
+                reconnected: None,
+                writes: Arc::clone(&writes[i]),
+                refuse: None,
+                off_reads: 0,
+                ok_reads: usize::MAX,
+            };
+            Box::new(Stopping(device, stop.clone())) as Box<dyn Device>
+        });
+        apply(devices.into(), &stop);
+        assert_eq!(writes.map(|w| w.lock().unwrap().len()), [2, 0]);
+        for id in ids {
+            saved_keys(id);
+        }
     }
 
     #[test]
@@ -2819,7 +2873,10 @@ mod tests {
             }
         }
         let read = Arc::new(AtomicBool::new(false));
-        apply(vec![Box::new(Untouched(read.clone()))]);
+        apply(
+            vec![Box::new(Untouched(read.clone()))],
+            &AtomicBool::new(false),
+        );
         assert!(!read.load(Ordering::Relaxed));
     }
 
@@ -2838,7 +2895,7 @@ mod tests {
             off_reads: 0,
             ok_reads: 1,
         };
-        apply(vec![Box::new(device)]);
+        apply(vec![Box::new(device)], &AtomicBool::new(false));
         assert_eq!(*writes.lock().unwrap(), []);
         saved_keys(id);
     }
