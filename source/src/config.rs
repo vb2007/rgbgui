@@ -978,7 +978,7 @@ mod tests {
         .map(|n| put(n, old));
         let kept = [
             format!(".settings.conf.{}.900", std::process::id()), // runs
-            format!(".settings.conf.1.0"),                        // runs, as another user
+            ".settings.conf.1.0".into(),                          // runs, as another user
             format!(".scenes.conf.{gone}.0"),                     // a save of scenes.conf's
             format!(".settings.conf.old.{gone}.0"),               // not ours
             format!("settings.conf.{gone}.0"),
