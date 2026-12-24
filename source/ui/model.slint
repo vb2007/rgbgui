@@ -174,8 +174,6 @@ export struct Device {
         state: DeviceState,
         message: string,
         controls: [Control],
-        // What quitting would lose here, "" for nothing (see Device::unsaved in model.rs).
-        unsaved: string,
         // Listed at startup but not read yet (#226): the page says so instead of "no controls".
         reading: bool,
     }

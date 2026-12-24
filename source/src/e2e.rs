@@ -1774,6 +1774,9 @@ async fn scenario() {
     let keepalive = AppWindow::new().unwrap();
     keepalive.show().unwrap();
     keep.set(false);
+    // the mouse's changes from before; what's unsaved comes further down
+    let save_mouse = || backend.invoke_trigger("mock:mouse".into(), "save".into());
+    save_mouse();
     // a write queued: the window waits ("Finishing…"), then quits once it has run
     let before = saves();
     save(); // slow (100 ms)
@@ -1910,26 +1913,62 @@ async fn scenario() {
     assert!(backend.get_finishing() && backend.get_unsaved().is_empty());
     until("quit after the macro's save", || quits.get() == 8).await;
     assert!(!backend.get_macro_edit().dirty && backend.get_unsaved().is_empty());
+    // what a driver reports, from the widget to the question: an edit, then its Save
+    crate::glue::bring_forward(&ui).unwrap();
+    let on_mouse = "• Mock Mouse: changes not saved to the mouse";
+    let asked = || !backend.get_unsaved().is_empty();
+    let keep_open = || by_label(&ui, "Keep open").invoke_accessible_default_action();
+    select(&ui, "mock:mouse").await;
+    set(&ui, "mock:mouse/dpi", "1600");
+    close();
+    until("asked about the mouse", asked).await;
+    assert_eq!((&*backend.get_unsaved(), quits.get()), (on_mouse, 8));
+    keep_open();
+    press(&ui, "mock:mouse/save");
+    close();
+    until("quit after the mouse's save", || {
+        quits.get() == 9 || asked()
+    })
+    .await;
+    assert!(!asked(), "asked about saved changes");
+    // the same with a refused write in between, which rebuilds the page's row
+    crate::glue::bring_forward(&ui).unwrap();
+    select(&ui, "mock:keyboard").await;
+    let red = slint::Color::from_rgb_u8(255, 0, 0);
+    backend.invoke_set_led_color("mock:keyboard".into(), "keys".into(), 0, red);
+    set(&ui, &format!("mock:keyboard/key-mode/{fn_led}"), "Normal");
+    until("the refusal", || {
+        devices(&ui)[0].state == crate::DeviceState::Error
+    })
+    .await;
+    close();
+    until("asked about the key colours", asked).await;
+    assert_eq!(
+        backend.get_unsaved(),
+        "• Mock Keyboard: key colours not applied"
+    );
+    keep_open();
+    save();
+    close();
+    until("quit after the keyboard's save", || {
+        quits.get() == 10 || asked()
+    })
+    .await;
+    assert!(!asked(), "asked about saved colours");
     // a key of a grid, and what a driver reports, in one question
     crate::glue::bring_forward(&ui).unwrap();
     backend.invoke_grid_pick("mock:keyboard".into(), "dks".into(), 15);
     let cell = backend.get_grid_edit().cells.row_data(0).unwrap();
     backend.invoke_grid_set(0, if cell == 2 { 1 } else { 2 });
     assert!(backend.get_grid_edit().dirty);
-    let devices = backend.get_devices();
-    let mut row = devices.row_data(1).unwrap();
-    row.unsaved = "changes not saved to the mouse".into();
-    let mouse_name = row.name.clone();
-    devices.set_row_data(1, row);
+    backend.invoke_set_value("mock:mouse".into(), "dpi".into(), 3200.0);
     close();
+    until("asked about both", asked).await;
     assert_eq!(
         backend.get_unsaved(),
-        format!(
-            "• {mouse_name}: changes not saved to the mouse\n\
-             • Mock Keyboard: changes to Dynamic keystroke, key Q"
-        )
+        format!("{on_mouse}\n• Mock Keyboard: changes to Dynamic keystroke, key Q")
     );
-    assert_eq!(quits.get(), 8);
+    assert_eq!(quits.get(), 10);
     // the answer drops the edits, not a write sent since (a scene from the tray); called off by
     // a show request, the next Quit asks again
     let quit_anyway = || by_label(&ui, "Quit anyway").invoke_accessible_default_action();
@@ -1944,7 +1983,7 @@ async fn scenario() {
     by_label(&ui, "About RGB GUI").invoke_accessible_default_action();
     until("About", || about(&ui).is_some()).await;
     quit();
-    assert!(quits.get() == 8 && !backend.get_unsaved().is_empty());
+    assert!(quits.get() == 10 && !backend.get_unsaved().is_empty());
     assert!(about(&ui).is_none());
     sleep(Duration::from_millis(50)).await;
     key(
@@ -1965,8 +2004,8 @@ async fn scenario() {
     mouse(&ui, at, true);
     mouse(&ui, at, false);
     assert!(backend.get_unsaved().is_empty(), "the first click");
-    assert_eq!(quits.get(), 8, "quit with a write queued");
-    until("quit after the write", || quits.get() == 9).await;
+    assert_eq!(quits.get(), 10, "quit with a write queued");
+    until("quit after the write", || quits.get() == 11).await;
     assert_eq!(saves(), before + 2);
     // Only the clicks meant for the pause after a move fell into it: one after Dismiss, one each
     // after the banner came and went. Any other would have tested nothing.

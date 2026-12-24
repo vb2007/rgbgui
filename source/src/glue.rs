@@ -338,15 +338,15 @@ pub fn close_popups(ui: &AppWindow) {
 
 /// What quitting now would lose, one line each (#447): the drivers' unsaved edits, and the
 /// macro and the key being edited here.
-fn unsaved(ui: &AppWindow) -> String {
+fn unsaved(ui: &AppWindow, drivers: &HashMap<String, String>) -> String {
     let backend = ui.global::<Backend>();
     let devices: Vec<Device> = backend.get_devices().iter().collect();
     let on = |id: &SharedString, what: &str| {
         let name = devices.iter().find(|d| d.id == *id).map_or(id, |d| &d.name);
         format!("• {name}: {what}")
     };
-    let edits = devices.iter().filter(|d| !d.unsaved.is_empty());
-    let mut lost: Vec<String> = edits.map(|d| on(&d.id, &d.unsaved)).collect();
+    let edits = |d: &Device| Some(on(&d.id, drivers.get(d.id.as_str())?));
+    let mut lost: Vec<String> = devices.iter().filter_map(edits).collect();
     let edit = backend.get_macro_edit();
     if edit.dirty {
         lost.push(on(&edit.device, &format!("changes to {}", edit.name)));
@@ -407,11 +407,12 @@ pub fn on_close(
         if link.idle() || link.drained() {
             link.closing = None;
             let ask = !link.drop_edits;
+            let drivers = link.unsaved.clone();
             drop(link);
             // only now, with every write done: a save still queued isn't lost, an edit is known
             if ask
                 && let Some(ui) = weak.upgrade()
-                && let lost = unsaved(&ui)
+                && let lost = unsaved(&ui, &drivers)
                 && !lost.is_empty()
             {
                 // first, as each gives the focus back to the page: the question takes it last
@@ -1108,6 +1109,9 @@ struct Link {
     /// device → the `DeviceState::version` its page has: each change goes with it, so the worker
     /// can refuse one made before the page showed what it would replace (#411).
     seen: HashMap<String, u64>,
+    /// device → what quitting would lose there, by its last state (`Device::unsaved`). Not in its
+    /// row, which is only written when something on the page changes.
+    unsaved: HashMap<String, String>,
     /// (device, control) → the LedCounts sent and not run yet: (number, count)
     counts: HashMap<(String, String), Vec<(u64, usize)>>,
     /// (device, control, key position) → the number of the last key-map action sent to that
@@ -1244,6 +1248,10 @@ impl Link {
         };
         for d in states {
             self.seen.insert(d.id.clone(), d.version);
+            match &d.unsaved {
+                Some(what) => self.unsaved.insert(d.id.clone(), what.clone()),
+                None => self.unsaved.remove(&d.id),
+            };
         }
         let seq = match update {
             // shortcut: an empty list carries no number; with no devices nothing can be
@@ -1795,7 +1803,6 @@ fn device(d: worker::DeviceState) -> Device {
         message: message.into(),
         controls: model(controls),
         reading: false,
-        unsaved: d.unsaved.unwrap_or_default().into(),
     }
 }
 
@@ -2437,7 +2444,7 @@ mod tests {
             name: "D".into(),
             kind: model::DeviceKind::Other,
             status,
-            unsaved: Some("edits".into()),
+            unsaved: None,
             controls: Vec::new(),
             seq: 0,
             version: 0,
@@ -2449,8 +2456,7 @@ mod tests {
             };
             let devices = VecModel::from(vec![listed]);
             sync_device(&devices, 0, device(state(read.clone())), true);
-            let row = devices.row_data(0).unwrap();
-            assert!(!row.reading && row.unsaved == "edits", "{read:?}");
+            assert!(!devices.row_data(0).unwrap().reading, "{read:?}");
         }
     }
 
