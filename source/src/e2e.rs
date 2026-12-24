@@ -769,6 +769,39 @@ async fn scenario() {
     assert!(kb.message.contains("Fn"), "banner says {}", kb.message);
     assert_eq!(action(fn_key), fn_before);
 
+    // A layer that isn't loaded can't be changed, also not with keys selected before (#469).
+    // They stay selected, and the page and screen readers say why.
+    let selected = || {
+        let keys = control(&ui, "mock:keyboard", "layer1").keys;
+        keys.iter().map(|k| k.selected).collect::<Vec<_>>()
+    };
+    press(&ui, "mock:keyboard/layer1/3");
+    let (chosen, before) = (selected(), (0..keys).map(action).collect::<Vec<_>>());
+    assert!(chosen[3]);
+    layer_off(&ui, true);
+    press(&ui, "mock:keyboard/layer1/2");
+    ui.global::<Backend>().invoke_apply_action(
+        "mock:keyboard".into(),
+        "layer1".into(),
+        4,
+        slint::ModelRc::default(),
+    );
+    set(&ui, "mock:keyboard/layer1/2", "Vol +");
+    let why = "Unavailable: key layers are still loading";
+    let described = element(&ui, "mock:keyboard/layer1/2").accessible_description();
+    assert!(described.unwrap().ends_with(why));
+    let list = ElementHandle::find_by_accessible_label(&ui, "Layer 1")
+        .find(|e| e.accessible_role() == Some(AccessibleRole::List));
+    assert_eq!(list.unwrap().accessible_description().as_deref(), Some(why));
+    let shown = ElementHandle::find_by_accessible_label(&ui, why).count();
+    assert_eq!(shown, 1, "the page says it once, under the keys");
+    let all = by_label(&ui, "Select all keys for Layer 1");
+    assert_eq!(all.accessible_enabled(), Some(false));
+    barrier(&ui).await;
+    assert_eq!((0..keys).map(action).collect::<Vec<_>>(), before);
+    layer_off(&ui, false);
+    assert_eq!(selected(), chosen);
+
     // Macros: open slot 1, add a step (the default kind, a key press), save; the device's
     // reply brings the new summary and the editor starts again from what the device holds.
     let summary = || {
@@ -1985,6 +2018,25 @@ async fn large_font(ui: &AppWindow) {
             resize(width, 40000.0);
             sleep(Duration::from_millis(50)).await;
             fits(ui, &format!("{device} at {font} px, {width} wide"));
+            if device == "mock:keyboard" {
+                let below = || {
+                    element(ui, "mock:keyboard/macros/add")
+                        .absolute_position()
+                        .y
+                };
+                let ready = below();
+                layer_off(ui, true);
+                assert_eq!(
+                    below(),
+                    ready,
+                    "loading moves the page: {font} px, {width} wide"
+                );
+                fits(
+                    ui,
+                    &format!("a layer still loading at {font} px, {width} wide"),
+                );
+                layer_off(ui, false);
+            }
         }
     }
     // built at the last size, and again after a device's reply
@@ -2070,6 +2122,22 @@ async fn large_font(ui: &AppWindow) {
     by_label(ui, "Close").invoke_accessible_default_action();
     desktop_font(None);
     resize(1400.0, 6000.0);
+}
+
+/// Turns the mock's key layer off as the AK820 does with one that isn't loaded yet, or on again.
+fn layer_off(ui: &AppWindow, off: bool) {
+    let rows = devices(ui).into_iter().find(|d| d.id == "mock:keyboard");
+    let rows = rows.unwrap().controls;
+    let i = rows.iter().position(|c| c.id == "layer1").unwrap();
+    let mut c = rows.row_data(i).unwrap();
+    c.disabled = off;
+    c.unavailable = if off {
+        "key layers are still loading"
+    } else {
+        ""
+    }
+    .into();
+    rows.set_row_data(i, c);
 }
 
 /// Gives a control another label (and an action its caption, the key modes the AK820's longest),

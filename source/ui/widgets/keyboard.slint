@@ -14,6 +14,8 @@ export component KeyboardEditor inherits VerticalLayout {
     // in-out so a paint or selection shows at once: index writes go into the shared model.
     in-out property <[Key]> keys;
     in property <bool> enabled: true;
+    // Why it's off: shown in the line under the keys, so nothing moves when it comes or goes.
+    in property <string> unavailable;
     in property <string> aid; // accessible-id prefix: <device>/<control>
     in property <string> label; // the control's label, for accessible names
     in property <float> cols: 16; // layout extent in key units
@@ -290,6 +292,7 @@ export component KeyboardEditor inherits VerticalLayout {
                 height: root.rows * root.unit-size;
                 accessible-role: list;
                 accessible-label: root.label;
+                accessible-description: root.unavailable == "" ? "" : "Unavailable: " + root.unavailable;
                 key-pressed(e) => {
                     if e.text == Key.LeftArrow {
                         root.cursor = Backend.neighbour(root.keys, root.cursor, -1, 0);
@@ -334,7 +337,7 @@ export component KeyboardEditor inherits VerticalLayout {
                     accessible-id: root.aid + "/" + k.led;
                     accessible-value: root.value-of(k);
                     // AT-SPI drops string values (#151), so the description says the value too.
-                    accessible-description: root.value-of(k) + (k.pending ? ", being written" : "");
+                    accessible-description: root.value-of(k) + (k.pending ? ", being written" : "") + (root.unavailable == "" ? "" : ". Unavailable: " + root.unavailable);
                     accessible-item-selected: on;
                     accessible-enabled: root.enabled;
                     accessible-action-default => {
@@ -356,7 +359,7 @@ export component KeyboardEditor inherits VerticalLayout {
                             font-size: 0.92rem;
                             overflow: elide;
                             horizontal-alignment: center;
-                            color: root.selecting ? (on ? Palette.accent-foreground : Theme.text) : k.color == transparent ? Theme.text : Backend.ink(k.color);
+                            color: root.selecting ? (on ? Palette.accent-foreground : root.enabled ? Theme.text : Theme.muted) : k.color == transparent ? Theme.text : Backend.ink(k.color);
                         }
 
                         if root.selecting: Text {
@@ -406,7 +409,7 @@ export component KeyboardEditor inherits VerticalLayout {
     // Small keys cut their name and value short: the key under the pointer, else the one
     // under the keyboard cursor, shows here in full.
     if root.keys.length > 0: Text {
-        text: root.keys[root.shown].label + ": " + root.value-of(root.keys[root.shown]) + (root.keys[root.shown].pending ? " (being written)" : "");
+        text: root.unavailable != "" ? "Unavailable: " + root.unavailable : root.keys[root.shown].label + ": " + root.value-of(root.keys[root.shown]) + (root.keys[root.shown].pending ? " (being written)" : "");
         color: Theme.muted;
         wrap: word-wrap;
     }

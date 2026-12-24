@@ -64,6 +64,10 @@ fn main() -> Result<(), Box<dyn Error>> {
         let here = || rgbgui::worker::apply(rgbgui::devices::detect(), &stop);
         std::process::exit(apply_command(&args, mock, instance::runtime_dir, here));
     }
+    // before anything that opens a device or asks a running instance (#472)
+    if !args.is_empty() {
+        std::process::exit(other_options(&args));
+    }
     // One instance per user (#105). Mock runs drive no hardware, so they skip the guard and
     // never meet a real instance or each other.
     let guard = if std::env::var_os("RGBGUI_MOCK").is_some() {
@@ -280,6 +284,38 @@ fn apply_command(
             1
         }
     }
+}
+
+/// `--version`, `--help`, or anything rgbgui doesn't know, which must not open the app (#472).
+fn other_options(args: &[std::ffi::OsString]) -> i32 {
+    use std::io::Write;
+    let usage = format!(
+        "usage: rgbgui [--scene <scene> | --apply | --version | --help]
+
+Without an option, rgbgui opens the app.
+
+  --scene <scene>  show a scene on every device through the running app:
+                   {},
+                   or {}
+  --apply          write back the saved settings of each device whose \"Restore on
+                   reconnect\" switch is on
+  --version        print the version
+  --help           print this text",
+        rgbgui::scene::FORMS,
+        rgbgui::scene::NAME_RULE
+    );
+    let text = match args {
+        [arg] if arg == "--version" => concat!("rgbgui ", env!("CARGO_PKG_VERSION")).to_string(),
+        [arg] if arg == "--help" => usage,
+        _ => {
+            let args: Vec<_> = args.iter().map(|a| a.to_string_lossy()).collect();
+            eprintln!("rgbgui: unknown option: {}\n{usage}", args.join(" "));
+            return 2;
+        }
+    };
+    // not println!, which panics if nobody reads it any more
+    let _ = writeln!(std::io::stdout(), "{text}");
+    0
 }
 
 /// `rgbgui --scene <scene>` (#143): hands the scene to the running instance in `runtime_dir`
