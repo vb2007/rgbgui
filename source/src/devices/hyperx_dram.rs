@@ -2467,6 +2467,49 @@ mod tests {
     }
 
     #[test]
+    fn a_new_look_replaces_a_damaged_one() {
+        use crate::config::{SETTINGS, save_in};
+        let name = "restore damaged new";
+        let id = format!("hyperx_dram:{name}");
+        for new in [RAINBOW, BLINK] {
+            let saved = [("mode", "choice:Static"), ("color", "color:ff00")];
+            let saved = saved.map(|(k, v)| (k.into(), v.into())).into();
+            save_in(SETTINGS, &id, &saved).unwrap();
+            let mode = [("mode", Value::Index(new))];
+            let hand = run_worker(name, &FakeBus::default(), by_hand(&id, &mode));
+            let next = run_worker(name, &FakeBus::default(), vec![]);
+            assert!(!next.is_empty() && next.iter().all(|w| hand.contains(w)));
+            take_saved(name);
+        }
+    }
+
+    /// Reads 1 to 3 are the start's: the list, and two around its restore.
+    #[test]
+    fn a_ram_bus_that_comes_back_late_after_a_wake_gets_its_look() {
+        let name = "restore late";
+        let changes = [("mode", Value::Index(STATIC)), ("color", Value::Color(RED))];
+        let id = format!("hyperx_dram:{name}");
+        run_worker(name, &FakeBus::default(), by_hand(&id, &changes));
+        let once = run_worker(name, &FakeBus::default(), vec![]);
+        let bus = FakeBus::default();
+        let mut d = dram_on(&bus);
+        d.adapter.name = name.into();
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(Command::Woke).unwrap();
+        tx.send(Command::Refresh).unwrap();
+        drop(tx);
+        let d = crate::worker::Away {
+            device: Box::new(d),
+            away: 4..5,
+            reads: 0,
+        };
+        crate::worker::run(vec![Box::new(d)], rx, |_| {});
+        let log = bus.log.lock().unwrap().clone();
+        assert_eq!(log, [once.clone(), once].concat());
+        take_saved(name);
+    }
+
+    #[test]
     fn a_mute_controller_gets_no_restore() {
         let name = "restore mute";
         let id = format!("hyperx_dram:{name}");

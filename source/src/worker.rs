@@ -469,6 +469,9 @@ fn serve(
                             slot.restore.ask();
                         } else if state.status != Status::Ok && slot.restore.on {
                             eprintln!("{}: not restored: {:?}", slot.id, state.status);
+                            if command == Command::Woke && slot.write_only {
+                                slot.restore.missed();
+                            }
                         }
                         send(Update::Device(DeviceState { seq, ..state }));
                     }
@@ -863,6 +866,9 @@ impl Slot {
 
     fn state(&mut self, written: io::Result<()>) -> DeviceState {
         let read = self.call(|d| d.controls()).map(|c| self.cache = c);
+        if read.is_ok() {
+            self.restore.readable();
+        }
         let status = match written.and(read) {
             // a panic outranks any other error: the device stays dead from now on
             _ if self.panicked.is_some() => {
@@ -926,7 +932,7 @@ fn coalesce_by<T>(queued: Vec<T>, command: impl Fn(&T) -> &Command) -> Vec<T> {
         Command::Refresh => Some(Default::default()),
         // a scene writes many targets; it never merges with a neighbour
         Command::Scene(_) => None,
-        // a second one just meets the 10 s gap
+        // a second `--apply` just meets the 10 s gap, and each wake restores
         Command::Restore | Command::Woke => None,
         Command::Set {
             device,
@@ -978,6 +984,52 @@ fn catch<T>(call: impl FnOnce() -> T) -> Result<T, String> {
 /// I/O for every device.
 pub(crate) fn guarded<T>(call: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
     catch(call).unwrap_or_else(|panic| Err(io::Error::other(format!("driver panicked: {panic}"))))
+}
+
+/// For the drivers' tests: `device`, whose reads numbered in `away` find no node.
+#[cfg(test)]
+pub(crate) struct Away {
+    pub device: Box<dyn Device>,
+    pub away: std::ops::Range<usize>,
+    pub reads: usize,
+}
+
+#[cfg(test)]
+impl Device for Away {
+    fn id(&self) -> String {
+        self.device.id()
+    }
+    fn name(&self) -> String {
+        self.device.name()
+    }
+    fn kind(&self) -> DeviceKind {
+        self.device.kind()
+    }
+    fn controls(&mut self) -> io::Result<Vec<Control>> {
+        self.reads += 1;
+        match self.away.contains(&self.reads) {
+            true => Err(io::ErrorKind::NotFound.into()),
+            false => self.device.controls(),
+        }
+    }
+    fn set(&mut self, control: &str, value: &Value) -> io::Result<()> {
+        self.device.set(control, value)
+    }
+    fn apply_scene(&mut self, c: &[(String, Value)]) -> Result<(), (usize, io::Error)> {
+        self.device.apply_scene(c)
+    }
+    fn volatile_controls(&self) -> &'static [&'static str] {
+        self.device.volatile_controls()
+    }
+    fn write_only(&self) -> bool {
+        self.device.write_only()
+    }
+    fn forget_shown(&mut self) {
+        self.device.forget_shown()
+    }
+    fn take_reconnected(&mut self) -> Option<crate::model::Reconnect> {
+        self.device.take_reconnected()
+    }
 }
 
 #[cfg(test)]

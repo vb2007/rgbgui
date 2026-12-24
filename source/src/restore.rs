@@ -46,6 +46,8 @@ pub struct Restore {
     tried_twice: bool,
     /// Asked to restore (`ask`), at the next check.
     asked: bool,
+    /// `missed`, and not read since.
+    missed: bool,
 }
 
 impl Restore {
@@ -81,10 +83,11 @@ impl Restore {
 
     /// `record` for a device that can't be read back (`Device::write_only`), after a write:
     /// `accepted` controls reached it, all of the write when `complete`, and `page` is what it
-    /// shows now. Only what the write named or changed is saved, and only in the scopes it
-    /// wrote, so a page left on its defaults by a failed restore can't replace a saved look. A
-    /// control that is gone with its mode is dropped. One that is unknown keeps its saved value:
-    /// a failed write deletes nothing.
+    /// shows now. Only what the write named or changed is saved, and only in the scopes it wrote,
+    /// so a page left on its defaults by a failed restore can't replace a saved look. A saved
+    /// value that can't be read is replaced by what is shown, or dropped. A control the mode
+    /// doesn't have is dropped. One that is unknown keeps its saved value: a failed write deletes
+    /// nothing.
     pub fn record_shown(
         &mut self,
         volatile: &[&str],
@@ -92,8 +95,9 @@ impl Restore {
         accepted: &[&str],
         complete: bool,
     ) {
+        let unreadable = self.unreadable(volatile, page);
         for &id in volatile {
-            let named = accepted.contains(&id);
+            let (named, bad) = (accepted.contains(&id), unreadable.contains(&id));
             if !named && !(complete && accepted.iter().any(|a| scope(a) == scope(id))) {
                 continue;
             }
@@ -102,10 +106,13 @@ impl Restore {
                 Some(text) => {
                     let new = self.shown.insert(id.into(), text.clone()).as_ref() != Some(&text);
                     let text = keep_leds(text, self.saved.get(id));
-                    (named || new) && self.saved.insert(id.into(), text.clone()) != Some(text)
+                    (named || new || bad)
+                        && self.saved.insert(id.into(), text.clone()) != Some(text)
                 }
-                None if control.is_none() && complete => {
-                    self.shown.remove(id).is_some() && self.saved.remove(id).is_some()
+                None if (control.is_none() || bad) && complete => {
+                    let shown = self.shown.remove(id).is_some();
+                    let mode = |a: &&str| scope(a) == scope(id) && a.ends_with("mode");
+                    (shown || bad || accepted.iter().any(mode)) && self.saved.remove(id).is_some()
                 }
                 None => false,
             };
@@ -182,6 +189,17 @@ impl Restore {
     /// The machine slept: whatever the last restore wrote may be gone, so it holds back nothing.
     pub fn slept(&mut self) {
         self.last = None;
+    }
+
+    /// A write-only device couldn't be read after a wake, and no event says when it is back:
+    /// its next read that works asks.
+    pub fn missed(&mut self) {
+        self.missed = true;
+    }
+
+    /// The device was read.
+    pub fn readable(&mut self) {
+        self.asked |= std::mem::take(&mut self.missed);
     }
 
     /// When the worker must check again for the retry of a restore that didn't stick.
@@ -284,7 +302,7 @@ fn keep_leds(text: String, saved: Option<&String>) -> String {
     };
     let mut old = old.split(',');
     let leds = new.split(',').map(|led| match (led, old.next()) {
-        ("-", Some(kept)) => kept,
+        ("-", Some(kept)) if decode(&format!("color:{kept}"), None).is_some() => kept,
         _ => led,
     });
     format!("strip:{}", leds.collect::<Vec<_>>().join(","))
@@ -503,9 +521,16 @@ mod tests {
         r.record_shown(&volatile, &after, &["leds"], true);
         assert_eq!(r.saved["leds"], "strip:ff0000,000001");
         assert_eq!(r.saved["color"], "color:090909");
-        // a new mode without a colour drops it; the strip it shows as unknown stays
+        // a new mode that only partly arrived saves and drops nothing it doesn't name
+        let saved = r.saved.clone();
+        let part = [strip(vec![Some([7, 7, 7]), None])];
+        r.record_shown(&volatile, &part, &["mode"], false);
+        assert_eq!(r.saved, saved);
+        r.record_shown(&volatile, &[], &["color"], false);
+        assert_eq!(r.saved, saved, "gone from a page that may be unknown");
+        // one that arrived drops what it doesn't have; the strip it shows as unknown stays
         r.record_shown(&volatile, &[strip(vec![None, None])], &["mode"], true);
-        assert_eq!(r.saved.keys().collect::<Vec<_>>(), ["leds", "other"]);
+        assert_eq!(r.saved.keys().collect::<Vec<_>>(), ["leds"]);
         // a hand-edited strip: only what reads as a colour
         r.saved
             .insert("leds".into(), "strip:,zz,00ff00,+12345".into());
@@ -538,6 +563,45 @@ mod tests {
         assert_eq!(saved(&r)[..2], ["color:ff0000", "color:ff0000"]);
         r.record_shown(&volatile, &page, &["a.color"], true);
         assert_eq!(saved(&r), ["color:000001"; 3], "named, and changed with it");
+    }
+
+    #[test]
+    fn a_missed_restore_is_due_once_when_the_device_is_read_again() {
+        let (t, hour) = (Instant::now(), Duration::from_secs(3600));
+        let mut r = Restore {
+            on: true,
+            ..Default::default()
+        };
+        r.saved.insert("mode".into(), "choice:Static".into());
+        r.missed();
+        assert!(!r.due(None, t), "not read yet");
+        r.readable();
+        assert!(r.due(None, t + hour));
+        r.restored(None, t + hour);
+        r.readable();
+        assert!(!r.due(None, t + 2 * hour));
+    }
+
+    #[test]
+    fn a_new_look_replaces_what_cant_be_read() {
+        let color = Control::new("color", "Colour", Kind::Color(Some([255; 3])));
+        let strip = Kind::Strip {
+            led_count: 2,
+            max_leds: 2,
+            colors: vec![None, Some([0, 0, 1])],
+        };
+        let page = [color, Control::new("leds", "LEDs", strip)];
+        let volatile = ["color", "leds"];
+        let mut r = Restore::default();
+        r.settle(&volatile, &page);
+        r.saved.insert("color".into(), "color:ff00".into());
+        r.saved.insert("leds".into(), "strip:ff00,00ff00".into());
+        let damaged = r.saved.clone();
+        r.record_shown(&volatile, &page, &[], false);
+        assert_eq!(r.saved, damaged, "a failed write replaces nothing");
+        r.record_shown(&volatile, &page, &["mode"], true);
+        assert_eq!(r.saved["color"], "color:ffffff");
+        assert_eq!(r.saved["leds"], "strip:-,000001");
     }
 
     #[test]

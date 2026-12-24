@@ -3867,6 +3867,86 @@ mod tests {
         save_board(id, &[]);
     }
 
+    /// Reads 1 to 3 are the start's: the list, and two around its restore.
+    #[test]
+    fn a_board_that_comes_back_late_after_a_wake_is_restored_once_it_can_be_read() {
+        use crate::worker::{Away, Command, run};
+        let id = "test:board-late";
+        let late = |after: Vec<Command>| {
+            save_board(id, &RED_LED_C1);
+            let sim = powered_on();
+            let mut d = Fusion2::new(None);
+            d.save_calibration = false;
+            d.sleep = |_| {};
+            let device = Box::new(Board {
+                d,
+                sim: sim.clone(),
+                id,
+            });
+            let (tx, rx) = std::sync::mpsc::channel();
+            let wake = [Command::Woke, Command::Refresh];
+            wake.into_iter()
+                .chain(after)
+                .for_each(|c| tx.send(c).unwrap());
+            drop(tx);
+            let (away, reads) = (4..6, 0);
+            run(
+                vec![Box::new(Away {
+                    device,
+                    away,
+                    reads,
+                })],
+                rx,
+                |_| {},
+            );
+            (sim, config::load_in(config::SETTINGS, id))
+        };
+        // a set between two refreshes, or the worker would merge them
+        let on = || Command::Set {
+            device: id.into(),
+            control: crate::restore::TOGGLE.into(),
+            value: Value::Bool(true),
+        };
+        save_board(id, &RED_LED_C1);
+        let (start, _) = run_board(id, &[], None, None);
+        let once = start.lock().unwrap().log.clone();
+        let (sim, _) = late(vec![]);
+        assert_eq!(sim.lock().unwrap().log, once, "still away");
+        let (sim, _) = late(vec![on(), Command::Refresh]);
+        assert_eq!(sim.lock().unwrap().log, [once.clone(), once].concat());
+        // the user sets the zone before a refresh found it: its red isn't lost to a default white
+        let mode = Command::Set {
+            device: id.into(),
+            control: "led_c1.mode".into(),
+            value: static_mode(Zone::LedC1),
+        };
+        let (sim, saved) = late(vec![mode]);
+        assert_eq!(saved["led_c1.color"], "color:ff0000");
+        let slot = sim.lock().unwrap().applied[Zone::LedC1.slot() as usize];
+        assert_eq!(
+            slot,
+            start.lock().unwrap().applied[Zone::LedC1.slot() as usize]
+        );
+        save_board(id, &[]);
+    }
+
+    #[test]
+    fn a_new_look_replaces_a_damaged_one() {
+        let id = "test:board-damaged-new";
+        let mut saved = RED_LED_C1;
+        saved[2].1 = "color:ff00";
+        for kind in [EffectKind::Pulse, EffectKind::ColorCycle] {
+            save_board(id, &saved);
+            let mode = [("led_c1.mode", mode_index(Zone::LedC1, Mode::Effect(kind)))];
+            let (hand, _) = run_board(id, &mode, None, None);
+            let (next, _) = run_board(id, &[], None, None);
+            let (hand, next) = (hand.lock().unwrap(), next.lock().unwrap());
+            assert!(!next.log.is_empty());
+            assert_eq!(next.applied, hand.applied);
+        }
+        save_board(id, &[]);
+    }
+
     #[test]
     fn a_reset_leaves_nothing_saved_and_a_wake_after_it_frees_the_accent_again() {
         let id = "test:board-reset";
