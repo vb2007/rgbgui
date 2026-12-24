@@ -38,7 +38,8 @@ DeviceAllow=char-nvidia rw
 #   src/nvidia/arch/nvalloc/unix/src/escape.c:
 #     secInfo.privLevel = osIsAdministrator() ? RS_PRIV_LEVEL_USER_ROOT : RS_PRIV_LEVEL_USER;
 #   kernel-open/common/inc/nv-linux.h: #define NV_IS_SUSER() capable(CAP_SYS_ADMIN)
-# To be shown in the first live step: the write fails cleanly without it, works with it.
+# Verified on fan 0 of an RTX 4060 Ti (driver 620.85.02): root without it is refused
+# ("Insufficient Permissions", nothing changed); with it the write works.
 # Nothing else: root's file ownership is enough for sysfs.
 CapabilityBoundingSet=CAP_SYS_ADMIN
 

@@ -58,8 +58,8 @@ done
 install -Dm644 udev/70-rgbgui.rules "$prefix/lib/udev/rules.d/70-rgbgui.rules"
 install -Dm644 udev/rgbgui-i2c.conf "$prefix/lib/modules-load.d/rgbgui-i2c.conf"
 
-# The root fan helper (#195): installed, not enabled. Nothing in the app talks to it yet, and
-# it controls no fan until a curve is set; the units run it from this prefix.
+# The root fan helper (#195): installed, not enabled. The app sets its curves over the
+# socket, and it controls no fan until one is set; the units run it from this prefix.
 install -Dm755 rgbgui-fand "$prefix/lib/rgbgui/rgbgui-fand"
 for unit in rgbgui-fand.service rgbgui-fand.socket; do
     install -d "$prefix/lib/systemd/system"

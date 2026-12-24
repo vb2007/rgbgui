@@ -360,6 +360,8 @@ pub(crate) mod tests {
     /// jumps), then back to the driver's default with the backend's `restore` (the helper's
     /// release path). The hand-back guard exists the moment the write succeeds, and also runs
     /// on a panic, Ctrl-C, Ctrl-\\, SIGTERM or SIGHUP. Writes need root with CAP_SYS_ADMIN.
+    /// Passed on 2026-12-24 on an RTX 4060 Ti: the speed ramps (2990 RPM after 5 s, 3379 after
+    /// 10 s), and the hand-back works. Fan 1 is untried.
     ///
     /// `RGBGUI_FAN_STEP=read`: the read-only phase only (for the unit's sandbox, step (d)).
     /// `RGBGUI_FAN_STEP=restore`: only hand the fan back, for a one-line fix.

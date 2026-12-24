@@ -40,10 +40,13 @@ pub trait Api: Send {
     fn temperature(&self, gpu: &str) -> io::Result<u32>;
     /// `Unsupported` for a fanless card, or a driver without the call.
     fn num_fans(&self, gpu: &str) -> io::Result<u32>;
-    /// The intended fan speed, in % of the card's maximum noise-tolerance speed (can pass 100).
-    /// Intended, not measured: a blocked fan still reads its intended speed.
+    /// The fan speed in % of the card's maximum noise-tolerance speed (can pass 100). NVIDIA
+    /// documents it as intended, not measured: a blocked fan may still read its intended speed.
+    /// On an RTX 4060 Ti (fan 0, driver 620.85.02) it isn't simply the target: set to 100 %, it
+    /// climbed from 30 to 96 % over 10 s (#195). A blocked fan wasn't tried.
     fn fan_duty(&self, gpu: &str, fan: u32) -> io::Result<u32>;
-    /// The intended fan speed in RPM; like `fan_duty`, not a measurement.
+    /// The fan speed in RPM, with `fan_duty`'s caveat; it climbed along with it there, from 1055
+    /// to 3379 RPM.
     fn fan_rpm(&self, _gpu: &str, _fan: u32) -> io::Result<u32> {
         Err(unsupported())
     }
@@ -72,8 +75,8 @@ pub struct Nvml {
     name: unsafe extern "C" fn(Handle, *mut c_char, c_uint) -> Ret,
     temperature: unsafe extern "C" fn(Handle, c_uint, *mut c_uint) -> Ret,
     // Optional: older drivers lack them (R470 has no nvmlDeviceGetNumFans), and the
-    // temperature still shows. The last four are for #75's helper's limits; all are intended
-    // values, not measurements.
+    // temperature still shows. The last four are for #75's helper's limits; see
+    // `Api::fan_duty` on how far the speeds are measurements.
     num_fans: Option<Get>,
     fan_speed: Option<GetFan>,
     fan_rpm: Option<unsafe extern "C" fn(Handle, *mut FanSpeedInfo) -> Ret>,
