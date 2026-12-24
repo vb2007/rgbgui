@@ -39,6 +39,9 @@ These rules apply to every agent and every task, with no exceptions.
 6. **Commit often and traceably.** Make small commits, each one a single logical step.
    The message is `<type>: <summary> (#<issue>)`, where type is `feat`, `fix`, `docs`, `refactor`, `test` or `chore`.
 7. **Open a PR when the work is finished.** Its body links the issue with a closing keyword (`Closes #12`), so merging closes the issue.
+   Every PR closes its own open issue; "Part of #12" alone isn't enough, because GitHub doesn't attach that issue.
+   If the work needs several PRs, or a live check stays open after the merge, give each PR its own sub-issue (section 1).
+   The `linked-issue` check fails without one, and `main` accepts only PRs that pass it and CI.
    Assign it to `vb2007` and give it at least one label, usually the issue's label. Add more labels if they fit.
    Don't merge it yourself.
 
@@ -61,6 +64,12 @@ Read the matching `.yml` file and copy its parts by hand:
 ```sh
 gh issue create --title "[Feature] Static color for all devices" --label enhancement --assignee vb2007 \
   --body $'### Description\n\nSet one static color on every detected device at once.'
+```
+
+To make an issue a sub-issue of a larger one, for example #46 under #45:
+
+```sh
+gh api repos/vb2007/rgbgui/issues/45/sub_issues -F sub_issue_id="$(gh api repos/vb2007/rgbgui/issues/46 --jq .id)"
 ```
 
 ### 2. Track the status on the project board
