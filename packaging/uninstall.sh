@@ -156,9 +156,15 @@ if [ -n "$home" ]; then
     fi
 fi
 
+# Another copy uses the settings also when systemd names no helper of it: v1.2.0 has none, and
+# systemd may not be running (#476). This prefix's own program is gone by now.
+for copy in /usr/local/bin/rgbgui /usr/bin/rgbgui; do
+    if [ -e "$copy" ]; then other=$copy; fi
+done
+
 config=$home/.config/rgbgui
 if [ -n "$purge" ] && [ -n "$other" ]; then
-    echo "Kept your settings, the fan curves and the rgbgui group: the other install uses them."
+    echo "Kept your settings, the fan curves and the rgbgui group for another install: $other"
 elif [ -n "$purge" ]; then
     groupdel rgbgui 2>/dev/null || true
     # the helper's curves and state: a reinstall would otherwise bring old curves back
@@ -174,11 +180,19 @@ elif [ -n "$purge" ]; then
         fi
     fi
 elif [ -n "$home" ] && [ -d "$config" ]; then
-    echo "Kept your settings in $config; run with --purge to delete them."
+    if [ -n "$other" ]; then
+        echo "Kept your settings in $config."
+    else
+        echo "Kept your settings in $config; run with --purge to delete them."
+    fi
 fi
 if [ -z "$found" ]; then
     echo "There is no RGB GUI in $prefix. If yours is somewhere else, use the --prefix you installed"
     echo "it with."
+    exit 0
+fi
+if [ -n "$other" ]; then
+    echo "RGB GUI is uninstalled from $prefix. Another install is still there: $other"
     exit 0
 fi
 echo "RGB GUI is uninstalled. The device access it gave lasts until a reboot (or a replug, for USB"
