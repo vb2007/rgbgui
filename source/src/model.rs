@@ -230,10 +230,16 @@ impl std::fmt::Debug for MacroSize {
 pub struct Control {
     /// Stable and unique within its device.
     pub id: String,
+    /// Short, one or two lines in the label column: explanations go in `help`.
     pub label: String,
     /// Section heading in the UI.
     pub group: Option<String>,
     pub enabled: bool,
+    /// Why a disabled control is off, in lowercase like an error message. The UI shows each
+    /// reason once, at the top of the group; screen readers hear it on every control.
+    pub unavailable: Option<String>,
+    /// What the control does or costs, in sentences: shown in full under its row.
+    pub help: Option<String>,
     pub kind: Kind,
     /// For an irreversible Action: what it does that can't be undone. The UI asks before it
     /// sends the trigger.
@@ -247,6 +253,8 @@ impl Control {
             label: label.into(),
             group: None,
             enabled: true,
+            unavailable: None,
+            help: None,
             kind,
             confirm: None,
         }
@@ -254,6 +262,20 @@ impl Control {
 
     pub fn group(mut self, group: &str) -> Self {
         self.group = Some(group.into());
+        self
+    }
+
+    pub fn help(mut self, help: &str) -> Self {
+        self.help = Some(help.into());
+        self
+    }
+
+    /// Disables the control when there is a reason to.
+    pub fn unavailable(mut self, why: Option<&str>) -> Self {
+        if let Some(why) = why {
+            self.enabled = false;
+            self.unavailable = Some(why.into());
+        }
         self
     }
 

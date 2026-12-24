@@ -387,6 +387,52 @@ async fn scenario() {
     })
     .await;
 
+    // A control's help and why it's off reach screen readers on the control itself, whatever
+    // its kind, and the page shows the help under the row (#295).
+    for (device, id) in [
+        ("mock:mouse", "dpi"),
+        ("mock:mouse", "rate"),
+        ("mock:mouse", "color"),
+        ("mock:mouse", "rgbgui:restore"),
+        ("mock:mouse", "battery"),
+        ("mock:keyboard", "save"),
+        ("mock:motherboard", "enabled"), // a switch that reads unknown
+    ] {
+        select(&ui, device).await;
+        let rows = devices(&ui)
+            .into_iter()
+            .find(|d| d.id == device)
+            .unwrap()
+            .controls;
+        let i = rows.iter().position(|c| c.id == id).unwrap();
+        let before = rows.row_data(i).unwrap();
+        rows.set_row_data(
+            i,
+            Control {
+                disabled: true,
+                unavailable: "the test says so".into(),
+                help: format!("Help for {id}.").into(),
+                ..before.clone()
+            },
+        );
+        let e = element(&ui, &format!("{device}/{id}"));
+        let name = e.accessible_label().unwrap_or_default();
+        // a readout can't be off: it's named by its label and value
+        assert!(
+            name.contains("(unavailable: the test says so)") || before.kind == ControlKind::Readout,
+            "{id} is named {name}"
+        );
+        let help = format!("Help for {id}.");
+        let described = e.accessible_description().unwrap_or_default();
+        assert!(described.ends_with(&help), "{id}: {described}");
+        assert_eq!(
+            ElementHandle::find_by_accessible_label(&ui, &help).count(),
+            1,
+            "{id}: the page shows its help once"
+        );
+        rows.set_row_data(i, before);
+    }
+
     select(&ui, "mock:keyboard").await;
     press(&ui, "mock:keyboard/nkro");
     until("nkro off", || !control(&ui, "mock:keyboard", "nkro").on).await;
