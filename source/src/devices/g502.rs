@@ -4738,6 +4738,7 @@ mod tests {
                 let one = mice(vec![node]).remove(0);
                 assert_eq!(one.id(), "g502:046d:c08d", "one alone");
                 assert!(one.gone(), "not open yet: read before a write (#454)");
+                assert!(one.tells_changes());
             }
         }
         assert!(mice(Vec::new()).is_empty());
@@ -4784,7 +4785,13 @@ mod tests {
             DeviceKind::Mouse
         }
         fn gone(&self) -> bool {
-            self.session.is_some() && self.dead.get()
+            self.session.is_none() || self.dead.get()
+        }
+        fn tells_changes(&self) -> bool {
+            true
+        }
+        fn take_changed(&mut self) -> Option<Changed> {
+            self.session.as_mut()?.changed.take()
         }
         fn controls(&mut self) -> io::Result<Vec<Control>> {
             let page = self.with(|s| s.page());
@@ -4808,7 +4815,10 @@ mod tests {
         use crate::worker::{Command, Status, Update, run};
         let [shown, other, mine] = [4, 5, 6].map(|k| one_key(0x0007_0000 + k));
         // the same mouse, its macro changed on another PC; another G502 on the same port
-        for unit in [[1, 2, 3, 4], [9; 4]] {
+        for (unit, why) in [
+            ([1, 2, 3, 4], "something stored on the device had changed"),
+            ([9; 4], "another device is connected"),
+        ] {
             let dir = tmp(&format!("replug-macro-{}", unit[0]));
             let mouse = fake();
             mouse.0.borrow_mut().sectors.insert(6, shown.1);
@@ -4839,7 +4849,11 @@ mod tests {
             });
             assert_eq!(mouse.0.borrow().sectors[&6], other.1, "unit {unit:?}");
             assert_eq!(answers.get_mut().len(), 1);
-            assert_ne!(answers.get_mut()[0], Status::Ok, "and the user is told");
+            let told = &answers.get_mut()[0];
+            assert!(
+                matches!(told, Status::Error(e) if e.contains(why)),
+                "{told:?}"
+            );
         }
     }
 
@@ -4937,6 +4951,9 @@ mod tests {
             m.mouse.0.borrow_mut().unit = first;
             assert_eq!(found(&mut m), None, "the first one is no other");
             m.drop_out(|f| f.unit = then);
+            // lost again before anyone asked
+            let lost = || io::Error::from_raw_os_error(libc::ENODEV);
+            m.with(|_| Err::<(), _>(lost())).unwrap_err();
             assert_eq!(found(&mut m), Some(Changed::OtherDevice));
             assert_eq!(found(&mut m), None, "told once");
         }
