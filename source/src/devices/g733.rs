@@ -2436,10 +2436,11 @@ mod live {
     }
 
     /// setZoneEffect parameters for `zone_readback`, spelled out for the byte check: bottom
-    /// red, top blue, bottom red again. All p12 = 0 (RAM).
-    const READBACK_WRITES: [[u8; 13]; 3] = [
+    /// red, top blue, bottom off, bottom red again. All p12 = 0 (RAM).
+    const READBACK_WRITES: [[u8; 13]; 4] = [
         [0, 1, 0xFF, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
         [1, 1, 0, 0, 0xFF, 0, 0, 0, 0, 0, 0, 0, 0],
+        [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
         [0, 1, 0xFF, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
     ];
     /// Both zones back to Static white.
@@ -2450,7 +2451,7 @@ mod live {
 
     /// No hardware: the bytes above are what the driver sends for the same effects.
     #[test]
-    fn zone_readback_sends_the_drivers_static_frames() {
+    fn zone_readback_sends_the_drivers_frames() {
         let frame = |zone, rgb| set_zone_effect(zone, &Effect::Static { rgb }, false);
         let (red, blue, white) = ([0xFF, 0, 0], [0, 0, 0xFF], [0xFF; 3]);
         assert_eq!(
@@ -2458,6 +2459,7 @@ mod live {
             [
                 frame(ZONE_LOGO, red),
                 frame(ZONE_PRIMARY, blue),
+                set_zone_effect(ZONE_LOGO, &Effect::Off, false),
                 frame(ZONE_LOGO, red)
             ]
         );
