@@ -4881,7 +4881,9 @@ mod tests {
         m.mouse.0.borrow_mut().cut_writes = true;
         m.press("save@1", Value::Trigger).unwrap_err();
         m.mouse.0.borrow_mut().cut_writes = false;
-        m.drop_out(|f| drop(f.sectors.insert(1, new)));
+        m.drop_out(|f| {
+            f.sectors.insert(1, new);
+        });
         assert_eq!(found(&mut m), None, "a lost answer");
     }
 
@@ -4894,7 +4896,9 @@ mod tests {
                 let mut m = Cabled::new(&format!("others-{sector}-{replug}"));
                 m.mouse.0.borrow_mut().sectors.insert(6, a);
                 assert_eq!(found(&mut m), None);
-                let write = |f: &mut State| drop(f.sectors.insert(sector, bytes));
+                let write = |f: &mut State| {
+                    f.sectors.insert(sector, bytes);
+                };
                 if replug {
                     m.drop_out(write);
                 } else {
