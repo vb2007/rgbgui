@@ -6,7 +6,8 @@ Description=RGB GUI fan helper (fan curves with a temperature failsafe)
 Requires=rgbgui-fand.socket
 After=rgbgui-fand.socket
 # DeviceAllow=char-nvidia (below) only counts if the driver is loaded when this starts, so at
-# boot, load it first (#301). Harmless without one, or once it's loaded.
+# boot, load it first (#301). Harmless without one, or once it's loaded. A driver that can't
+# load then (blocked by a GPU switcher, say) and comes later needs this service restarted.
 Wants=modprobe@nvidia.service
 After=modprobe@nvidia.service
 
