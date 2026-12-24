@@ -2214,7 +2214,7 @@ pub fn encode_hall_change(
         ));
     }
     if state.profile != 0 && key.mode & 0x7F != 0 {
-        return Err(io::Error::new(
+        return Err(refusal(
             io::ErrorKind::Unsupported,
             "toggle, mod-tap and DKS are set on Layer 1 only",
         ));
@@ -4256,7 +4256,7 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
     fn fresh_switches_on(&mut self, profile: u8) -> io::Result<State> {
         let state = self.fresh_switches()?;
         if state.profile != profile {
-            return Err(io::Error::new(
+            return Err(refusal(
                 io::ErrorKind::Unsupported,
                 format!(
                     "the keyboard is on key layer {}, so a value for layer {} wasn't set",
@@ -6437,6 +6437,7 @@ mod tests {
                     let e = r.unwrap_err();
                     assert_eq!(e.kind(), io::ErrorKind::Unsupported);
                     assert!(e.to_string().contains(says), "{e}");
+                    assert!(is_refusal(&e));
                 }
                 // the worker's read after the command
                 dev.state.as_mut().unwrap().profile = board;
