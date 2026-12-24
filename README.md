@@ -37,7 +37,7 @@ cd "rgbgui-$v-x86_64-linux"
 sudo ./install.sh
 ```
 
-The installer puts the app in `/usr/local/bin`, its menu entry and icon in `/usr/local/share`, and the [device rules](#device-permissions) in `/usr/local/lib/udev/rules.d` and `/usr/local/lib/modules-load.d`, leaving `/etc` to you. Then it loads `i2c-dev` and reloads the udev rules. After that, reboot, or log out and back in, so your user can open the devices. A reboot is surest: permissions set by other tools' rules, such as OpenRGB's, stay until the device node is recreated. `--prefix /usr` installs under `/usr` instead; any other prefix works for the app, but udev, modules-load.d and systemd read only `/usr` and `/usr/local`. Running it again upgrades in place.
+The installer puts the app in `/usr/local/bin`, its menu entry and icon in `/usr/local/share`, and the [device rules](#device-permissions) in `/usr/local/lib/udev/rules.d` and `/usr/local/lib/modules-load.d`, leaving `/etc` to you. Then it loads `i2c-dev` and reloads the udev rules. After that, reboot, or log out and back in, so your user can open the devices. A reboot is surest: permissions set by other tools' rules, such as OpenRGB's, stay until the device node is recreated. `--prefix /usr` installs under `/usr` instead; any other prefix works for the app, but udev, modules-load.d and systemd read only `/usr` and `/usr/local`. Running it again upgrades in place, and restarts the [fan helper](#fan-helper) if it's running. After an NVIDIA driver update it leaves the old helper running instead, until you reboot.
 
 From v1.3.0 on, it also installs the [fan helper](#fan-helper), turned off.
 
@@ -304,7 +304,7 @@ Then reboot, or log out and back in. A reboot is surest: permissions set by othe
 
 ### Files the app writes
 
-Each save of a `.conf` file first copies the old one to `<file>.bak`. If a file is damaged or can't be read, the app uses its `.bak` instead (`key-modes.conf` is different, see below), and the window says so and where the file is. The next save keeps a damaged file as `<file>.bad.<number>`. An empty file is not damaged: it means nothing is saved.
+Each save of a `.conf` file first copies the old one to `<file>.bak`. If a file is damaged or can't be read, the app uses its `.bak` instead (`key-modes.conf` is different, see below), and the window says so and where the file is. The next save keeps a damaged file as `<file>.bad.<number>`. An empty file is not damaged: it means nothing is saved. If `settings.conf` can't be saved, the window says why, and the switch goes back to what the next start will use.
 
 - `$XDG_CONFIG_HOME/rgbgui/calibration.conf` (default `~/.config/rgbgui/calibration.conf`): settings the hardware can't detect or store, such as the LED count and colour order of a motherboard ARGB header, and each motherboard zone's white balance.
 - `$XDG_CONFIG_HOME/rgbgui/settings.conf`: for each device whose "Restore on reconnect" switch is on, the settings it forgets when it powers off (so far the G733's lighting), as you last set them in the app. They're written back when the device comes back on, after a suspend and by `rgbgui --apply`, never on a timer. While the app runs, a write-back that didn't take is tried once more 3 s later. `rgbgui --apply` with no app running tries once. Its `[app]` section keeps app settings, so far `keep_running=off` once you switch off the tray's "Keep running when the window closes".
