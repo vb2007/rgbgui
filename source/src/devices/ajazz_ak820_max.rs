@@ -1356,8 +1356,9 @@ fn dks_controls(host: &Host) -> Vec<Control> {
     ]
 }
 
-const HALL_NOTE: &str = "The keyboard can't report these values. If a key shows \u{2014}, changing \
-                         one of them sets its others to the defaults.";
+const HALL_NOTE: &str = "The keyboard can't report these values, so the page shows the ones last \
+                         set here. If a key shows \u{2014}, changing one of its values sets the \
+                         others to the defaults.";
 
 /// The controls for `state`, plus what the host keeps in `host`. Layer-0 controls are greyed
 /// while the keyboard is on another layer.
