@@ -108,8 +108,8 @@ pub fn backup_root() -> PathBuf {
         .join("backup")
 }
 
-/// Writes backup files into `dir` and syncs them and the folders that lead to them, so they
-/// outlive a power cut during the device write they're made for. An error must stop that write.
+/// Writes backup files into `dir` and syncs them, so they outlive a power cut during the device
+/// write they're made for. An error must stop that write.
 pub fn write_backup<N: AsRef<Path>, B: AsRef<[u8]>>(
     dir: &Path,
     files: impl IntoIterator<Item = (N, B)>,
@@ -120,9 +120,10 @@ pub fn write_backup<N: AsRef<Path>, B: AsRef<[u8]>>(
         file.write_all(bytes.as_ref())?;
         file.sync_all()?;
     }
-    // the folder, `backup` and `rgbgui`: any of them may be new
+    // The folder, `backup` and `rgbgui`: any of them may be new. An error is ignored: some file
+    // systems can't sync a folder, and no save would work there.
     for dir in dir.ancestors().take(3) {
-        File::open(dir)?.sync_all()?;
+        let _ = File::open(dir).and_then(|d| d.sync_all());
     }
     Ok(())
 }
