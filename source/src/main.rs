@@ -1,6 +1,10 @@
 // Prevent console window in addition to Slint window in Windows release builds when, e.g., starting the app via file manager. Ignored on other platforms.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[cfg(not(test))]
+#[macro_use(eprintln)] // the one that can't panic (#408)
+extern crate rgbgui;
+
 use rgbgui::instance::{self, Request};
 use rgbgui::scene::SceneArg;
 use rgbgui::worker::Command;
