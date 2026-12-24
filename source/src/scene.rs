@@ -211,8 +211,9 @@ pub fn load_saved() -> Vec<(String, Scene)> {
 }
 
 /// Changes the app's scenes in `scenes.conf` from `old` to `new` (with a `.bak` of the file
-/// before) and returns the ones it holds now. Every other entry stays: one that can't be used,
-/// or was added by hand since (#405). Refused when `new` would replace one that can't be read.
+/// before) and returns the ones it holds now. Every other entry stays as it is there: one that
+/// can't be used, or was added or changed by hand since (#405). Refused when the file has
+/// something else than `old` under a name this adds, changes or deletes.
 pub fn store_saved(
     old: &[(String, Scene)],
     new: &[(String, Scene)],
@@ -227,7 +228,7 @@ pub fn store_saved(
         let now = section.remove(name);
         if now.is_some_and(|text| parse(&text).map_or(true, |s| known(name) != Some(s))) {
             return Err(io::Error::other(format!(
-                "{SCENES} has a scene {name:?} that this page doesn't show, so it was left alone: edit it in the file, or restart RGB GUI to load it"
+                "Nothing was changed: {SCENES} has another scene {name:?} than this page. Restart RGB GUI to see it, or use another name."
             )));
         }
     }
