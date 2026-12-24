@@ -175,17 +175,21 @@ pub(crate) fn file_path(file: &str) -> io::Result<PathBuf> {
     })
 }
 
-/// The config directory. Unit tests and demo mode (`RGBGUI_MOCK`, which skips the
-/// single-instance guard) get a private per-process one instead, so neither can overwrite
-/// the user's real files.
+/// The config directory.
 fn dir() -> Option<PathBuf> {
+    private_dir("config").or_else(user_dir)
+}
+
+/// Unit tests and demo mode (`RGBGUI_MOCK`, which skips the single-instance guard) get a
+/// private per-process directory for `what`, so neither can overwrite the user's real files.
+pub(crate) fn private_dir(what: &str) -> Option<PathBuf> {
     let private = match () {
         _ if cfg!(test) => "test",
         _ if std::env::var_os("RGBGUI_MOCK").is_some() => "demo",
-        _ => return user_dir(),
+        _ => return None,
     };
     let pid = std::process::id();
-    Some(std::env::temp_dir().join(format!("rgbgui-{private}-config-{pid}/rgbgui")))
+    Some(std::env::temp_dir().join(format!("rgbgui-{private}-{what}-{pid}/rgbgui")))
 }
 
 fn user_dir() -> Option<PathBuf> {
