@@ -5,6 +5,7 @@ use crate::devices;
 use crate::model::{Control, Device, DeviceKind, Fit, Kind, Scene, ScenePlan, Value, Watcher};
 use crate::restore::{self, Restore};
 use crate::scene::{self, SceneResult};
+use std::collections::VecDeque;
 use std::io;
 use std::mem::discriminant;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -396,25 +397,47 @@ fn serve(
             }
             continue;
         };
-        let (mut batch, mut pushed, mut closed) = (Vec::new(), Vec::new(), false);
-        for item in std::iter::once(first).chain(std::iter::from_fn(|| inbox.queued())) {
-            match item {
-                In::Command(c) => {
-                    received += 1;
-                    batch.push((received, c));
-                }
-                In::Pushed(slot, queued) => pushed.push((slot, queued)),
-                In::Closed => {
-                    closed = true;
-                    break;
+        let (mut pushed, mut closed) = (Vec::new(), false);
+        // `batch` and everything waiting by now
+        let mut fill = |mut batch: Vec<_>, first: Option<In>| {
+            let queued = std::iter::from_fn(|| inbox.queued());
+            for item in first.into_iter().chain(queued) {
+                match item {
+                    In::Command(c) => {
+                        received += 1;
+                        batch.push((received, c));
+                    }
+                    In::Pushed(slot, queued) => pushed.push((slot, queued)),
+                    In::Closed => {
+                        closed = true;
+                        break;
+                    }
                 }
             }
-        }
+            VecDeque::from(coalesce_by(batch, |(_, c)| c))
+        };
+        let mut batch = fill(Vec::new(), Some(first));
+        // button presses refused in this batch, each with the last command waiting by then
+        let mut refused: Vec<(Command, u64, io::Error)> = Vec::new();
         slots.iter_mut().for_each(|s| s.restore.retry());
-        for (seq, command) in coalesce_by(batch, |(_, c)| c) {
+        while let Some((seq, command)) = batch.pop_front() {
             if stop.load(Ordering::Acquire) {
                 break 'run;
             }
+            // the same press again, made before the refusal was shown, is no "do it anyway": it
+            // gets the same answer (#379)
+            let again = refused
+                .iter()
+                .find(|(c, waiting, _)| *c == command && seq <= *waiting)
+                .map(|(.., e)| same_error(e));
+            let press = matches!(
+                command,
+                Command::Set {
+                    value: Value::Trigger,
+                    ..
+                }
+            );
+            let press = (press && again.is_none()).then(|| command.clone());
             match command {
                 Command::Refresh => send(refresh(&mut slots, seq)),
                 Command::Set {
@@ -441,11 +464,20 @@ fn serve(
                             }
                         }
                     } else {
-                        let written = slot.call(|d| d.set(&control, &value));
+                        let written = match again {
+                            Some(e) => Err(e),
+                            None => slot.call(|d| d.set(&control, &value)),
+                        };
                         let accepted = written.is_ok();
                         (written, accepted)
                     };
+                    let why = written.as_ref().err().map(same_error);
                     let state = slot.state(written);
+                    if let Some((press, why)) = press.zip(why) {
+                        batch = fill(batch.into(), None);
+                        let waiting = batch.back().map_or(seq, |(n, _)| *n);
+                        refused.push((press, waiting, why));
+                    }
                     if accepted {
                         slot.record(&control, &value, &before);
                     }
@@ -831,6 +863,14 @@ impl Slot {
             controls,
             seq: 0,
         }
+    }
+}
+
+/// A copy of `e` that `Slot::state` shows the same way.
+fn same_error(e: &io::Error) -> io::Error {
+    match e.raw_os_error() {
+        Some(n) => io::Error::from_raw_os_error(n),
+        None => io::Error::new(e.kind(), e.to_string()),
     }
 }
 
@@ -3022,5 +3062,148 @@ mod tests {
             assert_eq!(writes, want, "live test {live_test}");
             saved_keys(id);
         }
+    }
+
+    /// Refuses its first `refuse` writes. In call `at` (0 the read at startup, 1 the first write,
+    /// 2 the read after it, …) `clicks` are sent, as by a user who clicks meanwhile.
+    struct Doubtful {
+        refuse: usize,
+        at: usize,
+        clicks: Vec<Command>,
+        calls: usize,
+        /// The only Sender, so the worker ends after the clicks.
+        tx: Option<mpsc::Sender<Command>>,
+        writes: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl Doubtful {
+        fn called(&mut self) {
+            if self.calls == self.at {
+                let tx = self.tx.take().unwrap();
+                self.clicks.drain(..).for_each(|c| tx.send(c).unwrap());
+            }
+            self.calls += 1;
+        }
+    }
+
+    impl Device for Doubtful {
+        fn id(&self) -> String {
+            "doubtful".into()
+        }
+        fn name(&self) -> String {
+            "Doubtful".into()
+        }
+        fn kind(&self) -> DeviceKind {
+            DeviceKind::Keyboard
+        }
+        fn controls(&mut self) -> io::Result<Vec<Control>> {
+            self.called();
+            Ok(vec![Control::new("apply", "Apply", Kind::Action)])
+        }
+        fn set(&mut self, control: &str, _: &Value) -> io::Result<()> {
+            self.called();
+            let mut writes = self.writes.lock().unwrap();
+            writes.push(control.into());
+            match writes.len() <= self.refuse {
+                true => Err(io::Error::other(format!("refusal {}", writes.len()))),
+                false => Ok(()),
+            }
+        }
+    }
+
+    /// Sends `first`, then `clicks` during call `at`: the writes that reached a device that
+    /// refuses the first `refuse`, and each reply's number and refusal ("" when it worked).
+    fn click(
+        refuse: usize,
+        first: Command,
+        at: usize,
+        clicks: Vec<Command>,
+    ) -> (Vec<String>, Vec<(u64, String)>) {
+        let (tx, rx) = mpsc::channel();
+        tx.send(first).unwrap();
+        let writes = Arc::default();
+        let device = Doubtful {
+            refuse,
+            at,
+            clicks,
+            calls: 0,
+            tx: Some(tx),
+            writes: Arc::clone(&writes),
+        };
+        let replies = std::cell::RefCell::new(Vec::new());
+        run(vec![Box::new(device)], rx, |u| match u {
+            Update::Device(d) if d.seq > 0 => replies.borrow_mut().push((
+                d.seq,
+                match d.status {
+                    Status::Ok => String::new(),
+                    Status::Error(e) => e,
+                    s => panic!("{s:?}"),
+                },
+            )),
+            _ => {}
+        });
+        (writes.lock().unwrap().clone(), replies.into_inner())
+    }
+
+    fn replies(all: &[(u64, &str)]) -> Vec<(u64, String)> {
+        all.iter().map(|(n, e)| (*n, e.to_string())).collect()
+    }
+
+    /// #379: in the first write, in the read after it, and already waiting before it.
+    #[test]
+    fn a_second_click_made_before_the_refusal_gets_the_same_answer() {
+        let apply = || set_on("doubtful", "apply", Value::Trigger);
+        for at in [0, 1, 2] {
+            let (writes, answers) = click(1, apply(), at, vec![apply(), apply()]);
+            assert_eq!(writes, ["apply"], "clicked in call {at}");
+            let same = [(1, "refusal 1"), (2, "refusal 1"), (3, "refusal 1")];
+            assert_eq!(answers, replies(&same), "each click is answered");
+        }
+        // other commands run, in their order, and don't make the click a new one
+        let edit = set_on("doubtful", "key", Value::LedColor(1, [1; 3]));
+        let other = set_on("doubtful", "discard", Value::Trigger);
+        let (writes, answers) = click(1, apply(), 1, vec![edit, other, apply()]);
+        assert_eq!(writes, ["apply", "key", "discard"]);
+        let want = [(1, "refusal 1"), (2, ""), (3, ""), (4, "refusal 1")];
+        assert_eq!(answers, replies(&want));
+    }
+
+    #[test]
+    fn a_click_after_the_refusal_or_after_a_success_runs() {
+        let apply = || set_on("doubtful", "apply", Value::Trigger);
+        let edit = || set_on("doubtful", "key", Value::LedColor(1, [1; 3]));
+        let discard = || set_on("doubtful", "discard", Value::Trigger);
+        // clicked during the second command, so after the first one's refusal was sent; when
+        // that one is a refused press, the click joins the same batch
+        for (second, name, refuse) in [(edit(), "key", 1), (discard(), "discard", 2)] {
+            let (tx, rx) = mpsc::channel();
+            let writes = Arc::default();
+            let device = Doubtful {
+                refuse,
+                at: 3,
+                clicks: vec![apply()],
+                calls: 0,
+                tx: Some(tx.clone()),
+                writes: Arc::clone(&writes),
+            };
+            for c in [apply(), second] {
+                tx.send(c).unwrap();
+            }
+            drop(tx);
+            run(vec![Box::new(device)], rx, |_| {});
+            assert_eq!(*writes.lock().unwrap(), ["apply", name, "apply"]);
+        }
+        // nothing was refused: two presses stay two
+        let (writes, _) = click(0, apply(), 1, vec![apply()]);
+        assert_eq!(writes, ["apply", "apply"]);
+    }
+
+    /// A slider's or a switch's later value is what the user wants now, refused before or not.
+    #[test]
+    fn a_value_sent_after_a_refused_one_still_runs() {
+        let value = |v| set_on("doubtful", "dpi", Value::Number(v));
+        let (writes, answers) = click(1, value(1.0), 1, vec![value(1.0)]);
+        assert_eq!(writes, ["dpi", "dpi"]);
+        assert_eq!(answers, replies(&[(1, "refusal 1"), (2, "")]));
     }
 }
