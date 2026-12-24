@@ -840,6 +840,8 @@ async fn scenario() {
     )
     .await;
 
+    number_boxes(&ui).await;
+
     // A write-only controller: everything reads "unknown" until the user sets it, and one
     // write never makes up values for the others.
     select(&ui, "mock:motherboard").await;
@@ -1724,6 +1726,206 @@ async fn select(ui: &AppWindow, device: &str) {
         Some(id) => until(&format!("{device} page"), || find(ui, &id).is_some()).await,
         None => sleep(Duration::from_millis(50)).await,
     }
+}
+
+/// The macro editor's number boxes (#300), with Macro 1 open and unedited: the mouse wheel
+/// scrolls the page and never changes one, focused or not; typing, the arrow keys, the arrow
+/// buttons and a screen reader's actions do, within the limits.
+async fn number_boxes(ui: &AppWindow) {
+    use i_slint_backend_testing::AccessibleRole;
+    use slint::platform::{Key, WindowEvent};
+    let backend = ui.global::<Backend>();
+    backend.invoke_macro_insert(0, 2);
+    backend.invoke_macro_insert(0, 4);
+    let id = |field: &str| format!("mock:keyboard/macros/{field}");
+    let boxes = [
+        ("step/0/dx", -32768.0, 32767.0, 1.0),
+        ("step/0/dy", -32768.0, 32767.0, 1.0),
+        ("step/1/button", 1.0, 5.0, 1.0),
+        ("step/3/delay", 0.0, 60000.0, 10.0),
+        ("repeat", 1.0, 65535.0, 1.0),
+    ]
+    .map(|(field, min, max, step)| (id(field), min, max, step));
+    until("the new steps' boxes", || {
+        boxes.iter().all(|(id, ..)| find(ui, id).is_some())
+    })
+    .await;
+    for (id, min, max, step) in &boxes {
+        let e = element(ui, id);
+        assert_eq!(e.accessible_role(), Some(AccessibleRole::Spinbox), "{id}");
+        assert!(e.accessible_label().is_some_and(|l| !l.is_empty()), "{id}");
+        assert_eq!(e.accessible_value_minimum(), Some(*min), "{id}");
+        assert_eq!(e.accessible_value_maximum(), Some(*max), "{id}");
+        assert_eq!(e.accessible_value_step(), Some(*step), "{id}");
+    }
+    let value = |id: &str| element(ui, id).accessible_value().unwrap_or_default();
+    // a point in the box: from its left edge, or from its right one when negative
+    let at = |id: &str, x: f32| {
+        let (p, s) = (element(ui, id).absolute_position(), element(ui, id).size());
+        let x = if x < 0.0 { s.width + x } else { x };
+        slint::LogicalPosition::new(p.x + x, p.y + s.height / 2.0)
+    };
+    let click = |position| {
+        let button = PointerEventButton::Left;
+        for event in [
+            WindowEvent::PointerPressed { position, button },
+            WindowEvent::PointerReleased { position, button },
+        ] {
+            ui.window().dispatch_event(event);
+        }
+    };
+    let turn = |position, delta_y| {
+        ui.window().dispatch_event(WindowEvent::PointerScrolled {
+            position,
+            delta_x: 0.0,
+            delta_y,
+        });
+    };
+
+    // a window the page doesn't fit in, scrolled to the boxes (only what's in view is found)
+    let y = |id: &str| element(ui, id).absolute_position().y;
+    let first = &boxes[0].0;
+    let top = y(first);
+    ui.window().set_size(slint::LogicalSize::new(1400.0, 700.0));
+    turn(slint::LogicalPosition::new(1300.0, 400.0), 250.0 - top);
+    until("the boxes scrolled into view", || {
+        find(ui, first).is_some_and(|e| (e.absolute_position().y - 250.0).abs() < 0.5)
+    })
+    .await;
+    for focused in [false, true] {
+        for (id, ..) in &boxes {
+            if focused {
+                click(at(id, 14.0));
+            }
+            // over the number and over an arrow button; each at another spot than the last:
+            // just after a scroll, the page would take a wheel at the same spot before the
+            // box sees it
+            for (x, delta) in [(14.0, 20.0), (14.0, -20.0), (-17.0, 20.0), (-17.0, -20.0)] {
+                let (from, before) = (y(id), value(id));
+                turn(at(id, x), delta);
+                assert_eq!(value(id), before, "the wheel changed {id}");
+                until("the page scrolled", || (y(id) - from - delta).abs() < 0.5).await;
+                assert_eq!(value(id), before, "the wheel changed {id}");
+            }
+        }
+    }
+
+    // typing: every number within the limits counts at once, others change nothing
+    let press_key = |k: Key| key(ui, &char::from(k).to_string());
+    let delay = &boxes[3].0;
+    assert_eq!(value(delay), "50");
+    click(at(delay, 40.0)); // after the last digit
+    press_key(Key::Backspace);
+    assert_eq!(value(delay), "5");
+    press_key(Key::Backspace);
+    assert_eq!(value(delay), "5", "an empty box keeps its number");
+    for (typed, holds) in [("7", "7"), ("0", "70"), ("0", "700"), ("0", "7000")] {
+        key(ui, typed);
+        assert_eq!(value(delay), holds);
+    }
+    // 70000 is past the limit: the last digit isn't taken, so a digit less than what's shown
+    // is 700
+    key(ui, "0");
+    assert_eq!(value(delay), "7000");
+    press_key(Key::Backspace);
+    assert_eq!(value(delay), "700");
+    press_key(Key::UpArrow);
+    assert_eq!(value(delay), "710");
+    press_key(Key::DownArrow);
+    press_key(Key::DownArrow);
+    assert_eq!(value(delay), "690");
+    // leaving it does as Enter does
+    press_key(Key::Backspace);
+    press_key(Key::Backspace);
+    press_key(Key::Backspace);
+    assert_eq!(value(delay), "6");
+    let dy = &boxes[1].0;
+    click(at(dy, 40.0));
+    sleep(Duration::from_millis(50)).await;
+    click(at(delay, 40.0));
+    key(ui, "1");
+    assert_eq!(value(delay), "61", "the 6 came back when the focus left");
+    // a minus sign, where the limits allow one
+    click(at(dy, 40.0));
+    press_key(Key::Backspace);
+    key(ui, "-");
+    assert_eq!(value(dy), "0");
+    key(ui, "5");
+    assert_eq!(value(dy), "-5");
+    // but only in front: "-5-" isn't a number, so one digit less is "-"
+    key(ui, "-");
+    press_key(Key::Backspace);
+    key(ui, "7");
+    assert_eq!(value(dy), "-7");
+
+    // the arrow buttons, stopping at the limits
+    let button = &boxes[2].0;
+    for holds in ["2", "3", "4", "5", "5"] {
+        click(at(button, -45.0));
+        assert_eq!(value(button), holds, "the up button");
+    }
+    click(at(button, -17.0));
+    assert_eq!(value(button), "4", "the down button");
+    // a screen reader's actions
+    let repeat = &boxes[4].0;
+    element(ui, repeat).invoke_accessible_decrement_action();
+    assert_eq!(value(repeat), "1");
+    element(ui, repeat).invoke_accessible_increment_action();
+    assert_eq!(value(repeat), "2");
+    set(ui, repeat, "99999");
+    assert_eq!(value(repeat), "65535");
+
+    // the staged macro took them all, and Discard brings every box back
+    let e = backend.get_macro_edit();
+    let steps = &e.steps;
+    let (motion, press, pause) = (
+        steps.row_data(0).unwrap(),
+        steps.row_data(1).unwrap(),
+        steps.row_data(3).unwrap(),
+    );
+    assert_eq!(
+        (motion.dx, motion.dy, press.button, pause.ms, e.repeat),
+        (0, -7, 4, 61, 65535)
+    );
+    by_label(ui, "Discard the changes to Macro 1").invoke_accessible_default_action();
+    assert_eq!(value(&id("step/1/delay")), "50");
+    assert_eq!(value(repeat), "1");
+    ui.window()
+        .set_size(slint::LogicalSize::new(1400.0, 6000.0));
+
+    // The box shows what Save writes, also when the click on Save leaves the focus in the box:
+    // with one digit less than the 7000 saved, it holds 700.
+    let delay = &id("step/1/delay");
+    let save = async || {
+        by_label(ui, "Save Macro 1 to the device")
+            .single_click(PointerEventButton::Left)
+            .await;
+        until("the macro saved", || {
+            let e = backend.get_macro_edit();
+            !e.saving && !e.dirty
+        })
+        .await;
+    };
+    let saved = || backend.get_macro_edit().steps.row_data(1).unwrap().ms;
+    sleep(Duration::from_millis(50)).await; // the page settles after the resize
+    click(at(delay, 40.0));
+    press_key(Key::Backspace);
+    press_key(Key::Backspace);
+    for digit in ["7", "0", "0", "0", "0"] {
+        key(ui, digit);
+    }
+    assert_eq!(value(delay), "7000");
+    save().await;
+    assert_eq!(saved(), 7000);
+    press_key(Key::Backspace);
+    assert_eq!(
+        value(delay),
+        "700",
+        "the box showed another number than the saved one"
+    );
+    set(ui, delay, "50");
+    save().await;
+    assert_eq!(saved(), 50);
 }
 
 /// Waits until the worker has run every command sent before this: commands run in order, so
