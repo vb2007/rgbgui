@@ -9,7 +9,7 @@
 //! - `scenes.conf` (`SCENES`): the named scenes saved on the Scenes page (#172), in one
 //!   `[scenes]` section of `name=scene` lines, through `read_in` and `save_in`. A file of its
 //!   own, so a bad hand edit there can't void the restore settings. Lines there that can't be
-//!   used stay through every save (#405).
+//!   used stay through every save (#405), but of two with the same name only the last does.
 //! - `key-modes.conf`: the AK820 MAX keys this app put in a toggle, mod-tap or DKS mode, and in
 //!   a section of their own (`<id>/values`) the switch values it last set per key. The board
 //!   can't report either back (`devices::ajazz_ak820_max`). Through `try_load_in` and `save_in`.

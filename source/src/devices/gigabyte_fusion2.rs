@@ -925,10 +925,16 @@ impl Fusion2 {
         saved: impl FnOnce() -> Settings,
     ) -> io::Result<()> {
         let info = read_info(&*dev)?;
-        if !self.calibration_loaded {
+        let first = !self.calibration_loaded;
+        if first {
             self.load_calibration(saved());
         }
         self.set_info(info);
+        if first {
+            // The orders the controller told aren't the user's change. Not on a reopen: a
+            // change that couldn't be saved stays due.
+            self.saved = self.settings();
+        }
         self.dev = Some(dev);
         Ok(())
     }
@@ -3842,6 +3848,34 @@ mod tests {
                 "refused: {refuse}"
             );
         }
+
+        // After a start without calibration.conf, the orders the controller told are nothing to
+        // save: a scene must not replace a file put in place since (#482). In this test because
+        // it's the only one that writes this section.
+        let mut d = Fusion2::new(None);
+        d.sleep = |_| {};
+        let id = d.id();
+        config::save(&id, &Settings::new()).unwrap();
+        d.attach(FakeIo::ok(), || config::load(&id)).unwrap();
+        assert!(d.headers.iter().all(|h| h.order.is_some()), "told");
+        let mine: Settings = [
+            ("accent.white_balance.value", "Strong"),
+            ("d_led2.leds.count", "24"),
+        ]
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .into();
+        config::save(&id, &mine).unwrap();
+        let changes = d.scene(&Scene::Static([1, 2, 3])).changes;
+        d.apply_scene(&changes).unwrap();
+        assert_eq!(config::load(&id), mine);
+        // a change that couldn't be saved is still due after a reopen
+        d.headers[1].leds = vec![None; 7];
+        d.dev = None;
+        d.attach(FakeIo::ok(), || unreachable!("loaded once"))
+            .unwrap();
+        d.apply_scene(&changes).unwrap();
+        assert_eq!(config::load(&id)["d_led2.leds.count"], "7");
+        config::save(&id, &Settings::new()).unwrap();
     }
 
     #[test]
