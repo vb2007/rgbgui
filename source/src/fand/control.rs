@@ -623,6 +623,23 @@ mod tests {
         assert_eq!(c.fans()["f"].phase, Phase::Running);
     }
 
+    /// The RTX 4060 Ti's fan 0 from standstill, as read in #195's live step. The speed after
+    /// 5 s is held, so the slow rise alone has to prove the writes.
+    #[test]
+    fn a_stopped_fan_that_ramps_up_slowly_is_proven() {
+        let mut c = Controller::default();
+        c.enable("f", FanKind::Gpu { card_min: 30 }, setting());
+        for (t, rpm) in [0, 1473, 1974, 2469, 2776].into_iter().enumerate() {
+            let want: &[Action] = if t == 0 { &[set(100)] } else { &[] };
+            assert_eq!(c.tick(t as f64, &gpu(Some(38.0)), &fan(Some(rpm))), want);
+        }
+        for t in 5..=10 {
+            let out = c.tick(t as f64, &gpu(Some(38.0)), &fan(Some(2990)));
+            assert_eq!(released(&out), None, "{t} s");
+        }
+        assert_eq!(c.fans()["f"].phase, Phase::Running);
+    }
+
     #[test]
     fn a_stall_after_spinning_is_released_after_5_s() {
         let (mut c, now) = running();
