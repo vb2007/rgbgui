@@ -4438,6 +4438,105 @@ mod tests {
         assert!(macro_backups(&m).iter().any(|k| k.1 == b.1));
     }
 
+    /// The mouse on a port, for the worker: replugged right after the page's first read, with
+    /// `after` in the first macro slot and that unit id then. A handle opened before an unplug
+    /// is dead for good, and `gone` tells it, as with a real hidraw handle.
+    struct Port {
+        session: Option<Session<Cable>>,
+        unsaved: Option<Unsaved>,
+        mouse: Fake,
+        /// The open handle's own.
+        dead: Rc<std::cell::Cell<bool>>,
+        dir: PathBuf,
+        after: Option<([u8; SECTOR_SIZE], [u8; 4])>,
+    }
+
+    // SAFETY: `worker::run` serves the devices on the test's own thread.
+    unsafe impl Send for Port {}
+
+    impl Port {
+        fn with<R>(
+            &mut self,
+            f: impl FnOnce(&mut Session<Cable>) -> io::Result<R>,
+        ) -> io::Result<R> {
+            let (mouse, dir, dead) = (self.mouse.clone(), self.dir.clone(), &mut self.dead);
+            let open = || {
+                *dead = Default::default();
+                Session::open(Cable(mouse, dead.clone()), dir)
+            };
+            with_session(&mut self.session, &mut self.unsaved, open, f)
+        }
+    }
+
+    impl Device for Port {
+        fn id(&self) -> String {
+            "test:port".into()
+        }
+        fn name(&self) -> String {
+            self.id()
+        }
+        fn kind(&self) -> DeviceKind {
+            DeviceKind::Mouse
+        }
+        fn gone(&self) -> bool {
+            self.session.is_some() && self.dead.get()
+        }
+        fn controls(&mut self) -> io::Result<Vec<Control>> {
+            let page = self.with(|s| s.page());
+            if let Some((sector, unit)) = self.after.take() {
+                self.dead.set(true);
+                let mut mouse = self.mouse.0.borrow_mut();
+                mouse.sectors.insert(6, sector);
+                mouse.unit = unit;
+            }
+            page
+        }
+        fn set(&mut self, control: &str, value: &Value) -> io::Result<()> {
+            self.with(|s| s.command(control, value))
+        }
+    }
+
+    /// A Save right after a replug never replaces a macro the page didn't show (#365), also with
+    /// the worker finding the device again by itself (#367).
+    #[test]
+    fn a_macro_saved_right_after_a_replug_isnt_overwritten_unseen() {
+        use crate::worker::{Command, Status, Update, run};
+        let [shown, other, mine] = [4, 5, 6].map(|k| one_key(0x0007_0000 + k));
+        // the same mouse, its macro changed on another PC; another G502 on the same port
+        for unit in [[1, 2, 3, 4], [9; 4]] {
+            let dir = tmp(&format!("replug-macro-{}", unit[0]));
+            let mouse = fake();
+            mouse.0.borrow_mut().sectors.insert(6, shown.1);
+            let port = Port {
+                session: None,
+                unsaved: None,
+                mouse: mouse.clone(),
+                dead: Default::default(),
+                dir: dir.0.clone(),
+                after: Some((other.1, unit)),
+            };
+            let (tx, rx) = std::sync::mpsc::channel();
+            tx.send(Command::Set {
+                device: port.id(),
+                control: "macros".into(),
+                value: mine.0.clone(),
+            })
+            .unwrap();
+            drop(tx);
+            let mut answers = std::cell::RefCell::new(Vec::new());
+            run(vec![Box::new(port)], rx, |u| {
+                if let Update::Device(d) = u
+                    && d.seq == 1
+                {
+                    answers.borrow_mut().push(d.status);
+                }
+            });
+            assert_eq!(mouse.0.borrow().sectors[&6], other.1, "unit {unit:?}");
+            assert_eq!(answers.get_mut().len(), 1);
+            assert_ne!(answers.get_mut()[0], Status::Ok, "and the user is told");
+        }
+    }
+
     #[test]
     fn every_replaced_macro_is_in_a_backup() {
         let mut m = Cabled::new("macro-backups");
