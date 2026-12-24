@@ -168,14 +168,10 @@ component DeviceItem inherits Rectangle {
     }
 }
 
-// Error, permission and disconnected states are shown, never swallowed.
-component StateBanner inherits Rectangle {
-    in property <Device> device;
-    private property <color> tint: Theme.state-color(device.state);
-    private property <string> title: Theme.state-text(device.state);
-    accessible-role: text;
-    accessible-id: "status:" + device.id;
-    accessible-label: device.message == "" ? title : title + ": " + device.message;
+// A tinted box with a title.
+component Banner inherits Rectangle {
+    in property <color> tint;
+    in property <string> title;
     border-radius: Theme.radius;
     background: tint.with-alpha(0.15);
     border-width: 1px;
@@ -193,11 +189,23 @@ component StateBanner inherits Rectangle {
             wrap: word-wrap;
         }
 
-        Text {
-            text: device.message;
-            color: Theme.text;
-            wrap: word-wrap;
-        }
+        @children
+    }
+}
+
+// Error, permission and disconnected states are shown, never swallowed.
+component StateBanner inherits Banner {
+    in property <Device> device;
+    tint: Theme.state-color(device.state);
+    title: Theme.state-text(device.state);
+    accessible-role: text;
+    accessible-id: "status:" + device.id;
+    accessible-label: device.message == "" ? self.title : self.title + ": " + device.message;
+
+    Text {
+        text: device.message;
+        color: Theme.text;
+        wrap: word-wrap;
     }
 }
 
@@ -293,6 +301,7 @@ export component AppWindow inherits Window {
     min-width: 960px;
     min-height: 520px;
     background: Theme.page;
+    private property <string> notice-title: "Problem with your saved settings";
     // where a drop-down's list has room (#232)
     init => {
         DropDowns.window-height = self.height;
@@ -381,19 +390,72 @@ export component AppWindow inherits Window {
             }
         }
 
-        if Backend.scenes-page: ScenesPage { }
-        if !Backend.scenes-page && Backend.devices.length == 0: Text {
-            text: Backend.devices-listed ? "No devices found." : "Looking for devices…";
-            accessible-id: "no-devices";
-            color: Theme.muted;
-            accessible-role: text;
-            accessible-label: self.text;
-            accessible-live-region: polite;
-            horizontal-alignment: center;
-            vertical-alignment: center;
-        }
-        if !Backend.scenes-page && Backend.devices.length > 0: DevicePage {
-            device: Backend.devices[Backend.selected];
+        VerticalLayout {
+            // Always there, so a screen reader announces a new notice; no height when empty.
+            VerticalLayout {
+                height: self.preferred-height;
+                accessible-role: text;
+                accessible-id: "file-notice";
+                accessible-label: Backend.file-notice == "" ? "" : root.notice-title + ": " + Backend.file-notice;
+                accessible-live-region: polite;
+
+                if Backend.file-notice != "": VerticalLayout {
+                    padding: Theme.pad;
+                    padding-bottom: 0;
+
+                    Banner {
+                        tint: Theme.warn;
+                        title: root.notice-title;
+
+                        // several files at a large font scroll, so Dismiss stays in the window
+                        ScrollPane {
+                            height: min(notice-text.preferred-height, 160px);
+
+                            notice-text := VerticalLayout {
+                                // see the device page: the preferred height keeps every line
+                                min-height: self.preferred-height;
+                                padding-right: Theme.pad;
+
+                                Text {
+                                    text: Backend.file-notice;
+                                    color: Theme.text;
+                                    wrap: word-wrap;
+                                    min-width: 0; // a long path breaks anywhere
+                                }
+                            }
+                        }
+
+                        HorizontalLayout {
+                            alignment: end;
+
+                            Button {
+                                text: "Dismiss";
+                                accessible-label: "Dismiss the problem with your saved settings";
+                                accessible-id: "file-notice/dismiss";
+                                clicked => {
+                                    device-list.focus();
+                                    Backend.dismiss-file-notice();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if Backend.scenes-page: ScenesPage { }
+            if !Backend.scenes-page && Backend.devices.length == 0: Text {
+                text: Backend.devices-listed ? "No devices found." : "Looking for devices…";
+                accessible-id: "no-devices";
+                color: Theme.muted;
+                accessible-role: text;
+                accessible-label: self.text;
+                accessible-live-region: polite;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+            if !Backend.scenes-page && Backend.devices.length > 0: DevicePage {
+                device: Backend.devices[Backend.selected];
+            }
         }
     }
 

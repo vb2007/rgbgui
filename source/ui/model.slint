@@ -289,6 +289,10 @@ export global Backend {
         callback apply-saved(int);
         callback delete-saved(int);
 
+        // Settings files that couldn't be read and what is used instead, a paragraph each, or "" (#357).
+        in property <string> file-notice;
+        callback dismiss-file-notice();
+
         // Filled in by the glue from the I/O worker. Preview with the mock backend:
         // SLINT_LIVE_PREVIEW=1 RGBGUI_MOCK=1 cargo run --features slint/live-preview
         in-out property <[Device]> devices;

@@ -192,6 +192,12 @@ fn save_keep_running(on: bool) -> std::io::Result<()> {
     config::save_in(config::SETTINGS, APP_SECTION, &app)
 }
 
+/// Shows what `config` has to say about its files (#357).
+fn show_file_notices(ui: &AppWindow) {
+    ui.global::<Backend>()
+        .set_file_notice(config::notices().into());
+}
+
 /// Creates the tray icon and wires it to the window and the worker. `None` when no tray host
 /// answers in time (see `tray_host_ready`) or the icon can't be made: the app then runs as
 /// usual. `quit` is the app's one quit path (it marks the instance closing first).
@@ -202,10 +208,12 @@ pub fn tray(ui: &AppWindow, connection: &Connection, quit: Rc<dyn Fn()>) -> Opti
     }
     let tray = Tray::new().ok()?;
     tray.set_close_to_tray(keep_running());
-    tray.on_close_to_tray_changed(|on| {
+    let window = ui.as_weak();
+    tray.on_close_to_tray_changed(move |on| {
         if let Err(e) = save_keep_running(on) {
             eprintln!("rgbgui: keep running when the window closes: {e}");
         }
+        window.upgrade().inspect(show_file_notices);
     });
     let names: Vec<SharedString> = QUICK_SCENES.iter().map(|(n, _)| (*n).into()).collect();
     tray.set_scenes(ModelRc::new(VecModel::from(names)));
@@ -422,6 +430,7 @@ fn scenes_page(ui: &AppWindow, link: &Arc<Mutex<Link>>, state: &Arc<Mutex<TraySt
         let (weak, state) = (ui.as_weak(), state.clone());
         move || {
             let Some(ui) = weak.upgrade() else { return };
+            show_file_notices(&ui);
             let state = state.lock().unwrap();
             let rows: Vec<SavedScene> = state.saved.iter().map(|(n, s)| saved_row(n, s)).collect();
             ui.global::<Backend>()
@@ -432,6 +441,11 @@ fn scenes_page(ui: &AppWindow, link: &Arc<Mutex<Link>>, state: &Arc<Mutex<TraySt
         }
     };
     refresh();
+    let weak = ui.as_weak();
+    backend.on_dismiss_file_notice(move || {
+        config::dismiss_notices();
+        weak.upgrade().inspect(show_file_notices);
+    });
     let send = {
         let link = link.clone();
         move |scene: Scene| {
@@ -569,6 +583,7 @@ pub fn connect(ui: &AppWindow) -> Connection {
         gs.lock().unwrap().observe(&update);
         ms.lock().unwrap().observe(&update);
         let Some(ui) = weak.upgrade() else { return };
+        show_file_notices(&ui);
         publish_picture(&ui, &ps.lock().unwrap());
         publish_macro(&ui, ms.lock().unwrap().view());
         let model = ui.global::<Backend>().get_devices();
