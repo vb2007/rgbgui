@@ -1706,9 +1706,11 @@ mod driver_tests {
         assert_eq!(lighting, d.volatile_controls());
     }
 
-    /// One start of the app on `sim`, through the worker: each step runs its closure on the
-    /// headset, then sends the command. Returns the last page.
-    fn app_run(sim: &Arc<Mutex<Sim>>, given: Vec<(fn(&mut Sim), Command)>) -> Vec<Control> {
+    /// What happens to the headset, then the command sent.
+    type Step = (fn(&mut Sim), Command);
+
+    /// One start of the app on `sim`, through the worker. Returns the last page.
+    fn app_run(sim: &Arc<Mutex<Sim>>, given: Vec<Step>) -> Vec<Control> {
         let shared = sim.clone();
         let d = G733::new(move || {
             Ok(Link {
@@ -1723,7 +1725,7 @@ mod driver_tests {
         });
         let mut page = Vec::new();
         // the start's own reads and restore are done once the first refresh is answered
-        let first: (fn(&mut Sim), Command) = (|_| {}, Command::Refresh);
+        let first: Step = (|_| {}, Command::Refresh);
         for (n, (before, command)) in std::iter::once(first).chain(given).enumerate() {
             before(&mut sim.lock().unwrap());
             tx.send(command).unwrap();
