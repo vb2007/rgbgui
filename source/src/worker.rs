@@ -449,7 +449,7 @@ fn serve(
                         eprintln!("worker: no device {device}");
                         continue;
                     };
-                    if slot.gone() {
+                    if read_first(&value) && slot.gone() {
                         slot.state(Ok(()));
                     }
                     let before = slot.cache.clone();
@@ -768,8 +768,20 @@ fn planned<'a>(list: &'a [Control], id: &str) -> Option<&'a Control> {
     list.iter().find(named)
 }
 
-/// Shown when a device went away while it was being changed, and is back.
-const BACK: &str = "the device disconnected during this change and is back: check what it shows, then try again if needed";
+/// Shown when a change met a dead handle, or the device went away during it, and it's back.
+const BACK: &str = "the device was disconnected and is back, so this change may not have been made: check what the page shows, then try again";
+
+/// Whether `value` may be sent right behind a read that the user hasn't seen (#367): only a
+/// setting that takes effect at once. Anything else can replace something stored on the device,
+/// which another program may have changed while it was away, and the drivers count what they
+/// read as shown.
+fn read_first(value: &Value) -> bool {
+    use Value::*;
+    matches!(
+        value,
+        Color(_) | Index(_) | Number(_) | Bool(_) | LedColor(..) | LedCount(_)
+    )
+}
 
 /// One device and what the worker knows about it.
 struct Slot {
@@ -1257,21 +1269,49 @@ mod tests {
         assert_eq!(log, [(Value::Bool(true), true), (Value::Bool(false), true)]);
     }
 
+    /// #367: what can replace something stored isn't sent behind a read the page didn't show.
+    /// It fails on the dead handle, and the page says why: not "Disconnected", as it's back.
+    #[test]
+    fn a_save_after_a_replug_waits_until_the_page_showed_the_device() {
+        use crate::model::{Action, Macro};
+        let back = || Status::Error(BACK.into());
+        let macro_ = Macro {
+            name: "M".into(),
+            repeat: None,
+            steps: None,
+            bound: false,
+        };
+        let stored = [
+            Value::Trigger,
+            Value::Macro(0, macro_),
+            Value::Binding(0, 0),
+            Value::Action(0, Action::Named(0)),
+            Value::KeyValue(0, 1.0),
+            Value::KeyGrid(0, vec![]),
+            Value::Picture(0, vec![]),
+        ];
+        // whether or not the driver can tell that its handle is dead
+        for (value, tells) in stored
+            .into_iter()
+            .flat_map(|v| [(v.clone(), true), (v, false)])
+        {
+            let (states, log) = replugged(2, tells, [("c", value.clone()), ("d", value.clone())]);
+            assert_eq!(log, [(value.clone(), false), (value, true)]);
+            assert_eq!(states, [(0, Status::Ok), (1, back()), (2, Status::Ok)]);
+        }
+        // a second click on the same button, already waiting, isn't sent either (#379)
+        let click = || ("c", Value::Trigger);
+        let (states, log) = replugged(2, true, [click(), click()]);
+        assert_eq!(log, [(Value::Trigger, false)]);
+        assert_eq!(states, [(0, Status::Ok), (1, back()), (2, back())]);
+    }
+
     /// #367: call 2 is the first write, or the scene's.
     #[test]
     fn the_first_change_after_a_replug_reaches_the_device() {
-        let presses = || [("c", Value::Trigger), ("c", Value::Trigger)];
-        for writes in [SWITCHES, presses()] {
-            let (states, log) = replugged(2, true, writes.clone());
-            assert!(states.iter().all(|s| s.1 == Status::Ok), "{states:?}");
-            assert_eq!(log, writes.map(|(_, w)| (w, true)), "each sent once");
-        }
-        // it went away during the first press: the one waiting behind isn't sent (#379), and
-        // both are answered with why, not with "Disconnected", as the device is back
-        let (states, log) = replugged(2, false, presses());
-        assert_eq!(log, [(Value::Trigger, false)]);
-        let back = || Status::Error(BACK.into());
-        assert_eq!(states, [(0, Status::Ok), (1, back()), (2, back())]);
+        let (states, log) = replugged(2, true, SWITCHES);
+        assert!(states.iter().all(|s| s.1 == Status::Ok), "{states:?}");
+        assert_eq!(log, SWITCHES.map(|(_, w)| (w, true)), "each sent once");
 
         let log: std::sync::Arc<std::sync::Mutex<Writes>> = Default::default();
         let updates = scene_updates(vec![Box::new(Replugged {

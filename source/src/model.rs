@@ -744,7 +744,8 @@ pub trait Device: Send {
     fn controls(&mut self) -> io::Result<Vec<Control>>;
     /// Whether the device behind the open handle was unplugged: that handle never works again,
     /// even with the device back (#367). Sends and opens nothing; false without an open handle.
-    /// The worker asks before each change and scene, and calls `controls` first when it's true.
+    /// The worker asks before a scene and before a change that takes effect at once, and calls
+    /// `controls` first when it's true; a save or press fails instead (`worker::read_first`).
     fn gone(&self) -> bool {
         false
     }

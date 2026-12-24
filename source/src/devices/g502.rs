@@ -4412,6 +4412,32 @@ mod tests {
         assert_eq!(slot(&m), c.1);
     }
 
+    /// #367: the page showed A; the mouse went away, got B from another program and came back
+    /// before the next read; the user saves C.
+    #[test]
+    fn a_macro_saved_over_a_replug_replaces_only_what_the_page_showed() {
+        let mut m = Cabled::new("macro-replug");
+        let [a, b, c] = [4, 5, 6].map(|k| one_key(0x0007_0000 + k));
+        m.page();
+        m.press("macros", a.0).unwrap();
+        m.page();
+        m.mouse.0.borrow_mut().sectors.insert(6, b.1);
+        let from = sent(&m);
+        // on the dead handle, and again when no read came in between
+        m.lost.set(true);
+        let e = m.press("macros", c.0.clone()).unwrap_err();
+        assert_eq!(e.raw_os_error(), Some(libc::ENODEV));
+        m.lost.set(false);
+        let e = m.press("macros", c.0.clone()).unwrap_err().to_string();
+        assert!(e.contains("nothing was saved"), "{e}");
+        assert_eq!(writes(&m, from), []);
+        // the page has shown B: replaced, with a backup
+        m.page();
+        m.press("macros", c.0).unwrap();
+        assert_eq!(m.mouse.0.borrow().sectors[&6], c.1);
+        assert!(macro_backups(&m).iter().any(|k| k.1 == b.1));
+    }
+
     #[test]
     fn every_replaced_macro_is_in_a_backup() {
         let mut m = Cabled::new("macro-backups");

@@ -975,8 +975,8 @@ impl SteamController {
     }
 
     /// The slot to open for a write. Right after our own open and close, hid-steam may still be
-    /// re-registering the controller (its battery isn't back yet): say so instead of reporting
-    /// it as gone, which would show the device as disconnected.
+    /// re-registering the controller (its battery isn't back yet): say so, instead of telling
+    /// the user to turn on a controller that is on.
     fn slot_to_open(&self) -> io::Result<usize> {
         self.connected_slot().ok_or_else(|| {
             let settling = self
@@ -987,7 +987,10 @@ impl SteamController {
                     "the controller is re-registering after the last write; try again in a moment",
                 )
             } else {
-                io::Error::new(io::ErrorKind::NotFound, "no connected slot")
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "the controller isn't connected: turn it on, then try again",
+                )
             }
         })
     }
@@ -2206,13 +2209,19 @@ mod tests {
             "the grace keeps it connected"
         );
         let e = r.d.set("buzz", &Value::Trigger).unwrap_err();
-        assert_ne!(
-            e.kind(),
-            io::ErrorKind::NotFound,
-            "NotFound shows as disconnected"
-        );
         assert!(e.to_string().contains("re-registering"), "{e}");
         assert_eq!(r.outputs().len(), 1);
+    }
+
+    #[test]
+    fn a_buzz_after_the_controller_went_off_says_to_turn_it_on() {
+        let mut r = Rig::new("rig-buzz-went-off", "Y");
+        r.battery(true);
+        r.d.controls().unwrap();
+        r.battery(false); // it went off since the last refresh
+        let e = r.d.set("buzz", &Value::Trigger).unwrap_err();
+        assert!(e.to_string().contains("turn it on"), "{e}");
+        assert!(r.outputs().is_empty());
     }
 
     #[test]

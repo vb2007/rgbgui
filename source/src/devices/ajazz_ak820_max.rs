@@ -5217,6 +5217,36 @@ mod tests {
         backups(dev.backup_dir.take().unwrap());
     }
 
+    /// #367: the keyboard went away, got another picture 1 from another program and came back
+    /// before the next read; the user applies the key colours.
+    #[test]
+    fn colours_applied_over_a_replug_replace_only_what_the_page_showed() {
+        let mut dev = sim_picture();
+        dev.detected = true;
+        refresh(&mut dev, PICTURE_1, [1; 3], PICTURE_1);
+        dev.set("keys", &Value::LedColor(5, [255, 0, 0])).unwrap();
+        // on the dead handle: the first request fails
+        let dir = dev.backup_dir.clone();
+        FAIL_SET.with(|f| f.set(Some(op::GET_LEDPARAM)));
+        dev.set("keys_apply", &Value::Trigger).unwrap_err();
+        FAIL_SET.with(|f| f.set(None));
+        assert!(dev.link.is_none(), "closed");
+        dev.open = std::mem::replace(&mut sim(&[]).open, Box::new(|| unreachable!()));
+        dev.link().unwrap();
+        dev.backup_dir = dir;
+        // again, when no read came in between
+        apply_answers(&mut dev, [7; 3], PICTURE_1);
+        let e = dev.set("keys_apply", &Value::Trigger).unwrap_err();
+        assert!(e.to_string().contains("has changed on the keyboard"), "{e}");
+        assert!(sim_sets(&dev).is_empty());
+        // the page has shown the other picture: replaced, with a backup
+        apply_answers(&mut dev, [7; 3], PICTURE_1);
+        dev.set("keys_apply", &Value::Trigger).unwrap();
+        assert_eq!(sim_sets(&dev), [op::SET_USERPIC; 7]);
+        let kept = backups(dev.backup_dir.take().unwrap());
+        assert!(kept.iter().any(|(_, b)| b[..] == [7; 3 * 128]), "{kept:?}");
+    }
+
     /// Another program changed picture 1 while picture 2 was shown, or while the link was down:
     /// the keys the user didn't set follow the board.
     #[test]
