@@ -4735,7 +4735,9 @@ mod tests {
             ];
             assert_eq!(two, want, "swapped: {swapped}");
             for node in nodes {
-                assert_eq!(mice(vec![node])[0].id(), "g502:046d:c08d", "one alone");
+                let one = mice(vec![node]).remove(0);
+                assert_eq!(one.id(), "g502:046d:c08d", "one alone");
+                assert!(one.gone(), "not open yet: read before a write (#454)");
             }
         }
         assert!(mice(Vec::new()).is_empty());
@@ -4874,9 +4876,12 @@ mod tests {
         m.drop_out(|_| ());
         assert_eq!(found(&mut m), None, "a replug");
         // a Save that got through although its answer was lost
-        let mut m = cut_off_save("own-lost-answer", |f, new| {
-            f.sectors.insert(1, new);
-        });
+        m.press("dpi1@1", Value::Number(1300.0)).unwrap();
+        let new = m.session.as_ref().unwrap().staged.sealed();
+        m.mouse.0.borrow_mut().cut_writes = true;
+        m.press("save@1", Value::Trigger).unwrap_err();
+        m.mouse.0.borrow_mut().cut_writes = false;
+        m.drop_out(|f| drop(f.sectors.insert(1, new)));
         assert_eq!(found(&mut m), None, "a lost answer");
     }
 
@@ -5451,6 +5456,8 @@ mod tests {
         let e = m.press("save@1", Value::Trigger).unwrap_err().to_string();
         assert!(e.contains("nothing was written"), "{e}");
         assert_eq!(writes(&m, from), []);
+        let told = m.session.as_mut().unwrap().changed.take();
+        assert_eq!(told, Some(Changed::Contents));
     }
 
     #[test]
@@ -5545,6 +5552,8 @@ mod tests {
         let e = m.press("save@1", Value::Trigger).unwrap_err().to_string();
         assert!(e.contains("nothing was written"), "{e}");
         assert_eq!(writes(&m, from), []);
+        let told = m.session.as_mut().unwrap().changed.take();
+        assert_eq!(told, Some(Changed::Contents));
         let now = m.mouse.0.borrow().sectors[&1];
         m.press("save@1", Value::Trigger).unwrap();
         assert_eq!(backups(&m).pop().unwrap().1, now);
