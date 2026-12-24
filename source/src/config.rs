@@ -35,7 +35,7 @@ use std::io::{self, ErrorKind::NotFound, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 /// Serialises every save in the process: each one reads, changes and replaces the whole file,
 /// so two at once would drop one device's section.
@@ -213,8 +213,11 @@ fn dir() -> Option<PathBuf> {
 }
 
 /// Unit tests and demo mode (`RGBGUI_MOCK`, which skips the single-instance guard) get a
-/// private directory for `what`, so neither can overwrite the user's real files. Its name has
-/// the time too: process numbers come round again, and an older run's files would be found.
+/// private directory for `what`, so neither can overwrite the user's real files:
+/// `rgbgui-demo-config-<pid>-<start>/rgbgui`. Process numbers come round again, and an older
+/// run's files would be found, so the process's start time is in it too. Not the clock: a
+/// script can read the start time from `/proc/$$/stat`, prepare the directory, and `exec` the
+/// program, which keeps both numbers.
 pub(crate) fn private_dir(what: &str) -> Option<PathBuf> {
     let private = match () {
         _ if cfg!(test) => "test",
@@ -222,14 +225,20 @@ pub(crate) fn private_dir(what: &str) -> Option<PathBuf> {
         _ => return None,
     };
     static RUN: LazyLock<String> = LazyLock::new(|| {
-        let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+        let stat = fs::read_to_string("/proc/self/stat").unwrap_or_default();
         format!(
             "{}-{}",
             std::process::id(),
-            now.unwrap_or_default().as_nanos()
+            start_time(&stat).unwrap_or("0")
         )
     });
     Some(std::env::temp_dir().join(format!("rgbgui-{private}-{what}-{}/rgbgui", *RUN)))
+}
+
+/// The start time in `/proc/<pid>/stat`: field 22. Field 2, the program's name in brackets, can
+/// have spaces and brackets itself.
+fn start_time(stat: &str) -> Option<&str> {
+    stat.rsplit_once(')')?.1.split_whitespace().nth(19)
 }
 
 fn user_dir() -> Option<PathBuf> {
@@ -669,6 +678,18 @@ mod tests {
     fn parse_tolerates_comments_blank_lines_and_spaces() {
         let s = parse("# saved by rgbgui\n\n[z790:048d:5702]\n dled1.count = 60 \n").unwrap();
         assert_eq!(s["z790:048d:5702"], settings(&[("dled1.count", "60")]));
+    }
+
+    #[test]
+    fn the_start_time_is_found_behind_any_program_name() {
+        let rest: Vec<_> = (4..=52).map(|n| n.to_string()).collect();
+        let stat = format!("7 (a) S 1 (b) S {}\n", rest.join(" "));
+        assert_eq!(start_time(&stat), Some("22"));
+        assert_eq!(start_time(""), None);
+        let own = fs::read_to_string("/proc/self/stat").unwrap();
+        let run = format!("-{}-{}", std::process::id(), start_time(&own).unwrap());
+        let dir = private_dir("config").unwrap();
+        assert!(dir.parent().unwrap().to_str().unwrap().ends_with(&run));
     }
 
     #[test]
