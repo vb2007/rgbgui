@@ -213,13 +213,27 @@ pub fn load_saved() -> Vec<(String, Scene)> {
 /// Changes the app's scenes in `scenes.conf` from `old` to `new` (with a `.bak` of the file
 /// before) and returns the ones it holds now. Every other entry stays as it is there: one that
 /// can't be used, or was added or changed by hand since (#405). Refused when the file has
-/// something else than `old` under a name this adds, changes or deletes.
+/// something else than `old` under a name this adds, changes or deletes, or can't be read.
+/// A scene of `old` that's missing in the file comes back: that repairs a file emptied or cut
+/// short while the app runs, but also undoes a delete by hand.
 pub fn store_saved(
     old: &[(String, Scene)],
     new: &[(String, Scene)],
 ) -> io::Result<Vec<(String, Scene)>> {
-    use crate::config::{SCENES, load_in, save_in};
-    let mut section = load_in(SCENES, SAVED_SECTION);
+    use crate::config::{SCENES, file_path, load_in, save_in, try_load_in};
+    let mut section = match try_load_in(SCENES, SAVED_SECTION) {
+        Ok(section) if file_path(SCENES)?.exists() => section,
+        Err(e) if e.kind() != io::ErrorKind::InvalidData => {
+            return Err(io::Error::other(format!("scenes not saved: {e}")));
+        }
+        // Damaged, or moved away since: the `.bak` is a save behind, so the scenes the page
+        // has count instead of its older ones (#432).
+        _ => {
+            let mut section = load_in(SCENES, SAVED_SECTION);
+            section.extend(saved_to(old));
+            section
+        }
+    };
     // what this save adds, changes or deletes must be in the file as the page knew it
     let known = |name: &str| old.iter().find(|(n, _)| n == name).map(|(_, s)| *s);
     let touched = |(name, scene): &&(String, Scene)| known(name) != Some(*scene);
@@ -516,6 +530,54 @@ mod tests {
         save(&mut list, "last").unwrap();
         let names: Vec<&str> = list.iter().map(|s| s.0.as_str()).collect();
         assert_eq!(names, ["day", "evening", "last", "new", "newer"]);
+
+        // the .bak also has an older version of a changed scene: the app's counts (#432), when
+        // the file is damaged and when it was then moved away, and hand-written lines stay
+        for moved in [false, true] {
+            write("evening=static:ff0000\nMovie-Night=off\n");
+            let mut list = load_saved();
+            for scene in [Scene::Rainbow, Scene::Static([0, 0, 255])] {
+                let old = list.clone();
+                save_named(&mut list, "evening", scene).unwrap();
+                list = store_saved(&old, &list).unwrap();
+            }
+            write("evening=static:0000ff\nbroken line\n");
+            if moved {
+                assert_eq!(load_saved()[0].1, Scene::Rainbow, "the .bak's");
+                std::fs::remove_file(&path).unwrap();
+            }
+            save(&mut list, "new").unwrap();
+            assert_eq!(list[0].1, Scene::Static([0, 0, 255]), "moved {moved}");
+            assert_eq!(load_saved(), list);
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert!(text.contains("Movie-Night=off"), "{text}");
+            // and that scene can be changed and deleted without a restart
+            write("broken line\n");
+            save(&mut list, "evening").unwrap();
+            write("broken line\n");
+            assert_eq!(store_saved(&list, &list[1..]).unwrap(), list[1..]);
+        }
+
+        // emptied while the app runs: the page's scenes come back
+        write("day=rainbow\nevening=off\n");
+        let mut list = load_saved();
+        std::fs::write(&path, "").unwrap();
+        save(&mut list, "new").unwrap();
+        let names: Vec<&str> = list.iter().map(|s| s.0.as_str()).collect();
+        assert_eq!(names, ["day", "evening", "new"]);
+
+        // a file that can't be read is told and stays, whatever the .bak has
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink("nowhere", &path).unwrap();
+        let e = save(&mut list.clone(), "day").unwrap_err().to_string();
+        assert!(
+            e.starts_with("scenes not saved: ") && e.contains("nowhere"),
+            "{e}"
+        );
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, bytes).unwrap();
+        let list = load_saved();
         store_saved(&list, &[]).unwrap();
         crate::config::dismiss_notices();
     }
