@@ -5696,9 +5696,10 @@ mod tests {
             "before: layer {} preset {}",
             state.profile, state.hall_preset
         );
+        // the restore must go out even if `deep` moved the preset
         assert!(
-            state.profile == 4 && state.hall_preset == CUSTOM_PRESET,
-            "needs key layer 2 and Custom: not writing"
+            state.profile == 4 && (step == "restore" || state.hall_preset == CUSTOM_PRESET),
+            "needs key layer 2, and Custom for deep: not writing"
         );
         eprintln!("SET {:02x?}", &frame[..26]);
         link.write(&frame)
@@ -5708,7 +5709,16 @@ mod tests {
             "after: layer {} preset {}",
             after.profile, after.hall_preset
         );
-        assert_eq!(after, state, "another setting moved");
+        let expected = State {
+            // a restore from another preset may select Custom: the last step sets the user's own
+            hall_preset: if step == "restore" {
+                after.hall_preset
+            } else {
+                state.hall_preset
+            },
+            ..state
+        };
+        assert_eq!(after, expected, "another setting moved");
     }
 
     #[test]
