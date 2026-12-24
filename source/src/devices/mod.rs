@@ -27,6 +27,7 @@ pub mod ajazz_ak820_max;
 pub mod fans;
 pub mod g502;
 pub mod g733;
+pub mod g733_sound;
 pub mod gigabyte_fusion2;
 pub mod gigabyte_rtx4060ti;
 pub mod hyperx_dram;
@@ -50,6 +51,7 @@ drivers! {
     fans,
     g502,
     g733,
+    g733_sound,
     hyperx_dram,
     mock,
     gigabyte_fusion2,

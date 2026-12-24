@@ -1,5 +1,6 @@
 //! Fake devices covering every control type, for UI work, CI and e2e tests (`RGBGUI_MOCK=1`).
 
+use super::g733_sound::{self, Eq, Status};
 use crate::model::{
     Action, Control, Device, DeviceKind, Key, Kind, Macro, MacroSize, Rgb, Scene, ScenePlan, Step,
     StepKind, Value, apply,
@@ -10,7 +11,34 @@ pub fn probe() -> io::Result<Vec<Box<dyn Device>>> {
     Ok(mocks()
         .into_iter()
         .map(|m| Box::new(m) as Box<dyn Device>)
+        .chain([Box::new(MockSound(Eq::default())) as Box<dyn Device>])
         .collect())
+}
+
+/// The headset equalizer's page, without the sound.
+struct MockSound(Eq);
+
+impl Device for MockSound {
+    fn id(&self) -> String {
+        "mock:sound".into()
+    }
+    fn name(&self) -> String {
+        "Mock sound (on this PC)".into()
+    }
+    fn kind(&self) -> DeviceKind {
+        DeviceKind::Headset
+    }
+    fn has_lighting(&self) -> bool {
+        false
+    }
+    fn controls(&mut self) -> io::Result<Vec<Control>> {
+        Ok(g733_sound::page(&self.0, Status::On, None, None))
+    }
+    fn set(&mut self, control: &str, value: &Value) -> io::Result<()> {
+        apply(&mut self.controls()?, control, value)?;
+        g733_sound::change(&mut self.0, control, value);
+        Ok(())
+    }
 }
 
 fn mocks() -> Vec<Mock> {

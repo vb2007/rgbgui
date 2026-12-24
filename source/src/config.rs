@@ -13,6 +13,8 @@
 //! - `key-modes.conf`: the AK820 MAX keys this app put in a toggle, mod-tap or DKS mode,
 //!   which the board can't report back (`devices::ajazz_ak820_max`), through `try_load_in` and
 //!   `save_in`.
+//! - `sound.conf` (`SOUND`): the headset equalizer done on this PC (`devices::g733_sound`),
+//!   through `load_in` and `save_in`.
 //!
 //! Run one instance at a time: with two, the last save wins.
 //! Each file is sections of `key=value` lines:
@@ -52,6 +54,9 @@ pub fn load(device_id: &str) -> Settings {
 pub fn save(device_id: &str, settings: &Settings) -> io::Result<()> {
     save_with(&file_path(CALIBRATION)?, device_id, settings, false)
 }
+
+/// The equalizer done on this PC (#311).
+pub const SOUND: &str = "sound.conf";
 
 /// The saved scenes' file (#172).
 pub const SCENES: &str = "scenes.conf";
