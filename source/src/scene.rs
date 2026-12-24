@@ -193,7 +193,7 @@ pub fn try_load_saved() -> io::Result<Vec<(String, Scene)>> {
 /// `config::notices` tells about it and about each entry that can't be used (#405).
 pub fn load_saved() -> Vec<(String, Scene)> {
     use crate::config::{SCENES, file_path, load_in, note_unsaved};
-    const NAMED: usize = 5; // the notice names this many, so it stays short
+    const NAMED: usize = 3; // the notice names this many, so it stays short
     let (saved, unused) = saved_from(&load_in(SCENES, SAVED_SECTION));
     if let (false, Ok(path)) = (unused.is_empty(), file_path(SCENES)) {
         let mut lines = unused.iter().take(NAMED).cloned().collect::<Vec<_>>();
@@ -431,7 +431,7 @@ mod tests {
         let mut list = load_saved();
         assert_eq!(list, saved[..1]);
         let told = crate::config::notices();
-        for name in ["\"\"", "[x", "Movie-Night", "a#b", "later"] {
+        for name in ["\"\"", "\"Movie-Night\"", "\"[x\"", "\nand 2 more\n"] {
             assert!(told.contains(name), "{name}: {told}");
         }
         crate::config::dismiss_notices();
@@ -472,10 +472,10 @@ mod tests {
             "{told}"
         );
         assert!(
-            told.contains("\"s24\"") && !told.contains("\"s25\""),
+            told.contains("\"s22\"") && !told.contains("\"s23\""),
             "{told}"
         );
-        assert!(told.contains("\nand 2 more\n"), "{told}");
+        assert!(told.contains("\nand 4 more\n"), "{told}");
         for left in (0..27).rev() {
             let old = list.clone();
             list.remove(0);
