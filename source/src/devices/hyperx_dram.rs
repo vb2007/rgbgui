@@ -8,7 +8,7 @@
 //! Safety: `encode` only emits registers on the allowlist (`writable`), and the driver refuses
 //! to send anything else. Readback isn't known to work, so the state lives on the host.
 
-use crate::model::{Control, Device, DeviceKind, Kind, Scene, ScenePlan, Value, apply};
+use crate::model::{Control, Device, DeviceKind, Kind, Reconnect, Scene, ScenePlan, Value, apply};
 use crate::transport::i2c::{self, Adapter, I2c};
 use std::{fs, io, thread, time::Duration};
 
@@ -569,6 +569,8 @@ pub struct HyperxDram {
     bus: Option<Box<dyn Bus>>,
     /// The 0xEC echo was seen on this handle, so writes may go out.
     verified: bool,
+    /// Not reported to `take_reconnected` yet: the DIMMs may have booted into their rainbow.
+    fresh: bool,
 }
 
 impl HyperxDram {
@@ -646,6 +648,7 @@ impl HyperxDram {
             state,
             bus: None,
             verified: false,
+            fresh: true,
         }
     }
 
@@ -866,7 +869,9 @@ fn update(
         )?;
         return Ok((next, Some(encode_factory())));
     }
-    if index(&next, "mode") != index(state, "mode") {
+    // from an unknown mode there is no other mode's timing to leak, only what a restore set
+    // ahead of the mode (#287)
+    if index(state, "mode").is_some_and(|mode| index(&next, "mode") != Some(mode)) {
         forget_timers(&mut next);
     }
     // A change to a control the current mode doesn't use (a strip's LED colours outside the
@@ -1074,6 +1079,7 @@ impl Device for HyperxDram {
             state,
             bus,
             verified,
+            ..
         } = self;
         change(state, blocks, control, value, |writes| {
             if bus.is_none() {
@@ -1106,11 +1112,41 @@ impl Device for HyperxDram {
             })
         })
     }
+
+    /// The DIMMs boot into the factory rainbow (#43). The mode comes last: until it is known the
+    /// others are only kept, so a restore is the one write that carries the whole look.
+    fn volatile_controls(&self) -> &'static [&'static str] {
+        &[
+            "brightness",
+            "color",
+            "slot0",
+            "slot1",
+            "slot2",
+            "slot3",
+            "timer",
+            "on_time",
+            "off_time",
+            "delay",
+            "change",
+            "mode",
+        ]
+    }
+    fn write_only(&self) -> bool {
+        true
+    }
+    fn forget_shown(&mut self) {
+        forget_written(&mut self.state, &self.blocks, &[]);
+    }
+    /// Once, when the bus first opens: nothing says whether the DIMMs lost power since.
+    fn take_reconnected(&mut self) -> Option<Reconnect> {
+        (self.bus.is_some() && std::mem::take(&mut self.fresh)).then_some(Reconnect::PoweredOn)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::worker::Command;
 
     const START: Write = (0xE1, 0x01);
     const END: [Write; 2] = [(0xE1, 0x02), (0xE1, 0x03)];
@@ -2205,5 +2241,174 @@ mod tests {
         for s in [ddr5, other_vendor, other_part, vec![0; 100]] {
             assert_eq!(identify(&s), None);
         }
+    }
+
+    /// The commands of a user who turns the restore switch on, then sets `changes`.
+    fn by_hand(id: &str, changes: &[(&str, Value)]) -> Vec<Command> {
+        let on = [(crate::restore::TOGGLE, Value::Bool(true))];
+        let set = |(control, value): &(&str, Value)| Command::Set {
+            device: id.into(),
+            control: control.to_string(),
+            value: value.clone(),
+        };
+        on.iter().chain(changes).map(set).collect()
+    }
+
+    /// Runs the app's worker over `commands` on sticks named `name`: what went on the bus.
+    fn run_worker(name: &str, bus: &FakeBus, commands: Vec<Command>) -> Vec<Write> {
+        let mut d = dram_on(bus);
+        d.adapter.name = name.into();
+        let (tx, rx) = std::sync::mpsc::channel();
+        commands.into_iter().for_each(|c| tx.send(c).unwrap());
+        drop(tx);
+        crate::worker::run(vec![Box::new(d)], rx, |_| {});
+        std::mem::take(&mut *bus.log.lock().unwrap())
+    }
+
+    /// The saved section of the sticks named `name`, which it removes.
+    fn take_saved(name: &str) -> crate::config::Settings {
+        use crate::config::{SETTINGS, load_in, save_in};
+        let id = format!("hyperx_dram:{name}");
+        let saved = load_in(SETTINGS, &id);
+        save_in(SETTINGS, &id, &Default::default()).unwrap();
+        saved
+    }
+
+    #[test]
+    fn a_restore_sends_the_last_look_in_one_double_write() {
+        let mode = |m| ("mode", Value::Index(m));
+        let bright = ("brightness", Value::Number(100.0));
+        let red = ("color", Value::Color([0xFF, 0, 0]));
+        let two = Scene::TwoColour([0xFF, 0, 0], [0, 0, 0xFF]);
+        // (look, what the user sets, then a scene)
+        let looks = [
+            (
+                "static red",
+                vec![mode(STATIC), red.clone(), bright.clone()],
+                None,
+            ),
+            ("two colours", vec![], Some(two)),
+            (
+                "blink with a time of its own",
+                vec![
+                    mode(BLINK),
+                    red.clone(),
+                    bright.clone(),
+                    ("on_time", Value::Number(500.0)),
+                ],
+                None,
+            ),
+            // the Comet's timer must not end up in the Rainbow, nor the Two colours' LEDs
+            (
+                "a scene over a comet",
+                vec![
+                    mode(COMET),
+                    red.clone(),
+                    bright.clone(),
+                    ("timer", Value::Number(700.0)),
+                ],
+                Some(Scene::Rainbow),
+            ),
+            (
+                "off",
+                vec![mode(STATIC), red.clone(), bright.clone(), mode(OFF)],
+                None,
+            ),
+        ];
+        for (look, changes, scene) in looks {
+            let name = format!("restore {look}");
+            let bus = FakeBus::default();
+            let mut commands = by_hand(&format!("hyperx_dram:{name}"), &changes);
+            commands.extend(scene.map(Command::Scene));
+            let hand = run_worker(&name, &bus, commands);
+            // the next app start, however often it refreshes and is asked again
+            let start = vec![Command::Refresh, Command::Restore, Command::Refresh];
+            let restored = run_worker(&name, &bus, start);
+            println!("RAM, {look}\n by hand:  {hand:02x?}\n restored: {restored:02x?}");
+            assert!(!restored.is_empty(), "{look}");
+            assert!(hand.ends_with(&restored), "{look}");
+            let (first, second) = restored.split_at(restored.len() / PASSES);
+            assert_eq!(first, second, "{look}: one write, sent twice");
+            assert!(
+                first.iter().filter(|w| **w == (REG_APPLY, 0x01)).count() <= 3,
+                "{look}: one change"
+            );
+            // and `rgbgui --apply` the same
+            let mut d = dram_on(&bus);
+            d.adapter.name = name.clone();
+            crate::worker::apply(vec![Box::new(d)]);
+            assert_eq!(*bus.log.lock().unwrap(), restored, "{look}");
+            take_saved(&name);
+        }
+    }
+
+    #[test]
+    fn a_reset_replaces_the_saved_look() {
+        let name = "restore reset";
+        let bus = FakeBus::default();
+        let changes = [
+            ("mode", Value::Index(STATIC)),
+            ("color", Value::Color(RED)),
+            ("reset", Value::Trigger),
+        ];
+        run_worker(
+            name,
+            &bus,
+            by_hand(&format!("hyperx_dram:{name}"), &changes),
+        );
+        let saved = take_saved(name);
+        assert_eq!(saved["mode"], "choice:Rainbow");
+        assert_eq!(saved["timer"], "number:2000");
+        assert_eq!(saved["brightness"], "number:100");
+        assert!(!saved.contains_key("color"));
+    }
+
+    #[test]
+    fn a_look_that_only_partly_reached_the_dimms_isnt_restored() {
+        let name = "restore partial";
+        let id = format!("hyperx_dram:{name}");
+        let changes = [
+            ("mode", Value::Index(STATIC)),
+            ("color", Value::Color(RED)),
+            ("mode", Value::Index(COMET)),
+        ];
+        let bus = FakeBus::default();
+        let sent = run_worker(name, &bus, by_hand(&id, &changes[..2])).len();
+        take_saved(name);
+        // the bus fails inside the switch to Comet: the page shows "—", so nothing is kept
+        let bus = FakeBus {
+            fail_at: Some(sent + 2),
+            ..FakeBus::default()
+        };
+        run_worker(name, &bus, by_hand(&id, &changes));
+        let saved = take_saved(name);
+        assert_eq!(saved.keys().collect::<Vec<_>>(), [crate::restore::TOGGLE]);
+    }
+
+    #[test]
+    fn a_mute_controller_gets_no_restore() {
+        let name = "restore mute";
+        let id = format!("hyperx_dram:{name}");
+        let changes = [("mode", Value::Index(STATIC)), ("color", Value::Color(RED))];
+        run_worker(name, &FakeBus::default(), by_hand(&id, &changes));
+        let mute = FakeBus {
+            mute: true,
+            ..FakeBus::default()
+        };
+        assert_eq!(run_worker(name, &mute, vec![Command::Restore]), []);
+        assert_eq!(
+            take_saved(name)["mode"],
+            "choice:Static",
+            "kept for the next try"
+        );
+    }
+
+    #[test]
+    fn nothing_is_saved_or_restored_with_the_switch_off() {
+        let name = "restore off";
+        let bus = FakeBus::default();
+        run_worker(name, &bus, vec![Command::Scene(Scene::Rainbow)]);
+        assert_eq!(run_worker(name, &bus, vec![Command::Restore]), []);
+        assert!(take_saved(name).is_empty(), "off by default");
     }
 }
