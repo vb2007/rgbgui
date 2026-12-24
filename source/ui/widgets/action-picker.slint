@@ -10,6 +10,7 @@ export component ActionPicker inherits VerticalLayout {
     in property <int> max-keys;
     in property <bool> enabled: true;
     in property <string> label; // the control's label, for accessible names
+    in property <string> noun: "key"; // what gets the action
     out property <bool> ready: chord-mode ? chord.length > 0 : picked >= 0;
     out property <int> named: chord-mode ? -1 : picked; // an option index, or -1 for the chord
     out property <[int]> chord;
@@ -23,7 +24,7 @@ export component ActionPicker inherits VerticalLayout {
 
         // not the group's own title, which doesn't wrap (#376)
         title := Text {
-            text: root.label + ": set the selected keys to";
+            text: root.label + ": set the selected " + root.noun + "s to";
             color: root.enabled ? Palette.control-foreground : Theme.muted;
             wrap: word-wrap;
             accessible-role: none;

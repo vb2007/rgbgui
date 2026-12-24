@@ -1356,8 +1356,9 @@ fn dks_controls(host: &Host) -> Vec<Control> {
     ]
 }
 
-const HALL_NOTE: &str = "The keyboard can't report these values. If a key shows \u{2014}, changing \
-                         one of them sets its others to the defaults.";
+const HALL_NOTE: &str = "The keyboard can't report these values, so the page shows the ones last \
+                         set here. If a key shows \u{2014}, changing one of its values sets the \
+                         others to the defaults.";
 
 /// The controls for `state`, plus what the host keeps in `host`. Layer-0 controls are greyed
 /// while the keyboard is on another layer.
@@ -1375,6 +1376,9 @@ pub fn controls_for(revision: &str, state: &State, host: &Host) -> Vec<Control> 
             .filter(|c| HALL_PER_KEY.contains(&c.id.as_str()))
         {
             c.enabled = false;
+            if c.id == "hall_dks" {
+                c.unavailable = Some("pick the Custom switch preset first".into());
+            }
         }
     }
     // always present, so the row keeps its controls (and open popups) across preset changes
@@ -1397,6 +1401,9 @@ pub fn controls_for(revision: &str, state: &State, host: &Host) -> Vec<Control> 
             .filter(|c| LAYER0_CONTROLS.contains(&c.id.as_str()))
         {
             c.enabled = false;
+            if c.id == "hall_dks" {
+                c.unavailable = Some("pick Layer 1 under \"Active key layer\" first".into());
+            }
         }
     }
     controls
@@ -1455,6 +1462,7 @@ fn all_controls(revision: &str, state: &State, host: &Host) -> Vec<Control> {
             "Effect",
             choice(EFFECTS.iter().map(|(_, n)| *n), effect),
         )
+        .help("Speed, colours and Direction are greyed out for effects without them.")
         .group("Lighting"),
         Control::new(
             "brightness",
@@ -5283,6 +5291,18 @@ mod tests {
         for id in LAYER0_CONTROLS {
             assert!(!enabled(id), "{id} greyed on layer 4");
         }
+        // the grid says what to do (#502)
+        let why = |c: &[Control]| {
+            let dks = c.iter().find(|c| c.id == "hall_dks").unwrap();
+            dks.unavailable.clone().unwrap_or_default()
+        };
+        assert!(why(&c).contains("Layer 1"), "{}", why(&c));
+        let preset = State {
+            hall_preset: 0,
+            ..state.clone()
+        };
+        let c = controls_for("1.13", &preset, &Host::default());
+        assert!(why(&c).contains("Custom switch preset"), "{}", why(&c));
         assert!(
             enabled("brightness") && enabled("effect"),
             "lighting has no layer"
@@ -5292,6 +5312,7 @@ mod tests {
             ..state.clone()
         };
         let c = controls_for("1.13", &custom, &Host::default());
+        assert_eq!(why(&c), "");
         assert!(
             LAYER0_CONTROLS
                 .iter()
