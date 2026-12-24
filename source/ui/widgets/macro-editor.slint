@@ -118,6 +118,7 @@ component StepRow inherits Rectangle {
                     accessible-label: root.label + " " + root.name + " key";
                     accessible-id: root.aid + "/key";
                     clicked => {
+                        key-button.focus(); // see fit-combobox.slint, show-list
                         keys.show();
                     }
                 }
@@ -490,13 +491,14 @@ export component MacroEditor inherits VerticalLayout {
             spacing: Theme.gap;
             alignment: start;
 
-            Button {
+            save := Button {
                 text: Backend.macro-edit.saving ? "Saving…" : "Save macro";
                 accessible-label: "Save " + Backend.macro-edit.name + " to the device";
                 accessible-id: root.aid + "/save";
                 enabled: root.can-edit && Backend.macro-edit.dirty && Backend.macro-edit.problem == "";
                 clicked => {
                     if Backend.macro-edit.bound && Backend.macro-edit.steps.length == 0 {
+                        save.focus(); // see fit-combobox.slint, show-list
                         confirm.show();
                     } else {
                         Backend.macro-save();
