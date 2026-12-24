@@ -804,8 +804,8 @@ pub trait Device: Send {
         false
     }
     /// What the reads since the last call found changed on the device. The driver's own writes
-    /// don't count, nor does what is loaded for the first time. The worker asks after each read
-    /// that worked, and refuses the commands sent before the page showed the change (#411).
+    /// don't count, nor does what is loaded for the first time. The worker asks after each read,
+    /// also a failed one, and refuses the commands sent before the page showed the change (#411).
     fn take_changed(&mut self) -> Option<Changed> {
         None
     }
