@@ -11,6 +11,7 @@
 //! without it the GPU gets a readout saying what to install.
 
 use crate::fand::client::{request as fand, socket as fand_socket};
+use crate::fand::other_talkers;
 use crate::model::{Control, Device, DeviceKind, Kind, Value};
 use crate::nvml;
 use serde_json::{Value as Json, json};
@@ -194,17 +195,42 @@ fn sensor_for(fan: &str, status: &Json) -> Option<String> {
 
 /// What the user reads when the helper can't be reached or refuses.
 fn why(e: &io::Error) -> String {
+    why_beside(e, &other_talkers(Path::new("/proc")))
+}
+
+/// `others`: the fan programs root runs now. The helper refuses to start beside them, but its
+/// own process among them means it did start, so then they aren't the reason (#366).
+fn why_beside(e: &io::Error, others: &[String]) -> String {
+    let refused = !others.is_empty() && !others.iter().any(|o| o == "rgbgui-fand");
     match e.kind() {
+        // the helper's own refusal
+        io::ErrorKind::Other => e.to_string(),
+        io::ErrorKind::PermissionDenied => {
+            "join the rgbgui group, then log in again: sudo usermod -aG rgbgui $USER".into()
+        }
+        _ if refused => {
+            let names: Vec<&str> = others
+                .iter()
+                .map(|o| match o.as_str() {
+                    "coolercontrold" => "CoolerControl",
+                    o => o,
+                })
+                .collect();
+            format!(
+                "only one program can control the fans. Running now: {}. To use the fan helper \
+                 instead, once it's installed: sudo systemctl disable --now {}; sudo systemctl \
+                 enable --now rgbgui-fand.socket rgbgui-fand.service",
+                names.join(" and "),
+                others.join(" ")
+            )
+        }
         io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => {
             "the fan helper isn't running; once it's installed: \
              sudo systemctl enable --now rgbgui-fand.socket rgbgui-fand.service"
                 .into()
         }
-        io::ErrorKind::PermissionDenied => {
-            "join the rgbgui group, then log in again: sudo usermod -aG rgbgui $USER".into()
-        }
-        // the helper's own refusal, or a timeout that already says so
-        io::ErrorKind::Other | io::ErrorKind::TimedOut => e.to_string(),
+        // a timeout already says so
+        io::ErrorKind::TimedOut => e.to_string(),
         _ => format!("the fan helper didn't answer: {e}"),
     }
 }
@@ -1114,6 +1140,38 @@ mod tests {
                 "the fan helper offers no fans"
             )]
         );
+    }
+
+    /// The helper refuses to start beside another fan program: the page names it (#366).
+    #[test]
+    fn another_fan_program_is_named_as_the_reason() {
+        let why = |kind: io::ErrorKind, others: &[&str]| {
+            let others: Vec<String> = others.iter().map(|o| o.to_string()).collect();
+            why_beside(&io::Error::new(kind, "its own words"), &others)
+        };
+        let cooler = "only one program can control the fans. Running now: CoolerControl. To use the fan helper instead, once it's installed: sudo systemctl disable --now coolercontrold; sudo systemctl enable --now rgbgui-fand.socket rgbgui-fand.service";
+        use io::ErrorKind::*;
+        // no socket, a dead one, one that closes on us, and one nobody answers
+        for kind in [NotFound, ConnectionRefused, ConnectionReset, TimedOut] {
+            assert_eq!(why(kind, &["coolercontrold"]), cooler, "{kind:?}");
+        }
+        let both = why(NotFound, &["coolercontrold", "fancontrol"]);
+        assert!(
+            both.contains("now: CoolerControl and fancontrol. To"),
+            "{both}"
+        );
+        assert!(
+            both.contains("disable --now coolercontrold fancontrol;"),
+            "{both}"
+        );
+        // it runs, or it answered: they aren't the reason
+        assert_eq!(
+            why(NotFound, &["coolercontrold", "rgbgui-fand"]),
+            NOT_RUNNING
+        );
+        assert_eq!(why(Other, &["coolercontrold"]), "its own words");
+        assert_eq!(why(PermissionDenied, &["coolercontrold"]), NO_GROUP);
+        assert_eq!(why(NotFound, &[]), NOT_RUNNING);
     }
 
     #[test]
