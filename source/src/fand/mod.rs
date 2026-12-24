@@ -177,9 +177,10 @@ impl Helper {
         };
         let left: Vec<String> = h.state.saved.keys().cloned().collect();
         for id in left {
-            h.log
-                .push(format!("{id}: handed back after an earlier run"));
-            h.restore(&id);
+            if h.restore(&id) {
+                h.log
+                    .push(format!("{id}: handed back after an earlier run"));
+            }
         }
         let (settings, bad) = load_conf(conf);
         h.log.extend(bad);
@@ -336,7 +337,9 @@ impl Helper {
             .cloned()
             .collect();
         for id in stranded {
-            self.restore(&id);
+            if self.restore(&id) {
+                self.log.push(format!("{id}: handed back on a retry"));
+            }
         }
     }
 
@@ -356,9 +359,12 @@ impl Helper {
                     }
                 }
                 Action::Release(id, why) => {
-                    self.log.push(format!("{id}: handed back: {why}"));
-                    self.notes.insert(id.clone(), why);
-                    self.restore(&id);
+                    self.notes.insert(id.clone(), why.clone());
+                    let how = match self.restore(&id) {
+                        true => "handed back",
+                        false => "not handed back yet",
+                    };
+                    self.log.push(format!("{id}: {how}: {why}"));
                 }
                 Action::Forget(id, why) => {
                     self.log.push(format!("{id}: {why}"));
@@ -373,10 +379,10 @@ impl Helper {
     }
 
     /// Back to the saved state. If that fails the fan goes to 100 % and its entry stays, so
-    /// a later `--restore` tries again.
-    fn restore(&mut self, id: &str) {
+    /// a later `--restore` tries again. True once there's nothing left to hand back.
+    fn restore(&mut self, id: &str) -> bool {
         let Some(saved) = self.state.saved.get(id).cloned() else {
-            return;
+            return true;
         };
         let Some(b) = self.backend(id) else {
             // retried every second: log it once, not each time
@@ -385,7 +391,7 @@ impl Helper {
                 self.log.push(format!("{id}: {msg}"));
                 self.notes.insert(id.into(), msg);
             }
-            return;
+            return false;
         };
         match b.restore(id, &saved) {
             Ok(()) => {
@@ -393,6 +399,7 @@ impl Helper {
                 if let Err(e) = self.state.persist() {
                     self.log.push(format!("can't save the state file: {e}"));
                 }
+                true
             }
             Err(e) => {
                 let full = b.set(id, 100);
@@ -405,6 +412,7 @@ impl Helper {
                     self.log.push(format!("{id}: {msg}"));
                     self.notes.insert(id.into(), msg);
                 }
+                false
             }
         }
     }
@@ -862,6 +870,32 @@ mod tests {
             h.tick(f64::from(t));
         }
         assert_eq!(h.backends.len(), 1, "added once");
+    }
+
+    /// A crash left a fan manual, and the GPU comes late at the next start.
+    #[test]
+    fn a_fan_left_by_a_crash_waits_for_a_late_gpu_and_is_logged_once_handed_back() {
+        let (g, p) = (FakeGpu::new(50), Paths::new("late-crash"));
+        fs::write(p.state(), format!("{}\tdefault\n", fan0())).unwrap();
+        let mut h = Helper::start(Vec::new(), &p.state(), &p.conf());
+        let log = h.take_log().join("\n");
+        assert!(
+            !log.contains("handed back") && log.contains("entry kept"),
+            "{log}"
+        );
+        assert!(fs::read_to_string(p.state()).unwrap().contains(&fan0()));
+        let gpu = g.clone();
+        h.add_when_ready(move || Some(Box::new(Nvidia::new(gpu.clone()))));
+        h.tick(10.0);
+        assert_eq!(
+            h.take_log(),
+            [format!("{}: handed back on a retry", fan0())]
+        );
+        assert_eq!(
+            g.s.borrow().writes,
+            [format!("SetDefaultFanSpeed_v2({PCI}, 0)")]
+        );
+        assert_eq!(fs::read_to_string(p.state()).unwrap(), "");
     }
 
     #[test]
