@@ -404,10 +404,17 @@ fn step(
                 let low = fan.duty.is_some_and(|d| d < FOLLOW_BELOW);
                 let followed = low && (speed as f32) < full as f32 * (1.0 - REACTS);
                 if !(rose || followed) {
+                    // so near the top (a high minimum, the failsafe) even a good fan hardly slows
+                    let near_top = fan.duty.is_some_and(|d| d > 80);
                     return Err(Stop::Release(
-                        "writes have no effect on its speed (best effort: NVML may report \
-                         intended speed)"
-                            .into(),
+                        match near_top {
+                            true => "couldn't be checked: it had to stay near full speed",
+                            false => {
+                                "writes have no effect on its speed (best effort: NVML may report \
+                                 intended speed)"
+                            }
+                        }
+                        .into(),
                     ));
                 }
                 fan.phase = Phase::Running;
@@ -639,7 +646,14 @@ mod tests {
             ..setting()
         };
         // how fast the fan follows its duty: a slow one, and one that ignores it
-        for (follows, card_min, proven) in [(0.15, 30, true), (0.15, 75, true), (0.0, 30, false)] {
+        let (stuck, unknown) = ("writes have no effect", "couldn't be checked");
+        for (follows, card_min, stop) in [
+            (0.15, 30, None),
+            (0.15, 75, None),
+            (0.0, 30, Some(stuck)),
+            (0.15, 88, Some(unknown)),
+            (0.15, 95, Some(unknown)),
+        ] {
             let mut c = Controller::default();
             c.enable("f", FanKind::Gpu { card_min }, full.clone());
             let (mut rpm, mut duty, mut lowest, mut why) = (3379.0, 100, 100, None);
@@ -652,13 +666,13 @@ mod tests {
                 rpm += (3379.0 * duty as f32 / 100.0 - rpm) * follows;
             }
             assert_eq!(lowest, FOLLOW_AT.max(card_min), "never below the floor");
-            match proven {
-                true => {
+            match stop {
+                None => {
                     assert_eq!(why, None);
                     assert_eq!(c.fans()["f"].phase, Phase::Running);
                     assert_eq!(duty, 100, "back at its curve");
                 }
-                false => assert!(why.unwrap().starts_with("writes have no effect")),
+                Some(s) => assert!(why.unwrap().starts_with(s), "minimum {card_min}"),
             }
         }
     }
