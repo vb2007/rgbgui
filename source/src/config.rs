@@ -18,6 +18,8 @@
 //! Each save first copies the old file to `<file>.bak`, unless it is empty or damaged. A file
 //! that can't be read counts as its `.bak` (not for `try_load_in`), and `notices` tells the
 //! user; the next save keeps a damaged one as `<file>.bad.<number>` (#357).
+//! A file may be a link (#404): a save replaces its target and never the link. A link whose
+//! target is missing counts as a file that can't be read. The copies stay beside the link.
 //! Run one instance at a time: with two, the last save wins.
 //! Each file is sections of `key=value` lines:
 //!
@@ -28,7 +30,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, ErrorKind::NotFound, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -248,6 +250,7 @@ fn save_to(path: &Path, device_id: &str, settings: &Settings) -> io::Result<()> 
 
 fn write_section(path: &Path, device_id: &str, settings: &Settings) -> io::Result<()> {
     check(device_id, settings)?;
+    let file = &behind_link(path)?;
     let mut sections = match read_current(path) {
         Ok(sections) => sections,
         Err(e) if e.kind() == io::ErrorKind::InvalidData => {
@@ -275,23 +278,24 @@ fn write_section(path: &Path, device_id: &str, settings: &Settings) -> io::Resul
     } else {
         sections.insert(device_id.to_string(), settings.clone());
     }
-    let dir = path.parent().unwrap_or(Path::new("."));
-    fs::create_dir_all(dir)?;
+    let dir = |p: &Path| p.parent().unwrap_or(Path::new(".")).to_path_buf();
+    fs::create_dir_all(dir(path))?;
     // The new file is whole on the disk before anything is replaced, and the old one stays
     // until the last rename: a crash or a full disk loses neither it nor its .bak.
-    let new = write_temp(path, format(&sections).as_bytes())?;
+    let new = write_temp(file, format(&sections).as_bytes())?;
     let copy = copy.filter(|_| path.exists());
     let copied = match &copy {
-        Some(copy) => fs::read(path)
-            .and_then(|old| write_temp(copy, &old))
-            .and_then(|tmp| put(&tmp, copy)),
+        Some(copy) => fs::read(path).and_then(|old| {
+            let copy = &behind_link(copy).map_err(|e| at(copy, e))?;
+            put(&write_temp(copy, &old)?, copy)
+        }),
         None => Ok(()),
     };
     if let Err(e) = copied {
         let _ = fs::remove_file(&new);
         return Err(e);
     }
-    put(&new, path)?;
+    put(&new, file)?;
     if let (true, Some(u)) = (keep, unread().get_mut(path)) {
         u.keep = false;
         // no copy: the user moved the file away, so they know where it is
@@ -299,8 +303,36 @@ fn write_section(path: &Path, device_id: &str, settings: &Settings) -> io::Resul
     }
     // Make the renames durable. The error is ignored: the file is already replaced, and a
     // failed directory fsync can't be undone here.
-    let _ = fs::File::open(dir).and_then(|d| d.sync_all());
+    let _ = fs::File::open(dir(file)).and_then(|d| d.sync_all());
     Ok(())
+}
+
+/// The file a save replaces: `path`, or what it links to. An error when that is missing, or may
+/// not be written, so a save never puts a file of its own in the link's place.
+fn behind_link(path: &Path) -> io::Result<PathBuf> {
+    if let Some(e) = broken_link(path) {
+        return Err(e);
+    }
+    if !path.is_symlink() {
+        return Ok(path.into());
+    }
+    let target = fs::canonicalize(path)?;
+    if !target.is_file() {
+        return Err(io::Error::other("it links to something that isn't a file"));
+    }
+    // the rename would replace a read-only one all the same; opening it changes nothing
+    fs::File::options().append(true).open(&target)?;
+    Ok(target)
+}
+
+/// Why `path` is missing, when it or a folder above it is a link to nowhere.
+fn broken_link(path: &Path) -> Option<io::Error> {
+    let link = path
+        .ancestors()
+        .find(|p| p.is_symlink() && fs::metadata(p).is_err_and(|e| e.kind() == NotFound))?;
+    let target = fs::read_link(link).unwrap_or_default();
+    let why = format!("it links to {}, which isn't there", target.display());
+    Some(io::Error::new(NotFound, why))
 }
 
 /// Writes a temp file beside `path`, to be renamed over it.
@@ -341,7 +373,7 @@ fn read_backup(path: &Path) -> io::Result<Option<Sections>> {
 /// the app holds came from the `.bak`, so that counts until a save.
 fn read_current(path: &Path) -> io::Result<Sections> {
     let unread = unread().get(path).is_some_and(|u| u.keep);
-    match unread && !path.exists() {
+    match unread && !path.exists() && broken_link(path).is_none() {
         true => Ok(read_backup(path)?.unwrap_or_default()),
         false => read(path),
     }
@@ -353,11 +385,14 @@ fn backup_path(path: &Path) -> PathBuf {
     bak.into()
 }
 
-/// The whole file: empty when it doesn't exist, InvalidData when it isn't ours to parse.
+/// The whole file: empty when it doesn't exist (an error behind a link to nowhere), InvalidData
+/// when it isn't ours to parse.
 fn read(path: &Path) -> io::Result<Sections> {
     let text = match fs::read_to_string(path) {
         Ok(text) => text,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Sections::new()),
+        Err(e) if e.kind() == NotFound => {
+            return broken_link(path).map_or(Ok(Sections::new()), Err);
+        }
         Err(e) => return Err(e), // a non-UTF-8 file is InvalidData too
     };
     parse(&text)
@@ -738,6 +773,147 @@ mod tests {
         assert!(try_load_in("strict.conf", "dev").is_err());
         assert!(!notices().contains("strict.conf"), "{}", notices());
         assert_eq!(load_in("strict.conf", "dev"), settings(&[("a", "1")]));
+    }
+
+    #[test]
+    fn a_save_goes_to_a_links_target_and_the_link_stays() {
+        use std::os::unix::fs::symlink;
+        let d = dir("link");
+        fs::create_dir(d.join("dots")).unwrap();
+        let (path, hop) = (d.join("scenes.conf"), d.join("hop"));
+        let target = d.join("dots/scenes.conf");
+        fs::write(&target, "[dev]\na=1\n\n[other]\nb=2\n").unwrap();
+        // a relative link to a link
+        symlink("dots/scenes.conf", &hop).unwrap();
+        symlink("hop", &path).unwrap();
+        for v in ["2", "3"] {
+            save_to(&path, "dev", &settings(&[("a", v)])).unwrap();
+        }
+        assert!(path.is_symlink() && hop.is_symlink() && !target.is_symlink());
+        assert_eq!(load_from(&target, "dev"), settings(&[("a", "3")]));
+        assert_eq!(load_from(&path, "other"), settings(&[("b", "2")]));
+        // the copy is beside the link, and nothing else is in the target's folder
+        let bak = backup_path(&path);
+        assert_eq!(load_from(&bak, "dev"), settings(&[("a", "2")]));
+        assert_eq!(fs::read_dir(d.join("dots")).unwrap().count(), 1);
+        // a linked .bak stays a link too
+        fs::rename(&bak, d.join("dots/bak")).unwrap();
+        symlink("dots/bak", &bak).unwrap();
+        save_to(&path, "dev", &settings(&[("a", "4")])).unwrap();
+        assert!(bak.is_symlink());
+        assert_eq!(load_from(&bak, "dev"), settings(&[("a", "3")]));
+        // damaged: the bad copy is beside the link, the new file behind it
+        fs::write(&target, "damaged").unwrap();
+        assert_eq!(load_from(&path, "dev"), settings(&[("a", "3")]));
+        save_to(&path, "dev", &settings(&[("a", "5")])).unwrap();
+        assert!(path.is_symlink());
+        assert_eq!(load_from(&target, "dev"), settings(&[("a", "5")]));
+        assert_eq!(load_from(&target, "other"), settings(&[("b", "2")]));
+        assert_eq!(fs::read_dir(d.join("dots")).unwrap().count(), 2);
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_link_to_nowhere_counts_as_its_backup_and_is_never_replaced() {
+        use std::os::unix::fs::symlink;
+        let d = dir("link-nowhere");
+        let old = "[dev]\na=1\n\n[other]\nb=2\n";
+        let (path, dots) = (d.join("scenes.conf"), d.join("dots"));
+        symlink(dots.join("scenes.conf"), &path).unwrap();
+        // no backup: empty, but told
+        assert_eq!(load_from(&path, "dev"), Settings::new());
+        let missing = format!(
+            "it links to {}, which isn't there",
+            dots.join("scenes.conf").display()
+        );
+        let told = |end: &str| {
+            let told = notices();
+            told.lines()
+                .any(|l| l.contains(&missing) && l.contains(end))
+        };
+        assert!(told("no good backup"), "{}", notices());
+        // the strict read of the key marks never takes it for a first start
+        assert!(read(&path).is_err());
+        fs::write(backup_path(&path), old).unwrap();
+        assert_eq!(load_from(&path, "dev"), settings(&[("a", "1")]));
+        assert!(told("uses its backup"), "{}", notices());
+        let e = save_to(&path, "dev", &settings(&[("a", "3")])).unwrap_err();
+        assert!(e.to_string().contains(&missing), "{e}");
+        assert!(path.is_symlink());
+        assert_eq!(
+            fs::read_dir(&d).unwrap().count(),
+            2,
+            "the link and its .bak"
+        );
+        // the target is back: used again, with a copy of it before the first save
+        fs::create_dir(&dots).unwrap();
+        fs::write(dots.join("scenes.conf"), old.replace("b=2", "b=3")).unwrap();
+        save_to(&path, "dev", &settings(&[("a", "3")])).unwrap();
+        assert!(path.is_symlink());
+        assert_eq!(
+            load_from(&dots.join("scenes.conf"), "dev"),
+            settings(&[("a", "3")])
+        );
+        assert_eq!(load_from(&path, "other"), settings(&[("b", "3")]));
+        assert_eq!(
+            fs::read_dir(&d).unwrap().count(),
+            4,
+            "and dots and the .bad copy"
+        );
+
+        // a linked folder that isn't there
+        symlink(d.join("gone"), d.join("folder")).unwrap();
+        let path = d.join("folder/sound.conf");
+        assert!(read_from(&path, "dev").is_err());
+        assert!(notices().contains(&format!("links to {}, which", d.join("gone").display())));
+        assert!(save_to(&path, "dev", &settings(&[("a", "1")])).is_err());
+        assert!(d.join("folder").is_symlink());
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_link_that_loops_or_to_a_file_without_rights_is_told_and_left_alone() {
+        use std::os::unix::fs::symlink;
+        let d = dir("link-no-rights");
+        let new = settings(&[("a", "2")]);
+        let looped = d.join("loop.conf");
+        symlink("loop.conf", &looped).unwrap();
+        assert!(read_from(&looped, "dev").is_err());
+        assert!(
+            notices().contains("loop.conf can't be read"),
+            "{}",
+            notices()
+        );
+        assert!(save_to(&looped, "dev", &new).is_err());
+        assert!(looped.is_symlink());
+        // a device or a folder is never replaced
+        let odd = d.join("odd.conf");
+        symlink(&d, &odd).unwrap();
+        let e = save_to(&odd, "dev", &new).unwrap_err();
+        assert!(e.to_string().contains("isn't a file"), "{e}");
+
+        let (path, dots) = (d.join("sound.conf"), d.join("dots"));
+        let target = dots.join("sound.conf");
+        fs::create_dir(&dots).unwrap();
+        fs::write(&target, "[dev]\na=1\n").unwrap();
+        symlink(&target, &path).unwrap();
+        let mode = |p: &Path, m| fs::set_permissions(p, fs::Permissions::from_mode(m)).unwrap();
+        // the file can't be written, then not read either, then its folder can't be written
+        for (file, folder) in [(0o400, 0o700), (0o000, 0o700), (0o600, 0o500)] {
+            mode(&target, file);
+            mode(&dots, folder);
+            let saved = save_to(&path, "dev", &new);
+            mode(&dots, 0o700);
+            mode(&target, 0o600);
+            assert!(path.is_symlink());
+            if saved.is_err() {
+                // not as root, whom permissions don't stop
+                assert_eq!(fs::read_to_string(&target).unwrap(), "[dev]\na=1\n");
+                assert_eq!(fs::read_dir(&dots).unwrap().count(), 1);
+                assert!(!backup_path(&path).exists());
+            }
+        }
+        fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]
