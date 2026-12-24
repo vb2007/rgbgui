@@ -14,7 +14,7 @@
 use rgbgui::devices::fans::NVIDIA_GPUS;
 use rgbgui::fand::gpu::{Nvidia, NvmlGpu};
 use rgbgui::fand::hwmon::Hwmon;
-use rgbgui::fand::{Backend, Helper, restore_file};
+use rgbgui::fand::{Backend, Helper, other_talkers, restore_file};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::net::{UnixDatagram, UnixListener, UnixStream};
@@ -25,8 +25,6 @@ use std::time::{Duration, Instant};
 const STATE: &str = "/run/rgbgui-fand/state";
 const CONF: &str = "/etc/rgbgui/fans.conf";
 const HWMON: &str = "/sys/class/hwmon";
-/// Programs that write fans themselves: one talker per fan (§3.5).
-const OTHERS: [&str; 3] = ["fancontrol", "coolercontrold", "rgbgui-fand"];
 
 static STOP: AtomicBool = AtomicBool::new(false);
 
@@ -94,7 +92,7 @@ fn run() -> io::Result<()> {
             false => Err(io::Error::other("some fans could not be restored")),
         };
     }
-    let others = other_talkers();
+    let others = other_talkers(Path::new("/proc"));
     if !others.is_empty() {
         return Err(io::Error::other(format!(
             "refusing to start: {} running",
@@ -268,28 +266,6 @@ fn notify(msg: &str) {
         }
         None => sock.send_to(msg.as_bytes(), path),
     };
-}
-
-/// Running programs that write fans, this process left out.
-fn other_talkers() -> Vec<String> {
-    let me = std::process::id();
-    let mut found: Vec<String> = std::fs::read_dir("/proc")
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|e| {
-            e.file_name()
-                .to_str()
-                .and_then(|n| n.parse::<u32>().ok())
-                .is_some_and(|p| p != me)
-        })
-        .filter_map(|e| std::fs::read_to_string(e.path().join("comm")).ok())
-        .map(|c| c.trim().to_string())
-        .filter(|c| OTHERS.contains(&c.as_str()))
-        .collect();
-    found.sort();
-    found.dedup();
-    found
 }
 
 #[cfg(test)]
