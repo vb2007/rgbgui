@@ -179,7 +179,10 @@ fn a_cancel_says_what_is_left_on_the_keyboard() {
     // before the announce there is nothing incomplete
     let mut dev = started(&[]);
     dev.set(ID, &Value::Trigger).unwrap();
-    assert_eq!(shown(&mut dev).1, "Upload stopped. No frame was sent.");
+    assert_eq!(
+        shown(&mut dev).1,
+        "Upload stopped. No picture data was sent."
+    );
     // and a cancel that comes too late does nothing
     dev.set(ID, &Value::Trigger).unwrap();
 }
@@ -220,7 +223,7 @@ fn a_failed_page_ends_the_upload_and_the_link() {
 #[test]
 fn a_suspend_ends_the_upload() {
     // before the first slice (no announce either), and between two
-    for (slices, left) in [(0, "No frame was sent."), (1, INCOMPLETE)] {
+    for (slices, left) in [(0, "No picture data was sent."), (1, INCOMPLETE)] {
         let mut dev = started(&["a501"]);
         for _ in 0..slices {
             dev.background(SLICE, &|| false).unwrap();
@@ -243,8 +246,16 @@ fn an_animation_that_is_not_whole_is_never_announced() {
     dev.animation.as_mut().unwrap().pages[7] = packet(0xAC, &[]);
     dev.background(SLICE, &|| false).unwrap();
     assert_eq!(dev.pacing.last_transfer, last, "sent something");
-    let note = "Upload stopped: not a whole animation. No frame was sent.";
+    let note = "Upload stopped: not a whole animation. No picture data was sent.";
     assert_eq!(shown(&mut dev), (None, note.into()));
+}
+
+#[test]
+fn an_upload_needs_a_state_to_show_meanwhile() {
+    let mut dev = sim(&[]);
+    dev.state = None;
+    let value = Value::Animation(plain(&[RED, BLUE]), 250);
+    assert!(dev.set(ID, &value).is_err() && dev.animation.is_none());
 }
 
 #[test]
@@ -345,7 +356,7 @@ fn quitting_sends_no_more_pages_and_waits_out_the_silence() {
     let log = wire.0.lock().unwrap();
     let from = log.iter().position(|e| e.1[0] == op::SCREEN_START).unwrap();
     let (up, sent) = (two_colours(), &log[from + 1..]);
-    assert!(sent.len() < 100, "went on after the quit");
+    assert!(sent.len() < up.pages.len(), "went on after the quit");
     assert!(sent.iter().zip(&up.pages).all(|(e, page)| e.1 == *page));
     assert!(sent.windows(2).all(|w| w[1].0 - w[0].0 >= SCREEN_GAP));
     assert!(ended - sent.last().unwrap().0 >= POST_SET);
@@ -360,7 +371,7 @@ fn a_screen_that_never_answers_gets_no_frame() {
     dev.background(SLICE, &|| false).unwrap();
     let (progress, note) = shown(&mut dev);
     assert_eq!(progress, None);
-    assert!(note.ends_with("No frame was sent."), "{note}");
+    assert!(note.ends_with("No picture data was sent."), "{note}");
 }
 
 /// The two-colour upload as text, one report a line in hex.

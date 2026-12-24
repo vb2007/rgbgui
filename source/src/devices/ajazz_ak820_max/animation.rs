@@ -159,6 +159,10 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
             ));
         }
         self.link()?;
+        // during the upload `controls` serves this instead of reading the board
+        if self.state.is_none() {
+            return Err(io::Error::other("state not read yet"));
+        }
         up.asleep = self.clock.asleep();
         self.animation = Some(up);
         self.animation_note.clear();
@@ -204,7 +208,7 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
         self.animation_note = if up.announced {
             format!("Upload stopped{why}. {INCOMPLETE}")
         } else {
-            format!("Upload stopped{why}. No frame was sent.")
+            format!("Upload stopped{why}. No picture data was sent.")
         };
         // the outcome shows at once; the refresh after it reads the board
         self.cached = true;
