@@ -288,6 +288,26 @@ mod tests {
         assert_eq!(Temp::new(&gif(2, 0)).load().unwrap().delay, 100);
     }
 
+    /// The GIF of the first test on the board gives exactly the two frames whose reports were
+    /// checked (`two_colours` in the driver's tests).
+    #[test]
+    fn plain_colours_come_out_exact() {
+        let mut bytes = Vec::new();
+        let mut encoder = GifEncoder::new(&mut bytes);
+        for c in [[255, 0, 0, 255], [0, 0, 255, 255]] {
+            let picture = RgbaImage::from_pixel(128, 128, Rgba(c));
+            let delay = Delay::from_numer_denom_ms(250, 1);
+            let frame = Frame::from_parts(picture, 0, 0, delay);
+            encoder.encode_frame(frame).unwrap();
+        }
+        drop(encoder);
+        let file = Temp::new(&bytes);
+        let g = load(file.0.to_str().unwrap(), (128, 128), 25).unwrap();
+        let plain = |c| vec![c; 128 * 128];
+        assert_eq!(g.frames, [plain([255, 0, 0]), plain([0, 0, 255])]);
+        assert_eq!(g.delay, 250);
+    }
+
     #[test]
     fn one_frame_is_a_stored_picture() {
         let file = Temp::new(&gif(1, 100));

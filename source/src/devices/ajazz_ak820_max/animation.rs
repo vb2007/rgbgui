@@ -80,24 +80,14 @@ impl Animation {
         Ok(())
     }
 
-    /// The upload up to page `end`, for the live test.
+    /// The whole upload in one go, for the live test.
     #[cfg(test)]
-    pub(super) fn send_until<T: Transport, C: Clock>(
+    pub(super) fn send_whole<T: Transport, C: Clock>(
         &mut self,
         link: &mut Link<T, C>,
-        end: usize,
     ) -> io::Result<()> {
         self.asleep = link.clock.asleep();
-        let announced = std::cell::Cell::new(self.announced);
-        let left = std::cell::Cell::new(end.saturating_sub(self.sent));
-        // asked once before the announce, then before each page
-        let stop = || {
-            if !announced.replace(true) {
-                return false;
-            }
-            left.replace(left.get().saturating_sub(1)) == 0
-        };
-        link.send_animation(self, Duration::MAX, &stop)
+        link.send_animation(self, Duration::MAX, &|| false)
     }
 }
 

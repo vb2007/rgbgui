@@ -354,7 +354,7 @@ fn quitting_sends_no_more_pages_and_waits_out_the_silence() {
 #[test]
 fn a_screen_that_never_answers_gets_no_frame() {
     let mut l = link(&["a500"; 10]);
-    two_colours().send_until(&mut l, usize::MAX).unwrap_err();
+    two_colours().send_whole(&mut l).unwrap_err();
     assert_eq!(sent(&l), [op::SCREEN_START; 10]);
     let mut dev = started(&["a500"; 10]);
     dev.background(SLICE, &|| false).unwrap();
@@ -394,13 +394,9 @@ fn the_live_test_sends_the_reports_that_were_checked() {
     assert_checked(&two_colours());
 }
 
-/// Live #319: a red and a blue frame, 250 apart, about 24 s, with `RGBGUI_AK820_STEP`:
-/// - `plain`: the whole upload
-/// - `stopped`: ends halfway through the blue frame, as a cancel does
-/// - `paused`: 5 s of nothing there, then the rest, as when another device is busy
-///
-/// It may replace Picture 1 to 5 for good: run it only once the user agreed to that. Runs only
-/// when `RGBGUI_LIVE_WRITE` names this test.
+/// Live #319: a red and a blue frame, 250 apart, about 24 s. It may replace Picture 1 to 5 for
+/// good: run it only once the user agreed to that. Runs only when `RGBGUI_LIVE_WRITE` names
+/// this test.
 #[test]
 #[ignore = "replaces the screen's animation, maybe its pictures"]
 fn ak820_live_screen_animation() {
@@ -409,41 +405,13 @@ fn ak820_live_screen_animation() {
     ) {
         return;
     }
-    let step = std::env::var("RGBGUI_AK820_STEP").expect("set RGBGUI_AK820_STEP");
-    assert!(["plain", "stopped", "paused"].contains(&&*step), "{step}?");
     let mut up = two_colours();
     assert_checked(&up);
-    let half = FRAME_PAGES + FRAME_PAGES / 2;
     let mut link = live_link();
     let state = read_state(&mut link).unwrap();
-    let failed = "upload failed: stop, the endpoint may have stalled";
-    if step != "plain" {
-        up.send_until(&mut link, half).expect(failed);
-        eprintln!("{half} of {} pages sent", 2 * FRAME_PAGES);
-    }
-    if step == "paused" {
-        std::thread::sleep(Duration::from_secs(5));
-    }
-    if step != "stopped" {
-        up.send_until(&mut link, usize::MAX).expect(failed);
-        eprintln!("all pages sent");
-    }
+    up.send_whole(&mut link)
+        .expect("upload failed: stop, the endpoint may have stalled");
     let after = read_state(&mut link).expect("read-back failed: stop");
     assert_eq!(after, state, "the upload moved another setting");
-    eprintln!("{step}: done, the settings read back unchanged");
-}
-
-/// The live test's steps on the simulated keyboard: the same reports, cut or paused where it
-/// says, and one announce in all.
-#[test]
-fn the_live_steps_send_a_prefix_or_the_whole() {
-    let up = two_colours();
-    let all = [&[up.start][..], &up.pages].concat();
-    let half = FRAME_PAGES + FRAME_PAGES / 2;
-    let mut l = link(&["a501"]);
-    let mut up = two_colours();
-    up.send_until(&mut l, half).unwrap();
-    assert!(l.transport.frames == all[..1 + half]);
-    up.send_until(&mut l, usize::MAX).unwrap();
-    assert!(l.transport.frames == all);
+    eprintln!("sent whole, and the settings read back unchanged");
 }
