@@ -51,7 +51,7 @@ To remove it, run `sudo ./uninstall.sh` from the same folder, with the same `--p
 
 ## Scenes
 
-The **Scenes** page, at the top of the device list, shows one lighting look on every device at once: off, one colour, a rainbow or two colours. Each device shows it the closest way it can, and the page lists what each one did. On the G502 a scene is an unsaved change: "Save to mouse" keeps it, and "Discard changes" or a replug undoes it. The graphics card's logo ([#199](https://github.com/vb2007/rgbgui/issues/199)) and the Steam Controller don't take part yet. Up to 20 scenes can be saved under a name; saved scenes also show in the tray menu (the first 10) and work from the command line.
+The **Scenes** page, at the top of the device list, shows one lighting look on every device at once: off, one colour, a rainbow or two colours. Each device shows it the closest way it can, and the page lists what each one did. On the G502 a scene is an unsaved change: "Save to mouse" keeps it, and "Discard changes" or a replug undoes it. The Steam Controller doesn't take part: its light has only a brightness, no colour. Up to 20 scenes can be saved under a name; saved scenes also show in the tray menu (the first 10) and work from the command line.
 
 ## Scenes from the command line
 

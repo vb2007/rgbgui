@@ -1032,6 +1032,12 @@ impl Device for SteamController {
         DeviceKind::Other
     }
 
+    /// Never shown, not even off: the LED only keeps a level while the app holds the
+    /// controller, which costs the gamepad, or with lizard_mode off (#76).
+    fn scene(&self, _: &crate::model::Scene) -> crate::model::ScenePlan {
+        crate::model::ScenePlan::unsupported("its light has only a brightness, no colour")
+    }
+
     fn controls(&mut self) -> io::Result<Vec<Control>> {
         self.poll()?;
         Ok(self.build_controls())
