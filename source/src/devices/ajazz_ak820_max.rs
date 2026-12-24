@@ -603,7 +603,7 @@ pub const KEYS: &[KeyCap] = &[
 
 // ---- Driver ----------------------------------------------------------------------------
 
-use super::backup_root;
+use super::{backup_root, write_backup};
 use crate::model::{
     Action, Control, Device, DeviceKind, Key, Kind, Macro, MacroSize, Rgb, Scene, ScenePlan, Step,
     StepKind, Value,
@@ -3563,13 +3563,17 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
                 let secs = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_or(0, |d| d.as_secs());
-                let dir = backup_root().join(format!("ak820max-{secs}"));
-                std::fs::create_dir_all(&dir)?;
-                self.backup_dir = Some(dir.clone());
-                dir
+                backup_root().join(format!("ak820max-{secs}"))
             }
         };
-        std::fs::write(dir.join(format!("{name}.bin")), bytes)?;
+        let file = format!("{name}.bin");
+        write_backup(&dir, [(&file, bytes)]).map_err(|e| {
+            io::Error::other(format!(
+                "backing up to {} failed ({e}), so the change stopped there",
+                dir.join(&file).display()
+            ))
+        })?;
+        self.backup_dir = Some(dir);
         self.backed_up.push(name.to_string());
         Ok(())
     }
