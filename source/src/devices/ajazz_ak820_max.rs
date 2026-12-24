@@ -2853,6 +2853,17 @@ pub fn keymap_controls(stored: &Stored, actions: &mut Actions) -> Vec<Control> {
             .group("Keymap"),
         );
     }
+    // before the macros, so that the page has one "Keymap" heading
+    let (layers, macros) = stored.loaded();
+    let total = Layer::ALL.len();
+    let state = if layers == total && macros == usize::from(MACRO_SLOTS) {
+        "Loaded".to_string()
+    } else {
+        format!("Loading: {layers} of {total} layers, {macros} of {MACRO_SLOTS} macros")
+    };
+    controls.push(
+        Control::new("keymap_state", "Keymap and macros", Kind::Readout(state)).group("Keymap"),
+    );
     let macros = (0..MACRO_SLOTS)
         .map(|slot| {
             let read = stored.macros[usize::from(slot)]
@@ -2889,16 +2900,6 @@ pub fn keymap_controls(stored: &Stored, actions: &mut Actions) -> Vec<Control> {
             },
         )
         .group("Macros"),
-    );
-    let (layers, macros) = stored.loaded();
-    let total = Layer::ALL.len();
-    let state = if layers == total && macros == usize::from(MACRO_SLOTS) {
-        "Loaded".to_string()
-    } else {
-        format!("Loading: {layers} of {total} layers, {macros} of {MACRO_SLOTS} macros")
-    };
-    controls.push(
-        Control::new("keymap_state", "Keymap and macros", Kind::Readout(state)).group("Keymap"),
     );
     controls
 }
@@ -8916,6 +8917,9 @@ mod tests {
         let c = keymap_controls(&full, &mut actions);
         let state = &c.iter().find(|c| c.id == "keymap_state").unwrap().kind;
         assert_eq!(state, &Kind::Readout("Loaded".into()));
+        let mut headings: Vec<_> = c.iter().map(|c| c.group.as_deref()).collect();
+        headings.dedup();
+        assert_eq!(headings, [Some("Keymap"), Some("Macros")]);
     }
 
     /// The two-page test macro for the live check: 15 × (A down 10 ms, A up 10 ms), repeat 1.
