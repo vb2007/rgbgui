@@ -635,11 +635,10 @@ impl HyperxDram {
                 .group("Per-LED"),
             );
         }
-        state.push(Control::new(
-            "reset",
-            "Reset to factory (rainbow)",
-            Kind::Action,
-        ));
+        state.push(
+            Control::new("reset", "Reset to factory", Kind::Action)
+                .help("The sticks show the rainbow effect again."),
+        );
         Self {
             adapter,
             blocks: blocks.to_vec(),

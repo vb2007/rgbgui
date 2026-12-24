@@ -51,7 +51,7 @@ export component ScenesPage inherits Rectangle {
         VerticalLayout {
             // as on the device page: the preferred height keeps every wrapped line
             min-height: self.preferred-height;
-            padding: Theme.pad;
+            padding: Theme.pad * 1.5; // as the device pages
             spacing: Theme.gap;
             alignment: start;
 
@@ -97,6 +97,7 @@ export component ScenesPage inherits Rectangle {
             if Backend.scene-kind == 1 || Backend.scene-kind == 3: HorizontalLayout {
                 spacing: Theme.gap;
                 alignment: start;
+                cross-axis-alignment: center;
 
                 Text {
                     width: Theme.label-width;

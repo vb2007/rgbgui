@@ -124,8 +124,8 @@ async fn scenario() {
     // the banner capitalises the driver's message
     assert!(text.contains("Permission denied"), "banner says {text}");
 
-    // A drop-down shows every option (#232): the mock keyboard's Mode has 11, past the 6
-    // Fluent's own list showed. (Its Mode also shows or hides Colour and Speed: Static hides
+    // A drop-down shows every option (#232): the mock keyboard's Effect has 11, past the 6
+    // Fluent's own list showed. (Its Effect also shows or hides Colour and Speed: Static hides
     // Speed, Wave hides Colour, Off hides both, the rest show both.)
     select(&ui, "mock:keyboard").await;
     let effects = [
@@ -222,8 +222,8 @@ async fn scenario() {
     until("Down after a pick", opened).await;
     key(&ui, "\u{1b}");
     until("closed by Escape", closed).await;
-    // A pick that shows other controls keeps the focus on Mode (#272): Static to Snake by
-    // keyboard adds Speed, and Down then still opens Mode
+    // A pick that shows other controls keeps the focus on Effect (#272): Static to Snake by
+    // keyboard adds Speed, and Down then still opens Effect
     set(&ui, "mock:keyboard/mode", "Static");
     until("Static", || mode_is(0)).await;
     mode().single_click(PointerEventButton::Left).await;
@@ -239,7 +239,7 @@ async fn scenario() {
     })
     .await;
     key(&ui, &keys(slint::platform::Key::DownArrow));
-    until("Down still on Mode", opened).await;
+    until("Down still on Effect", opened).await;
     key(&ui, "\u{1b}");
     until("closed by Escape", closed).await;
     // a change of the controls shown while the list is open keeps the box and its list,
@@ -1479,7 +1479,7 @@ async fn scenario() {
     backend.invoke_grid_set(5, 2); // Row 2, Bottom out: Hold to next
     assert!(backend.get_grid_edit().dirty);
     press(&ui, "mock:keyboard/save"); // 100 ms, so the write waits behind it
-    by_label(&ui, "Apply Dynamic keystroke to key Q").invoke_accessible_default_action();
+    by_label(&ui, "Apply DKS actions to key Q").invoke_accessible_default_action();
     let q = || dks().keys.row_data(15).unwrap();
     assert!(q().pending, "the applied key isn't pending");
     let shows = |t: &str| {
@@ -1497,8 +1497,7 @@ async fn scenario() {
     assert!(!backend.get_grid_edit().dirty);
     // Discard drops staged cells
     backend.invoke_grid_set(0, 2);
-    by_label(&ui, "Discard the Dynamic keystroke changes to key Q")
-        .invoke_accessible_default_action();
+    by_label(&ui, "Discard the DKS actions changes to key Q").invoke_accessible_default_action();
     let e = backend.get_grid_edit();
     assert!(
         !e.dirty && e.cells.row_data(0) == Some(1),
@@ -1519,8 +1518,7 @@ async fn scenario() {
         Some(1),
         "the last column offered more than None and Tap"
     );
-    by_label(&ui, "Discard the Dynamic keystroke changes to key Q")
-        .invoke_accessible_default_action();
+    by_label(&ui, "Discard the DKS actions changes to key Q").invoke_accessible_default_action();
 
     // The tray's quick scenes go through the Link, numbered like every command (#81): a scene
     // sent that way reaches the mock devices.
@@ -1968,7 +1966,7 @@ async fn scenario() {
     until("asked about both", asked).await;
     assert_eq!(
         backend.get_unsaved(),
-        format!("{on_mouse}\n• Mock Keyboard: changes to Dynamic keystroke, key Q")
+        format!("{on_mouse}\n• Mock Keyboard: changes to DKS actions, key Q")
     );
     assert_eq!(quits.get(), 10);
     // the answer drops the edits, not a write sent since (a scene from the tray); called off by
