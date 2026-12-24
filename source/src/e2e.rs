@@ -1785,6 +1785,9 @@ async fn scenario() {
         !ui.window().is_visible() && quits.get() == 4,
         "keep-running quit"
     );
+    // Only the clicks meant for the pause after a move fell into it: one after Dismiss, one each
+    // after the banner came and went. Any other would have tested nothing.
+    assert_eq!(ui.get_ignored_presses(), 3, "presses lost in the pause");
     connection.finish(Duration::from_secs(5));
     drop(keepalive);
     DONE.set(true);

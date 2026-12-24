@@ -319,6 +319,9 @@ export component AppWindow inherits Window {
         }
     }
 
+    // for the e2e test: a press it loses by accident would leave a check empty
+    out property <int> ignored-presses;
+
     function moved() {
         pause.start();
         pause.restart(); // a second move while it runs
@@ -487,7 +490,13 @@ export component AppWindow inherits Window {
                 }
             }
 
-            if pause.running: TouchArea { }
+            if pause.running: TouchArea {
+                pointer-event(e) => {
+                    if e.kind == PointerEventKind.down {
+                        root.ignored-presses += 1;
+                    }
+                }
+            }
         }
     }
 
