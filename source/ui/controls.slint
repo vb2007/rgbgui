@@ -122,6 +122,13 @@ export component ControlRow inherits VerticalLayout {
                 }
             }
 
+            // Switched off with a move unsent: the move is dropped, as the std Slider doesn't tell
+            // a release then.
+            property <bool> usable: root.enabled;
+            changed usable => {
+                send();
+            }
+
             // The std Slider shows focus only as a slightly smaller thumb dot; ring it.
             Rectangle {
                 min-height: slider.min-height;

@@ -1898,17 +1898,19 @@ async fn sliders(ui: &AppWindow) {
         sent.take()
     };
     let speed = |v: f32| vec![("speed".to_string(), v)];
-    // the device's value, NaN for unknown
-    let reply = async |v: f32| {
+    // the device's value, NaN for unknown, and whether the control is on
+    let reply_with = async |v: f32, on: bool| {
         let rows = devices(ui).into_iter().find(|d| d.id == "mock:keyboard");
         let rows = rows.unwrap().controls;
         let i = rows.iter().position(|c| c.id == "speed").unwrap();
         let mut c = rows.row_data(i).unwrap();
         c.unknown = v.is_nan();
         c.value = if v.is_nan() { c.min } else { v };
+        c.disabled = !on;
         rows.set_row_data(i, c);
         sleep(Duration::from_millis(50)).await;
     };
+    let reply = async |v: f32| reply_with(v, true).await;
     let send = |k: Key, down: bool| {
         let text: slint::SharedString = k.into();
         ui.window().dispatch_event(match down {
@@ -2010,6 +2012,36 @@ async fn sliders(ui: &AppWindow) {
     // with nothing unsent, the slider follows the device
     reply(5.0).await;
     assert_eq!(shown(), "5");
+
+    // switched off during a move: that move is dropped, and the slider follows the device
+    for drag in [false, true] {
+        reply(3.0).await;
+        click(3.0);
+        if drag {
+            mouse(ui, slider()(3.0), true);
+            to(4.0);
+        } else {
+            send(Key::RightArrow, true);
+        }
+        assert_eq!(shown(), "4", "drag: {drag}");
+        reply_with(3.0, false).await;
+        assert_eq!(shown(), "3", "drag: {drag}");
+        if drag {
+            mouse(ui, slider()(4.0), false);
+        } else {
+            send(Key::RightArrow, false);
+        }
+        reply_with(2.0, false).await;
+        assert_eq!(shown(), "2", "drag: {drag}");
+        reply(4.0).await;
+        send(Key::Tab, true);
+        send(Key::Tab, false);
+        assert_eq!(
+            (sent().await, shown()),
+            (vec![], "4".into()),
+            "drag: {drag}"
+        );
+    }
 
     // An unknown value shows as unknown, and a click that moves nothing doesn't send the
     // lowest one, also when it was known and moved before (a G502 DPI level after Discard)
