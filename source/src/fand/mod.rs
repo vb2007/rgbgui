@@ -212,6 +212,8 @@ impl Helper {
         let mut log = Vec::new();
         let mut text = |path| read_text(path).map_err(|e| log.push(e.to_string())).ok();
         let (left, curves) = (text(state), text(conf));
+        // shortcut: a state file that can't be read is replaced when the next fan is taken. No
+        // harm for GPU fans, whose entry is always the same; solve it before headers are (#75)
         let (state, bad) = State::parse(state, &left.unwrap_or_default());
         log.extend(bad);
         let mut h = Helper {
@@ -325,17 +327,20 @@ impl Helper {
     /// Also for a fan the helper already let go of (a stall, another program): its curve and
     /// any restore entry a failed restore kept go too.
     pub fn release(&mut self, id: &str) -> Result<(), String> {
-        let action = self.ctl.release(id, "released");
-        let curve = self.settings.remove(id).is_some() | self.pending.remove(id).is_some();
-        if action.is_none() && !curve && !self.state.saved.contains_key(id) {
-            return Err("not controlled".into());
-        }
-        let saved = self.save_conf();
         if !self.state.saved.contains_key(id) {
+            if !self.settings.contains_key(id) && !self.pending.contains_key(id) {
+                return Err("not controlled".into());
+            }
             // left to another program (D2), but now it's to be automatic; a card that isn't
-            // there has nothing to hand back
-            let _ = self.keep_state(id);
+            // there has nothing to hand back. On an error the curve stays, to try again
+            if self.backend(id).is_some() {
+                self.keep_state(id)?;
+            }
         }
+        self.ctl.release(id, "released");
+        self.settings.remove(id);
+        self.pending.remove(id);
+        let saved = self.save_conf();
         self.run(vec![Action::Release(id.into(), "released".into())]);
         saved
     }
@@ -370,7 +375,7 @@ impl Helper {
         saved.map_err(|e| {
             let why = format!("can't save {}: {e}", self.conf.display());
             self.log.push(why.clone());
-            format!("this works until the fan helper restarts, but isn't kept: {why}")
+            format!("this change works until the fan helper restarts, but isn't kept: {why}")
         })
     }
 
@@ -935,6 +940,32 @@ mod tests {
         assert!(fs::read_to_string(p.conf()).unwrap().contains(&other));
         h.handle(r#"{"cmd":"release","channel":"nvml@0000:02:00.0/fan0"}"#);
         assert!(!fs::read_to_string(p.conf()).unwrap().contains(&other));
+    }
+
+    /// #409: with its state not on disk nothing is written, so it isn't reported as done.
+    #[test]
+    fn a_hand_back_that_cant_be_made_says_so_and_can_be_tried_again() {
+        let (g, p) = (FakeGpu::new(50), Paths::new("unmade"));
+        let run = p.dir.join("run");
+        fs::create_dir(&run).unwrap();
+        let gpu = vec![Box::new(Nvidia::new(g.clone())) as Box<dyn Backend>];
+        let mut h = Helper::start(gpu, &run.join("state"), &p.conf());
+        h.handle(&curve_req());
+        h.tick(0.0);
+        h.tick(1.0);
+        g.s.borrow_mut().fans[0] = (POLICY_MANUAL, 33); // another program
+        h.tick(2.0);
+        fs::remove_dir_all(&run).unwrap();
+        let release = format!(r#"{{"cmd":"release","channel":"{}"}}"#, fan0());
+        for _ in 0..2 {
+            let r = h.handle(&release);
+            assert!(r.contains("can't save its state"), "{r}");
+            assert_eq!(g.s.borrow().fans[0], (POLICY_MANUAL, 33));
+        }
+        fs::create_dir(&run).unwrap();
+        assert!(h.handle(&release).contains(r#""ok":true"#));
+        assert_eq!(g.s.borrow().fans[0], (0, 40), "handed back");
+        assert!(h.handle(&release).contains("not controlled"));
     }
 
     /// #409: a full disk, say. The change works, and the user learns that it won't last.
