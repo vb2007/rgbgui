@@ -1039,9 +1039,19 @@ fn knob_ok(r: &Report) -> bool {
         || !(matches!(r[8..10], [0x0A, 0x01]) || matches!(r[8..12], [0x09, 0x02, _, 0]))
 }
 
-/// One settings read. A request that comes back instead of the answer isn't one, though a real
-/// answer can be equal to it: 0x85 on key layer 1, 0x86 with all options off, 0x97 with the OS
-/// detection off (the board answers in the request's buffer, checksum included).
+/// The settings reads whose real answer can be equal to the request, as the board answers in the
+/// request's buffer, checksum included: key layer 1, OS detection off, and a 0 for the debounce or
+/// the report rate, if it ever has one. A returned request is taken for the answer there: every
+/// write names its own layer, and none is built from the others.
+const LIKE_THE_REQUEST: [u8; 4] = [
+    op::GET_PROFILE,
+    op::GET_AUTO_OS,
+    op::GET_DEBOUNCE,
+    op::GET_REPORT_RATE,
+];
+
+/// One settings read. A request that comes back instead of the answer isn't one, except for
+/// `LIKE_THE_REQUEST`. 0x86 with all options off is equal to it too, and is asked twice.
 fn get<T: Transport, C: Clock>(link: &mut Link<T, C>, opcode: u8) -> io::Result<Report> {
     let request = packet(opcode, &[]);
     let mut reply = link.query(&request)?;
@@ -1049,9 +1059,7 @@ fn get<T: Transport, C: Clock>(link: &mut Link<T, C>, opcode: u8) -> io::Result<
         // asked again once the board has answered something else
         get(link, op::GET_REV)?;
         reply = link.query(&request)?;
-    } else if reply == request && ![op::GET_PROFILE, op::GET_AUTO_OS].contains(&opcode) {
-        // those two are taken as they are: every write names its own layer, and nothing
-        // depends on the OS detection
+    } else if reply == request && !LIKE_THE_REQUEST.contains(&opcode) {
         return Err(io::Error::other(format!("no reply to {opcode:#04x}")));
     }
     check_echo(&reply, opcode).copied().ok_or_else(|| {
@@ -4555,14 +4563,19 @@ mod tests {
             op::IDENTIFY,
             op::GET_REV,
             op::GET_LEDPARAM,
-            op::GET_DEBOUNCE,
             op::GET_SLEEP,
             op::GET_HALL_PRESET,
-            op::GET_REPORT_RATE,
         ] {
             assert!(read(opcode, &[echo(opcode)]).0.is_err(), "{opcode:#04x}");
         }
-        // all options off and key layer 1 look the same as the request
+        // key layer 1, say, or a debounce of 0: the page still opens
+        for opcode in LIKE_THE_REQUEST {
+            assert!(read(opcode, &[echo(opcode)]).0.is_ok(), "{opcode:#04x}");
+        }
+        let mut zero = PASS;
+        zero[4] = "910000000000006e";
+        assert_eq!(read_state(&mut link(&zero)).unwrap().debounce, 0);
+        // all options off look the same as the request, too
         let (options, rev) = (op::GET_KBOPTION, op::GET_REV);
         let (off, version) = (echo(options), hex(IDENTIFY[1]));
         let (all_off, asked) = read(options, &[off, version, off]);
@@ -4570,7 +4583,6 @@ mod tests {
             (all_off.unwrap(), asked),
             (off, vec![options, rev, options])
         );
-        assert!(read(op::GET_PROFILE, &[echo(op::GET_PROFILE)]).0.is_ok());
         // Win lock on, but the first read got the request back
         let on = hex("8600010000000078");
         assert_eq!(read(options, &[off, version, on]).0.unwrap(), on);
