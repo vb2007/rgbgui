@@ -139,10 +139,11 @@ as_user() { if [ "$user" = root ]; then "$@"; else runuser -u "$user" -- "$@"; f
 # a link. Read as the user, and only the start of a plain file: it's theirs, so it can be anything.
 starts_ours() {
     as_user test -f "$1" || return 1
+    ours=$(realpath -m -- "$prefix/bin/rgbgui")
     for word in $(as_user head -c 65536 -- "$1" | grep -aE '^(Try)?Exec[[:space:]]*=' |
         grep -aoE '[A-Za-z0-9._/-]+'); do
         case $word in
-            /*) if [ "$(realpath -m -- "$word")" = "$real/bin/rgbgui" ]; then return 0; fi ;;
+            /*) if [ "$(realpath -m -- "$word")" = "$ours" ]; then return 0; fi ;;
         esac
     done
     return 1

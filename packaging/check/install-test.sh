@@ -175,10 +175,15 @@ for l in /tmp/link /tmp/link2; do
     ./install.sh --autostart >/dev/null 2>&1; install -Dm755 rgbgui /usr/bin/rgbgui; edit "$l/bin/rgbgui --apply"; drop --prefix /usr
 done
 rm /tmp/link /tmp/link2
+echo "/usr/local/bin is a link, and its copy goes:"
+mv /usr/local/bin /opt/bin; ln -s /opt/bin /usr/local/bin
+./install.sh --prefix /usr >/dev/null 2>&1; ./install.sh --autostart >/dev/null 2>&1; drop
+rm /usr/local/bin; mv /opt/bin /usr/local/bin
 echo "one entry for each copy, the second in XDG_CONFIG_HOME:"
 ./install.sh --autostart >/dev/null 2>&1; XDG_CONFIG_HOME=/home/tester/xdg ./install.sh --prefix /usr --autostart >/dev/null 2>&1
 XDG_CONFIG_HOME=/home/tester/xdg drop --prefix /usr
 echo "no Exec=, a named pipe, a huge file:"
+# shellcheck disable=SC2016 # the inner sh expands it
 for make in 'echo x >"$1"' 'mkfifo "$1"' 'truncate -s 20G "$1"'; do
     rm -f "$a"; runuser -u tester -- sh -c "$make" sh "$a"; install -Dm755 rgbgui /usr/bin/rgbgui
     timeout 20 ./uninstall.sh --prefix /usr 2>&1 | grep autostart || echo "HUNG OR FAILED"
