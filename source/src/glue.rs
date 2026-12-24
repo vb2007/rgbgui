@@ -32,9 +32,51 @@ pub struct Connection {
     link: Arc<Mutex<Link>>,
     _refresh: Timer,
     /// Taken by `finish`.
-    worker: Option<worker::Worker>,
+    /// Taken by the one who waits for it to end: `finish`, or `on_exit`.
+    worker: Arc<Mutex<Option<worker::Worker>>>,
     /// What the tray shows; Arc/Mutex because the worker's reply closure updates it.
     tray: Arc<Mutex<TrayState>>,
+}
+
+type AtExit = (
+    Arc<Mutex<Link>>,
+    Arc<Mutex<Option<worker::Worker>>>,
+    Option<rgbgui::instance::Closer>,
+);
+/// See `Connection::finish_at_exit`.
+static AT_EXIT: std::sync::OnceLock<AtExit> = std::sync::OnceLock::new();
+
+extern "C" fn on_exit() {
+    let Some((link, worker, closer)) = AT_EXIT.get() else {
+        return;
+    };
+    // never a blocking lock: this thread may hold it, as Xlib exits from wherever it was
+    let Some(worker) = worker.try_lock().ok().and_then(|mut w| w.take()) else {
+        return;
+    };
+    if let Some(closer) = closer {
+        closer.close();
+    }
+    if let Ok(mut link) = link.try_lock() {
+        link.tx.take();
+    }
+    if !ends_within(&worker, DRAIN) {
+        worker.stop.store(true, Ordering::Release);
+        // no message (the terminal may be gone), and a limit: nothing else ends this process
+        ends_within(&worker, Duration::from_secs(45));
+    }
+}
+
+/// How long the queued writes may take once the app ends.
+pub const DRAIN: Duration = Duration::from_secs(15);
+
+/// Waits for the worker to end; false if it still runs after `limit`.
+fn ends_within(worker: &worker::Worker, limit: Duration) -> bool {
+    let deadline = Instant::now() + limit;
+    while !worker.handle.is_finished() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
+    worker.handle.is_finished()
 }
 
 /// The tray icon, once created, and the last scene's summary for its tooltip.
@@ -72,10 +114,26 @@ impl Connection {
         move |c| link.lock().unwrap().send(c).is_some()
     }
 
+    /// Makes the worker drop what is still queued, from any thread: for a signal, whose sender
+    /// doesn't wait long. The command in progress still finishes.
+    pub fn hurry(&self) -> impl FnOnce() + Send + 'static {
+        let stop = self.worker.lock().unwrap().as_ref().unwrap().stop.clone();
+        move || stop.store(true, Ordering::Release)
+    }
+
+    /// Lets the queue drain, too, when something ends the process without coming back to
+    /// `main`: Xlib calls `exit` when the X server goes away (#427). `finish` leaves nothing to
+    /// do. `closer` marks the instance closing, as the app's own quit does. Call it once.
+    pub fn finish_at_exit(&self, closer: Option<rgbgui::instance::Closer>) {
+        let _ = AT_EXIT.set((self.link.clone(), self.worker.clone(), closer));
+        // SAFETY: a plain function, which doesn't unwind.
+        unsafe { libc::atexit(on_exit) };
+    }
+
     /// Closes the command channel and lets the worker drain it. After `limit`, the worker
     /// drops what is still queued but finishes the command in flight, so no device is left
     /// with half a write; then this returns.
-    pub fn finish(mut self, limit: Duration) {
+    pub fn finish(self, limit: Duration) {
         self._refresh.stop();
         let limit = {
             let mut link = self.link.lock().unwrap();
@@ -83,14 +141,10 @@ impl Connection {
             // "Close anyway": stop at the next command boundary
             if link.abandon { Duration::ZERO } else { limit }
         };
-        let Some(worker) = self.worker.take() else {
+        let Some(worker) = self.worker.lock().unwrap().take() else {
             return;
         };
-        let deadline = Instant::now() + limit;
-        while !worker.handle.is_finished() && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(20));
-        }
-        if !worker.handle.is_finished() {
+        if !ends_within(&worker, limit) {
             eprintln!(
                 "rgbgui: device writes still queued after {limit:?}; finishing the current one"
             );
@@ -871,7 +925,7 @@ pub fn connect(ui: &AppWindow) -> Connection {
     Connection {
         link,
         _refresh: refresh,
-        worker: Some(worker),
+        worker: Arc::new(Mutex::new(Some(worker))),
         tray: tray_state,
     }
 }
@@ -2003,7 +2057,7 @@ mod tests {
         let connection = Connection {
             link: link.clone(),
             _refresh: Timer::default(),
-            worker: None,
+            worker: Default::default(),
             tray: Default::default(),
         };
         let send = connection.sender();
@@ -2551,7 +2605,7 @@ mod tests {
         let connection = Connection {
             link: link.clone(),
             _refresh: Timer::default(),
-            worker: Some(worker::Worker { handle, stop }),
+            worker: Arc::new(Mutex::new(Some(worker::Worker { handle, stop }))),
             tray: Default::default(),
         };
         (connection, link, counts, ended)
@@ -2577,6 +2631,57 @@ mod tests {
             returned - ended < Duration::from_secs(20),
             "waited for the deadline"
         );
+    }
+
+    /// The app's side of the test below: does nothing in a normal run.
+    #[test]
+    fn exiting_app() {
+        if std::env::var_os("RGBGUI_TEST_EXITING").is_none() {
+            return;
+        }
+        let (connection, ..) = stand_in(20, |_| {
+            quick(&Default::default());
+            println!("\nwritten");
+        });
+        connection.finish_at_exit(None);
+        // SAFETY: what Xlib does when the X server is gone.
+        unsafe { libc::exit(3) }
+    }
+
+    #[test]
+    fn a_lost_x_server_still_drains_the_queue() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "glue::tests::exiting_app", "--nocapture"])
+            .env("RGBGUI_TEST_EXITING", "1")
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(
+            text.matches("\nwritten").count(),
+            20,
+            "queue cut off: {text}"
+        );
+        assert_eq!(out.status.code(), Some(3));
+    }
+
+    #[test]
+    fn a_signal_drops_the_queue_but_not_the_command_in_progress() {
+        let (began, first) = std::sync::mpsc::channel();
+        let (connection, _slot, counts, _) = stand_in(20, move |stop| {
+            let _ = began.send(());
+            let until = Instant::now() + Duration::from_secs(30);
+            while !stop.load(Ordering::Acquire) && Instant::now() < until {
+                thread::sleep(Duration::from_millis(1));
+            }
+        });
+        first.recv_timeout(Duration::from_secs(30)).unwrap();
+        connection.hurry()();
+        connection.finish(Duration::from_secs(60));
+        let ran = (
+            counts.0.load(Ordering::SeqCst),
+            counts.1.load(Ordering::SeqCst),
+        );
+        assert_eq!(ran, (1, 1));
     }
 
     #[test]
@@ -3075,8 +3180,8 @@ mod tests {
     /// drains and ends, though another holder of the Link (the worker's reply closure) remains.
     #[test]
     fn dropping_a_connection_lets_the_worker_end() {
-        let (mut connection, link, counts, _) = stand_in(3, quick);
-        let handle = connection.worker.take().unwrap().handle;
+        let (connection, link, counts, _) = stand_in(3, quick);
+        let handle = connection.worker.lock().unwrap().take().unwrap().handle;
         drop(connection);
         // headroom for a loaded machine: it ends in milliseconds, and only a hang uses this
         let deadline = Instant::now() + Duration::from_secs(30);

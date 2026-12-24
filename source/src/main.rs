@@ -9,7 +9,8 @@ use rgbgui::instance::{self, Request};
 use rgbgui::scene::SceneArg;
 use rgbgui::worker::Command;
 use std::error::Error;
-use std::time::Duration;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 // needs Slint debug info, which only debug builds carry (build.rs)
 #[cfg(all(test, debug_assertions))]
@@ -56,9 +57,11 @@ fn main() -> Result<(), Box<dyn Error>> {
         .any(|a| a.to_string_lossy().starts_with("--apply"))
     {
         let mock = std::env::var_os("RGBGUI_MOCK").is_some();
-        let here = || rgbgui::worker::apply(rgbgui::devices::detect());
-        // nothing to do then: the restore finishes, and the process ends by itself
-        end_on_signals(|| ());
+        let stop = Arc::new(AtomicBool::new(false));
+        let hurry = stop.clone();
+        // the process ends by itself once the restore is done
+        end_on_signals(|| (), move || hurry.store(true, Ordering::Release));
+        let here = || rgbgui::worker::apply(rgbgui::devices::detect(), &stop);
         std::process::exit(apply_command(&args, mock, instance::runtime_dir, here));
     }
     // One instance per user (#105). Mock runs drive no hardware, so they skip the guard and
@@ -79,6 +82,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     slint::set_xdg_app_id("io.github.vb2007.rgbgui")?;
     let closer = guard.as_ref().map(|g| g.closer());
     let connection = glue::connect(&ui);
+    connection.finish_at_exit(closer.clone());
     // shortcut: the socket is bound in `instance::start`, before the window and the worker
     // exist; a request in that cold start waits in the backlog until this handler runs. A
     // `--scene` client gives up after 2 s ("didn't answer"), yet its scene still applies once
@@ -104,9 +108,10 @@ fn main() -> Result<(), Box<dyn Error>> {
         let _ = slint::quit_event_loop();
     };
     let ended = quit.clone();
-    end_on_signals(move || {
+    let ended = move || {
         let _ = slint::invoke_from_event_loop(ended);
-    });
+    };
+    end_on_signals(ended, connection.hurry());
     let tray = glue::tray(&ui, &connection);
     let close_to_tray = tray.as_ref().map(|t| t.as_weak());
     glue::on_close(
@@ -139,14 +144,14 @@ fn end(
     connection: glue::Connection,
     guard: Option<instance::Guard>,
 ) -> Result<(), Box<dyn Error>> {
-    connection.finish(Duration::from_secs(15));
+    connection.finish(glue::DRAIN);
     // released only now, after the worker has finished with the devices
     drop(guard);
     Ok(run?)
 }
 
-fn end_on_signals(ended: impl FnOnce() + Send + 'static) {
-    if let Err(e) = rgbgui::signals::on_end(ended) {
+fn end_on_signals(ended: impl FnOnce() + Send + 'static, hurry: impl FnOnce() + Send + 'static) {
+    if let Err(e) = rgbgui::signals::on_end(ended, hurry) {
         eprintln!("rgbgui: a shutdown or Ctrl+C may cut off a device write: {e}");
     }
 }
