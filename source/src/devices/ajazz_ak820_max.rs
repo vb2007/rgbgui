@@ -945,15 +945,16 @@ fn payload_ok(r: &Report) -> bool {
         op::SET_KBOPTION => r[2] & OPT_KEYBOARD_LOCK == 0,
         // keyboardDisable and gamepadEnable may stop typing
         op::SET_HALL_PRESET => r[1] <= 3 && r[2..7] == [0; 5],
-        // one key's record on layer 0 (layer 4 waits for a live check; byte 5 = 0, never
-        // apply-to-all): an offered mode, travel and RT in the vendor ranges, a dead zone of 1..
+        // one key's record on layer 0, or on layer 4 for Normal and rapid trigger only (byte 5 =
+        // 0, never apply-to-all): an offered mode, travel and RT in the vendor ranges, a dead zone of 1..
         // (0 may read every key as bottomed out), a mod-tap hold time of 1..=100 (byte 16), the
         // DKS bytes (11..16) only in DKS mode, and nothing in the gamepad pairs (17..25). Esc and
         // Fn take Normal or rapid trigger only: our own safety rule (the vendor special-cases Fn
         // inside these modes instead), as a latched or mod-tap Fn turns later presses into Fn
         // combos and Fn+Space held resets
         op::SET_HALL_KEY => {
-            r[1..3] == [0, 1]
+            (r[1] == 0 || r[1] == 4 && r[3] & 0x7F == 0)
+                && r[2] == 1
                 && MODE_BYTES.contains(&r[3])
                 && (![0, 65].contains(&r[6]) || r[3] & 0x7F == 0)
                 && r[4] <= 39
@@ -1217,8 +1218,10 @@ pub struct Host {
     pub unsaved: bool,
     /// False within `UPLOAD_INTERVAL` of the last upload.
     pub upload_ready: bool,
-    /// Hall settings written per slot this session (write-only on firmware 1.13).
+    /// Key layer 1's Hall settings written per slot this session (write-only on firmware 1.13).
     pub hall: Vec<Option<HallKey>>,
+    /// Key layer 2's, Normal and rapid trigger only (#285).
+    pub hall2: Vec<Option<HallKey>>,
     /// Each effect's settings as last read or last written (`remember`), by mode number: the
     /// board keeps one set per effect.
     pub modes: Vec<Option<LedParam>>,
@@ -1235,6 +1238,7 @@ impl Default for Host {
             unsaved: false,
             upload_ready: true,
             hall: vec![None; 128],
+            hall2: vec![None; 128],
             modes: vec![None; 32],
             picture_number: None,
             layers_same: None,
@@ -1242,16 +1246,27 @@ impl Default for Host {
     }
 }
 
+impl Host {
+    /// The Hall settings of the key layer `profile` (0x85): a record carries every value of a
+    /// key, so one layer's must never fill in the other's.
+    fn hall_on(&self, profile: u8) -> &[Option<HallKey>] {
+        if profile == 0 {
+            &self.hall
+        } else {
+            &self.hall2
+        }
+    }
+}
+
 fn per_key_value(
-    host: &Host,
+    hall: &[Option<HallKey>],
     value: impl Fn(&HallKey) -> f32,
     (min, max): (f32, f32),
     options: &[&str],
 ) -> Kind {
     Kind::PerKeyValue {
         keys: keys(),
-        values: host
-            .hall
+        values: hall
             .iter()
             .map(|k| k.as_ref().map_or(f32::NAN, &value))
             .collect(),
@@ -1280,7 +1295,7 @@ fn dks_controls(host: &Host) -> Vec<Control> {
         Control::new(
             "hall_dks_start",
             "DKS start point",
-            per_key_value(host, start, DKS_START, &[]),
+            per_key_value(&host.hall, start, DKS_START, &[]),
         )
         .group("Switches"),
         Control::new(
@@ -1349,6 +1364,13 @@ fn all_controls(revision: &str, state: &State, host: &Host) -> Vec<Control> {
     let led = &state.led;
     let effect = EFFECTS.iter().position(|(n, _)| *n == led.mode);
     let flags = state.options[0];
+    let hall = host.hall_on(state.profile);
+    // Normal and Rapid trigger come first: key layer 2 has no other mode
+    let hall_modes = if state.profile == 0 {
+        &HALL_MODES[..]
+    } else {
+        &HALL_MODES[..2]
+    };
 
     let preset = (state.hall_preset <= 3).then_some(usize::from(state.hall_preset));
     let rate = match state.report_rate {
@@ -1507,7 +1529,7 @@ fn all_controls(revision: &str, state: &State, host: &Host) -> Vec<Control> {
         readout(
             "layer_settings",
             "Layer 2 settings",
-            "Switches: set on Layer 1".into(),
+            "Preset and key modes: set on Layer 1".into(),
             "Keys",
         ),
         Control::new(
@@ -1520,15 +1542,15 @@ fn all_controls(revision: &str, state: &State, host: &Host) -> Vec<Control> {
             "hall_mode",
             "Key mode",
             per_key_value(
-                host,
+                hall,
                 |k| {
                     MODE_BYTES
                         .iter()
                         .position(|m| *m == k.mode)
                         .map_or(f32::NAN, |i| i as f32)
                 },
-                (0.0, HALL_MODES.len() as f32 - 1.0),
-                &HALL_MODES,
+                (0.0, hall_modes.len() as f32 - 1.0),
+                hall_modes,
             ),
         )
         .group("Switches"),
@@ -1560,25 +1582,25 @@ fn all_controls(revision: &str, state: &State, host: &Host) -> Vec<Control> {
         Control::new(
             "hall_actuation",
             "Actuation point",
-            per_key_value(host, |k| f32::from(k.actuation + 1) / 10.0, TRAVEL, &[]),
+            per_key_value(hall, |k| f32::from(k.actuation + 1) / 10.0, TRAVEL, &[]),
         )
         .group("Switches"),
         Control::new(
             "hall_release",
             "Release point",
-            per_key_value(host, |k| f32::from(k.release + 1) / 10.0, TRAVEL, &[]),
+            per_key_value(hall, |k| f32::from(k.release + 1) / 10.0, TRAVEL, &[]),
         )
         .group("Switches"),
         Control::new(
             "hall_rt_press",
             "Rapid trigger, press",
-            per_key_value(host, |k| f32::from(k.rt_press) / 10.0, RT_STEP, &[]),
+            per_key_value(hall, |k| f32::from(k.rt_press) / 10.0, RT_STEP, &[]),
         )
         .group("Switches"),
         Control::new(
             "hall_rt_release",
             "Rapid trigger, release",
-            per_key_value(host, |k| f32::from(k.rt_release) / 10.0, RT_STEP, &[]),
+            per_key_value(hall, |k| f32::from(k.rt_release) / 10.0, RT_STEP, &[]),
         )
         .group("Switches"),
         Control::new(
@@ -1787,23 +1809,14 @@ const HALL_PER_KEY: &[&str] = &[
     "hall_rt_release",
 ];
 
-/// Controls written for key layer 0 only: the switch settings (0x1A carries a layer byte and
-/// is write-only, so layer 4 stays unverified). The options are global and work on either layer.
-const LAYER0_CONTROLS: &[&str] = &[
-    "hall_preset",
-    "hall_mode",
-    "hall_mt_time",
-    "hall_dks_start",
-    "hall_dks",
-    "hall_actuation",
-    "hall_release",
-    "hall_rt_press",
-    "hall_rt_release",
-];
+/// Controls written for key layer 0 only: the preset (0x1D has no layer byte: which layer it
+/// lands on is unverified) and what only the key modes use (their rows are layer 1's). The other
+/// per-key values go to the active layer (#285); the options are global.
+const LAYER0_CONTROLS: &[&str] = &["hall_preset", "hall_mt_time", "hall_dks_start", "hall_dks"];
 
 /// Refuses a layer-0 write while the keyboard is on another layer.
-/// shortcut: these writes target layer 0 only; on layer 4 they're unverified on the board:
-/// verify live, then pass state.profile (#45).
+/// shortcut: these writes target layer 0 only; the preset can follow once #285's live check
+/// shows what 0x1D does on layer 4.
 pub fn layer_guard(state: &State, what: &str) -> io::Result<()> {
     if state.profile == 0 {
         return Ok(());
@@ -1981,8 +1994,9 @@ pub fn hall_change(key: HallKey, control: &str, v: f32) -> Option<HallKey> {
     Some(k)
 }
 
-/// One per-key switch change: the layer guard, the slot lookup (keys only: the knob slots
-/// have no switch) and the `0x1A` record, from the settings written so far (`hall`).
+/// One per-key switch change for the active key layer: the layer guard, the slot lookup (keys
+/// only: the knob slots have no switch) and the `0x1A` record, from the settings written so far
+/// on that layer (`hall`, see `Host::hall_on`).
 pub fn encode_hall_change(
     state: &State,
     hall: &[Option<HallKey>],
@@ -1996,7 +2010,9 @@ pub fn encode_hall_change(
             format!("{control}: slot {slot}, {v} not valid"),
         )
     };
-    layer_guard(state, "switch settings")?;
+    if LAYER0_CONTROLS.contains(&control) {
+        layer_guard(state, "switch settings")?;
+    }
     if state.hall_preset != CUSTOM_PRESET {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -2026,8 +2042,13 @@ pub fn encode_hall_change(
             "Esc and Fn keep the Normal or rapid-trigger mode",
         ));
     }
-    // shortcut: writes layer 0 (UI layer 1) only; layer 4 is unverified on the board (#45)
-    let report = encode_hall_key(0, slot, &key).ok_or_else(bad)?;
+    if state.profile != 0 && key.mode & 0x7F != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "toggle, mod-tap and DKS are set on Layer 1 only",
+        ));
+    }
+    let report = encode_hall_key(state.profile, slot, &key).ok_or_else(bad)?;
     Ok((slot, key, report))
 }
 
@@ -3778,6 +3799,23 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
         Ok(state.clone())
     }
 
+    /// `fresh_switches`, refused if the board has left the key layer the change was made for:
+    /// its values were shown, and it would land on the other layer.
+    fn fresh_switches_on(&mut self, profile: u8) -> io::Result<State> {
+        let state = self.fresh_switches()?;
+        if state.profile != profile {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!(
+                    "the keyboard is now on key layer {}: nothing was changed, set it again for \
+                     that layer",
+                    if state.profile == 0 { 1 } else { 2 }
+                ),
+            ));
+        }
+        Ok(state)
+    }
+
     /// Keeps the cached state in step with a lighting or options SET that landed, so the next
     /// change builds on it: a scene sends its changes with no read between (#234).
     fn remember(&mut self, r: &Report) {
@@ -4250,6 +4288,19 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
                 let (link, _) = self.link()?;
                 link.write(&report).inspect_err(|_| self.drop_link())
             }
+            (c, Value::KeyValue(slot, v)) if c.starts_with("hall_") && state.profile != 0 => {
+                // key layer 2 (#285): no key modes, so no marks and no action rows
+                // shortcut: a mode or rows another tool set there are invisible; a record turns
+                // the mode off and leaves the rows
+                let state = self.fresh_switches_on(state.profile)?;
+                let (slot, key, report) =
+                    encode_hall_change(&state, &self.host.hall2, c, *slot, *v)?;
+                self.host.hall2[usize::from(slot)] = None; // unknown until the write has landed
+                let (link, _) = self.link()?;
+                link.write(&report).inspect_err(|_| self.drop_link())?;
+                self.host.hall2[usize::from(slot)] = Some(key);
+                Ok(())
+            }
             (c, Value::KeyValue(slot, v)) if c.starts_with("hall_") => {
                 // a key known only by its mark keeps that mode only through Key mode: a record
                 // built here would send defaults for its hold time or grid, unknown since then
@@ -4290,7 +4341,7 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
                         ),
                     ));
                 }
-                let state = self.fresh_switches()?;
+                let state = self.fresh_switches_on(0)?;
                 let (slot, key, report) =
                     encode_hall_change(&state, &self.host.hall, c, *slot, *v)?;
                 let needed = match c {
@@ -5272,7 +5323,7 @@ mod tests {
             encode_hall_change(&state, &[None; 128], "hall_actuation", 53, 1.5).is_err(),
             "knob"
         );
-        // layer 2 (device layer 4): both refused as Unsupported
+        // layer 2 (device layer 4): the preset is refused, a per-key value goes to layer 4
         let layer2 = State {
             profile: 4,
             ..state.clone()
@@ -5280,7 +5331,7 @@ mod tests {
         let preset = encode_change(&layer2, &[], "hall_preset", &Value::Index(1));
         assert_eq!(preset.unwrap_err().kind(), io::ErrorKind::Unsupported);
         let per_key = encode_hall_change(&layer2, &[None; 128], "hall_actuation", 60, 1.5);
-        assert_eq!(per_key.unwrap_err().kind(), io::ErrorKind::Unsupported);
+        assert_eq!(per_key.unwrap().2[1], 4);
         let c = controls_for("1.13", &layer2, &Host::default());
         let layer = &c.iter().find(|c| c.id == "layer").unwrap().kind;
         assert!(matches!(layer, Kind::Choice { index: Some(1), .. }));
@@ -5447,6 +5498,217 @@ mod tests {
         dev.set("hall_actuation", &Value::KeyValue(60, 1.5))
             .unwrap();
         assert_eq!(sim_sets(&dev), [op::SET_HALL_KEY]);
+    }
+
+    /// `sim` with the board and the page on key layer 2.
+    fn sim_layer2(replies: &[&str]) -> Ak820Max<Fake, FakeClock> {
+        let mut dev = sim(replies);
+        dev.state = Some(State {
+            profile: 4,
+            hall_preset: CUSTOM_PRESET,
+            ..captured_state()
+        });
+        dev
+    }
+
+    #[test]
+    fn layer_4_records_are_normal_or_rapid_trigger_only() {
+        for mode in MODE_BYTES {
+            let key = HallKey {
+                mode,
+                dks_maps: DKS_SEED,
+                ..HALL_DEFAULT
+            };
+            let plain = mode & 0x7F == 0;
+            assert!(encode_hall_key(0, 60, &key).is_some(), "{mode:#04x}");
+            assert_eq!(
+                encode_hall_key(4, 60, &key).is_some(),
+                plain,
+                "{mode:#04x} on layer 4"
+            );
+            for layer in [1, 2, 3, 5, 6, 7] {
+                assert!(encode_hall_key(layer, 60, &key).is_none(), "layer {layer}");
+            }
+        }
+    }
+
+    #[test]
+    fn layer_2_switch_values_have_their_own_cache() {
+        // layer 1 knows other values for F10, in DKS: none of them may reach layer 2's record
+        let one = HallKey {
+            mode: DKS,
+            actuation: 5,
+            rt_press: 9,
+            dks_maps: DKS_SEED,
+            ..HALL_DEFAULT
+        };
+        let mut dev = sim_layer2(&["8504", "9d03", "8504", "9d03", "8504", "9d03"]);
+        dev.host.hall[60] = Some(one);
+        let mark = Mark {
+            mode: DKS,
+            landed: true,
+        };
+        dev.mark(60, mark).unwrap();
+        dev.set("hall_actuation", &Value::KeyValue(60, 3.5))
+            .unwrap();
+        dev.set("hall_mode", &Value::KeyValue(60, 1.0)).unwrap();
+        dev.set("hall_mode", &Value::KeyValue(60, 0.0)).unwrap();
+        // each record keeps what the one before set on layer 2
+        let records: Vec<_> = dev.link.as_ref().unwrap().0.transport.frames[..]
+            .iter()
+            .filter(|f| f[0] == op::SET_HALL_KEY)
+            .map(|f| (f[1], f[3], f[4], f[9]))
+            .collect();
+        assert_eq!(records, [(4, 0, 34, 2), (4, 0x80, 34, 2), (4, 0, 34, 2)]);
+        assert_eq!(sim_sets(&dev), [op::SET_HALL_KEY; 3], "no binding writes");
+        assert_eq!(dev.host.hall[60], Some(one), "layer 1's values stay");
+        assert_eq!(
+            load_marks(&dev.modes_key).unwrap()[60],
+            mark,
+            "and its mark"
+        );
+        assert_eq!(dev.host.hall2[60].unwrap().actuation, 34);
+        // the page shows the active layer's values and modes
+        let shown = |profile| {
+            let state = State {
+                profile,
+                hall_preset: CUSTOM_PRESET,
+                ..captured_state()
+            };
+            let c = controls_for("1.13", &state, &dev.host);
+            let find = |id: &str| match &c.iter().find(|c| c.id == id).unwrap().kind {
+                Kind::PerKeyValue {
+                    values, options, ..
+                } => (values[60], options.len()),
+                k => panic!("{k:?}"),
+            };
+            (find("hall_actuation").0, find("hall_mode"))
+        };
+        assert_eq!(shown(0), (0.6, (5.0, 6)));
+        assert_eq!(shown(4), (3.5, (0.0, 2)));
+        let _ = dev.mark(60, Mark::default());
+    }
+
+    #[test]
+    fn a_switch_value_never_lands_on_the_layer_not_shown() {
+        for (shown, now, says) in [(0, "8504", "key layer 2"), (4, "8500", "key layer 1")] {
+            let mut dev = sim_layer2(&[now, "9d03"]);
+            dev.state.as_mut().unwrap().profile = shown;
+            let e = dev
+                .set("hall_actuation", &Value::KeyValue(60, 3.5))
+                .unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::Unsupported);
+            assert!(e.to_string().contains(says), "{e}");
+            assert!(sim_sets(&dev).is_empty());
+            assert!(dev.host.hall[60].is_none() && dev.host.hall2[60].is_none());
+        }
+    }
+
+    #[test]
+    fn layer_2_refuses_key_modes_and_needs_custom() {
+        for (control, v) in [
+            ("hall_mode", 2.0),
+            ("hall_mode", 3.0),
+            ("hall_mode", 4.0),
+            ("hall_mode", 5.0),
+            ("hall_mt_time", 200.0),
+            ("hall_dks_start", 1.0),
+        ] {
+            let mut dev = sim_layer2(&["8504", "9d03"]);
+            let e = dev.set(control, &Value::KeyValue(60, v)).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::Unsupported, "{control} {v}");
+            assert!(sim_sets(&dev).is_empty(), "{control} {v}");
+        }
+        let mut dev = sim_layer2(&["8504", "9d00"]); // Comfort
+        assert!(
+            dev.set("hall_actuation", &Value::KeyValue(60, 3.5))
+                .is_err()
+        );
+        assert!(sim_sets(&dev).is_empty());
+    }
+
+    #[test]
+    fn a_failed_layer_2_record_leaves_its_key_unknown() {
+        let mut dev = sim_layer2(&["8504", "9d03"]);
+        dev.host.hall[60] = Some(HALL_DEFAULT);
+        dev.host.hall2[60] = Some(HALL_DEFAULT);
+        FAIL_SET.with(|f| f.set(Some(op::SET_HALL_KEY)));
+        let r = dev.set("hall_actuation", &Value::KeyValue(60, 3.5));
+        FAIL_SET.with(|f| f.set(None));
+        assert!(r.is_err());
+        assert_eq!(
+            (dev.host.hall[60], dev.host.hall2[60]),
+            (Some(HALL_DEFAULT), None)
+        );
+    }
+
+    /// The frames of #285's live check.
+    fn layer2_frame(step: &str) -> Option<Report> {
+        match step {
+            // F10 on key layer 2 triggers at 3.5 mm only
+            "deep" => encode_hall_key(
+                4,
+                60,
+                &HallKey {
+                    actuation: 34,
+                    ..HALL_DEFAULT
+                },
+            ),
+            "restore" => encode_hall_key(4, 60, &HALL_DEFAULT),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn layer2_frames_are_the_reviewed_bytes() {
+        for (step, bytes) in [
+            (
+                "deep",
+                "1a04010022003c821c02020000000000140000000000000000 24",
+            ),
+            (
+                "restore",
+                "1a04010012003c921c02020000000000140000000000000000 24",
+            ),
+        ] {
+            let bytes = hex(&bytes.replace(' ', ""));
+            assert_eq!(&layer2_frame(step).unwrap()[..], &bytes[..], "{step}");
+        }
+    }
+
+    /// Live #285: F10's record on key layer 2, `RGBGUI_AK820_STEP` = `deep` or `restore`. Needs
+    /// the board on key layer 2 in Custom (`ak820_live_part2_step` `preset_custom` on layer 1,
+    /// then `ak820_live_settings_step` `layer2`). Prints the preset after it: does the record
+    /// keep Custom on layer 2? Runs only when `RGBGUI_LIVE_WRITE` names this test.
+    #[test]
+    #[ignore = "writes to the keyboard"]
+    fn ak820_live_layer2_step() {
+        if !crate::devices::live_write_opt_in(
+            "devices::ajazz_ak820_max::tests::ak820_live_layer2_step",
+        ) {
+            return;
+        }
+        let step = std::env::var("RGBGUI_AK820_STEP").expect("set RGBGUI_AK820_STEP");
+        let frame = layer2_frame(&step).unwrap_or_else(|| panic!("unknown step {step}"));
+        let mut link = live_link();
+        let state = read_state(&mut link).unwrap();
+        eprintln!(
+            "before: layer {} preset {}",
+            state.profile, state.hall_preset
+        );
+        assert!(
+            state.profile == 4 && state.hall_preset == CUSTOM_PRESET,
+            "needs key layer 2 and Custom: not writing"
+        );
+        eprintln!("SET {:02x?}", &frame[..26]);
+        link.write(&frame)
+            .expect("SET failed: stop, the endpoint may have stalled");
+        let after = read_state(&mut link).expect("read-back failed: stop");
+        eprintln!(
+            "after: layer {} preset {}",
+            after.profile, after.hall_preset
+        );
+        assert_eq!(after, state, "another setting moved");
     }
 
     #[test]
@@ -8385,7 +8647,10 @@ mod tests {
         let enabled = |id: &str| c.iter().find(|c| c.id == id).expect(id).enabled;
         assert!(enabled("backlight") && enabled("win_lock") && !enabled("hall_preset"));
         let note = &c.iter().find(|c| c.id == "layer_settings").unwrap().kind;
-        assert_eq!(note, &Kind::Readout("Switches: set on Layer 1".into()));
+        assert_eq!(
+            note,
+            &Kind::Readout("Preset and key modes: set on Layer 1".into())
+        );
     }
 
     #[test]
@@ -8663,7 +8928,8 @@ mod tests {
         (good[16], good[25]) = (20, 36);
         assert!(payload_ok(&good));
         for (i, v, why) in [
-            (1, 4, "layer 4"),
+            (1, 1, "an auxiliary layer"),
+            (1, 5, "an auxiliary layer of key layer 2"),
             (2, 2, "another record type"),
             (3, 0x81, "mode bits beyond rapid trigger"),
             (4, 40, "actuation"),
@@ -10504,6 +10770,17 @@ mod tests {
                 },
             ),
             "rt_off" => encode_hall_key(0, 60, &HALL_DEFAULT),
+            // press at 1.0 mm, release at 0.5 mm: near the bottom only rapid trigger lets go
+            "rt_shallow_off" | "rt_shallow_on" => encode_hall_key(
+                0,
+                60,
+                &HallKey {
+                    mode: if step == "rt_shallow_on" { 0x80 } else { 0 },
+                    actuation: 9,
+                    release: 4,
+                    ..HALL_DEFAULT
+                },
+            ),
             "speed_fast" => led(0x13, 0, 0x01, orange),
             "speed_restore" => led(0x13, 2, 0x01, orange),
             "picture_mode" => led(0x0D, 2, 0x00, cyan),
@@ -10548,6 +10825,19 @@ mod tests {
                 .replace(' ', "")
                 .as_str())[..26]
         );
+        for (step, bytes) in [
+            (
+                "rt_shallow_off",
+                "1a000100 09003c9f 04020200 00000000 14000000 00000000 0024",
+            ),
+            (
+                "rt_shallow_on",
+                "1a000180 09003c1f 04020200 00000000 14000000 00000000 0024",
+            ),
+        ] {
+            let want = hex(&bytes.replace(' ', ""));
+            assert_eq!(&part2_frame(step).unwrap()[..], &want[..], "{step}");
+        }
         let off = part2_frame("rt_off").unwrap();
         assert_eq!(
             &off[..26],
