@@ -1731,11 +1731,12 @@ async fn number_boxes(ui: &AppWindow) {
             if focused {
                 click(at(id, 14.0));
             }
-            // each at another spot than the last: just after a scroll, the page would take a
-            // wheel at the same spot before the box sees it
-            for delta in [20.0, -20.0] {
+            // over the number and over an arrow button; each at another spot than the last:
+            // just after a scroll, the page would take a wheel at the same spot before the
+            // box sees it
+            for (x, delta) in [(14.0, 20.0), (14.0, -20.0), (-17.0, 20.0), (-17.0, -20.0)] {
                 let (from, before) = (y(id), value(id));
-                turn(at(id, 14.0), delta);
+                turn(at(id, x), delta);
                 assert_eq!(value(id), before, "the wheel changed {id}");
                 until("the page scrolled", || (y(id) - from - delta).abs() < 0.5).await;
                 assert_eq!(value(id), before, "the wheel changed {id}");

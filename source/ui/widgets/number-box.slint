@@ -137,8 +137,8 @@ export component NumberBox inherits Rectangle {
                 color: root.enabled ? Theme.text : Theme.text.with-alpha(0.36);
                 selection-background-color: Palette.selection-background;
                 selection-foreground-color: Palette.selection-foreground;
-                // a number outside the limits, or half typed, changes nothing yet: "5" on the
-                // way to "50" must not turn into the minimum
+                // only a whole number within the limits counts; "-" or 70000 for a delay just
+                // stands there
                 edited => {
                     if self.text.is-float() && self.text.to-float() == Math.round(self.text.to-float()) && self.text.to-float() >= root.minimum && self.text.to-float() <= root.maximum && self.text.to-float() != root.value {
                         root.edited(self.text.to-float());
