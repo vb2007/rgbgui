@@ -259,6 +259,12 @@ component DevicePage inherits VerticalLayout {
                     color: Theme.text;
                     wrap: word-wrap;
                 }
+                // why controls in this group are off, once for all of them
+                if c.group-note != "": Text {
+                    text: c.group-note;
+                    color: Theme.text;
+                    wrap: word-wrap;
+                }
                 ControlRow {
                     device: root.device.id;
                     control: c;
