@@ -17,6 +17,8 @@ const PROVE_FOR: f64 = 5.0;
 const REACTS: f32 = 0.1;
 /// A follow test is only meaningful well below full speed.
 const FOLLOW_BELOW: u8 = 90;
+/// What a fan is slowed to for that test if its curve stays above.
+const FOLLOW_AT: u8 = 60;
 /// Stall (§3.4): 0 RPM at this duty or more, for this long, after having spun.
 const STALL_FOR: f64 = 5.0;
 /// Rate limits (§3.7).
@@ -410,7 +412,12 @@ fn step(
                 }
                 fan.phase = Phase::Running;
             }
-            curve
+            match rose || fan.phase == Phase::Running {
+                true => curve,
+                // it was already about as fast as it goes, as after a restart of the helper:
+                // only slowing down can show that writes work, so a high curve waits
+                false => curve.min(FOLLOW_AT.max(fan.floor())),
+            }
         }
         Phase::Running => curve,
     };
@@ -621,6 +628,39 @@ mod tests {
             c.tick(t as f64, &gpu(Some(50.0)), &fan(Some(1200)));
         }
         assert_eq!(c.fans()["f"].phase, Phase::Running);
+    }
+
+    /// #409: "Full speed" taken back by a helper that has just restarted. The fan still runs at
+    /// the top, so nothing can rise, and the curve alone would never let it slow down.
+    #[test]
+    fn a_full_speed_curve_is_proven_on_a_fan_that_still_runs_at_the_top() {
+        let full = Setting {
+            curve: Curve::new(vec![(0.0, 100)]).unwrap(),
+            ..setting()
+        };
+        // how fast the fan follows its duty: a slow one, and one that ignores it
+        for (follows, card_min, proven) in [(0.15, 30, true), (0.15, 75, true), (0.0, 30, false)] {
+            let mut c = Controller::default();
+            c.enable("f", FanKind::Gpu { card_min }, full.clone());
+            let (mut rpm, mut duty, mut lowest, mut why) = (3379.0, 100, 100, None);
+            for t in 0..=14 {
+                let out = c.tick(t as f64, &gpu(Some(45.0)), &fan(Some(rpm as u32)));
+                why = why.or(released(&out).map(String::from));
+                if let [Action::Set(_, d)] = out[..] {
+                    (duty, lowest) = (d, lowest.min(d));
+                }
+                rpm += (3379.0 * duty as f32 / 100.0 - rpm) * follows;
+            }
+            assert_eq!(lowest, FOLLOW_AT.max(card_min), "never below the floor");
+            match proven {
+                true => {
+                    assert_eq!(why, None);
+                    assert_eq!(c.fans()["f"].phase, Phase::Running);
+                    assert_eq!(duty, 100, "back at its curve");
+                }
+                false => assert!(why.unwrap().starts_with("writes have no effect")),
+            }
+        }
     }
 
     /// The RTX 4060 Ti's fan 0 from standstill, as read in #195's live step. The speed after
