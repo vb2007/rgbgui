@@ -1687,6 +1687,20 @@ async fn scenario() {
         "{:?}",
         description("scenes/result/mock:ram")
     );
+    // at twice the font, a name still breaks between words: two lines, not three (#502)
+    let font = |px: Option<f32>| {
+        let size = px.map(i_slint_core::lengths::LogicalLength::new);
+        i_slint_core::with_existing_context(|c| c.set_platform_default_font_size(size)).unwrap();
+    };
+    font(Some(29.33));
+    sleep(Duration::from_millis(50)).await;
+    let names = ElementHandle::find_by_element_id(&ui, "ScenesPage::result-name");
+    let tall: Vec<_> = names.map(|n| n.size().height).collect();
+    assert!(
+        !tall.is_empty() && tall.iter().all(|h| *h < 80.0),
+        "{tall:?}"
+    );
+    font(None);
     set(&ui, "scenes/save-name", "Bad Name");
     until("name refused", || {
         description("scenes/save-name").is_some_and(|d| d.contains("isn't a scene name"))

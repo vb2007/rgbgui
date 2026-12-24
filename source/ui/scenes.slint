@@ -180,7 +180,7 @@ export component ScenesPage inherits Rectangle {
 
                     // The dot shows the outcome in colour; the text says it.
                     Rectangle {
-                        y: (parent.height - self.height) / 2;
+                        y: (1.2rem - self.height) / 2; // level with the name's first line
                         width: 10px;
                         height: 10px;
                         border-radius: 5px;
@@ -188,8 +188,8 @@ export component ScenesPage inherits Rectangle {
                     }
 
                     // Names wrap: nothing else on this page shows them.
-                    Text {
-                        width: Theme.label-width - 20px;
+                    result-name := Text {
+                        width: max(Theme.label-width - 20px, 8rem); // rem: no word breaks at a large font
                         text: r.name;
                         font-weight: 600;
                         wrap: word-wrap;
