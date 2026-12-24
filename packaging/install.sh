@@ -162,7 +162,7 @@ case $autostart in
 [Desktop Entry]
 Type=Application
 Name=RGB GUI: restore settings
-Comment=Writes back the saved settings of devices whose "Restore on reconnect" is on
+Comment=Writes back the saved settings of devices whose restore switch is on
 TryExec=$prefix/bin/rgbgui
 Exec=$prefix/bin/rgbgui --apply
 Icon=$app

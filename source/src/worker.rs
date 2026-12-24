@@ -39,7 +39,7 @@ pub enum Command {
     },
     /// Shows a lighting scene on every device (#76).
     Scene(Scene),
-    /// Restores the saved settings of every device whose "Restore on reconnect" is on, as
+    /// Restores the saved settings of every device whose restore switch is on, as
     /// after a power-on (#82): `rgbgui --apply`. Each device that can restore replies with a
     /// fresh read, toggle on or off, numbered like the command; with no such device nothing
     /// replies.
@@ -265,7 +265,7 @@ pub fn run(devices: Vec<Box<dyn Device>>, commands: Receiver<Command>, send: imp
     run_until(devices, commands, send, &AtomicBool::new(false));
 }
 
-/// Restores the saved settings of every device whose "Restore on reconnect" is on, with no
+/// Restores the saved settings of every device whose restore switch is on, with no
 /// window (`rgbgui --apply`, #82), and returns once done: the worker loop over one `Restore`.
 /// A device its first read finds back on is restored by that read, and the `Restore` then
 /// meets the 10 s gap, so nothing is written twice.
