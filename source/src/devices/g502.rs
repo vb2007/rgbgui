@@ -4503,6 +4503,32 @@ mod tests {
         m.lost.set(false);
         m.press("save@1", Value::Trigger).unwrap();
         assert!(!lost(&m));
+        // each other kind of edit, until it's saved or discarded
+        let key = || Value::Action(5, Action::Keys(vec![0x0007_0004]));
+        for (control, value) in [
+            ("rate@1", Value::Index(3)),
+            ("buttons@1", key()),
+            ("gshift_buttons@1", key()),
+        ] {
+            for end in ["discard", "save@1"] {
+                m.press(control, value.clone()).unwrap();
+                assert!(lost(&m), "{control}");
+                m.press(end, Value::Trigger).unwrap();
+                assert!(!lost(&m), "{control} after {end}");
+            }
+        }
+    }
+
+    /// #447
+    #[test]
+    fn a_half_written_profile_counts_as_unsaved_until_its_repaired() {
+        let lost = |m: &Cabled| unsaved(&m.session, &m.kept).is_some();
+        let mut m = cut_off_save("quit-cut", half);
+        assert!(lost(&m), "while it's unplugged");
+        m.page();
+        assert!(lost(&m));
+        m.press("save@1", Value::Trigger).unwrap();
+        assert!(!lost(&m));
     }
 
     #[test]
