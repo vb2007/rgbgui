@@ -511,7 +511,9 @@ struct Pushed {
     connected: bool,
     battery: Option<Battery>,
     heard_at: Option<Instant>,
-    /// hid-steam registered the controller since our last release.
+    /// hid-steam dropped the controller since we last opened a slot, and then registered it
+    /// again.
+    gone: bool,
     back: bool,
 }
 
@@ -576,30 +578,34 @@ impl Push {
         Some((s.connected, s.battery))
     }
 
-    /// Takes in a kernel event; true if it changes what the page shows. hid-steam's battery comes
-    /// and goes with the controller, and sends a `change` with each report, every few seconds:
-    /// only one with another level or status than `last` counts. Never log an event: it holds
-    /// the controller's serial number.
+    /// Takes in a kernel event; true if it changes what the page shows. What the kernel (7.3)
+    /// sends for hid-steam's battery:
+    /// - Registered: no `add` (the battery can't be read yet, which drops the event), but a
+    ///   `change` with the placeholder about 10 ms later.
+    /// - Each battery report, every few seconds: a `change`. Only one with another level or
+    ///   status than `last` counts.
+    /// - Unregistered: a `change` without values, which says nothing yet, then a `remove`.
+    ///
+    /// Never log an event: it holds the controller's serial number.
     fn saw(&self, event: &[u8], last: &mut Option<(String, String)>) -> bool {
         let field = |key| uevent::field(event, key).unwrap_or_default();
         if field("SUBSYSTEM") != "power_supply" || !field("DEVPATH").contains("28DE:1304") {
             return false;
         }
-        let battery = Some((
-            field("POWER_SUPPLY_CAPACITY").to_string(),
-            field("POWER_SUPPLY_STATUS").to_string(),
-        ));
+        let (level, status) = (field("POWER_SUPPLY_CAPACITY"), field("POWER_SUPPLY_STATUS"));
         match field("ACTION") {
-            "add" => {
-                self.state().back = true;
-                *last = battery;
-                true
-            }
             "remove" => {
+                self.state().gone = true;
                 *last = None;
                 true
             }
-            "change" => std::mem::replace(last, battery.clone()) != battery,
+            "add" | "change" if !level.is_empty() => {
+                let mut s = self.state();
+                // Not without the `remove`: a report from before our open may still be queued.
+                s.back |= std::mem::take(&mut s.gone);
+                let battery = Some((level.to_string(), status.to_string()));
+                std::mem::replace(last, battery.clone()) != battery
+            }
             _ => false,
         }
     }
@@ -852,29 +858,30 @@ impl SteamController {
         self.values.clear();
     }
 
-    /// hid-steam is about to get the controller back, or has just got it: it drops and
-    /// re-registers it.
-    fn mark_released(&mut self) {
-        self.released_at = Some(Instant::now());
-        if let Some(push) = self.push.upgrade() {
-            push.state().back = false;
-        }
-    }
-
     fn release(&mut self) {
-        if self.held.is_some() {
-            self.mark_released(); // before the close, so its re-register counts
+        if self.held.take().is_some() {
+            self.released_at = Some(Instant::now());
             if let Some(push) = self.push.upgrade() {
                 push.listen(None);
             }
-            self.held = None;
         }
+    }
+
+    /// Opens slot `i` read-write: hid-steam drops the controller, and registers it again once
+    /// we close.
+    fn open_slot(&mut self, i: usize) -> io::Result<Box<dyn SlotIo>> {
+        if let Some(push) = self.push.upgrade() {
+            // before the open, so the events it causes count
+            let mut s = push.state();
+            (s.gone, s.back) = (false, false);
+        }
+        (self.env.open_rw)(i)
     }
 
     /// Opens slot `i` for one write; the caller closes it.
     fn open_once(&mut self, i: usize) -> io::Result<Box<dyn SlotIo>> {
-        let dev = (self.env.open_rw)(i)?;
-        self.mark_released();
+        let dev = self.open_slot(i)?;
+        self.released_at = Some(Instant::now());
         Ok(dev)
     }
 
@@ -1286,7 +1293,7 @@ impl Device for SteamController {
                 }
                 if self.held.is_none() {
                     let i = self.slot_to_open()?;
-                    let dev = (self.env.open_rw)(i)?;
+                    let dev = self.open_slot(i)?;
                     self.held = Some((dev, i));
                     // Opening raced with Steam starting? Then let go at once.
                     self.ensure_steam_absent()?;
@@ -2227,6 +2234,19 @@ mod tests {
         fn event(&self, action: &str, capacity: &str, status: &str) {
             self.events.send(&event(action, capacity, status)).unwrap();
         }
+
+        /// hid-steam registers the controller, as the kernel tells it: no `add`.
+        fn registered(&self) {
+            self.event("change", "100", "Unknown");
+            self.woke();
+        }
+
+        /// hid-steam drops the controller.
+        fn unregistered(&self) {
+            self.event("change", "", "");
+            self.event("remove", "", "");
+            self.woke();
+        }
     }
 
     #[test]
@@ -2234,15 +2254,16 @@ mod tests {
         let push = Push::new().unwrap();
         let mut last = None;
         let mut saw = |e: &[u8]| push.saw(e, &mut last);
-        assert!(saw(&event("add", "100", "Unknown")));
+        assert!(saw(&event("change", "100", "Unknown")), "registered");
         assert!(!saw(&event("change", "100", "Unknown")), "nothing new");
         assert!(saw(&event("change", "80", "Discharging")), "a real report");
         assert!(!saw(&event("change", "80", "Discharging")), "the same one");
         assert!(saw(&event("change", "80", "Charging")));
+        assert!(!saw(&event("change", "", "")), "about to go");
         assert!(saw(&event("remove", "", "")));
         assert!(!saw(&event("bind", "80", "Charging")));
         let other = |from: &str, to: &str| {
-            let e = String::from_utf8(event("add", "1", "Full")).unwrap();
+            let e = String::from_utf8(event("change", "1", "Full")).unwrap();
             e.replace(from, to).into_bytes()
         };
         assert!(!saw(&other("28DE:1304", "046D:C547")), "another device");
@@ -2257,11 +2278,7 @@ mod tests {
         r.d.poll().unwrap();
         let w = Watching::new(&mut r);
         assert_eq!(r.d.status.connected, Some(false));
-        r.battery(true);
-        r.battery_files("100", "3000000", "Unknown");
-        w.event("add", "100", "Unknown");
-        w.woke();
-        r.d.poll().unwrap();
+        r.registered(&w);
         assert_eq!(
             (r.d.status.connected, r.d.status.battery),
             (Some(true), None),
@@ -2272,12 +2289,26 @@ mod tests {
         w.woke();
         r.d.poll().unwrap();
         assert_eq!(r.d.status.battery.map(|b| b.level), Some(80));
-        r.battery(false);
-        w.event("remove", "", "");
-        w.woke();
-        r.d.poll().unwrap();
+        r.unregistered(&w);
         assert_eq!(r.d.status.connected, Some(false));
         assert_eq!(r.opens(), 0, "no node was opened");
+    }
+
+    impl Rig {
+        /// hid-steam registers the controller, and the worker reads at the watcher's wake.
+        fn registered(&mut self, w: &Watching) {
+            self.battery(true);
+            self.battery_files("100", "3000000", "Unknown");
+            w.registered();
+            self.d.poll().unwrap();
+        }
+
+        /// hid-steam drops the controller, and the worker reads at the watcher's wake.
+        fn unregistered(&mut self, w: &Watching) {
+            self.battery(false);
+            w.unregistered();
+            self.d.poll().unwrap();
+        }
     }
 
     #[test]
@@ -2286,29 +2317,28 @@ mod tests {
         r.d.poll().unwrap();
         let w = Watching::new(&mut r);
         r.d.set("turn_off", &Value::Trigger).unwrap();
+        r.d.turned_off_at = Some(Instant::now() + Duration::from_secs(3600));
         // As logged on 2026-12-24: our open and close, then the real disconnect; here with a
         // battery report in between as well.
-        let steps = [
-            (false, "remove", "", ""),
-            (true, "add", "100", "Unknown"),
-            (true, "change", "80", "Discharging"),
-            (false, "remove", "", ""),
-        ];
-        for (there, action, capacity, status) in steps {
-            r.battery(there);
-            w.event(action, capacity, status);
-            w.woke();
-            r.d.poll().unwrap();
-            assert_eq!(r.d.status.connected, Some(false), "{action}");
-        }
-        r.settled();
-        r.d.poll().unwrap();
+        r.unregistered(&w);
         assert_eq!(r.d.status.connected, Some(false));
-        // the Steam button, still within the grace after our close
-        r.battery(true);
-        r.battery_files("100", "3000000", "Unknown");
-        w.event("add", "100", "Unknown");
+        r.registered(&w);
+        assert_eq!(
+            r.d.status.connected,
+            Some(false),
+            "our close, not the controller"
+        );
+        r.battery_files("80", "3900000", "Discharging");
+        w.event("change", "80", "Discharging");
         w.woke();
+        r.d.poll().unwrap();
+        assert_eq!(r.d.status.connected, Some(false), "its last report");
+        r.unregistered(&w);
+        assert_eq!(r.d.status.connected, Some(false));
+        // the Steam button at once, still within the grace after our close
+        r.registered(&w);
+        assert_eq!(r.d.status.connected, Some(false));
+        r.settled();
         r.d.poll().unwrap();
         assert_eq!(r.d.status.connected, Some(true));
     }
@@ -2319,20 +2349,31 @@ mod tests {
         r.d.poll().unwrap();
         let w = Watching::new(&mut r);
         r.d.set("buzz", &Value::Trigger).unwrap();
-        r.battery(false);
-        w.event("remove", "", "");
+        // a battery report from before the buzz, still queued: it doesn't end the grace
+        w.event("change", "80", "Discharging");
         w.woke();
+        r.unregistered(&w);
+        assert_eq!(r.d.status.connected, Some(true), "only re-registering");
+        r.registered(&w);
+        assert_eq!(r.d.status.connected, Some(true));
+        r.unregistered(&w);
+        assert_eq!(r.d.status.connected, Some(false), "really gone");
+    }
+
+    #[test]
+    fn a_disconnect_soon_after_letting_go_shows_at_once() {
+        let mut r = Rig::new("rig-push-let-go", "Y");
+        r.d.poll().unwrap();
+        let w = Watching::new(&mut r);
+        r.d.set("hold", &Value::Bool(true)).unwrap();
+        r.unregistered(&w); // at the hold, not when it ends
+        assert_eq!(r.d.status.connected, Some(true), "held");
+        r.d.set("hold", &Value::Bool(false)).unwrap();
         r.d.poll().unwrap();
         assert_eq!(r.d.status.connected, Some(true), "only re-registering");
-        r.battery(true);
-        w.event("add", "100", "Unknown");
-        w.woke();
-        r.d.poll().unwrap();
+        r.registered(&w);
         assert_eq!(r.d.status.connected, Some(true));
-        r.battery(false);
-        w.event("remove", "", "");
-        w.woke();
-        r.d.poll().unwrap();
+        r.unregistered(&w);
         assert_eq!(r.d.status.connected, Some(false), "really gone");
     }
 
