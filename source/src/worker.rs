@@ -449,6 +449,9 @@ fn serve(
                         eprintln!("worker: no device {device}");
                         continue;
                     };
+                    if read_first(&value) && slot.gone() {
+                        slot.state(Ok(()));
+                    }
                     let before = slot.cache.clone();
                     let (written, accepted) = if control == restore::TOGGLE
                         && !slot.volatile.is_empty()
@@ -652,6 +655,14 @@ fn show_scene(
     let stopped: Vec<bool> = slots.iter().map(|s| s.panicked.is_some()).collect();
     // devices without lights aren't part of a scene at all, nor asked for a plan
     let lit: Vec<bool> = slots.iter().map(|s| s.lighting).collect();
+    // before planning: a plan depends on what the device shows. Sent, as one that isn't back
+    // may get an empty plan, and then nothing below would tell its page
+    for slot in slots.iter_mut().filter(|s| s.lighting) {
+        if slot.gone() {
+            let state = slot.state(Ok(()));
+            send(Update::Device(DeviceState { seq, ..state }));
+        }
+    }
     let plans: Vec<io::Result<ScenePlan>> = slots
         .iter_mut()
         .map(|s| match s.lighting {
@@ -757,6 +768,21 @@ fn planned<'a>(list: &'a [Control], id: &str) -> Option<&'a Control> {
     list.iter().find(named)
 }
 
+/// Shown when a change met a dead handle, or the device went away during it, and it's back.
+const BACK: &str = "the device was disconnected and is back, so this change may not have been made: check what the page shows, then try again";
+
+/// Whether `value` may be sent right behind a read that the user hasn't seen (#367): only a
+/// setting that takes effect at once. Anything else can replace something stored on the device,
+/// which another program may have changed while it was away, and the drivers count what they
+/// read as shown.
+fn read_first(value: &Value) -> bool {
+    use Value::*;
+    matches!(
+        value,
+        Color(_) | Index(_) | Number(_) | Bool(_) | LedColor(..) | LedCount(_)
+    )
+}
+
 /// One device and what the worker knows about it.
 struct Slot {
     device: Box<dyn Device>,
@@ -819,6 +845,12 @@ impl Slot {
         }
     }
 
+    /// `Device::gone`: a change would fail on the dead handle although the device may be back
+    /// (#367). A read (`state`) finds it again, so read before sending the change.
+    fn gone(&mut self) -> bool {
+        self.call(|d| Ok(d.gone())).unwrap_or(false)
+    }
+
     fn state(&mut self, written: io::Result<()>) -> DeviceState {
         let mut read = self.call(|d| d.controls());
         // the handle died with an unplug, and the driver closed it: the device may be back
@@ -827,6 +859,8 @@ impl Slot {
             read = self.call(|d| d.controls());
         }
         let read = read.map(|c| self.cache = c);
+        let back = read.is_ok();
+        let lost = |e: &io::Error| e.raw_os_error() == Some(libc::ENODEV);
         let status = match written.and(read) {
             // a panic outranks any other error: the device stays dead from now on
             _ if self.panicked.is_some() => {
@@ -836,10 +870,9 @@ impl Slot {
             Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
                 Status::PermissionDenied(e.to_string())
             }
-            Err(e)
-                if e.kind() == io::ErrorKind::NotFound
-                    || e.raw_os_error() == Some(libc::ENODEV) =>
-            {
+            // the write failed, yet the device answers now: not disconnected (#367)
+            Err(e) if back && lost(&e) => Status::Error(BACK.into()),
+            Err(e) if !back && (lost(&e) || e.kind() == io::ErrorKind::NotFound) => {
                 Status::Disconnected
             }
             Err(e) => Status::Error(e.to_string()),
@@ -1102,6 +1135,8 @@ mod tests {
         plan: ScenePlan,
         panic_planning: bool,
         fail: Option<fn() -> io::Error>,
+        /// A write found it gone: reads fail from then on too.
+        lost: bool,
     }
 
     impl Scripted {
@@ -1111,6 +1146,7 @@ mod tests {
                 plan,
                 panic_planning: false,
                 fail: None,
+                lost: false,
             })
         }
     }
@@ -1126,10 +1162,15 @@ mod tests {
             DeviceKind::Other
         }
         fn controls(&mut self) -> io::Result<Vec<Control>> {
-            Ok(vec![Control::new("c", "Colour", Kind::Color(None))])
+            match self.lost {
+                true => Err(io::Error::from_raw_os_error(libc::ENODEV)),
+                false => Ok(vec![Control::new("c", "Colour", Kind::Color(None))]),
+            }
         }
         fn set(&mut self, _: &str, _: &Value) -> io::Result<()> {
-            self.fail.map_or(Ok(()), |f| Err(f()))
+            let failed = self.fail.map_or(Ok(()), |f| Err(f()));
+            self.lost = matches!(&failed, Err(e) if e.raw_os_error() == Some(libc::ENODEV));
+            failed
         }
         fn scene(&self, _: &Scene) -> ScenePlan {
             assert!(!self.panic_planning, "planning bug");
@@ -1140,10 +1181,16 @@ mod tests {
     /// Each write, and whether it got through.
     type Writes = Vec<(Value, bool)>;
 
+    /// A control and its value; two controls, so the writes don't merge into one.
+    type Write = (&'static str, Value);
+    const SWITCHES: [Write; 2] = [("c", Value::Bool(true)), ("d", Value::Bool(false))];
+
     /// Replugged just before its call number `dies_at`: that one finds the handle dead and closes
     /// it, as the drivers do, and the next one opens the device again.
     struct Replugged {
         dies_at: usize,
+        /// `Device::gone` works, as with a hidraw handle.
+        tells: bool,
         calls: usize,
         log: std::sync::Arc<std::sync::Mutex<Writes>>,
     }
@@ -1172,6 +1219,12 @@ mod tests {
             self.open()?;
             Ok(vec![Control::new("c", "C", Kind::Toggle(None))])
         }
+        fn gone(&self) -> bool {
+            self.tells && self.calls + 1 == self.dies_at
+        }
+        fn scene(&self, _: &Scene) -> ScenePlan {
+            one_change()
+        }
         fn set(&mut self, _: &str, value: &Value) -> io::Result<()> {
             let open = self.open();
             self.log.lock().unwrap().push((value.clone(), open.is_ok()));
@@ -1180,20 +1233,20 @@ mod tests {
     }
 
     /// Every state and write of a device replugged before its call `dies_at`, given two writes.
-    fn replugged(dies_at: usize) -> (Vec<(u64, Status)>, Writes) {
+    fn replugged(dies_at: usize, tells: bool, writes: [Write; 2]) -> (Vec<(u64, Status)>, Writes) {
         let log = std::sync::Arc::default();
         let device = Replugged {
             dies_at,
+            tells,
             calls: 0,
             log: std::sync::Arc::clone(&log),
         };
         let (tx, rx) = mpsc::channel();
-        // two controls, so the writes don't merge into one
-        for (control, on) in [("c", true), ("d", false)] {
+        for (control, value) in writes {
             tx.send(Command::Set {
                 device: device.id(),
                 control: control.into(),
-                value: Value::Bool(on),
+                value,
             })
             .unwrap();
         }
@@ -1211,16 +1264,77 @@ mod tests {
     /// #341
     #[test]
     fn a_read_finds_a_replugged_device_at_once() {
-        let (states, log) = replugged(1); // the first read
+        let (states, log) = replugged(1, false, SWITCHES); // the first read
         assert!(states.iter().all(|s| s.1 == Status::Ok), "{states:?}");
         assert_eq!(log, [(Value::Bool(true), true), (Value::Bool(false), true)]);
+    }
+
+    /// #367: what can replace something stored isn't sent behind a read the page didn't show.
+    /// It fails on the dead handle, and the page says why: not "Disconnected", as it's back.
+    #[test]
+    fn a_save_after_a_replug_waits_until_the_page_showed_the_device() {
+        use crate::model::{Action, Macro};
+        let back = || Status::Error(BACK.into());
+        let macro_ = Macro {
+            name: "M".into(),
+            repeat: None,
+            steps: None,
+            bound: false,
+        };
+        let stored = [
+            Value::Trigger,
+            Value::Macro(0, macro_),
+            Value::Binding(0, 0),
+            Value::Action(0, Action::Named(0)),
+            Value::KeyValue(0, 1.0),
+            Value::KeyGrid(0, vec![]),
+            Value::Picture(0, vec![]),
+        ];
+        // whether or not the driver can tell that its handle is dead
+        for (value, tells) in stored
+            .into_iter()
+            .flat_map(|v| [(v.clone(), true), (v, false)])
+        {
+            let (states, log) = replugged(2, tells, [("c", value.clone()), ("d", value.clone())]);
+            assert_eq!(log, [(value.clone(), false), (value, true)]);
+            assert_eq!(states, [(0, Status::Ok), (1, back()), (2, Status::Ok)]);
+        }
+        // a second click on the same button, already waiting, isn't sent either (#379)
+        let click = || ("c", Value::Trigger);
+        let (states, log) = replugged(2, true, [click(), click()]);
+        assert_eq!(log, [(Value::Trigger, false)]);
+        assert_eq!(states, [(0, Status::Ok), (1, back()), (2, back())]);
+    }
+
+    /// #367: call 2 is the first write, or the scene's.
+    #[test]
+    fn the_first_change_after_a_replug_reaches_the_device() {
+        let (states, log) = replugged(2, true, SWITCHES);
+        assert!(states.iter().all(|s| s.1 == Status::Ok), "{states:?}");
+        assert_eq!(log, SWITCHES.map(|(_, w)| (w, true)), "each sent once");
+
+        let log: std::sync::Arc<std::sync::Mutex<Writes>> = Default::default();
+        let updates = scene_updates(vec![Box::new(Replugged {
+            dies_at: 2,
+            tells: true,
+            calls: 0,
+            log: std::sync::Arc::clone(&log),
+        })]);
+        let shown = report(&updates)
+            .iter()
+            .find(|r| r.device == "test:replugged");
+        assert_eq!(shown.unwrap().error, None);
+        assert_eq!(
+            log.lock().unwrap().iter().map(|w| w.1).collect::<Vec<_>>(),
+            [true]
+        );
     }
 
     /// #341: the lost write is told and never repeated, and the one queued behind it goes on.
     #[test]
     fn a_queued_write_that_meets_a_replug_fails_alone_and_isnt_repeated() {
-        let (states, log) = replugged(2); // the first write
-        let told = [Status::Ok, Status::Disconnected, Status::Ok];
+        let (states, log) = replugged(2, false, SWITCHES); // the first write
+        let told = [Status::Ok, Status::Error(BACK.into()), Status::Ok];
         assert_eq!(states, (0..).zip(told).collect::<Vec<_>>());
         assert_eq!(
             log,
@@ -1286,6 +1400,7 @@ mod tests {
             plan: one_change(),
             panic_planning: false,
             fail: Some(|| io::Error::from_raw_os_error(libc::ENODEV)),
+            lost: false,
         };
         let updates = scene_updates(vec![Box::new(gone)]);
         let (_, d) = device_update(&updates, "test:gone");
@@ -1319,6 +1434,7 @@ mod tests {
             plan: one_change(),
             panic_planning: true,
             fail: None,
+            lost: false,
         };
         let updates = scene_updates(vec![Box::new(bad)]);
         let (_, d) = device_update(&updates, "test:bad");
@@ -1415,6 +1531,7 @@ mod tests {
             plan: one_change(),
             panic_planning: false,
             fail: Some(|| io::Error::new(io::ErrorKind::InvalidInput, "refused")),
+            lost: false,
         };
         let updates = scene_updates(vec![Box::new(failing)]);
         assert!(matches!(
@@ -2424,7 +2541,11 @@ mod tests {
         let Some(Update::Device(d)) = updates.last() else {
             panic!()
         };
-        assert_eq!(d.status, Status::Disconnected);
+        assert_eq!(
+            d.status,
+            Status::Error("refused".into()),
+            "it answers again"
+        );
         for id in [refused, gone] {
             crate::config::save_in(crate::config::SETTINGS, id, &Default::default()).unwrap();
         }

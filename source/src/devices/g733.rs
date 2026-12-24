@@ -282,7 +282,9 @@ pub fn probe() -> io::Result<Vec<Box<dyn Device>>> {
                 let file = hidraw::open_with(&watched, |p| std::fs::File::open(p))?;
                 Ok(Box::new(file) as Box<dyn Read + Send>)
             };
-            Box::new(G733::new(open).watching(watch)) as Box<dyn Device>
+            let mut headset = G733::new(open).watching(watch);
+            headset.gone = |file| hidraw::gone(file);
+            Box::new(headset) as Box<dyn Device>
         })
         .collect())
 }
@@ -363,6 +365,8 @@ struct Info {
 
 pub struct G733<T: Read + Write> {
     open: Box<dyn FnMut() -> io::Result<T> + Send>,
+    /// Whether a handle's device was unplugged; a simulated headset never is.
+    gone: fn(&T) -> bool,
     session: Option<Session<T>>,
     lights: [Light; 2],
     /// The user's colour, period and brightness for each zone, kept when `lights` is forgotten
@@ -404,6 +408,7 @@ impl<T: Read + Write> G733<T> {
     pub fn new(open: impl FnMut() -> io::Result<T> + Send + 'static) -> Self {
         Self {
             open: Box::new(open),
+            gone: |_| false,
             session: None,
             lights: [Light::default(); 2],
             own: [Light::default(); 2],
@@ -784,6 +789,10 @@ impl<T: Read + Write + Send> Device for G733<T> {
     }
     fn controls(&mut self) -> io::Result<Vec<Control>> {
         self.with(Self::read_controls)
+    }
+    fn gone(&self) -> bool {
+        let session = self.session.as_ref();
+        session.is_some_and(|s| (self.gone)(s.hidpp.io()))
     }
     fn set(&mut self, control: &str, value: &Value) -> io::Result<()> {
         self.with(|d| d.write(control, value))
