@@ -43,21 +43,35 @@ if [ "$(id -u)" -ne 0 ]; then
 fi
 
 # The fan helper first: stopping it hands every fan back (ExecStopPost runs --restore); the
-# explicit --restore covers a helper that was started by hand.
+# explicit --restore covers a helper that was started by hand. But the units can be those of
+# another install (a second --prefix): its helper, curves and group stay (#428).
 fand=$prefix/lib/rgbgui/rgbgui-fand
-if command -v systemctl >/dev/null; then
-    systemctl disable --now rgbgui-fand.socket rgbgui-fand.service 2>/dev/null || true
-fi
-if [ -x "$fand" ]; then
-    "$fand" --restore || echo "warning: the fan helper couldn't hand every fan back; reboot to reset them" >&2
+units="rgbgui-fand.socket rgbgui-fand.service"
+unit_program() {
+    systemctl show -p ExecStart --value rgbgui-fand.service 2>/dev/null |
+        sed -n 's/^{ path=\([^ ;]*\) .*/\1/p'
+}
+other=$(unit_program)
+if [ -n "$other" ] && [ "$(realpath -m -- "$other")" != "$(realpath -m -- "$fand")" ]; then
+    echo "The fan helper belongs to another install and was left alone: $other"
+else
+    other=
+    if command -v systemctl >/dev/null; then
+        # shellcheck disable=SC2086 # two names
+        systemctl disable --now $units 2>/dev/null || true
+    fi
+    if [ -x "$fand" ]; then
+        "$fand" --restore || echo "warning: the fan helper couldn't hand every fan back; reboot to reset them" >&2
+    fi
+    # v1.3.0-rc.1's socket unit leaves its file when it stops (#345).
+    rm -f /run/rgbgui-fand.sock
 fi
 rm -f "$fand" "$prefix/lib/systemd/system/rgbgui-fand.service" \
     "$prefix/lib/systemd/system/rgbgui-fand.socket"
-# v1.3.0-rc.1's socket unit leaves its file when it stops (#345).
-rm -f /run/rgbgui-fand.sock
 rmdir "$prefix/lib/rgbgui" 2>/dev/null || true
 
 app=io.github.vb2007.rgbgui
+if [ -e "$prefix/bin/rgbgui" ]; then found=1; else found=; fi
 rm -f "$prefix/bin/rgbgui" \
     "$prefix/share/applications/$app.desktop" \
     "$prefix/share/icons/hicolor/scalable/apps/$app.svg" \
@@ -90,6 +104,14 @@ try() { "$@" || echo "warning: '$*' failed; reboot to drop the device access" >&
 try udevadm control --reload
 try udevadm trigger --subsystem-match=hidraw --subsystem-match=i2c-dev
 try systemctl daemon-reload
+if [ -z "$other" ]; then
+    # a second copy's units, which this one's were hiding
+    other=$(unit_program)
+    if [ -n "$other" ]; then
+        echo "The fan helper of another install, $other, is off now. To turn it on:"
+        echo "sudo systemctl enable --now $units"
+    fi
+fi
 
 # Under sudo (or doas), ~ is root's home: the settings belong to the user who ran it. What's in
 # their folder is removed as that user, so a link planted there can't make root delete
@@ -127,11 +149,15 @@ fi
 
 config=$home/.config/rgbgui
 if [ -n "$purge" ]; then
-    groupdel rgbgui 2>/dev/null || true
-    # the helper's curves and state: a reinstall would otherwise bring old curves back
-    if [ -d /etc/rgbgui ]; then
-        rm -rf /etc/rgbgui /run/rgbgui-fand
-        echo "Deleted the fan helper's curves in /etc/rgbgui."
+    if [ -n "$other" ]; then
+        echo "Kept the fan curves in /etc/rgbgui and the rgbgui group for the other install."
+    else
+        groupdel rgbgui 2>/dev/null || true
+        # the helper's curves and state: a reinstall would otherwise bring old curves back
+        if [ -d /etc/rgbgui ]; then
+            rm -rf /etc/rgbgui /run/rgbgui-fand
+            echo "Deleted the fan helper's curves in /etc/rgbgui."
+        fi
     fi
     if [ -n "$home" ] && [ -d "$config" ]; then
         if as_user rm -rf -- "$config"; then
@@ -142,6 +168,11 @@ if [ -n "$purge" ]; then
     fi
 elif [ -n "$home" ] && [ -d "$config" ]; then
     echo "Kept your settings in $config; run with --purge to delete them."
+fi
+if [ -z "$found" ]; then
+    echo "There is no RGB GUI in $prefix. If yours is somewhere else, use the --prefix you installed"
+    echo "it with."
+    exit 0
 fi
 echo "RGB GUI is uninstalled. The device access it gave lasts until a reboot (or a replug, for USB"
 echo "devices), and i2c-dev stays loaded until the next reboot."
