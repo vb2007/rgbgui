@@ -2348,6 +2348,9 @@ mod tests {
         fn take_reconnected(&mut self) -> Option<crate::model::Reconnect> {
             self.reconnected.take()
         }
+        fn unsaved(&self) -> Option<String> {
+            Some("an edit".into())
+        }
         fn scene(&self, _: &Scene) -> ScenePlan {
             ScenePlan::exact(vec![
                 ("fx".into(), Value::Index(1)),
@@ -2781,6 +2784,30 @@ mod tests {
         let (writes, _) = run_device(id, &[], vec![Command::Restore], None, 0, false);
         assert_eq!(writes.len(), 2, "{writes:?}");
         saved_keys(id);
+    }
+
+    /// #447: also when the read fails, as edits outlive the connection.
+    #[test]
+    fn every_read_says_what_quitting_would_lose() {
+        for ok_reads in [0, 1] {
+            let device = Forgetful {
+                id: "test:unsaved-edit",
+                reads: Default::default(),
+                reconnected: None,
+                writes: Default::default(),
+                refuse: None,
+                off_reads: 0,
+                ok_reads,
+            };
+            let (utx, urx) = mpsc::channel();
+            let (_, commands) = mpsc::channel();
+            run(vec![Box::new(device)], commands, |u| utx.send(u).unwrap());
+            let read = urx.try_iter().find_map(|u| match u {
+                Update::Device(d) => Some(d.unsaved),
+                _ => None,
+            });
+            assert_eq!(read.unwrap().as_deref(), Some("an edit"));
+        }
     }
 
     #[test]

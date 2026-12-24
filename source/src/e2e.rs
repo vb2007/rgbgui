@@ -1677,13 +1677,67 @@ async fn scenario() {
     assert!(!ui.window().is_visible());
     quit();
     assert!(!ui.window().is_visible() && quits.get() == 7);
-    // a macro with unsaved changes (#447): the tray's Quit brings the window forward and asks
+    // unsaved changes (#447): the tray's Quit brings the hidden window forward and asks
+    let macro_name = "changes to Macro 1";
     backend.invoke_macro_open("mock:keyboard".into(), "macros".into(), 0);
     backend.invoke_macro_insert(0, 0);
     assert!(backend.get_macro_edit().dirty);
     quit();
     assert_eq!(quits.get(), 7, "quit with an unsaved macro");
-    assert!(ui.window().is_visible());
+    assert!(ui.window().is_visible() && !backend.get_finishing());
+    assert!(backend.get_unsaved().contains(macro_name));
+    // "Keep open" has the focus and says what would be lost; Escape does the same
+    let keep_open = by_label(&ui, "Keep open").accessible_description().unwrap();
+    assert!(keep_open.contains(macro_name), "{keep_open}");
+    key(
+        &ui,
+        &slint::SharedString::from(slint::platform::Key::Escape),
+    );
+    assert!(backend.get_unsaved().is_empty() && ui.window().is_visible());
+    // a show request cancels it, and so does closing the window with keep-running on
+    quit();
+    assert!(!backend.get_unsaved().is_empty());
+    crate::glue::bring_forward(&ui).unwrap();
+    assert!(backend.get_unsaved().is_empty());
+    quit();
+    close();
+    assert!(!ui.window().is_visible() && backend.get_unsaved().is_empty());
+    // without keep-running, closing the window asks too
+    crate::glue::bring_forward(&ui).unwrap();
+    keep.set(false);
+    close();
+    assert!(ui.window().is_visible() && backend.get_unsaved().contains(macro_name));
+    by_label(&ui, "Keep open").invoke_accessible_default_action();
+    assert!(backend.get_unsaved().is_empty() && quits.get() == 7);
+    // a save still queued isn't lost: no question, and it quits once that has run
+    save();
+    backend.invoke_macro_save();
+    close();
+    assert!(backend.get_finishing() && backend.get_unsaved().is_empty());
+    until("quit after the macro's save", || quits.get() == 8).await;
+    assert!(!backend.get_macro_edit().dirty && backend.get_unsaved().is_empty());
+    // a key of a grid, and what a driver reports, in one question
+    crate::glue::bring_forward(&ui).unwrap();
+    backend.invoke_grid_pick("mock:keyboard".into(), "dks".into(), 15);
+    let cell = backend.get_grid_edit().cells.row_data(0).unwrap();
+    backend.invoke_grid_set(0, if cell == 2 { 1 } else { 2 });
+    assert!(backend.get_grid_edit().dirty);
+    let devices = backend.get_devices();
+    let mut mouse = devices.row_data(1).unwrap();
+    mouse.unsaved = "changes not saved to the mouse".into();
+    let mouse_name = mouse.name.clone();
+    devices.set_row_data(1, mouse);
+    close();
+    assert_eq!(
+        backend.get_unsaved(),
+        format!(
+            "• {mouse_name}: changes not saved to the mouse\n\
+             • Mock Keyboard: changes to Dynamic keystroke, key Q"
+        )
+    );
+    assert_eq!(quits.get(), 8);
+    by_label(&ui, "Quit anyway").invoke_accessible_default_action();
+    assert_eq!(quits.get(), 9);
     connection.finish(Duration::from_secs(5));
     drop(keepalive);
     DONE.set(true);
