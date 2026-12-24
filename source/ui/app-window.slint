@@ -477,6 +477,8 @@ export component AppWindow inherits Window {
         forward-focus: panel;
 
         panel := AboutPanel {
+            room-x: root.width - 40px;
+            room-y: root.height - 40px;
             close => {
                 about.close();
             }

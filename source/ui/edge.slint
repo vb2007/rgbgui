@@ -83,6 +83,27 @@ export component ScrollThumb {
     }
 }
 
+// The same thumb for a view that scrolls sideways, over its horizontal bar.
+export component SideThumb inherits Rectangle {
+    in property <length> visible-width;
+    in property <length> content-width;
+    in property <length> content-x;
+    private property <length> track: root.width - 2 * 16px;
+    private property <length> scrollable: root.content-width - root.visible-width;
+    height: 14px;
+
+    if root.scrollable > 0.5px: Rectangle {
+        width: max(16px, root.track * root.visible-width / root.content-width);
+        height: 6px;
+        x: 16px + (root.track - self.width) * (-root.content-x / root.scrollable);
+        y: parent.height - 4px - self.height;
+        border-radius: 3px;
+        background: Theme.border;
+        border-width: 1px;
+        border-color: Theme.page;
+    }
+}
+
 // A ScrollView with the thumb above.
 export component ScrollPane inherits Rectangle {
     horizontal-stretch: 1;

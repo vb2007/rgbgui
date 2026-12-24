@@ -25,6 +25,7 @@ serde_json = "1"
 [dev-dependencies]
 # internal crate: must match the slint version exactly
 i-slint-backend-testing = "=1.19.1"
+i-slint-core = "=1.19.1" # sets the desktop's font size, as the winit backend does
 
 [build-dependencies]
 slint-build = "1.19.0"

@@ -27,6 +27,9 @@ export component ControlRow inherits VerticalLayout {
     // Widgets below mirror their control value in `current`: a user edit replaces the widget's
     // own binding, so a `changed` handler puts the device's value back.
 
+    // Rows whose widget goes under the label where it doesn't fit beside it.
+    private property <bool> wraps: control.kind == ControlKind.choice || control.kind == ControlKind.action;
+
     // Same snapping as model.rs, so a snapped value stays within min and max.
     pure function snap(v: float) -> float {
         control.step > 0 ? min(control.max, control.min + round((v - control.min) / control.step) * control.step) : v
@@ -48,7 +51,7 @@ export component ControlRow inherits VerticalLayout {
         wrap: word-wrap;
         color: Theme.text;
     }
-    if !wide: HorizontalLayout {
+    if !wide && !wraps: HorizontalLayout {
         spacing: Theme.gap;
         min-height: 32px;
 
@@ -80,33 +83,6 @@ export component ControlRow inherits VerticalLayout {
                 }
                 text-edited(t) => {
                     Backend.set-text(device, control.id, -1, t);
-                }
-            }
-        }
-        if control.kind == ControlKind.choice: HorizontalLayout {
-            alignment: start;
-            property <int> current: control.index;
-            changed current => {
-                combo.current-index = current;
-            }
-
-            // The drop-down takes focus, so it carries the name. AT-SPI drops string values,
-            // so the description says the choice too ("unknown" when the value is "").
-            combo := FitComboBox {
-                floor: 200px;
-                aid: root.aid;
-                label: root.name;
-                description: root.described(self.current-index < 0 ? "unknown" : self.current-value);
-                set-value(v) => {
-                    if root.enabled {
-                        Backend.set-text(device, control.id, -1, v);
-                    }
-                }
-                enabled: root.enabled;
-                model: control.options;
-                current-index: control.index;
-                selected => {
-                    Backend.set-choice(device, control.id, self.current-index);
                 }
             }
         }
@@ -238,6 +214,65 @@ export component ControlRow inherits VerticalLayout {
                 color: Theme.muted;
             }
         }
+        if control.kind == ControlKind.readout: Text {
+            accessible-id: root.aid;
+            // The name says which value this is: AT-SPI drops string values and names a Text by
+            // its value or text, which would be only "85 %".
+            accessible-label: control.label + ": " + control.text;
+            accessible-description: control.help;
+            text: control.text;
+            vertical-alignment: center;
+            color: Theme.text;
+            font-weight: 600;
+            // wraps in the value column instead of widening the page
+            wrap: word-wrap;
+            min-width: 0;
+            horizontal-stretch: 1;
+        }
+    }
+
+    // A drop-down is as wide as its longest option and a button as its caption: where that
+    // doesn't fit beside the label, it goes under it (#376).
+    if wraps: FlexboxLayout {
+        spacing-horizontal: Theme.gap;
+        spacing-vertical: 4px;
+        min-height: 32px;
+
+        Text {
+            width: Theme.label-width;
+            text: control.label;
+            vertical-alignment: center;
+            color: Theme.text;
+            wrap: word-wrap;
+        }
+
+        if control.kind == ControlKind.choice: HorizontalLayout {
+            alignment: start;
+            property <int> current: control.index;
+            changed current => {
+                combo.current-index = current;
+            }
+
+            // The drop-down takes focus, so it carries the name. AT-SPI drops string values,
+            // so the description says the choice too ("unknown" when the value is "").
+            combo := FitComboBox {
+                floor: 200px;
+                aid: root.aid;
+                label: root.name;
+                description: root.described(self.current-index < 0 ? "unknown" : self.current-value);
+                set-value(v) => {
+                    if root.enabled {
+                        Backend.set-text(device, control.id, -1, v);
+                    }
+                }
+                enabled: root.enabled;
+                model: control.options;
+                current-index: control.index;
+                selected => {
+                    Backend.set-choice(device, control.id, self.current-index);
+                }
+            }
+        }
         // centred, at its own height, beside a label that wraps
         if control.kind == ControlKind.action: VerticalLayout {
             alignment: center;
@@ -314,21 +349,6 @@ export component ControlRow inherits VerticalLayout {
                     }
                 }
             }
-        }
-        if control.kind == ControlKind.readout: Text {
-            accessible-id: root.aid;
-            // The name says which value this is: AT-SPI drops string values and names a Text by
-            // its value or text, which would be only "85 %".
-            accessible-label: control.label + ": " + control.text;
-            accessible-description: control.help;
-            text: control.text;
-            vertical-alignment: center;
-            color: Theme.text;
-            font-weight: 600;
-            // wraps in the value column instead of widening the page
-            wrap: word-wrap;
-            min-width: 0;
-            horizontal-stretch: 1;
         }
     }
 

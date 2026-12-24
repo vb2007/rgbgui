@@ -1396,6 +1396,8 @@ async fn scenario() {
     drop(guard);
     std::fs::remove_dir_all(&base).unwrap();
 
+    large_font(&ui).await;
+
     // The Scenes page (#172): pick a scene and a colour, show it, read each device's result;
     // save it by name, refuse a bad name, then delete it after the confirm. This mock run's
     // settings live in a private demo directory.
@@ -1590,6 +1592,222 @@ async fn scenario() {
     connection.finish(Duration::from_secs(5));
     drop(keepalive);
     DONE.set(true);
+}
+
+/// Every page fits the narrowest window at twice the usual desktop font (#376): nothing runs
+/// past the page's right edge, or out of its own row, but the keys of a keyboard picture,
+/// which scrolls in a box of its own.
+async fn large_font(ui: &AppWindow) {
+    use slint::platform::WindowEvent;
+    let desktop_font = |px: Option<f32>| {
+        let size = px.map(i_slint_core::lengths::LogicalLength::new);
+        i_slint_core::with_existing_context(|c| c.set_platform_default_font_size(size)).unwrap();
+    };
+    let resize = |w: f32, h: f32| ui.window().set_size(slint::LogicalSize::new(w, h));
+    for device in ["mock:keyboard", "mock:mouse", "mock:motherboard"] {
+        // from the second device on, the page is built at the last of these sizes
+        select(ui, device).await;
+        // as long as the real devices' longest labels
+        for (id, label) in [
+            ("layer1", "Layer 1 taps (mod-tap), DKS action 2"),
+            ("save", "Use this order for hardware effects too"),
+            ("key-mode", "Key mode"),
+        ] {
+            relabel(ui, device, id, label);
+        }
+        if device == "mock:keyboard" {
+            by_label(ui, "A key combination").invoke_accessible_default_action();
+            press(ui, "mock:keyboard/dks/0");
+            ui.global::<Backend>()
+                .invoke_macro_open("mock:keyboard".into(), "macros".into(), 0);
+            until("the macro and the key", || {
+                find(ui, "mock:keyboard/macros/add").is_some()
+                    && find(ui, "mock:keyboard/dks/apply").is_some()
+            })
+            .await;
+        }
+        for (font, width) in [
+            (29.33, 960.0),
+            (14.67, 960.0),
+            (29.33, 1400.0),
+            (29.33, 960.0),
+        ] {
+            desktop_font(Some(font));
+            resize(width, 40000.0);
+            sleep(Duration::from_millis(50)).await;
+            fits(ui, &format!("{device} at {font} px, {width} wide"));
+        }
+    }
+    // built at the last size, and again after a device's reply
+    select(ui, "mock:keyboard").await;
+    fits(ui, "mock:keyboard, built anew");
+    barrier(ui).await;
+    fits(ui, "mock:keyboard, after a reply");
+    // every key of a picture wider than its box can be reached: the arrow keys, a sideways
+    // wheel and a drag on its bar scroll it, and the wheel over it still scrolls the page
+    let first = || {
+        ElementHandle::find_by_element_id(ui, "KeyboardEditor::box")
+            .next()
+            .unwrap()
+    };
+    // a key scrolled out of its box isn't found at all
+    let whole = |id: &str| {
+        find(ui, id).is_some_and(|key| {
+            let (x, left) = (key.absolute_position().x, first().absolute_position().x);
+            x >= left && x + key.size().width <= left + first().size().width
+        })
+    };
+    assert!(whole("mock:keyboard/keys/0") && !whole("mock:keyboard/keys/13"));
+    element(ui, "mock:keyboard/keys/0").mock_single_click(PointerEventButton::Left);
+    let right: slint::SharedString = slint::platform::Key::RightArrow.into();
+    let left: slint::SharedString = slint::platform::Key::LeftArrow.into();
+    (0..13).for_each(|_| key(ui, &right));
+    until("Backspace scrolled in", || whole("mock:keyboard/keys/13")).await;
+    // in a wider window it all fits again
+    resize(1400.0, 40000.0);
+    until("the whole row", || {
+        whole("mock:keyboard/keys/0") && whole("mock:keyboard/keys/13")
+    })
+    .await;
+    resize(960.0, 40000.0);
+    (0..13).for_each(|_| key(ui, &left));
+    until("Escape scrolled back", || whole("mock:keyboard/keys/0")).await;
+    first().scroll(-2000.0, 0.0);
+    until("the wheel to the right", || whole("mock:keyboard/keys/13")).await;
+    set(ui, "mock:keyboard/keys/13", "#010203");
+    let painted = || value(ui, "mock:keyboard/keys/13");
+    until("a colour", || painted() == "#010203").await;
+    element(ui, "mock:keyboard/keys/13").mock_single_click(PointerEventButton::Left);
+    until("painted by the click", || painted() == "#00c8ff").await;
+    first().scroll(2000.0, 0.0);
+    until("the wheel to the left", || whole("mock:keyboard/keys/0")).await;
+    // its bar is the box's last 14 px
+    let (at, size) = (first().absolute_position(), first().size());
+    let bar = |x: f32| slint::LogicalPosition::new(at.x + x, at.y + size.height - 6.0);
+    let button = PointerEventButton::Left;
+    for event in [
+        WindowEvent::PointerPressed {
+            position: bar(60.0),
+            button,
+        },
+        WindowEvent::PointerMoved {
+            position: bar(size.width),
+        },
+        WindowEvent::PointerReleased {
+            position: bar(size.width),
+            button,
+        },
+    ] {
+        ui.window().dispatch_event(event);
+    }
+    until("the bar to the right", || whole("mock:keyboard/keys/13")).await;
+    // a page that scrolls: 6 px down over the picture
+    resize(960.0, 700.0);
+    let y = || first().absolute_position().y;
+    let (top, at) = (y(), first().size());
+    first().scroll(0.0, -6.0);
+    until("the page scrolled", || (y() - top + 6.0).abs() < 0.5).await;
+    assert_eq!(at.width, first().size().width);
+    // About fits the smallest window: what it can't show at once scrolls, Close stays in view
+    resize(960.0, 520.0);
+    by_label(ui, "About RGB GUI").invoke_accessible_default_action();
+    let end = |label: &str| {
+        let e = by_label(ui, label);
+        e.absolute_position().y + e.size().height
+    };
+    until("About", || {
+        ElementHandle::find_by_accessible_label(ui, "Close")
+            .next()
+            .is_some()
+    })
+    .await;
+    assert!(end("Close") < 520.0, "Close ends at {}", end("Close"));
+    assert!(end("Open repository") < end("Close"));
+    by_label(ui, "Close").invoke_accessible_default_action();
+    desktop_font(None);
+    resize(1400.0, 6000.0);
+}
+
+/// Gives a control another label (and an action its caption, the key modes the AK820's longest),
+/// until its device's next update.
+fn relabel(ui: &AppWindow, device: &str, id: &str, label: &str) {
+    let device = devices(ui).into_iter().find(|d| d.id == device).unwrap();
+    for (i, mut c) in device.controls.iter().enumerate() {
+        if c.id == id {
+            c.label = label.into();
+            if c.kind == ControlKind::Action {
+                c.text = label.into();
+            }
+            if id == "key-mode" {
+                let modes = ["Normal", "Toggle (connect the dots)", "DKS"];
+                c.options = slint::ModelRc::from(modes.map(slint::SharedString::from));
+            }
+            device.controls.set_row_data(i, c);
+        }
+    }
+}
+
+/// Fails with everything on the page that runs past its right edge or doesn't fit its row.
+fn fits(ui: &AppWindow, at: &str) {
+    let find_all = |inherits: &str| {
+        ElementQuery::from_root(ui)
+            .match_descendants()
+            .match_inherits(inherits)
+            .find_all()
+    };
+    let y = |e: &ElementHandle| e.absolute_position().y;
+    let right = |e: &ElementHandle| e.absolute_position().x + e.size().width;
+    let bottom = |e: &ElementHandle| y(e) + e.size().height;
+    // the sidebar scrolls too; 16 px: the page's own margin
+    let page = find_all("ScrollPane").iter().map(right).fold(0.0, f32::max) - 16.0;
+    // a keyboard picture's keys may be past its box's right edge
+    let boxes: Vec<_> = ElementHandle::find_by_element_id(ui, "KeyboardEditor::box").collect();
+    let scrolled = |e: &ElementHandle| {
+        boxes
+            .iter()
+            .any(|b| e.id() != b.id() && y(e) >= y(b) && bottom(e) <= bottom(b))
+    };
+    let mut out = Vec::new();
+    // stretched by a row that is too tall: their own text never wraps
+    let line = by_label(ui, "About RGB GUI").size().height;
+    for e in ["FitComboBox", "Button"].into_iter().flat_map(find_all) {
+        if e.size().height > 1.5 * line {
+            let (name, tall) = (e.accessible_label().unwrap_or_default(), e.size().height);
+            out.push(format!("{tall} px tall: {name:?}"));
+        }
+    }
+    let mut rows = find_all("ControlRow");
+    assert!(!rows.is_empty());
+    rows.sort_by(|a, b| y(a).total_cmp(&y(b)));
+    rows.dedup_by(|a, b| y(a) == y(b)); // the search finds a row more than once
+    let mut above = 0.0;
+    for row in rows {
+        let parts = row.query_descendants().match_descendants().find_all();
+        for e in &parts {
+            // a text field scrolls its text
+            let field = e.type_name().as_deref() == Some("TextInput");
+            if right(e) > page + 0.5 && !field && !scrolled(e) {
+                out.push(format!(
+                    "{} px past the page: {} {} {:?}",
+                    right(e) - page,
+                    e.type_name().unwrap_or_default(),
+                    e.id().unwrap_or_default(),
+                    e.accessible_label().unwrap_or_default(),
+                ));
+            }
+        }
+        // laid out too short, a row runs into the next; too tall, it leaves a gap (#201)
+        let end = parts.iter().map(bottom).fold(0.0, f32::max);
+        if y(&row) < above || (bottom(&row) - end).abs() > 9.0 {
+            out.push(format!(
+                "a row from {} to {}: it ends at {end}, the one above at {above}",
+                y(&row),
+                bottom(&row)
+            ));
+        }
+        above = bottom(&row);
+    }
+    assert!(out.is_empty(), "{at}:\n{}", out.join("\n"));
 }
 
 /// Writes a slider and waits for the device's reply, which carries every control of the device.

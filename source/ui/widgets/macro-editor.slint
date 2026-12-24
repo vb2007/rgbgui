@@ -123,8 +123,9 @@ component StepRow inherits Rectangle {
                 }
 
                 keys := PopupWindow {
-                    y: 36px;
-                    width: 300px;
+                    y: key-button.height + 4px;
+                    // the longest key name fits at any font size
+                    width: max(300px, 20.4rem);
                     height: list-box.preferred-height;
                     close-policy: close-on-click-outside;
                     forward-focus: search;

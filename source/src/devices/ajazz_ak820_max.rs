@@ -700,11 +700,18 @@ const OPT_KEYBOARD_LOCK: u8 = 0x80;
 
 /// Raw feature-report access to the vendor interface.
 pub trait Transport {
+    /// The keyboard was unplugged since the open.
+    fn gone(&self) -> bool {
+        false
+    }
     fn set(&mut self, report: &Report) -> io::Result<()>;
     fn get(&mut self) -> io::Result<Report>;
 }
 
 impl Transport for Hidraw {
+    fn gone(&self) -> bool {
+        Hidraw::gone(self)
+    }
     fn set(&mut self, report: &Report) -> io::Result<()> {
         let mut buf = [0u8; REPORT_LEN + 1]; // report id 0, then the 64 bytes
         buf[1..].copy_from_slice(report);
@@ -2846,6 +2853,17 @@ pub fn keymap_controls(stored: &Stored, actions: &mut Actions) -> Vec<Control> {
             .group("Keymap"),
         );
     }
+    // before the macros, so that the page has one "Keymap" heading
+    let (layers, macros) = stored.loaded();
+    let total = Layer::ALL.len();
+    let state = if layers == total && macros == usize::from(MACRO_SLOTS) {
+        "Loaded".to_string()
+    } else {
+        format!("Loading: {layers} of {total} layers, {macros} of {MACRO_SLOTS} macros")
+    };
+    controls.push(
+        Control::new("keymap_state", "Keymap and macros", Kind::Readout(state)).group("Keymap"),
+    );
     let macros = (0..MACRO_SLOTS)
         .map(|slot| {
             let read = stored.macros[usize::from(slot)]
@@ -2882,16 +2900,6 @@ pub fn keymap_controls(stored: &Stored, actions: &mut Actions) -> Vec<Control> {
             },
         )
         .group("Macros"),
-    );
-    let (layers, macros) = stored.loaded();
-    let total = Layer::ALL.len();
-    let state = if layers == total && macros == usize::from(MACRO_SLOTS) {
-        "Loaded".to_string()
-    } else {
-        format!("Loading: {layers} of {total} layers, {macros} of {MACRO_SLOTS} macros")
-    };
-    controls.push(
-        Control::new("keymap_state", "Keymap and macros", Kind::Readout(state)).group("Keymap"),
     );
     controls
 }
@@ -3504,6 +3512,10 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
     }
     fn kind(&self) -> DeviceKind {
         DeviceKind::Keyboard
+    }
+    fn gone(&self) -> bool {
+        let link = self.link.as_ref();
+        link.is_some_and(|(link, _)| link.transport.gone())
     }
 
     fn controls(&mut self) -> io::Result<Vec<Control>> {
@@ -5204,6 +5216,36 @@ mod tests {
         let pages: Vec<_> = frames.iter().filter(|f| f[0] == op::SET_USERPIC).collect();
         assert_eq!(pages, encode_userpic(&colors).iter().collect::<Vec<_>>());
         backups(dev.backup_dir.take().unwrap());
+    }
+
+    /// #367: the keyboard went away, got another picture 1 from another program and came back
+    /// before the next read; the user applies the key colours.
+    #[test]
+    fn colours_applied_over_a_replug_replace_only_what_the_page_showed() {
+        let mut dev = sim_picture();
+        dev.detected = true;
+        refresh(&mut dev, PICTURE_1, [1; 3], PICTURE_1);
+        dev.set("keys", &Value::LedColor(5, [255, 0, 0])).unwrap();
+        // on the dead handle: the first request fails
+        let dir = dev.backup_dir.clone();
+        FAIL_SET.with(|f| f.set(Some(op::GET_LEDPARAM)));
+        dev.set("keys_apply", &Value::Trigger).unwrap_err();
+        FAIL_SET.with(|f| f.set(None));
+        assert!(dev.link.is_none(), "closed");
+        dev.open = std::mem::replace(&mut sim(&[]).open, Box::new(|| unreachable!()));
+        dev.link().unwrap();
+        dev.backup_dir = dir;
+        // again, when no read came in between
+        apply_answers(&mut dev, [7; 3], PICTURE_1);
+        let e = dev.set("keys_apply", &Value::Trigger).unwrap_err();
+        assert!(e.to_string().contains("has changed on the keyboard"), "{e}");
+        assert!(sim_sets(&dev).is_empty());
+        // the page has shown the other picture: replaced, with a backup
+        apply_answers(&mut dev, [7; 3], PICTURE_1);
+        dev.set("keys_apply", &Value::Trigger).unwrap();
+        assert_eq!(sim_sets(&dev), [op::SET_USERPIC; 7]);
+        let kept = backups(dev.backup_dir.take().unwrap());
+        assert!(kept.iter().any(|(_, b)| b[..] == [7; 3 * 128]), "{kept:?}");
     }
 
     /// Another program changed picture 1 while picture 2 was shown, or while the link was down:
@@ -8875,6 +8917,9 @@ mod tests {
         let c = keymap_controls(&full, &mut actions);
         let state = &c.iter().find(|c| c.id == "keymap_state").unwrap().kind;
         assert_eq!(state, &Kind::Readout("Loaded".into()));
+        let mut headings: Vec<_> = c.iter().map(|c| c.group.as_deref()).collect();
+        headings.dedup();
+        assert_eq!(headings, [Some("Keymap"), Some("Macros")]);
     }
 
     /// The two-page test macro for the live check: 15 × (A down 10 ms, A up 10 ms), repeat 1.

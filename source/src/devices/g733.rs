@@ -252,6 +252,9 @@ const ERR_NOT_ALLOWED: u8 = 0x05;
 const DEFAULT_RGB: Rgb = [0xFF, 0xFF, 0xFF];
 const DEFAULT_PERIOD_MS: u16 = 5000;
 const DEFAULT_INTENSITY: u8 = 100;
+/// Why the headset's own equalizer is off (#37). It doesn't name the sound page's equalizer,
+/// which may be missing or off itself.
+const EQ_REFUSED: &str = "the headset refuses changes to it";
 const EFFECTS: [&str; 4] = ["Off", "Static", "Breathing", "Colour cycle"];
 /// The colour cycle's index in `EFFECTS`, and the factory lighting (#38).
 const CYCLE: u8 = 3;
@@ -282,7 +285,9 @@ pub fn probe() -> io::Result<Vec<Box<dyn Device>>> {
                 let file = hidraw::open_with(&watched, |p| std::fs::File::open(p))?;
                 Ok(Box::new(file) as Box<dyn Read + Send>)
             };
-            Box::new(G733::new(open).watching(watch)) as Box<dyn Device>
+            let mut headset = G733::new(open).watching(watch);
+            headset.gone = |file| hidraw::gone(file);
+            Box::new(headset) as Box<dyn Device>
         })
         .collect())
 }
@@ -363,6 +368,8 @@ struct Info {
 
 pub struct G733<T: Read + Write> {
     open: Box<dyn FnMut() -> io::Result<T> + Send>,
+    /// Whether a handle's device was unplugged; a simulated headset never is.
+    gone: fn(&T) -> bool,
     session: Option<Session<T>>,
     lights: [Light; 2],
     /// The user's colour, period and brightness for each zone, kept when `lights` is forgotten
@@ -404,6 +411,7 @@ impl<T: Read + Write> G733<T> {
     pub fn new(open: impl FnMut() -> io::Result<T> + Send + 'static) -> Self {
         Self {
             open: Box::new(open),
+            gone: |_| false,
             session: None,
             lights: [Light::default(); 2],
             own: [Light::default(); 2],
@@ -557,7 +565,7 @@ impl<T: Read + Write> G733<T> {
             } else {
                 format!("{hz} Hz")
             };
-            let mut band = slider(
+            let band = slider(
                 &format!("eq.{b}"),
                 &label,
                 gains[b] as f32,
@@ -566,8 +574,8 @@ impl<T: Read + Write> G733<T> {
                 1.0,
                 "dB",
             )
-            .group("Equalizer");
-            band.enabled = false;
+            .group("Equalizer")
+            .unavailable(Some(EQ_REFUSED));
             out.push(band);
         }
         let minutes = s
@@ -784,6 +792,10 @@ impl<T: Read + Write + Send> Device for G733<T> {
     }
     fn controls(&mut self) -> io::Result<Vec<Control>> {
         self.with(Self::read_controls)
+    }
+    fn gone(&self) -> bool {
+        let session = self.session.as_ref();
+        session.is_some_and(|s| (self.gone)(s.hidpp.io()))
     }
     fn set(&mut self, control: &str, value: &Value) -> io::Result<()> {
         self.with(|d| d.write(control, value))
@@ -1542,6 +1554,7 @@ mod driver_tests {
         let c = d.controls().unwrap();
         let band0 = c.iter().find(|c| c.id == "eq.0").unwrap();
         assert!(!band0.enabled);
+        assert_eq!(band0.unavailable.as_deref(), Some(EQ_REFUSED));
         assert!(matches!(band0.kind, Kind::Slider { value, .. } if value == 3.0));
         assert!(d.set("eq.0", &Value::Number(6.0)).is_err());
         let s = sim.lock().unwrap();
