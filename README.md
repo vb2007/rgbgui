@@ -210,7 +210,7 @@ Through its receiver (USB `046d:0afe`).
 
 **Good to know**
 
-- With "Restore on reconnect" on, the lighting comes back as soon as the headset reports that it's on again. After the receiver was unplugged, the app looks for it every 30 s and at each change you make, and hears the headset again from then on.
+- With "Restore on reconnect" on, the lighting comes back as soon as the headset reports that it's on again. Turning it on saves only what you set since the app started, so if your lighting is older, set it once more. After the receiver was unplugged, the app looks for it every 30 s and at each change you make, and hears the headset again from then on.
 - One exception: the headset is switched off and on so quickly that the app never loses contact. A Colour cycle with its own speed or brightness then comes back only if the headset is confirmed to report the cycle, and only the first time in each run of the app ([#213](https://github.com/vb2007/rgbgui/issues/213)).
 - The headset's own equalizer can't be changed: it refuses every known write format ([#37](https://github.com/vb2007/rgbgui/issues/37)).
 
@@ -258,7 +258,7 @@ Its RGB Fusion logo (I2C `0x71` on the NVIDIA adapter; PCI `10de:2805`, subsyste
 **Good to know**
 
 - Changes you don't save to the card are lost at power-off.
-- The card can't report its lighting, so each value shows "—" until your first change. That change also sets the effect to static and the brightness to full, unless you set those yourself.
+- The card can't report its lighting, so each value shows "—" until your first change; the colour does until you pick one. The first change also sets the effect to static and the brightness to full, unless you set those yourself.
 
 Its temperature and fans are under [Fans and temperatures](#fans-and-temperatures).
 
@@ -345,7 +345,7 @@ Each save of a `.conf` file first copies the old one to `<file>.bak`. If a file 
 The app reads `calibration.conf`, `settings.conf` and `sound.conf` only when it starts. Quit it before you edit or restore one of them, or the next change of such a setting in the app replaces that device's section.
 
 - `$XDG_CONFIG_HOME/rgbgui/calibration.conf` (default `~/.config/rgbgui/calibration.conf`): settings the hardware can't detect or store (the LED count of each motherboard ARGB header and each motherboard zone's white balance), and each header's colour order.
-- `$XDG_CONFIG_HOME/rgbgui/settings.conf`: for each device whose "Restore on reconnect" switch is on, the settings it forgets when it powers off (so far the G733's lighting), as you last set them in the app. Turning the switch on saves only what you set since the app started, so set the lighting again if it's older. They're written back when the app starts, when the device comes back on, after a suspend and by `rgbgui --apply`, never on a timer. While the app runs, a write-back that didn't take is tried once more 3 s later. `rgbgui --apply` with no app running tries once. Its `[app]` section keeps app settings, so far `keep_running=off` once you switch off the tray's "Keep running when the window closes".
+- `$XDG_CONFIG_HOME/rgbgui/settings.conf`: for each device whose "Restore on reconnect" switch is on, the settings it forgets when it powers off (so far the G733's lighting), as you last set them in the app while the switch was on, or before that in the same run. They're written back when the app starts, when the device comes back on, after a suspend and by `rgbgui --apply`, never on a timer. While the app runs, a write-back that didn't take is tried once more 3 s later. `rgbgui --apply` with no app running tries once. Its `[app]` section keeps app settings, so far `keep_running=off` once you switch off the tray's "Keep running when the window closes".
 - `$XDG_CONFIG_HOME/rgbgui/sound.conf`: the [headset equalizer](#headset-equalizer)'s switch, preset and bass boost. While the equalizer is on, its filter's configuration and log are in `$XDG_RUNTIME_DIR/rgbgui/`.
 - `$XDG_CONFIG_HOME/rgbgui/scenes.conf`: the scenes saved on the Scenes page, one `name=scene` line each under a `[scenes]` header (such as `[scenes]` then `evening=static:ff8000`). A scene the app can't use (an invalid name or scene, or more than 20) is named in a notice at the start and stays in the file; a line without `=` makes the whole file count as damaged. If two lines have the same name, the last one counts and the next save removes the other. A scene deleted there by hand while the app runs comes back at the next save: delete it on the page, or quit the app first.
 - `$XDG_CONFIG_HOME/rgbgui/key-modes.conf`: the AK820 MAX keys this app put in a toggle, mod-tap or DKS mode, and the switch values it last set for each key. The keyboard can't report either back. If it can't be read, the app refuses toggle, mod-tap and DKS, Fn remaps, and key-mode or switch changes on keys whose mode it can't tell or that it put in those modes; fix it or restore `key-modes.conf.bak` (removing it forgets which keys are in those modes). A fixed file counts without a restart.

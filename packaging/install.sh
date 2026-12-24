@@ -218,7 +218,7 @@ one stays loud or the PC gets hot, reboot. To see why it didn't start:
 sudo journalctl -b -u rgbgui-fand.service"
         fi ;;
     # its socket may be stopping too, still "active" until then
-    deactivating) fand="The fan helper is stopping. The next time it starts, it's the new version." ;;
+    deactivating) [ -z "$read_here" ] || fand="The fan helper is stopping. The next time it starts, it's the new version." ;;
     *) if [ -z "$read_here" ]; then
         : # what systemd knows is another install's helper
     elif [ "$(unit ActiveState socket)" = active ]; then
