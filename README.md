@@ -235,7 +235,7 @@ HyperX Fury and FURY Beast DDR4 RGB sticks (SMBus address `0x27`), on a board wi
 
 Its RGB Fusion 2 lighting (USB `048d:5702`).
 
-- For each zone (LED_C1, LED_C2, D_LED1, D_LED2 and the chipset accent): the mode, colour, brightness, speed and the effect's own options
+- For each zone (LED_C1, LED_C2, D_LED1, D_LED2 and the chipset accent): the effect with its own options, colour, brightness and speed
 - Effects: off, static, pulse, flash, double flash, colour cycle, random and, on the ARGB headers, per LED
 - For the ARGB headers: LED count and colour order, with a calibration ruler and a colour-order test. They're kept in [`calibration.conf`](#files-the-app-writes). The board's own effects use the colour order stored on the board, which "Use this order for hardware effects too" changes.
 - White balance for each zone: None, Light, Medium or Strong
