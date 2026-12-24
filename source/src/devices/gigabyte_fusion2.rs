@@ -495,10 +495,22 @@ pub fn encode_effect(zone: Zone, e: &Effect) -> Packet {
 /// Empties all eight slots (type 0, an empty body; a cleared slot shows dark), each with its own apply: Gigabyte's start-up sequence, and the
 /// only thing that brought D_LED2 back after a stuck effect in the visual session.
 pub fn clear_all_slots() -> Vec<Packet> {
-    (0..8u8)
-        .flat_map(|s| [packet(CMD_EFFECT_BASE + s), apply(1 << s)])
-        .collect()
+    clear_slots(0..8).collect()
 }
+
+fn clear_slots(slots: impl IntoIterator<Item = u8>) -> impl Iterator<Item = Packet> {
+    slots
+        .into_iter()
+        .flat_map(|s| [packet(CMD_EFFECT_BASE + s), apply(1 << s)])
+}
+
+/// Emptied before the accent's first effect. After a power-off the accent kept its boot colour
+/// whatever was written to it, until Reset lighting had emptied every slot (#292). These are
+/// the slots that light nothing else on the one board in `VERIFIED_BOARDS`, so no other light
+/// goes dark. The accent's own comes last, to keep it dark only briefly.
+/// shortcut: that these are enough isn't known; if an accent stays stuck after a cold boot, add
+/// the rest of what Reset lighting sends.
+const ACCENT_CLEARS: [u8; 4] = [0, 3, 7, Zone::ChipsetAccent.slot()];
 
 /// `cc 28`: apply the staged effects of every zone in `mask`.
 pub fn apply(mask: u32) -> Packet {
@@ -828,6 +840,8 @@ pub struct Fusion2 {
     headers: [HeaderState; 2],
     /// The `0x32` bits as last sent; `None` until then, since the register can't be read back.
     direct: [Option<bool>; 2],
+    /// [`ACCENT_CLEARS`] were sent; `false` when the board may have booted since.
+    accent_freed: bool,
     /// User calibration as last saved to the config store (#22).
     saved: Settings,
     last_effect: Option<Instant>,
@@ -879,6 +893,7 @@ impl Fusion2 {
             }),
             headers: Default::default(),
             direct: [None; 2],
+            accent_freed: false,
             saved: Settings::new(),
             last_effect: None,
             effect_interval: EFFECT_INTERVAL,
@@ -987,6 +1002,7 @@ impl Fusion2 {
     /// writes it again: after Reset lighting and after any failed send.
     fn forget_hardware_state(&mut self) {
         self.direct = [None; 2];
+        self.accent_freed = false;
         for z in &mut self.zones {
             z.sent = None;
         }
@@ -1252,6 +1268,7 @@ impl Fusion2 {
             }
             self.forget_hardware_state();
             self.direct = [Some(false); 2];
+            self.accent_freed = true;
             let mut out = vec![direct_mode(false, false)];
             out.extend(clear_all_slots());
             return Ok(out);
@@ -1454,6 +1471,9 @@ impl Fusion2 {
             );
             if self.zones[zi].sent != Some(p) {
                 self.zones[zi].sent = Some(p);
+                if zone == Zone::ChipsetAccent && !std::mem::replace(&mut self.accent_freed, true) {
+                    out.extend(clear_slots(ACCENT_CLEARS));
+                }
                 out.push(p);
                 out.push(apply(zone.mask())); // exactly the slot just written
             }
@@ -1572,9 +1592,10 @@ impl Device for Fusion2 {
 /// Drops each effect write that a later write to the same slot replaces, with the apply of
 /// exactly that slot right after it. Everything else keeps its order. Each packet carries the
 /// first change it stands for: its own, or that of a write it replaced, so a failed send can
-/// say which changes never reached the board.
+/// say which changes never reached the board. Emptying a slot (type 0) isn't an effect write:
+/// the one after it doesn't replace it (#292).
 fn coalesce(packets: Vec<(usize, Packet)>) -> Vec<(usize, Packet)> {
-    let effect = |p: &Packet| (CMD_EFFECT_BASE..CMD_APPLY).contains(&p[1]);
+    let effect = |p: &Packet| (CMD_EFFECT_BASE..CMD_APPLY).contains(&p[1]) && p[11] != 0;
     let n = packets.len();
     let mut keep = vec![true; n];
     let mut first: Vec<usize> = packets.iter().map(|(i, _)| *i).collect();
@@ -2728,6 +2749,59 @@ mod tests {
         assert_eq!(d.plan("led_c1.mode", &stat).unwrap().len(), 2);
     }
 
+    /// #292: after a cold boot the accent ignored every effect until slots had been emptied.
+    #[test]
+    fn the_accents_first_effect_empties_its_slot_and_the_unused_ones_first() {
+        let mut d = driver();
+        let stat = |z| mode_index(z, Mode::Effect(EffectKind::Static));
+        let clears = |p: &[Packet]| p.iter().any(|p| p[11] == 0 && (0x20..0x28).contains(&p[1]));
+        for zone in [Zone::LedC1, Zone::LedC2, Zone::DLed1, Zone::DLed2] {
+            let id = format!("{}.mode", ZONE_KEYS[zone_index(zone)]);
+            assert!(!clears(&d.plan(&id, &stat(zone)).unwrap()), "{zone:?}");
+        }
+        d.plan("accent.brightness", &Value::Number(9.0))
+            .unwrap_err(); // refused without a mode: nothing sent, still to be freed
+        let p = d.plan("accent.mode", &stat(Zone::ChipsetAccent)).unwrap();
+        let want = [
+            "cc 20", "cc 28 01", "cc 23", "cc 28 08", "cc 27", "cc 28 80", "cc 22", "cc 28 04",
+        ];
+        assert_eq!(p.len(), want.len() + 2);
+        for (p, want) in p.iter().zip(want) {
+            expect(p, want); // slots 1, 4, 5 and 6 can light something: never emptied
+        }
+        expect(&p[8], "cc 22 04 00 00 00 00 00 00 00 00 01 ff 00 ff ff ff");
+        expect(&p[9], "cc 28 04");
+        let red = Value::Color([255, 0, 0]);
+        assert_eq!(d.plan("accent.color", &red).unwrap().len(), 2, "only once");
+        d.plan("reset", &Value::Trigger).unwrap();
+        let p = d.plan("accent.mode", &stat(Zone::ChipsetAccent)).unwrap();
+        assert_eq!(p.len(), 2, "Reset lighting has just emptied every slot");
+        d.forget_hardware_state(); // a failed send: the board may have lost power
+        let blue = Value::Color([0, 0, 255]);
+        assert!(clears(&d.plan("accent.color", &blue).unwrap()));
+    }
+
+    #[test]
+    fn a_batch_keeps_the_accents_clears_before_its_one_effect_write() {
+        let (mut d, log) = logged_driver();
+        let changes = d.scene(&Scene::Static([255, 0, 0])).changes;
+        d.apply_scene(&changes).unwrap();
+        let sent = log.0.lock().unwrap().clone();
+        let at = |cmd, kind| -> Vec<usize> {
+            let hit = |&i: &usize| sent[i][1] == cmd && sent[i][11] == kind;
+            (0..sent.len()).filter(hit).collect()
+        };
+        let accent = at(0x22, 1);
+        assert_eq!(accent.len(), 1, "one effect write");
+        assert_eq!(sent[accent[0]][14..17], [0, 0, 0xff], "red");
+        for slot in ACCENT_CLEARS {
+            let clear = at(0x20 + slot, 0);
+            assert_eq!(clear.len(), 1, "slot {slot}");
+            assert_eq!(sent[clear[0] + 1], apply(1 << slot), "slot {slot}");
+            assert!(clear[0] < accent[0], "slot {slot}");
+        }
+    }
+
     /// Stands in for the hidraw node: replies with the live 0x60 block, optionally short,
     /// and can fail every send like an unplugged device.
     /// Always replies with the live `0x60` block, so a `0x33` never shows in the read-back.
@@ -3306,7 +3380,7 @@ mod tests {
             let sent = log.0.lock().unwrap().clone();
             let effects = sent
                 .iter()
-                .filter(|p| (CMD_EFFECT_BASE..CMD_APPLY).contains(&p[1]));
+                .filter(|p| (CMD_EFFECT_BASE..CMD_APPLY).contains(&p[1]) && p[11] != 0);
             counts.push((sent.len(), effects.count()));
         }
         let mut last = std::collections::BTreeMap::new();
@@ -3329,10 +3403,11 @@ mod tests {
                 effects <= Zone::ALL.len(),
                 "scene {i}: {effects} effect writes"
             );
+            let once = 1 + 2 * ACCENT_CLEARS.len();
             assert_eq!(
                 packets,
-                effects * 2 + usize::from(i == 0),
-                "scene {i}: an apply each, plus cc 32 once"
+                effects * 2 + if i == 0 { once } else { 0 },
+                "scene {i}: an apply each, plus cc 32 and the accent's clears once"
             );
         }
         assert_eq!(end_batched, end_one, "the board ends up the same");
