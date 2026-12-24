@@ -393,6 +393,7 @@ mod tests {
             name: "D".into(),
             kind: DeviceKind::Keyboard,
             status,
+            unsaved: None,
             controls: vec![Control::new(
                 "screen",
                 "Screen",

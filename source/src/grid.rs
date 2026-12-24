@@ -183,6 +183,7 @@ mod tests {
             name: "D".into(),
             kind: rgbgui::model::DeviceKind::Keyboard,
             status,
+            unsaved: None,
             controls: vec![],
             seq,
         })

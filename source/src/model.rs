@@ -751,6 +751,12 @@ pub trait Device: Send {
     }
     /// Writes one change. The worker calls `controls` afterwards.
     fn set(&mut self, control: &str, value: &Value) -> io::Result<()>;
+    /// What quitting the app now would lose, as shown to the user after the device's name:
+    /// edits kept until a save or apply. Lighting doesn't count, or a scene on a mouse would
+    /// raise the question each time (#447). Reads nothing from the device, which may be gone.
+    fn unsaved(&self) -> Option<String> {
+        None
+    }
     /// The changes that show `scene` here, through `set`. Never an `Action` control (save,
     /// apply, reset) and never a write to flash: a scene is a look, not a saved setting.
     fn scene(&self, _scene: &Scene) -> ScenePlan {

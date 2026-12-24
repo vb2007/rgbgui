@@ -173,6 +173,8 @@ export struct Device {
         state: DeviceState,
         message: string,
         controls: [Control],
+        // What quitting would lose here, "" for nothing (see Device::unsaved in model.rs).
+        unsaved: string,
         // Listed at startup but not read yet (#226): the page says so instead of "no controls".
         reading: bool,
     }
@@ -253,6 +255,8 @@ export global Backend {
     // Closing: device writes are still running; "Close anyway" calls close-now.
     in property <bool> finishing;
         callback close-now();
+        // What quitting would lose, one line each: asks before quitting while not "" (#447).
+        in-out property <string> unsaved;
     // Key grids (DKS): pick a key, stage a cell's option, apply the key or discard its edits.
     in property <GridEdit> grid-edit;
         callback grid-pick(string, string, int); // (device, control, key)

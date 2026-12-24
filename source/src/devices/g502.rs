@@ -1180,6 +1180,30 @@ struct Unsaved {
     cut: Option<Cut>,
 }
 
+impl Unsaved {
+    fn more_than_lights(&self) -> bool {
+        self.cut.is_some() || differ_beyond_lights(&self.flash, &self.staged)
+    }
+}
+
+/// Whether two profiles differ in more than the lighting (each zone's LED and its alternate
+/// slot, see `Profile::set_led`) and the CRC.
+fn differ_beyond_lights(a: &Profile, b: &Profile) -> bool {
+    let lights = P_LEDS..P_LEDS + 2 * 11 * ZONES;
+    (0..SECTOR_SIZE - 2).any(|i| !lights.contains(&i) && a.0[i] != b.0[i])
+}
+
+/// See `Device::unsaved`. Edits also wait in `kept` while the mouse can't be reached, and in
+/// `waiting` while another one is connected.
+fn unsaved<T: Read + Write>(session: &Option<Session<T>>, kept: &Kept) -> Option<String> {
+    let kept = match session {
+        Some(s) if s.cut.is_some() || differ_beyond_lights(&s.flash, &s.staged) => true,
+        Some(s) => s.waiting.as_ref().is_some_and(Unsaved::more_than_lights),
+        None => kept.unsaved.as_ref().is_some_and(Unsaved::more_than_lights),
+    };
+    kept.then(|| "changes not saved to the mouse".into())
+}
+
 /// By the mouse's `unit` and the sector: every content our writes can have left there, for
 /// `is_cut`. The directory's first one is the intact one from before.
 type CutSectors = HashMap<([u8; 4], u16), Vec<[u8; SECTOR_SIZE]>>;
@@ -3122,6 +3146,9 @@ impl Device for G502 {
     fn controls(&mut self) -> io::Result<Vec<Control>> {
         self.with(|s| s.page())
     }
+    fn unsaved(&self) -> Option<String> {
+        unsaved(&self.session, &self.kept)
+    }
     fn gone(&self) -> bool {
         let session = self.session.as_ref();
         session.is_some_and(|s| hidraw::gone(s.h.io()))
@@ -4382,6 +4409,41 @@ mod tests {
         });
         m.press("save@1", Value::Trigger).unwrap_err();
         assert_ne!(m.dpi1(1), 1200);
+    }
+
+    /// #447
+    #[test]
+    fn edits_count_as_unsaved_but_lights_dont() {
+        let lost = |m: &Cabled| unsaved(&m.session, &m.kept).is_some();
+        let mut m = Cabled::new("quit-unsaved");
+        // the alternate LED slots in use, which every LED change writes too
+        let mut p = Profile(m.mouse.0.borrow().sectors[&1]);
+        p.0[P_LEDS + 11 * ZONES..P_LEDS + 2 * 11 * ZONES].fill(1);
+        m.mouse.0.borrow_mut().sectors.insert(1, p.sealed());
+        m.page();
+        for scene in [
+            Scene::Off,
+            Scene::Static([1, 2, 3]),
+            Scene::Rainbow,
+            Scene::TwoColour([1, 2, 3], [4, 5, 6]),
+        ] {
+            for (control, value) in scene_plan(&scene, None).changes {
+                m.press(&control, value).unwrap();
+            }
+            assert!(
+                m.session.as_ref().unwrap().dirty() && !lost(&m),
+                "{scene:?}"
+            );
+        }
+        m.press("dpi1@1", Value::Number(1200.0)).unwrap();
+        assert!(lost(&m));
+        // unplugged: the edits are kept, so quitting still loses them
+        m.lost.set(true);
+        assert!(m.with(|s| s.page()).is_err());
+        assert!(m.session.is_none() && lost(&m));
+        m.lost.set(false);
+        m.press("save@1", Value::Trigger).unwrap();
+        assert!(!lost(&m));
     }
 
     #[test]

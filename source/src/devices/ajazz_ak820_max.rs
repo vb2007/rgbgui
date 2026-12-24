@@ -3665,6 +3665,10 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
     fn scene(&self, scene: &Scene) -> ScenePlan {
         scene_plan(scene)
     }
+    fn unsaved(&self) -> Option<String> {
+        let pictures: Vec<_> = self.host.edits.keys().map(|n| picture_name(*n)).collect();
+        (!pictures.is_empty()).then(|| format!("key colours not applied ({})", pictures.join(", ")))
+    }
     fn id(&self) -> String {
         self.id.clone()
     }
