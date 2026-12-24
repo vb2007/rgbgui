@@ -772,10 +772,16 @@ async fn scenario() {
         .unwrap();
     assert_eq!(
         kb.state,
-        crate::DeviceState::Error,
+        crate::DeviceState::Refused,
         "Fn's refusal left the banner"
     );
     assert!(kb.message.contains("Fn"), "banner says {}", kb.message);
+    // The banner says so to screen readers too; the sidebar's item stays as it was (#511).
+    let label = |id| element(&ui, id).accessible_label().unwrap();
+    let banner = label("status:mock:keyboard");
+    assert_eq!(banner, format!("Not changed: {}", kb.message));
+    let item = element(&ui, "device:mock:keyboard").accessible_description();
+    assert_eq!(item.unwrap(), "Ready, mock:keyboard");
     assert_eq!(action(fn_key), fn_before);
 
     // A layer that isn't loaded can't be changed, also not with keys selected before (#469).
@@ -1193,7 +1199,7 @@ async fn scenario() {
         .unwrap();
     assert_eq!(
         kb.state,
-        crate::DeviceState::Error,
+        crate::DeviceState::Refused,
         "Fn's refusal left the banner"
     );
     assert!(
@@ -1304,7 +1310,7 @@ async fn scenario() {
     barrier(&ui).await;
     sleep(PAUSE).await;
     for (state, change) in [
-        (crate::DeviceState::Error, &refuse as &dyn Fn()),
+        (crate::DeviceState::Refused, &refuse as &dyn Fn()),
         (crate::DeviceState::Ok, &|| {
             connection.sender()(rgbgui::worker::Command::Refresh);
         }),
@@ -1984,7 +1990,7 @@ async fn scenario() {
     backend.invoke_set_led_color("mock:keyboard".into(), "keys".into(), 0, red);
     set(&ui, &format!("mock:keyboard/key-mode/{fn_led}"), "Normal");
     until("the refusal", || {
-        devices(&ui)[0].state == crate::DeviceState::Error
+        devices(&ui)[0].state == crate::DeviceState::Refused
     })
     .await;
     close();

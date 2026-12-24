@@ -3,7 +3,7 @@
 use super::g733_sound::{self, Eq, Status};
 use crate::model::{
     Action, Control, Device, DeviceKind, Key, Kind, Macro, MacroSize, Rgb, Scene, ScenePlan, Step,
-    StepKind, Value, apply,
+    StepKind, Value, apply, refusal,
 };
 use std::io;
 
@@ -142,7 +142,7 @@ impl Device for Mock {
         self.check()?;
         if let Value::Picture(..) = value {
             if self.uploaded.is_some_and(|t| t.elapsed() < COOLDOWN) {
-                return Err(io::Error::new(
+                return Err(refusal(
                     io::ErrorKind::WouldBlock,
                     "wait a second between uploads",
                 ));
@@ -156,7 +156,7 @@ impl Device for Mock {
                     && matches!(&c.kind, Kind::KeyMap { keys, .. } if keys.get(*i).is_some_and(|k| k.label == "Fn"))
             })
         {
-            return Err(io::Error::new(
+            return Err(refusal(
                 io::ErrorKind::InvalidInput,
                 "Fn can't be remapped on this keyboard",
             ));
@@ -170,7 +170,7 @@ impl Device for Mock {
                     && matches!(&c.kind, Kind::PerKeyValue { keys, .. } if keys.iter().any(|k| k.led_index == *i && k.label == "Fn"))
             })
         {
-            return Err(io::Error::new(
+            return Err(refusal(
                 io::ErrorKind::InvalidInput,
                 "Fn's key mode is fixed on this keyboard",
             ));
@@ -179,7 +179,7 @@ impl Device for Mock {
         if let (true, Value::KeyGrid(_, cells)) = (control == "dks", value)
             && super::ajazz_ak820_max::dks_maps(cells).is_none()
         {
-            return Err(io::Error::new(
+            return Err(refusal(
                 io::ErrorKind::InvalidInput,
                 super::ajazz_ak820_max::HOLD_MUST_END,
             ));

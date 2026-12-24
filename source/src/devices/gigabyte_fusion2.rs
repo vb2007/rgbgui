@@ -613,7 +613,7 @@ pub fn ruler_frame(n: usize, len: usize) -> Vec<Rgb> {
 // ---------------------------------------------------------------------------------------
 
 use crate::config::{self, Settings};
-use crate::model::{self, Control, Device, DeviceKind, Kind, Scene, ScenePlan, Value};
+use crate::model::{self, Control, Device, DeviceKind, Kind, Scene, ScenePlan, Value, refusal};
 use crate::transport::hidraw::{self, Hidraw, HidrawNode};
 use std::io;
 use std::time::{Duration, Instant};
@@ -951,7 +951,10 @@ impl Fusion2 {
     /// exactly one word changed.
     fn write_order(&mut self, h: Header) -> io::Result<()> {
         if !CALIBRATION_FIELD_ORDER_VERIFIED {
-            return Err(io::Error::other("not verified on this board yet"));
+            return Err(refusal(
+                io::ErrorKind::Other,
+                "not verified on this board yet",
+            ));
         }
         self.write_order_unchecked(h)
     }
@@ -959,7 +962,7 @@ impl Fusion2 {
     fn write_order_unchecked(&mut self, h: Header) -> io::Result<()> {
         let order = self.headers[h as usize]
             .order
-            .ok_or_else(|| io::Error::other("no colour order chosen"))?;
+            .ok_or_else(|| refusal(io::ErrorKind::Other, "no colour order chosen"))?;
         let word = if h == Header::DLed1 {
             CalWord::DLed1
         } else {
@@ -967,7 +970,8 @@ impl Fusion2 {
         };
         let dev = self.open()?;
         let before = read_info(dev)?;
-        let packet = encode_calibration_change(&before, word, order).map_err(io::Error::other)?;
+        let packet = encode_calibration_change(&before, word, order)
+            .map_err(|why| refusal(io::ErrorKind::Other, why))?;
         let mut want = before.calibration;
         *if h == Header::DLed1 {
             &mut want.d_led1
@@ -1300,9 +1304,10 @@ impl Fusion2 {
             return Ok(out);
         }
         let (key, field) = id.split_once('.').unwrap_or((id, ""));
-        let zi = ZONE_KEYS.iter().position(|k| *k == key).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidInput, format!("{id} is read-only"))
-        })?;
+        let zi = ZONE_KEYS
+            .iter()
+            .position(|k| *k == key)
+            .ok_or_else(|| refusal(io::ErrorKind::InvalidInput, format!("{id} is read-only")))?;
         let zone = Zone::ALL[zi];
         let mut out = Vec::new();
         let z = &mut self.zones[zi];

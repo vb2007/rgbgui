@@ -7,7 +7,8 @@
 //! Nothing but the identify reply can be read back, so every control starts unknown.
 
 use crate::model::{
-    Control, Device, DeviceKind, Kind, Scene, ScenePlan, Value, apply as apply_value,
+    Control, Device, DeviceKind, Kind, Scene, ScenePlan, Value, after_write, apply as apply_value,
+    refusal,
 };
 use crate::resume;
 use crate::transport::i2c::{self, Adapter, I2c};
@@ -431,7 +432,7 @@ impl Device for Gpu {
         if control == "save" {
             // a press can already be queued when the change before it fails
             return match self.save_off() {
-                Some(why) => Err(io::Error::other(why)),
+                Some(why) => Err(refusal(io::ErrorKind::Other, why)),
                 None => self.write_all(&[SAVE]),
             };
         }
@@ -449,7 +450,7 @@ impl Device for Gpu {
             self.slept = Some(slept);
             if mode_of(&next) == Some(OFF) {
                 // Off is Static + black: that is now the card's colour.
-                apply_value(&mut next, "color", &Value::Color([0, 0, 0]))?;
+                apply_value(&mut next, "color", &Value::Color([0, 0, 0])).map_err(after_write)?;
             } else {
                 fill_defaults(&mut next);
             }
