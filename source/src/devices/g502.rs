@@ -4852,6 +4852,9 @@ mod tests {
         fn tells_changes(&self) -> bool {
             true
         }
+        fn unsaved(&self) -> Option<String> {
+            unsaved(&self.session, &self.kept)
+        }
         fn take_changed(&mut self) -> Option<Changed> {
             self.session.as_mut()?.changed.take()
         }
@@ -4916,6 +4919,57 @@ mod tests {
                 matches!(told, Status::Error(e) if e.contains(why)),
                 "{told:?}"
             );
+        }
+    }
+
+    /// A Save and then Quit's Refresh, both sent before the page showed the replug: a Save that
+    /// is refused (#454) leaves its edits, so quitting asks about them (#447).
+    #[test]
+    fn a_save_refused_after_a_replug_is_still_named_by_quit() {
+        use crate::worker::{Command, Update, run};
+        let [old, new] = [4, 5].map(|k| one_key(0x0007_0000 + k).1);
+        // unchanged; its macro changed on another PC; another G502 on the same port
+        for (macros, unit, saved) in [
+            (old, [1, 2, 3, 4], true),
+            (new, [1, 2, 3, 4], false),
+            (old, [9; 4], false),
+        ] {
+            let dir = tmp(&format!("replug-quit-{}-{saved}", unit[0]));
+            let mouse = fake();
+            mouse.0.borrow_mut().sectors.insert(6, old);
+            let mut port = Port {
+                session: None,
+                kept: Kept::default(),
+                mouse: mouse.clone(),
+                dead: Default::default(),
+                dir: dir.0.clone(),
+                after: None,
+            };
+            port.controls().unwrap();
+            port.set("dpi1@1", &Value::Number(1200.0)).unwrap();
+            port.after = Some((macros, unit));
+            let (tx, rx) = std::sync::mpsc::channel();
+            tx.send(Command::Set {
+                device: port.id(),
+                control: "save@1".into(),
+                value: Value::Trigger,
+                seen: 0,
+            })
+            .unwrap();
+            tx.send(Command::Refresh).unwrap();
+            drop(tx);
+            let lost = std::cell::RefCell::new(Vec::new());
+            run(vec![Box::new(port)], rx, |u| match u {
+                Update::Device(d) if d.seq > 0 => lost.borrow_mut().push(d.unsaved.is_some()),
+                Update::Devices(all) if all[0].seq > 0 => {
+                    lost.borrow_mut().push(all[0].unsaved.is_some())
+                }
+                _ => (),
+            });
+            let what = format!("unit {unit:?}, saved {saved}");
+            assert_eq!(lost.into_inner(), [!saved; 2], "{what}");
+            let dpi = Profile(mouse.0.borrow().sectors[&1]).dpi(0);
+            assert_eq!(dpi == 1200, saved, "{what}");
         }
     }
 
