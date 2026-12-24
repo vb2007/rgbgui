@@ -8,7 +8,8 @@
 //!   colon, so none can take that name.
 //! - `scenes.conf` (`SCENES`): the named scenes saved on the Scenes page (#172), in one
 //!   `[scenes]` section of `name=scene` lines, through `read_in` and `save_in`. A file of its
-//!   own, so a bad hand edit there can't void the restore settings.
+//!   own, so a bad hand edit there can't void the restore settings. Lines there that can't be
+//!   used stay through every save (#405).
 //! - `key-modes.conf`: the AK820 MAX keys this app put in a toggle, mod-tap or DKS mode,
 //!   which the board can't report back (`devices::ajazz_ak820_max`), through `try_load_in` and
 //!   `save_in`.
@@ -34,6 +35,7 @@ use std::io::{self, ErrorKind::NotFound, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 /// Serialises every save in the process: each one reads, changes and replaces the whole file,
 /// so two at once would drop one device's section.
@@ -43,8 +45,10 @@ static UNREAD: Mutex<BTreeMap<PathBuf, Unread>> = Mutex::new(BTreeMap::new());
 /// Makes each temp file name unique, even within one process.
 static TEMP_SEQ: AtomicUsize = AtomicUsize::new(0);
 
+const LEFTOVER_AGE: Duration = Duration::from_secs(3600);
+
 /// Why the last change to a section of `SETTINGS` isn't saved, per section, until a save of
-/// it works or the user dismisses it (#356).
+/// it works or the user dismisses it (#356). Under `SCENES`, the scenes that can't be used.
 static UNSAVED: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
 
 struct Unread {
@@ -280,14 +284,16 @@ fn write_section(path: &Path, device_id: &str, settings: &Settings) -> io::Resul
     }
     let dir = |p: &Path| p.parent().unwrap_or(Path::new(".")).to_path_buf();
     fs::create_dir_all(dir(path))?;
+    remove_leftovers(path);
+    remove_leftovers(file);
     // The new file is whole on the disk before anything is replaced, and the old one stays
     // until the last rename: a crash or a full disk loses neither it nor its .bak.
-    let new = write_temp(file, format(&sections).as_bytes())?;
+    let new = write_temp(file, path, format(&sections).as_bytes())?;
     let copy = copy.filter(|_| path.exists());
     let copied = match &copy {
         Some(copy) => fs::read(path).and_then(|old| {
             let copy = &behind_link(copy).map_err(|e| at(copy, e))?;
-            put(&write_temp(copy, &old)?, copy)
+            put(&write_temp(copy, path, &old)?, copy)
         }),
         None => Ok(()),
     };
@@ -335,12 +341,16 @@ fn broken_link(path: &Path) -> Option<io::Error> {
     Some(io::Error::new(NotFound, why))
 }
 
-/// Writes a temp file beside `path`, to be renamed over it.
-fn write_temp(path: &Path, bytes: &[u8]) -> io::Result<PathBuf> {
+/// Writes a temp file beside `path`, to be renamed over it, with the rights of `like`.
+fn write_temp(path: &Path, like: &Path, bytes: &[u8]) -> io::Result<PathBuf> {
     let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let tmp = path.with_file_name(format!(".{name}.{}.{seq}", std::process::id()));
     let written = fs::File::create(&tmp).and_then(|mut file| {
+        if let Ok(old) = fs::metadata(like) {
+            // not worth failing the save for, on a file system without rights
+            let _ = file.set_permissions(old.permissions());
+        }
         file.write_all(bytes)?;
         file.sync_all()
     });
@@ -349,6 +359,37 @@ fn write_temp(path: &Path, bytes: &[u8]) -> io::Result<PathBuf> {
         return Err(e);
     }
     Ok(tmp)
+}
+
+/// Removes the temp files that killed saves of `path` left behind (#406): only those whose
+/// process is gone, and which are over an hour old, as another container's process can't be seen.
+fn remove_leftovers(path: &Path) {
+    let own = format!(
+        ".{}",
+        path.file_name().unwrap_or_default().to_string_lossy()
+    );
+    let files = path
+        .parent()
+        .map(fs::read_dir)
+        .into_iter()
+        .flatten()
+        .flatten();
+    for file in files.flatten() {
+        let name = file.file_name().to_string_lossy().into_owned();
+        let mut parts = name.rsplitn(3, '.');
+        let mut number = || parts.next()?.parse::<u32>().ok();
+        let (Some(_seq), Some(pid)) = (number(), number()) else {
+            continue;
+        };
+        let of = parts.next().and_then(|n| n.strip_prefix(&own));
+        let ours = of.is_some_and(|n| matches!(n, "" | ".bak") || n.starts_with(".bad."));
+        let gone = !Path::new(&format!("/proc/{pid}")).exists();
+        let modified = file.metadata().and_then(|m| m.modified()).ok();
+        let age = modified.and_then(|t| t.elapsed().ok()).unwrap_or_default();
+        if ours && gone && age > LEFTOVER_AGE {
+            let _ = fs::remove_file(file.path());
+        }
+    }
 }
 
 /// Renames a temp file over `path`.
@@ -432,19 +473,14 @@ fn format(sections: &Sections) -> String {
     out
 }
 
-/// Refuses what the format can't round-trip.
+/// Refuses what the format can't round-trip, and nothing `parse` has read: a line written by
+/// hand must not stop every later save.
 fn check(device_id: &str, settings: &Settings) -> io::Result<()> {
     let bad_id = device_id.is_empty()
         || device_id.contains([']', '\n', '\r'])
         || device_id.trim() != device_id;
-    let bad_entry = settings.iter().any(|(k, v)| {
-        k.is_empty()
-            || k.contains(['=', '\n', '\r', '[', '#'])
-            || k.trim() != k
-            || v.contains(['\n', '\r'])
-            || v.trim() != v
-    });
-    if bad_id || bad_entry {
+    let section = Sections::from([(device_id.to_string(), settings.clone())]);
+    if bad_id || parse(&format(&section)) != Some(section) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("settings for {device_id:?} can't be stored"),
@@ -561,11 +597,10 @@ mod tests {
             (" dev", "k", "v"),
             ("", "k", "v"),
             ("dev", "k=x", "v"),
-            ("dev", "[k", "v"),
+            ("dev", "[k", "v]"),
             ("dev", "#k", "v"),
             ("dev", "k\nx", "v"),
             ("dev", " k", "v"),
-            ("dev", "", "v"),
             ("dev", "k", "two\nlines"),
             ("dev", "k", " v"),
             ("dev", "k", "v "),
@@ -575,6 +610,49 @@ mod tests {
             assert_eq!(err.kind(), io::ErrorKind::Other, "{id:?} {key:?} {value:?}");
         }
         assert!(!path.exists());
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn what_was_read_can_be_saved_and_what_was_saved_reads_back() {
+        let path = dir("read-back").join("settings.conf");
+        let mut seed = 405_u32;
+        let mut text = || {
+            let mut next = |n: usize| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (seed >> 16) as usize % n
+            };
+            let len = next(6);
+            (0..len)
+                .map(|_| ['a', '=', '[', ']', '#', ' ', '\r', '\n', 'é'][next(9)])
+                .collect::<String>()
+        };
+        let other = settings(&[("b", "2")]);
+        let (mut saved, mut refused, mut read) = (0, 0, 0);
+        for _ in 0..3000 {
+            fs::write(&path, "[other]\nb=2\n").unwrap();
+            let one = Settings::from([(text(), text())]);
+            match save_to(&path, "dev", &one) {
+                Ok(()) => {
+                    saved += 1;
+                    assert_eq!(load_from(&path, "dev"), one);
+                }
+                Err(_) => refused += 1,
+            }
+            assert_eq!(load_from(&path, "other"), other, "{one:?}");
+
+            let by_hand = format!("[dev]\n{}={}\n{}={}\n", text(), text(), text(), text());
+            if let Some(mut sections) = parse(&by_hand) {
+                read += 1;
+                let dev = sections.remove("dev").unwrap();
+                save_to(&path, "dev", &dev).unwrap();
+                assert_eq!(load_from(&path, "dev"), dev, "{by_hand:?}");
+            }
+        }
+        assert!(
+            saved > 100 && refused > 100 && read > 100,
+            "{saved} {refused} {read}"
+        );
         fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
@@ -912,6 +990,65 @@ mod tests {
                 assert_eq!(fs::read_dir(&dots).unwrap().count(), 1);
                 assert!(!backup_path(&path).exists());
             }
+        }
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_save_removes_only_old_temp_files_of_processes_that_are_gone() {
+        let d = dir("leftovers");
+        let path = d.join("settings.conf");
+        fs::create_dir(d.join("dots")).unwrap();
+        std::os::unix::fs::symlink("dots/mine", &path).unwrap();
+        let gone = u32::MAX; // over any pid the kernel gives
+        let old = std::time::SystemTime::now() - Duration::from_secs(2 * 3600);
+        let put = |name: String, modified| {
+            let file = fs::File::create(d.join(&name)).unwrap();
+            file.set_modified(modified).unwrap();
+            name
+        };
+        let leftovers = [
+            format!(".settings.conf.{gone}.0"),
+            format!(".settings.conf.bak.{gone}.17"),
+            format!(".settings.conf.bad.1798120506822294763.{gone}.2"),
+            format!("dots/.mine.{gone}.3"),
+        ]
+        .map(|n| put(n, old));
+        let kept = [
+            format!(".settings.conf.{}.900", std::process::id()), // runs
+            ".settings.conf.1.0".into(),                          // runs, as another user
+            format!(".scenes.conf.{gone}.0"),                     // a save of scenes.conf's
+            format!(".settings.conf.old.{gone}.0"),               // not ours
+            format!("settings.conf.{gone}.0"),
+            ".settings.conf.swp".into(),
+            "settings.conf.bad.1798120506822294763".into(),
+            "dots/mine".into(),
+        ]
+        .map(|n| put(n, old));
+        let new = put(
+            format!(".settings.conf.{gone}.1"),
+            std::time::SystemTime::now(),
+        );
+        save_to(&path, "dev", &settings(&[("a", "1")])).unwrap();
+        for name in leftovers {
+            assert!(!d.join(&name).exists(), "{name} is still there");
+        }
+        for name in kept.iter().chain([&new]) {
+            assert!(d.join(name).exists(), "{name} is gone");
+        }
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_save_keeps_the_files_rights_and_gives_them_to_its_copies() {
+        let d = dir("rights");
+        let path = d.join("settings.conf");
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        save_to(&path, "dev", &settings(&[("a", "1")])).unwrap();
+        for rights in [0o600, 0o640, 0o644] {
+            fs::set_permissions(&path, fs::Permissions::from_mode(rights)).unwrap();
+            save_to(&path, "dev", &settings(&[("a", "2")])).unwrap();
+            assert_eq!((mode(&path), mode(&backup_path(&path))), (rights, rights));
         }
         fs::remove_dir_all(&d).unwrap();
     }

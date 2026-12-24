@@ -168,13 +168,9 @@ async fn scenario() {
         list_item(&ui, "Flash").accessible_item_selected(),
         Some(false)
     );
-    // Escape closes it and the focus is back on the box, where Up and Down still step
+    // Escape closes it and the focus is back on the box
     key(&ui, "\u{1b}");
     until("closed by Escape", closed).await;
-    key(&ui, &keys(slint::platform::Key::DownArrow));
-    until("Down on the box", || mode_is(5)).await;
-    key(&ui, &keys(slint::platform::Key::UpArrow));
-    until("Up on the box", || mode_is(4)).await;
     // a click on the box closes an open list, and it stays closed
     mode().single_click(PointerEventButton::Left).await;
     until("opened again", opened).await;
@@ -182,13 +178,19 @@ async fn scenario() {
     until("closed by a click", closed).await;
     sleep(std::time::Duration::from_millis(100)).await;
     assert!(closed(), "and stays closed");
-    // Enter and Space open our list from the box; Escape closes it
-    for open_key in ["\n", " "] {
+    // Enter, Space, Up and Down open our list from the box and change nothing (#419): a step
+    // would be stored in the device. Escape closes it
+    let (up, down) = (
+        keys(slint::platform::Key::UpArrow),
+        keys(slint::platform::Key::DownArrow),
+    );
+    for open_key in ["\n", " ", &up, &down] {
         key(&ui, open_key);
         until("opened by a key", opened).await;
         assert!(open_list().is_some(), "our list, not Fluent's");
         key(&ui, "\u{1b}");
         until("closed by Escape", closed).await;
+        assert!(mode_is(4), "changed by {open_key:?}");
     }
     // the accessible expand action opens it too; picked by keyboard (End, Up, Enter), the box
     // shows it, the list closes, and the focus is back on the box
@@ -203,11 +205,11 @@ async fn scenario() {
     .await;
     until("the device has it", || mode_is(9)).await;
     key(&ui, &keys(slint::platform::Key::DownArrow));
-    until("Down after a pick", || mode_is(10)).await;
-    key(&ui, &keys(slint::platform::Key::UpArrow));
-    until("Up after a pick", || mode_is(9)).await;
+    until("Down after a pick", opened).await;
+    key(&ui, "\u{1b}");
+    until("closed by Escape", closed).await;
     // A pick that shows other controls keeps the focus on Mode (#272): Static to Snake by
-    // keyboard adds Speed, and Up and Down then still step Mode
+    // keyboard adds Speed, and Down then still opens Mode
     set(&ui, "mock:keyboard/mode", "Static");
     until("Static", || mode_is(0)).await;
     mode().single_click(PointerEventButton::Left).await;
@@ -223,9 +225,9 @@ async fn scenario() {
     })
     .await;
     key(&ui, &keys(slint::platform::Key::DownArrow));
-    until("Down still on Mode", || mode_is(10)).await;
-    key(&ui, &keys(slint::platform::Key::UpArrow));
-    until("Up still on Mode", || mode_is(9)).await;
+    until("Down still on Mode", opened).await;
+    key(&ui, "\u{1b}");
+    until("closed by Escape", closed).await;
     // a change of the controls shown while the list is open keeps the box and its list,
     // which still picks: Flash brings Colour back
     mode().single_click(PointerEventButton::Left).await;
@@ -348,11 +350,12 @@ async fn scenario() {
     key(&ui, "\n");
     until("Breathing picked", || closed() && mode_is(1)).await;
     wheel_over(&ui, "mock:keyboard/mode").await;
-    // still focused, and the arrow keys still step it, by one
+    // still focused: Down opens it
     key(&ui, &keys(slint::platform::Key::DownArrow));
-    until("Down steps to Wave", || mode_is(2)).await;
-    key(&ui, &keys(slint::platform::Key::UpArrow));
-    until("Up steps back", || mode_is(1)).await;
+    until("Down opens it", opened).await;
+    key(&ui, "\u{1b}");
+    until("closed by Escape", closed).await;
+    assert!(mode_is(1));
     ui.window()
         .set_size(slint::LogicalSize::new(1400.0, 6000.0));
     set(&ui, "mock:keyboard/mode", "Static");
@@ -695,7 +698,28 @@ async fn scenario() {
     for pos in (0..9).filter(|&p| p != 7) {
         assert_eq!(action(pos), before[pos], "key {pos} changed");
     }
+    // a pick that a new search hides is dropped, so it can't be added or applied unseen (#418)
+    let add = || by_label(&ui, "Add the picked key to the Layer 1 key combination");
+    assert_eq!(add().accessible_enabled(), Some(true), "X is picked");
+    set_by_label(&ui, "Search Layer 1 keys", "l shift");
+    until("X dropped", || add().accessible_enabled() == Some(false)).await;
     by_label(&ui, "An action").invoke_accessible_default_action();
+    let apply = || {
+        by_label(
+            &ui,
+            "Apply the picked action to the keys selected in Layer 1",
+        )
+    };
+    list_item(&ui, "Vol -").invoke_accessible_default_action();
+    set_by_label(&ui, "Search Layer 1 actions", "vol");
+    assert_eq!(apply().accessible_enabled(), Some(true), "still shown");
+    set_by_label(&ui, "Search Layer 1 actions", "mute");
+    until("Vol - dropped", || {
+        apply().accessible_enabled() == Some(false)
+    })
+    .await;
+    set_by_label(&ui, "Search Layer 1 actions", "");
+    assert_eq!(apply().accessible_enabled(), Some(false), "and stays so");
 
     // The mock refuses to remap Fn. In a batch of Fn and Menu after it, Menu's success
     // doesn't hide Fn's refusal: the banner keeps it while the batch runs.
@@ -1358,10 +1382,13 @@ async fn scenario() {
     // a saved scene by name (#172), looked up when the request arrives; this mock run's
     // settings live in a private demo directory, never the user's. Its own colour, so the
     // closing check below can't mistake it.
-    rgbgui::scene::store_saved(&[(
-        "e2e-evening".to_string(),
-        rgbgui::model::Scene::Static([7, 8, 10]),
-    )])
+    rgbgui::scene::store_saved(
+        &[],
+        &[(
+            "e2e-evening".to_string(),
+            rgbgui::model::Scene::Static([7, 8, 10]),
+        )],
+    )
     .unwrap();
     let client = request("scene e2e-evening\n");
     until("saved scene on the keyboard", || {
@@ -1377,7 +1404,7 @@ async fn scenario() {
         unknown.join().unwrap(),
         Err("rgbgui has no saved scene \"nosuch\"".into())
     );
-    rgbgui::scene::store_saved(&[]).unwrap();
+    rgbgui::scene::store_saved(&rgbgui::scene::load_saved(), &[]).unwrap();
     // quitting: a show and a scene both hear that rgbgui is closing, and the scene isn't sent
     closer.close();
     for line in ["", "scene static:070809\n"] {
@@ -1441,6 +1468,26 @@ async fn scenario() {
             rgbgui::model::Scene::Static([10, 11, 12])
         )]
     );
+    // a save under the name of a scene the app can't read is refused, and changes nothing (#405)
+    let conf = std::env::temp_dir()
+        .join(format!("rgbgui-demo-config-{}/rgbgui", std::process::id()))
+        .join(rgbgui::config::SCENES);
+    let by_hand = std::fs::read_to_string(&conf).unwrap() + "later=pulse:ff0000\n";
+    std::fs::write(&conf, &by_hand).unwrap();
+    set(&ui, "scenes/save-name", "later");
+    until("name accepted", || {
+        description("scenes/save-name").as_deref() == Some("")
+    })
+    .await;
+    press(&ui, "scenes/save");
+    let backend = ui.global::<Backend>();
+    until("refused", || {
+        backend.get_scene_save_error().contains("\"later\"")
+    })
+    .await;
+    assert_eq!(backend.get_saved_scenes().row_count(), 1);
+    assert_eq!(std::fs::read_to_string(&conf).unwrap(), by_hand);
+    std::fs::write(&conf, by_hand.replace("later=pulse:ff0000\n", "")).unwrap();
     press(&ui, "scenes/saved/0/delete");
     until("confirm", || find(&ui, "scenes/confirm").is_some()).await;
     // Cancel has the focus and says the question again; a pointer click on Delete right after
@@ -1493,7 +1540,7 @@ async fn scenario() {
         description("scenes/save-name").as_deref() == Some("")
     })
     .await;
-    rgbgui::scene::store_saved(&[]).unwrap();
+    rgbgui::scene::store_saved(&rgbgui::scene::load_saved(), &[]).unwrap();
     // back to a device page, as the rest of the run expects
     press(&ui, "device:mock:keyboard");
     until("device page", || find(&ui, "scenes/kind").is_none()).await;
