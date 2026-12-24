@@ -45,9 +45,9 @@ Run in a terminal, the installer also asks whether to restore your saved device 
 
 RGB GUI runs once per user, so two copies never drive the same devices at the same time. Starting it again, from the app menu or a terminal, brings the running window forward instead of opening a second one. On Wayland the compositor decides whether that focuses the window or only marks it as wanting attention; on Hyprland, `misc:focus_on_activate` makes it focus. Demo mode (`RGBGUI_MOCK=1`) doesn't take part.
 
-RGB GUI looks for devices only when it starts, so quit it and start it again after you plug in a new device or move one to another USB port.
+RGB GUI looks for devices only when it starts, so quit it and start it again after you plug in a new device or move one to another USB port. A device plugged back into the same port is found again by itself.
 
-To remove it, run `sudo ./uninstall.sh` from the same folder, with the same `--prefix` if you gave one. It stops the fan helper first, which hands its fans back, and removes the login autostart. It keeps your settings in `~/.config/rgbgui` unless you add `--purge`, which also deletes the fan helper's curves in `/etc/rgbgui` and the `rgbgui` group.
+To remove it, run `sudo ./uninstall.sh` from the same folder, with the same `--prefix` if you gave one. It stops the fan helper first, which hands its fans back, and removes the login autostart. It keeps your settings in `~/.config/rgbgui` unless you add `--purge`, which also deletes the fan helper's curves in `/etc/rgbgui` and the `rgbgui` group. The backups of the keyboard's and the mouse's memory in `~/.local/share/rgbgui/backup` stay even then; delete that folder yourself if you don't need them.
 
 ### Fan helper
 
@@ -68,15 +68,29 @@ Good to know:
 - Your curves are saved and run from boot, without the app. After a boot, each of those fans runs at full speed for about 5 s, as the helper checks that it obeys.
 - When the helper stops, it hands every fan back to its firmware. After an NVIDIA driver update, reboot before the helper starts again: until then it can't hand the GPU's fans back.
 - It reads the GPU's temperature every second, which can keep a laptop's NVIDIA GPU from going to sleep.
+- It doesn't start while CoolerControl's service or `fancontrol` runs, so that two programs never drive the same fan. To use it, turn the other one off, for example with `sudo systemctl disable --now coolercontrold` (or `fancontrol`), then repeat step 1.
 - With only `rgbgui-fand.socket` enabled, it starts when you first open the app, not at boot, and then runs until you shut down.
 
 ## Scenes
 
-The **Scenes** page, at the top of the device list, shows one lighting look on every device at once: off, one colour, a rainbow or two colours. Each device shows it the closest way it can, and the page lists what each one did. On the G502 a scene is an unsaved change: "Save to mouse" keeps it, and "Discard changes" undoes it. After a replug the change is still on the page as unsaved, but the lights may be the saved ones again. The Steam Controller doesn't take part: its light has only a brightness, no colour. Up to 20 scenes can be saved under a name; saved scenes also show in the tray menu (the first 10) and work from the command line.
+The **Scenes** page, at the top of the device list, shows one lighting look on every device at once: off, one colour, a rainbow or two colours. Each device shows it the closest way it can, and the page lists what each one did. On the G502 a scene is an [unsaved change](#mouse-logitech-g502-lightspeed). The Steam Controller doesn't take part: its light has only a brightness, no colour. Up to 20 scenes can be saved under a name; saved scenes also show in the tray menu (the first 10) and work from the command line.
 
 ## Scenes from the command line
 
-`rgbgui --scene <scene>` shows a lighting scene on every device through the running app, then exits. The scene is `off`, `white`, `rainbow`, `static:RRGGBB` (a hex colour, such as `static:ff0000`), `two:RRGGBB,RRGGBB` (two colours) or the name of a scene saved on the Scenes page (lower-case letters, digits and dashes, such as `evening`). It exits 0 once the app has queued the scene, 1 if the app isn't running, didn't take it or has no saved scene of that name, and 2 for something that is neither a scene nor a name. After an upgrade, restart the app before using saved names: an older one refuses them. It never starts the app or drives a device itself. Bind it to keys in Hyprland, for example in `~/.config/hypr/hyprland.lua` (Hyprland 0.55 and later):
+`rgbgui --scene <scene>` shows a lighting scene on every device through the running app, then exits. It never starts the app or drives a device itself. The scene is one of:
+
+- `off`, `white` or `rainbow`
+- `static:RRGGBB`: one colour in hex, such as `static:ff0000`
+- `two:RRGGBB,RRGGBB`: two colours
+- the name of a scene saved on the Scenes page (lower-case letters, digits and dashes, such as `evening`). After an upgrade, restart the app before using saved names: an older one refuses them.
+
+Its exit code is:
+
+- 0 once the app has queued the scene
+- 1 if the app isn't running, didn't take it or has no saved scene of that name
+- 2 for something that is neither a scene nor a name
+
+To bind it to keys in Hyprland 0.55 and later, add this to `~/.config/hypr/hyprland.lua`, for example:
 
 ```lua
 hl.bind("SUPER + F9", hl.dsp.exec_cmd("rgbgui --scene off"))
@@ -88,15 +102,22 @@ Before 0.55, `hyprland.conf` takes the same binds as `bind = SUPER, F9, exec, rg
 
 ## Restoring settings at login
 
-`rgbgui --apply` writes back the saved settings of each device whose "Restore on reconnect" switch is on, then exits. If the app runs, it asks the app to do it. Otherwise it does it itself, with no window. It exits 0 once that's done or queued, 1 if the running app didn't take it, and 2 for any other arguments. Run it at login to get your settings back after a cold boot without opening the window. For example, add `exec-once = rgbgui --apply` to `hyprland.conf`. On a desktop that runs XDG autostart, `sudo ./install.sh --autostart` sets it up for you ([Install from a release](#install-from-a-release)). The running app also writes them back after a suspend. It learns of the wake-up from logind, or, without logind, from the clocks within 30 s. A device that is off when asked is left alone, and while the app runs, its settings come back when it comes back on.
+`rgbgui --apply` writes back the saved settings of each device whose "Restore on reconnect" switch is on, then exits. So far that's the G733's lighting. Run it at login to get your settings back after a cold boot without opening the window.
 
-Hyprland 0.55 and later uses `hyprland.lua` instead of `hyprland.conf`. There, add:
+- If the app runs, it asks the app to do it. Otherwise it does it itself, with no window.
+- A device that is off when asked is left alone. While the app runs, its settings come back when it comes back on.
+- The running app also writes them back after a suspend. It learns of the wake-up from logind, or, without logind, from the clocks within 30 s.
+- Its exit code is 0 once that's done or queued, 1 if the running app didn't take it, and 2 for any other arguments.
+
+On a desktop that runs XDG autostart, `sudo ./install.sh --autostart` sets it up for you ([Install from a release](#install-from-a-release)). In Hyprland 0.55 and later, add this to `~/.config/hypr/hyprland.lua`:
 
 ```lua
 hl.on("hyprland.start", function()
     hl.exec_cmd("rgbgui --apply")
 end)
 ```
+
+Before 0.55, add `exec-once = rgbgui --apply` to `hyprland.conf`.
 
 ## Tray and notifications
 
@@ -128,7 +149,7 @@ The version with magnetic switches, on its cable (USB `3151:4015`).
 
 **Screen**
 
-- A still picture from a PNG or JPEG file, uploaded to stored picture 1–5. It overwrites that picture, and pictures can't be read back.
+- A still picture for the small screen, from a PNG or JPEG file. It overwrites one of the screen's own five stored pictures, and those can't be read back.
 - The clock, set to this PC's time
 
 **Switches**
@@ -167,8 +188,11 @@ On its cable (USB `046d:c08d`).
 
 **Good to know**
 
-- Changes to the profile wait until you press "Save to mouse"; "Discard changes" drops them.
-- The current DPI level and the macros don't wait: each is written to the mouse as soon as you apply it.
+- Changes to the profile, scenes included, wait until you press "Save to mouse"; "Discard changes" drops them.
+- They stay on the page if the mouse is unplugged and plugged back in, but until you save, its lights may be the saved ones again.
+- If the connection is lost in the middle of a Save, press "Save to mouse" again to repair the profile. This was tried on a simulated mouse only.
+- Picking a profile marked "(off)" turns it on in the mouse's memory at once. The app can't turn it off again.
+- The current DPI level and the macros don't wait: each is written to the mouse as soon as you apply it. If another program changed the macro meanwhile, the app says so before it replaces it.
 
 **Planned:** mouse buttons and sideways scrolling in macros ([#24](https://github.com/vb2007/rgbgui/issues/24)).
 
@@ -266,14 +290,18 @@ Valve's Steam Controller, through its wireless puck (USB `28de:1304`).
 
 ## Accessibility
 
-The window follows the desktop's light or dark scheme and its font size. It works from the keyboard: Tab goes through the device list, the About button and then the page from top to bottom, a focus ring shows where you are, and popups close with Escape. Controls have names for screen readers, and a readout's name says what it shows, such as "Battery: 85 %". Known gaps: Linux screen readers get colours, key actions and choices in each control's description rather than as its value, since AccessKit doesn't pass text values yet ([#151](https://github.com/vb2007/rgbgui/issues/151)); and the device list keeps its width at large fonts, though names wrap rather than being cut ([#147](https://github.com/vb2007/rgbgui/issues/147)).
+The window follows the desktop's light or dark scheme and its font size. It works from the keyboard: Tab goes through the device list, the About button and then the page from top to bottom, a focus ring shows where you are, and popups close with Escape. Controls have names for screen readers, and a readout's name says what it shows, such as "Battery: 85 %". Known gaps: Linux screen readers get colours, key actions and choices in each control's description rather than as its value, since AccessKit doesn't pass text values yet; and the device list keeps its width at large fonts, though names wrap rather than being cut.
 
 ## Build from source
 
-You need Linux, a current stable [Rust](https://www.rust-lang.org/learn/get-started) toolchain and the fontconfig development files (`libfontconfig-dev` on Debian and Ubuntu, `fontconfig` on Arch).
+You need Linux, a current stable [Rust](https://www.rust-lang.org/learn/get-started) toolchain, Git, a C compiler, `pkg-config` and the fontconfig development files:
+
+- Debian and Ubuntu: `sudo apt install git gcc pkg-config libfontconfig-dev`
+- Arch: `sudo pacman -S --needed git gcc pkgconf fontconfig`
 
 ```sh
-cd source
+git clone https://github.com/vb2007/rgbgui.git
+cd rgbgui/source
 cargo run --release
 ```
 
@@ -281,14 +309,17 @@ cargo run --release
 
 `RGBGUI_MOCK=1` shows a set of simulated devices instead of the real ones, covering every kind of control. It needs no hardware and no permissions, and it keeps whatever it saves in a temporary directory, never in your `~/.config/rgbgui`.
 
+Run it in `source/`:
+
 ```sh
-cd source
 RGBGUI_MOCK=1 cargo run
 ```
 
 ### Device permissions
 
 By default only root can open the device nodes. The release installer sets this up; for a build from source, do it by hand. The rules in [`udev/`](udev/) give the logged-in user access to the devices the app drives. For the keyboard and the mouse, that's only their configuration interface, so the interfaces that carry keystrokes and pointer movement stay root-only. The I2C rule is broader: it opens the whole chipset SMBus, including the RAM sticks' SPD EEPROMs, to any program you run. The NVIDIA I2C line is for the graphics card's logo lighting. The Steam Controller has no line here: Steam's own rules (the `steam-devices` package on most distributions) already open it to the logged-in user. `i2c-dev` is loaded at boot so that the RAM and GPU buses get device nodes.
+
+Run these in the repository's top folder:
 
 ```sh
 sudo install -m 644 udev/70-rgbgui.rules /etc/udev/rules.d/
@@ -333,7 +364,7 @@ All screenshots are of demo mode.
 | | |
 |---|---|
 | ![Mouse page](docs/screenshots/mouse.png) | ![Per-key values](docs/screenshots/per-key-values.png) |
-| Mouse: DPI, report rate, lighting, button bindings and "Restore on reconnect" | Per-key switch settings: select keys, then apply a value |
+| Mouse: DPI, report rate, lighting and button bindings | Per-key switch settings: select keys, then apply a value |
 | ![ARGB strip](docs/screenshots/strip.png) | ![Unknown values](docs/screenshots/unknown-values.png) |
 | An ARGB header: LED count and per-LED colours | Values the device can't report show as "—" |
 | ![About dialog](docs/screenshots/about.png) | ![Key map](docs/screenshots/key-map.png) |
@@ -345,7 +376,7 @@ All screenshots are of demo mode.
 
 ## Development
 
-The crate lives in `source/`. CI runs these three checks on every pull request:
+The crate lives in `source/`; run cargo there. CI runs these three checks on every pull request:
 
 ```sh
 cargo fmt --check
@@ -366,9 +397,9 @@ RGBGUI_LIVE_WRITE=devices::g733::live::sidetone_and_auto_off_round_trip \
 
 ### Releases
 
-A release is started by hand: run the "Release" workflow from the Actions tab, on `main`. It releases the version in `source/Cargo.toml`, so first bump it in a normal pull request, together with `Cargo.lock` (`cargo update -p rgbgui`); the build uses `--locked`. The workflow refuses any other branch and a version whose tag already exists. It runs the CI checks, builds the package in an Ubuntu 22.04 container for the glibc floor, then tags `v<version>` on that commit and publishes a GitHub release. The release notes are the install steps plus the changes GitHub lists, grouped by label. With "dry run" ticked, it only uploads the package as a workflow artifact.
+A release is started by hand: run the "Release" workflow from the Actions tab, on `main`. It releases the version in `source/Cargo.toml`, so first bump it in a normal pull request, together with `Cargo.lock` (`cargo update -p rgbgui`); the build uses `--locked`. The workflow refuses any other branch and a version whose tag already exists. It runs the CI checks, builds the package in an Ubuntu 22.04 container for the glibc floor, then tags `v<version>` on that commit and publishes a GitHub release. A version with a hyphen, such as `1.4.0-rc.1`, becomes a pre-release and never the latest one. The release notes are the install steps plus the changes GitHub lists, grouped by label. With "dry run" ticked, it only uploads the package as a workflow artifact.
 
-`packaging/build-release.sh` builds the package, and the workflow runs the same script. To check a package locally in Docker, with no devices passed in:
+`packaging/build-release.sh` builds the package, and the workflow runs the same script. To check a package locally in Docker, with no devices passed in, run this in the repository's top folder:
 
 ```sh
 docker build -t rgbgui-release-builder packaging/check
