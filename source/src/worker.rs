@@ -3,7 +3,7 @@
 
 use crate::devices;
 use crate::model::{
-    Control, Device, DeviceKind, Fit, Kind, Reconnect, Scene, ScenePlan, Value, Watcher,
+    Changed, Control, Device, DeviceKind, Fit, Kind, Reconnect, Scene, ScenePlan, Value, Watcher,
 };
 use crate::restore::{self, Restore};
 use crate::scene::{self, SceneResult};
@@ -33,6 +33,8 @@ pub enum Command {
         device: String,
         control: String,
         value: Value,
+        /// The `DeviceState::version` the page had when the user made the change.
+        seen: u64,
     },
     /// Shows a lighting scene on every device (#76).
     Scene(Scene),
@@ -63,6 +65,9 @@ pub struct DeviceState {
     /// (merged-away writes included), so a sender counting its sends the same way can tell
     /// which of its commands have run. For a Refresh's list, that Refresh; 0 at detection.
     pub seq: u64,
+    /// Goes up when a read finds that something else changed the device, or another one is
+    /// there (`Device::take_changed`), and belongs to `controls`: a failed read keeps both.
+    pub version: u64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -313,6 +318,7 @@ fn serve(
                 kind: device.kind(),
                 lighting: device.has_lighting(),
                 slow_read: device.slow_read(),
+                tells_changes: device.tells_changes(),
                 volatile,
                 device,
                 cache: Vec::new(),
@@ -321,6 +327,10 @@ fn serve(
                 unsent: false,
                 reconnected: None,
                 refused: None,
+                version: 0,
+                shown: 0,
+                contents: 0,
+                other: 0,
             }
         })
         .collect();
@@ -424,7 +434,7 @@ fn serve(
         };
         let mut batch = fill(Vec::new(), Some(first));
         // button presses refused in this batch, each with the last command waiting by then
-        let mut refused: Vec<(Command, u64, io::Error)> = Vec::new();
+        let mut refused: Vec<((String, String), u64, io::Error)> = Vec::new();
         slots.iter_mut().for_each(|s| s.restore.retry());
         while let Some((seq, command)) = batch.pop_front() {
             if stop.load(Ordering::Acquire) {
@@ -432,32 +442,41 @@ fn serve(
             }
             // the same press again, made before the refusal was shown, is no "do it anyway": it
             // gets the same answer (#379)
-            let again = refused
-                .iter()
-                .find(|(c, waiting, _)| *c == command && seq <= *waiting)
-                .map(|(.., e)| same_error(e));
-            let press = matches!(
-                command,
+            let press = match &command {
                 Command::Set {
+                    device,
+                    control,
                     value: Value::Trigger,
                     ..
-                }
-            );
-            let press = (press && again.is_none()).then(|| command.clone());
+                } => Some((device.clone(), control.clone())),
+                _ => None,
+            };
+            let again = refused
+                .iter()
+                .find(|(p, waiting, _)| Some(p) == press.as_ref() && seq <= *waiting)
+                .map(|(.., e)| same_error(e));
+            let press = press.filter(|_| again.is_none());
             match command {
                 Command::Refresh => send(refresh(&mut slots, seq)),
                 Command::Set {
                     device,
                     control,
                     value,
+                    seen,
                 } => {
                     let Some(slot) = slots.iter_mut().find(|s| s.id == device) else {
                         eprintln!("worker: no device {device}");
                         continue;
                     };
-                    if read_first(&value) && slot.gone() {
-                        slot.state(Ok(()));
+                    let mut again = again;
+                    if (at_once(&value) || slot.tells_changes) && slot.gone() {
+                        let state = slot.state(Ok(()));
+                        // not back: `set` must not open what comes back meanwhile
+                        if slot.tells_changes && slot.gone() {
+                            again = again.or(Some(unread(&state.status)));
+                        }
                     }
+                    let no = again.or_else(|| slot.stale(&control, &value, seen));
                     let before = slot.cache.clone();
                     let (written, accepted) = if control == restore::TOGGLE
                         && !slot.volatile.is_empty()
@@ -473,7 +492,7 @@ fn serve(
                             }
                         }
                     } else {
-                        let written = match again {
+                        let written = match no {
                             Some(e) => Err(e),
                             None => slot.call(|d| d.set(&control, &value)),
                         };
@@ -779,11 +798,15 @@ fn planned<'a>(list: &'a [Control], id: &str) -> Option<&'a Control> {
 /// Shown when a change met a dead handle, or the device went away during it, and it's back.
 const BACK: &str = "the device was disconnected and is back, so this change may not have been made: check what the page shows, then try again";
 
+/// The answers to a command sent before the page showed what a read found (`Slot::stale`).
+const CONTENTS: &str = "something stored on the device had changed before this was sent, so nothing was done: check what the page shows, then try again";
+const OTHER_DEVICE: &str = "another device may be connected now, so nothing was done: check what the page shows, then try again";
+
 /// Whether `value` may be sent right behind a read that the user hasn't seen (#367): only a
 /// setting that takes effect at once. Anything else can replace something stored on the device,
 /// which another program may have changed while it was away, and the drivers count what they
 /// read as shown.
-fn read_first(value: &Value) -> bool {
+fn at_once(value: &Value) -> bool {
     use Value::*;
     matches!(
         value,
@@ -819,6 +842,15 @@ struct Slot {
     /// The error of a change this device answered but didn't take. What the app does by itself
     /// (idle work, a restore) must not hide it (#396): see `unasked`.
     refused: Option<Status>,
+    /// `Device::tells_changes`.
+    tells_changes: bool,
+    /// Counts what `Device::take_changed` told; `shown` is the count at the last read that
+    /// worked, so the one the page has or is about to get.
+    version: u64,
+    shown: u64,
+    /// `version` at the last change of any kind, and at the last other device.
+    contents: u64,
+    other: u64,
 }
 
 impl Slot {
@@ -832,6 +864,19 @@ impl Slot {
             self.panicked = Some(message.clone());
             Err(io::Error::other(message))
         })
+    }
+
+    /// Why `value`, sent by a page that had version `seen`, isn't carried out: it could replace
+    /// what that page never showed, or reach another device (#411).
+    fn stale(&self, control: &str, value: &Value, seen: u64) -> Option<io::Error> {
+        let why = match () {
+            _ if seen < self.other => OTHER_DEVICE,
+            // replaces nothing on the device, and shows what it holds
+            _ if control == "discard" => return None,
+            _ if seen < self.contents && !at_once(value) => CONTENTS,
+            _ => return None,
+        };
+        Some(io::Error::other(why))
     }
 
     /// Remembers a value the device accepted, for restoring it later. Call it after the read
@@ -855,6 +900,7 @@ impl Slot {
             status: Status::Ok,
             controls: Vec::new(),
             seq: 0,
+            version: 0,
         }
     }
 
@@ -895,6 +941,17 @@ impl Slot {
         }
         let read = read.map(|c| self.cache = c);
         let back = read.is_ok();
+        // also when the read failed: another device can answer some of it
+        if let Some(changed) = self.call(|d| Ok(d.take_changed())).ok().flatten() {
+            self.version += 1;
+            self.contents = self.version;
+            if changed == Changed::OtherDevice {
+                self.other = self.version;
+            }
+        }
+        if back {
+            self.shown = self.version;
+        }
         if !self.volatile.is_empty() {
             let seen = self.call(|d| Ok(d.take_reconnected())).ok().flatten();
             // a power-on isn't forgotten for what a second read says
@@ -937,8 +994,18 @@ impl Slot {
             status,
             controls,
             seq: 0,
+            version: self.shown,
         };
         (state, back)
+    }
+}
+
+/// The error of a read that failed, for the command that waited for it.
+fn unread(status: &Status) -> io::Error {
+    match status {
+        Status::PermissionDenied(e) => io::Error::new(io::ErrorKind::PermissionDenied, e.clone()),
+        Status::Error(e) => io::Error::other(e.clone()),
+        Status::Ok | Status::Disconnected => io::Error::from_raw_os_error(libc::ENODEV),
     }
 }
 
@@ -975,6 +1042,7 @@ fn coalesce_by<T>(queued: Vec<T>, command: impl Fn(&T) -> &Command) -> Vec<T> {
             device,
             control,
             value,
+            ..
         } => {
             let slot = match value {
                 Value::LedColor(i, _)
@@ -1083,6 +1151,7 @@ mod tests {
                 device: "none".into(),
                 control: "x".into(),
                 value: Value::Trigger,
+                seen: 0,
             })
             .unwrap();
         }
@@ -1117,6 +1186,7 @@ mod tests {
             device: "mock:mouse".into(),
             control: control.into(),
             value,
+            seen: 0,
         }
     }
 
@@ -1290,6 +1360,7 @@ mod tests {
                 device: device.id(),
                 control: control.into(),
                 value,
+                seen: 0,
             })
             .unwrap();
         }
@@ -1513,6 +1584,7 @@ mod tests {
             device: "test:panicky".into(),
             control: "c".into(),
             value: Value::Color([1, 1, 1]),
+            seen: 0,
         })
         .unwrap();
         tx.send(Command::Scene(Scene::Rainbow)).unwrap();
@@ -1742,6 +1814,7 @@ mod tests {
             device: "test:panicky".into(),
             control: "c".into(),
             value: Value::Color([1, 2, 3]),
+            seen: 0,
         };
         tx.send(panicky()).unwrap();
         tx.send(set("dpi", Value::Number(3200.0))).unwrap();
@@ -1844,6 +1917,7 @@ mod tests {
             device: "test:fails".into(),
             control: "c".into(),
             value: Value::Trigger,
+            seen: 0,
         })
         .unwrap();
         drop(tx);
@@ -2133,6 +2207,7 @@ mod tests {
             device: "test:pushing".into(),
             control: "x".into(),
             value: Value::Bool(true),
+            seen: 0,
         })
         .unwrap(); // #1
         started.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -2231,6 +2306,7 @@ mod tests {
                 device: "test:spinning".into(),
                 control: "x".into(),
                 value: Value::Bool(true),
+                seen: 0,
             })
             .unwrap();
             assert!(replied(seq), "command #{seq} answered");
@@ -2420,6 +2496,7 @@ mod tests {
             device: id.into(),
             control: control.into(),
             value,
+            seen: 0,
         }
     }
 
@@ -3646,6 +3723,196 @@ mod tests {
 
     fn replies(all: &[(u64, &str)]) -> Vec<(u64, String)> {
         all.iter().map(|(n, e)| (*n, e.to_string())).collect()
+    }
+
+    /// Its reads report what `finds` says, by number from 1; `away` are the reads without the
+    /// device, the ones after its handle died with read `dies`.
+    #[derive(Default)]
+    struct Changing {
+        reads: usize,
+        finds: Vec<(usize, Changed)>,
+        dies: usize,
+        away: std::ops::Range<usize>,
+        found: Option<Changed>,
+        sent: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl Device for Changing {
+        fn id(&self) -> String {
+            "changing".into()
+        }
+        fn name(&self) -> String {
+            self.id()
+        }
+        fn kind(&self) -> DeviceKind {
+            DeviceKind::Mouse
+        }
+        fn controls(&mut self) -> io::Result<Vec<Control>> {
+            self.reads += 1;
+            let found = self.finds.iter().find(|f| f.0 == self.reads);
+            self.found = found.map(|f| f.1).or(self.found);
+            match self.away.contains(&self.reads) {
+                true => Err(io::ErrorKind::NotFound.into()),
+                false => Ok(vec![Control::new("c", "C", Kind::Toggle(None))]),
+            }
+        }
+        fn gone(&self) -> bool {
+            self.reads == self.dies || self.away.contains(&self.reads)
+        }
+        fn tells_changes(&self) -> bool {
+            true
+        }
+        fn take_changed(&mut self) -> Option<Changed> {
+            self.found.take()
+        }
+        fn set(&mut self, control: &str, value: &Value) -> io::Result<()> {
+            let what = match value {
+                Value::KeyValue(i, _) => i.to_string(),
+                _ => control.into(),
+            };
+            self.sent.lock().unwrap().push(what);
+            Ok(())
+        }
+        fn scene(&self, _: &Scene) -> ScenePlan {
+            one_change()
+        }
+    }
+
+    /// What reached `device`, and each answer: its number, its error and its version.
+    fn changing(
+        device: Changing,
+        commands: Vec<Command>,
+    ) -> (Vec<String>, Vec<(u64, String, u64)>) {
+        let sent = Arc::clone(&device.sent);
+        let (tx, rx) = mpsc::channel();
+        commands.into_iter().for_each(|c| tx.send(c).unwrap());
+        drop(tx);
+        let answers = std::cell::RefCell::new(Vec::new());
+        run(vec![Box::new(device)], rx, |u| {
+            let d = match u {
+                Update::Device(d) if d.seq > 0 => d,
+                Update::Devices(mut all) if all[0].seq > 0 => all.remove(0),
+                _ => return,
+            };
+            let error = match d.status {
+                Status::Ok => String::new(),
+                Status::Error(e) => e,
+                s => format!("{s:?}"),
+            };
+            answers.borrow_mut().push((d.seq, error, d.version));
+        });
+        let sent = sent.lock().unwrap().clone();
+        (sent, answers.into_inner())
+    }
+
+    fn sent_at(seen: u64, control: &str, value: Value) -> Command {
+        Command::Set {
+            device: "changing".into(),
+            control: control.into(),
+            value,
+            seen,
+        }
+    }
+
+    /// #454: read 1 is the start's, read 2 the Refresh's.
+    #[test]
+    fn what_waited_behind_a_change_its_page_never_showed_is_refused() {
+        let press = |seen, c| sent_at(seen, c, Value::Trigger);
+        let commands = || {
+            vec![
+                Command::Refresh,
+                press(0, "save"),
+                sent_at(0, "slider", Value::Number(1.0)),
+                press(0, "discard"),
+                Command::Scene(Scene::Off),
+                // made on the new page, but before the refusal was shown (#379)
+                press(1, "save"),
+                press(1, "apply"),
+            ]
+        };
+        let run = |found| {
+            let finds = vec![(2, found)];
+            changing(
+                Changing {
+                    finds,
+                    ..Default::default()
+                },
+                commands(),
+            )
+        };
+        let answers = |errors: [&str; 7]| -> Vec<_> {
+            let numbered = (1..).zip(errors);
+            numbered.map(|(n, e)| (n, e.to_string(), 1)).collect()
+        };
+        // Discard replaces nothing on the device, and a scene is for whatever is connected
+        let (sent, got) = run(Changed::Contents);
+        assert_eq!(sent, ["slider", "discard", "c", "apply"]);
+        let no = CONTENTS;
+        assert_eq!(got, answers(["", no, "", "", "", no, ""]));
+        let (sent, got) = run(Changed::OtherDevice);
+        assert_eq!(sent, ["c", "apply"]);
+        let no = OTHER_DEVICE;
+        assert_eq!(got, answers(["", no, no, no, "", no, ""]));
+    }
+
+    /// "Apply to selected keys" sends one command per key, all from the same page.
+    #[test]
+    fn a_batch_runs_until_something_else_changes_the_device() {
+        let batch = || (0..81).map(|i| sent_at(0, "keys", Value::KeyValue(i, 1.0)));
+        let (sent, _) = changing(Changing::default(), batch().collect());
+        assert_eq!(sent.len(), 81);
+        // found by the read after the 5th
+        let finds = vec![(6, Changed::Contents)];
+        let device = Changing {
+            finds,
+            ..Default::default()
+        };
+        let (sent, answers) = changing(device, batch().collect());
+        assert_eq!(sent, ["0", "1", "2", "3", "4"]);
+        assert_eq!(answers.iter().filter(|a| a.1 == CONTENTS).count(), 76);
+    }
+
+    #[test]
+    fn a_command_after_a_replug_waits_for_the_read_that_says_what_is_there() {
+        let save = || sent_at(0, "save", Value::Trigger);
+        let run = |finds: Vec<_>, away| {
+            let device = Changing {
+                finds,
+                dies: 1,
+                away,
+                ..Default::default()
+            };
+            changing(device, vec![save()])
+        };
+        // the same device, unchanged: a Save works at once
+        assert_eq!(
+            run(vec![], 0..0),
+            (vec!["save".into()], vec![(1, "".into(), 0)])
+        );
+        let (sent, answers) = run(vec![(2, Changed::OtherDevice)], 0..0);
+        assert_eq!((sent.len(), &*answers[0].1), (0, OTHER_DEVICE));
+        // not back, or back only for the read after it: nothing is sent
+        let (sent, answers) = run(vec![], 2..9);
+        assert_eq!((sent.len(), &*answers[0].1), (0, "Disconnected"));
+        let (sent, answers) = run(vec![(3, Changed::OtherDevice)], 2..3);
+        assert_eq!((sent.len(), &*answers[0].1), (0, BACK));
+    }
+
+    /// The page keeps the old controls then, and with them the old version.
+    #[test]
+    fn a_failed_read_doesnt_count_as_shown() {
+        let device = Changing {
+            finds: vec![(2, Changed::OtherDevice)],
+            away: 2..3,
+            ..Default::default()
+        };
+        let press = |seen, c| sent_at(seen, c, Value::Trigger);
+        let commands = vec![Command::Refresh, press(0, "save"), press(1, "apply")];
+        let (sent, answers) = changing(device, commands);
+        assert_eq!(sent, ["apply"]);
+        let versions: Vec<_> = answers.iter().map(|a| a.2).collect();
+        assert_eq!(versions, [0, 1, 1]);
+        assert_eq!(answers[1].1, OTHER_DEVICE);
     }
 
     /// #379: in the first write, in the read after it, and already waiting before it.

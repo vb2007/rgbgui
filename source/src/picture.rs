@@ -403,6 +403,7 @@ mod tests {
                 },
             )],
             seq,
+            version: 0,
         })
     }
 

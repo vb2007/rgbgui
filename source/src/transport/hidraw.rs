@@ -505,7 +505,7 @@ pub(crate) mod tests {
         let (a, b) = std::os::unix::net::UnixStream::pair().unwrap();
         assert!(!gone(&a));
         drop(b);
-        assert!(gone(&a));
+        crate::until_closed(|| gone(&a));
     }
 
     /// Reads the live /sys only (opens no node). Run it alone, never all ignored tests:

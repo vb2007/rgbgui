@@ -1799,6 +1799,7 @@ mod driver_tests {
                 device: ids[1].clone(),
                 control: "sidetone".into(),
                 value: Value::Number(40.0),
+                seen: 0,
             })
             .unwrap();
             drop(tx);
@@ -1819,6 +1820,7 @@ mod driver_tests {
             device: id.into(),
             control: control.into(),
             value,
+            seen: 0,
         };
         let as_is: fn(&mut Sim) = |_| {};
         let answer: fn(&mut Sim) = |s| s.mute_after = None;
@@ -1945,6 +1947,7 @@ mod driver_tests {
             device: id.clone(),
             control: control.into(),
             value,
+            seen: 0,
         };
         send(set("logo.effect", Value::Index(1)));
         send(set(crate::restore::TOGGLE, Value::Bool(true)));
@@ -2465,6 +2468,7 @@ mod driver_tests {
             device: id.clone(),
             control: control.into(),
             value,
+            seen: 0,
         };
         assert!(matches!(next(), Update::Devices(_)), "detection");
         assert!(

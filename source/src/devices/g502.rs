@@ -8,8 +8,8 @@
 use super::{backup_root, write_backup};
 use crate::hidpp::{self, DEVICE_INDEX_WIRED, Hidpp};
 use crate::model::{
-    Action, Control, Device, DeviceKind, Key, Kind, Macro, MacroSize, Scene, ScenePlan, Step,
-    StepKind, Value, valid_usage,
+    Action, Changed, Control, Device, DeviceKind, Key, Kind, Macro, MacroSize, Scene, ScenePlan,
+    Step, StepKind, Value, valid_usage,
 };
 use crate::transport::hidraw;
 use std::collections::{HashMap, HashSet};
@@ -1156,6 +1156,10 @@ pub struct Session<T: Read + Write> {
     /// Bindings read from the mouse that have no name, in the order first seen: the KeyMap
     /// options after the named actions and macro slots (append-only, as the model requires).
     customs: Vec<[u8; 4]>,
+    /// The profiles and macro sectors as a page last showed them or this app wrote them.
+    on_page: HashMap<u16, [u8; SECTOR_SIZE]>,
+    /// For `take_changed`.
+    changed: Option<Changed>,
 }
 
 /// A Save that failed, and whose old contents couldn't be written back (#352): what must still
@@ -1189,6 +1193,10 @@ type CutSectors = HashMap<([u8; 4], u16), Vec<[u8; SECTOR_SIZE]>>;
 struct Kept {
     unsaved: Option<Unsaved>,
     cut_sectors: CutSectors,
+    /// The last mouse, with its `on_page` and `changed`.
+    unit: Option<[u8; 4]>,
+    on_page: HashMap<u16, [u8; SECTOR_SIZE]>,
+    changed: Option<Changed>,
 }
 
 /// In a backup folder: the `unit` of the mouse it's from. Never shown.
@@ -1292,6 +1300,8 @@ impl<T: Read + Write> Session<T> {
             macro_note: None,
             waiting: None,
             customs: Vec::new(),
+            on_page: HashMap::new(),
+            changed: None,
         };
         s.reload()?;
         Ok(s)
@@ -1610,6 +1620,7 @@ impl<T: Read + Write> Session<T> {
                 "sector {sector:#06X} read back differently"
             )));
         }
+        self.on_page.insert(sector, *data);
         Ok(())
     }
 
@@ -1843,6 +1854,7 @@ impl<T: Read + Write> Session<T> {
             self.read_only = None; // it's whole again
         }
         if now == self.staged.sealed() {
+            self.on_page.insert(self.active, now);
             self.flash = Profile(now);
             self.staged = self.flash.clone();
             self.unlit = [false; ZONES];
@@ -1863,6 +1875,7 @@ impl<T: Read + Write> Session<T> {
         }
         self.settle()?;
         if self.cut.is_none() {
+            self.changed = self.changed.max(Some(Changed::Contents));
             return Err(refuse(
                 "the mouse changed meanwhile, so nothing was written; look at the page again",
             ));
@@ -1872,6 +1885,7 @@ impl<T: Read + Write> Session<T> {
         let kept = std::fs::read(dir.join(format!("sector-{:04X}.bin", self.active)))?;
         if self.read_sector(self.active)?[..] != kept[..] {
             self.backup_dir = None; // the next try makes a new one
+            self.changed = self.changed.max(Some(Changed::Contents));
             return Err(refuse(
                 "the profile changed on the mouse meanwhile, so nothing was written; save again",
             ));
@@ -2380,6 +2394,27 @@ impl<T: Read + Write> Session<T> {
         })
     }
 
+    /// Notes whether something else changed what the page is about to show (`take_changed`):
+    /// the shown profile or a macro sector, against what a page showed or this app wrote last.
+    /// Reads nothing. A sector no page showed yet is no change; one our own write left half
+    /// written is, so nothing that waits is saved before the page tells it.
+    fn compare_with_page(&mut self) {
+        let macros = self.macro_slot_sectors();
+        let scanned = macros.filter_map(|s| Some((s, *self.sector_cache.get(&s)?)));
+        for (sector, now) in scanned
+            .chain([(self.active, self.flash.0)])
+            .collect::<Vec<_>>()
+        {
+            if self
+                .on_page
+                .insert(sector, now)
+                .is_some_and(|old| old != now)
+            {
+                self.changed = self.changed.max(Some(Changed::Contents));
+            }
+        }
+    }
+
     /// The macro slots, scanned from the mouse now (the scan cache cleared first).
     fn macro_slots(&mut self) -> io::Result<Vec<Macro>> {
         self.sector_cache.clear();
@@ -2777,11 +2812,19 @@ impl<T: Read + Write> Session<T> {
         if let Kind::Macros { macros, .. } = &macros {
             self.shown_macros = macros.iter().map(|m| m.steps.clone()).collect();
         }
+        self.compare_with_page();
         if let Some((note, _)) = self.macro_note.clone() {
             let note = Control::new("macro_note", "Status", Kind::Readout(note));
             v.push(note.group("Macros"));
         }
         v.push(Control::new("macros", "Macros", macros).group("Macros"));
+        if let Some(dir) = &self.backup_dir {
+            let text = format!(
+                "What your changes replaced on the mouse is in {}",
+                dir.display()
+            );
+            v.push(Control::new("backup", "Backup", Kind::Readout(text)).group("Macros"));
+        }
 
         let battery = match charge {
             Some(state) => format!("{state} ({mv} mV)"),
@@ -3089,6 +3132,14 @@ fn with_session<T: Read + Write, R>(
 ) -> io::Result<R> {
     if session.is_none() {
         let mut new = open()?;
+        // units of zeros can't be told apart
+        if kept.unit.is_some_and(|u| u != new.unit || u == [0; 4]) {
+            new.changed = Some(Changed::OtherDevice);
+        } else {
+            new.on_page = std::mem::take(&mut kept.on_page);
+            new.changed = kept.changed.take();
+        }
+        kept.unit = Some(new.unit);
         new.cut_sectors = std::mem::take(&mut kept.cut_sectors);
         if new.cut_sectors.contains_key(&(new.unit, 0)) {
             let _ = new.reload(); // `open` didn't know that the directory is ours to repair
@@ -3104,6 +3155,8 @@ fn with_session<T: Read + Write, R>(
         && let Some(mut old) = session.take()
     {
         kept.cut_sectors = std::mem::take(&mut old.cut_sectors);
+        kept.on_page = std::mem::take(&mut old.on_page);
+        kept.changed = old.changed;
         kept.unsaved = old.unsaved();
     }
     r
@@ -3124,7 +3177,13 @@ impl Device for G502 {
     }
     fn gone(&self) -> bool {
         let session = self.session.as_ref();
-        session.is_some_and(|s| hidraw::gone(s.h.io()))
+        session.is_none_or(|s| hidraw::gone(s.h.io()))
+    }
+    fn tells_changes(&self) -> bool {
+        true
+    }
+    fn take_changed(&mut self) -> Option<Changed> {
+        self.session.as_mut()?.changed.take()
     }
     fn set(&mut self, control: &str, value: &Value) -> io::Result<()> {
         self.with(|s| s.command(control, value))
@@ -4676,7 +4735,10 @@ mod tests {
             ];
             assert_eq!(two, want, "swapped: {swapped}");
             for node in nodes {
-                assert_eq!(mice(vec![node])[0].id(), "g502:046d:c08d", "one alone");
+                let one = mice(vec![node]).remove(0);
+                assert_eq!(one.id(), "g502:046d:c08d", "one alone");
+                assert!(one.gone(), "not open yet: read before a write (#454)");
+                assert!(one.tells_changes());
             }
         }
         assert!(mice(Vec::new()).is_empty());
@@ -4723,7 +4785,13 @@ mod tests {
             DeviceKind::Mouse
         }
         fn gone(&self) -> bool {
-            self.session.is_some() && self.dead.get()
+            self.session.is_none() || self.dead.get()
+        }
+        fn tells_changes(&self) -> bool {
+            true
+        }
+        fn take_changed(&mut self) -> Option<Changed> {
+            self.session.as_mut()?.changed.take()
         }
         fn controls(&mut self) -> io::Result<Vec<Control>> {
             let page = self.with(|s| s.page());
@@ -4747,7 +4815,10 @@ mod tests {
         use crate::worker::{Command, Status, Update, run};
         let [shown, other, mine] = [4, 5, 6].map(|k| one_key(0x0007_0000 + k));
         // the same mouse, its macro changed on another PC; another G502 on the same port
-        for unit in [[1, 2, 3, 4], [9; 4]] {
+        for (unit, why) in [
+            ([1, 2, 3, 4], "something stored on the device had changed"),
+            ([9; 4], "another device may be connected"),
+        ] {
             let dir = tmp(&format!("replug-macro-{}", unit[0]));
             let mouse = fake();
             mouse.0.borrow_mut().sectors.insert(6, shown.1);
@@ -4764,6 +4835,7 @@ mod tests {
                 device: port.id(),
                 control: "macros".into(),
                 value: mine.0.clone(),
+                seen: 0,
             })
             .unwrap();
             drop(tx);
@@ -4777,8 +4849,130 @@ mod tests {
             });
             assert_eq!(mouse.0.borrow().sectors[&6], other.1, "unit {unit:?}");
             assert_eq!(answers.get_mut().len(), 1);
-            assert_ne!(answers.get_mut()[0], Status::Ok, "and the user is told");
+            let told = &answers.get_mut()[0];
+            assert!(
+                matches!(told, Status::Error(e) if e.contains(why)),
+                "{told:?}"
+            );
         }
+    }
+
+    /// What the page's read found, as the worker asks it.
+    fn found(m: &mut Cabled) -> Option<Changed> {
+        m.page();
+        m.session.as_mut().unwrap().changed.take()
+    }
+
+    /// Profile 1 with another first DPI step, as another program would save it.
+    fn other_profile() -> [u8; SECTOR_SIZE] {
+        let mut p = Profile(P1.try_into().unwrap());
+        p.set_dpi(0, 2500);
+        p.sealed()
+    }
+
+    #[test]
+    fn the_apps_own_writes_are_no_change() {
+        let [a, b] = [4, 5].map(|k| one_key(0x0007_0000 + k));
+        let mut m = Cabled::new("own-writes");
+        assert_eq!(found(&mut m), None, "the first read");
+        for v in [a.0, b.0] {
+            m.press("macros", v).unwrap();
+            assert_eq!(found(&mut m), None, "a macro");
+        }
+        m.press("dpi1@1", Value::Number(1200.0)).unwrap();
+        assert_eq!(found(&mut m), None, "an edit");
+        m.press("save@1", Value::Trigger).unwrap();
+        assert_eq!(found(&mut m), None, "a Save");
+        for profile in [1, 0] {
+            m.press("profile", Value::Index(profile)).unwrap();
+            assert_eq!(found(&mut m), None, "a switch to another profile");
+        }
+        m.drop_out(|_| ());
+        assert_eq!(found(&mut m), None, "a replug");
+        // a Save that got through although its answer was lost
+        m.press("dpi1@1", Value::Number(1300.0)).unwrap();
+        let new = m.session.as_ref().unwrap().staged.sealed();
+        m.mouse.0.borrow_mut().cut_writes = true;
+        m.press("save@1", Value::Trigger).unwrap_err();
+        m.mouse.0.borrow_mut().cut_writes = false;
+        m.drop_out(|f| {
+            f.sectors.insert(1, new);
+        });
+        assert_eq!(found(&mut m), None, "a lost answer");
+    }
+
+    #[test]
+    fn another_programs_writes_are_a_change_once() {
+        let [a, b] = [4, 5].map(|k| one_key(0x0007_0000 + k).1);
+        let writes = [(6, b), (1, other_profile())];
+        for (sector, bytes) in writes {
+            for replug in [true, false] {
+                let mut m = Cabled::new(&format!("others-{sector}-{replug}"));
+                m.mouse.0.borrow_mut().sectors.insert(6, a);
+                assert_eq!(found(&mut m), None);
+                let write = |f: &mut State| {
+                    f.sectors.insert(sector, bytes);
+                };
+                if replug {
+                    m.drop_out(write);
+                } else {
+                    write(&mut m.mouse.0.borrow_mut());
+                    m.session.as_mut().unwrap().reload().unwrap();
+                }
+                let what = format!("sector {sector}, replug {replug}");
+                assert_eq!(found(&mut m), Some(Changed::Contents), "{what}");
+                assert_eq!(found(&mut m), None, "{what}: told once");
+            }
+        }
+    }
+
+    /// The page keeps its macro scan until something reloads it, so the change can be old.
+    #[test]
+    fn a_save_finds_the_macro_another_program_changed_long_before() {
+        let [a, b] = [4, 5].map(|k| one_key(0x0007_0000 + k).1);
+        let mut m = Cabled::new("old-scan");
+        m.mouse.0.borrow_mut().sectors.insert(6, a);
+        m.page();
+        m.mouse.0.borrow_mut().sectors.insert(6, b);
+        for _ in 0..3 {
+            m.page();
+        }
+        m.press("dpi1@1", Value::Number(1200.0)).unwrap();
+        m.session.as_mut().unwrap().changed = None;
+        m.press("save@1", Value::Trigger).unwrap();
+        assert_eq!(found(&mut m), Some(Changed::Contents));
+    }
+
+    #[test]
+    fn another_mouse_on_the_port_is_told_and_nothing_is_compared_with_the_last() {
+        // units of zeros can't be told apart, so each reopening counts
+        for (first, then) in [([1, 2, 3, 4], [9; 4]), ([0; 4], [0; 4])] {
+            let mut m = Cabled::new(&format!("other-unit-{}", first[0]));
+            m.mouse.0.borrow_mut().unit = first;
+            assert_eq!(found(&mut m), None, "the first one is no other");
+            m.drop_out(|f| f.unit = then);
+            // lost again before anyone asked
+            let lost = || io::Error::from_raw_os_error(libc::ENODEV);
+            m.with(|_| Err::<(), _>(lost())).unwrap_err();
+            assert_eq!(found(&mut m), Some(Changed::OtherDevice));
+            assert_eq!(found(&mut m), None, "told once");
+        }
+    }
+
+    #[test]
+    fn the_page_says_where_the_backup_is() {
+        let mut m = Cabled::new("backup-line");
+        let line = |m: &mut Cabled| m.page().into_iter().find(|c| c.id == "backup");
+        assert!(line(&mut m).is_none(), "nothing was replaced yet");
+        for k in [4, 5] {
+            m.page();
+            m.press("macros", one_key(0x0007_0000 + k).0).unwrap();
+        }
+        let dir = m.session.as_ref().unwrap().backup_dir.clone().unwrap();
+        let Some(Kind::Readout(text)) = line(&mut m).map(|c| c.kind) else {
+            panic!("no line");
+        };
+        assert!(text.contains(dir.to_str().unwrap()), "{text}");
     }
 
     #[test]
@@ -5283,6 +5477,8 @@ mod tests {
         let e = m.press("save@1", Value::Trigger).unwrap_err().to_string();
         assert!(e.contains("nothing was written"), "{e}");
         assert_eq!(writes(&m, from), []);
+        let told = m.session.as_mut().unwrap().changed.take();
+        assert_eq!(told, Some(Changed::Contents));
     }
 
     #[test]
@@ -5377,6 +5573,8 @@ mod tests {
         let e = m.press("save@1", Value::Trigger).unwrap_err().to_string();
         assert!(e.contains("nothing was written"), "{e}");
         assert_eq!(writes(&m, from), []);
+        let told = m.session.as_mut().unwrap().changed.take();
+        assert_eq!(told, Some(Changed::Contents));
         let now = m.mouse.0.borrow().sectors[&1];
         m.press("save@1", Value::Trigger).unwrap();
         assert_eq!(backups(&m).pop().unwrap().1, now);

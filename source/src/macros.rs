@@ -553,6 +553,7 @@ mod tests {
             status,
             controls: vec![model::Control::new("macros", "Macros", kind)],
             seq,
+            version: 0,
         })
     }
 

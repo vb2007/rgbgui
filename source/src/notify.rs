@@ -175,6 +175,7 @@ mod tests {
                 .map(|t| vec![Control::new("battery", "Battery", Kind::Readout(t.into()))])
                 .unwrap_or_default(),
             seq: 0,
+            version: 0,
         }
     }
 

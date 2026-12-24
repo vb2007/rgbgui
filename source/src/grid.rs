@@ -185,6 +185,7 @@ mod tests {
             status,
             controls: vec![],
             seq,
+            version: 0,
         })
     }
 
