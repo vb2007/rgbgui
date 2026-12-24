@@ -2536,6 +2536,8 @@ pub const MACRO_MAX_BYTES: usize = 248;
 pub struct Stored {
     /// By `Layer::index`.
     pub layers: [Option<Keymap>; 6],
+    /// Each layer as this driver's last verified write on this link left it.
+    left: [Option<Keymap>; 6],
     /// Raw 256-byte blobs by slot (`None` = not read yet).
     pub macros: Vec<Option<Vec<u8>>>,
 }
@@ -2544,6 +2546,7 @@ impl Stored {
     fn new() -> Self {
         Self {
             layers: [None; 6],
+            left: [None; 6],
             macros: vec![None; usize::from(MACRO_SLOTS)],
         }
     }
@@ -3270,15 +3273,12 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
         )))
     }
 
-    /// Saves what a macro write is about to replace, unless this slot's newest backup on this
-    /// link holds the same. Each goes into a file of its own; a failed backup refuses the write.
-    fn backup_macro(&mut self, slot: u8, blob: &[u8]) -> io::Result<()> {
-        if macro_is_empty(blob) {
-            return Ok(());
-        }
-        let first = format!("macro-{:02}", slot + 1);
+    /// Saves what a write is about to replace, unless this item's newest backup on this link
+    /// holds the same. Each goes into a file of its own ("macro-04", "macro-04-2", …); a failed
+    /// backup refuses the write.
+    fn backup_again(&mut self, first: &str, blob: &[u8]) -> io::Result<()> {
         let name = |n: usize| match n {
-            0 => first.clone(),
+            0 => first.to_string(),
             n => format!("{first}-{}", n + 1),
         };
         let n = (0..)
@@ -3343,8 +3343,9 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
         Ok(needed)
     }
 
-    /// Writes one keymap slot unless it already holds `code`: the layer is backed up before its
-    /// first write on this link, and the write is verified by `write_key_slot`.
+    /// Writes one keymap slot unless it already holds `code`: the layer is backed up first unless
+    /// it is as our last write on this link left it, and the write is verified by
+    /// `write_key_slot`.
     /// `forget`: a key whose Hall values become unknown just before the SET goes out.
     fn write_slot(
         &mut self,
@@ -3361,8 +3362,11 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
         }
         let report = layer.write(slot, code).ok_or_else(invalid)?;
         layer.write_ok(&report)?; // a refused write leaves no backup file
-        let bytes: Vec<u8> = map.iter().flatten().copied().collect();
-        self.backup_item(layer.id(), &bytes)?;
+        // our own changes need no backup; anything else since then came from another program
+        if self.stored.left[layer.index()] != Some(map) {
+            let bytes: Vec<u8> = map.iter().flatten().copied().collect();
+            self.backup_again(layer.id(), &bytes)?;
+        }
         self.link()?;
         let (link, _) = self.link.as_mut().expect("opened above");
         let hall = &mut self.host.hall;
@@ -3372,6 +3376,9 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
             }
         };
         let written = write_key_slot_then(link, &mut self.stored, layer, slot, code, before_set);
+        if written.is_ok() {
+            self.stored.left[layer.index()] = self.stored.layers[layer.index()];
+        }
         written.inspect_err(|e| {
             if e.raw_os_error().is_some() {
                 self.drop_link()
@@ -3845,7 +3852,9 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
                 let Some(now) = self.macro_to_replace(slot, &encoded)? else {
                     return Ok(());
                 };
-                self.backup_macro(slot, &now)?;
+                if !macro_is_empty(&now) {
+                    self.backup_again(&format!("macro-{:02}", slot + 1), &now)?;
+                }
                 let (link, _) = self.link.as_mut().expect("just read");
                 let written =
                     write_macro(link, &mut self.stored, slot, m.repeat.unwrap_or(1), steps);
@@ -5546,6 +5555,48 @@ mod tests {
         ));
         dev.backup_dir = Some(dir);
         dev
+    }
+
+    /// #355: what another program put in a layer after our first change is backed up as well;
+    /// our own changes aren't.
+    #[test]
+    fn a_layer_changed_by_another_program_is_backed_up_again() {
+        let page = |codes: &[&str]| format!("{}{}", "0".repeat(96), codes.concat()); // slot 60 on
+        let (f10, f11, f12, new) = ("00004300", "00004400", "00004500", "00004600");
+        let ours = page(&[f10, f12]);
+        let theirs = page(&[f10, f12, f11]);
+        let done = page(&[f10, f12, new]);
+        let (start, first) = (page(&[f10]), page(&[f10, f11]));
+        let mut replies = Vec::new();
+        for p in [&start, &first, &first, &ours, &theirs] {
+            replies.extend(page_reads(p)); // two changes, then a refused pre-read
+        }
+        replies.push("80010d"); // the layer, read whole again
+        for n in 0..8 {
+            let p = if n == 3 { theirs.as_str() } else { "" };
+            replies.extend([p, p]);
+        }
+        replies.extend(page_reads(&theirs));
+        replies.extend(page_reads(&done));
+        let mut dev = sim_with_layers(&replies);
+        let dir = dev.backup_dir.clone().unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut write = |slot, code| dev.write_slot(Layer::Base1, slot, [0, 0, code, 0], None);
+        write(61, 0x44).unwrap();
+        let saved = std::fs::read(dir.join("keymap_1.bin")).unwrap();
+        write(61, 0x45).unwrap();
+        let again = dir.join("keymap_1-2.bin");
+        assert!(!again.exists(), "our own change needs no backup");
+        let e = write(62, 0x46).unwrap_err();
+        assert!(e.to_string().contains("changed on the keyboard"), "{e}");
+        write(62, 0x46).unwrap();
+        assert_eq!(
+            std::fs::read(&again).unwrap()[61 * 4..63 * 4],
+            hex("0000450000004400")[..8]
+        );
+        assert_eq!(std::fs::read(dir.join("keymap_1.bin")).unwrap(), saved);
+        assert_eq!(sim_sets(&dev), [op::SET_KEY_SLOT; 3]);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
