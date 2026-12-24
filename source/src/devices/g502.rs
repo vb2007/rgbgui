@@ -3349,8 +3349,10 @@ impl Device for G502 {
         unsaved(&self.session, &self.kept)
     }
     fn gone(&self) -> bool {
-        let session = self.session.as_ref();
-        session.is_none_or(|s| hidraw::gone(s.h.io()))
+        match &self.session {
+            Some(s) => hidraw::gone(s.h.io()),
+            None => !self.cable_out(),
+        }
     }
     fn tells_changes(&self) -> bool {
         true
@@ -3359,7 +3361,7 @@ impl Device for G502 {
         self.session.as_mut()?.changed.take()
     }
     fn set(&mut self, control: &str, value: &Value) -> io::Result<()> {
-        if self.cable_out() {
+        if self.session.is_none() {
             return Err(refuse("connect the mouse's cable to change its settings"));
         }
         self.with(|s| s.command(control, value))
@@ -9938,6 +9940,38 @@ mod tests {
             }
             std::fs::remove_dir_all(&sys).unwrap();
         }
+    }
+
+    /// With the cable out there is no session, and that isn't an unplugged mouse to the worker (#454).
+    #[test]
+    fn a_change_without_the_cable_says_so() {
+        use crate::worker::{Command, Status, Update, run};
+        let sys = fake_sys("no-cable");
+        fake_psy(&sys, "hidpp_battery_7", "0003:046D:407F.0031", ONLINE_57);
+        let g = mice(&sys, wired_nodes(&sys)).remove(0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(Command::Set {
+            device: g.id(),
+            control: "save@1".into(),
+            value: Value::Trigger,
+            seen: 0,
+        })
+        .unwrap();
+        drop(tx);
+        let answers = RefCell::new(Vec::new());
+        run(vec![Box::new(g)], rx, |u| {
+            if let Update::Device(d) = u
+                && d.seq == 1
+            {
+                answers.borrow_mut().push(d.status);
+            }
+        });
+        let answers = answers.into_inner();
+        assert!(
+            matches!(&answers[..], [Status::Refused(e)] if e.contains("connect the mouse's cable")),
+            "{answers:?}"
+        );
+        std::fs::remove_dir_all(&sys).unwrap();
     }
 
     /// One alone is found again on any port, its last one first. Of two, each keeps to its port,
