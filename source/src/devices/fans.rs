@@ -755,7 +755,8 @@ mod tests {
         drop(answer);
         let end = Instant::now() + Duration::from_secs(20);
         let mut rows = page().0;
-        while rows.contains(&silent[0].into()) && Instant::now() < end {
+        // the late value may show once, if it comes back just as the page is read
+        while !rows.contains(&"Temperature 1: 55.0 °C".into()) && Instant::now() < end {
             std::thread::sleep(Duration::from_millis(20));
             rows = page().0;
         }
