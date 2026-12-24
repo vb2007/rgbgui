@@ -277,7 +277,7 @@ pub fn run_until(
 /// Whether to print where startup (#226) and each scene (#198) spend their time, and when a
 /// pushed event's read is done (#294), on stderr:
 /// `RGBGUI_SCENE_TIMING` is set.
-fn timing() -> bool {
+pub(crate) fn timing() -> bool {
     std::env::var_os("RGBGUI_SCENE_TIMING").is_some()
 }
 

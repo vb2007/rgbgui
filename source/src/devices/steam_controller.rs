@@ -555,11 +555,18 @@ impl Push {
         s.battery = battery.or(s.battery.filter(|_| connected && s.connected));
         s.connected = connected;
         s.heard_at = Some(Instant::now());
-        (s.connected, s.battery) != before
+        let changed = (s.connected, s.battery) != before;
+        if changed && crate::worker::timing() {
+            let start = &report[..report.len().min(2)];
+            eprintln!("rgbgui: event timing: the held controller sent {start:02x?}");
+        }
+        changed
     }
 
     /// What the ear last heard, or `None` without one. A disconnect it missed, over a suspend
     /// for example, shows as silence.
+    // shortcut: silence itself wakes nobody, so a held controller that goes without a 0x79 01
+    // shows as off at the timed refresh; give `wait`'s poll a timeout if one ever does.
     fn heard(&self) -> Option<(bool, Option<Battery>)> {
         let mut s = self.state();
         s.ear.as_ref()?;
