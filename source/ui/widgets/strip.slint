@@ -3,7 +3,7 @@ import { Theme } from "../theme.slint";
 import { Backend } from "../model.slint";
 import { ColorSwatch } from "../color-picker.slint";
 import { FocusRing } from "../focus-ring.slint";
-import { Edge } from "../edge.slint";
+import { Edge, FocusOnPress } from "../edge.slint";
 
 // ARGB strip: LED count plus one dot per LED; click a dot to paint it with the brush colour.
 export component StripEditor inherits VerticalLayout {
@@ -110,6 +110,13 @@ export component StripEditor inherits VerticalLayout {
                         root.commit(self.text.to-float());
                     }
                     reject
+                }
+            }
+
+            FocusOnPress {
+                enabled: root.enabled && !count-edit.has-focus;
+                focus-field => {
+                    count-edit.focus();
                 }
             }
 

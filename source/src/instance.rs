@@ -665,18 +665,24 @@ mod tests {
         (guard, rx)
     }
 
+    /// The one-byte answer. The long wait only ends a hang: on a busy machine, the thread that
+    /// answers can be seconds late.
+    fn answer(stream: &mut UnixStream) -> u8 {
+        stream
+            .set_read_timeout(Some(Duration::from_secs(60)))
+            .unwrap();
+        let mut answer = [0u8; 1];
+        stream.read_exact(&mut answer).unwrap();
+        answer[0]
+    }
+
     /// Writes raw bytes, half-closes, and returns the one-byte answer.
     fn raw(dir: &Path, bytes: &[u8]) -> u8 {
         let mut stream = UnixStream::connect(dir.join("t.sock")).unwrap();
         // a refusal may close the socket before an oversized request is fully written
         let _ = stream.write_all(bytes);
         let _ = stream.shutdown(Shutdown::Write);
-        stream
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
-        let mut answer = [0u8; 1];
-        stream.read_exact(&mut answer).unwrap();
-        answer[0]
+        answer(&mut stream)
     }
 
     #[test]
@@ -756,10 +762,7 @@ mod tests {
         let mut stream = UnixStream::connect(dir.join("t.sock")).unwrap();
         stream.write_all(b"scene of").unwrap();
         // no newline and no half-close: the server gives up after READ_WAIT
-        stream.set_read_timeout(Some(READ_WAIT * 4)).unwrap();
-        let mut answer = [0u8; 1];
-        stream.read_exact(&mut answer).unwrap();
-        assert_eq!(answer[0], REFUSED);
+        assert_eq!(answer(&mut stream), REFUSED);
         assert!(rx.try_recv().is_err());
         fs::remove_dir_all(dir).unwrap();
     }
@@ -792,12 +795,6 @@ mod tests {
     fn a_line_must_be_followed_by_the_half_close() {
         let dir = temp_dir();
         let (_guard, rx) = scenes(&dir);
-        let answer = |stream: &mut UnixStream| {
-            stream.set_read_timeout(Some(READ_WAIT * 4)).unwrap();
-            let mut answer = [0u8; 1];
-            stream.read_exact(&mut answer).unwrap();
-            answer[0]
-        };
         // a whole line, but the client never half-closes: refused after the wait
         let mut open = UnixStream::connect(dir.join("t.sock")).unwrap();
         open.write_all(b"scene off\n").unwrap();
@@ -806,8 +803,9 @@ mod tests {
         let mut later = UnixStream::connect(dir.join("t.sock")).unwrap();
         later.write_all(b"scene off\n").unwrap();
         std::thread::sleep(READ_WAIT / 5);
-        later.write_all(b"scene rainbow\n").unwrap();
-        later.shutdown(Shutdown::Write).unwrap();
+        // after a longer pause than planned, it's already refused and closed
+        let _ = later.write_all(b"scene rainbow\n");
+        let _ = later.shutdown(Shutdown::Write);
         assert_eq!(answer(&mut later), REFUSED);
         assert!(
             rx.try_recv().is_err(),
