@@ -154,10 +154,17 @@ pub fn parse_zone_effect(zone: u8, p: &[u8]) -> Option<u8> {
     }
 }
 
-/// `getZoneEffect`: whether the reply carries parameters after the effect. The headset
-/// reads back the ones an app wrote, and only zeros for its factory cycle (#38).
-pub fn has_params(p: &[u8]) -> bool {
-    p.get(2..).is_some_and(|rest| rest.iter().any(|&b| b != 0))
+/// What `getZoneEffect` reports after the zone byte: an effect ID and its 10 parameters, as
+/// `set_zone_effect` sends them. It is the last effect written to *either* zone, whichever
+/// zone is asked (#290), so it tells what the headset was last told, not what a zone shows.
+pub type Echo = [u8; 11];
+/// The echo after a power-on, before any write: the factory cycle, with no parameters (#38).
+/// The app's own cycles always carry a period.
+pub const FACTORY: Echo = [3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+
+/// The echo in a getZoneEffect reply or in `set_zone_effect`'s parameters.
+fn echo(p: &[u8]) -> Echo {
+    std::array::from_fn(|i| p[i + 1])
 }
 
 /// EQ `getInfo`: (band count, min dB, max dB). Min and max 0 mean ±range.
@@ -291,10 +298,10 @@ pub fn probe() -> io::Result<Vec<Box<dyn Device>>> {
         .collect())
 }
 
-/// What the app last wrote to one lighting zone: the headset reports only the effect.
+/// What the app last wrote to one lighting zone: the headset can't report it per zone (#290).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Light {
-    /// The effect index last written, for when the headset can't report it.
+    /// The effect index last written, or None when the zone's effect isn't known.
     effect: Option<u8>,
     rgb: Option<Rgb>,
     period_ms: Option<u16>,
@@ -382,18 +389,11 @@ pub struct G733<T: Read + Write> {
     /// The link was lost (a timeout or I/O error) since the last full read or lighting write,
     /// so the lights are unknown for a reason a reboot can hide behind.
     lost: bool,
-    /// A Colour cycle the app wrote read back with its parameters, so a cycle read back
-    /// without any is the factory one: a reboot (#213).
-    cycle_echo: bool,
-    /// Lights the app wrote, not both Colour cycles, were forgotten on a lost link, and no
-    /// factory cycle has been read since: one now is a reboot (#213). Two cycles don't count:
-    /// without a lasting echo they read like the factory one, so every timeout would cost a
-    /// false restore.
-    forgotten: bool,
-    /// A lighting write since the last read: that read doesn't teach `cycle_echo`.
-    fresh: bool,
-    /// A reboot was seen by the echo alone this session: the next one isn't trusted.
-    echo_spent: bool,
+    /// The headset's last known echo, read or written. The factory one after any other means
+    /// the headset restarted; one that is neither means something else wrote to it.
+    /// shortcut: relies on the echo lasting (checked for 5 minutes, #213); if it ever faded,
+    /// each fade would restore the saved lights once more.
+    echo: Option<Echo>,
 }
 
 type WatchOpen = Box<dyn FnOnce() -> io::Result<Box<dyn Read + Send>> + Send>;
@@ -410,10 +410,7 @@ impl<T: Read + Write> G733<T> {
             pushed: Arc::default(),
             adc: Arc::default(),
             lost: false,
-            cycle_echo: false,
-            forgotten: false,
-            fresh: false,
-            echo_spent: false,
+            echo: None,
         }
     }
 
@@ -439,20 +436,49 @@ impl<T: Read + Write> G733<T> {
         let result = f(self);
         if matches!(result, Err(hidpp::Error::Io(_) | hidpp::Error::Timeout)) {
             self.session = None;
-            self.forgotten |= self
-                .lights
-                .iter()
-                .any(|l| l.effect.is_some_and(|e| e != CYCLE));
-            self.lights = Default::default();
             self.lost = true;
             // A lost node, not a lone timeout: a flaky link mustn't count as a power cycle.
-            // The lights cleared above leave the cycle check nothing to compare, so a power-on
-            // event the watcher sees before the next full read counts as a power cycle.
-            // shortcut: without a watcher (its handle didn't open) a power cycle seen only as
-            // a timeout is restored at the next off read; fine while the handle opens.
-            self.on &= !matches!(result, Err(hidpp::Error::Io(_)));
+            // After a timeout the next read's echo tells whether the lights still hold.
+            if matches!(result, Err(hidpp::Error::Io(_))) {
+                self.on = false;
+                self.forget_lights();
+            }
         }
         result.map_err(to_io)
+    }
+
+    fn forget_lights(&mut self) {
+        self.lights = Default::default();
+        self.echo = None;
+    }
+
+    /// Reads the echo and drops what the app knows of the lights when it no longer holds: the
+    /// headset restarted (reported for a restore), or something else wrote to it (another
+    /// program, or a write of ours that timed out here but landed).
+    fn check_lights(&mut self, info: &Info) -> hidpp::Result<()> {
+        let s = self.session.as_mut().expect("open session");
+        let Some(now) = read_echo(&mut s.hidpp, info)? else {
+            // nothing to check against: after a lost link the lights are unknown
+            if self.lost {
+                self.forget_lights();
+            }
+            return Ok(());
+        };
+        if self.echo != Some(now) {
+            if now == FACTORY && self.echo.is_some() {
+                self.reconnected.get_or_insert(Reconnect::Diverged);
+            }
+            self.lights = Default::default();
+            self.echo = Some(now);
+        }
+        Ok(())
+    }
+
+    /// The effect index a zone shows, or None when it isn't known: what the app wrote to it,
+    /// or the factory cycle while nothing has been written since the headset's power-on.
+    fn effect(&self, zone: usize) -> Option<u8> {
+        let factory = (self.echo == Some(FACTORY)).then_some(CYCLE);
+        self.lights[zone].effect.or(factory)
     }
 
     fn read_controls(&mut self) -> hidpp::Result<Vec<Control>> {
@@ -468,7 +494,7 @@ impl<T: Read + Write> G733<T> {
         }
         let Some(battery) = battery.filter(|b| b.on) else {
             // a power cycle may have reset the lighting: don't show stale parameters later
-            self.lights = Default::default();
+            self.forget_lights();
             self.on = false;
             return Ok(vec![Control::new(
                 "status",
@@ -488,45 +514,13 @@ impl<T: Read + Write> G733<T> {
             )),
         )];
         if info.lighting {
-            let mut read = [None; 2];
-            for (i, &(zone, _, _)) in ZONES.iter().enumerate() {
-                read[i] = zone_effect(&mut s.hidpp, &info, zone)?;
-            }
-            // Both zones back in the factory cycle (3, with no parameters read back): the
-            // headset rebooted between two reads (#38, #213). Only both count, since a write
-            // to one zone can move the other. It counts when a zone was last written
-            // otherwise, or as a cycle whose parameters the headset kept reading back (so a
-            // factory one can't pass for it), or when the lights were forgotten on a lost link.
-            // not from the read right after a write: an echo that fades would pass for one
-            // that lasts, and every later read would then look like a reboot
-            for (r, l) in read.iter().zip(&self.lights) {
-                self.cycle_echo |=
-                    !self.fresh && l.effect == Some(CYCLE) && *r == Some((CYCLE, true));
-            }
-            self.fresh = false;
-            let otherwise = self
-                .lights
-                .iter()
-                .any(|l| l.effect.is_some_and(|e| e != CYCLE));
-            let by_echo = self.cycle_echo
-                && !self.echo_spent
-                && self.lights.iter().any(|l| l.effect == Some(CYCLE));
-            // shortcut: a reboot seen only by the echo counts once a session, so an echo that
-            // fades later can cost one false restore, never a loop; a second quick reboot of a
-            // custom cycle then goes unseen. Lift it once #84 shows the echo lasts. And if the
-            // headset reads back no cycle parameters at all, a restored cycle passes for the
-            // factory one after a lost link, and is written once more (#213).
-            if read == [Some((CYCLE, false)); 2] && (otherwise || self.forgotten || by_echo) {
-                self.echo_spent |= !otherwise && !self.forgotten;
-                self.lights = Default::default();
-                self.forgotten = false;
-                self.reconnected.get_or_insert(Reconnect::Diverged);
-            }
+            self.check_lights(&info)?;
             for (i, &(_, id, label)) in ZONES.iter().enumerate() {
-                let effect = read[i].map(|(e, _)| e).or(self.lights[i].effect);
+                let effect = self.effect(i);
                 out.extend(light_controls(id, label, effect, &self.lights[i]));
             }
         }
+        let s = self.session.as_mut().expect("open session");
         let sidetone = s.hidpp.call(feature::SIDETONE, func::SIDETONE_GET, &[])?[0];
         out.push(
             slider(
@@ -584,8 +578,8 @@ impl<T: Read + Write> G733<T> {
             Kind::Readout(info.firmware),
         ));
         // A power-on event looks the same as a battery update (#39). With the lights known,
-        // the cycle check above tells a reboot apart; after a lost link it can't, so an event
-        // since then counts as a power-on. Only a full read takes the event, so a read that
+        // the echo above tells a restart apart; with an event since a lost link it counts as a
+        // power-on. Only a full read takes the event, so a read that
         // times out leaves it for the next one.
         if self.pushed.swap(false, Ordering::AcqRel) && self.lost {
             self.on = false;
@@ -609,6 +603,8 @@ impl<T: Read + Write> G733<T> {
             if !info.lighting {
                 return Err(hidpp::Error::BadParams);
             }
+            // first, since this write would hide a restart from the next read (#290)
+            self.check_lights(&info)?;
             // Changes go into a copy, kept only once the headset accepted them.
             let mut next = self.lights[zone];
             let index = match (field, value) {
@@ -623,10 +619,7 @@ impl<T: Read + Write> G733<T> {
                         _ => return Err(hidpp::Error::BadParams),
                     }
                     // a parameter needs the active effect; refuse rather than guess one
-                    let effect = zone_effect(&mut s.hidpp, &info, ZONES[zone].0)?
-                        .map(|(e, _)| e)
-                        .or(next.effect)
-                        .ok_or(hidpp::Error::BadParams)?;
+                    let effect = self.effect(zone).ok_or(hidpp::Error::BadParams)?;
                     // and one the effect uses (as shown): a colour under the cycle would only
                     // re-send the cycle with default speed, e.g. a colour restored alone
                     let uses = match field {
@@ -642,17 +635,18 @@ impl<T: Read + Write> G733<T> {
             let effect = next.effect(index);
             // shortcut: always RAM-intent (p12 = 0); persistence is unverified (dossier Q1), add a
             // "save to headset" action once the power-cycle test shows what p12 does.
+            let params = set_zone_effect(ZONES[zone].0, &effect, false);
+            let s = self.session.as_mut().expect("open session");
             s.hidpp.call(
                 feature::COLOR_LED_EFFECTS,
                 func::LED_SET_ZONE_EFFECT,
-                &set_zone_effect(ZONES[zone].0, &effect, false),
+                &params,
             )?;
             next.remember(&effect);
             self.lights[zone] = next;
-            // known again: the cycle check can see a reboot
+            self.echo = info.read_effect.then(|| echo(&params));
+            // known again, for a headset whose echo can't be read
             self.lost = false;
-            self.forgotten = false;
-            self.fresh = true;
             return Ok(());
         }
         match (control, value) {
@@ -924,23 +918,18 @@ fn light_controls(id: &str, label: &str, effect: Option<u8>, light: &Light) -> V
     out
 }
 
-/// The active effect index of `zone` and whether the headset read back its parameters, or
-/// None when it can't or won't report it. A HID++ error here means unknown, not failure; I/O
-/// errors and timeouts still propagate.
-fn zone_effect<T: Read + Write>(
-    hidpp: &mut Hidpp<T>,
-    info: &Info,
-    zone: u8,
-) -> hidpp::Result<Option<(u8, bool)>> {
+/// The headset's echo (either zone's reply holds it), or None when it can't or won't report
+/// one. A HID++ error here means unknown, not failure; I/O errors and timeouts still propagate.
+fn read_echo<T: Read + Write>(hidpp: &mut Hidpp<T>, info: &Info) -> hidpp::Result<Option<Echo>> {
     if !info.read_effect {
         return Ok(None);
     }
     match hidpp.call(
         feature::COLOR_LED_EFFECTS,
         func::LED_GET_ZONE_EFFECT,
-        &[zone],
+        &[ZONE_LOGO],
     ) {
-        Ok(p) => Ok(parse_zone_effect(zone, &p).map(|e| (e, has_params(&p)))),
+        Ok(p) => Ok(Some(echo(&p))),
         Err(hidpp::Error::Hidpp20(_)) => Ok(None),
         Err(e) => Err(e),
     }
@@ -1140,9 +1129,17 @@ mod tests {
         assert_eq!(parse_zone_effect(1, &reply(&[0x00, 0x03])), None);
         assert_eq!(parse_zone_effect(1, &reply(&[0x01, 0x0A])), Some(2));
         assert_eq!(parse_zone_effect(1, &reply(&[0x01, 0x04])), None);
-        assert!(!has_params(&reply(&[0x00, 0x03])), "the factory cycle");
-        let breathing = [0x00, 0x0A, 0x00, 0x00, 0xFF, 0x0F, 0xA0, 0x00, 0x64];
-        assert!(has_params(&reply(&breathing)), "#38's read-back");
+        assert_eq!(echo(&reply(&[0x00, 0x03])), FACTORY);
+        // captured (#290): both zones on a 3 s cycle, as either zone reads back
+        let cycle = Effect::Cycle {
+            period_ms: 3000,
+            intensity: 100,
+        };
+        let sent = echo(&set_zone_effect(ZONE_PRIMARY, &cycle, false));
+        for zone in [0, 1] {
+            let read = [zone, 3, 0, 0, 0, 0, 0, 0x0B, 0xB8, 0x64];
+            assert_eq!(echo(&reply(&read)), sent);
+        }
     }
 
     #[test]
@@ -1216,15 +1213,10 @@ mod driver_tests {
     struct Sim {
         off: bool,
         info_fails: bool,
+        /// What each zone really shows, as an effect ID.
         effects: [u8; 2],
-        /// The parameters of each zone's last effect write, which getZoneEffect reads back.
-        params: [Vec<u8>; 2],
-        /// getZoneEffect reads back no parameters, even for an effect the app wrote.
-        no_echo: bool,
-        /// getZoneEffect reads back a write's parameters only this many times, then zeros.
-        echo_reads: Option<u8>,
-        /// The reads of each zone's parameters left, under `echo_reads`.
-        echo_left: [u8; 2],
+        /// The last effect written to either zone, which getZoneEffect returns for both (#290).
+        echo: Echo,
         sidetone: u8,
         eq: [i8; 10],
         auto_off: u8,
@@ -1285,27 +1277,11 @@ mod driver_tests {
                 (0x8070, 3) => {
                     if !self.ignore_effect_writes {
                         self.effects[p[0] as usize] = p[1];
-                        self.params[p[0] as usize] = p[2..12].to_vec();
-                        self.echo_left[p[0] as usize] = self.echo_reads.unwrap_or(0);
+                        self.echo = echo(p);
                     }
                     vec![]
                 }
-                (0x8070, 0xE)
-                    if self.no_echo
-                        || self.echo_reads.is_some() && self.echo_left[p[0] as usize] == 0 =>
-                {
-                    vec![p[0], self.effects[p[0] as usize]]
-                }
-                (0x8070, 0xE) if self.echo_reads.is_some() => {
-                    let zone = p[0] as usize;
-                    self.echo_left[zone] -= 1;
-                    [&[p[0], self.effects[zone]], &self.params[zone][..]].concat()
-                }
-                (0x8070, 0xE) => [
-                    &[p[0], self.effects[p[0] as usize]],
-                    &self.params[p[0] as usize][..],
-                ]
-                .concat(),
+                (0x8070, 0xE) => [&[p[0]], &self.echo[..]].concat(),
                 (0x8310, 0) => vec![0x0A, 0x0C, 0x01, 0x00, 0x00],
                 (0x8310, 1) if p[0] == 0 || self.bad_eq_echo => vec![
                     0x00, 0x00, 0x20, 0x00, 0x40, 0x00, 0x7D, 0x00, 0xFA, 0x01, 0xF4, 0x03, 0xE8,
@@ -1325,7 +1301,7 @@ mod driver_tests {
         /// Switched off and on: the factory cycle, with no parameters to read back.
         fn reboot(&mut self) {
             self.effects = [3, 3];
-            self.params = Default::default();
+            self.echo = FACTORY;
         }
 
         /// Requests that set something: (feature index, function, params).
@@ -1413,9 +1389,17 @@ mod driver_tests {
             .kind
     }
 
+    fn effect(controls: &[Control], zone: &str) -> Option<usize> {
+        let Kind::Choice { index, .. } = find(controls, &format!("{zone}.effect")) else {
+            panic!()
+        };
+        *index
+    }
+
     fn baseline() -> Sim {
         Sim {
             effects: [3, 3],
+            echo: FACTORY,
             auto_off: 30,
             ext_caps: 0x0003,
             ..Sim::default()
@@ -1507,11 +1491,8 @@ mod driver_tests {
             panic!()
         };
         assert_eq!(*value, 4.0);
-        // the other zone is untouched
-        let Kind::Choice { index, .. } = find(&c, "logo.effect") else {
-            panic!()
-        };
-        assert_eq!(*index, Some(3));
+        // the other zone isn't written, so it's unknown, never this zone's effect (#290)
+        assert_eq!(effect(&c, "logo"), None);
     }
 
     #[test]
@@ -1591,9 +1572,10 @@ mod driver_tests {
         let e = d.controls().unwrap_err();
         assert_eq!(e.raw_os_error(), Some(libc::ENODEV));
         sim.lock().unwrap().io_error = false;
-        // reopened: the colour the app wrote may no longer be what the headset shows
+        // reopened: what the app wrote may no longer be what the headset shows
         let c = d.controls().unwrap();
-        assert_eq!(find(&c, "primary.color"), &Kind::Color(None));
+        assert_eq!(effect(&c, "primary"), None);
+        assert!(!c.iter().any(|c| c.id == "primary.color"));
     }
 
     #[test]
@@ -1650,10 +1632,6 @@ mod driver_tests {
         d.take_reconnected();
         d.set("primary.effect", &Value::Index(1)).unwrap();
         d.set("primary.color", &Value::Color([0, 0, 255])).unwrap();
-        d.controls().unwrap();
-        assert_eq!(d.take_reconnected(), None);
-        // a write to one zone moving the other doesn't count: only both back in the cycle
-        sim.lock().unwrap().effects = [1, 1];
         d.controls().unwrap();
         assert_eq!(d.take_reconnected(), None);
         sim.lock().unwrap().reboot();
@@ -1768,7 +1746,8 @@ mod driver_tests {
         d.controls().unwrap();
         sim.lock().unwrap().off = false;
         let c = d.controls().unwrap();
-        assert_eq!(find(&c, "primary.color"), &Kind::Color(None));
+        assert_eq!(effect(&c, "primary"), None);
+        assert!(!c.iter().any(|c| c.id == "primary.color"));
     }
 
     #[test]
@@ -1793,9 +1772,10 @@ mod driver_tests {
         // the colour cycle uses no colour, Static no period: refused, not a cycle re-sent
         let refused = d.set("logo.color", &Value::Color([0, 0, 255])).unwrap_err();
         assert_eq!(refused.kind(), io::ErrorKind::InvalidInput);
-        sim.lock().unwrap().effects = [1, 1];
-        assert!(d.set("logo.period", &Value::Number(4.0)).is_err());
         assert!(sim.lock().unwrap().writes().is_empty());
+        d.set("logo.effect", &Value::Index(1)).unwrap();
+        assert!(d.set("logo.period", &Value::Number(4.0)).is_err());
+        assert_eq!(sim.lock().unwrap().writes().len(), 1, "only the effect");
     }
 
     #[test]
@@ -1950,15 +1930,13 @@ mod driver_tests {
         assert_eq!(d.take_reconnected(), None);
     }
 
-    /// Writes a Colour cycle with its own speed to both zones, and reads as the worker does
-    /// after a write, then once more, as the timed refresh does.
+    /// Writes a Colour cycle with its own speed to both zones, and reads as the worker does.
     fn custom_cycle(d: &mut G733<Link>) {
         for zone in ["logo", "primary"] {
             d.set(&format!("{zone}.effect"), &Value::Index(3)).unwrap();
             d.set(&format!("{zone}.period"), &Value::Number(2.0))
                 .unwrap();
         }
-        d.controls().unwrap();
         d.controls().unwrap();
     }
 
@@ -1972,120 +1950,153 @@ mod driver_tests {
     }
 
     #[test]
-    fn a_cycle_echo_that_fades_costs_at_most_one_restore_and_never_a_loop() {
-        for reads in 1..=4 {
-            let (mut d, _sim) = g733(Sim {
-                echo_reads: Some(reads),
-                ..baseline()
-            });
+    fn each_zone_shows_and_keeps_its_own_effect() {
+        // #290's sitting: the headset echoes the last write for both zones
+        let (mut d, sim) = g733(baseline());
+        d.controls().unwrap();
+        d.set("logo.effect", &Value::Index(3)).unwrap();
+        d.set("primary.effect", &Value::Index(1)).unwrap();
+        let c = d.controls().unwrap();
+        assert_eq!(
+            (effect(&c, "logo"), effect(&c, "primary")),
+            (Some(3), Some(1))
+        );
+        // a parameter goes with its own zone's effect, not the last one written
+        d.set("logo.period", &Value::Number(3.0)).unwrap();
+        d.set("primary.color", &Value::Color([1, 2, 3])).unwrap();
+        assert_eq!(sim.lock().unwrap().effects, [3, 1]);
+        assert!(
+            d.set("logo.color", &Value::Color([1, 2, 3])).is_err(),
+            "no colour under the cycle"
+        );
+        d.set("primary.effect", &Value::Index(0)).unwrap();
+        let c = d.controls().unwrap();
+        assert_eq!(
+            (effect(&c, "logo"), effect(&c, "primary")),
+            (Some(3), Some(0))
+        );
+    }
+
+    #[test]
+    fn lights_something_else_wrote_are_unknown() {
+        // written before the app started
+        let red = echo(&set_zone_effect(
+            ZONE_LOGO,
+            &Effect::Static { rgb: [255, 0, 0] },
+            false,
+        ));
+        let (mut d, sim) = g733(Sim {
+            echo: red,
+            ..baseline()
+        });
+        let c = d.controls().unwrap();
+        assert_eq!((effect(&c, "logo"), effect(&c, "primary")), (None, None));
+        assert!(d.set("logo.color", &Value::Color([1, 2, 3])).is_err());
+        // and by another program while it runs
+        d.set("logo.effect", &Value::Index(3)).unwrap();
+        d.controls().unwrap();
+        d.take_reconnected();
+        sim.lock().unwrap().echo = red;
+        assert_eq!(effect(&d.controls().unwrap(), "logo"), None);
+        assert_eq!(d.take_reconnected(), None, "not a restart");
+    }
+
+    #[test]
+    fn a_lone_timeout_keeps_the_lights_and_a_restart_behind_it_is_seen() {
+        for cycle in [true, false] {
+            let (mut d, sim) = g733(baseline());
             d.controls().unwrap();
             d.take_reconnected();
             custom_cycle(&mut d);
-            let mut restores = 0;
-            // no reboot ever: timed refreshes, and what a restore writes and reads after a
-            // reported one
-            for _ in 0..8 {
-                d.controls().unwrap();
-                if d.take_reconnected() == Some(Reconnect::Diverged) {
-                    restores += 1;
-                    custom_cycle(&mut d);
-                    d.take_reconnected();
-                }
+            if !cycle {
+                d.set("primary.effect", &Value::Index(1)).unwrap();
             }
-            assert!(restores <= 1, "echo for {reads} reads: {restores} restores");
-            if reads == 1 {
-                // gone by the refresh after the write's own read: never learned
-                assert_eq!(restores, 0);
-            }
+            time_out(&mut d, &sim);
+            time_out(&mut d, &sim);
+            let c = d.controls().unwrap();
+            assert_eq!(d.take_reconnected(), None);
+            assert_eq!(effect(&c, "logo"), Some(3));
+            assert_eq!(effect(&c, "primary"), Some(if cycle { 3 } else { 1 }));
+            time_out(&mut d, &sim);
+            sim.lock().unwrap().reboot();
+            d.controls().unwrap();
+            assert_eq!(d.take_reconnected(), Some(Reconnect::Diverged));
         }
     }
 
     #[test]
-    fn lights_forgotten_over_two_timeouts_stay_forgotten() {
+    fn a_write_that_timed_out_but_landed_leaves_the_lights_unknown() {
         let (mut d, sim) = g733(baseline());
         d.controls().unwrap();
         d.take_reconnected();
         d.set("logo.effect", &Value::Index(1)).unwrap();
-        d.set("primary.effect", &Value::Index(1)).unwrap();
-        time_out(&mut d, &sim);
-        // the second finds the lights unknown already: still forgotten
-        time_out(&mut d, &sim);
         d.controls().unwrap();
-        assert_eq!(d.take_reconnected(), None);
-        sim.lock().unwrap().reboot();
-        d.controls().unwrap();
-        assert_eq!(d.take_reconnected(), Some(Reconnect::Diverged));
-    }
-
-    #[test]
-    fn a_lone_timeout_on_the_apps_own_cycles_is_no_reboot() {
-        // with no echo, the app's cycles read exactly like the factory ones
-        let (mut d, sim) = g733(Sim {
-            no_echo: true,
-            ..baseline()
-        });
-        d.controls().unwrap();
-        d.take_reconnected();
-        custom_cycle(&mut d);
-        time_out(&mut d, &sim);
-        d.controls().unwrap();
+        // the read before the write is answered, the write isn't, though it took
+        let mut s = sim.lock().unwrap();
+        s.mute_after = Some(s.log.len() + 1);
+        drop(s);
+        assert!(d.set("logo.effect", &Value::Index(0)).is_err());
+        let mut s = sim.lock().unwrap();
+        s.mute_after = None;
+        s.echo = echo(&set_zone_effect(ZONE_LOGO, &Effect::Off, false));
+        drop(s);
+        let c = d.controls().unwrap();
+        assert_eq!(effect(&c, "logo"), None);
         assert_eq!(d.take_reconnected(), None);
     }
 
     #[test]
-    fn a_lighting_write_after_a_timeout_makes_the_lights_known_again() {
-        // a headset that reads back no parameters: a cycle the app wrote looks like the factory
-        // one, so only the forgotten flag could call it a reboot
+    fn an_unreadable_echo_forgets_the_lights_after_a_timeout() {
         let (mut d, sim) = g733(Sim {
-            no_echo: true,
+            ext_caps: 0x0002,
             ..baseline()
         });
         d.controls().unwrap();
-        d.take_reconnected();
         d.set("logo.effect", &Value::Index(1)).unwrap();
-        d.set("primary.effect", &Value::Index(1)).unwrap();
+        assert_eq!(effect(&d.controls().unwrap(), "logo"), Some(1));
         time_out(&mut d, &sim);
-        d.controls().unwrap();
-        custom_cycle(&mut d);
-        sim.lock().unwrap().reboot();
-        d.controls().unwrap();
-        assert_eq!(
-            d.take_reconnected(),
-            None,
-            "known again: the app's own cycle"
-        );
+        // a write after it is known again
+        d.set("primary.effect", &Value::Index(1)).unwrap();
+        let c = d.controls().unwrap();
+        assert_eq!((effect(&c, "logo"), effect(&c, "primary")), (None, Some(1)));
     }
 
     #[test]
-    fn a_reboot_from_a_custom_colour_cycle_is_seen_when_the_cycle_reads_back() {
+    fn a_restart_before_a_write_isnt_hidden_by_it() {
+        // the write is the first to reach the headset after the restart (#290)
+        for (control, value, ok) in [
+            ("logo.effect", Value::Index(1), true),
+            // no longer the static zone the page showed
+            ("primary.color", Value::Color([1, 2, 3]), false),
+        ] {
+            let (mut d, sim) = g733(baseline());
+            d.controls().unwrap();
+            d.take_reconnected();
+            d.set("logo.effect", &Value::Index(1)).unwrap();
+            d.set("primary.effect", &Value::Index(1)).unwrap();
+            d.controls().unwrap();
+            sim.lock().unwrap().reboot();
+            assert_eq!(d.set(control, &value).is_ok(), ok);
+            let c = d.controls().unwrap();
+            assert_eq!(d.take_reconnected(), Some(Reconnect::Diverged));
+            assert_ne!(effect(&c, "primary"), Some(1), "forgotten by the restart");
+        }
+    }
+
+    #[test]
+    fn a_reboot_from_a_custom_colour_cycle_is_seen_every_time() {
         let (mut d, sim) = g733(baseline());
         d.controls().unwrap();
         d.take_reconnected();
-        custom_cycle(&mut d);
-        assert_eq!(
-            d.take_reconnected(),
-            None,
-            "its own cycle, not the factory one"
-        );
-        sim.lock().unwrap().reboot();
-        d.controls().unwrap();
-        assert_eq!(d.take_reconnected(), Some(Reconnect::Diverged));
-        d.controls().unwrap();
-        assert_eq!(d.take_reconnected(), None, "once");
-        // a headset that reads back no parameters: as before, the reboot goes unseen rather
-        // than every read of the app's own cycle passing for one
-        let (mut d, sim) = g733(Sim {
-            no_echo: true,
-            ..baseline()
-        });
-        d.controls().unwrap();
-        d.take_reconnected();
-        custom_cycle(&mut d);
-        d.controls().unwrap();
-        assert_eq!(d.take_reconnected(), None);
-        sim.lock().unwrap().reboot();
-        d.controls().unwrap();
-        assert_eq!(d.take_reconnected(), None);
+        for _ in 0..3 {
+            custom_cycle(&mut d);
+            assert_eq!(d.take_reconnected(), None, "its own cycle");
+            sim.lock().unwrap().reboot();
+            d.controls().unwrap();
+            assert_eq!(d.take_reconnected(), Some(Reconnect::Diverged));
+            d.controls().unwrap();
+            assert_eq!(d.take_reconnected(), None, "once");
+        }
     }
 
     #[test]
