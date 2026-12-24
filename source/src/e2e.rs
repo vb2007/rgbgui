@@ -2122,7 +2122,7 @@ async fn sliders(ui: &AppWindow) {
     mouse(ui, slider()(5.0), false);
     assert_eq!(sent().await, speed(5.0));
 
-    // the window loses the focus during a drag: what's reached goes out, and the rest at the end
+    // the window loses the focus during a drag: it still sends once, at its end
     let active = |on: bool| {
         ui.window()
             .dispatch_event(WindowEvent::WindowActiveChanged(on));
@@ -2130,12 +2130,32 @@ async fn sliders(ui: &AppWindow) {
     mouse(ui, slider()(5.0), true);
     to(4.0);
     active(false);
-    assert_eq!(sent().await, speed(4.0));
-    to(3.0);
-    to(2.0);
-    mouse(ui, slider()(2.0), false);
-    assert_eq!((sent().await, shown()), (speed(2.0), "2".into()));
+    assert_eq!((sent().await, shown()), (vec![], "4".into()));
+    mouse(ui, slider()(4.0), false);
+    assert_eq!((sent().await, shown()), (speed(4.0), "4".into()));
     active(true);
+    set(ui, id, "5");
+    assert_eq!(sent().await, speed(5.0));
+
+    // a pointer beside the slider: a drag goes on and sends at its end, and a held key too
+    let beside = || slint::LogicalPosition::new(slider()(2.0).x, slider()(2.0).y + 200.0);
+    let away = || {
+        let position = beside();
+        ui.window()
+            .dispatch_event(WindowEvent::PointerMoved { position });
+    };
+    mouse(ui, slider()(5.0), true);
+    away();
+    assert_eq!((sent().await, shown()), (vec![], "2".into()));
+    mouse(ui, beside(), false);
+    assert_eq!((sent().await, shown()), (speed(2.0), "2".into()));
+    to(2.0);
+    send(Key::RightArrow, true);
+    assert_eq!(sent().await, vec![]);
+    away();
+    assert_eq!((sent().await, shown()), (vec![], "3".into()));
+    send(Key::RightArrow, false);
+    assert_eq!(sent().await, speed(3.0));
     set(ui, id, "5");
     assert_eq!(sent().await, speed(5.0));
 
@@ -2194,6 +2214,73 @@ async fn sliders(ui: &AppWindow) {
             "drag: {drag}"
         );
     }
+
+    // A finger rests on the slider's track and then scrolls the page: the scroll view takes the
+    // touch over, so the slider goes back and nothing is sent, also when the focus leaves
+    let finger = |at: slint::LogicalPosition, phase| {
+        let touch = i_slint_core::platform::InternalEvent::Touch {
+            id: 0,
+            position: i_slint_core::lengths::LogicalPoint::new(at.x, at.y),
+            phase,
+            event_time: None,
+            history: Default::default(),
+        };
+        ui.window().dispatch_event(WindowEvent::internal(touch));
+    };
+    use i_slint_core::input::TouchPhase::{Ended, Moved, Started};
+    reply(2.0).await;
+    let tall = ui.window().size().to_logical(ui.window().scale_factor());
+    ui.window()
+        .set_size(slint::LogicalSize::new(tall.width, 400.0));
+    sleep(PAUSE).await;
+    // a little down, so that the finger can pull the page back with the slider in sight
+    let down = |ui: &AppWindow| {
+        ui.window().dispatch_event(WindowEvent::PointerScrolled {
+            position: slider()(1.0),
+            delta_x: 0.0,
+            delta_y: -50.0,
+        });
+    };
+    let rest = async || {
+        finger(slider()(4.0), Started);
+        until("the touch", || shown() == "4").await; // the scroll view holds it back for 100 ms
+    };
+    // Slint lets a page scroll only within 0.5 s of the touch: later the slider keeps it, which
+    // happens here on a busy machine
+    let mut tries = 0..20;
+    loop {
+        assert!(tries.next().is_some(), "the page never scrolled");
+        down(ui);
+        rest().await;
+        let mut at = slider()(4.0);
+        let y = at.y;
+        for _ in 0..4 {
+            at.y += 10.0;
+            finger(at, Moved);
+        }
+        let scrolled = slider()(4.0).y > y + 5.0;
+        finger(at, Ended);
+        if scrolled {
+            break;
+        }
+        assert_eq!(sent().await, speed(4.0));
+        reply(4.0).await;
+        reply(2.0).await;
+    }
+    assert_eq!((sent().await, shown()), (vec![], "2".into()));
+    send(Key::Tab, true);
+    send(Key::Tab, false);
+    assert_eq!((sent().await, shown()), (vec![], "2".into()));
+    reply(3.0).await;
+    assert_eq!(shown(), "3");
+    // one that stays on the slider sets it
+    sleep(Duration::from_secs(1)).await; // the page comes to rest
+    rest().await;
+    finger(slider()(5.0), Moved);
+    finger(slider()(5.0), Ended);
+    assert_eq!((sent().await, shown()), (speed(5.0), "5".into()));
+    ui.window().set_size(tall);
+    sleep(PAUSE).await;
 
     // An unknown value shows as unknown, and a click that moves nothing doesn't send the
     // lowest one, also when it was known and moved before (a G502 DPI level after Discard)

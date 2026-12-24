@@ -107,26 +107,37 @@ export component ControlRow inherits VerticalLayout {
                 touched = moved;
             }
 
-            // Snap to the step, and send a move once: when the key or button is let go, or when
-            // the focus leaves first, as the release then goes elsewhere (#486).
+            // An arrow key, Home or End is down, or was let go elsewhere.
+            property <bool> by-key;
+
+            // Snap to the step, and send a move once: when the button or key is let go, or when
+            // the focus leaves with the key down, as the release then goes elsewhere (#486).
             function send() {
+                if !root.enabled {
+                    drop();
+                    return;
+                }
+                by-key = false;
                 if moved {
                     moved = false;
-                    if root.enabled {
-                        slider.value = root.snap(slider.value);
-                        Backend.set-value(device, control.id, slider.value);
-                    } else {
-                        slider.value = control.value;
-                        touched = false;
-                    }
+                    slider.value = root.snap(slider.value);
+                    Backend.set-value(device, control.id, slider.value);
                 }
             }
 
-            // Switched off with a move unsent: the move is dropped, as the std Slider doesn't tell
-            // a release then.
+            // Back to the device's value, for a move that ends without a release: a finger that
+            // rested here and then scrolls the page, or the control switched off meanwhile.
+            function drop() {
+                by-key = false;
+                if moved {
+                    moved = false;
+                    touched = false;
+                    slider.value = control.value;
+                }
+            }
             property <bool> usable: root.enabled;
             changed usable => {
-                send();
+                drop();
             }
 
             // The std Slider shows focus only as a slightly smaller thumb dot; ring it.
@@ -139,30 +150,54 @@ export component ControlRow inherits VerticalLayout {
                     enabled: root.enabled;
                 }
 
-                slider := Slider {
-                    accessible-id: root.aid;
-                    accessible-label: root.name;
-                    accessible-value: control.unknown && !touched ? "unknown" : root.fixed(self.value);
-                    accessible-description: root.described(control.unknown && !touched ? "unknown" : ""); // as for toggles
-                    changed => {
-                        touched = true;
-                        moved = true;
+                FocusScope {
+                    focus-on-click: false;
+                    focus-on-tab-navigation: false;
+                    capture-key-pressed(e) => {
+                        if e.text == Key.LeftArrow || e.text == Key.RightArrow || e.text == Key.Home || e.text == Key.End {
+                            by-key = true;
+                        }
+                        reject
                     }
-                    enabled: root.enabled;
-                    minimum: control.min;
-                    maximum: control.max;
-                    step: control.step;
-                    value: control.value;
-                    released => {
-                        send();
-                    }
-                    changed has-focus => {
-                        if !self.has-focus {
-                            send();
+
+                    // The slider takes the presses. This one is hovered for as long as the slider
+                    // holds one, also with the pointer beside it, and until a scroll takes it over.
+                    pointer := TouchArea {
+                        enabled: root.enabled;
+                        changed has-hover => {
+                            if !self.has-hover && !by-key {
+                                drop();
+                            }
+                        }
+
+                        slider := Slider {
+                            accessible-id: root.aid;
+                            accessible-label: root.name;
+                            accessible-value: control.unknown && !touched ? "unknown" : root.fixed(self.value);
+                            accessible-description: root.described(control.unknown && !touched ? "unknown" : ""); // as for toggles
+                            changed => {
+                                touched = true;
+                                moved = true;
+                            }
+                            enabled: root.enabled;
+                            minimum: control.min;
+                            maximum: control.max;
+                            step: control.step;
+                            value: control.value;
+                            released => {
+                                send();
+                            }
+                            changed has-focus => {
+                                if !self.has-focus && by-key {
+                                    send();
+                                } else if !self.has-focus && !pointer.has-hover {
+                                    drop();
+                                }
+                            }
+                            width: parent.width;
+                            height: parent.height;
                         }
                     }
-                    width: parent.width;
-                    height: parent.height;
                 }
 
                 if slider.has-focus: FocusRing {
