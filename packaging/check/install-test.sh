@@ -4,30 +4,73 @@
 set -eu
 snap() { find / -xdev \( -path /proc -o -path /sys -o -path /dev -o -path /tmp -o -path /var/cache -o -path /var/lib/apt -o -path /var/lib/pacman -o -path /var/log -o -path /root \) -prune -o -print 2>/dev/null | sort; }
 # Stubs, so nothing here even tries to reach the host kernel or its udev.
-mkdir -p /tmp/stub && for c in udevadm modprobe; do printf "#!/bin/sh\necho stub: %s \"\$*\"\n" $c >/tmp/stub/$c; chmod +x /tmp/stub/$c; done
+mkdir -p /tmp/stub && for c in udevadm modprobe systemctl; do printf "#!/bin/sh\necho stub: %s \"\$*\"\n" $c >/tmp/stub/$c; chmod +x /tmp/stub/$c; done
 export PATH="/tmp/stub:$PATH"
 useradd -m tester
 mkdir -p /home/tester/.config/rgbgui && echo x >/home/tester/.config/rgbgui/calibration.conf
 chown -R tester:tester /home/tester/.config # the user's own, as in a real home
 mkdir /t && tar xzf /pkg/rgbgui-*-x86_64-linux.tar.gz -C /t && cd /t/rgbgui-*-x86_64-linux
 echo "== ldd"; ldd ./rgbgui | sed 's/ (0x[0-9a-f]*)//'
+echo "== ldd rgbgui-fand"; ldd ./rgbgui-fand | sed 's/ (0x[0-9a-f]*)//'
+echo "== fan helper --restore with no state (nothing to hand back: exits 0 without loading NVML)"
+./rgbgui-fand --restore --state /tmp/no-such-state --hwmon /tmp/no-such-hwmon 2>&1 && echo "rc=0" || echo "rc=$?"
+echo "== fan helper as at boot, no driver and no saved curve: stays up, writes nothing, stops cleanly"
+mkdir -p /tmp/fand /tmp/no-hwmon
+fand() { # runs the helper for 3 s on /tmp/fand/fans.conf
+    ./rgbgui-fand --socket /tmp/fand/sock --state /tmp/fand/state --conf /tmp/fand/fans.conf --hwmon /tmp/no-hwmon 2>/tmp/fand/log &
+    pid=$!; sleep 3
+    if kill -TERM $pid 2>/dev/null; then echo "still running after 3 s"; else echo "HELPER STOPPED BY ITSELF"; fi
+    wait $pid && echo "rc=0" || echo "rc=$?"
+    cat /tmp/fand/log; if test -e /tmp/fand/state; then echo "A FAN WAS TAKEN"; else echo "no fan taken"; fi
+}
+fand; if test -e /tmp/fand/fans.conf; then echo "WROTE A CURVES FILE"; else echo "no curves file"; fi
+echo "-- with a saved GPU curve: kept until the driver comes"
+printf 'nvml@0000:01:00.0/fan0\tnvml@0000:01:00.0/temp\t0\t40:30 60:40\n' >/tmp/fand/fans.conf
+saved=$(cat /tmp/fand/fans.conf); fand
+if [ "$(cat /tmp/fand/fans.conf)" = "$saved" ]; then echo "curve kept"; else echo "CURVE LOST"; fi
 echo "== runtime packages"; sh -c "$PREP" >/dev/null 2>&1; ldd ./rgbgui | grep "not found" || echo "all libraries found"
 echo "== start (no display: expect a platform error, not a loader error)"; RGBGUI_MOCK=1 timeout 10 ./rgbgui 2>&1 | head -3 || true
 snap >/tmp/before
-echo "== install"; ./install.sh 2>&1
+echo "== install (as sudo from tester)"; SUDO_USER=tester ./install.sh >/tmp/install.log 2>&1; cat /tmp/install.log
+if grep -q "^stub: systemctl.*enable" /tmp/install.log; then echo "ENABLED A UNIT BY ITSELF"; else echo "no unit enabled by itself"; fi
 snap >/tmp/after1
 echo "== added by install"; comm -13 /tmp/before /tmp/after1
 echo "== install again"; ./install.sh >/dev/null 2>&1; snap >/tmp/after2
 if cmp -s /tmp/after1 /tmp/after2; then echo "idempotent: same files"; else echo "DIFFERENT after reinstall"; diff /tmp/after1 /tmp/after2 || true; fi
 echo "== installed desktop entry"; cat /usr/local/share/applications/io.github.vb2007.rgbgui.desktop | grep Exec
+echo "== fan helper units (paths point into the prefix)"; grep -h "^Exec" /usr/local/lib/systemd/system/rgbgui-fand.service
+grep -h "^ListenStream\|^SocketGroup\|^RemoveOnStop" /usr/local/lib/systemd/system/rgbgui-fand.socket
+if test -x /usr/bin/systemd-analyze; then
+    echo "== fan helper units, systemd's own tools (no running systemd: files and links only)"
+    # it exits 0 on an unknown key too: only silence is a pass
+    out=$(systemd-analyze verify /usr/local/lib/systemd/system/rgbgui-fand.service /usr/local/lib/systemd/system/rgbgui-fand.socket 2>&1) || out="$out rc=$?"
+    if [ -z "$out" ]; then echo "verify OK"; else echo "VERIFY FAILED: $out"; fi
+    # the command the README gives, less --now
+    /usr/bin/systemctl --root=/ enable rgbgui-fand.socket rgbgui-fand.service 2>&1
+    find /etc/systemd/system -name 'rgbgui-fand*' | sort
+    /usr/bin/systemctl --root=/ disable rgbgui-fand.socket rgbgui-fand.service 2>&1
+    test -z "$(find /etc/systemd/system -name 'rgbgui-fand*')" && echo "disabled: no links left" || echo "LINKS LEFT"
+    # made by these tools, not by the install
+    rm -rf /run/systemd/systemd-units-load; rmdir /run/systemd 2>/dev/null || true
+fi
+echo "== rgbgui group, tester in it"; getent group rgbgui
 command -v desktop-file-validate >/dev/null && desktop-file-validate /usr/local/share/applications/io.github.vb2007.rgbgui.desktop && echo desktop-file-validate OK
+touch /run/rgbgui-fand.sock # as v1.3.0-rc.1's helper leaves it (#345)
 echo "== uninstall (as sudo from tester)"; SUDO_USER=tester ./uninstall.sh 2>&1
 snap >/tmp/after3
 echo "== left behind vs before"; comm -3 /tmp/before /tmp/after3
 test -f /home/tester/.config/rgbgui/calibration.conf && echo "settings kept"
+getent group rgbgui >/dev/null && echo "rgbgui group kept" || echo "GROUP REMOVED without --purge"
+mkdir -p /etc/rgbgui && echo x >/etc/rgbgui/fans.conf  # curves the helper would have saved
 echo "== uninstall --purge"; SUDO_USER=tester ./uninstall.sh --purge 2>&1
+test -e /etc/rgbgui && echo "FAN CURVES STILL THERE" || echo "fan curves purged"
 test -e /home/tester/.config/rgbgui && echo "SETTINGS STILL THERE" || echo "settings purged"
-echo "== --prefix /usr/ (normalised to /usr)"; ./install.sh --prefix /usr/ >/dev/null 2>&1; ls /usr/bin/rgbgui /usr/lib/udev/rules.d/70-rgbgui.rules /usr/lib/modules-load.d/rgbgui-i2c.conf; ./uninstall.sh --prefix /usr/ >/dev/null 2>&1; snap >/tmp/after4; echo "left behind after prefix round:"; comm -3 /tmp/after3 /tmp/after4 | grep -v '/home/tester/.config' || true
+getent group rgbgui >/dev/null && echo "GROUP STILL THERE" || echo "rgbgui group purged"
+echo "== --prefix /usr/ (normalised to /usr)"; ./install.sh --prefix /usr/ >/dev/null 2>&1; ls /usr/bin/rgbgui /usr/lib/udev/rules.d/70-rgbgui.rules /usr/lib/modules-load.d/rgbgui-i2c.conf /usr/lib/rgbgui/rgbgui-fand /usr/lib/systemd/system/rgbgui-fand.socket; grep -h "^ExecStart=" /usr/lib/systemd/system/rgbgui-fand.service; ./uninstall.sh --prefix /usr/ >/dev/null 2>&1; snap >/tmp/after4; echo "left behind after prefix round:"; comm -3 /tmp/after3 /tmp/after4 | grep -v '/home/tester/.config' || true
+echo "== a user usermod can't add to the group (SUDO_USER=ghost): warns, still installs"
+if SUDO_USER=ghost ./install.sh >/tmp/ghost.log 2>&1; then echo "installed"; else echo "INSTALL FAILED rc=$?"; fi
+grep "rgbgui group" /tmp/ghost.log || true
+./uninstall.sh >/dev/null 2>&1
 echo "== bad args"; ./install.sh --prefix relative || echo "rc=$?"
 echo "== refused prefixes"
 for p in / /. /usr/..; do
@@ -43,7 +86,7 @@ a=/home/tester/.config/autostart/rgbgui-apply.desktop
 on() { if test -e "$a"; then echo "$1"; else echo "$2"; fi; }
 prompt() { grep -ao 'Restore your saved[^]]*]' || echo "(no question)"; }
 SUDO_USER=tester ./install.sh >/dev/null 2>&1; on "CREATED WITHOUT ASKING" "no terminal, no flag: off"
-SUDO_USER=tester ./install.sh --autostart 2>&1 | tail -3
+SUDO_USER=tester ./install.sh --autostart 2>&1 | grep -A2 "^At login"
 stat -c '%U:%G %a %n' /home/tester/.config/autostart "$a"
 grep -E '^(Try)?Exec=' "$a"
 if command -v desktop-file-validate >/dev/null; then desktop-file-validate "$a" && echo "desktop-file-validate OK"; fi
@@ -51,8 +94,8 @@ SUDO_USER=tester ./install.sh >/dev/null 2>&1; on "kept on reinstall" "LOST ON R
 SUDO_USER=tester ./install.sh --prefix /usr >/dev/null 2>&1; echo "reinstalled under /usr: $(grep '^Exec=' "$a")"
 SUDO_USER=tester ./uninstall.sh --prefix /usr >/dev/null 2>&1; on "LEFT BY UNINSTALL" "removed by uninstall"
 SUDO_USER=tester ./install.sh --autostart >/dev/null 2>&1
-SUDO_USER=tester ./install.sh --no-autostart 2>&1 | tail -1; on "LEFT BY --no-autostart" "removed by --no-autostart"
-SUDO_USER=tester ./install.sh --prefix /opt/rgbgui 2>&1 | tail -1; ./uninstall.sh --prefix /opt/rgbgui >/dev/null 2>&1
+SUDO_USER=tester ./install.sh --no-autostart 2>&1 | grep "login autostart"; on "LEFT BY --no-autostart" "removed by --no-autostart"
+SUDO_USER=tester ./install.sh --prefix /opt/rgbgui 2>&1 | grep "login autostart"; ./uninstall.sh --prefix /opt/rgbgui >/dev/null 2>&1
 echo "-- at the prompt (a terminal through script)"
 printf 'y\n' | SUDO_USER=tester script -qec ./install.sh /dev/null | prompt; on "y: on" "Y DIDN'T TURN IT ON"
 printf '\n' | SUDO_USER=tester script -qec ./install.sh /dev/null | prompt; on "Enter: kept on" "ENTER TURNED IT OFF"
@@ -63,7 +106,7 @@ prompt </tmp/out; on "ASKED WITH OUTPUT REDIRECTED" "output to a file: not asked
 echo "-- turned off in the desktop (Hidden=true)"
 SUDO_USER=tester ./install.sh --autostart >/dev/null 2>&1
 runuser -u tester -- sh -c "echo Hidden=true >>$a"
-SUDO_USER=tester ./install.sh 2>&1 | tail -1
+SUDO_USER=tester ./install.sh 2>&1 | grep "login autostart"
 grep -q '^Hidden=true$' "$a" && echo "still Hidden=true" || echo "TURNED BACK ON"
 printf '\n' | SUDO_USER=tester script -qec ./install.sh /dev/null | prompt
 grep -q '^Hidden=true$' "$a" && echo "Enter: still Hidden=true" || echo "ENTER TURNED IT BACK ON"
@@ -76,7 +119,7 @@ SUDO_USER=tester ./install.sh --autostart 2>&1 | grep -E "warning|autostart"
 echo "victim: $(cat /etc/rgbgui-victim)"
 echo "-- nor as plain root with the user's XDG_CONFIG_HOME (su without -)"
 XDG_CONFIG_HOME=/home/tester/.config ./install.sh >/dev/null 2>&1
-XDG_CONFIG_HOME=/home/tester/.config ./install.sh --autostart 2>&1 | tail -3 | head -1
+XDG_CONFIG_HOME=/home/tester/.config ./install.sh --autostart 2>&1 | grep "^At login"
 XDG_CONFIG_HOME=/home/tester/.config ./uninstall.sh 2>&1 | grep autostart
 echo "victim: $(cat /etc/rgbgui-victim); link still there: $(test -L "$a" && echo yes || echo no)"
 rm -f "$a" /etc/rgbgui-victim

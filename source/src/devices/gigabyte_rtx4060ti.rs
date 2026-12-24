@@ -202,7 +202,12 @@ struct Gpu {
     refused: Option<String>,
     /// What we last wrote; the device can't report it.
     state: Vec<Control>,
+    /// The last change failed, so the card may show only part of it: Save would keep that for
+    /// good (#336). Cleared by a change that was written in full.
+    change_failed: bool,
 }
+
+const SAVE_OFF: &str = "saving is off, because the last change may be only partly on the card. Change the lighting again first";
 
 /// Values used for fields still unknown when a write needs them; they become known.
 /// Colour has none: while it is unknown the colour write is skipped and the card keeps its own.
@@ -254,7 +259,12 @@ impl Gpu {
             firmware: None,
             refused: None,
             state: initial_state(),
+            change_failed: false,
         }
+    }
+
+    fn save_off(&self) -> Option<&'static str> {
+        self.change_failed.then_some(SAVE_OFF)
     }
 
     fn bus(&mut self) -> io::Result<&dyn Bus> {
@@ -399,6 +409,10 @@ impl Device for Gpu {
             .firmware
             .map_or("unknown until first change".into(), firmware);
         let mut list: Vec<_> = self.state.iter().filter(shown).cloned().collect();
+        let save = list.iter_mut().find(|c| c.id == "save");
+        if let Some(save) = save {
+            *save = save.clone().unavailable(self.save_off());
+        }
         list.push(Control::new(
             "firmware",
             "Controller firmware",
@@ -415,14 +429,20 @@ impl Device for Gpu {
         let mut next = self.state.clone();
         apply_value(&mut next, control, value)?; // validates, including Trigger for save
         if control == "save" {
-            return self.write_all(&[SAVE]);
+            // a press can already be queued when the change before it fails
+            return match self.save_off() {
+                Some(why) => Err(io::Error::other(why)),
+                None => self.write_all(&[SAVE]),
+            };
         }
         // Raw colour is host-only: resend only when it changes what the card shows.
         let shows_colour = mode_of(&next).is_some_and(|m| m != OFF && MODE_VALUES[m].uses_color());
         let resend = control != "raw_color" || (shows_colour && !is_unknown(kind(&next, "color")));
         if resend {
             let frames = commands(&next)?;
-            self.write_all(&frames)?;
+            let written = self.write_all(&frames);
+            self.change_failed = written.is_err();
+            written?;
             if mode_of(&next) == Some(OFF) {
                 // Off is Static + black: that is now the card's colour.
                 apply_value(&mut next, "color", &Value::Color([0, 0, 0]))?;
@@ -437,8 +457,8 @@ impl Device for Gpu {
 
 /// A scene on the logo, its one zone: full brightness first (a scene is meant to be seen, as on
 /// the RAM; Pulse always sends it), then the effect, then its colour through the usual scaling.
-/// Only effects verified on the card (#26); never Save to card. Whether a power-off without Save
-/// reverts it is open (sitting 7 on #84).
+/// Only effects verified on the card (#26); never Save to card, so a full
+/// power-off loses the scene and brings back the card's saved lighting (cold boot, #26).
 fn scene_plan(scene: &Scene) -> ScenePlan {
     let bright = (
         "brightness".to_string(),
@@ -694,6 +714,42 @@ mod tests {
         assert!(take_log().is_empty());
         g.set("save", &Value::Trigger).unwrap();
         assert_eq!(take_log(), vec![IDENTIFY.to_vec(), SAVE.to_vec()]);
+    }
+
+    #[test]
+    fn save_is_off_after_a_failed_change_until_one_is_written_in_full() {
+        let save = |g: &mut Gpu| {
+            let mut list = g.controls().unwrap().into_iter();
+            list.find(|c| c.id == "save").unwrap()
+        };
+        let mut g = gpu();
+        g.set("color", &Value::Color([0xFF, 0, 0])).unwrap();
+        // prepare, mode or colour: each may leave a part of the change on the card
+        for frame in 0..3 {
+            g.set("color", &Value::Color([0xFF, 0, 0])).unwrap();
+            assert!(save(&mut g).enabled);
+            take_log();
+            FAKE.with_borrow_mut(|f| f.fail_at = Some(frame));
+            g.set("mode", &Value::Index(1)).unwrap_err();
+            take_log();
+            assert_eq!(save(&mut g).unavailable.as_deref(), Some(SAVE_OFF));
+            // nor does what never reaches the card turn it on again
+            g.set("raw_color", &Value::Bool(frame == 0)).unwrap();
+            g.set("speed", &Value::Number(99.0)).unwrap_err();
+            let refused = g.set("save", &Value::Trigger).unwrap_err();
+            assert_eq!(refused.to_string(), SAVE_OFF);
+            assert!(take_log().is_empty(), "nothing sent, not even identify");
+            g.set("mode", &Value::Index(4)).unwrap();
+            assert!(save(&mut g).enabled);
+            take_log();
+            g.set("save", &Value::Trigger).unwrap();
+            assert_eq!(take_log(), [SAVE.to_vec()]);
+        }
+        // a failed Save changes no lighting, so it can be pressed again
+        FAKE.with_borrow_mut(|f| f.fail_at = Some(0));
+        g.set("save", &Value::Trigger).unwrap_err();
+        g.set("save", &Value::Trigger).unwrap();
+        assert_eq!(take_log(), [IDENTIFY.to_vec(), SAVE.to_vec()]);
     }
 
     #[test]

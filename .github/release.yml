@@ -1,5 +1,9 @@
 # Groups the release notes GitHub generates by the PRs' labels.
 changelog:
+  # For PRs that users don't notice: CI, tests, agent instructions, version bumps. Set `internal`
+  # next to the usual label, not instead of it.
+  exclude:
+    labels: [internal]
   categories:
     - title: Devices
       labels: [device]

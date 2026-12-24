@@ -5,7 +5,9 @@ set -eu
 usage() {
     echo "Usage: sudo ./uninstall.sh [--prefix DIR] [--purge]"
     echo "Use the same --prefix as for install.sh (default /usr/local)."
-    echo "--purge also deletes your settings in ~/.config/rgbgui."
+    echo "It stops the fan helper first, which hands its fans back."
+    echo "--purge also deletes your settings in ~/.config/rgbgui, the fan helper's curves in"
+    echo "/etc/rgbgui and the rgbgui group."
 }
 
 prefix=/usr/local
@@ -38,6 +40,21 @@ if [ "$(id -u)" -ne 0 ]; then
     exit 1
 fi
 
+# The fan helper first: stopping it hands every fan back (ExecStopPost runs --restore); the
+# explicit --restore covers a helper that was started by hand.
+fand=$prefix/lib/rgbgui/rgbgui-fand
+if command -v systemctl >/dev/null; then
+    systemctl disable --now rgbgui-fand.socket rgbgui-fand.service 2>/dev/null || true
+fi
+if [ -x "$fand" ]; then
+    "$fand" --restore || echo "warning: the fan helper couldn't hand every fan back; reboot to reset them" >&2
+fi
+rm -f "$fand" "$prefix/lib/systemd/system/rgbgui-fand.service" \
+    "$prefix/lib/systemd/system/rgbgui-fand.socket"
+# v1.3.0-rc.1's socket unit leaves its file when it stops (#345).
+rm -f /run/rgbgui-fand.sock
+rmdir "$prefix/lib/rgbgui" 2>/dev/null || true
+
 app=io.github.vb2007.rgbgui
 rm -f "$prefix/bin/rgbgui" \
     "$prefix/share/applications/$app.desktop" \
@@ -57,7 +74,7 @@ else
     for d in share/doc/rgbgui share/doc share/applications \
         share/icons/hicolor/48x48/apps share/icons/hicolor/48x48 \
         share/icons/hicolor/scalable/apps share/icons/hicolor/scalable share/icons/hicolor share/icons \
-        lib/udev/rules.d lib/udev lib/modules-load.d; do
+        lib/udev/rules.d lib/udev lib/modules-load.d lib/systemd/system lib/systemd; do
         rmdir "$prefix/$d" 2>/dev/null || true
     done
     if [ "$real" != /usr/local ]; then
@@ -70,6 +87,7 @@ fi
 try() { "$@" || echo "warning: '$*' failed; reboot to drop the device access" >&2; }
 try udevadm control --reload
 try udevadm trigger --subsystem-match=hidraw --subsystem-match=i2c-dev
+try systemctl daemon-reload
 
 # Under sudo (or doas), ~ is root's home: the settings belong to the user who ran it. What's in
 # their folder is removed as that user, so a link planted there can't make root delete
@@ -107,6 +125,12 @@ fi
 
 config=$home/.config/rgbgui
 if [ -n "$purge" ]; then
+    groupdel rgbgui 2>/dev/null || true
+    # the helper's curves and state: a reinstall would otherwise bring old curves back
+    if [ -d /etc/rgbgui ]; then
+        rm -rf /etc/rgbgui /run/rgbgui-fand
+        echo "Deleted the fan helper's curves in /etc/rgbgui."
+    fi
     if [ -n "$home" ] && [ -d "$config" ]; then
         if as_user rm -rf -- "$config"; then
             echo "Deleted your settings in $config."

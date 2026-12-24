@@ -64,6 +64,7 @@ pub const MAX_LED_BRIGHTNESS: u16 = 100;
 pub struct SettingSpec {
     pub id: &'static str,
     pub label: &'static str,
+    pub help: &'static str,
     pub setting: u8,
     /// A toggle stores 0/1; otherwise a slider over `min..=max` in steps of `step`.
     pub toggle: bool,
@@ -83,6 +84,7 @@ pub const SETTINGS: [SettingSpec; 2] = [
         id: "sleep_timeout",
         // The unit is seconds: 60 switched the controller off after exactly 60 s idle (#77).
         label: "Auto power-off",
+        help: "How long the controller waits, unused, before it switches itself off.",
         setting: 0x32,
         toggle: false,
         min: 60,
@@ -94,6 +96,7 @@ pub const SETTINGS: [SettingSpec; 2] = [
         id: "haptics",
         // Verified by touch: off stops the trackpads' movement ticks; the test pulse still plays.
         label: "Trackpad haptics",
+        help: "Ticks while you move on a pad. The test buzz plays even when this is off.",
         setting: 0x46,
         toggle: true,
         min: 0,
@@ -539,6 +542,8 @@ const REREGISTER_GRACE: Duration = Duration::from_secs(5);
 pub struct SteamController {
     /// The slot nodes (interfaces 2–5).
     slots: Vec<PathBuf>,
+    /// The same nodes as found at startup, to find them again after a replug.
+    nodes: Vec<HidrawNode>,
     status: Status,
     /// The LED level as last set or read back; `None` when unknown.
     led: Option<u16>,
@@ -609,9 +614,10 @@ impl SteamController {
     fn new(nodes: Vec<HidrawNode>) -> Self {
         let slots = nodes.iter().map(|n| n.dev.clone()).collect();
         let rw = nodes.clone();
-        let ro = nodes;
+        let ro = nodes.clone();
         Self {
             slots,
+            nodes,
             status: Status::default(),
             led: None,
             values: Default::default(),
@@ -624,8 +630,7 @@ impl SteamController {
                 me: std::process::id(),
                 open_rw: Box::new(move |i| Ok(Box::new(Hidraw::open(&rw[i])?) as Box<dyn SlotIo>)),
                 open_ro: Box::new(move |i| {
-                    let file = fs::File::open(&ro[i].dev)?;
-                    hidraw::verify(&file, &ro[i])?;
+                    let file = hidraw::open_with(&ro[i], |p| fs::File::open(p))?;
                     Ok(Box::new(file) as Box<dyn SlotIo>)
                 }),
                 on_check: Box::new(|_| {}),
@@ -661,9 +666,18 @@ impl SteamController {
         }
     }
 
+    /// The slots' paths now: after a replug the old ones can be other devices (#341). An empty
+    /// path is a slot that isn't there.
+    fn locate_slots(&mut self) {
+        for (slot, node) in self.slots.iter_mut().zip(&self.nodes) {
+            *slot = hidraw::locate(node).unwrap_or_default();
+        }
+    }
+
     /// The cheap checks, run on every poll and again right before every write: Steam, and
     /// hid-steam's `lizard_mode`. Lets go of a held slot when it must.
     fn refresh_guards(&mut self) {
+        self.locate_slots();
         let steam = self.steam_now();
         let lizard = lizard_mode(&self.env.sys);
         if steam {
@@ -793,30 +807,32 @@ impl SteamController {
         Ok(())
     }
 
-    /// Why the LED can't be dimmed right now, if it can't.
-    fn led_blocked(&self) -> Option<&'static str> {
+    /// Why nothing can be sent to the controller right now, if so.
+    fn blocked(&self) -> Option<&'static str> {
         if self.status.steam {
             Some("Steam is running and owns the controller")
         } else if self.status.connected != Some(true) {
             Some("the controller isn't connected")
-        } else if self.held.is_none() && self.status.lizard != Some(false) {
-            Some(
-                "hid-steam would reset it at once; turn on \"Hold the controller\" below, or \
-                 set hid_steam lizard_mode=N yourself (commands below)",
-            )
         } else {
             None
         }
     }
 
+    /// Why the LED can't be dimmed right now, if it can't.
+    fn led_blocked(&self) -> Option<&'static str> {
+        self.blocked().or_else(|| {
+            (self.held.is_none() && self.status.lizard != Some(false)).then_some(
+                "turn on \"Hold the controller\" first, or the LED and settings are reset at once",
+            )
+        })
+    }
+
     /// Why holding the controller isn't possible right now, if it isn't.
     fn hold_blocked(&self) -> Option<&'static str> {
-        if self.status.steam {
-            Some("Steam is running")
-        } else if self.held.is_some() {
+        if self.held.is_some() && !self.status.steam {
             None // always possible to let go
-        } else if self.status.connected != Some(true) {
-            Some("the controller isn't connected")
+        } else if let Some(why) = self.blocked() {
+            Some(why)
         } else if self.status.lizard == Some(false) {
             Some("not needed: hid_steam lizard_mode is off, so the LED and settings stick")
         } else {
@@ -848,37 +864,56 @@ impl SteamController {
             }
             None => "Unknown".into(),
         };
-        let blocked = self.led_blocked();
-        let label = match blocked {
-            Some(why) => format!("Steam-button LED brightness (unavailable: {why})"),
-            None => "Steam-button LED brightness".into(),
-        };
-        let mut led = Control::new(
-            "led_brightness",
-            &label,
-            Kind::Slider {
-                // Read back while held; otherwise as last set, or unknown.
-                value: self.led.map_or(f32::NAN, f32::from),
-                min: 0.0,
-                max: MAX_LED_BRIGHTNESS as f32,
-                step: 1.0,
-                unit: "%".into(),
-            },
-        );
-        led.enabled = blocked.is_none();
-        let mut buzz = Control::new("buzz", "Test buzz (right pad)", Kind::Action);
-        buzz.enabled = !s.steam && s.connected == Some(true);
-        let mut turn_off = Control::new("turn_off", "Turn off", Kind::Action)
-            .confirm("The controller switches off; press its Steam button to turn it back on");
-        turn_off.enabled = buzz.enabled;
         let mut out = vec![
             Control::new("steam", "Steam client", Kind::Readout(steam.into())),
             Control::new("connection", "Controller", Kind::Readout(connection.into())),
             Control::new("battery", "Battery", Kind::Readout(battery)),
-            led,
-            buzz,
-            turn_off,
+            Control::new("buzz", "Test buzz (right pad)", Kind::Action)
+                .group("Actions")
+                .unavailable(self.blocked()),
+            Control::new("turn_off", "Turn off", Kind::Action)
+                .group("Actions")
+                .confirm("The controller switches off; press its Steam button to turn it back on")
+                .unavailable(self.blocked()),
         ];
+        // With lizard_mode off nothing resets the settings, so there is nothing to hold for.
+        let kept = s.lizard == Some(false) && self.held.is_none();
+        const LEVELS: &str = "LED and settings";
+        if !kept {
+            out.push(
+                Control::new(
+                    "hold",
+                    "Hold the controller",
+                    Kind::Toggle(Some(self.held.is_some())),
+                )
+                .group(LEVELS)
+                .help(
+                    "While held, the controller isn't a gamepad outside Steam, only a desktop \
+                     mouse. Turning this off normally resets the LED to 50\u{a0}% and the \
+                     settings below to their defaults. The hold also ends by itself when Steam \
+                     starts, at the next refresh.",
+                )
+                .unavailable(self.hold_blocked()),
+            );
+        }
+        let blocked = self.led_blocked();
+        out.push(
+            Control::new(
+                "led_brightness",
+                "LED brightness",
+                Kind::Slider {
+                    // Read back while held; otherwise as last set, or unknown.
+                    value: self.led.map_or(f32::NAN, f32::from),
+                    min: 0.0,
+                    max: MAX_LED_BRIGHTNESS as f32,
+                    step: 1.0,
+                    unit: "%".into(),
+                },
+            )
+            .group(LEVELS)
+            .help("The light in the controller's Steam button.")
+            .unavailable(blocked),
+        );
         for spec in &SETTINGS {
             let known = self.values.get(&spec.setting).copied();
             let kind = if spec.toggle {
@@ -892,51 +927,40 @@ impl SteamController {
                     unit: spec.unit.into(),
                 }
             };
-            let label = match blocked {
-                Some(why) => format!("{} (unavailable: {why})", spec.label),
-                None => spec.label.into(),
-            };
-            let mut c = Control::new(spec.id, &label, kind);
-            c.enabled = blocked.is_none();
-            out.push(c);
-            if spec.id == "haptics" {
-                // Labels elide at about 180 px, so what the toggle does goes in a short note.
-                out.push(Control::new(
-                    "haptics_note",
-                    "Haptics",
-                    Kind::Readout("Ticks while you move on a pad; the buzz always plays".into()),
-                ));
-            }
-        }
-        if s.lizard == Some(false) && self.held.is_none() {
-            out.push(Control::new(
-                "led_note",
-                "LED and settings",
-                Kind::Readout(
-                    "Kept until the controller powers off (hid_steam lizard_mode is off, so the \
-                     controller works as a gamepad outside Steam but not as a mouse)"
-                        .into(),
-                ),
-            ));
-        } else {
-            let mut hold = Control::new(
-                "hold",
-                "Hold the controller to keep the LED and the settings above (while held, its gamepad is off \
-                 outside Steam; the desktop mouse mode keeps working. Released automatically \
-                 when Steam starts, at the next refresh. Turning this off normally resets the LED \
-                 to 50 and these settings to their defaults)",
-                Kind::Toggle(Some(self.held.is_some())),
+            out.push(
+                Control::new(spec.id, spec.label, kind)
+                    .group(LEVELS)
+                    .help(spec.help)
+                    .unavailable(blocked),
             );
-            hold.enabled = self.hold_blocked().is_none();
-            out.push(hold);
-            // This app never asks for root: it shows the commands for the user to run.
-            out.push(Control::new(
-                "lizard_how",
-                "Or keep the LED and settings without holding: turn off hid-steam's mouse mode \
-                 (the controller stays a gamepad outside Steam)",
-                Kind::Readout(LIZARD_OFF_COMMANDS.into()),
-            ));
         }
+        const ADVANCED: &str = "Advanced: keep the settings without holding";
+        out.push(if kept {
+            Control::new(
+                "led_note",
+                "Mouse mode",
+                Kind::Readout("Off (hid_steam lizard_mode=N)".into()),
+            )
+            .group(ADVANCED)
+            .help(
+                "The LED and settings stay until the controller powers off, with no need to hold \
+                 it. Outside Steam the controller works as a gamepad, but not as a mouse.",
+            )
+        } else {
+            // This app never asks for root: it shows the commands for the user to run.
+            Control::new(
+                "lizard_how",
+                "Turn off mouse mode",
+                Kind::Readout(LIZARD_OFF_COMMANDS.into()),
+            )
+            .group(ADVANCED)
+            .help(
+                "Instead of \"Hold the controller\", these commands turn off the mouse mode \
+                 (lizard_mode) of hid-steam, the kernel's driver. The LED and settings then stay, \
+                 and outside Steam the controller works as a gamepad, but not as a mouse. They \
+                 need root, so run them yourself in a terminal; this app never asks for root.",
+            )
+        });
         out
     }
 
@@ -996,6 +1020,7 @@ impl SteamController {
 
     /// Fails if Steam took the controller since the last check; run right before a write.
     fn ensure_steam_absent(&mut self) -> io::Result<()> {
+        self.locate_slots(); // the path just opened, not the one from before
         if self.steam_now() {
             self.release();
             self.forget_levels();
@@ -1017,6 +1042,12 @@ impl Device for SteamController {
 
     fn kind(&self) -> DeviceKind {
         DeviceKind::Other
+    }
+
+    /// Never shown, not even off: the LED only keeps a level while the app holds the
+    /// controller, which costs the gamepad, or with lizard_mode off (#76).
+    fn scene(&self, _: &crate::model::Scene) -> crate::model::ScenePlan {
+        crate::model::ScenePlan::unsupported("its light has only a brightness, no colour")
     }
 
     fn controls(&mut self) -> io::Result<Vec<Control>> {
@@ -1621,6 +1652,25 @@ mod tests {
         r.steam_at_check(1); // ...and present by set()'s own check
         assert!(r.d.set("hold", &Value::Bool(true)).is_err());
         assert_eq!(r.opens(), 0, "refused before opening the slot");
+    }
+
+    /// #341: whether Steam holds a slot is asked about the path the puck has now.
+    #[test]
+    fn a_replugged_pucks_slots_are_checked_under_their_new_numbers() {
+        let mut rig = Rig::new("replugged", "N");
+        let t = hidraw::tests::Tree::new("puck");
+        t.plug(3, "11");
+        rig.d.nodes = vec![t.found()];
+        t.unplug(3);
+        t.plug(5, "11");
+        let fd = rig.root.join("proc/42/fd");
+        fs::create_dir_all(&fd).unwrap();
+        std::os::unix::fs::symlink(t.found().dev, fd.join("7")).unwrap();
+        assert!(rig.d.ensure_steam_absent().is_err(), "held under hidraw5");
+        t.unplug(5);
+        t.plug(3, "12"); // another device under the first number
+        rig.d.refresh_guards();
+        assert_eq!(rig.d.slots, [PathBuf::new()], "none");
     }
 
     #[test]
@@ -2229,12 +2279,17 @@ mod tests {
         for id in ["sleep_timeout", "haptics"] {
             let c = r.control(id).unwrap();
             assert!(
-                !c.enabled && c.label.contains("Hold the controller"),
+                !c.enabled && c.unavailable.unwrap().contains("Hold the controller"),
                 "{id}: needs the hold"
             );
         }
         assert!(r.d.set("sleep_timeout", &Value::Number(1800.0)).is_err());
         r.d.set("hold", &Value::Bool(true)).unwrap();
+        // held: nothing is off any more
+        for id in ["hold", "led_brightness", "sleep_timeout", "haptics"] {
+            let c = r.control(id).unwrap();
+            assert!(c.enabled && c.unavailable.is_none(), "{id}");
+        }
         // 125 rounds to the step: 120 = 0x78.
         r.d.set("sleep_timeout", &Value::Number(125.0)).unwrap();
         let sent = r.fake.0.lock().unwrap().sent.clone();
@@ -2433,6 +2488,7 @@ mod tests {
         let nowhere = std::env::temp_dir().join("rgbgui-steam-nowhere");
         SteamController {
             slots: Vec::new(),
+            nodes: Vec::new(),
             status,
             led: None,
             values: Default::default(),
@@ -2471,7 +2527,7 @@ mod tests {
             Kind::Readout("87 %, charging".into())
         );
         let led = find(&c, "led_brightness").unwrap();
-        assert!(!led.enabled && led.label.contains("Steam is running"));
+        assert!(!led.enabled && led.unavailable.unwrap().contains("Steam is running"));
         assert!(matches!(led.kind, Kind::Slider { value, .. } if value.is_nan()));
         assert!(!find(&c, "hold").unwrap().enabled);
         // Not connected.
@@ -2479,16 +2535,17 @@ mod tests {
         assert!(
             find(&c, "led_brightness")
                 .unwrap()
-                .label
+                .unavailable
+                .unwrap()
                 .contains("isn't connected")
         );
         // lizard_mode on, not held: the LED needs the hold (off by default) or the command.
         let c = device(st(false, Some(true), Some(true))).build_controls();
         let led = find(&c, "led_brightness").unwrap();
-        assert!(!led.enabled && led.label.contains("Hold the controller"));
+        assert!(!led.enabled && led.unavailable.unwrap().contains("Hold the controller"));
         let hold = find(&c, "hold").unwrap();
         assert!(hold.enabled && hold.kind == Kind::Toggle(Some(false)));
-        assert!(hold.label.contains("gamepad is off outside Steam"));
+        assert!(hold.help.unwrap().contains("isn't a gamepad outside Steam"));
         let how = find(&c, "lizard_how").unwrap();
         assert!(
             matches!(how.kind, Kind::Readout(t) if t.contains("lizard_mode") && t.contains("modprobe.d"))
@@ -2497,6 +2554,57 @@ mod tests {
         let c = device(st(false, Some(true), Some(false))).build_controls();
         assert!(find(&c, "led_brightness").unwrap().enabled);
         assert!(find(&c, "hold").is_none() && find(&c, "led_note").is_some());
+    }
+
+    /// The page's layout in each state (#295): short labels, the hold above what it unlocks,
+    /// one reason per group, and the driver's own terms only in the last section.
+    #[test]
+    fn the_page_is_short_labels_in_order_with_one_reason_per_group() {
+        for (steam, connected, lizard) in [
+            (true, Some(true), Some(true)),
+            (false, Some(false), Some(true)),
+            (false, None, None),
+            (false, Some(true), Some(true)),
+            (false, Some(true), Some(false)),
+            (true, Some(true), Some(false)),
+        ] {
+            let c = device(Status {
+                steam,
+                connected,
+                battery: None,
+                lizard,
+            })
+            .build_controls();
+            let state = format!("steam {steam}, connected {connected:?}, lizard {lizard:?}");
+            let ids: Vec<&str> = c.iter().map(|c| c.id.as_str()).collect();
+            let mut want = vec!["steam", "connection", "battery", "buzz", "turn_off"];
+            if lizard != Some(false) {
+                want.push("hold");
+            }
+            want.extend(["led_brightness", "sleep_timeout", "haptics"]);
+            want.push(match lizard {
+                Some(false) => "led_note",
+                _ => "lizard_how",
+            });
+            assert_eq!(ids, want, "{state}");
+            for c in &c {
+                assert!(c.label.len() <= 24, "{state}: long label {:?}", c.label);
+                assert_eq!(c.enabled, c.unavailable.is_none(), "{state}: {}", c.id);
+                let text = format!("{:?} {:?} {:?}", c.label, c.help, c.unavailable);
+                assert!(
+                    c.id == *want.last().unwrap()
+                        || !["hid", "lizard", "sudo"].iter().any(|t| text.contains(t)),
+                    "{state}: {text}"
+                );
+            }
+            for group in c.chunk_by(|a, b| a.group == b.group) {
+                let why: std::collections::BTreeSet<_> = group
+                    .iter()
+                    .filter_map(|c| c.unavailable.as_ref())
+                    .collect();
+                assert!(why.len() <= 1, "{state}: {why:?}");
+            }
+        }
     }
 
     #[test]

@@ -19,24 +19,25 @@ mod picture;
 
 slint::include_modules!();
 
-/// For tests in this binary, run once before any worker starts: demo mode, and a private
-/// config directory. The library isn't built with cfg(test) here, so a worker reading the
-/// mock devices' restore settings would otherwise read and write the user's real files.
+/// Keeps this binary's tests away from the user's real files (#291): demo mode, and a private
+/// config directory. The library isn't built with cfg(test) here, so its own guard doesn't
+/// cover them. In `.init_array`, so it runs before `main`: no test has to ask for it, and no
+/// other thread reads the environment while it changes.
 #[cfg(test)]
-pub(crate) fn private_test_env() {
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| {
+#[used]
+#[unsafe(link_section = ".init_array")]
+static PRIVATE_TEST_ENV: extern "C" fn() = {
+    extern "C" fn set() {
         let pid = std::process::id();
         let config = std::env::temp_dir().join(format!("rgbgui-e2e-config-{pid}"));
-        // SAFETY: every test here that starts a worker or a Slint backend calls this first,
-        // and call_once holds the others until it returns, so nothing reads the environment
-        // while it changes. std's own env access is locked.
+        // SAFETY: before main there is only this thread.
         unsafe {
             std::env::set_var("RGBGUI_MOCK", "1");
             std::env::set_var("XDG_CONFIG_HOME", &config);
         }
-    });
-}
+    }
+    set
+};
 
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
@@ -308,6 +309,21 @@ mod tests {
             instance::Start::First(guard) => guard,
             instance::Start::Shown => panic!("a private dir has no other instance"),
         }
+    }
+
+    /// No setup call here, on purpose: this is the test that forgot it (#291). It checks where
+    /// a save would go before it saves, so without the guard it fails with no file touched.
+    #[test]
+    fn a_test_without_any_setup_gets_a_private_config() {
+        let temp = std::env::temp_dir();
+        assert!(std::env::var_os("RGBGUI_MOCK").is_some());
+        let xdg = PathBuf::from(std::env::var_os("XDG_CONFIG_HOME").unwrap());
+        assert!(xdg.starts_with(&temp), "{}", xdg.display());
+        let one = rgbgui::config::Settings::from([("a".to_string(), "1".to_string())]);
+        rgbgui::config::save_in("forgot.conf", "test", &one).unwrap();
+        // demo mode's own directory, which comes before XDG_CONFIG_HOME
+        let demo = temp.join(format!("rgbgui-demo-config-{}", std::process::id()));
+        assert!(demo.join("rgbgui/forgot.conf").exists());
     }
 
     #[test]

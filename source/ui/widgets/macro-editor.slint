@@ -1,14 +1,13 @@
-import { Button, SpinBox } from "std-widgets.slint";
+import { Button } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
-import { Edged } from "../edge.slint";
 import { ConfirmBody } from "../confirm-popup.slint";
 import { Backend, MacroStep } from "../model.slint";
 import { SearchList } from "search-list.slint";
 import { FitComboBox } from "fit-combobox.slint";
+import { NumberBox } from "number-box.slint";
 
 // A key or button step's Press/Release drop-down. It follows the step after a pick replaced
-// its binding, as the SpinBoxes do: else a move or Discard left it showing the old step's
-// direction.
+// its binding: else a move or Discard left it showing the old step's direction.
 component PressBox inherits FitComboBox {
     in property <MacroStep> step;
     callback set-step(MacroStep);
@@ -30,9 +29,9 @@ component PressBox inherits FitComboBox {
 }
 
 // One step: its kind, its fields, and move/delete. Each field follows the step again after
-// an edit (a SpinBox's own binding is replaced when the user types into it). ↑ ↓ ✕ end the
-// line, or get a line of their own under it when they don't fit beside the fields: at a
-// large font, a step was wider than the page, which then scrolled sideways (#201).
+// an edit. ↑ ↓ ✕ end the line, or get a line of their own under it when they don't fit beside
+// the fields: at a large font, a step was wider than the page, which then scrolled sideways
+// (#201).
 component StepRow inherits Rectangle {
     in property <MacroStep> step;
     in property <int> index;
@@ -168,47 +167,30 @@ component StepRow inherits Rectangle {
                 }
             }
 
-            if step.kind == 2: Edged {
-                SpinBox {
-                    // each SpinBox: room for its widest value at this font, plus Fluent's
-                    // chrome (12 + 4 + 28 + 4 + 28 + 2 = 78 px) (#246)
-                    // (whole pixels: a fractional width blurred #189's ring to under 3:1)
-                    width: Math.ceil((1.4rem + 78px) / 1px) * 1px;
-                    enabled: root.enabled;
-                    accessible-label: root.label + " " + root.name + " button (1 is left)";
-                    accessible-id: root.aid + "/button";
-                    minimum: 1;
-                    maximum: max(1, root.buttons);
-                    property <int> current: root.step.button;
-                    changed current => {
-                        self.value = current;
-                    }
-                    value: root.step.button;
-                    edited(v) => {
-                        root.set({ kind: 2, button: v, down: root.step.down });
-                    }
+            if step.kind == 2: NumberBox {
+                enabled: root.enabled;
+                label: root.label + " " + root.name + " button (1 is left)";
+                aid: root.aid + "/button";
+                minimum: 1;
+                maximum: max(1, root.buttons);
+                value: root.step.button;
+                edited(v) => {
+                    root.set({ kind: 2, button: v, down: root.step.down });
                 }
             }
             if step.kind == 3: HorizontalLayout {
                 spacing: 6px;
 
-                Edged {
-                    SpinBox {
-                        width: Math.ceil((3.2rem + 78px) / 1px) * 1px; // 60000
-                        enabled: root.enabled;
-                        accessible-label: root.label + " " + root.name + " delay in milliseconds";
-                        accessible-id: root.aid + "/delay";
-                        minimum: 0;
-                        maximum: 60000;
-                        step-size: 10;
-                        property <int> current: root.step.ms;
-                        changed current => {
-                            self.value = current;
-                        }
-                        value: root.step.ms;
-                        edited(v) => {
-                            root.set({ kind: 3, ms: v });
-                        }
+                NumberBox {
+                    enabled: root.enabled;
+                    label: root.label + " " + root.name + " delay in milliseconds";
+                    aid: root.aid + "/delay";
+                    minimum: 0;
+                    maximum: 60000;
+                    step: 10;
+                    value: root.step.ms;
+                    edited(v) => {
+                        root.set({ kind: 3, ms: v });
                     }
                 }
 
@@ -225,8 +207,6 @@ component StepRow inherits Rectangle {
                 horizontal-stretch: 0;
                 // move: right and down are positive; scroll: up is positive
                 property <int> limit: root.step.kind == 4 ? root.move-limit : 127;
-                // -32768 for a move, -128 for a scroll, plus Fluent's chrome
-                property <length> field: Math.ceil(((root.step.kind == 4 ? 3.6rem : 2.4rem) + 78px) / 1px) * 1px;
 
                 Text {
                     row: 0;
@@ -236,25 +216,17 @@ component StepRow inherits Rectangle {
                     color: Theme.muted;
                 }
 
-                Edged {
+                NumberBox {
                     row: 0;
                     col: 1;
-
-                    SpinBox {
-                        width: motion.field;
-                        enabled: root.enabled;
-                        accessible-label: root.label + " " + root.name + (root.step.kind == 4 ? " move right" : " scroll right");
-                        accessible-id: root.aid + "/dx";
-                        minimum: -motion.limit - 1;
-                        maximum: motion.limit;
-                        property <int> current: root.step.dx;
-                        changed current => {
-                            self.value = current;
-                        }
-                        value: root.step.dx;
-                        edited(v) => {
-                            root.set({ kind: root.step.kind, dx: v, dy: root.step.dy });
-                        }
+                    enabled: root.enabled;
+                    label: root.label + " " + root.name + (root.step.kind == 4 ? " move right" : " scroll right");
+                    aid: root.aid + "/dx";
+                    minimum: -motion.limit - 1;
+                    maximum: motion.limit;
+                    value: root.step.dx;
+                    edited(v) => {
+                        root.set({ kind: root.step.kind, dx: v, dy: root.step.dy });
                     }
                 }
 
@@ -266,25 +238,17 @@ component StepRow inherits Rectangle {
                     color: Theme.muted;
                 }
 
-                Edged {
+                NumberBox {
                     row: 1;
                     col: 1;
-
-                    SpinBox {
-                        width: motion.field;
-                        enabled: root.enabled;
-                        accessible-label: root.label + " " + root.name + (root.step.kind == 4 ? " move down" : " scroll up");
-                        accessible-id: root.aid + "/dy";
-                        minimum: -motion.limit - 1;
-                        maximum: motion.limit;
-                        property <int> current: root.step.dy;
-                        changed current => {
-                            self.value = current;
-                        }
-                        value: root.step.dy;
-                        edited(v) => {
-                            root.set({ kind: root.step.kind, dx: root.step.dx, dy: v });
-                        }
+                    enabled: root.enabled;
+                    label: root.label + " " + root.name + (root.step.kind == 4 ? " move down" : " scroll up");
+                    aid: root.aid + "/dy";
+                    minimum: -motion.limit - 1;
+                    maximum: motion.limit;
+                    value: root.step.dy;
+                    edited(v) => {
+                        root.set({ kind: root.step.kind, dx: root.step.dx, dy: v });
                     }
                 }
             }
@@ -437,6 +401,12 @@ export component MacroEditor inherits VerticalLayout {
             color: Theme.muted;
         }
 
+        if Backend.macro-edit.changed: Text {
+            text: "This macro has changed on the device since you opened it. Saving replaces it. \"Discard changes\" shows what the device has now.";
+            wrap: word-wrap;
+            color: Theme.warn;
+        }
+
         if Backend.macro-edit.steps.length == 0: Text {
             text: "No steps.";
             color: Theme.muted;
@@ -489,22 +459,15 @@ export component MacroEditor inherits VerticalLayout {
                 color: Theme.muted;
             }
 
-            Edged {
-                SpinBox {
-                    width: Math.ceil((3.2rem + 78px) / 1px) * 1px; // 65535
-                    enabled: root.can-edit;
-                    accessible-label: Backend.macro-edit.name + " repeat count";
-                    accessible-id: root.aid + "/repeat";
-                    minimum: 1;
-                    maximum: 65535;
-                    property <int> current: Backend.macro-edit.repeat;
-                    changed current => {
-                        self.value = current;
-                    }
-                    value: Backend.macro-edit.repeat;
-                    edited(v) => {
-                        Backend.macro-repeat(v);
-                    }
+            NumberBox {
+                enabled: root.can-edit;
+                label: Backend.macro-edit.name + " repeat count";
+                aid: root.aid + "/repeat";
+                minimum: 1;
+                maximum: 65535;
+                value: Backend.macro-edit.repeat;
+                edited(v) => {
+                    Backend.macro-repeat(v);
                 }
             }
         }

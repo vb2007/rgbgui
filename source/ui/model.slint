@@ -58,6 +58,8 @@ export struct MacroEdit {
         name: string,
         bound: bool,
         unread: bool,
+        // the device holds something else than the editing started from
+        changed: bool,
         steps: [MacroStep],
         repeat: int,
         bytes: int,
@@ -79,6 +81,12 @@ export struct Control {
         group: string,
         kind: ControlKind,
         disabled: bool,
+    // why it's disabled: spoken with its name, and shown once per group, through the
+    // group-note on the group's first control (glue.rs note_unavailable)
+        unavailable: string,
+        group-note: string,
+    // what it does or costs, shown under its row
+        help: string,
         unknown: bool,
         color: color,
         value: float,

@@ -176,6 +176,10 @@ export component FitComboBox inherits Rectangle {
     // at least a few rows even where there's no room: the window's own clamp keeps it inside
     private property <length> list-height: min(root.full, max(3 * root.row-height + 2px, root.below ? root.room-below : root.room-above));
     private property <bool> open: list.is-open;
+    // The wheel scrolls the page and never changes the box (#296): Fluent's steps through its
+    // options while it has the focus. Set by the TouchArea over the box and cleared by the one
+    // under it, all within one wheel event, so nothing outside sees the box disabled.
+    private property <bool> wheel;
 
     function show-list() {
         if root.enabled && root.model.length > 0 {
@@ -210,6 +214,19 @@ export component FitComboBox inherits Rectangle {
             reject
         }
 
+        // under the box: a wheel event gets here last, on its way to the page
+        TouchArea {
+            x: combo.x;
+            y: combo.y;
+            width: combo.width;
+            height: combo.height;
+            enabled: root.wheel;
+            scroll-event => {
+                root.wheel = false;
+                reject
+            }
+        }
+
         // its own height, centred: a row beside a label that wraps is taller than a drop-down
         combo := ComboBox {
             x: 1px;
@@ -218,7 +235,7 @@ export component FitComboBox inherits Rectangle {
             y: (parent.height - self.height) / 2;
             model: root.model;
             current-index <=> root.current-index;
-            enabled: root.enabled;
+            enabled: root.enabled && !root.wheel;
             accessible-label: root.label;
             accessible-description: root.description;
             accessible-id: root.aid;
@@ -238,6 +255,8 @@ export component FitComboBox inherits Rectangle {
         // shortcut: it covers the box, so Fluent's hover tint no longer shows; add one here if
         // that's missed
         TouchArea {
+            // while any button is held, wheel events come here only: none would clear `wheel`
+            property <bool> held;
             x: combo.x;
             y: combo.y;
             width: combo.width;
@@ -245,6 +264,15 @@ export component FitComboBox inherits Rectangle {
             enabled: root.enabled;
             clicked => {
                 root.show-list();
+            }
+            pointer-event(e) => {
+                if e.kind != PointerEventKind.move {
+                    self.held = e.kind == PointerEventKind.down;
+                }
+            }
+            scroll-event => {
+                root.wheel = !self.held;
+                reject
             }
         }
     }
