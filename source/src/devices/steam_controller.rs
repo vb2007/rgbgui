@@ -19,7 +19,7 @@
 //!   come from the battery it registers in sysfs instead, and the LED write is
 //!   open, send, close.
 
-use crate::model::{Control, Device, DeviceKind, Kind, Value, apply};
+use crate::model::{Control, Device, DeviceKind, Kind, Value, apply, refusal};
 use crate::transport::hidraw::{self, Hidraw, HidrawNode};
 use std::fs;
 use std::io;
@@ -965,11 +965,12 @@ impl SteamController {
                 .released_at
                 .is_some_and(|t| t.elapsed() < REREGISTER_GRACE);
             if settling {
-                io::Error::other(
+                refusal(
+                    io::ErrorKind::Other,
                     "the controller is re-registering after the last write; try again in a moment",
                 )
             } else {
-                io::Error::new(
+                refusal(
                     io::ErrorKind::NotFound,
                     "the controller isn't connected: turn it on, then try again",
                 )
@@ -985,9 +986,10 @@ impl SteamController {
         mut send: impl FnMut(&dyn SlotIo) -> io::Result<()>,
     ) -> io::Result<()> {
         if self.status.steam || self.status.connected != Some(true) {
-            return Err(io::Error::other(format!(
-                "{what} unavailable: Steam runs or the controller isn't connected"
-            )));
+            return Err(refusal(
+                io::ErrorKind::Other,
+                format!("{what} unavailable: Steam runs or the controller isn't connected"),
+            ));
         }
         if self.held.is_some() {
             self.ensure_steam_absent()?;
@@ -1010,7 +1012,8 @@ impl SteamController {
             self.release();
             self.forget_levels();
             self.status.steam = true;
-            return Err(io::Error::other(
+            return Err(refusal(
+                io::ErrorKind::Other,
                 "Steam or another program took the controller: not writing",
             ));
         }
@@ -1059,9 +1062,10 @@ impl Device for SteamController {
             }
             ("hold", Value::Bool(true)) => {
                 if let Some(why) = self.hold_blocked() {
-                    return Err(io::Error::other(format!(
-                        "can't hold the controller: {why}"
-                    )));
+                    return Err(refusal(
+                        io::ErrorKind::Other,
+                        format!("can't hold the controller: {why}"),
+                    ));
                 }
                 if self.held.is_none() {
                     let i = self.slot_to_open()?;
@@ -1074,9 +1078,10 @@ impl Device for SteamController {
             }
             ("led_brightness", Value::Number(v)) => {
                 if let Some(why) = self.led_blocked() {
-                    return Err(io::Error::other(format!(
-                        "LED brightness unavailable: {why}"
-                    )));
+                    return Err(refusal(
+                        io::ErrorKind::Other,
+                        format!("LED brightness unavailable: {why}"),
+                    ));
                 }
                 let percent = (v.round() as u16).min(MAX_LED_BRIGHTNESS);
                 let frame = encode_led_brightness(percent);
@@ -1104,14 +1109,14 @@ impl Device for SteamController {
             (id, v) if SETTINGS.iter().any(|spec| spec.id == id) => {
                 let spec = SETTINGS.iter().find(|spec| spec.id == id).unwrap();
                 if let Some(why) = self.led_blocked() {
-                    return Err(io::Error::other(format!(
-                        "{} unavailable: {why}",
-                        spec.label
-                    )));
+                    return Err(refusal(
+                        io::ErrorKind::Other,
+                        format!("{} unavailable: {why}", spec.label),
+                    ));
                 }
                 let value = spec
                     .value_of(v)
-                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "wrong value"))?;
+                    .ok_or_else(|| refusal(io::ErrorKind::InvalidInput, "wrong value"))?;
                 let frame = feature_frame(ID_SET_SETTINGS_VALUES, spec.setting, value);
                 let mut retries = 0;
                 // Write, then read back through the same handle: the controller's answer is

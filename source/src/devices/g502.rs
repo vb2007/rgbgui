@@ -9,7 +9,7 @@ use super::{backup_root, write_backup};
 use crate::hidpp::{self, DEVICE_INDEX_WIRED, Hidpp};
 use crate::model::{
     Action, Changed, Control, Device, DeviceKind, Key, Kind, Macro, MacroSize, Scene, ScenePlan,
-    Step, StepKind, Value, valid_usage,
+    Step, StepKind, Value, is_refusal, refusal, valid_usage,
 };
 use crate::transport::hidraw;
 use std::collections::{HashMap, HashSet};
@@ -919,7 +919,7 @@ fn device_gone(e: &io::Error) -> bool {
 
 /// Refusals of a request: the session stays usable.
 fn refuse(msg: impl Into<String>) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidInput, msg.into())
+    refusal(io::ErrorKind::InvalidInput, msg)
 }
 
 /// The actions a button can be bound to, in the order the UI lists them.
@@ -1935,13 +1935,13 @@ impl<T: Read + Write> Session<T> {
     fn check_repair(&mut self) -> io::Result<()> {
         let checked = self.validate(&self.staged);
         let checked = checked.and_then(|()| self.check_new_macro_bindings());
-        checked.map_err(|e| match e.kind() {
-            io::ErrorKind::InvalidInput => refuse(format!(
+        checked.map_err(|e| match is_refusal(&e) {
+            true => refuse(format!(
                 "{e}. Profile {} isn't repaired yet: give the button that runs the macro \
                  another action, or discard the changes",
                 self.active
             )),
-            _ => e,
+            false => e,
         })
     }
 
@@ -5020,7 +5020,7 @@ mod tests {
             assert_eq!(answers.get_mut().len(), 1);
             let told = &answers.get_mut()[0];
             assert!(
-                matches!(told, Status::Error(e) if e.contains(why)),
+                matches!(told, Status::Refused(e) if e.contains(why)),
                 "{told:?}"
             );
         }
