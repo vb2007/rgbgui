@@ -1677,6 +1677,13 @@ async fn scenario() {
     assert!(!ui.window().is_visible());
     quit();
     assert!(!ui.window().is_visible() && quits.get() == 7);
+    // a macro with unsaved changes (#447): the tray's Quit brings the window forward and asks
+    backend.invoke_macro_open("mock:keyboard".into(), "macros".into(), 0);
+    backend.invoke_macro_insert(0, 0);
+    assert!(backend.get_macro_edit().dirty);
+    quit();
+    assert_eq!(quits.get(), 7, "quit with an unsaved macro");
+    assert!(ui.window().is_visible());
     connection.finish(Duration::from_secs(5));
     drop(keepalive);
     DONE.set(true);
