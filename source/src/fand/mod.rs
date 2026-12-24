@@ -36,6 +36,40 @@ pub trait Backend {
     fn restore(&mut self, id: &str, saved: &str) -> io::Result<()>;
 }
 
+/// Programs that write fans themselves: one talker per fan (§3.5).
+const OTHERS: [&str; 3] = ["fancontrol", "coolercontrold", "rgbgui-fand"];
+
+/// Which of `OTHERS` root runs, by the processes in `proc`; this process left out.
+/// Anyone can give a program one of these names, so only its real user counts: a setuid
+/// program under a borrowed name has root as its effective one (#366).
+pub fn other_talkers(proc: &Path) -> Vec<String> {
+    let me = std::process::id();
+    let mut found: Vec<String> = fs::read_dir(proc)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| {
+            e.file_name()
+                .to_str()
+                .and_then(|n| n.parse::<u32>().ok())
+                .is_some_and(|p| p != me)
+        })
+        .filter_map(|e| {
+            let name = fs::read_to_string(e.path().join("comm")).ok()?;
+            let name = name.trim();
+            if !OTHERS.contains(&name) {
+                return None;
+            }
+            let status = fs::read_to_string(e.path().join("status")).ok()?;
+            let uids = status.lines().find_map(|l| l.strip_prefix("Uid:"))?;
+            (uids.split_whitespace().next() == Some("0")).then(|| name.to_string())
+        })
+        .collect();
+    found.sort();
+    found.dedup();
+    found
+}
+
 /// How often curves that couldn't be taken back are tried again (s).
 const RETRY_EVERY: f64 = 10.0;
 
@@ -599,6 +633,32 @@ mod tests {
             r#"{{"cmd":"set-curve","channel":"{}","sensor":"nvml@{PCI}/temp","points":[[40,30],[70,80]]}}"#,
             fan0()
         )
+    }
+
+    /// Anyone can name a program `fancontrol`; only root's own programs count (#366).
+    #[test]
+    fn only_programs_that_root_runs_count_as_other_talkers() {
+        let p = Paths::new("talkers");
+        let process = |pid: &str, name: &str, uids: &str| {
+            let dir = p.dir.join(pid);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("comm"), format!("{name}\n")).unwrap();
+            let status = format!("Name:\t{name}\nState:\tS\nUid:\t{uids}\nGid:\t0\t0\t0\t0\n");
+            fs::write(dir.join("status"), status).unwrap();
+        };
+        process("10", "fancontrol", "1000\t1000\t1000\t1000");
+        // a setuid program started under that name
+        process("11", "fancontrol", "1000\t0\t0\t0");
+        process("12", "sshd", "0\t0\t0\t0");
+        process(&std::process::id().to_string(), "rgbgui-fand", "0\t0\t0\t0");
+        process("self", "coolercontrold", "0\t0\t0\t0"); // not a process id
+        process("13", "fancontrol", "0\t0\t0\t0");
+        fs::remove_file(p.dir.join("13/status")).unwrap(); // ended while we looked
+        assert_eq!(other_talkers(&p.dir), [""; 0]);
+        process("14", "coolercontrold", "0\t0\t0\t0");
+        process("15", "fancontrol", "0\t0\t0\t0");
+        process("16", "fancontrol", "0\t0\t0\t0");
+        assert_eq!(other_talkers(&p.dir), ["coolercontrold", "fancontrol"]);
     }
 
     #[test]
