@@ -2085,6 +2085,45 @@ async fn scenario() {
         let fill = element(&ui, "mock:motherboard/dled1/fill");
         assert_eq!(fill.accessible_enabled(), Some(on), "{value} LEDs");
     }
+    // a press counts from the number sent last: before its reply, and after an earlier one's
+    // (#508). The slow saves hold the replies back.
+    let field = || {
+        let e = element(&ui, "mock:motherboard/dled1/count");
+        // the description is the hint "Press Enter to apply"
+        let hint = e.accessible_description().unwrap_or_default();
+        (e.accessible_value().unwrap().to_string(), hint.to_string())
+    };
+    let on_device = || control(&ui, "mock:motherboard", "dled1").value;
+    let more = || {
+        let label = format!("{}: increase LED count by 1", strip.label);
+        let mut found = ElementHandle::find_by_accessible_label(&ui, &label);
+        found.next().unwrap().invoke_accessible_default_action();
+    };
+    let first = on_device();
+    let shows = |n: f32| ((first + n).to_string(), String::new());
+    press(&ui, "mock:motherboard/save");
+    more();
+    assert_eq!(field(), shows(1.0));
+    for _ in 0..5 {
+        press(&ui, "mock:motherboard/save");
+    }
+    more();
+    assert_eq!((field(), on_device()), (shows(2.0), first));
+    until("the first press's reply", || on_device() == first + 1.0).await;
+    assert_eq!(field(), shows(2.0));
+    more();
+    assert_eq!(field(), shows(3.0));
+    until("the last press's reply", || on_device() == first + 3.0).await;
+    assert_eq!(field(), shows(3.0));
+    // a count the device refuses goes back to the device's
+    let far = Control {
+        max: 500.0,
+        ..control(&ui, "mock:motherboard", "dled1")
+    };
+    replace(&ui, "mock:motherboard", far);
+    set(&ui, "mock:motherboard/dled1/count", "300");
+    assert_eq!(field().0, "300");
+    until("the refusal", || field() == shows(3.0)).await;
     // the end of the app with About open over a text field: no panic (#470, see main)
     element(&ui, "mock:motherboard/dled1/count")
         .single_click(PointerEventButton::Left)
