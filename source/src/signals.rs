@@ -10,16 +10,20 @@ use std::time::Duration;
 /// The eventfd the handler counts up. Never closed: a later signal still writes to it.
 static ASKED: AtomicI32 = AtomicI32::new(-1);
 
-/// Only a write, which is allowed in a signal handler. A flag alone would need polling, and
-/// that wakes an idle app.
-extern "C" fn on_signal(_: libc::c_int) {
+/// The first signal that came, 0 before.
+static FIRST: AtomicI32 = AtomicI32::new(0);
+
+/// Only an atomic and a write, both allowed in a signal handler. A flag alone would need
+/// polling, and that wakes an idle app.
+extern "C" fn on_signal(signal: libc::c_int) {
+    let _ = FIRST.compare_exchange(0, signal, Ordering::SeqCst, Ordering::SeqCst);
     let one = 1u64.to_ne_bytes();
     // SAFETY: eight bytes that live through the call; the fd stays open.
     unsafe { libc::write(ASKED.load(Ordering::SeqCst), one.as_ptr().cast(), one.len()) };
 }
 
-/// `timeout` sends its SIGTERM twice within milliseconds: only a signal after this ends the
-/// process at once.
+/// `timeout` sends its SIGTERM twice within milliseconds: only one after this ends the process
+/// at once.
 const AGAIN: Duration = Duration::from_millis(500);
 /// How long the queued writes may take. systemd kills an autostarted program 5 s after the
 /// SIGTERM (other parts of a login session after 90 s).
@@ -29,8 +33,9 @@ const LAST: Duration = Duration::from_secs(if cfg!(test) { 5 } else { 60 });
 
 /// From now on the first SIGTERM, SIGINT or SIGHUP doesn't end the process. Instead, on a
 /// thread of its own: `ended` is called at once, `hurry` after `DRAIN` (drop what is still
-/// queued), and the process ends after `LAST`. From `AGAIN` on, a SIGTERM or SIGINT ends it at
-/// once. A SIGHUP never does: systemd sends one along with its SIGTERM.
+/// queued), and the process ends after `LAST`. From `AGAIN` on, the same SIGTERM or SIGINT again
+/// ends it at once. Another signal doesn't: a logout can close the terminal (SIGHUP) a second
+/// before systemd's SIGTERM, which comes with one more SIGHUP.
 /// A signal that is ignored already (nohup) stays ignored. Call it once.
 pub fn on_end(
     ended: impl FnOnce() + Send + 'static,
@@ -49,7 +54,6 @@ pub fn on_end(
         unsafe { libc::sigaction(*signal, std::ptr::null(), &mut now) };
         now.sa_sigaction != libc::SIG_IGN
     });
-    let caught = ours.clone();
     std::thread::Builder::new()
         .name("signals".into())
         .spawn(move || {
@@ -60,9 +64,10 @@ pub fn on_end(
             }
             ended();
             sleep(AGAIN);
-            for signal in caught.into_iter().filter(|s| *s != libc::SIGHUP) {
+            let first = FIRST.load(Ordering::SeqCst);
+            if first != libc::SIGHUP {
                 // SAFETY: back to the default action.
-                unsafe { libc::signal(signal, libc::SIG_DFL) };
+                unsafe { libc::signal(first, libc::SIG_DFL) };
             }
             sleep(DRAIN - AGAIN);
             hurry();
@@ -169,6 +174,24 @@ mod tests {
                 sleep(Duration::from_millis(100));
             };
             assert_eq!(ended.signal(), Some(signal));
+        }
+    }
+
+    #[test]
+    fn a_later_signal_of_another_kind_doesnt_cut_the_write() {
+        for (first, later) in [
+            (libc::SIGHUP, [libc::SIGTERM, libc::SIGINT]),
+            (libc::SIGTERM, [libc::SIGINT, libc::SIGHUP]),
+            (libc::SIGINT, [libc::SIGTERM, libc::SIGHUP]),
+        ] {
+            let mut app = app("30000", None);
+            send(&app, first);
+            // later than AGAIN, and the write goes on until the last limit
+            wait_for(&mut app, "hurry");
+            for signal in later {
+                send(&app, signal);
+            }
+            assert_eq!(app.0.wait().unwrap().code(), Some(1), "{first}");
         }
     }
 
