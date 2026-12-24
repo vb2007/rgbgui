@@ -51,6 +51,8 @@ if [ -x "$fand" ]; then
 fi
 rm -f "$fand" "$prefix/lib/systemd/system/rgbgui-fand.service" \
     "$prefix/lib/systemd/system/rgbgui-fand.socket"
+# v1.3.0-rc.1's socket unit leaves its file when it stops (#345).
+rm -f /run/rgbgui-fand.sock
 rmdir "$prefix/lib/rgbgui" 2>/dev/null || true
 
 app=io.github.vb2007.rgbgui
