@@ -3015,7 +3015,7 @@ fn restore_item(write: &RestoreWrite) -> String {
             None => format!("slot {slot} ({})", layer.label()),
         },
         RestoreWrite::Macro(slot, ..) => format!("macro {}", slot + 1),
-        RestoreWrite::Picture(_) => "per-key picture".into(),
+        RestoreWrite::Picture(..) => "per-key picture".into(),
     }
 }
 
@@ -3270,7 +3270,8 @@ enum RestoreWrite {
     Frame(String, Report),
     Slot(Layer, u8, [u8; 4]),
     Macro(u8, u16, Vec<Step>),
-    Picture(Box<[[u8; 3]; 128]>),
+    /// The stored picture's number and colours.
+    Picture(u8, Box<[[u8; 3]; 128]>),
 }
 
 /// What a restore writes to bring the board from `now` (and the keymaps and macros loaded
@@ -3344,7 +3345,9 @@ fn plan_restore(
         }
     }
     if let Some(p) = backup.picture {
-        writes.push(RestoreWrite::Picture(Box::new(p)));
+        let lighting = backup.settings.iter().find(|(n, _)| *n == "lighting");
+        let number = lighting.map_or(0, |(_, f)| f[4] >> 4);
+        writes.push(RestoreWrite::Picture(number, Box::new(p)));
     }
     (writes, skipped)
 }
@@ -3625,11 +3628,20 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
                 *m = decode_keymap(&pages).ok_or_else(|| io::Error::other("a short layer"))?;
             }
             let picture = match state.led.mode {
-                13 => Some(
-                    read_picture(link)?
+                13 => {
+                    let colors = read_picture(link)?
                         .try_into()
-                        .map_err(|_| io::Error::other("the per-key picture read back short"))?,
-                ),
+                        .map_err(|_| io::Error::other("the per-key picture read back short"))?;
+                    // the pages don't say whose they are (#327)
+                    let now = decode_ledparam(&get(link, op::GET_LEDPARAM)?);
+                    if now.is_none_or(|l| l.mode != 13 || l.flags >> 4 != state.led.flags >> 4) {
+                        return Err(io::Error::other(
+                            "the keyboard's picture changed during the backup, so no reset was \
+                             sent: try again",
+                        ));
+                    }
+                    Some(colors)
+                }
                 _ => None,
             };
             Ok((state, extra, picture))
@@ -3788,16 +3800,34 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
                 let (link, _) = self.link.as_mut().expect("opened above");
                 write_macro(link, &mut self.stored, slot, repeat, &steps)?;
             }
-            RestoreWrite::Picture(colors) => {
+            RestoreWrite::Picture(number, colors) => {
+                // the pages carry no picture number (#327): the backup's lighting frame, before
+                // it, selected this one, so it's checked again before the first page and after
+                // the last
                 let (link, _) = self.link()?;
-                // the backup's lighting frame, before it, shows this picture: read it first, and
-                // upload only one that was read and differs
-                if read_picture(link)?[..] == colors[..] {
+                let same = read_picture(link)?[..] == colors[..];
+                if !self.picture_selected(number)? {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "the keyboard shows another picture",
+                    ));
+                }
+                if same {
                     return Ok(false);
                 }
+                let (link, _) = self.link()?;
                 link.write_pages(&encode_userpic(&colors))?;
+                if !self.picture_selected(number)? {
+                    // no refusal: pages went out, so the restore stops and can be run again
+                    return Err(io::Error::other(format!(
+                        "the keyboard's picture changed during the upload, so {} and the one \
+                         shown now may have wrong colours: restore again",
+                        picture_name(number)
+                    )));
+                }
                 self.host.picture = colors.iter().map(|c| Some(*c)).collect();
-                self.host.unsaved = false;
+                self.host.picture_number = number;
+                self.host.edits.remove(&number);
                 self.picture_read = true; // the page shows what's on the board now
             }
         }
@@ -6955,6 +6985,16 @@ mod tests {
             dev.pacing.last_transfer + RESET_QUIET,
             "no reset went out"
         );
+        // #327: the board went to picture 2 while picture 1 was read
+        let mut dev = sim_loaded(&picture);
+        let replies = &mut dev.link.as_mut().unwrap().0.transport.replies;
+        replies.extend(stored_picture([7; 3]));
+        replies.extend([hex(PICTURE_2)]);
+        let e = dev.set("factory_reset", &Value::Trigger).unwrap_err();
+        assert!(e.to_string().contains("changed during the backup"), "{e}");
+        let after = dev.pacing.last_transfer + RESET_QUIET;
+        assert_ne!(dev.pacing.quiet_until, after, "no reset went out");
+        assert!(latest_reset_backup(&dev.reset_root).is_none());
     }
 
     /// Each setting's frame rebuilds only from its own bytes and name: a changed opcode or
@@ -7104,34 +7144,49 @@ mod tests {
             rgb.repeat(128).chunks(REPORT_LEN).map(to_hex).collect()
         };
         let (same, other) = (pages([1, 2, 3]), pages([7, 7, 7]));
-        let run = |board: &[String]| {
+        // `shows`: the 0x87 before the upload and the one after it
+        let run = |board: &[String], shows: &[&'static str]| {
             let mut replies: Vec<&str> = PASS.to_vec();
             for page in board {
                 replies.extend(["80010d", page, page]);
             }
+            replies.extend(shows);
             let mut dev = sim_loaded(&replies);
             backup
                 .save(&dev.reset_root.join(format!("{RESET_DIR}100")))
                 .unwrap();
             dev.host.picture = vec![Some([9, 9, 9]); 128];
-            dev.host.unsaved = true;
+            dev.host.edits.insert(0, vec![Some([9, 9, 9]); 128]);
             let r = dev.set("factory_restore", &Value::Trigger);
             let _ = std::fs::remove_dir_all(&dev.reset_root);
             (r, dev)
         };
-        let (r, dev) = run(&same);
+        let (r, dev) = run(&same, &[PICTURE_1]);
         r.unwrap();
         assert_eq!(sim_sets(&dev), [op::SET_LEDPARAM], "the same picture stays");
         assert_eq!(dev.restore_note, "Restored 1 writes");
-        let (r, dev) = run(&other);
+        let (r, dev) = run(&other, &[PICTURE_1; 2]);
         r.unwrap();
         let mut sets = vec![op::SET_LEDPARAM];
         sets.extend([op::SET_USERPIC; 7]);
         assert_eq!(sim_sets(&dev), sets);
         assert_eq!(dev.host.picture, vec![Some([1, 2, 3]); 128]);
-        assert!(!dev.host.unsaved && dev.picture_read);
+        assert!(!dev.host.unsaved() && dev.picture_read);
         assert_eq!(dev.restore_note, "Restored 2 writes");
-        let (r, dev) = run(&[]); // no reply: unread, so nothing uploaded
+        // #327: the board went to picture 2 before the upload, then during it
+        let mut sets = vec![op::SET_LEDPARAM];
+        let (r, dev) = run(&other, &[PICTURE_2]);
+        r.unwrap();
+        assert_eq!(sim_sets(&dev), sets, "not onto picture 2");
+        assert_eq!(dev.restore_note, "Restored 1 writes, 1 refused");
+        assert!(dev.host.unsaved());
+        let (r, dev) = run(&other, &[PICTURE_1, PICTURE_2]);
+        assert!(r.unwrap_err().to_string().contains("during the upload"));
+        sets.extend([op::SET_USERPIC; 7]);
+        assert_eq!(sim_sets(&dev), sets);
+        assert_eq!(dev.restore_note, "Stopped after 1 writes");
+        assert!(dev.host.unsaved());
+        let (r, dev) = run(&[], &[]); // no reply: unread, so nothing uploaded
         assert!(r.is_err());
         assert_eq!(sim_sets(&dev), [op::SET_LEDPARAM]);
         assert_eq!(dev.restore_note, "Stopped after 1 writes");
@@ -7393,7 +7448,7 @@ mod tests {
                 RestoreWrite::Frame(n, _) => n.clone(),
                 RestoreWrite::Slot(l, s, _) => format!("{} {s}", l.id()),
                 RestoreWrite::Macro(s, ..) => format!("macro {s}"),
-                RestoreWrite::Picture(_) => "picture".into(),
+                RestoreWrite::Picture(n, _) => format!("picture {n}"),
             })
             .collect();
         assert_eq!(kinds, ["debounce", "layer", "keymap_1 60", "macro 0"]);
@@ -7440,6 +7495,15 @@ mod tests {
         same.layers = [[[0; 4]; 128]; 6];
         same.macros = vec![vec![0; MACRO_BYTES]; usize::from(MACRO_SLOTS)];
         assert_eq!(plan_restore(&same, &state, &stored), (vec![], vec![]));
+        // the picture goes with the number its lighting frame selects
+        let mut second = state.clone();
+        (second.led.mode, second.led.flags) = (13, 0x10);
+        same.settings = frames(&second);
+        same.picture = Some([[1, 2, 3]; 128]);
+        let writes = plan_restore(&same, &state, &stored).0;
+        assert_eq!(names(&writes), ["lighting"]);
+        let picture = RestoreWrite::Picture(1, Box::new([[1, 2, 3]; 128]));
+        assert_eq!(writes[1..], [picture]);
     }
 
     /// Macros are planned as write_macro sends them, at least once: an empty slot with
@@ -9830,7 +9894,7 @@ mod tests {
                                 lines.push(format!("macro-{:02} {}", slot + 1, to_hex(&page)));
                             }
                         }
-                        RestoreWrite::Picture(colors) => {
+                        RestoreWrite::Picture(_, colors) => {
                             for page in encode_userpic(colors) {
                                 lines.push(format!("picture {}", to_hex(&page)));
                             }
