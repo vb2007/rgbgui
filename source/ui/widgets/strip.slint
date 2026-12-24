@@ -19,7 +19,7 @@ component CountRow inherits FlexboxLayout {
     changed count => {
         count-edit.text = count;
     }
-    // The typed value if it is a number, else the device's count.
+    // The typed value if it is a number, else the count.
     private property <int> pending: count-edit.text.is-float() ? count-edit.text.to-float().round() : count;
     // a valid typed count that hasn't been sent
     private property <bool> pending-count: count-edit.text.is-float() && count-edit.text.to-float().round() != root.count;
@@ -114,7 +114,8 @@ component CountRow inherits FlexboxLayout {
 export component StripEditor inherits VerticalLayout {
     // in-out so a paint shows at once: index writes go into the shared model.
     in-out property <[color]> colors;
-    in property <int> count;
+    in property <int> count; // as the device has it
+    in property <int> sent-count; // the count sent last, until the device has replied
     in property <int> max-count; // 0: the count is fixed
     in property <bool> enabled: true;
     in property <string> aid; // accessible-id prefix: <device>/<control>
@@ -130,7 +131,7 @@ export component StripEditor inherits VerticalLayout {
     private property <int> cursor; // the LED the keyboard cursor is on
 
     function paint(i: int) {
-        if root.enabled && i >= 0 && i < min(root.count, root.committed) {
+        if root.enabled && i >= 0 && i < root.usable {
             root.colors[i] = root.brush;
             root.led-edited(i, root.brush);
         }
@@ -138,30 +139,25 @@ export component StripEditor inherits VerticalLayout {
     // room under the controls for the hint below the LED count field
     // at least the hint's height (0.9rem, with some room), so the Brush row never covers it
     spacing: max(Theme.gap + 6px, 1.2rem + 2px);
-    changed count => {
-        root.committed = count;
+    // LEDs past the count sent last must not be painted before the device has it, or the write
+    // would land after the count and be refused.
+    private property <int> usable: min(root.count, root.sent-count);
+    changed usable => {
         // keep the keyboard cursor on an LED that still exists
-        root.cursor = clamp(root.cursor, 0, max(0, root.count - 1));
+        root.cursor = clamp(root.cursor, 0, max(0, root.usable - 1));
     }
-
-    // The count last sent, until the device confirms it: LEDs past it must not be painted
-    // in the meantime, or the write would land after the count and be refused. If the device
-    // refuses the count, the reply carries an error and the glue rebuilds this row, which
-    // binds `committed` to the device's count again.
-    private property <int> committed: count;
 
     // The step buttons go under the count where they don't fit beside it (#376), with room for
     // the field's hint between them. A count that can't change has no row (#498).
     if root.max-count > 0: CountRow {
         spacing-vertical: root.spacing;
-        count: root.count;
+        // so that a second press counts from the first, also before the reply (#508)
+        count: root.sent-count;
         max-count: root.max-count;
         enabled: root.enabled;
         aid: root.aid;
         label: root.label;
         edited(n) => {
-            root.committed = n;
-            root.cursor = clamp(root.cursor, 0, max(0, n - 1));
             root.count-edited(n);
         }
     }
@@ -236,7 +232,7 @@ export component StripEditor inherits VerticalLayout {
                 root.paint(i);
             }
             accessible-action-set-value(v) => {
-                if root.enabled && i < min(root.count, root.committed) {
+                if root.enabled && i < root.usable {
                     root.led-text(i, v);
                 }
             }

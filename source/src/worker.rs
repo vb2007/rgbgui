@@ -196,7 +196,8 @@ fn unblock(inbox: Inbox, queued: &[Arc<AtomicBool>]) {
 }
 
 /// The worker thread. It ends once every Sender is dropped and the queued commands are done,
-/// or, after `stop` is set, once the command in flight is done.
+/// or, after `stop` is set, once the command in flight is done (of a scene, only the device in
+/// progress).
 pub struct Worker {
     pub handle: JoinHandle<()>,
     pub stop: Arc<AtomicBool>,
@@ -273,7 +274,8 @@ pub fn apply(mut devices: Vec<Box<dyn Device>>, stop: &AtomicBool) {
 }
 
 /// `run`, but once `stop` is set it returns before the next command: the command in flight
-/// finishes, so a device is never left with half a write, and the rest are dropped.
+/// finishes, so a device is never left with half a write, and the rest are dropped. A scene
+/// ends after the device it's at.
 pub fn run_until(
     devices: Vec<Box<dyn Device>>,
     commands: Receiver<Command>,
@@ -518,7 +520,7 @@ fn serve(
                     send(Update::Device(DeviceState { seq, ..state }));
                 }
                 Command::Scene(scene) => {
-                    let results = show_scene(&mut slots, &scene, seq, &send);
+                    let results = show_scene(&mut slots, &scene, seq, &send, stop);
                     send(Update::Scene { seq, results });
                 }
                 Command::Restore => {
@@ -676,12 +678,14 @@ fn restore_reconnected(
 /// Plans `scene` on every device, applies the plans cheapest first by `cost`, and sends each written
 /// device's new state, numbered `seq` like the scene. One device failing, or its driver
 /// panicking while planning or writing, doesn't stop the others: it reports the error and,
-/// like a failed write, sends its error state.
+/// like a failed write, sends its error state. Once `stop` is set, the devices not written yet
+/// are left out, of the report too (#504).
 fn show_scene(
     slots: &mut [Slot],
     scene: &Scene,
     seq: u64,
     send: &impl Fn(Update),
+    stop: &AtomicBool,
 ) -> Vec<SceneResult> {
     let start = Instant::now();
     // a driver that already panicked (in an earlier call) isn't called again
@@ -710,6 +714,10 @@ fn show_scene(
     let mut lines = vec![format!("planned in {:?}", start.elapsed())];
     let mut results = Vec::new();
     for i in scene::order(&cost).into_iter().filter(|&i| lit[i]) {
+        // only here, between two devices: each gets its whole plan or none of it
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
         let slot = &mut slots[i];
         let (at, mut wrote, mut read) = (start.elapsed(), Duration::ZERO, Duration::ZERO);
         // the list the plan was made from, and the changes that reached the device
@@ -3045,34 +3053,40 @@ mod tests {
         saved_keys(id);
     }
 
-    /// #427: a signal comes during the first device's restore.
-    #[test]
-    fn a_stopped_apply_finishes_the_device_it_is_at_and_leaves_out_the_next() {
-        struct Stopping(Forgetful, Arc<AtomicBool>);
-        impl Device for Stopping {
-            fn id(&self) -> String {
-                self.0.id()
-            }
-            fn name(&self) -> String {
-                self.0.name()
-            }
-            fn kind(&self) -> DeviceKind {
-                self.0.kind()
-            }
-            fn controls(&mut self) -> io::Result<Vec<Control>> {
-                self.0.controls()
-            }
-            fn set(&mut self, control: &str, value: &Value) -> io::Result<()> {
-                self.1.store(true, Ordering::Release);
-                self.0.set(control, value)
-            }
-            fn volatile_controls(&self) -> &'static [&'static str] {
-                self.0.volatile_controls()
-            }
+    /// A `Forgetful` whose first write sets the worker's `stop`.
+    struct Stopping(Forgetful, Arc<AtomicBool>);
+
+    impl Device for Stopping {
+        fn id(&self) -> String {
+            self.0.id()
         }
+        fn name(&self) -> String {
+            self.0.name()
+        }
+        fn kind(&self) -> DeviceKind {
+            self.0.kind()
+        }
+        fn controls(&mut self) -> io::Result<Vec<Control>> {
+            self.0.controls()
+        }
+        fn set(&mut self, control: &str, value: &Value) -> io::Result<()> {
+            self.1.store(true, Ordering::Release);
+            self.0.set(control, value)
+        }
+        fn volatile_controls(&self) -> &'static [&'static str] {
+            self.0.volatile_controls()
+        }
+        fn scene(&self, scene: &Scene) -> ScenePlan {
+            self.0.scene(scene)
+        }
+    }
+
+    type Written = Arc<std::sync::Mutex<Vec<(String, Value)>>>;
+
+    /// Two `Stopping` devices with saved settings, what each gets written, and their `stop`.
+    fn stopping(ids: [&'static str; 2]) -> (Vec<Box<dyn Device>>, [Written; 2], Arc<AtomicBool>) {
         let stop = Arc::new(AtomicBool::new(false));
-        let ids = ["test:restore-stop-1", "test:restore-stop-2"];
-        let writes = ids.map(|_| Arc::default());
+        let writes = ids.map(|_| Written::default());
         let devices = [0, 1].map(|i| {
             save_forgetful(ids[i]);
             let device = Forgetful {
@@ -3086,8 +3100,38 @@ mod tests {
             };
             Box::new(Stopping(device, stop.clone())) as Box<dyn Device>
         });
-        apply(devices.into(), &stop);
+        (devices.into(), writes, stop)
+    }
+
+    /// #427: a signal comes during the first device's restore.
+    #[test]
+    fn a_stopped_apply_finishes_the_device_it_is_at_and_leaves_out_the_next() {
+        let ids = ["test:restore-stop-1", "test:restore-stop-2"];
+        let (devices, writes, stop) = stopping(ids);
+        apply(devices, &stop);
         assert_eq!(writes.map(|w| w.lock().unwrap().len()), [2, 0]);
+        for id in ids {
+            saved_keys(id);
+        }
+    }
+
+    /// #504: the app ends during the first of the first device's two changes. That device gets
+    /// both, and each keeps for a restore what it was last sent.
+    #[test]
+    fn a_stopped_scene_finishes_the_device_it_is_at_and_leaves_out_the_next() {
+        let ids = ["test:scene-stop-1", "test:scene-stop-2"];
+        let (devices, writes, stop) = stopping(ids);
+        let (tx, rx) = mpsc::channel();
+        tx.send(Command::Scene(Scene::Rainbow)).unwrap();
+        drop(tx);
+        let updates = std::cell::RefCell::new(Vec::new());
+        run_until(devices, rx, |u| updates.borrow_mut().push(u), &stop);
+        assert_eq!(writes.map(|w| w.lock().unwrap().len()), [2, 0]);
+        let updates = updates.into_inner();
+        let reported: Vec<_> = report(&updates).iter().map(|r| &r.device).collect();
+        assert_eq!(reported, [ids[0]]);
+        let colour = |id| crate::config::load_in(crate::config::SETTINGS, id)["color"].clone();
+        assert_eq!(ids.map(colour), ["color:090909", "color:0000ff"]);
         for id in ids {
             saved_keys(id);
         }

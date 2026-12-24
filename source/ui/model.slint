@@ -116,6 +116,8 @@ export struct Control {
         cols: float,
         rows: float,
         colors: [color],
+    // a strip's LED count sent last, until the device has replied; its own count otherwise
+        sent-count: int,
         bindings: [Binding],
     // key-grid (DKS): row and column names, the option indices each column allows (options
     // holds their names), and every key's cells, row-major per key (-1 = unknown)

@@ -135,8 +135,8 @@ impl Connection {
     }
 
     /// Closes the command channel and lets the worker drain it. After `limit`, the worker
-    /// drops what is still queued but finishes the command in flight, so no device is left
-    /// with half a write; then this returns.
+    /// drops what is still queued but finishes the command in flight (of a scene, the device in
+    /// progress), so no device is left with half a write; then this returns.
     pub fn finish(self, limit: Duration) {
         self._refresh.stop();
         let limit = {
@@ -927,7 +927,13 @@ pub fn connect(ui: &AppWindow) -> Connection {
     // run (see `Link::led_fits`). `shown` is the count the UI shows, for strips only.
     let shown = |c: &Control| (c.kind == ControlKind::Strip).then_some(c.value as usize);
     let s = send.clone();
-    backend.on_set_led_count(move |d, c, n| s(d, c, Value::LedCount(index(n))));
+    let (l, weak) = (link.clone(), ui.as_weak());
+    backend.on_set_led_count(move |d, c, n| {
+        s(d, c, Value::LedCount(index(n)));
+        if let Some(ui) = weak.upgrade() {
+            mark_pending(&ui.global::<Backend>().get_devices(), &l.lock().unwrap());
+        }
+    });
     let (f, l) = (found.clone(), link.clone());
     backend.on_set_led_color(move |d, c, i, v| {
         if let Some(control) = f(&d, &c) {
@@ -1531,9 +1537,21 @@ fn hold_batch_errors(devices: &VecModel<Device>, link: &Link) {
     }
 }
 
-/// Marks each key-map key whose action the worker hasn't run yet (see `Link::actions`).
+/// Marks each key-map key whose action the worker hasn't run yet (see `Link::actions`), and
+/// gives each strip the LED count sent last, which its buttons count from (#508).
 fn mark_pending(devices: &ModelRc<Device>, link: &Link) {
     for d in devices.iter() {
+        for (row, mut c) in d.controls.iter().enumerate() {
+            if c.kind == ControlKind::Strip {
+                let key = (d.id.to_string(), c.id.to_string());
+                let sent = link.counts.get(&key).and_then(|counts| counts.last());
+                let count = sent.map_or(c.value as i32, |&(_, n)| n as i32);
+                if c.sent_count != count {
+                    c.sent_count = count;
+                    d.controls.set_row_data(row, c);
+                }
+            }
+        }
         let per_key = |c: &Control| matches!(c.kind, ControlKind::KeyMap | ControlKind::KeyGrid);
         for c in d.controls.iter().filter(per_key) {
             for row in 0..c.keys.row_count() {
@@ -1977,6 +1995,7 @@ fn control(c: model::Control) -> Control {
         } => {
             out.kind = ControlKind::Strip;
             out.value = led_count as f32;
+            out.sent_count = led_count as i32; // until mark_pending
             out.max = max_leds as f32;
             out.colors = model(colors.into_iter().map(maybe));
         }
@@ -2916,6 +2935,106 @@ mod tests {
             finished, 1,
             "{finished} of 20 ran, not only the one in flight"
         );
+    }
+
+    /// #504: the app ends while a scene is at its first device, with the keyboard, the slowest,
+    /// still to come. `writes` lists the device of each write, in order.
+    #[test]
+    fn ending_during_a_scene_skips_the_devices_not_started_but_a_normal_quit_waits() {
+        use std::sync::atomic::AtomicBool;
+        const KEYBOARD: &str = "mock:keyboard";
+        struct Slow {
+            inner: Box<dyn model::Device>,
+            writes: Arc<Mutex<Vec<String>>>,
+            began: std::sync::mpsc::Sender<()>,
+            /// Set: a write takes until this is true (30 s at most).
+            until: Option<Arc<AtomicBool>>,
+        }
+        impl model::Device for Slow {
+            fn id(&self) -> String {
+                self.inner.id()
+            }
+            fn name(&self) -> String {
+                self.inner.name()
+            }
+            fn kind(&self) -> model::DeviceKind {
+                self.inner.kind()
+            }
+            fn controls(&mut self) -> std::io::Result<Vec<model::Control>> {
+                self.inner.controls()
+            }
+            fn set(&mut self, control: &str, value: &Value) -> std::io::Result<()> {
+                self.writes.lock().unwrap().push(self.id());
+                let _ = self.began.send(());
+                let limit = Instant::now() + Duration::from_secs(30);
+                while (self.until.as_ref()).is_some_and(|u| !u.load(Ordering::Acquire))
+                    && Instant::now() < limit
+                {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                self.inner.set(control, value)
+            }
+            fn has_lighting(&self) -> bool {
+                self.inner.has_lighting()
+            }
+            fn scene(&self, scene: &Scene) -> model::ScenePlan {
+                let mut plan = self.inner.scene(scene);
+                plan.cost = Duration::from_secs(if self.id() == KEYBOARD { 10 } else { 0 });
+                plan
+            }
+        }
+        let scene = Scene::Static([1, 2, 3]);
+        // the writes once `end` returns, called while the first one runs
+        let ran = |stops: bool, end: fn(Connection)| {
+            let stop = Arc::new(AtomicBool::new(false));
+            let writes = Arc::<Mutex<Vec<String>>>::default();
+            let (began, first) = std::sync::mpsc::channel();
+            let devices = (rgbgui::devices::mock::probe().unwrap().into_iter())
+                .map(|inner| {
+                    Box::new(Slow {
+                        inner,
+                        writes: writes.clone(),
+                        began: began.clone(),
+                        until: stops.then(|| stop.clone()),
+                    }) as Box<dyn model::Device>
+                })
+                .collect();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let flag = stop.clone();
+            let handle = thread::spawn(move || worker::run_until(devices, rx, |_| {}, &flag));
+            let link = Arc::new(Mutex::new(Link {
+                tx: Some(tx),
+                ..Default::default()
+            }));
+            link.lock().unwrap().send(Command::Scene(scene)).unwrap();
+            let connection = Connection {
+                link,
+                _refresh: Timer::default(),
+                worker: Arc::new(Mutex::new(Some(worker::Worker { handle, stop }))),
+                tray: Default::default(),
+            };
+            first.recv_timeout(Duration::from_secs(30)).unwrap();
+            end(connection);
+            let writes = writes.lock().unwrap();
+            writes.clone()
+        };
+        let all = ran(false, |c| c.finish(Duration::from_secs(60)));
+        let first: Vec<_> = all.iter().filter(|id| **id == all[0]).cloned().collect();
+        assert_eq!(all.last().unwrap(), KEYBOARD, "{all:?}");
+        assert!(first.len() < all.len(), "{all:?}");
+        let close_anyway = |c: Connection| {
+            c.link.lock().unwrap().abandon = true;
+            c.finish(DRAIN);
+        };
+        let signal = |c: Connection| {
+            c.hurry()();
+            c.finish(Duration::from_secs(60));
+        };
+        // what `end` does, without its 15 s
+        let lost_display = |c: Connection| c.finish(Duration::from_millis(100));
+        assert_eq!(ran(true, close_anyway), first, "Close anyway");
+        assert_eq!(ran(true, signal), first, "a signal");
+        assert_eq!(ran(true, lost_display), first, "a lost display");
     }
 
     #[test]
