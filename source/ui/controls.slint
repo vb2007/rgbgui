@@ -423,6 +423,7 @@ export component ControlRow inherits VerticalLayout {
         grid-cols: control.grid-cols;
         grid-allowed: control.grid-allowed;
         options: control.options;
+        unavailable: control.unavailable;
     }
     if control.kind == ControlKind.picture: PicturePicker {
         aid: root.aid;

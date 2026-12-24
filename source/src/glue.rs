@@ -1826,12 +1826,13 @@ fn device(d: worker::DeviceState) -> Device {
 }
 
 /// Puts why a group's controls are off on its first row, each reason once: the page shows it
-/// under the heading. A key map says it under its own keys, where there's always a line: a note
-/// that comes and goes while the layers load would move the page (#469).
+/// under the heading. A key map and a key grid say it under their own keys, where there's always a
+/// line: a note that comes and goes while the layers load would move the page (#469).
 fn note_unavailable(controls: &mut [Control]) {
     for group in controls.chunk_by_mut(|a, b| a.group == b.group) {
         let mut notes: Vec<String> = Vec::new();
-        let noted = |c: &&Control| !c.unavailable.is_empty() && c.kind != ControlKind::KeyMap;
+        let own_line = |c: &Control| matches!(c.kind, ControlKind::KeyMap | ControlKind::KeyGrid);
+        let noted = |c: &&Control| !c.unavailable.is_empty() && !own_line(c);
         for c in group.iter().filter(noted) {
             let note = format!("Unavailable: {}", c.unavailable);
             if !notes.contains(&note) {
@@ -2501,10 +2502,12 @@ mod tests {
         let notes: Vec<_> = rows.iter().map(|r| r.group_note.as_str()).collect();
         let both = "Unavailable: x\nUnavailable: y";
         assert_eq!(notes, [both, "", "", "", "Unavailable: x", ""]);
-        // a key map says it under its own keys (#469)
-        rows[4].kind = ControlKind::KeyMap;
-        note_unavailable(&mut rows);
-        assert_eq!(rows[4].group_note, "");
+        // a key map and a key grid say it under their own keys (#469)
+        for kind in [ControlKind::KeyMap, ControlKind::KeyGrid] {
+            rows[4].kind = kind;
+            note_unavailable(&mut rows);
+            assert_eq!(rows[4].group_note, "");
+        }
         let off: Vec<_> = rows.iter().map(|r| r.disabled).collect();
         assert_eq!(off, [false, true, true, true, true, false]);
     }
