@@ -244,6 +244,7 @@ pub fn set_auto_off(minutes: u8) -> [u8; 1] {
 
 const VID: u16 = 0x046D;
 const PID: u16 = 0x0AFE;
+const ID: &str = "g733:046d:0afe";
 /// HID++ 2.0 "not allowed": the headset is off or out of range while the dongle still answers.
 /// Some 0afe units also return it for 8070 getInfo while on, so liveness comes from 1F20 first.
 const ERR_NOT_ALLOWED: u8 = 0x05;
@@ -270,13 +271,19 @@ const AUTO_OFF_MINUTES: [u8; 6] = [0, 5, 10, 15, 30, 60];
 
 /// Finds the G733's HID++ node (vendor page 0xFF43) without opening it.
 pub fn probe() -> io::Result<Vec<Box<dyn Device>>> {
-    Ok(hidraw::find(VID, PID)
+    let mut nodes = hidraw::find(VID, PID);
+    nodes.retain(|n| {
+        n.report_descriptor()
+            .is_ok_and(|d| d.windows(3).any(|w| w == [0x06, 0x43, 0xFF]))
+    });
+    let headsets = headsets(nodes).into_iter();
+    Ok(headsets.map(|h| Box::new(h) as Box<dyn Device>).collect())
+}
+
+fn headsets(nodes: Vec<hidraw::HidrawNode>) -> Vec<G733<std::fs::File>> {
+    super::unit_ids(ID, nodes)
         .into_iter()
-        .filter(|n| {
-            n.report_descriptor()
-                .is_ok_and(|d| d.windows(3).any(|w| w == [0x06, 0x43, 0xFF]))
-        })
-        .map(|node| {
+        .map(|(id, node)| {
             let watched = node.clone();
             let open = move || hidraw::open_with(&node, |p| hidpp::open_hidraw(p));
             // a handle of its own, read-only and blocking: hidraw gives every open handle its
@@ -287,9 +294,10 @@ pub fn probe() -> io::Result<Vec<Box<dyn Device>>> {
             };
             let mut headset = G733::new(open).watching(watch);
             headset.gone = |file| hidraw::gone(file);
-            Box::new(headset) as Box<dyn Device>
+            headset.id = id;
+            headset
         })
-        .collect())
+        .collect()
 }
 
 /// What the app last wrote to one lighting zone: the headset reports only the effect.
@@ -367,6 +375,7 @@ struct Info {
 }
 
 pub struct G733<T: Read + Write> {
+    id: String,
     open: Box<dyn FnMut() -> io::Result<T> + Send>,
     /// Whether a handle's device was unplugged; a simulated headset never is.
     gone: fn(&T) -> bool,
@@ -410,6 +419,7 @@ type WatchOpen = Box<dyn FnMut() -> io::Result<Box<dyn Read + Send>> + Send>;
 impl<T: Read + Write> G733<T> {
     pub fn new(open: impl FnMut() -> io::Result<T> + Send + 'static) -> Self {
         Self {
+            id: ID.into(),
             open: Box::new(open),
             gone: |_| false,
             session: None,
@@ -782,7 +792,7 @@ impl<T: Read + Write> Session<T> {
 
 impl<T: Read + Write + Send> Device for G733<T> {
     fn id(&self) -> String {
-        "g733:046d:0afe".into()
+        self.id.clone()
     }
     fn name(&self) -> String {
         "Logitech G733".into()
@@ -1766,10 +1776,45 @@ mod driver_tests {
         page
     }
 
+    /// #424: found in either order, each has its own id, and only the headset whose page it is
+    /// gets a change. What was saved for a single one is restored on the first alone.
+    #[test]
+    fn a_change_on_one_of_two_headsets_reaches_only_that_one() {
+        let _config = CONFIG.lock().unwrap_or_else(|e| e.into_inner());
+        let saved = [
+            (crate::restore::TOGGLE, "on"),
+            ("primary.effect", "choice:Off"),
+        ];
+        let saved = saved.map(|(k, v)| (k.to_string(), v.to_string())).into();
+        crate::config::save_in(crate::config::SETTINGS, ID, &saved).unwrap();
+        for swapped in [false, true] {
+            let nodes = hidraw::tests::Tree::new("headsets").two(swapped);
+            let ids: Vec<_> = headsets(nodes).iter().map(|h| h.id()).collect();
+            assert_eq!(ids, [ID, "g733:046d:0afe:usb-12/input2"]);
+            let (mut first, a) = g733(baseline());
+            let (mut second, b) = g733(baseline());
+            (first.id, second.id) = (ids[0].clone(), ids[1].clone());
+            let (tx, rx) = std::sync::mpsc::channel();
+            tx.send(Command::Set {
+                device: ids[1].clone(),
+                control: "sidetone".into(),
+                value: Value::Number(40.0),
+            })
+            .unwrap();
+            drop(tx);
+            crate::worker::run(vec![Box::new(first), Box::new(second)], rx, |_| {});
+            let (a, b) = (a.lock().unwrap(), b.lock().unwrap());
+            assert_eq!((a.sidetone, b.sidetone), (0, 40));
+            assert_eq!((a.effects[1], b.effects), (0, [3, 3]), "restored");
+            assert_eq!(b.writes().len(), 1, "{:?}", b.writes());
+        }
+        crate::config::save_in(crate::config::SETTINGS, ID, &Default::default()).unwrap();
+    }
+
     #[test]
     fn an_effect_comes_with_the_users_own_values() {
         let _config = CONFIG.lock().unwrap_or_else(|e| e.into_inner());
-        let id = "g733:046d:0afe";
+        let id = ID;
         let set = |control: &str, value| Command::Set {
             device: id.into(),
             control: control.into(),
