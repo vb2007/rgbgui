@@ -2010,6 +2010,22 @@ async fn scenario() {
     // Only the clicks meant for the pause after a move fell into it: one after Dismiss, one each
     // after the banner came and went. Any other would have tested nothing.
     assert_eq!(ui.get_ignored_presses(), 3, "presses lost in the pause");
+    // the end of the app with About open over a text field: no panic (#470, see main)
+    crate::glue::bring_forward(&ui).unwrap();
+    select(&ui, "mock:motherboard").await;
+    element(&ui, "mock:motherboard/dled1/count")
+        .single_click(PointerEventButton::Left)
+        .await;
+    by_label(&ui, "About RGB GUI").invoke_accessible_default_action();
+    by_label(&ui, "Open repository"); // it is open
+    ui.hide().unwrap();
+    crate::glue::close_popups(&ui);
+    let window = ui.as_weak();
+    drop(ui);
+    assert!(
+        window.upgrade().is_none(),
+        "something still holds the window"
+    );
     connection.finish(Duration::from_secs(5));
     drop(keepalive);
     DONE.set(true);
