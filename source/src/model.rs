@@ -71,6 +71,7 @@ pub enum Kind {
     },
     Strip {
         led_count: usize,
+        /// 0: the count is fixed, and the driver refuses every `Value::LedCount`.
         max_leds: usize,
         colors: Vec<Option<Rgb>>,
     },
