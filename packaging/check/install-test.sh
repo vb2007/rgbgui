@@ -87,6 +87,20 @@ done
 echo "== custom prefix /opt/rgbgui"; snap >/tmp/before5
 ./install.sh --prefix /opt/rgbgui 2>&1 | grep "systemd reads only"; ./uninstall.sh --prefix /opt/rgbgui >/dev/null 2>&1; snap >/tmp/after5
 echo "left behind:"; comm -3 /tmp/before5 /tmp/after5 | grep -v '/home/tester/.config' || true
+echo "== folders that are links stay links, and new ones are open to everyone (#518)"
+mkdir -p /opt/real/bin /opt/linked && echo mine >/opt/real/bin/mine && ln -s /opt/real/bin /opt/linked/bin
+mkdir /opt/linked/share && ln -s ../../real /opt/linked/share/icons
+mkdir /opt/linked/share/applications && chmod 2775 /opt/linked/share/applications
+(umask 077; ./install.sh --prefix /opt/linked >/dev/null 2>&1)
+for d in bin share/icons; do if test -L /opt/linked/$d; then echo "$d is still a link"; else echo "LINK REPLACED: $d"; fi; done
+if cmp -s rgbgui /opt/real/bin/rgbgui && test -e /opt/real/hicolor/48x48/apps/io.github.vb2007.rgbgui.png; then echo "installed through them"; else echo "NOT INSTALLED THROUGH THEM"; fi
+echo "rights that were there: $(stat -c %a /opt/linked/share/applications)"
+closed=$(find /opt/linked/ /opt/real/hicolor -type d ! -perm -755); if test -z "$closed"; then echo "umask 077: no closed folder"; else echo "CLOSED FOLDERS: $closed"; fi
+umask 077; SUDO_USER=tester ./install.sh --prefix /opt/linked --autostart >/dev/null 2>&1; umask 022
+stat -c 'the user'"'"'s entry follows the umask: %a' /home/tester/.config/autostart/rgbgui-apply.desktop
+SUDO_USER=tester ./uninstall.sh --prefix /opt/linked >/dev/null 2>&1
+if test -L /opt/linked/bin && test -e /opt/real/bin/mine && ! test -e /opt/real/bin/rgbgui; then echo "uninstalled through them"; else echo "UNINSTALL BROKE A LINK"; fi
+rm -rf /opt/linked /opt/real /home/tester/.config/autostart
 echo "== another install's fan helper, its curves and the group stay (#428)"
 cp /tmp/stub/systemctl /tmp/stub-systemctl
 cat >/tmp/stub/systemctl <<'STUB'
