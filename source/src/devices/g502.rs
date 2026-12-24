@@ -1686,7 +1686,7 @@ impl<T: Read + Write> Session<T> {
             // the next try backs up what this one left
             self.backup_dir = None;
             io::Error::other(format!(
-                "repairing profile {} failed: {e}; your changes are kept, so you can save again",
+                "repairing profile {} failed: {e}; your changes are kept until you quit the app, so you can save again",
                 self.active
             ))
         })?;
@@ -1700,7 +1700,7 @@ impl<T: Read + Write> Session<T> {
         self.cut.as_ref().map(|_| {
             format!(
                 "save first: profile {} is incomplete on the mouse, and this page has its only \
-                 complete copy with your changes",
+                 complete copy with your changes. To give them up, quit the app",
                 self.active
             )
         })
@@ -4252,6 +4252,7 @@ mod tests {
             if tries < 3 {
                 let e = r.unwrap_err().to_string();
                 assert!(e.contains("repairing profile 1 failed"), "{e}");
+                assert!(e.contains("until you quit the app"), "{e}");
                 let starts = writes(&m, from).iter().filter(|w| w.0 == 6).count();
                 assert_eq!(starts, 1, "one try each time it's pressed");
             }
@@ -4374,10 +4375,13 @@ mod tests {
 
     #[test]
     fn a_save_whose_answer_was_lost_counts_as_saved() {
-        let mut m = cut_off_save("lost-answer", |f, new| {
-            f.sectors.insert(1, new);
-        });
-        assert_eq!(says(&mut m), "Saved");
+        for current in [1, 2] {
+            let mut m = cut_off_save("lost-answer", |f, new| {
+                f.sectors.insert(1, new);
+                f.current = current;
+            });
+            assert_eq!(says(&mut m), "Saved");
+        }
     }
 
     #[test]
