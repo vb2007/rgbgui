@@ -64,7 +64,7 @@ The app itself never controls a fan. A small service that runs as root, `rgbgui-
 
 Good to know:
 
-- It leaves every fan alone until you pick a curve. A curve never goes below a minimum speed, and if something gets too hot, the fan runs at full speed.
+- It leaves every fan alone until you pick a curve. A curve never goes below a minimum speed, and if the graphics card gets too hot, its fan runs at full speed.
 - Your curves are saved and run from boot, without the app. After a boot, and when you pick a curve for a fan on Automatic, the fan runs at full speed for about 5 s, as the helper checks that it obeys.
 - When the helper stops, it hands every fan back to its firmware. After an NVIDIA driver update, reboot before the helper starts again: until then it can't hand the GPU's fans back.
 - It reads the GPU's temperature every second, which can keep a laptop's NVIDIA GPU from going to sleep.
@@ -160,7 +160,7 @@ The version with magnetic switches, on its cable (USB `3151:4015`).
 
 - A preset: comfort, sensitive, gaming or custom
 - In the Custom preset, for each key: actuation point, release point and rapid trigger
-- In the Custom preset, a key mode for each key: toggle (hold or connect the dots), mod-tap (hold and tap actions, hold time) or DKS (start point and a 4×4 trigger grid). Switching a key to another mode clears the extra actions (mod-tap's tap, DKS actions 2 to 4) that the new mode doesn't use.
+- In the Custom preset, a key mode for each key: toggle (hold or connect the dots), mod-tap (hold and tap actions, hold time) or DKS, dynamic keystroke (start point and a 4×4 trigger grid). Switching a key to another mode clears the extra actions (mod-tap's tap, DKS actions 2 to 4) that the new mode doesn't use.
 
 **Keys and macros**
 
@@ -236,7 +236,7 @@ HyperX Fury and FURY Beast DDR4 RGB sticks (SMBus address `0x27`), on a board wi
 Its RGB Fusion 2 lighting (USB `048d:5702`).
 
 - For each zone (LED_C1, LED_C2, D_LED1, D_LED2 and the chipset accent): the mode, colour, brightness, speed and the effect's own options
-- Modes: off, static, pulse, flash, double flash, colour cycle, random and, on the ARGB headers, per LED
+- Effects: off, static, pulse, flash, double flash, colour cycle, random and, on the ARGB headers, per LED
 - For the ARGB headers: LED count and colour order, with a calibration ruler and a colour-order test. They're kept in [`calibration.conf`](#files-the-app-writes). The board's own effects use the colour order stored on the board, which "Use this order for hardware effects too" changes.
 - White balance for each zone: None, Light, Medium or Strong
 - Reset lighting
@@ -244,7 +244,7 @@ Its RGB Fusion 2 lighting (USB `048d:5702`).
 
 **Good to know**
 
-- In the per LED mode, an LED that shows "—" is off. The colours you paint aren't kept when the app quits.
+- With the effect per LED, an LED that shows "—" is off. The colours you paint aren't kept when the app quits.
 - White balance doesn't correct colours the board picks itself, in the cycle, random and palette effects.
 - The two zones that could be checked don't keep their lighting: after a full power-off, the D_LED2 header came back white and the chipset accent orange-ish ([#74](https://github.com/vb2007/rgbgui/issues/74)). Restoring it is planned ([#287](https://github.com/vb2007/rgbgui/issues/287)).
 
@@ -380,8 +380,8 @@ All screenshots are of demo mode.
 | The About dialog, with the Slint attribution | A key map: select keys, pick an action or a key combination, apply |
 | ![Macro editor](docs/screenshots/macros.png) | ![Screen picture](docs/screenshots/screen-picture.png) |
 | A macro: key presses, delays and mouse steps, with the device's byte limits | A screen picture: the file as it will be sent, and what was sent this session |
-| ![Dynamic keystroke](docs/screenshots/dks.png) | ![Scenes page](docs/screenshots/scenes-page.png) |
-| Dynamic keystroke: pick a key, then what it does at each stage of travel | The Scenes page: one look on every device, what each device did, and saved scenes |
+| ![DKS actions](docs/screenshots/dks.png) | ![Scenes page](docs/screenshots/scenes-page.png) |
+| DKS (dynamic keystroke): pick a key, then what it does at each stage of travel | The Scenes page: one look on every device, what each device did, and saved scenes |
 
 ## Development
 

@@ -791,7 +791,7 @@ impl SteamController {
     /// Why nothing can be sent to the controller right now, if so.
     fn blocked(&self) -> Option<&'static str> {
         if self.status.steam {
-            Some("Steam is running and owns the controller")
+            Some("Steam or another program is using the controller")
         } else if self.status.connected != Some(true) {
             Some("the controller isn't connected")
         } else {
@@ -824,7 +824,7 @@ impl SteamController {
     fn build_controls(&self) -> Vec<Control> {
         let s = self.status;
         let steam = if s.steam {
-            "Running (it owns the controller; this app only reads)"
+            "Running, or another program has the controller open (this app only reads)"
         } else {
             "Not running"
         };
@@ -847,7 +847,8 @@ impl SteamController {
         };
         let mut out = vec![
             Control::new("steam", "Steam client", Kind::Readout(steam.into())),
-            Control::new("connection", "Controller", Kind::Readout(connection.into())),
+            Control::new("connection", "Controller", Kind::Readout(connection.into()))
+                .help("Needs Linux 7.3 or newer."),
             Control::new("battery", "Battery", Kind::Readout(battery)),
             Control::new("buzz", "Test buzz (right pad)", Kind::Action)
                 .group("Actions")
@@ -937,9 +938,9 @@ impl SteamController {
             .group(ADVANCED)
             .help(
                 "Instead of \"Hold the controller\", these commands turn off the mouse mode \
-                 (lizard_mode) of hid-steam, the kernel's driver. The LED and settings then stay, \
-                 and outside Steam the controller works as a gamepad, but not as a mouse. They \
-                 need root, so run them yourself in a terminal; this app never asks for root.",
+                 (lizard_mode) of hid-steam, the kernel's driver. The LED and settings then stay \
+                 until the controller powers off, and outside Steam it works as a gamepad, but not \
+                 as a mouse. The commands need root, so run them yourself in a terminal; this app never asks for root.",
             )
         });
         out
@@ -1009,7 +1010,9 @@ impl SteamController {
             self.release();
             self.forget_levels();
             self.status.steam = true;
-            return Err(io::Error::other("Steam started: not writing"));
+            return Err(io::Error::other(
+                "Steam or another program took the controller: not writing",
+            ));
         }
         Ok(())
     }
@@ -2517,7 +2520,13 @@ mod tests {
             Kind::Readout("87 %, charging".into())
         );
         let led = find(&c, "led_brightness").unwrap();
-        assert!(!led.enabled && led.unavailable.unwrap().contains("Steam is running"));
+        assert!(
+            !led.enabled
+                && led
+                    .unavailable
+                    .unwrap()
+                    .contains("Steam or another program")
+        );
         assert!(matches!(led.kind, Kind::Slider { value, .. } if value.is_nan()));
         assert!(!find(&c, "hold").unwrap().enabled);
         // Not connected.

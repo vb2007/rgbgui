@@ -124,8 +124,8 @@ async fn scenario() {
     // the banner capitalises the driver's message
     assert!(text.contains("Permission denied"), "banner says {text}");
 
-    // A drop-down shows every option (#232): the mock keyboard's Mode has 11, past the 6
-    // Fluent's own list showed. (Its Mode also shows or hides Colour and Speed: Static hides
+    // A drop-down shows every option (#232): the mock keyboard's Effect has 11, past the 6
+    // Fluent's own list showed. (Its Effect also shows or hides Colour and Speed: Static hides
     // Speed, Wave hides Colour, Off hides both, the rest show both.)
     select(&ui, "mock:keyboard").await;
     let effects = [
@@ -222,8 +222,8 @@ async fn scenario() {
     until("Down after a pick", opened).await;
     key(&ui, "\u{1b}");
     until("closed by Escape", closed).await;
-    // A pick that shows other controls keeps the focus on Mode (#272): Static to Snake by
-    // keyboard adds Speed, and Down then still opens Mode
+    // A pick that shows other controls keeps the focus on Effect (#272): Static to Snake by
+    // keyboard adds Speed, and Down then still opens Effect
     set(&ui, "mock:keyboard/mode", "Static");
     until("Static", || mode_is(0)).await;
     mode().single_click(PointerEventButton::Left).await;
@@ -239,7 +239,7 @@ async fn scenario() {
     })
     .await;
     key(&ui, &keys(slint::platform::Key::DownArrow));
-    until("Down still on Mode", opened).await;
+    until("Down still on Effect", opened).await;
     key(&ui, "\u{1b}");
     until("closed by Escape", closed).await;
     // a change of the controls shown while the list is open keeps the box and its list,
@@ -862,7 +862,9 @@ async fn scenario() {
         find(&ui, "mock:keyboard/macros/keep")
             .and_then(|e| e.accessible_description())
             .as_deref(),
-        Some("Macro 1 is bound to a key or button. Saving it empty leaves that key doing nothing."),
+        Some(
+            "Macro 1 is bound to a key or button. Saving it empty, if the device allows it, leaves that key doing nothing."
+        ),
     );
     press(&ui, "mock:keyboard/macros/keep");
     assert!(
@@ -1477,7 +1479,7 @@ async fn scenario() {
     backend.invoke_grid_set(5, 2); // Row 2, Bottom out: Hold to next
     assert!(backend.get_grid_edit().dirty);
     press(&ui, "mock:keyboard/save"); // 100 ms, so the write waits behind it
-    by_label(&ui, "Apply Dynamic keystroke to key Q").invoke_accessible_default_action();
+    by_label(&ui, "Apply DKS actions to key Q").invoke_accessible_default_action();
     let q = || dks().keys.row_data(15).unwrap();
     assert!(q().pending, "the applied key isn't pending");
     let shows = |t: &str| {
@@ -1495,8 +1497,7 @@ async fn scenario() {
     assert!(!backend.get_grid_edit().dirty);
     // Discard drops staged cells
     backend.invoke_grid_set(0, 2);
-    by_label(&ui, "Discard the Dynamic keystroke changes to key Q")
-        .invoke_accessible_default_action();
+    by_label(&ui, "Discard the DKS actions changes to key Q").invoke_accessible_default_action();
     let e = backend.get_grid_edit();
     assert!(
         !e.dirty && e.cells.row_data(0) == Some(1),
@@ -1517,8 +1518,7 @@ async fn scenario() {
         Some(1),
         "the last column offered more than None and Tap"
     );
-    by_label(&ui, "Discard the Dynamic keystroke changes to key Q")
-        .invoke_accessible_default_action();
+    by_label(&ui, "Discard the DKS actions changes to key Q").invoke_accessible_default_action();
 
     // The tray's quick scenes go through the Link, numbered like every command (#81): a scene
     // sent that way reaches the mock devices.
@@ -1966,7 +1966,7 @@ async fn scenario() {
     until("asked about both", asked).await;
     assert_eq!(
         backend.get_unsaved(),
-        format!("{on_mouse}\n• Mock Keyboard: changes to Dynamic keystroke, key Q")
+        format!("{on_mouse}\n• Mock Keyboard: changes to DKS actions, key Q")
     );
     assert_eq!(quits.get(), 10);
     // the answer drops the edits, not a write sent since (a scene from the tray); called off by
@@ -2012,9 +2012,31 @@ async fn scenario() {
     assert_eq!(ui.get_ignored_presses(), 3, "presses lost in the pause");
     crate::glue::bring_forward(&ui).unwrap();
     sliders(&ui).await;
-    // the end of the app with About open over a text field: no panic (#470, see main)
     crate::glue::bring_forward(&ui).unwrap();
     select(&ui, "mock:motherboard").await;
+    // a strip whose LED count is fixed (RAM) has no count to edit; one at its maximum has (#498)
+    let strip = control(&ui, "mock:motherboard", "dled1");
+    for (max, editable) in [(0.0, false), (strip.value, true), (strip.max, true)] {
+        let strip = Control {
+            max,
+            ..strip.clone()
+        };
+        replace(&ui, "mock:motherboard", strip);
+        assert!(find(&ui, "mock:motherboard/dled1/fill").is_some());
+        let count = find(&ui, "mock:motherboard/dled1/count");
+        assert_eq!(count.is_some(), editable, "of at most {max}");
+    }
+    // "Fill all" is off with no LEDs to fill
+    for (value, on) in [(0.0, false), (strip.value, true)] {
+        let strip = Control {
+            value,
+            ..strip.clone()
+        };
+        replace(&ui, "mock:motherboard", strip);
+        let fill = element(&ui, "mock:motherboard/dled1/fill");
+        assert_eq!(fill.accessible_enabled(), Some(on), "{value} LEDs");
+    }
+    // the end of the app with About open over a text field: no panic (#470, see main)
     element(&ui, "mock:motherboard/dled1/count")
         .single_click(PointerEventButton::Left)
         .await;
@@ -2461,6 +2483,13 @@ fn layer_off(ui: &AppWindow, off: bool) {
     }
     .into();
     rows.set_row_data(i, c);
+}
+
+/// Puts `c` in place of the device's control of that id, until the device's next update.
+fn replace(ui: &AppWindow, device: &str, c: Control) {
+    let device = devices(ui).into_iter().find(|d| d.id == device).unwrap();
+    let i = device.controls.iter().position(|x| x.id == c.id).unwrap();
+    device.controls.set_row_data(i, c);
 }
 
 /// Gives a control another label (and an action its caption, the key modes the AK820's longest),

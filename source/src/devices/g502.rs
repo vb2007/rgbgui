@@ -844,11 +844,11 @@ pub fn decode_battery(p: &[u8]) -> (u16, Option<&'static str>) {
     let mv = u16::from_be_bytes([p[0], p[1]]);
     let flags = p[2];
     let state = (flags & 0x80 != 0).then_some(match flags & 0x07 {
-        0 if flags & 0x10 != 0 => "trickle charging",
-        0 => "charging",
-        1 => "full",
-        2 => "not charging",
-        _ => "charge error",
+        0 if flags & 0x10 != 0 => "Trickle charging",
+        0 => "Charging",
+        1 => "Full",
+        2 => "Not charging",
+        _ => "Charge error",
     });
     (mv, state)
 }
@@ -1571,18 +1571,17 @@ impl<T: Read + Write> Session<T> {
         let erased = original.iter().all(|&b| b == 0xFF);
         let repair = !crc_ok(original) && !erased;
         let ours = (self.unit, sector);
+        let n = sector - self.profiles; // as the page counts them
         if repair && !self.is_cut(sector, original) {
             return Err(refuse(format!(
-                "macro sector {sector}'s CRC is wrong; it stays as it is"
+                "Macro {n} on the mouse is damaged (its CRC is wrong); it stays as it is"
             )));
         }
         self.check_writable()?;
         self.backup_sector(sector, original)?;
         self.check_writable()?;
         if self.read_sector(sector)? != *original {
-            return Err(refuse(format!(
-                "macro sector {sector} changed on the mouse"
-            )));
+            return Err(refuse(format!("Macro {n} changed on the mouse")));
         }
         let Err(e) = self.write_raw(sector, data) else {
             return Ok(());
@@ -1593,7 +1592,7 @@ impl<T: Read + Write> Session<T> {
             let known = self.cut_sectors.entry(ours).or_default();
             known.extend([*data].into_iter().chain(left));
             return Err(io::Error::other(format!(
-                "repairing macro sector {sector} failed: {e}; save the macro again to retry"
+                "repairing Macro {n} failed: {e}; save the macro again to retry"
             )));
         }
         let back = if erased { sealed_macro(&[]) } else { *original };
@@ -1620,7 +1619,7 @@ impl<T: Read + Write> Session<T> {
             }
         };
         Err(io::Error::other(format!(
-            "writing macro sector {sector} failed: {e}; {restore}"
+            "writing Macro {n} failed: {e}; {restore}"
         )))
     }
 
@@ -2577,10 +2576,12 @@ impl<T: Read + Write> Session<T> {
                     p.binding(b) == target || (self.gshift && p.gshift_binding(b) == target)
                 })
             };
-            let why = if runs(&self.flash) && !runs(&self.staged) {
-                "save the unbinding first"
-            } else {
-                "unbind it before emptying the macro"
+            let why = match (runs(&self.staged), runs(&self.flash)) {
+                (true, _) => "unbind it before emptying the macro",
+                (false, true) => "save the unbinding first",
+                (false, false) => {
+                    "it's in another onboard profile, so unbind it there before emptying the macro"
+                }
             };
             return Err(refuse(format!("a button runs {}; {why}", now.name)));
         }
@@ -2686,7 +2687,7 @@ impl<T: Read + Write> Session<T> {
                     "This replaces the shown profile's settings (report rate, DPI levels, \
                      buttons, G-Shift buttons, lighting and name) with the factory settings. \
                      Nothing is written to the mouse until Save to mouse; Discard changes \
-                     undoes it.",
+                     goes back to the saved settings.",
                 )
                 .group("Profile"),
         );
@@ -2839,7 +2840,10 @@ impl<T: Read + Write> Session<T> {
         // button is held) only on a mouse that has one, then the macro slots they can run.
         let buttons = Control::new("buttons", "Buttons", self.key_map(false)).group("Buttons");
         // the Status that says so is at the top, out of view here
-        v.push(buttons.help("Changes wait until you press Save to mouse at the top of the page."));
+        v.push(buttons.help(
+            "Changes wait until you press Save to mouse at the top of the page. A key combination \
+             is one key with any of Ctrl, Shift, Alt and Super, or a single media key.",
+        ));
         if self.gshift {
             let bank = self.key_map(true);
             v.push(Control::new("gshift_buttons", "G-Shift buttons", bank).group("Buttons"));
@@ -2856,7 +2860,7 @@ impl<T: Read + Write> Session<T> {
         v.push(Control::new("macros", "Macros", macros).group("Macros"));
         if let Some(dir) = &self.backup_dir {
             let text = format!(
-                "What your changes replaced on the mouse is in {}",
+                "What your changes replaced on the mouse is in {}; earlier backups are beside it",
                 dir.display()
             );
             v.push(Control::new("backup", "Backup", Kind::Readout(text)).group("Macros"));
@@ -3677,18 +3681,18 @@ mod tests {
 
     #[test]
     fn decodes_getters_from_the_live_mouse() {
-        assert_eq!(decode_battery(&[0x10, 0x77, 0x81]), (4215, Some("full")));
+        assert_eq!(decode_battery(&[0x10, 0x77, 0x81]), (4215, Some("Full")));
         assert_eq!(
             decode_battery(&[0x0F, 0xA0, 0x80]),
-            (4000, Some("charging"))
+            (4000, Some("Charging"))
         );
         assert_eq!(
             decode_battery(&[0x0F, 0xA0, 0x90]),
-            (4000, Some("trickle charging"))
+            (4000, Some("Trickle charging"))
         );
         assert_eq!(
             decode_battery(&[0x0F, 0xA0, 0x82]),
-            (4000, Some("not charging"))
+            (4000, Some("Not charging"))
         );
         // Without external power the low bits mean nothing.
         assert_eq!(decode_battery(&[0x0E, 0xD8, 0x01]), (3800, None));
@@ -3983,7 +3987,7 @@ mod tests {
         assert_eq!(s.firmware, "MPM 17.00 B0008");
         assert_eq!(s.effect_ids, [vec![0, 1, 3, 0x0A], vec![0, 1, 3, 0x0A]]);
         let c = s.controls().unwrap();
-        assert_eq!(find(&c, "battery"), &Kind::Readout("full (4215 mV)".into()));
+        assert_eq!(find(&c, "battery"), &Kind::Readout("Full (4215 mV)".into()));
         assert!(matches!(
             find(&c, "dpi3"),
             Kind::Slider {
@@ -4017,6 +4021,13 @@ mod tests {
         assert_eq!(name(8), "Battery indicator");
         assert_eq!(name(5), "DPI shift");
         assert!(!options.iter().any(|o| o.starts_with("Custom")));
+        // a second `help` would replace the first
+        let help = c.iter().find(|c| c.id == "buttons").unwrap().help.clone();
+        let help = help.unwrap();
+        assert!(
+            help.contains("Save to mouse") && help.contains("A key combination is one key"),
+            "{help}"
+        );
         let Kind::Macros { macros, steps, .. } = find(&c, "macros") else {
             panic!()
         };
@@ -8124,7 +8135,8 @@ mod tests {
             let (mut s, st, _tmp) = session_with(name, |f| {
                 f.sectors.insert(6, bytes);
             });
-            let Kind::Macros { macros, .. } = s.macros_kind().unwrap() else {
+            let kind = s.macros_kind().unwrap();
+            let Kind::Macros { macros, .. } = &kind else {
                 panic!()
             };
             assert!(macros.iter().all(|m| m.steps.is_none()), "{name}");
@@ -8134,6 +8146,10 @@ mod tests {
                 steps: Some(vec![]),
                 bound: false,
             };
+            // what the editor says before anything is sent (#500)
+            let page = Control::new("macros", "Macros", kind).apply(&Value::Macro(1, m.clone()));
+            let e = page.unwrap_err().to_string();
+            assert!(e.contains("can't read any macro"), "{name}: {e}");
             let e = s.set_macro(1, &m).unwrap_err().to_string();
             let why = match name {
                 "bad-crc" => "Macro 1 on the mouse is damaged",
@@ -8825,6 +8841,8 @@ mod tests {
             .unwrap();
         s.set("save", &Value::Trigger).unwrap();
         let written = st.borrow().sectors[&6];
+        let bound = st.borrow().sectors[&1];
+        st.borrow_mut().sectors.insert(2, bound); // profile 2 runs it too
         s.controls().unwrap(); // the page shows it
         for steps in [vec![], vec![Step::Scroll { dx: 0, dy: 0 }]] {
             let e = s.set_macro(0, &m(steps.clone())).unwrap_err().to_string();
@@ -8838,6 +8856,10 @@ mod tests {
             .unwrap();
         let e = s.set_macro(0, &m(vec![])).unwrap_err().to_string();
         assert!(e.contains("save the unbinding first"), "{e}");
+        s.set("save", &Value::Trigger).unwrap();
+        s.controls().unwrap();
+        let e = s.set_macro(0, &m(vec![])).unwrap_err().to_string();
+        assert!(e.contains("in another onboard profile"), "{e}");
         assert_eq!(st.borrow().sectors[&6], written, "nothing written");
     }
 

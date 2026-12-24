@@ -200,8 +200,6 @@ struct Gpu {
     open: Open,
     bus: Option<Box<dyn Bus>>,
     firmware: Option<Identity>,
-    /// A failed identify, kept so it isn't re-sent on every change.
-    refused: Option<String>,
     /// What we last wrote; the device can't report it.
     state: Vec<Control>,
     /// The last change failed, so the card may show only part of it: Save would keep that for
@@ -249,10 +247,8 @@ fn initial_state() -> Vec<Control> {
         Control::new("color", "Colour", Kind::Color(None)),
         Control::new("speed", "Speed", slider(SPEED_MAX as f32)),
         Control::new("brightness", "Brightness", slider(BRIGHTNESS_MAX as f32)),
-        Control::new(
-            "raw_color",
-            "Raw colour (skip GCC's LED scaling)",
-            Kind::Toggle(Some(false)),
+        Control::new("raw_color", "Raw colour", Kind::Toggle(Some(false))).help(
+            "Sends the colour exactly as chosen. Off, it's dimmed as Gigabyte Control Center does.",
         ),
         Control::new("save", "Save to card", Kind::Action),
     ]
@@ -265,7 +261,6 @@ impl Gpu {
             open,
             bus: None,
             firmware: None,
-            refused: None,
             state: initial_state(),
             change_failed: false,
             slept: None,
@@ -282,18 +277,9 @@ impl Gpu {
     }
 
     fn bus(&mut self) -> io::Result<&dyn Bus> {
-        if let Some(why) = &self.refused {
-            return Err(io::Error::other(why.clone()));
-        }
         if self.bus.is_none() {
             let bus = (self.open)(&self.adapter)?;
-            match identify(bus.as_ref()) {
-                Ok(id) => self.firmware = Some(id),
-                Err(e) => {
-                    self.refused = Some(format!("identify failed, not writing: {e}"));
-                    return Err(e);
-                }
-            }
+            self.firmware = Some(identify(bus.as_ref())?); // or the next change asks again
             self.bus = Some(bus);
         }
         Ok(self.bus.as_deref().expect("just opened"))
@@ -421,7 +407,7 @@ impl Device for Gpu {
         };
         let fw = self
             .firmware
-            .map_or("unknown until first change".into(), firmware);
+            .map_or("Unknown until first change".into(), firmware);
         let mut list: Vec<_> = self.state.iter().filter(shown).cloned().collect();
         let save = list.iter_mut().find(|c| c.id == "save");
         if let Some(save) = save {
@@ -456,6 +442,7 @@ impl Device for Gpu {
             let frames = commands(&next)?;
             // before the first frame: a sleep between two of them counts too
             let slept = (self.asleep)();
+            self.bus()?; // a failure here sent no frame, so Save stays as it was
             let written = self.write_all(&frames);
             self.change_failed = written.is_err();
             written?;
@@ -678,13 +665,38 @@ mod tests {
     }
 
     #[test]
-    fn wrong_identify_writes_nothing_and_is_not_resent() {
+    fn a_wrong_identify_is_asked_again_and_nothing_else_is_sent() {
         FAKE.with_borrow_mut(|f| f.reply = [0xAB, 0x10, 0x52, 0x07]);
         let mut g = gpu();
-        assert!(g.set("color", &Value::Color([1, 2, 3])).is_err());
-        assert!(g.set("color", &Value::Color([1, 2, 3])).is_err());
-        assert_eq!(take_log(), vec![IDENTIFY.to_vec()]);
+        for _ in 0..3 {
+            g.set("color", &Value::Color([1, 2, 3])).unwrap_err();
+            g.set("save", &Value::Trigger).unwrap_err();
+        }
+        assert_eq!(take_log(), vec![IDENTIFY.to_vec(); 6]);
         assert!(is_unknown(kind(&g.state, "color")));
+        assert_eq!(g.save_off(), None, "no change reached the card");
+    }
+
+    #[test]
+    fn a_bus_error_at_the_identify_leaves_save_alone_and_the_next_change_goes_through() {
+        let mut g = gpu();
+        let fail_next = || FAKE.with_borrow_mut(|f| f.fail_at = Some(f.log.len()));
+        fail_next();
+        g.set("mode", &Value::Index(4)).unwrap_err();
+        assert!(take_log().is_empty());
+        assert_eq!(g.save_off(), None);
+        g.set("mode", &Value::Index(4)).unwrap();
+        assert_eq!(take_log()[..2], [IDENTIFY.to_vec(), PREPARE.to_vec()]);
+        // a change that failed on its way keeps Save off through a failed identify
+        fail_next();
+        g.set("mode", &Value::Index(1)).unwrap_err();
+        assert_eq!(g.save_off(), Some(SAVE_OFF));
+        fail_next();
+        g.set("mode", &Value::Index(1)).unwrap_err();
+        assert!(take_log().is_empty());
+        assert_eq!(g.save_off(), Some(SAVE_OFF));
+        g.set("mode", &Value::Index(1)).unwrap();
+        assert_eq!(g.save_off(), None);
     }
 
     #[test]
@@ -937,7 +949,7 @@ mod tests {
         assert_eq!(ids(&mut g), ["mode", "brightness", "save", "firmware"]);
         assert_eq!(MODE_VALUES[4], Mode::ColorCycle);
         let fw = g.controls().unwrap().pop().unwrap().kind;
-        assert_eq!(fw, Kind::Readout("unknown until first change".into()));
+        assert_eq!(fw, Kind::Readout("Unknown until first change".into()));
     }
 
     #[test]
