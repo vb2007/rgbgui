@@ -431,7 +431,7 @@ pub fn send(bus: &dyn Bus, writes: &[Write]) -> io::Result<()> {
 /// Workaround, not a fix: one DIMM sometimes misses part of a send (#44 live run: a colour
 /// frame once, a burst of LED writes once), and the other DIMM's ACK on the shared address
 /// hides it. Every write sets an absolute value, so a second pass is harmless, and a repeat
-/// healed the loss. The cause is still open (#64).
+/// healed the loss. The cause was never found: it would save about 50 ms per change (#64).
 pub const PASSES: usize = 2;
 /// Sleep after each apply (`E1←03`) inside a pass.
 pub const APPLY_PAUSE: Duration = Duration::from_millis(20);
@@ -512,7 +512,7 @@ pub fn identify(spd: &[u8]) -> Option<Dimm> {
 // Breathing is left out: on these DIMMs it stays dark, even with every timer set (#44). Both
 // DIMMs run the animated colour effects and take a new colour and DD inside them: from dark to
 // red to blue in Blink, Heartbeat, Comet and Bounce, live on 2026-12-22 (#69). The far DIMM's
-// dark run in #8 (DD←64 ignored after an animated mode frame) didn't come back; #64 tracks it.
+// dark run in #8 (DD←64 ignored after an animated mode frame) didn't come back (#64).
 const MODES: [&str; 11] = [
     "Static",
     "Blink",
