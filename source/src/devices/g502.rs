@@ -1161,6 +1161,12 @@ impl<T: Read + Write> Session<T> {
         if self.active == u.active && self.flash.0 == u.staged.sealed() {
             return;
         }
+        // another profile's damage doesn't keep this one from being saved
+        let other = format!("profile {} ", self.active);
+        let why = self.read_only.as_deref();
+        if self.active != u.active && why.is_some_and(|w| w.starts_with(&other)) {
+            self.read_only = None;
+        }
         self.active = u.active;
         self.flash = u.flash;
         self.staged = u.staged;
@@ -2679,7 +2685,7 @@ fn scene_plan(scene: &Scene, read_only: Option<&str>) -> ScenePlan {
     if let Some(why) = read_only {
         return ScenePlan::unsupported(&format!("the mouse can't show changes now: {why}"));
     }
-    const UNSAVED: &str = "shown, not saved to the mouse: Save or Discard before switching profiles; a replug or Discard reverts it";
+    const UNSAVED: &str = "shown, not saved to the mouse: Save or Discard before switching profiles; after a replug the change is still unsaved, but the lights may be the saved ones again";
     let mut changes = Vec::new();
     for z in 0..ZONES {
         let (effect, color) = match *scene {
@@ -3876,6 +3882,37 @@ mod tests {
         m.press("save@1", Value::Trigger).unwrap();
         assert_eq!(m.dpi1(1), 1200);
         assert_eq!(m.mouse.0.borrow().sectors[&2], two);
+    }
+
+    #[test]
+    fn a_damaged_other_profile_doesnt_stop_a_save_of_the_kept_one() {
+        let mut m = Cabled::new("lost-damaged");
+        m.press("dpi1@1", Value::Number(1200.0)).unwrap();
+        m.drop_out(|f| {
+            f.current = 2;
+            f.sectors.get_mut(&2).unwrap()[100] ^= 1;
+        });
+        let two = m.mouse.0.borrow().sectors[&2];
+        assert_eq!(status(&m.page()), &Kind::Readout("Unsaved changes".into()));
+        m.press("save@1", Value::Trigger).unwrap();
+        assert_eq!(m.dpi1(1), 1200);
+        // the page follows the mouse again, and that profile stays read-only
+        let page = m.page();
+        assert!(
+            matches!(status(&page), Kind::Readout(t) if t.contains("profile 2") && t.contains("damaged"))
+        );
+        m.press("dpi1@2", Value::Number(1200.0)).unwrap();
+        m.press("save@2", Value::Trigger).unwrap_err();
+        assert_eq!(m.mouse.0.borrow().sectors[&2], two);
+        // a damaged directory still stops everything
+        let mut m = Cabled::new("lost-directory");
+        m.press("dpi1@1", Value::Number(1200.0)).unwrap();
+        m.drop_out(|f| {
+            f.current = 2;
+            f.sectors.get_mut(&0).unwrap()[200] ^= 1;
+        });
+        m.press("save@1", Value::Trigger).unwrap_err();
+        assert_ne!(m.dpi1(1), 1200);
     }
 
     #[test]
