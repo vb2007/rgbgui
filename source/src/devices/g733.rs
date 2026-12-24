@@ -386,8 +386,9 @@ pub struct G733<T: Read + Write> {
     pushed: Arc<AtomicBool>,
     /// The 1F20 feature index, for the watcher; 0 until a read has used it.
     adc: Arc<AtomicU8>,
-    /// The link was lost (a timeout or I/O error) since the last full read or lighting write,
-    /// so the lights are unknown for a reason a reboot can hide behind.
+    /// The link was lost (a timeout or I/O error) since the last full read or lighting write:
+    /// a watcher's event since then counts as a power-on, and lights whose echo can't be read
+    /// are forgotten.
     lost: bool,
     /// The headset's last known echo, read or written. The factory one after any other means
     /// the headset restarted; one that is neither means something else wrote to it.
@@ -639,11 +640,17 @@ impl<T: Read + Write> G733<T> {
             // "save to headset" action once the power-cycle test shows what p12 does.
             let params = set_zone_effect(ZONES[zone].0, &effect, false);
             let s = self.session.as_mut().expect("open session");
-            s.hidpp.call(
+            let written = s.hidpp.call(
                 feature::COLOR_LED_EFFECTS,
                 func::LED_SET_ZONE_EFFECT,
                 &params,
-            )?;
+            );
+            if matches!(written, Err(hidpp::Error::Timeout)) {
+                // it may have landed, and the echo can't tell when the other zone was just
+                // written the same
+                self.lights[zone] = Light::default();
+            }
+            written?;
             next.remember(&effect);
             self.lights[zone] = next;
             self.echo = info.read_effect.then(|| echo(&params));
@@ -770,7 +777,23 @@ impl<T: Read + Write + Send> Device for G733<T> {
         self.with(Self::read_controls)
     }
     fn set(&mut self, control: &str, value: &Value) -> io::Result<()> {
-        self.with(|d| d.write(control, value))
+        self.with(|d| d.write(control, value)).map_err(|e| {
+            let zone = control
+                .split_once('.')
+                .and_then(|(z, _)| ZONES.iter().position(|&(_, id, _)| id == z));
+            match zone {
+                Some(z) if e.kind() == io::ErrorKind::InvalidInput && self.effect(z).is_none() => {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "pick the {} effect first: the headset can't report it",
+                            ZONES[z].2
+                        ),
+                    )
+                }
+                _ => e,
+            }
+        })
     }
     fn scene(&self, scene: &Scene) -> ScenePlan {
         scene_plan(scene)
@@ -1902,7 +1925,7 @@ mod driver_tests {
         d.controls().unwrap();
         assert_eq!(d.take_reconnected(), Some(Reconnect::PoweredOn));
         d.set("primary.effect", &Value::Index(1)).unwrap();
-        // the headset goes off while a read waits: a timeout, which clears the lights
+        // the headset goes off while a read waits: a timeout
         let mut s = sim.lock().unwrap();
         s.mute_after = Some(s.log.len());
         drop(s);
@@ -2045,6 +2068,43 @@ mod driver_tests {
         let c = d.controls().unwrap();
         assert_eq!(effect(&c, "logo"), None);
         assert_eq!(d.take_reconnected(), None);
+    }
+
+    #[test]
+    fn a_landed_write_the_echo_cant_tell_from_the_last_leaves_its_zone_unknown() {
+        // "All off" from Static: Top's Off lands, its reply is lost, and Bottom's Off just
+        // before reads back the same bytes
+        let (mut d, sim) = g733(baseline());
+        d.controls().unwrap();
+        d.take_reconnected();
+        for zone in ["logo", "primary"] {
+            d.set(&format!("{zone}.effect"), &Value::Index(1)).unwrap();
+        }
+        d.set("logo.effect", &Value::Index(0)).unwrap();
+        let mut s = sim.lock().unwrap();
+        s.mute_after = Some(s.log.len() + 1);
+        drop(s);
+        assert!(d.set("primary.effect", &Value::Index(0)).is_err());
+        let mut s = sim.lock().unwrap();
+        s.mute_after = None;
+        s.effects[1] = 0;
+        drop(s);
+        let c = d.controls().unwrap();
+        assert_eq!((effect(&c, "logo"), effect(&c, "primary")), (Some(0), None));
+        assert_eq!(d.take_reconnected(), None);
+    }
+
+    #[test]
+    fn a_parameter_without_a_known_effect_says_to_pick_one() {
+        // settings saved by v1.2.0 with only each zone's period, replayed after a power-on:
+        // the first zone is still known to be on the factory cycle
+        let (mut d, sim) = g733(baseline());
+        d.controls().unwrap();
+        d.set("logo.period", &Value::Number(3.0)).unwrap();
+        let e = d.set("primary.period", &Value::Number(3.0)).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidInput, "a restore goes on");
+        assert!(e.to_string().starts_with("pick the Top LEDs effect"), "{e}");
+        assert_eq!(sim.lock().unwrap().writes().len(), 1);
     }
 
     #[test]
