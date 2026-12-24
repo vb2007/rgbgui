@@ -176,10 +176,26 @@ fn without_a_backup_nothing_is_written() {
     let [old, new] = [4, 5].map(|k| steps(k, 1));
     let mut dev = showing(&old, vec![read(&blob(&old))]);
     let dir = dev.backup_dir.clone().unwrap();
-    dev.backup_dir = Some(dir.join("missing"));
-    assert!(save(&mut dev, &new).is_err());
+    std::fs::write(dir.join("file"), b"").unwrap();
+    let no_folder = dir.join("file/inside");
+    dev.backup_dir = Some(no_folder.clone());
+    let e = save(&mut dev, &new).unwrap_err().to_string();
+    assert!(e.contains(no_folder.to_str().unwrap()), "{e}");
     assert!(!wrote(&dev));
     backups(dir);
+}
+
+/// #429: a folder deleted since the last backup is made again.
+#[test]
+fn a_deleted_backup_folder_is_made_again() {
+    let [old, new] = [4, 5].map(|k| steps(k, 1));
+    let mut replies = read(&blob(&old));
+    replies.extend(read_back(&blob(&new)));
+    let mut dev = showing(&old, vec![replies]);
+    let dir = dev.backup_dir.clone().unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    save(&mut dev, &new).unwrap();
+    assert_eq!(backups(dir), [("macro-04.bin".into(), blob(&old))]);
 }
 
 /// Nothing to lose: an empty slot is written unseen, with no backup, and a slot that already

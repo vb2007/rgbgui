@@ -423,6 +423,21 @@ pub(crate) mod tests {
             }
         }
 
+        /// Two equal devices, at ports 11 and 12, in either order.
+        pub(crate) fn two(&self, swapped: bool) -> Vec<HidrawNode> {
+            let ports = if swapped { ["12", "11"] } else { ["11", "12"] };
+            let mut n = 2;
+            ports
+                .map(|port| {
+                    n += 1;
+                    self.plug(n, port);
+                    let node = self.found();
+                    self.unplug(n);
+                    node
+                })
+                .into()
+        }
+
         fn number(&self, node: &HidrawNode) -> io::Result<String> {
             let dev = locate(node)?;
             Ok(dev.file_name().unwrap().to_str().unwrap().to_string())
