@@ -64,7 +64,7 @@ The app itself never controls a fan. A small service that runs as root, `rgbgui-
 
 Good to know:
 
-- It leaves every fan alone until you pick a curve. A curve never goes below a minimum speed, and if something gets too hot, the fan runs at full speed.
+- It leaves every fan alone until you pick a curve. A curve never goes below a minimum speed, and if the graphics card gets too hot, its fan runs at full speed.
 - Your curves are saved and run from boot, without the app. After a boot, each of those fans runs at full speed for about 5 s, as the helper checks that it obeys.
 - When the helper stops, it hands every fan back to its firmware. After an NVIDIA driver update, reboot before the helper starts again: until then it can't hand the GPU's fans back.
 - It reads the GPU's temperature every second, which can keep a laptop's NVIDIA GPU from going to sleep.
