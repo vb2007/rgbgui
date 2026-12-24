@@ -123,7 +123,7 @@ The version with magnetic switches, on its cable (USB `3151:4015`).
 **Lighting**
 
 - 19 effects, with brightness, speed, direction and colour (7 presets, custom or rainbow)
-- A colour for each key, saved to the keyboard with "Apply key colours", and the choice of stored picture 1, 2 or 3
+- A colour for each key, saved to the keyboard with "Apply key colours", and the choice of stored picture 1, 2 or 3. Unsaved colours are kept for each picture. If another program changed the picture, the app says so before it replaces it.
 - Backlight on or off
 
 **Screen**
@@ -311,7 +311,7 @@ Each save of a `.conf` file first copies the old one to `<file>.bak`. If a file 
 - `$XDG_CONFIG_HOME/rgbgui/sound.conf`: the [headset equalizer](#headset-equalizer)'s switch, preset and bass boost. While the equalizer is on, its filter's configuration and log are in `$XDG_RUNTIME_DIR/rgbgui/`.
 - `$XDG_CONFIG_HOME/rgbgui/scenes.conf`: the scenes saved on the Scenes page, one `name=scene` line each under a `[scenes]` header (such as `[scenes]` then `evening=static:ff8000`). A line that isn't valid is skipped with a warning; a line without `=` makes the whole file count as damaged.
 - `$XDG_CONFIG_HOME/rgbgui/key-modes.conf`: the AK820 MAX keys this app put in a toggle, mod-tap or DKS mode, which the keyboard can't report back. If it can't be read, the app refuses toggle, mod-tap and DKS, Fn remaps, and key-mode or switch changes on keys whose mode it can't tell or that it put in those modes; fix it or restore `key-modes.conf.bak` (removing it forgets which keys are in those modes). A fixed file counts without a restart.
-- `$XDG_DATA_HOME/rgbgui/backup/` (default `~/.local/share/rgbgui/backup/`): before the first flash write of a session, the G502 driver saves all the mouse's profile sectors here, and the AK820 MAX driver saves each key layer before its first change on each connection and again if something else changed it since, and a macro each time before it is replaced.
+- `$XDG_DATA_HOME/rgbgui/backup/` (default `~/.local/share/rgbgui/backup/`): before the first flash write of a session, the G502 driver saves all the mouse's profile sectors here, and the AK820 MAX driver saves each key layer before its first change on each connection and again if something else changed it since, and a macro or a per-key picture each time before it is replaced.
 
 ## How it works
 

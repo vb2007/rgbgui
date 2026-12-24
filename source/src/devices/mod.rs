@@ -19,6 +19,7 @@
 //! meanwhile (#82).
 
 use crate::model::Device;
+use std::ffi::OsString;
 use std::fs::{File, TryLockError};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -59,6 +60,11 @@ drivers! {
     gigabyte_rtx4060ti,
 }
 
+/// Set once a live write test was opted in to, and taken once: a second open of the file would
+/// wait on this process's own lock.
+#[cfg(test)]
+static LIVE_LOCK: std::sync::OnceLock<Option<File>> = std::sync::OnceLock::new();
+
 /// True only when `RGBGUI_LIVE_WRITE` names exactly this test (its full path, as
 /// `cargo test` prints it). Write tests call it first and return when it says no. When it
 /// says yes, the test process holds the live lock until it exits.
@@ -68,9 +74,7 @@ pub fn live_write_opt_in(test: &str) -> bool {
         eprintln!("{test}: skipped, it writes to hardware; set RGBGUI_LIVE_WRITE={test} to run it");
         return false;
     }
-    // taken once: a second open of the file would wait on this process's own lock
-    static LOCK: std::sync::OnceLock<Option<File>> = std::sync::OnceLock::new();
-    LOCK.get_or_init(|| {
+    LIVE_LOCK.get_or_init(|| {
         // without a runtime directory there is no app to keep away either
         let file = File::options()
             .create(true)
@@ -85,6 +89,31 @@ pub fn live_write_opt_in(test: &str) -> bool {
         Some(file)
     });
     true
+}
+
+/// Where drivers save what they're about to overwrite: `$XDG_DATA_HOME/rgbgui/backup`, or
+/// `~/.local/share/rgbgui/backup`. Unit tests and demo mode get a private folder, so a test's
+/// data never looks like a real backup (#371); an opted-in live write test keeps the real one.
+pub fn backup_root() -> PathBuf {
+    #[cfg(test)]
+    let live = LIVE_LOCK.get().is_some();
+    #[cfg(not(test))]
+    let live = false;
+    let private = match live {
+        true => None,
+        false => crate::config::private_dir("backup"),
+    };
+    private
+        .unwrap_or_else(|| user_data_dir(|name| std::env::var_os(name)))
+        .join("backup")
+}
+
+fn user_data_dir(var: impl Fn(&str) -> Option<OsString>) -> PathBuf {
+    var("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .or_else(|| var("HOME").map(|h| PathBuf::from(h).join(".local/share")))
+        .unwrap_or_else(std::env::temp_dir)
+        .join("rgbgui")
 }
 
 fn live_lock_path() -> Option<PathBuf> {
@@ -163,6 +192,22 @@ mod tests {
         drop(file);
         assert!(!held(&path), "released with the guard");
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_test_never_backs_up_to_the_users_folder() {
+        let root = backup_root();
+        assert!(root.starts_with(std::env::temp_dir()), "{}", root.display());
+        // the app does, where it always has
+        let user = |set: &[(&str, &str)]| {
+            user_data_dir(|n| set.iter().find(|(k, _)| *k == n).map(|(_, v)| v.into()))
+        };
+        assert_eq!(
+            user(&[("HOME", "/home/u")]),
+            Path::new("/home/u/.local/share/rgbgui")
+        );
+        let both = [("HOME", "/home/u"), ("XDG_DATA_HOME", "/data")];
+        assert_eq!(user(&both), Path::new("/data/rgbgui"));
     }
 
     fn panics() -> io::Result<Vec<Box<dyn Device>>> {

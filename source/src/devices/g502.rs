@@ -5,6 +5,7 @@
 //! active profile and keeps every byte it doesn't understand. Protocol notes and the
 //! live feature table are in the research dossier on issue #9.
 
+use super::backup_root;
 use crate::hidpp::{self, DEVICE_INDEX_WIRED, Hidpp};
 use crate::model::{
     Action, Control, Device, DeviceKind, Key, Kind, Macro, MacroSize, Scene, ScenePlan, Step,
@@ -2853,14 +2854,6 @@ struct G502 {
     node: hidraw::HidrawNode,
     session: Option<Session<File>>,
     unsaved: Option<Unsaved>,
-}
-
-fn backup_root() -> PathBuf {
-    std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
-        .unwrap_or_else(std::env::temp_dir)
-        .join("rgbgui/backup")
 }
 
 impl G502 {
