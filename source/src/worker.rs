@@ -835,7 +835,12 @@ impl Slot {
             self.id
         );
         if !self.volatile.is_empty() {
-            let label = "Restore on reconnect";
+            // a write-only device never reconnects as far as the app can tell
+            let label = if self.write_only {
+                "Restore at start and after sleep"
+            } else {
+                "Restore on reconnect"
+            };
             let toggle = Control::new(restore::TOGGLE, label, Kind::Toggle(Some(self.restore.on)));
             controls.push(toggle.group("Restore"));
         }

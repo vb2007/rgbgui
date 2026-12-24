@@ -2265,6 +2265,25 @@ mod tests {
         std::mem::take(&mut *bus.log.lock().unwrap())
     }
 
+    #[test]
+    fn the_restore_switch_says_when_it_restores() {
+        let d = dram_on(&FakeBus::default());
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(Command::Refresh).unwrap();
+        drop(tx);
+        let labels = std::sync::Mutex::new(Vec::new());
+        crate::worker::run(vec![Box::new(d)], rx, |u| {
+            if let crate::worker::Update::Device(state) = u {
+                let toggle = |c: &&Control| c.id == crate::restore::TOGGLE;
+                let label = state.controls.iter().find(toggle).map(|c| c.label.clone());
+                labels.lock().unwrap().extend(label);
+            }
+        });
+        let want = "Restore at start and after sleep";
+        let labels = labels.into_inner().unwrap();
+        assert_eq!(labels.last().map(String::as_str), Some(want));
+    }
+
     /// The saved section of the sticks named `name`, which it removes.
     fn take_saved(name: &str) -> crate::config::Settings {
         use crate::config::{SETTINGS, load_in, save_in};
