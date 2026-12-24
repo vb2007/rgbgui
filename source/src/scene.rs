@@ -214,6 +214,8 @@ pub fn load_saved() -> Vec<(String, Scene)> {
 /// before) and returns the ones it holds now. Every other entry stays as it is there: one that
 /// can't be used, or was added or changed by hand since (#405). Refused when the file has
 /// something else than `old` under a name this adds, changes or deletes, or can't be read.
+/// A scene of `old` that's missing in the file comes back: that repairs a file emptied or cut
+/// short while the app runs, but also undoes a delete by hand.
 pub fn store_saved(
     old: &[(String, Scene)],
     new: &[(String, Scene)],
@@ -555,6 +557,14 @@ mod tests {
             write("broken line\n");
             assert_eq!(store_saved(&list, &list[1..]).unwrap(), list[1..]);
         }
+
+        // emptied while the app runs: the page's scenes come back
+        write("day=rainbow\nevening=off\n");
+        let mut list = load_saved();
+        std::fs::write(&path, "").unwrap();
+        save(&mut list, "new").unwrap();
+        let names: Vec<&str> = list.iter().map(|s| s.0.as_str()).collect();
+        assert_eq!(names, ["day", "evening", "new"]);
 
         // a file that can't be read is told and stays, whatever the .bak has
         let bytes = std::fs::read(&path).unwrap();
