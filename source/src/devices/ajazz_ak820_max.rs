@@ -1618,7 +1618,7 @@ fn all_controls(revision: &str, state: &State, host: &Host) -> Vec<Control> {
         Control::new(
             "hall_mt_note",
             "Leaving mod-tap",
-            Kind::Readout("The key keeps its hold action".into()),
+            Kind::Readout("Keeps the hold action; only DKS keeps the tap too".into()),
         )
         .group("Switches"),
         Control::new(
@@ -1822,8 +1822,8 @@ pub fn encode_change(
         // (verified live 2026-12-22, ak820_live_layer2_options)
         if options[0] & OPT_KEYBOARD_LOCK != 0 {
             return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "keyboard-lock bit is set; not writing options",
+                io::ErrorKind::Unsupported,
+                "the keyboard is locked, so its options can't be changed",
             ));
         }
         // read-modify-write of all three bytes keeps the bits this driver does not model
@@ -1872,10 +1872,7 @@ pub fn layer_guard(state: &State, what: &str) -> io::Result<()> {
     }
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
-        format!(
-            "{what} are written for layer 0 only; the keyboard is on layer {}",
-            state.profile
-        ),
+        format!("{what} can be changed on Layer 1 only: pick it under \"Active key layer\" first"),
     ))
 }
 
@@ -2298,6 +2295,23 @@ impl Layer {
     /// An auxiliary layer: written through `Link::write_binding`, never `Link::write`.
     fn aux(self) -> bool {
         Layer::AUX.contains(&self)
+    }
+
+    /// What the user is told when `write` or `write_ok` refuses an action.
+    fn refusal(self) -> io::Error {
+        let why = match self {
+            Layer::Base1 | Layer::Base2 => {
+                "Esc and Fn keep their own actions, and the knob can't be Fn or run a macro while held"
+            }
+            Layer::Fn => {
+                "on the Fn layer, the Fn key and the knob's turns keep their actions, no key can \
+                 be Fn, and the knob can't run a macro while held"
+            }
+            Layer::Tap1 | Layer::Dks3 | Layer::Dks4 => {
+                "Esc, Fn and the knob take no extra actions, and an extra action can't be Fn"
+            }
+        };
+        io::Error::new(io::ErrorKind::Unsupported, why)
     }
 
     /// Checks a write for this layer against the path it will take.
@@ -3589,7 +3603,6 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
         code: [u8; 4],
         forget: Option<u8>,
     ) -> io::Result<()> {
-        let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "bad keymap slot");
         let map = self.load_layer(layer)?;
         if map[usize::from(slot)] == code {
             // already so, if the keyboard agrees
@@ -3601,8 +3614,11 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
                 }
             });
         }
-        let report = layer.write(slot, code).ok_or_else(invalid)?;
-        layer.write_ok(&report)?; // a refused write leaves no backup file
+        // a refused write leaves no backup file
+        let report = layer.write(slot, code);
+        if !report.is_some_and(|r| layer.write_ok(&r).is_ok()) {
+            return Err(layer.refusal());
+        }
         // our own changes need no backup; anything else since then came from another program
         if self.stored.left[layer.index()] != Some(map) {
             let bytes: Vec<u8> = map.iter().flatten().copied().collect();
@@ -3720,6 +3736,10 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
     }
     fn scene(&self, scene: &Scene) -> ScenePlan {
         scene_plan(scene)
+    }
+    fn unsaved(&self) -> Option<String> {
+        let pictures: Vec<_> = self.host.edits.keys().map(|n| picture_name(*n)).collect();
+        (!pictures.is_empty()).then(|| format!("key colours not applied ({})", pictures.join(", ")))
     }
     fn id(&self) -> String {
         self.id.clone()
@@ -4694,7 +4714,7 @@ mod tests {
     fn options_are_not_written_while_the_keyboard_is_locked() {
         let mut dev = sim(&["86008000000000f9"]); // locked since the last read
         let e = dev.set("backlight", &Value::Bool(false)).unwrap_err();
-        assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(e.kind(), io::ErrorKind::Unsupported);
         assert!(sim_sets(&dev).is_empty());
     }
 
@@ -4711,6 +4731,7 @@ mod tests {
                 off,
             );
             crate::scene::run(&mut dev, &scene_plan(&scene)).unwrap();
+            assert_eq!(dev.unsaved(), None, "a scene isn't an edit to lose (#447)");
             sim_sets(&dev)
         };
         let (on, off) = ("8600000000000079", "8600100000000069");
@@ -5247,7 +5268,7 @@ mod tests {
         };
         let err = layer_guard(&layer2, "switch settings").unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::Unsupported);
-        assert!(err.to_string().contains("layer 4"));
+        assert!(err.to_string().contains("on Layer 1 only"), "{err}");
         let c = controls_for("1.13", &layer2, &Host::default());
         let enabled = |id: &str| c.iter().find(|c| c.id == id).unwrap().enabled;
         for id in LAYER0_CONTROLS {
@@ -5408,7 +5429,7 @@ mod tests {
         let frames = &dev.link.as_ref().unwrap().0.transport.frames;
         let pages: Vec<_> = frames.iter().filter(|f| f[0] == op::SET_USERPIC).collect();
         assert_eq!(pages, encode_userpic(&colors).iter().collect::<Vec<_>>());
-        assert!(!dev.host.unsaved());
+        assert!(!dev.host.unsaved() && dev.unsaved().is_none());
         backups(dev.backup_dir.take().unwrap());
     }
 
@@ -5459,6 +5480,9 @@ mod tests {
         assert!(e.to_string().contains("during the upload"), "{e}");
         assert_eq!(sim_sets(&dev), [op::SET_USERPIC; 7]);
         assert!(dev.host.unsaved(), "kept to be applied again");
+        // asked about before quitting (#447)
+        let lost = dev.unsaved().unwrap();
+        assert_eq!(lost, "key colours not applied (Picture 1)");
         backups(dev.backup_dir.take().unwrap());
     }
 
@@ -6045,6 +6069,24 @@ mod tests {
         ));
         dev.backup_dir = Some(dir);
         dev
+    }
+
+    /// Not `PermissionDenied`: the page would say "No permission" and name an opcode.
+    #[test]
+    fn an_action_a_key_cannot_take_is_refused_in_plain_words() {
+        let mut dev = sim_with_layers(&[]);
+        dev.stored.layers[Layer::Fn.index()] = Some([[0; 4]; 128]);
+        for (layer, slot, code, why) in [
+            (Layer::Base1, 0, [0, 0, 4, 0], "Esc and Fn keep"),
+            (Layer::Fn, 65, [0, 0, 4, 0], "on the Fn layer"),
+            (Layer::Tap1, 0, [0, 0, 4, 0], "no extra actions"),
+        ] {
+            let e = dev.write_slot(layer, slot, code, None).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::Unsupported);
+            assert!(e.to_string().contains(why), "{e}");
+        }
+        assert!(sim_sets(&dev).is_empty() && page_requests(&dev).is_empty());
+        assert!(!dev.backup_dir.unwrap().exists());
     }
 
     /// #355: what another program put in a layer after our first change is backed up as well;

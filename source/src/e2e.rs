@@ -862,7 +862,9 @@ async fn scenario() {
         find(&ui, "mock:keyboard/macros/keep")
             .and_then(|e| e.accessible_description())
             .as_deref(),
-        Some("Macro 1 is bound to a key or button. Saving it empty leaves that key doing nothing."),
+        Some(
+            "Macro 1 is bound to a key or button. Saving it empty, if the device allows it, leaves that key doing nothing."
+        ),
     );
     press(&ui, "mock:keyboard/macros/keep");
     assert!(
@@ -1774,6 +1776,9 @@ async fn scenario() {
     let keepalive = AppWindow::new().unwrap();
     keepalive.show().unwrap();
     keep.set(false);
+    // the mouse's changes from before; what's unsaved comes further down
+    let save_mouse = || backend.invoke_trigger("mock:mouse".into(), "save".into());
+    save_mouse();
     // a write queued: the window waits ("Finishing…"), then quits once it has run
     let before = saves();
     save(); // slow (100 ms)
@@ -1841,7 +1846,7 @@ async fn scenario() {
     barrier(&ui).await;
     // the tray's Quit (#427), with keep-running on and the window hidden: it comes forward,
     // waits for the write, then quits
-    let quit = crate::glue::ask_to_quit(&ui, &connection);
+    let quit = crate::glue::ask_to_quit(&ui, &connection, false);
     save();
     quit();
     assert!(ui.window().is_visible() && backend.get_finishing());
@@ -1871,6 +1876,139 @@ async fn scenario() {
     assert!(!ui.window().is_visible());
     quit();
     assert!(!ui.window().is_visible() && quits.get() == 7);
+    // unsaved changes (#447): the tray's Quit brings the hidden window forward and asks
+    let macro_name = "changes to Macro 1";
+    backend.invoke_macro_open("mock:keyboard".into(), "macros".into(), 0);
+    backend.invoke_macro_insert(0, 0);
+    assert!(backend.get_macro_edit().dirty);
+    quit();
+    assert_eq!(quits.get(), 7, "quit with an unsaved macro");
+    assert!(ui.window().is_visible() && !backend.get_finishing());
+    assert!(backend.get_unsaved().contains(macro_name));
+    // "Keep open" has the focus and says what would be lost; Escape does the same
+    let keep_open = by_label(&ui, "Keep open").accessible_description().unwrap();
+    assert!(keep_open.contains(macro_name), "{keep_open}");
+    key(
+        &ui,
+        &slint::SharedString::from(slint::platform::Key::Escape),
+    );
+    assert!(backend.get_unsaved().is_empty() && ui.window().is_visible());
+    // a show request cancels it, and so does closing the window with keep-running on
+    quit();
+    assert!(!backend.get_unsaved().is_empty());
+    crate::glue::bring_forward(&ui).unwrap();
+    assert!(backend.get_unsaved().is_empty());
+    quit();
+    close();
+    assert!(!ui.window().is_visible() && backend.get_unsaved().is_empty());
+    // without keep-running, closing the window asks too
+    crate::glue::bring_forward(&ui).unwrap();
+    keep.set(false);
+    close();
+    assert!(ui.window().is_visible() && backend.get_unsaved().contains(macro_name));
+    by_label(&ui, "Keep open").invoke_accessible_default_action();
+    assert!(backend.get_unsaved().is_empty() && quits.get() == 7);
+    // a save still queued isn't lost: no question, and it quits once that has run
+    save();
+    backend.invoke_macro_save();
+    close();
+    assert!(backend.get_finishing() && backend.get_unsaved().is_empty());
+    until("quit after the macro's save", || quits.get() == 8).await;
+    assert!(!backend.get_macro_edit().dirty && backend.get_unsaved().is_empty());
+    // what a driver reports, from the widget to the question: an edit, then its Save
+    crate::glue::bring_forward(&ui).unwrap();
+    let on_mouse = "• Mock Mouse: changes not saved to the mouse";
+    let asked = || !backend.get_unsaved().is_empty();
+    let keep_open = || by_label(&ui, "Keep open").invoke_accessible_default_action();
+    select(&ui, "mock:mouse").await;
+    set(&ui, "mock:mouse/dpi", "1600");
+    close();
+    until("asked about the mouse", asked).await;
+    assert_eq!((&*backend.get_unsaved(), quits.get()), (on_mouse, 8));
+    keep_open();
+    press(&ui, "mock:mouse/save");
+    close();
+    until("quit after the mouse's save", || {
+        quits.get() == 9 || asked()
+    })
+    .await;
+    assert!(!asked(), "asked about saved changes");
+    // the same with a refused write in between, which rebuilds the page's row
+    crate::glue::bring_forward(&ui).unwrap();
+    select(&ui, "mock:keyboard").await;
+    let red = slint::Color::from_rgb_u8(255, 0, 0);
+    backend.invoke_set_led_color("mock:keyboard".into(), "keys".into(), 0, red);
+    set(&ui, &format!("mock:keyboard/key-mode/{fn_led}"), "Normal");
+    until("the refusal", || {
+        devices(&ui)[0].state == crate::DeviceState::Error
+    })
+    .await;
+    close();
+    until("asked about the key colours", asked).await;
+    assert_eq!(
+        backend.get_unsaved(),
+        "• Mock Keyboard: key colours not applied"
+    );
+    keep_open();
+    save();
+    close();
+    until("quit after the keyboard's save", || {
+        quits.get() == 10 || asked()
+    })
+    .await;
+    assert!(!asked(), "asked about saved colours");
+    // a key of a grid, and what a driver reports, in one question
+    crate::glue::bring_forward(&ui).unwrap();
+    backend.invoke_grid_pick("mock:keyboard".into(), "dks".into(), 15);
+    let cell = backend.get_grid_edit().cells.row_data(0).unwrap();
+    backend.invoke_grid_set(0, if cell == 2 { 1 } else { 2 });
+    assert!(backend.get_grid_edit().dirty);
+    backend.invoke_set_value("mock:mouse".into(), "dpi".into(), 3200.0);
+    close();
+    until("asked about both", asked).await;
+    assert_eq!(
+        backend.get_unsaved(),
+        format!("{on_mouse}\n• Mock Keyboard: changes to Dynamic keystroke, key Q")
+    );
+    assert_eq!(quits.get(), 10);
+    // the answer drops the edits, not a write sent since (a scene from the tray); called off by
+    // a show request, the next Quit asks again
+    let quit_anyway = || by_label(&ui, "Quit anyway").invoke_accessible_default_action();
+    let before = saves();
+    save();
+    quit_anyway();
+    assert!(backend.get_finishing() && backend.get_unsaved().is_empty());
+    crate::glue::bring_forward(&ui).unwrap();
+    until("save ran", || saves() == before + 1).await;
+    barrier(&ui).await;
+    // an open pop-up closes first, so the question has the focus and takes the first click
+    by_label(&ui, "About RGB GUI").invoke_accessible_default_action();
+    until("About", || about(&ui).is_some()).await;
+    quit();
+    assert!(quits.get() == 10 && !backend.get_unsaved().is_empty());
+    assert!(about(&ui).is_none());
+    sleep(Duration::from_millis(50)).await;
+    key(
+        &ui,
+        &slint::SharedString::from(slint::platform::Key::Escape),
+    );
+    assert!(backend.get_unsaved().is_empty(), "Escape after About");
+    press(&ui, "mock:keyboard/reset");
+    let confirm = || ElementHandle::find_by_accessible_label(&ui, "Confirm: Factory reset").next();
+    until("the reset's question", || confirm().is_some()).await;
+    quit();
+    let at = middle(&by_label(&ui, "Quit anyway"));
+    // the pointer's first move there starts the guard against a double-click (ConfirmBody)
+    ui.window()
+        .dispatch_event(slint::platform::WindowEvent::PointerMoved { position: at });
+    sleep(PAUSE).await;
+    save();
+    mouse(&ui, at, true);
+    mouse(&ui, at, false);
+    assert!(backend.get_unsaved().is_empty(), "the first click");
+    assert_eq!(quits.get(), 10, "quit with a write queued");
+    until("quit after the write", || quits.get() == 11).await;
+    assert_eq!(saves(), before + 2);
     // Only the clicks meant for the pause after a move fell into it: one after Dismiss, one each
     // after the banner came and went. Any other would have tested nothing.
     assert_eq!(ui.get_ignored_presses(), 3, "presses lost in the pause");
@@ -2057,12 +2195,7 @@ async fn large_font(ui: &AppWindow) {
         let e = by_label(ui, label);
         e.absolute_position().y + e.size().height
     };
-    until("About", || {
-        ElementHandle::find_by_accessible_label(ui, "Close")
-            .next()
-            .is_some()
-    })
-    .await;
+    until("About", || about(ui).is_some()).await;
     assert!(end("Close") < 520.0, "Close ends at {}", end("Close"));
     assert!(end("Open repository") < end("Close"));
     by_label(ui, "Close").invoke_accessible_default_action();
@@ -2189,6 +2322,11 @@ fn by_label(ui: &AppWindow, label: &str) -> ElementHandle {
     ElementHandle::find_by_accessible_label(ui, label)
         .next()
         .unwrap_or_else(|| panic!("no element labelled {label}"))
+}
+
+/// The open About's Close button.
+fn about(ui: &AppWindow) -> Option<ElementHandle> {
+    ElementHandle::find_by_accessible_label(ui, "Close").next()
 }
 
 /// A search list's row; key caps show the same names, so match the role too.

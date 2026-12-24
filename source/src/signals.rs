@@ -118,15 +118,22 @@ mod tests {
             .args(["--exact", "signals::tests::ending_app", "--nocapture"])
             .env("RGBGUI_TEST_ENDING", write)
             .stdout(Stdio::piped());
-        if let Some(signal) = ignoring {
-            // SAFETY: signal() is allowed between fork and exec.
-            unsafe {
-                command.pre_exec(move || {
-                    libc::signal(signal, libc::SIG_IGN);
-                    Ok(())
-                })
-            };
-        }
+        // SAFETY: signal() is allowed between fork and exec.
+        unsafe {
+            command.pre_exec(move || {
+                // a shell starts background jobs with SIGINT ignored, which would stay so
+                for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+                    let ignored = ignoring == Some(signal);
+                    let action = if ignored {
+                        libc::SIG_IGN
+                    } else {
+                        libc::SIG_DFL
+                    };
+                    libc::signal(signal, action);
+                }
+                Ok(())
+            })
+        };
         let mut child = command.spawn().unwrap();
         let lines = BufReader::new(child.stdout.take().unwrap()).lines();
         let mut app = (child, lines);

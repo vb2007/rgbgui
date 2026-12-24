@@ -382,7 +382,7 @@ export component MacroEditor inherits VerticalLayout {
         color: Theme.muted;
     }
     if editing && !root.enabled: Text {
-        text: "This device doesn't take macro edits yet; the steps are read-only.";
+        text: "The macros can't be changed right now; the steps are read-only.";
         wrap: word-wrap;
         color: Theme.muted;
     }
@@ -398,13 +398,13 @@ export component MacroEditor inherits VerticalLayout {
         }
 
         if Backend.macro-edit.unread: Text {
-            text: "This slot couldn't be read from the device. Saving replaces whatever it holds, if the device allows it.";
+            text: "This slot isn't loaded yet, or couldn't be read. Saving replaces whatever it holds, if the device allows it.";
             wrap: word-wrap;
             color: Theme.muted;
         }
 
         if Backend.macro-edit.changed: Text {
-            text: "This macro has changed on the device since you opened it. Saving replaces it. \"Discard changes\" shows what the device has now.";
+            text: "The device holds something other than what you started from. Saving replaces it. \"Discard changes\" shows what the device has now.";
             wrap: word-wrap;
             color: Theme.warn;
         }
@@ -526,7 +526,7 @@ export component MacroEditor inherits VerticalLayout {
 
             confirm-body := ConfirmBody {
                 consequence := Text {
-                    text: Backend.macro-edit.name + " is bound to a key or button. Saving it empty leaves that key doing nothing.";
+                    text: Backend.macro-edit.name + " is bound to a key or button. Saving it empty, if the device allows it, leaves that key doing nothing.";
                     wrap: word-wrap;
                     color: Theme.text;
                 }
