@@ -773,12 +773,13 @@ impl Slot {
             false => &self.cache,
         };
         self.restore.record(self.volatile, control, value, shown);
-        // an effect comes with values of its own (a cycle's period): save those shown now, or
-        // the next start brings back older ones (#380)
+        // an effect comes with values of its own (a cycle's period): where an older one is
+        // saved, save the one shown now, or the next start brings the older one back (#380)
         let Some(zone) = control.strip_suffix("effect") else {
             return;
         };
-        for c in self.cache.iter().filter(|c| c.id.starts_with(zone)) {
+        let older = |c: &&Control| c.id.starts_with(zone) && self.restore.has(&c.id);
+        for c in self.cache.iter().filter(older).cloned().collect::<Vec<_>>() {
             let value = match c.kind {
                 Kind::Color(Some(rgb)) => Value::Color(rgb),
                 Kind::Slider { value, .. } => Value::Number(value),
