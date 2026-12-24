@@ -82,7 +82,8 @@ export struct Control {
         kind: ControlKind,
         disabled: bool,
     // why it's disabled: spoken with its name, and shown once per group, through the
-    // group-note on the group's first control (glue.rs note_unavailable)
+    // group-note on the group's first control (glue.rs note_unavailable); a key-map shows it
+    // under its keys instead
         unavailable: string,
         group-note: string,
     // what it does or costs, shown under its row

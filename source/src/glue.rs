@@ -880,7 +880,7 @@ pub fn connect(ui: &AppWindow) -> Connection {
     backend.on_apply_action(move |d, c, named, chord| {
         let Some(ui) = weak.upgrade() else { return };
         let devices = ui.global::<Backend>().get_devices();
-        let Some(control) = find(&devices, &d, &c) else {
+        let Some(control) = find(&devices, &d, &c).filter(|c| !c.disabled) else {
             return;
         };
         let action = match usize::try_from(named) {
@@ -1722,11 +1722,13 @@ fn device(d: worker::DeviceState) -> Device {
 }
 
 /// Puts why a group's controls are off on its first row, each reason once: the page shows it
-/// under the heading.
+/// under the heading. A key map says it under its own keys, where there's always a line: a note
+/// that comes and goes while the layers load would move the page (#469).
 fn note_unavailable(controls: &mut [Control]) {
     for group in controls.chunk_by_mut(|a, b| a.group == b.group) {
         let mut notes: Vec<String> = Vec::new();
-        for c in group.iter().filter(|c| !c.unavailable.is_empty()) {
+        let noted = |c: &&Control| !c.unavailable.is_empty() && c.kind != ControlKind::KeyMap;
+        for c in group.iter().filter(noted) {
             let note = format!("Unavailable: {}", c.unavailable);
             if !notes.contains(&note) {
                 notes.push(note);
@@ -2391,6 +2393,10 @@ mod tests {
         let notes: Vec<_> = rows.iter().map(|r| r.group_note.as_str()).collect();
         let both = "Unavailable: x\nUnavailable: y";
         assert_eq!(notes, [both, "", "", "", "Unavailable: x", ""]);
+        // a key map says it under its own keys (#469)
+        rows[4].kind = ControlKind::KeyMap;
+        note_unavailable(&mut rows);
+        assert_eq!(rows[4].group_note, "");
         let off: Vec<_> = rows.iter().map(|r| r.disabled).collect();
         assert_eq!(off, [false, true, true, true, true, false]);
     }

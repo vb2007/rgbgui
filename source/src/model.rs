@@ -237,8 +237,8 @@ pub struct Control {
     pub enabled: bool,
     /// Why a disabled control is off, in lowercase like an error message. The UI shows each
     /// reason once, at the top of the group; screen readers also hear it in the name of each
-    /// color, choice, slider, toggle and action; readouts and the large editors only get the
-    /// note at the top of the group.
+    /// color, choice, slider, toggle and action. A key map shows it in the line under its keys
+    /// instead; readouts and the other large editors only get the note at the top of the group.
     pub unavailable: Option<String>,
     /// What the control does or costs, in sentences: shown in full under its row.
     pub help: Option<String>,
