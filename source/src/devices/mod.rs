@@ -19,6 +19,7 @@
 //! meanwhile (#82).
 
 use crate::model::Device;
+use crate::transport::hidraw::HidrawNode;
 use std::ffi::OsString;
 use std::fs::{File, TryLockError};
 use std::io::{self, Write};
@@ -58,6 +59,19 @@ drivers! {
     gigabyte_fusion2,
     steam_controller,
     gigabyte_rtx4060ti,
+}
+
+/// The devices of one model with their ids, in port order: the first has the plain `id`, which
+/// the saved settings of a single one are under, and each further one has its port added, so
+/// a change never reaches another one (#424). Node numbers can differ at every start.
+fn unit_ids(id: &str, mut nodes: Vec<HidrawNode>) -> Vec<(String, HidrawNode)> {
+    nodes.sort_by(|a, b| a.phys.cmp(&b.phys));
+    let ids = nodes.into_iter().enumerate();
+    ids.map(|(i, node)| match i {
+        0 => (id.to_string(), node),
+        _ => (format!("{id}:{}", node.phys), node),
+    })
+    .collect()
 }
 
 /// Set once a live write test was opted in to, and taken once: a second open of the file would

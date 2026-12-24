@@ -109,9 +109,12 @@ fn each_replaced_picture_gets_a_backup_of_its_own() {
 fn without_a_backup_nothing_is_uploaded() {
     let mut dev = showing([1; 3]);
     apply_answers(&mut dev, [1; 3], PICTURE_1);
-    backups(dev.backup_dir.clone().unwrap()); // the folder is gone
+    let dir = dev.backup_dir.clone().unwrap();
+    backups(dir.clone());
+    std::fs::write(&dir, b"").unwrap(); // a file where the folder should be
     assert!(dev.set("keys_apply", &Value::Trigger).is_err());
     assert!(uploaded(&dev).is_empty() && dev.host.unsaved());
+    std::fs::remove_file(dir).unwrap();
 }
 
 /// The page had no colours for the picture (it's only read in the Per-key effect): the keys the

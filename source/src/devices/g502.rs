@@ -2766,7 +2766,9 @@ impl<T: Read + Write> Session<T> {
 
         // The buttons as key maps, the G-Shift bank (what each button does while a "G-Shift"
         // button is held) only on a mouse that has one, then the macro slots they can run.
-        v.push(Control::new("buttons", "Buttons", self.key_map(false)).group("Buttons"));
+        let buttons = Control::new("buttons", "Buttons", self.key_map(false)).group("Buttons");
+        // the Status that says so is at the top, out of view here
+        v.push(buttons.help("Changes wait until you press Save to mouse at the top of the page."));
         if self.gshift {
             let bank = self.key_map(true);
             v.push(Control::new("gshift_buttons", "G-Shift buttons", bank).group("Buttons"));
@@ -3034,24 +3036,30 @@ const VID: u16 = 0x046D;
 const PID: u16 = 0xC08D;
 
 pub fn probe() -> io::Result<Vec<Box<dyn Device>>> {
-    Ok(hidraw::find(VID, PID)
+    let mut nodes = hidraw::find(VID, PID);
+    // HID++ is the interface whose descriptor starts on the vendor page 0xFF00.
+    nodes.retain(|n| {
+        n.report_descriptor()
+            .is_ok_and(|d| d.starts_with(&[0x06, 0x00, 0xFF]))
+    });
+    let mice = mice(nodes).into_iter();
+    Ok(mice.map(|m| Box::new(m) as Box<dyn Device>).collect())
+}
+
+fn mice(nodes: Vec<hidraw::HidrawNode>) -> Vec<G502> {
+    super::unit_ids("g502:046d:c08d", nodes)
         .into_iter()
-        // HID++ is the interface whose descriptor starts on the vendor page 0xFF00.
-        .filter(|n| {
-            n.report_descriptor()
-                .is_ok_and(|d| d.starts_with(&[0x06, 0x00, 0xFF]))
+        .map(|(id, node)| G502 {
+            id,
+            node,
+            session: None,
+            kept: Kept::default(),
         })
-        .map(|node| {
-            Box::new(G502 {
-                node,
-                session: None,
-                kept: Kept::default(),
-            }) as Box<dyn Device>
-        })
-        .collect())
+        .collect()
 }
 
 struct G502 {
+    id: String,
     node: hidraw::HidrawNode,
     session: Option<Session<File>>,
     kept: Kept,
@@ -3103,7 +3111,7 @@ fn with_session<T: Read + Write, R>(
 
 impl Device for G502 {
     fn id(&self) -> String {
-        "g502:046d:c08d".into()
+        self.id.clone()
     }
     fn name(&self) -> String {
         "Logitech G502 LIGHTSPEED".into()
@@ -4651,6 +4659,27 @@ mod tests {
         m.press("macros", c.0).unwrap();
         assert_eq!(m.mouse.0.borrow().sectors[&6], c.1);
         assert!(macro_backups(&m).iter().any(|k| k.1 == b.1));
+    }
+
+    #[test]
+    fn two_mice_have_their_own_ids_whatever_order_they_are_found_in() {
+        for swapped in [false, true] {
+            let nodes = hidraw::tests::Tree::new("mice").two(swapped);
+            let two: Vec<_> = mice(nodes.clone())
+                .iter()
+                .map(|m| (m.id(), m.node.phys.clone()))
+                .collect();
+            let [first, second] = ["usb-11/input2", "usb-12/input2"].map(String::from);
+            let want = [
+                ("g502:046d:c08d".to_string(), first),
+                (format!("g502:046d:c08d:{second}"), second),
+            ];
+            assert_eq!(two, want, "swapped: {swapped}");
+            for node in nodes {
+                assert_eq!(mice(vec![node])[0].id(), "g502:046d:c08d", "one alone");
+            }
+        }
+        assert!(mice(Vec::new()).is_empty());
     }
 
     /// The mouse on a port, for the worker: replugged right after the page's first read, with

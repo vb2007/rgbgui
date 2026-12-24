@@ -10,9 +10,9 @@
 //!   `[scenes]` section of `name=scene` lines, through `read_in` and `save_in`. A file of its
 //!   own, so a bad hand edit there can't void the restore settings. Lines there that can't be
 //!   used stay through every save (#405).
-//! - `key-modes.conf`: the AK820 MAX keys this app put in a toggle, mod-tap or DKS mode,
-//!   which the board can't report back (`devices::ajazz_ak820_max`), through `try_load_in` and
-//!   `save_in`.
+//! - `key-modes.conf`: the AK820 MAX keys this app put in a toggle, mod-tap or DKS mode, and in
+//!   a section of their own (`<id>/values`) the switch values it last set per key. The board
+//!   can't report either back (`devices::ajazz_ak820_max`). Through `try_load_in` and `save_in`.
 //! - `sound.conf` (`SOUND`): the headset equalizer done on this PC (`devices::g733_sound`),
 //!   through `load_in` and `save_in`.
 //!

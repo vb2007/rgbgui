@@ -4,6 +4,8 @@
 use std::io::{self, Read};
 use std::os::fd::FromRawFd;
 use std::sync::atomic::{AtomicI32, Ordering};
+use std::thread::sleep;
+use std::time::Duration;
 
 /// The eventfd the handler counts up. Never closed: a later signal still writes to it.
 static ASKED: AtomicI32 = AtomicI32::new(-1);
@@ -16,43 +18,64 @@ extern "C" fn on_signal(_: libc::c_int) {
     unsafe { libc::write(ASKED.load(Ordering::SeqCst), one.as_ptr().cast(), one.len()) };
 }
 
-/// From now on the first SIGTERM, SIGINT or SIGHUP calls `ended`, on a thread of its own,
-/// instead of ending the process. A second SIGTERM or SIGINT ends it at once. A second SIGHUP
-/// doesn't: systemd sends one right behind the SIGTERM when it stops a login session.
+/// `timeout` sends its SIGTERM twice within milliseconds: only a signal after this ends the
+/// process at once.
+const AGAIN: Duration = Duration::from_millis(500);
+/// How long the queued writes may take. systemd kills an autostarted program 5 s after the
+/// SIGTERM (other parts of a login session after 90 s).
+const DRAIN: Duration = Duration::from_secs(3);
+/// When the process ends even if a write never comes back.
+const LAST: Duration = Duration::from_secs(if cfg!(test) { 5 } else { 60 });
+
+/// From now on the first SIGTERM, SIGINT or SIGHUP doesn't end the process. Instead, on a
+/// thread of its own: `ended` is called at once, `hurry` after `DRAIN` (drop what is still
+/// queued), and the process ends after `LAST`. From `AGAIN` on, a SIGTERM or SIGINT ends it at
+/// once. A SIGHUP never does: systemd sends one along with its SIGTERM.
 /// A signal that is ignored already (nohup) stays ignored. Call it once.
-///
-/// systemd waits 90 s before it kills what is left of a session. `Connection::finish` takes up
-/// to 15 s plus the command in progress, at most 40 s in tests with very slow devices.
-pub fn on_end(ended: impl FnOnce() + Send + 'static) -> io::Result<()> {
+pub fn on_end(
+    ended: impl FnOnce() + Send + 'static,
+    hurry: impl FnOnce() + Send + 'static,
+) -> io::Result<()> {
     // SAFETY: no pointers.
     let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC) };
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }
     ASKED.store(fd, Ordering::SeqCst);
+    let mut ours = vec![libc::SIGTERM, libc::SIGINT, libc::SIGHUP];
+    ours.retain(|signal| {
+        // SAFETY: a valid pointer to a zero-initialised struct; changes nothing.
+        let mut now: libc::sigaction = unsafe { std::mem::zeroed() };
+        unsafe { libc::sigaction(*signal, std::ptr::null(), &mut now) };
+        now.sa_sigaction != libc::SIG_IGN
+    });
+    let caught = ours.clone();
     std::thread::Builder::new()
         .name("signals".into())
         .spawn(move || {
             // SAFETY: ours, and never closed (see ASKED).
             let mut asked = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(fd) });
-            if asked.read_exact(&mut [0; 8]).is_ok() {
-                ended();
+            if asked.read_exact(&mut [0; 8]).is_err() {
+                return;
             }
+            ended();
+            sleep(AGAIN);
+            for signal in caught.into_iter().filter(|s| *s != libc::SIGHUP) {
+                // SAFETY: back to the default action.
+                unsafe { libc::signal(signal, libc::SIG_DFL) };
+            }
+            sleep(DRAIN - AGAIN);
+            hurry();
+            sleep(LAST - DRAIN);
+            // SAFETY: ends the process without its exit handlers, which would wait again.
+            unsafe { libc::_exit(1) }
         })?;
-    for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
-        // SAFETY: valid pointers, a handler that only writes to an fd, zero-initialised structs.
+    for signal in ours {
+        // SAFETY: a handler that only writes to an fd, and a zero-initialised struct.
         unsafe {
-            let mut old: libc::sigaction = std::mem::zeroed();
-            libc::sigaction(signal, std::ptr::null(), &mut old);
-            if old.sa_sigaction == libc::SIG_IGN {
-                continue;
-            }
             let mut action: libc::sigaction = std::mem::zeroed();
             action.sa_sigaction = on_signal as *const () as usize;
             action.sa_flags = libc::SA_RESTART;
-            if signal != libc::SIGHUP {
-                action.sa_flags |= libc::SA_RESETHAND;
-            }
             libc::sigemptyset(&mut action.sa_mask);
             libc::sigaction(signal, &action, std::ptr::null_mut());
         }
@@ -66,7 +89,6 @@ mod tests {
     use std::io::{BufRead, BufReader, Lines};
     use std::os::unix::process::{CommandExt, ExitStatusExt};
     use std::process::{Child, ChildStdout, Command, Stdio};
-    use std::time::Duration;
 
     /// The app's side of the tests below: does nothing in a normal run.
     #[test]
@@ -75,12 +97,12 @@ mod tests {
             return;
         };
         let (tx, rx) = std::sync::mpsc::channel();
-        on_end(move || tx.send(()).unwrap()).unwrap();
+        on_end(move || tx.send(()).unwrap(), || println!("hurry")).unwrap();
         println!("\nready");
         rx.recv_timeout(Duration::from_secs(20)).unwrap();
         println!("asked");
         // the write in progress
-        std::thread::sleep(Duration::from_millis(write.parse().unwrap()));
+        sleep(Duration::from_millis(write.parse().unwrap()));
         println!("finished");
     }
 
@@ -121,9 +143,10 @@ mod tests {
     fn each_signal_lets_the_write_in_progress_finish() {
         for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
             let mut app = app("500", None);
-            send(&app, signal);
-            // as systemd does at a shutdown
-            send(&app, libc::SIGHUP);
+            // twice, as `timeout` does, and as systemd does at a shutdown
+            for signal in [signal, signal, libc::SIGHUP] {
+                send(&app, signal);
+            }
             wait_for(&mut app, "asked");
             send(&app, libc::SIGHUP);
             wait_for(&mut app, "finished");
@@ -132,14 +155,29 @@ mod tests {
     }
 
     #[test]
-    fn a_second_ctrl_c_ends_it_at_once() {
+    fn a_later_ctrl_c_ends_it_at_once() {
         for signal in [libc::SIGTERM, libc::SIGINT] {
             let mut app = app("30000", None);
             send(&app, signal);
             wait_for(&mut app, "asked");
-            send(&app, signal);
-            assert_eq!(app.0.wait().unwrap().signal(), Some(signal));
+            // counts from AGAIN on
+            let ended = loop {
+                match app.0.try_wait().unwrap() {
+                    Some(status) => break status,
+                    None => send(&app, signal),
+                }
+                sleep(Duration::from_millis(100));
+            };
+            assert_eq!(ended.signal(), Some(signal));
         }
+    }
+
+    #[test]
+    fn a_write_that_never_returns_ends_at_the_last_limit() {
+        let mut app = app("30000", None);
+        send(&app, libc::SIGHUP);
+        wait_for(&mut app, "hurry");
+        assert_eq!(app.0.wait().unwrap().code(), Some(1));
     }
 
     #[test]
