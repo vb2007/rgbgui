@@ -515,6 +515,8 @@ struct Pushed {
     /// again.
     gone: bool,
     back: bool,
+    /// When the thread wakes the worker by itself, once: a read is due then.
+    wake_at: Option<Instant>,
 }
 
 impl Push {
@@ -540,19 +542,34 @@ impl Push {
             s.ear = ear.map(Arc::new);
             (s.connected, s.battery, s.heard_at) = (true, None, Some(Instant::now()));
         }
-        let _ = self.ring.0.send(&[0]); // a full queue wakes it too
+        self.ring();
+    }
+
+    /// Wakes the worker once, at `at`.
+    fn wake_at(&self, at: Instant) {
+        self.state().wake_at = Some(at);
+        self.ring();
+    }
+
+    fn ring(&self) {
+        let _ = self.ring.0.send(&[0]); // a full queue wakes the thread too
     }
 
     /// Takes in an input report; true if it changes what the page shows. Like hid-steam, it
-    /// takes input or a battery report without a `0x79` as connected too.
+    /// takes input or a battery report without a `0x79` as connected too, but not while a Turn
+    /// off settles: those may be its last ones.
     fn hear(&self, report: &[u8]) -> bool {
         let battery = parse_battery(report);
-        let connected = match (parse_wireless(report), report.first()) {
+        let wireless = parse_wireless(report);
+        let connected = match (wireless, report.first()) {
             (Some(connected), _) => connected,
             (None, Some(id)) if REPORTS_INPUT.contains(id) || battery.is_some() => true,
             _ => return false,
         };
         let mut s = self.state();
+        if wireless.is_none() && s.wake_at.is_some() {
+            return false;
+        }
         let before = (s.connected, s.battery);
         s.battery = battery.or(s.battery.filter(|_| connected && s.connected));
         s.connected = connected;
@@ -610,11 +627,23 @@ impl Push {
         }
     }
 
-    /// Blocks until the controller comes, goes or reports another battery state.
+    /// Blocks until the controller comes, goes or reports another battery state, or until
+    /// `Pushed::wake_at`.
     fn wait(&self, events: &fs::File, last: &mut Option<(String, String)>) -> io::Result<()> {
         let mut buf = [0u8; 8192];
         loop {
-            let ear = self.state().ear.clone();
+            let (ear, wait) = {
+                let mut s = self.state();
+                let left = s
+                    .wake_at
+                    .map(|t| t.saturating_duration_since(Instant::now()));
+                if left == Some(Duration::ZERO) {
+                    s.wake_at = None;
+                    return Ok(());
+                }
+                // rounded up, so it doesn't spin through the last millisecond; -1: no limit
+                (s.ear.clone(), left.map_or(-1, |t| t.as_millis() as i32 + 1))
+            };
             let pollfd = |fd: RawFd| libc::pollfd {
                 fd,
                 events: libc::POLLIN,
@@ -626,7 +655,7 @@ impl Push {
                 pollfd(ear.as_ref().map_or(-1, |e| e.as_raw_fd())), // -1: skipped
             ];
             // SAFETY: three valid pollfds, whose descriptors stay open during the call.
-            if unsafe { libc::poll(fds.as_mut_ptr(), 3, -1) } < 0 {
+            if unsafe { libc::poll(fds.as_mut_ptr(), 3, wait) } < 0 {
                 match io::Error::last_os_error() {
                     e if e.kind() == io::ErrorKind::Interrupted => continue,
                     e => return Err(e),
@@ -634,7 +663,7 @@ impl Push {
             }
             if fds[1].revents != 0 {
                 let _ = self.ring.1.recv(&mut buf);
-                continue; // with the ear there is now
+                continue; // with the ear and the time there are now
             }
             if let Some(mut ear) = ear.as_deref().filter(|_| fds[2].revents != 0) {
                 match ear.read(&mut buf) {
@@ -1396,7 +1425,14 @@ impl Device for SteamController {
                 })?;
                 // Off now: nothing it held is known, and it's gone until its Steam button. Say so
                 // at once, so both actions are disabled, and let hid-steam settle.
-                self.turned_off_at = Some(Instant::now());
+                let now = Instant::now();
+                self.turned_off_at = Some(now);
+                if let Some(push) = self.push.upgrade() {
+                    push.wake_at(now + OFF_SETTLE); // for what came meanwhile
+                    // a held controller's last report is too recent to count as silence
+                    let mut s = push.state();
+                    (s.connected, s.battery) = (false, None);
+                }
                 self.forget_levels();
                 self.status.connected = Some(false);
                 self.status.battery = None;
@@ -2317,7 +2353,13 @@ mod tests {
         r.d.poll().unwrap();
         let w = Watching::new(&mut r);
         r.d.set("turn_off", &Value::Trigger).unwrap();
-        r.d.turned_off_at = Some(Instant::now() + Duration::from_secs(3600));
+        let push = r.d.push.upgrade().unwrap();
+        let end = r.d.turned_off_at.unwrap() + OFF_SETTLE;
+        assert_eq!(push.state().wake_at, Some(end));
+        // the settling lasts until this test ends it, however slow the machine is
+        let later = Instant::now() + Duration::from_secs(3600);
+        r.d.turned_off_at = Some(later);
+        push.wake_at(later);
         // As logged on 2026-12-24: our open and close, then the real disconnect; here with a
         // battery report in between as well.
         r.unregistered(&w);
@@ -2335,12 +2377,68 @@ mod tests {
         assert_eq!(r.d.status.connected, Some(false), "its last report");
         r.unregistered(&w);
         assert_eq!(r.d.status.connected, Some(false));
-        // the Steam button at once, still within the grace after our close
+        // the Steam button at once: shown when the settling ends, with no further event
         r.registered(&w);
         assert_eq!(r.d.status.connected, Some(false));
         r.settled();
+        push.wake_at(Instant::now());
+        w.woke();
         r.d.poll().unwrap();
         assert_eq!(r.d.status.connected, Some(true));
+        w.quiet(); // woken once
+    }
+
+    #[test]
+    fn a_held_controller_stays_off_after_turn_off_until_it_reports_again() {
+        let mut r = Rig::new("rig-push-held-off", "Y");
+        r.d.poll().unwrap();
+        let w = Watching::new(&mut r);
+        r.d.set("hold", &Value::Bool(true)).unwrap();
+        w.slot.send(&battery_input(55)).unwrap();
+        w.woke();
+        r.d.poll().unwrap();
+        assert_eq!(r.d.status.connected, Some(true));
+        r.d.set("turn_off", &Value::Trigger).unwrap();
+        // Its last reports arrive after the command, and no 0x79 01 does.
+        w.slot.send(&[0x42; 54]).unwrap();
+        w.slot.send(&battery_input(55)).unwrap();
+        w.quiet();
+        r.settled();
+        r.d.push.upgrade().unwrap().wake_at(Instant::now());
+        w.woke();
+        r.d.poll().unwrap();
+        assert_eq!(
+            (r.d.status.connected, r.d.status.battery),
+            (Some(false), None)
+        );
+        w.slot.send(&[0x42; 54]).unwrap();
+        w.woke();
+        r.d.poll().unwrap();
+        assert_eq!(r.d.status.connected, Some(true));
+    }
+
+    #[test]
+    fn a_timed_wake_comes_by_itself_and_once() {
+        let mut r = Rig::new("rig-push-timed", "Y");
+        let w = Watching::new(&mut r);
+        let at = Instant::now() + Duration::from_millis(50);
+        r.d.push.upgrade().unwrap().wake_at(at);
+        w.woke();
+        assert!(Instant::now() >= at);
+        w.quiet();
+    }
+
+    #[test]
+    fn a_second_write_waits_for_its_own_re_register() {
+        let mut r = Rig::new("rig-push-twice", "Y");
+        r.d.poll().unwrap();
+        let w = Watching::new(&mut r);
+        for _ in 0..2 {
+            r.d.set("buzz", &Value::Trigger).unwrap();
+            r.unregistered(&w);
+            assert_eq!(r.d.status.connected, Some(true), "only re-registering");
+            r.registered(&w);
+        }
     }
 
     #[test]
