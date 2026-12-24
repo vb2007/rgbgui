@@ -2523,9 +2523,7 @@ fn backup_root() -> PathBuf {
 impl G502 {
     fn with<R>(&mut self, f: impl FnOnce(&mut Session<File>) -> io::Result<R>) -> io::Result<R> {
         if self.session.is_none() {
-            let file = hidpp::open_hidraw(&self.node.dev)?;
-            // The node number may now belong to another device after an unplug.
-            hidraw::verify(&file, &self.node)?;
+            let file = hidraw::open_with(&self.node, |p| hidpp::open_hidraw(p))?;
             self.session = Some(Session::open(file, backup_root())?);
         }
         let r = f(self.session.as_mut().unwrap());
