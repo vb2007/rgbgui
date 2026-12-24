@@ -4,30 +4,44 @@
 set -eu
 snap() { find / -xdev \( -path /proc -o -path /sys -o -path /dev -o -path /tmp -o -path /var/cache -o -path /var/lib/apt -o -path /var/lib/pacman -o -path /var/log -o -path /root \) -prune -o -print 2>/dev/null | sort; }
 # Stubs, so nothing here even tries to reach the host kernel or its udev.
-mkdir -p /tmp/stub && for c in udevadm modprobe; do printf "#!/bin/sh\necho stub: %s \"\$*\"\n" $c >/tmp/stub/$c; chmod +x /tmp/stub/$c; done
+mkdir -p /tmp/stub && for c in udevadm modprobe systemctl; do printf "#!/bin/sh\necho stub: %s \"\$*\"\n" $c >/tmp/stub/$c; chmod +x /tmp/stub/$c; done
 export PATH="/tmp/stub:$PATH"
 useradd -m tester
 mkdir -p /home/tester/.config/rgbgui && echo x >/home/tester/.config/rgbgui/calibration.conf
 chown -R tester:tester /home/tester/.config # the user's own, as in a real home
 mkdir /t && tar xzf /pkg/rgbgui-*-x86_64-linux.tar.gz -C /t && cd /t/rgbgui-*-x86_64-linux
 echo "== ldd"; ldd ./rgbgui | sed 's/ (0x[0-9a-f]*)//'
+echo "== ldd rgbgui-fand"; ldd ./rgbgui-fand | sed 's/ (0x[0-9a-f]*)//'
+echo "== fan helper --restore with no state (nothing to hand back: exits 0 without loading NVML)"
+./rgbgui-fand --restore --state /tmp/no-such-state --hwmon /tmp/no-such-hwmon 2>&1 && echo "rc=0" || echo "rc=$?"
 echo "== runtime packages"; sh -c "$PREP" >/dev/null 2>&1; ldd ./rgbgui | grep "not found" || echo "all libraries found"
 echo "== start (no display: expect a platform error, not a loader error)"; RGBGUI_MOCK=1 timeout 10 ./rgbgui 2>&1 | head -3 || true
 snap >/tmp/before
-echo "== install"; ./install.sh 2>&1
+echo "== install (as sudo from tester)"; SUDO_USER=tester ./install.sh 2>&1
 snap >/tmp/after1
 echo "== added by install"; comm -13 /tmp/before /tmp/after1
 echo "== install again"; ./install.sh >/dev/null 2>&1; snap >/tmp/after2
 if cmp -s /tmp/after1 /tmp/after2; then echo "idempotent: same files"; else echo "DIFFERENT after reinstall"; diff /tmp/after1 /tmp/after2 || true; fi
 echo "== installed desktop entry"; cat /usr/local/share/applications/io.github.vb2007.rgbgui.desktop | grep Exec
+echo "== fan helper units (paths point into the prefix)"; grep -h "^Exec" /usr/local/lib/systemd/system/rgbgui-fand.service
+grep -h "^ListenStream\|^SocketGroup" /usr/local/lib/systemd/system/rgbgui-fand.socket
+echo "== rgbgui group, tester in it"; getent group rgbgui
 command -v desktop-file-validate >/dev/null && desktop-file-validate /usr/local/share/applications/io.github.vb2007.rgbgui.desktop && echo desktop-file-validate OK
 echo "== uninstall (as sudo from tester)"; SUDO_USER=tester ./uninstall.sh 2>&1
 snap >/tmp/after3
 echo "== left behind vs before"; comm -3 /tmp/before /tmp/after3
 test -f /home/tester/.config/rgbgui/calibration.conf && echo "settings kept"
+getent group rgbgui >/dev/null && echo "rgbgui group kept" || echo "GROUP REMOVED without --purge"
+mkdir -p /etc/rgbgui && echo x >/etc/rgbgui/fans.conf  # curves the helper would have saved
 echo "== uninstall --purge"; SUDO_USER=tester ./uninstall.sh --purge 2>&1
+test -e /etc/rgbgui && echo "FAN CURVES STILL THERE" || echo "fan curves purged"
 test -e /home/tester/.config/rgbgui && echo "SETTINGS STILL THERE" || echo "settings purged"
-echo "== --prefix /usr/ (normalised to /usr)"; ./install.sh --prefix /usr/ >/dev/null 2>&1; ls /usr/bin/rgbgui /usr/lib/udev/rules.d/70-rgbgui.rules /usr/lib/modules-load.d/rgbgui-i2c.conf; ./uninstall.sh --prefix /usr/ >/dev/null 2>&1; snap >/tmp/after4; echo "left behind after prefix round:"; comm -3 /tmp/after3 /tmp/after4 | grep -v '/home/tester/.config' || true
+getent group rgbgui >/dev/null && echo "GROUP STILL THERE" || echo "rgbgui group purged"
+echo "== --prefix /usr/ (normalised to /usr)"; ./install.sh --prefix /usr/ >/dev/null 2>&1; ls /usr/bin/rgbgui /usr/lib/udev/rules.d/70-rgbgui.rules /usr/lib/modules-load.d/rgbgui-i2c.conf /usr/lib/rgbgui/rgbgui-fand /usr/lib/systemd/system/rgbgui-fand.socket; grep -h "^ExecStart=" /usr/lib/systemd/system/rgbgui-fand.service; ./uninstall.sh --prefix /usr/ >/dev/null 2>&1; snap >/tmp/after4; echo "left behind after prefix round:"; comm -3 /tmp/after3 /tmp/after4 | grep -v '/home/tester/.config' || true
+echo "== a user usermod can't add to the group (SUDO_USER=ghost): warns, still installs"
+if SUDO_USER=ghost ./install.sh >/tmp/ghost.log 2>&1; then echo "installed"; else echo "INSTALL FAILED rc=$?"; fi
+grep "rgbgui group" /tmp/ghost.log || true
+./uninstall.sh >/dev/null 2>&1
 echo "== bad args"; ./install.sh --prefix relative || echo "rc=$?"
 echo "== refused prefixes"
 for p in / /. /usr/..; do

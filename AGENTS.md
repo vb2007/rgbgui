@@ -174,8 +174,10 @@ Use live preview only during development, and keep it out of the build files.
 
 ## Working on the UI
 
-- Load the Slint skill (`slint:slint`) every time the UI changes, before you read or edit a `.slint` file.
+- Load the Slint skill (`slint:slint`) every time the UI changes, with no exceptions, before you read or edit the code.
+  That covers `.slint` files and Rust that changes what the UI shows, such as the labels, groups and order in a driver's `build_controls`.
   Follow its layout and polish references, and check each changed file with its `check_slint` preview, looking at the PNG.
+- Keep labels short, and put explanations in help text. Don't repeat the same warning on several controls.
 - Never cut text off unless all of it stays readable: wrap it or give it room.
   Where it has to be cut, such as a key cap, show it whole elsewhere (a tooltip, a status line, the page it leads to) and give screen readers all of it.
   Check at 960 px and with a larger desktop font; `source/tests/ui_text_fits.rs` enforces this, with an allowlist for text that has to be cut.

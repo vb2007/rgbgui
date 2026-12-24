@@ -21,7 +21,7 @@ use std::{
 };
 
 const HWMON: &str = "/sys/class/hwmon";
-const NVIDIA_GPUS: &str = "/proc/driver/nvidia/gpus";
+pub(crate) const NVIDIA_GPUS: &str = "/proc/driver/nvidia/gpus";
 
 /// One device for every hwmon chip (and NVIDIA GPU) on the machine. Probing only lists sysfs.
 pub fn probe() -> io::Result<Vec<Box<dyn Device>>> {
@@ -379,7 +379,7 @@ fn sensors(root: &Path) -> Vec<Control> {
 }
 
 /// The NVIDIA GPUs' PCI bus ids (`0000:01:00.0`), sorted.
-fn gpus(dir: &Path) -> Vec<String> {
+pub(crate) fn gpus(dir: &Path) -> Vec<String> {
     let mut v: Vec<String> = fs::read_dir(dir)
         .into_iter()
         .flatten()

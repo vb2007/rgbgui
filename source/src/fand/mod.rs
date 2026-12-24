@@ -363,8 +363,12 @@ impl Helper {
             return;
         };
         let Some(b) = self.backend(id) else {
-            self.log
-                .push(format!("{id}: no backend to restore it; entry kept"));
+            // retried every second: log it once, not each time
+            let msg = "no backend to restore it; entry kept".to_string();
+            if self.notes.get(id) != Some(&msg) {
+                self.log.push(format!("{id}: {msg}"));
+                self.notes.insert(id.into(), msg);
+            }
             return;
         };
         match b.restore(id, &saved) {
@@ -496,6 +500,11 @@ impl Drop for Helper {
 /// `--restore`: hand back every fan in the state file, after a kill or a crash. Returns the
 /// ids that couldn't be restored; their entries stay for the next try.
 pub fn restore_file(backends: &mut [Box<dyn Backend>], path: &Path) -> io::Result<Vec<String>> {
+    // no state file: the helper never wrote a fan (or isn't installed as a service), so there's
+    // nothing to hand back, and no /run/rgbgui-fand to write one into
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
     let mut state = State::load(path);
     let mut failed = Vec::new();
     let ids: Vec<String> = state.saved.keys().cloned().collect();
@@ -660,6 +669,16 @@ mod tests {
         );
         drop(h);
         assert_eq!(g.s.borrow().fans[0], (0, 40));
+    }
+
+    /// uninstall.sh runs --restore whether or not the helper ever ran.
+    #[test]
+    fn restore_with_no_state_file_has_nothing_to_do() {
+        let p = Paths::new("nostate");
+        let missing = p.dir.join("no-run-dir/state");
+        let mut b: Vec<Box<dyn Backend>> = vec![Box::new(Nvidia::new(FakeGpu::new(50)))];
+        assert!(restore_file(&mut b, &missing).unwrap().is_empty());
+        assert!(!missing.exists());
     }
 
     #[test]

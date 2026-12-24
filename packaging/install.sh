@@ -4,8 +4,9 @@ set -eu
 
 usage() {
     echo "Usage: sudo ./install.sh [--prefix DIR] [--autostart | --no-autostart]"
-    echo "Installs everything under DIR (default /usr/local). udev and modules-load.d read"
-    echo "only /usr and /usr/local, so pick one of those for the device rules to work."
+    echo "Installs everything under DIR (default /usr/local). udev, modules-load.d and systemd"
+    echo "read only /usr and /usr/local, so pick one of those for the device rules and the fan"
+    echo "helper's units to work. The fan helper (rgbgui-fand) is installed but not enabled."
     echo "--autostart restores your saved device settings at login (rgbgui --apply), through"
     echo "your autostart folder; --no-autostart removes that. Without either it asks in a"
     echo "terminal, and otherwise leaves it as it was (off on a first install)."
@@ -57,11 +58,24 @@ done
 install -Dm644 udev/70-rgbgui.rules "$prefix/lib/udev/rules.d/70-rgbgui.rules"
 install -Dm644 udev/rgbgui-i2c.conf "$prefix/lib/modules-load.d/rgbgui-i2c.conf"
 
+# The root fan helper (#195): installed, not enabled. The app sets its curves over the
+# socket, and it controls no fan until one is set; the units run it from this prefix.
+install -Dm755 rgbgui-fand "$prefix/lib/rgbgui/rgbgui-fand"
+for unit in rgbgui-fand.service rgbgui-fand.socket; do
+    install -d "$prefix/lib/systemd/system"
+    sed "s|/usr/lib/rgbgui/rgbgui-fand|$prefix/lib/rgbgui/rgbgui-fand|g" "systemd/$unit" \
+        >"$prefix/lib/systemd/system/$unit"
+    chmod 644 "$prefix/lib/systemd/system/$unit"
+done
+# The helper's socket is for this group; the user who ran sudo or doas joins it, below.
+getent group rgbgui >/dev/null || groupadd --system rgbgui
+
 # These fail inside a container; the files are in place, and a reboot applies them.
 try() { "$@" || echo "warning: '$*' failed; reboot to apply the device rules" >&2; }
 try modprobe i2c-dev
 try udevadm control --reload
 try udevadm trigger --subsystem-match=hidraw --subsystem-match=i2c-dev
+try systemctl daemon-reload
 
 for f in /etc/udev/rules.d/70-rgbgui.rules /etc/modules-load.d/rgbgui-i2c.conf; do
     if [ -e "$f" ]; then
@@ -75,6 +89,12 @@ done
 # environment: XDG_CONFIG_HOME counts only when the write drops to the user, and only inside
 # their home (pam_env can set root's own under plain sudo).
 user=${SUDO_USER:-${DOAS_USER:-root}}
+# the fan helper's socket group (#195): the user joins it (from their next login)
+if [ "$user" != root ]; then
+    # a user usermod can't edit (LDAP, SSSD, homed) mustn't stop the install half-way
+    usermod -aG rgbgui "$user" ||
+        echo "warning: couldn't add $user to the rgbgui group; to use the fan helper: sudo usermod -aG rgbgui $user" >&2
+fi
 home=$(getent passwd "$user" | cut -d: -f6)
 config=$home/.config
 if [ "$user" != root ] && [ -n "${XDG_CONFIG_HOME:-}" ]; then
@@ -164,4 +184,5 @@ Note: the I2C rule gives the logged-in user the whole chipset SMBus, including t
 RAM sticks' SPD EEPROMs, as the README explains.
 Start it from your app menu, or run: rgbgui
 $login
+The fan helper is installed but off; to turn it on: sudo systemctl enable --now rgbgui-fand.socket
 MSG

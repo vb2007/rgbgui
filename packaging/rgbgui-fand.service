@@ -1,6 +1,6 @@
 # The root fan helper (#186; design on #75). It owns every fan write, keeps the curves, and
 # hands each fan back to its firmware on stop, crash, kill or watchdog timeout.
-# Not installed by install.sh yet: it controls nothing until the GPU backend is reviewed.
+# install.sh installs it (not enabled); it controls nothing until a curve is set.
 [Unit]
 Description=RGB GUI fan helper (fan curves with a temperature failsafe)
 Requires=rgbgui-fand.socket
@@ -30,14 +30,16 @@ ProtectHome=yes
 PrivateTmp=yes
 PrivateNetwork=yes
 NoNewPrivileges=yes
-DeviceAllow=/dev/nvidiactl rw
-DeviceAllow=/dev/nvidia0 rw
+# NVML talks to the driver through its char devices (major 195: nvidiactl, nvidia0,
+# nvidia-modeset); nothing else under /dev (not nvidia-uvm, which is CUDA's)
+DeviceAllow=char-nvidia rw
 # NVIDIA's kernel module grants root-level calls (fan speed writes) only with CAP_SYS_ADMIN,
 # not to uid 0 as such (open-gpu-kernel-modules f6913565e860):
 #   src/nvidia/arch/nvalloc/unix/src/escape.c:
 #     secInfo.privLevel = osIsAdministrator() ? RS_PRIV_LEVEL_USER_ROOT : RS_PRIV_LEVEL_USER;
 #   kernel-open/common/inc/nv-linux.h: #define NV_IS_SUSER() capable(CAP_SYS_ADMIN)
-# To be shown in the first live step: the write fails cleanly without it, works with it.
+# Verified on fan 0 of an RTX 4060 Ti (driver 620.85.02): root without it is refused
+# ("Insufficient Permissions", nothing changed); with it the write works.
 # Nothing else: root's file ownership is enough for sysfs.
 CapabilityBoundingSet=CAP_SYS_ADMIN
 
