@@ -75,8 +75,10 @@ async fn scenario() {
     // (#357). Its element is there before, so the change is announced.
     assert_eq!(element(&ui, "file-notice").size().height, 0.0);
     let one = rgbgui::config::Settings::from([("a".to_string(), "1".to_string())]);
-    rgbgui::config::save_in("damaged.conf", "test", &one).unwrap();
     let damaged = rgbgui::config::file_path("damaged.conf").unwrap();
+    // before the first write: every file below is in the same directory, never the user's
+    assert!(damaged.starts_with(std::env::temp_dir()));
+    rgbgui::config::save_in("damaged.conf", "test", &one).unwrap();
     std::fs::write(&damaged, "[test]\na").unwrap();
     rgbgui::config::load_in("damaged.conf", "test");
     connection.sender()(rgbgui::worker::Command::Refresh);
@@ -448,7 +450,6 @@ async fn scenario() {
     .await;
     // demo mode keeps its settings in a private directory, never the user's
     let settings = rgbgui::config::file_path(rgbgui::config::SETTINGS).unwrap();
-    assert!(settings.starts_with(std::env::temp_dir()));
     until("settings saved", || {
         std::fs::read_to_string(&settings)
             .is_ok_and(|s| s.contains("[mock:mouse]\ncolor=color:ff8000\nrgbgui:restore=on\n"))
