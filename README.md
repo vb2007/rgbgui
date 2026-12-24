@@ -71,11 +71,11 @@ Before 0.55, `hyprland.conf` takes the same binds as `bind = SUPER, F9, exec, rg
 
 The RAM and the motherboard can't report their lighting or a power loss. Their switch is called "Restore at start and after sleep" and works a little differently from "Restore on reconnect":
 
-- The app writes your last look once each time it starts, after a suspend and on `rgbgui --apply`, even if another program changed the lighting meanwhile. A refresh writes nothing, except a restore that is still due because the first try failed or the app couldn't open the device before.
+- The app writes your last look once each time it starts, after a suspend and on `rgbgui --apply`, even if another program changed the lighting meanwhile. A refresh writes nothing, except a restore that is still due because the first try failed, or because the app couldn't open the device at its start or right after a suspend.
 - The last look is what you last set in the app, by hand or with a scene, per-LED colours included. Resetting the motherboard's lighting leaves nothing to restore.
 - Lighting you set before the app last started, with the switch off, is unknown to the app ("—") and isn't saved. Set it once with the switch on.
 - The app can't check that a restore took. It only notices a failed write, and a failed write never changes what is saved.
-- If a saved value can't be read (say, after an edit by hand), that motherboard zone, or the RAM, is left alone, and stderr names the value.
+- If a saved value can't be read (say, after an edit by hand), that motherboard zone, or the RAM, is left alone until you set a new look, and stderr names the value. Two things don't stop a restore: with an effect speed the app doesn't know, or a number out of range, the rest is restored and that setting stays at its default.
 
 | RAM | Motherboard |
 |---|---|
