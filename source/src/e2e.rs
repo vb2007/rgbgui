@@ -1606,6 +1606,13 @@ async fn large_font(ui: &AppWindow) {
     for device in ["mock:keyboard", "mock:mouse", "mock:motherboard"] {
         // from the second device on, the page is built at the last of these sizes
         select(ui, device).await;
+        // as long as the real devices' longest labels
+        for (id, label) in [
+            ("layer1", "Layer 1 taps (mod-tap), DKS action 2"),
+            ("save", "Use this order for hardware effects too"),
+        ] {
+            relabel(ui, device, id, label);
+        }
         if device == "mock:keyboard" {
             by_label(ui, "A key combination").invoke_accessible_default_action();
             press(ui, "mock:keyboard/dks/0");
@@ -1668,6 +1675,20 @@ async fn large_font(ui: &AppWindow) {
     assert_eq!(at.width, first().size().width);
     desktop_font(None);
     resize(1400.0, 6000.0);
+}
+
+/// Gives a control another label (and an action its caption), until its device's next update.
+fn relabel(ui: &AppWindow, device: &str, id: &str, label: &str) {
+    let device = devices(ui).into_iter().find(|d| d.id == device).unwrap();
+    for (i, mut c) in device.controls.iter().enumerate() {
+        if c.id == id {
+            c.label = label.into();
+            if c.kind == ControlKind::Action {
+                c.text = label.into();
+            }
+            device.controls.set_row_data(i, c);
+        }
+    }
 }
 
 /// Fails with everything on the page that runs past its right edge or doesn't fit its row.

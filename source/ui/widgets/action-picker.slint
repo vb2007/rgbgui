@@ -1,4 +1,4 @@
-import { Button, RadioGroup } from "std-widgets.slint";
+import { Button, Palette, RadioGroup } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
 import { Backend } from "../model.slint";
 import { SearchList } from "search-list.slint";
@@ -18,22 +18,34 @@ export component ActionPicker inherits VerticalLayout {
     private property <int> usage: -1; // index into Backend.usages
     spacing: Theme.gap;
 
-    RadioGroup {
-        orientation: horizontal;
-        enabled: root.enabled;
-        title: root.label + ": set the selected keys to";
+    VerticalLayout {
+        spacing: 8px;
 
-        RadioButton {
-            text: "An action";
-            checked: true;
+        // not the group's own title, which doesn't wrap (#376)
+        title := Text {
+            text: root.label + ": set the selected keys to";
+            color: root.enabled ? Palette.control-foreground : Theme.muted;
+            wrap: word-wrap;
+            accessible-role: none;
         }
 
-        RadioButton {
-            text: "A key combination";
-        }
+        RadioGroup {
+            orientation: horizontal;
+            enabled: root.enabled;
+            accessible-label: title.text;
 
-        selected(value) => {
-            root.chord-mode = value == "A key combination";
+            RadioButton {
+                text: "An action";
+                checked: true;
+            }
+
+            RadioButton {
+                text: "A key combination";
+            }
+
+            selected(value) => {
+                root.chord-mode = value == "A key combination";
+            }
         }
     }
 
