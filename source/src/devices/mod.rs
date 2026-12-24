@@ -21,7 +21,7 @@
 use crate::model::Device;
 use std::ffi::OsString;
 use std::fs::{File, TryLockError};
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 pub mod ajazz_ak820_max;
@@ -106,6 +106,25 @@ pub fn backup_root() -> PathBuf {
     private
         .unwrap_or_else(|| user_data_dir(|name| std::env::var_os(name)))
         .join("backup")
+}
+
+/// Writes backup files into `dir` and syncs them and the folders that lead to them, so they
+/// outlive a power cut during the device write they're made for. An error must stop that write.
+pub fn write_backup<N: AsRef<Path>, B: AsRef<[u8]>>(
+    dir: &Path,
+    files: impl IntoIterator<Item = (N, B)>,
+) -> io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    for (name, bytes) in files {
+        let mut file = File::create(dir.join(name))?;
+        file.write_all(bytes.as_ref())?;
+        file.sync_all()?;
+    }
+    // the folder, `backup` and `rgbgui`: any of them may be new
+    for dir in dir.ancestors().take(3) {
+        File::open(dir)?.sync_all()?;
+    }
+    Ok(())
 }
 
 fn user_data_dir(var: impl Fn(&str) -> Option<OsString>) -> PathBuf {
@@ -208,6 +227,21 @@ mod tests {
         );
         let both = [("HOME", "/home/u"), ("XDG_DATA_HOME", "/data")];
         assert_eq!(user(&both), Path::new("/data/rgbgui"));
+    }
+
+    #[test]
+    fn a_backup_is_written_whole_or_fails() {
+        let root = backup_root().join(format!("write-backup-{}", std::process::id()));
+        let dir = root.join("dev-1");
+        write_backup(&dir, [("a.bin", vec![1, 2]), ("b.bin", vec![])]).unwrap();
+        write_backup(&dir, [("c.bin", [3])]).unwrap();
+        let read = |n: &str| std::fs::read(dir.join(n)).unwrap();
+        assert_eq!(
+            [read("a.bin"), read("b.bin"), read("c.bin")],
+            [vec![1, 2], vec![], vec![3]]
+        );
+        assert!(write_backup(&dir.join("a.bin"), [("d.bin", [4])]).is_err());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     fn panics() -> io::Result<Vec<Box<dyn Device>>> {
