@@ -120,7 +120,12 @@ fn run() -> io::Result<()> {
             if !Path::new(NVIDIA_GPUS).exists() {
                 return None;
             }
-            match gpu() {
+            // shortcut: NVML loads on the control loop, move it to a thread before motherboard
+            // headers are enabled (it would hold up their failsafe)
+            notify("WATCHDOG=1"); // the load gets the whole 5 s, and so does the rest of the tick
+            let loaded = gpu();
+            notify("WATCHDOG=1");
+            match loaded {
                 Ok(gpu) => {
                     eprintln!("rgbgui-fand: the NVIDIA driver is up now: GPU fans added");
                     Some(gpu)
