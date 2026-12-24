@@ -64,7 +64,7 @@ export component QuitQuestion inherits Rectangle {
                 quit := Button {
                     text: "Quit anyway";
                     clicked => {
-                        Backend.close-now();
+                        Backend.quit-anyway();
                     }
                 }
             }

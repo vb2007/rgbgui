@@ -1789,7 +1789,7 @@ async fn scenario() {
     barrier(&ui).await;
     // the tray's Quit (#427), with keep-running on and the window hidden: it comes forward,
     // waits for the write, then quits
-    let quit = crate::glue::ask_to_quit(&ui, &connection);
+    let quit = crate::glue::ask_to_quit(&ui, &connection, false);
     save();
     quit();
     assert!(ui.window().is_visible() && backend.get_finishing());
@@ -1878,8 +1878,27 @@ async fn scenario() {
         )
     );
     assert_eq!(quits.get(), 8);
-    by_label(&ui, "Quit anyway").invoke_accessible_default_action();
-    assert_eq!(quits.get(), 9);
+    // the answer drops the edits, not a write sent since (a scene from the tray); called off by
+    // a show request, the next Quit asks again
+    let quit_anyway = || by_label(&ui, "Quit anyway").invoke_accessible_default_action();
+    let before = saves();
+    save();
+    quit_anyway();
+    assert!(backend.get_finishing() && backend.get_unsaved().is_empty());
+    crate::glue::bring_forward(&ui).unwrap();
+    until("save ran", || saves() == before + 1).await;
+    barrier(&ui).await;
+    // not behind an open About either
+    by_label(&ui, "About RGB GUI").invoke_accessible_default_action();
+    until("About", || about(&ui).is_some()).await;
+    quit();
+    assert!(quits.get() == 8 && !backend.get_unsaved().is_empty());
+    until("About closed", || about(&ui).is_none()).await;
+    save();
+    quit_anyway();
+    assert_eq!(quits.get(), 8, "quit with a write queued");
+    until("quit after the write", || quits.get() == 9).await;
+    assert_eq!(saves(), before + 2);
     // Only the clicks meant for the pause after a move fell into it: one after Dismiss, one each
     // after the banner came and went. Any other would have tested nothing.
     assert_eq!(ui.get_ignored_presses(), 3, "presses lost in the pause");
@@ -2009,12 +2028,7 @@ async fn large_font(ui: &AppWindow) {
         let e = by_label(ui, label);
         e.absolute_position().y + e.size().height
     };
-    until("About", || {
-        ElementHandle::find_by_accessible_label(ui, "Close")
-            .next()
-            .is_some()
-    })
-    .await;
+    until("About", || about(ui).is_some()).await;
     assert!(end("Close") < 520.0, "Close ends at {}", end("Close"));
     assert!(end("Open repository") < end("Close"));
     by_label(ui, "Close").invoke_accessible_default_action();
@@ -2118,6 +2132,11 @@ fn by_label(ui: &AppWindow, label: &str) -> ElementHandle {
     ElementHandle::find_by_accessible_label(ui, label)
         .next()
         .unwrap_or_else(|| panic!("no element labelled {label}"))
+}
+
+/// The open About's Close button.
+fn about(ui: &AppWindow) -> Option<ElementHandle> {
+    ElementHandle::find_by_accessible_label(ui, "Close").next()
 }
 
 /// A search list's row; key caps show the same names, so match the role too.

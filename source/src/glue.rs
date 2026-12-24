@@ -295,7 +295,7 @@ pub fn tray(ui: &AppWindow, connection: &Connection) -> Option<Tray> {
             let _ = bring_forward(&ui);
         }
     });
-    tray.on_quit(ask_to_quit(ui, connection));
+    tray.on_quit(ask_to_quit(ui, connection, false));
     let mut state = connection.tray.lock().unwrap();
     state.tray = Some(tray.as_weak());
     tray.set_saved(ModelRc::new(VecModel::from(tray_names(&state.saved))));
@@ -306,7 +306,11 @@ pub fn tray(ui: &AppWindow, connection: &Connection) -> Option<Tray> {
 
 /// The tray's Quit: closes the window as if keep-running were off. With device writes still
 /// queued the window comes forward, says so, and offers "Close anyway" (#427).
-pub fn ask_to_quit(ui: &AppWindow, connection: &Connection) -> impl Fn() + 'static {
+pub fn ask_to_quit(
+    ui: &AppWindow,
+    connection: &Connection,
+    drop_edits: bool,
+) -> impl Fn() + 'static {
     let (weak, l) = (ui.as_weak(), connection.link.clone());
     move || {
         let Some(ui) = weak.upgrade() else { return };
@@ -318,6 +322,7 @@ pub fn ask_to_quit(ui: &AppWindow, connection: &Connection) -> impl Fn() + 'stat
         {
             let mut link = l.lock().unwrap();
             link.quitting = true;
+            link.drop_edits = drop_edits;
             link.closing = None; // a barrier from before may not cover the latest writes
         }
         ui.window()
@@ -380,6 +385,7 @@ pub fn on_close(
                 .upgrade()
                 .is_some_and(|ui| ui.global::<Backend>().get_finishing());
             link.quitting &= on;
+            link.drop_edits &= link.quitting;
             link.quitting
         };
         if !quitting && close_to_tray() {
@@ -394,9 +400,11 @@ pub fn on_close(
         let mut link = l.lock().unwrap();
         if link.idle() || link.drained() {
             link.closing = None;
+            let ask = !link.drop_edits;
             drop(link);
             // only now, with every write done: a save still queued isn't lost, an edit is known
-            if let Some(ui) = weak.upgrade()
+            if ask
+                && let Some(ui) = weak.upgrade()
                 && let lost = unsaved(&ui)
                 && !lost.is_empty()
             {
@@ -419,6 +427,14 @@ pub fn on_close(
             ui.global::<Backend>().set_finishing(true);
         }
         slint::CloseRequestResponse::KeepWindowShown
+    });
+    // the answer drops the edits, not a write sent since, such as a scene from the tray
+    let (weak, close) = (ui.as_weak(), ask_to_quit(ui, connection, true));
+    ui.global::<Backend>().on_quit_anyway(move || {
+        if let Some(ui) = weak.upgrade() {
+            ui.global::<Backend>().set_unsaved("".into());
+        }
+        close();
     });
     let l = connection.link.clone();
     ui.global::<Backend>().on_close_now(move || {
@@ -1100,6 +1116,8 @@ struct Link {
     closing: Option<u64>,
     /// The tray's Quit asked for the close, so keep-running doesn't hold it back.
     quitting: bool,
+    /// "Quit anyway" was the answer about unsaved edits: `quitting` doesn't ask again.
+    drop_edits: bool,
     /// "Close anyway": `finish` then stops at the next command boundary instead of draining.
     abandon: bool,
 }
@@ -2398,7 +2416,7 @@ mod tests {
             name: "D".into(),
             kind: model::DeviceKind::Other,
             status,
-            unsaved: None,
+            unsaved: Some("edits".into()),
             controls: Vec::new(),
             seq: 0,
         };
@@ -2409,7 +2427,8 @@ mod tests {
             };
             let devices = VecModel::from(vec![listed]);
             sync_device(&devices, 0, device(state(read.clone())), true);
-            assert!(!devices.row_data(0).unwrap().reading, "{read:?}");
+            let row = devices.row_data(0).unwrap();
+            assert!(!row.reading && row.unsaved == "edits", "{read:?}");
         }
     }
 

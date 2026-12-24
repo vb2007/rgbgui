@@ -257,6 +257,7 @@ export global Backend {
         callback close-now();
         // What quitting would lose, one line each: asks before quitting while not "" (#447).
         in-out property <string> unsaved;
+        callback quit-anyway();
     // Key grids (DKS): pick a key, stage a cell's option, apply the key or discard its edits.
     in property <GridEdit> grid-edit;
         callback grid-pick(string, string, int); // (device, control, key)
