@@ -48,7 +48,7 @@ export component ControlRow inherits VerticalLayout {
         wrap: word-wrap;
         color: Theme.text;
     }
-    if !wide: HorizontalLayout {
+    if !wide && control.kind != ControlKind.choice: HorizontalLayout {
         spacing: Theme.gap;
         min-height: 32px;
 
@@ -80,33 +80,6 @@ export component ControlRow inherits VerticalLayout {
                 }
                 text-edited(t) => {
                     Backend.set-text(device, control.id, -1, t);
-                }
-            }
-        }
-        if control.kind == ControlKind.choice: HorizontalLayout {
-            alignment: start;
-            property <int> current: control.index;
-            changed current => {
-                combo.current-index = current;
-            }
-
-            // The drop-down takes focus, so it carries the name. AT-SPI drops string values,
-            // so the description says the choice too ("unknown" when the value is "").
-            combo := FitComboBox {
-                floor: 200px;
-                aid: root.aid;
-                label: root.name;
-                description: root.described(self.current-index < 0 ? "unknown" : self.current-value);
-                set-value(v) => {
-                    if root.enabled {
-                        Backend.set-text(device, control.id, -1, v);
-                    }
-                }
-                enabled: root.enabled;
-                model: control.options;
-                current-index: control.index;
-                selected => {
-                    Backend.set-choice(device, control.id, self.current-index);
                 }
             }
         }
@@ -329,6 +302,50 @@ export component ControlRow inherits VerticalLayout {
             wrap: word-wrap;
             min-width: 0;
             horizontal-stretch: 1;
+        }
+    }
+
+    // A drop-down as wide as its longest option goes under its label where it doesn't fit
+    // beside it (#376).
+    if control.kind == ControlKind.choice: FlexboxLayout {
+        spacing-horizontal: Theme.gap;
+        spacing-vertical: 4px;
+        min-height: 32px;
+
+        Text {
+            width: Theme.label-width;
+            text: control.label;
+            vertical-alignment: center;
+            color: Theme.text;
+            wrap: word-wrap;
+        }
+
+        HorizontalLayout {
+            alignment: start;
+            property <int> current: control.index;
+            changed current => {
+                combo.current-index = current;
+            }
+
+            // The drop-down takes focus, so it carries the name. AT-SPI drops string values,
+            // so the description says the choice too ("unknown" when the value is "").
+            combo := FitComboBox {
+                floor: 200px;
+                aid: root.aid;
+                label: root.name;
+                description: root.described(self.current-index < 0 ? "unknown" : self.current-value);
+                set-value(v) => {
+                    if root.enabled {
+                        Backend.set-text(device, control.id, -1, v);
+                    }
+                }
+                enabled: root.enabled;
+                model: control.options;
+                current-index: control.index;
+                selected => {
+                    Backend.set-choice(device, control.id, self.current-index);
+                }
+            }
         }
     }
 

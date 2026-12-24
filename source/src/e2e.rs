@@ -1396,6 +1396,8 @@ async fn scenario() {
     drop(guard);
     std::fs::remove_dir_all(&base).unwrap();
 
+    large_font(&ui).await;
+
     // The Scenes page (#172): pick a scene and a colour, show it, read each device's result;
     // save it by name, refuse a bad name, then delete it after the confirm. This mock run's
     // settings live in a private demo directory.
@@ -1590,6 +1592,137 @@ async fn scenario() {
     connection.finish(Duration::from_secs(5));
     drop(keepalive);
     DONE.set(true);
+}
+
+/// Every page fits the narrowest window at twice the usual desktop font (#376): nothing runs
+/// past the page's right edge, or out of its own row, but the keys of a keyboard picture,
+/// which scrolls in a box of its own.
+async fn large_font(ui: &AppWindow) {
+    let desktop_font = |px: Option<f32>| {
+        let size = px.map(i_slint_core::lengths::LogicalLength::new);
+        i_slint_core::with_existing_context(|c| c.set_platform_default_font_size(size)).unwrap();
+    };
+    let resize = |w: f32, h: f32| ui.window().set_size(slint::LogicalSize::new(w, h));
+    for device in ["mock:keyboard", "mock:mouse", "mock:motherboard"] {
+        // from the second device on, the page is built at the last of these sizes
+        select(ui, device).await;
+        if device == "mock:keyboard" {
+            by_label(ui, "A key combination").invoke_accessible_default_action();
+            press(ui, "mock:keyboard/dks/0");
+            ui.global::<Backend>()
+                .invoke_macro_open("mock:keyboard".into(), "macros".into(), 0);
+            until("the macro and the key", || {
+                find(ui, "mock:keyboard/macros/add").is_some()
+                    && find(ui, "mock:keyboard/dks/apply").is_some()
+            })
+            .await;
+        }
+        for (font, width) in [
+            (29.33, 960.0),
+            (14.67, 960.0),
+            (29.33, 1400.0),
+            (29.33, 960.0),
+        ] {
+            desktop_font(Some(font));
+            resize(width, 40000.0);
+            sleep(Duration::from_millis(50)).await;
+            fits(ui, &format!("{device} at {font} px, {width} wide"));
+        }
+    }
+    // every key of a picture wider than its box can be reached: the arrow keys scroll it, and
+    // the wheel over it still scrolls the page
+    select(ui, "mock:keyboard").await;
+    let first = || {
+        ElementHandle::find_by_element_id(ui, "KeyboardEditor::box")
+            .next()
+            .unwrap()
+    };
+    // a key scrolled out of its box isn't found at all
+    let whole = |id: &str| {
+        find(ui, id).is_some_and(|key| {
+            let (x, left) = (key.absolute_position().x, first().absolute_position().x);
+            x >= left && x + key.size().width <= left + first().size().width
+        })
+    };
+    assert!(whole("mock:keyboard/keys/0") && !whole("mock:keyboard/keys/13"));
+    element(ui, "mock:keyboard/keys/0").mock_single_click(PointerEventButton::Left);
+    let right: slint::SharedString = slint::platform::Key::RightArrow.into();
+    let left: slint::SharedString = slint::platform::Key::LeftArrow.into();
+    (0..13).for_each(|_| key(ui, &right));
+    until("Backspace scrolled in", || whole("mock:keyboard/keys/13")).await;
+    // in a wider window it all fits again
+    resize(1400.0, 40000.0);
+    until("the whole row", || {
+        whole("mock:keyboard/keys/0") && whole("mock:keyboard/keys/13")
+    })
+    .await;
+    resize(960.0, 40000.0);
+    (0..13).for_each(|_| key(ui, &left));
+    until("Escape scrolled back", || whole("mock:keyboard/keys/0")).await;
+    // a page that scrolls: 6 px down over the picture
+    resize(960.0, 700.0);
+    let y = || first().absolute_position().y;
+    let (top, at) = (y(), first().size());
+    first().scroll(0.0, -6.0);
+    until("the page scrolled", || (y() - top + 6.0).abs() < 0.5).await;
+    assert_eq!(at.width, first().size().width);
+    desktop_font(None);
+    resize(1400.0, 6000.0);
+}
+
+/// Fails with everything on the page that runs past its right edge or doesn't fit its row.
+fn fits(ui: &AppWindow, at: &str) {
+    let find_all = |inherits: &str| {
+        ElementQuery::from_root(ui)
+            .match_descendants()
+            .match_inherits(inherits)
+            .find_all()
+    };
+    let y = |e: &ElementHandle| e.absolute_position().y;
+    let right = |e: &ElementHandle| e.absolute_position().x + e.size().width;
+    let bottom = |e: &ElementHandle| y(e) + e.size().height;
+    // the sidebar scrolls too
+    let page = find_all("ScrollPane").iter().map(right).fold(0.0, f32::max);
+    // a keyboard picture's keys may be past its box's right edge
+    let boxes: Vec<_> = ElementHandle::find_by_element_id(ui, "KeyboardEditor::box").collect();
+    let scrolled = |e: &ElementHandle| {
+        boxes
+            .iter()
+            .any(|b| e.id() != b.id() && y(e) >= y(b) && bottom(e) <= bottom(b))
+    };
+    let mut out = Vec::new();
+    let mut rows = find_all("ControlRow");
+    assert!(!rows.is_empty());
+    rows.sort_by(|a, b| y(a).total_cmp(&y(b)));
+    rows.dedup_by(|a, b| y(a) == y(b)); // the search finds a row more than once
+    let mut above = 0.0;
+    for row in rows {
+        let parts = row.query_descendants().match_descendants().find_all();
+        for e in &parts {
+            // a text field scrolls its text
+            let field = e.type_name().as_deref() == Some("TextInput");
+            if right(e) > page + 0.5 && !field && !scrolled(e) {
+                out.push(format!(
+                    "{} px past the page: {} {} {:?}",
+                    right(e) - page,
+                    e.type_name().unwrap_or_default(),
+                    e.id().unwrap_or_default(),
+                    e.accessible_label().unwrap_or_default(),
+                ));
+            }
+        }
+        // laid out too short, a row runs into the next; too tall, it leaves a gap (#201)
+        let end = parts.iter().map(bottom).fold(0.0, f32::max);
+        if y(&row) < above || (bottom(&row) - end).abs() > 9.0 {
+            out.push(format!(
+                "a row from {} to {}: it ends at {end}, the one above at {above}",
+                y(&row),
+                bottom(&row)
+            ));
+        }
+        above = bottom(&row);
+    }
+    assert!(out.is_empty(), "{at}:\n{}", out.join("\n"));
 }
 
 /// Writes a slider and waits for the device's reply, which carries every control of the device.

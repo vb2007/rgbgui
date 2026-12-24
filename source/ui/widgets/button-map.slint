@@ -12,8 +12,10 @@ export component ButtonMapEditor inherits VerticalLayout {
     callback binding-text(int, string); // (button row, action name)
     spacing: 6px;
 
-    for b[i] in root.bindings: HorizontalLayout {
-        spacing: Theme.gap;
+    // The drop-down goes under the button's name where it doesn't fit beside it (#376).
+    for b[i] in root.bindings: FlexboxLayout {
+        spacing-horizontal: Theme.gap;
+        spacing-vertical: 4px;
         // A pick replaces the ComboBox's own binding; follow the device's binding again.
         property <int> current: b.action;
         changed current => {
@@ -50,7 +52,5 @@ export component ButtonMapEditor inherits VerticalLayout {
                 root.binding-edited(i, self.current-index);
             }
         }
-
-        Rectangle { }
     }
 }
