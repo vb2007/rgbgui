@@ -214,7 +214,7 @@ Its RGB Fusion 2 lighting (USB `048d:5702`).
 **Good to know**
 
 - White balance doesn't correct colours the board picks itself, in the cycle, random and palette effects.
-- The board doesn't keep its lighting: after a full power-off, the D_LED2 header came back white and the chipset accent orange-ish, not in their last colours ([#74](https://github.com/vb2007/rgbgui/issues/74)). Restoring it is planned ([#287](https://github.com/vb2007/rgbgui/issues/287)).
+- The two zones that could be checked don't keep their lighting: after a full power-off, the D_LED2 header came back white and the chipset accent orange-ish ([#74](https://github.com/vb2007/rgbgui/issues/74)). Restoring it is planned ([#287](https://github.com/vb2007/rgbgui/issues/287)).
 
 ### Graphics card: Gigabyte GeForce RTX 4060 Ti Gaming OC 16G
 
