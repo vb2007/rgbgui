@@ -122,7 +122,10 @@ impl Restore {
                 eprintln!("{device_id}: {e}");
                 self.failed = true;
                 let on = std::mem::replace(&mut self.on, !self.filed.is_empty());
-                self.dirty = self.on;
+                section.insert(TOGGLE.into(), "on".into());
+                section.extend(self.saved.clone());
+                // as in the file: nothing is due, and the notice stays until it's dismissed
+                self.dirty = self.on && section != self.filed;
                 if !std::mem::replace(&mut self.told, true) {
                     let what = match on == self.on {
                         true => "Your latest changes work until RGB GUI closes, but aren't kept",
@@ -523,6 +526,36 @@ mod tests {
         r.set_on(true);
         r.save("bad]id");
         assert!(!r.on && !r.dirty);
+    }
+
+    /// #396: on in the file, and switching it off can't be saved.
+    #[test]
+    fn a_toggle_that_cant_be_switched_off_is_told_until_dismissed() {
+        let id = "test:restore-stays-on]"; // no save with this id works
+        let told = || config::notices().contains(id);
+        let on: Settings = [("a", "bool:true"), (TOGGLE, "on")]
+            .map(|(k, v)| (k.into(), v.into()))
+            .into();
+        let mut r = Restore {
+            on: true,
+            saved: [("a".into(), "bool:true".into())].into(),
+            filed: on,
+            ..Restore::default()
+        };
+        r.set_on(false);
+        r.save(id);
+        assert!(r.on && !r.dirty && told());
+        // the next command, such as a refresh, and then the exit
+        r.retry();
+        assert!(!r.wants_save());
+        r.save(id);
+        assert!(told());
+        // a value changed as well is still to be saved
+        r.record(&["a"], "a", &Value::Bool(false), &[]);
+        r.set_on(false);
+        r.save(id);
+        assert!(r.on && r.dirty && told());
+        config::dismiss_unsaved(id);
     }
 
     #[test]
