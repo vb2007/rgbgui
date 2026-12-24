@@ -111,6 +111,11 @@ export component PicturePicker inherits VerticalLayout {
         spacing: Theme.gap;
 
         Edged {
+            takes-press: root.enabled && !root.uploading && !path.has-focus;
+            focus-field => {
+                path.focus();
+            }
+
             path := LineEdit {
                 placeholder-text: "Path to a PNG or JPEG file";
                 accessible-label: root.label + " file path";

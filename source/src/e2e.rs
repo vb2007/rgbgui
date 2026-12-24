@@ -1116,6 +1116,7 @@ async fn scenario() {
     // while changing it, and panic (#435). So each takes the focus before it opens.
     ui.global::<Backend>()
         .invoke_macro_open("mock:keyboard".into(), "macros".into(), 0);
+    const SEARCH: &str = "Search Layer 1 actions";
     let popups = [
         ("mock:keyboard/reset", "Confirm: Factory reset"),
         ("mock:keyboard/color", "Preset #ff0000"),
@@ -1124,6 +1125,8 @@ async fn scenario() {
             "Search Macro 1 step 1 keys",
         ),
         ("mock:keyboard/macros/save", "Keep the macro"),
+        // a Slint text field's own menu
+        (SEARCH, "Select All"),
     ];
     let keyboard_state = || {
         let all = devices(&ui);
@@ -1152,7 +1155,13 @@ async fn scenario() {
         by_label(&ui, "Screen picture file path")
             .single_click(PointerEventButton::Left)
             .await;
-        press(&ui, opener);
+        if opener == SEARCH {
+            by_label(&ui, opener)
+                .single_click(PointerEventButton::Right)
+                .await;
+        } else {
+            press(&ui, opener);
+        }
         assert!(open(), "{opener} opened nothing");
         ui.global::<Backend>().invoke_set_text(
             "mock:keyboard".into(),
