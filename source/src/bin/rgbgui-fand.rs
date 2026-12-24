@@ -11,6 +11,7 @@
 //! A panic unwinds through `Helper`'s Drop, which hands the fans back: never build this
 //! with `panic = "abort"`.
 
+use rgbgui::fand::gpu::{Nvidia, NvmlGpu};
 use rgbgui::fand::hwmon::Hwmon;
 use rgbgui::fand::{Backend, Helper, restore_file};
 use std::io::{self, Read, Write};
@@ -47,13 +48,18 @@ fn arg(args: &[String], name: &str) -> Option<PathBuf> {
 /// `threaded`: temperatures on reader threads, for the running helper. `--restore` needs no
 /// temperatures and must exit promptly, so it reads nothing in the background.
 fn backends(hwmon: &Path, threaded: bool) -> Vec<Box<dyn Backend>> {
-    // headers stay off until the user decides on it87 (#75 §1); temperatures only.
-    // shortcut: no GPU backend until the shared NVML loader and its write calls are reviewed
+    // headers stay off until the user decides on it87 (#75 §1); temperatures only
     let hwmon = match threaded {
         true => Hwmon::threaded(hwmon, false),
         false => Hwmon::new(hwmon, false),
     };
-    vec![Box::new(hwmon)]
+    let mut b: Vec<Box<dyn Backend>> = vec![Box::new(hwmon)];
+    // GPU fans through NVML (#195); --restore needs it too, to hand GPU fans back
+    match NvmlGpu::load() {
+        Ok(gpu) => b.push(Box::new(Nvidia::new(gpu))),
+        Err(e) => eprintln!("rgbgui-fand: no GPU fans: {e}"),
+    }
+    b
 }
 
 fn run() -> io::Result<()> {
@@ -63,6 +69,9 @@ fn run() -> io::Result<()> {
     let hwmon = arg(&args, "--hwmon").unwrap_or_else(|| HWMON.into());
     if args.iter().any(|a| a == "--restore") {
         // never gated on other instances: this is what runs after one was killed
+        if !state.exists() {
+            return Ok(()); // nothing was ever saved: no need to load NVML at all
+        }
         let failed = restore_file(&mut backends(&hwmon, false), &state)?;
         for f in &failed {
             eprintln!("rgbgui-fand --restore: {f}");
