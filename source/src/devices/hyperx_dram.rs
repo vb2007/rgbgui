@@ -2340,9 +2340,10 @@ mod tests {
             let mut commands = by_hand(&format!("hyperx_dram:{name}"), &changes);
             commands.extend(scene.map(Command::Scene));
             let hand = run_worker(&name, &bus, commands);
-            // the next app start, however often it refreshes and is asked again
-            let start = vec![Command::Refresh, Command::Restore, Command::Refresh];
-            let restored = run_worker(&name, &bus, start);
+            // the next app start, on its own and however often it is asked again
+            let restored = run_worker(&name, &bus, vec![Command::Refresh]);
+            let asked = vec![Command::Refresh, Command::Restore, Command::Refresh];
+            assert_eq!(run_worker(&name, &bus, asked), restored, "{look}");
             println!("RAM, {look}\n by hand:  {hand:02x?}\n restored: {restored:02x?}");
             assert!(!restored.is_empty(), "{look}");
             assert!(hand.ends_with(&restored), "{look}");
@@ -2383,7 +2384,7 @@ mod tests {
     }
 
     #[test]
-    fn a_look_that_only_partly_reached_the_dimms_isnt_restored() {
+    fn a_failed_write_keeps_the_saved_look_until_a_new_one_is_written() {
         let name = "restore partial";
         let id = format!("hyperx_dram:{name}");
         let changes = [
@@ -2393,15 +2394,76 @@ mod tests {
         ];
         let bus = FakeBus::default();
         let sent = run_worker(name, &bus, by_hand(&id, &changes[..2])).len();
-        take_saved(name);
-        // the bus fails inside the switch to Comet: the page shows "—", so nothing is kept
+        let look = take_saved(name);
+        assert_eq!(look["mode"], "choice:Static");
+        // the bus fails inside the switch to Comet: the page shows "—", the file the last look
         let bus = FakeBus {
             fail_at: Some(sent + 2),
             ..FakeBus::default()
         };
         run_worker(name, &bus, by_hand(&id, &changes));
-        let saved = take_saved(name);
-        assert_eq!(saved.keys().collect::<Vec<_>>(), [crate::restore::TOGGLE]);
+        assert_eq!(take_saved(name), look);
+    }
+
+    #[test]
+    fn a_wake_right_after_a_restore_sends_the_look_once_more() {
+        let name = "restore wake";
+        let changes = [
+            ("mode", Value::Index(STATIC)),
+            ("color", Value::Color(RED)),
+            ("brightness", Value::Number(100.0)),
+        ];
+        let bus = FakeBus::default();
+        run_worker(
+            name,
+            &bus,
+            by_hand(&format!("hyperx_dram:{name}"), &changes),
+        );
+        let once = run_worker(name, &bus, vec![]);
+        assert!(!once.is_empty(), "the start restores with no command");
+        let woke = run_worker(name, &bus, vec![Command::Woke]);
+        assert_eq!(woke, [once.clone(), once].concat());
+        take_saved(name);
+        // with the switch off nothing is sent, and the page stops claiming the old look
+        let mut d = dram_on(&bus);
+        d.adapter.name = name.into();
+        let (tx, rx) = std::sync::mpsc::channel();
+        for (control, value) in changes {
+            let (device, control) = (d.id(), control.into());
+            let set = Command::Set {
+                device,
+                control,
+                value,
+            };
+            tx.send(set).unwrap();
+        }
+        tx.send(Command::Woke).unwrap();
+        drop(tx);
+        let mode = std::sync::Mutex::new(None);
+        crate::worker::run(vec![Box::new(d)], rx, |u| {
+            if let crate::worker::Update::Device(s) = u {
+                *mode.lock().unwrap() = Some((s.seq, index(&s.controls, "mode")));
+            }
+        });
+        assert_eq!(mode.into_inner().unwrap(), Some((4, None)));
+    }
+
+    #[test]
+    fn a_look_that_cant_be_read_in_full_isnt_sent() {
+        use crate::config::{SETTINGS, save_in};
+        let name = "restore damaged";
+        let good = [
+            (crate::restore::TOGGLE, "on"),
+            ("mode", "choice:Static"),
+            ("color", "color:ff0000"),
+        ];
+        for (id, text) in [("mode", "choice:Breathing"), ("color", "color:ff00")] {
+            let mut saved: crate::config::Settings = good.map(|(k, v)| (k.into(), v.into())).into();
+            saved.insert(id.into(), text.into());
+            save_in(SETTINGS, &format!("hyperx_dram:{name}"), &saved).unwrap();
+            assert_eq!(run_worker(name, &FakeBus::default(), vec![]), [], "{id}");
+            assert_eq!(take_saved(name), saved, "{id}: kept");
+        }
     }
 
     #[test]

@@ -757,8 +757,9 @@ pub trait Device: Send {
     fn write_only(&self) -> bool {
         false
     }
-    /// Called right before a restore: the device may have lost power, so forget what the driver
-    /// assumes it still shows, or it would skip writes as already done (#287). Sends no writes.
+    /// Called right before a restore, and after a suspend on a write-only device: it may have
+    /// lost power, so forget what the driver assumes it still shows, or it would skip writes as
+    /// already done (#287). Sends no writes.
     fn forget_shown(&mut self) {}
     /// Whether the device came back, or lost what was written, since the last call, and how.
     /// The worker asks after each read and may then restore the saved settings.
