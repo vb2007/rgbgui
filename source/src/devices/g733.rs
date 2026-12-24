@@ -2362,6 +2362,87 @@ mod live {
         }
     }
 
+    /// setZoneEffect parameters for `zone_readback`, spelled out for the byte check: bottom
+    /// red, top blue, bottom red again. All p12 = 0 (RAM).
+    const READBACK_WRITES: [[u8; 13]; 3] = [
+        [0, 1, 0xFF, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        [1, 1, 0, 0, 0xFF, 0, 0, 0, 0, 0, 0, 0, 0],
+        [0, 1, 0xFF, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    ];
+    /// Both zones back to Static white.
+    const READBACK_RESTORE: [[u8; 13]; 2] = [
+        [0, 1, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0, 0, 0, 0, 0],
+        [1, 1, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0, 0, 0, 0, 0],
+    ];
+
+    /// No hardware: the bytes above are what the driver sends for the same effects.
+    #[test]
+    fn zone_readback_sends_the_drivers_static_frames() {
+        let frame = |zone, rgb| set_zone_effect(zone, &Effect::Static { rgb }, false);
+        let (red, blue, white) = ([0xFF, 0, 0], [0, 0, 0xFF], [0xFF; 3]);
+        assert_eq!(
+            READBACK_WRITES,
+            [
+                frame(ZONE_LOGO, red),
+                frame(ZONE_PRIMARY, blue),
+                frame(ZONE_LOGO, red)
+            ]
+        );
+        assert_eq!(
+            READBACK_RESTORE,
+            [frame(ZONE_LOGO, white), frame(ZONE_PRIMARY, white)]
+        );
+    }
+
+    /// Whose effect getZoneEffect returns (#290): writes one zone at a time and reads both
+    /// after each write, in both orders, so a reply that follows the last read shows too.
+    /// Holds 15 s with the bottom LEDs red and the top blue, for a look, then sets both to
+    /// Static white even if a write failed. Never writes unless both zones read first.
+    #[test]
+    #[ignore]
+    fn zone_readback() {
+        if !crate::devices::live_write_opt_in("devices::g733::live::zone_readback") {
+            return;
+        }
+        let mut h = raw();
+        let get = |h: &mut Hidpp<std::fs::File>, zone: u8| {
+            let r = h.call(
+                feature::COLOR_LED_EFFECTS,
+                func::LED_GET_ZONE_EFFECT,
+                &[zone],
+            );
+            println!("  read zone {zone}: {r:02x?}");
+            r
+        };
+        let set = |h: &mut Hidpp<std::fs::File>, p: &[u8; 13]| {
+            let r = h.call(feature::COLOR_LED_EFFECTS, func::LED_SET_ZONE_EFFECT, p);
+            println!("write {p:02x?} -> {r:02x?}");
+            r
+        };
+        println!("before:");
+        for zone in [ZONE_LOGO, ZONE_PRIMARY] {
+            get(&mut h, zone).expect("both zones read before any write");
+        }
+        let wrote = READBACK_WRITES.iter().try_for_each(|p| {
+            set(&mut h, p)?;
+            for zone in [ZONE_LOGO, ZONE_PRIMARY, ZONE_PRIMARY, ZONE_LOGO] {
+                get(&mut h, zone)?;
+            }
+            Ok::<_, hidpp::Error>(())
+        });
+        if wrote.is_ok() {
+            println!("look now, 15 s: bottom LEDs red, top LEDs blue?");
+            std::thread::sleep(std::time::Duration::from_secs(15));
+        }
+        // both are tried before any assert, so one failure doesn't leave the other unrestored
+        let restored = READBACK_RESTORE.map(|p| set(&mut h, &p).map(drop));
+        for zone in [ZONE_LOGO, ZONE_PRIMARY] {
+            let _ = get(&mut h, zone);
+        }
+        assert!(wrote.is_ok(), "{wrote:?}");
+        assert!(restored.iter().all(|r| r.is_ok()), "{restored:?}");
+    }
+
     /// One step of the #38 visual check, chosen with `G733_LIGHT_STEP` = red, blue, off or restore.
     /// Writes with p12 = 0 and reads each zone's effect back with fnE.
     /// `q2` settles dossier Q2 unasked: the logo gets breathing addressed by its ID (0x0A).
