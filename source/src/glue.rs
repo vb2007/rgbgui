@@ -1040,6 +1040,9 @@ struct Link {
     tx: Option<Sender<Command>>,
     /// Commands sent so far: the number of the last one.
     sent: u64,
+    /// device → the `DeviceState::version` its page has: each change goes with it, so the worker
+    /// can refuse one made before the page showed what it would replace (#411).
+    seen: HashMap<String, u64>,
     /// (device, control) → the LedCounts sent and not run yet: (number, count)
     counts: HashMap<(String, String), Vec<(u64, usize)>>,
     /// (device, control, key position) → the number of the last key-map action sent to that
@@ -1098,6 +1101,7 @@ impl Link {
             device: device.into(),
             control: control.into(),
             value,
+            seen: self.seen.get(device).copied().unwrap_or(0),
         };
         let Some(seq) = self.send(command) else {
             return;
@@ -1166,6 +1170,14 @@ impl Link {
     /// count's own reply follows anyway. A scene's reply, and each device update it sends
     /// (numbered like it), settles the same way: everything up to its number has run.
     fn replied(&mut self, update: &Update) {
+        let states = match update {
+            Update::Devices(all) => &all[..],
+            Update::Device(d) | Update::Pushed(d) => std::slice::from_ref(d),
+            Update::Scene { .. } => &[],
+        };
+        for d in states {
+            self.seen.insert(d.id.clone(), d.version);
+        }
         let seq = match update {
             // shortcut: an empty list carries no number; with no devices nothing can be
             // waiting on one, so take it as answering all sent. A number on the list would do.
@@ -2338,6 +2350,7 @@ mod tests {
             status: worker::Status::Ok,
             controls: Vec::new(),
             seq: 0,
+            version: 0,
         };
         let list = || vec![state("a"), state("b")];
         assert!(rows(list(), true).iter().all(|d| d.reading));
@@ -2355,6 +2368,7 @@ mod tests {
             status,
             controls: Vec::new(),
             seq: 0,
+            version: 0,
         };
         for read in [worker::Status::Ok, worker::Status::Error("gone".into())] {
             let listed = Device {
@@ -3058,6 +3072,7 @@ mod tests {
             status: Status::Ok,
             controls: Vec::new(),
             seq: 1,
+            version: 0,
         };
         link.replied(&Update::Device(restored));
         let pending: Vec<u64> = link.counts.values().flatten().map(|p| p.0).collect();
@@ -3105,6 +3120,39 @@ mod tests {
         h.reply(); // #3 runs
         assert!(h.link.counts.is_empty());
         assert_eq!(h.finish(), 0);
+    }
+
+    /// #454: whichever kind of update brought the page its state.
+    #[test]
+    fn a_change_carries_the_version_its_page_shows() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut link = Link {
+            tx: Some(tx),
+            ..Default::default()
+        };
+        let state = |id: &str, version| worker::DeviceState {
+            id: id.into(),
+            name: String::new(),
+            kind: rgbgui::model::DeviceKind::Mouse,
+            status: Status::Ok,
+            controls: vec![],
+            seq: 0,
+            version,
+        };
+        let mut seen = |update: Option<Update>| {
+            update.iter().for_each(|u| link.replied(u));
+            link.set("b", "save", Value::Trigger);
+            match rx.try_recv().unwrap() {
+                Command::Set { seen, .. } => seen,
+                c => panic!("{c:?}"),
+            }
+        };
+        assert_eq!(seen(None), 0);
+        assert_eq!(seen(Some(Update::Device(state("b", 1)))), 1);
+        assert_eq!(seen(Some(Update::Device(state("a", 7)))), 1, "another's");
+        assert_eq!(seen(Some(Update::Pushed(state("b", 2)))), 2);
+        let all = vec![state("a", 8), state("b", 3)];
+        assert_eq!(seen(Some(Update::Devices(all))), 3);
     }
 
     /// A scene that writes no device still answers, with its number: that settles the counts,
