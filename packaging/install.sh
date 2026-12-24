@@ -174,6 +174,44 @@ other compositors add exec-once = rgbgui --apply to their config, or use --no-au
     fi ;;
 esac
 
+# A running fan helper is still the old program: restart it, last of all (#353). Stopping hands
+# its fans back, and the new one takes the saved curves again. But after an NVIDIA driver update
+# the new one can't reach the GPU until a reboot, while the old one still can through the library
+# it has loaded, now deleted: leave that one running, also when it isn't clear.
+unit() { systemctl show -p "$1" --value "rgbgui-fand.$2" 2>/dev/null || true; }
+units="rgbgui-fand.socket rgbgui-fand.service"
+fand="The fan helper is installed but off; to turn it on, now and at every boot:
+sudo systemctl enable --now $units"
+case $(unit ActiveState service) in
+    active | activating | reloading | deactivating)
+        pid=$(unit MainPID service)
+        exe=$(readlink "/proc/$pid/exe" 2>/dev/null) || exe=
+        maps=$(cat "/proc/$pid/maps" 2>/dev/null) || maps=
+        if [ -z "$exe" ] || [ -z "$maps" ]; then
+            fand="The fan helper is on, but the installer couldn't check it, so it wasn't restarted. Reboot
+to start the new version."
+        elif [ "${exe% (deleted)}" != "$(realpath -m -- "$prefix/lib/rgbgui/rgbgui-fand")" ]; then
+            fand="The fan helper that is running belongs to another install and was left alone:
+${exe% (deleted)}"
+        elif printf '%s\n' "$maps" | grep -q 'libnvidia-ml.*(deleted)$'; then
+            fand="The fan helper is on, but wasn't restarted: the NVIDIA driver was updated since it started.
+Reboot to start the new version. Until then the old one keeps your fan curves running."
+        elif systemctl try-restart rgbgui-fand.service; then
+            fand="The fan helper is on and was restarted, so the new version is running. Fans with a curve
+run at full speed for a few seconds first."
+        else
+            fand="The fan helper is on, but its new version didn't start. Your fans should be on automatic; if
+one stays loud or the PC gets hot, reboot. To see why it didn't start:
+sudo journalctl -b -u rgbgui-fand.service"
+        fi ;;
+    *) if [ "$(unit ActiveState socket)" = active ]; then
+        fand="The fan helper isn't running; the new version starts when the app next asks for it."
+    elif [ "$(unit UnitFileState service)" = enabled ] || [ "$(unit UnitFileState socket)" = enabled ]; then
+        fand="The fan helper is stopped, but turned on for the next boot. To start it now:
+sudo systemctl start $units"
+    fi ;;
+esac
+
 cat <<MSG
 
 RGB GUI is installed in $prefix/bin/rgbgui.
@@ -184,6 +222,5 @@ Note: the I2C rule gives the logged-in user the whole chipset SMBus, including t
 RAM sticks' SPD EEPROMs, as the README explains.
 Start it from your app menu, or run: rgbgui
 $login
-The fan helper is installed but off; to turn it on, now and at every boot:
-sudo systemctl enable --now rgbgui-fand.socket rgbgui-fand.service
+$fand
 MSG
