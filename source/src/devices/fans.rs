@@ -61,7 +61,8 @@ enum Nvidia {
     Failed(String),
 }
 
-const NO_NVML: &str = "install the NVIDIA driver's NVML (nvidia-utils) for readings";
+const NO_NVML: &str =
+    "install the NVIDIA driver's NVML (nvidia-utils) for readings, then restart RGB GUI";
 
 impl Device for Fans {
     fn id(&self) -> String {
@@ -299,7 +300,7 @@ fn fan_control(socket: &Path) -> Vec<Control> {
             Control::new(
                 "fand:failsafe",
                 "Failsafe",
-                Kind::Readout("too hot: fans on a curve run at full speed".into()),
+                Kind::Readout("too hot: the hot card's fans run at full speed".into()),
             )
             .group(GROUP),
         );
@@ -367,9 +368,9 @@ fn fan_control(socket: &Path) -> Vec<Control> {
             })
         } else {
             note.or(fan["phase"].as_str()).map(|state| {
-                // a new curve first proves its writes: about 10 s loud, then down to the curve
+                // a new curve first proves its writes: about 5 s loud, then about 5 s down to the curve
                 if state.starts_with("proving") {
-                    format!("{state}, about 10 s")
+                    format!("{state}, about 5 s")
                 } else {
                     state.into()
                 }
@@ -1079,11 +1080,7 @@ mod tests {
         );
         assert_eq!(
             shown(&from_load(Err::<FakeNvml, _>(missing))),
-            [(
-                "GPU".into(),
-                "NVIDIA GPU".into(),
-                "install the NVIDIA driver's NVML (nvidia-utils) for readings".into()
-            )]
+            [("GPU".into(), "NVIDIA GPU".into(), NO_NVML.into())]
         );
         assert!(shown(&Nvidia::Absent).is_empty());
     }
@@ -1356,7 +1353,7 @@ mod tests {
                 row(
                     "Fan control",
                     "Failsafe",
-                    "too hot: fans on a curve run at full speed"
+                    "too hot: the hot card's fans run at full speed"
                 ),
                 row("GPU fan 1", "Curve", "none"),
                 row("GPU fan 1", "Custom curve", "37.3 °C → 60 %"),
@@ -1571,7 +1568,7 @@ mod tests {
             [
                 row("GPU fan 1", "Curve", "Quiet"),
                 row("GPU fan 1", "Duty", "100 %"),
-                row("GPU fan 1", "State", "proving: full speed, about 10 s"),
+                row("GPU fan 1", "State", "proving: full speed, about 5 s"),
             ]
         );
         // every preset is a curve the helper takes, and reads back as itself

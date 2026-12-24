@@ -1571,18 +1571,17 @@ impl<T: Read + Write> Session<T> {
         let erased = original.iter().all(|&b| b == 0xFF);
         let repair = !crc_ok(original) && !erased;
         let ours = (self.unit, sector);
+        let n = sector - self.profiles; // as the page counts them
         if repair && !self.is_cut(sector, original) {
             return Err(refuse(format!(
-                "macro sector {sector}'s CRC is wrong; it stays as it is"
+                "Macro {n} on the mouse is damaged (its CRC is wrong); it stays as it is"
             )));
         }
         self.check_writable()?;
         self.backup_sector(sector, original)?;
         self.check_writable()?;
         if self.read_sector(sector)? != *original {
-            return Err(refuse(format!(
-                "macro sector {sector} changed on the mouse"
-            )));
+            return Err(refuse(format!("Macro {n} changed on the mouse")));
         }
         let Err(e) = self.write_raw(sector, data) else {
             return Ok(());
@@ -1593,7 +1592,7 @@ impl<T: Read + Write> Session<T> {
             let known = self.cut_sectors.entry(ours).or_default();
             known.extend([*data].into_iter().chain(left));
             return Err(io::Error::other(format!(
-                "repairing macro sector {sector} failed: {e}; save the macro again to retry"
+                "repairing Macro {n} failed: {e}; save the macro again to retry"
             )));
         }
         let back = if erased { sealed_macro(&[]) } else { *original };
@@ -1620,7 +1619,7 @@ impl<T: Read + Write> Session<T> {
             }
         };
         Err(io::Error::other(format!(
-            "writing macro sector {sector} failed: {e}; {restore}"
+            "writing Macro {n} failed: {e}; {restore}"
         )))
     }
 
@@ -2574,10 +2573,12 @@ impl<T: Read + Write> Session<T> {
                     p.binding(b) == target || (self.gshift && p.gshift_binding(b) == target)
                 })
             };
-            let why = if runs(&self.flash) && !runs(&self.staged) {
-                "save the unbinding first"
-            } else {
-                "unbind it before emptying the macro"
+            let why = match (runs(&self.staged), runs(&self.flash)) {
+                (true, _) => "unbind it before emptying the macro",
+                (false, true) => "save the unbinding first",
+                (false, false) => {
+                    "it's in another onboard profile, so unbind it there before emptying the macro"
+                }
             };
             return Err(refuse(format!("a button runs {}; {why}", now.name)));
         }
@@ -2683,7 +2684,7 @@ impl<T: Read + Write> Session<T> {
                     "This replaces the shown profile's settings (report rate, DPI levels, \
                      buttons, G-Shift buttons, lighting and name) with the factory settings. \
                      Nothing is written to the mouse until Save to mouse; Discard changes \
-                     undoes it.",
+                     goes back to the saved settings.",
                 )
                 .group("Profile"),
         );
@@ -2827,7 +2828,10 @@ impl<T: Read + Write> Session<T> {
         // button is held) only on a mouse that has one, then the macro slots they can run.
         let buttons = Control::new("buttons", "Buttons", self.key_map(false)).group("Buttons");
         // the Status that says so is at the top, out of view here
-        v.push(buttons.help("Changes wait until you press Save to mouse at the top of the page."));
+        v.push(buttons.help(
+            "Changes wait until you press Save to mouse at the top of the page. A key combination \
+             is one key with any of Ctrl, Shift, Alt and Super, or a single media key.",
+        ));
         if self.gshift {
             let bank = self.key_map(true);
             v.push(Control::new("gshift_buttons", "G-Shift buttons", bank).group("Buttons"));
@@ -2844,7 +2848,7 @@ impl<T: Read + Write> Session<T> {
         v.push(Control::new("macros", "Macros", macros).group("Macros"));
         if let Some(dir) = &self.backup_dir {
             let text = format!(
-                "What your changes replaced on the mouse is in {}",
+                "What your changes replaced on the mouse is in {}; earlier backups are beside it",
                 dir.display()
             );
             v.push(Control::new("backup", "Backup", Kind::Readout(text)).group("Macros"));
@@ -4002,6 +4006,13 @@ mod tests {
         assert_eq!(name(8), "Battery indicator");
         assert_eq!(name(5), "DPI shift");
         assert!(!options.iter().any(|o| o.starts_with("Custom")));
+        // a second `help` would replace the first
+        let help = c.iter().find(|c| c.id == "buttons").unwrap().help.clone();
+        let help = help.unwrap();
+        assert!(
+            help.contains("Save to mouse") && help.contains("A key combination is one key"),
+            "{help}"
+        );
         let Kind::Macros { macros, steps, .. } = find(&c, "macros") else {
             panic!()
         };
@@ -8758,6 +8769,8 @@ mod tests {
             .unwrap();
         s.set("save", &Value::Trigger).unwrap();
         let written = st.borrow().sectors[&6];
+        let bound = st.borrow().sectors[&1];
+        st.borrow_mut().sectors.insert(2, bound); // profile 2 runs it too
         s.controls().unwrap(); // the page shows it
         for steps in [vec![], vec![Step::Scroll { dx: 0, dy: 0 }]] {
             let e = s.set_macro(0, &m(steps.clone())).unwrap_err().to_string();
@@ -8771,6 +8784,10 @@ mod tests {
             .unwrap();
         let e = s.set_macro(0, &m(vec![])).unwrap_err().to_string();
         assert!(e.contains("save the unbinding first"), "{e}");
+        s.set("save", &Value::Trigger).unwrap();
+        s.controls().unwrap();
+        let e = s.set_macro(0, &m(vec![])).unwrap_err().to_string();
+        assert!(e.contains("in another onboard profile"), "{e}");
         assert_eq!(st.borrow().sectors[&6], written, "nothing written");
     }
 
