@@ -803,11 +803,18 @@ struct HeaderState {
 
 /// Feature-report I/O: the hidraw node, or a stand-in in tests.
 trait FeatureIo: Send {
+    /// The device was unplugged since the open.
+    fn gone(&self) -> bool {
+        false
+    }
     fn send_feature(&self, report: &[u8]) -> io::Result<()>;
     fn get_feature(&self, buf: &mut [u8]) -> io::Result<usize>;
 }
 
 impl FeatureIo for Hidraw {
+    fn gone(&self) -> bool {
+        Hidraw::gone(self)
+    }
     fn send_feature(&self, report: &[u8]) -> io::Result<()> {
         Hidraw::send_feature(self, report)
     }
@@ -890,6 +897,11 @@ impl Fusion2 {
 
     /// Opens the node and reads the info block once. Only `cc 60` and a get-feature are sent.
     fn open(&mut self) -> io::Result<&dyn FeatureIo> {
+        if self.dev.as_ref().is_some_and(|d| d.gone()) {
+            // a refresh sends nothing, so no send would tell; what comes back starts afresh
+            self.forget_hardware_state();
+            self.dev = None;
+        }
         if self.dev.is_none() {
             let node = self
                 .node
@@ -2735,6 +2747,7 @@ mod tests {
         reply_len: usize,
         /// Fails every send of this command, like an unplug mid-way.
         fail_cmd: Option<u8>,
+        gone: bool,
     }
 
     impl FakeIo {
@@ -2742,11 +2755,15 @@ mod tests {
             Box::new(Self {
                 reply_len: 64,
                 fail_cmd: None,
+                gone: false,
             })
         }
     }
 
     impl FeatureIo for FakeIo {
+        fn gone(&self) -> bool {
+            self.gone
+        }
         fn send_feature(&self, report: &[u8]) -> io::Result<()> {
             if self.fail_cmd == Some(report[1]) {
                 Err(io::Error::new(io::ErrorKind::NotFound, "unplugged"))
@@ -2772,6 +2789,25 @@ mod tests {
             .is_err()
         );
         assert!(read_info(&*FakeIo::ok()).is_ok());
+    }
+
+    /// #341: a refresh sends nothing, so it has to ask whether the controller is still there.
+    #[test]
+    fn a_refresh_notices_a_lost_controller_and_forgets_what_it_showed() {
+        let (mut d, _) = logged_driver();
+        let stat = mode_index(Zone::LedC1, Mode::Effect(EffectKind::Static));
+        d.set("led_c1.mode", &stat).unwrap();
+        d.controls().unwrap();
+        d.dev = Some(Box::new(FakeIo {
+            gone: true,
+            ..*FakeIo::ok()
+        }));
+        assert_eq!(d.controls().unwrap_err().kind(), io::ErrorKind::NotFound);
+        assert!(d.dev.is_none(), "closed");
+        assert!(
+            d.zones.iter().all(|z| z.sent.is_none()),
+            "sent again next time"
+        );
     }
 
     #[test]
@@ -3420,6 +3456,7 @@ mod tests {
             Box::new(FakeIo {
                 reply_len: 64,
                 fail_cmd: Some(CMD_APPLY),
+                gone: false,
             })
         };
         let (mut d, _) = logged_driver();
@@ -3568,10 +3605,7 @@ mod tests {
         d.calibration_loaded = true;
         d.save_calibration = false;
         d.sleep = record_sleep;
-        d.dev = Some(Box::new(FakeIo {
-            reply_len: 64,
-            fail_cmd: None,
-        }));
+        d.dev = Some(FakeIo::ok());
         let stat = mode_index(Zone::DLed1, Mode::Effect(EffectKind::Static));
         d.set("d_led1.mode", &stat).unwrap(); // cc 32 00, effect, apply
         d.set("d_led1.color", &Value::Color([1, 2, 3])).unwrap(); // a second effect at once

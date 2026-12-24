@@ -542,6 +542,8 @@ const REREGISTER_GRACE: Duration = Duration::from_secs(5);
 pub struct SteamController {
     /// The slot nodes (interfaces 2–5).
     slots: Vec<PathBuf>,
+    /// The same nodes as found at startup, to find them again after a replug.
+    nodes: Vec<HidrawNode>,
     status: Status,
     /// The LED level as last set or read back; `None` when unknown.
     led: Option<u16>,
@@ -612,9 +614,10 @@ impl SteamController {
     fn new(nodes: Vec<HidrawNode>) -> Self {
         let slots = nodes.iter().map(|n| n.dev.clone()).collect();
         let rw = nodes.clone();
-        let ro = nodes;
+        let ro = nodes.clone();
         Self {
             slots,
+            nodes,
             status: Status::default(),
             led: None,
             values: Default::default(),
@@ -627,8 +630,7 @@ impl SteamController {
                 me: std::process::id(),
                 open_rw: Box::new(move |i| Ok(Box::new(Hidraw::open(&rw[i])?) as Box<dyn SlotIo>)),
                 open_ro: Box::new(move |i| {
-                    let file = fs::File::open(&ro[i].dev)?;
-                    hidraw::verify(&file, &ro[i])?;
+                    let file = hidraw::open_with(&ro[i], |p| fs::File::open(p))?;
                     Ok(Box::new(file) as Box<dyn SlotIo>)
                 }),
                 on_check: Box::new(|_| {}),
@@ -664,9 +666,18 @@ impl SteamController {
         }
     }
 
+    /// The slots' paths now: after a replug the old ones can be other devices (#341). An empty
+    /// path is a slot that isn't there.
+    fn locate_slots(&mut self) {
+        for (slot, node) in self.slots.iter_mut().zip(&self.nodes) {
+            *slot = hidraw::locate(node).unwrap_or_default();
+        }
+    }
+
     /// The cheap checks, run on every poll and again right before every write: Steam, and
     /// hid-steam's `lizard_mode`. Lets go of a held slot when it must.
     fn refresh_guards(&mut self) {
+        self.locate_slots();
         let steam = self.steam_now();
         let lizard = lizard_mode(&self.env.sys);
         if steam {
@@ -1009,6 +1020,7 @@ impl SteamController {
 
     /// Fails if Steam took the controller since the last check; run right before a write.
     fn ensure_steam_absent(&mut self) -> io::Result<()> {
+        self.locate_slots(); // the path just opened, not the one from before
         if self.steam_now() {
             self.release();
             self.forget_levels();
@@ -1640,6 +1652,25 @@ mod tests {
         r.steam_at_check(1); // ...and present by set()'s own check
         assert!(r.d.set("hold", &Value::Bool(true)).is_err());
         assert_eq!(r.opens(), 0, "refused before opening the slot");
+    }
+
+    /// #341: whether Steam holds a slot is asked about the path the puck has now.
+    #[test]
+    fn a_replugged_pucks_slots_are_checked_under_their_new_numbers() {
+        let mut rig = Rig::new("replugged", "N");
+        let t = hidraw::tests::Tree::new("puck");
+        t.plug(3, "11");
+        rig.d.nodes = vec![t.found()];
+        t.unplug(3);
+        t.plug(5, "11");
+        let fd = rig.root.join("proc/42/fd");
+        fs::create_dir_all(&fd).unwrap();
+        std::os::unix::fs::symlink(t.found().dev, fd.join("7")).unwrap();
+        assert!(rig.d.ensure_steam_absent().is_err(), "held under hidraw5");
+        t.unplug(5);
+        t.plug(3, "12"); // another device under the first number
+        rig.d.refresh_guards();
+        assert_eq!(rig.d.slots, [PathBuf::new()], "none");
     }
 
     #[test]
@@ -2457,6 +2488,7 @@ mod tests {
         let nowhere = std::env::temp_dir().join("rgbgui-steam-nowhere");
         SteamController {
             slots: Vec::new(),
+            nodes: Vec::new(),
             status,
             led: None,
             values: Default::default(),

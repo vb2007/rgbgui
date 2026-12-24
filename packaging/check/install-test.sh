@@ -39,7 +39,7 @@ echo "== install again"; ./install.sh >/dev/null 2>&1; snap >/tmp/after2
 if cmp -s /tmp/after1 /tmp/after2; then echo "idempotent: same files"; else echo "DIFFERENT after reinstall"; diff /tmp/after1 /tmp/after2 || true; fi
 echo "== installed desktop entry"; cat /usr/local/share/applications/io.github.vb2007.rgbgui.desktop | grep Exec
 echo "== fan helper units (paths point into the prefix)"; grep -h "^Exec" /usr/local/lib/systemd/system/rgbgui-fand.service
-grep -h "^ListenStream\|^SocketGroup" /usr/local/lib/systemd/system/rgbgui-fand.socket
+grep -h "^ListenStream\|^SocketGroup\|^RemoveOnStop" /usr/local/lib/systemd/system/rgbgui-fand.socket
 if test -x /usr/bin/systemd-analyze; then
     echo "== fan helper units, systemd's own tools (no running systemd: files and links only)"
     # it exits 0 on an unknown key too: only silence is a pass
@@ -55,6 +55,7 @@ if test -x /usr/bin/systemd-analyze; then
 fi
 echo "== rgbgui group, tester in it"; getent group rgbgui
 command -v desktop-file-validate >/dev/null && desktop-file-validate /usr/local/share/applications/io.github.vb2007.rgbgui.desktop && echo desktop-file-validate OK
+touch /run/rgbgui-fand.sock # as v1.3.0-rc.1's helper leaves it (#345)
 echo "== uninstall (as sudo from tester)"; SUDO_USER=tester ./uninstall.sh 2>&1
 snap >/tmp/after3
 echo "== left behind vs before"; comm -3 /tmp/before /tmp/after3

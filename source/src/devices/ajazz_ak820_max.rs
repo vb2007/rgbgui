@@ -1153,6 +1153,13 @@ pub fn direction_options(mode: u8) -> &'static [&'static str] {
     }
 }
 
+/// The id of the direction control for effect `mode`: "direction@4". The same option number
+/// means something else on another effect (a stored picture on the per-key one), so the id says
+/// which effect was shown.
+fn direction_control(mode: u8) -> String {
+    format!("direction@{mode}")
+}
+
 /// Effects without a speed, and without a colour choice.
 const NO_SPEED: &[u8] = &[1, 13];
 const NO_COLOUR: &[u8] = &[3, 13, 21];
@@ -1425,7 +1432,7 @@ fn all_controls(revision: &str, state: &State, host: &Host) -> Vec<Control> {
                 // another picture would drop unsaved per-key colour edits
                 enabled: !options.is_empty() && !(led.mode == 13 && host.unsaved()),
                 ..Control::new(
-                    "direction",
+                    &direction_control(led.mode),
                     if led.mode == 13 {
                         "Picture"
                     } else {
@@ -1732,10 +1739,8 @@ pub fn encode_change(
             if NO_SPEED.contains(&led.mode) && control == "speed"
                 || NO_COLOUR.contains(&led.mode) && control != "speed" =>
         {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("{control} does not apply to effect {}", led.mode),
-            ));
+            // greyed out on the page then, so the effect changed on the keyboard
+            return Err(effect_changed(led.mode));
         }
         ("brightness", Value::Number(v)) if (0.0..=4.0).contains(v) => led.brightness = *v as u8,
         ("speed", Value::Number(v)) if (0.0..=4.0).contains(v) && v.fract() == 0.0 => {
@@ -2946,6 +2951,18 @@ fn picture_name(number: u8) -> String {
     format!("Picture {}", number + 1)
 }
 
+/// A change meant for the effect the page showed.
+fn effect_changed(mode: u8) -> io::Error {
+    let name = EFFECTS.iter().find(|e| e.0 == mode);
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!(
+            "the keyboard now shows {}, so this wasn't changed",
+            name.map_or("another effect", |e| e.1)
+        ),
+    )
+}
+
 fn picture_changed(number: u8) -> io::Error {
     let name = picture_name(number);
     io::Error::new(
@@ -3124,15 +3141,15 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
     }
 
     /// The last state read, with the register a setting write depends on read fresh and kept:
-    /// 0x85 for the layer, 0x91 for debounce, 0x92 for the sleep times.
+    /// 0x85 for the layer, 0x91 for debounce, 0x92 for the sleep times, 0x86 for the options.
     fn fresh_setting(&mut self, control: &str) -> io::Result<State> {
         if control == "layer" {
             return self.fresh_layer();
         }
-        let opcode = if control == "debounce" {
-            op::GET_DEBOUNCE
-        } else {
-            op::GET_SLEEP
+        let opcode = match control {
+            "debounce" => op::GET_DEBOUNCE,
+            "backlight" | "win_lock" => op::GET_KBOPTION,
+            _ => op::GET_SLEEP,
         };
         let (link, _) = self.link()?;
         let reply = get(link, opcode).inspect_err(|_| self.drop_link())?;
@@ -3140,10 +3157,10 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
             .state
             .as_mut()
             .ok_or_else(|| io::Error::other("state not read yet"))?;
-        if opcode == op::GET_DEBOUNCE {
-            state.debounce = reply[2];
-        } else {
-            state.sleep = decode_sleep(&reply);
+        match opcode {
+            op::GET_DEBOUNCE => state.debounce = reply[2],
+            op::GET_KBOPTION => state.options = [reply[2], reply[3], reply[4]],
+            _ => state.sleep = decode_sleep(&reply),
         }
         Ok(state.clone())
     }
@@ -3186,7 +3203,8 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
         }
     }
 
-    /// The last state read, with the lighting read fresh from 0x87 and kept.
+    /// The last state read, with the lighting read fresh from 0x87 and kept, also as its
+    /// effect's own settings.
     fn fresh_led(&mut self) -> io::Result<State> {
         let (link, _) = self.link()?;
         let reply = get(link, op::GET_LEDPARAM).inspect_err(|_| self.drop_link())?;
@@ -3196,6 +3214,9 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
             .as_mut()
             .ok_or_else(|| io::Error::other("state not read yet"))?;
         state.led = led;
+        if let Some(m) = self.host.modes.get_mut(usize::from(led.mode)) {
+            *m = Some(led);
+        }
         Ok(state.clone())
     }
 
@@ -3427,25 +3448,18 @@ fn effect_index(name: &str) -> usize {
         .expect("a known effect name")
 }
 
-/// A scene in at most four SETs, back to back POST_SET (2 s) apart, plus PRE_SET after a read;
-/// its cost is the upper bound, 2.5 s per SET: the backlight if it must change, then the
-/// effect, then its colour (and Rainbow's speed). Each builds on the one before, as every SET
-/// that lands updates the cached state (#234).
+/// A scene in at most four SETs: the backlight, then the effect, then its colour (and Rainbow's
+/// speed). `set` reads the board before each one and skips what is already so; the last read
+/// can't decide it here, as the backlight has its own Fn shortcut (#333). The cost is the upper
+/// bound, 2.6 s per SET: the read, PRE_SET after it and POST_SET.
 /// shortcut: one SET per change; `Device::apply_scene` (#225) could fold a lit scene into one
 /// LEDPARAM frame if its seconds ever matter. Only the writes the lighting
 /// controls use (LEDPARAM 0x07, the backlight option), never the per-key picture upload; the
-/// board may keep LEDPARAM across a power-off (unverified). `state` is the last read, if any.
+/// board may keep LEDPARAM across a power-off (unverified).
 /// The backlight option is global, so the plan is the same on either key layer.
-fn scene_plan(scene: &Scene, state: Option<&State>) -> ScenePlan {
+fn scene_plan(scene: &Scene) -> ScenePlan {
     let set = |id: &str, v: Value| (id.to_string(), v);
-    let light = |on: bool| set("backlight", Value::Bool(on));
-    let backlight = match state {
-        Some(st) if unchanged_toggle(st, "backlight", &light(!matches!(scene, Scene::Off)).1) => {
-            None
-        }
-
-        _ => Some(light(!matches!(scene, Scene::Off))),
-    };
+    let backlight = set("backlight", Value::Bool(!matches!(scene, Scene::Off)));
     let effect = |name| set("effect", Value::Index(effect_index(name)));
     let (rest, fit): (Vec<(String, Value)>, Option<&str>) = match *scene {
         Scene::Off => (vec![], None),
@@ -3466,12 +3480,12 @@ fn scene_plan(scene: &Scene, state: Option<&State>) -> ScenePlan {
             Some("breathes in the first colour; the keyboard has no two-colour effect"),
         ),
     };
-    let changes: Vec<_> = backlight.into_iter().chain(rest).collect();
+    let changes: Vec<_> = std::iter::once(backlight).chain(rest).collect();
     let mut plan = match fit {
         None => ScenePlan::exact(changes),
         Some(why) => ScenePlan::close(changes, why),
     };
-    plan.cost = (PRE_SET + POST_SET) * plan.changes.len() as u32;
+    plan.cost = (REPLY_DELAY + PRE_SET + POST_SET) * plan.changes.len() as u32;
     plan
 }
 
@@ -3481,7 +3495,7 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
         true
     }
     fn scene(&self, scene: &Scene) -> ScenePlan {
-        scene_plan(scene, self.state.as_ref())
+        scene_plan(scene)
     }
     fn id(&self) -> String {
         self.id.clone()
@@ -3572,15 +3586,18 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
             // a fixed or restored file counts without a restart
             self.marks = load_marks(&self.modes_key);
         }
-        let state = self
-            .state
-            .clone()
-            .ok_or_else(|| io::Error::other("state not read yet"))?;
+        if self.state.is_none() {
+            return Err(io::Error::other("state not read yet"));
+        }
         let invalid = || {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("{control}: {value:?} not valid"),
             )
+        };
+        let (control, effect) = match control.strip_prefix("direction@") {
+            Some(mode) => ("direction", mode.parse::<u8>().ok()),
+            None => (control, None),
         };
         let (control, picture) = control_picture(control).ok_or_else(invalid)?;
         match (control, value) {
@@ -3643,7 +3660,7 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
                 self.host.edits.remove(&picture);
                 Ok(())
             }
-            ("direction", _) if state.led.mode == 13 && self.host.unsaved() => Err(picture_waits()),
+            ("direction", _) if effect == Some(13) && self.host.unsaved() => Err(picture_waits()),
             ("screen_picture", Value::Picture(slot, pixels)) => {
                 let slot = u8::try_from(*slot).ok().ok_or_else(invalid)?;
                 let (start, pages) = encode_still(slot, pixels).ok_or_else(invalid)?;
@@ -3864,38 +3881,38 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
                     }
                 })
             }
-            ("debounce" | "layer", _) | ("sleep_bt" | "sleep_rf", _) => {
+            ("debounce" | "layer" | "sleep_bt" | "sleep_rf" | "backlight" | "win_lock", _) => {
                 // the cache may be stale (a failed refresh, a change on the board), and a
-                // sleep write re-sends the other three timers
+                // sleep or options write re-sends the settings it shares a frame with
                 let state = self.fresh_setting(control)?;
-                if unchanged_setting(&state, control, value) {
+                if unchanged_setting(&state, control, value)
+                    || unchanged_toggle(&state, control, value)
+                {
                     return Ok(());
                 }
                 let report = encode_change(&state, &self.host.modes, control, value)?;
                 let (link, _) = self.link()?;
-                link.write(&report).inspect_err(|_| self.drop_link())
+                link.write(&report).inspect_err(|_| self.drop_link())?;
+                self.remember(&report);
+                Ok(())
             }
-            _ if unchanged_toggle(&state, control, value) => Ok(()),
-
-            _ => {
-                let mut report = encode_change(&state, &self.host.modes, control, value)?;
+            ("effect" | "brightness" | "speed" | "direction" | "colour_mode" | "colour", _) => {
+                // one frame carries all the lighting, and an Fn shortcut may have changed any of
+                // it since the last read (#333)
+                let state = self.fresh_led()?;
+                if control == "direction" && effect != Some(state.led.mode) {
+                    return Err(effect_changed(state.led.mode));
+                }
+                let report = encode_change(&state, &self.host.modes, control, value)?;
                 if unchanged_ledparam(&state, &report) {
-                    // the cached state may be stale (an Fn shortcut since the last refresh):
-                    // a read costs far less than a SET, its 2 s silence and a likely flash commit
-                    let state = self.fresh_led()?;
-                    if control == "direction" && state.led.mode == 13 && self.host.unsaved() {
-                        return Err(picture_waits()); // the cache was stale: it is picture mode
-                    }
-                    if unchanged_ledparam(&state, &report) {
-                        return Ok(());
-                    }
-                    report = encode_change(&state, &self.host.modes, control, value)?;
+                    return Ok(());
                 }
                 let (link, _) = self.link()?;
                 link.write(&report).inspect_err(|_| self.drop_link())?;
                 self.remember(&report);
                 Ok(())
             }
+            _ => Err(invalid()),
         }
     }
 }
@@ -4041,7 +4058,8 @@ mod tests {
         log: Vec<(Duration, char, u8)>,
         /// Every SET, whole.
         frames: Vec<Report>,
-        /// With no reply left, a 0x87 read answers with the last 0x07 written, else this.
+        /// With no reply left, a 0x87 read answers with the last 0x07 written, else this; a
+        /// 0x86 read with the last 0x06 written, else zeros.
         board_led: Option<Report>,
         now: Now,
     }
@@ -4062,12 +4080,13 @@ mod tests {
         }
         fn get(&mut self) -> io::Result<Report> {
             self.log.push((self.now.get(), 'G', 0));
-            let asked_led = self.frames.last().is_some_and(|f| f[0] == op::GET_LEDPARAM);
-            if let (true, true, Some(start)) = (self.replies.is_empty(), asked_led, self.board_led)
+            let asked = self.frames.last().map(|f| f[0]);
+            if let (true, Some(led), Some(get @ (op::GET_LEDPARAM | op::GET_KBOPTION))) =
+                (self.replies.is_empty(), self.board_led, asked)
             {
-                // a board that keeps its lighting: 0x87 answers with the last 0x07 written
-                let mut r = start;
-                if let Some(f) = self.frames.iter().rev().find(|f| f[0] == op::SET_LEDPARAM) {
+                // a board that keeps its state: a read answers with the last write
+                let mut r = if get == led[0] { led } else { packet(get, &[]) };
+                if let Some(f) = self.frames.iter().rev().find(|f| f[0] == get & 0x7F) {
                     r[1..8].copy_from_slice(&f[1..8]);
                 }
                 return Ok(r);
@@ -4153,7 +4172,7 @@ mod tests {
             Scene::TwoColour([255, 0, 0], [0, 0, 255]),
         ];
         for sc in &scenes {
-            let plan = scene_plan(sc, None);
+            let plan = scene_plan(sc);
             // at least one POST_SET per change, so the keyboard goes after the board (#198)
             assert!(plan.cost >= POST_SET * plan.changes.len() as u32, "{sc:?}");
             assert!(
@@ -4162,7 +4181,7 @@ mod tests {
             );
         }
         // Rainbow: Wave with the Rainbow colour at wire speed 2, seen moving live; exact
-        let plan = scene_plan(&Scene::Rainbow, None);
+        let plan = scene_plan(&Scene::Rainbow);
         assert_eq!(plan.fit, crate::model::Fit::Exact);
         let rainbow = plan.changes;
         assert_eq!(rainbow[1], ("effect".into(), Value::Index(3)));
@@ -4185,7 +4204,7 @@ mod tests {
             dev.link.as_mut().unwrap().0.transport.board_led = Some(board);
             let st = dev.state.as_mut().unwrap();
             (st.led.mode, st.led.speed) = (start, speed);
-            let plan = scene_plan(scene, dev.state.as_ref());
+            let plan = scene_plan(scene);
             crate::scene::run(&mut dev, &plan).unwrap();
             let frames = &dev.link.as_ref().unwrap().0.transport.frames;
             let sets = frames.iter().filter(|f| f[0] & 0x80 == 0);
@@ -4287,7 +4306,7 @@ mod tests {
                 let st = dev.state.as_mut().unwrap();
                 st.led.mode = start;
                 st.led.speed = 2;
-                let plan = scene_plan(scene, dev.state.as_ref());
+                let plan = scene_plan(scene);
                 crate::scene::run(&mut dev, &plan)
                     .unwrap_or_else(|(i, e)| panic!("{scene:?} from {start}: change {i}: {e}"));
                 let frames = &dev.link.as_ref().unwrap().0.transport.frames;
@@ -4307,29 +4326,130 @@ mod tests {
         }
     }
 
+    /// The opcodes written and the last options and lighting frames, after `changes` on a board
+    /// with `replies` left, then keeping what it's sent.
+    fn after(replies: &[&str], changes: &[(&str, Value)]) -> (Vec<u8>, Ak820Max<Fake, FakeClock>) {
+        let mut dev = sim(replies);
+        dev.link().unwrap();
+        dev.link.as_mut().unwrap().0.transport.board_led = Some(hex(PASS[0]));
+        dev.host.modes[1] = Some(captured_state().led); // as a refresh keeps it
+        for (id, v) in changes {
+            dev.set(id, v).unwrap_or_else(|e| panic!("{id}: {e}"));
+        }
+        (sim_sets(&dev), dev)
+    }
+
+    fn last_set(dev: &Ak820Max<Fake, FakeClock>, opcode: u8) -> [u8; 7] {
+        let frames = &dev.link.as_ref().unwrap().0.transport.frames;
+        let f = frames.iter().rev().find(|f| f[0] == opcode).unwrap();
+        f[..7].try_into().unwrap()
+    }
+
+    /// #333: one frame carries the backlight and Win lock, and one all the lighting. What was
+    /// changed with the Fn keys since the last read (`captured_state`: static, speed 2,
+    /// brightness 4, no options) stays, with one change or several in a row.
     #[test]
-    fn scene_backlight_follows_the_last_state_on_either_key_layer() {
-        let mut st = captured_state(); // backlight on, layer 0
-        let ids = |p: ScenePlan| p.changes.into_iter().map(|c| c.0).collect::<Vec<_>>();
-        // already on: no backlight write
-        assert_eq!(
-            ids(scene_plan(&Scene::Static([1, 1, 1]), Some(&st))),
-            ["effect", "colour"]
-        );
-        assert_eq!(ids(scene_plan(&Scene::Off, Some(&st))), ["backlight"]);
-        // on key layer 2 with the backlight on, a lit scene needs no option write and works
-        st.profile = 4;
-        assert_eq!(
-            ids(scene_plan(&Scene::Rainbow, Some(&st))),
-            ["effect", "colour_mode", "speed"]
-        );
-        // and switching the backlight there works too: the option is global
-        assert_eq!(ids(scene_plan(&Scene::Off, Some(&st))), ["backlight"]);
-        set_bit(&mut st.options[0], OPT_BACKLIGHT_OFF, true);
-        assert_eq!(
-            ids(scene_plan(&Scene::Static([1, 1, 1]), Some(&st))),
-            ["backlight", "effect", "colour"]
-        );
+    fn changes_made_on_the_keyboard_stay() {
+        let red = Value::Color([255, 0, 0]);
+        // Fn+Win: Win lock on
+        let win = "8600010000000078";
+        let (sets, dev) = after(&[win], &[("backlight", Value::Bool(false))]);
+        assert_eq!(sets, [op::SET_KBOPTION]);
+        assert_eq!(last_set(&dev, op::SET_KBOPTION), [6, 0, 0x11, 0, 0, 0, 0]);
+        // Wave at speed 3 (wire 1) and brightness 1
+        let wave = "8704010108b4b4b4";
+        let (_, dev) = after(&[wave], &[("colour", red.clone())]);
+        assert_eq!(last_set(&dev, op::SET_LEDPARAM), [7, 4, 1, 1, 7, 255, 0]);
+        let queue = [("colour", red), ("brightness", Value::Number(3.0))];
+        let (sets, dev) = after(&[wave], &queue);
+        assert_eq!(sets, [op::SET_LEDPARAM; 2]);
+        assert_eq!(last_set(&dev, op::SET_LEDPARAM), [7, 4, 1, 3, 7, 255, 0]);
+        // stored picture 2
+        let (_, dev) = after(&[PICTURE_2], &[("brightness", Value::Number(2.0))]);
+        assert_eq!(last_set(&dev, op::SET_LEDPARAM)[1..5], [13, 2, 2, 0x10]);
+        // brightness 1 on Static, which Static has when it comes back from Wave
+        let queue = [("effect", Value::Index(3)), ("effect", Value::Index(0))];
+        let (_, dev) = after(&["8701020102b4b4b4"], &queue);
+        assert_eq!(last_set(&dev, op::SET_LEDPARAM)[1..4], [1, 2, 1]);
+    }
+
+    /// The same after a replug: the first write on the new link starts from a read there.
+    #[test]
+    fn changes_made_before_a_replug_stay() {
+        let links = vec![
+            Some(vec![]),
+            Some(vec!["8600010000000078"]), // Win lock on
+            Some(vec!["8704010108b4b4b4"]), // Wave, brightness 1
+        ];
+        let mut dev = sim_reopening(links);
+        dev.link().unwrap();
+        dev.drop_link();
+        dev.set("backlight", &Value::Bool(false)).unwrap();
+        assert_eq!(last_set(&dev, op::SET_KBOPTION), [6, 0, 0x11, 0, 0, 0, 0]);
+        dev.drop_link();
+        dev.set("colour", &Value::Color([255, 0, 0])).unwrap();
+        assert_eq!(last_set(&dev, op::SET_LEDPARAM), [7, 4, 1, 1, 7, 255, 0]);
+    }
+
+    /// #344: the backlight was off already, and the keyboard is unplugged.
+    #[test]
+    fn a_scene_isnt_reported_as_shown_on_an_unplugged_keyboard() {
+        let mut dev = sim_reopening(vec![]); // every open fails
+        dev.state.as_mut().unwrap().options[0] |= OPT_BACKLIGHT_OFF;
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(crate::worker::Command::Scene(Scene::Off)).unwrap();
+        drop(tx);
+        let seen = std::cell::RefCell::new(None);
+        crate::worker::run(vec![Box::new(dev)], rx, |u| {
+            if let crate::worker::Update::Scene { results, .. } = u {
+                *seen.borrow_mut() = Some(results);
+            }
+        });
+        let r = seen.into_inner().unwrap().remove(0);
+        assert!(r.error.is_some(), "{r:?}");
+    }
+
+    #[test]
+    fn a_change_the_effect_now_shown_lacks_is_refused() {
+        let mut dev = sim(&[PASS[0], WAVE]); // Static; then Wave
+        let e = dev.set("speed", &Value::Number(1.0)).unwrap_err();
+        assert!(e.to_string().contains("now shows Static"), "{e}");
+        let e = dev.set("direction@7", &Value::Index(1)).unwrap_err();
+        assert!(e.to_string().contains("now shows Wave"), "{e}");
+        assert!(sim_sets(&dev).is_empty());
+        let (_, dev) = after(&[WAVE], &[("direction@4", Value::Index(1))]);
+        assert_eq!(last_set(&dev, op::SET_LEDPARAM)[4], 0x10);
+    }
+
+    #[test]
+    fn options_are_not_written_while_the_keyboard_is_locked() {
+        let mut dev = sim(&["86008000000000f9"]); // locked since the last read
+        let e = dev.set("backlight", &Value::Bool(false)).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
+        assert!(sim_sets(&dev).is_empty());
+    }
+
+    /// The backlight goes by the board, not the last read: Fn+X may have switched it since.
+    #[test]
+    fn scenes_set_the_backlight_the_board_has() {
+        let run = |options: &str, scene: Scene| {
+            let mut dev = after(&[options], &[]).1;
+            // the last read says the opposite
+            let off = options == "8600000000000079";
+            set_bit(
+                &mut dev.state.as_mut().unwrap().options[0],
+                OPT_BACKLIGHT_OFF,
+                off,
+            );
+            crate::scene::run(&mut dev, &scene_plan(&scene)).unwrap();
+            sim_sets(&dev)
+        };
+        let (on, off) = ("8600000000000079", "8600100000000069");
+        assert_eq!(run(on, Scene::Off), [op::SET_KBOPTION]);
+        assert!(run(off, Scene::Off).is_empty());
+        let lit = Scene::Static([1, 1, 1]);
+        assert_eq!(run(on, lit), [op::SET_LEDPARAM]);
+        assert_eq!(run(off, lit), [op::SET_KBOPTION, op::SET_LEDPARAM]);
     }
 
     #[test]
@@ -4666,13 +4786,18 @@ mod tests {
             ..wave.clone()
         };
         let c = controls_for("1.13", &up, &Host::default());
-        let d = c.iter().find(|c| c.id == "direction").unwrap();
+        let d = c.iter().find(|c| c.id.starts_with("direction@")).unwrap();
         assert!(
             d.enabled
                 && matches!(&d.kind, Kind::Choice { options, index: Some(3) } if options.len() == 4)
         );
         let c = controls_for("1.13", &state, &Host::default());
-        assert!(!c.iter().find(|c| c.id == "direction").unwrap().enabled);
+        assert!(
+            !c.iter()
+                .find(|c| c.id.starts_with("direction@"))
+                .unwrap()
+                .enabled
+        );
     }
 
     #[test]
@@ -5109,16 +5234,22 @@ mod tests {
             ..captured_state()
         });
         dev.set("keys", &Value::LedColor(5, [255, 0, 0])).unwrap();
-        let r = dev.set("direction", &Value::Index(1));
+        let r = dev.set("direction@13", &Value::Index(1));
         assert_eq!(r.unwrap_err().kind(), io::ErrorKind::WouldBlock);
         assert!(dev.link.is_none(), "nothing sent");
         let c = controls_for("1.13", dev.state.as_ref().unwrap(), &dev.host);
-        assert!(!c.iter().find(|c| c.id == "direction").unwrap().enabled);
+        assert!(
+            !c.iter()
+                .find(|c| c.id.starts_with("direction@"))
+                .unwrap()
+                .enabled
+        );
     }
 
     #[test]
     fn the_picture_guard_holds_when_the_cache_is_stale() {
-        // the cache says Wave with direction 2; the board is in picture mode (fresh 0x87)
+        // the page says Wave with direction 2; the board is in picture mode (fresh 0x87), where
+        // the same option would pick a stored picture
         let mut dev = sim(&["870d02040000c8c8"]);
         dev.state = Some(State {
             led: LedParam {
@@ -5131,8 +5262,8 @@ mod tests {
             ..captured_state()
         });
         dev.set("keys", &Value::LedColor(5, [255, 0, 0])).unwrap();
-        let r = dev.set("direction", &Value::Index(1));
-        assert_eq!(r.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        let e = dev.set("direction@4", &Value::Index(1)).unwrap_err();
+        assert!(e.to_string().contains("now shows Per-key"), "{e}");
         assert!(sim_sets(&dev).is_empty());
     }
 
@@ -7058,7 +7189,7 @@ mod tests {
         for (control, on) in [("backlight", false), ("win_lock", true)] {
             let r = encode_change(&layer2, &[], control, &Value::Bool(on)).unwrap();
             assert_eq!(r[0], op::SET_KBOPTION, "{control}");
-            let mut dev = sim(&[]);
+            let mut dev = sim(&["8600000000000079"]);
             dev.state = Some(layer2.clone());
             dev.set(control, &Value::Bool(on)).unwrap();
             assert_eq!(sim_sets(&dev), [op::SET_KBOPTION], "{control}");
@@ -7168,7 +7299,7 @@ mod tests {
         assert_eq!(&r[..9], &[7, 0x0D, 2, 4, 0x10, 0, 0xC8, 0xC8, 0x45]);
         assert!(encode_change(&picture, &[], "direction", &Value::Index(3)).is_err());
         let c = controls_for("1.13", &picture, &Host::default());
-        let d = c.iter().find(|c| c.id == "direction").unwrap();
+        let d = c.iter().find(|c| c.id.starts_with("direction@")).unwrap();
         assert_eq!(d.label, "Picture");
         assert!(
             d.enabled
@@ -7529,6 +7660,24 @@ mod tests {
             ([9, 8, 7], [1, 1, 1]),
             "set keys keep their colour"
         );
+    }
+
+    /// #341: the cable goes during a SET and is back at once. The board is identified again
+    /// before anything else, after the 2 s silence, and the SET isn't sent a second time.
+    #[test]
+    fn a_replugged_board_is_identified_first_and_after_the_silence() {
+        let mut dev = sim_reopening(vec![Some(vec![PASS[0]]), Some(PASS.to_vec())]);
+        dev.link().unwrap();
+        FAIL_SET.with(|f| f.set(Some(op::SET_LEDPARAM)));
+        let e = dev.set("brightness", &Value::Number(3.0));
+        FAIL_SET.with(|f| f.set(None));
+        assert!(e.is_err() && dev.link.is_none(), "the dead link is closed");
+        let silent_until = dev.pacing.last_transfer + POST_SET;
+        dev.controls().unwrap(); // the worker's read after the write
+        let log = &dev.link.as_ref().unwrap().0.transport.log;
+        assert_eq!(log[0].2, op::IDENTIFY);
+        assert!(log[0].0 >= silent_until, "{log:?}");
+        assert!(log.iter().all(|t| t.2 != op::SET_LEDPARAM), "{log:?}");
     }
 
     #[test]
