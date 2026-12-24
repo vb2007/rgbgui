@@ -1639,6 +1639,29 @@ fn key(ui: &AppWindow, text: &str) {
         .dispatch_event(WindowEvent::KeyReleased { text });
 }
 
+fn element(ui: &AppWindow, id: &str) -> ElementHandle {
+    find(ui, id).unwrap_or_else(|| panic!("no element {id}"))
+}
+
+fn set(ui: &AppWindow, id: &str, value: &str) {
+    element(ui, id).set_accessible_value(value);
+}
+
+fn press(ui: &AppWindow, id: &str) {
+    element(ui, id).invoke_accessible_default_action();
+}
+
+async fn select(ui: &AppWindow, device: &str) {
+    press(ui, &format!("device:{device}"));
+    let first = controls(ui, device)
+        .first()
+        .map(|c| format!("{device}/{}", c.id));
+    match first {
+        Some(id) => until(&format!("{device} page"), || find(ui, &id).is_some()).await,
+        None => sleep(Duration::from_millis(50)).await,
+    }
+}
+
 /// The macro editor's number boxes (#300), with Macro 1 open and unedited: the mouse wheel
 /// scrolls the page and never changes one, focused or not; typing, the arrow keys, the arrow
 /// buttons and a screen reader's actions do, within the limits.
@@ -1798,29 +1821,6 @@ async fn number_boxes(ui: &AppWindow) {
     assert_eq!(value(repeat), "1");
     ui.window()
         .set_size(slint::LogicalSize::new(1400.0, 6000.0));
-}
-
-fn element(ui: &AppWindow, id: &str) -> ElementHandle {
-    find(ui, id).unwrap_or_else(|| panic!("no element {id}"))
-}
-
-fn set(ui: &AppWindow, id: &str, value: &str) {
-    element(ui, id).set_accessible_value(value);
-}
-
-fn press(ui: &AppWindow, id: &str) {
-    element(ui, id).invoke_accessible_default_action();
-}
-
-async fn select(ui: &AppWindow, device: &str) {
-    press(ui, &format!("device:{device}"));
-    let first = controls(ui, device)
-        .first()
-        .map(|c| format!("{device}/{}", c.id));
-    match first {
-        Some(id) => until(&format!("{device} page"), || find(ui, &id).is_some()).await,
-        None => sleep(Duration::from_millis(50)).await,
-    }
 }
 
 /// Waits until the worker has run every command sent before this: commands run in order, so
