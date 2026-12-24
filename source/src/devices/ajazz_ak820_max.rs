@@ -1039,8 +1039,29 @@ fn knob_ok(r: &Report) -> bool {
         || !(matches!(r[8..10], [0x0A, 0x01]) || matches!(r[8..12], [0x09, 0x02, _, 0]))
 }
 
+/// The settings reads whose real answer can be equal to the request, as the board answers in the
+/// request's buffer, checksum included: key layer 1, OS detection off, and a 0 for the debounce or
+/// the report rate, if it ever has one. A returned request is taken for the answer there: every
+/// write names its own layer, and none is built from the others.
+const LIKE_THE_REQUEST: [u8; 4] = [
+    op::GET_PROFILE,
+    op::GET_AUTO_OS,
+    op::GET_DEBOUNCE,
+    op::GET_REPORT_RATE,
+];
+
+/// One settings read. A request that comes back instead of the answer isn't one, except for
+/// `LIKE_THE_REQUEST`. 0x86 with all options off is equal to it too, and is asked twice.
 fn get<T: Transport, C: Clock>(link: &mut Link<T, C>, opcode: u8) -> io::Result<Report> {
-    let reply = link.query(&packet(opcode, &[]))?;
+    let request = packet(opcode, &[]);
+    let mut reply = link.query(&request)?;
+    if reply == request && opcode == op::GET_KBOPTION {
+        // asked again once the board has answered something else
+        get(link, op::GET_REV)?;
+        reply = link.query(&request)?;
+    } else if reply == request && !LIKE_THE_REQUEST.contains(&opcode) {
+        return Err(io::Error::other(format!("no reply to {opcode:#04x}")));
+    }
     check_echo(&reply, opcode).copied().ok_or_else(|| {
         io::Error::other(format!(
             "no reply to {opcode:#04x} (stale {:#04x})",
@@ -4084,7 +4105,7 @@ mod tests {
         /// Every SET, whole.
         frames: Vec<Report>,
         /// With no reply left, a 0x87 read answers with the last 0x07 written, else this; a
-        /// 0x86 read with the last 0x06 written, else zeros.
+        /// 0x86 read with the last 0x06 written, else zeros. 0x80 answers with the firmware.
         board_led: Option<Report>,
         now: Now,
     }
@@ -4106,6 +4127,9 @@ mod tests {
         fn get(&mut self) -> io::Result<Report> {
             self.log.push((self.now.get(), 'G', 0));
             let asked = self.frames.last().map(|f| f[0]);
+            if self.replies.is_empty() && self.board_led.is_some() && asked == Some(op::GET_REV) {
+                return Ok(hex(IDENTIFY[1]));
+            }
             if let (true, Some(led), Some(get @ (op::GET_LEDPARAM | op::GET_KBOPTION))) =
                 (self.replies.is_empty(), self.board_led, asked)
             {
@@ -4173,8 +4197,11 @@ mod tests {
 
     // Replies captured from the board on 2026-12-21.
     const IDENTIFY: [&str; 2] = ["8f9e060000000070", "801301000000007f"];
-    const PASS: [&str; 8] = [
+    const PASS: [&str; 10] = [
         "8701020402b4b4b4",
+        "8600000000000079",
+        // all off is equal to the request, so it's asked again after another read
+        "801301000000007f",
         "8600000000000079",
         "910001000000006e",
         "927800780090069006",
@@ -4502,7 +4529,9 @@ mod tests {
         );
         assert_eq!(
             sent(&l),
-            [0x8F, 0x80, 0x87, 0x86, 0x91, 0x92, 0x97, 0x9D, 0x84, 0x85],
+            [
+                0x8F, 0x80, 0x87, 0x86, 0x80, 0x86, 0x91, 0x92, 0x97, 0x9D, 0x84, 0x85
+            ],
             "reads only"
         );
     }
@@ -4519,6 +4548,55 @@ mod tests {
         let mut replies = PASS.to_vec();
         replies[1] = PASS[0]; // 0x86 answered with the previous reply
         assert!(read_state(&mut link(&replies)).is_err());
+    }
+
+    /// #434: the app's own request, read back before the board answered, isn't an answer.
+    #[test]
+    fn a_request_that_comes_back_is_no_answer() {
+        let read = |opcode, replies: &[Report]| {
+            let mut l = link(&[]);
+            l.transport.replies = replies.to_vec();
+            (get(&mut l, opcode), sent(&l))
+        };
+        let echo = |opcode| packet(opcode, &[]);
+        for opcode in [
+            op::IDENTIFY,
+            op::GET_REV,
+            op::GET_LEDPARAM,
+            op::GET_SLEEP,
+            op::GET_HALL_PRESET,
+        ] {
+            assert!(read(opcode, &[echo(opcode)]).0.is_err(), "{opcode:#04x}");
+        }
+        // key layer 1, say, or a debounce of 0: the page still opens
+        for opcode in LIKE_THE_REQUEST {
+            assert!(read(opcode, &[echo(opcode)]).0.is_ok(), "{opcode:#04x}");
+        }
+        let mut zero = PASS;
+        zero[4] = "910000000000006e";
+        assert_eq!(read_state(&mut link(&zero)).unwrap().debounce, 0);
+        // all options off look the same as the request, too
+        let (options, rev) = (op::GET_KBOPTION, op::GET_REV);
+        let (off, version) = (echo(options), hex(IDENTIFY[1]));
+        let (all_off, asked) = read(options, &[off, version, off]);
+        assert_eq!(
+            (all_off.unwrap(), asked),
+            (off, vec![options, rev, options])
+        );
+        // Win lock on, but the first read got the request back
+        let on = hex("8600010000000078");
+        assert_eq!(read(options, &[off, version, on]).0.unwrap(), on);
+        // the read in between must be an answer itself
+        assert!(read(options, &[off, echo(rev), off]).0.is_err());
+        assert!(read(options, &[off, off, off]).0.is_err());
+    }
+
+    /// #434: switching the backlight keeps Win lock when the read before it got the request back.
+    #[test]
+    fn a_request_that_comes_back_switches_nothing_off() {
+        let replies = ["8600000000000079", IDENTIFY[1], "8600010000000078"];
+        let (_, dev) = after(&replies, &[("backlight", Value::Bool(false))]);
+        assert_eq!(last_set(&dev, op::SET_KBOPTION)[..5], [6, 0, 0x11, 0, 0]);
     }
 
     #[test]
@@ -6936,7 +7014,7 @@ mod tests {
         replies.extend(layer_replies(6)); // six slices, a layer each
         replies.extend(["80010d", "", ""]); // macro 1, empty: the slice goes on to macro 2
         replies.push("80010d"); // macro 2's sentinel, where the gate parks
-        refresh_during_get(replies, 2 + 8 + 6 * 17 + 3 + 1);
+        refresh_during_get(replies, 2 + PASS.len() + 6 * 17 + 3 + 1);
     }
 
     /// Through the worker: a Refresh arriving during the last transfer of a one-layer slice (no
@@ -6946,7 +7024,7 @@ mod tests {
         let mut replies: Vec<&'static str> = IDENTIFY.to_vec();
         replies.extend(PASS); // detection: brightness 4
         replies.extend(layer_replies(1)); // layer 1: the gate parks in its 17th GET
-        refresh_during_get(replies, 2 + 8 + 17);
+        refresh_during_get(replies, 2 + PASS.len() + 17);
     }
 
     /// A write ends the cache: the `controls()` after a set reads the board, even for a change
@@ -7255,7 +7333,7 @@ mod tests {
         for (control, on) in [("backlight", false), ("win_lock", true)] {
             let r = encode_change(&layer2, &[], control, &Value::Bool(on)).unwrap();
             assert_eq!(r[0], op::SET_KBOPTION, "{control}");
-            let mut dev = sim(&["8600000000000079"]);
+            let mut dev = sim(&PASS[1..4]);
             dev.state = Some(layer2.clone());
             dev.set(control, &Value::Bool(on)).unwrap();
             assert_eq!(sim_sets(&dev), [op::SET_KBOPTION], "{control}");
