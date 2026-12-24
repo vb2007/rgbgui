@@ -1774,6 +1774,11 @@ fn update_rows<T: Clone + PartialEq + 'static>(
     old.clone()
 }
 
+/// What to do about a device this user may not open (README, "Device permissions").
+const NO_PERMISSION: &str = "If you have just installed RGB GUI, reboot, or log out and back in. \
+     If that doesn't help, the device rules are missing: see \"Device permissions\" in the README \
+     (\"Open repository\" under About RGB GUI).";
+
 /// The banner's state and message. Drivers write messages in lowercase ("set the key's mode
 /// to DKS first"), and the banner shows them as a sentence.
 fn status(s: &Status) -> (DeviceState, String) {
@@ -1785,7 +1790,10 @@ fn status(s: &Status) -> (DeviceState, String) {
     match s {
         Status::Ok => (DeviceState::Ok, String::new()),
         Status::Error(m) => (DeviceState::Error, sentence(m)),
-        Status::PermissionDenied(m) => (DeviceState::Permission, sentence(m)),
+        Status::PermissionDenied(m) => (
+            DeviceState::Permission,
+            format!("{}.\n{NO_PERMISSION}", sentence(m)),
+        ),
         Status::Disconnected => (DeviceState::Disconnected, String::new()),
     }
 }

@@ -123,6 +123,16 @@ async fn scenario() {
         .unwrap_or_default();
     // the banner capitalises the driver's message
     assert!(text.contains("Permission denied"), "banner says {text}");
+    // it says what to do, whether the rules are missing or not active yet (#502)
+    assert!(
+        text.contains("reboot") && text.contains("Device permissions"),
+        "banner says {text}"
+    );
+    let empty = "This device has no controls to show.";
+    assert_eq!(
+        ElementHandle::find_by_accessible_label(&ui, empty).count(),
+        0
+    );
 
     // A drop-down shows every option (#232): the mock keyboard's Mode has 11, past the 6
     // Fluent's own list showed. (Its Mode also shows or hides Colour and Speed: Static hides

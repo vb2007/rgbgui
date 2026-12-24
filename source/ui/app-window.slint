@@ -292,7 +292,7 @@ component DevicePage inherits VerticalLayout {
                     height: 14px;
                 }
             }
-            if device.controls.length == 0 && !device.reading: Text {
+            if device.controls.length == 0 && !device.reading && device.state == DeviceState.ok: Text {
                 text: "This device has no controls to show.";
                 color: Theme.muted;
                 wrap: word-wrap;
