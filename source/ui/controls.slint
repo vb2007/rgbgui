@@ -505,19 +505,23 @@ export component ControlRow inherits VerticalLayout {
         pic-width: control.cols;
         pic-height: control.rows;
     }
-    if control.kind == ControlKind.animation: AnimationPicker {
-        aid: root.aid;
-        enabled: root.enabled;
-        device: root.device;
-        control: control.id;
-        label: control.label;
-        pic-width: control.cols;
-        pic-height: control.rows;
-        max-frames: control.max;
-        running: control.on;
-        progress: control.value;
-        status: control.text;
-        consequence: control.confirm;
+    // in a row of its own, like the macros below: its height is then worked out for the width it gets
+    // shortcut: a Slint 1.19 layout bug (#277); recheck on a Slint upgrade.
+    if control.kind == ControlKind.animation: HorizontalLayout {
+        AnimationPicker {
+            aid: root.aid;
+            enabled: root.enabled;
+            device: root.device;
+            control: control.id;
+            label: control.label;
+            pic-width: control.cols;
+            pic-height: control.rows;
+            max-frames: control.max;
+            running: control.on;
+            progress: control.value;
+            status: control.text;
+            consequence: control.confirm;
+        }
     }
     if control.kind == ControlKind.button-map: ButtonMapEditor {
         aid: root.aid;
