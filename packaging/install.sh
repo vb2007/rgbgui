@@ -178,12 +178,13 @@ esac
 # its fans back, and the new one takes the saved curves again. But after an NVIDIA driver update
 # the new one can't reach the GPU until a reboot, while the old one still can through the library
 # it has loaded, now deleted: leave that one running, also when it isn't clear.
+# With pipefail, the grep -q on the maps could miss a match (the printf's SIGPIPE): don't set it.
 unit() { systemctl show -p "$1" --value "rgbgui-fand.$2" 2>/dev/null || true; }
 units="rgbgui-fand.socket rgbgui-fand.service"
 fand="The fan helper is installed but off; to turn it on, now and at every boot:
 sudo systemctl enable --now $units"
 case $(unit ActiveState service) in
-    active | activating | reloading | deactivating)
+    active | activating | reloading)
         pid=$(unit MainPID service)
         exe=$(readlink "/proc/$pid/exe" 2>/dev/null) || exe=
         maps=$(cat "/proc/$pid/maps" 2>/dev/null) || maps=
