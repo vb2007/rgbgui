@@ -1259,6 +1259,8 @@ pub struct Host {
     pub hall: Vec<Option<HallKey>>,
     /// Key layer 2's, Normal and rapid trigger only (#285).
     pub hall2: Vec<Option<HallKey>>,
+    /// `hall_last` for key layer 2, as `load_values` has it: no marks there, as no key modes.
+    pub hall2_last: Vec<Option<HallKey>>,
     /// The switch settings an earlier run or a change before a failed one set, by slot: shown
     /// and built on where `hall` has none.
     pub hall_last: Vec<Option<HallKey>>,
@@ -1285,6 +1287,7 @@ impl Default for Host {
             upload_ready: true,
             hall: vec![None; 128],
             hall2: vec![None; 128],
+            hall2_last: vec![None; 128],
             hall_last: vec![None; 128],
             modes: vec![None; 32],
             picture_number: 0,
@@ -1298,20 +1301,17 @@ impl Default for Host {
 impl Host {
     /// Key layer 1's switch settings of a key as last set with this app.
     fn hall_key(&self, slot: usize) -> Option<HallKey> {
-        let known = |keys: &[Option<HallKey>]| keys.get(slot).copied().flatten();
-        known(&self.hall).or_else(|| known(&self.hall_last))
+        self.hall_on(0).get(slot).copied().flatten()
     }
 
     /// The Hall settings of the key layer `profile` (0x85): a record carries every value of a
     /// key, so one layer's must never fill in the other's.
     fn hall_on(&self, profile: u8) -> Vec<Option<HallKey>> {
-        if profile == 0 {
-            (0..self.hall.len())
-                .map(|slot| self.hall_key(slot))
-                .collect()
-        } else {
-            self.hall2.clone()
-        }
+        let (now, last) = match profile {
+            0 => (&self.hall, &self.hall_last),
+            _ => (&self.hall2, &self.hall2_last),
+        };
+        now.iter().zip(last).map(|(n, l)| n.or(*l)).collect()
     }
 
     /// The picture shown changed since its last upload.
@@ -2010,10 +2010,12 @@ const KEY_MODES: &str = "key-modes.conf";
 /// write per key wins); key it by a board id if anyone has two.
 const KEY_MODES_ID: &str = "ajazz_ak820_max:3151:4015";
 
-/// The section with each key's last landed switch record, for the marks' section `id`: one of its
-/// own, as 1.2.0 can't read the marks with anything else among them.
-fn values_id(id: &str) -> String {
-    format!("{id}/values")
+/// The section with each key's last landed switch record on the key layer `profile` (0x85), for
+/// the marks' section `id`: one of its own, as 1.2.0 can't read the marks with anything else among
+/// them.
+fn values_id(id: &str, profile: u8) -> String {
+    let layer = if profile == 0 { "" } else { "2" };
+    format!("{id}/values{layer}")
 }
 
 /// A record as `KEY_MODES` keeps it: its fields in order, two hex digits each.
@@ -2032,8 +2034,8 @@ fn hall_text(k: &HallKey) -> String {
     bytes.map(|b| format!("{b:02x}")).collect()
 }
 
-/// The record in `text`, or `None` for one this app wouldn't send to the key.
-fn hall_from(slot: u8, text: &str) -> Option<HallKey> {
+/// The record in `text`, or `None` for one this app wouldn't send to the key on `profile`.
+fn hall_from(profile: u8, slot: u8, text: &str) -> Option<HallKey> {
     let b: Vec<u8> = (0..text.len())
         .step_by(2)
         .map(|i| u8::from_str_radix(text.get(i..i + 2)?, 16).ok())
@@ -2065,16 +2067,18 @@ fn hall_from(slot: u8, text: &str) -> Option<HallKey> {
         && (3..=23).contains(&dks_start)
         && self::dks_maps(&dks_cells(dks_maps)).is_some()
         && KEYS.iter().any(|k| k.led_index == slot);
-    encode_hall_key(0, slot, &key).filter(|_| ok).map(|_| key)
+    encode_hall_key(profile, slot, &key)
+        .filter(|_| ok)
+        .map(|_| key)
 }
 
 /// Each key's last landed record (`values_id`). One that can't be read or used is unknown.
-fn load_values(id: &str) -> Vec<Option<HallKey>> {
+fn load_values(id: &str, profile: u8) -> Vec<Option<HallKey>> {
     let mut values = vec![None; 128];
-    let saved = crate::config::try_load_in(KEY_MODES, &values_id(id)).unwrap_or_default();
+    let saved = crate::config::try_load_in(KEY_MODES, &values_id(id, profile)).unwrap_or_default();
     for (slot, text) in saved {
         if let Ok(slot @ 0..128) = slot.parse::<u8>() {
-            values[usize::from(slot)] = hall_from(slot, &text);
+            values[usize::from(slot)] = hall_from(profile, slot, &text);
         }
     }
     values
@@ -3752,7 +3756,10 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
             clock,
             link: None,
             state: None,
-            host: Host::default(),
+            host: Host {
+                hall2_last: load_values(KEY_MODES_ID, 4),
+                ..Host::default()
+            },
             pacing: Pacing::default(),
             picture_read: false,
             stored: Stored::new(),
@@ -3769,7 +3776,7 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
             reset_until: None,
             restore_note: String::new(),
             restore_left: String::new(),
-            values: load_values(KEY_MODES_ID),
+            values: load_values(KEY_MODES_ID, 0),
         }
     }
 
@@ -3810,15 +3817,19 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
 
     /// Keeps a switch record that landed, also for the next runs. The change itself is done, so
     /// a failed save is only told.
-    fn keep_hall(&mut self, slot: u8, key: HallKey) {
-        self.host.hall[usize::from(slot)] = Some(key);
-        self.values[usize::from(slot)] = Some(key);
-        let id = values_id(&self.modes_key);
+    fn keep_hall(&mut self, profile: u8, slot: u8, key: HallKey) {
+        let (now, kept) = match profile {
+            0 => (&mut self.host.hall, &mut self.values),
+            _ => (&mut self.host.hall2, &mut self.host.hall2_last),
+        };
+        now[usize::from(slot)] = Some(key);
+        kept[usize::from(slot)] = Some(key);
+        let id = values_id(&self.modes_key, profile);
         // read again, so what another board or a hand edit put there stays
         let saved = crate::config::try_load_in(KEY_MODES, &id).and_then(|old| {
             let mut new = old.clone();
             // all of this run's, in case an earlier save failed
-            for (slot, key) in self.host.hall.iter().enumerate() {
+            for (slot, key) in now.iter().enumerate() {
                 new.extend(key.map(|k| (slot.to_string(), hall_text(&k))));
             }
             match new == old {
@@ -3841,18 +3852,21 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
     /// After a factory reset: what `keep_hall` kept is gone from the keyboard, or unknown.
     fn forget_hall(&mut self) {
         self.values = vec![None; 128];
-        let id = values_id(&self.modes_key);
-        let cleared = crate::config::save_in(KEY_MODES, &id, &Default::default());
-        if let Err(e) = cleared {
-            // a section of its own, so `keep_hall`'s next save doesn't take the notice away
-            crate::config::note_unsaved(
-                &format!("{id}/reset"),
-                format!(
-                    "The keyboard was reset, but RGB GUI can't clear its old switch values and \
-                     would use them after a restart: {e}. Close the app and delete the section \
-                     [{id}] from {KEY_MODES}."
-                ),
-            );
+        self.host.hall2_last = vec![None; 128];
+        for profile in [0, 4] {
+            let id = values_id(&self.modes_key, profile);
+            let cleared = crate::config::save_in(KEY_MODES, &id, &Default::default());
+            if let Err(e) = cleared {
+                // a section of its own, so `keep_hall`'s next save doesn't take the notice away
+                crate::config::note_unsaved(
+                    &format!("{id}/reset"),
+                    format!(
+                        "The keyboard was reset, but RGB GUI can't clear its old switch values \
+                         and would use them after a restart: {e}. Close the app and delete the \
+                         section [{id}] from {KEY_MODES}."
+                    ),
+                );
+            }
         }
     }
 
@@ -4731,7 +4745,8 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
         if self.marks.is_none() {
             // a fixed or restored file counts without a restart
             self.marks = load_marks(&self.modes_key);
-            self.values = load_values(&self.modes_key);
+            self.values = load_values(&self.modes_key, 0);
+            self.host.hall2_last = load_values(&self.modes_key, 4);
         }
         self.recall_hall();
         if self.state.is_none() {
@@ -4864,7 +4879,7 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
                 self.host.hall[usize::from(slot)] = None;
                 let (link, _) = self.link()?;
                 link.write(&report).inspect_err(|_| self.drop_link())?;
-                self.keep_hall(slot, key);
+                self.keep_hall(0, slot, key);
                 Ok(())
             }
             ("hall_preset", Value::Index(_)) => {
@@ -4880,11 +4895,11 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
                 let c = c.replacen("hall2_", "hall_", 1);
                 let state = self.fresh_switches_on(4)?;
                 let (slot, key, report) =
-                    encode_hall_change(&state, &self.host.hall2, &c, *slot, *v)?;
+                    encode_hall_change(&state, &self.host.hall_on(4), &c, *slot, *v)?;
                 self.host.hall2[usize::from(slot)] = None; // unknown until the write has landed
                 let (link, _) = self.link()?;
                 link.write(&report).inspect_err(|_| self.drop_link())?;
-                self.host.hall2[usize::from(slot)] = Some(key);
+                self.keep_hall(4, slot, key);
                 Ok(())
             }
             (c, Value::KeyValue(slot, v)) if c.starts_with("hall_") => {
@@ -4997,7 +5012,7 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
                 self.host.hall[usize::from(slot)] = None;
                 let (link, _) = self.link()?;
                 link.write(&report).inspect_err(|_| self.drop_link())?;
-                self.keep_hall(slot, key); // the board switches to custom (3)
+                self.keep_hall(0, slot, key); // the board switches to custom (3)
                 // the record landed: the mark says so, or goes for Normal and rapid trigger. A
                 // failed save leaves the mark as it was: tentative after entering or leaving an
                 // advanced mode, which blocks Fn and, after a restart, a tap, a DKS row or a
@@ -6259,7 +6274,7 @@ mod tests {
         let n = SIMS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         dev.modes_key = format!("sim-{n}");
         dev.marks = load_marks(&dev.modes_key);
-        dev.values = load_values(&dev.modes_key);
+        dev.values = load_values(&dev.modes_key, 0);
         dev
     }
 
@@ -7373,7 +7388,8 @@ mod tests {
         let mut dev = sim_with_layers(replies);
         dev.modes_key = key.into();
         dev.marks = load_marks(key);
-        dev.values = load_values(key);
+        dev.values = load_values(key, 0);
+        dev.host.hall2_last = load_values(key, 4);
         dev
     }
 
@@ -7603,7 +7619,7 @@ mod tests {
         assert_eq!(load_marks(&key), Some([Mark::default(); 128]));
 
         // a line that can't be used is an unknown key, and stays in the file
-        let id = values_id(&key);
+        let id = values_id(&key, 0);
         let mut saved = crate::config::try_load_in(KEY_MODES, &id).unwrap();
         let good = saved["60"].clone();
         for bad in [
@@ -7617,13 +7633,61 @@ mod tests {
             saved.insert("60".into(), bad.into());
             saved.insert("999".into(), "?".into());
             crate::config::save_in(KEY_MODES, &id, &saved).unwrap();
-            assert_eq!(load_values(&key)[60], None, "{bad}");
+            assert_eq!(load_values(&key, 0)[60], None, "{bad}");
         }
         let mut run4 = restarted(&key, &reads);
         run4.set("hall_actuation", &Value::KeyValue(62, 0.8))
             .unwrap();
         let kept = crate::config::try_load_in(KEY_MODES, &id).unwrap();
         assert_eq!((&kept["999"], &kept["60"]), (&"?".into(), &saved["60"]));
+    }
+
+    /// #285: key layer 2's are kept too, in a section of their own, and neither layer's values
+    /// reach the other's page or records.
+    #[test]
+    fn layer_2s_switch_values_survive_a_restart_apart_from_layer_1s() {
+        let key = format!("values-two-{}", std::process::id());
+        let on_2 = |mut dev: Ak820Max<Fake, FakeClock>| {
+            dev.state.as_mut().unwrap().profile = 4;
+            dev
+        };
+        let mut run1 = restarted(&key, &["8500", "9d03"]);
+        run1.set("hall_actuation", &Value::KeyValue(60, 0.8))
+            .unwrap();
+        let mut run2 = on_2(restarted(&key, &["8504", "9d03"]));
+        run2.set("hall2_release", &Value::KeyValue(60, 0.6))
+            .unwrap();
+        let mut run3 = on_2(restarted(&key, &["8504", "9d03"]));
+        run3.recall_hall();
+        let known = |hall: Vec<Option<HallKey>>| hall[60].map(|k| (k.actuation, k.release));
+        assert_eq!(known(run3.host.hall_on(0)), Some((7, 28)));
+        assert_eq!(known(run3.host.hall_on(4)), Some((18, 5)));
+        run3.set("hall2_rt_press", &Value::KeyValue(60, 0.4))
+            .unwrap();
+        let sent = *run3
+            .link
+            .as_ref()
+            .unwrap()
+            .0
+            .transport
+            .frames
+            .last()
+            .unwrap();
+        let record = [sent[0], sent[1], sent[4], sent[8], sent[9]];
+        assert_eq!(record, [op::SET_HALL_KEY, 4, 18, 5, 4]);
+        // a key mode can't be sent there, so one in the file is an unknown key
+        let id = values_id(&key, 4);
+        let tap = hall_text(&HallKey {
+            mode: MOD_TAP,
+            ..HALL_DEFAULT
+        });
+        crate::config::save_in(KEY_MODES, &id, &[("60".to_string(), tap)].into()).unwrap();
+        assert_eq!(load_values(&key, 4)[60], None);
+        run3.forget_hall();
+        assert_eq!(
+            [load_values(&key, 0)[60], load_values(&key, 4)[60]],
+            [None; 2]
+        );
     }
 
     /// #429: after a SET that failed, the next change builds on the values before it.
@@ -7682,7 +7746,7 @@ mod tests {
             (r[0], r[3], r[4], r[16])
         };
         mark(MOD_TAP, true);
-        restarted(&key, &[]).keep_hall(60, record);
+        restarted(&key, &[]).keep_hall(0, 60, record);
         // confirmed: the whole record goes on
         let mut dev = restarted(&key, &["8500", "9d03"]);
         dev.set("hall_rt_press", &Value::KeyValue(60, 0.4)).unwrap();
@@ -7770,7 +7834,7 @@ mod tests {
             dks_maps: DKS_SEED,
             ..HALL_DEFAULT
         };
-        restarted(&key, &[]).keep_hall(60, record);
+        restarted(&key, &[]).keep_hall(0, 60, record);
         let mut dev = restarted(&key, &["8500", "9d03"]);
         let i = KEYS.iter().position(|k| k.led_index == 60).unwrap();
         let grid = dks_cells([0x2F, 0x01, 0, 0]);
@@ -7794,12 +7858,12 @@ mod tests {
         let mut dev = sim_with_layers(&[]);
         // no section can have this name, so its save fails
         let good = std::mem::replace(&mut dev.modes_key, "bad]".into());
-        dev.keep_hall(60, HALL_DEFAULT);
+        dev.keep_hall(0, 60, HALL_DEFAULT);
         assert!(crate::config::notices().contains("can't remember them"));
-        crate::config::dismiss_unsaved(&values_id("bad]"));
+        crate::config::dismiss_unsaved(&values_id("bad]", 0));
         dev.modes_key = good;
-        dev.keep_hall(61, HALL_DEFAULT);
-        let saved = load_values(&dev.modes_key);
+        dev.keep_hall(0, 61, HALL_DEFAULT);
+        let saved = load_values(&dev.modes_key, 0);
         assert_eq!(
             (saved[60], saved[61]),
             (Some(HALL_DEFAULT), Some(HALL_DEFAULT))
@@ -8032,7 +8096,8 @@ mod tests {
         }
         let mut dev = sim_loaded(&replies);
         dev.modes_key = format!("reset-values-{}", std::process::id());
-        dev.keep_hall(60, HALL_DEFAULT);
+        dev.keep_hall(0, 60, HALL_DEFAULT);
+        dev.keep_hall(4, 60, HALL_DEFAULT);
         for id in ["keys", "keys@2"] {
             dev.set(id, &Value::LedColor(5, [255, 0, 0])).unwrap();
         }
@@ -8041,10 +8106,15 @@ mod tests {
         assert_eq!(dev.host.edits.len(), 2, "painted, not applied: kept");
         assert_eq!(dev.host.picture[5], Some([255, 0, 0]));
         let known = |dev: &Ak820Max<Fake, FakeClock>| {
-            let kept = [&load_values(&dev.modes_key), &dev.values, &dev.host.hall];
-            kept.map(|v| v[60].is_some())
+            let kept = [&load_values(&dev.modes_key, 0), &dev.values, &dev.host.hall];
+            let two = [&load_values(&dev.modes_key, 4), &dev.host.hall_on(4)];
+            (kept.map(|v| v[60].is_some()), two.map(|v| v[60].is_some()))
         };
-        assert_eq!(known(&dev), [false; 3], "the old switch values (#429)");
+        assert_eq!(
+            known(&dev),
+            ([false; 3], [false; 2]),
+            "the old switch values (#429)"
+        );
         assert_eq!(dev.host.hall_last[60], None);
         // only the reset's own path leaves this quiet, after the backup was saved
         assert_eq!(
@@ -8072,18 +8142,20 @@ mod tests {
         // the SET reports an error: the keyboard may have reset anyway
         let mut dev = sim_loaded(&replies);
         dev.modes_key = format!("reset-values-{}", std::process::id());
-        dev.keep_hall(60, HALL_DEFAULT);
+        dev.keep_hall(0, 60, HALL_DEFAULT);
+        dev.keep_hall(4, 60, HALL_DEFAULT);
         FAIL_SET.set(Some(op::FACTORY_RESET));
         let e = dev.set("factory_reset", &Value::Trigger).unwrap_err();
         FAIL_SET.set(None);
         assert!(e.to_string().contains("may have reset anyway"), "{e}");
         assert!(!is_refusal(&e));
-        assert_eq!(known(&dev), [false; 3]);
+        assert_eq!(known(&dev), ([false; 3], [false; 2]));
         let _ = std::fs::remove_dir_all(&dev.reset_root);
         // a backup that can't be written refuses the reset: nothing sent
         let mut dev = sim_loaded(&replies);
         dev.modes_key = format!("reset-values-{}", std::process::id());
-        dev.keep_hall(60, HALL_DEFAULT);
+        dev.keep_hall(0, 60, HALL_DEFAULT);
+        dev.keep_hall(4, 60, HALL_DEFAULT);
         let blocker = std::env::temp_dir().join(format!("rgbgui-test-rb-{}", std::process::id()));
         std::fs::write(&blocker, b"").unwrap();
         dev.reset_root = blocker.join("inside-a-file");
@@ -8094,7 +8166,7 @@ mod tests {
         );
         assert!(e.to_string().contains("so no reset was sent"), "{e}");
         assert!(sim_sets(&dev).is_empty() && dev.link.is_some());
-        assert_eq!(known(&dev), [true; 3], "no reset went out");
+        assert_eq!(known(&dev), ([true; 3], [true; 2]), "no reset went out");
         dev.forget_hall();
         let _ = std::fs::remove_file(blocker);
         let _ = std::fs::remove_dir_all(dir.parent().unwrap());
@@ -9475,7 +9547,7 @@ mod tests {
         let n = SIMS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         dev.modes_key = format!("reopening-{n}");
         dev.marks = load_marks(&dev.modes_key);
-        dev.values = load_values(&dev.modes_key);
+        dev.values = load_values(&dev.modes_key, 0);
         dev
     }
 
@@ -9668,7 +9740,7 @@ mod tests {
         let mut dev = Ak820Max::new("sim".into(), open, FakeClock(now));
         dev.modes_key = format!("refresh-during-{}", std::process::id());
         dev.marks = load_marks(&dev.modes_key);
-        dev.values = load_values(&dev.modes_key);
+        dev.values = load_values(&dev.modes_key, 0);
         let (tx, rx) = std::sync::mpsc::channel();
         let (utx, updates) = std::sync::mpsc::channel();
         let worker = std::thread::spawn(move || {
