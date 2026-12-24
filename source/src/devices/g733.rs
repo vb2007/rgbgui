@@ -274,16 +274,11 @@ pub fn probe() -> io::Result<Vec<Box<dyn Device>>> {
         })
         .map(|node| {
             let watched = node.clone();
-            let open = move || {
-                let file = hidpp::open_hidraw(&node.dev)?;
-                hidraw::verify(&file, &node)?;
-                Ok(file)
-            };
+            let open = move || hidraw::open_with(&node, |p| hidpp::open_hidraw(p));
             // a handle of its own, read-only and blocking: hidraw gives every open handle its
             // own copy of each report, so the worker's replies stay where they are
             let watch = move || {
-                let file = std::fs::File::open(&watched.dev)?;
-                hidraw::verify(&file, &watched)?;
+                let file = hidraw::open_with(&watched, |p| std::fs::File::open(p))?;
                 Ok(Box::new(file) as Box<dyn Read + Send>)
             };
             Box::new(G733::new(open).watching(watch)) as Box<dyn Device>
