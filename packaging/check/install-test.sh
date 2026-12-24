@@ -71,6 +71,12 @@ echo "== a user usermod can't add to the group (SUDO_USER=ghost): warns, still i
 if SUDO_USER=ghost ./install.sh >/tmp/ghost.log 2>&1; then echo "installed"; else echo "INSTALL FAILED rc=$?"; fi
 grep "rgbgui group" /tmp/ghost.log || true
 ./uninstall.sh >/dev/null 2>&1
+echo "== root with a user's PATH, as after a plain su on Debian: installs, and makes and removes the group"
+groupdel rgbgui
+if PATH=/tmp/stub:/usr/local/bin:/usr/bin:/bin ./install.sh >/tmp/su.log 2>&1; then echo "installed"; else echo "INSTALL FAILED rc=$?"; tail -3 /tmp/su.log; fi
+getent group rgbgui >/dev/null && echo "rgbgui group made" || echo "NO GROUP"
+PATH=/tmp/stub:/usr/local/bin:/usr/bin:/bin ./uninstall.sh --purge >/dev/null 2>&1
+getent group rgbgui >/dev/null && echo "GROUP STILL THERE" || echo "rgbgui group purged"
 echo "== bad args"; ./install.sh --prefix relative || echo "rc=$?"
 echo "== refused prefixes"
 for p in / /. /usr/..; do
