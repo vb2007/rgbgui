@@ -17,6 +17,8 @@ const PROVE_FOR: f64 = 5.0;
 const REACTS: f32 = 0.1;
 /// A follow test is only meaningful well below full speed.
 const FOLLOW_BELOW: u8 = 90;
+/// What a fan is slowed to for that test if its curve stays above.
+const FOLLOW_AT: u8 = 60;
 /// Stall (§3.4): 0 RPM at this duty or more, for this long, after having spun.
 const STALL_FOR: f64 = 5.0;
 /// Rate limits (§3.7).
@@ -402,15 +404,27 @@ fn step(
                 let low = fan.duty.is_some_and(|d| d < FOLLOW_BELOW);
                 let followed = low && (speed as f32) < full as f32 * (1.0 - REACTS);
                 if !(rose || followed) {
+                    // so near the top (a high minimum, the failsafe) even a good fan hardly slows
+                    let near_top = fan.duty.is_some_and(|d| d > 80);
                     return Err(Stop::Release(
-                        "writes have no effect on its speed (best effort: NVML may report \
-                         intended speed)"
-                            .into(),
+                        match near_top {
+                            true => "couldn't be checked: it had to stay near full speed",
+                            false => {
+                                "writes have no effect on its speed (best effort: NVML may report \
+                                 intended speed)"
+                            }
+                        }
+                        .into(),
                     ));
                 }
                 fan.phase = Phase::Running;
             }
-            curve
+            match rose || fan.phase == Phase::Running {
+                true => curve,
+                // it was already about as fast as it goes, as after a restart of the helper:
+                // only slowing down can show that writes work, so a high curve waits
+                false => curve.min(FOLLOW_AT.max(fan.floor())),
+            }
         }
         Phase::Running => curve,
     };
@@ -621,6 +635,46 @@ mod tests {
             c.tick(t as f64, &gpu(Some(50.0)), &fan(Some(1200)));
         }
         assert_eq!(c.fans()["f"].phase, Phase::Running);
+    }
+
+    /// #409: "Full speed" taken back by a helper that has just restarted. The fan still runs at
+    /// the top, so nothing can rise, and the curve alone would never let it slow down.
+    #[test]
+    fn a_full_speed_curve_is_proven_on_a_fan_that_still_runs_at_the_top() {
+        let full = Setting {
+            curve: Curve::new(vec![(0.0, 100)]).unwrap(),
+            ..setting()
+        };
+        // how fast the fan follows its duty: a slow one, and one that ignores it
+        let (stuck, unknown) = ("writes have no effect", "couldn't be checked");
+        for (follows, card_min, stop) in [
+            (0.15, 30, None),
+            (0.15, 75, None),
+            (0.0, 30, Some(stuck)),
+            (0.15, 88, Some(unknown)),
+            (0.15, 95, Some(unknown)),
+        ] {
+            let mut c = Controller::default();
+            c.enable("f", FanKind::Gpu { card_min }, full.clone());
+            let (mut rpm, mut duty, mut lowest, mut why) = (3379.0, 100, 100, None);
+            for t in 0..=14 {
+                let out = c.tick(t as f64, &gpu(Some(45.0)), &fan(Some(rpm as u32)));
+                why = why.or(released(&out).map(String::from));
+                if let [Action::Set(_, d)] = out[..] {
+                    (duty, lowest) = (d, lowest.min(d));
+                }
+                rpm += (3379.0 * duty as f32 / 100.0 - rpm) * follows;
+            }
+            assert_eq!(lowest, FOLLOW_AT.max(card_min), "never below the floor");
+            match stop {
+                None => {
+                    assert_eq!(why, None);
+                    assert_eq!(c.fans()["f"].phase, Phase::Running);
+                    assert_eq!(duty, 100, "back at its curve");
+                }
+                Some(s) => assert!(why.unwrap().starts_with(s), "minimum {card_min}"),
+            }
+        }
     }
 
     /// The RTX 4060 Ti's fan 0 from standstill, as read in #195's live step. The speed after
