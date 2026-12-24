@@ -4264,6 +4264,7 @@ mod tests {
         let mut dev = sim(replies);
         dev.link().unwrap();
         dev.link.as_mut().unwrap().0.transport.board_led = Some(hex(PASS[0]));
+        dev.host.modes[1] = Some(captured_state().led); // as a refresh keeps it
         for (id, v) in changes {
             dev.set(id, v).unwrap_or_else(|e| panic!("{id}: {e}"));
         }
@@ -4302,6 +4303,42 @@ mod tests {
         let queue = [("effect", Value::Index(3)), ("effect", Value::Index(0))];
         let (_, dev) = after(&["8701020102b4b4b4"], &queue);
         assert_eq!(last_set(&dev, op::SET_LEDPARAM)[1..4], [1, 2, 1]);
+    }
+
+    /// The same after a replug: the first write on the new link starts from a read there.
+    #[test]
+    fn changes_made_before_a_replug_stay() {
+        let links = vec![
+            Some(vec![]),
+            Some(vec!["8600010000000078"]), // Win lock on
+            Some(vec!["8704010108b4b4b4"]), // Wave, brightness 1
+        ];
+        let mut dev = sim_reopening(links);
+        dev.link().unwrap();
+        dev.drop_link();
+        dev.set("backlight", &Value::Bool(false)).unwrap();
+        assert_eq!(last_set(&dev, op::SET_KBOPTION), [6, 0, 0x11, 0, 0, 0, 0]);
+        dev.drop_link();
+        dev.set("colour", &Value::Color([255, 0, 0])).unwrap();
+        assert_eq!(last_set(&dev, op::SET_LEDPARAM), [7, 4, 1, 1, 7, 255, 0]);
+    }
+
+    /// #344: the backlight was off already, and the keyboard is unplugged.
+    #[test]
+    fn a_scene_isnt_reported_as_shown_on_an_unplugged_keyboard() {
+        let mut dev = sim_reopening(vec![]); // every open fails
+        dev.state.as_mut().unwrap().options[0] |= OPT_BACKLIGHT_OFF;
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(crate::worker::Command::Scene(Scene::Off)).unwrap();
+        drop(tx);
+        let seen = std::cell::RefCell::new(None);
+        crate::worker::run(vec![Box::new(dev)], rx, |u| {
+            if let crate::worker::Update::Scene { results, .. } = u {
+                *seen.borrow_mut() = Some(results);
+            }
+        });
+        let r = seen.into_inner().unwrap().remove(0);
+        assert!(r.error.is_some(), "{r:?}");
     }
 
     #[test]
