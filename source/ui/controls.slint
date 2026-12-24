@@ -89,13 +89,56 @@ export component ControlRow inherits VerticalLayout {
         if control.kind == ControlKind.slider: HorizontalLayout {
             max-width: 480px;
             spacing: Theme.gap;
+            // Moved, and not sent yet. Until it is, a reply to an earlier move doesn't put the
+            // slider back.
+            property <bool> moved;
             property <float> current: control.value;
             changed current => {
-                slider.value = current;
+                if !moved {
+                    slider.value = current;
+                }
             }
 
-            // Unknown until the device reports a value, or the user moves it.
+            // Unknown until the device reports a value, or the user moves it; and again when the
+            // device's value becomes unknown.
             property <bool> touched;
+            property <bool> unknown: control.unknown;
+            changed unknown => {
+                touched = moved;
+            }
+
+            // An arrow key, Home or End is down, or was let go elsewhere.
+            property <bool> by-key;
+
+            // Snap to the step, and send a move once: when the button or key is let go, or when
+            // the focus leaves with the key down, as the release then goes elsewhere (#486).
+            function send() {
+                if !root.enabled {
+                    drop();
+                    return;
+                }
+                by-key = false;
+                if moved {
+                    moved = false;
+                    slider.value = root.snap(slider.value);
+                    Backend.set-value(device, control.id, slider.value);
+                }
+            }
+
+            // Back to the device's value, for a move that ends without a release: a finger that
+            // rested here and then scrolls the page, or the control switched off meanwhile.
+            function drop() {
+                by-key = false;
+                if moved {
+                    moved = false;
+                    touched = false;
+                    slider.value = control.value;
+                }
+            }
+            property <bool> usable: root.enabled;
+            changed usable => {
+                drop();
+            }
 
             // The std Slider shows focus only as a slightly smaller thumb dot; ring it.
             Rectangle {
@@ -107,29 +150,54 @@ export component ControlRow inherits VerticalLayout {
                     enabled: root.enabled;
                 }
 
-                slider := Slider {
-                    accessible-id: root.aid;
-                    accessible-label: root.name;
-                    accessible-value: control.unknown && !touched ? "unknown" : root.fixed(self.value);
-                    accessible-description: root.described(control.unknown && !touched ? "unknown" : ""); // as for toggles
-                    changed => {
-                        touched = true;
+                FocusScope {
+                    focus-on-click: false;
+                    focus-on-tab-navigation: false;
+                    capture-key-pressed(e) => {
+                        if e.text == Key.LeftArrow || e.text == Key.RightArrow || e.text == Key.Home || e.text == Key.End {
+                            by-key = true;
+                        }
+                        reject
                     }
-                    enabled: root.enabled;
-                    minimum: control.min;
-                    maximum: control.max;
-                    step: control.step;
-                    value: control.value;
-                    // Snap to the step; send on release so a drag is one device write. A press and
-                    // release that didn't move an unknown slider must not write its minimum.
-                    released(v) => {
-                        if !control.unknown || touched {
-                            self.value = root.snap(v);
-                            Backend.set-value(device, control.id, self.value);
+
+                    // The slider takes the presses. This one is hovered for as long as the slider
+                    // holds one, also with the pointer beside it, and until a scroll takes it over.
+                    pointer := TouchArea {
+                        enabled: root.enabled;
+                        changed has-hover => {
+                            if !self.has-hover && !by-key {
+                                drop();
+                            }
+                        }
+
+                        slider := Slider {
+                            accessible-id: root.aid;
+                            accessible-label: root.name;
+                            accessible-value: control.unknown && !touched ? "unknown" : root.fixed(self.value);
+                            accessible-description: root.described(control.unknown && !touched ? "unknown" : ""); // as for toggles
+                            changed => {
+                                touched = true;
+                                moved = true;
+                            }
+                            enabled: root.enabled;
+                            minimum: control.min;
+                            maximum: control.max;
+                            step: control.step;
+                            value: control.value;
+                            released => {
+                                send();
+                            }
+                            changed has-focus => {
+                                if !self.has-focus && by-key {
+                                    send();
+                                } else if !self.has-focus && !pointer.has-hover {
+                                    drop();
+                                }
+                            }
+                            width: parent.width;
+                            height: parent.height;
                         }
                     }
-                    width: parent.width;
-                    height: parent.height;
                 }
 
                 if slider.has-focus: FocusRing {
