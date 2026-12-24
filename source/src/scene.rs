@@ -219,14 +219,21 @@ pub fn store_saved(
 ) -> io::Result<Vec<(String, Scene)>> {
     use crate::config::{SCENES, load_in, save_in};
     let mut section = load_in(SCENES, SAVED_SECTION);
-    let unread = |name: &String| section.get(name).is_some_and(|text| parse(text).is_err());
-    if let Some((name, _)) = new.iter().find(|(name, _)| unread(name)) {
-        return Err(io::Error::other(format!(
-            "{SCENES} has a scene {name:?} that RGB GUI can't read: use another name, or correct it in the file"
-        )));
+    // what this save adds, changes or deletes must be in the file as the page knew it
+    let known = |name: &str| old.iter().find(|(n, _)| n == name).map(|(_, s)| *s);
+    let touched = |(name, scene): &&(String, Scene)| known(name) != Some(*scene);
+    let deleted = old.iter().filter(|(n, _)| new.iter().all(|(m, _)| m != n));
+    for (name, _) in new.iter().filter(touched).chain(deleted) {
+        let now = section.remove(name);
+        if now.is_some_and(|text| parse(&text).map_or(true, |s| known(name) != Some(s))) {
+            return Err(io::Error::other(format!(
+                "{SCENES} has a scene {name:?} that this page doesn't show, so it was left alone: edit it in the file, or restart RGB GUI to load it"
+            )));
+        }
     }
-    section.retain(|name, _| old.iter().all(|(n, _)| n != name));
-    section.extend(saved_to(new));
+    for (name, text) in saved_to(new) {
+        section.entry(name).or_insert(text); // an untouched one stays as the file has it
+    }
     save_in(SCENES, SAVED_SECTION, &section)?;
     Ok(saved_from(&section).0)
 }
@@ -483,6 +490,32 @@ mod tests {
             assert_eq!(list.len(), left.min(MAX_SAVED));
             assert_eq!(load_saved(), list);
         }
+        crate::config::dismiss_notices();
+
+        // a scene changed or added by hand while the app runs is never replaced or deleted
+        let write = |text: &str| std::fs::write(&path, format!("[scenes]\n{text}")).unwrap();
+        write("day=rainbow\n");
+        let mut list = load_saved();
+        write("day=static:00ff00\nevening=static:112233\n");
+        for name in ["day", "evening"] {
+            let e = save(&mut list.clone(), name).unwrap_err().to_string();
+            assert!(e.contains(name), "{e}");
+        }
+        assert!(store_saved(&list, &[]).is_err(), "a delete");
+        for name in ["new", "newer"] {
+            save(&mut list, name).unwrap();
+        }
+        let now = saved_to(&load_saved());
+        assert_eq!(now["day"], "static:00ff00");
+        assert_eq!(now["evening"], "static:112233");
+        assert_eq!(saved_to(&list), now, "the page shows them from then on");
+        save(&mut list, "day").unwrap();
+        // damaged meanwhile: the .bak lacks the last scene, the app's list has it
+        write("broken line\n");
+        save(&mut list, "last").unwrap();
+        let names: Vec<&str> = list.iter().map(|s| s.0.as_str()).collect();
+        assert_eq!(names, ["day", "evening", "last", "new", "newer"]);
+        store_saved(&list, &[]).unwrap();
         crate::config::dismiss_notices();
     }
 
