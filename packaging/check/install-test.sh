@@ -50,7 +50,8 @@ if test -x /usr/bin/systemd-analyze; then
     find /etc/systemd/system -name 'rgbgui-fand*' | sort
     /usr/bin/systemctl --root=/ disable rgbgui-fand.socket rgbgui-fand.service 2>&1
     test -z "$(find /etc/systemd/system -name 'rgbgui-fand*')" && echo "disabled: no links left" || echo "LINKS LEFT"
-    rm -rf /run/systemd # made by these tools, not by the install
+    # made by these tools, not by the install
+    rm -rf /run/systemd/systemd-units-load; rmdir /run/systemd 2>/dev/null || true
 fi
 echo "== rgbgui group, tester in it"; getent group rgbgui
 command -v desktop-file-validate >/dev/null && desktop-file-validate /usr/local/share/applications/io.github.vb2007.rgbgui.desktop && echo desktop-file-validate OK
