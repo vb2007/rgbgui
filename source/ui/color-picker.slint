@@ -259,6 +259,7 @@ export component ColorSwatch inherits Rectangle {
     in property <bool> enabled: true;
     in property <string> label: "Colour";
     in property <string> aid; // accessible-id
+    in property <string> help; // spoken after the colour
     callback picked(color);
     callback text-edited(string);
     width: 56px;
@@ -294,7 +295,7 @@ export component ColorSwatch inherits Rectangle {
         accessible-id: root.aid;
         accessible-label: root.label;
         accessible-value: Backend.color-hex(root.value);
-        accessible-description: Backend.color-hex(root.value); // AT-SPI drops string values (#151)
+        accessible-description: Backend.color-hex(root.value) + (root.help == "" ? "" : ". " + root.help); // AT-SPI drops string values (#151)
         accessible-enabled: root.enabled;
         accessible-action-default => {
             root.open();

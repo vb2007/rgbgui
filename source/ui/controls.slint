@@ -21,6 +21,9 @@ export component ControlRow inherits VerticalLayout {
     private property <bool> wide: control.kind == ControlKind.per-key || control.kind == ControlKind.per-key-value || control.kind == ControlKind.key-map || control.kind == ControlKind.strip || control.kind == ControlKind.button-map || control.kind == ControlKind.picture || control.kind == ControlKind.macros || control.kind == ControlKind.key-grid;
     private property <bool> enabled: !control.disabled;
     private property <string> aid: device + "/" + control.id; // accessible-id, used by e2e tests
+    // The label column stays short: a screen reader hears why a control is off with its name,
+    // as the page shows that only once, at the top of the group.
+    private property <string> name: control.disabled && control.unavailable != "" ? control.label + " (unavailable: " + control.unavailable + ")" : control.label;
     // Widgets below mirror their control value in `current`: a user edit replaces the widget's
     // own binding, so a `changed` handler puts the device's value back.
 
@@ -32,7 +35,13 @@ export component ControlRow inherits VerticalLayout {
         snap(v).to-fixed(control.step >= 1 || control.step <= 0 ? 0 : control.step >= 0.1 ? 1 : 2)
     }
 
-    spacing: 8px;
+    // A widget's accessible description: its value, where it has one to tell, and the help.
+    pure function described(value: string) -> string {
+        value == "" || control.help == "" ? value + control.help : value + ". " + control.help
+    }
+
+    // a one-line row is taller than its text, which is most of the gap above the help
+    spacing: wide ? 8px : 4px;
 
     if wide && control.label != control.group: Text {
         text: control.label;
@@ -63,7 +72,8 @@ export component ControlRow inherits VerticalLayout {
                 y: (parent.height - self.height) / 2;
                 enabled: root.enabled;
                 aid: root.aid;
-                label: control.label;
+                label: root.name;
+                help: control.help;
                 value: control.color;
                 picked(c) => {
                     Backend.set-color(device, control.id, c);
@@ -85,8 +95,8 @@ export component ControlRow inherits VerticalLayout {
             combo := FitComboBox {
                 floor: 200px;
                 aid: root.aid;
-                label: control.label;
-                description: self.current-index < 0 ? "unknown" : self.current-value;
+                label: root.name;
+                description: root.described(self.current-index < 0 ? "unknown" : self.current-value);
                 set-value(v) => {
                     if root.enabled {
                         Backend.set-text(device, control.id, -1, v);
@@ -123,9 +133,9 @@ export component ControlRow inherits VerticalLayout {
 
                 slider := Slider {
                     accessible-id: root.aid;
-                    accessible-label: control.label;
+                    accessible-label: root.name;
                     accessible-value: control.unknown && !touched ? "unknown" : root.fixed(self.value);
-                    accessible-description: control.unknown && !touched ? "unknown" : ""; // as for toggles
+                    accessible-description: root.described(control.unknown && !touched ? "unknown" : ""); // as for toggles
                     changed => {
                         touched = true;
                     }
@@ -184,7 +194,8 @@ export component ControlRow inherits VerticalLayout {
                     self.checked = current;
                 }
                 accessible-id: root.aid;
-                accessible-label: control.label;
+                accessible-label: root.name;
+                accessible-description: control.help;
                 enabled: root.enabled;
                 checked: control.on;
                 toggled => {
@@ -197,9 +208,9 @@ export component ControlRow inherits VerticalLayout {
                 accessible-role: button;
                 accessible-checkable: false;
                 accessible-id: root.aid;
-                accessible-label: control.label;
+                accessible-label: root.name;
                 accessible-value: "unknown";
-                accessible-description: "unknown"; // AT-SPI drops string values; descriptions arrive
+                accessible-description: root.described("unknown"); // AT-SPI drops string values; descriptions arrive
                 enabled: root.enabled;
                 // From unknown, activating always turns it on, never an arbitrary toggle.
                 accessible-action-default => {
@@ -237,7 +248,8 @@ export component ControlRow inherits VerticalLayout {
                 action := Button {
                     accessible-id: root.aid;
                     // the caption may be short; the name is the whole label
-                    accessible-label: control.label;
+                    accessible-label: root.name;
+                    accessible-description: control.help;
                     enabled: root.enabled;
                     text: control.text == "" ? control.label : control.text;
                     clicked => {
@@ -308,6 +320,7 @@ export component ControlRow inherits VerticalLayout {
             // The name says which value this is: AT-SPI drops string values and names a Text by
             // its value or text, which would be only "85 %".
             accessible-label: control.label + ": " + control.text;
+            accessible-description: control.help;
             text: control.text;
             vertical-alignment: center;
             color: Theme.text;
@@ -432,6 +445,16 @@ export component ControlRow inherits VerticalLayout {
         // takes the width past the editor's max-width
         Rectangle {
             horizontal-stretch: 0;
+        }
+    }
+    // nearer to its own row than to the next one
+    if control.help != "": VerticalLayout {
+        padding-bottom: 8px;
+
+        Text {
+            text: control.help;
+            wrap: word-wrap;
+            color: Theme.muted;
         }
     }
 }
