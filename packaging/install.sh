@@ -184,5 +184,6 @@ Note: the I2C rule gives the logged-in user the whole chipset SMBus, including t
 RAM sticks' SPD EEPROMs, as the README explains.
 Start it from your app menu, or run: rgbgui
 $login
-The fan helper is installed but off; to turn it on: sudo systemctl enable --now rgbgui-fand.socket
+The fan helper is installed but off; to turn it on, now and at every boot:
+sudo systemctl enable --now rgbgui-fand.socket rgbgui-fand.service
 MSG

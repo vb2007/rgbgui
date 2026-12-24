@@ -1903,7 +1903,6 @@ mod tests {
 
     #[test]
     fn the_keep_running_choice_holds_across_launches_and_defaults_to_on() {
-        crate::private_test_env();
         // another value in the app section stays when the choice is saved
         let other = config::Settings::from([("x".to_string(), "1".to_string())]);
         config::save_in(config::SETTINGS, APP_SECTION, &config::Settings::new()).unwrap();
@@ -2662,7 +2661,6 @@ mod tests {
 
         /// The mock devices, with `id`'s writes gated.
         fn gating(id: &str) -> Self {
-            crate::private_test_env();
             let mut devices = rgbgui::devices::mock::probe().unwrap();
             let at = devices.iter().position(|d| d.id() == id).unwrap();
             let (etx, entered) = std::sync::mpsc::channel();

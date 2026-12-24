@@ -5,6 +5,13 @@
 Description=RGB GUI fan helper (fan curves with a temperature failsafe)
 Requires=rgbgui-fand.socket
 After=rgbgui-fand.socket
+# Programs that drive fans themselves: the helper refuses to run beside them, so at boot it has
+# to start after them to see them. Ordering only: this starts neither.
+After=coolercontrold.service fancontrol.service
+# DeviceAllow=char-nvidia (below) only counts if the driver is loaded when this starts, so at
+# boot, load it first (#301). Harmless without one, or once it's loaded.
+Wants=modprobe@nvidia.service
+After=modprobe@nvidia.service
 
 [Service]
 Type=notify
@@ -33,6 +40,10 @@ NoNewPrivileges=yes
 # NVML talks to the driver through its char devices (major 195: nvidiactl, nvidia0,
 # nvidia-modeset); nothing else under /dev (not nvidia-uvm, which is CUDA's)
 DeviceAllow=char-nvidia rw
+# The same devices by number, which counts even if the driver loads later (#301). Not in
+# systemd's man page, only in its source (bpf-devices.c, v249 to v262): "The name is numeric
+# and suitable as major". Not yet shown by a live boot.
+DeviceAllow=char-195 rw
 # NVIDIA's kernel module grants root-level calls (fan speed writes) only with CAP_SYS_ADMIN,
 # not to uid 0 as such (open-gpu-kernel-modules f6913565e860):
 #   src/nvidia/arch/nvalloc/unix/src/escape.c:
