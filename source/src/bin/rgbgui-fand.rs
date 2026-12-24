@@ -11,6 +11,10 @@
 //! A panic unwinds through `Helper`'s Drop, which hands the fans back: never build this
 //! with `panic = "abort"`.
 
+#[cfg(not(test))]
+#[macro_use(eprintln)] // the one that can't panic (#408)
+extern crate rgbgui;
+
 use rgbgui::devices::fans::NVIDIA_GPUS;
 use rgbgui::fand::gpu::{Nvidia, NvmlGpu};
 use rgbgui::fand::hwmon::Hwmon;
@@ -101,6 +105,7 @@ fn run() -> io::Result<()> {
     }
     let listener = listener(&args)?;
     listener.set_nonblocking(true)?;
+    refuse_descriptors(&listener);
     for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
         // SAFETY: a valid handler that only stores to an atomic; sigaction is zero-initialised.
         unsafe {
@@ -186,6 +191,25 @@ fn listener(args: &[String]) -> io::Result<UnixListener> {
     })?;
     let _ = std::fs::remove_file(&path);
     UnixListener::bind(&path)
+}
+
+/// Clients can't pass open files with a request (#409): the helper would have to close them, on
+/// the loop that watches the temperatures, and closing the wrong one takes seconds to minutes.
+/// shortcut: before Linux 6.16 there is no such option, and they still can. A thread for the
+/// clients would close that gap too.
+fn refuse_descriptors(listener: &UnixListener) {
+    const SO_PASSRIGHTS: libc::c_int = 83; // asm-generic/socket.h; not in the libc crate yet
+    let off: libc::c_int = 0;
+    // SAFETY: `off` outlives the call, and its size is passed with it.
+    unsafe {
+        libc::setsockopt(
+            listener.as_raw_fd(),
+            libc::SOL_SOCKET,
+            SO_PASSRIGHTS,
+            (&raw const off).cast(),
+            std::mem::size_of_val(&off) as libc::socklen_t,
+        );
+    }
 }
 
 fn readable(listener: &UnixListener, ms: i32) -> bool {
