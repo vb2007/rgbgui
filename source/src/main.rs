@@ -130,6 +130,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         quit,
     );
     let run = ui.run();
+    // About gives the focus back to a field when it goes; with the window going too, Slint 1.19
+    // panics over the field's size in rem (#470)
+    glue::close_popups(&ui);
     // shortcut: a launch whose show is already queued when the loop stops some other way (the
     // last window closed by something other than the close button) waits out the 2 s ack
     // timeout and then the lock: only slower.
