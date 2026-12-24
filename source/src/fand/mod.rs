@@ -367,7 +367,7 @@ impl Helper {
         self.run(actions);
         let left: Vec<String> = self.state.saved.keys().cloned().collect();
         for id in left {
-            self.restore(&id);
+            self.retry_restore(&id);
         }
     }
 
@@ -421,9 +421,17 @@ impl Helper {
             .cloned()
             .collect();
         for id in stranded {
-            if self.restore(&id) {
-                self.log.push(format!("{id}: handed back on a retry"));
-            }
+            self.retry_restore(&id);
+        }
+    }
+
+    /// Another try at a fan whose restore failed. Once it works, the failure's note has to go
+    /// from the page too (#492).
+    fn retry_restore(&mut self, id: &str) {
+        if self.restore(id) {
+            let msg = "handed back on a retry";
+            self.log.push(format!("{id}: {msg}"));
+            self.notes.insert(id.into(), msg.into());
         }
     }
 
@@ -834,11 +842,23 @@ mod tests {
         h.tick(1.0);
         assert!(h.ctl.fans().is_empty());
         assert!(fs::read_to_string(p.state()).unwrap().contains(&fan0()));
-        // retried while running, not only at exit
+        assert!(h.notes[&fan0()].starts_with("restore failed"));
+        // retried while running, not only at exit, and the page hears of it (#492)
         g.s.borrow_mut().fail = false;
         h.tick(2.0);
         assert_eq!(fs::read_to_string(p.state()).unwrap(), "");
         assert_eq!(g.s.borrow().fans[0], (0, 40));
+        assert_eq!(h.notes[&fan0()], "handed back on a retry");
+        // the same when "release-all" is what hands it back
+        h.handle(&curve_req());
+        h.tick(3.0);
+        g.s.borrow_mut().fail = true;
+        h.tick(4.0);
+        assert!(h.notes[&fan0()].starts_with("restore failed"));
+        g.s.borrow_mut().fail = false;
+        h.handle(r#"{"cmd":"release-all"}"#);
+        assert_eq!(g.s.borrow().fans[0], (0, 40));
+        assert_eq!(h.notes[&fan0()], "handed back on a retry");
     }
 
     #[test]
