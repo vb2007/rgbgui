@@ -2032,10 +2032,7 @@ mod tests {
 
     #[test]
     fn action_captions_drop_the_note_in_brackets() {
-        assert_eq!(
-            caption("Reset lighting (all effects and per-LED mode off)"),
-            "Reset lighting"
-        );
+        assert_eq!(caption("Test buzz (right pad)"), "Test buzz");
         assert_eq!(caption("Save to card"), "Save to card");
     }
 

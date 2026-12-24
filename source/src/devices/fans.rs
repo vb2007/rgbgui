@@ -90,6 +90,14 @@ impl Device for Fans {
         let mut out = sensors(Path::new(HWMON), &mut self.stuck);
         out.extend(nvidia(&self.nvidia, &gpus, &asleep));
         out.extend(fan_control(&self.fand));
+        // the helper's and the drivers' reasons start small
+        for c in &mut out {
+            if let Kind::Readout(t) = &mut c.kind
+                && let Some(first) = t.get_mut(..1)
+            {
+                first.make_ascii_uppercase();
+            }
+        }
         Ok(out)
     }
 

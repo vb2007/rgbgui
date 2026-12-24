@@ -247,10 +247,8 @@ fn initial_state() -> Vec<Control> {
         Control::new("color", "Colour", Kind::Color(None)),
         Control::new("speed", "Speed", slider(SPEED_MAX as f32)),
         Control::new("brightness", "Brightness", slider(BRIGHTNESS_MAX as f32)),
-        Control::new(
-            "raw_color",
-            "Raw colour (skip GCC's LED scaling)",
-            Kind::Toggle(Some(false)),
+        Control::new("raw_color", "Raw colour", Kind::Toggle(Some(false))).help(
+            "Sends the colour exactly as chosen. Off, it's dimmed as Gigabyte Control Center does.",
         ),
         Control::new("save", "Save to card", Kind::Action),
     ]
@@ -409,7 +407,7 @@ impl Device for Gpu {
         };
         let fw = self
             .firmware
-            .map_or("unknown until first change".into(), firmware);
+            .map_or("Unknown until first change".into(), firmware);
         let mut list: Vec<_> = self.state.iter().filter(shown).cloned().collect();
         let save = list.iter_mut().find(|c| c.id == "save");
         if let Some(save) = save {
@@ -951,7 +949,7 @@ mod tests {
         assert_eq!(ids(&mut g), ["mode", "brightness", "save", "firmware"]);
         assert_eq!(MODE_VALUES[4], Mode::ColorCycle);
         let fw = g.controls().unwrap().pop().unwrap().kind;
-        assert_eq!(fw, Kind::Readout("unknown until first change".into()));
+        assert_eq!(fw, Kind::Readout("Unknown until first change".into()));
     }
 
     #[test]
