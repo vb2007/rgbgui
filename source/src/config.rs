@@ -35,6 +35,7 @@ use std::io::{self, ErrorKind::NotFound, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 /// Serialises every save in the process: each one reads, changes and replaces the whole file,
 /// so two at once would drop one device's section.
@@ -43,6 +44,8 @@ static SAVING: Mutex<()> = Mutex::new(());
 static UNREAD: Mutex<BTreeMap<PathBuf, Unread>> = Mutex::new(BTreeMap::new());
 /// Makes each temp file name unique, even within one process.
 static TEMP_SEQ: AtomicUsize = AtomicUsize::new(0);
+
+const LEFTOVER_AGE: Duration = Duration::from_secs(3600);
 
 /// Why the last change to a section of `SETTINGS` isn't saved, per section, until a save of
 /// it works or the user dismisses it (#356). Under `SCENES`, the scenes that can't be used.
@@ -281,14 +284,16 @@ fn write_section(path: &Path, device_id: &str, settings: &Settings) -> io::Resul
     }
     let dir = |p: &Path| p.parent().unwrap_or(Path::new(".")).to_path_buf();
     fs::create_dir_all(dir(path))?;
+    remove_leftovers(path);
+    remove_leftovers(file);
     // The new file is whole on the disk before anything is replaced, and the old one stays
     // until the last rename: a crash or a full disk loses neither it nor its .bak.
-    let new = write_temp(file, format(&sections).as_bytes())?;
+    let new = write_temp(file, path, format(&sections).as_bytes())?;
     let copy = copy.filter(|_| path.exists());
     let copied = match &copy {
         Some(copy) => fs::read(path).and_then(|old| {
             let copy = &behind_link(copy).map_err(|e| at(copy, e))?;
-            put(&write_temp(copy, &old)?, copy)
+            put(&write_temp(copy, path, &old)?, copy)
         }),
         None => Ok(()),
     };
@@ -336,12 +341,16 @@ fn broken_link(path: &Path) -> Option<io::Error> {
     Some(io::Error::new(NotFound, why))
 }
 
-/// Writes a temp file beside `path`, to be renamed over it.
-fn write_temp(path: &Path, bytes: &[u8]) -> io::Result<PathBuf> {
+/// Writes a temp file beside `path`, to be renamed over it, with the rights of `like`.
+fn write_temp(path: &Path, like: &Path, bytes: &[u8]) -> io::Result<PathBuf> {
     let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let tmp = path.with_file_name(format!(".{name}.{}.{seq}", std::process::id()));
     let written = fs::File::create(&tmp).and_then(|mut file| {
+        if let Ok(old) = fs::metadata(like) {
+            // not worth failing the save for, on a file system without rights
+            let _ = file.set_permissions(old.permissions());
+        }
         file.write_all(bytes)?;
         file.sync_all()
     });
@@ -350,6 +359,37 @@ fn write_temp(path: &Path, bytes: &[u8]) -> io::Result<PathBuf> {
         return Err(e);
     }
     Ok(tmp)
+}
+
+/// Removes the temp files that killed saves of `path` left behind (#406): only those whose
+/// process is gone, and which are over an hour old, as another container's process can't be seen.
+fn remove_leftovers(path: &Path) {
+    let own = format!(
+        ".{}",
+        path.file_name().unwrap_or_default().to_string_lossy()
+    );
+    let files = path
+        .parent()
+        .map(fs::read_dir)
+        .into_iter()
+        .flatten()
+        .flatten();
+    for file in files.flatten() {
+        let name = file.file_name().to_string_lossy().into_owned();
+        let mut parts = name.rsplitn(3, '.');
+        let mut number = || parts.next()?.parse::<u32>().ok();
+        let (Some(_seq), Some(pid)) = (number(), number()) else {
+            continue;
+        };
+        let of = parts.next().and_then(|n| n.strip_prefix(&own));
+        let ours = of.is_some_and(|n| matches!(n, "" | ".bak") || n.starts_with(".bad."));
+        let gone = !Path::new(&format!("/proc/{pid}")).exists();
+        let modified = file.metadata().and_then(|m| m.modified()).ok();
+        let age = modified.and_then(|t| t.elapsed().ok()).unwrap_or_default();
+        if ours && gone && age > LEFTOVER_AGE {
+            let _ = fs::remove_file(file.path());
+        }
+    }
 }
 
 /// Renames a temp file over `path`.
@@ -950,6 +990,65 @@ mod tests {
                 assert_eq!(fs::read_dir(&dots).unwrap().count(), 1);
                 assert!(!backup_path(&path).exists());
             }
+        }
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_save_removes_only_old_temp_files_of_processes_that_are_gone() {
+        let d = dir("leftovers");
+        let path = d.join("settings.conf");
+        fs::create_dir(d.join("dots")).unwrap();
+        std::os::unix::fs::symlink("dots/mine", &path).unwrap();
+        let gone = u32::MAX; // over any pid the kernel gives
+        let old = std::time::SystemTime::now() - Duration::from_secs(2 * 3600);
+        let put = |name: String, modified| {
+            let file = fs::File::create(d.join(&name)).unwrap();
+            file.set_modified(modified).unwrap();
+            name
+        };
+        let leftovers = [
+            format!(".settings.conf.{gone}.0"),
+            format!(".settings.conf.bak.{gone}.17"),
+            format!(".settings.conf.bad.1798120506822294763.{gone}.2"),
+            format!("dots/.mine.{gone}.3"),
+        ]
+        .map(|n| put(n, old));
+        let kept = [
+            format!(".settings.conf.{}.900", std::process::id()), // runs
+            ".settings.conf.1.0".into(),                          // runs, as another user
+            format!(".scenes.conf.{gone}.0"),                     // a save of scenes.conf's
+            format!(".settings.conf.old.{gone}.0"),               // not ours
+            format!("settings.conf.{gone}.0"),
+            ".settings.conf.swp".into(),
+            "settings.conf.bad.1798120506822294763".into(),
+            "dots/mine".into(),
+        ]
+        .map(|n| put(n, old));
+        let new = put(
+            format!(".settings.conf.{gone}.1"),
+            std::time::SystemTime::now(),
+        );
+        save_to(&path, "dev", &settings(&[("a", "1")])).unwrap();
+        for name in leftovers {
+            assert!(!d.join(&name).exists(), "{name} is still there");
+        }
+        for name in kept.iter().chain([&new]) {
+            assert!(d.join(name).exists(), "{name} is gone");
+        }
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_save_keeps_the_files_rights_and_gives_them_to_its_copies() {
+        let d = dir("rights");
+        let path = d.join("settings.conf");
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        save_to(&path, "dev", &settings(&[("a", "1")])).unwrap();
+        for rights in [0o600, 0o640, 0o644] {
+            fs::set_permissions(&path, fs::Permissions::from_mode(rights)).unwrap();
+            save_to(&path, "dev", &settings(&[("a", "2")])).unwrap();
+            assert_eq!((mode(&path), mode(&backup_path(&path))), (rights, rights));
         }
         fs::remove_dir_all(&d).unwrap();
     }
