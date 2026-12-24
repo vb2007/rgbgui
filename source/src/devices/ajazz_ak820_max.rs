@@ -2953,11 +2953,16 @@ pub fn write_macro<T: Transport, C: Clock>(
     Ok(())
 }
 
+/// Why a key layer that isn't loaded is off.
+const LOADING: &str = "key layers are still loading";
+
 /// The `KeyMap` controls (one per layer) and the `Macros` control, from what's loaded so far.
 pub fn keymap_controls(stored: &Stored, actions: &mut Actions) -> Vec<Control> {
     let keys = keymap_keys();
     let mut controls: Vec<Control> = Vec::new();
     let mut decoded = Vec::new();
+    // a change would replace actions the page hasn't shown (#469)
+    let off = |layer: Layer| stored.layers[layer.index()].is_none().then_some(LOADING);
     for layer in [
         Layer::Base1,
         Layer::Base2,
@@ -2990,7 +2995,8 @@ pub fn keymap_controls(stored: &Stored, actions: &mut Actions) -> Vec<Control> {
                     max_keys: 3,
                 },
             )
-            .group("Keymap"),
+            .group("Keymap")
+            .unavailable(off(layer)),
         );
     }
     // before the macros, so that the page has one "Keymap" heading
@@ -3439,9 +3445,13 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
         controls.extend(keymap_controls(&self.stored, &mut self.actions));
         self.shown_macros.clone_from(&self.stored.macros);
         if let Some(why) = &self.load_error {
-            let stopped = format!("Loading stopped: {why}; tries again after the next command");
-            for c in controls.iter_mut().filter(|c| c.id == "keymap_state") {
-                c.kind = Kind::Readout(stopped.clone());
+            let stopped = format!("stopped: {why}; tries again after the next command");
+            for c in controls.iter_mut() {
+                if c.id == "keymap_state" {
+                    c.kind = Kind::Readout(format!("Loading {stopped}"));
+                } else if c.unavailable.as_deref() == Some(LOADING) {
+                    c.unavailable = Some(format!("loading {stopped}"));
+                }
             }
         }
         controls
@@ -7590,6 +7600,13 @@ mod tests {
             text.ends_with("tries again after the next command"),
             "{text}"
         );
+        // and so does each layer that is off (#469)
+        let c = dev.assemble("1.13", &state);
+        let off: Vec<_> = c.iter().filter(|c| c.id.starts_with("keymap_")).collect();
+        for c in off.iter().filter(|c| c.id != "keymap_state") {
+            let why = c.unavailable.as_deref().unwrap_or_default();
+            assert!(!c.enabled && why.starts_with("loading stopped: "), "{c:?}");
+        }
         // a change to a layer behind the one that failed says so too
         let e = dev.load_layer(Layer::Base2).unwrap_err().to_string();
         assert!(
@@ -9488,6 +9505,13 @@ mod tests {
         assert!(
             matches!(find("keymap_2"), Kind::KeyMap { actions, .. } if actions.iter().all(Option::is_none))
         );
+        // #469: a layer the page hasn't shown can't be changed
+        let on = |id: &str| {
+            let c = c.iter().find(|c| c.id == id).unwrap();
+            (c.enabled, c.unavailable.as_deref())
+        };
+        assert_eq!(on("keymap_1"), (true, None));
+        assert_eq!(on("keymap_2"), (false, Some(LOADING)));
         let Kind::Macros { macros, .. } = find("macros") else {
             panic!()
         };
