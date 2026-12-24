@@ -230,7 +230,7 @@ mod tests {
         file.lock().unwrap();
         assert!(held(&path));
         drop(file);
-        assert!(!held(&path), "released with the guard");
+        crate::until_closed(|| !held(&path));
         std::fs::remove_file(path).unwrap();
     }
 

@@ -847,7 +847,7 @@ mod tests {
         // nothing running: no socket, or one left by a crash
         assert!(send(&dir, "t", line).unwrap_err().contains("isn't running"));
         drop(UnixListener::bind(dir.join("t.sock")).unwrap());
-        assert!(send(&dir, "t", line).unwrap_err().contains("isn't running"));
+        crate::until_closed(|| send(&dir, "t", line).unwrap_err().contains("isn't running"));
         fs::remove_file(dir.join("t.sock")).unwrap();
         // an instance from before #143 answers any connection by showing its window
         let guard = first(&dir);
@@ -981,12 +981,7 @@ mod tests {
             "try_start asked the running instance"
         );
         drop(guard);
-        // a program another test starts right now has a copy of the lock until it runs
-        let dropped = Instant::now();
-        while try_start(&dir, "t").unwrap().is_none() {
-            assert!(dropped.elapsed() < Duration::from_secs(60), "free again");
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        crate::until_closed(|| try_start(&dir, "t").unwrap().is_some());
         fs::remove_dir_all(dir).unwrap();
     }
 }

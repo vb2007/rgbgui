@@ -41,3 +41,14 @@ pub(crate) fn one_of_20_tries(mut check: impl FnMut() -> Result<(), String>) {
     }
     panic!("20 of 20 tries failed: {late:#?}");
 }
+
+/// Waits until a file or socket this test closed is really closed: a program that another test
+/// starts just then has a copy of it until it runs.
+#[cfg(test)]
+pub(crate) fn until_closed(mut closed: impl FnMut() -> bool) {
+    let start = std::time::Instant::now();
+    while !closed() {
+        assert!(start.elapsed().as_secs() < 60, "still open");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
