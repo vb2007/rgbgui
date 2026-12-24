@@ -1125,8 +1125,33 @@ async fn scenario() {
             .color,
         rgb(0, 0xc8, 0xff)
     );
+    // nothing to apply to: the button is off, and the line under it says why (#502)
+    let apply = || by_label(&ui, "Apply Key mode to selected keys").accessible_enabled();
+    let says = |line: &str| ElementHandle::find_by_accessible_label(&ui, line).count();
+    let none = says("No keys selected");
+    assert_eq!((apply(), says("1 key selected")), (Some(false), 0));
     // set-selected-keys: select a key-mode key, then "Apply" writes the staged option (Normal)
     press(&ui, "mock:keyboard/key-mode/2");
+    assert_eq!((apply(), says("1 key selected")), (Some(true), 1));
+    assert_eq!(says("No keys selected"), none - 1);
+    // a mouse's keys are buttons (#502)
+    let rows = devices(&ui)
+        .into_iter()
+        .find(|d| d.id == "mock:keyboard")
+        .unwrap()
+        .controls;
+    let at = rows.iter().position(|c| c.id == "key-mode").unwrap();
+    let keys = rows.row_data(at).unwrap();
+    rows.set_row_data(
+        at,
+        Control {
+            of_buttons: true,
+            ..keys.clone()
+        },
+    );
+    by_label(&ui, "Apply Key mode to selected buttons");
+    assert_eq!(says("1 button selected"), 1);
+    rows.set_row_data(at, keys);
     by_label(&ui, "Apply Key mode to selected keys").invoke_accessible_default_action();
     until("key mode applied", || {
         let key = control(&ui, "mock:keyboard", "key-mode")

@@ -15,7 +15,9 @@ use rgbgui::model::{self, Kind, Rgb, Scene, Value};
 use rgbgui::scene::SceneResult;
 use rgbgui::worker::{self, Command, Status, Update};
 use slint::winit_030::{WinitWindowAccessor, winit::window::UserAttentionType};
-use slint::{Color, ComponentHandle, Model, ModelRc, SharedString, Timer, TimerMode, VecModel};
+use slint::{
+    Color, ComponentHandle, Model, ModelExt, ModelRc, SharedString, Timer, TimerMode, VecModel,
+};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
@@ -896,6 +898,10 @@ pub fn connect(ui: &AppWindow) -> Connection {
         )
     });
     macro_callbacks(ui, &link, &macro_state);
+    backend.on_selected_count(|keys| {
+        let selected = |i: &usize| keys.row_data_tracked(*i).is_some_and(|k| k.selected);
+        (0..keys.row_count()).filter(selected).count() as i32
+    });
     backend.on_neighbour(|keys, i, dx, dy| neighbour(&keys.iter().collect::<Vec<_>>(), i, dx, dy));
 
     // The callbacks below act on what the UI currently shows, so they look the control up.
@@ -1798,6 +1804,8 @@ fn device(d: worker::DeviceState) -> Device {
     let (state, message) = status(&d.status);
     let mut controls: Vec<Control> = d.controls.into_iter().map(control).collect();
     note_unavailable(&mut controls);
+    let of_buttons = d.kind == model::DeviceKind::Mouse;
+    controls.iter_mut().for_each(|c| c.of_buttons = of_buttons);
     Device {
         detail: d.id.clone().into(),
         id: d.id.into(),
@@ -3655,5 +3663,27 @@ mod tests {
         let (_, m) = status(&Status::Error("set the key's mode to DKS first".into()));
         assert_eq!(m, "Set the key's mode to DKS first");
         assert_eq!(status(&Status::Error(String::new())).1, "");
+        let denied = Status::PermissionDenied("Permission denied (os error 13)".into());
+        let (state, m) = status(&denied);
+        assert_eq!(state, DeviceState::Permission);
+        assert!(m.starts_with("Permission denied (os error 13).\nIf you have just"));
+    }
+
+    #[test]
+    fn only_a_mouses_keys_are_called_buttons() {
+        for kind in [model::DeviceKind::Mouse, model::DeviceKind::Keyboard] {
+            let d = device(worker::DeviceState {
+                id: "d".into(),
+                name: "D".into(),
+                kind,
+                status: Status::Ok,
+                controls: vec![model::Control::new("map", "Map", Kind::Action)],
+                unsaved: None,
+                seq: 0,
+                version: 0,
+            });
+            let buttons = d.controls.row_data(0).unwrap().of_buttons;
+            assert_eq!(buttons, kind == model::DeviceKind::Mouse);
+        }
     }
 }

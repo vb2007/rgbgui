@@ -363,6 +363,7 @@ export component ControlRow inherits VerticalLayout {
         value-mode: control.kind == ControlKind.per-key-value;
         action-mode: control.kind == ControlKind.key-map;
         unavailable: control.kind == ControlKind.key-map && control.disabled ? control.unavailable : "";
+        noun: control.of-buttons ? "button" : "key";
         max-keys: control.kind == ControlKind.key-map ? control.max : 0;
         apply-action(named, chord) => {
             Backend.apply-action(device, control.id, named, chord);
