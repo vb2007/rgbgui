@@ -7,7 +7,7 @@ use super::{
     Ak820Max, Clock, FRAME_BYTES, Link, POST_SET, PRE_SET, Report, SCREEN_GAP, SCREEN_PAGE,
     SCREEN_SIDE, Transport, op, packet, screen_announce, screen_pages,
 };
-use crate::model::{Control, Kind, Rgb, Value};
+use crate::model::{Control, Kind, Rgb, Value, refusal};
 use std::io;
 use std::time::Duration;
 
@@ -147,16 +147,13 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
     /// Takes an upload; its first page goes out in the next idle slice.
     pub(super) fn start_animation(&mut self, frames: &[Vec<Rgb>], delay: u8) -> io::Result<()> {
         let mut up = encode(frames, delay).ok_or_else(|| {
-            io::Error::new(
+            refusal(
                 io::ErrorKind::InvalidInput,
                 format!("an animation has 2 to {MAX_FRAMES} frames"),
             )
         })?;
         if !self.upload_ready() {
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "one upload per 10 s",
-            ));
+            return Err(refusal(io::ErrorKind::WouldBlock, "one upload per 10 s"));
         }
         self.link()?;
         // during the upload `controls` serves this instead of reading the board
@@ -173,7 +170,7 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
     /// between two pages.
     pub(super) fn set_during_animation(&mut self, control: &str, value: &Value) -> io::Result<()> {
         if (control, value) != (ID, &Value::Trigger) {
-            return Err(io::Error::new(io::ErrorKind::WouldBlock, BUSY));
+            return Err(refusal(io::ErrorKind::WouldBlock, BUSY));
         }
         self.end_animation(None);
         Ok(())

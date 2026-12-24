@@ -116,7 +116,9 @@ fn slices_send_every_page_with_the_gap_and_nothing_between() {
     let pacing = dev.link.as_ref().unwrap().0.pacing();
     assert_eq!(pacing.quiet_until, pages.last().unwrap().0 + POST_SET);
     let again = dev.set(ID, &Value::Animation(plain(&[RED, BLUE]), 250));
-    assert_eq!(again.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+    let e = again.unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::WouldBlock);
+    assert!(is_refusal(&e));
     assert_eq!(dev.animation_note, "Sent 2 frames.");
 }
 
@@ -154,6 +156,7 @@ fn nothing_else_reaches_the_keyboard_during_an_upload() {
             (e.kind(), &*e.to_string()),
             (io::ErrorKind::WouldBlock, BUSY)
         );
+        assert!(is_refusal(&e), "{control}");
     }
     assert!(matches!(dev.scene(&Scene::Off).fit, Fit::Unsupported(why) if why == BUSY));
     let controls = dev.controls().unwrap();
