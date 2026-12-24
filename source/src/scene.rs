@@ -14,25 +14,31 @@ pub struct Replay {
     pub failed: Vec<(usize, io::Error)>,
 }
 
-/// Sends `changes` through `set` in order. After a failure it goes on only while `keep_going`
-/// says so, for example past a stale value the device now refuses, but not past a lost device.
+/// Sends `changes` in order through `Device::apply_scene`, so a driver that can write a whole
+/// look at once does. After a failure it goes on with the changes after it only while
+/// `keep_going` says so, for example past a stale value the device now refuses, but not past a
+/// lost device.
 pub fn replay(
     device: &mut dyn Device,
     changes: &[(String, Value)],
     keep_going: impl Fn(&io::Error) -> bool,
 ) -> Replay {
     let mut r = Replay::default();
-    for (i, (control, value)) in changes.iter().enumerate() {
-        match device.set(control, value) {
-            Ok(()) => r.applied.push(i),
-            Err(e) => {
-                let go_on = keep_going(&e);
-                r.failed.push((i, e));
-                if !go_on {
-                    break;
-                }
-            }
+    let mut next = 0;
+    while next < changes.len() {
+        let Err((i, e)) = device.apply_scene(&changes[next..]) else {
+            r.applied.extend(next..changes.len());
+            break;
+        };
+        // trusted only this far, as in `run`: the caller indexes `changes` by it
+        let i = (next + i).min(changes.len() - 1);
+        r.applied.extend(next..i);
+        let go_on = keep_going(&e);
+        r.failed.push((i, e));
+        if !go_on {
+            break;
         }
+        next = i + 1;
     }
     r
 }
@@ -452,6 +458,8 @@ mod tests {
     struct Fake {
         id: &'static str,
         sets: Vec<String>,
+        /// Every set, the refused ones too.
+        tried: Vec<String>,
         refuse: Vec<&'static str>,
         kind: io::ErrorKind,
         plan: ScenePlan,
@@ -462,6 +470,7 @@ mod tests {
             Self {
                 id,
                 sets: Vec::new(),
+                tried: Vec::new(),
                 refuse: Vec::new(),
                 kind: io::ErrorKind::InvalidInput,
                 plan,
@@ -483,6 +492,7 @@ mod tests {
             Ok(vec![Control::new("x", "x", Kind::Action)])
         }
         fn set(&mut self, control: &str, _value: &Value) -> io::Result<()> {
+            self.tried.push(control.into());
             if self.refuse.contains(&control) {
                 return Err(io::Error::new(self.kind, format!("{control} refused")));
             }
@@ -516,6 +526,53 @@ mod tests {
         let r = replay(&mut d, &all, |e| e.kind() == io::ErrorKind::InvalidInput);
         assert_eq!((r.applied, d.sets.len()), (vec![0], 1));
         assert_eq!(r.failed.len(), 1);
+    }
+
+    /// #287: restores went through this loop of `set`s before `apply_scene`. For a driver with
+    /// the default `apply_scene` (the G733) nothing may differ: what is sent, where it stops,
+    /// and each error's change, kind and text.
+    #[test]
+    fn replay_through_the_default_apply_scene_is_one_set_at_a_time() {
+        let all = changes(&["a", "b", "c", "d"]);
+        let keep_going = crate::restore::keep_going;
+        let text = |failed: Vec<(usize, io::Error)>| -> Vec<_> {
+            let each = failed.into_iter();
+            each.map(|(i, e)| (i, e.kind(), e.to_string())).collect()
+        };
+        for kind in [io::ErrorKind::InvalidInput, io::ErrorKind::TimedOut] {
+            // every set of refused changes: none, first, middle, last, neighbours, all
+            for refused in 0..1 << all.len() {
+                let fake = || {
+                    let mut d = Fake::new("d", ScenePlan::unsupported(""));
+                    let ids = ["a", "b", "c", "d"].into_iter().enumerate();
+                    d.refuse = ids
+                        .filter(|(i, _)| refused >> i & 1 == 1)
+                        .map(|(_, id)| id)
+                        .collect();
+                    d.kind = kind;
+                    d
+                };
+                let (mut old, mut applied, mut failed) = (fake(), Vec::new(), Vec::new());
+                for (i, (control, value)) in all.iter().enumerate() {
+                    match old.set(control, value) {
+                        Ok(()) => applied.push(i),
+                        Err(e) => {
+                            let go_on = keep_going(&e);
+                            failed.push((i, e));
+                            if !go_on {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let mut new = fake();
+                let r = replay(&mut new, &all, keep_going);
+                let case = format!("{kind:?}, refused {refused:04b}");
+                assert_eq!(new.tried, old.tried, "{case}");
+                assert_eq!(r.applied, applied, "{case}");
+                assert_eq!(text(r.failed), text(failed), "{case}");
+            }
+        }
     }
 
     #[test]
