@@ -35,7 +35,7 @@ export component SearchList inherits VerticalLayout {
         }
     }
 
-    // a pick reset from outside (the picker resets after Apply) starts the arrows at the top
+    // a pick reset from outside starts the arrows at the top
     changed picked => {
         if root.picked < 0 {
             root.cursor = -1;
@@ -56,10 +56,8 @@ export component SearchList inherits VerticalLayout {
                 root.query = t;
                 // the first Down picks the first match
                 root.cursor = -1;
-                // a pick the list no longer shows would be applied unseen (#418)
-                if Backend.position(root.shown, root.picked) < 0 {
-                    root.picked = -1;
-                }
+                // the new list may not show the pick, which would then be applied unseen (#418, #438)
+                root.picked = -1;
             }
             key-pressed(e) => {
                 if e.text == Key.DownArrow {

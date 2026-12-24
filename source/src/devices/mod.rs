@@ -19,6 +19,7 @@
 //! meanwhile (#82).
 
 use crate::model::Device;
+use crate::transport::hidraw::HidrawNode;
 use std::ffi::OsString;
 use std::fs::{File, TryLockError};
 use std::io::{self, Write};
@@ -58,6 +59,19 @@ drivers! {
     gigabyte_fusion2,
     steam_controller,
     gigabyte_rtx4060ti,
+}
+
+/// The devices of one model with their ids, in port order: the first has the plain `id`, which
+/// the saved settings of a single one are under, and each further one has its port added, so
+/// a change never reaches another one (#424). Node numbers can differ at every start.
+fn unit_ids(id: &str, mut nodes: Vec<HidrawNode>) -> Vec<(String, HidrawNode)> {
+    nodes.sort_by(|a, b| a.phys.cmp(&b.phys));
+    let ids = nodes.into_iter().enumerate();
+    ids.map(|(i, node)| match i {
+        0 => (id.to_string(), node),
+        _ => (format!("{id}:{}", node.phys), node),
+    })
+    .collect()
 }
 
 /// Set once a live write test was opted in to, and taken once: a second open of the file would
@@ -116,9 +130,15 @@ pub fn write_backup<N: AsRef<Path>, B: AsRef<[u8]>>(
 ) -> io::Result<()> {
     std::fs::create_dir_all(dir)?;
     for (name, bytes) in files {
-        let mut file = File::create(dir.join(name))?;
-        file.write_all(bytes.as_ref())?;
-        file.sync_all()?;
+        let path = dir.join(name);
+        let mut file = File::create(&path)?;
+        let written = file
+            .write_all(bytes.as_ref())
+            .and_then(|()| file.sync_all());
+        written.inspect_err(|_| {
+            // whole or not, it may not outlive a power cut, so the next try mustn't find it
+            let _ = std::fs::remove_file(&path);
+        })?;
     }
     // The folder, `backup` and `rgbgui`: any of them may be new. An error is ignored: some file
     // systems can't sync a folder, and no save would work there.
@@ -242,6 +262,10 @@ mod tests {
             [vec![1, 2], vec![], vec![3]]
         );
         assert!(write_backup(&dir.join("a.bin"), [("d.bin", [4])]).is_err());
+        // a file that couldn't be written isn't left behind as a backup (#425)
+        std::os::unix::fs::symlink("/dev/full", dir.join("e.bin")).unwrap();
+        assert!(write_backup(&dir, [("e.bin", [5])]).is_err());
+        assert!(dir.join("e.bin").symlink_metadata().is_err());
         std::fs::remove_dir_all(root).unwrap();
     }
 
