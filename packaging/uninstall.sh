@@ -1,6 +1,8 @@
 #!/bin/sh
 # Removes what install.sh installed. Keeps your settings unless you pass --purge.
 set -eu
+# A plain su keeps the user's PATH, which on Debian has no sbin: groupdel and runuser are there.
+PATH=$PATH:/usr/sbin:/sbin
 
 usage() {
     echo "Usage: sudo ./uninstall.sh [--prefix DIR] [--purge]"
