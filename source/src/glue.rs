@@ -1790,10 +1790,12 @@ fn status(s: &Status) -> (DeviceState, String) {
     match s {
         Status::Ok => (DeviceState::Ok, String::new()),
         Status::Error(m) => (DeviceState::Error, sentence(m)),
-        Status::PermissionDenied(m) => (
+        // only the system's own error: a driver's guard may refuse with the same kind
+        Status::PermissionDenied(m) if m.contains("(os error") => (
             DeviceState::Permission,
             format!("{}.\n{NO_PERMISSION}", sentence(m)),
         ),
+        Status::PermissionDenied(m) => (DeviceState::Permission, sentence(m)),
         Status::Disconnected => (DeviceState::Disconnected, String::new()),
     }
 }
@@ -3678,6 +3680,10 @@ mod tests {
         let (state, m) = status(&denied);
         assert_eq!(state, DeviceState::Permission);
         assert!(m.starts_with("Permission denied (os error 13).\nIf you have just"));
+        // a driver's own guard: rebooting wouldn't help
+        let guard = "opcode 0x1b is not allowed on this keyboard";
+        let (_, m) = status(&Status::PermissionDenied(guard.into()));
+        assert_eq!(m, "Opcode 0x1b is not allowed on this keyboard");
     }
 
     #[test]
