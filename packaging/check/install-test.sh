@@ -14,10 +14,25 @@ echo "== ldd"; ldd ./rgbgui | sed 's/ (0x[0-9a-f]*)//'
 echo "== ldd rgbgui-fand"; ldd ./rgbgui-fand | sed 's/ (0x[0-9a-f]*)//'
 echo "== fan helper --restore with no state (nothing to hand back: exits 0 without loading NVML)"
 ./rgbgui-fand --restore --state /tmp/no-such-state --hwmon /tmp/no-such-hwmon 2>&1 && echo "rc=0" || echo "rc=$?"
+echo "== fan helper as at boot, no driver and no saved curve: stays up, writes nothing, stops cleanly"
+mkdir -p /tmp/fand /tmp/no-hwmon
+fand() { # runs the helper for 3 s on /tmp/fand/fans.conf
+    ./rgbgui-fand --socket /tmp/fand/sock --state /tmp/fand/state --conf /tmp/fand/fans.conf --hwmon /tmp/no-hwmon 2>/tmp/fand/log &
+    pid=$!; sleep 3
+    if kill -TERM $pid 2>/dev/null; then echo "still running after 3 s"; else echo "HELPER STOPPED BY ITSELF"; fi
+    wait $pid && echo "rc=0" || echo "rc=$?"
+    cat /tmp/fand/log; if test -e /tmp/fand/state; then echo "A FAN WAS TAKEN"; else echo "no fan taken"; fi
+}
+fand; if test -e /tmp/fand/fans.conf; then echo "WROTE A CURVES FILE"; else echo "no curves file"; fi
+echo "-- with a saved GPU curve: kept until the driver comes"
+printf 'nvml@0000:01:00.0/fan0\tnvml@0000:01:00.0/temp\t0\t40:30 60:40\n' >/tmp/fand/fans.conf
+saved=$(cat /tmp/fand/fans.conf); fand
+if [ "$(cat /tmp/fand/fans.conf)" = "$saved" ]; then echo "curve kept"; else echo "CURVE LOST"; fi
 echo "== runtime packages"; sh -c "$PREP" >/dev/null 2>&1; ldd ./rgbgui | grep "not found" || echo "all libraries found"
 echo "== start (no display: expect a platform error, not a loader error)"; RGBGUI_MOCK=1 timeout 10 ./rgbgui 2>&1 | head -3 || true
 snap >/tmp/before
-echo "== install (as sudo from tester)"; SUDO_USER=tester ./install.sh 2>&1
+echo "== install (as sudo from tester)"; SUDO_USER=tester ./install.sh >/tmp/install.log 2>&1; cat /tmp/install.log
+if grep -q "^stub: systemctl.*enable" /tmp/install.log; then echo "ENABLED A UNIT BY ITSELF"; else echo "no unit enabled by itself"; fi
 snap >/tmp/after1
 echo "== added by install"; comm -13 /tmp/before /tmp/after1
 echo "== install again"; ./install.sh >/dev/null 2>&1; snap >/tmp/after2
@@ -25,6 +40,19 @@ if cmp -s /tmp/after1 /tmp/after2; then echo "idempotent: same files"; else echo
 echo "== installed desktop entry"; cat /usr/local/share/applications/io.github.vb2007.rgbgui.desktop | grep Exec
 echo "== fan helper units (paths point into the prefix)"; grep -h "^Exec" /usr/local/lib/systemd/system/rgbgui-fand.service
 grep -h "^ListenStream\|^SocketGroup" /usr/local/lib/systemd/system/rgbgui-fand.socket
+if test -x /usr/bin/systemd-analyze; then
+    echo "== fan helper units, systemd's own tools (no running systemd: files and links only)"
+    # it exits 0 on an unknown key too: only silence is a pass
+    out=$(systemd-analyze verify /usr/local/lib/systemd/system/rgbgui-fand.service /usr/local/lib/systemd/system/rgbgui-fand.socket 2>&1) || out="$out rc=$?"
+    if [ -z "$out" ]; then echo "verify OK"; else echo "VERIFY FAILED: $out"; fi
+    # the command the README gives, less --now
+    /usr/bin/systemctl --root=/ enable rgbgui-fand.socket rgbgui-fand.service 2>&1
+    find /etc/systemd/system -name 'rgbgui-fand*' | sort
+    /usr/bin/systemctl --root=/ disable rgbgui-fand.socket rgbgui-fand.service 2>&1
+    test -z "$(find /etc/systemd/system -name 'rgbgui-fand*')" && echo "disabled: no links left" || echo "LINKS LEFT"
+    # made by these tools, not by the install
+    rm -rf /run/systemd/systemd-units-load; rmdir /run/systemd 2>/dev/null || true
+fi
 echo "== rgbgui group, tester in it"; getent group rgbgui
 command -v desktop-file-validate >/dev/null && desktop-file-validate /usr/local/share/applications/io.github.vb2007.rgbgui.desktop && echo desktop-file-validate OK
 echo "== uninstall (as sudo from tester)"; SUDO_USER=tester ./uninstall.sh 2>&1
@@ -57,7 +85,7 @@ a=/home/tester/.config/autostart/rgbgui-apply.desktop
 on() { if test -e "$a"; then echo "$1"; else echo "$2"; fi; }
 prompt() { grep -ao 'Restore your saved[^]]*]' || echo "(no question)"; }
 SUDO_USER=tester ./install.sh >/dev/null 2>&1; on "CREATED WITHOUT ASKING" "no terminal, no flag: off"
-SUDO_USER=tester ./install.sh --autostart 2>&1 | tail -3
+SUDO_USER=tester ./install.sh --autostart 2>&1 | grep -A2 "^At login"
 stat -c '%U:%G %a %n' /home/tester/.config/autostart "$a"
 grep -E '^(Try)?Exec=' "$a"
 if command -v desktop-file-validate >/dev/null; then desktop-file-validate "$a" && echo "desktop-file-validate OK"; fi
@@ -65,8 +93,8 @@ SUDO_USER=tester ./install.sh >/dev/null 2>&1; on "kept on reinstall" "LOST ON R
 SUDO_USER=tester ./install.sh --prefix /usr >/dev/null 2>&1; echo "reinstalled under /usr: $(grep '^Exec=' "$a")"
 SUDO_USER=tester ./uninstall.sh --prefix /usr >/dev/null 2>&1; on "LEFT BY UNINSTALL" "removed by uninstall"
 SUDO_USER=tester ./install.sh --autostart >/dev/null 2>&1
-SUDO_USER=tester ./install.sh --no-autostart 2>&1 | tail -1; on "LEFT BY --no-autostart" "removed by --no-autostart"
-SUDO_USER=tester ./install.sh --prefix /opt/rgbgui 2>&1 | tail -1; ./uninstall.sh --prefix /opt/rgbgui >/dev/null 2>&1
+SUDO_USER=tester ./install.sh --no-autostart 2>&1 | grep "login autostart"; on "LEFT BY --no-autostart" "removed by --no-autostart"
+SUDO_USER=tester ./install.sh --prefix /opt/rgbgui 2>&1 | grep "login autostart"; ./uninstall.sh --prefix /opt/rgbgui >/dev/null 2>&1
 echo "-- at the prompt (a terminal through script)"
 printf 'y\n' | SUDO_USER=tester script -qec ./install.sh /dev/null | prompt; on "y: on" "Y DIDN'T TURN IT ON"
 printf '\n' | SUDO_USER=tester script -qec ./install.sh /dev/null | prompt; on "Enter: kept on" "ENTER TURNED IT OFF"
@@ -77,7 +105,7 @@ prompt </tmp/out; on "ASKED WITH OUTPUT REDIRECTED" "output to a file: not asked
 echo "-- turned off in the desktop (Hidden=true)"
 SUDO_USER=tester ./install.sh --autostart >/dev/null 2>&1
 runuser -u tester -- sh -c "echo Hidden=true >>$a"
-SUDO_USER=tester ./install.sh 2>&1 | tail -1
+SUDO_USER=tester ./install.sh 2>&1 | grep "login autostart"
 grep -q '^Hidden=true$' "$a" && echo "still Hidden=true" || echo "TURNED BACK ON"
 printf '\n' | SUDO_USER=tester script -qec ./install.sh /dev/null | prompt
 grep -q '^Hidden=true$' "$a" && echo "Enter: still Hidden=true" || echo "ENTER TURNED IT BACK ON"
@@ -90,7 +118,7 @@ SUDO_USER=tester ./install.sh --autostart 2>&1 | grep -E "warning|autostart"
 echo "victim: $(cat /etc/rgbgui-victim)"
 echo "-- nor as plain root with the user's XDG_CONFIG_HOME (su without -)"
 XDG_CONFIG_HOME=/home/tester/.config ./install.sh >/dev/null 2>&1
-XDG_CONFIG_HOME=/home/tester/.config ./install.sh --autostart 2>&1 | tail -3 | head -1
+XDG_CONFIG_HOME=/home/tester/.config ./install.sh --autostart 2>&1 | grep "^At login"
 XDG_CONFIG_HOME=/home/tester/.config ./uninstall.sh 2>&1 | grep autostart
 echo "victim: $(cat /etc/rgbgui-victim); link still there: $(test -L "$a" && echo yes || echo no)"
 rm -f "$a" /etc/rgbgui-victim

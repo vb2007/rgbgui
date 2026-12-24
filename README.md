@@ -41,7 +41,7 @@ sudo ./install.sh
 
 The installer puts the app in `/usr/local/bin`, its menu entry and icon in `/usr/local/share`, and the [device rules](#device-permissions) in `/usr/local/lib/udev/rules.d` and `/usr/local/lib/modules-load.d`, leaving `/etc` to you. Then it loads `i2c-dev` and reloads the udev rules. Log out and back in, or reboot, so your user can open the devices. `--prefix /usr` installs under `/usr` instead; any other prefix works for the app, but udev, modules-load.d and systemd read only `/usr` and `/usr/local`. Running it again upgrades in place.
 
-It also installs the fan helper, `rgbgui-fand` ([#75](https://github.com/vb2007/rgbgui/issues/75)), off: the binary in `/usr/local/lib/rgbgui`, its `rgbgui-fand.service` and `.socket` units in `/usr/local/lib/systemd/system` (then `systemctl daemon-reload`), and a `rgbgui` group that your user joins, which may use the helper's socket. It runs as root and controls no fan until you set a curve; to turn it on, run `sudo systemctl enable --now rgbgui-fand.socket` and log in again for the group. It hands every fan back to its firmware when it stops. GPU fans go through the NVIDIA driver's NVML, so they're handed back only while NVML loads: after an NVIDIA driver update, reboot before the helper starts again.
+It also installs the fan helper, `rgbgui-fand` ([#75](https://github.com/vb2007/rgbgui/issues/75)), off: the binary in `/usr/local/lib/rgbgui`, its `rgbgui-fand.service` and `.socket` units in `/usr/local/lib/systemd/system` (then `systemctl daemon-reload`), and a `rgbgui` group that your user joins, which may use the helper's socket. It runs as root and controls no fan until you set a curve; to turn it on, run `sudo systemctl enable --now rgbgui-fand.socket rgbgui-fand.service` and log in again for the group. The socket is for the app; the service runs your saved curves from boot, without the app. Each saved fan then runs at full speed for about 5 s after a boot, as the helper checks that it obeys. While the helper runs it reads the GPU's temperature every second, which can keep a laptop's NVIDIA GPU from going to sleep. With only the socket enabled, it starts when you first open the app, and then runs until you shut down. It hands every fan back to its firmware when it stops. GPU fans go through the NVIDIA driver's NVML, so they're handed back only while NVML loads: after an NVIDIA driver update, reboot before the helper starts again.
 
 Run in a terminal, the installer also asks whether to restore your saved device settings at login. Yes puts `rgbgui-apply.desktop`, which runs `rgbgui --apply`, in `~/.config/autostart` of the user who ran `sudo` (or in `$XDG_CONFIG_HOME/autostart`, if you pass that variable through `sudo`). The file is written as that user. GNOME, KDE and Xfce run it, and so does Hyprland when started with uwsm; otherwise add `exec-once = rgbgui --apply` to Hyprland's config instead. `--autostart` or `--no-autostart` answers without asking. Without a terminal or either option, it's off on a first install, and a reinstall keeps your choice, including an entry you turned off in your desktop's settings.
 
@@ -51,7 +51,7 @@ To remove it, run `sudo ./uninstall.sh` from the same folder, with the same `--p
 
 ## Scenes
 
-The **Scenes** page, at the top of the device list, shows one lighting look on every device at once: off, one colour, a rainbow or two colours. Each device shows it the closest way it can, and the page lists what each one did. On the G502 a scene is an unsaved change: "Save to mouse" keeps it, and "Discard changes" or a replug undoes it. The graphics card's logo ([#199](https://github.com/vb2007/rgbgui/issues/199)) and the Steam Controller don't take part yet. Up to 20 scenes can be saved under a name; saved scenes also show in the tray menu (the first 10) and work from the command line.
+The **Scenes** page, at the top of the device list, shows one lighting look on every device at once: off, one colour, a rainbow or two colours. Each device shows it the closest way it can, and the page lists what each one did. On the G502 a scene is an unsaved change: "Save to mouse" keeps it, and "Discard changes" or a replug undoes it. The Steam Controller doesn't take part: its light has only a brightness, no colour. Up to 20 scenes can be saved under a name; saved scenes also show in the tray menu (the first 10) and work from the command line.
 
 ## Scenes from the command line
 
@@ -177,7 +177,7 @@ A release is started by hand: run the "Release" workflow from the Actions tab, o
 docker build -t rgbgui-release-builder packaging/check
 git archive --prefix=w/ HEAD | docker run --rm -i rgbgui-release-builder \
   sh -c 'tar xf - -C / >&2 && cd /w && packaging/build-release.sh >&2 && tar cf - dist' | tar xf -
-docker run --rm -e PREP='apt-get update && apt-get install -y libfontconfig1 desktop-file-utils' \
+docker run --rm -e PREP='apt-get update && apt-get install -y libfontconfig1 desktop-file-utils systemd' \
   -v "$PWD/dist:/pkg:ro" -v "$PWD/packaging/check/install-test.sh:/t.sh:ro" ubuntu:22.04 sh /t.sh
 ```
 
