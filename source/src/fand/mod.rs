@@ -296,16 +296,7 @@ impl Helper {
         }
         // an entry left by a failed restore holds the real original: never overwrite it
         if !self.ctl.update(id, setting.clone()) && !self.state.saved.contains_key(id) {
-            let saved = self
-                .backend(id)
-                .ok_or("no backend")?
-                .save(id)
-                .map_err(|e| format!("can't read its state to restore later: {e}"))?;
-            self.state.saved.insert(id.into(), saved);
-            if let Err(e) = self.state.persist() {
-                self.state.saved.remove(id);
-                return Err(format!("can't save its state: {e}"));
-            }
+            self.keep_state(id)?;
         }
         if !self.ctl.fans().contains_key(id) {
             self.ctl.enable(id, kind, setting.clone());
@@ -314,6 +305,20 @@ impl Helper {
         self.pending.remove(id);
         self.settings.insert(id.into(), setting);
         Ok(())
+    }
+
+    /// Puts the fan's own state on disk, before anything is written to it.
+    fn keep_state(&mut self, id: &str) -> Result<(), String> {
+        let saved = self
+            .backend(id)
+            .ok_or("no backend")?
+            .save(id)
+            .map_err(|e| format!("can't read its state to restore later: {e}"))?;
+        self.state.saved.insert(id.into(), saved);
+        self.state.persist().map_err(|e| {
+            self.state.saved.remove(id);
+            format!("can't save its state: {e}")
+        })
     }
 
     /// The user hands a fan back: it leaves the curves file too.
@@ -326,8 +331,12 @@ impl Helper {
             return Err("not controlled".into());
         }
         let saved = self.save_conf();
-        self.run(action.into_iter().collect());
-        self.restore(id);
+        if !self.state.saved.contains_key(id) {
+            // left to another program (D2), but now it's to be automatic; a card that isn't
+            // there has nothing to hand back
+            let _ = self.keep_state(id);
+        }
+        self.run(vec![Action::Release(id.into(), "released".into())]);
         saved
     }
 
@@ -890,13 +899,17 @@ mod tests {
         g.s.borrow_mut().fans[0] = (POLICY_MANUAL, 70); // another program
         h.tick(2.0);
         assert!(h.ctl.fans().is_empty(), "forgotten");
+        assert_eq!(g.s.borrow().fans[0], (POLICY_MANUAL, 70), "left alone");
         let r = h.handle(&format!(r#"{{"cmd":"release","channel":"{}"}}"#, fan0()));
         assert!(r.contains("true"), "{r}");
         assert_eq!(fs::read_to_string(p.conf()).unwrap(), "");
+        // the user asked for automatic, whoever set it last (#409)
+        assert_eq!(g.s.borrow().fans[0], (0, 40), "handed back");
+        assert_eq!(fs::read_to_string(p.state()).unwrap(), "");
         drop(h);
         let mut h = helper(&g, &p);
         h.tick(10.0);
-        assert_eq!(g.s.borrow().fans[0], (POLICY_MANUAL, 70), "not taken back");
+        assert_eq!(g.s.borrow().fans[0], (0, 40), "not taken back");
     }
 
     #[test]
