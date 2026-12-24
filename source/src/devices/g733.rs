@@ -6,7 +6,8 @@
 
 use crate::hidpp::{self, Hidpp};
 use crate::model::{
-    Control, Device, DeviceKind, Kind, Reconnect, Rgb, Scene, ScenePlan, Value, Watcher, refusal,
+    Control, Device, DeviceKind, Kind, Reconnect, Rgb, Scene, ScenePlan, Value, Watcher,
+    is_refusal, refusal,
 };
 use crate::transport::hidraw;
 use std::io::{self, Read, Write};
@@ -816,15 +817,13 @@ impl<T: Read + Write + Send> Device for G733<T> {
                 .split_once('.')
                 .and_then(|(z, _)| ZONES.iter().position(|&(_, id, _)| id == z));
             match zone {
-                Some(z) if e.kind() == io::ErrorKind::InvalidInput && self.effect(z).is_none() => {
-                    io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        format!(
-                            "pick the {} effect first: the headset can't report it",
-                            ZONES[z].2
-                        ),
-                    )
-                }
+                Some(z) if is_refusal(&e) && self.effect(z).is_none() => refusal(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "pick the {} effect first: the headset can't report it",
+                        ZONES[z].2
+                    ),
+                ),
                 _ => e,
             }
         })
@@ -2408,6 +2407,7 @@ mod driver_tests {
         let e = d.set("primary.period", &Value::Number(3.0)).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::InvalidInput, "a restore goes on");
         assert!(e.to_string().starts_with("pick the Top LEDs effect"), "{e}");
+        assert!(is_refusal(&e), "nothing was sent for it");
         assert_eq!(sim.lock().unwrap().writes().len(), 1);
     }
 
