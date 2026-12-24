@@ -527,13 +527,7 @@ export component AppWindow inherits Window {
         }
     }
 
-    // The question comes from the tray too: not behind an open About.
-    property <bool> asking: Backend.unsaved != "";
-    changed asking => {
-        about.close();
-    }
-
-    if root.asking: QuitQuestion {
+    if Backend.unsaved != "": QuitQuestion {
         keep-open => {
             Backend.unsaved = "";
             device-list.focus();

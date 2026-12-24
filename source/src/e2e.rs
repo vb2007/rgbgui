@@ -1865,10 +1865,10 @@ async fn scenario() {
     backend.invoke_grid_set(0, if cell == 2 { 1 } else { 2 });
     assert!(backend.get_grid_edit().dirty);
     let devices = backend.get_devices();
-    let mut mouse = devices.row_data(1).unwrap();
-    mouse.unsaved = "changes not saved to the mouse".into();
-    let mouse_name = mouse.name.clone();
-    devices.set_row_data(1, mouse);
+    let mut row = devices.row_data(1).unwrap();
+    row.unsaved = "changes not saved to the mouse".into();
+    let mouse_name = row.name.clone();
+    devices.set_row_data(1, row);
     close();
     assert_eq!(
         backend.get_unsaved(),
@@ -1888,14 +1888,31 @@ async fn scenario() {
     crate::glue::bring_forward(&ui).unwrap();
     until("save ran", || saves() == before + 1).await;
     barrier(&ui).await;
-    // not behind an open About either
+    // an open pop-up closes first, so the question has the focus and takes the first click
     by_label(&ui, "About RGB GUI").invoke_accessible_default_action();
     until("About", || about(&ui).is_some()).await;
     quit();
     assert!(quits.get() == 8 && !backend.get_unsaved().is_empty());
-    until("About closed", || about(&ui).is_none()).await;
+    assert!(about(&ui).is_none());
+    sleep(Duration::from_millis(50)).await;
+    key(
+        &ui,
+        &slint::SharedString::from(slint::platform::Key::Escape),
+    );
+    assert!(backend.get_unsaved().is_empty(), "Escape after About");
+    press(&ui, "mock:keyboard/reset");
+    let confirm = || ElementHandle::find_by_accessible_label(&ui, "Confirm: Factory reset").next();
+    until("the reset's question", || confirm().is_some()).await;
+    quit();
+    let at = middle(&by_label(&ui, "Quit anyway"));
+    // the pointer's first move there starts the guard against a double-click (ConfirmBody)
+    ui.window()
+        .dispatch_event(slint::platform::WindowEvent::PointerMoved { position: at });
+    sleep(PAUSE).await;
     save();
-    quit_anyway();
+    mouse(&ui, at, true);
+    mouse(&ui, at, false);
+    assert!(backend.get_unsaved().is_empty(), "the first click");
     assert_eq!(quits.get(), 8, "quit with a write queued");
     until("quit after the write", || quits.get() == 9).await;
     assert_eq!(saves(), before + 2);

@@ -408,6 +408,10 @@ pub fn on_close(
                 && let lost = unsaved(&ui)
                 && !lost.is_empty()
             {
+                // first, as each gives the focus back to the page: the question takes it last.
+                // Slint has no public call for it; one that goes missing stops the build
+                slint::private_unstable_api::re_exports::WindowInner::from_pub(ui.window())
+                    .close_all_popups();
                 let _ = bring_forward(&ui);
                 ui.global::<Backend>().set_unsaved(lost.into());
                 return slint::CloseRequestResponse::KeepWindowShown;
