@@ -252,6 +252,10 @@ pub fn with_battery_watch(
     }
 }
 
+/// How long a refresh leaves the message about a refused or failed change on its page: it says
+/// why the change is gone.
+const READABLE: Duration = Duration::from_secs(10);
+
 /// The worker loop, separate from Slint so tests can drive it.
 pub fn run(devices: Vec<Box<dyn Device>>, commands: Receiver<Command>, send: impl Fn(Update)) {
     run_until(devices, commands, send, &AtomicBool::new(false));
@@ -343,15 +347,16 @@ fn serve(
         })
         .collect();
     let refresh = |slots: &mut Vec<Slot>, seq| {
-        Update::Devices(
-            slots
-                .iter_mut()
-                .map(|s| DeviceState {
-                    seq,
-                    ..s.state(Ok(()))
-                })
-                .collect(),
-        )
+        let read = |s: &mut Slot| {
+            let state = match &s.refused {
+                Some((_, at)) if clock().saturating_duration_since(*at) < READABLE => {
+                    s.unasked(Ok(()))
+                }
+                _ => s.state(Ok(()), &clock),
+            };
+            DeviceState { seq, ..state }
+        };
+        Update::Devices(slots.iter_mut().map(read).collect())
     };
     let watchers = slots
         .iter_mut()
@@ -369,7 +374,7 @@ fn serve(
     for i in order {
         let slot = &mut slots[i];
         let t = Instant::now();
-        send(Update::Device(slot.state(Ok(()))));
+        send(Update::Device(slot.state(Ok(()), &clock)));
         reads.push(format!("{} read in {:.1?}", slot.id, t.elapsed()));
     }
     if timing() {
@@ -478,7 +483,7 @@ fn serve(
                     };
                     let mut again = again;
                     if (at_once(&value) || slot.tells_changes) && slot.gone() {
-                        let state = slot.state(Ok(()));
+                        let state = slot.state(Ok(()), &clock);
                         // not back: `set` must not open what comes back meanwhile
                         if slot.tells_changes && slot.gone() {
                             again = again.or(Some(unread(&state.status)));
@@ -508,7 +513,7 @@ fn serve(
                         (written, accepted)
                     };
                     let why = written.as_ref().err().map(same_error);
-                    let state = slot.state(written);
+                    let state = slot.state(written, &clock);
                     if let Some((press, why)) = press.zip(why) {
                         batch = fill(batch.into(), None);
                         let waiting = batch.back().map_or(seq, |(n, _)| *n);
@@ -520,14 +525,14 @@ fn serve(
                     send(Update::Device(DeviceState { seq, ..state }));
                 }
                 Command::Scene(scene) => {
-                    let results = show_scene(&mut slots, &scene, seq, &send, stop);
+                    let results = show_scene(&mut slots, &scene, seq, &send, stop, &clock);
                     send(Update::Scene { seq, results });
                 }
                 Command::Restore => {
                     // read first: the list may date from before a suspend, and a device that is
                     // off now can't take the writes
                     for slot in slots.iter_mut().filter(|s| !s.volatile.is_empty()) {
-                        let state = slot.state(Ok(()));
+                        let state = slot.state(Ok(()), &clock);
                         let volatile = slot.volatile;
                         let shown = state.controls.iter().any(|c| volatile.contains(&&*c.id));
                         if state.status == Status::Ok && shown {
@@ -686,6 +691,7 @@ fn show_scene(
     seq: u64,
     send: &impl Fn(Update),
     stop: &AtomicBool,
+    clock: &impl Fn() -> Instant,
 ) -> Vec<SceneResult> {
     let start = Instant::now();
     // a driver that already panicked (in an earlier call) isn't called again
@@ -696,7 +702,7 @@ fn show_scene(
     // may get an empty plan, and then nothing below would tell its page
     for slot in slots.iter_mut().filter(|s| s.lighting) {
         if slot.gone() {
-            let state = slot.state(Ok(()));
+            let state = slot.state(Ok(()), clock);
             send(Update::Device(DeviceState { seq, ..state }));
         }
     }
@@ -779,7 +785,7 @@ fn show_scene(
         if let Some((written, e)) = outcome {
             error = e;
             let t = Instant::now();
-            let state = slot.state(written);
+            let state = slot.state(written, clock);
             read = t.elapsed();
             for (control, value) in &accepted {
                 slot.record(control, value, &before);
@@ -856,8 +862,9 @@ struct Slot {
     /// What the last read said about a reconnect, until `restore_reconnected` takes it.
     reconnected: Option<Reconnect>,
     /// The error of a change this device answered but didn't take. What the app does by itself
-    /// (idle work, a restore) must not hide it (#396): see `unasked`.
-    refused: Option<Status>,
+    /// (idle work, a restore) must not hide it (#396): see `unasked`. With when it came: a
+    /// refresh leaves it `READABLE` (#525).
+    refused: Option<(Status, Instant)>,
     /// `Device::tells_changes`.
     tells_changes: bool,
     /// Counts what `Device::take_changed` told; `shown` is the count at the last read that
@@ -928,10 +935,10 @@ impl Slot {
     }
 
     /// The device's state after a command: `written` is how that went.
-    fn state(&mut self, written: io::Result<()>) -> DeviceState {
+    fn state(&mut self, written: io::Result<()>, clock: &impl Fn() -> Instant) -> DeviceState {
         let failed = written.is_err();
         let (state, answers) = self.read(written);
-        self.refused = (failed && answers).then(|| state.status.clone());
+        self.refused = (failed && answers).then(|| (state.status.clone(), clock()));
         state
     }
 
@@ -942,7 +949,7 @@ impl Slot {
         if state.status == Status::Disconnected || self.reconnected == Some(Reconnect::PoweredOn) {
             self.refused = None;
         }
-        if let (Status::Ok, Some(refused)) = (&state.status, &self.refused) {
+        if let (Status::Ok, Some((refused, _))) = (&state.status, &self.refused) {
             state.status = refused.clone();
         }
         state
@@ -3785,23 +3792,47 @@ mod tests {
         );
         assert_eq!(s.set(0), Status::Ok);
         assert_eq!(s.push(0), Status::Ok, "over");
-        // a refresh ends it too, and a scene that was waiting behind the failed change
-        for command in [Command::Refresh, Command::Scene(Scene::Off)] {
-            s.now[0].lock().unwrap().refuse = 1;
-            let colour = Value::Color([1, 2, 3]);
-            s.commands.send(set_on(ids[0], "c", colour)).unwrap();
-            s.commands.send(command.clone()).unwrap();
-            assert_eq!(s.next(), (ids[0], false, refused()));
-            match command {
-                Command::Refresh => assert!(matches!(s.update(), Update::Devices(_))),
-                _ => {
-                    assert_eq!(s.next(), (ids[0], false, Status::Ok));
-                    assert_eq!(s.next(), (ids[1], false, Status::Ok));
-                    assert!(matches!(s.update(), Update::Scene { .. }));
-                }
-            }
-            assert_eq!(s.push(0), Status::Ok, "after {command:?}");
+        // a scene that was waiting behind the failed change ends it too
+        s.now[0].lock().unwrap().refuse = 1;
+        let colour = Value::Color([1, 2, 3]);
+        s.commands.send(set_on(ids[0], "c", colour)).unwrap();
+        s.commands.send(Command::Scene(Scene::Off)).unwrap();
+        assert_eq!(s.next(), (ids[0], false, refused()));
+        assert_eq!(s.next(), (ids[0], false, Status::Ok));
+        assert_eq!(s.next(), (ids[1], false, Status::Ok));
+        assert!(matches!(s.update(), Update::Scene { .. }));
+        assert_eq!(s.push(0), Status::Ok, "after a scene");
+        s.end();
+    }
+
+    /// #525: refreshes can come every second, and none makes the message stay longer.
+    #[test]
+    fn a_refresh_ends_an_error_only_once_there_was_time_to_read_it() {
+        let ids = ["test:error-refresh", "test:error-refresh-other"];
+        let s = Shifts::start(&ids, false);
+        let refresh = || {
+            s.commands.send(Command::Refresh).unwrap();
+            let Update::Devices(list) = s.update() else {
+                panic!()
+            };
+            [0, 1].map(|i| list[i].status.clone())
+        };
+        s.now[0].lock().unwrap().refuse = 1;
+        assert_eq!(s.set(0), refused());
+        for seconds in [0, 5, 9] {
+            s.ahead.store(seconds, Ordering::SeqCst);
+            assert_eq!(refresh(), [refused(), Status::Ok], "after {seconds} s");
         }
+        s.ahead.store(10, Ordering::SeqCst);
+        assert_eq!(refresh(), [Status::Ok, Status::Ok]);
+        assert_eq!(s.push(0), Status::Ok, "over");
+        // a lost device shows as lost at once, and what came before is over
+        s.now[0].lock().unwrap().refuse = 1;
+        assert_eq!(s.set(0), refused());
+        s.now[0].lock().unwrap().gone = true;
+        assert_eq!(refresh(), [Status::Disconnected, Status::Ok]);
+        s.now[0].lock().unwrap().gone = false;
+        assert_eq!(refresh(), [Status::Ok, Status::Ok]);
         s.end();
     }
 
