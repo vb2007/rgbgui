@@ -320,6 +320,15 @@ impl Controller {
                 .find(|s| s.id == self.fans[&id].setting.sensor)
                 .and_then(|s| s.celsius);
             let fan = self.fans.get_mut(&id).unwrap();
+            // whatever its curve follows: with the card's own temperature gone, nothing would
+            // notice that the card is too hot
+            let watched = match fan.kind {
+                FanKind::Gpu { .. } => sensors
+                    .iter()
+                    .any(|s| fan.kind.heeds(&id, &s.id) && s.celsius.is_some()),
+                FanKind::Header { .. } => true,
+            };
+            let input = input.filter(|_| watched);
             fan.failsafe_step(&id, now, &self.limited, sensors);
             match step(fan, now, reading, input) {
                 Ok(Some(duty)) => out.push(Action::Set(id, duty)),
@@ -680,6 +689,44 @@ mod tests {
         assert_eq!(c.tick(now + 1.0, &s, &fan(Some(1500))), []);
         s[0].celsius = Some(85.0);
         assert_eq!(c.tick(now + 2.0, &s, &fan(Some(1500))), [set(100)]);
+    }
+
+    /// #481: nobody watches a card whose own temperature is gone, so its fan goes back.
+    #[test]
+    fn a_card_fan_goes_back_when_its_own_card_cant_be_read() {
+        let cpu = "coretemp@coretemp.0/temp1";
+        let sensors = |own: Option<Option<f32>>| {
+            let mut s = with(cpu, SensorClass::Cpu, Some(50.0));
+            match own {
+                Some(t) => s[0].celsius = t,
+                None => _ = s.remove(0),
+            }
+            s
+        };
+        for (kind, stays) in [
+            (FanKind::Gpu { card_min: 0 }, false),
+            (FanKind::Header { cpu_or_pump: false }, true),
+        ] {
+            for gone in [Some(None), None] {
+                let (mut c, now) = running_as(kind);
+                let follows = Setting {
+                    sensor: cpu.into(),
+                    ..setting()
+                };
+                c.update(F, follows);
+                let own = sensors(Some(Some(50.0)));
+                assert_eq!(c.tick(now + 1.0, &own, &fan(Some(1500))), []);
+                let out = c.tick(now + 2.0, &sensors(gone), &fan(Some(1500)));
+                match stays {
+                    true => assert_eq!(out, [], "{gone:?}"),
+                    false => assert!(
+                        released(&out).is_some_and(|w| w.contains("temperature can't be read")),
+                        "{gone:?}: {out:?}"
+                    ),
+                }
+                assert_eq!(c.fans().contains_key(F), stays, "{gone:?}");
+            }
+        }
     }
 
     #[test]

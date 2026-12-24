@@ -299,7 +299,7 @@ fn fan_control(socket: &Path) -> Vec<Control> {
             Control::new(
                 "fand:failsafe",
                 "Failsafe",
-                Kind::Readout("too hot: fans on a curve run at full speed".into()),
+                Kind::Readout("too hot: the hot card's fans run at full speed".into()),
             )
             .group(GROUP),
         );
@@ -1356,7 +1356,7 @@ mod tests {
                 row(
                     "Fan control",
                     "Failsafe",
-                    "too hot: fans on a curve run at full speed"
+                    "too hot: the hot card's fans run at full speed"
                 ),
                 row("GPU fan 1", "Curve", "none"),
                 row("GPU fan 1", "Custom curve", "37.3 °C → 60 %"),
