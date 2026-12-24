@@ -175,7 +175,7 @@ export component KeyboardEditor inherits VerticalLayout {
             }
 
             // Picking a value only stages it; "Apply to selected keys" writes it. Arrow keys on a
-        // ComboBox or Slider would otherwise write every step to the device.
+        // Slider would otherwise write every step to the device.
             if options.length > 0: HorizontalLayout {
                 FitComboBox {
                     floor: 200px;

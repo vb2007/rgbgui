@@ -1,6 +1,8 @@
 #!/bin/sh
 # Installs RGB GUI from the extracted release folder. Safe to run again, for example to upgrade.
 set -eu
+# A plain su keeps the user's PATH, which on Debian has no sbin: groupadd, modprobe and runuser are there.
+PATH=$PATH:/usr/sbin:/sbin
 
 usage() {
     echo "Usage: sudo ./install.sh [--prefix DIR] [--autostart | --no-autostart]"
@@ -68,7 +70,8 @@ for unit in rgbgui-fand.service rgbgui-fand.socket; do
     chmod 644 "$prefix/lib/systemd/system/$unit"
 done
 # The helper's socket is for this group; the user who ran sudo or doas joins it, below.
-getent group rgbgui >/dev/null || groupadd --system rgbgui
+getent group rgbgui >/dev/null || groupadd --system rgbgui ||
+    echo "warning: couldn't make the rgbgui group; to use the fan helper: sudo groupadd --system rgbgui" >&2
 
 # These fail inside a container; the files are in place, and a reboot applies them.
 try() { "$@" || echo "warning: '$*' failed; reboot to apply the device rules" >&2; }
