@@ -330,6 +330,12 @@ pub fn ask_to_quit(
     }
 }
 
+/// Closes every open pop-up, menu and drop-down list. Slint has no public call for it; one that
+/// goes missing in an upgrade stops the build.
+pub fn close_popups(ui: &AppWindow) {
+    slint::private_unstable_api::re_exports::WindowInner::from_pub(ui.window()).close_all_popups();
+}
+
 /// What quitting now would lose, one line each (#447): the drivers' unsaved edits, and the
 /// macro and the key being edited here.
 fn unsaved(ui: &AppWindow) -> String {
@@ -408,10 +414,8 @@ pub fn on_close(
                 && let lost = unsaved(&ui)
                 && !lost.is_empty()
             {
-                // first, as each gives the focus back to the page: the question takes it last.
-                // Slint has no public call for it; one that goes missing stops the build
-                slint::private_unstable_api::re_exports::WindowInner::from_pub(ui.window())
-                    .close_all_popups();
+                // first, as each gives the focus back to the page: the question takes it last
+                close_popups(&ui);
                 let _ = bring_forward(&ui);
                 ui.global::<Backend>().set_unsaved(lost.into());
                 return slint::CloseRequestResponse::KeepWindowShown;
