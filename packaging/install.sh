@@ -47,28 +47,37 @@ fi
 cd "$(dirname "$0")"
 
 app=io.github.vb2007.rgbgui
-install -Dm755 rgbgui "$prefix/bin/rgbgui"
-install -d "$prefix/share/applications"
+# mkdir, not install's -D and -d (#518): on Ubuntu 26.04 (uutils) -D replaces a folder that is a link
+# with an empty one, and -d resets the rights of a folder that exists. New folders are for everyone,
+# whatever root's umask; the user's own files, below, follow it again.
+put() {
+    mkdir -p "${3%/*}" && install -m "$1" "$2" "$3" || { echo "couldn't install $3" >&2; exit 1; }
+}
+umask=$(umask)
+umask 022
+put 755 rgbgui "$prefix/bin/rgbgui"
+mkdir -p "$prefix/share/applications"
 sed "s|^Exec=.*|Exec=$prefix/bin/rgbgui|" $app.desktop >"$prefix/share/applications/$app.desktop"
 chmod 644 "$prefix/share/applications/$app.desktop"
-install -Dm644 rgbgui.svg "$prefix/share/icons/hicolor/scalable/apps/$app.svg"
-install -Dm644 rgbgui-48.png "$prefix/share/icons/hicolor/48x48/apps/$app.png"
+put 644 rgbgui.svg "$prefix/share/icons/hicolor/scalable/apps/$app.svg"
+put 644 rgbgui-48.png "$prefix/share/icons/hicolor/48x48/apps/$app.png"
 for f in LICENSE THIRD-PARTY-LICENSES README.md; do
-    install -Dm644 "$f" "$prefix/share/doc/rgbgui/$f"
+    put 644 "$f" "$prefix/share/doc/rgbgui/$f"
 done
 # Under lib/, not /etc, which stays the admin's (a file of the same name there wins).
-install -Dm644 udev/70-rgbgui.rules "$prefix/lib/udev/rules.d/70-rgbgui.rules"
-install -Dm644 udev/rgbgui-i2c.conf "$prefix/lib/modules-load.d/rgbgui-i2c.conf"
+put 644 udev/70-rgbgui.rules "$prefix/lib/udev/rules.d/70-rgbgui.rules"
+put 644 udev/rgbgui-i2c.conf "$prefix/lib/modules-load.d/rgbgui-i2c.conf"
 
 # The root fan helper (#195): installed, not enabled. The app sets its curves over the
 # socket, and it controls no fan until one is set; the units run it from this prefix.
-install -Dm755 rgbgui-fand "$prefix/lib/rgbgui/rgbgui-fand"
+put 755 rgbgui-fand "$prefix/lib/rgbgui/rgbgui-fand"
 for unit in rgbgui-fand.service rgbgui-fand.socket; do
-    install -d "$prefix/lib/systemd/system"
+    mkdir -p "$prefix/lib/systemd/system"
     sed "s|/usr/lib/rgbgui/rgbgui-fand|$prefix/lib/rgbgui/rgbgui-fand|g" "systemd/$unit" \
         >"$prefix/lib/systemd/system/$unit"
     chmod 644 "$prefix/lib/systemd/system/$unit"
 done
+umask "$umask"
 # The helper's socket is for this group; the user who ran sudo or doas joins it, below.
 getent group rgbgui >/dev/null || groupadd --system rgbgui ||
     echo "warning: couldn't make the rgbgui group; to use the fan helper: sudo groupadd --system rgbgui" >&2
