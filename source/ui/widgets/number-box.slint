@@ -1,0 +1,191 @@
+import { Palette } from "std-widgets.slint";
+import { Theme } from "../theme.slint";
+import { Edge } from "../edge.slint";
+
+// One of the number box's two buttons: an arrow up or down.
+component Arrow inherits TouchArea {
+    in property <bool> up;
+    width: 28px;
+
+    Rectangle {
+        x: 0;
+        y: 3px;
+        height: parent.height - 6px;
+        border-radius: 3px;
+        background: root.pressed ? Theme.selected : root.has-hover ? Theme.border.with-alpha(0.2) : transparent;
+    }
+
+    Path {
+        // as wide as a drop-down's
+        width: 14px;
+        height: 7px;
+        viewbox-width: 14;
+        viewbox-height: 7;
+        commands: root.up ? "M 1 6.5 L 7 0.5 L 13 6.5" : "M 1 0.5 L 7 6.5 L 13 0.5";
+        stroke: root.enabled ? Theme.muted : Theme.muted.with-alpha(0.35);
+        stroke-width: 1px;
+    }
+}
+
+// The house number box (#300), used in place of the std SpinBox, which steps on the mouse
+// wheel, even without the focus. Here the wheel scrolls the page. Typing, Up and Down, and the
+// arrow buttons change the number, always within its limits. It looks like FitComboBox, and is
+// as wide as its widest limit at any font size.
+export component NumberBox inherits Rectangle {
+    // the caller's to set: an edit only reports, and the box follows this
+    in property <int> value;
+    in property <int> minimum: 0;
+    in property <int> maximum: 100;
+    in property <int> step: 1;
+    in property <bool> enabled: true;
+    in property <string> label;
+    in property <string> aid;
+    callback edited(int);
+    forward-focus: input;
+    // 12 px before the number, room for the text cursor after it, the two buttons, 2 px at the
+    // end and the 1 px ring on each side
+    // whole pixels: a fraction would put the rings beside it between pixels (#278)
+    min-width: Math.ceil((max(low.preferred-width, high.preferred-width) + 12px + 6px + 2 * 28px + 2px + 2px) / 1px) * 1px;
+    preferred-width: self.min-width;
+    // as FitComboBox: 32 px and its ring
+    min-height: max(32px, Math.ceil(input.preferred-height / 1px) * 1px) + 2px;
+    preferred-height: self.min-height;
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    border-radius: 5px;
+    background: root.enabled ? Palette.control-background : transparent;
+
+    accessible-role: spinbox;
+    accessible-label: root.label;
+    accessible-id: root.aid;
+    accessible-enabled: root.enabled;
+    accessible-value: root.value;
+    accessible-description: ""; // a number arrives as it is; its label names the unit
+    accessible-value-minimum: root.minimum;
+    accessible-value-maximum: root.maximum;
+    accessible-value-step: root.step;
+    accessible-action-increment => {
+        root.change(root.value + root.step);
+    }
+    accessible-action-decrement => {
+        root.change(root.value - root.step);
+    }
+    accessible-action-set-value(v) => {
+        if v.is-float() {
+            root.change(v.to-float());
+        }
+    }
+
+    accessible-action-set-selection-offsets(anchor, focus) => {
+        input.set-selection-offsets(anchor, focus);
+    }
+
+    // the number as it is now, with the text cursor after it
+    function show() {
+        input.text = root.value;
+        input.set-selection-offsets(input.text.character-count, input.text.character-count);
+    }
+
+    function change(to: int) {
+        if root.enabled {
+            if to.clamp(root.minimum, root.maximum) != root.value {
+                root.edited(to.clamp(root.minimum, root.maximum));
+            }
+            root.show();
+        }
+    }
+
+    // not while the text already says so: it would move the text cursor while typing
+    changed value => {
+        if !input.text.is-float() || input.text.to-float() != root.value {
+            root.show();
+        }
+    }
+
+    // the limits, to measure the wider one: hidden, with no height
+    low := Text {
+        visible: false;
+        height: 0px;
+        text: root.minimum;
+        accessible-role: none;
+    }
+
+    high := Text {
+        visible: false;
+        height: 0px;
+        text: root.maximum;
+        accessible-role: none;
+    }
+
+    HorizontalLayout {
+        padding: 1px;
+        padding-left: 13px;
+        padding-right: 3px;
+
+        Rectangle {
+            clip: true;
+
+            input := TextInput {
+                accessible-role: none; // the box around it speaks for it
+                width: 100%;
+                height: 100%;
+                // decimal, for the minus sign
+                input-type: root.minimum < 0 ? InputType.decimal : InputType.number;
+                enabled: root.enabled;
+                text: root.value;
+                vertical-alignment: center;
+                color: root.enabled ? Theme.text : Theme.text.with-alpha(0.36);
+                selection-background-color: Palette.selection-background;
+                selection-foreground-color: Palette.selection-foreground;
+                // a number outside the limits, or half typed, changes nothing yet: "5" on the
+                // way to "50" must not turn into the minimum
+                edited => {
+                    if self.text.is-float() && self.text.to-float() == Math.round(self.text.to-float()) && self.text.to-float() >= root.minimum && self.text.to-float() <= root.maximum && self.text.to-float() != root.value {
+                        root.edited(self.text.to-float());
+                    }
+                }
+                // and Enter, or leaving the box, brings the last good number back
+                accepted => {
+                    root.show();
+                }
+                changed has-focus => {
+                    if !self.has-focus {
+                        root.show();
+                    }
+                }
+                key-pressed(e) => {
+                    if e.text == Key.UpArrow {
+                        root.change(root.value + root.step);
+                        return accept;
+                    }
+                    if e.text == Key.DownArrow {
+                        root.change(root.value - root.step);
+                        return accept;
+                    }
+                    reject
+                }
+            }
+        }
+
+        Arrow {
+            up: true;
+            enabled: root.enabled;
+            clicked => {
+                root.change(root.value + root.step);
+            }
+        }
+
+        Arrow {
+            enabled: root.enabled;
+            clicked => {
+                root.change(root.value - root.step);
+            }
+        }
+    }
+
+    Edge {
+        // the focused drop-down's ring
+        border-width: input.has-focus ? 2px : 1px;
+        border-color: input.has-focus ? Theme.text : Theme.border;
+    }
+}

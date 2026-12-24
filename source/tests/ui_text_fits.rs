@@ -68,6 +68,18 @@ const ALLOWED: &[(&str, &str, &str, &str)] = &[
          never elides; the row's accessible label has the whole option",
     ),
     (
+        "widgets/number-box.slint",
+        "no-wrap",
+        "root.minimum",
+        "measures the lower limit on one line; hidden",
+    ),
+    (
+        "widgets/number-box.slint",
+        "no-wrap",
+        "root.maximum",
+        "measures the upper limit on one line; hidden",
+    ),
+    (
         "controls.slint",
         "button",
         "control.text == \"\" ? control.label : control.text",
