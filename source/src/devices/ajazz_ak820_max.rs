@@ -1350,11 +1350,14 @@ pub fn controls_for(revision: &str, state: &State, host: &Host) -> Vec<Control> 
         controls.insert(at + 1, note.group("Switches"));
     }
     if state.profile != 0 {
-        for c in controls
-            .iter_mut()
-            .filter(|c| LAYER0_CONTROLS.contains(&c.id.as_str()))
-        {
-            c.enabled = false;
+        for c in &mut controls {
+            if LAYER0_CONTROLS.contains(&c.id.as_str()) {
+                c.enabled = false;
+            } else if HALL_PER_KEY.contains(&c.id.as_str()) {
+                // Layer 2's own ids: several keys arrive as one command each, with reads between
+                // them that follow the board, so only the id says which layer was shown.
+                c.id = c.id.replacen("hall_", "hall2_", 1);
+            }
         }
     }
     controls
@@ -3799,17 +3802,17 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
         Ok(state.clone())
     }
 
-    /// `fresh_switches`, refused if the board has left the key layer the change was made for:
-    /// its values were shown, and it would land on the other layer.
+    /// `fresh_switches`, refused if the board isn't on `profile`, the key layer the control's id
+    /// stands for. Never compared with the last read: that follows the board.
     fn fresh_switches_on(&mut self, profile: u8) -> io::Result<State> {
         let state = self.fresh_switches()?;
         if state.profile != profile {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 format!(
-                    "the keyboard is now on key layer {}: nothing was changed, set it again for \
-                     that layer",
-                    if state.profile == 0 { 1 } else { 2 }
+                    "the keyboard is on key layer {}, so a value for layer {} wasn't set",
+                    if state.profile == 0 { 1 } else { 2 },
+                    if profile == 0 { 1 } else { 2 }
                 ),
             ));
         }
@@ -4288,13 +4291,14 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
                 let (link, _) = self.link()?;
                 link.write(&report).inspect_err(|_| self.drop_link())
             }
-            (c, Value::KeyValue(slot, v)) if c.starts_with("hall_") && state.profile != 0 => {
+            (c, Value::KeyValue(slot, v)) if c.starts_with("hall2_") => {
                 // key layer 2 (#285): no key modes, so no marks and no action rows
                 // shortcut: a mode or rows another tool set there are invisible; a record turns
                 // the mode off and leaves the rows
-                let state = self.fresh_switches_on(state.profile)?;
+                let c = c.replacen("hall2_", "hall_", 1);
+                let state = self.fresh_switches_on(4)?;
                 let (slot, key, report) =
-                    encode_hall_change(&state, &self.host.hall2, c, *slot, *v)?;
+                    encode_hall_change(&state, &self.host.hall2, &c, *slot, *v)?;
                 self.host.hall2[usize::from(slot)] = None; // unknown until the write has landed
                 let (link, _) = self.link()?;
                 link.write(&report).inspect_err(|_| self.drop_link())?;
@@ -5549,10 +5553,10 @@ mod tests {
             landed: true,
         };
         dev.mark(60, mark).unwrap();
-        dev.set("hall_actuation", &Value::KeyValue(60, 3.5))
+        dev.set("hall2_actuation", &Value::KeyValue(60, 3.5))
             .unwrap();
-        dev.set("hall_mode", &Value::KeyValue(60, 1.0)).unwrap();
-        dev.set("hall_mode", &Value::KeyValue(60, 0.0)).unwrap();
+        dev.set("hall2_mode", &Value::KeyValue(60, 1.0)).unwrap();
+        dev.set("hall2_mode", &Value::KeyValue(60, 0.0)).unwrap();
         // each record keeps what the one before set on layer 2
         let records: Vec<_> = dev.link.as_ref().unwrap().0.transport.frames[..]
             .iter()
@@ -5582,37 +5586,77 @@ mod tests {
                 } => (values[60], options.len()),
                 k => panic!("{k:?}"),
             };
-            (find("hall_actuation").0, find("hall_mode"))
+            let hall = if profile == 0 { "hall" } else { "hall2" };
+            (
+                find(&format!("{hall}_actuation")).0,
+                find(&format!("{hall}_mode")),
+            )
         };
         assert_eq!(shown(0), (0.6, (5.0, 6)));
         assert_eq!(shown(4), (3.5, (0.0, 2)));
         let _ = dev.mark(60, Mark::default());
     }
 
+    /// Several keys arrive as one command each, and after each the worker reads the board, so the
+    /// last read soon follows a layer switch the page hadn't shown (r4's find on #320).
     #[test]
     fn a_switch_value_never_lands_on_the_layer_not_shown() {
-        for (shown, now, says) in [(0, "8504", "key layer 2"), (4, "8500", "key layer 1")] {
-            let mut dev = sim_layer2(&[now, "9d03"]);
+        // the page's layer, then the board's at each key's write: from the start, or midway
+        for (id, boards, says) in [
+            ("hall_actuation", [4, 4, 4], "on key layer 2"),
+            ("hall2_actuation", [0, 0, 0], "on key layer 1"),
+            ("hall_actuation", [0, 4, 4], "on key layer 2"),
+            ("hall2_actuation", [4, 0, 0], "on key layer 1"),
+            // back again: the last key still lands on its own layer
+            ("hall_actuation", [0, 4, 0], "on key layer 2"),
+        ] {
+            let shown = if id == "hall_actuation" { 0 } else { 4 };
+            let mut landed = Vec::new();
+            let mut dev = sim_layer2(&[]);
             dev.state.as_mut().unwrap().profile = shown;
-            let e = dev
-                .set("hall_actuation", &Value::KeyValue(60, 3.5))
-                .unwrap_err();
-            assert_eq!(e.kind(), io::ErrorKind::Unsupported);
-            assert!(e.to_string().contains(says), "{e}");
-            assert!(sim_sets(&dev).is_empty());
-            assert!(dev.host.hall[60].is_none() && dev.host.hall2[60].is_none());
+            dev.link().unwrap();
+            for (slot, board) in [60u8, 61, 62].into_iter().zip(boards) {
+                let replies = [format!("85{board:02x}"), "9d03".into()];
+                dev.link.as_mut().unwrap().0.transport.replies =
+                    replies.iter().map(|r| hex(r)).collect();
+                let r = dev.set(id, &Value::KeyValue(slot.into(), 3.5));
+                if board == shown {
+                    r.unwrap();
+                    landed.push((shown, slot));
+                } else {
+                    let e = r.unwrap_err();
+                    assert_eq!(e.kind(), io::ErrorKind::Unsupported);
+                    assert!(e.to_string().contains(says), "{e}");
+                }
+                // the worker's read after the command
+                dev.state.as_mut().unwrap().profile = board;
+            }
+            let sent: Vec<_> = dev.link.as_ref().unwrap().0.transport.frames[..]
+                .iter()
+                .filter(|f| f[0] == op::SET_HALL_KEY)
+                .map(|f| (f[1], f[6]))
+                .collect();
+            assert_eq!(sent, landed, "{id} with the board on {boards:?}");
+            for slot in [60u8, 61, 62] {
+                let known = |hall: &[Option<HallKey>]| hall[usize::from(slot)].is_some();
+                let on = |layer| landed.contains(&(layer, slot));
+                assert_eq!(
+                    (known(&dev.host.hall), known(&dev.host.hall2)),
+                    (on(0), on(4))
+                );
+            }
         }
     }
 
     #[test]
     fn layer_2_refuses_key_modes_and_needs_custom() {
         for (control, v) in [
-            ("hall_mode", 2.0),
-            ("hall_mode", 3.0),
-            ("hall_mode", 4.0),
-            ("hall_mode", 5.0),
-            ("hall_mt_time", 200.0),
-            ("hall_dks_start", 1.0),
+            ("hall2_mode", 2.0),
+            ("hall2_mode", 3.0),
+            ("hall2_mode", 4.0),
+            ("hall2_mode", 5.0),
+            ("hall2_mt_time", 200.0),
+            ("hall2_dks_start", 1.0),
         ] {
             let mut dev = sim_layer2(&["8504", "9d03"]);
             let e = dev.set(control, &Value::KeyValue(60, v)).unwrap_err();
@@ -5621,7 +5665,7 @@ mod tests {
         }
         let mut dev = sim_layer2(&["8504", "9d00"]); // Comfort
         assert!(
-            dev.set("hall_actuation", &Value::KeyValue(60, 3.5))
+            dev.set("hall2_actuation", &Value::KeyValue(60, 3.5))
                 .is_err()
         );
         assert!(sim_sets(&dev).is_empty());
@@ -5633,7 +5677,7 @@ mod tests {
         dev.host.hall[60] = Some(HALL_DEFAULT);
         dev.host.hall2[60] = Some(HALL_DEFAULT);
         FAIL_SET.with(|f| f.set(Some(op::SET_HALL_KEY)));
-        let r = dev.set("hall_actuation", &Value::KeyValue(60, 3.5));
+        let r = dev.set("hall2_actuation", &Value::KeyValue(60, 3.5));
         FAIL_SET.with(|f| f.set(None));
         assert!(r.is_err());
         assert_eq!(
