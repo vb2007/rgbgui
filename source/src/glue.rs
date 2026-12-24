@@ -200,8 +200,8 @@ fn show_file_notices(ui: &AppWindow) {
 
 /// Creates the tray icon and wires it to the window and the worker. `None` when no tray host
 /// answers in time (see `tray_host_ready`) or the icon can't be made: the app then runs as
-/// usual. `quit` is the app's one quit path (it marks the instance closing first).
-pub fn tray(ui: &AppWindow, connection: &Connection, quit: Rc<dyn Fn()>) -> Option<Tray> {
+/// usual.
+pub fn tray(ui: &AppWindow, connection: &Connection) -> Option<Tray> {
     if !tray_host_ready() {
         eprintln!("rgbgui: no tray host answered within {TRAY_HOST_TIMEOUT:?}; no tray icon");
         return None;
@@ -241,13 +241,34 @@ pub fn tray(ui: &AppWindow, connection: &Connection, quit: Rc<dyn Fn()>) -> Opti
             let _ = bring_forward(&ui);
         }
     });
-    tray.on_quit(move || quit());
+    tray.on_quit(ask_to_quit(ui, connection));
     let mut state = connection.tray.lock().unwrap();
     state.tray = Some(tray.as_weak());
     tray.set_saved(ModelRc::new(VecModel::from(tray_names(&state.saved))));
     drop(state);
     tray.show().ok()?;
     Some(tray)
+}
+
+/// The tray's Quit: closes the window as if keep-running were off. With device writes still
+/// queued the window comes forward, says so, and offers "Close anyway" (#427).
+pub fn ask_to_quit(ui: &AppWindow, connection: &Connection) -> impl Fn() + 'static {
+    let (weak, l) = (ui.as_weak(), connection.link.clone());
+    move || {
+        let Some(ui) = weak.upgrade() else { return };
+        let idle = l.lock().unwrap().idle();
+        if !idle {
+            let _ = bring_forward(&ui);
+        }
+        ui.global::<Backend>().set_finishing(true);
+        {
+            let mut link = l.lock().unwrap();
+            link.quitting = true;
+            link.closing = None; // a barrier from before may not cover the latest writes
+        }
+        ui.window()
+            .dispatch_event(slint::platform::WindowEvent::CloseRequested);
+    }
 }
 
 /// Closing the window hides it and calls `quit`, unless `close_to_tray` says to keep running
@@ -269,7 +290,16 @@ pub fn on_close(
     let quit = Rc::new(quit);
     let (weak, l, q) = (ui.as_weak(), connection.link.clone(), quit.clone());
     ui.window().on_close_requested(move || {
-        if close_to_tray() {
+        let quitting = {
+            let mut link = l.lock().unwrap();
+            // a show request meanwhile cancels the tray's Quit too
+            let on = weak
+                .upgrade()
+                .is_some_and(|ui| ui.global::<Backend>().get_finishing());
+            link.quitting &= on;
+            link.quitting
+        };
+        if !quitting && close_to_tray() {
             // hidden to the tray: a close waiting on writes is off, or a later reply would
             // quit the app once keep-running is switched off again
             if let Some(ui) = weak.upgrade() {
@@ -974,6 +1004,8 @@ struct Link {
     /// While closing: the number of the Refresh sent as a barrier. Its list means every
     /// earlier command has run, including writes to a device that never replies.
     closing: Option<u64>,
+    /// The tray's Quit asked for the close, so keep-running doesn't hold it back.
+    quitting: bool,
     /// "Close anyway": `finish` then stops at the next command boundary instead of draining.
     abandon: bool,
 }
@@ -2545,6 +2577,15 @@ mod tests {
             returned - ended < Duration::from_secs(20),
             "waited for the deadline"
         );
+    }
+
+    #[test]
+    fn a_lost_display_still_drains_the_queue() {
+        let (connection, _slot, counts, _) = stand_in(20, quick);
+        let lost = Err(slint::PlatformError::Other("the compositor is gone".into()));
+        let ended = crate::end(lost, connection, None);
+        assert_eq!(counts.1.load(Ordering::SeqCst), 20, "queue cut off");
+        assert!(ended.unwrap_err().to_string().contains("compositor"));
     }
 
     #[test]

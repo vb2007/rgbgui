@@ -12,5 +12,6 @@ pub mod nvml;
 pub mod restore;
 pub mod resume;
 pub mod scene;
+pub mod signals;
 pub mod transport;
 pub mod worker;

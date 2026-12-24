@@ -1636,6 +1636,40 @@ async fn scenario() {
         !ui.window().is_visible() && quits.get() == 4,
         "keep-running quit"
     );
+    until("save ran", || saves() == before + 7).await;
+    barrier(&ui).await;
+    // the tray's Quit (#427), with keep-running on and the window hidden: it comes forward,
+    // waits for the write, then quits
+    let quit = crate::glue::ask_to_quit(&ui, &connection);
+    save();
+    quit();
+    assert!(ui.window().is_visible() && backend.get_finishing());
+    assert_eq!(quits.get(), 4, "quit with a write queued");
+    until("quit after the write", || quits.get() == 5).await;
+    assert_eq!(saves(), before + 8);
+    // a show request cancels it: the write's reply doesn't quit, and a close hides again
+    crate::glue::bring_forward(&ui).unwrap();
+    save();
+    quit();
+    crate::glue::bring_forward(&ui).unwrap();
+    until("save ran", || saves() == before + 9).await;
+    barrier(&ui).await;
+    close();
+    assert!(!ui.window().is_visible() && quits.get() == 5);
+    // "Close anyway" doesn't wait
+    save();
+    quit();
+    assert_eq!(quits.get(), 5);
+    backend.invoke_close_now();
+    assert_eq!(quits.get(), 6);
+    // nothing queued: at once, without showing the window
+    until("save ran", || saves() == before + 10).await;
+    barrier(&ui).await;
+    crate::glue::bring_forward(&ui).unwrap();
+    close();
+    assert!(!ui.window().is_visible());
+    quit();
+    assert!(!ui.window().is_visible() && quits.get() == 7);
     connection.finish(Duration::from_secs(5));
     drop(keepalive);
     DONE.set(true);

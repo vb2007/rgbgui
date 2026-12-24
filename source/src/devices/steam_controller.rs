@@ -415,25 +415,6 @@ fn slot_for_power_supply(sys: &Path, psy: &Path, nodes: &[PathBuf]) -> Option<us
     })
 }
 
-/// Waits up to `timeout` for one input report on a read-only node; `Ok(0)` if none came.
-fn read_report(file: &fs::File, buf: &mut [u8], timeout: Duration) -> io::Result<usize> {
-    use std::io::Read;
-    use std::os::fd::AsRawFd;
-    let mut pfd = libc::pollfd {
-        fd: file.as_raw_fd(),
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    let ms = timeout.as_millis().min(i32::MAX as u128) as i32;
-    // SAFETY: one valid pollfd.
-    match unsafe { libc::poll(&mut pfd, 1, ms) } {
-        r if r < 0 => Err(io::Error::last_os_error()),
-        0 => Ok(0),
-        _ if pfd.revents & libc::POLLIN == 0 => Err(io::Error::from_raw_os_error(libc::ENODEV)),
-        _ => (&*file).read(buf),
-    }
-}
-
 /// An opened slot node: the hidraw node, or a stand-in in tests.
 trait SlotIo: Send {
     fn send_feature(&self, report: &[u8]) -> io::Result<()>;
@@ -474,7 +455,7 @@ impl SlotIo for fs::File {
         ))
     }
     fn read_timeout(&self, buf: &mut [u8], timeout: Duration) -> io::Result<usize> {
-        read_report(self, buf, timeout)
+        hidraw::read_timeout(self, buf, timeout)
     }
     fn write_output(&self, _: &[u8]) -> io::Result<()> {
         Err(io::Error::new(

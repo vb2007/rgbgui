@@ -1,0 +1,158 @@
+//! A shutdown, a logout, Ctrl+C or a closing terminal ends the app through its own quit path,
+//! so that the device write in progress is finished (#427).
+
+use std::io::{self, Read};
+use std::os::fd::FromRawFd;
+use std::sync::atomic::{AtomicI32, Ordering};
+
+/// The eventfd the handler counts up. Never closed: a later signal still writes to it.
+static ASKED: AtomicI32 = AtomicI32::new(-1);
+
+/// Only a write, which is allowed in a signal handler. A flag alone would need polling, and
+/// that wakes an idle app.
+extern "C" fn on_signal(_: libc::c_int) {
+    let one = 1u64.to_ne_bytes();
+    // SAFETY: eight bytes that live through the call; the fd stays open.
+    unsafe { libc::write(ASKED.load(Ordering::SeqCst), one.as_ptr().cast(), one.len()) };
+}
+
+/// From now on the first SIGTERM, SIGINT or SIGHUP calls `ended`, on a thread of its own,
+/// instead of ending the process. A second SIGTERM or SIGINT ends it at once. A second SIGHUP
+/// doesn't: systemd sends one right behind the SIGTERM when it stops a login session.
+/// A signal that is ignored already (nohup) stays ignored. Call it once.
+///
+/// systemd waits 90 s before it kills what is left of a session, longer than
+/// `Connection::finish` and the longest single write take together.
+pub fn on_end(ended: impl FnOnce() + Send + 'static) -> io::Result<()> {
+    // SAFETY: no pointers.
+    let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    ASKED.store(fd, Ordering::SeqCst);
+    std::thread::Builder::new()
+        .name("signals".into())
+        .spawn(move || {
+            // SAFETY: ours, and never closed (see ASKED).
+            let mut asked = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(fd) });
+            if asked.read_exact(&mut [0; 8]).is_ok() {
+                ended();
+            }
+        })?;
+    for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+        // SAFETY: valid pointers, a handler that only writes to an fd, zero-initialised structs.
+        unsafe {
+            let mut old: libc::sigaction = std::mem::zeroed();
+            libc::sigaction(signal, std::ptr::null(), &mut old);
+            if old.sa_sigaction == libc::SIG_IGN {
+                continue;
+            }
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = on_signal as *const () as usize;
+            action.sa_flags = libc::SA_RESTART;
+            if signal != libc::SIGHUP {
+                action.sa_flags |= libc::SA_RESETHAND;
+            }
+            libc::sigemptyset(&mut action.sa_mask);
+            libc::sigaction(signal, &action, std::ptr::null_mut());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Lines};
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
+    use std::process::{Child, ChildStdout, Command, Stdio};
+    use std::time::Duration;
+
+    /// The app's side of the tests below: does nothing in a normal run.
+    #[test]
+    fn ending_app() {
+        if std::env::var_os("RGBGUI_TEST_ENDING").is_none() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        on_end(move || tx.send(()).unwrap()).unwrap();
+        println!("\nready");
+        rx.recv_timeout(Duration::from_secs(20)).unwrap();
+        println!("asked");
+        // the write in progress
+        std::thread::sleep(Duration::from_millis(500));
+        println!("finished");
+    }
+
+    fn app(ignoring: Option<i32>) -> (Child, Lines<BufReader<ChildStdout>>) {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args(["--exact", "signals::tests::ending_app", "--nocapture"])
+            .env("RGBGUI_TEST_ENDING", "1")
+            .stdout(Stdio::piped());
+        if let Some(signal) = ignoring {
+            // SAFETY: signal() is allowed between fork and exec.
+            unsafe {
+                command.pre_exec(move || {
+                    libc::signal(signal, libc::SIG_IGN);
+                    Ok(())
+                })
+            };
+        }
+        let mut child = command.spawn().unwrap();
+        let lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        let mut app = (child, lines);
+        wait_for(&mut app, "ready");
+        app
+    }
+
+    fn wait_for(app: &mut (Child, Lines<BufReader<ChildStdout>>), text: &str) {
+        let said = app.1.any(|l| l.is_ok_and(|l| l == text));
+        assert!(said, "it ended before {text:?}: {:?}", app.0.wait());
+    }
+
+    fn send(app: &(Child, Lines<BufReader<ChildStdout>>), signal: i32) {
+        // SAFETY: a plain syscall on our own child, not reaped yet.
+        assert_eq!(unsafe { libc::kill(app.0.id() as i32, signal) }, 0);
+    }
+
+    #[test]
+    fn each_signal_lets_the_write_in_progress_finish() {
+        for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+            let mut app = app(None);
+            send(&app, signal);
+            // as systemd does at a shutdown
+            send(&app, libc::SIGHUP);
+            wait_for(&mut app, "asked");
+            send(&app, libc::SIGHUP);
+            wait_for(&mut app, "finished");
+            assert!(app.0.wait().unwrap().success(), "signal {signal}");
+        }
+    }
+
+    #[test]
+    fn a_second_ctrl_c_ends_it_at_once() {
+        for signal in [libc::SIGTERM, libc::SIGINT] {
+            let mut app = app(None);
+            send(&app, signal);
+            wait_for(&mut app, "asked");
+            send(&app, signal);
+            assert_eq!(app.0.wait().unwrap().signal(), Some(signal));
+        }
+    }
+
+    #[test]
+    fn a_hangup_ignored_by_nohup_stays_ignored() {
+        let mut app = app(Some(libc::SIGHUP));
+        let status = std::fs::read_to_string(format!("/proc/{}/status", app.0.id())).unwrap();
+        let mask = |name: &str| {
+            let line = status.lines().find_map(|l| l.strip_prefix(name)).unwrap();
+            u64::from_str_radix(line.trim(), 16).unwrap()
+        };
+        let bit = |signal: i32| 1u64 << (signal - 1);
+        assert_ne!(mask("SigIgn:") & bit(libc::SIGHUP), 0);
+        assert_ne!(mask("SigCgt:") & bit(libc::SIGTERM), 0);
+        app.0.kill().unwrap();
+        app.0.wait().unwrap();
+    }
+}
