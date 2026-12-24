@@ -664,7 +664,7 @@ fn show_scene(
                     // the report names the control as the app shows it, not by its id
                     Ok(Err((i, e))) => {
                         let id = &plan.changes[i].0;
-                        let label = before.iter().find(|c| c.id == *id).map(|c| &c.label);
+                        let label = planned(&before, id).map(|c| &c.label);
                         let error = match label {
                             Some(l) => format!("{l} failed: {e}"),
                             None => e.to_string(),
@@ -706,6 +706,13 @@ fn show_scene(
         eprintln!("rgbgui: scene {seq} timing: {}", lines.join("; "));
     }
     results
+}
+
+/// The control a scene's change is for. A plan leaves out what a page's id may add after an
+/// "@": the G502's profile, as in "led0_effect@1".
+fn planned<'a>(list: &'a [Control], id: &str) -> Option<&'a Control> {
+    let named = |c: &&Control| c.id == id || c.id.split_once('@').is_some_and(|(n, _)| n == id);
+    list.iter().find(named)
 }
 
 /// One device and what the worker knows about it.
@@ -1243,6 +1250,16 @@ mod tests {
                 .is_some_and(|e| e.starts_with("Colour failed: ")),
             "{r:?}"
         );
+    }
+
+    #[test]
+    fn a_planned_change_finds_its_control_on_a_page_of_a_profile() {
+        let control = |id: &str| Control::new(id, id, Kind::Action);
+        let list = ["led0", "led0_effect@1", "colour"].map(control);
+        let found = |id| planned(&list, id).map(|c| c.id.as_str());
+        assert_eq!(found("led0_effect"), Some("led0_effect@1"));
+        assert_eq!(found("colour"), Some("colour"));
+        assert_eq!(found("led1_effect"), None);
     }
 
     #[test]
