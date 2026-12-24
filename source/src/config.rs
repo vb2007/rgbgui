@@ -282,12 +282,12 @@ fn write_section(path: &Path, device_id: &str, settings: &Settings) -> io::Resul
     fs::create_dir_all(dir(path))?;
     // The new file is whole on the disk before anything is replaced, and the old one stays
     // until the last rename: a crash or a full disk loses neither it nor its .bak.
-    let new = write_temp(file, format(&sections).as_bytes())?;
+    let new = write_temp(file, path, format(&sections).as_bytes())?;
     let copy = copy.filter(|_| path.exists());
     let copied = match &copy {
         Some(copy) => fs::read(path).and_then(|old| {
             let copy = &behind_link(copy).map_err(|e| at(copy, e))?;
-            put(&write_temp(copy, &old)?, copy)
+            put(&write_temp(copy, path, &old)?, copy)
         }),
         None => Ok(()),
     };
@@ -335,12 +335,16 @@ fn broken_link(path: &Path) -> Option<io::Error> {
     Some(io::Error::new(NotFound, why))
 }
 
-/// Writes a temp file beside `path`, to be renamed over it.
-fn write_temp(path: &Path, bytes: &[u8]) -> io::Result<PathBuf> {
+/// Writes a temp file beside `path`, to be renamed over it, with the rights of `like`.
+fn write_temp(path: &Path, like: &Path, bytes: &[u8]) -> io::Result<PathBuf> {
     let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let tmp = path.with_file_name(format!(".{name}.{}.{seq}", std::process::id()));
     let written = fs::File::create(&tmp).and_then(|mut file| {
+        if let Ok(old) = fs::metadata(like) {
+            // not worth failing the save for, on a file system without rights
+            let _ = file.set_permissions(old.permissions());
+        }
         file.write_all(bytes)?;
         file.sync_all()
     });
@@ -912,6 +916,20 @@ mod tests {
                 assert_eq!(fs::read_dir(&dots).unwrap().count(), 1);
                 assert!(!backup_path(&path).exists());
             }
+        }
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_save_keeps_the_files_rights_and_gives_them_to_its_copies() {
+        let d = dir("rights");
+        let path = d.join("settings.conf");
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        save_to(&path, "dev", &settings(&[("a", "1")])).unwrap();
+        for rights in [0o600, 0o640, 0o644] {
+            fs::set_permissions(&path, fs::Permissions::from_mode(rights)).unwrap();
+            save_to(&path, "dev", &settings(&[("a", "2")])).unwrap();
+            assert_eq!((mode(&path), mode(&backup_path(&path))), (rights, rights));
         }
         fs::remove_dir_all(&d).unwrap();
     }
