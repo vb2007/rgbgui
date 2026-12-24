@@ -1907,10 +1907,14 @@ async fn number_boxes(ui: &AppWindow) {
         .await;
     };
     let saved = || backend.get_macro_edit().steps.row_data(1).unwrap().ms;
+    sleep(Duration::from_millis(50)).await; // the page settles after the resize
     click(at(delay, 40.0));
     press_key(Key::Backspace);
     press_key(Key::Backspace);
-    ["7", "0", "0", "0", "0"].map(|k| key(ui, k));
+    for digit in ["7", "0", "0", "0", "0"] {
+        key(ui, digit);
+    }
+    assert_eq!(value(delay), "7000");
     save().await;
     assert_eq!(saved(), 7000);
     press_key(Key::Backspace);
