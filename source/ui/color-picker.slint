@@ -127,7 +127,7 @@ component ColorPanel inherits Rectangle {
                         emit();
                     }
                     pointer-event(e) => {
-                        if e.kind == PointerEventKind.down {
+                        if e.kind == PointerEventKind.down && e.button == PointerEventButton.left {
                             sv.focus();
                             apply();
                         }
@@ -184,7 +184,7 @@ component ColorPanel inherits Rectangle {
                         emit();
                     }
                     pointer-event(e) => {
-                        if e.kind == PointerEventKind.down {
+                        if e.kind == PointerEventKind.down && e.button == PointerEventButton.left {
                             hue.focus();
                             apply();
                         }
@@ -336,8 +336,11 @@ export component ColorSwatch inherits Rectangle {
         panel := ColorPanel {
             value: root.value;
             picked(c) => {
-                root.value = c;
-                root.picked(c);
+                // a swatch switched off while its picker was open takes no pick
+                if root.enabled {
+                    root.value = c;
+                    root.picked(c);
+                }
             }
             close => {
                 popup.close();

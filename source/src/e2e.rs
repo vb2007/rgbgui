@@ -1306,6 +1306,27 @@ async fn scenario() {
         control(&ui, "mock:mouse", "color").color == rgb(0, 255, 255)
     })
     .await;
+    // only the left button moves the picker's fields, and a control switched off while its picker
+    // is open takes no colour (#441)
+    let logo = || control(&ui, "mock:mouse", "color").color;
+    by_label(&ui, "Preset #ff0000").invoke_accessible_default_action();
+    until("logo red", || logo() == rgb(255, 0, 0)).await;
+    for (field, dpi) in [("Hue", "850"), ("Saturation and brightness", "900")] {
+        by_label(&ui, field)
+            .single_click(PointerEventButton::Middle)
+            .await;
+        roundtrip(&ui, "mock:mouse", "dpi", dpi).await;
+        assert_eq!(logo(), rgb(255, 0, 0), "{field}: middle button");
+    }
+    let all = devices(&ui);
+    let mouse_controls = &all.iter().find(|d| d.id == "mock:mouse").unwrap().controls;
+    let at = mouse_controls.iter().position(|c| c.id == "color").unwrap();
+    let mut off = mouse_controls.row_data(at).unwrap();
+    off.disabled = true;
+    mouse_controls.set_row_data(at, off);
+    by_label(&ui, "Preset #00ffff").invoke_accessible_default_action();
+    roundtrip(&ui, "mock:mouse", "dpi", "800").await;
+    assert_eq!(logo(), rgb(255, 0, 0), "sent for a control that is off");
     // Screen picture. Loading decodes off the UI thread.
     let backend = ui.global::<Backend>();
     backend.set_selected(0); // the mock keyboard
