@@ -9,7 +9,7 @@ use super::{backup_root, write_backup};
 use crate::hidpp::{self, DEVICE_INDEX_WIRED, Hidpp};
 use crate::model::{
     Action, Changed, Control, Device, DeviceKind, Key, Kind, Macro, MacroSize, Scene, ScenePlan,
-    Step, StepKind, Value, refusal, valid_usage,
+    Step, StepKind, Value, is_refusal, refusal, valid_usage,
 };
 use crate::transport::hidraw;
 use std::collections::{HashMap, HashSet};
@@ -1935,13 +1935,13 @@ impl<T: Read + Write> Session<T> {
     fn check_repair(&mut self) -> io::Result<()> {
         let checked = self.validate(&self.staged);
         let checked = checked.and_then(|()| self.check_new_macro_bindings());
-        checked.map_err(|e| match e.kind() {
-            io::ErrorKind::InvalidInput => refuse(format!(
+        checked.map_err(|e| match is_refusal(&e) {
+            true => refuse(format!(
                 "{e}. Profile {} isn't repaired yet: give the button that runs the macro \
                  another action, or discard the changes",
                 self.active
             )),
-            _ => e,
+            false => e,
         })
     }
 

@@ -2556,7 +2556,7 @@ mod tests {
                 .unwrap()
                 .push((control.into(), value.clone()));
             match self.refuse {
-                Some((c, kind)) if c == control => Err(io::Error::new(kind, "refused")),
+                Some((c, kind)) if c == control => Err(model::refusal(kind, "refused")),
                 _ => Ok(()),
             }
         }

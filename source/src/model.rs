@@ -700,7 +700,8 @@ impl std::error::Error for Refusal {}
 
 /// The error for a change a driver refuses. The page shows it as "Not changed", not as a device
 /// error, so use it only where nothing was written to the device for this change yet; after a
-/// write, see `after_write`. The driver's guards against its own mistakes aren't refusals.
+/// write, see `after_write`. The last guards below a driver (which opcode or register may be
+/// written at all) don't use it: one that trips means a bug, and can come after a write.
 pub fn refusal(kind: io::ErrorKind, why: impl Into<String>) -> io::Error {
     io::Error::new(kind, Refusal(why.into()))
 }
