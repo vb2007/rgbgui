@@ -245,7 +245,9 @@ pub fn run(devices: Vec<Box<dyn Device>>, commands: Receiver<Command>, send: imp
 /// window (`rgbgui --apply`, #82), and returns once done: the worker loop over one `Restore`.
 /// A device its first read finds back on is restored by that read, and the `Restore` then
 /// meets the 10 s gap, so nothing is written twice.
-pub fn apply(devices: Vec<Box<dyn Device>>) {
+pub fn apply(mut devices: Vec<Box<dyn Device>>) {
+    // the others have nothing to restore, and reading them can start things (#311)
+    devices.retain(|d| !d.volatile_controls().is_empty());
     let (tx, rx) = mpsc::channel();
     let _ = tx.send(Command::Restore);
     drop(tx);
