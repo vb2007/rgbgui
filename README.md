@@ -170,7 +170,7 @@ The version with magnetic switches, on its cable (USB `3151:4015`).
 
 **Good to know**
 
-- The keyboard can't report the switch values of single keys, so the app shows the ones it last set. A key it never set shows "—", and changing one of its values sets the others to the defaults.
+- The keyboard can't report the switch values of single keys, so the app shows the ones it last set. A key it never set shows "—", and changing one of its values sets the others to the defaults. After a factory reset on the keyboard itself, close the app and delete the section ending in `/values` from `key-modes.conf`; until then it goes on using the old values.
 - Switch settings apply to key layer 1 only. The backlight and the Windows-key lock are one setting for both key layers.
 - The four presets, the actuation point and the three key modes were tried on the keyboard and work. It takes the rapid-trigger setting, but a first try by feel was inconclusive ([#45](https://github.com/vb2007/rgbgui/issues/45)).
 
