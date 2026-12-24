@@ -1551,13 +1551,42 @@ async fn scenario() {
     crate::glue::bring_forward(&ui).unwrap();
     close();
     assert_eq!(quits.get(), 4);
+    // an animation upload (#319, the GIF loaded earlier): quitting asks first
+    crate::glue::bring_forward(&ui).unwrap();
+    let uploading = || control(&ui, "mock:keyboard", "animation").on;
+    let upload = || backend.invoke_animation_upload("mock:keyboard".into(), "animation".into());
+    upload();
+    close(); // before the device has answered: waits for that, then asks
+    until("the question", || backend.get_ask_quit()).await;
+    assert!(ui.window().is_visible() && uploading() && quits.get() == 4);
+    by_label(&ui, "Keep uploading").invoke_accessible_default_action();
+    assert!(!backend.get_ask_quit() && uploading());
+    close();
+    assert!(backend.get_ask_quit(), "asked once only");
+    key(&ui, "\u{1b}");
+    assert!(!backend.get_ask_quit() && quits.get() == 4, "Escape stays");
+    // once the upload is over, there is nothing left to ask
+    close();
+    until("the upload to finish", || !uploading()).await;
+    assert!(!backend.get_ask_quit() && quits.get() == 4);
+    upload();
+    until("another upload", uploading).await;
+    close();
+    by_label(&ui, "Quit anyway").invoke_accessible_default_action();
+    assert_eq!(quits.get(), 5);
+    // hidden to the tray, the upload goes on and nothing asks
+    backend.set_ask_quit(false);
+    keep.set(true);
+    close();
+    assert!(!ui.window().is_visible() && !backend.get_ask_quit() && uploading());
+    until("the upload to finish", || !uploading()).await;
     // keep-running: hides, quits nothing, writes or not
     crate::glue::bring_forward(&ui).unwrap();
     keep.set(true);
     save();
     close();
     assert!(
-        !ui.window().is_visible() && quits.get() == 4,
+        !ui.window().is_visible() && quits.get() == 5,
         "keep-running quit"
     );
     connection.finish(Duration::from_secs(5));
@@ -1730,7 +1759,7 @@ async fn select(ui: &AppWindow, device: &str) {
 }
 
 /// The animation picker (#319): nothing is sent unasked, an upload shows its progress and can be
-/// cancelled, other devices take changes meanwhile, and quitting asks first.
+/// cancelled, and other devices take changes meanwhile.
 async fn animation(ui: &AppWindow) {
     const ID: &str = "mock:keyboard/animation";
     let backend = ui.global::<Backend>();
@@ -1798,21 +1827,8 @@ async fn animation(ui: &AppWindow) {
     .await;
     assert!(now().on, "the change ended the upload");
 
-    // quitting asks; staying keeps the upload, and the question goes once it's over
-    ui.window()
-        .dispatch_event(slint::platform::WindowEvent::CloseRequested);
-    assert!(backend.get_ask_quit() && ui.window().is_visible());
-    by_label(ui, "Keep uploading").invoke_accessible_default_action();
-    assert!(!backend.get_ask_quit() && now().on);
-    ui.window()
-        .dispatch_event(slint::platform::WindowEvent::CloseRequested);
-    assert!(backend.get_ask_quit());
     until("the upload to finish", || !now().on).await;
     assert_eq!(now().text, "Sent 3 frames.");
-    assert!(
-        !backend.get_ask_quit(),
-        "a question with nothing to cut short"
-    );
 
     // the same button cancels, and says what is left on the keyboard
     ask();
