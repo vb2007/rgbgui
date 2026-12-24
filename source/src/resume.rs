@@ -94,7 +94,7 @@ fn clocks(resumed: &impl Fn() -> bool) {
 }
 
 /// Whether the machine slept between two readings of `asleep`: more than reading jitter.
-fn woke(before: Duration, now: Duration) -> bool {
+pub(crate) fn woke(before: Duration, now: Duration) -> bool {
     now.saturating_sub(before) > Duration::from_secs(1)
 }
 

@@ -5,7 +5,7 @@
 //! active profile and keeps every byte it doesn't understand. Protocol notes and the
 //! live feature table are in the research dossier on issue #9.
 
-use super::backup_root;
+use super::{backup_root, write_backup};
 use crate::hidpp::{self, DEVICE_INDEX_WIRED, Hidpp};
 use crate::model::{
     Action, Control, Device, DeviceKind, Key, Kind, Macro, MacroSize, Scene, ScenePlan, Step,
@@ -1092,6 +1092,8 @@ pub const EFFECTS: [&str; 4] = ["Off", "Fixed colour", "Colour cycle", "Breathin
 const ZONE_NAMES: [&str; ZONES] = ["DPI lights", "Logo"];
 const PERIOD_MIN: u16 = 1000;
 const READ_FAILED: &str = "reading the mouse's state failed; discard to try again";
+const LIST_CUT: &str = "turning a profile on was cut off, so the list of profiles on the mouse is incomplete. \
+     To repair it, discard any changes and pick a profile under Active profile";
 const NO_PROFILE: &str = "the mouse reports no active user profile";
 const HOST_MODE: &str =
     "onboard profiles are disabled (host mode); enable them, e.g. by replugging the mouse";
@@ -1140,9 +1142,9 @@ pub struct Session<T: Read + Write> {
     backup_dir: Option<PathBuf>,
     /// Our Save left the shown profile half written on the mouse: only Save works until then.
     cut: Option<Cut>,
-    /// The macro sectors our own save left half written (#391): only these are written although
-    /// their CRC is wrong. In memory only, like `cut`.
-    cut_macros: CutMacros,
+    /// The macro sectors (#391) and the directory (#413) our own write left half written: only
+    /// these are written although their CRC is wrong. In memory only, like `cut`.
+    cut_sectors: CutSectors,
     /// What the page says about a macro slot whose CRC is wrong, from the last scan, and
     /// whether our own save left it so.
     macro_note: Option<(String, bool)>,
@@ -1178,14 +1180,14 @@ struct Unsaved {
 }
 
 /// By the mouse's `unit` and the sector: every content our writes can have left there, for
-/// `is_cut`.
-type CutMacros = HashMap<([u8; 4], u16), Vec<[u8; SECTOR_SIZE]>>;
+/// `is_cut`. The directory's first one is the intact one from before.
+type CutSectors = HashMap<([u8; 4], u16), Vec<[u8; SECTOR_SIZE]>>;
 
 /// What outlives a session while the mouse can't be reached.
 #[derive(Default)]
 struct Kept {
     unsaved: Option<Unsaved>,
-    cut_macros: CutMacros,
+    cut_sectors: CutSectors,
 }
 
 /// In a backup folder: the `unit` of the mouse it's from. Never shown.
@@ -1218,9 +1220,7 @@ impl<T: Read + Write> Session<T> {
             return;
         }
         // another profile's damage doesn't keep this one from being saved
-        let other = format!("profile {} ", self.active);
-        let why = self.read_only.as_deref();
-        if self.active != u.active && why.is_some_and(|w| w.starts_with(&other)) {
+        if self.active != u.active && self.shown_damaged() {
             self.read_only = None;
         }
         self.active = u.active;
@@ -1283,7 +1283,7 @@ impl<T: Read + Write> Session<T> {
             shown_macros: Vec::new(),
             backup_dir: None,
             cut: None,
-            cut_macros: HashMap::new(),
+            cut_sectors: HashMap::new(),
             macro_note: None,
             waiting: None,
             customs: Vec::new(),
@@ -1319,15 +1319,13 @@ impl<T: Read + Write> Session<T> {
         };
         let flash = Profile(self.read_sector(active)?);
         // CRC reasons first: check_writable clears only the host-mode reason.
-        self.read_only = if !crc_ok(&dir) {
-            Some("the profile directory's CRC is wrong".into())
+        let dir = self.whole_directory(&dir);
+        self.read_only = if let Err(why) = &dir {
+            Some(why.clone())
+        } else if dir.as_ref().is_ok_and(|(_, cut)| *cut) {
+            Some(LIST_CUT.into())
         } else if !crc_ok(&flash.0) {
-            let backup = self.last_backup(active);
-            Some(format!(
-                "profile {active} on the mouse is damaged (its CRC is wrong), perhaps by a Save \
-                 that was cut off, and the app can't repair it. To go on, discard any changes and \
-                 pick another profile on the mouse itself.{backup}"
-            ))
+            Some(self.damaged(active))
         } else if host {
             // Solaar's "Onboard Profiles: Disabled" (host mode) does this.
             Some(HOST_MODE.into())
@@ -1336,7 +1334,7 @@ impl<T: Read + Write> Session<T> {
         } else {
             None
         };
-        self.dir = parse_directory(&dir);
+        self.dir = dir.map_or(Vec::new(), |(d, _)| parse_directory(&d));
         self.active = active;
         self.staged = flash.clone();
         self.flash = flash;
@@ -1345,6 +1343,57 @@ impl<T: Read + Write> Session<T> {
         self.reload_pending = matches!(self.read_only.as_deref(), Some(HOST_MODE | NO_PROFILE));
         self.sector_cache.clear();
         Ok(())
+    }
+
+    /// The intact directory for the one read from the mouse, and whether our own write left that
+    /// one half written; or why there is none.
+    fn whole_directory(
+        &mut self,
+        now: &[u8; SECTOR_SIZE],
+    ) -> Result<([u8; SECTOR_SIZE], bool), String> {
+        if crc_ok(now) {
+            self.cut_sectors.remove(&(self.unit, 0));
+            return Ok((*now, false));
+        }
+        if self.is_cut(0, now) {
+            return Ok((self.cut_sectors[&(self.unit, 0)][0], true));
+        }
+        Err(format!(
+            "the list of profiles on the mouse is damaged (its CRC is wrong), and the app can't \
+             repair it. To go on, write the profiles again with another program, such as Logitech \
+             G HUB.{}",
+            self.last_backup(0)
+        ))
+    }
+
+    fn damaged(&self, profile: u16) -> String {
+        format!(
+            "profile {profile} on the mouse is damaged (its CRC is wrong), perhaps by a Save that \
+             was cut off, and the app can't repair it. To go on, discard any changes and pick \
+             another one under Active profile.{}",
+            self.last_backup(profile)
+        )
+    }
+
+    /// Whether `damaged` is why the shown profile is read-only.
+    fn shown_damaged(&self) -> bool {
+        let start = format!("profile {} ", self.active);
+        self.read_only
+            .as_ref()
+            .is_some_and(|w| w.starts_with(&start))
+    }
+
+    /// `check_writable` for picking a profile, which never touches a damaged profile and
+    /// repairs a directory our own write left half written (#413).
+    fn check_pick(&mut self) -> io::Result<()> {
+        let (onboard, _) = self.refresh_mode()?;
+        if !self.shown_damaged() && self.read_only.as_deref() != Some(LIST_CUT) {
+            return self.writable();
+        }
+        match onboard {
+            true => Ok(()),
+            false => Err(refuse(format!("read-only: {HOST_MODE}"))),
+        }
     }
 
     /// Refuses unless writes are allowed, after rereading the onboard mode (fn2) and the
@@ -1448,7 +1497,7 @@ impl<T: Read + Write> Session<T> {
     /// there or was sent. Anything else is someone else's damage.
     /// FF counts too: a sector is erased to it before it's written.
     fn is_cut(&self, sector: u16, now: &[u8; SECTOR_SIZE]) -> bool {
-        let known = self.cut_macros.get(&(self.unit, sector));
+        let known = self.cut_sectors.get(&(self.unit, sector));
         known.is_some_and(|k| {
             (0..SECTOR_SIZE).all(|i| now[i] == 0xFF || k.iter().any(|d| d[i] == now[i]))
         })
@@ -1457,7 +1506,7 @@ impl<T: Read + Write> Session<T> {
     /// Writes one macro sector, sealed, over `original` (the bytes read from the mouse just
     /// before). Backs up first, and refuses if the sector changed on the mouse, in host mode,
     /// or when `original` is neither sealed nor erased, unless our own save left it so
-    /// (`cut_macros`). If the write fails it writes `original` back, an erased one as the
+    /// (`cut_sectors`). If the write fails it writes `original` back, an erased one as the
     /// sealed empty macro: nothing here writes a sector without a CRC (#24 caution 5), so a
     /// half-written one never goes back. If that fails too, the error says what the sector
     /// holds now, and the next save may repair it.
@@ -1491,7 +1540,7 @@ impl<T: Read + Write> Session<T> {
             )));
         }
         self.check_writable()?;
-        self.backup_macro(sector, original)?;
+        self.backup_sector(sector, original)?;
         self.check_writable()?;
         if self.read_sector(sector)? != *original {
             return Err(refuse(format!(
@@ -1504,7 +1553,7 @@ impl<T: Read + Write> Session<T> {
         if repair {
             // what this try sent and left is ours too
             let left = self.read_sector(sector).ok();
-            let known = self.cut_macros.entry(ours).or_default();
+            let known = self.cut_sectors.entry(ours).or_default();
             known.extend([*data].into_iter().chain(left));
             return Err(io::Error::other(format!(
                 "repairing macro sector {sector} failed: {e}; save the macro again to retry"
@@ -1519,7 +1568,7 @@ impl<T: Read + Write> Session<T> {
                 let left = self.read_sector(sector);
                 let mut known = vec![*original, back, *data];
                 known.extend(left.as_ref().ok());
-                self.cut_macros.insert(ours, known);
+                self.cut_sectors.insert(ours, known);
                 let now = match left {
                     Ok(d) if d == *original => "its old contents",
                     Ok(d) if d == back => "an empty macro",
@@ -1564,7 +1613,7 @@ impl<T: Read + Write> Session<T> {
     /// Where the newest intact copy of `sector` from this mouse is, for the end of a text: in a
     /// folder `backup` made, in this run of the app or an earlier one. Without one, the newest
     /// that can't be told from another G502's: an older app didn't record the mouse, and a unit
-    /// id of zeros tells nothing (#402). A macro's copy may be in a later file (`backup_macro`).
+    /// id of zeros tells nothing (#402). The copy may be in a later file (`backup_sector`).
     fn last_backup(&self, sector: u16) -> String {
         let made = |p: &PathBuf| -> Option<u64> {
             let name = p.file_name()?.to_str()?;
@@ -1635,15 +1684,11 @@ impl<T: Read + Write> Session<T> {
         for s in sectors {
             data.push((s, self.read_sector(s)?));
         }
-        let write = || -> io::Result<()> {
-            std::fs::create_dir_all(&dir)?;
-            std::fs::write(dir.join(UNIT_FILE), self.unit)?;
-            for (s, d) in &data {
-                std::fs::write(dir.join(format!("sector-{s:04X}.bin")), d)?;
-            }
-            Ok(())
-        };
-        write().map_err(|e| {
+        let files = data
+            .iter()
+            .map(|(s, d)| (format!("sector-{s:04X}.bin"), &d[..]));
+        let files = files.chain([(UNIT_FILE.to_string(), &self.unit[..])]);
+        write_backup(&dir, files).map_err(|e| {
             io::Error::other(format!(
                 "backing up the mouse to {} failed ({e}); nothing was written",
                 dir.display()
@@ -1653,28 +1698,26 @@ impl<T: Read + Write> Session<T> {
         Ok(())
     }
 
-    /// `backup`, and makes sure it holds what a macro write is about to replace: the session's
-    /// backup may be older than that (#365). A newer one goes into a file of its own beside it.
-    fn backup_macro(&mut self, sector: u16, original: &[u8; SECTOR_SIZE]) -> io::Result<()> {
+    /// `backup`, and makes sure it holds what a write is about to replace: the session's backup
+    /// may be older than that (#365, #410). A newer one goes into a file of its own beside it.
+    fn backup_sector(&mut self, sector: u16, original: &[u8; SECTOR_SIZE]) -> io::Result<()> {
         self.backup()?;
         let dir = self.backup_dir.clone().unwrap_or_default();
-        let mut file = dir.join(format!("sector-{sector:04X}.bin"));
+        let mut file = format!("sector-{sector:04X}.bin");
         let mut n = 1;
-        while file.exists() {
-            if std::fs::read(&file).is_ok_and(|d| d == original) {
+        while dir.join(&file).exists() {
+            if std::fs::read(dir.join(&file)).is_ok_and(|d| d == original) {
                 return Ok(());
             }
             n += 1;
-            file = dir.join(format!("sector-{sector:04X}-{n}.bin"));
+            file = format!("sector-{sector:04X}-{n}.bin");
         }
-        std::fs::create_dir_all(&dir)
-            .and_then(|()| std::fs::write(&file, original))
-            .map_err(|e| {
-                io::Error::other(format!(
-                    "backing up the macro to {} failed ({e}); nothing was written",
-                    file.display()
-                ))
-            })
+        write_backup(&dir, [(&file, original)]).map_err(|e| {
+            io::Error::other(format!(
+                "backing up to {} failed ({e}); nothing was written",
+                dir.join(&file).display()
+            ))
+        })
     }
 
     fn validate(&self, p: &Profile) -> io::Result<()> {
@@ -1748,6 +1791,11 @@ impl<T: Read + Write> Session<T> {
                         backup,
                         stuck: false,
                     });
+                } else {
+                    let left = self.read_sector(sector).ok();
+                    let known = self.cut_sectors.entry((self.unit, sector)).or_default();
+                    known.insert(0, *original);
+                    known.extend([*new].into_iter().chain(left));
                 }
                 format!("writing the old contents back failed too ({r}); a backup is in {shown}")
             }
@@ -1780,7 +1828,9 @@ impl<T: Read + Write> Session<T> {
             return Ok(());
         }
         self.cut = None;
-        if now == self.staged.sealed() {
+        if !crc_ok(&now) {
+            self.read_only = Some(self.damaged(self.active)); // never "Saved" over that
+        } else if now == self.staged.sealed() {
             self.flash = Profile(now);
             self.staged = self.flash.clone();
             self.unlit = [false; ZONES];
@@ -1899,7 +1949,9 @@ impl<T: Read + Write> Session<T> {
         // the slot changed after the binding was staged.
         self.check_new_macro_bindings()?;
         self.check_unchanged()?;
-        self.backup()?;
+        // `flash` is what gets replaced: checked against the mouse again below
+        let original = self.flash.0;
+        self.backup_sector(self.active, &original)?;
         // The slots again after the backup, then the mode and the profile right before
         // writing (the backup and the rescan take ~290 and ~256 reads), to keep the window
         // for another tool small.
@@ -1907,7 +1959,6 @@ impl<T: Read + Write> Session<T> {
         self.check_writable()?;
         self.check_unchanged()?;
         let data = self.staged.sealed();
-        let original = self.flash.0;
         self.write_or_restore(self.active, &data, &original, "saving the profile")?;
         self.flash = Profile(data);
         self.staged = self.flash.clone();
@@ -1919,7 +1970,7 @@ impl<T: Read + Write> Session<T> {
 
     /// Makes `sector` the active profile, enabling it in the directory if needed.
     pub fn select_profile(&mut self, sector: u16) -> io::Result<()> {
-        self.check_writable()?;
+        self.check_pick()?;
         if self.dirty() {
             return Err(refuse("save or discard the changes first"));
         }
@@ -1927,24 +1978,26 @@ impl<T: Read + Write> Session<T> {
             return Err(refuse(format!("no profile {sector}")));
         }
         // Decide from the directory on the mouse, not the cached one.
-        let fresh = self.read_sector(0)?;
-        if !crc_ok(&fresh) {
-            return Err(refuse("read-only: the profile directory's CRC is wrong"));
-        }
-        if !parse_directory(&fresh).contains(&(sector, true)) {
+        let now = self.read_sector(0)?;
+        let damaged = |why| refuse(format!("read-only: {why}"));
+        let (whole, cut) = self.whole_directory(&now).map_err(damaged)?;
+        if cut || !parse_directory(&whole).contains(&(sector, true)) {
             // Back up first, then read the directory again and recheck the mode right
             // before the write, so another tool's change during the backup isn't lost.
             self.backup()?;
-            self.check_writable()?;
-            let original = self.read_sector(0)?;
-            if !crc_ok(&original) {
-                return Err(refuse("read-only: the profile directory's CRC is wrong"));
-            }
-            let mut dir = original;
+            self.check_pick()?;
+            let now = self.read_sector(0)?;
+            let (whole, _) = self.whole_directory(&now).map_err(damaged)?;
+            let mut dir = whole;
             enable_in_directory(&mut dir, sector)?;
             // Another tool may have enabled it during the backup.
-            if dir != original {
-                self.write_or_restore(0, &dir, &original, "enabling the profile")?;
+            if dir != now {
+                self.backup_sector(0, &now)?;
+                let written = self.write_or_restore(0, &dir, &whole, "enabling the profile");
+                if written.is_err() {
+                    let _ = self.reload(); // shows what the mouse holds now
+                    return written;
+                }
             }
         }
         let [h, l] = sector.to_be_bytes();
@@ -2199,7 +2252,7 @@ impl<T: Read + Write> Session<T> {
         for (n, sector) in slots.clone().enumerate() {
             let cut = (self.unit, sector);
             if usable(&data[&sector]) {
-                self.cut_macros.remove(&cut);
+                self.cut_sectors.remove(&cut);
                 continue;
             }
             let ours = self.is_cut(sector, &data[&sector]);
@@ -2451,7 +2504,7 @@ impl<T: Read + Write> Session<T> {
                 )));
             }
             // a half-written slot only stands in as an empty macro
-            Some(old) if old == steps && !self.cut_macros.contains_key(&(self.unit, sector)) => {
+            Some(old) if old == steps && !self.cut_sectors.contains_key(&(self.unit, sector)) => {
                 return Ok(());
             }
             Some(_) => {}
@@ -2999,10 +3052,13 @@ fn with_session<T: Read + Write, R>(
 ) -> io::Result<R> {
     if session.is_none() {
         let mut new = open()?;
+        new.cut_sectors = std::mem::take(&mut kept.cut_sectors);
+        if new.cut_sectors.contains_key(&(new.unit, 0)) {
+            let _ = new.reload(); // `open` didn't know that the directory is ours to repair
+        }
         if let Some(u) = kept.unsaved.take() {
             new.resume(u);
         }
-        new.cut_macros = std::mem::take(&mut kept.cut_macros);
         *session = Some(new);
     }
     let r = f(session.as_mut().unwrap());
@@ -3010,7 +3066,7 @@ fn with_session<T: Read + Write, R>(
     if r.as_ref().is_err_and(device_gone)
         && let Some(mut old) = session.take()
     {
-        kept.cut_macros = std::mem::take(&mut old.cut_macros);
+        kept.cut_sectors = std::mem::take(&mut old.cut_sectors);
         kept.unsaved = old.unsaved();
     }
     r
@@ -4473,6 +4529,11 @@ mod tests {
 
     /// The backed-up copies of the first macro sector, by file name.
     fn macro_backups(m: &Cabled) -> Vec<(String, Vec<u8>)> {
+        copies(m, 6)
+    }
+
+    /// Every backed up copy of `sector`: file name and contents.
+    fn copies(m: &Cabled, sector: u16) -> Vec<(String, Vec<u8>)> {
         let dirs = std::fs::read_dir(&m.dir.0).unwrap();
         let mut v: Vec<_> = dirs
             .flat_map(|d| std::fs::read_dir(d.unwrap().path()).unwrap())
@@ -4481,7 +4542,7 @@ mod tests {
                 let name = f.file_name().unwrap().to_str().unwrap().to_string();
                 (name, std::fs::read(f).unwrap())
             })
-            .filter(|(name, _)| name.starts_with("sector-0006"))
+            .filter(|(name, _)| name.starts_with(&format!("sector-{sector:04X}")))
             .collect();
         v.sort();
         v
@@ -4686,6 +4747,48 @@ mod tests {
         let from = sent(&m);
         let e = m.press("macros", a.0.clone()).unwrap_err().to_string();
         assert!(e.contains("nothing was written"), "{e}");
+        assert_eq!(writes(&m, from), []);
+    }
+
+    #[test]
+    fn every_replaced_profile_and_directory_is_in_a_backup() {
+        let mut m = Cabled::new("profile-backups");
+        let save = |m: &mut Cabled, dpi| {
+            m.press("dpi1@1", Value::Number(dpi)).unwrap();
+            m.press("save@1", Value::Trigger)
+        };
+        save(&mut m, 1200.0).unwrap(); // makes the backup
+        // another program changes the profile and turns profile 3 on; the page shows it
+        let (profile, dir) = {
+            let mut f = m.mouse.0.borrow_mut();
+            let mut p = Profile(f.sectors[&1]);
+            p.set_dpi(1, 4450);
+            f.sectors.insert(1, p.sealed());
+            enable_in_directory(f.sectors.get_mut(&0).unwrap(), 3).unwrap();
+            (f.sectors[&1], f.sectors[&0])
+        };
+        m.press("discard", Value::Trigger).unwrap();
+        save(&mut m, 1300.0).unwrap();
+        m.press("profile", Value::Index(1)).unwrap();
+        for (sector, replaced) in [(1, profile), (0, dir)] {
+            let kept = copies(&m, sector);
+            assert!(kept.iter().any(|k| k.1 == replaced), "sector {sector}");
+            assert_eq!(kept.len(), 2, "sector {sector}: the first one stays");
+        }
+        // no backup, no write
+        m.press("profile", Value::Index(0)).unwrap();
+        let folder = m.session.as_ref().unwrap().backup_dir.clone().unwrap();
+        std::fs::remove_dir_all(&folder).unwrap();
+        std::fs::write(&folder, "not a folder").unwrap();
+        let from = sent(&m);
+        for e in [
+            save(&mut m, 1400.0),
+            m.press("discard", Value::Trigger)
+                .and_then(|()| m.press("profile", Value::Index(3))),
+        ] {
+            let e = e.unwrap_err().to_string();
+            assert!(e.contains("nothing was written"), "{e}");
+        }
         assert_eq!(writes(&m, from), []);
     }
 
@@ -5285,6 +5388,230 @@ mod tests {
         m.press("dpi1@2", Value::Number(1200.0)).unwrap();
         m.press("save@2", Value::Trigger).unwrap();
         assert_eq!(m.dpi1(2), 1200);
+    }
+
+    /// Turning profile 2 on is cut off, and the old list of profiles can't be written back.
+    fn cut_off_pick(name: &str, after: impl FnOnce(&mut State, [u8; SECTOR_SIZE])) -> Cabled {
+        let mut m = Cabled::new(name);
+        m.page();
+        let mut new = m.mouse.0.borrow().sectors[&0];
+        enable_in_directory(&mut new, 2).unwrap();
+        m.mouse.0.borrow_mut().cut_writes = true;
+        let e = m.press("profile", Value::Index(1)).unwrap_err().to_string();
+        assert!(e.contains("a backup is in"), "{e}");
+        m.mouse.0.borrow_mut().cut_writes = false;
+        m.drop_out(|f| after(f, new));
+        m
+    }
+
+    /// The new list over an erased sector, up to the middle of an entry.
+    fn half_list(f: &mut State, new: [u8; SECTOR_SIZE]) {
+        let mut d = [0xFF; SECTOR_SIZE];
+        d[..10].copy_from_slice(&new[..10]);
+        f.sectors.insert(0, d);
+    }
+
+    fn list(m: &Cabled) -> Vec<(u16, bool)> {
+        let d = m.mouse.0.borrow().sectors[&0];
+        assert!(crc_ok(&d));
+        parse_directory(&d)
+    }
+
+    #[test]
+    fn the_next_pick_repairs_a_half_written_list_of_profiles() {
+        // the same pick again, another one, and the one that was on
+        for pick in [2, 3, 1] {
+            let mut m = cut_off_pick("list-repair", half_list);
+            let broken = m.mouse.0.borrow().sectors[&0];
+            let text = says(&mut m);
+            assert!(
+                text.contains("cut off") && text.contains("Active profile"),
+                "{text}"
+            );
+            let page = m.page();
+            let Kind::Choice { options, .. } = find(&page, "profile") else {
+                panic!()
+            };
+            assert_eq!(
+                options[..2],
+                ["Profile 1", "Profile 2 (off)"],
+                "the list from before"
+            );
+            let from = sent(&m);
+            m.press("profile", Value::Index(pick as usize - 1)).unwrap();
+            assert_eq!(says(&mut m), "Saved");
+            let want: Vec<_> = (1..=5).map(|s| (s, s == 1 || s == pick)).collect();
+            assert_eq!(list(&m), want);
+            assert_eq!(m.mouse.0.borrow().current, pick);
+            // one whole sector 0, and what it replaced is in the backup
+            let w = writes(&m, from);
+            assert_eq!((w.len(), &w[0].1[..2]), (18, &[0, 0][..]));
+            assert!(copies(&m, 0).iter().any(|c| c.1 == broken));
+            // then everything works again
+            m.press(&format!("dpi1@{pick}"), Value::Number(1200.0))
+                .unwrap();
+            m.press(&format!("save@{pick}"), Value::Trigger).unwrap();
+            assert_eq!(m.dpi1(pick), 1200);
+        }
+    }
+
+    #[test]
+    fn a_list_of_profiles_that_isnt_ours_is_left_as_it_is() {
+        type Case = (&'static str, fn(&mut Cabled));
+        let cases: [Case; 4] = [
+            ("list-other-bytes", |m| {
+                m.mouse.0.borrow_mut().sectors.get_mut(&0).unwrap()[2] = 7
+            }),
+            ("list-other-mouse", |m| m.mouse.0.borrow_mut().unit = [9; 4]),
+            ("list-restart", |m| m.kept = Kept::default()),
+            // whole in between, so what's broken now is someone else's
+            ("list-whole-since", |m| {
+                let broken = m.mouse.0.borrow().sectors[&0];
+                m.mouse
+                    .0
+                    .borrow_mut()
+                    .sectors
+                    .insert(0, DIR.try_into().unwrap());
+                m.page();
+                m.mouse.0.borrow_mut().sectors.insert(0, broken);
+                m.drop_out(|_| {});
+            }),
+        ];
+        for (name, change) in cases {
+            let mut m = cut_off_pick(name, half_list);
+            change(&mut m);
+            let text = says(&mut m);
+            assert!(text.contains("another program"), "{name}: {text}");
+            assert_eq!(
+                text.contains("A backup"),
+                name != "list-other-mouse",
+                "{name}: {text}"
+            );
+            let from = sent(&m);
+            m.press("profile", Value::Index(1)).unwrap_err();
+            assert_eq!(writes(&m, from), [], "{name}");
+        }
+    }
+
+    #[test]
+    fn a_repair_of_the_list_of_profiles_can_fail_and_be_tried_again() {
+        let mut m = cut_off_pick("list-again", half_list);
+        m.mouse.0.borrow_mut().onboard_mode = 2;
+        let from = sent(&m);
+        let e = m.press("profile", Value::Index(1)).unwrap_err().to_string();
+        assert!(e.contains("host mode"), "{e}");
+        assert_eq!(writes(&m, from), []);
+        m.mouse.0.borrow_mut().onboard_mode = 1;
+        for _ in 0..2 {
+            m.page();
+            m.mouse.0.borrow_mut().cut_writes = true;
+            m.press("profile", Value::Index(2)).unwrap_err();
+            m.mouse.0.borrow_mut().cut_writes = false;
+            m.drop_out(half_list_of_3);
+        }
+        assert!(says(&mut m).contains("cut off"));
+        m.press("profile", Value::Index(2)).unwrap();
+        assert_eq!(list(&m)[..3], [(1, true), (2, false), (3, true)]);
+    }
+
+    fn half_list_of_3(f: &mut State) {
+        let mut new: [u8; SECTOR_SIZE] = DIR.try_into().unwrap();
+        enable_in_directory(&mut new, 3).unwrap();
+        half_list(f, new);
+        f.sectors.get_mut(&0).unwrap()[10] = 1;
+    }
+
+    // both writes refused with the connection still up: the page never says "Saved" over it
+    #[test]
+    fn damage_shows_at_once_when_the_connection_stays() {
+        let mut m = Cabled::new("list-here");
+        m.page();
+        m.mouse.0.borrow_mut().fail_writes = true;
+        m.press("profile", Value::Index(1)).unwrap_err();
+        m.mouse.0.borrow_mut().fail_writes = false;
+        assert_eq!(says(&mut m), "Saved", "the old list is intact");
+
+        // a Save's damage, after another program changed the list of profiles
+        let mut m = Cabled::new("cut-list-changed");
+        m.press("dpi1@1", Value::Number(1200.0)).unwrap();
+        let old = m.session.as_ref().unwrap().flash.dpi(0) as f32;
+        {
+            let mut f = m.mouse.0.borrow_mut();
+            enable_in_directory(f.sectors.get_mut(&0).unwrap(), 5).unwrap();
+            f.fail_writes = true;
+        }
+        m.press("save@1", Value::Trigger).unwrap_err();
+        m.mouse.0.borrow_mut().fail_writes = false;
+        let new = m.session.as_ref().unwrap().staged.sealed();
+        half(&mut m.mouse.0.borrow_mut(), new);
+        for _ in 0..2 {
+            let text = says(&mut m);
+            assert!(text.contains("profile 1 on the mouse is damaged"), "{text}");
+            let _ = m.press("dpi1@1", Value::Number(old)); // nothing unsaved any more
+        }
+        let from = sent(&m);
+        let _ = m.press("save@1", Value::Trigger);
+        assert_eq!(writes(&m, from), []);
+        m.press("discard", Value::Trigger).unwrap();
+        m.press("profile", Value::Index(4)).unwrap();
+        assert_eq!(says(&mut m), "Saved");
+    }
+
+    #[test]
+    fn a_damaged_profile_is_left_by_picking_another() {
+        // on or off, and whatever the mouse runs while its profile is damaged
+        for (pick, on, current) in [
+            (2, true, 1),
+            (2, false, 1),
+            (3, false, 0x0101),
+            (2, false, 0),
+        ] {
+            let mut m = Cabled::new("damaged-pick");
+            let bad = {
+                let mut f = m.mouse.0.borrow_mut();
+                f.sectors.get_mut(&1).unwrap()[100] ^= 1;
+                f.current = current;
+                if on {
+                    enable_in_directory(f.sectors.get_mut(&0).unwrap(), pick).unwrap();
+                }
+                f.sectors[&1]
+            };
+            let text = says(&mut m);
+            assert!(
+                text.contains("Active profile") && !text.contains("mouse itself"),
+                "{text}"
+            );
+            // not over unsaved changes
+            m.press("dpi1@1", Value::Number(1300.0)).unwrap();
+            let e = m.press("profile", Value::Index(1)).unwrap_err().to_string();
+            assert!(e.contains("save or discard"), "{e}");
+            m.press("discard", Value::Trigger).unwrap();
+            let from = sent(&m);
+            m.press("profile", Value::Index(pick as usize - 1)).unwrap();
+            assert_eq!(writes(&m, from).len(), if on { 0 } else { 18 });
+            assert_eq!(says(&mut m), "Saved");
+            assert_eq!(m.mouse.0.borrow().current, pick);
+            assert_eq!(m.mouse.0.borrow().sectors[&1], bad, "left as it is");
+        }
+        // not in host mode, nor with a list of profiles that is damaged too
+        for host in [true, false] {
+            let mut m = Cabled::new("damaged-pick-no");
+            {
+                let mut f = m.mouse.0.borrow_mut();
+                f.sectors.get_mut(&1).unwrap()[100] ^= 1;
+                match host {
+                    true => f.onboard_mode = 2,
+                    false => f.sectors.get_mut(&0).unwrap()[100] ^= 1,
+                }
+            }
+            m.page();
+            let from = sent(&m);
+            m.press("profile", Value::Index(1)).unwrap_err();
+            let st = m.mouse.0.borrow();
+            let picks =
+                |(f, n, _): &(u16, u8, Vec<u8>)| *f == F_ONBOARD_PROFILES && [3, 6].contains(n);
+            assert!(!st.log[from..].iter().any(picks));
+        }
     }
 
     /// #402

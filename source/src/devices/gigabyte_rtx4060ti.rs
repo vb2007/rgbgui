@@ -9,8 +9,10 @@
 use crate::model::{
     Control, Device, DeviceKind, Kind, Scene, ScenePlan, Value, apply as apply_value,
 };
+use crate::resume;
 use crate::transport::i2c::{self, Adapter, I2c};
 use std::io;
+use std::time::Duration;
 
 pub const PCI_DEVICE: (u16, u16) = (0x10de, 0x2805);
 pub const SUBSYSTEM: (u16, u16) = (0x1458, 0x4112);
@@ -205,9 +207,15 @@ struct Gpu {
     /// The last change failed, so the card may show only part of it: Save would keep that for
     /// good (#336). Cleared by a change that was written in full.
     change_failed: bool,
+    /// How long the PC had slept when a change was last written in full. A sleep since then may
+    /// have brought back the card's saved lighting, which Save would store again (#431).
+    slept: Option<Duration>,
+    /// `resume::asleep`, except in tests.
+    asleep: fn() -> Duration,
 }
 
 const SAVE_OFF: &str = "saving is off, because the last change may be only partly on the card. Change the lighting again first";
+const SAVE_OFF_SLEPT: &str = "saving is off, because the card may have lost the last change while the PC slept. Change the lighting again first";
 
 /// Values used for fields still unknown when a write needs them; they become known.
 /// Colour has none: while it is unknown the colour write is skipped and the card keeps its own.
@@ -260,11 +268,17 @@ impl Gpu {
             refused: None,
             state: initial_state(),
             change_failed: false,
+            slept: None,
+            asleep: resume::asleep,
         }
     }
 
     fn save_off(&self) -> Option<&'static str> {
-        self.change_failed.then_some(SAVE_OFF)
+        let slept = self.slept.is_some_and(|s| resume::woke(s, (self.asleep)()));
+        match self.change_failed {
+            true => Some(SAVE_OFF),
+            false => slept.then_some(SAVE_OFF_SLEPT),
+        }
     }
 
     fn bus(&mut self) -> io::Result<&dyn Bus> {
@@ -440,9 +454,12 @@ impl Device for Gpu {
         let resend = control != "raw_color" || (shows_colour && !is_unknown(kind(&next, "color")));
         if resend {
             let frames = commands(&next)?;
+            // before the first frame: a sleep between two of them counts too
+            let slept = (self.asleep)();
             let written = self.write_all(&frames);
             self.change_failed = written.is_err();
             written?;
+            self.slept = Some(slept);
             if mode_of(&next) == Some(OFF) {
                 // Off is Static + black: that is now the card's colour.
                 apply_value(&mut next, "color", &Value::Color([0, 0, 0]))?;
@@ -750,6 +767,33 @@ mod tests {
         g.set("save", &Value::Trigger).unwrap_err();
         g.set("save", &Value::Trigger).unwrap();
         assert_eq!(take_log(), [IDENTIFY.to_vec(), SAVE.to_vec()]);
+    }
+
+    #[test]
+    fn save_is_off_after_a_sleep_until_a_change_is_written() {
+        thread_local!(static ASLEEP: std::cell::Cell<u64> = const { std::cell::Cell::new(7) });
+        let save = |g: &mut Gpu| {
+            let mut list = g.controls().unwrap().into_iter();
+            list.find(|c| c.id == "save").unwrap()
+        };
+        let mut g = gpu();
+        g.asleep = || Duration::from_secs(ASLEEP.get());
+        // nothing written yet: Save keeps what the card shows, whatever it is
+        ASLEEP.set(60);
+        assert!(save(&mut g).enabled);
+        g.set("color", &Value::Color([0xFF, 0, 0])).unwrap();
+        assert!(save(&mut g).enabled);
+        ASLEEP.set(120);
+        take_log();
+        assert_eq!(save(&mut g).unavailable.as_deref(), Some(SAVE_OFF_SLEPT));
+        let refused = g.set("save", &Value::Trigger).unwrap_err();
+        assert_eq!(refused.to_string(), SAVE_OFF_SLEPT);
+        assert!(take_log().is_empty(), "nothing sent");
+        // one change writes the whole look again
+        g.set("speed", &Value::Number(3.0)).unwrap();
+        assert!(save(&mut g).enabled);
+        g.set("save", &Value::Trigger).unwrap();
+        assert_eq!(take_log().last(), Some(&SAVE.to_vec()));
     }
 
     #[test]

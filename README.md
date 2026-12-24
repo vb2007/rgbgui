@@ -47,7 +47,7 @@ RGB GUI runs once per user, so two copies never drive the same devices at the sa
 
 RGB GUI looks for devices only when it starts, so quit it and start it again after you plug in a new device or move one to another USB port. A device plugged back into the same port is found again by itself.
 
-To remove it, run `sudo ./uninstall.sh` from the same folder, with the same `--prefix` if you gave one. It stops the fan helper first, which hands its fans back, and removes the login autostart. It keeps your settings in `~/.config/rgbgui` unless you add `--purge`, which also deletes the fan helper's curves in `/etc/rgbgui` and the `rgbgui` group. The backups of the keyboard's and the mouse's memory in `~/.local/share/rgbgui/backup` stay even then; delete that folder yourself if you don't need them.
+To remove it, run `sudo ./uninstall.sh` from the same folder, with the same `--prefix` if you gave one. It stops the fan helper first, which hands its fans back, and removes the login autostart. It keeps your settings in `~/.config/rgbgui` unless you add `--purge`, which also deletes the fan helper's curves in `/etc/rgbgui` and the `rgbgui` group. If another copy is still installed in `/usr/local` or `/usr`, `--purge` keeps all of these for it. The backups of the keyboard's and the mouse's memory in `~/.local/share/rgbgui/backup` stay even then; delete that folder yourself if you don't need them.
 
 ### Fan helper
 
@@ -342,7 +342,7 @@ Each save of a `.conf` file first copies the old one to `<file>.bak`. If a file 
 - `$XDG_CONFIG_HOME/rgbgui/sound.conf`: the [headset equalizer](#headset-equalizer)'s switch, preset and bass boost. While the equalizer is on, its filter's configuration and log are in `$XDG_RUNTIME_DIR/rgbgui/`.
 - `$XDG_CONFIG_HOME/rgbgui/scenes.conf`: the scenes saved on the Scenes page, one `name=scene` line each under a `[scenes]` header (such as `[scenes]` then `evening=static:ff8000`). A scene the app can't use (an invalid name or scene, or more than 20) is named in a notice at the start and stays in the file; a line without `=` makes the whole file count as damaged.
 - `$XDG_CONFIG_HOME/rgbgui/key-modes.conf`: the AK820 MAX keys this app put in a toggle, mod-tap or DKS mode, which the keyboard can't report back. If it can't be read, the app refuses toggle, mod-tap and DKS, Fn remaps, and key-mode or switch changes on keys whose mode it can't tell or that it put in those modes; fix it or restore `key-modes.conf.bak` (removing it forgets which keys are in those modes). A fixed file counts without a restart.
-- `$XDG_DATA_HOME/rgbgui/backup/` (default `~/.local/share/rgbgui/backup/`): before the first flash write of a session, the G502 driver saves all the mouse's profile sectors here, and later in the session a macro before it is replaced if that backup doesn't hold it. The AK820 MAX driver saves each key layer before its first change on each connection and again if something else changed it since, and a macro or a per-key picture each time before it is replaced.
+- `$XDG_DATA_HOME/rgbgui/backup/` (default `~/.local/share/rgbgui/backup/`): before the first flash write of a session, the G502 driver saves all the mouse's profile sectors here, and later in the session whatever is about to be replaced (a profile, the profile list or a macro) if that backup doesn't hold it. The AK820 MAX driver saves each key layer before its first change on each connection and again if something else changed it since, and a macro or a per-key picture each time before it is replaced.
 
 ## How it works
 

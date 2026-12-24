@@ -11,6 +11,10 @@
 //! A panic unwinds through `Helper`'s Drop, which hands the fans back: never build this
 //! with `panic = "abort"`.
 
+#[cfg(not(test))]
+#[macro_use(eprintln)] // the one that can't panic (#408)
+extern crate rgbgui;
+
 use rgbgui::devices::fans::NVIDIA_GPUS;
 use rgbgui::fand::gpu::{Nvidia, NvmlGpu};
 use rgbgui::fand::hwmon::Hwmon;
