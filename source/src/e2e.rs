@@ -1881,7 +1881,7 @@ async fn scenario() {
     DONE.set(true);
 }
 
-/// What a slider sends, and when (#486). Last, as it takes the worker's place: it notes
+/// What a slider sends, and when (#485, #486). Last, as it takes the worker's place: it notes
 /// each value sent, and changes the page as a device's reply would.
 async fn sliders(ui: &AppWindow) {
     use slint::platform::{Key, WindowEvent};
@@ -2011,7 +2011,7 @@ async fn sliders(ui: &AppWindow) {
     assert_eq!(shown(), "5");
 
     // An unknown value shows as unknown, and a click that moves nothing doesn't send the
-    // lowest one
+    // lowest one, also when it was known and moved before (a G502 DPI level after Discard)
     reply(f32::NAN).await;
     assert!(reads_unknown(ui, id));
     click(1.0);
@@ -2020,6 +2020,11 @@ async fn sliders(ui: &AppWindow) {
     send(Key::RightArrow, true);
     send(Key::RightArrow, false);
     assert_eq!((sent().await, shown()), (speed(2.0), "2".into()));
+    reply(2.0).await;
+    reply(f32::NAN).await;
+    assert!(reads_unknown(ui, id));
+    click(1.0);
+    assert_eq!(sent().await, vec![]);
 }
 
 /// Every page fits the narrowest window at twice the usual desktop font (#376): nothing runs

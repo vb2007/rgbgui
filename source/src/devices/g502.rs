@@ -1772,7 +1772,10 @@ impl<T: Read + Write> Session<T> {
         }
         for i in [p.default_dpi_index(), p.shift_dpi_index()] {
             if i as usize >= DPI_LEVELS || p.dpi(i as usize) == 0 {
-                return Err(refuse(format!("DPI level {} is off", i + 1)));
+                return Err(refuse(format!(
+                    "DPI level {} is off, so it can't be the default or sniper level",
+                    i + 1
+                )));
             }
         }
         if !self.rates.contains(&p.report_interval_ms()) {
@@ -2667,13 +2670,22 @@ impl<T: Read + Write> Session<T> {
         let (min, max, step) = self.dpi_range;
         let labels = |p: &Profile| -> Vec<String> {
             (0..DPI_LEVELS)
-                .map(|i| format!("{}: {} DPI", i + 1, p.dpi(i)))
+                .map(|i| match p.dpi(i) {
+                    0 => format!("{}: off", i + 1),
+                    dpi => format!("{}: {dpi} DPI", i + 1),
+                })
                 .collect()
         };
         let levels = labels(p);
         for i in 0..DPI_LEVELS {
+            let off = p.dpi(i) == 0;
             let kind = Kind::Slider {
-                value: p.dpi(i).clamp(min, max) as f32,
+                // no value, so nothing sends the lowest DPI unless the slider is moved (#485)
+                value: if off {
+                    f32::NAN
+                } else {
+                    p.dpi(i).clamp(min, max) as f32
+                },
                 min: min as f32,
                 max: max as f32,
                 step: step as f32,
@@ -2682,7 +2694,7 @@ impl<T: Read + Write> Session<T> {
             v.push(
                 Control::new(
                     &format!("dpi{}", i + 1),
-                    &format!("DPI level {}", i + 1),
+                    &format!("DPI level {}{}", i + 1, if off { " (off)" } else { "" }),
                     kind,
                 )
                 .group("Sensitivity"),
@@ -2909,7 +2921,10 @@ impl<T: Read + Write> Session<T> {
                 self.check_shown()?;
                 // The mouse runs the saved levels, not the staged ones.
                 if self.flash.dpi(*i) == 0 {
-                    return Err(bad());
+                    return Err(refuse(format!(
+                        "DPI level {} is off on the mouse; set its DPI and save first",
+                        i + 1
+                    )));
                 }
                 self.call(F_ONBOARD_PROFILES, 0xC, &[*i as u8]).map(drop)
             }
@@ -4113,6 +4128,58 @@ mod tests {
                 .any(|(_, n, _)| (6..=8).contains(n)),
             "nothing written"
         );
+    }
+
+    /// #485: a level stored as 0 is off. It's shown so, stays so, and can't be used.
+    #[test]
+    fn a_dpi_level_that_is_off_is_shown_and_kept_off() {
+        let (mut s, st, _tmp) = session_with("level-off", |f| {
+            let mut p = Profile(f.sectors[&1]);
+            p.set_dpi(4, 0);
+            f.sectors.insert(1, p.sealed());
+        });
+        let level5 = |s: &mut Session<_>| {
+            let c = s.controls().unwrap();
+            let c = c.into_iter().find(|c| c.id == "dpi5").unwrap();
+            let Kind::Slider { value, .. } = c.kind else {
+                panic!()
+            };
+            (c.label, value)
+        };
+        let (label, value) = level5(&mut s);
+        assert_eq!(label, "DPI level 5 (off)");
+        assert!(value.is_nan(), "{value}");
+        let c = s.controls().unwrap();
+        for id in ["dpi_active", "dpi_default", "dpi_shift"] {
+            let Kind::Choice { options, .. } = find(&c, id) else {
+                panic!()
+            };
+            assert_eq!(options[3..], ["4: 3200 DPI", "5: off"], "{id}");
+        }
+
+        let e = s.set("dpi_active", &Value::Index(4)).unwrap_err();
+        assert!(e.to_string().contains("DPI level 5 is off"), "{e}");
+        assert_eq!(st.borrow().dpi_index, 2);
+        for id in ["dpi_default", "dpi_shift"] {
+            s.set(id, &Value::Index(4)).unwrap();
+            let e = s.save().unwrap_err();
+            assert!(e.to_string().contains("DPI level 5 is off"), "{e}");
+            s.set("discard", &Value::Trigger).unwrap();
+        }
+
+        // another change saved: still off
+        s.set("dpi1", &Value::Number(500.0)).unwrap();
+        s.save().unwrap();
+        let saved = Profile(st.borrow().sectors[&1]);
+        assert_eq!((saved.dpi(0), saved.dpi(4)), (500, 0));
+        // turned on by moving its slider, and usable once saved
+        s.set("dpi5", &Value::Number(1200.0)).unwrap();
+        assert_eq!(level5(&mut s), ("DPI level 5".into(), 1200.0));
+        s.set("dpi_shift", &Value::Index(4)).unwrap();
+        assert!(s.set("dpi_active", &Value::Index(4)).is_err());
+        s.save().unwrap();
+        s.set("dpi_active", &Value::Index(4)).unwrap();
+        assert_eq!(st.borrow().dpi_index, 4);
     }
 
     #[test]

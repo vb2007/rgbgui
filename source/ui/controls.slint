@@ -99,8 +99,13 @@ export component ControlRow inherits VerticalLayout {
                 }
             }
 
-            // Unknown until the device reports a value, or the user moves it.
+            // Unknown until the device reports a value, or the user moves it; and again when the
+            // device's value becomes unknown.
             property <bool> touched;
+            property <bool> unknown: control.unknown;
+            changed unknown => {
+                touched = moved;
+            }
 
             // Snap to the step, and send a move once: when the key or button is let go, or when
             // the focus leaves first, as the release then goes elsewhere (#486).
