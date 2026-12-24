@@ -407,8 +407,14 @@ pub(crate) mod tests {
         t.plug(5, "11");
         assert_eq!(t.number(&node).unwrap(), "hidraw5");
         // and the open goes there: this one is a plain file, so the check after it refuses
-        let e = Hidraw::open(&node).err().unwrap();
+        let mut opened = None;
+        let open = |p: &Path| {
+            opened = Some(p.to_path_buf());
+            File::open(p)
+        };
+        let e = open_with(&node, open).unwrap_err();
         assert_eq!(e.raw_os_error(), Some(libc::ENOTTY), "{e}");
+        assert_eq!(opened, Some(t.0.join("dev/hidraw5")));
     }
 
     #[test]
