@@ -603,6 +603,7 @@ pub const KEYS: &[KeyCap] = &[
 
 // ---- Driver ----------------------------------------------------------------------------
 
+use super::backup_root;
 use crate::model::{
     Action, Control, Device, DeviceKind, Key, Kind, Macro, MacroSize, Rgb, Scene, ScenePlan, Step,
     StepKind, Value,
@@ -1213,6 +1214,9 @@ pub struct Host {
     /// The colours not uploaded yet, by picture number: only the keys the user set, so the
     /// others are read again when their picture is back. Any picture's stay until its upload.
     pub edits: BTreeMap<u8, Vec<Option<Rgb>>>,
+    /// The keyboard's own colours under `picture`, as last read or uploaded: an upload that would
+    /// replace others is refused first. `None`: not read since the picture was chosen.
+    pub picture_stored: Option<Vec<Rgb>>,
     /// Whether key layers 1 and 2 hold the same keymap (`None` until both are loaded).
     pub layers_same: Option<bool>,
 }
@@ -1226,6 +1230,7 @@ impl Default for Host {
             modes: vec![None; 32],
             picture_number: 0,
             edits: BTreeMap::new(),
+            picture_stored: None,
             layers_same: None,
         }
     }
@@ -1429,8 +1434,7 @@ fn all_controls(revision: &str, state: &State, host: &Host) -> Vec<Control> {
             let options = direction_options(led.mode);
             let index = usize::from(led.flags >> 4);
             Control {
-                // another picture would drop unsaved per-key colour edits
-                enabled: !options.is_empty() && !(led.mode == 13 && host.unsaved()),
+                enabled: !options.is_empty(),
                 ..Control::new(
                     &direction_control(led.mode),
                     if led.mode == 13 {
@@ -2057,6 +2061,13 @@ pub fn fill_unknown(picture: &mut [Option<Rgb>], stored: &[Rgb]) {
     for (p, s) in picture.iter_mut().zip(stored) {
         p.get_or_insert(*s);
     }
+}
+
+/// Whether two stored pictures have the same colour on every key (slots without one don't count).
+fn same_keys(a: &[Rgb], b: &[Rgb]) -> bool {
+    let color = |p: &[Rgb], slot: u8| p.get(usize::from(slot)).copied();
+    KEYS.iter()
+        .all(|k| color(a, k.led_index) == color(b, k.led_index))
 }
 
 /// The stored picture (`0x8C`, 6 raw pages, 128 × RGB). Faithful on this board only while
@@ -2892,17 +2903,6 @@ fn is_vendor_node(interface: Option<u8>, descriptor: &[u8]) -> bool {
     interface == Some(2) && descriptor.starts_with(&[0x06, 0xFF, 0xFF, 0x09, 0x02])
 }
 
-/// `$XDG_DATA_HOME/rgbgui/backup` (or `~/.local/share/rgbgui/backup`), as the G502 driver uses.
-fn backup_root() -> std::path::PathBuf {
-    std::env::var_os("XDG_DATA_HOME")
-        .map(std::path::PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".local/share"))
-        })
-        .unwrap_or_else(std::env::temp_dir)
-        .join("rgbgui/backup")
-}
-
 pub fn probe() -> io::Result<Vec<Box<dyn Device>>> {
     Ok(hidraw::find(VID, PID)
         .into_iter()
@@ -2971,14 +2971,6 @@ fn picture_changed(number: u8) -> io::Error {
             "the keyboard's picture has changed, so the colours for {name} weren't uploaded: \
              choose {name}, then apply them again"
         ),
-    )
-}
-
-/// Another picture would drop the unsaved per-key colour edits.
-fn picture_waits() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::WouldBlock,
-        "apply the key colours before choosing another picture",
     )
 }
 
@@ -3224,6 +3216,13 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
     fn picture_selected(&mut self, number: u8) -> io::Result<bool> {
         let led = self.fresh_led()?.led;
         Ok(led.mode == 13 && led.flags >> 4 == number)
+    }
+
+    /// The page's key colours: `stored`, as just read, under what the user set.
+    fn show_picture(&mut self, stored: Vec<Rgb>) {
+        self.host.picture = self.host.edited(self.host.picture_number);
+        fill_unknown(&mut self.host.picture, &stored);
+        self.host.picture_stored = Some(stored);
     }
 
     /// Closes the link after an error, keeping its pacing for the next one.
@@ -3527,6 +3526,7 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
         if state.led.mode == 13 && self.host.picture_number != number {
             self.host.picture = self.host.edited(number);
             self.host.picture_number = number;
+            self.host.picture_stored = None;
             self.picture_read = false;
         }
         // in picture mode 0x8C reads the stored picture back (seen on this board); once per
@@ -3541,8 +3541,7 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
                 let now = now.and_then(|r| decode_ledparam(&r));
                 self.picture_read = now.is_some_and(|l| l.mode == 13 && l.flags >> 4 == number);
                 if self.picture_read {
-                    self.host.picture = self.host.edited(number);
-                    fill_unknown(&mut self.host.picture, &stored);
+                    self.show_picture(stored);
                 }
             }
         }
@@ -3631,22 +3630,35 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
                     let (link, _) = self.link()?;
                     link.write(&select).inspect_err(|_| self.drop_link())?;
                 }
-                let mut filled = self.host.picture.clone();
-                if filled.iter().any(Option::is_none) {
-                    // keys the user didn't set keep their stored colour; refuse if unreadable
-                    let (link, _) = self.link()?;
-                    let stored = read_picture(link).inspect_err(|_| self.drop_link())?;
-                    fill_unknown(&mut filled, &stored);
-                }
-                let colors = picture_colors(&filled)
-                    .ok_or_else(|| io::Error::other("per-key picture still has unknown keys"))?;
+                // read right before it's replaced (#364): another program may have changed it, and
+                // the keys the user didn't set keep the colour they have now
+                let (link, _) = self.link()?;
+                let stored = read_picture(link).inspect_err(|_| self.drop_link())?;
                 if !self.picture_selected(picture)? {
                     return Err(picture_changed(picture));
                 }
+                let shown = self.host.picture_stored.take();
+                self.show_picture(stored.clone());
+                self.picture_read = true;
+                let filled = self.host.picture.clone();
+                let colors = picture_colors(&filled)
+                    .ok_or_else(|| io::Error::other("per-key picture still has unknown keys"))?;
+                if colors[..] == stored[..] {
+                    self.host.edits.remove(&picture); // nothing to upload
+                    return Ok(());
+                }
+                if shown.is_some_and(|shown| !same_keys(&shown, &stored)) {
+                    return Err(io::Error::other(format!(
+                        "{} has changed on the keyboard, so your key colours weren't uploaded; \
+                         apply them again to replace it",
+                        picture_name(picture)
+                    )));
+                }
+                self.backup_again(&format!("picture-{}", picture + 1), &stored.concat())?;
                 // all of it is unsaved until the upload is known to have landed there: a part of
                 // it may be on the board, which then can't fill the keys the user didn't set
-                self.host.edits.insert(picture, filled.clone());
-                self.host.picture = filled;
+                self.host.edits.insert(picture, filled);
+                self.host.picture_stored = None;
                 let (link, _) = self.link()?;
                 link.write_pages(&encode_userpic(&colors))
                     .inspect_err(|_| self.drop_link())?;
@@ -3658,9 +3670,9 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
                     )));
                 }
                 self.host.edits.remove(&picture);
+                self.host.picture_stored = Some(colors.to_vec());
                 Ok(())
             }
-            ("direction", _) if effect == Some(13) && self.host.unsaved() => Err(picture_waits()),
             ("screen_picture", Value::Picture(slot, pixels)) => {
                 let slot = u8::try_from(*slot).ok().ok_or_else(invalid)?;
                 let (start, pages) = encode_still(slot, pixels).ok_or_else(invalid)?;
@@ -3920,6 +3932,7 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
 #[cfg(test)]
 mod tests {
     mod macros;
+    mod pictures;
 
     use super::*;
 
@@ -5009,6 +5022,21 @@ mod tests {
         dev
     }
 
+    /// The backups in order, and removes them.
+    fn backups(dir: std::path::PathBuf) -> Vec<(String, Vec<u8>)> {
+        let mut all: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap())
+            .map(|e| {
+                let name = e.file_name().into_string().unwrap();
+                (name, std::fs::read(e.path()).unwrap())
+            })
+            .collect();
+        all.sort_by_key(|(name, _)| (name.len(), name.clone()));
+        std::fs::remove_dir_all(dir).unwrap();
+        all
+    }
+
     fn sim_sets(dev: &Ak820Max<Fake, FakeClock>) -> Vec<u8> {
         sent(&dev.link.as_ref().expect("link open").0)
             .into_iter()
@@ -5036,7 +5064,21 @@ mod tests {
         dev.link().unwrap();
         dev.state.as_mut().unwrap().led.mode = 13;
         dev.host.picture = vec![Some([1, 2, 3]); 128];
+        static DIRS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = DIRS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = format!("rgbgui-pictures-{}-{n}", std::process::id());
+        dev.backup_dir = Some(std::env::temp_dir().join(dir));
         dev
+    }
+
+    /// The replies to "Apply key colours" on a board that shows picture 1 with `stored` on every
+    /// key, and `after` once the pages are out. Makes the backup folder, for `backups`.
+    fn apply_answers(dev: &mut Ak820Max<Fake, FakeClock>, stored: Rgb, after: &str) {
+        std::fs::create_dir_all(dev.backup_dir.as_ref().unwrap()).unwrap();
+        answers(dev, &[PICTURE_1]);
+        let replies = &mut dev.link.as_mut().unwrap().0.transport.replies;
+        replies.extend(stored_picture(stored));
+        replies.extend([hex(PICTURE_1), hex(after)]);
     }
 
     /// The board's next replies.
@@ -5054,7 +5096,7 @@ mod tests {
     fn key_colours_go_to_the_picture_shown() {
         let mut dev = sim_picture();
         dev.set("keys", &Value::LedColor(5, [255, 0, 0])).unwrap();
-        answers(&mut dev, &[PICTURE_1; 3]);
+        apply_answers(&mut dev, [1, 2, 3], PICTURE_1);
         dev.set("keys_apply", &Value::Trigger).unwrap();
         let mut colors = [[1, 2, 3]; 128];
         colors[5] = [255, 0, 0];
@@ -5062,6 +5104,7 @@ mod tests {
         let pages: Vec<_> = frames.iter().filter(|f| f[0] == op::SET_USERPIC).collect();
         assert_eq!(pages, encode_userpic(&colors).iter().collect::<Vec<_>>());
         assert!(!dev.host.unsaved());
+        backups(dev.backup_dir.take().unwrap());
     }
 
     /// #327: the pages carry no picture number, so an upload lands on the selected picture.
@@ -5084,10 +5127,13 @@ mod tests {
         assert!(sim_sets(&dev).is_empty());
         // changed after picture mode was selected
         let mut dev = sim_picture();
-        answers(&mut dev, &[WAVE, PICTURE_2]);
+        let mut replies = vec![WAVE];
+        replies.extend(["80010d", "0102", "0102"].repeat(6));
+        replies.push(PICTURE_2);
+        answers(&mut dev, &replies);
         dev.set("keys_apply", &Value::Trigger).unwrap_err();
         assert_eq!(sim_sets(&dev), [op::SET_LEDPARAM]);
-        // changed while the unknown keys' stored colours were read: those may be picture 2's
+        // changed while the stored colours were read: those may be picture 2's
         let mut dev = sim_picture();
         dev.host.picture[7] = None;
         let mut replies = vec![PICTURE_1];
@@ -5102,11 +5148,13 @@ mod tests {
     #[test]
     fn a_picture_change_during_the_upload_is_reported() {
         let mut dev = sim_picture();
-        answers(&mut dev, &[PICTURE_1, PICTURE_1, PICTURE_2]);
+        dev.set("keys", &Value::LedColor(5, [255, 0, 0])).unwrap();
+        apply_answers(&mut dev, [1, 2, 3], PICTURE_2);
         let e = dev.set("keys_apply", &Value::Trigger).unwrap_err();
         assert!(e.to_string().contains("during the upload"), "{e}");
         assert_eq!(sim_sets(&dev), [op::SET_USERPIC; 7]);
         assert!(dev.host.unsaved(), "kept to be applied again");
+        backups(dev.backup_dir.take().unwrap());
     }
 
     /// A refresh: the board's 0x87, its stored picture if every key has the colour `stored`, and
@@ -5148,13 +5196,14 @@ mod tests {
         answers(&mut dev, &[PICTURE_2]);
         dev.set("keys_apply", &Value::Trigger).unwrap_err();
         refresh(&mut dev, PICTURE_1, [1; 3], PICTURE_1);
-        answers(&mut dev, &[PICTURE_1; 3]);
+        apply_answers(&mut dev, [1; 3], PICTURE_1);
         dev.set("keys_apply", &Value::Trigger).unwrap();
         let mut colors = [[1; 3]; 128];
         colors[5] = [255, 0, 0];
         let frames = &dev.link.as_ref().unwrap().0.transport.frames;
         let pages: Vec<_> = frames.iter().filter(|f| f[0] == op::SET_USERPIC).collect();
         assert_eq!(pages, encode_userpic(&colors).iter().collect::<Vec<_>>());
+        backups(dev.backup_dir.take().unwrap());
     }
 
     /// Another program changed picture 1 while picture 2 was shown, or while the link was down:
@@ -5202,9 +5251,10 @@ mod tests {
         let c = refresh(&mut dev, PICTURE_1, [1, 2, 3], PICTURE_1);
         assert_eq!(state(&c), "Unsaved changes");
         assert_eq!(dev.host.picture[5..9], [red, red, red, [1, 2, 3]].map(Some));
-        answers(&mut dev, &[PICTURE_1; 3]);
+        apply_answers(&mut dev, [1, 2, 3], PICTURE_1);
         dev.set("keys_apply", &Value::Trigger).unwrap();
         assert_eq!(sim_sets(&dev), [op::SET_USERPIC; 7]);
+        backups(dev.backup_dir.take().unwrap());
     }
 
     #[test]
@@ -5218,32 +5268,6 @@ mod tests {
         ] {
             assert_eq!(control_picture(bad), None, "{bad}");
         }
-    }
-
-    #[test]
-    fn the_picture_choice_waits_for_unsaved_key_colours() {
-        let mut dev = sim(&[]);
-        dev.state = Some(State {
-            led: LedParam {
-                mode: 13,
-                speed: 2,
-                brightness: 4,
-                flags: 0,
-                rgb: [0, 0xC8, 0xC8],
-            },
-            ..captured_state()
-        });
-        dev.set("keys", &Value::LedColor(5, [255, 0, 0])).unwrap();
-        let r = dev.set("direction@13", &Value::Index(1));
-        assert_eq!(r.unwrap_err().kind(), io::ErrorKind::WouldBlock);
-        assert!(dev.link.is_none(), "nothing sent");
-        let c = controls_for("1.13", dev.state.as_ref().unwrap(), &dev.host);
-        assert!(
-            !c.iter()
-                .find(|c| c.id.starts_with("direction@"))
-                .unwrap()
-                .enabled
-        );
     }
 
     #[test]

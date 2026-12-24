@@ -74,21 +74,6 @@ fn save(dev: &mut Ak820Max<Fake, FakeClock>, steps: &[Step]) -> io::Result<()> {
     dev.set("macros", &Value::Macro(SLOT.into(), m))
 }
 
-/// The backups in order, and removes them.
-fn backups(dir: std::path::PathBuf) -> Vec<(String, Vec<u8>)> {
-    let mut all: Vec<_> = std::fs::read_dir(&dir)
-        .unwrap()
-        .map(|e| e.unwrap())
-        .map(|e| {
-            let name = e.file_name().into_string().unwrap();
-            (name, std::fs::read(e.path()).unwrap())
-        })
-        .collect();
-    all.sort_by_key(|(name, _)| (name.len(), name.clone()));
-    std::fs::remove_dir_all(dir).unwrap();
-    all
-}
-
 fn wrote(dev: &Ak820Max<Fake, FakeClock>) -> bool {
     sim_sets(dev).contains(&op::SET_MACRO)
 }
