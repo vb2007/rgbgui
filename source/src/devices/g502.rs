@@ -1253,7 +1253,15 @@ impl<T: Read + Write> Session<T> {
         self.read_only = if !crc_ok(&dir) {
             Some("the profile directory's CRC is wrong".into())
         } else if !crc_ok(&flash.0) {
-            Some(format!("profile {active}'s CRC is wrong"))
+            let backup = match self.last_backup(active) {
+                Some(dir) => format!(" A backup is in {}", dir.display()),
+                None => String::new(),
+            };
+            Some(format!(
+                "profile {active} on the mouse is damaged (its CRC is wrong), perhaps by a Save \
+                 that was cut off, and the app can't repair it. To go on, discard any changes and \
+                 pick another profile on the mouse itself.{backup}"
+            ))
         } else if host {
             // Solaar's "Onboard Profiles: Disabled" (host mode) does this.
             Some(HOST_MODE.into())
@@ -1456,6 +1464,22 @@ impl<T: Read + Write> Session<T> {
             )));
         }
         Ok(())
+    }
+
+    /// The newest folder `backup` made, in this run of the app or an earlier one, that holds
+    /// an intact copy of `profile`.
+    fn last_backup(&self, profile: u16) -> Option<PathBuf> {
+        let made = |p: &PathBuf| -> Option<u64> {
+            let name = p.file_name()?.to_str()?;
+            name.strip_prefix("g502-")?.rsplit('-').next()?.parse().ok()
+        };
+        let intact = |p: &PathBuf| {
+            std::fs::read(p.join(format!("sector-{profile:04X}.bin"))).is_ok_and(|d| crc_ok(&d))
+        };
+        let dirs = std::fs::read_dir(&self.backup_root).ok()?;
+        dirs.filter_map(|d| Some(d.ok()?.path()))
+            .filter(intact)
+            .max_by_key(made)
     }
 
     /// Saves every user and ROM sector to disk once per session, before the first write.
@@ -3151,6 +3175,8 @@ mod tests {
         trigger: Option<(u16, Trigger)>,
         pending: Option<(u16, Vec<u8>)>,
         corrupt_next_write: bool,
+        /// A `Cable` is lost at the next memoryWrite frame, so a Save is cut off.
+        cut_writes: bool,
         /// Refuses every memoryAddrWrite (error 5), so nothing gets written.
         fail_writes: bool,
         /// (feature, function, params) of every request.
@@ -3186,6 +3212,7 @@ mod tests {
             trigger: None,
             pending: None,
             corrupt_next_write: false,
+            cut_writes: false,
             fail_writes: false,
             log: vec![],
             out: VecDeque::new(),
@@ -3737,6 +3764,9 @@ mod tests {
 
     impl Write for Cable {
         fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+            if self.0.0.borrow().cut_writes && b[3] >> 4 == 7 {
+                self.1.set(true);
+            }
             match self.1.get() {
                 true => Err(io::Error::from_raw_os_error(libc::ENODEV)),
                 false => self.0.write(b),
@@ -3891,6 +3921,64 @@ mod tests {
         m.drop_out(|_| {});
         m.press("save@1", Value::Trigger).unwrap();
         assert_eq!(status(&m.page()), &Kind::Readout("Saved".into()));
+    }
+
+    /// The connection goes in the middle of a Save, so the old contents can't go back either.
+    fn cut_off_save(name: &str, after: impl FnOnce(&mut State, [u8; SECTOR_SIZE])) -> Cabled {
+        let mut m = Cabled::new(name);
+        m.press("dpi1@1", Value::Number(1200.0)).unwrap();
+        let new = m.session.as_ref().unwrap().staged.sealed();
+        m.mouse.0.borrow_mut().cut_writes = true;
+        let e = m.press("save@1", Value::Trigger).unwrap_err();
+        assert!(e.to_string().contains("a backup is in"), "{e}");
+        m.mouse.0.borrow_mut().cut_writes = false;
+        m.drop_out(|f| after(f, new));
+        m
+    }
+
+    #[test]
+    fn a_cut_off_save_that_left_the_old_profile_can_be_saved_again() {
+        let mut m = cut_off_save("cut-old", |_, _| {});
+        assert_eq!(status(&m.page()), &Kind::Readout("Unsaved changes".into()));
+        m.press("save@1", Value::Trigger).unwrap();
+        assert_eq!(m.dpi1(1), 1200);
+    }
+
+    #[test]
+    fn a_half_written_profile_says_what_to_do_and_where_the_backup_is() {
+        let mut m = cut_off_save("cut-half", |f, new| {
+            f.sectors.get_mut(&1).unwrap()[..128].copy_from_slice(&new[..128]);
+        });
+        let backup = std::fs::read_dir(&m.dir.0).unwrap().next().unwrap();
+        let backup = backup.unwrap().path();
+        // a newer one of the damaged profile isn't named
+        let newer = m.dir.0.join("g502-x-99999999999");
+        std::fs::create_dir(&newer).unwrap();
+        std::fs::write(newer.join("sector-0001.bin"), [0; SECTOR_SIZE]).unwrap();
+        assert!(crc_ok(
+            &std::fs::read(backup.join("sector-0001.bin")).unwrap()
+        ));
+        let Kind::Readout(says) = status(&m.page()).clone() else {
+            panic!()
+        };
+        for part in [
+            "profile 1",
+            "damaged",
+            "discard",
+            &backup.display().to_string(),
+        ] {
+            assert!(says.contains(part), "no {part:?}: {says}");
+        }
+        let before = m.mouse.0.borrow().sectors[&1];
+        assert!(m.press("save@1", Value::Trigger).is_err());
+        assert_eq!(m.mouse.0.borrow().sectors[&1], before, "left as it is");
+        // what it says to do works
+        m.press("discard", Value::Trigger).unwrap();
+        m.mouse.0.borrow_mut().current = 2;
+        assert_eq!(status(&m.page()), &Kind::Readout("Saved".into()));
+        m.press("dpi1@2", Value::Number(1200.0)).unwrap();
+        m.press("save@2", Value::Trigger).unwrap();
+        assert_eq!(m.dpi1(2), 1200);
     }
 
     #[test]
