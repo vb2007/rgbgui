@@ -1888,6 +1888,7 @@ async fn sliders(ui: &AppWindow) {
     select(ui, "mock:keyboard").await;
     set(ui, "mock:keyboard/mode", "Wave");
     until("speed", || find(ui, "mock:keyboard/speed").is_some()).await;
+    barrier(ui).await; // no reply of the worker's comes later
     let sent = Rc::new(RefCell::new(Vec::new()));
     let log = sent.clone();
     ui.global::<Backend>()
