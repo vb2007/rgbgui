@@ -731,8 +731,6 @@ impl ScenePlan {
     }
 }
 
-/// One connected device. Drivers are created by `devices::detect` and then used only
-/// from the I/O worker thread.
 /// What a read found that this app didn't write (`Device::take_changed`), the graver one last.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Changed {
@@ -742,6 +740,8 @@ pub enum Changed {
     OtherDevice,
 }
 
+/// One connected device. Drivers are created by `devices::detect` and then used only
+/// from the I/O worker thread.
 pub trait Device: Send {
     /// Stable id: `"<driver>:<vid:pid or adapter>"`.
     fn id(&self) -> String;
@@ -799,7 +799,7 @@ pub trait Device: Send {
     }
     /// Whether this driver reports through `take_changed`. The worker then reads before any
     /// change sent to a dead or closed handle, not only before one that takes effect at once.
-    /// shortcut: goes once the AK820 reports too (#411, part 2).
+    /// The AK820 doesn't: it compares a key, macro or picture right before replacing it (#411).
     fn tells_changes(&self) -> bool {
         false
     }
