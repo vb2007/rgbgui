@@ -1132,6 +1132,8 @@ pub struct Session<T: Read + Write> {
     /// reload): reload once onboard mode is back with a user profile and nothing is staged.
     reload_pending: bool,
     backup_root: PathBuf,
+    /// Each macro slot's steps as the page last showed them; empty until it did (#365).
+    shown_macros: Vec<Option<Vec<Step>>>,
     /// Where this session's backup is, once it's made.
     backup_dir: Option<PathBuf>,
     /// Our Save left the shown profile half written on the mouse: only Save works until then.
@@ -1256,6 +1258,7 @@ impl<T: Read + Write> Session<T> {
             read_only: None,
             reload_pending: false,
             backup_root,
+            shown_macros: Vec::new(),
             backup_dir: None,
             cut: None,
             waiting: None,
@@ -1453,7 +1456,7 @@ impl<T: Read + Write> Session<T> {
             )));
         }
         self.check_writable()?;
-        self.backup()?;
+        self.backup_macro(sector, original)?;
         self.check_writable()?;
         if self.read_sector(sector)? != *original {
             return Err(refuse(format!(
@@ -1571,6 +1574,30 @@ impl<T: Read + Write> Session<T> {
         })?;
         self.backup_dir = Some(dir);
         Ok(())
+    }
+
+    /// `backup`, and makes sure it holds what a macro write is about to replace: the session's
+    /// backup may be older than that (#365). A newer one goes into a file of its own beside it.
+    fn backup_macro(&mut self, sector: u16, original: &[u8; SECTOR_SIZE]) -> io::Result<()> {
+        self.backup()?;
+        let dir = self.backup_dir.clone().unwrap_or_default();
+        let mut file = dir.join(format!("sector-{sector:04X}.bin"));
+        let mut n = 1;
+        while file.exists() {
+            if std::fs::read(&file).is_ok_and(|d| d == original) {
+                return Ok(());
+            }
+            n += 1;
+            file = dir.join(format!("sector-{sector:04X}-{n}.bin"));
+        }
+        std::fs::create_dir_all(&dir)
+            .and_then(|()| std::fs::write(&file, original))
+            .map_err(|e| {
+                io::Error::other(format!(
+                    "backing up the macro to {} failed ({e}); nothing was written",
+                    file.display()
+                ))
+            })
     }
 
     fn validate(&self, p: &Profile) -> io::Result<()> {
@@ -2268,6 +2295,23 @@ impl<T: Read + Write> Session<T> {
         }
         self.check_writable()?;
         let now = self.macro_slots()?.swap_remove(i);
+        // Never over a macro the page didn't show. The re-read after this refusal shows it, so
+        // saving again replaces it.
+        if let Some(old) = &now.steps
+            && !old.is_empty()
+            && old != steps
+            && self.shown_macros.get(i) != Some(&now.steps)
+        {
+            let why = match self.shown_macros.is_empty() {
+                true => "wasn't loaded yet",
+                false => "has changed on the mouse",
+            };
+            return Err(refuse(format!(
+                "{} {why}, so nothing was saved; save again to replace it, or discard your \
+                 changes to see it",
+                now.name
+            )));
+        }
         // A button never runs an empty macro (End only, whatever the steps were): emptying a
         // bound slot waits until it's unbound, and the unbinding is saved.
         if bytes == [0xFF] && now.bound {
@@ -2530,6 +2574,9 @@ impl<T: Read + Write> Session<T> {
             v.push(Control::new("gshift_buttons", "G-Shift buttons", bank).group("Buttons"));
         }
         let macros = self.macros_kind()?;
+        if let Kind::Macros { macros, .. } = &macros {
+            self.shown_macros = macros.iter().map(|m| m.steps.clone()).collect();
+        }
         v.push(Control::new("macros", "Macros", macros).group("Macros"));
 
         let battery = match charge {
@@ -4284,6 +4331,115 @@ mod tests {
             m.mouse.0.borrow_mut().current = 1;
             assert_eq!(says(&mut m), "Saved");
         }
+    }
+
+    /// A macro that types one key, as the page sends it and as its sector holds it.
+    fn one_key(usage: u32) -> (Value, [u8; SECTOR_SIZE]) {
+        let steps: Vec<_> = [true, false].map(|down| Step::Key { usage, down }).into();
+        let bytes = encode_macro(&steps_to_ops(&steps).unwrap());
+        let m = Macro {
+            name: "Macro 1".into(),
+            repeat: None,
+            steps: Some(steps),
+            bound: false,
+        };
+        let mut sector = [0xFF; SECTOR_SIZE];
+        sector[..bytes.len()].copy_from_slice(&bytes);
+        seal(&mut sector);
+        (Value::Macro(0, m), sector)
+    }
+
+    /// The backed-up copies of the first macro sector, by file name.
+    fn macro_backups(m: &Cabled) -> Vec<(String, Vec<u8>)> {
+        let dirs = std::fs::read_dir(&m.dir.0).unwrap();
+        let mut v: Vec<_> = dirs
+            .flat_map(|d| std::fs::read_dir(d.unwrap().path()).unwrap())
+            .map(|f| f.unwrap().path())
+            .map(|f| {
+                let name = f.file_name().unwrap().to_str().unwrap().to_string();
+                (name, std::fs::read(f).unwrap())
+            })
+            .filter(|(name, _)| name.starts_with("sector-0006"))
+            .collect();
+        v.sort();
+        v
+    }
+
+    // another program changed the slot after the page read it (#365)
+    #[test]
+    fn a_macro_the_page_didnt_show_isnt_overwritten() {
+        let mut m = Cabled::new("macro-changed");
+        let [a, b, c, d] = [4, 5, 6, 7].map(|k| one_key(0x0007_0000 + k));
+        let slot = |m: &Cabled| m.mouse.0.borrow().sectors[&6];
+        let other_writes = |m: &Cabled, sector| {
+            m.mouse.0.borrow_mut().sectors.insert(6, sector);
+        };
+        let refused = |m: &mut Cabled, v: &Value, why: &str| {
+            let (from, before) = (sent(m), slot(m));
+            let e = m.press("macros", v.clone()).unwrap_err().to_string();
+            assert!(e.contains(why) && e.contains("save again"), "{e}");
+            assert_eq!(writes(m, from), []);
+            assert_eq!(slot(m), before);
+        };
+        m.page();
+        m.press("macros", a.0.clone()).unwrap(); // over an empty slot; the session's backup
+        m.page();
+        other_writes(&m, b.1);
+        refused(&mut m, &c.0, "Macro 1 has changed on the mouse");
+        // the page shows the other one now; it changes once more
+        m.page();
+        other_writes(&m, d.1);
+        refused(&mut m, &c.0, "Macro 1 has changed on the mouse");
+        m.page();
+        m.press("macros", c.0.clone()).unwrap();
+        assert_eq!(slot(&m), c.1);
+        let kept = macro_backups(&m);
+        assert!(kept.iter().any(|k| k.1 == d.1), "what it replaced");
+        assert!(kept.iter().all(|k| k.1 != b.1), "never replaced by the app");
+        // emptied by the other program, or already the same: nothing to lose, so not refused
+        m.page();
+        other_writes(&m, sealed_macro(&[]));
+        m.press("macros", a.0.clone()).unwrap();
+        assert_eq!(slot(&m), a.1);
+        m.page();
+        other_writes(&m, b.1);
+        let from = sent(&m);
+        m.press("macros", b.0.clone()).unwrap();
+        assert_eq!(writes(&m, from), []);
+        // a Save queued over a replug: the page hasn't shown this mouse's macros yet
+        m.page();
+        m.drop_out(|_| {});
+        refused(&mut m, &c.0, "Macro 1 wasn't loaded yet");
+        m.page();
+        m.press("macros", c.0.clone()).unwrap();
+        assert_eq!(slot(&m), c.1);
+    }
+
+    #[test]
+    fn every_replaced_macro_is_in_a_backup() {
+        let mut m = Cabled::new("macro-backups");
+        let [a, b, c] = [4, 5, 6].map(|k| one_key(0x0007_0000 + k));
+        for (v, _) in [&a, &b, &a, &b, &c] {
+            m.page();
+            m.press("macros", v.clone()).unwrap();
+        }
+        // each replaced one once, none over another
+        let kept = macro_backups(&m);
+        let names: Vec<_> = kept.iter().map(|k| k.0.as_str()).collect();
+        assert_eq!(
+            names,
+            ["sector-0006-2.bin", "sector-0006-3.bin", "sector-0006.bin"]
+        );
+        assert_eq!((&kept[0].1[..], &kept[1].1[..]), (&a.1[..], &b.1[..]));
+        // no backup, no write
+        m.page();
+        let dir = m.session.as_ref().unwrap().backup_dir.clone().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::write(&dir, "not a folder").unwrap();
+        let from = sent(&m);
+        let e = m.press("macros", a.0.clone()).unwrap_err().to_string();
+        assert!(e.contains("nothing was written"), "{e}");
+        assert_eq!(writes(&m, from), []);
     }
 
     // Save rescans the macros for a new binding: the broken profile mustn't stop that
@@ -7034,6 +7190,7 @@ mod tests {
             st.borrow().sectors[&7],
             mixed_test_sectors(&original, "volume").0
         );
+        s.controls().unwrap(); // the page shows it
         // A bound macro can't be emptied; unbound, emptying writes the sealed empty macro
         // (CRC B9 2A), never raw FF.
         let e = s.set("macros", &Value::Macro(0, m(vec![]))).unwrap_err();
@@ -7077,6 +7234,7 @@ mod tests {
             .unwrap();
         s.set("save", &Value::Trigger).unwrap();
         let written = st.borrow().sectors[&6];
+        s.controls().unwrap(); // the page shows it
         for steps in [vec![], vec![Step::Scroll { dx: 0, dy: 0 }]] {
             let e = s.set_macro(0, &m(steps.clone())).unwrap_err().to_string();
             assert!(e.contains("unbind it before emptying"), "{steps:?}: {e}");
