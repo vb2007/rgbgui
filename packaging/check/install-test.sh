@@ -87,6 +87,36 @@ done
 echo "== custom prefix /opt/rgbgui"; snap >/tmp/before5
 ./install.sh --prefix /opt/rgbgui >/dev/null 2>&1; ./uninstall.sh --prefix /opt/rgbgui >/dev/null 2>&1; snap >/tmp/after5
 echo "left behind:"; comm -3 /tmp/before5 /tmp/after5 | grep -v '/home/tester/.config' || true
+echo "== another install's fan helper, its curves and the group stay (#428)"
+cp /tmp/stub/systemctl /tmp/stub-systemctl
+cat >/tmp/stub/systemctl <<'STUB'
+#!/bin/sh
+# finds the unit where systemd does, and names its program as systemd does
+case $* in
+    *ExecStart*) for d in /usr/local/lib /usr/lib; do
+        f=$d/systemd/system/rgbgui-fand.service
+        if [ -e $f ]; then sed -n 's/^ExecStart=\([^ ]*\).*/{ path=\1 ; argv[]=\1 }/p' $f; exit; fi
+    done ;;
+    *) echo "stub: systemctl $*" ;;
+esac
+STUB
+helper() { # what the last uninstall did, from its output
+    if grep -q "systemctl disable" /tmp/out; then echo "helper turned off"; else echo "helper left alone"; fi
+    if test -e /etc/rgbgui/fans.conf && getent group rgbgui >/dev/null; then echo "curves and group kept"; else echo "curves and group gone"; fi
+    if test -e /home/tester/.config/rgbgui/scenes.conf; then echo "settings kept"; else echo "settings gone"; fi
+    grep -E "another install|other install|no RGB GUI" /tmp/out || true
+}
+./install.sh >/dev/null 2>&1; ./install.sh --prefix /opt/rgbgui >/dev/null 2>&1
+mkdir -p /etc/rgbgui && echo x >/etc/rgbgui/fans.conf
+runuser -u tester -- sh -c 'mkdir -p ~/.config/rgbgui && echo x >~/.config/rgbgui/scenes.conf'
+export SUDO_USER=tester
+echo "-- a second copy goes"; ./uninstall.sh --prefix /opt/rgbgui --purge >/tmp/out 2>&1; helper
+echo "-- the wrong prefix"; ./uninstall.sh --prefix /usr >/tmp/out 2>&1; helper
+echo "-- moved to /usr, the old copy goes"
+./install.sh --prefix /usr >/dev/null 2>&1; ./uninstall.sh --purge >/tmp/out 2>&1; helper
+echo "-- the last one goes"; ./uninstall.sh --prefix /usr --purge >/tmp/out 2>&1; helper
+unset SUDO_USER
+mv /tmp/stub-systemctl /tmp/stub/systemctl
 echo "== login autostart (#257)"
 a=/home/tester/.config/autostart/rgbgui-apply.desktop
 on() { if test -e "$a"; then echo "$1"; else echo "$2"; fi; }
