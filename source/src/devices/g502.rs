@@ -815,6 +815,21 @@ pub fn ops_to_steps(ops: &[MacroOp]) -> Option<Vec<Step>> {
     Some(steps)
 }
 
+/// The first mouse button `steps` leave pressed at their end. The mouse wouldn't let go of it
+/// when the macro stops, so `set_macro` refuses such a macro.
+pub fn held_button(steps: &[Step]) -> Option<u8> {
+    steps.iter().enumerate().find_map(|(i, s)| match *s {
+        Step::Button { button, down: true } => {
+            let up = Step::Button {
+                button,
+                down: false,
+            };
+            (!steps[i..].contains(&up)).then_some(button)
+        }
+        _ => None,
+    })
+}
+
 /// Encoded bytes of a macro, End included (the model's live size); `usize::MAX` if it can't
 /// be stored at all.
 pub fn macro_size(steps: &[Step]) -> usize {
@@ -1054,8 +1069,9 @@ pub fn actions() -> Vec<(String, Binding)> {
 /// The macro step kinds the app writes: the ones run on the mouse in a live test (#24). Key
 /// down and up ran in #202's sitting; Delay, Consumer, vertical Scroll (down) and Move
 /// (right) in the mixed-macro sitting; scroll up and moves left and up in the sign check, so
-/// both move fields and the wheel byte are signed. Button stays out (a stray click isn't
-/// worth a test), and `set_macro` refuses sideways scroll (its own op, 0x21).
+/// both move fields and the wheel byte are signed. Button waits for `live_macro`'s
+/// "left-click" variant, and `set_macro` refuses sideways scroll (its own op, 0x21) until
+/// "side-scroll" has run.
 const MACRO_STEPS: [StepKind; 5] = [
     StepKind::Key,
     StepKind::Consumer,
@@ -1935,8 +1951,8 @@ impl<T: Read + Write> Session<T> {
 
     /// Replaces macro slot `i` (its sector, at offset 0) right away, like the other devices'
     /// macro editors; bindings to it stay staged until Save. Refused, before anything is
-    /// written, for a step kind not run on the mouse yet (`MACRO_STEPS`), a macro over one
-    /// sector, or a slot the app can't read (#24 caution 1). An unchanged macro, compared as
+    /// written, for a mouse button left pressed (`held_button`), a step kind not run on the
+    /// mouse yet (`MACRO_STEPS`), a macro over one sector, or a slot the app can't read (#24 caution 1). An unchanged macro, compared as
     /// steps (caution 4), writes nothing. An empty macro is written as a sealed End.
     pub fn set_macro(&mut self, i: usize, m: &Macro) -> io::Result<()> {
         let sector = self
@@ -1947,6 +1963,11 @@ impl<T: Read + Write> Session<T> {
             .steps
             .as_deref()
             .ok_or_else(|| refuse("a macro needs its steps"))?;
+        if let Some(b) = held_button(steps) {
+            return Err(refuse(format!(
+                "the macro presses mouse button {b} but doesn't release it afterwards; add its release"
+            )));
+        }
         if steps.iter().any(|s| !MACRO_STEPS.contains(&s.kind())) {
             return Err(refuse(
                 "mouse-button steps aren't verified on this mouse yet; they wait for a live check",
@@ -5666,6 +5687,91 @@ mod tests {
         (sealed_macro(&steps_to_ops(&steps).unwrap()), bound)
     }
 
+    /// #24's last two step kinds, one macro each in sector 7, bound like the others: a left
+    /// click, and a sideways scroll right, then back left 2 s later.
+    fn last_kinds_test_sectors(
+        p1: &[u8; SECTOR_SIZE],
+        variant: &str,
+    ) -> ([u8; SECTOR_SIZE], [u8; SECTOR_SIZE]) {
+        let left = |down| Step::Button { button: 1, down };
+        let steps = match variant {
+            "left-click" => [left(true), Step::Delay(50), left(false)],
+            "side-scroll" => [
+                Step::Scroll { dx: 5, dy: 0 },
+                Step::Delay(2000),
+                Step::Scroll { dx: -5, dy: 0 },
+            ],
+            _ => panic!("no variant {variant}"),
+        };
+        assert_eq!(held_button(&steps), None);
+        let (_, bound) = mixed_test_sectors(p1, "none"); // the same binding, 7:0
+        (sealed_macro(&steps_to_ops(&steps).unwrap()), bound)
+    }
+
+    #[test]
+    fn the_last_kinds_tests_write_exactly_the_checked_bytes() {
+        let original: [u8; SECTOR_SIZE] = P1.try_into().unwrap();
+        for (variant, ops, crc) in [
+            (
+                "left-click",
+                &[0x41, 0x00, 0x01, 0x40, 0x00, 0x32, 0x42, 0x00, 0x01, 0xFF][..],
+                [0x39, 0xD8],
+            ),
+            (
+                "side-scroll",
+                &[0x21, 0x05, 0x40, 0x07, 0xD0, 0x21, 0xFB, 0xFF],
+                [0x05, 0xF3],
+            ),
+        ] {
+            let (s7, bound) = last_kinds_test_sectors(&original, variant);
+            assert_eq!(s7[..ops.len()], *ops, "{variant}");
+            assert!(s7[ops.len()..253].iter().all(|&b| b == 0xFF), "{variant}");
+            assert_eq!(s7[253..255], crc, "{variant}");
+            assert!(crc_ok(&s7));
+            assert_eq!(bound[64..68], [0x00, 0x07, 0x00, 0x00]);
+            assert_eq!(bound[253..255], [0x45, 0xA0]);
+        }
+    }
+
+    #[test]
+    fn a_macro_never_leaves_a_mouse_button_held() {
+        let b = |button, down| Step::Button { button, down };
+        let click = [b(1, true), Step::Delay(50), b(1, false)];
+        assert_eq!(held_button(&click), None);
+        assert_eq!(held_button(&[b(1, false)]), None, "only a release");
+        assert_eq!(
+            held_button(&[b(1, true), b(2, true), b(2, false), b(1, false)]),
+            None
+        );
+        assert_eq!(held_button(&[b(1, true)]), Some(1));
+        assert_eq!(
+            held_button(&[b(1, true), b(2, false)]),
+            Some(1),
+            "another's"
+        );
+        assert_eq!(
+            held_button(&[b(3, false), b(3, true)]),
+            Some(3),
+            "released before"
+        );
+        assert_eq!(
+            held_button(&[&click[..], &[b(1, true)]].concat()),
+            Some(1),
+            "pressed again"
+        );
+        // refused by name before anything is read or written
+        let (mut s, st, _tmp) = session("macro-held");
+        let m = Macro {
+            name: "Macro 1".into(),
+            repeat: None,
+            steps: Some(vec![b(2, true)]),
+            bound: false,
+        };
+        let e = s.set_macro(0, &m).unwrap_err().to_string();
+        assert!(e.contains("button 2") && e.contains("release"), "{e}");
+        assert!(no_writes(&st));
+    }
+
     #[test]
     fn the_sign_check_writes_exactly_the_checked_bytes() {
         let original: [u8; SECTOR_SIZE] = P1.try_into().unwrap();
@@ -5751,10 +5857,16 @@ mod tests {
         // are refused before any write.
         let writes = flash_frames(&st);
         for steps in [
-            vec![Step::Button {
-                button: 1,
-                down: true,
-            }],
+            vec![
+                Step::Button {
+                    button: 1,
+                    down: true,
+                },
+                Step::Button {
+                    button: 1,
+                    down: false,
+                },
+            ],
             vec![Step::Scroll { dx: 1, dy: 0 }],
             vec![key(true); 90], // 270 bytes
         ] {
@@ -6532,6 +6644,10 @@ mod tests {
         }
         let (m, bound) = signs_test_sectors(p1);
         v.push(("signs-left-up", 7, m, bound));
+        for name in ["left-click", "side-scroll"] {
+            let (m, bound) = last_kinds_test_sectors(p1, name);
+            v.push((name, 7, m, bound));
+        }
         v
     }
 

@@ -36,8 +36,9 @@ pub trait Gpu {
 /// The real cards, through NVML. GPUs are the ones `/proc/driver/nvidia/gpus` lists.
 pub struct NvmlGpu {
     nvml: crate::nvml::Nvml,
-    /// Read once: the cards and fans don't change while the helper runs.
-    fans: Option<Vec<GpuFan>>,
+    /// The GPUs listed when the fans were read, and those fans: read again only when the list
+    /// changes (at boot the driver may still be adding GPUs).
+    fans: Option<(Vec<String>, Vec<GpuFan>)>,
     /// Per fan, whether it has an RPM read; decided at its first read, so one fan's readings
     /// are never a mix of RPM and %.
     rpm: std::collections::BTreeMap<(String, u32), bool>,
@@ -60,14 +61,17 @@ impl NvmlGpu {
 impl Gpu for NvmlGpu {
     fn fans(&mut self) -> io::Result<Vec<GpuFan>> {
         use crate::nvml::Api;
-        if let Some(f) = &self.fans {
-            return Ok(f.clone());
-        }
         let dir = std::path::Path::new(crate::devices::fans::NVIDIA_GPUS);
+        let gpus = crate::devices::fans::gpus(dir);
+        if let Some((of, fans)) = &self.fans
+            && *of == gpus
+        {
+            return Ok(fans.clone());
+        }
         let mut out = Vec::new();
         // one GPU's error skips that GPU only; the list is kept once every GPU has answered
         let mut all = true;
-        for pci in crate::devices::fans::gpus(dir) {
+        for pci in gpus.clone() {
             let n = match self.nvml.num_fans(&pci) {
                 Ok(n) => n,
                 Err(e) if e.kind() == io::ErrorKind::Unsupported => 0, // fanless
@@ -89,7 +93,7 @@ impl Gpu for NvmlGpu {
             }));
         }
         if all {
-            self.fans = Some(out.clone());
+            self.fans = Some((gpus, out.clone()));
         }
         Ok(out)
     }
