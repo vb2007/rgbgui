@@ -1358,10 +1358,13 @@ async fn scenario() {
     // a saved scene by name (#172), looked up when the request arrives; this mock run's
     // settings live in a private demo directory, never the user's. Its own colour, so the
     // closing check below can't mistake it.
-    rgbgui::scene::store_saved(&[(
-        "e2e-evening".to_string(),
-        rgbgui::model::Scene::Static([7, 8, 10]),
-    )])
+    rgbgui::scene::store_saved(
+        &[],
+        &[(
+            "e2e-evening".to_string(),
+            rgbgui::model::Scene::Static([7, 8, 10]),
+        )],
+    )
     .unwrap();
     let client = request("scene e2e-evening\n");
     until("saved scene on the keyboard", || {
@@ -1377,7 +1380,7 @@ async fn scenario() {
         unknown.join().unwrap(),
         Err("rgbgui has no saved scene \"nosuch\"".into())
     );
-    rgbgui::scene::store_saved(&[]).unwrap();
+    rgbgui::scene::store_saved(&rgbgui::scene::load_saved(), &[]).unwrap();
     // quitting: a show and a scene both hear that rgbgui is closing, and the scene isn't sent
     closer.close();
     for line in ["", "scene static:070809\n"] {
@@ -1441,6 +1444,26 @@ async fn scenario() {
             rgbgui::model::Scene::Static([10, 11, 12])
         )]
     );
+    // a save under the name of a scene the app can't read is refused, and changes nothing (#405)
+    let conf = std::env::temp_dir()
+        .join(format!("rgbgui-demo-config-{}/rgbgui", std::process::id()))
+        .join(rgbgui::config::SCENES);
+    let by_hand = std::fs::read_to_string(&conf).unwrap() + "later=pulse:ff0000\n";
+    std::fs::write(&conf, &by_hand).unwrap();
+    set(&ui, "scenes/save-name", "later");
+    until("name accepted", || {
+        description("scenes/save-name").as_deref() == Some("")
+    })
+    .await;
+    press(&ui, "scenes/save");
+    let backend = ui.global::<Backend>();
+    until("refused", || {
+        backend.get_scene_save_error().contains("\"later\"")
+    })
+    .await;
+    assert_eq!(backend.get_saved_scenes().row_count(), 1);
+    assert_eq!(std::fs::read_to_string(&conf).unwrap(), by_hand);
+    std::fs::write(&conf, by_hand.replace("later=pulse:ff0000\n", "")).unwrap();
     press(&ui, "scenes/saved/0/delete");
     until("confirm", || find(&ui, "scenes/confirm").is_some()).await;
     // Cancel has the focus and says the question again; a pointer click on Delete right after
@@ -1493,7 +1516,7 @@ async fn scenario() {
         description("scenes/save-name").as_deref() == Some("")
     })
     .await;
-    rgbgui::scene::store_saved(&[]).unwrap();
+    rgbgui::scene::store_saved(&rgbgui::scene::load_saved(), &[]).unwrap();
     // back to a device page, as the rest of the run expects
     press(&ui, "device:mock:keyboard");
     until("device page", || find(&ui, "scenes/kind").is_none()).await;
