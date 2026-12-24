@@ -122,6 +122,12 @@ if [ -z "$other" ]; then
     fi
 fi
 
+# Another copy uses the settings also when systemd names no helper of it: v1.2.0 has none, and
+# systemd may not be running (#476). This prefix's own program is gone by now.
+for copy in /usr/local/bin/rgbgui /usr/bin/rgbgui; do
+    if [ -e "$copy" ]; then other=$copy; fi
+done
+
 # Under sudo (or doas), ~ is root's home: the settings belong to the user who ran it. What's in
 # their folder is removed as that user, so a link planted there can't make root delete
 # something else.
@@ -129,6 +135,19 @@ user=${SUDO_USER:-${DOAS_USER:-root}}
 home=$(getent passwd "$user" | cut -d: -f6)
 as_user() { if [ "$user" = root ]; then "$@"; else runuser -u "$user" -- "$@"; fi; }
 
+# Whether the entry $1 starts this prefix's program, also quoted, inside another command or through
+# a link. Read as the user, and only the start of a plain file: it's theirs, so it can be anything.
+starts_ours() {
+    as_user test -f "$1" || return 1
+    ours=$(realpath -m -- "$prefix/bin/rgbgui")
+    for word in $(as_user head -c 65536 -- "$1" | grep -aE '^(Try)?Exec[[:space:]]*=' |
+        grep -aoE '[A-Za-z0-9._/-]+'); do
+        case $word in
+            /*) if [ "$(realpath -m -- "$word")" = "$ours" ]; then return 0; fi ;;
+        esac
+    done
+    return 1
+}
 # install.sh --autostart's entry: in ~/.config, and in XDG_CONFIG_HOME when it was passed through
 # to the user's own write, inside their home. As root, only from folders that are root's.
 remove_entry() {
@@ -140,12 +159,18 @@ remove_entry() {
             return 0
         fi
     done
+    if [ -n "$other" ] && ! starts_ours "$entry"; then
+        echo "Kept the login autostart $entry for another install: $other"
+        return 0
+    fi
     if as_user rm -f "$entry"; then
         echo "Removed the login autostart $entry."
+        removed=1
     else
         echo "warning: couldn't remove $entry as $user" >&2
     fi
 }
+removed=
 if [ -n "$home" ]; then
     remove_entry "$home/.config"
     if [ "$user" != root ] && [ -n "${XDG_CONFIG_HOME:-}" ]; then
@@ -155,10 +180,14 @@ if [ -n "$home" ]; then
         esac
     fi
 fi
+if [ -n "$removed" ] && [ -n "$other" ]; then
+    echo "It started this copy. To restore your settings at login with the other install, $other,"
+    echo "run its install.sh --autostart, with the --prefix you gave it."
+fi
 
 config=$home/.config/rgbgui
 if [ -n "$purge" ] && [ -n "$other" ]; then
-    echo "Kept your settings, the fan curves and the rgbgui group: the other install uses them."
+    echo "Kept your settings, the fan curves and the rgbgui group for another install: $other"
 elif [ -n "$purge" ]; then
     groupdel rgbgui 2>/dev/null || true
     # the helper's curves and state: a reinstall would otherwise bring old curves back
@@ -174,11 +203,19 @@ elif [ -n "$purge" ]; then
         fi
     fi
 elif [ -n "$home" ] && [ -d "$config" ]; then
-    echo "Kept your settings in $config; run with --purge to delete them."
+    if [ -n "$other" ]; then
+        echo "Kept your settings in $config."
+    else
+        echo "Kept your settings in $config; run with --purge to delete them."
+    fi
 fi
 if [ -z "$found" ]; then
     echo "There is no RGB GUI in $prefix. If yours is somewhere else, use the --prefix you installed"
     echo "it with."
+    exit 0
+fi
+if [ -n "$other" ]; then
+    echo "RGB GUI is uninstalled from $prefix. Another install is still there: $other"
     exit 0
 fi
 echo "RGB GUI is uninstalled. The device access it gave lasts until a reboot (or a replug, for USB"

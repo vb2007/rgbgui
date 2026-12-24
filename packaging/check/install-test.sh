@@ -115,8 +115,27 @@ echo "-- the wrong prefix"; ./uninstall.sh --prefix /usr >/tmp/out 2>&1; helper
 echo "-- moved to /usr, the old copy goes"
 ./install.sh --prefix /usr >/dev/null 2>&1; ./uninstall.sh --purge >/tmp/out 2>&1; helper
 echo "-- the last one goes"; ./uninstall.sh --prefix /usr --purge >/tmp/out 2>&1; helper
+echo "== --purge keeps the settings for a copy that systemd doesn't name (#476)"
+both() { # a copy in each prefix, with settings and curves
+    ./install.sh >/dev/null 2>&1; ./install.sh --prefix /usr >/dev/null 2>&1
+    mkdir -p /etc/rgbgui && echo x >/etc/rgbgui/fans.conf
+    runuser -u tester -- sh -c 'mkdir -p ~/.config/rgbgui && echo x >~/.config/rgbgui/scenes.conf'
+}
+for p in /usr/local /usr; do
+    if [ $p = /usr ]; then q=/usr/local; else q=/usr; fi
+    echo "-- one without a helper, as v1.2.0, stays in $p"
+    both; rm -r $p/lib/rgbgui $p/lib/systemd/system/rgbgui-fand.*
+    ./uninstall.sh --prefix $q --purge >/tmp/out 2>&1; helper
+    ./uninstall.sh --prefix $p --purge >/tmp/out 2>&1; echo "then it goes too:"; helper
+done
+mv /tmp/stub-systemctl /tmp/stub/systemctl # names no unit's program, as without a running systemd
+for p in /usr/local /usr; do
+    if [ $p = /usr ]; then q=/usr/local; else q=/usr; fi
+    echo "-- no systemd, the copy in $p stays"
+    both; ./uninstall.sh --prefix $q --purge >/tmp/out 2>&1; helper
+    ./uninstall.sh --prefix $p --purge >/tmp/out 2>&1; echo "then it goes too:"; helper
+done
 unset SUDO_USER
-mv /tmp/stub-systemctl /tmp/stub/systemctl
 echo "== login autostart (#257)"
 a=/home/tester/.config/autostart/rgbgui-apply.desktop
 on() { if test -e "$a"; then echo "$1"; else echo "$2"; fi; }
@@ -132,6 +151,47 @@ SUDO_USER=tester ./uninstall.sh --prefix /usr >/dev/null 2>&1; on "LEFT BY UNINS
 SUDO_USER=tester ./install.sh --autostart >/dev/null 2>&1
 SUDO_USER=tester ./install.sh --no-autostart 2>&1 | grep "login autostart"; on "LEFT BY --no-autostart" "removed by --no-autostart"
 SUDO_USER=tester ./install.sh --prefix /opt/rgbgui 2>&1 | grep "login autostart"; ./uninstall.sh --prefix /opt/rgbgui >/dev/null 2>&1
+echo "-- two copies: the entry goes with the copy it starts (#478)"
+export SUDO_USER=tester
+entry() { if test -e "$a"; then grep "^Exec=" "$a"; else echo "no entry"; fi; }
+drop() { ./uninstall.sh "$@" 2>&1 | grep -E "autostart" || true; entry; }
+edit() { runuser -u tester -- sed -i "s|^Exec=.*|Exec=$1|; /^TryExec=/d" "$a"; }
+echo "a trial without autostart goes:"
+./install.sh --prefix /usr >/dev/null 2>&1; ./install.sh --autostart >/dev/null 2>&1; drop --prefix /usr
+echo "a trial that took the entry over goes:"
+./install.sh --prefix /usr >/dev/null 2>&1; drop --prefix /usr
+echo "edited by hand, for the copy that stays:"
+./install.sh --prefix /usr >/dev/null 2>&1; ./install.sh --autostart >/dev/null 2>&1
+for exec in '"/usr/local/bin/rgbgui" --apply' 'rgbgui --apply' '/opt/usr/bin/rgbgui --apply' '/usr/bin/rgbgui-mine'; do
+    edit "$exec"; drop --prefix /usr; install -Dm755 rgbgui /usr/bin/rgbgui
+done
+echo "edited by hand, for the copy that goes:"
+for exec in '"/usr/bin/rgbgui" --apply' 'env A=1 /usr/bin/rgbgui --apply --quiet' "sh -c 'sleep 5; /usr/bin/rgbgui'"; do
+    ./install.sh --autostart >/dev/null 2>&1; install -Dm755 rgbgui /usr/bin/rgbgui; edit "$exec"; drop --prefix /usr
+done
+echo "through a link to the copy that goes, then to the one that stays:"
+ln -s /usr /tmp/link; ln -s /usr/local /tmp/link2
+for l in /tmp/link /tmp/link2; do
+    ./install.sh --autostart >/dev/null 2>&1; install -Dm755 rgbgui /usr/bin/rgbgui; edit "$l/bin/rgbgui --apply"; drop --prefix /usr
+done
+rm /tmp/link /tmp/link2
+echo "/usr/local/bin is a link, and its copy goes:"
+mv /usr/local/bin /opt/bin; ln -s /opt/bin /usr/local/bin
+./install.sh --prefix /usr >/dev/null 2>&1; ./install.sh --autostart >/dev/null 2>&1; drop
+rm /usr/local/bin; mv /opt/bin /usr/local/bin
+echo "one entry for each copy, the second in XDG_CONFIG_HOME:"
+./install.sh --autostart >/dev/null 2>&1; XDG_CONFIG_HOME=/home/tester/xdg ./install.sh --prefix /usr --autostart >/dev/null 2>&1
+XDG_CONFIG_HOME=/home/tester/xdg drop --prefix /usr
+echo "no Exec=, a named pipe, a huge file:"
+# shellcheck disable=SC2016 # the inner sh expands it
+for make in 'echo x >"$1"' 'mkfifo "$1"' 'truncate -s 20G "$1"'; do
+    rm -f "$a"; runuser -u tester -- sh -c "$make" sh "$a"; install -Dm755 rgbgui /usr/bin/rgbgui
+    timeout 20 ./uninstall.sh --prefix /usr 2>&1 | grep autostart || echo "HUNG OR FAILED"
+done
+rm -f "$a"
+echo "the last copy goes, the entry starts a program that is gone:"
+./install.sh --autostart >/dev/null 2>&1; edit "/opt/gone/bin/rgbgui --apply"; drop
+unset SUDO_USER
 echo "-- at the prompt (a terminal through script)"
 printf 'y\n' | SUDO_USER=tester script -qec ./install.sh /dev/null | prompt; on "y: on" "Y DIDN'T TURN IT ON"
 printf '\n' | SUDO_USER=tester script -qec ./install.sh /dev/null | prompt; on "Enter: kept on" "ENTER TURNED IT OFF"
