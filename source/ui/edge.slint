@@ -12,7 +12,7 @@ export component Edge inherits Rectangle {
     border-color: Theme.border;
 }
 
-// Rings a LineEdit or SpinBox (drop-downs ring themselves: FitComboBox), 1 px outside it: clear
+// Rings a LineEdit (FitComboBox and NumberBox ring themselves), 1 px outside it: clear
 // of the field's own focus ring, and inside the wrapper, so a scroll view can't clip it.
 export component Edged inherits Rectangle {
     HorizontalLayout {
