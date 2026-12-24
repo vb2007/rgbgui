@@ -845,7 +845,9 @@ pub struct Fusion2 {
     headers: [HeaderState; 2],
     /// The `0x32` bits as last sent; `None` until then, since the register can't be read back.
     direct: [Option<bool>; 2],
-    /// [`ACCENT_CLEARS`] were sent; `false` when the board may have booted since.
+    /// [`ACCENT_CLEARS`] were sent in this session and no send has failed since. A suspend isn't
+    /// noticed: if the board loses its lighting there, this stays `true` and the accent may stay
+    /// stuck until Reset lighting.
     accent_freed: bool,
     /// User calibration as last saved to the config store (#22).
     saved: Settings,
@@ -1511,7 +1513,8 @@ impl Device for Fusion2 {
     /// The whole scene at once (#200): every change is checked and planned before anything
     /// is sent, then an effect write that a later one to the same slot replaces is dropped
     /// with its apply. A zone that changes mode and colour gets one effect write (no flash of
-    /// its old colour), and a scene takes at most one paced write per zone. The trait's
+    /// its old colour), and a scene takes at most one paced write per zone, plus the accent's
+    /// clears the first time. The trait's
     /// contract holds: on `Err((i, _))` exactly `changes[..i]` reached the board, so a refused
     /// change still gets the ones before it sent, as one `set` at a time would.
     fn apply_scene(&mut self, changes: &[(String, Value)]) -> Result<(), (usize, io::Error)> {
@@ -1640,7 +1643,8 @@ fn coalesce(packets: Vec<(usize, Packet)>) -> Vec<(usize, Packet)> {
 /// per-LED mode, so those go off first. Sends no save command, so nothing here survives a full
 /// power-off: D_LED2 came back white and the accent orange-ish (#74). Effect writes are
 /// paced 100 ms apart (EFFECT_INTERVAL); [`Fusion2`]'s `apply_scene` sends one per zone, which
-/// is the plan's cost.
+/// is the plan's cost. A session's first scene also empties four slots for the accent (#292),
+/// about 0.9 s in all; the cost only orders the devices, so it leaves that out.
 /// `brightness` is each zone's stored brightness: pulse's cap of 100 is only raised to, never
 /// stored over a brighter one, so a later static white still goes out at 255.
 fn scene_plan(scene: &Scene, headers: &[HeaderState; 2], brightness: [u8; 5]) -> ScenePlan {
