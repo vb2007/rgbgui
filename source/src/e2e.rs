@@ -2967,6 +2967,20 @@ async fn animation(ui: &AppWindow) {
         (&*edit.facts, &*edit.time),
         ("All 3 frames are used.", "about 3 seconds")
     );
+    // The preview plays (200 ms a frame): a new frame only repaints. If it touches the page's
+    // layout, every frame costs a new one. A refresh does that rightly, hence three tries.
+    let below = element(ui, &format!("{ID}/upload"));
+    let mut untouched = false;
+    for _ in 0..3 {
+        let layout = Box::pin(i_slint_core::properties::PropertyTracker::<false>::default());
+        layout.as_ref().evaluate(|| below.absolute_position());
+        sleep(Duration::from_millis(300)).await;
+        untouched |= !layout.is_dirty();
+    }
+    assert!(
+        untouched,
+        "a new frame of the preview touches the page's layout"
+    );
 
     // the time and what it costs are named before anything is sent; Return cancels
     let ask = || press(ui, &format!("{ID}/upload"));

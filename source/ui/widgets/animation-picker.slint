@@ -88,15 +88,25 @@ export component AnimationPicker inherits VerticalLayout {
                 border-width: 1px;
                 border-color: Theme.border;
 
-                if root.count > 0: Image {
+                if root.count > 0: Rectangle {
                     private property <int> frame;
                     width: root.side;
                     height: root.side;
-                    source: Backend.animation.frames[self.frame];
-                    image-rendering: pixelated;
-                    image-fit: contain;
-                    accessible-role: image;
-                    accessible-label: "The animation to upload, cropped and scaled to " + root.pic-width + " × " + root.pic-height;
+
+                    // The position keeps the picture's own size out of the page's layout, or each
+                    // new frame has all of it worked out again. It only counts on a plain child,
+                    // not on the `if` element.
+                    Image {
+                        x: 0px;
+                        y: 0px;
+                        width: root.side;
+                        height: root.side;
+                        source: Backend.animation.frames[parent.frame];
+                        image-rendering: pixelated;
+                        image-fit: contain;
+                        accessible-role: image;
+                        accessible-label: "The animation to upload, cropped and scaled to " + root.pic-width + " × " + root.pic-height;
+                    }
 
                     Timer {
                         interval: Backend.animation.delay;
