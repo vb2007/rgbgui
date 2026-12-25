@@ -1252,7 +1252,7 @@ async fn scenario() {
                 .is_some()
         };
         // the crash needs the banner to appear, so from a device without an error
-        connection.sender()(rgbgui::worker::Command::Refresh);
+        barrier(&ui).await; // a change it takes ends the last one's refusal
         until("no error", || keyboard_state() == crate::DeviceState::Ok).await;
         // the banner that went moves the page at the next frame; the pause after it: see below
         frame();
@@ -1285,7 +1285,7 @@ async fn scenario() {
     by_label(&ui, "Discard the changes to Macro 1").invoke_accessible_default_action();
 
     // A banner that comes or goes moves the controls, so for half a second the mouse presses
-    // nothing there (#436). Refused, then read again without an error; each time a click where
+    // nothing there (#436). Refused, then a change that's taken; each time a click where
     // a key is now, and a last one after the pause, which paints.
     let led = |i: usize| {
         control(&ui, "mock:keyboard", "keys")
@@ -1304,16 +1304,14 @@ async fn scenario() {
     let red = Color::from_rgb_u8(0xff, 0, 0);
     let key_id = |i: usize| format!("mock:keyboard/keys/{}", led(i).led);
     let at = |i: usize| middle(&element(&ui, &key_id(i)));
-    connection.sender()(rgbgui::worker::Command::Refresh);
+    barrier(&ui).await;
     until("no error", || keyboard_state() == crate::DeviceState::Ok).await;
     set(&ui, &key_id(20), "#ff0000");
     barrier(&ui).await;
     sleep(PAUSE).await;
     for (state, change) in [
         (crate::DeviceState::Refused, &refuse as &dyn Fn()),
-        (crate::DeviceState::Ok, &|| {
-            connection.sender()(rgbgui::worker::Command::Refresh);
-        }),
+        (crate::DeviceState::Ok, &|| press(&ui, "mock:keyboard/nkro")),
     ] {
         // a press from before the move isn't a click on what moved under it either
         let before = at(20);

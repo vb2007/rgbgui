@@ -1163,15 +1163,29 @@ struct Link {
 }
 
 /// One "Apply to selected keys": a run of per-key writes to one device (key-map actions, or
-/// one value for several keys). A refusal in it stays
-/// on the banner while the rest of the batch runs, and until a later command or refresh after
-/// the batch replies, so the next key's success doesn't hide it.
+/// one value for several keys). A refusal in it stays on the banner while the rest of the batch
+/// runs, so the next key's success doesn't hide it, and after that until a later command
+/// replies, the device is lost, or a refresh finds it older than `worker::READABLE` (#525).
 #[derive(Default)]
 struct Batch {
     /// The batch's first and last command numbers: a refusal from before it isn't its own.
     first: u64,
     last: u64,
-    error: Option<(DeviceState, String)>,
+    /// With when it came.
+    error: Option<(DeviceState, String, Instant)>,
+}
+
+impl Batch {
+    /// Whether a refresh after the batch leaves its error, as the worker does with one
+    /// command's: `now` is the device's status in that refresh.
+    fn stays(&self, now: Option<&Status>) -> bool {
+        let Some((state, _, at)) = &self.error else {
+            return false;
+        };
+        *state != DeviceState::Disconnected
+            && now.is_some_and(|s| *s != Status::Disconnected)
+            && at.elapsed() < worker::READABLE
+    }
 }
 
 impl Link {
@@ -1311,7 +1325,13 @@ impl Link {
             Update::Device(d) => d.seq,
             Update::Scene { seq, .. } => *seq,
             // answers no command: its number is one already answered
-            Update::Pushed(_) => return,
+            Update::Pushed(d) => {
+                let over = |b: &Batch| b.last <= self.answered;
+                if d.status == Status::Disconnected && self.batches.get(&d.id).is_some_and(over) {
+                    self.batches.remove(&d.id);
+                }
+                return;
+            }
         };
         self.answered = self.answered.max(seq);
         // a batch's refusal holds until something after the batch has replied
@@ -1319,7 +1339,9 @@ impl Link {
         match update {
             Update::Devices(all) => {
                 let seq = all.first().map_or(0, |d| d.seq);
-                self.batches.retain(|_, b| !after(b, seq));
+                let now = |id: &str| all.iter().find(|d| d.id == id).map(|d| &d.status);
+                self.batches
+                    .retain(|id, b| !after(b, seq) || b.stays(now(id)));
             }
             Update::Scene { seq, .. } => self.batches.retain(|_, b| !after(b, *seq)),
             Update::Device(d) => {
@@ -1331,11 +1353,11 @@ impl Link {
                         // the first one, but a device error outranks a refusal
                         let first = match b.error {
                             None => state != DeviceState::Ok,
-                            Some((DeviceState::Refused, _)) => !fine(state),
+                            Some((DeviceState::Refused, ..)) => !fine(state),
                             _ => false,
                         };
                         if first {
-                            b.error = Some((state, message));
+                            b.error = Some((state, message, Instant::now()));
                         }
                     }
                 }
@@ -1518,7 +1540,7 @@ fn picture_callbacks(
     backend.on_picture_sent(move |d, c, slot, _| s.lock().unwrap().sent(&d, &c, index(slot)));
 }
 
-/// Shows a running batch's first refusal on its device's banner (see `Batch`). Only the status
+/// Shows a batch's first refusal on its device's banner (see `Batch`). Only the status
 /// and message change, so nothing is rebuilt.
 fn hold_batch_errors(devices: &VecModel<Device>, link: &Link) {
     for (row, mut d) in devices.iter().enumerate() {
@@ -1527,7 +1549,7 @@ fn hold_batch_errors(devices: &VecModel<Device>, link: &Link) {
             .get(d.id.as_str())
             .and_then(|b| b.error.clone());
         // a refusal doesn't hide what a read found meanwhile
-        if let Some((state, message)) = held
+        if let Some((state, message, _)) = held
             && (state != DeviceState::Refused || fine(d.state))
             && (d.state != state || d.message != message.as_str())
         {
@@ -3764,7 +3786,7 @@ mod tests {
             h.reply();
         }
         let held = h.link.batches.get(KB).and_then(|b| b.error.clone());
-        let Some((DeviceState::Refused, first)) = held else {
+        let Some((DeviceState::Refused, first, _)) = held else {
             panic!("the refusal wasn't kept")
         };
         assert!(
@@ -3790,7 +3812,7 @@ mod tests {
 
         // a device error later in the batch isn't hidden by it, and then stays (#511)
         let mut link = Link::default();
-        let error = Some((DeviceState::Refused, first));
+        let error = Some((DeviceState::Refused, first, Instant::now()));
         link.batches.insert(
             KB.into(),
             Batch {
@@ -3813,7 +3835,20 @@ mod tests {
             link.replied(&update);
         }
         let held = link.batches[KB].error.clone();
-        assert_eq!(held, Some((DeviceState::Error, "Gone".into())));
+        assert!(matches!(&held, Some((DeviceState::Error, m, _)) if m == "Gone"));
+        // also at a refresh right after the batch that finds the device fine (#525)
+        let read = worker::DeviceState {
+            id: KB.into(),
+            name: KB.into(),
+            kind: model::DeviceKind::Keyboard,
+            status: Status::Ok,
+            controls: vec![],
+            unsaved: None,
+            seq: 6,
+            version: 0,
+        };
+        link.replied(&Update::Devices(vec![read]));
+        assert_eq!(link.batches[KB].error, held);
 
         // a later command's reply ends the batch
         h.link.set(KB, "nkro", Value::Bool(false));
@@ -3899,7 +3934,7 @@ mod tests {
         h.reply(); // #2's success
         let held = h.link.batches.get(KB).and_then(|b| b.error.clone());
         assert!(
-            matches!(held, Some((DeviceState::Refused, _))),
+            matches!(held, Some((DeviceState::Refused, ..))),
             "the first refusal was dropped"
         );
         // once both have run, a new batch starts clean
@@ -3911,6 +3946,69 @@ mod tests {
             "an old refusal stuck"
         );
         h.reply();
+        h.link.tx = None;
+        h.worker.join().unwrap();
+    }
+
+    /// #525: "Apply to selected keys" with a refused key before one that's taken. The worker's
+    /// last word is Ok, so only the batch knows the reason, and a refresh can come right after.
+    #[test]
+    fn a_refresh_leaves_a_batchs_refusal_until_there_was_time_to_read_it() {
+        const KB: &str = "mock:keyboard";
+        let refused = |h: &Harness| h.link.batches.get(KB).is_some_and(|b| b.error.is_some());
+        let mut h = Harness::gating("mock:mouse"); // the keyboard runs freely
+        let batch = |h: &mut Harness| {
+            let fn_key = 58; // the mock refuses to remap Fn
+            for key in [fn_key, 0] {
+                let action = model::Action::Named(1);
+                h.link.set(KB, "layer1", Value::Action(key, action));
+            }
+            h.link.batch(KB, h.link.sent - 1);
+            h.reply();
+            h.reply();
+            assert!(refused(h));
+        };
+        let refresh = |h: &mut Harness| {
+            h.link.send(Command::Refresh);
+            h.reply();
+            refused(h)
+        };
+        let age = |h: &mut Harness, by: Duration| {
+            let error = h.link.batches.get_mut(KB).unwrap().error.as_mut();
+            error.unwrap().2 -= by;
+        };
+        batch(&mut h);
+        assert!(refresh(&mut h), "gone at the next refresh");
+        assert!(refresh(&mut h));
+        // refreshes in between don't make it stay longer
+        age(&mut h, worker::READABLE);
+        assert!(!refresh(&mut h), "it never ends");
+
+        // the device's next command ends it at once
+        batch(&mut h);
+        h.link.set(KB, "nkro", Value::Bool(false));
+        h.reply();
+        assert!(!refused(&h));
+
+        // and so does its loss, however the app hears of it
+        let lost = |seq| worker::DeviceState {
+            id: KB.into(),
+            name: KB.into(),
+            kind: model::DeviceKind::Keyboard,
+            status: Status::Disconnected,
+            controls: vec![],
+            unsaved: None,
+            seq,
+            version: 0,
+        };
+        batch(&mut h);
+        h.link.replied(&Update::Pushed(lost(h.link.answered)));
+        assert!(!refused(&h), "a pushed loss");
+        batch(&mut h);
+        let seq = h.link.send(Command::Refresh).unwrap();
+        h.link.replied(&Update::Devices(vec![lost(seq)]));
+        assert!(!refused(&h), "a loss in a refresh");
+        h.gate = None;
         h.link.tx = None;
         h.worker.join().unwrap();
     }
