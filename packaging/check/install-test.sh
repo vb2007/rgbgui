@@ -242,6 +242,15 @@ for f in share/applications/io.github.vb2007.rgbgui.desktop lib/systemd/system/r
     ./install.sh --prefix $p >/dev/null 2>&1 || echo "INSTALL FAILED"
     echo "$f: victim $(stat -c %a /etc/rgbgui-victim) $(head -n 1 /etc/rgbgui-victim); $(test -L $p/$f && echo STILL A LINK || stat -c '%F %a' $p/$f)"
 done
+echo "-- a link to a folder there: replaced (GNU) or refused (uutils), nothing put into the folder"
+mkdir /etc/rgbgui-victimdir2
+for f in bin/rgbgui share/applications/io.github.vb2007.rgbgui.desktop lib/systemd/system/rgbgui-fand.service; do
+    rm -f $p/$f; ln -s /etc/rgbgui-victimdir2 $p/$f
+    ./install.sh --prefix $p >/dev/null 2>&1 || true
+    echo "$f: $(test -z "$(ls /etc/rgbgui-victimdir2)" && echo nothing in the folder || echo WRITTEN INTO THE FOLDER)"
+    rm -f $p/$f /etc/rgbgui-victimdir2/*
+done
+rmdir /etc/rgbgui-victimdir2; ./install.sh --prefix $p >/dev/null 2>&1
 echo "-- a failing sed (a full disk) stops the install and leaves the old menu entry"
 printf '#!/bin/sh\necho half; exit 4\n' >/tmp/stub/sed; chmod +x /tmp/stub/sed
 ./install.sh --prefix $p >/dev/null 2>&1 && echo "INSTALL WENT ON" || echo "stopped: rc=$?"
