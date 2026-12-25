@@ -373,9 +373,10 @@ fn unsaved(ui: &AppWindow, drivers: &HashMap<String, String>) -> String {
 ///
 /// Without the tray's keep-running, closing waits for device writes still queued (slow flash
 /// writes take seconds each): the window stays with "Finishing device writes…" until a Refresh
-/// sent as a barrier is answered (the worker runs commands in order), and the glue then asks
-/// to close again. "Close anyway" quits at once and makes `Connection::finish` drop the rest
-/// of the queue. A show request meanwhile (`bring_forward`) cancels the close. `quit` stays
+/// sent as a barrier is answered (the worker runs commands in order), and so is every write
+/// sent meanwhile; the glue then asks to close again. "Close anyway" quits at once and makes
+/// `Connection::finish` drop the rest of the queue. A show request meanwhile
+/// (`bring_forward`) cancels the close. `quit` stays
 /// the only way out, so the instance is marked closing before the loop stops (#107).
 ///
 /// Before quitting it asks about edits that would be lost (`unsaved`, #447). "Close anyway", a
@@ -409,7 +410,9 @@ pub fn on_close(
             return slint::CloseRequestResponse::HideWindow;
         }
         let mut link = l.lock().unwrap();
-        if link.idle() || link.drained() {
+        // not `drained`: a write sent since the barrier has its own reply to come, and the
+        // 30 s refresh answers one that gets none
+        if link.idle() {
             link.closing = None;
             let ask = !link.drop_edits;
             let drivers = link.unsaved.clone();
@@ -1017,8 +1020,8 @@ pub fn connect(ui: &AppWindow) -> Connection {
     }
 }
 
-/// Once the close barrier (see `on_close`) is answered, asks to close again, which now quits;
-/// unless a show request cancelled the close meanwhile.
+/// Once the close barrier (see `on_close`) is answered, asks to close again at each reply, which
+/// quits when no write is left; unless a show request cancelled the close meanwhile.
 fn close_when_drained(ui: &AppWindow, link: &Arc<Mutex<Link>>) {
     let close = {
         let mut link = link.lock().unwrap();
@@ -1151,6 +1154,9 @@ struct Link {
     answered: u64,
     /// The number of the last write sent (any command but a Refresh or a Restore).
     written: u64,
+    /// The last scene sent, until its report comes: each device it writes answers with its
+    /// number before that (#529).
+    scene: Option<u64>,
     /// While closing: the number of the Refresh sent as a barrier. Its list means every
     /// earlier command has run, including writes to a device that never replies.
     closing: Option<u64>,
@@ -1192,8 +1198,12 @@ impl Link {
     fn send(&mut self, command: Command) -> Option<u64> {
         // a Restore gets no reply when no device can restore, so nothing may wait on it
         let write = !matches!(command, Command::Refresh | Command::Restore);
+        let scene = matches!(command, Command::Scene(_));
         self.tx.as_ref()?.send(command).ok()?;
         self.sent += 1;
+        if scene {
+            self.scene = Some(self.sent);
+        }
         if write {
             self.written = self.sent;
         }
@@ -1291,12 +1301,14 @@ impl Link {
         led < in_flight.fold(shown, |limit, &(_, n)| limit.min(n))
     }
 
-    /// No write waits for its reply (a periodic refresh doesn't count).
+    /// No write waits for its reply, nor a scene for its report (a periodic refresh doesn't
+    /// count).
     fn idle(&self) -> bool {
-        self.written <= self.answered
+        self.written <= self.answered && self.scene.is_none()
     }
 
-    /// The close guard's barrier has been answered: every earlier command has run.
+    /// The close guard's barrier has been answered: every earlier command has run. A write sent
+    /// since may still be queued: see `idle`.
     fn drained(&self) -> bool {
         self.closing.is_some_and(|barrier| self.answered >= barrier)
     }
@@ -1304,7 +1316,8 @@ impl Link {
     /// A reply to command n means commands 1..=n have run, whether it reports success or an
     /// error, so every count sent up to n is settled. A Refresh's list is not taken as one: the
     /// count's own reply follows anyway. A scene's reply, and each device update it sends
-    /// (numbered like it), settles the same way: everything up to its number has run.
+    /// (numbered like it), settles the same way, but the scene itself has run only with its
+    /// reply.
     fn replied(&mut self, update: &Update) {
         let states = match update {
             Update::Devices(all) => &all[..],
@@ -1334,6 +1347,8 @@ impl Link {
             }
         };
         self.answered = self.answered.max(seq);
+        let part = matches!(update, Update::Device(_));
+        self.scene = self.scene.filter(|&n| n > seq || part && n == seq);
         // a batch's refusal holds until something after the batch has replied
         let after = |b: &Batch, seq: u64| seq > b.last;
         match update {
@@ -3879,6 +3894,33 @@ mod tests {
         h.gate = None;
         h.link.tx = None;
         h.worker.join().unwrap();
+    }
+
+    /// #529: the first device's reply isn't the end of the scene, only its report is.
+    #[test]
+    fn a_scene_is_waited_for_until_its_report() {
+        let mut h = Harness::new();
+        h.gate = None; // every write runs ungated
+        let scene = || Command::Scene(model::Scene::Static([9, 9, 9]));
+        h.link.send(scene());
+        let mut devices = 0;
+        loop {
+            let update = h.updates.recv_timeout(Duration::from_secs(10)).unwrap();
+            h.link.replied(&update);
+            let report = matches!(update, Update::Scene { .. });
+            assert_eq!(h.link.idle(), report, "{update:?}");
+            if report {
+                break;
+            }
+            devices += 1;
+        }
+        assert!(devices > 1);
+        // a later refresh settles one whose report never came, so the window can't stay for ever
+        h.link.send(scene());
+        h.link.send(Command::Refresh);
+        h.link.replied(&Update::Devices(vec![]));
+        assert!(h.link.idle());
+        assert_eq!(h.finish(), 0);
     }
 
     /// From the orchestrator: a refusal still in flight from before a batch (a scene's, say)
