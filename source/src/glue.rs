@@ -1177,8 +1177,11 @@ struct Batch {
     /// The batch's first and last command numbers: a refusal from before it isn't its own.
     first: u64,
     last: u64,
-    /// With when it came.
+    /// With when it came, or when the batch ended.
     error: Option<(DeviceState, String, Instant)>,
+    /// Its writes' command numbers, and how many of them the device took.
+    writes: Vec<u64>,
+    done: usize,
 }
 
 impl Batch {
@@ -1271,14 +1274,13 @@ impl Link {
             .batches
             .remove(device)
             .filter(|b| b.last > self.answered);
-        self.batches.insert(
-            device.into(),
-            Batch {
-                first: old.as_ref().map_or(first, |b| b.first),
-                last: self.sent,
-                error: old.and_then(|b| b.error),
-            },
-        );
+        let mut batch = old.unwrap_or(Batch {
+            first,
+            ..Default::default()
+        });
+        batch.last = self.sent;
+        batch.writes.extend(first..=self.sent);
+        self.batches.insert(device.into(), batch);
     }
 
     fn action_pending(&self, device: &str, control: &str, key: usize) -> bool {
@@ -1361,13 +1363,15 @@ impl Link {
             Update::Scene { seq, .. } => self.batches.retain(|_, b| !after(b, *seq)),
             Update::Device(d) => {
                 if let Some(b) = self.batches.get_mut(&d.id) {
+                    let (state, message) = status(&d.status);
                     if after(b, d.seq) {
                         self.batches.remove(&d.id);
+                    } else if state == DeviceState::Ok {
+                        b.done += usize::from(b.writes.contains(&d.seq));
                     } else if d.seq >= b.first {
-                        let (state, message) = status(&d.status);
                         // the first one, but a device error outranks a refusal
                         let first = match b.error {
-                            None => state != DeviceState::Ok,
+                            None => true,
                             Some((DeviceState::Refused, ..)) => !fine(state),
                             _ => false,
                         };
@@ -1375,6 +1379,12 @@ impl Link {
                             b.error = Some((state, message, Instant::now()));
                         }
                     }
+                }
+                // the count joins the message only now, so the time to read it starts here
+                if let Some(b) = self.batches.get_mut(&d.id).filter(|b| d.seq == b.last)
+                    && let Some((_, _, at)) = &mut b.error
+                {
+                    *at = Instant::now();
                 }
             }
             Update::Pushed(_) => {}
@@ -1559,12 +1569,17 @@ fn picture_callbacks(
 /// and message change, so nothing is rebuilt.
 fn hold_batch_errors(devices: &VecModel<Device>, link: &Link) {
     for (row, mut d) in devices.iter().enumerate() {
-        let held = link
-            .batches
-            .get(d.id.as_str())
-            .and_then(|b| b.error.clone());
+        let held = link.batches.get(d.id.as_str()).and_then(|b| {
+            let (state, mut message, _) = b.error.clone()?;
+            // once it has run, not at each reply: a screen reader reads the banner at each change
+            if b.last <= link.answered && b.writes.len() > 1 {
+                let all = b.writes.len();
+                message += &format!(" ({} of {all} changes made)", b.done);
+            }
+            Some((state, message))
+        });
         // a refusal doesn't hide what a read found meanwhile
-        if let Some((state, message, _)) = held
+        if let Some((state, message)) = held
             && (state != DeviceState::Refused || fine(d.state))
             && (d.state != state || d.message != message.as_str())
         {
@@ -3596,7 +3611,7 @@ mod tests {
             Batch {
                 first: 1,
                 last: 1,
-                error: None,
+                ..Default::default()
             },
         );
         link.batches.insert(
@@ -3604,7 +3619,7 @@ mod tests {
             Batch {
                 first: 3,
                 last: 3,
-                error: None,
+                ..Default::default()
             },
         );
         link.replied(&Update::Scene {
@@ -3797,9 +3812,21 @@ mod tests {
         h.link
             .set(KB, "layer1", Value::Action(fn_key, model::Action::Named(1))); // #5 refused
         h.link.batch(KB, 1);
-        for _ in 0..5 {
+        let devices = VecModel::from(vec![Device {
+            id: KB.into(),
+            ..Default::default()
+        }]);
+        let banner = |link: &Link| {
+            hold_batch_errors(&devices, link);
+            devices.row_data(0).unwrap()
+        };
+        for _ in 0..4 {
             h.reply();
         }
+        let running = banner(&h.link);
+        assert_eq!(running.state, DeviceState::Refused);
+        assert!(!running.message.contains("changes made"), "{running:?}");
+        h.reply();
         let held = h.link.batches.get(KB).and_then(|b| b.error.clone());
         let Some((DeviceState::Refused, first, _)) = held else {
             panic!("the refusal wasn't kept")
@@ -3809,21 +3836,13 @@ mod tests {
             "a later refusal replaced the first: {first}"
         );
 
-        // the banner shows it, though the last reply was Ok
-        let devices = VecModel::from(vec![Device {
-            id: KB.into(),
-            ..Default::default()
-        }]);
-        hold_batch_errors(&devices, &h.link);
-        let mut row = devices.row_data(0).unwrap();
+        // the banner shows it, though most replies were Ok, and now says how much was changed
+        let mut row = banner(&h.link);
         assert_eq!(row.state, DeviceState::Refused);
+        assert_eq!(row.message, format!("{first} (3 of 5 changes made)"));
         row.state = DeviceState::Disconnected;
         devices.set_row_data(0, row);
-        hold_batch_errors(&devices, &h.link);
-        assert_eq!(
-            devices.row_data(0).unwrap().state,
-            DeviceState::Disconnected
-        );
+        assert_eq!(banner(&h.link).state, DeviceState::Disconnected);
 
         // a device error later in the batch isn't hidden by it, and then stays (#511)
         let mut link = Link::default();
@@ -3834,6 +3853,7 @@ mod tests {
                 first: 1,
                 last: 5,
                 error,
+                ..Default::default()
             },
         );
         for status in ["gone", "gone again"].map(|e| Status::Error(e.into())) {
@@ -4023,6 +4043,19 @@ mod tests {
         assert!(refresh(&mut h), "gone at the next refresh");
         assert!(refresh(&mut h));
         // refreshes in between don't make it stay longer
+        age(&mut h, worker::READABLE);
+        assert!(!refresh(&mut h), "it never ends");
+
+        // a series that ran for longer than that: its count came with the last reply
+        for key in [58, 0] {
+            let action = model::Action::Named(1);
+            h.link.set(KB, "layer1", Value::Action(key, action));
+        }
+        h.link.batch(KB, h.link.sent - 1);
+        h.reply();
+        age(&mut h, worker::READABLE);
+        h.reply();
+        assert!(refresh(&mut h), "the count is gone before it can be read");
         age(&mut h, worker::READABLE);
         assert!(!refresh(&mut h), "it never ends");
 
