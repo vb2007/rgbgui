@@ -428,7 +428,10 @@ fn g502_ready(c: &[Control]) -> Result<(), String> {
     // in host mode or read-only, lighting sets return Ok but nothing lights up; the lighting
     // controls stay enabled then, while dpi_active is disabled exactly when the session is
     // read-only
-    writable(c, "dpi_active").map_err(|e| format!("{e}: host mode or read-only profile"))
+    // (its id ends in the shown profile: "dpi_active@1")
+    let level = c.iter().find(|c| c.id.starts_with("dpi_active"));
+    writable(c, level.map_or("dpi_active", |c| &c.id))
+        .map_err(|e| format!("{e}: host mode or read-only profile"))
 }
 
 // --- AJAZZ AK820 MAX: lighting reads back; each write takes ~2.5 s --------------------------
@@ -1172,7 +1175,7 @@ mod tests {
                 Control::new("led0_effect", "Effect", effect.clone()),
                 Control {
                     enabled: self.enabled,
-                    ..Control::new("dpi_active", "Current level", effect)
+                    ..Control::new("dpi_active@1", "Current level", effect)
                 },
             ])
         }

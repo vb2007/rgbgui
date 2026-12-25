@@ -1,8 +1,9 @@
 //! Fake devices covering every control type, for UI work, CI and e2e tests (`RGBGUI_MOCK=1`).
 
+use super::g733_sound::{self, Eq, Status};
 use crate::model::{
     Action, Control, Device, DeviceKind, Key, Kind, Macro, MacroSize, Rgb, Scene, ScenePlan, Step,
-    StepKind, Value, apply,
+    StepKind, Value, apply, refusal,
 };
 use std::io;
 
@@ -10,7 +11,34 @@ pub fn probe() -> io::Result<Vec<Box<dyn Device>>> {
     Ok(mocks()
         .into_iter()
         .map(|m| Box::new(m) as Box<dyn Device>)
+        .chain([Box::new(MockSound(Eq::default())) as Box<dyn Device>])
         .collect())
+}
+
+/// The headset equalizer's page, without the sound.
+struct MockSound(Eq);
+
+impl Device for MockSound {
+    fn id(&self) -> String {
+        "mock:sound".into()
+    }
+    fn name(&self) -> String {
+        "Mock sound (on this PC)".into()
+    }
+    fn kind(&self) -> DeviceKind {
+        DeviceKind::Headset
+    }
+    fn has_lighting(&self) -> bool {
+        false
+    }
+    fn controls(&mut self) -> io::Result<Vec<Control>> {
+        Ok(g733_sound::page(&self.0, Status::On, None, None))
+    }
+    fn set(&mut self, control: &str, value: &Value) -> io::Result<()> {
+        apply(&mut self.controls()?, control, value)?;
+        g733_sound::change(&mut self.0, control, value);
+        Ok(())
+    }
 }
 
 fn mocks() -> Vec<Mock> {
@@ -45,6 +73,8 @@ struct Mock {
     /// When the last picture upload went out: like the AK820, the screen takes no other for a
     /// while (`COOLDOWN`), and its control reads as disabled meanwhile.
     uploaded: Option<std::time::Instant>,
+    /// Changed since "Save to device", see `Device::unsaved`.
+    unsaved: bool,
 }
 
 const COOLDOWN: std::time::Duration = std::time::Duration::from_secs(1);
@@ -58,6 +88,7 @@ impl Mock {
             state,
             denied: false,
             uploaded: None,
+            unsaved: false,
         }
     }
 
@@ -65,7 +96,7 @@ impl Mock {
         if self.denied {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                "permission denied: /dev/mock (udev rules missing?)",
+                "Permission denied (os error 13)", // as a real device says it
             ));
         }
         Ok(())
@@ -111,7 +142,7 @@ impl Device for Mock {
         self.check()?;
         if let Value::Picture(..) = value {
             if self.uploaded.is_some_and(|t| t.elapsed() < COOLDOWN) {
-                return Err(io::Error::new(
+                return Err(refusal(
                     io::ErrorKind::WouldBlock,
                     "wait a second between uploads",
                 ));
@@ -125,7 +156,7 @@ impl Device for Mock {
                     && matches!(&c.kind, Kind::KeyMap { keys, .. } if keys.get(*i).is_some_and(|k| k.label == "Fn"))
             })
         {
-            return Err(io::Error::new(
+            return Err(refusal(
                 io::ErrorKind::InvalidInput,
                 "Fn can't be remapped on this keyboard",
             ));
@@ -139,7 +170,7 @@ impl Device for Mock {
                     && matches!(&c.kind, Kind::PerKeyValue { keys, .. } if keys.iter().any(|k| k.led_index == *i && k.label == "Fn"))
             })
         {
-            return Err(io::Error::new(
+            return Err(refusal(
                 io::ErrorKind::InvalidInput,
                 "Fn's key mode is fixed on this keyboard",
             ));
@@ -148,12 +179,19 @@ impl Device for Mock {
         if let (true, Value::KeyGrid(_, cells)) = (control == "dks", value)
             && super::ajazz_ak820_max::dks_maps(cells).is_none()
         {
-            return Err(io::Error::new(
+            return Err(refusal(
                 io::ErrorKind::InvalidInput,
                 super::ajazz_ak820_max::HOLD_MUST_END,
             ));
         }
         apply(&mut self.state, control, value)?;
+        // as on the G502, whose lighting doesn't count, and the AK820's key colours
+        self.unsaved = match (self.id, control, value) {
+            (_, "save", _) => false,
+            ("mock:mouse", c, _) if c != "color" => true,
+            ("mock:keyboard", _, Value::LedColor(..)) => true,
+            _ => self.unsaved,
+        };
         // Count presses in a readout, so tests can see that no press was lost.
         if *value == Value::Trigger {
             // as slow as a real save to flash, so later commands queue up behind it
@@ -165,6 +203,13 @@ impl Device for Mock {
             }
         }
         Ok(())
+    }
+
+    fn unsaved(&self) -> Option<String> {
+        self.unsaved.then(|| match self.kind {
+            DeviceKind::Mouse => "changes not saved to the mouse".into(),
+            _ => "key colours not applied".into(),
+        })
     }
 
     /// The mouse's logo colour, so the restore switch (#82) shows and can be tested.
@@ -291,7 +336,7 @@ fn keyboard() -> Vec<Control> {
     vec![
         Control::new(
             "mode",
-            "Mode",
+            "Effect",
             // 11, more than Fluent's list showed (#232); the first four's indices are the scenes'
             choice(
                 &[
@@ -358,7 +403,8 @@ fn keyboard() -> Vec<Control> {
                     .to_vec(),
             },
         )
-        .group("Keys"),
+        .group("Keys")
+        .help("DKS (dynamic keystroke) gives a key up to 4 actions along its travel."),
         Control::new("nkro", "N-key rollover", Kind::Toggle(Some(true))).group("Keyboard"),
         Control::new("save", "Save to device", Kind::Action),
         Control::new("reset", "Factory reset", Kind::Action).confirm(
@@ -367,7 +413,7 @@ fn keyboard() -> Vec<Control> {
         Control::new("presses", "Presses", Kind::Readout("0".into())).group("Info"),
         Control::new("firmware", "Firmware", Kind::Readout("1.0.4".into())).group("Info"),
         Control::new("layer1", "Layer 1", keymap()).group("Keymap"),
-        Control::new("dks", "Dynamic keystroke", key_grid()).group("Keymap"),
+        Control::new("dks", "DKS actions", key_grid()).group("Keymap"),
         Control::new("macros", "Macros", macros()).group("Keymap"),
         Control::new(
             "screen",
@@ -418,6 +464,8 @@ fn mouse() -> Vec<Control> {
         )
         .group("Buttons"),
         Control::new("battery", "Battery", Kind::Readout("85 %".into())).group("Info"),
+        // last, so the e2e focus walks above it keep their Tab order
+        Control::new("save", "Save to mouse", Kind::Action),
     ]
 }
 

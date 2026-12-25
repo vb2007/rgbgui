@@ -1,6 +1,7 @@
 // The UI's view of the device model (#3); src/glue.rs converts the worker's devices into it.
 
-export enum DeviceState { ok, error, permission, disconnected }
+// refused: the last change wasn't made, but the device is fine
+export enum DeviceState { ok, refused, error, permission, disconnected }
 
 export enum ControlKind {
     color,
@@ -58,6 +59,8 @@ export struct MacroEdit {
         name: string,
         bound: bool,
         unread: bool,
+        // the device holds something else than the editing started from
+        changed: bool,
         steps: [MacroStep],
         repeat: int,
         bytes: int,
@@ -79,6 +82,13 @@ export struct Control {
         group: string,
         kind: ControlKind,
         disabled: bool,
+    // why it's disabled: spoken with its name, and shown once per group, through the
+    // group-note on the group's first control (glue.rs note_unavailable); a key-map and a
+    // key-grid show it under their keys instead
+        unavailable: string,
+        group-note: string,
+    // what it does or costs, shown under its row
+        help: string,
         unknown: bool,
         color: color,
         value: float,
@@ -93,6 +103,7 @@ export struct Control {
     // an Action that can't be undone: what it does, asked before the trigger is sent
         confirm: string,
         keys: [Key],
+        of-buttons: bool, // the keys are a mouse's buttons, and called that
     // macros: a summary of each slot (kept in place across updates, unlike options, so a
     // changed summary doesn't rebuild the page), the step kinds the device stores, buttons
     // 1..=buttons, the byte limits per macro (max) and for all macros (max-total), and the
@@ -105,6 +116,8 @@ export struct Control {
         cols: float,
         rows: float,
         colors: [color],
+    // a strip's LED count sent last, until the device has replied; its own count otherwise
+        sent-count: int,
         bindings: [Binding],
     // key-grid (DKS): row and column names, the option indices each column allows (options
     // holds their names), and every key's cells, row-major per key (-1 = unknown)
@@ -196,6 +209,8 @@ export global Backend {
     // Keyboard navigation on a key layout: the key nearest to key `index` in direction
     // (dx, dy), or `index` itself if there is none.
     pure callback neighbour([Key], int, int, int) -> int;
+    // How many keys are selected; follows each key's `selected`.
+    pure callback selected-count([Key]) -> int;
     // Black or white, whichever contrasts more with a colour (WCAG relative luminance, in the
     // glue). The body here is only a fallback for previews without the Rust side.
     pure callback ink(color) -> color;
@@ -245,6 +260,9 @@ export global Backend {
     // Closing: device writes are still running; "Close anyway" calls close-now.
     in property <bool> finishing;
         callback close-now();
+        // What quitting would lose, one line each: asks before quitting while not "" (#447).
+        in-out property <string> unsaved;
+        callback quit-anyway();
     // Key grids (DKS): pick a key, stage a cell's option, apply the key or discard its edits.
     in property <GridEdit> grid-edit;
         callback grid-pick(string, string, int); // (device, control, key)
@@ -280,6 +298,10 @@ export global Backend {
         in property <string> scene-save-error;
         callback apply-saved(int);
         callback delete-saved(int);
+
+        // Settings files that couldn't be read or saved, a paragraph each, or "" (#357, #356).
+        in property <string> file-notice;
+        callback dismiss-file-notice();
 
         // Filled in by the glue from the I/O worker. Preview with the mock backend:
         // SLINT_LIVE_PREVIEW=1 RGBGUI_MOCK=1 cargo run --features slint/live-preview

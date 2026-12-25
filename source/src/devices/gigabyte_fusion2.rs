@@ -630,7 +630,7 @@ pub fn ruler_frame(n: usize, len: usize) -> Vec<Rgb> {
 // ---------------------------------------------------------------------------------------
 
 use crate::config::{self, Settings};
-use crate::model::{self, Control, Device, DeviceKind, Kind, Scene, ScenePlan, Value};
+use crate::model::{self, Control, Device, DeviceKind, Kind, Scene, ScenePlan, Value, refusal};
 use crate::transport::hidraw::{self, Hidraw, HidrawNode};
 use std::io;
 use std::time::{Duration, Instant};
@@ -820,11 +820,18 @@ struct HeaderState {
 
 /// Feature-report I/O: the hidraw node, or a stand-in in tests.
 trait FeatureIo: Send {
+    /// The device was unplugged since the open.
+    fn gone(&self) -> bool {
+        false
+    }
     fn send_feature(&self, report: &[u8]) -> io::Result<()>;
     fn get_feature(&self, buf: &mut [u8]) -> io::Result<usize>;
 }
 
 impl FeatureIo for Hidraw {
+    fn gone(&self) -> bool {
+        Hidraw::gone(self)
+    }
     fn send_feature(&self, report: &[u8]) -> io::Result<()> {
         Hidraw::send_feature(self, report)
     }
@@ -849,6 +856,8 @@ pub struct Fusion2 {
     /// noticed: if the board loses its lighting there, this stays `true` and the accent may stay
     /// stuck until Reset lighting.
     accent_freed: bool,
+    /// A `0x32` was sent, or tried, in this session: an unknown bit may then be one of ours.
+    direct_touched: bool,
     /// User calibration as last saved to the config store (#22).
     saved: Settings,
     last_effect: Option<Instant>,
@@ -901,6 +910,7 @@ impl Fusion2 {
             headers: Default::default(),
             direct: [None; 2],
             accent_freed: false,
+            direct_touched: false,
             saved: Settings::new(),
             last_effect: None,
             effect_interval: EFFECT_INTERVAL,
@@ -912,6 +922,11 @@ impl Fusion2 {
 
     /// Opens the node and reads the info block once. Only `cc 60` and a get-feature are sent.
     fn open(&mut self) -> io::Result<&dyn FeatureIo> {
+        if self.dev.as_ref().is_some_and(|d| d.gone()) {
+            // a refresh sends nothing, so no send would tell; what comes back starts afresh
+            self.forget_hardware_state();
+            self.dev = None;
+        }
         if self.dev.is_none() {
             let node = self
                 .node
@@ -932,10 +947,16 @@ impl Fusion2 {
         saved: impl FnOnce() -> Settings,
     ) -> io::Result<()> {
         let info = read_info(&*dev)?;
-        if !self.calibration_loaded {
+        let first = !self.calibration_loaded;
+        if first {
             self.load_calibration(saved());
         }
         self.set_info(info);
+        if first {
+            // The orders the controller told aren't the user's change. Not on a reopen: a
+            // change that couldn't be saved stays due.
+            self.saved = self.settings();
+        }
         self.dev = Some(dev);
         Ok(())
     }
@@ -952,7 +973,10 @@ impl Fusion2 {
     /// exactly one word changed.
     fn write_order(&mut self, h: Header) -> io::Result<()> {
         if !CALIBRATION_FIELD_ORDER_VERIFIED {
-            return Err(io::Error::other("not verified on this board yet"));
+            return Err(refusal(
+                io::ErrorKind::Other,
+                "not verified on this board yet",
+            ));
         }
         self.write_order_unchecked(h)
     }
@@ -960,7 +984,7 @@ impl Fusion2 {
     fn write_order_unchecked(&mut self, h: Header) -> io::Result<()> {
         let order = self.headers[h as usize]
             .order
-            .ok_or_else(|| io::Error::other("no colour order chosen"))?;
+            .ok_or_else(|| refusal(io::ErrorKind::Other, "no colour order chosen"))?;
         let word = if h == Header::DLed1 {
             CalWord::DLed1
         } else {
@@ -968,7 +992,8 @@ impl Fusion2 {
         };
         let dev = self.open()?;
         let before = read_info(dev)?;
-        let packet = encode_calibration_change(&before, word, order).map_err(io::Error::other)?;
+        let packet = encode_calibration_change(&before, word, order)
+            .map_err(|why| refusal(io::ErrorKind::Other, why))?;
         let mut want = before.calibration;
         *if h == Header::DLed1 {
             &mut want.d_led1
@@ -1016,6 +1041,23 @@ impl Fusion2 {
         for h in &mut self.headers {
             h.last_frame = None;
         }
+    }
+
+    /// After a failed send: the page shows `before` again, the last state the board got. Painted
+    /// colours stay, so they can be sent again. Nothing is assumed on the controller, and the
+    /// next call re-reads 0x60 (length classes).
+    fn roll_back(&mut self, (zones, headers): ([ZoneState; 5], [HeaderState; 2])) {
+        self.zones = zones;
+        for (h, old) in self.headers.iter_mut().zip(headers) {
+            // a part of a longer frame may be lit: the next one has to darken it
+            let lit = h.lit.max(old.lit);
+            let painted = std::mem::replace(h, HeaderState { lit, ..old }).leds;
+            if painted.len() == h.leds.len() {
+                h.leds = painted;
+            }
+        }
+        self.forget_hardware_state();
+        self.dev = None;
     }
 
     /// Stores the calibration if it changed since the last save (set and apply_scene alike).
@@ -1094,12 +1136,9 @@ impl Fusion2 {
                     .group("Controller"),
             );
             out.push(
-                Control::new(
-                    "reset",
-                    "Reset lighting (all effects and per-LED mode off)",
-                    Kind::Action,
-                )
-                .group("Controller"),
+                Control::new("reset", "Reset lighting", Kind::Action)
+                    .group("Controller")
+                    .help("Turns every zone's effect off, Per LED too."),
             );
         }
         for (zi, zone) in Zone::ALL.into_iter().enumerate() {
@@ -1111,7 +1150,7 @@ impl Fusion2 {
             out.push(
                 Control::new(
                     &id("mode"),
-                    "Mode",
+                    "Effect",
                     Kind::Choice {
                         options: labels,
                         index,
@@ -1168,12 +1207,8 @@ impl Fusion2 {
                     unit: String::new(),
                 };
                 if matches!(k, Pulse | Flash | DoubleFlash) {
-                    let c = Control::new(
-                        &id("colors"),
-                        "Palette colours (0 = this colour)",
-                        slider(z.e.colors, 0.0),
-                    );
-                    out.push(c.group(group));
+                    let c = Control::new(&id("colors"), "Palette colours", slider(z.e.colors, 0.0));
+                    out.push(c.group(group).help("At 0, only the colour above is used."));
                 }
                 if k == ColorCycle {
                     let n = if z.e.colors == 0 { 7 } else { z.e.colors };
@@ -1203,14 +1238,22 @@ impl Fusion2 {
                 max_leds: MAX_ARGB_LEDS,
                 colors: hs.leds.clone(),
             };
-            out.push(Control::new(&id("leds"), "LEDs", strip).group(group));
+            out.push(
+                Control::new(&id("leds"), "LEDs", strip)
+                    .group(group)
+                    .help("These colours show only with the effect Per LED."),
+            );
             out.push(
                 Control::new(
                     &id("ruler"),
                     "Calibration ruler",
                     Kind::Toggle(Some(hs.ruler)),
                 )
-                .group(group),
+                .group(group)
+                .help(
+                    "Lights LEDs up to the LED count: every 10th is blue, the last is red, the \
+                     others are dim white. The count is right when the strip's last LED is red.",
+                ),
             );
             let options = ColorOrder::ALL
                 .iter()
@@ -1231,7 +1274,11 @@ impl Fusion2 {
                     "Test colour order",
                     Kind::Toggle(Some(hs.order_test)),
                 )
-                .group(group),
+                .group(group)
+                .help(
+                    "Lights the first two LEDs. Choose the colours you see, and the colour order \
+                     is set.",
+                ),
             );
             // The firmware's own effects use the controller's stored order, not ours.
             let mut write = Control::new(
@@ -1281,9 +1328,10 @@ impl Fusion2 {
             return Ok(out);
         }
         let (key, field) = id.split_once('.').unwrap_or((id, ""));
-        let zi = ZONE_KEYS.iter().position(|k| *k == key).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidInput, format!("{id} is read-only"))
-        })?;
+        let zi = ZONE_KEYS
+            .iter()
+            .position(|k| *k == key)
+            .ok_or_else(|| refusal(io::ErrorKind::InvalidInput, format!("{id} is read-only")))?;
         let zone = Zone::ALL[zi];
         let mut out = Vec::new();
         let z = &mut self.zones[zi];
@@ -1379,8 +1427,13 @@ impl Fusion2 {
         let hi = h as usize;
         let send = match self.direct[hi] {
             Some(known) => known != want[hi],
-            // Unknown register: leave it alone while the header stays "Unchanged".
-            None => want[hi] || self.zones[header_zone_index(h)].mode != Mode::Unchanged,
+            // Unknown register: leave it alone while the header stays "Unchanged", unless a
+            // failed change may have left our own bit in it (#343).
+            None => {
+                want[hi]
+                    || self.direct_touched
+                    || self.zones[header_zone_index(h)].mode != Mode::Unchanged
+            }
         };
         send.then(|| [0, 1].map(|i| self.direct[i] != Some(want[i])))
     }
@@ -1410,6 +1463,7 @@ impl Fusion2 {
             }
             self.direct[i] = Some(want[i]);
         }
+        self.direct_touched = true;
         direct_mode(want[0], want[1])
     }
 
@@ -1538,20 +1592,26 @@ impl Device for Fusion2 {
             }
         }
         let sent = coalesce(packets);
+        if sent.is_empty()
+            && let Err(e) = self.send_all(&[])
+        {
+            self.roll_back((before.0, before.1));
+            return Err((0, e));
+        }
         for (k, (_, p)) in sent.iter().enumerate() {
             if let Err(e) = self.send_all(&[*p]) {
                 // The first change with anything (or a write that replaced it) not sent yet.
                 let i = sent[k..].iter().map(|(i, _)| *i).min().unwrap_or(0);
-                // Show what one set at a time would: the changes up to the failed one, not
-                // the whole planned scene. Then nothing is assumed on the controller.
+                // Show what one set at a time would: the changes before the failed one, not
+                // the whole planned scene.
                 (self.zones, self.headers, self.direct, self.info) = before;
-                for (id, value) in &changes[..=i.min(changes.len() - 1)] {
+                for (id, value) in &changes[..i] {
                     if self.plan(id, value).is_err() {
                         break;
                     }
                 }
-                self.forget_hardware_state();
-                self.dev = None;
+                let reached = (self.zones.clone(), self.headers.clone());
+                self.roll_back(reached);
                 return Err((i, e));
             }
         }
@@ -1585,12 +1645,15 @@ impl Device for Fusion2 {
             }
             return r;
         }
+        let before = (self.zones.clone(), self.headers.clone());
         let packets = self.plan(control, value)?;
         if let Err(e) = self.send_all(&packets) {
-            // The caches above were committed before the I/O: drop them and re-read 0x60
-            // (length classes) on the next call.
-            self.forget_hardware_state();
-            self.dev = None;
+            // A failed reset may have emptied some slots: the modes stay unknown.
+            let shown = match control {
+                "reset" => (self.zones.clone(), self.headers.clone()),
+                _ => before,
+            };
+            self.roll_back(shown);
             return Err(e);
         }
         self.save_calibration_if_changed()
@@ -1719,7 +1782,12 @@ fn scene_plan(scene: &Scene, headers: &[HeaderState; 2], brightness: [u8; 5]) ->
 }
 
 impl Fusion2 {
+    /// With nothing to send, asks the controller for its info block instead, as opening it does:
+    /// a change that is already shown counts as done only if the controller is still there (#343).
     fn send_all(&mut self, packets: &[Packet]) -> io::Result<()> {
+        if packets.is_empty() {
+            return read_info(self.dev.as_deref().unwrap()).map(drop);
+        }
         for p in packets {
             if (CMD_EFFECT_BASE..CMD_APPLY).contains(&p[1]) {
                 // Flash wear on effect writes is unknown: at most one every 100 ms.
@@ -2818,6 +2886,7 @@ mod tests {
         reply_len: usize,
         /// Fails every send of this command, like an unplug mid-way.
         fail_cmd: Option<u8>,
+        gone: bool,
     }
 
     impl FakeIo {
@@ -2825,11 +2894,15 @@ mod tests {
             Box::new(Self {
                 reply_len: 64,
                 fail_cmd: None,
+                gone: false,
             })
         }
     }
 
     impl FeatureIo for FakeIo {
+        fn gone(&self) -> bool {
+            self.gone
+        }
         fn send_feature(&self, report: &[u8]) -> io::Result<()> {
             if self.fail_cmd == Some(report[1]) {
                 Err(io::Error::new(io::ErrorKind::NotFound, "unplugged"))
@@ -2855,6 +2928,307 @@ mod tests {
             .is_err()
         );
         assert!(read_info(&*FakeIo::ok()).is_ok());
+    }
+
+    fn shown_mode(d: &mut Fusion2, id: &str) -> Kind {
+        let c = d.controls().unwrap();
+        c.into_iter().find(|c| c.id == id).unwrap().kind
+    }
+
+    #[test]
+    fn a_change_the_board_never_got_isnt_shown_as_done() {
+        let mut d = driver();
+        d.calibration_loaded = true;
+        d.save_calibration = false;
+        d.dev = Some(FakeIo::ok());
+        d.set(
+            "accent.mode",
+            &mode_index(Zone::ChipsetAccent, Mode::Effect(EffectKind::Static)),
+        )
+        .unwrap();
+        let before = shown_mode(&mut d, "accent.mode");
+        d.dev = Some(Box::new(FakeIo {
+            fail_cmd: Some(d.zones[zone_index(Zone::ChipsetAccent)].sent.unwrap()[1]),
+            ..*FakeIo::ok()
+        }));
+        let off = mode_index(Zone::ChipsetAccent, Mode::Effect(EffectKind::Off));
+        assert!(d.set("accent.mode", &off).is_err());
+        d.attach(FakeIo::ok(), Settings::new).unwrap(); // back again
+        assert_eq!(shown_mode(&mut d, "accent.mode"), before);
+    }
+
+    /// A repeat has nothing to send, so the driver asks for the info block: a lost controller
+    /// answers nothing.
+    #[test]
+    fn a_repeated_change_on_a_lost_controller_isnt_reported_as_done() {
+        for scene in [false, true] {
+            let (mut d, log) = logged_driver();
+            let changes = match scene {
+                true => d.scene(&Scene::Static([1, 2, 3])).changes,
+                false => vec![(
+                    "accent.mode".to_string(),
+                    mode_index(Zone::ChipsetAccent, Mode::Effect(EffectKind::Static)),
+                )],
+            };
+            let run = |d: &mut Fusion2| match scene {
+                true => d.apply_scene(&changes).map_err(|(i, _)| i),
+                false => d.set(&changes[0].0, &changes[0].1).map_err(|_| 0),
+            };
+            run(&mut d).unwrap();
+            log.0.lock().unwrap().clear();
+            run(&mut d).unwrap();
+            assert_eq!(*log.0.lock().unwrap(), [query_info().to_vec()], "one read");
+            d.dev = Some(Box::new(FakeIo {
+                fail_cmd: Some(query_info()[1]),
+                ..*FakeIo::ok()
+            }));
+            assert_eq!(run(&mut d), Err(0), "scene: {scene}");
+            log.0.lock().unwrap().clear();
+            d.dev = Some(Box::new(log.clone())); // back again: now it is sent
+            run(&mut d).unwrap();
+            assert!(!last_effects(&log).is_empty(), "scene: {scene}");
+        }
+    }
+
+    /// What each zone's lights show: a header in per-LED mode its `leds` first LEDs, any other
+    /// zone its applied slot.
+    fn lights(s: &SimState, leds: usize) -> Vec<(bool, Vec<u8>)> {
+        let slot = |z: Zone| {
+            (
+                false,
+                s.applied[z.slot() as usize].map_or(vec![], Vec::from),
+            )
+        };
+        let zone = |z| match header_of(z) {
+            Some(h) if s.mask & (1 << h as u8) != 0 => {
+                (true, s.frames[h as usize][..leds * 3].to_vec())
+            }
+            _ => slot(z),
+        };
+        Zone::ALL.map(zone).to_vec()
+    }
+
+    /// A driver on a simulated board, after `setup`; each header has `leds` LEDs.
+    fn sim_board(
+        leds: usize,
+        setup: &[(&str, Value)],
+    ) -> (Fusion2, std::sync::Arc<std::sync::Mutex<SimState>>) {
+        let sim = std::sync::Arc::new(std::sync::Mutex::new(SimState {
+            mask: 0,
+            lengths: [0; 3],
+            staged: [None; 8],
+            applied: [None; 8],
+            frames: [vec![0xaa; 3072], vec![0xaa; 3072]],
+            fail_at: None,
+            sent: 0,
+            log: Vec::new(),
+        }));
+        let mut d = Fusion2::new(None);
+        d.save_calibration = false;
+        d.sleep = |_| {};
+        let count = |h: &str| (format!("{h}.leds.count"), leds.to_string());
+        let saved = [count("d_led1"), count("d_led2")].into();
+        d.attach(Box::new(Sim(sim.clone())), || saved).unwrap();
+        for (id, v) in setup {
+            d.set(id, v).unwrap();
+        }
+        sim.lock().unwrap().sent = 0;
+        (d, sim)
+    }
+
+    /// A part of a longer frame may be on the strip when its change fails: the old, shorter
+    /// count again still darkens what lies past it.
+    #[test]
+    fn after_a_failed_longer_count_the_old_one_leaves_nothing_lit_past_it() {
+        for (few, many) in [(10, 200), (100, 300)] {
+            let start = || sim_board(few, &[("d_led1.ruler", Value::Bool(true))]);
+            let longer = Value::LedCount(many);
+            let (mut d, sim) = start();
+            d.set("d_led1.leds", &longer).unwrap();
+            let frames = sim.lock().unwrap().sent;
+            assert!(frames > 3, "{frames}");
+            for k in 0..frames {
+                let (mut d, sim) = start();
+                sim.lock().unwrap().fail_at = Some(k);
+                d.set("d_led1.leds", &longer).unwrap_err();
+                d.attach(Box::new(Sim(sim.clone())), Settings::new).unwrap();
+                d.set("d_led1.leds", &Value::LedCount(few)).unwrap();
+                // 0xaa: never written
+                let past = &sim.lock().unwrap().frames[0][few * 3..];
+                let lit = past.iter().filter(|b| ![0, 0xaa].contains(*b)).count();
+                assert_eq!(lit, 0, "{few} to {many} LEDs, failed at frame {k}");
+            }
+        }
+    }
+
+    /// The same for a scene: the page shows the changes before the failed one, and the scene
+    /// again or the one before it is sent in full.
+    #[test]
+    fn after_a_scene_failed_at_any_frame_both_scenes_are_sent_again() {
+        let old = Scene::Static([1, 2, 3]);
+        let start = || {
+            let (mut d, sim) = sim_board(100, &[("d_led1.ruler", Value::Bool(true))]);
+            d.apply_scene(&d.scene(&old).changes).unwrap();
+            d.set("d_led2.mode", &mode_index(Zone::DLed2, Mode::Direct))
+                .unwrap();
+            sim.lock().unwrap().sent = 0;
+            (d, sim)
+        };
+        let new = Scene::TwoColour([255, 0, 0], [0, 0, 255]);
+        let (mut d, sim) = start();
+        let changes = d.scene(&new).changes;
+        d.apply_scene(&changes).unwrap();
+        let frames = sim.lock().unwrap().sent;
+        assert!(frames > 10, "{frames}");
+        for (k, next) in (0..frames).flat_map(|k| [(k, new), (k, old)]) {
+            let (mut want, want_sim) = start();
+            want.apply_scene(&want.scene(&next).changes).unwrap();
+            let (mut d, sim) = start();
+            sim.lock().unwrap().fail_at = Some(k);
+            let (i, _) = d.apply_scene(&changes).unwrap_err();
+            let (mut one, _) = start();
+            for (id, v) in &changes[..i] {
+                one.set(id, v).unwrap();
+            }
+            assert_eq!(page(&d), page(&one), "frame {k}, change {i}");
+            d.attach(Box::new(Sim(sim.clone())), Settings::new).unwrap();
+            d.apply_scene(&d.scene(&next).changes).unwrap();
+            let s = sim.lock().unwrap();
+            assert_eq!(
+                lights(&s, 100),
+                lights(&want_sim.lock().unwrap(), 100),
+                "frame {k}, then {next:?}"
+            );
+        }
+    }
+
+    /// #343: a part of a failed change may have reached the board, so the same change again and
+    /// the old look again are both really sent, whichever frame of the change failed.
+    #[test]
+    fn after_a_failure_at_any_frame_the_change_and_the_old_look_are_sent_again() {
+        const LEDS: usize = 100;
+        let effect = |z, k| mode_index(z, Mode::Effect(k));
+        let accent = |k| ("accent.mode", effect(Zone::ChipsetAccent, k));
+        let d1 = |k| ("d_led1.mode", effect(Zone::DLed1, k));
+        let d2 = |k| ("d_led2.mode", effect(Zone::DLed2, k));
+        let per_led1 = ("d_led1.mode", mode_index(Zone::DLed1, Mode::Direct));
+        let per_led2 = ("d_led2.mode", mode_index(Zone::DLed2, Mode::Direct));
+        let on = |id| (id, Value::Bool(true));
+        let off = |id| (id, Value::Bool(false));
+        use EffectKind::{Off, Pulse, Static};
+        type Change = (&'static str, Value);
+        // what is set first, the change that fails, and what chooses the old look again
+        let cases: Vec<(Vec<Change>, Change, Option<Change>)> = vec![
+            (vec![accent(Static)], accent(Off), Some(accent(Static))),
+            (vec![accent(Static)], accent(Pulse), Some(accent(Static))),
+            (
+                vec![accent(Static), ("accent.color", Value::Color([1, 2, 3]))],
+                ("accent.color", Value::Color([9, 9, 9])),
+                Some(("accent.color", Value::Color([1, 2, 3]))),
+            ),
+            (
+                vec![accent(Static)],
+                ("accent.white_balance", Value::Index(3)),
+                Some(("accent.white_balance", Value::Index(0))),
+            ),
+            (vec![d2(Static)], per_led2.clone(), Some(d2(Static))),
+            (vec![per_led2.clone()], d2(Static), Some(per_led2.clone())),
+            (
+                vec![per_led1.clone(), per_led2.clone()],
+                d2(Static),
+                Some(per_led2.clone()),
+            ),
+            (
+                vec![d1(Static), d2(Static)],
+                per_led2.clone(),
+                Some(d2(Static)),
+            ),
+            (
+                vec![per_led2.clone(), ("d_led2.order", Value::Index(0))],
+                ("d_led2.order", Value::Index(1)),
+                Some(("d_led2.order", Value::Index(0))),
+            ),
+            (
+                vec![per_led2.clone()],
+                ("d_led2.leds", Value::LedCount(300)),
+                Some(("d_led2.leds", Value::LedCount(LEDS))),
+            ),
+            // a header that has no effect chosen
+            (vec![], on("d_led1.ruler"), Some(off("d_led1.ruler"))),
+            (
+                vec![on("d_led1.ruler")],
+                off("d_led1.ruler"),
+                Some(on("d_led1.ruler")),
+            ),
+            (
+                vec![],
+                on("d_led2.order_test"),
+                Some(off("d_led2.order_test")),
+            ),
+            (
+                vec![on("d_led2.order_test")],
+                off("d_led2.order_test"),
+                Some(on("d_led2.order_test")),
+            ),
+            (
+                vec![accent(Static), per_led1],
+                ("reset", Value::Trigger),
+                None,
+            ),
+        ];
+        for (n, (setup, change, old)) in cases.into_iter().enumerate() {
+            let start = || sim_board(LEDS, &setup);
+            let (mut d, sim) = start();
+            let old_look = lights(&sim.lock().unwrap(), LEDS);
+            d.set(change.0, &change.1).unwrap();
+            let new_look = lights(&sim.lock().unwrap(), LEDS);
+            let frames = sim.lock().unwrap().sent;
+            assert!(frames > 0, "case {n} sends something");
+            let again = [(Some(&change), &new_look), (old.as_ref(), &old_look)];
+            for (k, (next, look)) in (0..frames).flat_map(|k| again.map(|a| (k, a))) {
+                let Some((id, value)) = next else { continue };
+                let (mut d, sim) = start();
+                let before = page(&d);
+                sim.lock().unwrap().fail_at = Some(k);
+                d.set(change.0, &change.1).unwrap_err();
+                let at = format!(
+                    "case {n}, {} failed at frame {k}, then {id} {value:?}",
+                    change.0
+                );
+                match change.0 {
+                    "reset" => assert!(d.zones.iter().all(|z| z.mode == Mode::Unchanged), "{at}"),
+                    _ => assert_eq!(page(&d), before, "{at}"),
+                }
+                d.attach(Box::new(Sim(sim.clone())), Settings::new).unwrap();
+                sim.lock().unwrap().log.clear();
+                d.set(id, value).unwrap();
+                let s = sim.lock().unwrap();
+                assert!(!s.log.is_empty(), "{at}: nothing sent");
+                assert_eq!(lights(&s, LEDS), *look, "{at}");
+                for z in Zone::ALL {
+                    shows(&d, &s, z).unwrap_or_else(|e| panic!("{at}: {e}"));
+                }
+            }
+        }
+    }
+
+    /// #341: a refresh sends nothing, so it has to ask whether the controller is still there.
+    #[test]
+    fn a_refresh_notices_a_lost_controller_and_forgets_what_it_showed() {
+        let (mut d, _) = logged_driver();
+        let stat = mode_index(Zone::LedC1, Mode::Effect(EffectKind::Static));
+        d.set("led_c1.mode", &stat).unwrap();
+        d.controls().unwrap();
+        d.dev = Some(Box::new(FakeIo {
+            gone: true,
+            ..*FakeIo::ok()
+        }));
+        assert_eq!(d.controls().unwrap_err().kind(), io::ErrorKind::NotFound);
+        assert!(d.dev.is_none(), "closed");
+        assert!(
+            d.zones.iter().all(|z| z.sent.is_none()),
+            "sent again next time"
+        );
     }
 
     #[test]
@@ -3185,6 +3559,21 @@ mod tests {
         Ok(())
     }
 
+    /// What the page shows, without the painted colours, which outlive a failed send.
+    fn page(d: &Fusion2) -> Vec<(String, Kind)> {
+        let mut c: Vec<_> = d
+            .build_controls()
+            .into_iter()
+            .map(|c| (c.id, c.kind))
+            .collect();
+        for (_, k) in &mut c {
+            if let Kind::Strip { colors, .. } = k {
+                colors.clear();
+            }
+        }
+        c
+    }
+
     #[test]
     fn model_check_against_a_simulated_controller() {
         use std::sync::{Arc, Mutex};
@@ -3270,6 +3659,7 @@ mod tests {
                 }
             }
             let mask_before = sim.lock().unwrap().mask;
+            let before = page(&d);
             match d.set(&id, &value) {
                 Ok(()) => {
                     ok += 1;
@@ -3301,6 +3691,9 @@ mod tests {
                 Err(_) if d.dev.is_none() => {
                     // An injected send failure: re-open (re-reads 0x60), and nothing is known.
                     failed += 1;
+                    if id != "reset" {
+                        assert_eq!(page(&d), before, "step {step}, after a failed {id}");
+                    }
                     d.attach(Box::new(Sim(sim.clone())), Settings::new).unwrap();
                     dirty = [true; 5];
                     unnoticed = false;
@@ -3504,6 +3897,7 @@ mod tests {
             Box::new(FakeIo {
                 reply_len: 64,
                 fail_cmd: Some(CMD_APPLY),
+                gone: false,
             })
         };
         let (mut d, _) = logged_driver();
@@ -3544,6 +3938,34 @@ mod tests {
                 "refused: {refuse}"
             );
         }
+
+        // After a start without calibration.conf, the orders the controller told are nothing to
+        // save: a scene must not replace a file put in place since (#482). In this test because
+        // it's the only one that writes this section.
+        let mut d = Fusion2::new(None);
+        d.sleep = |_| {};
+        let id = d.id();
+        config::save(&id, &Settings::new()).unwrap();
+        d.attach(FakeIo::ok(), || config::load(&id)).unwrap();
+        assert!(d.headers.iter().all(|h| h.order.is_some()), "told");
+        let mine: Settings = [
+            ("accent.white_balance.value", "Strong"),
+            ("d_led2.leds.count", "24"),
+        ]
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .into();
+        config::save(&id, &mine).unwrap();
+        let changes = d.scene(&Scene::Static([1, 2, 3])).changes;
+        d.apply_scene(&changes).unwrap();
+        assert_eq!(config::load(&id), mine);
+        // a change that couldn't be saved is still due after a reopen
+        d.headers[1].leds = vec![None; 7];
+        d.dev = None;
+        d.attach(FakeIo::ok(), || unreachable!("loaded once"))
+            .unwrap();
+        d.apply_scene(&changes).unwrap();
+        assert_eq!(config::load(&id)["d_led2.leds.count"], "7");
+        config::save(&id, &Settings::new()).unwrap();
     }
 
     #[test]
@@ -3557,11 +3979,8 @@ mod tests {
         let (i, _) = d.apply_scene(&changes).unwrap_err();
         let stat = |z| Mode::Effect(EffectKind::Static) == d.zones[zone_index(z)].mode;
         assert_eq!(changes[i].0, "accent.mode");
-        assert!(
-            stat(Zone::LedC1) && stat(Zone::ChipsetAccent),
-            "up to the failed change"
-        );
-        for z in [Zone::LedC2, Zone::DLed1, Zone::DLed2] {
+        assert!(stat(Zone::LedC1), "up to the failed change");
+        for z in [Zone::ChipsetAccent, Zone::LedC2, Zone::DLed1, Zone::DLed2] {
             assert_eq!(
                 d.zones[zone_index(z)].mode,
                 Mode::Unchanged,
@@ -3652,10 +4071,7 @@ mod tests {
         d.calibration_loaded = true;
         d.save_calibration = false;
         d.sleep = record_sleep;
-        d.dev = Some(Box::new(FakeIo {
-            reply_len: 64,
-            fail_cmd: None,
-        }));
+        d.dev = Some(FakeIo::ok());
         let stat = mode_index(Zone::DLed1, Mode::Effect(EffectKind::Static));
         d.set("d_led1.mode", &stat).unwrap(); // cc 32 00, effect, apply
         d.set("d_led1.color", &Value::Color([1, 2, 3])).unwrap(); // a second effect at once

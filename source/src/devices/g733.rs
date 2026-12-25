@@ -6,12 +6,13 @@
 
 use crate::hidpp::{self, Hidpp};
 use crate::model::{
-    Control, Device, DeviceKind, Kind, Reconnect, Rgb, Scene, ScenePlan, Value, Watcher,
+    Control, Device, DeviceKind, Kind, Reconnect, Rgb, Scene, ScenePlan, Value, Watcher, refusal,
 };
 use crate::transport::hidraw;
 use std::io::{self, Read, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::mpsc::{SyncSender, sync_channel};
 use std::time::Duration;
 
 /// How long the watcher waits after the headset's event before the worker reads it, so a
@@ -243,6 +244,7 @@ pub fn set_auto_off(minutes: u8) -> [u8; 1] {
 
 const VID: u16 = 0x046D;
 const PID: u16 = 0x0AFE;
+const ID: &str = "g733:046d:0afe";
 /// HID++ 2.0 "not allowed": the headset is off or out of range while the dongle still answers.
 /// Some 0afe units also return it for 8070 getInfo while on, so liveness comes from 1F20 first.
 const ERR_NOT_ALLOWED: u8 = 0x05;
@@ -251,6 +253,9 @@ const ERR_NOT_ALLOWED: u8 = 0x05;
 const DEFAULT_RGB: Rgb = [0xFF, 0xFF, 0xFF];
 const DEFAULT_PERIOD_MS: u16 = 5000;
 const DEFAULT_INTENSITY: u8 = 100;
+/// Why the headset's own equalizer is off (#37), and where the one that works is.
+const EQ_REFUSED: &str =
+    "the headset refuses changes to it. Use the page \"G733 sound (on this PC)\" instead";
 const EFFECTS: [&str; 4] = ["Off", "Static", "Breathing", "Colour cycle"];
 /// The colour cycle's index in `EFFECTS`, and the factory lighting (#38).
 const CYCLE: u8 = 3;
@@ -261,34 +266,38 @@ const ZONES: [(u8, &str, &str); 2] = [
     (ZONE_PRIMARY, "primary", "Top LEDs"),
 ];
 /// Auto power-off choices in minutes; 0 is never. A value the headset reports outside this
-/// list is added to it.
+/// list is added at its end: a choice arrives as a position, so these must keep theirs (#337).
 const AUTO_OFF_MINUTES: [u8; 6] = [0, 5, 10, 15, 30, 60];
 
 /// Finds the G733's HID++ node (vendor page 0xFF43) without opening it.
 pub fn probe() -> io::Result<Vec<Box<dyn Device>>> {
-    Ok(hidraw::find(VID, PID)
+    let mut nodes = hidraw::find(VID, PID);
+    nodes.retain(|n| {
+        n.report_descriptor()
+            .is_ok_and(|d| d.windows(3).any(|w| w == [0x06, 0x43, 0xFF]))
+    });
+    let headsets = headsets(nodes).into_iter();
+    Ok(headsets.map(|h| Box::new(h) as Box<dyn Device>).collect())
+}
+
+fn headsets(nodes: Vec<hidraw::HidrawNode>) -> Vec<G733<std::fs::File>> {
+    super::unit_ids(ID, nodes)
         .into_iter()
-        .filter(|n| {
-            n.report_descriptor()
-                .is_ok_and(|d| d.windows(3).any(|w| w == [0x06, 0x43, 0xFF]))
-        })
-        .map(|node| {
+        .map(|(id, node)| {
             let watched = node.clone();
-            let open = move || {
-                let file = hidpp::open_hidraw(&node.dev)?;
-                hidraw::verify(&file, &node)?;
-                Ok(file)
-            };
+            let open = move || hidraw::open_with(&node, |p| hidpp::open_hidraw(p));
             // a handle of its own, read-only and blocking: hidraw gives every open handle its
             // own copy of each report, so the worker's replies stay where they are
             let watch = move || {
-                let file = std::fs::File::open(&watched.dev)?;
-                hidraw::verify(&file, &watched)?;
+                let file = hidraw::open_with(&watched, |p| std::fs::File::open(p))?;
                 Ok(Box::new(file) as Box<dyn Read + Send>)
             };
-            Box::new(G733::new(open).watching(watch)) as Box<dyn Device>
+            let mut headset = G733::new(open).watching(watch);
+            headset.gone = |file| hidraw::gone(file);
+            headset.id = id;
+            headset
         })
-        .collect())
+        .collect()
 }
 
 /// What the app last wrote to one lighting zone: the headset reports only the effect.
@@ -366,15 +375,24 @@ struct Info {
 }
 
 pub struct G733<T: Read + Write> {
+    id: String,
     open: Box<dyn FnMut() -> io::Result<T> + Send>,
+    /// Whether a handle's device was unplugged; a simulated headset never is.
+    gone: fn(&T) -> bool,
     session: Option<Session<T>>,
     lights: [Light; 2],
+    /// The user's colour, period and brightness for each zone, kept when `lights` is forgotten
+    /// or the effect doesn't use them: never shown, but sent with the next effect (#380).
+    own: [Light; 2],
     /// The last read found the headset on.
     on: bool,
     /// For `take_reconnected`.
     reconnected: Option<Reconnect>,
     /// Opens the watcher's handle; taken when the worker asks for the watcher.
     watch: Option<WatchOpen>,
+    /// Tells a watcher whose handle died that the headset was reached again. No buffer, so
+    /// only a watcher waiting for it right then is told.
+    reached: Option<SyncSender<()>>,
     /// The watcher saw a 1F20 event since the last full read.
     pushed: Arc<AtomicBool>,
     /// The 1F20 feature index, for the watcher; 0 until a read has used it.
@@ -396,17 +414,21 @@ pub struct G733<T: Read + Write> {
     echo_spent: bool,
 }
 
-type WatchOpen = Box<dyn FnOnce() -> io::Result<Box<dyn Read + Send>> + Send>;
+type WatchOpen = Box<dyn FnMut() -> io::Result<Box<dyn Read + Send>> + Send>;
 
 impl<T: Read + Write> G733<T> {
     pub fn new(open: impl FnMut() -> io::Result<T> + Send + 'static) -> Self {
         Self {
+            id: ID.into(),
             open: Box::new(open),
+            gone: |_| false,
             session: None,
             lights: [Light::default(); 2],
+            own: [Light::default(); 2],
             on: false,
             reconnected: None,
             watch: None,
+            reached: None,
             pushed: Arc::default(),
             adc: Arc::default(),
             lost: false,
@@ -420,7 +442,7 @@ impl<T: Read + Write> G733<T> {
     /// With a watcher that reads the headset's events through the handle `open` gives.
     pub fn watching(
         mut self,
-        open: impl FnOnce() -> io::Result<Box<dyn Read + Send>> + Send + 'static,
+        open: impl FnMut() -> io::Result<Box<dyn Read + Send>> + Send + 'static,
     ) -> Self {
         self.watch = Some(Box::new(open));
         self
@@ -452,6 +474,9 @@ impl<T: Read + Write> G733<T> {
             // a timeout is restored at the next off read; fine while the handle opens.
             self.on &= !matches!(result, Err(hidpp::Error::Io(_)));
         }
+        if let (Some(_), Some(reached)) = (&self.session, &self.reached) {
+            let _ = reached.try_send(());
+        }
         result.map_err(to_io)
     }
 
@@ -481,7 +506,7 @@ impl<T: Read + Write> G733<T> {
             "battery",
             "Battery",
             Kind::Readout(format!(
-                "{}% (estimate, {} mV){}",
+                "{} % (estimate, {} mV){}",
                 battery.percent,
                 battery.millivolts,
                 if battery.charging { ", charging" } else { "" }
@@ -550,7 +575,7 @@ impl<T: Read + Write> G733<T> {
             } else {
                 format!("{hz} Hz")
             };
-            let mut band = slider(
+            let band = slider(
                 &format!("eq.{b}"),
                 &label,
                 gains[b] as f32,
@@ -559,8 +584,8 @@ impl<T: Read + Write> G733<T> {
                 1.0,
                 "dB",
             )
-            .group("Equalizer");
-            band.enabled = false;
+            .group("Equalizer")
+            .unavailable(Some(EQ_REFUSED));
             out.push(band);
         }
         let minutes = s
@@ -610,7 +635,10 @@ impl<T: Read + Write> G733<T> {
                 return Err(hidpp::Error::BadParams);
             }
             // Changes go into a copy, kept only once the headset accepted them.
-            let mut next = self.lights[zone];
+            let mut next = Light {
+                effect: self.lights[zone].effect,
+                ..self.own[zone]
+            };
             let index = match (field, value) {
                 ("effect", Value::Index(i)) if *i < EFFECTS.len() => *i as u8,
                 (_, _) => {
@@ -634,6 +662,8 @@ impl<T: Read + Write> G733<T> {
                         _ => matches!(effect, 2 | 3),
                     };
                     if !uses {
+                        // not sent, but kept for when an effect that uses it is chosen (#380)
+                        self.own[zone] = next;
                         return Err(hidpp::Error::BadParams);
                     }
                     effect
@@ -648,7 +678,7 @@ impl<T: Read + Write> G733<T> {
                 &set_zone_effect(ZONES[zone].0, &effect, false),
             )?;
             next.remember(&effect);
-            self.lights[zone] = next;
+            (self.lights[zone], self.own[zone]) = (next, next);
             // known again: the cycle check can see a reboot
             self.lost = false;
             self.forgotten = false;
@@ -762,7 +792,7 @@ impl<T: Read + Write> Session<T> {
 
 impl<T: Read + Write + Send> Device for G733<T> {
     fn id(&self) -> String {
-        "g733:046d:0afe".into()
+        self.id.clone()
     }
     fn name(&self) -> String {
         "Logitech G733".into()
@@ -772,6 +802,10 @@ impl<T: Read + Write + Send> Device for G733<T> {
     }
     fn controls(&mut self) -> io::Result<Vec<Control>> {
         self.with(Self::read_controls)
+    }
+    fn gone(&self) -> bool {
+        let session = self.session.as_ref();
+        session.is_some_and(|s| (self.gone)(s.hidpp.io()))
     }
     fn set(&mut self, control: &str, value: &Value) -> io::Result<()> {
         self.with(|d| d.write(control, value))
@@ -802,25 +836,32 @@ impl<T: Read + Write + Send> Device for G733<T> {
     /// nothing when it goes off). Any other report is skipped, and every report until a read
     /// has found the 1F20 index (the app may start while the headset is off).
     fn watcher(&mut self) -> Option<Watcher> {
-        let open = self.watch.take()?;
+        let mut open = self.watch.take()?;
         // without a watcher the timed refresh still reads the headset
         let mut port = open()
             .map_err(|e| eprintln!("G733: not watching for events: {e}"))
             .ok()?;
         let (pushed, adc) = (self.pushed.clone(), self.adc.clone());
-        // shortcut: a read error (the receiver unplugged, maybe a USB reset on resume) ends the
-        // watching for good, and a replugged receiver is read at the timed refresh only;
-        // watch again from the worker if replugging turns out common.
+        // After a read error (the receiver unplugged, maybe a USB reset on resume) it waits,
+        // without polling, until the worker has reached the headset again, and then opens its
+        // handle anew (#370). It ends with the worker, which drops this device.
+        let (reached, back) = sync_channel(0);
+        self.reached = Some(reached);
         Some(Box::new(move || {
             let mut report = [0u8; 64];
             loop {
                 let len = match port.read(&mut report) {
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                    read => read?,
+                    Ok(0) | Err(_) => {
+                        back.recv().map_err(|_| io::ErrorKind::BrokenPipe)?;
+                        match open() {
+                            Ok(p) => port = p,
+                            Err(e) => eprintln!("G733: not watching for events: {e}"),
+                        }
+                        continue;
+                    }
+                    Ok(len) => len,
                 };
-                if len == 0 {
-                    return Err(io::ErrorKind::UnexpectedEof.into());
-                }
                 let event = hidpp::decode_notification(&report[..len], hidpp::DEVICE_INDEX_WIRED);
                 let index = adc.load(Ordering::Acquire);
                 if index != 0 && event.is_some_and(|n| n.feature_index == index && n.event == 0) {
@@ -961,7 +1002,6 @@ fn auto_off_choices(current: u8) -> Vec<u8> {
     let mut v = AUTO_OFF_MINUTES.to_vec();
     if !v.contains(&current) {
         v.push(current);
-        v.sort_unstable();
     }
     v
 }
@@ -982,7 +1022,7 @@ fn to_io(e: hidpp::Error) -> io::Error {
             io::Error::other("the headset is off or out of range")
         }
         hidpp::Error::BadParams => {
-            io::Error::new(io::ErrorKind::InvalidInput, "invalid G733 control value")
+            refusal(io::ErrorKind::InvalidInput, "invalid G733 control value")
         }
         e => io::Error::other(e.to_string()),
     }
@@ -1208,6 +1248,7 @@ mod tests {
 #[cfg(test)]
 mod driver_tests {
     use super::*;
+    use crate::worker::{Command, Update};
     use std::collections::VecDeque;
     use std::sync::{Arc, Mutex};
 
@@ -1428,7 +1469,7 @@ mod driver_tests {
         let c = d.controls().unwrap();
         assert_eq!(
             find(&c, "battery"),
-            &Kind::Readout("38% (estimate, 3769 mV)".into())
+            &Kind::Readout("38 % (estimate, 3769 mV)".into())
         );
         assert_eq!(find(&c, "firmware"), &Kind::Readout("U2 00.06".into()));
         let Kind::Choice { index, .. } = find(&c, "logo.effect") else {
@@ -1523,6 +1564,7 @@ mod driver_tests {
         let c = d.controls().unwrap();
         let band0 = c.iter().find(|c| c.id == "eq.0").unwrap();
         assert!(!band0.enabled);
+        assert_eq!(band0.unavailable.as_deref(), Some(EQ_REFUSED));
         assert!(matches!(band0.kind, Kind::Slider { value, .. } if value == 3.0));
         assert!(d.set("eq.0", &Value::Number(6.0)).is_err());
         let s = sim.lock().unwrap();
@@ -1687,6 +1729,193 @@ mod driver_tests {
         assert_eq!(lighting, d.volatile_controls());
     }
 
+    /// What happens to the headset, then the command sent.
+    type Step = (fn(&mut Sim), Command);
+
+    /// One start of the app on `sim`, through the worker. Returns the last page.
+    fn app_run(sim: &Arc<Mutex<Sim>>, given: Vec<Step>) -> Vec<Control> {
+        let shared = sim.clone();
+        let d = G733::new(move || {
+            Ok(Link {
+                sim: shared.clone(),
+                queue: VecDeque::new(),
+            })
+        });
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (utx, urx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            crate::worker::run(vec![Box::new(d)], rx, move |u| utx.send(u).unwrap())
+        });
+        let mut page = Vec::new();
+        // the start's own reads and restore are done once the first refresh is answered
+        let first: Step = (|_| {}, Command::Refresh);
+        for (n, (before, command)) in std::iter::once(first).chain(given).enumerate() {
+            before(&mut sim.lock().unwrap());
+            tx.send(command).unwrap();
+            loop {
+                let state = match urx.recv_timeout(Duration::from_secs(5)).unwrap() {
+                    Update::Devices(mut all) => all.remove(0),
+                    Update::Device(d) | Update::Pushed(d) => d,
+                    Update::Scene { .. } => continue,
+                };
+                let done = state.seq == n as u64 + 1;
+                page = state.controls;
+                if done {
+                    break;
+                }
+            }
+        }
+        drop(tx);
+        worker.join().unwrap();
+        // a restore after the last command shows on the page too
+        for u in urx.try_iter() {
+            if let Update::Device(d) = u {
+                page = d.controls;
+            }
+        }
+        page
+    }
+
+    /// #424: found in either order, each has its own id, and only the headset whose page it is
+    /// gets a change. What was saved for a single one is restored on the first alone.
+    #[test]
+    fn a_change_on_one_of_two_headsets_reaches_only_that_one() {
+        let _config = CONFIG.lock().unwrap_or_else(|e| e.into_inner());
+        let saved = [
+            (crate::restore::TOGGLE, "on"),
+            ("primary.effect", "choice:Off"),
+        ];
+        let saved = saved.map(|(k, v)| (k.to_string(), v.to_string())).into();
+        crate::config::save_in(crate::config::SETTINGS, ID, &saved).unwrap();
+        for swapped in [false, true] {
+            let nodes = hidraw::tests::Tree::new("headsets").two(swapped);
+            let ids: Vec<_> = headsets(nodes).iter().map(|h| h.id()).collect();
+            assert_eq!(ids, [ID, "g733:046d:0afe:usb-12/input2"]);
+            let (mut first, a) = g733(baseline());
+            let (mut second, b) = g733(baseline());
+            (first.id, second.id) = (ids[0].clone(), ids[1].clone());
+            let (tx, rx) = std::sync::mpsc::channel();
+            tx.send(Command::Set {
+                device: ids[1].clone(),
+                control: "sidetone".into(),
+                value: Value::Number(40.0),
+                seen: 0,
+            })
+            .unwrap();
+            drop(tx);
+            crate::worker::run(vec![Box::new(first), Box::new(second)], rx, |_| {});
+            let (a, b) = (a.lock().unwrap(), b.lock().unwrap());
+            assert_eq!((a.sidetone, b.sidetone), (0, 40));
+            assert_eq!((a.effects[1], b.effects), (0, [3, 3]), "restored");
+            assert_eq!(b.writes().len(), 1, "{:?}", b.writes());
+        }
+        crate::config::save_in(crate::config::SETTINGS, ID, &Default::default()).unwrap();
+    }
+
+    #[test]
+    fn an_effect_comes_with_the_users_own_values() {
+        let _config = CONFIG.lock().unwrap_or_else(|e| e.into_inner());
+        let id = ID;
+        let set = |control: &str, value| Command::Set {
+            device: id.into(),
+            control: control.into(),
+            value,
+            seen: 0,
+        };
+        let as_is: fn(&mut Sim) = |_| {};
+        let answer: fn(&mut Sim) = |s| s.mute_after = None;
+        // the next command's first request is answered, or its first two, then nothing is
+        let mute_1: fn(&mut Sim) = |s| s.mute_after = Some(s.log.len() + 1);
+        let mute_2: fn(&mut Sim) = |s| s.mute_after = Some(s.log.len() + 2);
+        let off: fn(&mut Sim) = |s| s.off = true;
+        let on: fn(&mut Sim) = |s| {
+            s.off = false;
+            s.reboot();
+        };
+        let (fixed, breathing, cycle) = (Value::Index(1), Value::Index(2), Value::Index(3));
+        let save = |values: &[(&str, &str)]| {
+            let mut all: crate::config::Settings = values
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            all.insert(crate::restore::TOGGLE.into(), "on".into());
+            crate::config::save_in(crate::config::SETTINGS, id, &all).unwrap();
+        };
+        let saved = |control: &str| {
+            crate::config::load_in(crate::config::SETTINGS, id)
+                .remove(control)
+                .unwrap_or_default()
+        };
+        let period = |page: &[Control]| match find(page, "logo.period") {
+            Kind::Slider { value, .. } => *value,
+            _ => panic!(),
+        };
+        let blue_fixed = [
+            ("logo.effect", "choice:Static"),
+            ("logo.color", "color:0000ff"),
+            ("logo.period", "number:3"),
+        ];
+        let blue = Kind::Color(Some([0, 0, 255]));
+
+        // after a start on Static, the cycle comes with the 3 s from before, in one frame
+        save(&blue_fixed);
+        let sim = g733(baseline()).1;
+        app_run(&sim, vec![]);
+        let at_start = sim.lock().unwrap().writes().len();
+        sim.lock().unwrap().log.clear();
+        let page = app_run(&sim, vec![(as_is, set("logo.effect", cycle.clone()))]);
+        assert_eq!(period(&page), 3.0);
+        assert_eq!(sim.lock().unwrap().writes().len(), at_start + 1);
+        assert_eq!(
+            period(&app_run(&sim, vec![])),
+            3.0,
+            "and so at the next start"
+        );
+
+        // a refresh that timed out in between: the driver forgot what the headset shows
+        save(&blue_fixed);
+        let steps = vec![
+            (mute_1, Command::Refresh),
+            (answer, set("logo.effect", breathing.clone())),
+        ];
+        let page = app_run(&g733(baseline()).1, steps);
+        assert_eq!((period(&page), find(&page, "logo.color")), (3.0, &blue));
+        assert_eq!(saved("logo.color"), "color:0000ff");
+
+        // the headset off at the start, or later, and an effect chosen before the app has read
+        // that it's back on
+        let rainbow = Command::Scene(Scene::Rainbow);
+        for command in [set("logo.effect", cycle.clone()), rainbow] {
+            for off_at_start in [true, false] {
+                save(&blue_fixed);
+                let sim = g733(baseline()).1;
+                sim.lock().unwrap().off = off_at_start;
+                let steps = vec![(off, Command::Refresh), (on, command.clone())];
+                assert_eq!(period(&app_run(&sim, steps)), 3.0);
+                assert_eq!(saved("logo.period"), "number:3");
+            }
+        }
+
+        // two changes accepted whose reads both failed: the later value is the one kept
+        save(&[
+            ("logo.effect", "choice:Colour cycle"),
+            ("logo.period", "number:3"),
+        ]);
+        let steps = vec![
+            (mute_2, set("logo.period", Value::Number(8.0))),
+            (
+                |s: &mut Sim| s.mute_after = Some(s.log.len() + 3),
+                set("logo.effect", breathing),
+            ),
+            (answer, set("logo.effect", fixed)),
+            (as_is, set("logo.effect", cycle)),
+        ];
+        let page = app_run(&g733(baseline()).1, steps);
+        assert_eq!(saved("logo.period"), "number:8");
+        assert_eq!(period(&page), 8.0);
+        crate::config::save_in(crate::config::SETTINGS, id, &Default::default()).unwrap();
+    }
+
     #[test]
     fn an_effect_that_wont_stick_is_restored_once_and_retried_once_through_the_worker() {
         use crate::worker::{self, Command, Update};
@@ -1718,6 +1947,7 @@ mod driver_tests {
             device: id.clone(),
             control: control.into(),
             value,
+            seen: 0,
         };
         send(set("logo.effect", Value::Index(1)));
         send(set(crate::restore::TOGGLE, Value::Bool(true)));
@@ -1781,6 +2011,30 @@ mod driver_tests {
         let s = sim.lock().unwrap();
         assert_eq!((s.sidetone, s.auto_off), (42, 15));
         assert_eq!(s.writes().len(), 2);
+    }
+
+    /// Another program's 20 minutes is on the page, and the time changes before the choice arrives:
+    /// the choice made is written, or nothing (#337).
+    #[test]
+    fn auto_off_sets_the_choice_shown_after_the_time_changed() {
+        for (now, usual) in [(5, true), (25, true), (5, false)] {
+            let (mut d, sim) = g733(Sim {
+                auto_off: 20,
+                ..baseline()
+            });
+            let c = d.controls().unwrap();
+            let Kind::Choice { options, index } = find(&c, "auto_off") else {
+                panic!()
+            };
+            assert_eq!(options[index.unwrap()], "20 min");
+            let label = if usual { "30 min" } else { "20 min" };
+            let at = options.iter().position(|o| o == label).unwrap();
+            sim.lock().unwrap().auto_off = now;
+            let set = d.set("auto_off", &Value::Index(at));
+            assert_eq!(set.is_ok(), usual, "{label} over {now} min: {set:?}");
+            let minutes = sim.lock().unwrap().auto_off;
+            assert_eq!(minutes, if usual { 30 } else { now });
+        }
     }
 
     #[test]
@@ -1853,7 +2107,11 @@ mod driver_tests {
     ) {
         let (d, sim) = g733(sim);
         let (reports, rx) = std::sync::mpsc::channel();
-        let d = d.watching(move || Ok(Box::new(Port(rx)) as Box<dyn Read + Send>));
+        let mut rx = Some(rx);
+        let d = d.watching(move || {
+            let rx = rx.take().ok_or(io::ErrorKind::NotFound)?;
+            Ok(Box::new(Port(rx)) as Box<dyn Read + Send>)
+        });
         (d, sim, reports)
     }
 
@@ -1869,6 +2127,7 @@ mod driver_tests {
         let mut watch = d.watcher().expect("a watcher, even before any read");
         reports.send(event(&[0x0F, 0x59, 0x01])).unwrap();
         drop(reports);
+        drop(d);
         assert!(watch().is_err(), "the event was skipped");
 
         let (mut d, _, reports) = watched(baseline());
@@ -1886,13 +2145,58 @@ mod driver_tests {
         reports.send(event(&[0x0F, 0x59, 0x01])).unwrap();
         watch().unwrap();
         assert!(d.pushed.load(Ordering::Acquire));
+        assert!(d.watcher().is_none(), "one watcher");
         reports.send(vec![0x02, 0xE9, 0x00]).unwrap();
         drop(reports);
+        drop(d);
         assert!(
             watch().is_err(),
-            "only the event woke it, and a closed handle ends it"
+            "only the event woke it, and it ends with the device"
         );
-        assert!(d.watcher().is_none(), "one watcher");
+    }
+
+    #[test]
+    fn a_replugged_receiver_is_watched_again_once_a_read_reached_it() {
+        use std::sync::mpsc::{Receiver, channel};
+        let (d, _) = g733(baseline());
+        let (first, rx1) = channel();
+        let (second, rx2) = channel();
+        let (opened, opens) = channel();
+        let mut ports: VecDeque<Option<Receiver<Vec<u8>>>> = [Some(rx1), None, Some(rx2)].into();
+        let mut d = d.watching(move || {
+            opened.send(()).unwrap();
+            let rx = ports.pop_front().flatten().ok_or(io::ErrorKind::NotFound)?;
+            Ok(Box::new(Port(rx)) as Box<dyn Read + Send>)
+        });
+        let mut watch = d.watcher().unwrap();
+        opens.try_recv().unwrap();
+        d.controls().unwrap();
+        let (woke, wakes) = channel();
+        let watching = std::thread::spawn(move || {
+            while watch().is_ok() {
+                woke.send(()).unwrap();
+            }
+        });
+        // unplugged: nothing is opened until a read reaches the headset
+        drop(first);
+        let wait = Duration::from_millis(200);
+        assert!(opens.recv_timeout(wait).is_err(), "no polling");
+        // reads that do, until it opened twice: the first open fails, the second works
+        for _ in 0..2 {
+            let mut reads = 0..100;
+            while opens.recv_timeout(Duration::from_millis(50)).is_err() {
+                assert!(reads.next().is_some(), "never opened again");
+                d.controls().unwrap();
+            }
+        }
+        second.send(event(&[0x0F, 0x59, 0x01])).unwrap();
+        wakes.recv_timeout(Duration::from_secs(5)).unwrap();
+        d.controls().unwrap();
+        assert!(opens.recv_timeout(wait).is_err(), "one handle at a time");
+        // unplugged for good, and the worker ends: so does the watching
+        drop(second);
+        drop(d);
+        watching.join().unwrap();
     }
 
     #[test]
@@ -2164,6 +2468,7 @@ mod driver_tests {
             device: id.clone(),
             control: control.into(),
             value,
+            seen: 0,
         };
         assert!(matches!(next(), Update::Devices(_)), "detection");
         assert!(

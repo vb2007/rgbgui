@@ -1,11 +1,11 @@
-import { Button, Slider, Palette } from "std-widgets.slint";
+import { Button, Slider, Palette, ScrollView } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
 import { Backend, Key } from "../model.slint";
 import { ColorSwatch } from "../color-picker.slint";
 import { ActionPicker } from "action-picker.slint";
 import { FocusRing } from "../focus-ring.slint";
 import { FitComboBox } from "fit-combobox.slint";
-import { Rail } from "../edge.slint";
+import { Rail, SideThumb } from "../edge.slint";
 
 // The keyboard's real layout, in one of two modes:
 // colours: click a key to paint it with the brush;
@@ -14,8 +14,11 @@ export component KeyboardEditor inherits VerticalLayout {
     // in-out so a paint or selection shows at once: index writes go into the shared model.
     in-out property <[Key]> keys;
     in property <bool> enabled: true;
+    // Why it's off: shown in the line under the keys, so nothing moves when it comes or goes.
+    in property <string> unavailable;
     in property <string> aid; // accessible-id prefix: <device>/<control>
     in property <string> label; // the control's label, for accessible names
+    in property <string> noun: "key"; // "button" for a mouse's
     in property <float> cols: 16; // layout extent in key units
     in property <float> rows: 6.25;
     // Value mode: the range, or option names when the value is an option index.
@@ -39,11 +42,14 @@ export component KeyboardEditor inherits VerticalLayout {
     callback key-text(int, string); // (led index, "#rrggbb", a number or an option name)
     callback set-selected(float); // value for every selected key
     callback select-all(bool);
+    private property <int> selected: value-mode || action-mode ? Backend.selected-count(keys) : 0;
+    private property <string> selected-text: (selected == 0 ? "No" : selected) + " " + noun + (selected == 1 ? "" : "s") + " selected";
     private property <color> brush: #00c8ff;
     // A key unit is 3rem (44 px at the desktop's 14.67 px font) and grows with the font (#147).
     // Keys shrink with the page so the layout fits a narrow window, but not below two lines
-    // of cap text (2.4rem; 28 px at least): past that the page scrolls sideways instead.
-    private property <length> unit-size: Math.min(3rem, grid.width / Math.max(1, root.cols));
+    // of cap text (2.4rem; 28 px at least): past that the keys scroll sideways in a box of
+    // their own, and the page still fits (#376).
+    private property <length> unit-size: Math.min(3rem, Math.max(28px, 2.4rem, box.width / Math.max(1, root.cols)));
     private property <int> cursor; // the key the keyboard cursor is on (index into keys)
     private property <int> hovered: -1; // the key under the pointer, if any
     // what the line under the keyboard is about: the hovered key, else the cursor's
@@ -63,6 +69,13 @@ export component KeyboardEditor inherits VerticalLayout {
         } else {
             root.keys[i].color = root.brush;
             root.key-edited(root.keys[i].led, root.brush);
+        }
+    }
+
+    // Scrolls the box so that the cursor's key shows whole.
+    function reveal() {
+        if root.keys.length > 0 {
+            box.content-x = Math.min(0px, Math.max(box.width - (root.keys[root.cursor].x + root.keys[root.cursor].w) * root.unit-size, Math.min(-root.keys[root.cursor].x * root.unit-size, box.content-x)));
         }
     }
 
@@ -88,6 +101,7 @@ export component KeyboardEditor inherits VerticalLayout {
     if !selecting: HorizontalLayout {
         spacing: Theme.gap;
         alignment: start;
+        cross-axis-alignment: center;
 
         Text {
             text: "Brush";
@@ -119,16 +133,16 @@ export component KeyboardEditor inherits VerticalLayout {
             options: root.options;
             max-keys: root.max-keys;
             label: root.label;
+            noun: root.noun;
         }
 
-        HorizontalLayout {
+        FlexboxLayout {
             spacing: Theme.gap;
-            alignment: start;
 
             Button {
-                text: "Apply to selected keys";
-                accessible-label: "Apply the picked action to the keys selected in " + root.label;
-                enabled: root.enabled && picker.ready;
+                text: "Apply to selected " + root.noun + "s";
+                accessible-label: "Apply the picked action to the " + root.noun + "s selected in " + root.label;
+                enabled: root.enabled && picker.ready && root.selected > 0;
                 clicked => {
                     root.apply-action(picker.named, picker.chord);
                 }
@@ -136,7 +150,7 @@ export component KeyboardEditor inherits VerticalLayout {
 
             Button {
                 text: "Select all";
-                accessible-label: "Select all keys for " + root.label;
+                accessible-label: "Select all " + root.noun + "s for " + root.label;
                 enabled: root.enabled;
                 clicked => {
                     root.select-all(true);
@@ -145,21 +159,28 @@ export component KeyboardEditor inherits VerticalLayout {
 
             Button {
                 text: "Clear selection";
-                accessible-label: "Clear the key selection for " + root.label;
+                accessible-label: "Clear the " + root.noun + " selection for " + root.label;
                 enabled: root.enabled;
                 clicked => {
                     root.select-all(false);
                 }
             }
         }
+
+        // why Apply is off; a line of its own, so the keys below stay put as it changes
+        Text {
+            text: root.selected-text + (picker.ready ? "" : ", no action picked");
+            color: Theme.muted;
+            wrap: word-wrap;
+        }
     }
     // two rows, so the buttons stay in view at narrow widths
     if value-mode: VerticalLayout {
         spacing: Theme.gap;
 
-        HorizontalLayout {
+        // the drop-down or slider goes under the text where it doesn't fit beside it (#376)
+        FlexboxLayout {
             spacing: Theme.gap;
-            alignment: start;
 
             Text {
                 text: "Selected keys";
@@ -168,15 +189,17 @@ export component KeyboardEditor inherits VerticalLayout {
             }
 
             // Picking a value only stages it; "Apply to selected keys" writes it. Arrow keys on a
-        // ComboBox or Slider would otherwise write every step to the device.
-        if options.length > 0: FitComboBox {
-                floor: 200px;
-                enabled: root.enabled;
-                model: root.options;
-                label: root.label + " for selected keys";
-                description: self.current-value; // AT-SPI drops string values
-            selected => {
-                    root.pending = self.current-index;
+        // Slider would otherwise write every step to the device.
+            if options.length > 0: HorizontalLayout {
+                FitComboBox {
+                    floor: 200px;
+                    enabled: root.enabled;
+                    model: root.options;
+                    label: root.label + " for selected keys";
+                    description: self.current-value; // AT-SPI drops string values
+                    selected => {
+                        root.pending = self.current-index;
+                    }
                 }
             }
             if options.length == 0: HorizontalLayout {
@@ -229,14 +252,13 @@ export component KeyboardEditor inherits VerticalLayout {
             }
         }
 
-        HorizontalLayout {
+        FlexboxLayout {
             spacing: Theme.gap;
-            alignment: start;
 
             Button {
-                text: "Apply to selected keys";
-                accessible-label: "Apply " + root.label + " to selected keys";
-                enabled: root.enabled;
+                text: "Apply to selected " + root.noun + "s";
+                accessible-label: "Apply " + root.label + " to selected " + root.noun + "s";
+                enabled: root.enabled && root.selected > 0;
                 clicked => {
                     root.set-selected(root.options.length > 0 ? root.pending : root.snap(root.pending));
                 }
@@ -244,7 +266,7 @@ export component KeyboardEditor inherits VerticalLayout {
 
             Button {
                 text: "Select all";
-                accessible-label: "Select all keys for " + root.label;
+                accessible-label: "Select all " + root.noun + "s for " + root.label;
                 enabled: root.enabled;
                 clicked => {
                     root.select-all(true);
@@ -253,125 +275,160 @@ export component KeyboardEditor inherits VerticalLayout {
 
             Button {
                 text: "Clear selection";
-                accessible-label: "Clear the key selection for " + root.label;
+                accessible-label: "Clear the " + root.noun + " selection for " + root.label;
                 enabled: root.enabled;
                 clicked => {
                     root.select-all(false);
                 }
             }
         }
+
+        // why Apply is off; a line of its own, so the keys below stay put as it changes
+        Text {
+            text: root.selected-text;
+            color: Theme.muted;
+            wrap: word-wrap;
+        }
     }
 
     // One tab stop for the whole layout: arrows move a cursor between keys, Space or Enter
-    // paints the key (colours) or toggles its selection (values).
-    grid := FocusScope {
-        min-width: root.cols * Math.max(28px, 2.4rem);
+    // paints the key (colours) or toggles its selection (values). It scrolls in this box where
+    // the page is too narrow for it.
+    Rectangle {
         preferred-width: root.cols * 3rem;
         max-width: root.cols * 3rem;
-        height: root.rows * root.unit-size;
-        accessible-role: list;
-        accessible-label: root.label;
-        key-pressed(e) => {
-            if e.text == Key.LeftArrow {
-                root.cursor = Backend.neighbour(root.keys, root.cursor, -1, 0);
-            } else if e.text == Key.RightArrow {
-                root.cursor = Backend.neighbour(root.keys, root.cursor, 1, 0);
-            } else if e.text == Key.UpArrow {
-                root.cursor = Backend.neighbour(root.keys, root.cursor, 0, -1);
-            } else if e.text == Key.DownArrow {
-                root.cursor = Backend.neighbour(root.keys, root.cursor, 0, 1);
-            } else if e.text == " " || e.text == "\n" {
-                root.activate(root.cursor);
-            } else {
-                return reject;
-            }
-            // the line under the keyboard follows the keyboard until the pointer moves again
-            root.hovered = -1;
-            accept
-        }
+        // with a line for the bar when it shows
+        height: grid.height + (grid.width > box.width + 0.5px ? 14px : 0px);
 
-        for k[i] in root.keys: Rectangle {
-            // selected: in pick mode, the picked key
-            property <bool> on: root.pick-mode ? i == root.picked : k.selected;
-            x: k.x * root.unit-size + 2px;
-            y: k.y * root.unit-size + 2px;
-            width: k.w * root.unit-size - 4px;
-            height: k.h * root.unit-size - 4px;
-            border-radius: 5px;
-            // Value mode, and keys whose colour is unknown, use the neutral look.
-            // A selected key is filled with the accent colour: at least 3:1 against unselected keys.
-            background: root.selecting ? (on ? Palette.accent-background : Theme.sidebar) : k.color == transparent ? Theme.sidebar : k.color;
-            border-width: 1px;
-            border-color: Theme.border;
-            accessible-role: button;
-            accessible-label: "Key " + k.label;
-            accessible-id: root.aid + "/" + k.led;
-            accessible-value: root.value-of(k);
-            // AT-SPI drops string values (#151), so the description says the value too.
-            accessible-description: root.value-of(k) + (k.pending ? ", being written" : "");
-            accessible-item-selected: on;
-            accessible-enabled: root.enabled;
-            accessible-action-default => {
-                root.activate(i);
-            }
-            accessible-action-set-value(v) => {
-                if root.enabled {
-                    root.key-text(k.led, v);
+        box := ScrollView {
+            vertical-scrollbar-policy: always-off;
+            content-width: grid.width;
+            content-height: self.height;
+
+            grid := FocusScope {
+                y: 0; // at the top: the bar goes under the keys
+                width: root.cols * root.unit-size;
+                height: root.rows * root.unit-size;
+                accessible-role: list;
+                accessible-label: root.label;
+                accessible-description: root.unavailable == "" ? "" : "Unavailable: " + root.unavailable;
+                key-pressed(e) => {
+                    if e.text == Key.LeftArrow {
+                        root.cursor = Backend.neighbour(root.keys, root.cursor, -1, 0);
+                    } else if e.text == Key.RightArrow {
+                        root.cursor = Backend.neighbour(root.keys, root.cursor, 1, 0);
+                    } else if e.text == Key.UpArrow {
+                        root.cursor = Backend.neighbour(root.keys, root.cursor, 0, -1);
+                    } else if e.text == Key.DownArrow {
+                        root.cursor = Backend.neighbour(root.keys, root.cursor, 0, 1);
+                    } else if e.text == " " || e.text == "\n" {
+                        root.activate(root.cursor);
+                    } else {
+                        return reject;
+                    }
+                    // the line under the keyboard follows the keyboard until the pointer moves again
+                    root.hovered = -1;
+                    root.reveal();
+                    accept
                 }
-            }
-
-            VerticalLayout {
-                alignment: center;
-                padding-left: 2px;
-                padding-right: 2px;
-
-                Text {
-                    text: k.label;
-                    font-size: 0.92rem;
-                    overflow: elide;
-                    horizontal-alignment: center;
-                    color: root.selecting ? (on ? Palette.accent-foreground : Theme.text) : k.color == transparent ? Theme.text : Backend.ink(k.color);
-                }
-
-                if root.selecting: Text {
-                    // a key map's action, marked while its write is still in the queue
-                    text: root.cap(k);
-                    font-size: 0.9rem;
-                    overflow: elide;
-                    horizontal-alignment: center;
-                    color: on ? Palette.accent-foreground : Theme.muted;
-                }
-            }
-
-            if grid.has-focus && i == root.cursor: FocusRing {
-                border-radius: 5px;
-                outer: root.selecting && on ? Theme.page : Theme.focus;
-                inner: root.selecting && on ? Theme.text : Theme.page;
-            }
-
-            TouchArea {
-                enabled: root.enabled;
-                mouse-cursor: pointer;
-                changed has-hover => {
-                    if self.has-hover {
-                        root.hovered = i;
-                    } else if root.hovered == i {
-                        root.hovered = -1;
+                // not on a click, which would move the key away from under the pointer
+                focus-gained(reason) => {
+                    if reason == FocusReason.tab-navigation {
+                        root.reveal();
                     }
                 }
-                clicked => {
-                    grid.focus();
-                    root.cursor = i;
-                    root.activate(i);
+
+                for k[i] in root.keys: Rectangle {
+                    // selected: in pick mode, the picked key
+                    property <bool> on: root.pick-mode ? i == root.picked : k.selected;
+                    x: k.x * root.unit-size + 2px;
+                    y: k.y * root.unit-size + 2px;
+                    width: k.w * root.unit-size - 4px;
+                    height: k.h * root.unit-size - 4px;
+                    border-radius: 5px;
+                    // Value mode, and keys whose colour is unknown, use the neutral look.
+                    // A selected key is filled with the accent colour: at least 3:1 against unselected keys.
+                    background: root.selecting ? (on ? Palette.accent-background : Theme.sidebar) : k.color == transparent ? Theme.sidebar : k.color;
+                    border-width: 1px;
+                    border-color: Theme.border;
+                    accessible-role: button;
+                    accessible-label: (root.noun == "key" ? "Key " : "Button ") + k.label;
+                    accessible-id: root.aid + "/" + k.led;
+                    accessible-value: root.value-of(k);
+                    // AT-SPI drops string values (#151), so the description says the value too.
+                    accessible-description: root.value-of(k) + (k.pending ? ", being written" : "") + (root.unavailable == "" ? "" : ". Unavailable: " + root.unavailable);
+                    accessible-item-selected: on;
+                    accessible-enabled: root.enabled;
+                    accessible-action-default => {
+                        root.activate(i);
+                    }
+                    accessible-action-set-value(v) => {
+                        if root.enabled {
+                            root.key-text(k.led, v);
+                        }
+                    }
+
+                    VerticalLayout {
+                        alignment: center;
+                        padding-left: 2px;
+                        padding-right: 2px;
+
+                        Text {
+                            text: k.label;
+                            font-size: 0.92rem;
+                            overflow: elide;
+                            horizontal-alignment: center;
+                            color: root.selecting ? (on ? Palette.accent-foreground : root.enabled ? Theme.text : Theme.muted) : k.color == transparent ? Theme.text : Backend.ink(k.color);
+                        }
+
+                        if root.selecting: Text {
+                            // a key map's action, marked while its write is still in the queue
+                            text: root.cap(k);
+                            font-size: 0.9rem;
+                            overflow: elide;
+                            horizontal-alignment: center;
+                            color: on ? Palette.accent-foreground : Theme.muted;
+                        }
+                    }
+
+                    if grid.has-focus && i == root.cursor: FocusRing {
+                        border-radius: 5px;
+                        outer: root.selecting && on ? Theme.page : Theme.focus;
+                        inner: root.selecting && on ? Theme.text : Theme.page;
+                    }
+
+                    TouchArea {
+                        enabled: root.enabled;
+                        mouse-cursor: pointer;
+                        changed has-hover => {
+                            if self.has-hover {
+                                root.hovered = i;
+                            } else if root.hovered == i {
+                                root.hovered = -1;
+                            }
+                        }
+                        clicked => {
+                            grid.focus();
+                            root.cursor = i;
+                            root.activate(i);
+                        }
+                    }
                 }
             }
+        }
+
+        SideThumb {
+            y: parent.height - self.height;
+            visible-width: box.visible-width;
+            content-width: box.content-width;
+            content-x: box.content-x;
         }
     }
 
     // Small keys cut their name and value short: the key under the pointer, else the one
     // under the keyboard cursor, shows here in full.
     if root.keys.length > 0: Text {
-        text: root.keys[root.shown].label + ": " + root.value-of(root.keys[root.shown]) + (root.keys[root.shown].pending ? " (being written)" : "");
+        text: root.unavailable != "" ? "Unavailable: " + root.unavailable : root.keys[root.shown].label + ": " + root.value-of(root.keys[root.shown]) + (root.keys[root.shown].pending ? " (being written)" : "");
         color: Theme.muted;
         wrap: word-wrap;
     }
