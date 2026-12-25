@@ -2993,10 +2993,10 @@ pub fn write_macro<T: Transport, C: Clock>(
     let got = decode_macro_steps(&after);
     stored.macros[usize::from(slot)] = Some(after);
     if got.as_ref() != Some(&want) {
-        return Err(io::Error::other(format!(
-            "macro {} read back as {got:?}",
-            slot + 1
-        )));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("macro {} read back as {got:?}", slot + 1),
+        ));
     }
     Ok(())
 }
@@ -3984,8 +3984,8 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
     }
 
     /// Writes back what the newest reset backup has and the board now lacks (`plan_restore`),
-    /// each write through its own guarded path. A refused write is counted and skipped; any
-    /// other error stops the restore.
+    /// each write through its own guarded path. A refused write, or a macro the board keeps
+    /// differently, is counted and named; any other error stops the restore.
     /// shortcut: the whole restore is one command, so a large keymap difference holds the
     /// worker (and every other device) for seconds per key; split it if that ever matters.
     fn restore(&mut self) -> io::Result<()> {
@@ -4027,6 +4027,11 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
                 {
                     refused += 1;
                     left.push(item);
+                }
+                // written, but it reads back different: named, and the rest still goes
+                Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+                    refused += 1;
+                    left.push(format!("{item} (reads back different)"));
                 }
                 Err(e) => {
                     if e.raw_os_error().is_some() {
@@ -7950,6 +7955,47 @@ mod tests {
         assert_eq!(dev3.restore_note, "Restored 0 writes");
         assert_eq!(dev3.restore_left, "key-mode rows");
         let _ = std::fs::remove_dir_all(&dev.reset_root);
+    }
+
+    /// A macro the board keeps differently (a very long one, say) is named, and what comes after
+    /// it is still restored, so the backup counts as restored; an unread one stops the restore.
+    #[test]
+    fn a_macro_that_reads_back_different_doesnt_stop_the_restore() {
+        let press = [Step::Key {
+            usage: 0x0007_0004,
+            down: true,
+        }];
+        let blob = encode_macro_steps(1, &press).unwrap();
+        let good = to_hex(&blob);
+        let mut backup = backup_of(&captured_state());
+        backup.layers[Layer::Base1.index()][60] = [0, 0, 0x43, 0]; // as the sim's F10
+        for slot in [3, 5] {
+            backup.macros[slot][..blob.len()].copy_from_slice(&blob);
+        }
+        let run = |shown: &[&str]| {
+            let mut replies = PASS.to_vec();
+            for page in shown {
+                replies.extend(page_reads("")); // the slot before the write, empty
+                for page in [*page, "", "", ""] {
+                    replies.extend(page_reads(page));
+                }
+            }
+            let mut dev = sim_loaded(&replies);
+            let dir = dev.reset_root.join(format!("{RESET_DIR}100"));
+            backup.save(&dir).unwrap();
+            let r = dev.set("factory_restore", &Value::Trigger);
+            let restored = dir.join(RESTORED).exists();
+            let _ = std::fs::remove_dir_all(&dev.reset_root);
+            (r.is_ok(), restored, dev)
+        };
+        let (ok, restored, dev) = run(&["", &good]);
+        assert!(ok && restored);
+        assert_eq!(sim_sets(&dev), [op::SET_MACRO; 2]);
+        assert_eq!(dev.restore_note, "Restored 1 writes, 1 refused");
+        assert_eq!(dev.restore_left, "macro 4 (reads back different)");
+        let (ok, restored, dev) = run(&[]); // no reply
+        assert!(!ok && !restored);
+        assert_eq!(dev.restore_note, "Stopped after 0 writes");
     }
 
     /// The restore reads the picture back after the lighting frame that shows it: the same one
