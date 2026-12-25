@@ -2406,18 +2406,22 @@ mod tests {
             ("mode", Value::Index(STATIC)),
             ("color", Value::Color(RED)),
             ("mode", Value::Index(COMET)),
+            // waits behind it, and then only for a mode: nothing is sent
+            ("color", Value::Color([0, 0, 0xFF])),
         ];
         let bus = FakeBus::default();
         let sent = run_worker(name, &bus, by_hand(&id, &changes[..2])).len();
         let look = take_saved(name);
         assert_eq!(look["mode"], "choice:Static");
         // the bus fails inside the switch to Comet: the page shows "—", the file the last look
-        let bus = FakeBus {
-            fail_at: Some(sent + 2),
-            ..FakeBus::default()
-        };
-        run_worker(name, &bus, by_hand(&id, &changes));
-        assert_eq!(take_saved(name), look);
+        for n in [3, 4] {
+            let bus = FakeBus {
+                fail_at: Some(sent + 2),
+                ..FakeBus::default()
+            };
+            run_worker(name, &bus, by_hand(&id, &changes[..n]));
+            assert_eq!(take_saved(name), look, "{n} changes");
+        }
     }
 
     #[test]

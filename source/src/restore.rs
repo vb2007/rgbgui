@@ -91,10 +91,11 @@ impl Restore {
     /// `record` for a device that can't be read back (`Device::write_only`), after a write:
     /// `accepted` controls reached it, all of the write when `complete`, and `page` is what it
     /// shows now. Only what the write named or changed is saved, and only in the scopes it wrote,
-    /// so a page left on its defaults by a failed restore can't replace a saved look. A saved
-    /// value that can't be read is replaced by what is shown, or dropped. A control the mode
-    /// doesn't have is dropped. One that is unknown keeps its saved value: a failed write deletes
-    /// nothing.
+    /// so a page left on its defaults by a failed restore can't replace a saved look. Of a write
+    /// that isn't complete, that goes for the scopes whose mode arrived. A saved value that can't
+    /// be read is replaced by what is shown, or dropped. A control the mode doesn't have is
+    /// dropped, once the page knows the mode: after a failed write it shows no mode and few
+    /// controls. One that is unknown keeps its saved value: a failed write deletes nothing.
     pub fn record_shown(
         &mut self,
         volatile: &[&str],
@@ -105,7 +106,16 @@ impl Restore {
         let unreadable = self.unreadable(volatile, page);
         for &id in volatile {
             let (named, bad) = (accepted.contains(&id), unreadable.contains(&id));
-            if !named && !(complete && accepted.iter().any(|a| scope(a) == scope(id))) {
+            let mode = |a: &str| scope(a) == scope(id) && a.ends_with("mode");
+            let new_mode = accepted.iter().any(|a| mode(a));
+            let known = page
+                .iter()
+                .any(|c| mode(&c.id) && encode_shown(c).is_some());
+            let arrived = match complete {
+                true => accepted.iter().any(|a| scope(a) == scope(id)),
+                false => new_mode && known,
+            };
+            if !named && !arrived {
                 continue;
             }
             let control = page.iter().find(|c| c.id == id);
@@ -116,10 +126,9 @@ impl Restore {
                     (named || new || bad)
                         && self.saved.insert(id.into(), text.clone()) != Some(text)
                 }
-                None if (control.is_none() || bad) && complete => {
+                None if (control.is_none() || bad) && complete && known => {
                     let shown = self.shown.remove(id).is_some();
-                    let mode = |a: &&str| scope(a) == scope(id) && a.ends_with("mode");
-                    (shown || bad || accepted.iter().any(mode)) && self.saved.remove(id).is_some()
+                    (shown || bad || new_mode) && self.saved.remove(id).is_some()
                 }
                 None => false,
             };
@@ -556,8 +565,16 @@ mod tests {
         assert_eq!(r.saved, saved);
         r.record_shown(&volatile, &[], &["color"], false);
         assert_eq!(r.saved, saved, "gone from a page that may be unknown");
+        // a change that only waits for the mode, which a failed write left unknown
+        let mode = |index| {
+            let options = vec!["Per-LED".into()];
+            Control::new("mode", "Effect", Kind::Choice { options, index })
+        };
+        r.record_shown(&volatile, &[mode(None)], &["color"], true);
+        assert_eq!(r.saved, saved, "the page doesn't know what the mode has");
         // one that arrived drops what it doesn't have; the strip it shows as unknown stays
-        r.record_shown(&volatile, &[strip(vec![None, None])], &["mode"], true);
+        let page = [mode(Some(0)), strip(vec![None, None])];
+        r.record_shown(&volatile, &page, &["mode"], true);
         assert_eq!(r.saved.keys().collect::<Vec<_>>(), ["leds"]);
         // a hand-edited strip: only what reads as a colour
         r.saved
@@ -591,6 +608,49 @@ mod tests {
         assert_eq!(saved(&r)[..2], ["color:ff0000", "color:ff0000"]);
         r.record_shown(&volatile, &page, &["a.color"], true);
         assert_eq!(saved(&r), ["color:000001"; 3], "named, and changed with it");
+    }
+
+    /// A scene that failed after zone a: its palette count, which the new mode reset, is saved too.
+    #[test]
+    fn a_scene_that_failed_part_way_saves_the_whole_look_of_the_zones_it_reached() {
+        let volatile = ["a.mode", "a.colors", "a.fade", "b.mode", "b.colors"];
+        let mode = |id: &str, index| {
+            let options = vec!["Colour cycle".into(), "Pulse".into()];
+            Control::new(id, "Effect", Kind::Choice { options, index })
+        };
+        let colors = |id: &str, value| {
+            let (min, max, step, unit) = (0.0, 7.0, 1.0, String::new());
+            let kind = Kind::Slider {
+                value,
+                min,
+                max,
+                step,
+                unit,
+            };
+            Control::new(id, "Palette colours", kind)
+        };
+        let cycle = [
+            mode("a.mode", Some(0)),
+            colors("a.colors", 7.0),
+            Control::new("a.fade", "Fade", Kind::Toggle(Some(true))),
+            mode("b.mode", Some(0)),
+            colors("b.colors", 7.0),
+        ];
+        let mut r = Restore::default();
+        r.record_shown(&volatile, &cycle, &["a.mode", "b.mode"], true);
+        let before = r.saved.clone();
+        // zone a pulses; what the page shows of b was never written
+        let page = |a| {
+            let b = [mode("b.mode", Some(1)), colors("b.colors", 0.0)];
+            [vec![mode("a.mode", a), colors("a.colors", 0.0)], b.into()].concat()
+        };
+        r.record_shown(&volatile, &page(None), &["a.mode"], false);
+        assert_eq!(r.saved, before, "the mode is unknown again");
+        r.record_shown(&volatile, &page(Some(1)), &["a.mode"], false);
+        let mut after = before;
+        after.insert("a.mode".into(), "choice:Pulse".into());
+        after.insert("a.colors".into(), "number:0".into());
+        assert_eq!(r.saved, after, "and nothing is dropped");
     }
 
     #[test]
