@@ -77,6 +77,20 @@ if PATH=/tmp/stub:/usr/local/bin:/usr/bin:/bin ./install.sh >/tmp/su.log 2>&1; t
 getent group rgbgui >/dev/null && echo "rgbgui group made" || echo "NO GROUP"
 PATH=/tmp/stub:/usr/local/bin:/usr/bin:/bin ./uninstall.sh --purge >/dev/null 2>&1
 getent group rgbgui >/dev/null && echo "GROUP STILL THERE" || echo "rgbgui group purged"
+echo "== the fan helper's SELinux label (#532)"
+real=$(command -v chcon) || real=
+./install.sh >/tmp/label.log 2>&1; echo "this system's chcon: ${real:-none}"
+label() { # with the stand-in's script: the install goes on, and says the same as above
+    printf '#!/bin/sh\n%s\n' "$2" >/tmp/stub/chcon; chmod +x /tmp/stub/chcon
+    if ./install.sh >/tmp/out 2>&1 && cmp -s /tmp/label.log /tmp/out; then echo "$1: installed, no word about it"; else echo "INSTALL FAILED OR SAID MORE: $1"; fi
+}
+# shellcheck disable=SC2016 # the stand-in expands it
+label "it works" 'echo "chcon $*" >>/tmp/chcon.log'; cat /tmp/chcon.log
+label "it fails" 'echo half; echo "no SELinux" >&2; exit 1'
+rm /tmp/stub/chcon; if test -n "$real"; then mv "$real" /tmp/chcon.away; fi
+if ./install.sh >/tmp/out 2>&1 && cmp -s /tmp/label.log /tmp/out; then echo "it's missing: installed, no word about it"; else echo "INSTALL FAILED OR SAID MORE: it's missing"; fi
+if test -n "$real"; then mv /tmp/chcon.away "$real"; fi
+./uninstall.sh >/dev/null 2>&1
 echo "== bad args"; ./install.sh --prefix relative || echo "rc=$?"
 echo "== refused prefixes"
 for p in / /. /usr/..; do
