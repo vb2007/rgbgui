@@ -254,7 +254,7 @@ pub fn with_battery_watch(
 
 /// How long a refresh leaves the message about a refused or failed change on its page: it says
 /// why the change is gone.
-const READABLE: Duration = Duration::from_secs(10);
+pub const READABLE: Duration = Duration::from_secs(10);
 
 /// The worker loop, separate from Slint so tests can drive it.
 pub fn run(devices: Vec<Box<dyn Device>>, commands: Receiver<Command>, send: impl Fn(Update)) {
