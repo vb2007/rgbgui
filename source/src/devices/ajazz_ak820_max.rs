@@ -3136,10 +3136,10 @@ fn reset_controls(
         action("factory_reset", "Factory reset", loaded && !unrestored).confirm(
             "This erases the keyboard's Bluetooth and 2.4 GHz pairings, and it can't be undone. \
              Keymaps, macros, settings and the current lighting are backed up first, for \
-             \"Restore from backup\". Not backed up: the Custom preset's switch values, the other \
-             effects' colours, the per-key pictures not shown now, and the screen pictures, which \
-             may be erased. The report rate, automatic OS detection and the key modes (toggle, \
-             mod-tap, DKS) may be reset, and aren't restored.",
+             \"Restore from backup\". That takes about a minute. Not backed up: the Custom \
+             preset's switch values, the other effects' colours, the per-key pictures not shown \
+             now, and the screen pictures, which may be erased. The report rate, automatic OS \
+             detection and the key modes (toggle, mod-tap, DKS) may be reset, and aren't restored.",
         ),
         readout(
             "reset_backup",
@@ -3881,6 +3881,10 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
         }
         let (link, _) = self.link.as_mut().expect("opened above");
         let read = (|| -> io::Result<_> {
+            // what the page loaded may be hours old: another program's changes since then would be
+            // erased without a copy
+            let mut stored = Stored::new();
+            while load_next(link, &mut stored, &|| false)? {}
             let state = read_state(link)?;
             let mut extra = [[[0; 4]; 128]; 3];
             for (i, m) in (5u8..).zip(extra.iter_mut()) {
@@ -3905,9 +3909,9 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
                 }
                 _ => None,
             };
-            Ok((state, extra, picture))
+            Ok((stored, state, extra, picture))
         })();
-        let (state, extra, picture) = read.map_err(|e| {
+        let (stored, state, extra, picture) = read.map_err(|e| {
             self.drop_link();
             match e.raw_os_error().is_some() || is_refusal(&e) {
                 true => e, // an unplugged keyboard, or it says so itself
@@ -3916,14 +3920,9 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
         })?;
         let mut layers = [[[0; 4]; 128]; 6];
         for layer in Layer::ALL {
-            layers[layer.index()] = self.stored.layers[layer.index()].ok_or_else(loading)?;
+            layers[layer.index()] = stored.layers[layer.index()].ok_or_else(loading)?;
         }
-        let macros = self
-            .stored
-            .macros
-            .iter()
-            .cloned()
-            .collect::<Option<Vec<_>>>();
+        let macros = stored.macros.into_iter().collect::<Option<Vec<_>>>();
         let settings = settings_frames(&state)
             .into_iter()
             .map(|(name, frame)| {
@@ -7632,6 +7631,28 @@ mod tests {
         assert_eq!(l.transport.frames.len(), 1);
     }
 
+    /// The replies to a reset's own read of every layer and macro: `page3` is layer 1's page
+    /// with F10 (slots 48 to 63), `macro1` macro 1's first page, and the rest is empty.
+    fn fresh_load<'a>(page3: &'a str, macro1: &'a str) -> Vec<&'a str> {
+        let mut r = Vec::new();
+        for layer in Layer::ALL {
+            r.push("80010d");
+            for page in 0..KEYMAP_PAGES {
+                let shown = layer == Layer::Base1 && page == 3;
+                r.extend([if shown { page3 } else { "" }; 2]);
+            }
+        }
+        r.extend(page_reads(macro1));
+        if !macro1.is_empty() {
+            r.push("80010d");
+            r.extend([""; 6]);
+        }
+        for _ in 1..MACRO_SLOTS {
+            r.extend(page_reads(""));
+        }
+        r
+    }
+
     #[test]
     fn a_factory_reset_backs_up_first_and_waits_for_a_full_load() {
         // still loading: refused before anything is read or sent
@@ -7640,8 +7661,11 @@ mod tests {
         assert!(e.to_string().contains("still loading"), "{e}");
         assert!(is_refusal(&e));
         assert!(sim_sets(&dev).is_empty());
-        // loaded: the state, layers 5..7, the backup, then the reset; every cache goes
-        let mut replies = PASS.to_vec();
+        // loaded: every layer and macro again, as another program changed F11 and macro 1 since,
+        // the state, layers 5..7, the backup, then the reset; every cache goes
+        let f11 = format!("{}0000430000004400", "0".repeat(96));
+        let mut replies = fresh_load(&f11, "01000400");
+        replies.extend(PASS);
         for layer in 5..=7 {
             replies.push("80010d"); // one sentinel per layer, then each page twice
             let first = ["00000400", "00000500", "00000600"][layer - 5]; // A, B, C at slot 0
@@ -7649,9 +7673,6 @@ mod tests {
             replies.extend(["", ""].repeat(usize::from(KEYMAP_PAGES) - 1));
         }
         let mut dev = sim_loaded(&replies);
-        let mut base = dev.stored.layers[Layer::Base1.index()].unwrap();
-        base[61] = [0, 0, 0x44, 0];
-        dev.stored.layers[Layer::Base1.index()] = Some(base);
         dev.modes_key = format!("reset-values-{}", std::process::id());
         dev.keep_hall(60, HALL_DEFAULT);
         dev.set("factory_reset", &Value::Trigger).unwrap();
@@ -7671,6 +7692,7 @@ mod tests {
         let dir = latest_reset_backup(&dev.reset_root).expect("a backup");
         let backup = ResetBackup::load(&dir).unwrap();
         assert_eq!(backup.layers[Layer::Base1.index()][61], [0, 0, 0x44, 0]);
+        assert_eq!(backup.macros[0][..4], hex("01000400")[..4]);
         let firsts: Vec<_> = backup.extra.iter().map(|m| m[0]).collect();
         assert_eq!(
             firsts,
@@ -7727,9 +7749,14 @@ mod tests {
             }
             r
         };
-        let mut music = PASS.to_vec();
-        music[0] = "8714020402b4b4b4";
-        music.extend(extra_layers());
+        let reads = |led| {
+            let mut r = fresh_load("", "");
+            r.push(led);
+            r.extend(&PASS[1..]);
+            r.extend(extra_layers());
+            r
+        };
+        let music = reads("8714020402b4b4b4");
         let mut dev = sim_loaded(&music);
         let e = dev.set("factory_reset", &Value::Trigger).unwrap_err();
         assert!(e.to_string().contains("lighting setting"), "{e}");
@@ -7747,9 +7774,7 @@ mod tests {
         assert!(e.to_string().contains("macro-01.bin"), "{e}");
         assert!(latest_reset_backup(&root).is_none(), "removed");
         let _ = std::fs::remove_dir_all(root);
-        let mut picture = PASS.to_vec();
-        picture[0] = "870d020402b4b4b4";
-        picture.extend(extra_layers()); // then no reply to the picture read
+        let picture = reads("870d020402b4b4b4"); // then no reply to the picture read
         let mut dev = sim_loaded(&picture);
         let e = dev.set("factory_reset", &Value::Trigger).unwrap_err();
         assert!(e.to_string().contains("so no reset was sent"), "{e}");
@@ -8067,7 +8092,8 @@ mod tests {
     /// A clock set back can't file a new backup below the newest, which a restore picks.
     #[test]
     fn a_reset_backup_is_filed_above_the_newest() {
-        let mut replies = PASS.to_vec();
+        let mut replies = fresh_load("", "");
+        replies.extend(PASS);
         for _ in 5..=7 {
             replies.push("80010d");
             replies.extend(["", ""].repeat(usize::from(KEYMAP_PAGES)));
