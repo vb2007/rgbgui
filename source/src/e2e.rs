@@ -866,6 +866,22 @@ async fn scenario() {
         0x0007_0004,
         "Discard kept the pick"
     );
+    // Another device's unsaved macro blocks this page's slots: the page names that device and can
+    // discard the changes, as the device's own page may have no macros now (a G502 without its
+    // cable).
+    by_label(&ui, "Add a step to Macro 1").invoke_accessible_default_action();
+    let mut other = ui.global::<Backend>().get_macro_edit();
+    assert!(other.dirty && other.device_name == "Mock Keyboard");
+    other.device = "mock:mouse".into();
+    other.device_name = "Mock Mouse".into();
+    ui.global::<Backend>().set_macro_edit(other);
+    by_label(
+        &ui,
+        "Save or discard the changes to Macro 1 on Mock Mouse first.",
+    );
+    by_label(&ui, "Discard the changes to Macro 1 on Mock Mouse")
+        .invoke_accessible_default_action();
+    assert!(!ui.global::<Backend>().get_macro_edit().dirty);
     // Emptying a macro a key is bound to asks first, and Keep, which has the focus, says
     // why (#237).
     for _ in 0..e.steps.row_count() {

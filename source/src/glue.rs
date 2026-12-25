@@ -1042,6 +1042,8 @@ fn close_when_drained(ui: &AppWindow, link: &Arc<Mutex<Link>>) {
 fn publish_macro(ui: &AppWindow, mut view: crate::MacroEdit) {
     let backend = ui.global::<Backend>();
     view.steps = update_rows(&backend.get_macro_edit().steps, view.steps, |_, _| {});
+    let on = backend.get_devices().iter().find(|d| d.id == view.device);
+    view.device_name = on.map_or_else(|| view.device.clone(), |d| d.name);
     backend.set_macro_edit(view);
 }
 
