@@ -3918,9 +3918,9 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
         })();
         let (stored, state, extra, picture) = read.map_err(|e| {
             self.drop_link();
-            match e.raw_os_error().is_some() || is_refusal(&e) {
-                true => e, // an unplugged keyboard, or it says so itself
-                false => io::Error::other(format!("{e}, so no reset was sent")),
+            match e.raw_os_error() == Some(libc::ENODEV) || is_refusal(&e) {
+                true => e, // the worker knows an unplugged keyboard by it; a refusal says so itself
+                false => io::Error::new(e.kind(), format!("{e}, so no reset was sent")),
             }
         })?;
         let mut layers = [[[0; 4]; 128]; 6];
@@ -7798,6 +7798,15 @@ mod tests {
         assert!(e.to_string().contains("macro-01.bin"), "{e}");
         assert!(latest_reset_backup(&root).is_none(), "removed");
         let _ = std::fs::remove_dir_all(root);
+        // the keyboard stalls during the macros: the system's error alone would leave it open
+        let mut dev = sim_loaded(&music);
+        FAIL_SET.set(Some(op::GET_MACRO));
+        let e = dev.set("factory_reset", &Value::Trigger).unwrap_err();
+        FAIL_SET.set(None);
+        assert!(e.to_string().contains("(os error"), "{e}");
+        assert!(e.to_string().contains("so no reset was sent"), "{e}");
+        let after_reset = dev.pacing.last_transfer + RESET_QUIET;
+        assert_ne!(dev.pacing.quiet_until, after_reset, "no reset went out");
         let picture = reads("870d020402b4b4b4"); // then no reply to the picture read
         let mut dev = sim_loaded(&picture);
         let e = dev.set("factory_reset", &Value::Trigger).unwrap_err();
