@@ -104,6 +104,16 @@ xkb "only for 32 bits" "echo '$libc'; echo '$x11) => /lib32/libxkbcommon-x11.so.
 xkb "an empty list" "echo '0 libs found in cache'"
 xkb "ldconfig fails" "echo 'no cache' >&2; exit 1"
 rm /tmp/stub/ldconfig; ./uninstall.sh >/dev/null 2>&1
+echo "== an app that is still running is the old version (#538)"
+app() { # with the stand-in's script
+    printf '#!/bin/sh\n%s\n' "$2" >/tmp/stub/pgrep; chmod +x /tmp/stub/pgrep
+    if ./install.sh >/tmp/out 2>&1; then echo "$1: installed, $(grep -c "old version is still running" /tmp/out || true) time said, $(grep -c "^Start it from your app menu" /tmp/out || true) usual sentence"; else echo "INSTALL FAILED: $1"; fi
+}
+# shellcheck disable=SC2016 # the stand-in expands it
+app "it runs" '[ "$*" = "-x rgbgui" ] && echo 4711'; grep -A1 "old version" /tmp/out
+app "it doesn't" "exit 1"
+app "no pgrep" "exit 127"
+rm /tmp/stub/pgrep; ./uninstall.sh >/dev/null 2>&1
 echo "== bad args"; ./install.sh --prefix relative || echo "rc=$?"
 echo "== refused prefixes"
 for p in / /. /usr/..; do

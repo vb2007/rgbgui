@@ -245,6 +245,13 @@ $beside"
     fi ;;
 esac
 
+# A start only brings the running app's window forward, so the old version would show again (#538).
+start="Start it from your app menu, or run: rgbgui"
+if pgrep -x rgbgui >/dev/null 2>&1; then
+    start="The old version is still running: quit it (in its tray menu, if there is one) or log out.
+Then start RGB GUI from your app menu, or run: rgbgui"
+fi
+
 cat <<MSG
 
 RGB GUI is installed in $prefix/bin/rgbgui.
@@ -253,7 +260,7 @@ to the user logged in at the seat (logind's uaccess), and access set by other so
 such as OpenRGB's rules, stays until the device node is recreated: a reboot is surest.
 Note: the I2C rule gives the logged-in user the whole chipset SMBus, including the
 RAM sticks' SPD EEPROMs, as the README explains.
-Start it from your app menu, or run: rgbgui
+$start
 $login
 $fand
 MSG
