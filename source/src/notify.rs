@@ -82,7 +82,9 @@ impl BatteryWatch {
             let w = self.devices.entry(d.id.clone()).or_default();
             match b.percent {
                 _ if b.charging => {
-                    // after a low warning, say that it's charging now
+                    // After a low warning, say that it's charging now. Accepted trade-off: a
+                    // device whose charging flag flaps at low battery gets two notifications
+                    // per cycle (low, then charging) where it used to get one; rare, and fine.
                     if w.notified {
                         out.push(Notification {
                             summary: format!("{}: charging", d.name),
@@ -198,8 +200,7 @@ mod tests {
                 charging: true
             }
         );
-        // G502: on its cable it reports external power; through its receiver (#136) a 10 %-step
-        // estimate
+        // G502: on its cable, external power; through its receiver, the kernel's percentage
         assert_eq!(
             b("50 % (3825 mV)"),
             Battery {

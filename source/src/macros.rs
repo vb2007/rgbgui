@@ -256,6 +256,7 @@ impl Editor {
         MacroEdit {
             open: true,
             device: self.device.as_str().into(),
+            device_name: SharedString::new(), // the glue knows it
             control: self.control.as_str().into(),
             slot: self.slot as i32,
             name: m.name.as_str().into(),

@@ -130,7 +130,7 @@ When closing quits the app while device writes are still queued, the window stay
 
 Before it quits from the tray's Quit or a closed window, the app asks if something you changed would be lost: mouse settings not saved to the mouse, key colours not applied, or an open macro or dynamic keystroke with changes. The question lists all of it. Unsaved mouse lighting doesn't count, and "Close anyway", a shutdown and Ctrl+C don't ask.
 
-When a wireless device's battery stays below 15 % for a minute, RGB GUI shows a desktop notification. It shows it once, and again only after the device charges or climbs back to 25 %; when a device that warned starts charging, it says so once. That covers the G733 and the Steam Controller. The G502 is supported only on its cable, where it reports external power ([#136](https://github.com/vb2007/rgbgui/issues/136)).
+When a wireless device's battery stays below 15 % for a minute, RGB GUI shows a desktop notification. It shows it once, and again only after the device charges or climbs back to 25 %; when a device that warned starts charging, it says so once. That covers the G733, the Steam Controller and the G502 while its cable is out: then its page shows the battery the kernel reads through its LIGHTSPEED receiver, and its settings wait for the cable ([#136](https://github.com/vb2007/rgbgui/issues/136)). On its cable the G502 reports external power.
 
 ## Headset equalizer
 
