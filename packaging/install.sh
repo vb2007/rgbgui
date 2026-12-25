@@ -257,3 +257,16 @@ Start it from your app menu, or run: rgbgui
 $login
 $fand
 MSG
+# The app loads this one itself, so ldd doesn't show it, and Xfce and MATE often come without it (#536).
+# No ldconfig, or a list without even libc: nobody knows, so not a word.
+case $(ldconfig -p 2>/dev/null || true) in
+    *"libxkbcommon-x11.so.0 (libc6,x86-64"*) ;;
+    *"libc.so.6 (libc6,x86-64"*) cat >&2 <<MSG ;;
+
+warning: libxkbcommon-x11 isn't installed. In an X11 session RGB GUI doesn't open without it;
+on Wayland it isn't needed. To install it:
+  Debian, Ubuntu: sudo apt install libxkbcommon-x11-0
+  Fedora:         sudo dnf install libxkbcommon-x11
+  Arch:           sudo pacman -S libxkbcommon-x11
+MSG
+esac

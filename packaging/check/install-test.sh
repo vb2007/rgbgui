@@ -91,6 +91,19 @@ rm /tmp/stub/chcon; if test -n "$real"; then mv "$real" /tmp/chcon.away; fi
 if ./install.sh >/tmp/out 2>&1 && cmp -s /tmp/label.log /tmp/out; then echo "it's missing: installed, no word about it"; else echo "INSTALL FAILED OR SAID MORE: it's missing"; fi
 if test -n "$real"; then mv /tmp/chcon.away "$real"; fi
 ./uninstall.sh >/dev/null 2>&1
+echo "== libxkbcommon-x11, which only X11 needs (#536)"
+echo "this system: $(ldconfig -p | grep -c 'libxkbcommon-x11.so.0 (libc6,x86-64' || true) found, $(./install.sh 2>&1 | grep -c "libxkbcommon-x11 isn't installed" || true) warning"
+xkb() { # with the stand-in's script
+    printf '#!/bin/sh\n%s\n' "$2" >/tmp/stub/ldconfig; chmod +x /tmp/stub/ldconfig
+    if ./install.sh >/tmp/out 2>&1; then echo "$1: installed, $(grep -c "libxkbcommon-x11 isn't installed" /tmp/out || true) warning"; else echo "INSTALL FAILED: $1"; fi
+}
+libc='libc.so.6 (libc6,x86-64) => /lib/libc.so.6'; x11='libxkbcommon-x11.so.0 (libc6'
+xkb "it's there" "echo '$libc'; echo '$x11,x86-64) => /lib/libxkbcommon-x11.so.0'"
+xkb "it's missing" "echo '$libc'"; grep -A5 "libxkbcommon-x11 isn't" /tmp/out
+xkb "only for 32 bits" "echo '$libc'; echo '$x11) => /lib32/libxkbcommon-x11.so.0'"
+xkb "an empty list" "echo '0 libs found in cache'"
+xkb "ldconfig fails" "echo 'no cache' >&2; exit 1"
+rm /tmp/stub/ldconfig; ./uninstall.sh >/dev/null 2>&1
 echo "== bad args"; ./install.sh --prefix relative || echo "rc=$?"
 echo "== refused prefixes"
 for p in / /. /usr/..; do
