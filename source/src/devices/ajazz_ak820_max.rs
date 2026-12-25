@@ -2858,6 +2858,13 @@ pub fn load_next<T: Transport, C: Clock>(
     Ok(true)
 }
 
+/// Every layer and macro as the board has them now, about 40 s.
+fn load_all<T: Transport, C: Clock>(link: &mut Link<T, C>) -> io::Result<Stored> {
+    let mut stored = Stored::new();
+    while load_next(link, &mut stored, &|| false)? {}
+    Ok(stored)
+}
+
 /// The slot's page, read now. Refused if it isn't as loaded.
 fn read_unchanged<T: Transport, C: Clock>(
     link: &mut Link<T, C>,
@@ -3159,7 +3166,8 @@ fn reset_controls(
         .confirm(
             "The keymaps, macros, settings and lighting of the last backup replace what is on the \
              keyboard now. The keys, macros and per-key picture they replace are saved first, in \
-             RGB GUI's backup folder. This can take a few minutes: leave the keyboard plugged in.",
+             RGB GUI's backup folder. Reading the keyboard takes about a minute, then each change a \
+             few seconds: leave it plugged in.",
         ),
     ];
     // whenever a button is greyed, a readout says why
@@ -3889,8 +3897,7 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
         let read = (|| -> io::Result<_> {
             // what the page loaded may be hours old: another program's changes since then would be
             // erased without a copy
-            let mut stored = Stored::new();
-            while load_next(link, &mut stored, &|| false)? {}
+            let stored = load_all(link)?;
             let state = read_state(link)?;
             let mut extra = [[[0; 4]; 128]; 3];
             for (i, m) in (5u8..).zip(extra.iter_mut()) {
@@ -4007,10 +4014,15 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
             ));
         }
         let (link, _) = self.link.as_mut().expect("opened above");
-        let now = read_state(link).inspect_err(|_| self.drop_link())?;
+        // what the page loaded may be hours old: what another program changed since would stay
+        // changed, unnamed. With no `left` in it, each layer is also saved before its first write.
+        let read = load_all(link).and_then(|stored| Ok((stored, read_state(link)?)));
+        let (stored, now) = read.inspect_err(|_| {
+            self.drop_link();
+            self.restore_note = "Stopped after 0 writes".into();
+        })?;
+        self.stored = stored;
         let (writes, mut left) = plan_restore(&backup, &now, &self.stored);
-        // many keys go at once, so each layer is saved first, also as our own last write left it
-        self.stored.left = [None; 6];
         let (mut done, mut refused) = (0, 0);
         for write in writes {
             let item = restore_item(&write);
@@ -4056,7 +4068,13 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
         };
         self.restore_left = left_readout(&left);
         // ran to the end: a new reset may now back up over this one
-        std::fs::write(dir.join(RESTORED), b"")
+        std::fs::write(dir.join(RESTORED), b"").map_err(|e| {
+            io::Error::other(format!(
+                "the restore is done, but the mark that says so couldn't be written to {} ({e}), \
+                 so a new reset stays off",
+                dir.display()
+            ))
+        })
     }
 
     /// One write of a restore; `false` when the board already had it. What a key, a macro (#335)
@@ -7857,11 +7875,64 @@ mod tests {
         }
     }
 
+    /// What a restore reads before it plans: every layer and macro, as the sim has them loaded,
+    /// then the state.
+    fn restore_reads() -> Vec<&'static str> {
+        let mut r = fresh_load(F10_PAGE, "");
+        r.extend(PASS);
+        r
+    }
+
+    /// Layer 1's page with F10 (slots 48 to 63).
+    const F10_PAGE: &str = concat!(
+        "000000000000000000000000000000000000000000000000",
+        "000000000000000000000000000000000000000000000000",
+        "00004300"
+    );
+
+    /// The keys and macros are compared with the board, not with what the page loaded: another
+    /// program changed F10 and emptied macro 1 since, and both come back.
+    #[test]
+    fn a_restore_compares_with_the_board_as_it_is_now() {
+        let press = [Step::Key {
+            usage: 0x0007_0004,
+            down: true,
+        }];
+        let blob = encode_macro_steps(1, &press).unwrap();
+        let good = to_hex(&blob);
+        let mut backup = backup_of(&captured_state());
+        backup.layers[Layer::Base1.index()][60] = [0, 0, 0x43, 0];
+        backup.macros[0][..blob.len()].copy_from_slice(&blob);
+        let changed = F10_PAGE.replace("43", "44");
+        let mut replies = fresh_load(&changed, "");
+        replies.extend(PASS);
+        replies.extend(page_reads(&changed)); // before the key's write, and after it
+        replies.extend(page_reads(F10_PAGE));
+        for page in ["", &good, "", "", ""] {
+            replies.extend(page_reads(page)); // the macro before its write, and after it
+        }
+        let mut dev = sim_loaded(&replies);
+        dev.stored.macros[0] = Some(backup.macros[0].clone()); // as the backup, like F10
+        let dir = dev.reset_root.join(format!("{RESET_DIR}100"));
+        backup.save(&dir).unwrap();
+        dev.set("factory_restore", &Value::Trigger).unwrap();
+        assert_eq!(sim_sets(&dev), [op::SET_KEY_SLOT, op::SET_MACRO]);
+        assert_eq!(dev.restore_note, "Restored 2 writes");
+        // the read breaks off: nothing written, no mark
+        std::fs::remove_file(dir.join(RESTORED)).unwrap();
+        let mut dev2 = sim_loaded(&replies[..50]);
+        dev2.reset_root = dev.reset_root.clone();
+        assert!(dev2.set("factory_restore", &Value::Trigger).is_err());
+        assert!(dev2.link.is_none() && !dir.join(RESTORED).exists());
+        assert_eq!(dev2.restore_note, "Stopped after 0 writes");
+        let _ = std::fs::remove_dir_all(&dev.reset_root);
+    }
+
     /// A restore's keymap writes pass write_slot's Fn guard: F10 = Fn in the backup, onto a
     /// key marked as maybe in mod-tap, is refused and counted, with nothing sent.
     #[test]
     fn a_restore_refuses_fn_onto_a_key_that_may_latch() {
-        let mut dev = sim_loaded(&PASS);
+        let mut dev = sim_loaded(&restore_reads());
         dev.modes_key = format!("restore-fn-{}", std::process::id());
         let tentative = Mark {
             mode: MOD_TAP,
@@ -7898,7 +7969,7 @@ mod tests {
         backup.layers[Layer::Base1.index()][60] = [0x0A, 0x01, 0, 0]; // Fn, refused below
         backup.layers[Layer::Tap1.index()][60] = [0, 0, 0x43, 0]; // a key-mode row
         backup.macros[3][..4].copy_from_slice(&hex("0100ee80")[..4]); // unreadable
-        let mut dev = sim_loaded(&PASS);
+        let mut dev = sim_loaded(&restore_reads());
         dev.modes_key = format!("restore-left-{}", std::process::id());
         let tentative = Mark {
             mode: MOD_TAP,
@@ -7935,7 +8006,7 @@ mod tests {
         backup.layers[Layer::Base1.index()][60] = [0, 0, 0x44, 0]; // F11: no reply to verify
         std::fs::remove_dir_all(&dir).unwrap();
         backup.save(&dir).unwrap();
-        let mut dev2 = sim_loaded(&PASS);
+        let mut dev2 = sim_loaded(&restore_reads());
         dev2.reset_root = dev.reset_root.clone();
         std::fs::create_dir_all(dev2.backup_dir.as_ref().unwrap()).unwrap();
         let e = dev2.set("factory_restore", &Value::Trigger).unwrap_err();
@@ -7944,7 +8015,7 @@ mod tests {
         assert!(dev2.restore_left.is_empty());
         assert!(!dir.join(RESTORED).exists(), "stopped: not marked");
         // the key's page isn't as loaded: refused, but after the debounce, so not "Not changed"
-        let mut replies = PASS.to_vec();
+        let mut replies = restore_reads();
         let changed = format!("{}0000040000000000", "0".repeat(88)); // slot 59 now holds A
         replies.extend(page_reads(&changed));
         let mut changed = sim_loaded(&replies);
@@ -7959,11 +8030,19 @@ mod tests {
         rows.layers[Layer::Tap1.index()][60] = [0, 0, 0x43, 0];
         std::fs::remove_dir_all(&dir).unwrap();
         rows.save(&dir).unwrap();
-        let mut dev3 = sim_loaded(&PASS);
+        let mut dev3 = sim_loaded(&restore_reads());
         dev3.reset_root = dev.reset_root.clone();
         dev3.set("factory_restore", &Value::Trigger).unwrap();
         assert_eq!(dev3.restore_note, "Restored 0 writes");
         assert_eq!(dev3.restore_left, "key-mode rows");
+        // only the mark can't be written: not the system's error alone
+        std::fs::remove_file(dir.join(RESTORED)).unwrap();
+        std::fs::create_dir(dir.join(RESTORED)).unwrap();
+        let mut dev4 = sim_loaded(&restore_reads());
+        dev4.reset_root = dev.reset_root.clone();
+        let e = dev4.set("factory_restore", &Value::Trigger).unwrap_err();
+        assert!(e.to_string().contains("the restore is done, but"), "{e}");
+        assert_eq!(dev4.restore_note, "Restored 0 writes");
         let _ = std::fs::remove_dir_all(&dev.reset_root);
     }
 
@@ -7983,7 +8062,7 @@ mod tests {
             backup.macros[slot][..blob.len()].copy_from_slice(&blob);
         }
         let run = |shown: &[&str]| {
-            let mut replies = PASS.to_vec();
+            let mut replies = restore_reads();
             for page in shown {
                 replies.extend(page_reads("")); // the slot before the write, empty
                 for page in [*page, "", "", ""] {
@@ -8032,7 +8111,7 @@ mod tests {
         let (same, other) = (pages([1, 2, 3]), pages([7, 7, 7]));
         // `shows`: the 0x87 before the upload and the one after it
         let run = |board: &[String], shows: &[&'static str]| {
-            let mut replies: Vec<&str> = PASS.to_vec();
+            let mut replies: Vec<&str> = restore_reads();
             for page in board {
                 replies.extend(["80010d", page, page]);
             }
@@ -8091,7 +8170,7 @@ mod tests {
     fn a_restore_saves_the_keys_it_replaces() {
         let f10 = |code: &str| format!("{}0000{code}00", "0".repeat(96));
         let (now, back) = (f10("43"), f10("44"));
-        let mut replies = PASS.to_vec();
+        let mut replies = restore_reads();
         replies.extend(page_reads(&now));
         replies.extend(page_reads(&back));
         let mut dev = sim_loaded(&replies);
@@ -8184,7 +8263,7 @@ mod tests {
             ("8500", vec![op::SET_HALL_PRESET], ""),
         ];
         for (profile, sets, left) in cases {
-            let mut replies = PASS.to_vec();
+            let mut replies = restore_reads();
             replies.push(profile);
             let mut dev = sim_loaded(&replies);
             backup
