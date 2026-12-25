@@ -3141,13 +3141,13 @@ fn reset_controls(
             "Other per-key pictures, other effects' colours".into(),
         ),
         action("factory_reset", "Factory reset", loaded && !unrestored).confirm(
+            // no longer than this: at a 29 px font, one line more fills the smallest window
             "This erases the keyboard's Bluetooth and 2.4 GHz pairings, and it can't be undone. \
              Keymaps, macros, settings and the current lighting are backed up first, for \
-             \"Restore from backup\". That takes about a minute. Once started, closing RGB GUI \
-             doesn't stop it: the reset still follows. Not backed up: the Custom preset's switch \
-             values, the other effects' colours, the per-key pictures not shown now, and the \
-             screen pictures and animation, which may be erased. The report rate, automatic OS \
-             detection and the key modes (toggle, mod-tap, DKS) may be reset, and aren't restored.",
+             \"Restore from backup\". That takes about a minute, and closing RGB GUI doesn't stop \
+             the reset. Not backed up: Custom preset switch values, other effects' colours, \
+             per-key pictures not shown now, and the screen's pictures and animation, which may be \
+             erased. The report rate, OS detection and key modes may be reset, and aren't restored.",
         ),
         readout(
             "reset_backup",
@@ -8552,7 +8552,10 @@ mod tests {
             "{text}"
         );
         // closing waits for the running command, so it doesn't call the reset off
-        assert!(text.contains("closing RGB GUI doesn't stop it"), "{text}");
+        assert!(
+            text.contains("closing RGB GUI doesn't stop the reset"),
+            "{text}"
+        );
         // the restore asks too, at any time: it replaces what was changed since the backup
         let restore = c.iter().find(|c| c.id == "factory_restore").unwrap();
         let text = restore.confirm.as_deref().expect("a confirmation");
