@@ -134,7 +134,8 @@ pub struct PictureState {
     chosen: HashMap<(String, String), usize>,
     /// Loads started so far: a load's result counts only if it's still the latest.
     loads: u64,
-    /// When a write last left a screen disabled: it may be cooling down for a while after.
+    /// When a write last left a screen disabled, or an animation upload last ran: it may be
+    /// cooling down for a while after.
     disabled: Option<std::time::Instant>,
     /// A cooldown poll (a Refresh a second later) is scheduled; see glue's reply closure.
     pub polling: bool,
@@ -209,8 +210,9 @@ impl PictureState {
         })
     }
 
-    /// Whether a write left a screen disabled in the last 30 s, so it's likely cooling down and
-    /// worth asking again soon. Any write: the AK820's key colours start its cooldown too (#499).
+    /// Whether a write left a screen disabled in the last 30 s, or an animation upload ran then,
+    /// so it's likely cooling down and worth asking again soon. Any write: the AK820's key
+    /// colours start its cooldown too (#499).
     pub fn cooling(&self) -> bool {
         self.disabled
             .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(30))
@@ -233,6 +235,22 @@ impl PictureState {
     /// Settles an upload once its device's reply has come: on success the slot's preview is
     /// recorded; on a refusal the banner says why and the picture stays staged.
     pub fn observe(&mut self, update: &Update) {
+        // an animation goes out in idle time, so its end answers no write. Only that: an update
+        // of any other kind could come from the poll itself and keep it going for ever
+        let states = match update {
+            Update::Devices(all) => &all[..],
+            Update::Device(d) | Update::Pushed(d) => std::slice::from_ref(d),
+            Update::Scene { .. } => &[],
+        };
+        let runs = |c: &Control| {
+            let Kind::Animation { progress, .. } = &c.kind else {
+                return false;
+            };
+            progress.is_some()
+        };
+        if states.iter().flat_map(|d| &d.controls).any(runs) {
+            self.disabled = Some(std::time::Instant::now());
+        }
         let Update::Device(d) = update else { return };
         let screen = |c: &Control| matches!(c.kind, Kind::Picture { .. }) && !c.enabled;
         if d.controls.iter().any(screen) {
@@ -431,6 +449,42 @@ mod tests {
         d.controls[0].enabled = false;
         s.observe(&after);
         assert!(s.cooling());
+    }
+
+    /// An animation goes out in idle time, for longer than the poll lasts after the write that
+    /// started it. The screen cools down after its last page.
+    #[test]
+    fn a_running_animation_keeps_the_cooldown_poll_for_its_end() {
+        let pushed = |progress| {
+            let Update::Device(mut d) = reply(1, Status::Ok) else {
+                unreachable!()
+            };
+            d.controls[0].enabled = false;
+            let kind = Kind::Animation {
+                width: 2,
+                height: 1,
+                max_frames: 25,
+                frame_time: std::time::Duration::from_secs(12),
+                progress,
+                note: String::new(),
+            };
+            d.controls
+                .push(Control::new("animation", "Animation", kind));
+            Update::Pushed(d)
+        };
+        // nothing uploads: disabled for another reason, which no poll changes
+        let mut s = PictureState::default();
+        s.observe(&pushed(None));
+        assert!(!s.cooling(), "a push alone keeps the poll going");
+        // the upload's start is over 30 s ago, its last page isn't
+        s.disabled = std::time::Instant::now().checked_sub(std::time::Duration::from_secs(31));
+        assert!(!s.cooling());
+        s.observe(&pushed(Some((585, 586, 2))));
+        s.observe(&pushed(None));
+        assert!(
+            s.cooling(),
+            "only the 30 s refresh would find the screen free"
+        );
     }
 
     #[test]
