@@ -1935,11 +1935,44 @@ async fn scenario() {
         backend.get_unsaved().is_empty() && quits.get() == 7,
         "back to keep open"
     );
-    // once the upload is over, there is nothing left to ask
-    close();
+    // The tray's Quit, with keep-running on. An upload that breaks off takes its question
+    // along, and the app stays to say why (Cancel stands in for a fault).
+    let quit = crate::glue::ask_to_quit(&ui, &connection, false);
+    let ended = || control(&ui, "mock:keyboard", "animation").text;
+    keep.set(true);
+    quit();
     assert!(cut_short());
+    backend.invoke_trigger("mock:keyboard".into(), "animation".into());
+    until("the upload to stop", || !uploading()).await;
+    barrier(&ui).await;
+    assert!(ended().starts_with("Upload stopped"), "{}", ended());
+    assert!(backend.get_unsaved().is_empty() && ui.window().is_visible());
+    assert_eq!(quits.get(), 7, "quit over a failed upload");
+    // sent whole, with something else unsaved: the question stays, with that alone
+    upload();
+    until("an upload", uploading).await;
+    backend.invoke_set_value("mock:mouse".into(), "dpi".into(), 1200.0);
+    barrier(&ui).await;
+    quit();
+    assert!(cut_short() && backend.get_unsaved().contains("Mock Mouse"));
     until("the upload to finish", || !uploading()).await;
-    assert!(backend.get_unsaved().is_empty() && quits.get() == 7);
+    barrier(&ui).await;
+    assert!(ended().starts_with("Sent "), "{}", ended());
+    assert!(!cut_short() && backend.get_unsaved().contains("Mock Mouse"));
+    assert_eq!(quits.get(), 7, "quit over an unsaved change");
+    keep_open();
+    save_mouse();
+    barrier(&ui).await;
+    // sent whole, and nothing else: the Quit goes on by itself
+    upload();
+    until("an upload", uploading).await;
+    quit();
+    assert!(cut_short() && quits.get() == 7);
+    until("the upload to finish", || !uploading()).await;
+    assert!(backend.get_unsaved().is_empty());
+    assert_eq!(quits.replace(7), 8, "the upload's end didn't quit");
+    crate::glue::bring_forward(&ui).unwrap();
+    keep.set(false);
     upload();
     until("another upload", uploading).await;
     close();

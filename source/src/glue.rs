@@ -321,21 +321,27 @@ pub fn ask_to_quit(
 ) -> impl Fn() + 'static {
     let (weak, l) = (ui.as_weak(), connection.link.clone());
     move || {
-        let Some(ui) = weak.upgrade() else { return };
-        let idle = l.lock().unwrap().idle();
-        if !idle {
-            let _ = bring_forward(&ui);
+        if let Some(ui) = weak.upgrade() {
+            close_to_quit(&ui, &l, drop_edits);
         }
-        ui.global::<Backend>().set_finishing(true);
-        {
-            let mut link = l.lock().unwrap();
-            link.quitting = true;
-            link.drop_edits = drop_edits;
-            link.closing = None; // a barrier from before may not cover the latest writes
-        }
-        ui.window()
-            .dispatch_event(slint::platform::WindowEvent::CloseRequested);
     }
+}
+
+/// Closes the window to quit, whatever keep-running says. Call it with the Link unlocked.
+fn close_to_quit(ui: &AppWindow, l: &Mutex<Link>, drop_edits: bool) {
+    let idle = l.lock().unwrap().idle();
+    if !idle {
+        let _ = bring_forward(ui);
+    }
+    ui.global::<Backend>().set_finishing(true);
+    {
+        let mut link = l.lock().unwrap();
+        link.quitting = true;
+        link.drop_edits = drop_edits;
+        link.closing = None; // a barrier from before may not cover the latest writes
+    }
+    ui.window()
+        .dispatch_event(slint::platform::WindowEvent::CloseRequested);
 }
 
 /// Closes every open pop-up, menu and drop-down list. Slint has no public call for it; one that
@@ -389,7 +395,8 @@ fn unsaved(ui: &AppWindow, drivers: &HashMap<String, String>) -> String {
 /// (`bring_forward`) cancels the close. `quit` stays
 /// the only way out, so the instance is marked closing before the loop stops (#107).
 ///
-/// Before quitting it asks about edits and uploads that would be lost (`unsaved`, #447).
+/// Before quitting it asks about edits and uploads that would be lost (`unsaved`, #447). If the
+/// last of them is an upload that ends whole meanwhile, it quits without an answer (#319).
 /// "Close anyway", a signal and a lost display don't ask.
 pub fn on_close(
     ui: &AppWindow,
@@ -474,6 +481,12 @@ pub fn on_close(
 fn uploading(d: &Device) -> bool {
     let mut controls = d.controls.iter();
     controls.any(|c| c.kind == ControlKind::Animation && c.on)
+}
+
+/// Whether the device's last upload was sent whole, by the driver's own words: "Sent 2 frames."
+fn sent_whole(d: &Device) -> bool {
+    let mut controls = d.controls.iter();
+    controls.any(|c| c.kind == ControlKind::Animation && !c.on && c.text.starts_with("Sent "))
 }
 
 /// One line on what a scene did, for the tray tooltip and stderr: how many devices show it,
@@ -784,6 +797,7 @@ pub fn connect(ui: &AppWindow) -> Connection {
         let Some(devices) = model.as_any().downcast_ref::<VecModel<Device>>() else {
             return;
         };
+        let running: Vec<SharedString> = devices.iter().filter(uploading).map(|d| d.id).collect();
         match update {
             Update::Devices(list) => {
                 // any list, an empty one too, ends "Looking for devices…"
@@ -836,8 +850,16 @@ pub fn connect(ui: &AppWindow) -> Connection {
         hold_batch_errors(devices, &link);
         // an open quit question: an upload that ends meanwhile can't be cut short any more
         let backend = ui.global::<Backend>();
+        let mut quit = false;
         if !backend.get_unsaved().is_empty() {
-            backend.set_unsaved(unsaved(&ui, &link.unsaved).into());
+            let lost = unsaved(&ui, &link.unsaved);
+            // nothing left to ask once it was sent whole; one that broke off says why on its page
+            quit = lost.is_empty()
+                && !running.is_empty()
+                && running
+                    .iter()
+                    .all(|id| devices.iter().any(|d| d.id == *id && sent_whole(&d)));
+            backend.set_unsaved(lost.into());
         }
         drop(link);
         // A screen cooling down after an upload reads as disabled; ask again shortly rather
@@ -860,7 +882,11 @@ pub fn connect(ui: &AppWindow) -> Connection {
         }
         drop(pictures);
         // last, with no lock held: closing again runs on_close, which locks the Link
-        close_when_drained(&ui, &l);
+        if quit {
+            close_to_quit(&ui, &l, false);
+        } else {
+            close_when_drained(&ui, &l);
+        }
     });
 
     link.lock().unwrap().tx = Some(tx);
