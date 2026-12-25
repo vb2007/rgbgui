@@ -3,6 +3,7 @@ import { Theme } from "theme.slint";
 import { Backend, Device, DeviceState } from "model.slint";
 import { ControlRow } from "controls.slint";
 import { AboutPanel } from "about.slint";
+import { QuitQuestion } from "quit-question.slint";
 import { Button } from "std-widgets.slint";
 import { Tray } from "tray.slint";
 import { ScenesPage } from "scenes.slint";
@@ -71,6 +72,8 @@ component DeviceItem inherits Rectangle {
     in property <bool> selected;
     in property <bool> focused; // the device list has keyboard focus and this item is selected
     callback clicked();
+    // a refused change says nothing about the device: only its page tells it
+    property <DeviceState> state: device.state == DeviceState.refused ? DeviceState.ok : device.state;
     // grows with a name that wraps
     min-height: 58px;
     border-radius: Theme.radius;
@@ -81,7 +84,7 @@ component DeviceItem inherits Rectangle {
     accessible-label: device.name;
     // The dot shows the state only in colour; say it in words too (or that it's still being
     // read), and the id, which the item may cut short.
-    accessible-description: (device.reading ? "Reading the device" : Theme.state-text(device.state)) + ", " + device.detail;
+    accessible-description: (device.reading ? "Reading the device" : Theme.state-text(root.state)) + ", " + device.detail;
     accessible-item-selected: selected;
     accessible-id: "device:" + device.id;
     accessible-action-default => {
@@ -140,7 +143,7 @@ component DeviceItem inherits Rectangle {
             width: 10px;
             height: 10px;
             border-radius: 5px;
-            background: device.reading ? Theme.idle : Theme.state-color(device.state);
+            background: device.reading ? Theme.idle : Theme.state-color(root.state);
         }
 
         VerticalLayout {
@@ -168,14 +171,10 @@ component DeviceItem inherits Rectangle {
     }
 }
 
-// Error, permission and disconnected states are shown, never swallowed.
-component StateBanner inherits Rectangle {
-    in property <Device> device;
-    private property <color> tint: Theme.state-color(device.state);
-    private property <string> title: Theme.state-text(device.state);
-    accessible-role: text;
-    accessible-id: "status:" + device.id;
-    accessible-label: device.message == "" ? title : title + ": " + device.message;
+// A tinted box with a title.
+component Banner inherits Rectangle {
+    in property <color> tint;
+    in property <string> title;
     border-radius: Theme.radius;
     background: tint.with-alpha(0.15);
     border-width: 1px;
@@ -193,16 +192,30 @@ component StateBanner inherits Rectangle {
             wrap: word-wrap;
         }
 
-        Text {
-            text: device.message;
-            color: Theme.text;
-            wrap: word-wrap;
-        }
+        @children
+    }
+}
+
+// Refused, error, permission and disconnected states are shown, never swallowed.
+component StateBanner inherits Banner {
+    in property <Device> device;
+    tint: Theme.state-color(device.state);
+    title: Theme.state-text(device.state);
+    accessible-role: text;
+    accessible-id: "status:" + device.id;
+    accessible-label: device.message == "" ? self.title : self.title + ": " + device.message;
+
+    Text {
+        text: device.message;
+        color: Theme.text;
+        wrap: word-wrap;
     }
 }
 
 component DevicePage inherits VerticalLayout {
     in property <Device> device;
+    // what is above the controls came, went or changed its height (the state banner)
+    callback moved();
     padding: Theme.pad * 1.5;
     spacing: Theme.pad;
 
@@ -246,6 +259,10 @@ component DevicePage inherits VerticalLayout {
     }
 
     ScrollPane {
+        changed y => {
+            root.moved();
+        }
+
         VerticalLayout {
             // A scroll view lays its content out at the min height, where Slint 1.19 measures
             // a wrapped Text too short and cuts its last lines; the preferred height has them all.
@@ -277,7 +294,7 @@ component DevicePage inherits VerticalLayout {
                     height: 14px;
                 }
             }
-            if device.controls.length == 0 && !device.reading: Text {
+            if device.controls.length == 0 && !device.reading && device.state == DeviceState.ok: Text {
                 text: "This device has no controls to show.";
                 color: Theme.muted;
                 wrap: word-wrap;
@@ -293,6 +310,26 @@ export component AppWindow inherits Window {
     min-width: 960px;
     min-height: 520px;
     background: Theme.page;
+    private property <string> notice-title: "Problem with your saved settings";
+    // Something above the page's controls came or went and moved them (#436): the mouse does
+    // nothing there for half a second, or the second click of two would press what moved under
+    // it. Keys, assistive tech and the wheel work at once.
+    pause := Timer {
+        interval: 500ms;
+        running: false;
+        triggered => {
+            self.running = false;
+        }
+    }
+
+    // for the e2e test: a press it loses by accident would leave a check empty
+    out property <int> ignored-presses;
+
+    function moved() {
+        pause.start();
+        pause.restart(); // a second move while it runs
+    }
+
     // where a drop-down's list has room (#232)
     init => {
         DropDowns.window-height = self.height;
@@ -381,19 +418,88 @@ export component AppWindow inherits Window {
             }
         }
 
-        if Backend.scenes-page: ScenesPage { }
-        if !Backend.scenes-page && Backend.devices.length == 0: Text {
-            text: Backend.devices-listed ? "No devices found." : "Looking for devices…";
-            accessible-id: "no-devices";
-            color: Theme.muted;
-            accessible-role: text;
-            accessible-label: self.text;
-            accessible-live-region: polite;
-            horizontal-alignment: center;
-            vertical-alignment: center;
-        }
-        if !Backend.scenes-page && Backend.devices.length > 0: DevicePage {
-            device: Backend.devices[Backend.selected];
+        Rectangle {
+            VerticalLayout {
+                // Always there, so a screen reader announces a new notice; no height when empty.
+                VerticalLayout {
+                    height: self.preferred-height;
+                    changed height => {
+                        root.moved();
+                    }
+                    accessible-role: text;
+                    accessible-id: "file-notice";
+                    accessible-label: Backend.file-notice == "" ? "" : root.notice-title + ": " + Backend.file-notice;
+                    accessible-live-region: polite;
+
+                    if Backend.file-notice != "": VerticalLayout {
+                        padding: Theme.pad;
+                        padding-bottom: 0;
+
+                        Banner {
+                            tint: Theme.warn;
+                            title: root.notice-title;
+
+                            // several files at a large font scroll, so Dismiss stays in the window
+                            ScrollPane {
+                                height: min(notice-text.preferred-height, 160px);
+
+                                notice-text := VerticalLayout {
+                                    // see the device page: the preferred height keeps every line
+                                    min-height: self.preferred-height;
+                                    padding-right: Theme.pad;
+
+                                    Text {
+                                        text: Backend.file-notice;
+                                        color: Theme.text;
+                                        wrap: word-wrap;
+                                        min-width: 0; // a long path breaks anywhere
+                                    }
+                                }
+                            }
+
+                            HorizontalLayout {
+                                alignment: end;
+
+                                Button {
+                                    text: "Dismiss";
+                                    accessible-label: "Dismiss the problem with your saved settings";
+                                    accessible-id: "file-notice/dismiss";
+                                    clicked => {
+                                        device-list.focus();
+                                        Backend.dismiss-file-notice();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if Backend.scenes-page: ScenesPage { }
+                if !Backend.scenes-page && Backend.devices.length == 0: Text {
+                    text: Backend.devices-listed ? "No devices found." : "Looking for devices…";
+                    accessible-id: "no-devices";
+                    color: Theme.muted;
+                    accessible-role: text;
+                    accessible-label: self.text;
+                    accessible-live-region: polite;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+                if !Backend.scenes-page && Backend.devices.length > 0: DevicePage {
+                    device: Backend.devices[Backend.selected];
+                    moved => {
+                        root.moved();
+                    }
+                }
+            }
+
+            if pause.running: TouchArea {
+                pointer-event(e) => {
+                    if e.kind == PointerEventKind.down {
+                        root.ignored-presses += 1;
+                    }
+                }
+            }
         }
     }
 
@@ -415,9 +521,18 @@ export component AppWindow inherits Window {
         forward-focus: panel;
 
         panel := AboutPanel {
+            room-x: root.width - 40px;
+            room-y: root.height - 40px;
             close => {
                 about.close();
             }
+        }
+    }
+
+    if Backend.unsaved != "": QuitQuestion {
+        keep-open => {
+            Backend.unsaved = "";
+            device-list.focus();
         }
     }
 

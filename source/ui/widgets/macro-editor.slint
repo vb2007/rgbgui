@@ -118,13 +118,15 @@ component StepRow inherits Rectangle {
                     accessible-label: root.label + " " + root.name + " key";
                     accessible-id: root.aid + "/key";
                     clicked => {
+                        key-button.focus(); // see fit-combobox.slint, show-list
                         keys.show();
                     }
                 }
 
                 keys := PopupWindow {
-                    y: 36px;
-                    width: 300px;
+                    y: key-button.height + 4px;
+                    // the longest key name fits at any font size
+                    width: max(300px, 20.4rem);
                     height: list-box.preferred-height;
                     close-policy: close-on-click-outside;
                     forward-focus: search;
@@ -380,7 +382,7 @@ export component MacroEditor inherits VerticalLayout {
         color: Theme.muted;
     }
     if editing && !root.enabled: Text {
-        text: "This device doesn't take macro edits yet; the steps are read-only.";
+        text: "The macros can't be changed right now; the steps are read-only.";
         wrap: word-wrap;
         color: Theme.muted;
     }
@@ -396,13 +398,13 @@ export component MacroEditor inherits VerticalLayout {
         }
 
         if Backend.macro-edit.unread: Text {
-            text: "This slot couldn't be read from the device. Saving replaces whatever it holds, if the device allows it.";
+            text: "This slot isn't loaded yet, or couldn't be read. Saving replaces whatever it holds, if the device allows it.";
             wrap: word-wrap;
             color: Theme.muted;
         }
 
         if Backend.macro-edit.changed: Text {
-            text: "This macro has changed on the device since you opened it. Saving replaces it. \"Discard changes\" shows what the device has now.";
+            text: "The device holds something other than what you started from. Saving replaces it. \"Discard changes\" shows what the device has now.";
             wrap: word-wrap;
             color: Theme.warn;
         }
@@ -474,9 +476,9 @@ export component MacroEditor inherits VerticalLayout {
 
         Text {
             // i32::MAX: a step the device can't encode at all
-            text: Backend.macro-edit.bytes == 2147483647 ? "A step is too large for the device to store" : Backend.macro-edit.bytes + " of " + root.max-bytes + " bytes · all macros " + Backend.macro-edit.total + " of " + root.max-total;
+            text: Backend.macro-edit.bytes == 2147483647 ? "A step is too large for the device to store" : Backend.macro-edit.bytes + " of " + root.max-bytes + " bytes" + (root.max-total > 0 ? " · all macros " + Backend.macro-edit.total + " of " + root.max-total : "");
             wrap: word-wrap;
-            color: Backend.macro-edit.bytes > root.max-bytes || Backend.macro-edit.total > root.max-total ? Theme.danger : Theme.muted;
+            color: Backend.macro-edit.bytes > root.max-bytes || (root.max-total > 0 && Backend.macro-edit.total > root.max-total) ? Theme.danger : Theme.muted;
         }
 
         if Backend.macro-edit.dirty && Backend.macro-edit.problem != "": Text {
@@ -489,13 +491,14 @@ export component MacroEditor inherits VerticalLayout {
             spacing: Theme.gap;
             alignment: start;
 
-            Button {
+            save := Button {
                 text: Backend.macro-edit.saving ? "Saving…" : "Save macro";
                 accessible-label: "Save " + Backend.macro-edit.name + " to the device";
                 accessible-id: root.aid + "/save";
                 enabled: root.can-edit && Backend.macro-edit.dirty && Backend.macro-edit.problem == "";
                 clicked => {
                     if Backend.macro-edit.bound && Backend.macro-edit.steps.length == 0 {
+                        save.focus(); // see fit-combobox.slint, show-list
                         confirm.show();
                     } else {
                         Backend.macro-save();
@@ -523,7 +526,7 @@ export component MacroEditor inherits VerticalLayout {
 
             confirm-body := ConfirmBody {
                 consequence := Text {
-                    text: Backend.macro-edit.name + " is bound to a key or button. Saving it empty leaves that key doing nothing.";
+                    text: Backend.macro-edit.name + " is bound to a key or button. Saving it empty, if the device allows it, leaves that key doing nothing.";
                     wrap: word-wrap;
                     color: Theme.text;
                 }

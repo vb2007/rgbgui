@@ -3638,9 +3638,10 @@ dependencies = [
 
 [[package]]
 name = "rgbgui"
-version = "1.3.0-rc.1"
+version = "1.3.0-rc.4"
 dependencies = [
  "i-slint-backend-testing",
+ "i-slint-core",
  "image",
  "libc",
  "serde_json",

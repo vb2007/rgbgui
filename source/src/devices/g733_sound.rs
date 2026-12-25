@@ -10,7 +10,7 @@
 
 use crate::config;
 use crate::filter::{self, Filter, TRIES};
-use crate::model::{Control, Device, DeviceKind, Kind, Value, Watcher, apply};
+use crate::model::{Control, Device, DeviceKind, Kind, Value, Watcher, apply, refusal};
 use serde_json::Value as Json;
 use std::fs;
 use std::io::{self, Write};
@@ -669,7 +669,7 @@ impl Device for Sound {
 
     fn set(&mut self, control: &str, value: &Value) -> io::Result<()> {
         if let Some(Some(why)) = &self.missing {
-            return Err(io::Error::other(why.clone()));
+            return Err(refusal(io::ErrorKind::Other, why.clone()));
         }
         apply(&mut self.page(), control, value)?;
         let (before, eq) = {

@@ -27,6 +27,9 @@ export component ControlRow inherits VerticalLayout {
     // Widgets below mirror their control value in `current`: a user edit replaces the widget's
     // own binding, so a `changed` handler puts the device's value back.
 
+    // Rows whose widget goes under the label where it doesn't fit beside it.
+    private property <bool> wraps: control.kind == ControlKind.choice || control.kind == ControlKind.action;
+
     // Same snapping as model.rs, so a snapped value stays within min and max.
     pure function snap(v: float) -> float {
         control.step > 0 ? min(control.max, control.min + round((v - control.min) / control.step) * control.step) : v
@@ -48,7 +51,7 @@ export component ControlRow inherits VerticalLayout {
         wrap: word-wrap;
         color: Theme.text;
     }
-    if !wide: HorizontalLayout {
+    if !wide && !wraps: HorizontalLayout {
         spacing: Theme.gap;
         min-height: 32px;
 
@@ -83,43 +86,59 @@ export component ControlRow inherits VerticalLayout {
                 }
             }
         }
-        if control.kind == ControlKind.choice: HorizontalLayout {
-            alignment: start;
-            property <int> current: control.index;
-            changed current => {
-                combo.current-index = current;
-            }
-
-            // The drop-down takes focus, so it carries the name. AT-SPI drops string values,
-            // so the description says the choice too ("unknown" when the value is "").
-            combo := FitComboBox {
-                floor: 200px;
-                aid: root.aid;
-                label: root.name;
-                description: root.described(self.current-index < 0 ? "unknown" : self.current-value);
-                set-value(v) => {
-                    if root.enabled {
-                        Backend.set-text(device, control.id, -1, v);
-                    }
-                }
-                enabled: root.enabled;
-                model: control.options;
-                current-index: control.index;
-                selected => {
-                    Backend.set-choice(device, control.id, self.current-index);
-                }
-            }
-        }
         if control.kind == ControlKind.slider: HorizontalLayout {
             max-width: 480px;
             spacing: Theme.gap;
+            // Moved, and not sent yet. Until it is, a reply to an earlier move doesn't put the
+            // slider back.
+            property <bool> moved;
             property <float> current: control.value;
             changed current => {
-                slider.value = current;
+                if !moved {
+                    slider.value = current;
+                }
             }
 
-            // Unknown until the device reports a value, or the user moves it.
+            // Unknown until the device reports a value, or the user moves it; and again when the
+            // device's value becomes unknown.
             property <bool> touched;
+            property <bool> unknown: control.unknown;
+            changed unknown => {
+                touched = moved;
+            }
+
+            // An arrow key, Home or End is down, or was let go elsewhere.
+            property <bool> by-key;
+
+            // Snap to the step, and send a move once: when the button or key is let go, or when
+            // the focus leaves with the key down, as the release then goes elsewhere (#486).
+            function send() {
+                if !root.enabled {
+                    drop();
+                    return;
+                }
+                by-key = false;
+                if moved {
+                    moved = false;
+                    slider.value = root.snap(slider.value);
+                    Backend.set-value(device, control.id, slider.value);
+                }
+            }
+
+            // Back to the device's value, for a move that ends without a release: a finger that
+            // rested here and then scrolls the page, or the control switched off meanwhile.
+            function drop() {
+                by-key = false;
+                if moved {
+                    moved = false;
+                    touched = false;
+                    slider.value = control.value;
+                }
+            }
+            property <bool> usable: root.enabled;
+            changed usable => {
+                drop();
+            }
 
             // The std Slider shows focus only as a slightly smaller thumb dot; ring it.
             Rectangle {
@@ -131,29 +150,54 @@ export component ControlRow inherits VerticalLayout {
                     enabled: root.enabled;
                 }
 
-                slider := Slider {
-                    accessible-id: root.aid;
-                    accessible-label: root.name;
-                    accessible-value: control.unknown && !touched ? "unknown" : root.fixed(self.value);
-                    accessible-description: root.described(control.unknown && !touched ? "unknown" : ""); // as for toggles
-                    changed => {
-                        touched = true;
+                FocusScope {
+                    focus-on-click: false;
+                    focus-on-tab-navigation: false;
+                    capture-key-pressed(e) => {
+                        if e.text == Key.LeftArrow || e.text == Key.RightArrow || e.text == Key.Home || e.text == Key.End {
+                            by-key = true;
+                        }
+                        reject
                     }
-                    enabled: root.enabled;
-                    minimum: control.min;
-                    maximum: control.max;
-                    step: control.step;
-                    value: control.value;
-                    // Snap to the step; send on release so a drag is one device write. A press and
-                    // release that didn't move an unknown slider must not write its minimum.
-                    released(v) => {
-                        if !control.unknown || touched {
-                            self.value = root.snap(v);
-                            Backend.set-value(device, control.id, self.value);
+
+                    // The slider takes the presses. This one is hovered for as long as the slider
+                    // holds one, also with the pointer beside it, and until a scroll takes it over.
+                    pointer := TouchArea {
+                        enabled: root.enabled;
+                        changed has-hover => {
+                            if !self.has-hover && !by-key {
+                                drop();
+                            }
+                        }
+
+                        slider := Slider {
+                            accessible-id: root.aid;
+                            accessible-label: root.name;
+                            accessible-value: control.unknown && !touched ? "unknown" : root.fixed(self.value);
+                            accessible-description: root.described(control.unknown && !touched ? "unknown" : ""); // as for toggles
+                            changed => {
+                                touched = true;
+                                moved = true;
+                            }
+                            enabled: root.enabled;
+                            minimum: control.min;
+                            maximum: control.max;
+                            step: control.step;
+                            value: control.value;
+                            released => {
+                                send();
+                            }
+                            changed has-focus => {
+                                if !self.has-focus && by-key {
+                                    send();
+                                } else if !self.has-focus && !pointer.has-hover {
+                                    drop();
+                                }
+                            }
+                            width: parent.width;
+                            height: parent.height;
                         }
                     }
-                    width: parent.width;
-                    height: parent.height;
                 }
 
                 if slider.has-focus: FocusRing {
@@ -238,6 +282,65 @@ export component ControlRow inherits VerticalLayout {
                 color: Theme.muted;
             }
         }
+        if control.kind == ControlKind.readout: Text {
+            accessible-id: root.aid;
+            // The name says which value this is: AT-SPI drops string values and names a Text by
+            // its value or text, which would be only "85 %".
+            accessible-label: control.label + ": " + control.text;
+            accessible-description: control.help;
+            text: control.text;
+            vertical-alignment: center;
+            color: Theme.text;
+            font-weight: 600;
+            // wraps in the value column instead of widening the page
+            wrap: word-wrap;
+            min-width: 0;
+            horizontal-stretch: 1;
+        }
+    }
+
+    // A drop-down is as wide as its longest option and a button as its caption: where that
+    // doesn't fit beside the label, it goes under it (#376).
+    if wraps: FlexboxLayout {
+        spacing-horizontal: Theme.gap;
+        spacing-vertical: 4px;
+        min-height: 32px;
+
+        Text {
+            width: Theme.label-width;
+            text: control.label;
+            vertical-alignment: center;
+            color: Theme.text;
+            wrap: word-wrap;
+        }
+
+        if control.kind == ControlKind.choice: HorizontalLayout {
+            alignment: start;
+            property <int> current: control.index;
+            changed current => {
+                combo.current-index = current;
+            }
+
+            // The drop-down takes focus, so it carries the name. AT-SPI drops string values,
+            // so the description says the choice too ("unknown" when the value is "").
+            combo := FitComboBox {
+                floor: 200px;
+                aid: root.aid;
+                label: root.name;
+                description: root.described(self.current-index < 0 ? "unknown" : self.current-value);
+                set-value(v) => {
+                    if root.enabled {
+                        Backend.set-text(device, control.id, -1, v);
+                    }
+                }
+                enabled: root.enabled;
+                model: control.options;
+                current-index: control.index;
+                selected => {
+                    Backend.set-choice(device, control.id, self.current-index);
+                }
+            }
+        }
         // centred, at its own height, beside a label that wraps
         if control.kind == ControlKind.action: VerticalLayout {
             alignment: center;
@@ -256,6 +359,8 @@ export component ControlRow inherits VerticalLayout {
                         if control.confirm == "" {
                             Backend.trigger(device, control.id);
                         } else {
+                            // the focus comes from this row: see fit-combobox.slint, show-list
+                            action.focus();
                             ask.show();
                         }
                     }
@@ -315,21 +420,6 @@ export component ControlRow inherits VerticalLayout {
                 }
             }
         }
-        if control.kind == ControlKind.readout: Text {
-            accessible-id: root.aid;
-            // The name says which value this is: AT-SPI drops string values and names a Text by
-            // its value or text, which would be only "85 %".
-            accessible-label: control.label + ": " + control.text;
-            accessible-description: control.help;
-            text: control.text;
-            vertical-alignment: center;
-            color: Theme.text;
-            font-weight: 600;
-            // wraps in the value column instead of widening the page
-            wrap: word-wrap;
-            min-width: 0;
-            horizontal-stretch: 1;
-        }
     }
 
     if control.kind == ControlKind.per-key || control.kind == ControlKind.per-key-value || control.kind == ControlKind.key-map: KeyboardEditor {
@@ -340,6 +430,8 @@ export component ControlRow inherits VerticalLayout {
         rows: control.rows;
         value-mode: control.kind == ControlKind.per-key-value;
         action-mode: control.kind == ControlKind.key-map;
+        unavailable: control.kind == ControlKind.key-map && control.disabled ? control.unavailable : "";
+        noun: control.of-buttons ? "button" : "key";
         max-keys: control.kind == ControlKind.key-map ? control.max : 0;
         apply-action(named, chord) => {
             Backend.apply-action(device, control.id, named, chord);
@@ -372,6 +464,7 @@ export component ControlRow inherits VerticalLayout {
         enabled: root.enabled;
         colors: control.colors;
         count: control.value;
+        sent-count: control.sent-count;
         max-count: control.max;
         count-edited(n) => {
             Backend.set-led-count(device, control.id, n);
@@ -399,6 +492,7 @@ export component ControlRow inherits VerticalLayout {
         grid-cols: control.grid-cols;
         grid-allowed: control.grid-allowed;
         options: control.options;
+        unavailable: control.unavailable;
     }
     if control.kind == ControlKind.picture: PicturePicker {
         aid: root.aid;

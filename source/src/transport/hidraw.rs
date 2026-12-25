@@ -7,7 +7,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// A hidraw node found in sysfs. Finding it opens nothing.
 #[derive(Clone, Debug, PartialEq)]
@@ -196,20 +196,7 @@ impl Hidraw {
 
     /// Reads one input report, or returns `Ok(0)` when none arrives within `timeout`.
     pub fn read_timeout(&self, buf: &mut [u8], timeout: Duration) -> io::Result<usize> {
-        let mut pfd = libc::pollfd {
-            fd: self.file.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        let ms = timeout.as_millis().min(i32::MAX as u128) as i32;
-        // SAFETY: one valid pollfd.
-        match unsafe { libc::poll(&mut pfd, 1, ms) } {
-            r if r < 0 => Err(io::Error::last_os_error()),
-            0 => Ok(0),
-            // unplugged: the kernel reports an error or hang-up instead of data
-            _ if pfd.revents & libc::POLLIN == 0 => Err(io::Error::from_raw_os_error(libc::ENODEV)),
-            _ => (&self.file).read(buf),
-        }
+        read_timeout(&self.file, buf, timeout)
     }
 
     /// `report[0]` is the report id.
@@ -235,8 +222,38 @@ impl Hidraw {
     }
 }
 
+/// Reads one input report, or returns `Ok(0)` when none arrives within `timeout`.
+pub fn read_timeout(mut file: &File, buf: &mut [u8], timeout: Duration) -> io::Result<usize> {
+    let end = Instant::now() + timeout;
+    let mut pfd = libc::pollfd {
+        fd: file.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let mut left = timeout;
+    loop {
+        let ms = left.as_millis().min(i32::MAX as u128) as i32;
+        // SAFETY: one valid pollfd.
+        match unsafe { libc::poll(&mut pfd, 1, ms) } {
+            r if r < 0 => match io::Error::last_os_error() {
+                // a signal must not break off the write this reply belongs to (#427)
+                e if e.kind() == io::ErrorKind::Interrupted => {
+                    left = end.saturating_duration_since(Instant::now());
+                }
+                e => return Err(e),
+            },
+            0 => return Ok(0),
+            // unplugged: the kernel reports an error or hang-up instead of data
+            _ if pfd.revents & libc::POLLIN == 0 => {
+                return Err(io::Error::from_raw_os_error(libc::ENODEV));
+            }
+            _ => return file.read(buf),
+        }
+    }
+}
+
 /// The kernel reports a hang-up on a handle whose device is gone. Sends nothing.
-fn gone(fd: &impl AsRawFd) -> bool {
+pub fn gone(fd: &impl AsRawFd) -> bool {
     let mut pfd = libc::pollfd {
         fd: fd.as_raw_fd(),
         events: 0,
@@ -259,6 +276,32 @@ fn check_len(len: usize) -> io::Result<()> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn a_signal_doesnt_break_off_a_read() {
+        extern "C" fn nothing(_: libc::c_int) {}
+        let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        let file = File::from(std::os::fd::OwnedFd::from(ours));
+        // SAFETY: a handler that does nothing, for a signal nothing else here uses.
+        let me = unsafe {
+            libc::signal(libc::SIGUSR2, nothing as *const () as usize);
+            libc::pthread_self()
+        };
+        std::thread::scope(|s| {
+            s.spawn(move || {
+                for _ in 0..5 {
+                    std::thread::sleep(Duration::from_millis(20));
+                    // SAFETY: the scope keeps that thread alive.
+                    unsafe { libc::pthread_kill(me, libc::SIGUSR2) };
+                }
+                (&theirs).write_all(b"reply").unwrap();
+                std::thread::sleep(Duration::from_millis(100));
+            });
+            let mut buf = [0; 8];
+            let n = read_timeout(&file, &mut buf, Duration::from_secs(20)).unwrap();
+            assert_eq!(&buf[..n], b"reply");
+        });
+    }
 
     #[test]
     fn feature_ioctls_encode_length() {
@@ -380,6 +423,21 @@ pub(crate) mod tests {
             }
         }
 
+        /// Two equal devices, at ports 11 and 12, in either order.
+        pub(crate) fn two(&self, swapped: bool) -> Vec<HidrawNode> {
+            let ports = if swapped { ["12", "11"] } else { ["11", "12"] };
+            let mut n = 2;
+            ports
+                .map(|port| {
+                    n += 1;
+                    self.plug(n, port);
+                    let node = self.found();
+                    self.unplug(n);
+                    node
+                })
+                .into()
+        }
+
         fn number(&self, node: &HidrawNode) -> io::Result<String> {
             let dev = locate(node)?;
             Ok(dev.file_name().unwrap().to_str().unwrap().to_string())
@@ -447,7 +505,7 @@ pub(crate) mod tests {
         let (a, b) = std::os::unix::net::UnixStream::pair().unwrap();
         assert!(!gone(&a));
         drop(b);
-        assert!(gone(&a));
+        crate::until_closed(|| gone(&a));
     }
 
     /// Reads the live /sys only (opens no node). Run it alone, never all ignored tests:

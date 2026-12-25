@@ -19,7 +19,7 @@
 //!   come from the battery it registers in sysfs instead, and the LED write is
 //!   open, send, close.
 
-use crate::model::{Control, Device, DeviceKind, Kind, Value, apply};
+use crate::model::{Control, Device, DeviceKind, Kind, Value, apply, refusal};
 use crate::transport::hidraw::{self, Hidraw, HidrawNode};
 use std::fs;
 use std::io;
@@ -415,25 +415,6 @@ fn slot_for_power_supply(sys: &Path, psy: &Path, nodes: &[PathBuf]) -> Option<us
     })
 }
 
-/// Waits up to `timeout` for one input report on a read-only node; `Ok(0)` if none came.
-fn read_report(file: &fs::File, buf: &mut [u8], timeout: Duration) -> io::Result<usize> {
-    use std::io::Read;
-    use std::os::fd::AsRawFd;
-    let mut pfd = libc::pollfd {
-        fd: file.as_raw_fd(),
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    let ms = timeout.as_millis().min(i32::MAX as u128) as i32;
-    // SAFETY: one valid pollfd.
-    match unsafe { libc::poll(&mut pfd, 1, ms) } {
-        r if r < 0 => Err(io::Error::last_os_error()),
-        0 => Ok(0),
-        _ if pfd.revents & libc::POLLIN == 0 => Err(io::Error::from_raw_os_error(libc::ENODEV)),
-        _ => (&*file).read(buf),
-    }
-}
-
 /// An opened slot node: the hidraw node, or a stand-in in tests.
 trait SlotIo: Send {
     fn send_feature(&self, report: &[u8]) -> io::Result<()>;
@@ -474,7 +455,7 @@ impl SlotIo for fs::File {
         ))
     }
     fn read_timeout(&self, buf: &mut [u8], timeout: Duration) -> io::Result<usize> {
-        read_report(self, buf, timeout)
+        hidraw::read_timeout(self, buf, timeout)
     }
     fn write_output(&self, _: &[u8]) -> io::Result<()> {
         Err(io::Error::new(
@@ -810,7 +791,7 @@ impl SteamController {
     /// Why nothing can be sent to the controller right now, if so.
     fn blocked(&self) -> Option<&'static str> {
         if self.status.steam {
-            Some("Steam is running and owns the controller")
+            Some("Steam or another program is using the controller")
         } else if self.status.connected != Some(true) {
             Some("the controller isn't connected")
         } else {
@@ -843,7 +824,7 @@ impl SteamController {
     fn build_controls(&self) -> Vec<Control> {
         let s = self.status;
         let steam = if s.steam {
-            "Running (it owns the controller; this app only reads)"
+            "Running, or another program has the controller open (this app only reads)"
         } else {
             "Not running"
         };
@@ -866,7 +847,8 @@ impl SteamController {
         };
         let mut out = vec![
             Control::new("steam", "Steam client", Kind::Readout(steam.into())),
-            Control::new("connection", "Controller", Kind::Readout(connection.into())),
+            Control::new("connection", "Controller", Kind::Readout(connection.into()))
+                .help("Needs Linux 7.3 or newer."),
             Control::new("battery", "Battery", Kind::Readout(battery)),
             Control::new("buzz", "Test buzz (right pad)", Kind::Action)
                 .group("Actions")
@@ -956,9 +938,9 @@ impl SteamController {
             .group(ADVANCED)
             .help(
                 "Instead of \"Hold the controller\", these commands turn off the mouse mode \
-                 (lizard_mode) of hid-steam, the kernel's driver. The LED and settings then stay, \
-                 and outside Steam the controller works as a gamepad, but not as a mouse. They \
-                 need root, so run them yourself in a terminal; this app never asks for root.",
+                 (lizard_mode) of hid-steam, the kernel's driver. The LED and settings then stay \
+                 until the controller powers off, and outside Steam it works as a gamepad, but not \
+                 as a mouse. The commands need root, so run them yourself in a terminal; this app never asks for root.",
             )
         });
         out
@@ -975,19 +957,23 @@ impl SteamController {
     }
 
     /// The slot to open for a write. Right after our own open and close, hid-steam may still be
-    /// re-registering the controller (its battery isn't back yet): say so instead of reporting
-    /// it as gone, which would show the device as disconnected.
+    /// re-registering the controller (its battery isn't back yet): say so, instead of telling
+    /// the user to turn on a controller that is on.
     fn slot_to_open(&self) -> io::Result<usize> {
         self.connected_slot().ok_or_else(|| {
             let settling = self
                 .released_at
                 .is_some_and(|t| t.elapsed() < REREGISTER_GRACE);
             if settling {
-                io::Error::other(
+                refusal(
+                    io::ErrorKind::Other,
                     "the controller is re-registering after the last write; try again in a moment",
                 )
             } else {
-                io::Error::new(io::ErrorKind::NotFound, "no connected slot")
+                refusal(
+                    io::ErrorKind::NotFound,
+                    "the controller isn't connected: turn it on, then try again",
+                )
             }
         })
     }
@@ -1000,9 +986,10 @@ impl SteamController {
         mut send: impl FnMut(&dyn SlotIo) -> io::Result<()>,
     ) -> io::Result<()> {
         if self.status.steam || self.status.connected != Some(true) {
-            return Err(io::Error::other(format!(
-                "{what} unavailable: Steam runs or the controller isn't connected"
-            )));
+            return Err(refusal(
+                io::ErrorKind::Other,
+                format!("{what} unavailable: Steam runs or the controller isn't connected"),
+            ));
         }
         if self.held.is_some() {
             self.ensure_steam_absent()?;
@@ -1025,7 +1012,10 @@ impl SteamController {
             self.release();
             self.forget_levels();
             self.status.steam = true;
-            return Err(io::Error::other("Steam started: not writing"));
+            return Err(refusal(
+                io::ErrorKind::Other,
+                "Steam or another program took the controller: not writing",
+            ));
         }
         Ok(())
     }
@@ -1072,9 +1062,10 @@ impl Device for SteamController {
             }
             ("hold", Value::Bool(true)) => {
                 if let Some(why) = self.hold_blocked() {
-                    return Err(io::Error::other(format!(
-                        "can't hold the controller: {why}"
-                    )));
+                    return Err(refusal(
+                        io::ErrorKind::Other,
+                        format!("can't hold the controller: {why}"),
+                    ));
                 }
                 if self.held.is_none() {
                     let i = self.slot_to_open()?;
@@ -1087,9 +1078,10 @@ impl Device for SteamController {
             }
             ("led_brightness", Value::Number(v)) => {
                 if let Some(why) = self.led_blocked() {
-                    return Err(io::Error::other(format!(
-                        "LED brightness unavailable: {why}"
-                    )));
+                    return Err(refusal(
+                        io::ErrorKind::Other,
+                        format!("LED brightness unavailable: {why}"),
+                    ));
                 }
                 let percent = (v.round() as u16).min(MAX_LED_BRIGHTNESS);
                 let frame = encode_led_brightness(percent);
@@ -1117,14 +1109,14 @@ impl Device for SteamController {
             (id, v) if SETTINGS.iter().any(|spec| spec.id == id) => {
                 let spec = SETTINGS.iter().find(|spec| spec.id == id).unwrap();
                 if let Some(why) = self.led_blocked() {
-                    return Err(io::Error::other(format!(
-                        "{} unavailable: {why}",
-                        spec.label
-                    )));
+                    return Err(refusal(
+                        io::ErrorKind::Other,
+                        format!("{} unavailable: {why}", spec.label),
+                    ));
                 }
                 let value = spec
                     .value_of(v)
-                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "wrong value"))?;
+                    .ok_or_else(|| refusal(io::ErrorKind::InvalidInput, "wrong value"))?;
                 let frame = feature_frame(ID_SET_SETTINGS_VALUES, spec.setting, value);
                 let mut retries = 0;
                 // Write, then read back through the same handle: the controller's answer is
@@ -2206,13 +2198,19 @@ mod tests {
             "the grace keeps it connected"
         );
         let e = r.d.set("buzz", &Value::Trigger).unwrap_err();
-        assert_ne!(
-            e.kind(),
-            io::ErrorKind::NotFound,
-            "NotFound shows as disconnected"
-        );
         assert!(e.to_string().contains("re-registering"), "{e}");
         assert_eq!(r.outputs().len(), 1);
+    }
+
+    #[test]
+    fn a_buzz_after_the_controller_went_off_says_to_turn_it_on() {
+        let mut r = Rig::new("rig-buzz-went-off", "Y");
+        r.battery(true);
+        r.d.controls().unwrap();
+        r.battery(false); // it went off since the last refresh
+        let e = r.d.set("buzz", &Value::Trigger).unwrap_err();
+        assert!(e.to_string().contains("turn it on"), "{e}");
+        assert!(r.outputs().is_empty());
     }
 
     #[test]
@@ -2527,7 +2525,13 @@ mod tests {
             Kind::Readout("87 %, charging".into())
         );
         let led = find(&c, "led_brightness").unwrap();
-        assert!(!led.enabled && led.unavailable.unwrap().contains("Steam is running"));
+        assert!(
+            !led.enabled
+                && led
+                    .unavailable
+                    .unwrap()
+                    .contains("Steam or another program")
+        );
         assert!(matches!(led.kind, Kind::Slider { value, .. } if value.is_nan()));
         assert!(!find(&c, "hold").unwrap().enabled);
         // Not connected.

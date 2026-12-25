@@ -12,8 +12,10 @@ export component ButtonMapEditor inherits VerticalLayout {
     callback binding-text(int, string); // (button row, action name)
     spacing: 6px;
 
-    for b[i] in root.bindings: HorizontalLayout {
-        spacing: Theme.gap;
+    // The drop-down goes under the button's name where it doesn't fit beside it (#376).
+    for b[i] in root.bindings: FlexboxLayout {
+        spacing-horizontal: Theme.gap;
+        spacing-vertical: 4px;
         // A pick replaces the ComboBox's own binding; follow the device's binding again.
         property <int> current: b.action;
         changed current => {
@@ -31,26 +33,28 @@ export component ButtonMapEditor inherits VerticalLayout {
         // Every row lists the same actions, so the rows come out equally wide.
         // shortcut: each row measures the action list itself (rows × actions hidden Texts, about
         // 1200 on the G502); measure once in the editor if a device lists far more.
-        combo := FitComboBox {
-            floor: 200px; // as wide as the other drop-downs, at least
-            aid: root.aid + "/" + i;
-            label: b.button;
-            // AT-SPI drops string values; descriptions arrive
-            description: self.current-index < 0 ? "unknown" : self.current-value;
-            set-value(v) => {
-                if root.enabled {
-                    root.binding-text(i, v);
+        // In a layout of its own: directly in a FlexboxLayout, Slint 1.19 takes the hidden list
+        // it measures for its height, and the rows come out far too tall (#201).
+        HorizontalLayout {
+            combo := FitComboBox {
+                floor: 200px; // as wide as the other drop-downs, at least
+                aid: root.aid + "/" + i;
+                label: b.button;
+                // AT-SPI drops string values; descriptions arrive
+                description: self.current-index < 0 ? "unknown" : self.current-value;
+                set-value(v) => {
+                    if root.enabled {
+                        root.binding-text(i, v);
+                    }
+                }
+                enabled: root.enabled;
+                model: root.actions;
+                current-index: b.action;
+                selected => {
+                    b.action = self.current-index;
+                    root.binding-edited(i, self.current-index);
                 }
             }
-            enabled: root.enabled;
-            model: root.actions;
-            current-index: b.action;
-            selected => {
-                b.action = self.current-index;
-                root.binding-edited(i, self.current-index);
-            }
         }
-
-        Rectangle { }
     }
 }

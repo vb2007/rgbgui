@@ -613,7 +613,7 @@ pub fn ruler_frame(n: usize, len: usize) -> Vec<Rgb> {
 // ---------------------------------------------------------------------------------------
 
 use crate::config::{self, Settings};
-use crate::model::{self, Control, Device, DeviceKind, Kind, Scene, ScenePlan, Value};
+use crate::model::{self, Control, Device, DeviceKind, Kind, Scene, ScenePlan, Value, refusal};
 use crate::transport::hidraw::{self, Hidraw, HidrawNode};
 use std::io;
 use std::time::{Duration, Instant};
@@ -925,10 +925,16 @@ impl Fusion2 {
         saved: impl FnOnce() -> Settings,
     ) -> io::Result<()> {
         let info = read_info(&*dev)?;
-        if !self.calibration_loaded {
+        let first = !self.calibration_loaded;
+        if first {
             self.load_calibration(saved());
         }
         self.set_info(info);
+        if first {
+            // The orders the controller told aren't the user's change. Not on a reopen: a
+            // change that couldn't be saved stays due.
+            self.saved = self.settings();
+        }
         self.dev = Some(dev);
         Ok(())
     }
@@ -945,7 +951,10 @@ impl Fusion2 {
     /// exactly one word changed.
     fn write_order(&mut self, h: Header) -> io::Result<()> {
         if !CALIBRATION_FIELD_ORDER_VERIFIED {
-            return Err(io::Error::other("not verified on this board yet"));
+            return Err(refusal(
+                io::ErrorKind::Other,
+                "not verified on this board yet",
+            ));
         }
         self.write_order_unchecked(h)
     }
@@ -953,7 +962,7 @@ impl Fusion2 {
     fn write_order_unchecked(&mut self, h: Header) -> io::Result<()> {
         let order = self.headers[h as usize]
             .order
-            .ok_or_else(|| io::Error::other("no colour order chosen"))?;
+            .ok_or_else(|| refusal(io::ErrorKind::Other, "no colour order chosen"))?;
         let word = if h == Header::DLed1 {
             CalWord::DLed1
         } else {
@@ -961,7 +970,8 @@ impl Fusion2 {
         };
         let dev = self.open()?;
         let before = read_info(dev)?;
-        let packet = encode_calibration_change(&before, word, order).map_err(io::Error::other)?;
+        let packet = encode_calibration_change(&before, word, order)
+            .map_err(|why| refusal(io::ErrorKind::Other, why))?;
         let mut want = before.calibration;
         *if h == Header::DLed1 {
             &mut want.d_led1
@@ -1103,12 +1113,9 @@ impl Fusion2 {
                     .group("Controller"),
             );
             out.push(
-                Control::new(
-                    "reset",
-                    "Reset lighting (all effects and per-LED mode off)",
-                    Kind::Action,
-                )
-                .group("Controller"),
+                Control::new("reset", "Reset lighting", Kind::Action)
+                    .group("Controller")
+                    .help("Turns every zone's effect off, Per LED too."),
             );
         }
         for (zi, zone) in Zone::ALL.into_iter().enumerate() {
@@ -1120,7 +1127,7 @@ impl Fusion2 {
             out.push(
                 Control::new(
                     &id("mode"),
-                    "Mode",
+                    "Effect",
                     Kind::Choice {
                         options: labels,
                         index,
@@ -1177,12 +1184,8 @@ impl Fusion2 {
                     unit: String::new(),
                 };
                 if matches!(k, Pulse | Flash | DoubleFlash) {
-                    let c = Control::new(
-                        &id("colors"),
-                        "Palette colours (0 = this colour)",
-                        slider(z.e.colors, 0.0),
-                    );
-                    out.push(c.group(group));
+                    let c = Control::new(&id("colors"), "Palette colours", slider(z.e.colors, 0.0));
+                    out.push(c.group(group).help("At 0, only the colour above is used."));
                 }
                 if k == ColorCycle {
                     let n = if z.e.colors == 0 { 7 } else { z.e.colors };
@@ -1212,14 +1215,22 @@ impl Fusion2 {
                 max_leds: MAX_ARGB_LEDS,
                 colors: hs.leds.clone(),
             };
-            out.push(Control::new(&id("leds"), "LEDs", strip).group(group));
+            out.push(
+                Control::new(&id("leds"), "LEDs", strip)
+                    .group(group)
+                    .help("These colours show only with the effect Per LED."),
+            );
             out.push(
                 Control::new(
                     &id("ruler"),
                     "Calibration ruler",
                     Kind::Toggle(Some(hs.ruler)),
                 )
-                .group(group),
+                .group(group)
+                .help(
+                    "Lights LEDs up to the LED count: every 10th is blue, the last is red, the \
+                     others are dim white. The count is right when the strip's last LED is red.",
+                ),
             );
             let options = ColorOrder::ALL
                 .iter()
@@ -1240,7 +1251,11 @@ impl Fusion2 {
                     "Test colour order",
                     Kind::Toggle(Some(hs.order_test)),
                 )
-                .group(group),
+                .group(group)
+                .help(
+                    "Lights the first two LEDs. Choose the colours you see, and the colour order \
+                     is set.",
+                ),
             );
             // The firmware's own effects use the controller's stored order, not ours.
             let mut write = Control::new(
@@ -1289,9 +1304,10 @@ impl Fusion2 {
             return Ok(out);
         }
         let (key, field) = id.split_once('.').unwrap_or((id, ""));
-        let zi = ZONE_KEYS.iter().position(|k| *k == key).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidInput, format!("{id} is read-only"))
-        })?;
+        let zi = ZONE_KEYS
+            .iter()
+            .position(|k| *k == key)
+            .ok_or_else(|| refusal(io::ErrorKind::InvalidInput, format!("{id} is read-only")))?;
         let zone = Zone::ALL[zi];
         let mut out = Vec::new();
         let z = &mut self.zones[zi];
@@ -3838,6 +3854,34 @@ mod tests {
                 "refused: {refuse}"
             );
         }
+
+        // After a start without calibration.conf, the orders the controller told are nothing to
+        // save: a scene must not replace a file put in place since (#482). In this test because
+        // it's the only one that writes this section.
+        let mut d = Fusion2::new(None);
+        d.sleep = |_| {};
+        let id = d.id();
+        config::save(&id, &Settings::new()).unwrap();
+        d.attach(FakeIo::ok(), || config::load(&id)).unwrap();
+        assert!(d.headers.iter().all(|h| h.order.is_some()), "told");
+        let mine: Settings = [
+            ("accent.white_balance.value", "Strong"),
+            ("d_led2.leds.count", "24"),
+        ]
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .into();
+        config::save(&id, &mine).unwrap();
+        let changes = d.scene(&Scene::Static([1, 2, 3])).changes;
+        d.apply_scene(&changes).unwrap();
+        assert_eq!(config::load(&id), mine);
+        // a change that couldn't be saved is still due after a reopen
+        d.headers[1].leds = vec![None; 7];
+        d.dev = None;
+        d.attach(FakeIo::ok(), || unreachable!("loaded once"))
+            .unwrap();
+        d.apply_scene(&changes).unwrap();
+        assert_eq!(config::load(&id)["d_led2.leds.count"], "7");
+        config::save(&id, &Settings::new()).unwrap();
     }
 
     #[test]

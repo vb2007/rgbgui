@@ -1,7 +1,8 @@
 //! The fan helper's rules as one pure step: readings and the time in, writes out (#186).
 //!
 //! The rules are the design on #75 §3. Every case the helper can't be sure of ends in one of
-//! two places: the fan goes back to its firmware (`Release`), or every fan goes to 100 %.
+//! two places: the fan goes back to its firmware (`Release`), or it goes to 100 %. Heat counts
+//! only for the fans that can cool it: a graphics card's fan heeds its own card alone (#481).
 //! The clock is passed in (seconds), so the 5, 10 and 30 s rules are tested without sleeping.
 
 use std::collections::BTreeMap;
@@ -9,7 +10,8 @@ use std::collections::BTreeMap;
 /// Hard floors (§3.1). The user can raise a fan's floor, never lower it.
 pub const FLOOR: u8 = 30;
 pub const FLOOR_CPU_OR_PUMP: u8 = 40;
-/// Failsafe exit: every limited sensor this far below its limit (°C), for this long (s).
+/// Failsafe exit: every limited sensor the fan heeds is this far below its limit (°C), for this
+/// long (s).
 const COOL_MARGIN: f32 = 10.0;
 const COOL_FOR: f64 = 30.0;
 /// Prove-writes (§3.6): how long a fan gets to react, and how much it must change.
@@ -17,6 +19,8 @@ const PROVE_FOR: f64 = 5.0;
 const REACTS: f32 = 0.1;
 /// A follow test is only meaningful well below full speed.
 const FOLLOW_BELOW: u8 = 90;
+/// What a fan is slowed to for that test if its curve stays above.
+const FOLLOW_AT: u8 = 60;
 /// Stall (§3.4): 0 RPM at this duty or more, for this long, after having spun.
 const STALL_FOR: f64 = 5.0;
 /// Rate limits (§3.7).
@@ -82,6 +86,15 @@ impl FanKind {
             FanKind::Gpu { card_min } => card_min.max(FLOOR),
             FanKind::Header { cpu_or_pump: true } => FLOOR_CPU_OR_PUMP,
             FanKind::Header { cpu_or_pump: false } => FLOOR,
+        }
+    }
+
+    /// Whether a hot `sensor` sends the fan `id` to full speed (#481). A graphics card's fan
+    /// cools only its own card (`nvml@<card>/…`); a header's may cool anything in the case.
+    fn heeds(self, id: &str, sensor: &str) -> bool {
+        match self {
+            FanKind::Gpu { .. } => id.split('/').next() == sensor.split('/').next(),
+            FanKind::Header { .. } => true,
         }
     }
 }
@@ -189,19 +202,51 @@ pub struct Fan {
     zero_since: Option<f64>,
     /// A read since our last write showed that write in place.
     pub confirmed: bool,
+    /// Some while the failsafe holds the fan at 100 %; the time all it heeds became cool.
+    failsafe: Option<Option<f64>>,
 }
 
 impl Fan {
     fn floor(&self) -> u8 {
         self.setting.floor.max(self.kind.floor())
     }
+
+    /// §3.2, by the sensors in `limited` that this fan (`id`) heeds.
+    fn failsafe_step(
+        &mut self,
+        id: &str,
+        now: f64,
+        limited: &BTreeMap<String, f32>,
+        sensors: &[Sensor],
+    ) {
+        let kind = self.kind;
+        let heeded = limited
+            .iter()
+            .filter(|(s, _)| kind.heeds(id, s))
+            .map(|(id, limit)| {
+                let t = sensors.iter().find(|s| s.id == *id).and_then(|s| s.celsius);
+                (*limit, t)
+            });
+        let hot = heeded
+            .clone()
+            .any(|(limit, t)| t.is_some_and(|t| t >= limit));
+        // an unreadable sensor can't show it has cooled down
+        let cool = heeded
+            .clone()
+            .all(|(limit, t)| t.is_some_and(|t| t <= limit - COOL_MARGIN));
+        self.failsafe = match (self.failsafe, hot, cool) {
+            (_, true, _) => Some(None),
+            (Some(_), false, false) => Some(None),
+            (Some(None), false, true) => Some(Some(now)),
+            (Some(Some(since)), false, true) if now - since >= COOL_FOR => None,
+            (state, _, _) => state,
+        };
+    }
 }
 
 #[derive(Default)]
 pub struct Controller {
     fans: BTreeMap<String, Fan>,
-    /// Some while the failsafe holds every fan at 100 %; the time all sensors became cool.
-    failsafe: Option<Option<f64>>,
     /// Every sensor with a failsafe limit seen so far: one that vanishes counts as unreadable.
     limited: BTreeMap<String, f32>,
 }
@@ -224,6 +269,7 @@ impl Controller {
             spun: false,
             zero_since: None,
             confirmed: false,
+            failsafe: None,
         };
         self.fans.insert(id.into(), fan);
     }
@@ -248,8 +294,9 @@ impl Controller {
         &self.fans
     }
 
+    /// Whether the failsafe holds any fan at 100 %.
     pub fn in_failsafe(&self) -> bool {
-        self.failsafe.is_some()
+        self.fans.values().any(|f| f.failsafe.is_some())
     }
 
     /// One loop. `fans` holds a reading for each controlled fan; a missing one is unreadable.
@@ -259,8 +306,11 @@ impl Controller {
         sensors: &[Sensor],
         fans: &BTreeMap<String, FanReading>,
     ) -> Vec<Action> {
-        self.failsafe_step(now, sensors);
-        let failsafe = self.failsafe.is_some();
+        for s in sensors {
+            if let Some(limit) = s.class.limit() {
+                self.limited.insert(s.id.clone(), limit);
+            }
+        }
         let mut out = Vec::new();
         let ids: Vec<String> = self.fans.keys().cloned().collect();
         for id in ids {
@@ -270,7 +320,17 @@ impl Controller {
                 .find(|s| s.id == self.fans[&id].setting.sensor)
                 .and_then(|s| s.celsius);
             let fan = self.fans.get_mut(&id).unwrap();
-            match step(fan, now, reading, input, failsafe) {
+            // whatever its curve follows: with the card's own temperature gone, nothing would
+            // notice that the card is too hot
+            let watched = match fan.kind {
+                FanKind::Gpu { .. } => sensors
+                    .iter()
+                    .any(|s| fan.kind.heeds(&id, &s.id) && s.celsius.is_some()),
+                FanKind::Header { .. } => true,
+            };
+            let input = input.filter(|_| watched);
+            fan.failsafe_step(&id, now, &self.limited, sensors);
+            match step(fan, now, reading, input) {
                 Ok(Some(duty)) => out.push(Action::Set(id, duty)),
                 Ok(None) => {}
                 Err(Stop::Release(why)) => {
@@ -285,32 +345,6 @@ impl Controller {
         }
         out
     }
-
-    fn failsafe_step(&mut self, now: f64, sensors: &[Sensor]) {
-        for s in sensors {
-            if let Some(limit) = s.class.limit() {
-                self.limited.insert(s.id.clone(), limit);
-            }
-        }
-        let limited = self.limited.iter().map(|(id, limit)| {
-            let t = sensors.iter().find(|s| s.id == *id).and_then(|s| s.celsius);
-            (*limit, t)
-        });
-        let hot = limited
-            .clone()
-            .any(|(limit, t)| t.is_some_and(|t| t >= limit));
-        // an unreadable sensor can't show it has cooled down
-        let cool = limited
-            .clone()
-            .all(|(limit, t)| t.is_some_and(|t| t <= limit - COOL_MARGIN));
-        self.failsafe = match (self.failsafe, hot, cool) {
-            (_, true, _) => Some(None),
-            (Some(_), false, false) => Some(None),
-            (Some(None), false, true) => Some(Some(now)),
-            (Some(Some(since)), false, true) if now - since >= COOL_FOR => None,
-            (state, _, _) => state,
-        };
-    }
 }
 
 enum Stop {
@@ -324,7 +358,6 @@ fn step(
     now: f64,
     reading: Option<FanReading>,
     input: Option<f32>,
-    failsafe: bool,
 ) -> Result<Option<u8>, Stop> {
     let reading = reading.ok_or_else(|| Stop::Release("can't read the fan back".into()))?;
     match (reading.foreign, fan.confirmed) {
@@ -402,19 +435,34 @@ fn step(
                 let low = fan.duty.is_some_and(|d| d < FOLLOW_BELOW);
                 let followed = low && (speed as f32) < full as f32 * (1.0 - REACTS);
                 if !(rose || followed) {
+                    // so near the top (a high minimum, the failsafe) even a good fan hardly slows
+                    let near_top = fan.duty.is_some_and(|d| d > 80);
                     return Err(Stop::Release(
-                        "writes have no effect on its speed (best effort: NVML may report \
-                         intended speed)"
-                            .into(),
+                        match near_top {
+                            true => "couldn't be checked: it had to stay near full speed",
+                            false => {
+                                "writes have no effect on its speed (best effort: NVML may report \
+                                 intended speed)"
+                            }
+                        }
+                        .into(),
                     ));
                 }
                 fan.phase = Phase::Running;
             }
-            curve
+            match rose || fan.phase == Phase::Running {
+                true => curve,
+                // it was already about as fast as it goes, as after a restart of the helper:
+                // only slowing down can show that writes work, so a high curve waits
+                false => curve.min(FOLLOW_AT.max(fan.floor())),
+            }
         }
         Phase::Running => curve,
     };
-    let target = if failsafe { 100 } else { target };
+    let target = match fan.failsafe {
+        Some(_) => 100,
+        None => target,
+    };
     // §3.7: down by at most MAX_STEP_DOWN a second and one such write a second at most; up
     // (cooling, the failsafe) at once, whenever the last write was
     let target = match fan.duty {
@@ -445,13 +493,17 @@ fn step(
 mod tests {
     use super::*;
 
+    const F: &str = "nvml@card1/fan0";
+    /// That fan's own card.
+    const TEMP: &str = "nvml@card1/temp";
+
     fn curve() -> Curve {
         Curve::new(vec![(70.0, 80), (40.0, 30)]).unwrap()
     }
 
     fn setting() -> Setting {
         Setting {
-            sensor: "gpu".into(),
+            sensor: TEMP.into(),
             curve: curve(),
             floor: 0,
         }
@@ -459,7 +511,7 @@ mod tests {
 
     fn gpu(t: Option<f32>) -> Vec<Sensor> {
         vec![Sensor {
-            id: "gpu".into(),
+            id: TEMP.into(),
             class: SensorClass::Gpu,
             celsius: t,
         }]
@@ -467,7 +519,7 @@ mod tests {
 
     fn fan(speed: Option<u32>) -> BTreeMap<String, FanReading> {
         BTreeMap::from([(
-            "f".into(),
+            F.into(),
             FanReading {
                 speed,
                 foreign: false,
@@ -475,10 +527,25 @@ mod tests {
         )])
     }
 
-    /// A controller with fan "f" proven and running at 50 °C (47 %).
+    /// `gpu` and one more sensor.
+    fn with(id: &str, class: SensorClass, t: Option<f32>) -> Vec<Sensor> {
+        let mut s = gpu(Some(50.0));
+        s.push(Sensor {
+            id: id.into(),
+            class,
+            celsius: t,
+        });
+        s
+    }
+
+    /// A controller with a graphics card's fan F proven and running at 50 °C (47 %).
     fn running() -> (Controller, f64) {
+        running_as(FanKind::Gpu { card_min: 0 })
+    }
+
+    fn running_as(kind: FanKind) -> (Controller, f64) {
         let mut c = Controller::default();
-        c.enable("f", FanKind::Gpu { card_min: 0 }, setting());
+        c.enable(F, kind, setting());
         assert_eq!(c.tick(0.0, &gpu(Some(50.0)), &fan(Some(1000))), [set(100)]);
         for t in 1..5 {
             assert_eq!(c.tick(t as f64, &gpu(Some(50.0)), &fan(Some(2000))), []);
@@ -490,17 +557,17 @@ mod tests {
             now += 1.0;
             assert_eq!(c.tick(now, &gpu(Some(50.0)), &fan(Some(1500))), [set(want)]);
         }
-        assert_eq!(c.fans()["f"].phase, Phase::Running);
+        assert_eq!(c.fans()[F].phase, Phase::Running);
         (c, now)
     }
 
     fn set(d: u8) -> Action {
-        Action::Set("f".into(), d)
+        Action::Set(F.into(), d)
     }
 
     fn released(actions: &[Action]) -> Option<&str> {
         match actions {
-            [Action::Release(id, why)] if id == "f" => Some(why),
+            [Action::Release(id, why)] if id == F => Some(why),
             _ => None,
         }
     }
@@ -531,7 +598,7 @@ mod tests {
             curve: Curve::new(vec![(0.0, 0)]).unwrap(),
             ..setting()
         };
-        assert!(c.update("f", zero.clone()));
+        assert!(c.update(F, zero.clone()));
         assert_eq!(
             c.tick(now + 1.0, &gpu(Some(50.0)), &fan(Some(900))),
             [set(37)]
@@ -541,7 +608,7 @@ mod tests {
             [set(30)]
         );
         assert_eq!(c.tick(now + 3.0, &gpu(Some(50.0)), &fan(Some(900))), []);
-        assert!(c.update("f", Setting { floor: 60, ..zero }));
+        assert!(c.update(F, Setting { floor: 60, ..zero }));
         assert_eq!(
             c.tick(now + 4.0, &gpu(Some(50.0)), &fan(Some(900))),
             [set(60)]
@@ -570,17 +637,10 @@ mod tests {
 
     #[test]
     fn the_failsafe_cool_timer_restarts_when_a_sensor_warms_or_goes_unreadable() {
-        let (mut c, now) = running();
+        let header = FanKind::Header { cpu_or_pump: false };
+        let (mut c, now) = running_as(header);
         c.tick(now + 1.0, &gpu(Some(90.0)), &fan(Some(1500)));
-        let other = |t: Option<f32>| {
-            let mut s = gpu(Some(60.0));
-            s.push(Sensor {
-                id: "nvme".into(),
-                class: SensorClass::Nvme,
-                celsius: t,
-            });
-            s
-        };
+        let other = |t| with("nvme@nvme0/temp1", SensorClass::Nvme, t);
         for i in 0..25 {
             c.tick(now + 2.0 + i as f64, &other(Some(40.0)), &fan(Some(2000)));
         }
@@ -589,16 +649,116 @@ mod tests {
             c.tick(now + 28.0 + i as f64, &other(Some(40.0)), &fan(Some(2000)));
         }
         assert!(c.in_failsafe(), "an unreadable sensor restarted the 30 s");
-        // any limited sensor at its limit starts it, not only the curve's own
+    }
+
+    /// #481: the card's fan can't cool the processor or another card, a header's may.
+    #[test]
+    fn a_card_fan_heeds_only_its_own_card_and_a_header_everything() {
+        let gpu_fan = FanKind::Gpu { card_min: 0 };
+        let header = FanKind::Header { cpu_or_pump: false };
+        for (id, class, hot) in [
+            ("coretemp@coretemp.0/temp1", SensorClass::Cpu, 95.0),
+            ("gigabyte_wmi@wmi/temp3", SensorClass::Board, 96.0),
+            ("nvme@nvme0/temp1", SensorClass::Nvme, 80.0),
+            ("nvml@card10/temp", SensorClass::Gpu, 95.0),
+        ] {
+            let (mut c, now) = running_as(gpu_fan);
+            for i in 1..5 {
+                let out = c.tick(
+                    now + i as f64,
+                    &with(id, class, Some(hot)),
+                    &fan(Some(1500)),
+                );
+                assert_eq!(out, [], "{id}");
+            }
+            assert!(!c.in_failsafe(), "{id}");
+            let (mut c, now) = running_as(header);
+            let out = c.tick(now + 1.0, &with(id, class, Some(hot)), &fan(Some(1500)));
+            assert_eq!(out, [set(100)], "{id}");
+            assert!(c.in_failsafe(), "{id}");
+        }
+        // its own card counts also when the curve follows another sensor
         let (mut c, now) = running();
-        c.tick(now + 1.0, &other(Some(75.0)), &fan(Some(1500)));
+        let cpu = "coretemp@coretemp.0/temp1";
+        let follows = Setting {
+            sensor: cpu.into(),
+            ..setting()
+        };
+        c.update(F, follows);
+        let mut s = with(cpu, SensorClass::Cpu, Some(50.0));
+        assert_eq!(c.tick(now + 1.0, &s, &fan(Some(1500))), []);
+        s[0].celsius = Some(85.0);
+        assert_eq!(c.tick(now + 2.0, &s, &fan(Some(1500))), [set(100)]);
+    }
+
+    /// #481: nobody watches a card whose own temperature is gone, so its fan goes back.
+    #[test]
+    fn a_card_fan_goes_back_when_its_own_card_cant_be_read() {
+        let cpu = "coretemp@coretemp.0/temp1";
+        let sensors = |own: Option<Option<f32>>| {
+            let mut s = with(cpu, SensorClass::Cpu, Some(50.0));
+            match own {
+                Some(t) => s[0].celsius = t,
+                None => _ = s.remove(0),
+            }
+            s
+        };
+        for (kind, stays) in [
+            (FanKind::Gpu { card_min: 0 }, false),
+            (FanKind::Header { cpu_or_pump: false }, true),
+        ] {
+            for gone in [Some(None), None] {
+                let (mut c, now) = running_as(kind);
+                let follows = Setting {
+                    sensor: cpu.into(),
+                    ..setting()
+                };
+                c.update(F, follows);
+                let own = sensors(Some(Some(50.0)));
+                assert_eq!(c.tick(now + 1.0, &own, &fan(Some(1500))), []);
+                let out = c.tick(now + 2.0, &sensors(gone), &fan(Some(1500)));
+                match stays {
+                    true => assert_eq!(out, [], "{gone:?}"),
+                    false => assert!(
+                        released(&out).is_some_and(|w| w.contains("temperature can't be read")),
+                        "{gone:?}: {out:?}"
+                    ),
+                }
+                assert_eq!(c.fans().contains_key(F), stays, "{gone:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_hot_card_sends_only_its_own_fans_to_full_speed() {
+        const F2: &str = "nvml@card2/fan0";
+        const TEMP2: &str = "nvml@card2/temp";
+        let (mut c, now) = running();
+        let second = Setting {
+            sensor: TEMP2.into(),
+            ..setting()
+        };
+        c.enable(F2, FanKind::Gpu { card_min: 0 }, second);
+        let mut speeds = fan(Some(1500));
+        speeds.insert(F2.into(), speeds[F]);
+        let hot = with(TEMP2, SensorClass::Gpu, Some(90.0));
+        for i in 1..20 {
+            // the second fan's speed rises, so its writes are proven
+            speeds.get_mut(F2).unwrap().speed = Some(1500 + 100 * i);
+            c.tick(now + f64::from(i), &hot, &speeds);
+        }
         assert!(c.in_failsafe());
+        let duties = [F, F2].map(|id| c.fans()[id].duty);
+        assert_eq!(duties, [Some(47), Some(100)]);
+        // no longer in the failsafe once the fan it held is released
+        c.release(F2, "test");
+        assert!(!c.in_failsafe());
     }
 
     #[test]
     fn a_fan_whose_speed_never_reacts_is_released() {
         let mut c = Controller::default();
-        c.enable("f", FanKind::Gpu { card_min: 0 }, setting());
+        c.enable(F, FanKind::Gpu { card_min: 0 }, setting());
         let mut out = Vec::new();
         for t in 0..20 {
             out = c.tick(t as f64, &gpu(Some(50.0)), &fan(Some(1000)));
@@ -613,14 +773,54 @@ mod tests {
     #[test]
     fn a_fan_already_at_full_speed_proves_itself_by_slowing_down() {
         let mut c = Controller::default();
-        c.enable("f", FanKind::Gpu { card_min: 0 }, setting());
+        c.enable(F, FanKind::Gpu { card_min: 0 }, setting());
         for t in 0..=5 {
             c.tick(t as f64, &gpu(Some(50.0)), &fan(Some(2000)));
         }
         for t in 6..=10 {
             c.tick(t as f64, &gpu(Some(50.0)), &fan(Some(1200)));
         }
-        assert_eq!(c.fans()["f"].phase, Phase::Running);
+        assert_eq!(c.fans()[F].phase, Phase::Running);
+    }
+
+    /// #409: "Full speed" taken back by a helper that has just restarted. The fan still runs at
+    /// the top, so nothing can rise, and the curve alone would never let it slow down.
+    #[test]
+    fn a_full_speed_curve_is_proven_on_a_fan_that_still_runs_at_the_top() {
+        let full = Setting {
+            curve: Curve::new(vec![(0.0, 100)]).unwrap(),
+            ..setting()
+        };
+        // how fast the fan follows its duty: a slow one, and one that ignores it
+        let (stuck, unknown) = ("writes have no effect", "couldn't be checked");
+        for (follows, card_min, stop) in [
+            (0.15, 30, None),
+            (0.15, 75, None),
+            (0.0, 30, Some(stuck)),
+            (0.15, 88, Some(unknown)),
+            (0.15, 95, Some(unknown)),
+        ] {
+            let mut c = Controller::default();
+            c.enable(F, FanKind::Gpu { card_min }, full.clone());
+            let (mut rpm, mut duty, mut lowest, mut why) = (3379.0, 100, 100, None);
+            for t in 0..=14 {
+                let out = c.tick(t as f64, &gpu(Some(45.0)), &fan(Some(rpm as u32)));
+                why = why.or(released(&out).map(String::from));
+                if let [Action::Set(_, d)] = out[..] {
+                    (duty, lowest) = (d, lowest.min(d));
+                }
+                rpm += (3379.0 * duty as f32 / 100.0 - rpm) * follows;
+            }
+            assert_eq!(lowest, FOLLOW_AT.max(card_min), "never below the floor");
+            match stop {
+                None => {
+                    assert_eq!(why, None);
+                    assert_eq!(c.fans()[F].phase, Phase::Running);
+                    assert_eq!(duty, 100, "back at its curve");
+                }
+                Some(s) => assert!(why.unwrap().starts_with(s), "minimum {card_min}"),
+            }
+        }
     }
 
     /// The RTX 4060 Ti's fan 0 from standstill, as read in #195's live step. The speed after
@@ -628,7 +828,7 @@ mod tests {
     #[test]
     fn a_stopped_fan_that_ramps_up_slowly_is_proven() {
         let mut c = Controller::default();
-        c.enable("f", FanKind::Gpu { card_min: 30 }, setting());
+        c.enable(F, FanKind::Gpu { card_min: 30 }, setting());
         for (t, rpm) in [0, 1473, 1974, 2469, 2776].into_iter().enumerate() {
             let want: &[Action] = if t == 0 { &[set(100)] } else { &[] };
             assert_eq!(c.tick(t as f64, &gpu(Some(38.0)), &fan(Some(rpm))), want);
@@ -637,7 +837,7 @@ mod tests {
             let out = c.tick(t as f64, &gpu(Some(38.0)), &fan(Some(2990)));
             assert_eq!(released(&out), None, "{t} s");
         }
-        assert_eq!(c.fans()["f"].phase, Phase::Running);
+        assert_eq!(c.fans()[F].phase, Phase::Running);
     }
 
     #[test]
@@ -665,7 +865,7 @@ mod tests {
         assert!(released(&out).unwrap().contains("read the fan back"));
 
         let foreign = BTreeMap::from([(
-            "f".into(),
+            F.into(),
             FanReading {
                 speed: Some(1500),
                 foreign: true,
@@ -680,7 +880,7 @@ mod tests {
         assert_eq!(c.tick(now + 1.0, &gpu(Some(50.0)), &fan(Some(1500))), []);
         let out = c.tick(now + 2.0, &gpu(Some(50.0)), &foreign);
         assert!(
-            matches!(&out[..], [Action::Forget(id, _)] if id == "f"),
+            matches!(&out[..], [Action::Forget(id, _)] if id == F),
             "{out:?}"
         );
     }
@@ -688,9 +888,9 @@ mod tests {
     #[test]
     fn a_header_changed_by_another_program_is_handed_back_not_forgotten() {
         let mut c = Controller::default();
-        c.enable("f", FanKind::Header { cpu_or_pump: false }, setting());
+        c.enable(F, FanKind::Header { cpu_or_pump: false }, setting());
         let foreign = BTreeMap::from([(
-            "f".into(),
+            F.into(),
             FanReading {
                 speed: Some(1500),
                 foreign: true,
@@ -699,9 +899,9 @@ mod tests {
         assert_eq!(c.tick(0.0, &gpu(Some(50.0)), &fan(Some(1000))), [set(100)]);
         // 1 s later the read may still be the chip's cache: it doesn't confirm the write
         c.tick(1.0, &gpu(Some(50.0)), &fan(Some(2000)));
-        assert!(!c.fans()["f"].confirmed);
+        assert!(!c.fans()[F].confirmed);
         c.tick(2.0, &gpu(Some(50.0)), &fan(Some(2000)));
-        assert!(c.fans()["f"].confirmed);
+        assert!(c.fans()[F].confirmed);
         let out = c.tick(3.0, &gpu(Some(50.0)), &foreign);
         assert!(released(&out).unwrap().contains("saved mode"), "{out:?}");
     }
@@ -720,22 +920,14 @@ mod tests {
             now += 1.0;
             c.tick(now, &gpu(Some(38.0)), &fan(Some(900)));
         }
-        assert_eq!(c.fans()["f"].phase, Phase::Running);
-        assert_eq!(c.fans()["f"].duty, Some(30));
+        assert_eq!(c.fans()[F].phase, Phase::Running);
+        assert_eq!(c.fans()[F].duty, Some(30));
     }
 
     #[test]
     fn a_vanished_limited_sensor_holds_the_failsafe() {
-        let (mut c, now) = running();
-        let with_nvme = |t: f32| {
-            let mut s = gpu(Some(50.0));
-            s.push(Sensor {
-                id: "nvme".into(),
-                class: SensorClass::Nvme,
-                celsius: Some(t),
-            });
-            s
-        };
+        let (mut c, now) = running_as(FanKind::Header { cpu_or_pump: false });
+        let with_nvme = |t| with("nvme@nvme0/temp1", SensorClass::Nvme, Some(t));
         c.tick(now + 1.0, &with_nvme(80.0), &fan(Some(1500)));
         assert!(c.in_failsafe());
         for i in 2..60 {
@@ -779,7 +971,7 @@ mod tests {
             curve: Curve::new(vec![(0.0, 0)]).unwrap(),
             ..setting()
         };
-        c.update("f", cooler);
+        c.update(F, cooler);
         assert_eq!(c.tick(now + 0.5, &gpu(Some(50.0)), &fan(Some(1500))), []);
         assert_eq!(
             c.tick(now + 1.0, &gpu(Some(50.0)), &fan(Some(1500))),
@@ -808,7 +1000,7 @@ mod tests {
         for (name, t, reading) in cases {
             let (mut c, now) = running();
             let readings: BTreeMap<_, _> =
-                reading.map(|r| ("f".to_string(), r)).into_iter().collect();
+                reading.map(|r| (F.to_string(), r)).into_iter().collect();
             let mut all = Vec::new();
             for i in 1..=8 {
                 all.extend(c.tick(now + i as f64, &gpu(t), &readings));
@@ -817,8 +1009,8 @@ mod tests {
                 .iter()
                 .any(|a| matches!(a, Action::Release(..) | Action::Forget(..)) || *a == set(100));
             assert!(ended, "{name}: {all:?}");
-            if c.fans().contains_key("f") {
-                assert_eq!(c.fans()["f"].duty, Some(100), "{name}");
+            if c.fans().contains_key(F) {
+                assert_eq!(c.fans()[F].duty, Some(100), "{name}");
             }
         }
     }
