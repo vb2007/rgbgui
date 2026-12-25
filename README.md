@@ -103,12 +103,12 @@ Before 0.55, `hyprland.conf` takes the same binds as `bind = SUPER, F9, exec, rg
 
 ## Restoring settings at login
 
-`rgbgui --apply` writes back the saved settings of each device whose "Restore on reconnect" switch is on, then exits. So far that's the G733's lighting. Run it at login to get your settings back after a cold boot without opening the window.
+`rgbgui --apply` writes back the saved settings of each device whose "Restore on reconnect" switch is on ("Restore at start and after sleep" for the RAM and the motherboard), then exits. So far that's the lighting of the G733, the RAM and the motherboard. Run it at login to get your settings back after a cold boot without opening the window.
 
 - If the app runs, it asks the app to do it. Otherwise it does it itself, with no window.
 - A device that is off when asked is left alone. While the app runs, its settings come back when it comes back on.
 - The app also writes them back when it starts, and after a suspend. It learns of the wake-up from logind, or, without logind, from the clocks within 30 s.
-- Its exit code is 0 once it has tried or the app has queued it, even if a device couldn't be restored; 1 if the running app didn't take it or `--apply` couldn't start; and 2 for any other arguments.
+- Its exit code is 0 once it has tried or the app has queued it, even if a device couldn't be restored; 1 if the running app didn't take it or `--apply` couldn't start; and 2 for any other arguments. With no app running, stderr says which device couldn't be restored and why, or that it wasn't found.
 
 On a desktop that runs XDG autostart, `sudo ./install.sh --autostart` sets it up for you ([Install from a release](#install-from-a-release)). In Hyprland 0.55 and later, add this to `~/.config/hypr/hyprland.lua`:
 
@@ -121,6 +121,20 @@ end)
 Before 0.55, add `exec-once = rgbgui --apply` to `hyprland.conf`.
 
 `rgbgui --version` prints the version and `rgbgui --help` lists the options. Any other option is refused with exit code 2, without opening the app.
+
+### Restoring the RAM and the motherboard
+
+The RAM and the motherboard can't report their lighting or a power loss. Their switch is called "Restore at start and after sleep" and works a little differently from "Restore on reconnect":
+
+- The app writes your last look once each time it starts, after a suspend and on `rgbgui --apply`, even if another program changed the lighting meanwhile. A refresh writes nothing, except a restore that is still due because the first try failed, or because the app couldn't open the device at its start or right after a suspend.
+- The last look is what you last set in the app, by hand or with a scene, per-LED colours included. Resetting the motherboard's lighting leaves nothing to restore.
+- Lighting you set before the app last started, with the switch off, is unknown to the app ("—") and isn't saved. Set it once with the switch on.
+- The app can't check that a restore took. It only notices a failed write, and a failed write never changes what is saved.
+- If a saved value can't be read (say, after an edit by hand), that motherboard zone, or the RAM, is left alone until you set a new look, and stderr names the value. Two things don't stop a restore: with an effect speed the app doesn't know, or a number out of range, the rest is restored and that setting stays at its default.
+
+| RAM | Motherboard |
+|---|---|
+| ![RAM page with the restore switch on](docs/screenshots/restore-ram.png) | ![Motherboard page with the restore switch on](docs/screenshots/restore-motherboard.png) |
 
 ## Tray and notifications
 
@@ -227,7 +241,7 @@ HyperX Fury and FURY Beast DDR4 RGB sticks (SMBus address `0x27`), on a board wi
 
 **Good to know**
 
-- The sticks don't keep their lighting: after a full power-off they start in the factory rainbow ([#43](https://github.com/vb2007/rgbgui/issues/43)). Restoring it is planned ([#287](https://github.com/vb2007/rgbgui/issues/287)).
+- The sticks don't keep their lighting: after a full power-off they start in the factory rainbow ([#43](https://github.com/vb2007/rgbgui/issues/43)). Turn on "Restore at start and after sleep" to get your last look back ([details](#restoring-the-ram-and-the-motherboard)).
 - Each change is sent twice, because one stick sometimes misses part of a write ([#64](https://github.com/vb2007/rgbgui/issues/64)).
 
 **Planned:** the remaining protocol experiments ([#71](https://github.com/vb2007/rgbgui/issues/71)).
@@ -245,9 +259,9 @@ Its RGB Fusion 2 lighting (USB `048d:5702`).
 
 **Good to know**
 
-- With the effect per LED, an LED that shows "—" is off. The colours you paint aren't kept when the app quits.
+- With the effect per LED, an LED that shows "—" is off. The colours you paint aren't kept when the app quits, unless "Restore at start and after sleep" is on.
 - White balance doesn't correct colours the board picks itself, in the cycle, random and palette effects.
-- The two zones that could be checked don't keep their lighting: after a full power-off, the D_LED2 header came back white and the chipset accent orange-ish ([#74](https://github.com/vb2007/rgbgui/issues/74)). Restoring it is planned ([#287](https://github.com/vb2007/rgbgui/issues/287)).
+- The two zones that could be checked don't keep their lighting: after a full power-off, the D_LED2 header came back white and the chipset accent orange-ish ([#74](https://github.com/vb2007/rgbgui/issues/74)). Turn on "Restore at start and after sleep" to get the last look of every zone back ([details](#restoring-the-ram-and-the-motherboard)).
 
 ### Graphics card: Gigabyte GeForce RTX 4060 Ti Gaming OC 16G
 
@@ -348,7 +362,7 @@ Each save of a `.conf` file first copies the old one to `<file>.bak`. If a file 
 The app reads `calibration.conf`, `settings.conf` and `sound.conf` only when it starts. Quit it before you edit or restore one of them, or the next change of such a setting in the app replaces that device's section.
 
 - `$XDG_CONFIG_HOME/rgbgui/calibration.conf` (default `~/.config/rgbgui/calibration.conf`): settings the hardware can't detect or store (the LED count of each motherboard ARGB header and each motherboard zone's white balance), and each header's colour order.
-- `$XDG_CONFIG_HOME/rgbgui/settings.conf`: for each device whose "Restore on reconnect" switch is on, the settings it forgets when it powers off (so far the G733's lighting), as you last set them in the app while the switch was on, or before that in the same run. They're written back when the app starts, when the device comes back on, after a suspend and by `rgbgui --apply`, never on a timer. While the app runs, a write-back that didn't take is tried once more 3 s later. `rgbgui --apply` with no app running tries once. Its `[app]` section keeps app settings, so far `keep_running=off` once you switch off the tray's "Keep running when the window closes".
+- `$XDG_CONFIG_HOME/rgbgui/settings.conf`: for each device whose restore switch is on, the settings it forgets when it powers off (so far the lighting of the G733, the RAM and the motherboard), as you last set them in the app, by hand or with a scene, while the switch was on, or before that in the same run. They're written back when the app starts, when the device comes back on (the RAM and the motherboard can't report that), after a suspend and by `rgbgui --apply`, never on a timer. While the app runs, a write-back that didn't take is tried once more 3 s later. `rgbgui --apply` with no app running tries once. Its `[app]` section keeps app settings, so far `keep_running=off` once you switch off the tray's "Keep running when the window closes".
 - `$XDG_CONFIG_HOME/rgbgui/sound.conf`: the [headset equalizer](#headset-equalizer)'s switch, preset and bass boost. While the equalizer is on, its filter's configuration and log are in `$XDG_RUNTIME_DIR/rgbgui/`.
 - `$XDG_CONFIG_HOME/rgbgui/scenes.conf`: the scenes saved on the Scenes page, one `name=scene` line each under a `[scenes]` header (such as `[scenes]` then `evening=static:ff8000`). A scene the app can't use (an invalid name or scene, or more than 20) is named in a notice at the start and stays in the file; a line without `=` makes the whole file count as damaged. If two lines have the same name, the last one counts and the next save removes the other. A scene deleted there by hand while the app runs comes back at the next save: delete it on the page, or quit the app first.
 - `$XDG_CONFIG_HOME/rgbgui/key-modes.conf`: the AK820 MAX keys this app put in a toggle, mod-tap or DKS mode, and the switch values it last set for each key. The keyboard can't report either back. If it can't be read, the app refuses toggle, mod-tap and DKS, Fn remaps, and key-mode or switch changes on keys whose mode it can't tell or that it put in those modes; fix it or restore `key-modes.conf.bak` (removing it forgets which keys are in those modes). A fixed file counts without a restart.

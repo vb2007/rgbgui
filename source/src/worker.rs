@@ -39,11 +39,15 @@ pub enum Command {
     },
     /// Shows a lighting scene on every device (#76).
     Scene(Scene),
-    /// Restores the saved settings of every device whose "Restore on reconnect" is on, as
-    /// after a power-on (#82): `rgbgui --apply`, a resume from suspend. Each device that can
-    /// restore replies with a fresh read, toggle on or off, numbered like the command; with no
-    /// such device nothing replies.
+    /// Restores the saved settings of every device whose restore switch is on, as
+    /// after a power-on (#82): `rgbgui --apply`. Each device that can restore replies with a
+    /// fresh read, toggle on or off, numbered like the command; with no such device nothing
+    /// replies.
     Restore,
+    /// The machine woke from a suspend: `Restore`, but a device that can't be read back may have
+    /// lost its lighting, so its driver forgets what it shows, whatever is saved, and a restore
+    /// that just ran doesn't hold this one back (#287).
+    Woke,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -261,12 +265,18 @@ pub fn run(devices: Vec<Box<dyn Device>>, commands: Receiver<Command>, send: imp
     run_until(devices, commands, send, &AtomicBool::new(false));
 }
 
-/// Restores the saved settings of every device whose "Restore on reconnect" is on, with no
+/// Restores the saved settings of every device whose restore switch is on, with no
 /// window (`rgbgui --apply`, #82), and returns once done: the worker loop over one `Restore`.
 /// A device its first read finds back on is restored by that read, and the `Restore` then
 /// meets the 10 s gap, so nothing is written twice.
 /// Once `stop` is set, the devices not restored yet are left out.
 pub fn apply(mut devices: Vec<Box<dyn Device>>, stop: &AtomicBool) {
+    let ids: Vec<String> = devices.iter().map(|d| d.id()).collect();
+    for id in crate::config::ids_with(crate::config::SETTINGS, restore::TOGGLE, "on") {
+        if !ids.contains(&id) {
+            eprintln!("{id}: not restored: device not found");
+        }
+    }
     // the others have nothing to restore, and reading them can start things (#311)
     devices.retain(|d| !d.volatile_controls().is_empty());
     let (tx, rx) = mpsc::channel();
@@ -332,6 +342,7 @@ fn serve(
                 slow_read: device.slow_read(),
                 tells_changes: device.tells_changes(),
                 volatile,
+                write_only: device.write_only(),
                 device,
                 cache: Vec::new(),
                 panicked: None,
@@ -519,24 +530,33 @@ fn serve(
                         let waiting = batch.back().map_or(seq, |(n, _)| *n);
                         refused.push((press, waiting, why));
                     }
-                    if accepted {
-                        slot.record(&control, &value, &before);
-                    }
+                    let change = [(control, value)];
+                    slot.record_all(&change[..usize::from(accepted)], accepted, &before);
                     send(Update::Device(DeviceState { seq, ..state }));
                 }
                 Command::Scene(scene) => {
                     let results = show_scene(&mut slots, &scene, seq, &send, stop, &clock);
                     send(Update::Scene { seq, results });
                 }
-                Command::Restore => {
+                Command::Restore | Command::Woke => {
                     // read first: the list may date from before a suspend, and a device that is
                     // off now can't take the writes
                     for slot in slots.iter_mut().filter(|s| !s.volatile.is_empty()) {
+                        if command == Command::Woke && slot.write_only {
+                            // a panic in it shows in the read below
+                            let _ = slot.forget_shown();
+                            slot.restore.slept();
+                        }
                         let state = slot.state(Ok(()), &clock);
                         let volatile = slot.volatile;
                         let shown = state.controls.iter().any(|c| volatile.contains(&&*c.id));
                         if state.status == Status::Ok && shown {
                             slot.restore.ask();
+                        } else if state.status != Status::Ok && slot.restore.on {
+                            eprintln!("{}: not restored: {:?}", slot.id, state.status);
+                            if command == Command::Woke && slot.write_only {
+                                slot.restore.missed();
+                            }
                         }
                         send(Update::Device(DeviceState { seq, ..state }));
                     }
@@ -651,29 +671,33 @@ fn restore_reconnected(
             slot.restore.restored(Some(Reconnect::Diverged), now);
             continue;
         }
-        let changes = slot.restore.changes(slot.volatile, &slot.cache);
-        let replay = slot.call(|d| Ok(scene::replay(d, &changes, restore::keep_going)));
-        let written = replay.map(|r| {
-            for (i, e) in &r.failed {
-                eprintln!("{}: not restored: {}: {e}", slot.id, changes[*i].0);
-            }
-            // the device's own error when it stopped the restore, so a lost one reads as such
-            match r.failed.into_iter().last() {
-                Some((_, e)) if !restore::keep_going(&e) => Err(model::after_write(e)),
-                _ => Ok(()),
-            }
-        });
-        let written = written.and_then(|w| w);
+        let mut skipped = Vec::new();
+        let changes = slot.saved_changes(&slot.cache, &mut skipped);
+        let mut written = slot.forget_shown().and_then(|()| slot.replay(&changes));
+        // a choice is saved by its label, and the Z790 shows a zone's speeds only once its mode
+        // is set; a device that reads back shows its choices from the start
+        if slot.write_only
+            && let Ok(sent) = written
+        {
+            written = slot.call(|d| d.controls()).and_then(|shown| {
+                let mut late = slot.saved_changes(&shown, &mut skipped);
+                late.retain(|(id, _)| !changes.iter().any(|(done, _)| done == id));
+                Ok(slot.replay(&late)? | sent)
+            });
+        }
         // stopped by the device (a timeout from a headset not yet awake, say): didn't stick
         let stopped = written.is_err().then_some(Reconnect::Diverged);
         // a line per restore, as `rgbgui --apply` has no window; failures are told above
-        if written.is_ok() {
+        if matches!(written, Ok(true)) {
             eprintln!("{}: saved settings restored", slot.id);
         }
         send(Update::Device(DeviceState {
             seq: done,
-            ..slot.unasked(written)
+            ..slot.unasked(written.map(drop))
         }));
+        if slot.write_only {
+            slot.restore.settle(slot.volatile, &slot.cache);
+        }
         // what the read after it saw: whether the restore stuck
         let after = slot.reconnected.take();
         slot.restore.restored(after.or(stopped), now);
@@ -787,9 +811,7 @@ fn show_scene(
             let t = Instant::now();
             let state = slot.state(written, clock);
             read = t.elapsed();
-            for (control, value) in &accepted {
-                slot.record(control, value, &before);
-            }
+            slot.record_all(&accepted, error.is_none(), &before);
             send(Update::Device(DeviceState { seq, ..state }));
         }
         lines.push(format!(
@@ -854,6 +876,8 @@ struct Slot {
     panicked: Option<String>,
     /// `Device::volatile_controls`: empty for a device that doesn't restore.
     volatile: &'static [&'static str],
+    /// `Device::write_only`: what it shows is what gets saved.
+    write_only: bool,
     restore: Restore,
     /// Whether to call `Device::background` (#239): until it says it has nothing to do.
     idle: bool,
@@ -887,6 +911,78 @@ impl Slot {
             self.panicked = Some(message.clone());
             Err(io::Error::other(message))
         })
+    }
+
+    fn forget_shown(&mut self) -> io::Result<()> {
+        self.call(|d| {
+            d.forget_shown();
+            Ok(())
+        })
+    }
+
+    /// The saved changes as `set` takes them, checked against `controls`. What can't be read is
+    /// told once and added to `skipped`. On a write-only device its whole scope is left out: the
+    /// rest would go out with a default in its place, a white nobody chose.
+    fn saved_changes(
+        &self,
+        controls: &[Control],
+        skipped: &mut Vec<&'static str>,
+    ) -> Vec<(String, Value)> {
+        // a write-only page may show another mode than the saved one, whose ranges don't apply:
+        // only its choices are looked up, and the driver refuses what is out of range
+        let usable = |c: &&Control| !self.write_only || matches!(c.kind, Kind::Choice { .. });
+        let controls: Vec<Control> = controls.iter().filter(usable).cloned().collect();
+        let mut bad = self.restore.unreadable(self.volatile, &controls);
+        bad.retain(|id| !skipped.contains(id));
+        if !bad.is_empty() {
+            let bad = bad.join(", ");
+            eprintln!(
+                "{}: not restored, the saved value can't be read: {bad}",
+                self.id
+            );
+        }
+        skipped.extend(bad);
+        let mut changes = self.restore.changes(self.volatile, &controls);
+        changes.retain(|(id, _)| {
+            let skip = |bad: &&str| restore::scope(bad) == restore::scope(id);
+            !(self.write_only && skipped.iter().any(skip))
+        });
+        changes
+    }
+
+    /// Sends a restore's `changes`, telling each failure on stderr. The error is the device's
+    /// own when it stopped the restore, so a lost one reads as such. Ok says whether anything
+    /// was sent: a write-only device is sent nothing before its mode.
+    fn replay(&mut self, changes: &[(String, Value)]) -> io::Result<bool> {
+        let r = self.call(|d| Ok(scene::replay(d, changes, restore::keep_going)))?;
+        for (i, e) in &r.failed {
+            eprintln!("{}: not restored: {}: {e}", self.id, changes[*i].0);
+        }
+        match r.failed.into_iter().last() {
+            Some((_, e)) if !restore::keep_going(&e) => Err(model::after_write(e)),
+            _ => Ok(r.applied.iter().any(|&i| {
+                let id = &changes[i].0;
+                !self.write_only || id == "mode" || id.ends_with(".mode")
+            })),
+        }
+    }
+
+    /// Remembers what a write (a `Set` or a scene) changed, for restoring it later: `accepted`
+    /// reached the device, all of the write when `complete`.
+    fn record_all(&mut self, accepted: &[(String, Value)], complete: bool, before: &[Control]) {
+        if !self.write_only {
+            for (control, value) in accepted {
+                self.record(control, value, before);
+            }
+            return;
+        }
+        // both such drivers' "reset" is the whole look, also of controls they don't show yet
+        if accepted.iter().any(|(id, _)| id == "reset") {
+            self.restore.clear();
+        }
+        let accepted: Vec<&str> = accepted.iter().map(|(id, _)| &**id).collect();
+        self.restore
+            .record_shown(self.volatile, &self.cache, &accepted, complete);
     }
 
     /// Why `value`, sent by a page that had version `seen`, isn't carried out: it could replace
@@ -975,6 +1071,7 @@ impl Slot {
         }
         if back {
             self.shown = self.version;
+            self.restore.readable();
         }
         if !self.volatile.is_empty() {
             let seen = self.call(|d| Ok(d.take_reconnected())).ok().flatten();
@@ -1014,11 +1111,21 @@ impl Slot {
             self.id
         );
         if !self.volatile.is_empty() {
-            let label = "Restore on reconnect";
+            // a write-only device never reconnects as far as the app can tell
+            let (label, when) = if self.write_only {
+                (
+                    "Restore at start and after sleep",
+                    "RGB GUI starts and after sleep",
+                )
+            } else {
+                ("Restore on reconnect", "the device comes back on")
+            };
             let toggle = Control::new(restore::TOGGLE, label, Kind::Toggle(Some(self.restore.on)));
-            let help = "Writes your settings back when the device comes back on. Only what you set \
-                        while this is on, or since RGB GUI started, is kept.";
-            controls.push(toggle.group("Restore").help(help));
+            let help = format!(
+                "Writes your settings back when {when}. Only what you set while this is on, or \
+                 since RGB GUI started, is kept."
+            );
+            controls.push(toggle.group("Restore").help(&help));
         }
         let state = DeviceState {
             id: self.id.clone(),
@@ -1071,8 +1178,8 @@ fn coalesce_by<T>(queued: Vec<T>, command: impl Fn(&T) -> &Command) -> Vec<T> {
         Command::Refresh => Some(Default::default()),
         // a scene writes many targets; it never merges with a neighbour
         Command::Scene(_) => None,
-        // a second one just meets the 10 s gap
-        Command::Restore => None,
+        // a second `--apply` just meets the 10 s gap, and each wake restores
+        Command::Restore | Command::Woke => None,
         Command::Set {
             device,
             control,
@@ -1124,6 +1231,52 @@ fn catch<T>(call: impl FnOnce() -> T) -> Result<T, String> {
 /// I/O for every device.
 pub(crate) fn guarded<T>(call: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
     catch(call).unwrap_or_else(|panic| Err(io::Error::other(format!("driver panicked: {panic}"))))
+}
+
+/// For the drivers' tests: `device`, whose reads numbered in `away` find no node.
+#[cfg(test)]
+pub(crate) struct Away {
+    pub device: Box<dyn Device>,
+    pub away: std::ops::Range<usize>,
+    pub reads: usize,
+}
+
+#[cfg(test)]
+impl Device for Away {
+    fn id(&self) -> String {
+        self.device.id()
+    }
+    fn name(&self) -> String {
+        self.device.name()
+    }
+    fn kind(&self) -> DeviceKind {
+        self.device.kind()
+    }
+    fn controls(&mut self) -> io::Result<Vec<Control>> {
+        self.reads += 1;
+        match self.away.contains(&self.reads) {
+            true => Err(io::ErrorKind::NotFound.into()),
+            false => self.device.controls(),
+        }
+    }
+    fn set(&mut self, control: &str, value: &Value) -> io::Result<()> {
+        self.device.set(control, value)
+    }
+    fn apply_scene(&mut self, c: &[(String, Value)]) -> Result<(), (usize, io::Error)> {
+        self.device.apply_scene(c)
+    }
+    fn volatile_controls(&self) -> &'static [&'static str] {
+        self.device.volatile_controls()
+    }
+    fn write_only(&self) -> bool {
+        self.device.write_only()
+    }
+    fn forget_shown(&mut self) {
+        self.device.forget_shown()
+    }
+    fn take_reconnected(&mut self) -> Option<crate::model::Reconnect> {
+        self.device.take_reconnected()
+    }
 }
 
 #[cfg(test)]
@@ -2737,7 +2890,7 @@ mod tests {
         let told = || {
             let notices = crate::config::notices();
             let mut lines = notices.lines();
-            lines.any(|l| l.contains("Restore on reconnect") && l.contains("test:unsaved]"))
+            lines.any(|l| l.contains("The restore switch") && l.contains("test:unsaved]"))
         };
         // the toggle in the first pushed update, or None if there is none in time
         let pushed = || {

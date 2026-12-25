@@ -26,6 +26,9 @@ pub struct Restore {
     /// The values applied, keyed by control id, saved and in memory alike. Kept while the
     /// toggle is off, so turning it on saves this session's changes at once.
     saved: Settings,
+    /// For a write-only device: what each control showed after the last write to its scope that
+    /// succeeded, or the last restore, encoded like `saved`. What differs from it is new.
+    shown: Settings,
     /// Changed since the last successful save.
     dirty: bool,
     /// The last save failed: the next one waits for the next command, or the exit.
@@ -47,6 +50,8 @@ pub struct Restore {
     tried_twice: bool,
     /// Asked to restore (`ask`), at the next check.
     asked: bool,
+    /// `missed`, and not read since.
+    missed: bool,
 }
 
 impl Restore {
@@ -81,6 +86,73 @@ impl Restore {
         self.dirty |= self.on;
         self.told = false;
         self.arm();
+    }
+
+    /// `record` for a device that can't be read back (`Device::write_only`), after a write:
+    /// `accepted` controls reached it, all of the write when `complete`, and `page` is what it
+    /// shows now. Only what the write named or changed is saved, and only in the scopes it wrote,
+    /// so a page left on its defaults by a failed restore can't replace a saved look. Of a write
+    /// that isn't complete, that goes for the scopes whose mode arrived. A saved value that can't
+    /// be read is replaced by what is shown. If nothing is, it's dropped, like a control the mode
+    /// doesn't have, but only once the page knows the mode: after a failed write it shows no mode
+    /// and few controls. An unknown control keeps its saved value: a failed write deletes nothing.
+    pub fn record_shown(
+        &mut self,
+        volatile: &[&str],
+        page: &[Control],
+        accepted: &[&str],
+        complete: bool,
+    ) {
+        let unreadable = self.unreadable(volatile, page);
+        for &id in volatile {
+            let (named, bad) = (accepted.contains(&id), unreadable.contains(&id));
+            let mode = |a: &str| scope(a) == scope(id) && a.ends_with("mode");
+            let new_mode = accepted.iter().any(|a| mode(a));
+            let known = page
+                .iter()
+                .any(|c| mode(&c.id) && encode_shown(c).is_some());
+            let arrived = match complete {
+                true => accepted.iter().any(|a| scope(a) == scope(id)),
+                false => new_mode && known,
+            };
+            if !named && !arrived {
+                continue;
+            }
+            let control = page.iter().find(|c| c.id == id);
+            let changed = match control.and_then(encode_shown) {
+                Some(text) => {
+                    let new = self.shown.insert(id.into(), text.clone()).as_ref() != Some(&text);
+                    let text = keep_leds(text, self.saved.get(id));
+                    (named || new || bad)
+                        && self.saved.insert(id.into(), text.clone()) != Some(text)
+                }
+                None if (control.is_none() || bad) && complete && known => {
+                    let shown = self.shown.remove(id).is_some();
+                    (shown || bad || new_mode) && self.saved.remove(id).is_some()
+                }
+                None => false,
+            };
+            self.dirty |= self.on && changed;
+            self.told &= !changed;
+        }
+        self.arm();
+    }
+
+    /// After a restore of a write-only device, however it went: what `page` shows now is no
+    /// news to the next `record_shown`.
+    pub fn settle(&mut self, volatile: &[&str], page: &[Control]) {
+        let shown = page.iter().filter(|c| volatile.contains(&&*c.id));
+        self.shown = shown
+            .filter_map(|c| Some((c.id.clone(), encode_shown(c)?)))
+            .collect();
+    }
+
+    /// Drops every saved value: the device was reset.
+    pub fn clear(&mut self) {
+        self.dirty |= self.on && !self.saved.is_empty();
+        self.told &= self.saved.is_empty();
+        self.saved.clear();
+        self.shown.clear();
     }
 
     pub fn set_on(&mut self, on: bool) {
@@ -129,7 +201,7 @@ impl Restore {
                 if !std::mem::replace(&mut self.told, true) {
                     let what = match on == self.on {
                         true => "Your latest changes work until RGB GUI closes, but aren't kept",
-                        false => "\"Restore on reconnect\" couldn't be changed",
+                        false => "The restore switch couldn't be changed",
                     };
                     config::note_unsaved(device_id, format!("{what}: {e}"));
                 }
@@ -149,6 +221,22 @@ impl Restore {
     /// restore just ran.
     pub fn ask(&mut self) {
         self.asked = true;
+    }
+
+    /// The machine slept: whatever the last restore wrote may be gone, so it holds back nothing.
+    pub fn slept(&mut self) {
+        self.last = None;
+    }
+
+    /// A write-only device couldn't be read after a wake, and no event says when it is back:
+    /// its next read that works asks.
+    pub fn missed(&mut self) {
+        self.missed = true;
+    }
+
+    /// The device was read.
+    pub fn readable(&mut self) {
+        self.asked |= std::mem::take(&mut self.missed);
     }
 
     /// When the worker must check again for the retry of a restore that didn't stick.
@@ -207,10 +295,54 @@ impl Restore {
             .iter()
             .filter_map(|&id| {
                 let control = controls.iter().find(|c| c.id == id);
-                Some((id.to_string(), decode(self.saved.get(id)?, control)?))
+                let text = self.saved.get(id)?;
+                let values = match text.strip_prefix("strip:") {
+                    Some(leds) => decode_strip(leds),
+                    None => vec![decode(text, control)?],
+                };
+                Some(values.into_iter().map(|v| (id.to_string(), v)))
             })
+            .flatten()
             .collect()
     }
+
+    /// The saved controls whose value can't be read: a hand-edited or damaged file, a choice
+    /// whose label is gone. A choice the device doesn't show now can't be judged.
+    pub fn unreadable<'a>(&self, volatile: &[&'a str], controls: &[Control]) -> Vec<&'a str> {
+        let bad = |id: &str| {
+            let control = controls.iter().find(|c| c.id == id);
+            self.saved.get(id).is_some_and(|text| {
+                if let Some(leds) = text.strip_prefix("strip:") {
+                    let known = leds.split(',').filter(|led| *led != "-").count();
+                    return decode_strip(leds).len() != known;
+                }
+                !(control.is_none() && text.starts_with("choice:"))
+                    && decode(text, control).is_none()
+            })
+        };
+        volatile.iter().copied().filter(|id| bad(id)).collect()
+    }
+}
+
+/// The part of a write-only device one write puts on it as a whole: a Z790 zone
+/// (`accent.color`), or all of the RAM (`color`).
+pub fn scope(id: &str) -> &str {
+    id.split_once('.').map_or("", |(zone, _)| zone)
+}
+
+/// `text`, with each LED a strip doesn't know taken from the saved strip: unknown isn't a
+/// colour the user chose.
+fn keep_leds(text: String, saved: Option<&String>) -> String {
+    let strip = |s: &str| s.strip_prefix("strip:").map(str::to_owned);
+    let (Some(new), Some(old)) = (strip(&text), saved.and_then(|s| strip(s))) else {
+        return text;
+    };
+    let mut old = old.split(',');
+    let leds = new.split(',').map(|led| match (led, old.next()) {
+        ("-", Some(kept)) if decode(&format!("color:{kept}"), None).is_some() => kept,
+        _ => led,
+    });
+    format!("strip:{}", leds.collect::<Vec<_>>().join(","))
 }
 
 /// Whether a restore goes on after `e`: past a value the device refuses, but not past a
@@ -230,9 +362,39 @@ fn encode(value: &Value, control: Option<&Control>) -> Option<String> {
             _ => return None,
         },
         // shortcut: LED, key and binding values aren't kept; add them when a strip or keyboard
-        // driver lists volatile controls.
+        // driver that can be read back lists volatile controls (`encode_shown` keeps strips).
         _ => return None,
     })
+}
+
+/// The value `control` shows, as `encode` writes it, or None while it is unknown. A strip is
+/// `strip:` and a colour per LED, `-` for an unknown one.
+fn encode_shown(control: &Control) -> Option<String> {
+    let value = match &control.kind {
+        Kind::Color(c) => Value::Color((*c)?),
+        Kind::Slider { value, .. } => Value::Number(*value),
+        Kind::Toggle(on) => Value::Bool((*on)?),
+        Kind::Choice { index, .. } => Value::Index((*index)?),
+        Kind::Strip { colors, .. } if colors.iter().any(Option::is_some) => {
+            let led = |c: &Option<crate::model::Rgb>| match c {
+                Some([r, g, b]) => format!("{r:02x}{g:02x}{b:02x}"),
+                None => "-".to_string(),
+            };
+            let leds: Vec<String> = colors.iter().map(led).collect();
+            return Some(format!("strip:{}", leds.join(",")));
+        }
+        _ => return None,
+    };
+    encode(&value, Some(control))
+}
+
+/// The known LEDs of a saved strip, one change each; the driver refuses an LED it doesn't have.
+fn decode_strip(leds: &str) -> Vec<Value> {
+    let led = |(i, hex): (usize, &str)| match decode(&format!("color:{hex}"), None)? {
+        Value::Color(c) => Some(Value::LedColor(i, c)),
+        _ => None,
+    };
+    leds.split(',').enumerate().filter_map(led).collect()
 }
 
 /// The value `text` encodes, checked against `control` when the device shows it now, since
@@ -361,6 +523,196 @@ mod tests {
     }
 
     #[test]
+    fn a_shown_state_is_kept_where_known_and_dropped_where_lost() {
+        let strip = |colors: Vec<Option<[u8; 3]>>| {
+            let (led_count, max_leds) = (colors.len(), colors.len());
+            let kind = Kind::Strip {
+                led_count,
+                max_leds,
+                colors,
+            };
+            Control::new("leds", "LEDs", kind)
+        };
+        let color = |c| Control::new("color", "Colour", Kind::Color(c));
+        let volatile = ["leds", "color", "other"];
+        let mut r = Restore::default();
+        // from an earlier run, on a control the app doesn't show yet
+        r.saved.insert("other".into(), "bool:true".into());
+        let first = [strip(vec![Some([255, 0, 0]), None]), color(Some([1, 2, 3]))];
+        r.record_shown(&volatile, &first, &["leds", "color"], true);
+        assert_eq!(r.saved["leds"], "strip:ff0000,-");
+        let ids_and_values = [
+            ("leds".into(), Value::LedColor(0, [255, 0, 0])),
+            ("color".into(), Value::Color([1, 2, 3])),
+            ("other".into(), Value::Bool(true)),
+        ];
+        assert_eq!(r.changes(&volatile, &[]), ids_and_values, "no unknown LED");
+        // a write that failed part-way: the strip is unknown now, the page shows a colour that
+        // was never written. Nothing is saved or dropped
+        let saved = r.saved.clone();
+        let failed = [strip(vec![None, None]), color(Some([9, 9, 9]))];
+        r.record_shown(&volatile, &failed, &[], false);
+        assert_eq!(r.saved, saved);
+        // the next write that works saves what it changed since, and keeps the unknown LED's
+        let after = [strip(vec![None, Some([0, 0, 1])]), color(Some([9, 9, 9]))];
+        r.record_shown(&volatile, &after, &["leds"], true);
+        assert_eq!(r.saved["leds"], "strip:ff0000,000001");
+        assert_eq!(r.saved["color"], "color:090909");
+        // a new mode that only partly arrived saves and drops nothing it doesn't name
+        let saved = r.saved.clone();
+        let part = [strip(vec![Some([7, 7, 7]), None])];
+        r.record_shown(&volatile, &part, &["mode"], false);
+        assert_eq!(r.saved, saved);
+        r.record_shown(&volatile, &[], &["color"], false);
+        assert_eq!(r.saved, saved, "gone from a page that may be unknown");
+        // a change that only waits for the mode, which a failed write left unknown
+        let mode = |index| {
+            let options = vec!["Per-LED".into()];
+            Control::new("mode", "Effect", Kind::Choice { options, index })
+        };
+        r.record_shown(&volatile, &[mode(None)], &["color"], true);
+        assert_eq!(r.saved, saved, "the page doesn't know what the mode has");
+        // one that arrived drops what it doesn't have; the strip it shows as unknown stays
+        let page = [mode(Some(0)), strip(vec![None, None])];
+        r.record_shown(&volatile, &page, &["mode"], true);
+        assert_eq!(r.saved.keys().collect::<Vec<_>>(), ["leds"]);
+        // a hand-edited strip: only what reads as a colour
+        r.saved
+            .insert("leds".into(), "strip:,zz,00ff00,+12345".into());
+        let leds = r.changes(&["leds"], &[]);
+        assert_eq!(leds, [("leds".into(), Value::LedColor(2, [0, 255, 0]))]);
+    }
+
+    #[test]
+    fn a_write_saves_only_what_it_named_or_changed_in_its_own_scope() {
+        let color = |id: &str, c| Control::new(id, "Colour", Kind::Color(Some(c)));
+        let volatile = ["a.color", "a.back", "b.color"];
+        let white = [255; 3];
+        let mut r = Restore::default();
+        for id in volatile {
+            r.saved.insert(id.into(), "color:ff0000".into());
+        }
+        // a failed restore left the page on its defaults, which are no news
+        let page = volatile.map(|id| color(id, white));
+        r.settle(&volatile, &page);
+        r.record_shown(&volatile, &page, &["b.color"], true);
+        let saved = |r: &Restore| volatile.map(|id| r.saved[id].clone());
+        assert_eq!(
+            saved(&r),
+            ["color:ff0000", "color:ff0000", "color:ffffff"],
+            "only what the write named"
+        );
+        // changed by a write that failed, then a write to the other scope: still not its own
+        let page = ["a.color", "a.back", "b.color"].map(|id| color(id, [0, 0, 1]));
+        r.record_shown(&volatile, &page, &["b.color"], true);
+        assert_eq!(saved(&r)[..2], ["color:ff0000", "color:ff0000"]);
+        r.record_shown(&volatile, &page, &["a.color"], true);
+        assert_eq!(saved(&r), ["color:000001"; 3], "named, and changed with it");
+    }
+
+    /// A scene that failed after zone a: its palette count, which the new mode reset, is saved too.
+    #[test]
+    fn a_scene_that_failed_part_way_saves_the_whole_look_of_the_zones_it_reached() {
+        let volatile = ["a.mode", "a.colors", "a.fade", "b.mode", "b.colors"];
+        let mode = |id: &str, index| {
+            let options = vec!["Colour cycle".into(), "Pulse".into()];
+            Control::new(id, "Effect", Kind::Choice { options, index })
+        };
+        let colors = |id: &str, value| {
+            let (min, max, step, unit) = (0.0, 7.0, 1.0, String::new());
+            let kind = Kind::Slider {
+                value,
+                min,
+                max,
+                step,
+                unit,
+            };
+            Control::new(id, "Palette colours", kind)
+        };
+        let cycle = [
+            mode("a.mode", Some(0)),
+            colors("a.colors", 7.0),
+            Control::new("a.fade", "Fade", Kind::Toggle(Some(true))),
+            mode("b.mode", Some(0)),
+            colors("b.colors", 7.0),
+        ];
+        let mut r = Restore::default();
+        r.record_shown(&volatile, &cycle, &["a.mode", "b.mode"], true);
+        let before = r.saved.clone();
+        // zone a pulses; what the page shows of b was never written
+        let page = |a| {
+            let b = [mode("b.mode", Some(1)), colors("b.colors", 0.0)];
+            [vec![mode("a.mode", a), colors("a.colors", 0.0)], b.into()].concat()
+        };
+        r.record_shown(&volatile, &page(None), &["a.mode"], false);
+        assert_eq!(r.saved, before, "the mode is unknown again");
+        r.record_shown(&volatile, &page(Some(1)), &["a.mode"], false);
+        let mut after = before;
+        after.insert("a.mode".into(), "choice:Pulse".into());
+        after.insert("a.colors".into(), "number:0".into());
+        assert_eq!(r.saved, after, "and nothing is dropped");
+    }
+
+    #[test]
+    fn a_missed_restore_is_due_once_when_the_device_is_read_again() {
+        let (t, hour) = (Instant::now(), Duration::from_secs(3600));
+        let mut r = Restore {
+            on: true,
+            ..Default::default()
+        };
+        r.saved.insert("mode".into(), "choice:Static".into());
+        r.missed();
+        assert!(!r.due(None, t), "not read yet");
+        r.readable();
+        assert!(r.due(None, t + hour));
+        r.restored(None, t + hour);
+        r.readable();
+        assert!(!r.due(None, t + 2 * hour));
+    }
+
+    #[test]
+    fn a_new_look_replaces_what_cant_be_read() {
+        let color = Control::new("color", "Colour", Kind::Color(Some([255; 3])));
+        let strip = Kind::Strip {
+            led_count: 2,
+            max_leds: 2,
+            colors: vec![None, Some([0, 0, 1])],
+        };
+        let page = [color, Control::new("leds", "LEDs", strip)];
+        let volatile = ["color", "leds"];
+        let mut r = Restore::default();
+        r.settle(&volatile, &page);
+        r.saved.insert("color".into(), "color:ff00".into());
+        r.saved.insert("leds".into(), "strip:ff00,00ff00".into());
+        let damaged = r.saved.clone();
+        r.record_shown(&volatile, &page, &[], false);
+        assert_eq!(r.saved, damaged, "a failed write replaces nothing");
+        r.record_shown(&volatile, &page, &["mode"], true);
+        assert_eq!(r.saved["color"], "color:ffffff");
+        assert_eq!(r.saved["leds"], "strip:-,000001");
+    }
+
+    #[test]
+    fn what_cant_be_read_is_named_and_what_cant_be_judged_is_not() {
+        let mut r = Restore::default();
+        let ids = ["fx", "fx2", "color", "leds", "leds2", "ok"];
+        let texts = [
+            "choice:Breathing",
+            "choice:Breathing",
+            "color:ff00",
+            "strip:-,ff00",
+            "strip:-,00ff00",
+            "number:1",
+        ];
+        for (id, text) in ids.into_iter().zip(texts) {
+            r.saved.insert(id.into(), text.into());
+        }
+        let mut fx = choice();
+        fx.id = "fx".into();
+        assert_eq!(r.unreadable(&ids, &[fx]), ["fx", "color", "leds"]);
+    }
+
+    #[test]
     fn a_restore_is_due_on_power_on_and_on_divergence_only_once_armed() {
         use Reconnect::{Diverged, PoweredOn};
         let t = Instant::now();
@@ -441,9 +793,13 @@ mod tests {
         r.ask();
         assert!(!r.due(None, s(75)));
         assert!(!r.due(Some(Diverged), s(90)));
+        // unless the machine slept since: what that restore wrote may be gone
+        r.ask();
+        r.slept();
+        assert!(r.due(None, s(91)));
         // a power-on held back by the gap still waits its turn
         r.ask();
-        assert!(r.due(None, s(100)));
+        assert!(r.due(None, s(101)));
         assert!(!r.due(Some(PoweredOn), s(105)));
         assert!(r.due(None, s(111)));
     }
@@ -475,11 +831,28 @@ mod tests {
         r.record(&["a"], "a", &Value::Bool(false), &[]);
         r.save(id);
         assert!(told(""));
+        // the same for a write-only device
+        let page = [Control::new("a", "A", Kind::Toggle(Some(true)))];
+        for new in [true, false] {
+            config::dismiss_unsaved(id);
+            r.record_shown(&["a"], &page, &["a"], true);
+            r.save(id);
+            assert_eq!(told(""), new);
+        }
         // it works again: saved, and the notice goes
         r.saved.remove("b=c");
         r.save(id);
         assert!(!r.dirty && !told(""));
-        assert_eq!(config::load_in(config::SETTINGS, id)["a"], "bool:false");
+        assert_eq!(config::load_in(config::SETTINGS, id)["a"], "bool:true");
+        // and for its reset, with an id that no save works with
+        let bad = "test:restore-failed-reset]";
+        r.told = true;
+        for new in [true, false] {
+            r.clear();
+            r.save(bad);
+            assert_eq!(config::notices().contains(bad), new);
+            config::dismiss_unsaved(bad);
+        }
         r.set_on(false);
         r.save(id);
     }
