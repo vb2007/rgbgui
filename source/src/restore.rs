@@ -124,6 +124,7 @@ impl Restore {
                 None => false,
             };
             self.dirty |= self.on && changed;
+            self.told &= !changed;
         }
         self.arm();
     }
@@ -140,6 +141,7 @@ impl Restore {
     /// Drops every saved value: the device was reset.
     pub fn clear(&mut self) {
         self.dirty |= self.on && !self.saved.is_empty();
+        self.told &= self.saved.is_empty();
         self.saved.clear();
         self.shown.clear();
     }
@@ -769,11 +771,28 @@ mod tests {
         r.record(&["a"], "a", &Value::Bool(false), &[]);
         r.save(id);
         assert!(told(""));
+        // the same for a write-only device
+        let page = [Control::new("a", "A", Kind::Toggle(Some(true)))];
+        for new in [true, false] {
+            config::dismiss_unsaved(id);
+            r.record_shown(&["a"], &page, &["a"], true);
+            r.save(id);
+            assert_eq!(told(""), new);
+        }
         // it works again: saved, and the notice goes
         r.saved.remove("b=c");
         r.save(id);
         assert!(!r.dirty && !told(""));
-        assert_eq!(config::load_in(config::SETTINGS, id)["a"], "bool:false");
+        assert_eq!(config::load_in(config::SETTINGS, id)["a"], "bool:true");
+        // and for its reset, with an id that no save works with
+        let bad = "test:restore-failed-reset]";
+        r.told = true;
+        for new in [true, false] {
+            r.clear();
+            r.save(bad);
+            assert_eq!(config::notices().contains(bad), new);
+            config::dismiss_unsaved(bad);
+        }
         r.set_on(false);
         r.save(id);
     }
