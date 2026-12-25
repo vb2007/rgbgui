@@ -25,7 +25,7 @@ Each name leads to the details: every setting, the limits and what's still plann
 
 ## Install from a release
 
-Each [release](https://github.com/vb2007/rgbgui/releases) has a prebuilt package for x86_64 Linux with glibc 2.35 or newer (Ubuntu 22.04, Debian 12, Fedora 36, Arch and later). It needs fontconfig and the usual desktop libraries (Wayland or X11, xkbcommon, OpenGL), which any desktop already has. The latest release is [v1.2.0](https://github.com/vb2007/rgbgui/releases/tag/v1.2.0). To download, check and install it, run:
+Each [release](https://github.com/vb2007/rgbgui/releases) has a prebuilt package for x86_64 Linux with glibc 2.35 or newer (Ubuntu 22.04, Debian 12, Fedora 36, Arch and later). It needs fontconfig and the usual desktop libraries (Wayland or X11, xkbcommon, OpenGL), which any desktop already has. In an X11 session it also needs libxkbcommon-x11, which Xfce and MATE desktops don't always have: install `libxkbcommon-x11-0` on Debian and Ubuntu, or `libxkbcommon-x11` on Fedora and Arch. The installer says so if it's missing. The latest release is [v1.2.0](https://github.com/vb2007/rgbgui/releases/tag/v1.2.0). To download, check and install it, run:
 
 ```sh
 v=1.2.0
