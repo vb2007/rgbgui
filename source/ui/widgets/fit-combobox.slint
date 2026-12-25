@@ -137,9 +137,9 @@ export component OptionList inherits Rectangle {
 // short in the list. This one is as wide as its widest option, at any font size. The ComboBox
 // inside takes the focus and carries the accessible name, description and id. A 1 px ring at
 // Theme.border marks its edge, which Fluent draws at 1.1:1 in the dark scheme (#146).
-// Its list is our own (#232): Fluent's shows at most 6 options. A click, Enter or Space on the
-// box, or the accessible expand action, opens it below the box, or above near the window's
-// bottom, with every option up to the window's height.
+// Its list is our own (#232): Fluent's shows at most 6 options. A click, Enter, Space, Up or
+// Down on the box, or the accessible expand action, opens it below the box, or above near the
+// window's bottom, with every option up to the window's height.
 export component FitComboBox inherits Rectangle {
     in property <[string]> model;
     in-out property <int> current-index;
@@ -176,11 +176,17 @@ export component FitComboBox inherits Rectangle {
     // at least a few rows even where there's no room: the window's own clamp keeps it inside
     private property <length> list-height: min(root.full, max(3 * root.row-height + 2px, root.below ? root.room-below : root.room-above));
     private property <bool> open: list.is-open;
+    // The wheel scrolls the page and never changes the box (#296): Fluent's steps through its
+    // options while it has the focus. Set by the TouchArea over the box and cleared by the one
+    // under it, all within one wheel event, so nothing outside sees the box disabled.
+    private property <bool> wheel;
 
     function show-list() {
         if root.enabled && root.model.length > 0 {
             root.cursor = max(0, root.current-index);
-            // focused first, so a click outside or the window's own Escape leave it there
+            // focused first, so a click outside or the window's own Escape leave it there. Every
+            // popup in a row of the device page needs this: Slint 1.19 gives the focus back when a
+            // popup's row goes, and panics if that is in another row of the list it changes (#435)
             combo.focus();
             list.show();
         }
@@ -197,17 +203,31 @@ export component FitComboBox inherits Rectangle {
         }
     }
 
-    // Takes the keys that would open Fluent's list before the box sees them; Up and Down
-    // still step through the options on the closed box. Never a focus stop of its own.
+    // Takes the box's keys before it sees them: Enter and Space would open Fluent's list, and Up
+    // and Down would pick, and so store in the device, every option they pass (#419). Never a
+    // focus stop of its own.
     FocusScope {
         focus-on-click: false;
         focus-on-tab-navigation: false;
         capture-key-pressed(e) => {
-            if combo.has-focus && (e.text == Key.Return || e.text == " ") {
+            if combo.has-focus && (e.text == Key.Return || e.text == " " || e.text == Key.UpArrow || e.text == Key.DownArrow) {
                 root.show-list();
                 return accept;
             }
             reject
+        }
+
+        // under the box: a wheel event gets here last, on its way to the page
+        TouchArea {
+            x: combo.x;
+            y: combo.y;
+            width: combo.width;
+            height: combo.height;
+            enabled: root.wheel;
+            scroll-event => {
+                root.wheel = false;
+                reject
+            }
         }
 
         // its own height, centred: a row beside a label that wraps is taller than a drop-down
@@ -218,7 +238,7 @@ export component FitComboBox inherits Rectangle {
             y: (parent.height - self.height) / 2;
             model: root.model;
             current-index <=> root.current-index;
-            enabled: root.enabled;
+            enabled: root.enabled && !root.wheel;
             accessible-label: root.label;
             accessible-description: root.description;
             accessible-id: root.aid;
@@ -238,6 +258,8 @@ export component FitComboBox inherits Rectangle {
         // shortcut: it covers the box, so Fluent's hover tint no longer shows; add one here if
         // that's missed
         TouchArea {
+            // while any button is held, wheel events come here only: none would clear `wheel`
+            property <bool> held;
             x: combo.x;
             y: combo.y;
             width: combo.width;
@@ -245,6 +267,15 @@ export component FitComboBox inherits Rectangle {
             enabled: root.enabled;
             clicked => {
                 root.show-list();
+            }
+            pointer-event(e) => {
+                if e.kind != PointerEventKind.move {
+                    self.held = e.kind == PointerEventKind.down;
+                }
+            }
+            scroll-event => {
+                root.wheel = !self.held;
+                reject
             }
         }
     }

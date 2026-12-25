@@ -8,7 +8,7 @@
 //! Safety: `encode` only emits registers on the allowlist (`writable`), and the driver refuses
 //! to send anything else. Readback isn't known to work, so the state lives on the host.
 
-use crate::model::{Control, Device, DeviceKind, Kind, Scene, ScenePlan, Value, apply};
+use crate::model::{Control, Device, DeviceKind, Kind, Scene, ScenePlan, Value, apply, refusal};
 use crate::transport::i2c::{self, Adapter, I2c};
 use std::{fs, io, thread, time::Duration};
 
@@ -617,7 +617,7 @@ impl HyperxDram {
         for &b in blocks {
             let kind = Kind::Strip {
                 led_count: 5,
-                max_leds: 5,
+                max_leds: 0, // always 5: the page shows no LED count
                 colors: vec![None; 5],
             };
             // Checked by eye on this board: block = SPD index (SPD 0x51, slot 2 near the CPU, lit
@@ -635,11 +635,10 @@ impl HyperxDram {
                 .group("Per-LED"),
             );
         }
-        state.push(Control::new(
-            "reset",
-            "Reset to factory (rainbow)",
-            Kind::Action,
-        ));
+        state.push(
+            Control::new("reset", "Reset to factory", Kind::Action)
+                .help("The sticks show the rainbow effect again."),
+        );
         Self {
             adapter,
             blocks: blocks.to_vec(),
@@ -844,7 +843,7 @@ fn update(
     value: &Value,
 ) -> io::Result<(Vec<Control>, Option<Vec<Write>>)> {
     if matches!(value, Value::LedCount(_)) {
-        return Err(io::Error::new(
+        return Err(refusal(
             io::ErrorKind::InvalidInput,
             "each DIMM has exactly 5 LEDs",
         ));
@@ -2110,6 +2109,12 @@ mod tests {
                 io::ErrorKind::InvalidInput
             );
         }
+        // so the page shows no LED count (#498)
+        let strips = s.iter().filter_map(|c| match c.kind {
+            Kind::Strip { max_leds, .. } => Some(max_leds),
+            _ => None,
+        });
+        assert_eq!(strips.collect::<Vec<_>>(), [0, 0]);
     }
 
     #[test]

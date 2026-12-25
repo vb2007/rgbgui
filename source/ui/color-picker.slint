@@ -127,7 +127,7 @@ component ColorPanel inherits Rectangle {
                         emit();
                     }
                     pointer-event(e) => {
-                        if e.kind == PointerEventKind.down {
+                        if e.kind == PointerEventKind.down && e.button == PointerEventButton.left {
                             sv.focus();
                             apply();
                         }
@@ -184,7 +184,7 @@ component ColorPanel inherits Rectangle {
                         emit();
                     }
                     pointer-event(e) => {
-                        if e.kind == PointerEventKind.down {
+                        if e.kind == PointerEventKind.down && e.button == PointerEventButton.left {
                             hue.focus();
                             apply();
                         }
@@ -259,6 +259,7 @@ export component ColorSwatch inherits Rectangle {
     in property <bool> enabled: true;
     in property <string> label: "Colour";
     in property <string> aid; // accessible-id
+    in property <string> help; // spoken after the colour
     callback picked(color);
     callback text-edited(string);
     width: 56px;
@@ -271,6 +272,7 @@ export component ColorSwatch inherits Rectangle {
 
     function open() {
         if root.enabled {
+            fs.focus(); // see fit-combobox.slint, show-list
             popup.show();
         }
     }
@@ -294,7 +296,7 @@ export component ColorSwatch inherits Rectangle {
         accessible-id: root.aid;
         accessible-label: root.label;
         accessible-value: Backend.color-hex(root.value);
-        accessible-description: Backend.color-hex(root.value); // AT-SPI drops string values (#151)
+        accessible-description: Backend.color-hex(root.value) + (root.help == "" ? "" : ". " + root.help); // AT-SPI drops string values (#151)
         accessible-enabled: root.enabled;
         accessible-action-default => {
             root.open();
@@ -316,7 +318,6 @@ export component ColorSwatch inherits Rectangle {
             enabled: root.enabled;
             mouse-cursor: pointer;
             clicked => {
-                fs.focus();
                 root.open();
             }
         }
@@ -335,8 +336,11 @@ export component ColorSwatch inherits Rectangle {
         panel := ColorPanel {
             value: root.value;
             picked(c) => {
-                root.value = c;
-                root.picked(c);
+                // a swatch switched off while its picker was open takes no pick
+                if root.enabled {
+                    root.value = c;
+                    root.picked(c);
+                }
             }
             close => {
                 popup.close();

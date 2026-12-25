@@ -192,8 +192,9 @@ fn chip_sensors(dir: &Path, chip: &str) -> Vec<Sensor> {
         .map(|(_, n)| {
             let label = read(dir, &format!("temp{n}_label"));
             let celsius = read(dir, &format!("temp{n}_input"))
-                .and_then(|v| v.parse::<f32>().ok())
-                .map(|m| m / 1000.0);
+                // whole numbers only, as the kernel prints them: an f32 would take "nan"
+                .and_then(|v| v.parse::<i32>().ok())
+                .map(|m| m as f32 / 1000.0);
             Sensor {
                 id: format!("{chip}/temp{n}"),
                 class: class(name, label.as_deref()),
@@ -470,6 +471,16 @@ pub(crate) mod tests {
         assert_eq!(get("coretemp@coretemp.0/temp1").celsius, Some(45.0));
         assert_eq!(get("nvme@nvme0/temp1").class, SensorClass::Nvme);
         assert_eq!(get("it8689@it87.2624/temp1").class, SensorClass::Board);
+        // not a number: unreadable, like any other text (#409)
+        let input = Hwmon::new(&root, false).named();
+        let (dir, _) = input
+            .iter()
+            .find(|(_, c)| c == "coretemp@coretemp.0")
+            .unwrap();
+        fs::write(dir.join("temp1_input"), "nan\n").unwrap();
+        let s = Hwmon::new(&root, false).sensors();
+        let cpu = s.iter().find(|s| s.class == SensorClass::Cpu).unwrap();
+        assert_eq!(cpu.celsius, None);
     }
 
     #[test]
