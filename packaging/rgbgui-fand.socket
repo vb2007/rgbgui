@@ -9,6 +9,8 @@ ListenStream=/run/rgbgui-fand.sock
 SocketMode=0660
 SocketUser=root
 SocketGroup=rgbgui
+# Otherwise the file stays until a reboot, with nothing listening on it (#345).
+RemoveOnStop=yes
 
 [Install]
 WantedBy=sockets.target

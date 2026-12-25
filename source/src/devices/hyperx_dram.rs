@@ -8,7 +8,9 @@
 //! Safety: `encode` only emits registers on the allowlist (`writable`), and the driver refuses
 //! to send anything else. Readback isn't known to work, so the state lives on the host.
 
-use crate::model::{Control, Device, DeviceKind, Kind, Reconnect, Scene, ScenePlan, Value, apply};
+use crate::model::{
+    Control, Device, DeviceKind, Kind, Reconnect, Scene, ScenePlan, Value, apply, refusal,
+};
 use crate::transport::i2c::{self, Adapter, I2c};
 use std::{fs, io, thread, time::Duration};
 
@@ -619,7 +621,7 @@ impl HyperxDram {
         for &b in blocks {
             let kind = Kind::Strip {
                 led_count: 5,
-                max_leds: 5,
+                max_leds: 0, // always 5: the page shows no LED count
                 colors: vec![None; 5],
             };
             // Checked by eye on this board: block = SPD index (SPD 0x51, slot 2 near the CPU, lit
@@ -637,11 +639,10 @@ impl HyperxDram {
                 .group("Per-LED"),
             );
         }
-        state.push(Control::new(
-            "reset",
-            "Reset to factory (rainbow)",
-            Kind::Action,
-        ));
+        state.push(
+            Control::new("reset", "Reset to factory", Kind::Action)
+                .help("The sticks show the rainbow effect again."),
+        );
         Self {
             adapter,
             blocks: blocks.to_vec(),
@@ -847,7 +848,7 @@ fn update(
     value: &Value,
 ) -> io::Result<(Vec<Control>, Option<Vec<Write>>)> {
     if matches!(value, Value::LedCount(_)) {
-        return Err(io::Error::new(
+        return Err(refusal(
             io::ErrorKind::InvalidInput,
             "each DIMM has exactly 5 LEDs",
         ));
@@ -1147,6 +1148,7 @@ impl Device for HyperxDram {
 mod tests {
     use super::*;
     use crate::worker::Command;
+    use std::sync::atomic::AtomicBool;
 
     const START: Write = (0xE1, 0x01);
     const END: [Write; 2] = [(0xE1, 0x02), (0xE1, 0x03)];
@@ -2146,6 +2148,12 @@ mod tests {
                 io::ErrorKind::InvalidInput
             );
         }
+        // so the page shows no LED count (#498)
+        let strips = s.iter().filter_map(|c| match c.kind {
+            Kind::Strip { max_leds, .. } => Some(max_leds),
+            _ => None,
+        });
+        assert_eq!(strips.collect::<Vec<_>>(), [0, 0]);
     }
 
     #[test]
@@ -2250,6 +2258,7 @@ mod tests {
             device: id.into(),
             control: control.to_string(),
             value: value.clone(),
+            seen: 0,
         };
         on.iter().chain(changes).map(set).collect()
     }
@@ -2275,13 +2284,19 @@ mod tests {
         crate::worker::run(vec![Box::new(d)], rx, |u| {
             if let crate::worker::Update::Device(state) = u {
                 let toggle = |c: &&Control| c.id == crate::restore::TOGGLE;
-                let label = state.controls.iter().find(toggle).map(|c| c.label.clone());
+                let label = state.controls.iter().find(toggle);
+                let label = label.map(|c| (c.label.clone(), c.help.clone().unwrap()));
                 labels.lock().unwrap().extend(label);
             }
         });
         let want = "Restore at start and after sleep";
         let labels = labels.into_inner().unwrap();
-        assert_eq!(labels.last().map(String::as_str), Some(want));
+        let (label, help) = labels.last().unwrap();
+        assert_eq!(label, want);
+        assert!(
+            help.contains("when RGB GUI starts and after sleep"),
+            "{help}"
+        );
     }
 
     /// The saved section of the sticks named `name`, which it removes.
@@ -2356,7 +2371,7 @@ mod tests {
             // and `rgbgui --apply` the same
             let mut d = dram_on(&bus);
             d.adapter.name = name.clone();
-            crate::worker::apply(vec![Box::new(d)]);
+            crate::worker::apply(vec![Box::new(d)], &AtomicBool::new(false));
             assert_eq!(*bus.log.lock().unwrap(), restored, "{look}");
             take_saved(&name);
         }
@@ -2434,6 +2449,7 @@ mod tests {
                 device,
                 control,
                 value,
+                seen: 0,
             };
             tx.send(set).unwrap();
         }

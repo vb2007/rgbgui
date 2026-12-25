@@ -1,11 +1,14 @@
 #!/bin/sh
 # Installs RGB GUI from the extracted release folder. Safe to run again, for example to upgrade.
 set -eu
+# A plain su keeps the user's PATH, which on Debian has no sbin: groupadd, modprobe and runuser are there.
+PATH=$PATH:/usr/sbin:/sbin
 
 usage() {
     echo "Usage: sudo ./install.sh [--prefix DIR] [--autostart | --no-autostart]"
-    echo "Installs everything under DIR (default /usr/local). udev and modules-load.d read"
-    echo "only /usr and /usr/local, so pick one of those for the device rules to work."
+    echo "Installs everything under DIR (default /usr/local). udev, modules-load.d and systemd"
+    echo "read only /usr and /usr/local, so pick one of those for the device rules and the fan"
+    echo "helper's units to work. The fan helper (rgbgui-fand) is installed but not enabled."
     echo "--autostart restores your saved device settings at login (rgbgui --apply), through"
     echo "your autostart folder; --no-autostart removes that. Without either it asks in a"
     echo "terminal, and otherwise leaves it as it was (off on a first install)."
@@ -44,24 +47,53 @@ fi
 cd "$(dirname "$0")"
 
 app=io.github.vb2007.rgbgui
-install -Dm755 rgbgui "$prefix/bin/rgbgui"
-install -d "$prefix/share/applications"
-sed "s|^Exec=.*|Exec=$prefix/bin/rgbgui|" $app.desktop >"$prefix/share/applications/$app.desktop"
-chmod 644 "$prefix/share/applications/$app.desktop"
-install -Dm644 rgbgui.svg "$prefix/share/icons/hicolor/scalable/apps/$app.svg"
-install -Dm644 rgbgui-48.png "$prefix/share/icons/hicolor/48x48/apps/$app.png"
+# mkdir, not install's -D and -d (#518): on Ubuntu 26.04 (uutils) -D replaces a folder that is a link
+# with an empty one, and -d resets the rights of a folder that exists. New folders are for everyone,
+# whatever root's umask; the user's own files, below, follow it again. -T: never into a folder at $3.
+put() {
+    mkdir -p "${3%/*}" && install -Tm "$1" "$2" "$3" || { echo "couldn't install $3" >&2; exit 1; }
+}
+umask=$(umask)
+umask 022
+# Edited texts go through a file of root's: a redirect to the target follows a link there, and
+# empties the old file even if sed then fails (#530).
+tmp=$(mktemp /tmp/rgbgui-install.XXXXXX)
+trap 'rm -f "$tmp"' EXIT
+put 755 rgbgui "$prefix/bin/rgbgui"
+sed "s|^Exec=.*|Exec=$prefix/bin/rgbgui|" $app.desktop >"$tmp"
+put 644 "$tmp" "$prefix/share/applications/$app.desktop"
+put 644 rgbgui.svg "$prefix/share/icons/hicolor/scalable/apps/$app.svg"
+put 644 rgbgui-48.png "$prefix/share/icons/hicolor/48x48/apps/$app.png"
 for f in LICENSE THIRD-PARTY-LICENSES README.md; do
-    install -Dm644 "$f" "$prefix/share/doc/rgbgui/$f"
+    put 644 "$f" "$prefix/share/doc/rgbgui/$f"
 done
 # Under lib/, not /etc, which stays the admin's (a file of the same name there wins).
-install -Dm644 udev/70-rgbgui.rules "$prefix/lib/udev/rules.d/70-rgbgui.rules"
-install -Dm644 udev/rgbgui-i2c.conf "$prefix/lib/modules-load.d/rgbgui-i2c.conf"
+put 644 udev/70-rgbgui.rules "$prefix/lib/udev/rules.d/70-rgbgui.rules"
+put 644 udev/rgbgui-i2c.conf "$prefix/lib/modules-load.d/rgbgui-i2c.conf"
+
+# The root fan helper (#195): installed, not enabled. The app sets its curves over the
+# socket, and it controls no fan until one is set; the units run it from this prefix.
+put 755 rgbgui-fand "$prefix/lib/rgbgui/rgbgui-fand"
+# On Fedora, SELinux keeps a service with lib/'s label from the NVIDIA card (#532). Relabelling the
+# whole system undoes this; installing again brings it back. Without SELinux it does nothing.
+chcon -h -t bin_t "$prefix/lib/rgbgui/rgbgui-fand" >/dev/null 2>&1 || true
+for unit in rgbgui-fand.service rgbgui-fand.socket; do
+    sed "s|/usr/lib/rgbgui/rgbgui-fand|$prefix/lib/rgbgui/rgbgui-fand|g" "systemd/$unit" >"$tmp"
+    put 644 "$tmp" "$prefix/lib/systemd/system/$unit"
+done
+rm -f "$tmp"
+trap - EXIT
+umask "$umask"
+# The helper's socket is for this group; the user who ran sudo or doas joins it, below.
+getent group rgbgui >/dev/null || groupadd --system rgbgui ||
+    echo "warning: couldn't make the rgbgui group; to use the fan helper: sudo groupadd --system rgbgui" >&2
 
 # These fail inside a container; the files are in place, and a reboot applies them.
 try() { "$@" || echo "warning: '$*' failed; reboot to apply the device rules" >&2; }
 try modprobe i2c-dev
 try udevadm control --reload
 try udevadm trigger --subsystem-match=hidraw --subsystem-match=i2c-dev
+try systemctl daemon-reload
 
 for f in /etc/udev/rules.d/70-rgbgui.rules /etc/modules-load.d/rgbgui-i2c.conf; do
     if [ -e "$f" ]; then
@@ -75,6 +107,12 @@ done
 # environment: XDG_CONFIG_HOME counts only when the write drops to the user, and only inside
 # their home (pam_env can set root's own under plain sudo).
 user=${SUDO_USER:-${DOAS_USER:-root}}
+# the fan helper's socket group (#195): the user joins it (from their next login)
+if [ "$user" != root ]; then
+    # a user usermod can't edit (LDAP, SSSD, homed) mustn't stop the install half-way
+    usermod -aG rgbgui "$user" ||
+        echo "warning: couldn't add $user to the rgbgui group; to use the fan helper: sudo usermod -aG rgbgui $user" >&2
+fi
 home=$(getent passwd "$user" | cut -d: -f6)
 config=$home/.config
 if [ "$user" != root ] && [ -n "${XDG_CONFIG_HOME:-}" ]; then
@@ -132,8 +170,8 @@ Terminal=false
 ENTRY
         then
             login="At login, $entry restores your saved device settings. Desktops that
-follow XDG autostart (GNOME, KDE, Xfce, and Hyprland when started with uwsm) run it; on
-other compositors add exec-once = rgbgui --apply to their config, or use --no-autostart."
+follow XDG autostart (GNOME, KDE, Xfce, and Hyprland when started with uwsm) run it; with
+others, run rgbgui --apply from their own config (the README has the lines for Hyprland)."
         else
             echo "warning: couldn't write $entry as $user; no login autostart" >&2
             login=$off
@@ -154,6 +192,66 @@ other compositors add exec-once = rgbgui --apply to their config, or use --no-au
     fi ;;
 esac
 
+# A running fan helper is still the old program: restart it, last of all (#353). Stopping hands
+# its fans back, and the new one takes the saved curves again. But after an NVIDIA driver update
+# the new one can't reach the GPU until a reboot, while the old one still can through the library
+# it has loaded, now deleted: leave that one running, also when it isn't clear.
+# With pipefail, the grep -q on the maps could miss a match (the printf's SIGPIPE): don't set it.
+unit() { systemctl show -p "$1" --value "rgbgui-fand.$2" 2>/dev/null || true; }
+units="rgbgui-fand.socket rgbgui-fand.service"
+beside="It doesn't start while CoolerControl or fancontrol runs."
+real=$(realpath -m -- "$prefix")
+if [ "$real" = "$(realpath -m /usr)" ] || [ "$real" = "$(realpath -m /usr/local)" ]; then
+    read_here=1
+    fand="The fan helper is installed but off; to turn it on, now and at every boot:
+sudo systemctl enable --now $units
+$beside"
+else
+    read_here=
+    fand="The fan helper can't run from $prefix: systemd reads only /usr and /usr/local."
+fi
+case $(unit ActiveState service) in
+    active | activating | reloading)
+        pid=$(unit MainPID service)
+        exe=$(readlink "/proc/$pid/exe" 2>/dev/null) || exe=
+        maps=$(cat "/proc/$pid/maps" 2>/dev/null) || maps=
+        if [ -z "$exe" ] || [ -z "$maps" ]; then
+            fand="The fan helper is on, but the installer couldn't check it, so it wasn't restarted. Reboot
+to start the new version."
+        elif [ "${exe% (deleted)}" != "$(realpath -m -- "$prefix/lib/rgbgui/rgbgui-fand")" ]; then
+            fand="The fan helper that is running belongs to another install and was left alone:
+${exe% (deleted)}"
+        elif printf '%s\n' "$maps" | grep -q 'libnvidia-ml.*(deleted)$'; then
+            fand="The fan helper is on, but wasn't restarted: the NVIDIA driver was updated since it started.
+Reboot to start the new version. Until then the old one keeps your fan curves running."
+        elif systemctl try-restart rgbgui-fand.service; then
+            fand="The fan helper is on and was restarted, so the new version is running. Fans with a curve
+run at full speed for a few seconds first."
+        else
+            fand="The fan helper is on, but its new version didn't start. Your fans should be on automatic; if
+one stays loud or the PC gets hot, reboot. To see why it didn't start:
+sudo journalctl -b -u rgbgui-fand.service"
+        fi ;;
+    # its socket may be stopping too, still "active" until then
+    deactivating) [ -z "$read_here" ] || fand="The fan helper is stopping. The next time it starts, it's the new version." ;;
+    *) if [ -z "$read_here" ]; then
+        : # what systemd knows is another install's helper
+    elif [ "$(unit ActiveState socket)" = active ]; then
+        fand="The fan helper isn't running; the new version starts when the app next asks for it."
+    elif [ "$(unit UnitFileState service)" = enabled ] || [ "$(unit UnitFileState socket)" = enabled ]; then
+        fand="The fan helper is stopped, but turned on for the next boot. To start it now:
+sudo systemctl start $units
+$beside"
+    fi ;;
+esac
+
+# A start only brings the running app's window forward, so the old version would show again (#538).
+start="Start it from your app menu, or run: rgbgui"
+if pgrep -x rgbgui >/dev/null 2>&1; then
+    start="The old version is still running: quit it (in its tray menu, if there is one) or log out.
+Then start RGB GUI from your app menu, or run: rgbgui"
+fi
+
 cat <<MSG
 
 RGB GUI is installed in $prefix/bin/rgbgui.
@@ -162,6 +260,20 @@ to the user logged in at the seat (logind's uaccess), and access set by other so
 such as OpenRGB's rules, stays until the device node is recreated: a reboot is surest.
 Note: the I2C rule gives the logged-in user the whole chipset SMBus, including the
 RAM sticks' SPD EEPROMs, as the README explains.
-Start it from your app menu, or run: rgbgui
+$start
 $login
+$fand
 MSG
+# The app loads this one itself, so ldd doesn't show it, and Xfce and MATE often come without it (#536).
+# No ldconfig, or a list without even libc: nobody knows, so not a word.
+case $(ldconfig -p 2>/dev/null || true) in
+    *"libxkbcommon-x11.so.0 (libc6,x86-64"*) ;;
+    *"libc.so.6 (libc6,x86-64"*) cat >&2 <<MSG ;;
+
+warning: libxkbcommon-x11 isn't installed. In an X11 session RGB GUI doesn't open without it;
+on Wayland it isn't needed. To install it:
+  Debian, Ubuntu: sudo apt install libxkbcommon-x11-0
+  Fedora:         sudo dnf install libxkbcommon-x11
+  Arch:           sudo pacman -S libxkbcommon-x11
+MSG
+esac
