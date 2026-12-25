@@ -3963,7 +3963,13 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
         self.drop_link();
         self.state = None;
         self.stored = Stored::new();
-        self.host = Host::default();
+        // key colours painted but not applied stay, as over a replug
+        let edits = std::mem::take(&mut self.host.edits);
+        self.host = Host {
+            edits,
+            ..Host::default()
+        };
+        self.host.picture = self.host.edited(self.host.picture_number);
         self.forget_hall();
         self.picture_read = false;
         self.backup_dir = None;
@@ -4095,11 +4101,11 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
                         picture_name(number)
                     )));
                 }
-                self.host.picture = colors.iter().map(|c| Some(*c)).collect();
+                // the page shows what's on the board now, so Apply finds it as shown (#364), under
+                // the colours painted but not applied
                 self.host.picture_number = number;
-                self.host.picture_stored = Some(colors.to_vec()); // so Apply finds it as shown (#364)
-                self.host.edits.remove(&number);
-                self.picture_read = true; // the page shows what's on the board now
+                self.show_picture(colors.to_vec());
+                self.picture_read = true;
             }
         }
         Ok(true)
@@ -7683,8 +7689,13 @@ mod tests {
         let mut dev = sim_loaded(&replies);
         dev.modes_key = format!("reset-values-{}", std::process::id());
         dev.keep_hall(60, HALL_DEFAULT);
+        for id in ["keys", "keys@2"] {
+            dev.set(id, &Value::LedColor(5, [255, 0, 0])).unwrap();
+        }
         dev.set("factory_reset", &Value::Trigger).unwrap();
         assert!(dev.link.is_none() && dev.state.is_none());
+        assert_eq!(dev.host.edits.len(), 2, "painted, not applied: kept");
+        assert_eq!(dev.host.picture[5], Some([255, 0, 0]));
         let known = |dev: &Ak820Max<Fake, FakeClock>| {
             let kept = [&load_values(&dev.modes_key), &dev.values, &dev.host.hall];
             kept.map(|v| v[60].is_some())
@@ -7942,8 +7953,8 @@ mod tests {
     }
 
     /// The restore reads the picture back after the lighting frame that shows it: the same one
-    /// isn't uploaded; one that differs is, and the page's key colours become it, so the next
-    /// upload doesn't put the old ones back; a picture that can't be read stops the restore.
+    /// isn't uploaded; one that differs is, and the page shows it under the colours painted but
+    /// not applied, which stay; a picture that can't be read stops the restore.
     #[test]
     fn a_restored_picture_goes_only_when_read_and_different() {
         let state = captured_state();
@@ -7975,7 +7986,7 @@ mod tests {
                 .save(&dev.reset_root.join(format!("{RESET_DIR}100")))
                 .unwrap();
             dev.host.picture = vec![Some([9, 9, 9]); 128];
-            dev.host.edits.insert(0, vec![Some([9, 9, 9]); 128]);
+            dev.set("keys", &Value::LedColor(5, [255, 0, 0])).unwrap();
             dev.backup_dir = None;
             let r = dev.set("factory_restore", &Value::Trigger);
             let saved = dev.backup_dir.take().map(backups);
@@ -7994,8 +8005,10 @@ mod tests {
         let mut sets = vec![op::SET_LEDPARAM];
         sets.extend([op::SET_USERPIC; 7]);
         assert_eq!(sim_sets(&dev), sets);
-        assert_eq!(dev.host.picture, vec![Some([1, 2, 3]); 128]);
-        assert!(!dev.host.unsaved() && dev.picture_read);
+        let mut page = vec![Some([1, 2, 3]); 128];
+        page[5] = Some([255, 0, 0]);
+        assert_eq!(dev.host.picture, page);
+        assert!(dev.host.unsaved() && dev.picture_read);
         assert_eq!(dev.restore_note, "Restored 2 writes");
         // #327: the board went to picture 2 before the upload, then during it
         let mut sets = vec![op::SET_LEDPARAM];
