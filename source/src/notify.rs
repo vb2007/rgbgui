@@ -27,8 +27,8 @@ pub struct Battery {
     pub charging: bool,
 }
 
-/// Reads a device's "battery" readout, such as "57% (estimate, 3912 mV), charging",
-/// "87 %, full" or "full (4215 mV)".
+/// Reads a device's "battery" readout, such as "57 % (estimate, 3912 mV), charging",
+/// "87 %, full" or "Full (4215 mV)".
 pub fn battery(controls: &[Control]) -> Option<Battery> {
     let text = controls.iter().find_map(|c| match (&*c.id, &c.kind) {
         ("battery", Kind::Readout(t)) => Some(t.to_lowercase()),
@@ -173,10 +173,12 @@ mod tests {
             name: format!("Device {id}"),
             kind: DeviceKind::Headset,
             status: Status::Ok,
+            unsaved: None,
             controls: readout
                 .map(|t| vec![Control::new("battery", "Battery", Kind::Readout(t.into()))])
                 .unwrap_or_default(),
             seq: 0,
+            version: 0,
         }
     }
 
@@ -185,14 +187,14 @@ mod tests {
         let b = |t: &str| battery(&device("x", Some(t)).controls).unwrap();
         // G733
         assert_eq!(
-            b("57% (estimate, 3912 mV)"),
+            b("57 % (estimate, 3912 mV)"),
             Battery {
                 percent: Some(57),
                 charging: false
             }
         );
         assert_eq!(
-            b("12% (estimate, 3700 mV), charging"),
+            b("12 % (estimate, 3700 mV), charging"),
             Battery {
                 percent: Some(12),
                 charging: true
@@ -207,21 +209,21 @@ mod tests {
             }
         );
         assert_eq!(
-            b("full (4215 mV)"),
+            b("Full (4215 mV)"),
             Battery {
                 percent: None,
                 charging: true
             }
         );
         assert_eq!(
-            b("not charging (4000 mV)"),
+            b("Not charging (4000 mV)"),
             Battery {
                 percent: None,
                 charging: false
             }
         );
         assert_eq!(
-            b("trickle charging (4000 mV)"),
+            b("Trickle charging (4000 mV)"),
             Battery {
                 percent: None,
                 charging: true

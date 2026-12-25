@@ -41,6 +41,7 @@ export component KeyGridEditor inherits VerticalLayout {
     in property <[string]> grid-cols;
     in property <[[int]]> grid-allowed;
     in property <[string]> options;
+    in property <string> unavailable; // why it's off
     private property <bool> editing: Backend.grid-edit.key >= 0 && Backend.grid-edit.device == root.device && Backend.grid-edit.control == root.control;
     private property <int> key: editing ? Backend.grid-edit.key : -1;
     private property <string> key-name: root.key >= 0 && root.key < root.keys.length ? root.keys[root.key].label : "";
@@ -62,7 +63,7 @@ export component KeyGridEditor inherits VerticalLayout {
     }
 
     if !root.enabled: Text {
-        text: "Not available in this mode.";
+        text: root.unavailable == "" ? "Not available right now." : "Unavailable: " + root.unavailable;
         color: Theme.muted;
         wrap: word-wrap;
     }
@@ -83,7 +84,6 @@ export component KeyGridEditor inherits VerticalLayout {
 
     if root.editing: VerticalLayout {
         spacing: 6px;
-        max-width: 640px;
 
         Text {
             text: "Key " + root.key-name;
@@ -137,7 +137,7 @@ export component KeyGridEditor inherits VerticalLayout {
         }
 
         if Backend.position(Backend.grid-edit.cells, -1) >= 0: Text {
-            text: "Cells showing — are unknown; Apply writes them as the first choice their column allows.";
+            text: "Cells showing — are unknown; Apply writes them as the first choice their column allows, if the device accepts it.";
             wrap: word-wrap;
             color: Theme.muted;
         }
