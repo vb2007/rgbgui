@@ -30,6 +30,10 @@ pub struct Restore {
     dirty: bool,
     /// The last save failed: the next one waits for the next command, or the exit.
     failed: bool,
+    /// The user was told about it, and changed nothing since: a retry that fails says nothing.
+    told: bool,
+    /// The section in the file, as last read or saved; empty while the toggle is off there.
+    filed: Settings,
     /// A `Diverged` restores only while armed. A user write, a power-on and a restore that
     /// stuck arm it; a restore disarms it. So a value that won't stick is restored once, and
     /// retried once.
@@ -48,9 +52,11 @@ pub struct Restore {
 impl Restore {
     pub fn load(device_id: &str) -> Self {
         let mut saved = config::load_in(config::SETTINGS, device_id);
+        let filed = saved.clone();
         let on = saved.remove(TOGGLE).as_deref() == Some("on");
         Self {
             on,
+            filed: if on { filed } else { Settings::new() },
             saved,
             ..Self::default()
         }
@@ -87,11 +93,13 @@ impl Restore {
             }
         }
         self.dirty |= self.on;
+        self.told = false;
         self.arm();
     }
 
     pub fn set_on(&mut self, on: bool) {
         self.dirty |= self.on != on;
+        self.told = false;
         self.on = on;
     }
 
@@ -106,7 +114,8 @@ impl Restore {
     }
 
     /// Writes the section when it changed: the values and the toggle while on, none while off.
-    /// A failed save stays due.
+    /// A failed save puts the toggle back to what the file has; while that is on, the save
+    /// stays due. The file isn't read again for it: it may be unreadable just then.
     pub fn save(&mut self, device_id: &str) {
         if !self.dirty {
             return;
@@ -116,11 +125,28 @@ impl Restore {
             section = self.saved.clone();
             section.insert(TOGGLE.into(), "on".into());
         }
+        if section == self.filed {
+            // switched or changed back: nothing to write or to tell
+            self.dirty = false;
+            return config::dismiss_unsaved(device_id);
+        }
         match config::save_in(config::SETTINGS, device_id, &section) {
-            Ok(()) => self.dirty = false,
+            Ok(()) => (self.dirty, self.filed) = (false, section),
             Err(e) => {
                 eprintln!("{device_id}: {e}");
                 self.failed = true;
+                let on = std::mem::replace(&mut self.on, !self.filed.is_empty());
+                section.insert(TOGGLE.into(), "on".into());
+                section.extend(self.saved.clone());
+                // as in the file: nothing is due, and the notice stays until it's dismissed
+                self.dirty = self.on && section != self.filed;
+                if !std::mem::replace(&mut self.told, true) {
+                    let what = match on == self.on {
+                        true => "Your latest changes work until RGB GUI closes, but aren't kept",
+                        false => "\"Restore on reconnect\" couldn't be changed",
+                    };
+                    config::note_unsaved(device_id, format!("{what}: {e}"));
+                }
             }
         }
     }
@@ -478,19 +504,111 @@ mod tests {
     #[test]
     fn a_failed_save_is_tried_again() {
         let id = "test:restore-failed-save";
+        let told = |what: &str| {
+            let notices = config::notices();
+            let mut lines = notices.lines();
+            lines.any(|l| l.contains(what) && l.contains(id))
+        };
         let mut r = Restore::default();
         r.record(&["a"], "a", &Value::Bool(true), &[]);
         r.set_on(true);
-        // an id the file format refuses: every save fails
-        r.save("bad]id");
+        r.save(id);
+        assert!(!r.dirty);
+        // a value the file format refuses: saves fail, but the toggle is on in the file
+        r.record(&["b=c"], "b=c", &Value::Bool(true), &[]);
+        r.save(id);
+        assert!(r.on && told("work until RGB GUI closes"));
         assert!(r.dirty && !r.wants_save(), "kept, but not retried at once");
+        // dismissed: a retry says nothing, a new change does
+        config::dismiss_unsaved(id);
         r.retry();
         assert!(r.wants_save());
         r.save(id);
-        assert!(!r.dirty);
-        assert_eq!(config::load_in(config::SETTINGS, id)[TOGGLE], "on");
+        assert!(r.dirty && !told(""));
+        r.record(&["a"], "a", &Value::Bool(false), &[]);
+        r.save(id);
+        assert!(told(""));
+        // it works again: saved, and the notice goes
+        r.saved.remove("b=c");
+        r.save(id);
+        assert!(!r.dirty && !told(""));
+        assert_eq!(config::load_in(config::SETTINGS, id)["a"], "bool:false");
         r.set_on(false);
         r.save(id);
+    }
+
+    #[test]
+    fn a_failed_save_doesnt_ask_the_file_again() {
+        let id = "test:restore-unreadable";
+        let mut r = Restore::load(id);
+        r.set_on(true);
+        r.save(id);
+        // stands for a file that can't be read any more: loading it finds the toggle off
+        config::save_in(config::SETTINGS, id, &Settings::new()).unwrap();
+        assert!(!Restore::load(id).on);
+        // a value the file format refuses: the save fails, and the toggle stays on
+        r.record(&["b=c"], "b=c", &Value::Bool(true), &[]);
+        r.save(id);
+        assert!(r.on && r.dirty);
+        config::dismiss_unsaved(id);
+    }
+
+    #[test]
+    fn a_change_taken_back_before_the_save_isnt_told() {
+        // no save with this id works, so one that is tried would be told
+        let id = "test:restore-taken-back]";
+        let mut r = Restore::default();
+        r.set_on(true);
+        r.set_on(false);
+        r.save(id);
+        assert!(!r.on && !r.dirty);
+        // the same with it on in the file
+        r.on = true;
+        r.filed = Settings::from([(TOGGLE.into(), "on".into())]);
+        r.set_on(false);
+        r.set_on(true);
+        r.save(id);
+        assert!(r.on && !r.dirty);
+        assert!(!config::notices().contains(id));
+    }
+
+    #[test]
+    fn a_toggle_that_cant_be_saved_shows_what_the_file_has() {
+        // an id the file format refuses: every save fails, and the file has it off
+        let mut r = Restore::default();
+        r.set_on(true);
+        r.save("bad]id");
+        assert!(!r.on && !r.dirty);
+    }
+
+    /// #396: on in the file, and switching it off can't be saved.
+    #[test]
+    fn a_toggle_that_cant_be_switched_off_is_told_until_dismissed() {
+        let id = "test:restore-stays-on]"; // no save with this id works
+        let told = || config::notices().contains(id);
+        let on: Settings = [("a", "bool:true"), (TOGGLE, "on")]
+            .map(|(k, v)| (k.into(), v.into()))
+            .into();
+        let mut r = Restore {
+            on: true,
+            saved: [("a".into(), "bool:true".into())].into(),
+            filed: on,
+            ..Restore::default()
+        };
+        r.set_on(false);
+        r.save(id);
+        assert!(r.on && !r.dirty && told());
+        // the next command, such as a refresh, and then the exit
+        r.retry();
+        assert!(!r.wants_save());
+        r.save(id);
+        assert!(told());
+        // a value changed as well is still to be saved
+        r.record(&["a"], "a", &Value::Bool(false), &[]);
+        r.set_on(false);
+        r.save(id);
+        assert!(r.on && r.dirty && told());
+        config::dismiss_unsaved(id);
     }
 
     #[test]

@@ -170,6 +170,8 @@ pub struct Editor {
     pub slot: usize,
     pub steps: Vec<Step>,
     pub repeat: Option<u16>,
+    /// The steps and repeat count the editing started from.
+    base: (Option<Vec<Step>>, Option<u16>),
     pub dirty: bool,
     /// The number of the Save command still in flight, if any.
     pub saving: Option<u64>,
@@ -188,6 +190,7 @@ impl Editor {
             slot,
             steps: m.steps.clone().unwrap_or_default(),
             repeat: m.repeat,
+            base: (m.steps.clone(), m.repeat),
             dirty: false,
             saving: None,
         })
@@ -258,6 +261,10 @@ impl Editor {
             name: m.name.as_str().into(),
             bound: m.bound,
             unread: m.steps.is_none(),
+            changed: self.dirty
+                && m.steps.is_some()
+                && (&m.steps, m.repeat) != (&self.base.0, self.base.1)
+                && (m.steps.as_ref(), m.repeat) != (Some(&self.steps), self.repeat),
             steps: ModelRc::new(VecModel::from_iter(self.steps.iter().map(to_ui))),
             repeat: self.repeat.map_or(-1, i32::from),
             // a step the device can't encode sizes as usize::MAX: clamp, so it reads as over
@@ -356,7 +363,9 @@ impl MacroState {
     /// Drops the staged edits and starts again from what the device holds. Not through
     /// `open`, which refuses while there are unsaved edits.
     pub fn discard(&mut self) {
-        let Some(e) = self.editor.take() else { return };
+        let Some(e) = self.editor.take_if(|e| e.saving.is_none()) else {
+            return;
+        };
         self.open(&e.device, &e.control, e.slot);
     }
 
@@ -542,8 +551,10 @@ mod tests {
             name: "D".into(),
             kind: model::DeviceKind::Keyboard,
             status,
+            unsaved: None,
             controls: vec![model::Control::new("macros", "Macros", kind)],
             seq,
+            version: 0,
         })
     }
 
@@ -565,6 +576,18 @@ mod tests {
         s.observe(&reply(7, Status::Error("refused".into()), kind()));
         let e = s.editor.as_ref().unwrap();
         assert!(e.saving.is_none() && e.dirty && e.steps.len() == 3);
+        // refused because the slot had changed: the edits stay, it's said, and Save works again;
+        // while a save runs, not even Discard frees it
+        s.editor.as_mut().unwrap().saving = Some(7);
+        s.discard();
+        assert!(s.save_value().is_none());
+        let mut other = kind();
+        if let Kind::Macros { macros, .. } = &mut other {
+            macros[0].steps = Some(vec![Step::Delay(1)]);
+        }
+        s.observe(&reply(7, Status::Error("changed".into()), other));
+        assert!(s.view().changed && s.editor.as_ref().unwrap().steps.len() == 3);
+        assert!(s.save_value().is_some());
         // saved: the editor starts again from what the device now holds
         let Value::Macro(_, saved) = value else {
             panic!()
@@ -651,11 +674,25 @@ mod tests {
         s.editor.as_mut().unwrap().insert(0, Step::Delay(1));
         s.observe(&reply(2, Status::Ok, read(vec![])));
         assert_eq!(s.view().steps.row_count(), 2);
+        // the device has other steps by now: said, until they're what is staged, or discarded
+        assert!(s.view().changed);
+        s.observe(&reply(
+            3,
+            Status::Ok,
+            read(vec![Step::Delay(1), Step::Delay(9)]),
+        ));
+        assert!(!s.view().changed);
+        s.observe(&reply(4, Status::Ok, read(vec![Step::Delay(9)])));
+        assert!(!s.view().changed, "what the editing started from");
+        s.observe(&reply(5, Status::Ok, read(vec![])));
+        assert!(s.view().changed);
         s.open("d", "macros", 0);
         assert_eq!(
             s.editor.as_ref().unwrap().slot,
             1,
             "opened over unsaved edits"
         );
+        s.discard();
+        assert!(!s.view().changed && s.view().steps.row_count() == 0);
     }
 }

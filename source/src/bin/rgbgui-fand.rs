@@ -11,9 +11,14 @@
 //! A panic unwinds through `Helper`'s Drop, which hands the fans back: never build this
 //! with `panic = "abort"`.
 
+#[cfg(not(test))]
+#[macro_use(eprintln)] // the one that can't panic (#408)
+extern crate rgbgui;
+
+use rgbgui::devices::fans::NVIDIA_GPUS;
 use rgbgui::fand::gpu::{Nvidia, NvmlGpu};
 use rgbgui::fand::hwmon::Hwmon;
-use rgbgui::fand::{Backend, Helper, restore_file};
+use rgbgui::fand::{Backend, Helper, other_talkers, restore_file};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::net::{UnixDatagram, UnixListener, UnixStream};
@@ -24,8 +29,6 @@ use std::time::{Duration, Instant};
 const STATE: &str = "/run/rgbgui-fand/state";
 const CONF: &str = "/etc/rgbgui/fans.conf";
 const HWMON: &str = "/sys/class/hwmon";
-/// Programs that write fans themselves: one talker per fan (§3.5).
-const OTHERS: [&str; 3] = ["fancontrol", "coolercontrold", "rgbgui-fand"];
 
 static STOP: AtomicBool = AtomicBool::new(false);
 
@@ -45,21 +48,33 @@ fn arg(args: &[String], name: &str) -> Option<PathBuf> {
     args.get(i + 1).map(PathBuf::from)
 }
 
+/// GPU fans through NVML (#195); an error while the NVIDIA driver isn't up.
+fn gpu() -> io::Result<Box<dyn Backend>> {
+    Ok(Box::new(Nvidia::new(NvmlGpu::load()?)))
+}
+
 /// `threaded`: temperatures on reader threads, for the running helper. `--restore` needs no
 /// temperatures and must exit promptly, so it reads nothing in the background.
-fn backends(hwmon: &Path, threaded: bool) -> Vec<Box<dyn Backend>> {
+/// Also why there is no GPU backend, if there is none.
+fn backends(hwmon: &Path, threaded: bool) -> (Vec<Box<dyn Backend>>, Option<String>) {
     // headers stay off until the user decides on it87 (#75 §1); temperatures only
     let hwmon = match threaded {
         true => Hwmon::threaded(hwmon, false),
         false => Hwmon::new(hwmon, false),
     };
     let mut b: Vec<Box<dyn Backend>> = vec![Box::new(hwmon)];
-    // GPU fans through NVML (#195); --restore needs it too, to hand GPU fans back
-    match NvmlGpu::load() {
-        Ok(gpu) => b.push(Box::new(Nvidia::new(gpu))),
-        Err(e) => eprintln!("rgbgui-fand: no GPU fans: {e}"),
-    }
-    b
+    // --restore needs the GPU too, to hand its fans back
+    let no_gpu = match gpu() {
+        Ok(gpu) => {
+            b.push(gpu);
+            None
+        }
+        Err(e) => {
+            eprintln!("rgbgui-fand: no GPU fans: {e}");
+            Some(e.to_string())
+        }
+    };
+    (b, no_gpu)
 }
 
 fn run() -> io::Result<()> {
@@ -72,7 +87,7 @@ fn run() -> io::Result<()> {
         if !state.exists() {
             return Ok(()); // nothing was ever saved: no need to load NVML at all
         }
-        let failed = restore_file(&mut backends(&hwmon, false), &state)?;
+        let failed = restore_file(&mut backends(&hwmon, false).0, &state)?;
         for f in &failed {
             eprintln!("rgbgui-fand --restore: {f}");
         }
@@ -81,7 +96,7 @@ fn run() -> io::Result<()> {
             false => Err(io::Error::other("some fans could not be restored")),
         };
     }
-    let others = other_talkers();
+    let others = other_talkers(Path::new("/proc"));
     if !others.is_empty() {
         return Err(io::Error::other(format!(
             "refusing to start: {} running",
@@ -90,6 +105,7 @@ fn run() -> io::Result<()> {
     }
     let listener = listener(&args)?;
     listener.set_nonblocking(true)?;
+    refuse_descriptors(&listener);
     for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
         // SAFETY: a valid handler that only stores to an atomic; sigaction is zero-initialised.
         unsafe {
@@ -99,7 +115,36 @@ fn run() -> io::Result<()> {
             libc::sigaction(sig, &action, std::ptr::null_mut());
         }
     }
-    let mut helper = Helper::start(backends(&hwmon, true), &state, &conf);
+    let (backends, no_gpu) = backends(&hwmon, true);
+    let mut helper = Helper::start(backends, &state, &conf);
+    if let Some(mut last) = no_gpu {
+        helper.add_when_ready(move || {
+            // without the driver's list of GPUs NVML can't start: don't even load it
+            if !Path::new(NVIDIA_GPUS).exists() {
+                return None;
+            }
+            // shortcut: NVML loads on the control loop, move it to a thread before motherboard
+            // headers are enabled (it would hold up their failsafe)
+            notify("WATCHDOG=1"); // the load gets the whole 5 s, and so does the rest of the tick
+            let loaded = gpu();
+            notify("WATCHDOG=1");
+            match loaded {
+                Ok(gpu) => {
+                    eprintln!("rgbgui-fand: the NVIDIA driver is up now: GPU fans added");
+                    Some(gpu)
+                }
+                Err(e) => {
+                    // tried every 10 s: log a failure once, not each time
+                    let e = e.to_string();
+                    if e != last {
+                        eprintln!("rgbgui-fand: still no GPU fans: {e}");
+                        last = e;
+                    }
+                    None
+                }
+            }
+        });
+    }
     notify("READY=1");
     let start = Instant::now();
     let mut next = 0.0;
@@ -146,6 +191,25 @@ fn listener(args: &[String]) -> io::Result<UnixListener> {
     })?;
     let _ = std::fs::remove_file(&path);
     UnixListener::bind(&path)
+}
+
+/// Clients can't pass open files with a request (#409): the helper would have to close them, on
+/// the loop that watches the temperatures, and closing the wrong one takes seconds to minutes.
+/// shortcut: before Linux 6.16 there is no such option, and they still can. A thread for the
+/// clients would close that gap too.
+fn refuse_descriptors(listener: &UnixListener) {
+    const SO_PASSRIGHTS: libc::c_int = 83; // asm-generic/socket.h; not in the libc crate yet
+    let off: libc::c_int = 0;
+    // SAFETY: `off` outlives the call, and its size is passed with it.
+    unsafe {
+        libc::setsockopt(
+            listener.as_raw_fd(),
+            libc::SOL_SOCKET,
+            SO_PASSRIGHTS,
+            (&raw const off).cast(),
+            std::mem::size_of_val(&off) as libc::socklen_t,
+        );
+    }
 }
 
 fn readable(listener: &UnixListener, ms: i32) -> bool {
@@ -226,28 +290,6 @@ fn notify(msg: &str) {
         }
         None => sock.send_to(msg.as_bytes(), path),
     };
-}
-
-/// Running programs that write fans, this process left out.
-fn other_talkers() -> Vec<String> {
-    let me = std::process::id();
-    let mut found: Vec<String> = std::fs::read_dir("/proc")
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|e| {
-            e.file_name()
-                .to_str()
-                .and_then(|n| n.parse::<u32>().ok())
-                .is_some_and(|p| p != me)
-        })
-        .filter_map(|e| std::fs::read_to_string(e.path().join("comm")).ok())
-        .map(|c| c.trim().to_string())
-        .filter(|c| OTHERS.contains(&c.as_str()))
-        .collect();
-    found.sort();
-    found.dedup();
-    found
 }
 
 #[cfg(test)]

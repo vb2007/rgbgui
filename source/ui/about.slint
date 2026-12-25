@@ -1,5 +1,6 @@
 import { AboutSlint, Button } from "std-widgets.slint";
 import { Theme } from "theme.slint";
+import { ScrollPane } from "edge.slint";
 import { Backend } from "model.slint";
 
 // The About dialog's content: the app, its licence, the icon's credit that Tux's terms ask
@@ -11,8 +12,11 @@ export component AboutPanel inherits Rectangle {
     // close-on-click-outside popup.
     forward-focus: close-button;
     private property <string> repository: "https://github.com/vb2007/rgbgui";
-    width: 420px;
-    height: layout.preferred-height;
+    in property <length> room-x; // the most it may take of the window
+    in property <length> room-y;
+    // wider at a large font; what still doesn't fit scrolls, and Close stays in view (#376)
+    width: min(root.room-x, max(420px, 28.6rem));
+    height: min(root.room-y, layout.preferred-height);
     background: Theme.page;
     border-radius: Theme.radius;
     border-width: 1px;
@@ -20,58 +24,70 @@ export component AboutPanel inherits Rectangle {
 
     layout := VerticalLayout {
         padding: 20px;
+        padding-right: 6px; // the scroll thumb's place, inside the 20 px
         spacing: 10px;
 
-        Text {
-            text: "RGB GUI";
-            font-size: 1.65rem;
-            font-weight: 700;
-            color: Theme.text;
-        }
+        ScrollPane {
+            preferred-height: content.preferred-height;
 
-        Text {
-            text: "Version " + Backend.version;
-            color: Theme.muted;
-            wrap: word-wrap;
-        }
+            content := VerticalLayout {
+                min-height: self.preferred-height;
+                padding-right: 14px;
+                spacing: 10px;
 
-        Text {
-            text: "Controls the lighting and settings of this PC's devices with its own drivers. Its own code is MIT-licensed.";
-            wrap: word-wrap;
-            color: Theme.text;
-        }
+                Text {
+                    text: "RGB GUI";
+                    font-size: 1.65rem;
+                    font-weight: 700;
+                    color: Theme.text;
+                }
 
-        Text {
-            text: "Its icon is based on Tux by Larry Ewing (lewing@isc.tamu.edu) and The GIMP.";
-            wrap: word-wrap;
-            color: Theme.text;
-        }
+                Text {
+                    text: "Version " + Backend.version;
+                    color: Theme.muted;
+                    wrap: word-wrap;
+                }
 
-        // its own line, so the button beside it can't squeeze it short
-        Text {
-            text: root.repository;
-            color: Theme.text;
-            wrap: word-wrap;
-            min-width: 0;
-        }
+                Text {
+                    text: "Controls the lighting and settings of this PC's devices with its own drivers. Its own code is MIT-licensed.";
+                    wrap: word-wrap;
+                    color: Theme.text;
+                }
 
-        HorizontalLayout {
-            alignment: start;
+                Text {
+                    text: "Its icon is based on Tux by Larry Ewing (lewing@isc.tamu.edu) and The GIMP.";
+                    wrap: word-wrap;
+                    color: Theme.text;
+                }
 
-            Button {
-                text: "Open repository";
-                clicked => {
-                    Platform.open-url(root.repository);
+                // its own line, so the button beside it can't squeeze it short
+                Text {
+                    text: root.repository;
+                    color: Theme.text;
+                    wrap: word-wrap;
+                    min-width: 0;
+                }
+
+                HorizontalLayout {
+                    alignment: start;
+
+                    Button {
+                        text: "Open repository";
+                        clicked => {
+                            Platform.open-url(root.repository);
+                        }
+                    }
+                }
+
+                AboutSlint {
+                    height: 150px;
                 }
             }
         }
 
-        AboutSlint {
-            height: 150px;
-        }
-
         HorizontalLayout {
             alignment: end;
+            padding-right: 14px;
 
             close-button := Button {
                 text: "Close";

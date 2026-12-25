@@ -137,9 +137,9 @@ export component OptionList inherits Rectangle {
 // short in the list. This one is as wide as its widest option, at any font size. The ComboBox
 // inside takes the focus and carries the accessible name, description and id. A 1 px ring at
 // Theme.border marks its edge, which Fluent draws at 1.1:1 in the dark scheme (#146).
-// Its list is our own (#232): Fluent's shows at most 6 options. A click, Enter or Space on the
-// box, or the accessible expand action, opens it below the box, or above near the window's
-// bottom, with every option up to the window's height.
+// Its list is our own (#232): Fluent's shows at most 6 options. A click, Enter, Space, Up or
+// Down on the box, or the accessible expand action, opens it below the box, or above near the
+// window's bottom, with every option up to the window's height.
 export component FitComboBox inherits Rectangle {
     in property <[string]> model;
     in-out property <int> current-index;
@@ -184,7 +184,9 @@ export component FitComboBox inherits Rectangle {
     function show-list() {
         if root.enabled && root.model.length > 0 {
             root.cursor = max(0, root.current-index);
-            // focused first, so a click outside or the window's own Escape leave it there
+            // focused first, so a click outside or the window's own Escape leave it there. Every
+            // popup in a row of the device page needs this: Slint 1.19 gives the focus back when a
+            // popup's row goes, and panics if that is in another row of the list it changes (#435)
             combo.focus();
             list.show();
         }
@@ -201,13 +203,14 @@ export component FitComboBox inherits Rectangle {
         }
     }
 
-    // Takes the keys that would open Fluent's list before the box sees them; Up and Down
-    // still step through the options on the closed box. Never a focus stop of its own.
+    // Takes the box's keys before it sees them: Enter and Space would open Fluent's list, and Up
+    // and Down would pick, and so store in the device, every option they pass (#419). Never a
+    // focus stop of its own.
     FocusScope {
         focus-on-click: false;
         focus-on-tab-navigation: false;
         capture-key-pressed(e) => {
-            if combo.has-focus && (e.text == Key.Return || e.text == " ") {
+            if combo.has-focus && (e.text == Key.Return || e.text == " " || e.text == Key.UpArrow || e.text == Key.DownArrow) {
                 root.show-list();
                 return accept;
             }
