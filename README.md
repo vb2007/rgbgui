@@ -69,6 +69,7 @@ Good to know:
 - When the helper stops, it hands every fan back to its firmware. After an NVIDIA driver update, reboot before the helper starts again: until then it can't hand the GPU's fans back.
 - It reads the GPU's temperature every second, which can keep a laptop's NVIDIA GPU from going to sleep.
 - It doesn't start while CoolerControl's service or `fancontrol` runs, so that two programs never drive the same fan. To use it, turn the other one off, for example with `sudo systemctl disable --now coolercontrold` (or `fancontrol`), then repeat step 1.
+- On Fedora, `install.sh` gives the helper an SELinux label that lets it open the NVIDIA card. If you relabel the whole system, install RGB GUI again.
 - With only `rgbgui-fand.socket` enabled, it starts when you first open the app, not at boot, and then runs until you shut down.
 
 ## Scenes

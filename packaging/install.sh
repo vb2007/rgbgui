@@ -74,6 +74,9 @@ put 644 udev/rgbgui-i2c.conf "$prefix/lib/modules-load.d/rgbgui-i2c.conf"
 # The root fan helper (#195): installed, not enabled. The app sets its curves over the
 # socket, and it controls no fan until one is set; the units run it from this prefix.
 put 755 rgbgui-fand "$prefix/lib/rgbgui/rgbgui-fand"
+# On Fedora, SELinux keeps a service with lib/'s label from the NVIDIA card (#532). Relabelling the
+# whole system undoes this; installing again brings it back. Without SELinux it does nothing.
+chcon -h -t bin_t "$prefix/lib/rgbgui/rgbgui-fand" >/dev/null 2>&1 || true
 for unit in rgbgui-fand.service rgbgui-fand.socket; do
     sed "s|/usr/lib/rgbgui/rgbgui-fand|$prefix/lib/rgbgui/rgbgui-fand|g" "systemd/$unit" >"$tmp"
     put 644 "$tmp" "$prefix/lib/systemd/system/$unit"
