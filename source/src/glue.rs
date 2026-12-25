@@ -213,10 +213,9 @@ pub fn bring_forward(ui: &AppWindow) -> Result<(), slint::PlatformError> {
     ui.global::<Backend>().set_finishing(false);
     ui.global::<Backend>().set_unsaved("".into());
     ui.window().set_minimized(false);
+    ui.show()?;
     // showing a visible window again makes Slint 1.19 forget a pending redraw: it froze on X11 (#540)
-    if !ui.window().is_visible() {
-        ui.show()?;
-    }
+    ui.window().request_redraw();
     if focus(ui).is_none() {
         let weak = ui.as_weak();
         Timer::single_shot(Duration::from_millis(50), move || {
