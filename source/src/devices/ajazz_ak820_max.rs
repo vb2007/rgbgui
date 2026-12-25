@@ -3997,6 +3997,8 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
         let (link, _) = self.link.as_mut().expect("opened above");
         let now = read_state(link).inspect_err(|_| self.drop_link())?;
         let (writes, mut left) = plan_restore(&backup, &now, &self.stored);
+        // many keys go at once, so each layer is saved first, also as our own last write left it
+        self.stored.left = [None; 6];
         let (mut done, mut refused) = (0, 0);
         for write in writes {
             let item = restore_item(&write);
@@ -4040,8 +4042,8 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
         std::fs::write(dir.join(RESTORED), b"")
     }
 
-    /// One write of a restore; `false` when the board already had it. A macro is read right
-    /// before its write, so what it replaces is backed up (#335).
+    /// One write of a restore; `false` when the board already had it. What a key, a macro (#335)
+    /// or the picture replaces is backed up first.
     fn restore_write(&mut self, write: RestoreWrite) -> io::Result<bool> {
         match write {
             RestoreWrite::Frame(name, frame) => {
@@ -4067,16 +4069,17 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
                 // it, selected this one, so it's checked again before the first page and after
                 // the last
                 let (link, _) = self.link()?;
-                let same = read_picture(link)?[..] == colors[..];
+                let stored = read_picture(link)?;
                 if !self.picture_selected(number)? {
                     return Err(io::Error::new(
                         io::ErrorKind::Unsupported,
                         "the keyboard shows another picture",
                     ));
                 }
-                if same {
+                if stored[..] == colors[..] {
                     return Ok(false);
                 }
+                self.backup_again(&format!("picture-{}", number + 1), &stored.concat())?;
                 let (link, _) = self.link()?;
                 link.write_pages(&encode_userpic(&colors))?;
                 if !self.picture_selected(number)? {
@@ -7968,16 +7971,21 @@ mod tests {
                 .unwrap();
             dev.host.picture = vec![Some([9, 9, 9]); 128];
             dev.host.edits.insert(0, vec![Some([9, 9, 9]); 128]);
+            dev.backup_dir = None;
             let r = dev.set("factory_restore", &Value::Trigger);
+            let saved = dev.backup_dir.take().map(backups);
             let _ = std::fs::remove_dir_all(&dev.reset_root);
-            (r, dev)
+            (r, dev, saved)
         };
-        let (r, dev) = run(&same, &[PICTURE_1]);
+        let (r, dev, saved) = run(&same, &[PICTURE_1]);
         r.unwrap();
+        assert_eq!(saved, None);
         assert_eq!(sim_sets(&dev), [op::SET_LEDPARAM], "the same picture stays");
         assert_eq!(dev.restore_note, "Restored 1 writes");
-        let (r, dev) = run(&other, &[PICTURE_1; 2]);
+        let (r, dev, saved) = run(&other, &[PICTURE_1; 2]);
         r.unwrap();
+        let replaced = ("picture-1.bin".to_string(), [7; USERPIC_BYTES].to_vec());
+        assert_eq!(saved, Some(vec![replaced]), "what it replaced");
         let mut sets = vec![op::SET_LEDPARAM];
         sets.extend([op::SET_USERPIC; 7]);
         assert_eq!(sim_sets(&dev), sets);
@@ -7986,21 +7994,47 @@ mod tests {
         assert_eq!(dev.restore_note, "Restored 2 writes");
         // #327: the board went to picture 2 before the upload, then during it
         let mut sets = vec![op::SET_LEDPARAM];
-        let (r, dev) = run(&other, &[PICTURE_2]);
+        let (r, dev, _) = run(&other, &[PICTURE_2]);
         r.unwrap();
         assert_eq!(sim_sets(&dev), sets, "not onto picture 2");
         assert_eq!(dev.restore_note, "Restored 1 writes, 1 refused");
         assert!(dev.host.unsaved());
-        let (r, dev) = run(&other, &[PICTURE_1, PICTURE_2]);
+        let (r, dev, _) = run(&other, &[PICTURE_1, PICTURE_2]);
         assert!(r.unwrap_err().to_string().contains("during the upload"));
         sets.extend([op::SET_USERPIC; 7]);
         assert_eq!(sim_sets(&dev), sets);
         assert_eq!(dev.restore_note, "Stopped after 1 writes");
         assert!(dev.host.unsaved());
-        let (r, dev) = run(&[], &[]); // no reply: unread, so nothing uploaded
+        let (r, dev, _) = run(&[], &[]); // no reply: unread, so nothing uploaded
         assert!(r.is_err());
         assert_eq!(sim_sets(&dev), [op::SET_LEDPARAM]);
         assert_eq!(dev.restore_note, "Stopped after 1 writes");
+    }
+
+    /// A restore replaces many keys at once, so it saves a layer first, also one that is as our
+    /// own last write left it: no other file has the user's newer keys.
+    #[test]
+    fn a_restore_saves_the_keys_it_replaces() {
+        let f10 = |code: &str| format!("{}0000{code}00", "0".repeat(96));
+        let (now, back) = (f10("43"), f10("44"));
+        let mut replies = PASS.to_vec();
+        replies.extend(page_reads(&now));
+        replies.extend(page_reads(&back));
+        let mut dev = sim_loaded(&replies);
+        dev.backup_dir = None;
+        let base = Layer::Base1.index();
+        dev.stored.left = dev.stored.layers;
+        let replaced = dev.stored.layers[base].unwrap();
+        let mut backup = backup_of(&captured_state());
+        backup.layers[base][60] = [0, 0, 0x44, 0];
+        let dir = dev.reset_root.join(format!("{RESET_DIR}100"));
+        backup.save(&dir).unwrap();
+        dev.set("factory_restore", &Value::Trigger).unwrap();
+        assert_eq!(sim_sets(&dev), [op::SET_KEY_SLOT]);
+        let saved = backups(dev.backup_dir.take().expect("a backup"));
+        let layer = ("keymap_1.bin".to_string(), replaced.as_flattened().to_vec());
+        assert_eq!(saved, [layer]);
+        let _ = std::fs::remove_dir_all(&dev.reset_root);
     }
 
     /// A list too long for the readout's 52 characters: how many, and the file with them all.
