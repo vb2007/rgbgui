@@ -3154,6 +3154,11 @@ fn reset_controls(
             "factory_restore",
             "Restore from backup",
             loaded && backup.is_some(),
+        )
+        .confirm(
+            "The keymaps, macros, settings and lighting of the last backup replace what is on the \
+             keyboard now. The keys, macros and per-key picture they replace are saved first, in \
+             RGB GUI's backup folder. This can take a few minutes: leave the keyboard plugged in.",
         ),
     ];
     // whenever a button is greyed, a readout says why
@@ -8398,13 +8403,10 @@ mod tests {
             text.contains("pairings") && text.contains("can't be undone"),
             "{text}"
         );
-        assert!(
-            c.iter()
-                .find(|c| c.id == "factory_restore")
-                .unwrap()
-                .confirm
-                .is_none()
-        );
+        // the restore asks too, at any time: it replaces what was changed since the backup
+        let restore = c.iter().find(|c| c.id == "factory_restore").unwrap();
+        let text = restore.confirm.as_deref().expect("a confirmation");
+        assert!(text.contains("replace what is on the keyboard"), "{text}");
         let root = std::env::temp_dir().join(format!("rgbgui-test-rc-{}", std::process::id()));
         let dir = root.join(format!("{RESET_DIR}1797960000"));
         std::fs::create_dir_all(&dir).unwrap();
