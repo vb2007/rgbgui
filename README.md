@@ -155,7 +155,7 @@ The version with magnetic switches, on its cable (USB `3151:4015`).
 **Screen**
 
 - A still picture for the small screen, from a PNG, JPEG or GIF file. It overwrites one of the screen's own five stored pictures, and those can't be read back.
-- An animation from a GIF, of up to 25 frames, spread evenly over a longer GIF. A frame takes about 12 s to upload, and the keyboard's other settings wait meanwhile. It hasn't been tried on the keyboard yet ([#319](https://github.com/vb2007/rgbgui/issues/319)).
+- An animation from a GIF, of up to 25 frames, spread evenly over a longer GIF. It replaces the animation on the keyboard and may overwrite the five stored pictures. A frame takes about 12 s to upload, and the keyboard's other settings wait meanwhile. It hasn't been tried on the keyboard yet ([#319](https://github.com/vb2007/rgbgui/issues/319)).
 - The clock, set to this PC's time
 
 **Switches**
