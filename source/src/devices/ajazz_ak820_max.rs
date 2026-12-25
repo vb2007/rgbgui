@@ -613,7 +613,7 @@ pub const KEYS: &[KeyCap] = &[
 use super::{backup_root, write_backup};
 use crate::model::{
     Action, Control, Device, DeviceKind, Key, Kind, Macro, MacroSize, Rgb, Scene, ScenePlan, Step,
-    StepKind, Value, after_write, refusal,
+    StepKind, Value, after_write, is_refusal, refusal,
 };
 use crate::transport::hidraw::{self, Hidraw};
 use std::collections::BTreeMap;
@@ -3311,6 +3311,28 @@ impl ResetBackup {
         synced
     }
 
+    /// `save` for the reset, which goes ahead only once the backup has read back whole. The error
+    /// says so: the system's own ("No space left on device") would read as the keyboard's.
+    fn save_checked(&self, dir: &std::path::Path) -> io::Result<()> {
+        self.save(dir).map_err(|e| {
+            io::Error::other(format!(
+                "backing up to {} failed ({e}), so no reset was sent",
+                dir.display()
+            ))
+        })?;
+        match Self::load(dir) {
+            Ok(back) if back == *self => Ok(()),
+            // gone again, so it doesn't stand as an unrestored backup that blocks the next try
+            read => {
+                let _ = std::fs::remove_dir_all(dir);
+                let why = read.err().map_or("it differs".into(), |e| e.to_string());
+                Err(io::Error::other(format!(
+                    "the backup didn't read back whole ({why}), so no reset was sent"
+                )))
+            }
+        }
+    }
+
     fn write_parts(&self, dir: &std::path::Path) -> io::Result<()> {
         let flat = |m: &Keymap| m.as_flattened().to_vec();
         let mut files = Vec::new();
@@ -3885,7 +3907,13 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
             };
             Ok((state, extra, picture))
         })();
-        let (state, extra, picture) = read.inspect_err(|_| self.drop_link())?;
+        let (state, extra, picture) = read.map_err(|e| {
+            self.drop_link();
+            match e.raw_os_error().is_some() || is_refusal(&e) {
+                true => e, // an unplugged keyboard, or it says so itself
+                false => io::Error::other(format!("{e}, so no reset was sent")),
+            }
+        })?;
         let mut layers = [[[0; 4]; 128]; 6];
         for layer in Layer::ALL {
             layers[layer.index()] = self.stored.layers[layer.index()].ok_or_else(loading)?;
@@ -3925,18 +3953,7 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
         let newest = latest_reset_backup(&self.reset_root).and_then(|d| reset_secs(&d));
         let secs = newest.map_or(now, |n| now.max(n + 1));
         let dir = self.reset_root.join(format!("{RESET_DIR}{secs}"));
-        backup.save(&dir)?;
-        match ResetBackup::load(&dir) {
-            Ok(back) if back == backup => {}
-            // gone again, so it doesn't stand as an unrestored backup that blocks the next try
-            read => {
-                let _ = std::fs::remove_dir_all(&dir);
-                let why = read.err().map_or("it differs".into(), |e| e.to_string());
-                return Err(io::Error::other(format!(
-                    "the backup didn't read back whole ({why}), so no reset was sent"
-                )));
-            }
-        }
+        backup.save_checked(&dir)?;
         let (link, _) = self.link()?;
         let sent = link.factory_reset();
         self.drop_link();
@@ -4993,7 +5010,6 @@ mod tests {
     mod pictures;
 
     use super::*;
-    use crate::model::is_refusal;
 
     fn hex(s: &str) -> Report {
         let mut r = [0u8; REPORT_LEN];
@@ -7686,7 +7702,12 @@ mod tests {
         let blocker = std::env::temp_dir().join(format!("rgbgui-test-rb-{}", std::process::id()));
         std::fs::write(&blocker, b"").unwrap();
         dev.reset_root = blocker.join("inside-a-file");
-        assert!(dev.set("factory_reset", &Value::Trigger).is_err());
+        let e = dev.set("factory_reset", &Value::Trigger).unwrap_err();
+        assert!(
+            e.to_string().contains("inside-a-file/ak820max-reset-"),
+            "{e}"
+        );
+        assert!(e.to_string().contains("so no reset was sent"), "{e}");
         assert!(sim_sets(&dev).is_empty() && dev.link.is_some());
         assert_eq!(known(&dev), [true; 3], "no reset went out");
         dev.forget_hall();
@@ -7716,20 +7737,22 @@ mod tests {
         assert!(sim_sets(&dev).is_empty());
         assert!(latest_reset_backup(&dev.reset_root).is_none());
         // a part that saves but doesn't read back (a short macro blob): its folder goes too
-        let mut plain = PASS.to_vec();
-        plain.extend(extra_layers());
-        let mut dev = sim_loaded(&plain);
-        dev.stored.macros[0] = Some(vec![0; 10]);
-        let e = dev.set("factory_reset", &Value::Trigger).unwrap_err();
+        let mut short = backup_of(&captured_state());
+        short.macros[0] = vec![0; 10];
+        let root = scratch_root();
+        let e = short
+            .save_checked(&root.join(format!("{RESET_DIR}100")))
+            .unwrap_err();
         assert!(e.to_string().contains("didn't read back whole"), "{e}");
         assert!(e.to_string().contains("macro-01.bin"), "{e}");
-        assert!(sim_sets(&dev).is_empty());
-        assert!(latest_reset_backup(&dev.reset_root).is_none(), "removed");
+        assert!(latest_reset_backup(&root).is_none(), "removed");
+        let _ = std::fs::remove_dir_all(root);
         let mut picture = PASS.to_vec();
         picture[0] = "870d020402b4b4b4";
         picture.extend(extra_layers()); // then no reply to the picture read
         let mut dev = sim_loaded(&picture);
-        assert!(dev.set("factory_reset", &Value::Trigger).is_err());
+        let e = dev.set("factory_reset", &Value::Trigger).unwrap_err();
+        assert!(e.to_string().contains("so no reset was sent"), "{e}");
         assert!(dev.link.is_none(), "dropped, as for the other backup reads");
         assert!(latest_reset_backup(&dev.reset_root).is_none());
         assert_ne!(
