@@ -170,7 +170,11 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
     /// between two pages.
     pub(super) fn set_during_animation(&mut self, control: &str, value: &Value) -> io::Result<()> {
         if (control, value) != (ID, &Value::Trigger) {
-            return Err(refusal(io::ErrorKind::WouldBlock, BUSY));
+            let why = match self.animation {
+                Some(_) => BUSY,
+                None => &self.animation_note, // it just broke off
+            };
+            return Err(refusal(io::ErrorKind::WouldBlock, why));
         }
         self.end_animation(None);
         Ok(())

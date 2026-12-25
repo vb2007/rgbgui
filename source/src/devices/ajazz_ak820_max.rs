@@ -3907,7 +3907,9 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
     }
 
     fn set(&mut self, control: &str, value: &Value) -> io::Result<()> {
-        if self.animation.is_some() {
+        // or it broke off with this command already waiting: how it ended isn't shown yet, and a
+        // read that fails now would leave the page with a running upload
+        if self.animation.is_some() || self.cached && self.link.is_none() {
             return self.set_during_animation(control, value);
         }
         self.cached = false; // the read-back after a write reads the board

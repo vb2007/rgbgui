@@ -223,6 +223,38 @@ fn a_failed_page_ends_the_upload_and_the_link() {
     );
 }
 
+/// The cable comes out while a click waits: the click isn't sent, and the page hears that the
+/// upload ended, although the keyboard can't be read any more.
+#[test]
+fn a_command_that_waited_when_the_upload_broke_off_leaves_its_end_to_show() {
+    let other = ("debounce", Value::Number(3.0));
+    for (control, value) in [other, (ID, Value::Trigger)] {
+        let mut back = PASS.to_vec();
+        back.push("910001"); // the debounce, read before its write
+        let mut dev = sim_reopening(vec![Some(vec!["a501"]), None, None, Some(back)]);
+        dev.set(ID, &Value::Animation(plain(&[RED, BLUE]), 250))
+            .unwrap();
+        dev.background(SLICE, &|| false).unwrap();
+        FAIL_SET.with(|f| f.set(Some(op::SCREEN_DATA)));
+        dev.background(SLICE, &|| false).unwrap();
+        FAIL_SET.with(|f| f.set(None));
+        let set = dev.set(control, &value);
+        let (progress, note) = shown(&mut dev);
+        assert_eq!(progress, None);
+        assert!(note.starts_with("Upload stopped: "), "{note}");
+        match control {
+            ID => set.unwrap(), // the cancel has what it wanted
+            _ => assert_eq!(set.unwrap_err().to_string(), note),
+        }
+        // the next one goes to the keyboard again
+        for _ in 0..2 {
+            assert!(dev.link.is_none() && dev.controls().is_err());
+        }
+        assert_eq!(shown(&mut dev), (None, note));
+        dev.set("debounce", &Value::Number(3.0)).unwrap();
+    }
+}
+
 #[test]
 fn a_suspend_ends_the_upload() {
     // before the first slice (no announce either), and between two
