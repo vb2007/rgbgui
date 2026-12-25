@@ -71,6 +71,48 @@ async fn scenario() {
             "sidebar entry for {id}"
         );
     }
+    // A damaged settings file is told, readable whole and to a screen reader, until dismissed
+    // (#357). Its element is there before, so the change is announced.
+    assert_eq!(element(&ui, "file-notice").size().height, 0.0);
+    let one = rgbgui::config::Settings::from([("a".to_string(), "1".to_string())]);
+    let damaged = rgbgui::config::file_path("damaged.conf").unwrap();
+    // before the first write: every file below is in the same directory, never the user's
+    assert!(damaged.starts_with(std::env::temp_dir()));
+    rgbgui::config::save_in("damaged.conf", "test", &one).unwrap();
+    std::fs::write(&damaged, "[test]\na").unwrap();
+    rgbgui::config::load_in("damaged.conf", "test");
+    connection.sender()(rgbgui::worker::Command::Refresh);
+    until("the notice", || find(&ui, "file-notice/dismiss").is_some()).await;
+    let told = element(&ui, "file-notice").accessible_label().unwrap();
+    assert!(
+        told.contains("damaged.conf is damaged") && told.ends_with(damaged.to_str().unwrap()),
+        "{told}"
+    );
+    // many files scroll, so Dismiss stays inside a 520 px window
+    let short = element(&ui, "file-notice").size().height;
+    let backend = ui.global::<Backend>();
+    backend.set_file_notice([told.as_str(); 40].join("\n\n").into());
+    let dismiss = element(&ui, "file-notice/dismiss");
+    let end = dismiss.absolute_position().y + dismiss.size().height;
+    let tall = element(&ui, "file-notice").size().height;
+    assert!(short < tall && end < 300.0, "{short} {tall} {end}");
+    sleep(PAUSE).await; // the window has shown it, and the pause for its coming is over
+    press(&ui, "file-notice/dismiss");
+    // the page moves up: a second click there presses nothing for half a second (#436)
+    let nkro = || control(&ui, "mock:keyboard", "nkro").on;
+    let on = nkro();
+    until("no notice", || find(&ui, "file-notice/dismiss").is_none()).await;
+    let at = middle(&element(&ui, "mock:keyboard/nkro"));
+    mouse(&ui, at, true);
+    mouse(&ui, at, false);
+    sleep(PAUSE).await; // the device's reply would be here by now
+    assert_eq!(nkro(), on, "a click right after Dismiss switched it");
+    mouse(&ui, at, true);
+    mouse(&ui, at, false);
+    until("a click after the pause", || nkro() != on).await;
+    sleep(PAUSE).await; // the switch follows the reply
+    barrier(&ui).await;
+    assert_eq!(element(&ui, "file-notice").accessible_label().unwrap(), "");
     select(&ui, "mock:ram").await;
     // read: its page no longer says it's reading
     let status = find(&ui, "reading:mock:ram").expect("the page's reading status");
@@ -82,9 +124,19 @@ async fn scenario() {
         .unwrap_or_default();
     // the banner capitalises the driver's message
     assert!(text.contains("Permission denied"), "banner says {text}");
+    // it says what to do, whether the rules are missing or not active yet (#502)
+    assert!(
+        text.contains("reboot") && text.contains("Device permissions"),
+        "banner says {text}"
+    );
+    let empty = "This device has no controls to show.";
+    assert_eq!(
+        ElementHandle::find_by_accessible_label(&ui, empty).count(),
+        0
+    );
 
-    // A drop-down shows every option (#232): the mock keyboard's Mode has 11, past the 6
-    // Fluent's own list showed. (Its Mode also shows or hides Colour and Speed: Static hides
+    // A drop-down shows every option (#232): the mock keyboard's Effect has 11, past the 6
+    // Fluent's own list showed. (Its Effect also shows or hides Colour and Speed: Static hides
     // Speed, Wave hides Colour, Off hides both, the rest show both.)
     select(&ui, "mock:keyboard").await;
     let effects = [
@@ -141,13 +193,9 @@ async fn scenario() {
         list_item(&ui, "Flash").accessible_item_selected(),
         Some(false)
     );
-    // Escape closes it and the focus is back on the box, where Up and Down still step
+    // Escape closes it and the focus is back on the box
     key(&ui, "\u{1b}");
     until("closed by Escape", closed).await;
-    key(&ui, &keys(slint::platform::Key::DownArrow));
-    until("Down on the box", || mode_is(5)).await;
-    key(&ui, &keys(slint::platform::Key::UpArrow));
-    until("Up on the box", || mode_is(4)).await;
     // a click on the box closes an open list, and it stays closed
     mode().single_click(PointerEventButton::Left).await;
     until("opened again", opened).await;
@@ -155,13 +203,19 @@ async fn scenario() {
     until("closed by a click", closed).await;
     sleep(std::time::Duration::from_millis(100)).await;
     assert!(closed(), "and stays closed");
-    // Enter and Space open our list from the box; Escape closes it
-    for open_key in ["\n", " "] {
+    // Enter, Space, Up and Down open our list from the box and change nothing (#419): a step
+    // would be stored in the device. Escape closes it
+    let (up, down) = (
+        keys(slint::platform::Key::UpArrow),
+        keys(slint::platform::Key::DownArrow),
+    );
+    for open_key in ["\n", " ", &up, &down] {
         key(&ui, open_key);
         until("opened by a key", opened).await;
         assert!(open_list().is_some(), "our list, not Fluent's");
         key(&ui, "\u{1b}");
         until("closed by Escape", closed).await;
+        assert!(mode_is(4), "changed by {open_key:?}");
     }
     // the accessible expand action opens it too; picked by keyboard (End, Up, Enter), the box
     // shows it, the list closes, and the focus is back on the box
@@ -176,11 +230,11 @@ async fn scenario() {
     .await;
     until("the device has it", || mode_is(9)).await;
     key(&ui, &keys(slint::platform::Key::DownArrow));
-    until("Down after a pick", || mode_is(10)).await;
-    key(&ui, &keys(slint::platform::Key::UpArrow));
-    until("Up after a pick", || mode_is(9)).await;
-    // A pick that shows other controls keeps the focus on Mode (#272): Static to Snake by
-    // keyboard adds Speed, and Up and Down then still step Mode
+    until("Down after a pick", opened).await;
+    key(&ui, "\u{1b}");
+    until("closed by Escape", closed).await;
+    // A pick that shows other controls keeps the focus on Effect (#272): Static to Snake by
+    // keyboard adds Speed, and Down then still opens Effect
     set(&ui, "mock:keyboard/mode", "Static");
     until("Static", || mode_is(0)).await;
     mode().single_click(PointerEventButton::Left).await;
@@ -196,9 +250,9 @@ async fn scenario() {
     })
     .await;
     key(&ui, &keys(slint::platform::Key::DownArrow));
-    until("Down still on Mode", || mode_is(10)).await;
-    key(&ui, &keys(slint::platform::Key::UpArrow));
-    until("Up still on Mode", || mode_is(9)).await;
+    until("Down still on Effect", opened).await;
+    key(&ui, "\u{1b}");
+    until("closed by Escape", closed).await;
     // a change of the controls shown while the list is open keeps the box and its list,
     // which still picks: Flash brings Colour back
     mode().single_click(PointerEventButton::Left).await;
@@ -321,11 +375,12 @@ async fn scenario() {
     key(&ui, "\n");
     until("Breathing picked", || closed() && mode_is(1)).await;
     wheel_over(&ui, "mock:keyboard/mode").await;
-    // still focused, and the arrow keys still step it, by one
+    // still focused: Down opens it
     key(&ui, &keys(slint::platform::Key::DownArrow));
-    until("Down steps to Wave", || mode_is(2)).await;
-    key(&ui, &keys(slint::platform::Key::UpArrow));
-    until("Up steps back", || mode_is(1)).await;
+    until("Down opens it", opened).await;
+    key(&ui, "\u{1b}");
+    until("closed by Escape", closed).await;
+    assert!(mode_is(1));
     ui.window()
         .set_size(slint::LogicalSize::new(1400.0, 6000.0));
     set(&ui, "mock:keyboard/mode", "Static");
@@ -395,9 +450,7 @@ async fn scenario() {
     })
     .await;
     // demo mode keeps its settings in a private directory, never the user's
-    let settings = std::env::temp_dir()
-        .join(format!("rgbgui-demo-config-{}", std::process::id()))
-        .join("rgbgui/settings.conf");
+    let settings = rgbgui::config::file_path(rgbgui::config::SETTINGS).unwrap();
     until("settings saved", || {
         std::fs::read_to_string(&settings)
             .is_ok_and(|s| s.contains("[mock:mouse]\ncolor=color:ff8000\nrgbgui:restore=on\n"))
@@ -669,7 +722,35 @@ async fn scenario() {
     for pos in (0..9).filter(|&p| p != 7) {
         assert_eq!(action(pos), before[pos], "key {pos} changed");
     }
+    // a new search and a switch of the kind drop the pick, so it can't be added or applied
+    // unseen: the list can still have it, but further down (#418, #438)
+    let add = || by_label(&ui, "Add the picked key to the Layer 1 key combination");
+    assert_eq!(add().accessible_enabled(), Some(true), "X is picked");
+    set_by_label(&ui, "Search Layer 1 keys", "l shift");
+    until("X dropped", || add().accessible_enabled() == Some(false)).await;
     by_label(&ui, "An action").invoke_accessible_default_action();
+    let apply = || {
+        by_label(
+            &ui,
+            "Apply the picked action to the keys selected in Layer 1",
+        )
+    };
+    for query in ["vol", ""] {
+        list_item(&ui, "Vol -").invoke_accessible_default_action();
+        assert_eq!(apply().accessible_enabled(), Some(true), "picked");
+        set_by_label(&ui, "Search Layer 1 actions", query);
+        until("Vol - dropped by a search", || {
+            apply().accessible_enabled() == Some(false)
+        })
+        .await;
+    }
+    list_item(&ui, "Vol -").invoke_accessible_default_action();
+    by_label(&ui, "A key combination").invoke_accessible_default_action();
+    by_label(&ui, "An action").invoke_accessible_default_action();
+    until("Vol - dropped by the switch", || {
+        apply().accessible_enabled() == Some(false)
+    })
+    .await;
 
     // The mock refuses to remap Fn. In a batch of Fn and Menu after it, Menu's success
     // doesn't hide Fn's refusal: the banner keeps it while the batch runs.
@@ -692,11 +773,50 @@ async fn scenario() {
         .unwrap();
     assert_eq!(
         kb.state,
-        crate::DeviceState::Error,
+        crate::DeviceState::Refused,
         "Fn's refusal left the banner"
     );
     assert!(kb.message.contains("Fn"), "banner says {}", kb.message);
+    // The banner says so to screen readers too; the sidebar's item stays as it was (#511).
+    let label = |id| element(&ui, id).accessible_label().unwrap();
+    let banner = label("status:mock:keyboard");
+    assert_eq!(banner, format!("Not changed: {}", kb.message));
+    let item = element(&ui, "device:mock:keyboard").accessible_description();
+    assert_eq!(item.unwrap(), "Ready, mock:keyboard");
     assert_eq!(action(fn_key), fn_before);
+
+    // A layer that isn't loaded can't be changed, also not with keys selected before (#469).
+    // They stay selected, and the page and screen readers say why.
+    let selected = || {
+        let keys = control(&ui, "mock:keyboard", "layer1").keys;
+        keys.iter().map(|k| k.selected).collect::<Vec<_>>()
+    };
+    press(&ui, "mock:keyboard/layer1/3");
+    let (chosen, before) = (selected(), (0..keys).map(action).collect::<Vec<_>>());
+    assert!(chosen[3]);
+    layer_off(&ui, true);
+    press(&ui, "mock:keyboard/layer1/2");
+    ui.global::<Backend>().invoke_apply_action(
+        "mock:keyboard".into(),
+        "layer1".into(),
+        4,
+        slint::ModelRc::default(),
+    );
+    set(&ui, "mock:keyboard/layer1/2", "Vol +");
+    let why = "Unavailable: key layers are still loading";
+    let described = element(&ui, "mock:keyboard/layer1/2").accessible_description();
+    assert!(described.unwrap().ends_with(why));
+    let list = ElementHandle::find_by_accessible_label(&ui, "Layer 1")
+        .find(|e| e.accessible_role() == Some(AccessibleRole::List));
+    assert_eq!(list.unwrap().accessible_description().as_deref(), Some(why));
+    let shown = ElementHandle::find_by_accessible_label(&ui, why).count();
+    assert_eq!(shown, 1, "the page says it once, under the keys");
+    let all = by_label(&ui, "Select all keys for Layer 1");
+    assert_eq!(all.accessible_enabled(), Some(false));
+    barrier(&ui).await;
+    assert_eq!((0..keys).map(action).collect::<Vec<_>>(), before);
+    layer_off(&ui, false);
+    assert_eq!(selected(), chosen);
 
     // Macros: open slot 1, add a step (the default kind, a key press), save; the device's
     // reply brings the new summary and the editor starts again from what the device holds.
@@ -758,7 +878,9 @@ async fn scenario() {
         find(&ui, "mock:keyboard/macros/keep")
             .and_then(|e| e.accessible_description())
             .as_deref(),
-        Some("Macro 1 is bound to a key or button. Saving it empty leaves that key doing nothing."),
+        Some(
+            "Macro 1 is bound to a key or button. Saving it empty, if the device allows it, leaves that key doing nothing."
+        ),
     );
     press(&ui, "mock:keyboard/macros/keep");
     assert!(
@@ -1019,8 +1141,33 @@ async fn scenario() {
             .color,
         rgb(0, 0xc8, 0xff)
     );
+    // nothing to apply to: the button is off, and the line under it says why (#502)
+    let apply = || by_label(&ui, "Apply Key mode to selected keys").accessible_enabled();
+    let says = |line: &str| ElementHandle::find_by_accessible_label(&ui, line).count();
+    let none = says("No keys selected");
+    assert_eq!((apply(), says("1 key selected")), (Some(false), 0));
     // set-selected-keys: select a key-mode key, then "Apply" writes the staged option (Normal)
     press(&ui, "mock:keyboard/key-mode/2");
+    assert_eq!((apply(), says("1 key selected")), (Some(true), 1));
+    assert_eq!(says("No keys selected"), none - 1);
+    // a mouse's keys are buttons (#502)
+    let rows = devices(&ui)
+        .into_iter()
+        .find(|d| d.id == "mock:keyboard")
+        .unwrap()
+        .controls;
+    let at = rows.iter().position(|c| c.id == "key-mode").unwrap();
+    let keys = rows.row_data(at).unwrap();
+    rows.set_row_data(
+        at,
+        Control {
+            of_buttons: true,
+            ..keys.clone()
+        },
+    );
+    by_label(&ui, "Apply Key mode to selected buttons");
+    assert_eq!(says("1 button selected"), 1);
+    rows.set_row_data(at, keys);
     by_label(&ui, "Apply Key mode to selected keys").invoke_accessible_default_action();
     until("key mode applied", || {
         let key = control(&ui, "mock:keyboard", "key-mode")
@@ -1053,7 +1200,7 @@ async fn scenario() {
         .unwrap();
     assert_eq!(
         kb.state,
-        crate::DeviceState::Error,
+        crate::DeviceState::Refused,
         "Fn's refusal left the banner"
     );
     assert!(
@@ -1061,6 +1208,145 @@ async fn scenario() {
         "banner says {}",
         kb.message
     );
+    // A refused write rebuilds the page's rows. A popup open meanwhile closes with its row, and
+    // the focus it gives back must not be in another row: Slint would read the list of rows
+    // while changing it, and panic (#435). So each takes the focus before it opens.
+    ui.global::<Backend>()
+        .invoke_macro_open("mock:keyboard".into(), "macros".into(), 0);
+    const SEARCH: &str = "Search Layer 1 actions";
+    let popups = [
+        ("mock:keyboard/reset", "Confirm: Factory reset"),
+        ("mock:keyboard/color", "Preset #ff0000"),
+        (
+            "mock:keyboard/macros/step/0/key",
+            "Search Macro 1 step 1 keys",
+        ),
+        ("mock:keyboard/macros/save", "Keep the macro"),
+        (
+            "mock:keyboard/animation/upload",
+            "Upload and replace the animation",
+        ),
+        // a Slint text field's own menu
+        (SEARCH, "Select All"),
+    ];
+    let keyboard_state = || {
+        let all = devices(&ui);
+        all.iter().find(|d| d.id == "mock:keyboard").unwrap().state
+    };
+    // the colour shows in Static, among others
+    let effect = value(&ui, "mock:keyboard/mode");
+    set(&ui, "mock:keyboard/mode", "Static");
+    until("a colour", || find(&ui, "mock:keyboard/color").is_some()).await;
+    // Updates the rows as a frame would, before a search does: a search alone still holds the old
+    // ones, and they'd go too late to show the crash.
+    let frame = || {
+        let position = slint::LogicalPosition::new(1.0, 1.0);
+        let moved = slint::platform::WindowEvent::PointerMoved { position };
+        ui.window().dispatch_event(moved);
+    };
+    // as if a GIF were loaded, so its Upload can ask
+    let none = ui.global::<Backend>().get_animation();
+    ui.global::<Backend>().set_animation(crate::AnimationEdit {
+        device: "mock:keyboard".into(),
+        control: "animation".into(),
+        count: 2,
+        ..none.clone()
+    });
+    for (opener, inside) in popups {
+        if opener.ends_with("/save") {
+            // emptied, so saving it asks
+            while ui.global::<Backend>().get_macro_edit().steps.row_count() > 0 {
+                by_label(&ui, "Delete Macro 1 step 1").invoke_accessible_default_action();
+            }
+        }
+        let open = || {
+            ElementHandle::find_by_accessible_label(&ui, inside)
+                .next()
+                .is_some()
+        };
+        // the crash needs the banner to appear, so from a device without an error
+        barrier(&ui).await; // a change it takes ends the last one's refusal
+        until("no error", || keyboard_state() == crate::DeviceState::Ok).await;
+        // the banner that went moves the page at the next frame; the pause after it: see below
+        frame();
+        sleep(PAUSE).await;
+        // a row further down the page
+        by_label(&ui, "Screen picture file path")
+            .single_click(PointerEventButton::Left)
+            .await;
+        if opener == SEARCH {
+            by_label(&ui, opener)
+                .single_click(PointerEventButton::Right)
+                .await;
+        } else {
+            press(&ui, opener);
+        }
+        assert!(open(), "{opener} opened nothing");
+        ui.global::<Backend>().invoke_set_text(
+            "mock:keyboard".into(),
+            "key-mode".into(),
+            fn_led,
+            "Normal".into(),
+        );
+        until("closed with its row", || {
+            frame();
+            !open()
+        })
+        .await;
+    }
+    ui.global::<Backend>().set_animation(none);
+    set(&ui, "mock:keyboard/mode", &effect);
+    by_label(&ui, "Discard the changes to Macro 1").invoke_accessible_default_action();
+
+    // A banner that comes or goes moves the controls, so for half a second the mouse presses
+    // nothing there (#436). Refused, then a change that's taken; each time a click where
+    // a key is now, and a last one after the pause, which paints.
+    let led = |i: usize| {
+        control(&ui, "mock:keyboard", "keys")
+            .keys
+            .row_data(i)
+            .unwrap()
+    };
+    let refuse = || {
+        ui.global::<Backend>().invoke_set_text(
+            "mock:keyboard".into(),
+            "key-mode".into(),
+            fn_led,
+            "Normal".into(),
+        )
+    };
+    let red = Color::from_rgb_u8(0xff, 0, 0);
+    let key_id = |i: usize| format!("mock:keyboard/keys/{}", led(i).led);
+    let at = |i: usize| middle(&element(&ui, &key_id(i)));
+    barrier(&ui).await;
+    until("no error", || keyboard_state() == crate::DeviceState::Ok).await;
+    set(&ui, &key_id(20), "#ff0000");
+    barrier(&ui).await;
+    sleep(PAUSE).await;
+    for (state, change) in [
+        (crate::DeviceState::Refused, &refuse as &dyn Fn()),
+        (crate::DeviceState::Ok, &|| press(&ui, "mock:keyboard/nkro")),
+    ] {
+        // a press from before the move isn't a click on what moved under it either
+        let before = at(20);
+        let painted: Vec<Color> = (0..40).map(|i| led(i).color).collect();
+        mouse(&ui, before, true);
+        change();
+        until("the banner came or went", || keyboard_state() == state).await;
+        assert_ne!(at(20), before, "the page didn't move");
+        mouse(&ui, before, false);
+        // and a click right after it, where the key is now
+        mouse(&ui, at(20), true);
+        mouse(&ui, at(20), false);
+        let now: Vec<Color> = (0..40).map(|i| led(i).color).collect();
+        assert_eq!(now, painted, "a click painted while the page moved");
+        sleep(PAUSE).await;
+    }
+    mouse(&ui, at(20), true);
+    mouse(&ui, at(20), false);
+    assert_ne!(led(20).color, red, "the pause doesn't end");
+    barrier(&ui).await;
+
     // set-choice: click the ComboBox, Down, Enter (500 Hz → 1000 Hz)
     select(&ui, "mock:mouse").await;
     let down: slint::SharedString = slint::platform::Key::DownArrow.into();
@@ -1107,6 +1393,27 @@ async fn scenario() {
         control(&ui, "mock:mouse", "color").color == rgb(0, 255, 255)
     })
     .await;
+    // only the left button moves the picker's fields, and a control switched off while its picker
+    // is open takes no colour (#441)
+    let logo = || control(&ui, "mock:mouse", "color").color;
+    by_label(&ui, "Preset #ff0000").invoke_accessible_default_action();
+    until("logo red", || logo() == rgb(255, 0, 0)).await;
+    for (field, dpi) in [("Hue", "850"), ("Saturation and brightness", "900")] {
+        by_label(&ui, field)
+            .single_click(PointerEventButton::Middle)
+            .await;
+        roundtrip(&ui, "mock:mouse", "dpi", dpi).await;
+        assert_eq!(logo(), rgb(255, 0, 0), "{field}: middle button");
+    }
+    let all = devices(&ui);
+    let mouse_controls = &all.iter().find(|d| d.id == "mock:mouse").unwrap().controls;
+    let at = mouse_controls.iter().position(|c| c.id == "color").unwrap();
+    let mut off = mouse_controls.row_data(at).unwrap();
+    off.disabled = true;
+    mouse_controls.set_row_data(at, off);
+    by_label(&ui, "Preset #00ffff").invoke_accessible_default_action();
+    roundtrip(&ui, "mock:mouse", "dpi", "800").await;
+    assert_eq!(logo(), rgb(255, 0, 0), "sent for a control that is off");
     // Screen picture. Loading decodes off the UI thread.
     let backend = ui.global::<Backend>();
     backend.set_selected(0); // the mock keyboard
@@ -1226,7 +1533,7 @@ async fn scenario() {
     backend.invoke_grid_set(5, 2); // Row 2, Bottom out: Hold to next
     assert!(backend.get_grid_edit().dirty);
     press(&ui, "mock:keyboard/save"); // 100 ms, so the write waits behind it
-    by_label(&ui, "Apply Dynamic keystroke to key Q").invoke_accessible_default_action();
+    by_label(&ui, "Apply DKS actions to key Q").invoke_accessible_default_action();
     let q = || dks().keys.row_data(15).unwrap();
     assert!(q().pending, "the applied key isn't pending");
     let shows = |t: &str| {
@@ -1244,8 +1551,7 @@ async fn scenario() {
     assert!(!backend.get_grid_edit().dirty);
     // Discard drops staged cells
     backend.invoke_grid_set(0, 2);
-    by_label(&ui, "Discard the Dynamic keystroke changes to key Q")
-        .invoke_accessible_default_action();
+    by_label(&ui, "Discard the DKS actions changes to key Q").invoke_accessible_default_action();
     let e = backend.get_grid_edit();
     assert!(
         !e.dirty && e.cells.row_data(0) == Some(1),
@@ -1266,8 +1572,7 @@ async fn scenario() {
         Some(1),
         "the last column offered more than None and Tap"
     );
-    by_label(&ui, "Discard the Dynamic keystroke changes to key Q")
-        .invoke_accessible_default_action();
+    by_label(&ui, "Discard the DKS actions changes to key Q").invoke_accessible_default_action();
 
     // The tray's quick scenes go through the Link, numbered like every command (#81): a scene
     // sent that way reaches the mock devices.
@@ -1334,10 +1639,11 @@ async fn scenario() {
     // a saved scene by name (#172), looked up when the request arrives; this mock run's
     // settings live in a private demo directory, never the user's. Its own colour, so the
     // closing check below can't mistake it.
-    rgbgui::scene::store_saved(&[(
-        "e2e-evening".to_string(),
-        rgbgui::model::Scene::Static([7, 8, 10]),
-    )])
+    rgbgui::scene::store_saved(
+        &[],
+        "e2e-evening",
+        Some(rgbgui::model::Scene::Static([7, 8, 10])),
+    )
     .unwrap();
     let client = request("scene e2e-evening\n");
     until("saved scene on the keyboard", || {
@@ -1353,7 +1659,7 @@ async fn scenario() {
         unknown.join().unwrap(),
         Err("rgbgui has no saved scene \"nosuch\"".into())
     );
-    rgbgui::scene::store_saved(&[]).unwrap();
+    rgbgui::config::save_in(rgbgui::config::SCENES, "scenes", &Default::default()).unwrap();
     // quitting: a show and a scene both hear that rgbgui is closing, and the scene isn't sent
     closer.close();
     for line in ["", "scene static:070809\n"] {
@@ -1371,6 +1677,8 @@ async fn scenario() {
     );
     drop(guard);
     std::fs::remove_dir_all(&base).unwrap();
+
+    large_font(&ui).await;
 
     // The Scenes page (#172): pick a scene and a colour, show it, read each device's result;
     // save it by name, refuse a bad name, then delete it after the confirm. This mock run's
@@ -1396,6 +1704,20 @@ async fn scenario() {
         "{:?}",
         description("scenes/result/mock:ram")
     );
+    // at twice the font, a name still breaks between words: two lines, not three (#502)
+    let font = |px: Option<f32>| {
+        let size = px.map(i_slint_core::lengths::LogicalLength::new);
+        i_slint_core::with_existing_context(|c| c.set_platform_default_font_size(size)).unwrap();
+    };
+    font(Some(29.33));
+    sleep(Duration::from_millis(50)).await;
+    let names = ElementHandle::find_by_element_id(&ui, "ScenesPage::result-name");
+    let tall: Vec<_> = names.map(|n| n.size().height).collect();
+    assert!(
+        !tall.is_empty() && tall.iter().all(|h| *h < 80.0),
+        "{tall:?}"
+    );
+    font(None);
     set(&ui, "scenes/save-name", "Bad Name");
     until("name refused", || {
         description("scenes/save-name").is_some_and(|d| d.contains("isn't a scene name"))
@@ -1415,6 +1737,24 @@ async fn scenario() {
             rgbgui::model::Scene::Static([10, 11, 12])
         )]
     );
+    // a save under the name of a scene the app can't read is refused, and changes nothing (#405)
+    let conf = rgbgui::config::file_path(rgbgui::config::SCENES).unwrap();
+    let by_hand = std::fs::read_to_string(&conf).unwrap() + "later=pulse:ff0000\n";
+    std::fs::write(&conf, &by_hand).unwrap();
+    set(&ui, "scenes/save-name", "later");
+    until("name accepted", || {
+        description("scenes/save-name").as_deref() == Some("")
+    })
+    .await;
+    press(&ui, "scenes/save");
+    let backend = ui.global::<Backend>();
+    until("refused", || {
+        backend.get_scene_save_error().contains("\"later\"")
+    })
+    .await;
+    assert_eq!(backend.get_saved_scenes().row_count(), 1);
+    assert_eq!(std::fs::read_to_string(&conf).unwrap(), by_hand);
+    std::fs::write(&conf, by_hand.replace("later=pulse:ff0000\n", "")).unwrap();
     press(&ui, "scenes/saved/0/delete");
     until("confirm", || find(&ui, "scenes/confirm").is_some()).await;
     // Cancel has the focus and says the question again; a pointer click on Delete right after
@@ -1467,7 +1807,7 @@ async fn scenario() {
         description("scenes/save-name").as_deref() == Some("")
     })
     .await;
-    rgbgui::scene::store_saved(&[]).unwrap();
+    rgbgui::config::save_in(rgbgui::config::SCENES, "scenes", &Default::default()).unwrap();
     // back to a device page, as the rest of the run expects
     press(&ui, "device:mock:keyboard");
     until("device page", || find(&ui, "scenes/kind").is_none()).await;
@@ -1500,6 +1840,9 @@ async fn scenario() {
     let keepalive = AppWindow::new().unwrap();
     keepalive.show().unwrap();
     keep.set(false);
+    // the mouse's changes from before; what's unsaved comes further down
+    let save_mouse = || backend.invoke_trigger("mock:mouse".into(), "save".into());
+    save_mouse();
     // a write queued: the window waits ("Finishing…"), then quits once it has run
     let before = saves();
     save(); // slow (100 ms)
@@ -1558,16 +1901,25 @@ async fn scenario() {
     crate::glue::bring_forward(&ui).unwrap();
     let uploading = || control(&ui, "mock:keyboard", "animation").on;
     let upload = || backend.invoke_animation_upload("mock:keyboard".into(), "animation".into());
+    let cut_short = || {
+        backend
+            .get_unsaved()
+            .contains("the animation still uploading")
+    };
+    let keep_open = || by_label(&ui, "Keep open").invoke_accessible_default_action();
     upload();
     close(); // before the device has answered: waits for that, then asks
-    until("the question", || backend.get_ask_quit()).await;
+    until("the question", cut_short).await;
     assert!(ui.window().is_visible() && uploading() && quits.get() == 4);
-    by_label(&ui, "Keep uploading").invoke_accessible_default_action();
-    assert!(!backend.get_ask_quit() && uploading());
+    keep_open();
+    assert!(backend.get_unsaved().is_empty() && uploading());
     close();
-    assert!(backend.get_ask_quit(), "asked once only");
+    assert!(cut_short(), "asked once only");
     key(&ui, "\u{1b}");
-    assert!(!backend.get_ask_quit() && quits.get() == 4, "Escape stays");
+    assert!(
+        backend.get_unsaved().is_empty() && quits.get() == 4,
+        "Escape stays"
+    );
     // Tab and Shift+Tab reach both buttons and nothing behind them
     for tabs in [&["\t"][..], &["\u{19}"], &["\t", "\t", "\u{19}"]] {
         let before = quits.get();
@@ -1575,25 +1927,29 @@ async fn scenario() {
         tabs.iter().for_each(|t| key(&ui, t));
         key(&ui, "\n");
         assert_eq!(quits.get(), before + 1, "{tabs:?} then Return");
-        backend.set_ask_quit(false);
+        crate::glue::bring_forward(&ui).unwrap();
     }
     close();
     ["\t", "\t", "\n"].iter().for_each(|k| key(&ui, k));
-    assert!(!backend.get_ask_quit() && quits.get() == 7, "back to stay");
+    assert!(
+        backend.get_unsaved().is_empty() && quits.get() == 7,
+        "back to keep open"
+    );
     // once the upload is over, there is nothing left to ask
     close();
+    assert!(cut_short());
     until("the upload to finish", || !uploading()).await;
-    assert!(!backend.get_ask_quit() && quits.get() == 7);
+    assert!(backend.get_unsaved().is_empty() && quits.get() == 7);
     upload();
     until("another upload", uploading).await;
     close();
     by_label(&ui, "Quit anyway").invoke_accessible_default_action();
     assert_eq!(quits.get(), 8);
     // hidden to the tray, the upload goes on and nothing asks
-    backend.set_ask_quit(false);
+    crate::glue::bring_forward(&ui).unwrap();
     keep.set(true);
     close();
-    assert!(!ui.window().is_visible() && !backend.get_ask_quit() && uploading());
+    assert!(!ui.window().is_visible() && backend.get_unsaved().is_empty() && uploading());
     until("the upload to finish", || !uploading()).await;
     // keep-running: hides, quits nothing, writes or not
     crate::glue::bring_forward(&ui).unwrap();
@@ -1604,9 +1960,788 @@ async fn scenario() {
         !ui.window().is_visible() && quits.get() == 8,
         "keep-running quit"
     );
+    until("save ran", || saves() == before + 7).await;
+    barrier(&ui).await;
+    // the tray's Quit (#427), with keep-running on and the window hidden: it comes forward,
+    // waits for the write and one sent meanwhile (#529), then quits
+    let quit = crate::glue::ask_to_quit(&ui, &connection, false);
+    save();
+    quit();
+    assert!(ui.window().is_visible() && backend.get_finishing());
+    save();
+    assert_eq!(quits.get(), 8, "quit with a write queued");
+    until("quit after the writes", || quits.get() == 9).await;
+    assert_eq!(saves(), before + 9, "quit before the later write ran");
+    // a show request cancels it: the write's reply doesn't quit, and a close hides again
+    crate::glue::bring_forward(&ui).unwrap();
+    save();
+    quit();
+    crate::glue::bring_forward(&ui).unwrap();
+    until("save ran", || saves() == before + 10).await;
+    barrier(&ui).await;
+    close();
+    assert!(!ui.window().is_visible() && quits.get() == 9);
+    // "Close anyway" doesn't wait
+    save();
+    quit();
+    assert_eq!(quits.get(), 9);
+    backend.invoke_close_now();
+    assert_eq!(quits.get(), 10);
+    // (the app would be gone now) nothing queued: at once, without showing the window
+    crate::glue::bring_forward(&ui).unwrap();
+    until("save ran", || saves() == before + 11).await;
+    barrier(&ui).await;
+    close();
+    assert!(!ui.window().is_visible());
+    quit();
+    assert!(!ui.window().is_visible() && quits.get() == 11);
+    // unsaved changes (#447): the tray's Quit brings the hidden window forward and asks
+    let macro_name = "changes to Macro 1";
+    backend.invoke_macro_open("mock:keyboard".into(), "macros".into(), 0);
+    backend.invoke_macro_insert(0, 0);
+    assert!(backend.get_macro_edit().dirty);
+    // together with an upload in one question, and without it once the upload is over
+    upload();
+    until("a third upload", uploading).await;
+    quit();
+    assert!(ui.window().is_visible() && !backend.get_finishing());
+    assert!(cut_short() && backend.get_unsaved().contains(macro_name));
+    until("the upload to finish", || !uploading()).await;
+    assert!(!cut_short() && backend.get_unsaved().contains(macro_name));
+    close();
+    assert!(!ui.window().is_visible() && backend.get_unsaved().is_empty());
+    quit();
+    assert_eq!(quits.get(), 11, "quit with an unsaved macro");
+    assert!(ui.window().is_visible() && !backend.get_finishing());
+    assert!(backend.get_unsaved().contains(macro_name));
+    // "Keep open" has the focus and says what would be lost; Escape does the same
+    let keep_open = by_label(&ui, "Keep open").accessible_description().unwrap();
+    assert!(keep_open.contains(macro_name), "{keep_open}");
+    key(
+        &ui,
+        &slint::SharedString::from(slint::platform::Key::Escape),
+    );
+    assert!(backend.get_unsaved().is_empty() && ui.window().is_visible());
+    // a show request cancels it, and so does closing the window with keep-running on
+    quit();
+    assert!(!backend.get_unsaved().is_empty());
+    crate::glue::bring_forward(&ui).unwrap();
+    assert!(backend.get_unsaved().is_empty());
+    quit();
+    close();
+    assert!(!ui.window().is_visible() && backend.get_unsaved().is_empty());
+    // without keep-running, closing the window asks too
+    crate::glue::bring_forward(&ui).unwrap();
+    keep.set(false);
+    close();
+    assert!(ui.window().is_visible() && backend.get_unsaved().contains(macro_name));
+    by_label(&ui, "Keep open").invoke_accessible_default_action();
+    assert!(backend.get_unsaved().is_empty() && quits.get() == 11);
+    // a save still queued isn't lost: no question, and it quits once that has run
+    save();
+    backend.invoke_macro_save();
+    close();
+    assert!(backend.get_finishing() && backend.get_unsaved().is_empty());
+    until("quit after the macro's save", || quits.get() == 12).await;
+    assert!(!backend.get_macro_edit().dirty && backend.get_unsaved().is_empty());
+    // what a driver reports, from the widget to the question: an edit, then its Save
+    crate::glue::bring_forward(&ui).unwrap();
+    let on_mouse = "• Mock Mouse: changes not saved to the mouse";
+    let asked = || !backend.get_unsaved().is_empty();
+    let keep_open = || by_label(&ui, "Keep open").invoke_accessible_default_action();
+    select(&ui, "mock:mouse").await;
+    set(&ui, "mock:mouse/dpi", "1600");
+    close();
+    until("asked about the mouse", asked).await;
+    assert_eq!((&*backend.get_unsaved(), quits.get()), (on_mouse, 12));
+    keep_open();
+    press(&ui, "mock:mouse/save");
+    close();
+    until("quit after the mouse's save", || {
+        quits.get() == 13 || asked()
+    })
+    .await;
+    assert!(!asked(), "asked about saved changes");
+    // the same with a refused write in between, which rebuilds the page's row
+    crate::glue::bring_forward(&ui).unwrap();
+    select(&ui, "mock:keyboard").await;
+    let red = slint::Color::from_rgb_u8(255, 0, 0);
+    backend.invoke_set_led_color("mock:keyboard".into(), "keys".into(), 0, red);
+    set(&ui, &format!("mock:keyboard/key-mode/{fn_led}"), "Normal");
+    until("the refusal", || {
+        devices(&ui)[0].state == crate::DeviceState::Refused
+    })
+    .await;
+    close();
+    until("asked about the key colours", asked).await;
+    assert_eq!(
+        backend.get_unsaved(),
+        "• Mock Keyboard: key colours not applied"
+    );
+    keep_open();
+    save();
+    close();
+    until("quit after the keyboard's save", || {
+        quits.get() == 14 || asked()
+    })
+    .await;
+    assert!(!asked(), "asked about saved colours");
+    // a key of a grid, and what a driver reports, in one question
+    crate::glue::bring_forward(&ui).unwrap();
+    backend.invoke_grid_pick("mock:keyboard".into(), "dks".into(), 15);
+    let cell = backend.get_grid_edit().cells.row_data(0).unwrap();
+    backend.invoke_grid_set(0, if cell == 2 { 1 } else { 2 });
+    assert!(backend.get_grid_edit().dirty);
+    backend.invoke_set_value("mock:mouse".into(), "dpi".into(), 3200.0);
+    close();
+    until("asked about both", asked).await;
+    assert_eq!(
+        backend.get_unsaved(),
+        format!("{on_mouse}\n• Mock Keyboard: changes to DKS actions, key Q")
+    );
+    assert_eq!(quits.get(), 14);
+    // the answer drops the edits, not a write sent since (a scene from the tray); called off by
+    // a show request, the next Quit asks again
+    let quit_anyway = || by_label(&ui, "Quit anyway").invoke_accessible_default_action();
+    let before = saves();
+    save();
+    quit_anyway();
+    assert!(backend.get_finishing() && backend.get_unsaved().is_empty());
+    crate::glue::bring_forward(&ui).unwrap();
+    until("save ran", || saves() == before + 1).await;
+    barrier(&ui).await;
+    // an open pop-up closes first, so the question has the focus and takes the first click
+    by_label(&ui, "About RGB GUI").invoke_accessible_default_action();
+    until("About", || about(&ui).is_some()).await;
+    quit();
+    assert!(quits.get() == 14 && !backend.get_unsaved().is_empty());
+    assert!(about(&ui).is_none());
+    sleep(Duration::from_millis(50)).await;
+    key(
+        &ui,
+        &slint::SharedString::from(slint::platform::Key::Escape),
+    );
+    assert!(backend.get_unsaved().is_empty(), "Escape after About");
+    press(&ui, "mock:keyboard/reset");
+    let confirm = || ElementHandle::find_by_accessible_label(&ui, "Confirm: Factory reset").next();
+    until("the reset's question", || confirm().is_some()).await;
+    quit();
+    let at = middle(&by_label(&ui, "Quit anyway"));
+    // the pointer's first move there starts the guard against a double-click (ConfirmBody)
+    ui.window()
+        .dispatch_event(slint::platform::WindowEvent::PointerMoved { position: at });
+    sleep(PAUSE).await;
+    save();
+    mouse(&ui, at, true);
+    mouse(&ui, at, false);
+    assert!(backend.get_unsaved().is_empty(), "the first click");
+    assert_eq!(quits.get(), 14, "quit with a write queued");
+    until("quit after the write", || quits.get() == 15).await;
+    assert_eq!(saves(), before + 2);
+    // Only the clicks meant for the pause after a move fell into it: one after Dismiss, one each
+    // after the banner came and went. Any other would have tested nothing.
+    assert_eq!(ui.get_ignored_presses(), 3, "presses lost in the pause");
+    crate::glue::bring_forward(&ui).unwrap();
+    sliders(&ui).await;
+    crate::glue::bring_forward(&ui).unwrap();
+    select(&ui, "mock:motherboard").await;
+    // a strip whose LED count is fixed (RAM) has no count to edit; one at its maximum has (#498)
+    let strip = control(&ui, "mock:motherboard", "dled1");
+    for (max, editable) in [(0.0, false), (strip.value, true), (strip.max, true)] {
+        let strip = Control {
+            max,
+            ..strip.clone()
+        };
+        replace(&ui, "mock:motherboard", strip);
+        assert!(find(&ui, "mock:motherboard/dled1/fill").is_some());
+        let count = find(&ui, "mock:motherboard/dled1/count");
+        assert_eq!(count.is_some(), editable, "of at most {max}");
+    }
+    // "Fill all" is off with no LEDs to fill
+    for (value, on) in [(0.0, false), (strip.value, true)] {
+        let strip = Control {
+            value,
+            ..strip.clone()
+        };
+        replace(&ui, "mock:motherboard", strip);
+        let fill = element(&ui, "mock:motherboard/dled1/fill");
+        assert_eq!(fill.accessible_enabled(), Some(on), "{value} LEDs");
+    }
+    // a press counts from the number sent last: before its reply, and after an earlier one's
+    // (#508). The slow saves hold the replies back.
+    let field = || {
+        let e = element(&ui, "mock:motherboard/dled1/count");
+        // the description is the hint "Press Enter to apply"
+        let hint = e.accessible_description().unwrap_or_default();
+        (e.accessible_value().unwrap().to_string(), hint.to_string())
+    };
+    let on_device = || control(&ui, "mock:motherboard", "dled1").value;
+    let more = || {
+        let label = format!("{}: increase LED count by 1", strip.label);
+        let mut found = ElementHandle::find_by_accessible_label(&ui, &label);
+        found.next().unwrap().invoke_accessible_default_action();
+    };
+    let first = on_device();
+    let shows = |n: f32| ((first + n).to_string(), String::new());
+    press(&ui, "mock:motherboard/save");
+    more();
+    assert_eq!(field(), shows(1.0));
+    for _ in 0..5 {
+        press(&ui, "mock:motherboard/save");
+    }
+    more();
+    assert_eq!((field(), on_device()), (shows(2.0), first));
+    until("the first press's reply", || on_device() == first + 1.0).await;
+    assert_eq!(field(), shows(2.0));
+    more();
+    assert_eq!(field(), shows(3.0));
+    until("the last press's reply", || on_device() == first + 3.0).await;
+    assert_eq!(field(), shows(3.0));
+    // a count the device refuses goes back to the device's
+    let far = Control {
+        max: 500.0,
+        ..control(&ui, "mock:motherboard", "dled1")
+    };
+    replace(&ui, "mock:motherboard", far);
+    set(&ui, "mock:motherboard/dled1/count", "300");
+    assert_eq!(field().0, "300");
+    until("the refusal", || field() == shows(3.0)).await;
+    // the end of the app with About open over a text field: no panic (#470, see main)
+    element(&ui, "mock:motherboard/dled1/count")
+        .single_click(PointerEventButton::Left)
+        .await;
+    by_label(&ui, "About RGB GUI").invoke_accessible_default_action();
+    by_label(&ui, "Open repository"); // it is open
+    ui.hide().unwrap();
+    crate::glue::close_popups(&ui);
+    let window = ui.as_weak();
+    drop(ui);
+    assert!(
+        window.upgrade().is_none(),
+        "something still holds the window"
+    );
     connection.finish(Duration::from_secs(5));
     drop(keepalive);
     DONE.set(true);
+}
+
+/// What a slider sends, and when (#485, #486). Near the end, as it takes the worker's place: it
+/// notes each value sent, and changes the page as a device's reply would.
+async fn sliders(ui: &AppWindow) {
+    use slint::platform::{Key, WindowEvent};
+    select(ui, "mock:keyboard").await;
+    set(ui, "mock:keyboard/mode", "Wave");
+    until("speed", || find(ui, "mock:keyboard/speed").is_some()).await;
+    barrier(ui).await; // no reply of the worker's comes later
+    let sent = Rc::new(RefCell::new(Vec::new()));
+    let log = sent.clone();
+    ui.global::<Backend>()
+        .on_set_value(move |_, control, v| log.borrow_mut().push((control.to_string(), v)));
+    let sent = async || {
+        sleep(Duration::from_millis(50)).await; // `changed` handlers run on the next turn
+        sent.take()
+    };
+    let speed = |v: f32| vec![("speed".to_string(), v)];
+    // the device's value, NaN for unknown, and whether the control is on
+    let reply_with = async |v: f32, on: bool| {
+        let rows = devices(ui).into_iter().find(|d| d.id == "mock:keyboard");
+        let rows = rows.unwrap().controls;
+        let i = rows.iter().position(|c| c.id == "speed").unwrap();
+        let mut c = rows.row_data(i).unwrap();
+        c.unknown = v.is_nan();
+        c.value = if v.is_nan() { c.min } else { v };
+        c.disabled = !on;
+        rows.set_row_data(i, c);
+        sleep(Duration::from_millis(50)).await;
+    };
+    let reply = async |v: f32| reply_with(v, true).await;
+    let send = |k: Key, down: bool| {
+        let text: slint::SharedString = k.into();
+        ui.window().dispatch_event(match down {
+            true => WindowEvent::KeyPressed { text },
+            false => WindowEvent::KeyReleased { text },
+        });
+    };
+    let id = "mock:keyboard/speed";
+    let shown = || value(ui, id);
+    let slider = || {
+        let e = element(ui, id);
+        let (at, size) = (e.absolute_position(), e.size());
+        let y = at.y + size.height / 2.0;
+        // where the thumb's middle is for `v` of 1 to 5; the thumb is 20 px wide
+        move |v: f32| {
+            slint::LogicalPosition::new(at.x + 10.0 + (size.width - 20.0) * (v - 1.0) / 4.0, y)
+        }
+    };
+    let click = |v: f32| {
+        mouse(ui, slider()(v), true);
+        mouse(ui, slider()(v), false);
+    };
+    reply(3.0).await;
+    sleep(PAUSE).await;
+
+    // a click on the thumb moves nothing, so it sends nothing; it gives the slider the focus
+    click(3.0);
+    assert_eq!((sent().await, shown()), (vec![], "3".into()));
+    // a held key sends once, when it's let go
+    send(Key::RightArrow, true);
+    send(Key::RightArrow, true);
+    assert_eq!((sent().await, shown()), (vec![], "5".into()));
+    send(Key::RightArrow, false);
+    assert_eq!(sent().await, speed(5.0));
+    for (k, v) in [(Key::Home, 1.0), (Key::End, 5.0), (Key::LeftArrow, 4.0)] {
+        send(k, true);
+        send(k, false);
+        assert_eq!(sent().await, speed(v));
+    }
+    // a screen reader's set value and its steps
+    set(ui, id, "2");
+    assert_eq!(sent().await, speed(2.0));
+    element(ui, id).invoke_accessible_increment_action();
+    assert_eq!(sent().await, speed(3.0));
+    // a drag sends once, at its end
+    reply(4.0).await;
+    reply(3.0).await;
+    mouse(ui, slider()(3.0), true);
+    let to = |v: f32| {
+        let position = slider()(v);
+        ui.window()
+            .dispatch_event(WindowEvent::PointerMoved { position });
+    };
+    to(4.0);
+    to(5.0);
+    assert_eq!((sent().await, shown()), (vec![], "5".into()));
+    mouse(ui, slider()(5.0), false);
+    assert_eq!(sent().await, speed(5.0));
+
+    // the window loses the focus during a drag: it still sends once, at its end
+    let active = |on: bool| {
+        ui.window()
+            .dispatch_event(WindowEvent::WindowActiveChanged(on));
+    };
+    mouse(ui, slider()(5.0), true);
+    to(4.0);
+    active(false);
+    assert_eq!((sent().await, shown()), (vec![], "4".into()));
+    mouse(ui, slider()(4.0), false);
+    assert_eq!((sent().await, shown()), (speed(4.0), "4".into()));
+    active(true);
+    set(ui, id, "5");
+    assert_eq!(sent().await, speed(5.0));
+
+    // a pointer beside the slider: a drag goes on and sends at its end, and a held key too
+    let beside = || slint::LogicalPosition::new(slider()(2.0).x, slider()(2.0).y + 200.0);
+    let away = || {
+        let position = beside();
+        ui.window()
+            .dispatch_event(WindowEvent::PointerMoved { position });
+    };
+    mouse(ui, slider()(5.0), true);
+    away();
+    assert_eq!((sent().await, shown()), (vec![], "2".into()));
+    mouse(ui, beside(), false);
+    assert_eq!((sent().await, shown()), (speed(2.0), "2".into()));
+    to(2.0);
+    send(Key::RightArrow, true);
+    assert_eq!(sent().await, vec![]);
+    away();
+    assert_eq!((sent().await, shown()), (vec![], "3".into()));
+    send(Key::RightArrow, false);
+    assert_eq!(sent().await, speed(3.0));
+    set(ui, id, "5");
+    assert_eq!(sent().await, speed(5.0));
+
+    // Tab before the arrow key is let go: the value still goes out, and the release sends
+    // nothing from the next slider, which gets it
+    click(5.0);
+    assert_eq!(sent().await, vec![]);
+    send(Key::LeftArrow, true);
+    send(Key::Tab, true);
+    send(Key::LeftArrow, false);
+    send(Key::Tab, false);
+    assert_eq!((sent().await, shown()), (speed(4.0), "4".into()));
+    // the window loses the focus while the key is down, and nobody sees its release
+    click(4.0);
+    send(Key::LeftArrow, true);
+    active(false);
+    assert_eq!((sent().await, shown()), (speed(3.0), "3".into()));
+    active(true);
+    assert_eq!(sent().await, vec![]);
+
+    // the reply to one tap comes while the next key is down: that step isn't lost
+    send(Key::RightArrow, true);
+    reply(2.0).await;
+    send(Key::RightArrow, false);
+    assert_eq!((sent().await, shown()), (speed(4.0), "4".into()));
+    // with nothing unsent, the slider follows the device
+    reply(5.0).await;
+    assert_eq!(shown(), "5");
+
+    // switched off during a move: that move is dropped, and the slider follows the device
+    for drag in [false, true] {
+        reply(3.0).await;
+        click(3.0);
+        if drag {
+            mouse(ui, slider()(3.0), true);
+            to(4.0);
+        } else {
+            send(Key::RightArrow, true);
+        }
+        assert_eq!(shown(), "4", "drag: {drag}");
+        reply_with(3.0, false).await;
+        assert_eq!(shown(), "3", "drag: {drag}");
+        if drag {
+            mouse(ui, slider()(4.0), false);
+        } else {
+            send(Key::RightArrow, false);
+        }
+        reply_with(2.0, false).await;
+        assert_eq!(shown(), "2", "drag: {drag}");
+        reply(4.0).await;
+        send(Key::Tab, true);
+        send(Key::Tab, false);
+        assert_eq!(
+            (sent().await, shown()),
+            (vec![], "4".into()),
+            "drag: {drag}"
+        );
+    }
+
+    // A finger rests on the slider's track and then scrolls the page: the scroll view takes the
+    // touch over, so the slider goes back and nothing is sent, also when the focus leaves
+    let finger = |at: slint::LogicalPosition, phase| {
+        let touch = i_slint_core::platform::InternalEvent::Touch {
+            id: 0,
+            position: i_slint_core::lengths::LogicalPoint::new(at.x, at.y),
+            phase,
+            event_time: None,
+            history: Default::default(),
+        };
+        ui.window().dispatch_event(WindowEvent::internal(touch));
+    };
+    use i_slint_core::input::TouchPhase::{Ended, Moved, Started};
+    reply(2.0).await;
+    let tall = ui.window().size().to_logical(ui.window().scale_factor());
+    ui.window()
+        .set_size(slint::LogicalSize::new(tall.width, 400.0));
+    sleep(PAUSE).await;
+    // a little down, so that the finger can pull the page back with the slider in sight
+    let down = |ui: &AppWindow| {
+        ui.window().dispatch_event(WindowEvent::PointerScrolled {
+            position: slider()(1.0),
+            delta_x: 0.0,
+            delta_y: -50.0,
+        });
+    };
+    let rest = async || {
+        finger(slider()(4.0), Started);
+        until("the touch", || shown() == "4").await; // the scroll view holds it back for 100 ms
+    };
+    // Slint lets a page scroll only within 0.5 s of the touch: later the slider keeps it, which
+    // happens here on a busy machine
+    let mut tries = 0..20;
+    loop {
+        assert!(tries.next().is_some(), "the page never scrolled");
+        down(ui);
+        rest().await;
+        let mut at = slider()(4.0);
+        let y = at.y;
+        for _ in 0..4 {
+            at.y += 10.0;
+            finger(at, Moved);
+        }
+        let scrolled = slider()(4.0).y > y + 5.0;
+        finger(at, Ended);
+        if scrolled {
+            break;
+        }
+        assert_eq!(sent().await, speed(4.0));
+        reply(4.0).await;
+        reply(2.0).await;
+    }
+    assert_eq!((sent().await, shown()), (vec![], "2".into()));
+    send(Key::Tab, true);
+    send(Key::Tab, false);
+    assert_eq!((sent().await, shown()), (vec![], "2".into()));
+    reply(3.0).await;
+    assert_eq!(shown(), "3");
+    // one that stays on the slider sets it
+    sleep(Duration::from_secs(1)).await; // the page comes to rest
+    rest().await;
+    finger(slider()(5.0), Moved);
+    finger(slider()(5.0), Ended);
+    assert_eq!((sent().await, shown()), (speed(5.0), "5".into()));
+    ui.window().set_size(tall);
+    sleep(PAUSE).await;
+
+    // An unknown value shows as unknown, and a click that moves nothing doesn't send the
+    // lowest one, also when it was known and moved before (a G502 DPI level after Discard)
+    reply(f32::NAN).await;
+    assert!(reads_unknown(ui, id));
+    click(1.0);
+    assert_eq!(sent().await, vec![]);
+    assert!(reads_unknown(ui, id));
+    send(Key::RightArrow, true);
+    send(Key::RightArrow, false);
+    assert_eq!((sent().await, shown()), (speed(2.0), "2".into()));
+    reply(2.0).await;
+    reply(f32::NAN).await;
+    assert!(reads_unknown(ui, id));
+    click(1.0);
+    assert_eq!(sent().await, vec![]);
+}
+
+/// Every page fits the narrowest window at twice the usual desktop font (#376): nothing runs
+/// past the page's right edge, or out of its own row, but the keys of a keyboard picture,
+/// which scrolls in a box of its own.
+async fn large_font(ui: &AppWindow) {
+    use slint::platform::WindowEvent;
+    let desktop_font = |px: Option<f32>| {
+        let size = px.map(i_slint_core::lengths::LogicalLength::new);
+        i_slint_core::with_existing_context(|c| c.set_platform_default_font_size(size)).unwrap();
+    };
+    let resize = |w: f32, h: f32| ui.window().set_size(slint::LogicalSize::new(w, h));
+    for device in ["mock:keyboard", "mock:mouse", "mock:motherboard"] {
+        // from the second device on, the page is built at the last of these sizes
+        select(ui, device).await;
+        // as long as the real devices' longest labels
+        for (id, label) in [
+            ("layer1", "Layer 1 taps (mod-tap), DKS action 2"),
+            ("save", "Use this order for hardware effects too"),
+            ("key-mode", "Key mode"),
+        ] {
+            relabel(ui, device, id, label);
+        }
+        if device == "mock:keyboard" {
+            by_label(ui, "A key combination").invoke_accessible_default_action();
+            press(ui, "mock:keyboard/dks/0");
+            ui.global::<Backend>()
+                .invoke_macro_open("mock:keyboard".into(), "macros".into(), 0);
+            until("the macro and the key", || {
+                find(ui, "mock:keyboard/macros/add").is_some()
+                    && find(ui, "mock:keyboard/dks/apply").is_some()
+            })
+            .await;
+        }
+        for (font, width) in [
+            (29.33, 960.0),
+            (14.67, 960.0),
+            (29.33, 1400.0),
+            (29.33, 960.0),
+        ] {
+            desktop_font(Some(font));
+            resize(width, 40000.0);
+            sleep(Duration::from_millis(50)).await;
+            fits(ui, &format!("{device} at {font} px, {width} wide"));
+            if device == "mock:keyboard" {
+                let below = || {
+                    element(ui, "mock:keyboard/macros/add")
+                        .absolute_position()
+                        .y
+                };
+                let ready = below();
+                layer_off(ui, true);
+                assert_eq!(
+                    below(),
+                    ready,
+                    "loading moves the page: {font} px, {width} wide"
+                );
+                fits(
+                    ui,
+                    &format!("a layer still loading at {font} px, {width} wide"),
+                );
+                layer_off(ui, false);
+            }
+        }
+    }
+    // built at the last size, and again after a device's reply
+    select(ui, "mock:keyboard").await;
+    fits(ui, "mock:keyboard, built anew");
+    barrier(ui).await;
+    fits(ui, "mock:keyboard, after a reply");
+    // every key of a picture wider than its box can be reached: the arrow keys, a sideways
+    // wheel and a drag on its bar scroll it, and the wheel over it still scrolls the page
+    let first = || {
+        ElementHandle::find_by_element_id(ui, "KeyboardEditor::box")
+            .next()
+            .unwrap()
+    };
+    // a key scrolled out of its box isn't found at all
+    let whole = |id: &str| {
+        find(ui, id).is_some_and(|key| {
+            let (x, left) = (key.absolute_position().x, first().absolute_position().x);
+            x >= left && x + key.size().width <= left + first().size().width
+        })
+    };
+    assert!(whole("mock:keyboard/keys/0") && !whole("mock:keyboard/keys/13"));
+    element(ui, "mock:keyboard/keys/0").mock_single_click(PointerEventButton::Left);
+    let right: slint::SharedString = slint::platform::Key::RightArrow.into();
+    let left: slint::SharedString = slint::platform::Key::LeftArrow.into();
+    (0..13).for_each(|_| key(ui, &right));
+    until("Backspace scrolled in", || whole("mock:keyboard/keys/13")).await;
+    // in a wider window it all fits again
+    resize(1400.0, 40000.0);
+    until("the whole row", || {
+        whole("mock:keyboard/keys/0") && whole("mock:keyboard/keys/13")
+    })
+    .await;
+    resize(960.0, 40000.0);
+    (0..13).for_each(|_| key(ui, &left));
+    until("Escape scrolled back", || whole("mock:keyboard/keys/0")).await;
+    first().scroll(-2000.0, 0.0);
+    until("the wheel to the right", || whole("mock:keyboard/keys/13")).await;
+    set(ui, "mock:keyboard/keys/13", "#010203");
+    let painted = || value(ui, "mock:keyboard/keys/13");
+    until("a colour", || painted() == "#010203").await;
+    element(ui, "mock:keyboard/keys/13").mock_single_click(PointerEventButton::Left);
+    until("painted by the click", || painted() == "#00c8ff").await;
+    first().scroll(2000.0, 0.0);
+    until("the wheel to the left", || whole("mock:keyboard/keys/0")).await;
+    // its bar is the box's last 14 px
+    let (at, size) = (first().absolute_position(), first().size());
+    let bar = |x: f32| slint::LogicalPosition::new(at.x + x, at.y + size.height - 6.0);
+    let button = PointerEventButton::Left;
+    for event in [
+        WindowEvent::PointerPressed {
+            position: bar(60.0),
+            button,
+        },
+        WindowEvent::PointerMoved {
+            position: bar(size.width),
+        },
+        WindowEvent::PointerReleased {
+            position: bar(size.width),
+            button,
+        },
+    ] {
+        ui.window().dispatch_event(event);
+    }
+    until("the bar to the right", || whole("mock:keyboard/keys/13")).await;
+    // a page that scrolls: 6 px down over the picture
+    resize(960.0, 700.0);
+    let y = || first().absolute_position().y;
+    let (top, at) = (y(), first().size());
+    first().scroll(0.0, -6.0);
+    until("the page scrolled", || (y() - top + 6.0).abs() < 0.5).await;
+    assert_eq!(at.width, first().size().width);
+    // About fits the smallest window: what it can't show at once scrolls, Close stays in view
+    resize(960.0, 520.0);
+    by_label(ui, "About RGB GUI").invoke_accessible_default_action();
+    let end = |label: &str| {
+        let e = by_label(ui, label);
+        e.absolute_position().y + e.size().height
+    };
+    until("About", || about(ui).is_some()).await;
+    assert!(end("Close") < 520.0, "Close ends at {}", end("Close"));
+    assert!(end("Open repository") < end("Close"));
+    by_label(ui, "Close").invoke_accessible_default_action();
+    desktop_font(None);
+    resize(1400.0, 6000.0);
+}
+
+/// Turns the mock's key layer off as the AK820 does with one that isn't loaded yet, or on again.
+fn layer_off(ui: &AppWindow, off: bool) {
+    let rows = devices(ui).into_iter().find(|d| d.id == "mock:keyboard");
+    let rows = rows.unwrap().controls;
+    let i = rows.iter().position(|c| c.id == "layer1").unwrap();
+    let mut c = rows.row_data(i).unwrap();
+    c.disabled = off;
+    c.unavailable = if off {
+        "key layers are still loading"
+    } else {
+        ""
+    }
+    .into();
+    rows.set_row_data(i, c);
+}
+
+/// Puts `c` in place of the device's control of that id, until the device's next update.
+fn replace(ui: &AppWindow, device: &str, c: Control) {
+    let device = devices(ui).into_iter().find(|d| d.id == device).unwrap();
+    let i = device.controls.iter().position(|x| x.id == c.id).unwrap();
+    device.controls.set_row_data(i, c);
+}
+
+/// Gives a control another label (and an action its caption, the key modes the AK820's longest),
+/// until its device's next update.
+fn relabel(ui: &AppWindow, device: &str, id: &str, label: &str) {
+    let device = devices(ui).into_iter().find(|d| d.id == device).unwrap();
+    for (i, mut c) in device.controls.iter().enumerate() {
+        if c.id == id {
+            c.label = label.into();
+            if c.kind == ControlKind::Action {
+                c.text = label.into();
+            }
+            if id == "key-mode" {
+                let modes = ["Normal", "Toggle (connect the dots)", "DKS"];
+                c.options = slint::ModelRc::from(modes.map(slint::SharedString::from));
+            }
+            device.controls.set_row_data(i, c);
+        }
+    }
+}
+
+/// Fails with everything on the page that runs past its right edge or doesn't fit its row.
+fn fits(ui: &AppWindow, at: &str) {
+    let find_all = |inherits: &str| {
+        ElementQuery::from_root(ui)
+            .match_descendants()
+            .match_inherits(inherits)
+            .find_all()
+    };
+    let y = |e: &ElementHandle| e.absolute_position().y;
+    let right = |e: &ElementHandle| e.absolute_position().x + e.size().width;
+    let bottom = |e: &ElementHandle| y(e) + e.size().height;
+    // the sidebar scrolls too; 16 px: the page's own margin
+    let page = find_all("ScrollPane").iter().map(right).fold(0.0, f32::max) - 16.0;
+    // a keyboard picture's keys may be past its box's right edge
+    let boxes: Vec<_> = ElementHandle::find_by_element_id(ui, "KeyboardEditor::box").collect();
+    let scrolled = |e: &ElementHandle| {
+        boxes
+            .iter()
+            .any(|b| e.id() != b.id() && y(e) >= y(b) && bottom(e) <= bottom(b))
+    };
+    let mut out = Vec::new();
+    // stretched by a row that is too tall: their own text never wraps
+    let line = by_label(ui, "About RGB GUI").size().height;
+    for e in ["FitComboBox", "Button"].into_iter().flat_map(find_all) {
+        if e.size().height > 1.5 * line {
+            let (name, tall) = (e.accessible_label().unwrap_or_default(), e.size().height);
+            out.push(format!("{tall} px tall: {name:?}"));
+        }
+    }
+    let mut rows = find_all("ControlRow");
+    assert!(!rows.is_empty());
+    rows.sort_by(|a, b| y(a).total_cmp(&y(b)));
+    rows.dedup_by(|a, b| y(a) == y(b)); // the search finds a row more than once
+    let mut above = 0.0;
+    for row in rows {
+        let parts = row.query_descendants().match_descendants().find_all();
+        for e in &parts {
+            // a text field scrolls its text
+            let field = e.type_name().as_deref() == Some("TextInput");
+            if right(e) > page + 0.5 && !field && !scrolled(e) {
+                out.push(format!(
+                    "{} px past the page: {} {} {:?}",
+                    right(e) - page,
+                    e.type_name().unwrap_or_default(),
+                    e.id().unwrap_or_default(),
+                    e.accessible_label().unwrap_or_default(),
+                ));
+            }
+        }
+        // laid out too short, a row runs into the next; too tall, it leaves a gap (#201)
+        let end = parts.iter().map(bottom).fold(0.0, f32::max);
+        if y(&row) < above || (bottom(&row) - end).abs() > 9.0 {
+            out.push(format!(
+                "a row from {} to {}: it ends at {end}, the one above at {above}",
+                y(&row),
+                bottom(&row)
+            ));
+        }
+        above = bottom(&row);
+    }
+    assert!(out.is_empty(), "{at}:\n{}", out.join("\n"));
 }
 
 /// Writes a slider and waits for the device's reply, which carries every control of the device.
@@ -1623,6 +2758,11 @@ fn by_label(ui: &AppWindow, label: &str) -> ElementHandle {
     ElementHandle::find_by_accessible_label(ui, label)
         .next()
         .unwrap_or_else(|| panic!("no element labelled {label}"))
+}
+
+/// The open About's Close button.
+fn about(ui: &AppWindow) -> Option<ElementHandle> {
+    ElementHandle::find_by_accessible_label(ui, "Close").next()
 }
 
 /// A search list's row; key caps show the same names, so match the role too.
@@ -1750,6 +2890,25 @@ async fn wheel_over(ui: &AppWindow, id: &str) {
     assert_eq!(combo().accessible_enabled(), Some(true), "enabled: {id}");
 }
 
+/// Longer than the mouse's pause after the page moved (app-window.slint, `pause`).
+const PAUSE: Duration = Duration::from_millis(700);
+
+fn middle(e: &ElementHandle) -> slint::LogicalPosition {
+    let (at, size) = (e.absolute_position(), e.size());
+    slint::LogicalPosition::new(at.x + size.width / 2.0, at.y + size.height / 2.0)
+}
+
+/// Moves the pointer to `position` and presses or releases the left button there, at once.
+fn mouse(ui: &AppWindow, position: slint::LogicalPosition, down: bool) {
+    use slint::platform::WindowEvent::{PointerMoved, PointerPressed, PointerReleased};
+    let button = PointerEventButton::Left;
+    ui.window().dispatch_event(PointerMoved { position });
+    ui.window().dispatch_event(match down {
+        true => PointerPressed { position, button },
+        false => PointerReleased { position, button },
+    });
+}
+
 fn element(ui: &AppWindow, id: &str) -> ElementHandle {
     find(ui, id).unwrap_or_else(|| panic!("no element {id}"))
 }
@@ -1834,10 +2993,10 @@ async fn animation(ui: &AppWindow) {
         "{}",
         now().text
     );
-    // another device takes a change while it runs
-    backend.invoke_set_value("mock:mouse".into(), "dpi".into(), 1600.0);
+    // another device takes a change while it runs (not 1600: the quit question sets that later)
+    backend.invoke_set_value("mock:mouse".into(), "dpi".into(), 2400.0);
     until("a change on the mouse", || {
-        control(ui, "mock:mouse", "dpi").value == 1600.0
+        control(ui, "mock:mouse", "dpi").value == 2400.0
     })
     .await;
     assert!(now().on, "the change ended the upload");

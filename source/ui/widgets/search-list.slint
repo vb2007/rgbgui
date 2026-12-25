@@ -17,7 +17,7 @@ export component SearchList inherits VerticalLayout {
     private property <string> query;
     private property <[int]> shown: Backend.filter(root.items, root.query);
     private property <int> cursor: -1; // index into shown; -1 before the first pick
-    private property <length> row-height: 26px;
+    private property <length> row-height: max(26px, 1.6rem); // whole letters at a large font (#376)
     spacing: 4px;
     forward-focus: search;
 
@@ -35,7 +35,7 @@ export component SearchList inherits VerticalLayout {
         }
     }
 
-    // a pick reset from outside (the picker resets after Apply) starts the arrows at the top
+    // a pick reset from outside starts the arrows at the top
     changed picked => {
         if root.picked < 0 {
             root.cursor = -1;
@@ -43,6 +43,11 @@ export component SearchList inherits VerticalLayout {
     }
 
     Edged {
+        takes-press: root.enabled && !search.has-focus;
+        focus-field => {
+            search.focus();
+        }
+
         search := LineEdit {
             enabled: root.enabled;
             placeholder-text: "Search";
@@ -51,6 +56,8 @@ export component SearchList inherits VerticalLayout {
                 root.query = t;
                 // the first Down picks the first match
                 root.cursor = -1;
+                // the new list may not show the pick, which would then be applied unseen (#418, #438)
+                root.picked = -1;
             }
             key-pressed(e) => {
                 if e.text == Key.DownArrow {

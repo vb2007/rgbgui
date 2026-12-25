@@ -322,6 +322,7 @@ fn quitting_sends_no_more_pages_and_waits_out_the_silence() {
         device: "quit:kb".into(),
         control: control.into(),
         value,
+        seen: 0,
     };
     let until = |n: usize| {
         let deadline = Instant::now() + Duration::from_secs(60);

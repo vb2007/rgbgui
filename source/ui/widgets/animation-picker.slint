@@ -41,6 +41,11 @@ export component AnimationPicker inherits VerticalLayout {
         spacing: Theme.gap;
 
         Edged {
+            takes-press: root.free && !path.has-focus;
+            focus-field => {
+                path.focus();
+            }
+
             path := LineEdit {
                 placeholder-text: "Path to a GIF file";
                 accessible-label: root.label + " file path";
@@ -156,6 +161,7 @@ export component AnimationPicker inherits VerticalLayout {
                 if root.running {
                     Backend.trigger(root.device, root.control);
                 } else if !root.starting {
+                    upload.focus(); // see fit-combobox.slint, show-list
                     confirm.show();
                 }
             }

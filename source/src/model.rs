@@ -71,6 +71,7 @@ pub enum Kind {
     },
     Strip {
         led_count: usize,
+        /// 0: the count is fixed, and the driver refuses every `Value::LedCount`.
         max_leds: usize,
         colors: Vec<Option<Rgb>>,
     },
@@ -103,7 +104,8 @@ pub enum Kind {
         /// Encoded bytes one macro may use.
         max_bytes: usize,
         /// Encoded bytes all macros together may use. Unread slots count as 0 here, so a
-        /// driver with a shared pool subtracts their bytes from this itself.
+        /// driver with a shared pool subtracts their bytes from this itself. 0: no slot can be
+        /// read, so none can be changed.
         max_total: usize,
         /// The driver's encoder size, for a live "N of M bytes" while editing.
         size: MacroSize,
@@ -250,8 +252,8 @@ pub struct Control {
     pub enabled: bool,
     /// Why a disabled control is off, in lowercase like an error message. The UI shows each
     /// reason once, at the top of the group; screen readers also hear it in the name of each
-    /// color, choice, slider, toggle and action; readouts and the large editors only get the
-    /// note at the top of the group.
+    /// color, choice, slider, toggle and action. A key map shows it in the line under its keys
+    /// instead; readouts and the other large editors only get the note at the top of the group.
     pub unavailable: Option<String>,
     /// What the control does or costs, in sentences: shown in full under its row.
     pub help: Option<String>,
@@ -429,7 +431,12 @@ impl Control {
                             .fold(0usize, usize::saturating_add);
                         // saturating: a driver's size fn must not be able to panic apply
                         let total = others.saturating_add(bytes);
-                        if bytes > *max_bytes {
+                        if *max_total == 0 {
+                            Some(
+                                "the app can't read any macro on this device, so it changes none"
+                                    .to_string(),
+                            )
+                        } else if bytes > *max_bytes {
                             Some(format!("{bytes} bytes, the limit is {max_bytes}"))
                         } else if total > *max_total {
                             Some(format!(
@@ -712,7 +719,40 @@ pub fn apply(controls: &mut [Control], id: &str, value: &Value) -> io::Result<()
 }
 
 fn invalid(msg: String) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidInput, msg)
+    refusal(io::ErrorKind::InvalidInput, msg)
+}
+
+/// Marks an error as a refusal: the change wasn't made, and the device is fine (#511).
+#[derive(Debug)]
+struct Refusal(String);
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Refusal {}
+
+/// The error for a change a driver refuses. The page shows it as "Not changed", not as a device
+/// error, so use it only where nothing was written to the device for this change yet; after a
+/// write, see `after_write`. The last guards below a driver (which opcode or register may be
+/// written at all) don't use it: one that trips means a bug, and can come after a write.
+pub fn refusal(kind: io::ErrorKind, why: impl Into<String>) -> io::Error {
+    io::Error::new(kind, Refusal(why.into()))
+}
+
+/// Whether `refusal` made `e`. Its kind says nothing: the system's own errors have the same.
+pub fn is_refusal(e: &io::Error) -> bool {
+    e.get_ref().is_some_and(|e| e.is::<Refusal>())
+}
+
+/// `e` where something was already written for the same change: no longer a refusal.
+pub fn after_write(e: io::Error) -> io::Error {
+    match is_refusal(&e) {
+        true => io::Error::new(e.kind(), e.to_string()),
+        false => e,
+    }
 }
 
 /// A lighting scene shown on every device at once (#76). `TwoColour` is a loop between two
@@ -767,6 +807,15 @@ impl ScenePlan {
     }
 }
 
+/// What a read found that this app didn't write (`Device::take_changed`), the graver one last.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Changed {
+    /// Something stored on the device isn't what its page showed.
+    Contents,
+    /// Another unit is connected now, or one that can't be told from another.
+    OtherDevice,
+}
+
 /// One connected device. Drivers are created by `devices::detect` and then used only
 /// from the I/O worker thread.
 pub trait Device: Send {
@@ -778,8 +827,22 @@ pub trait Device: Send {
     /// Open the device node here or in `set`, not in `probe`, so that a permission
     /// error shows on the device instead of hiding it.
     fn controls(&mut self) -> io::Result<Vec<Control>>;
+    /// Whether the device behind the open handle was unplugged: that handle never works again,
+    /// even with the device back (#367). Sends and opens nothing. Without an open handle it's true
+    /// for a driver that `tells_changes`: `set` would open whatever is connected by now.
+    /// The worker asks before a scene and before a change that takes effect at once, and calls
+    /// `controls` first when it's true; a save or press fails instead (`worker::at_once`).
+    fn gone(&self) -> bool {
+        false
+    }
     /// Writes one change. The worker calls `controls` afterwards.
     fn set(&mut self, control: &str, value: &Value) -> io::Result<()>;
+    /// What quitting the app now would lose, as shown to the user after the device's name:
+    /// edits kept until a save or apply. Lighting doesn't count, or a scene on a mouse would
+    /// raise the question each time (#447). Reads nothing from the device, which may be gone.
+    fn unsaved(&self) -> Option<String> {
+        None
+    }
     /// The changes that show `scene` here, through `set`. Never an `Action` control (save,
     /// apply, reset) and never a write to flash: a scene is a look, not a saved setting.
     fn scene(&self, _scene: &Scene) -> ScenePlan {
@@ -814,6 +877,18 @@ pub trait Device: Send {
     /// Whether the device came back, or lost what was written, since the last call, and how.
     /// The worker asks after each read and may then restore the saved settings.
     fn take_reconnected(&mut self) -> Option<Reconnect> {
+        None
+    }
+    /// Whether this driver reports through `take_changed`. The worker then reads before any
+    /// change sent to a dead or closed handle, not only before one that takes effect at once.
+    /// The AK820 doesn't: it compares a key, macro or picture right before replacing it (#411).
+    fn tells_changes(&self) -> bool {
+        false
+    }
+    /// What the reads since the last call found changed on the device. The driver's own writes
+    /// don't count, nor does what is loaded for the first time. The worker asks after each read,
+    /// also a failed one, and refuses the commands sent before the page showed the change (#411).
+    fn take_changed(&mut self) -> Option<Changed> {
         None
     }
     /// A blocking wait for the device's next pushed event, such as a headset coming back on
@@ -1085,6 +1160,30 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(e.contains("Scroll steps aren't supported"), "{e}");
+    }
+
+    /// #500: not "8 bytes in all macros, the limit is 0".
+    #[test]
+    fn macros_that_cant_be_read_are_the_reason_not_a_limit_of_0() {
+        let mut c = macro_slots();
+        if let Kind::Macros {
+            macros, max_total, ..
+        } = &mut c.kind
+        {
+            macros[0].steps = None;
+            *max_total = 0;
+        }
+        for steps in [vec![], vec![Step::Delay(1)], vec![Step::Delay(1); 9]] {
+            let new = Macro {
+                name: "New".into(),
+                repeat: Some(1),
+                steps: Some(steps),
+                bound: false,
+            };
+            let e = c.apply(&Value::Macro(1, new)).unwrap_err().to_string();
+            assert!(e.contains("can't read any macro"), "{e}");
+            assert!(!e.contains("limit"), "{e}");
+        }
     }
 
     #[test]

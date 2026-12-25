@@ -1,0 +1,78 @@
+import { Button } from "std-widgets.slint";
+import { ConfirmBody } from "confirm-popup.slint";
+import { Backend } from "model.slint";
+import { Theme } from "theme.slint";
+
+// Asks before quitting drops edits or cuts an upload short (see glue::on_close). Part of the
+// window rather than a popup, so it stays centred when the window appears from the tray and
+// gets its size.
+export component QuitQuestion inherits Rectangle {
+    callback keep-open();
+    background: Theme.page.with-alpha(0.85);
+
+    TouchArea { } // swallows clicks on the page behind
+
+    FocusScope {
+        // Tab stays between the two buttons: the page behind is out of use
+        capture-key-pressed(e) => {
+            if e.text == Key.Escape {
+                root.keep-open();
+                return accept;
+            }
+            if e.text == Key.Tab || e.text == Key.Backtab {
+                if keep.has-focus {
+                    quit.focus();
+                } else {
+                    keep.focus();
+                }
+                return accept;
+            }
+            reject
+        }
+
+        panel := ConfirmBody {
+            width: min(root.width - 40px, max(26rem, panel.min-width));
+            height: panel.preferred-height;
+
+            title := Text {
+                text: "Quit now?";
+                font-size: 1.25rem;
+                font-weight: 700;
+                color: Theme.text;
+                wrap: word-wrap;
+            }
+
+            consequence := Text {
+                text: "You would lose:\n" + Backend.unsaved;
+                color: Theme.text;
+                wrap: word-wrap;
+                min-width: 0; // a long name breaks anywhere
+            }
+
+            FlexboxLayout {
+                spacing: Theme.gap;
+                alignment: end;
+
+                // what would be lost again, so a screen reader says it with the focus
+                keep := Button {
+                    text: "Keep open";
+                    accessible-description: title.text + " " + consequence.text;
+                    clicked => {
+                        root.keep-open();
+                    }
+                }
+
+                quit := Button {
+                    text: "Quit anyway";
+                    clicked => {
+                        Backend.quit-anyway();
+                    }
+                }
+            }
+        }
+    }
+
+    init => {
+        keep.focus();
+    }
+}

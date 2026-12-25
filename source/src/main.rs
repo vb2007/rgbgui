@@ -1,12 +1,16 @@
 // Prevent console window in addition to Slint window in Windows release builds when, e.g., starting the app via file manager. Ignored on other platforms.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[cfg(not(test))]
+#[macro_use(eprintln)] // the one that can't panic (#408)
+extern crate rgbgui;
+
 use rgbgui::instance::{self, Request};
 use rgbgui::scene::SceneArg;
 use rgbgui::worker::Command;
 use std::error::Error;
-use std::rc::Rc;
-use std::time::Duration;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 // needs Slint debug info, which only debug builds carry (build.rs)
 mod animation;
@@ -54,8 +58,16 @@ fn main() -> Result<(), Box<dyn Error>> {
         .any(|a| a.to_string_lossy().starts_with("--apply"))
     {
         let mock = std::env::var_os("RGBGUI_MOCK").is_some();
-        let here = || rgbgui::worker::apply(rgbgui::devices::detect());
+        let stop = Arc::new(AtomicBool::new(false));
+        let hurry = stop.clone();
+        // the process ends by itself once the restore is done
+        end_on_signals(|| (), move || hurry.store(true, Ordering::Release));
+        let here = || rgbgui::worker::apply(rgbgui::devices::detect(), &stop);
         std::process::exit(apply_command(&args, mock, instance::runtime_dir, here));
+    }
+    // before anything that opens a device or asks a running instance (#472)
+    if !args.is_empty() {
+        std::process::exit(other_options(&args));
     }
     // One instance per user (#105). Mock runs drive no hardware, so they skip the guard and
     // never meet a real instance or each other.
@@ -75,6 +87,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     slint::set_xdg_app_id("io.github.vb2007.rgbgui")?;
     let closer = guard.as_ref().map(|g| g.closer());
     let connection = glue::connect(&ui);
+    connection.finish_at_exit(closer.clone());
     // shortcut: the socket is bound in `instance::start`, before the window and the worker
     // exist; a request in that cold start waits in the backlog until this handler runs. A
     // `--scene` client gives up after 2 s ("didn't answer"), yet its scene still applies once
@@ -89,17 +102,22 @@ fn main() -> Result<(), Box<dyn Error>> {
         let send = connection.sender();
         rgbgui::resume::watch(move || send(Command::Restore));
     }
-    // The one way the app quits (closing the window, the tray's Quit): it marks the instance
-    // closing inside the loop, before the loop stops, so a launch whose show arrives
+    // The one way the app quits (closing the window, the tray's Quit, a signal): it marks the
+    // instance closing inside the loop, before the loop stops, so a launch whose show arrives
     // meanwhile gets no ack and waits for the lock instead of trusting a vanishing window.
     // A visible tray icon keeps the loop running, so closing the window must quit explicitly.
-    let quit: Rc<dyn Fn()> = Rc::new(move || {
+    let quit = move || {
         if let Some(closer) = &closer {
             closer.close();
         }
         let _ = slint::quit_event_loop();
-    });
-    let tray = glue::tray(&ui, &connection, quit.clone());
+    };
+    let ended = quit.clone();
+    let ended = move || {
+        let _ = slint::invoke_from_event_loop(ended);
+    };
+    end_on_signals(ended, connection.hurry());
+    let tray = glue::tray(&ui, &connection);
     let close_to_tray = tray.as_ref().map(|t| t.as_weak());
     glue::on_close(
         &ui,
@@ -110,7 +128,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             // the window would leave the app running invisibly, so close quits as usual
             tray.is_some_and(|t| t.get_close_to_tray()) && glue::tray_host_ready()
         },
-        move || quit(),
+        quit,
     );
     let run = ui.run();
     // shortcut: a launch whose show is already queued when the loop stops some other way (the
@@ -121,11 +139,30 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     // no live menu while the queued writes drain
     drop(tray);
-    run?;
-    connection.finish(Duration::from_secs(15));
+    let ended = end(run, connection, guard);
+    // About gives the focus back to a field when it goes; with the window going too, Slint 1.19
+    // panics over the field's size in rem (#470). After the writes, so nothing here can cost one.
+    glue::close_popups(&ui);
+    ended
+}
+
+/// After the event loop: lets the queued device writes finish, also when the loop ended with
+/// an error (the compositor went away, #427), then returns that error.
+fn end(
+    run: Result<(), slint::PlatformError>,
+    connection: glue::Connection,
+    guard: Option<instance::Guard>,
+) -> Result<(), Box<dyn Error>> {
+    connection.finish(glue::DRAIN);
     // released only now, after the worker has finished with the devices
     drop(guard);
-    Ok(())
+    Ok(run?)
+}
+
+fn end_on_signals(ended: impl FnOnce() + Send + 'static, hurry: impl FnOnce() + Send + 'static) {
+    if let Err(e) = rgbgui::signals::on_end(ended, hurry) {
+        eprintln!("rgbgui: a shutdown or Ctrl+C may cut off a device write: {e}");
+    }
 }
 
 /// Answers the instance socket's requests (#105, #143, #82): a later launch brings the
@@ -254,6 +291,38 @@ fn apply_command(
     }
 }
 
+/// `--version`, `--help`, or anything rgbgui doesn't know, which must not open the app (#472).
+fn other_options(args: &[std::ffi::OsString]) -> i32 {
+    use std::io::Write;
+    let usage = format!(
+        "usage: rgbgui [--scene <scene> | --apply | --version | --help]
+
+Without an option, rgbgui opens the app.
+
+  --scene <scene>  show a scene on every device through the running app:
+                   {},
+                   or {}
+  --apply          write back the saved settings of each device whose \"Restore on
+                   reconnect\" switch is on
+  --version        print the version
+  --help           print this text",
+        rgbgui::scene::FORMS,
+        rgbgui::scene::NAME_RULE
+    );
+    let text = match args {
+        [arg] if arg == "--version" => concat!("rgbgui ", env!("CARGO_PKG_VERSION")).to_string(),
+        [arg] if arg == "--help" => usage,
+        _ => {
+            let args: Vec<_> = args.iter().map(|a| a.to_string_lossy()).collect();
+            eprintln!("rgbgui: unknown option: {}\n{usage}", args.join(" "));
+            return 2;
+        }
+    };
+    // not println!, which panics if nobody reads it any more
+    let _ = writeln!(std::io::stdout(), "{text}");
+    0
+}
+
 /// `rgbgui --scene <scene>` (#143): hands the scene to the running instance in `runtime_dir`
 /// and returns the exit code. It never starts a worker of its own.
 fn scene_command(
@@ -321,10 +390,14 @@ mod tests {
         let xdg = PathBuf::from(std::env::var_os("XDG_CONFIG_HOME").unwrap());
         assert!(xdg.starts_with(&temp), "{}", xdg.display());
         let one = rgbgui::config::Settings::from([("a".to_string(), "1".to_string())]);
-        rgbgui::config::save_in("forgot.conf", "test", &one).unwrap();
         // demo mode's own directory, which comes before XDG_CONFIG_HOME
-        let demo = temp.join(format!("rgbgui-demo-config-{}", std::process::id()));
-        assert!(demo.join("rgbgui/forgot.conf").exists());
+        let demo = rgbgui::config::file_path("forgot.conf").unwrap();
+        assert!(demo.starts_with(&temp) && !demo.starts_with(&xdg));
+        rgbgui::config::save_in("forgot.conf", "test", &one).unwrap();
+        assert!(demo.exists());
+        // and a driver's backups (#371)
+        let backup = rgbgui::devices::backup_root();
+        assert!(backup.starts_with(&temp), "{}", backup.display());
     }
 
     #[test]

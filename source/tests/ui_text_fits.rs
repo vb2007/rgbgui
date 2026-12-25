@@ -51,6 +51,12 @@ const ALLOWED: &[(&str, &str, &str, &str)] = &[
          cursor key's value in full, and so does the key's accessible description",
     ),
     (
+        "widgets/keyboard.slint",
+        "scroll-height",
+        "ScrollView",
+        "the keyboard picture: its keys have set heights and no wrapped text (#376)",
+    ),
+    (
         "widgets/search-list.slint",
         "elide",
         "root.items[idx]",
@@ -103,6 +109,13 @@ const ALLOWED: &[(&str, &str, &str, &str)] = &[
         "the button is as wide as its caption (the key column floors at its min width, at \
          least 140 px); the longest caption is \"Pick a key\", and when the row wouldn't fit \
          the 636 px editor of a 960 px window, Press/Release moves under the key (#246)",
+    ),
+    (
+        "widgets/keyboard.slint",
+        "button",
+        "\"Apply to selected \" + root.noun + \"s\"",
+        "\"keys\" or \"buttons\": 25 characters at most, which fit the page of a 960 px window \
+         at twice the usual font",
     ),
     (
         "widgets/strip.slint",

@@ -111,6 +111,11 @@ export component PicturePicker inherits VerticalLayout {
         spacing: Theme.gap;
 
         Edged {
+            takes-press: root.enabled && !root.uploading && !path.has-focus;
+            focus-field => {
+                path.focus();
+            }
+
             path := LineEdit {
                 placeholder-text: "Path to a PNG, JPEG or GIF file";
                 accessible-label: root.label + " file path";
@@ -179,6 +184,7 @@ export component PicturePicker inherits VerticalLayout {
             enabled: root.enabled && root.loaded;
             clicked => {
                 if !root.uploading {
+                    upload.focus(); // see fit-combobox.slint, show-list
                     confirm.show();
                 }
             }

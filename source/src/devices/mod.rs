@@ -19,8 +19,10 @@
 //! meanwhile (#82).
 
 use crate::model::Device;
+use crate::transport::hidraw::HidrawNode;
+use std::ffi::OsString;
 use std::fs::{File, TryLockError};
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 pub mod ajazz_ak820_max;
@@ -59,6 +61,24 @@ drivers! {
     gigabyte_rtx4060ti,
 }
 
+/// The devices of one model with their ids, in port order: the first has the plain `id`, which
+/// the saved settings of a single one are under, and each further one has its port added, so
+/// a change never reaches another one (#424). Node numbers can differ at every start.
+fn unit_ids(id: &str, mut nodes: Vec<HidrawNode>) -> Vec<(String, HidrawNode)> {
+    nodes.sort_by(|a, b| a.phys.cmp(&b.phys));
+    let ids = nodes.into_iter().enumerate();
+    ids.map(|(i, node)| match i {
+        0 => (id.to_string(), node),
+        _ => (format!("{id}:{}", node.phys), node),
+    })
+    .collect()
+}
+
+/// Set once a live write test was opted in to, and taken once: a second open of the file would
+/// wait on this process's own lock.
+#[cfg(test)]
+static LIVE_LOCK: std::sync::OnceLock<Option<File>> = std::sync::OnceLock::new();
+
 /// True only when `RGBGUI_LIVE_WRITE` names exactly this test (its full path, as
 /// `cargo test` prints it). Write tests call it first and return when it says no. When it
 /// says yes, the test process holds the live lock until it exits.
@@ -68,9 +88,7 @@ pub fn live_write_opt_in(test: &str) -> bool {
         eprintln!("{test}: skipped, it writes to hardware; set RGBGUI_LIVE_WRITE={test} to run it");
         return false;
     }
-    // taken once: a second open of the file would wait on this process's own lock
-    static LOCK: std::sync::OnceLock<Option<File>> = std::sync::OnceLock::new();
-    LOCK.get_or_init(|| {
+    LIVE_LOCK.get_or_init(|| {
         // without a runtime directory there is no app to keep away either
         let file = File::options()
             .create(true)
@@ -85,6 +103,57 @@ pub fn live_write_opt_in(test: &str) -> bool {
         Some(file)
     });
     true
+}
+
+/// Where drivers save what they're about to overwrite: `$XDG_DATA_HOME/rgbgui/backup`, or
+/// `~/.local/share/rgbgui/backup`. Unit tests and demo mode get a private folder, so a test's
+/// data never looks like a real backup (#371); an opted-in live write test keeps the real one.
+pub fn backup_root() -> PathBuf {
+    #[cfg(test)]
+    let live = LIVE_LOCK.get().is_some();
+    #[cfg(not(test))]
+    let live = false;
+    let private = match live {
+        true => None,
+        false => crate::config::private_dir("backup"),
+    };
+    private
+        .unwrap_or_else(|| user_data_dir(|name| std::env::var_os(name)))
+        .join("backup")
+}
+
+/// Writes backup files into `dir` and syncs them, so they outlive a power cut during the device
+/// write they're made for. An error must stop that write.
+pub fn write_backup<N: AsRef<Path>, B: AsRef<[u8]>>(
+    dir: &Path,
+    files: impl IntoIterator<Item = (N, B)>,
+) -> io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    for (name, bytes) in files {
+        let path = dir.join(name);
+        let mut file = File::create(&path)?;
+        let written = file
+            .write_all(bytes.as_ref())
+            .and_then(|()| file.sync_all());
+        written.inspect_err(|_| {
+            // whole or not, it may not outlive a power cut, so the next try mustn't find it
+            let _ = std::fs::remove_file(&path);
+        })?;
+    }
+    // The folder, `backup` and `rgbgui`: any of them may be new. An error is ignored: some file
+    // systems can't sync a folder, and no save would work there.
+    for dir in dir.ancestors().take(3) {
+        let _ = File::open(dir).and_then(|d| d.sync_all());
+    }
+    Ok(())
+}
+
+fn user_data_dir(var: impl Fn(&str) -> Option<OsString>) -> PathBuf {
+    var("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .or_else(|| var("HOME").map(|h| PathBuf::from(h).join(".local/share")))
+        .unwrap_or_else(std::env::temp_dir)
+        .join("rgbgui")
 }
 
 fn live_lock_path() -> Option<PathBuf> {
@@ -161,8 +230,43 @@ mod tests {
         file.lock().unwrap();
         assert!(held(&path));
         drop(file);
-        assert!(!held(&path), "released with the guard");
+        crate::until_closed(|| !held(&path));
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_test_never_backs_up_to_the_users_folder() {
+        let root = backup_root();
+        assert!(root.starts_with(std::env::temp_dir()), "{}", root.display());
+        // the app does, where it always has
+        let user = |set: &[(&str, &str)]| {
+            user_data_dir(|n| set.iter().find(|(k, _)| *k == n).map(|(_, v)| v.into()))
+        };
+        assert_eq!(
+            user(&[("HOME", "/home/u")]),
+            Path::new("/home/u/.local/share/rgbgui")
+        );
+        let both = [("HOME", "/home/u"), ("XDG_DATA_HOME", "/data")];
+        assert_eq!(user(&both), Path::new("/data/rgbgui"));
+    }
+
+    #[test]
+    fn a_backup_is_written_whole_or_fails() {
+        let root = backup_root().join(format!("write-backup-{}", std::process::id()));
+        let dir = root.join("dev-1");
+        write_backup(&dir, [("a.bin", vec![1, 2]), ("b.bin", vec![])]).unwrap();
+        write_backup(&dir, [("c.bin", [3])]).unwrap();
+        let read = |n: &str| std::fs::read(dir.join(n)).unwrap();
+        assert_eq!(
+            [read("a.bin"), read("b.bin"), read("c.bin")],
+            [vec![1, 2], vec![], vec![3]]
+        );
+        assert!(write_backup(&dir.join("a.bin"), [("d.bin", [4])]).is_err());
+        // a file that couldn't be written isn't left behind as a backup (#425)
+        std::os::unix::fs::symlink("/dev/full", dir.join("e.bin")).unwrap();
+        assert!(write_backup(&dir, [("e.bin", [5])]).is_err());
+        assert!(dir.join("e.bin").symlink_metadata().is_err());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     fn panics() -> io::Result<Vec<Box<dyn Device>>> {

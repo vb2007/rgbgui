@@ -422,6 +422,8 @@ mod tests {
                 status: rgbgui::worker::Status::Ok,
                 controls: vec![],
                 seq,
+                unsaved: None,
+                version: 0,
             })
         };
         assert!(!s.observe(&reply(6)) && s.observe(&reply(7)));
