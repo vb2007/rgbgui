@@ -186,3 +186,18 @@ fn a_picture_is_never_compared_with_another_ones_colours() {
     let saved = backups(dev.backup_dir.take().unwrap());
     assert_eq!(saved, [("picture-2.bin".into(), [9; 3 * 128].to_vec())]);
 }
+
+/// A restore's picture is the one the page shows from then on: the next Apply isn't refused.
+#[test]
+fn a_restored_picture_counts_as_shown() {
+    let mut dev = showing([1; 3]);
+    let mut replies = stored_picture([1; 3]);
+    replies.extend([hex(PICTURE_1); 2]); // before the first page and after the last
+    dev.link.as_mut().unwrap().0.transport.replies = replies;
+    let restored = RestoreWrite::Picture(0, Box::new([[7; 3]; 128]));
+    assert!(dev.restore_write(restored).unwrap());
+    dev.set("keys", &Value::LedColor(5, RED)).unwrap();
+    apply(&mut dev, [7; 3]).unwrap();
+    assert_eq!(uploaded(&dev)[7..], encode_userpic(&with_red([7; 3])));
+    backups(dev.backup_dir.take().unwrap());
+}

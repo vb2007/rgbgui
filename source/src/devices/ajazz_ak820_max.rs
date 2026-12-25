@@ -21,6 +21,8 @@ pub mod op {
     pub const SET_DEBOUNCE: u8 = 0x11;
     pub const SET_SLEEP: u8 = 0x12;
     pub const SET_CLOCK: u8 = 0x28;
+    /// Factory reset (PROTOCOL.md §5.2): on no list, only `Link::factory_reset` sends it.
+    pub const FACTORY_RESET: u8 = 0x02;
     /// Screen picture announce and data: on no allowlist; only `Link::upload_screen` sends
     /// them, after `screen_upload_ok`.
     pub const SCREEN_START: u8 = 0xA5;
@@ -486,19 +488,24 @@ pub struct KeyCap {
     pub led_index: u8,
 }
 
-/// A key's name for messages: `The "F10" key`, with left or right where two keys share a label
-/// (Shift, Ctrl, Alt); `This key` for a slot that isn't a key.
-fn key_name(slot: usize) -> String {
-    let Some(k) = KEYS.iter().find(|k| usize::from(k.led_index) == slot) else {
-        return "This key".into();
-    };
+/// A key's side and label: left or right where two keys share a label (Shift, Ctrl, Alt).
+fn key_label(slot: usize) -> Option<(&'static str, &'static str)> {
+    let k = KEYS.iter().find(|k| usize::from(k.led_index) == slot)?;
     let twins: Vec<_> = KEYS.iter().filter(|o| o.label == k.label).collect();
     let side = match twins.len() {
         2 if twins.iter().all(|o| o.x >= k.x) => "left ",
         2 => "right ",
         _ => "",
     };
-    format!("The {side}\"{}\" key", k.label)
+    Some((side, k.label))
+}
+
+/// A key's name for messages: `The "F10" key`, `The left "Shift" key`; `This key` for a slot
+/// that isn't a key.
+fn key_name(slot: usize) -> String {
+    key_label(slot).map_or("This key".into(), |(side, label)| {
+        format!("The {side}\"{label}\" key")
+    })
 }
 
 const fn k(label: &'static str, x: f32, y: f32, w: f32, led_index: u8) -> KeyCap {
@@ -606,7 +613,7 @@ pub const KEYS: &[KeyCap] = &[
 use super::{backup_root, write_backup};
 use crate::model::{
     Action, Control, Device, DeviceKind, Key, Kind, Macro, MacroSize, Rgb, Scene, ScenePlan, Step,
-    StepKind, Value, after_write, refusal,
+    StepKind, Value, after_write, is_refusal, refusal,
 };
 use crate::transport::hidraw::{self, Hidraw};
 use std::collections::BTreeMap;
@@ -625,6 +632,8 @@ const POST_SET: Duration = Duration::from_secs(2);
 /// Faster cadences stalled the endpoint on other boards of this family.
 const PAGE_GAP: Duration = Duration::from_millis(100);
 const UPLOAD_INTERVAL: Duration = Duration::from_secs(10);
+/// Silence after a factory reset: its ~4 s with room to spare (the board may re-enumerate).
+const RESET_QUIET: Duration = Duration::from_secs(8);
 /// A screen announce is answered 100 ms later. It goes out at most 10 times in all (the vendor
 /// app resends it up to 10 times, so 11).
 const SCREEN_READY_DELAY: Duration = Duration::from_millis(100);
@@ -866,6 +875,18 @@ impl<T: Transport, C: Clock> Link<T, C> {
 }
 
 impl<T: Transport, C: Clock> Link<T, C> {
+    /// The factory reset, `02` and nothing else: the only path for its opcode, with a frame it
+    /// builds itself. Waits out the usual quiet, then holds `RESET_QUIET` of silence.
+    pub fn factory_reset(&mut self) -> io::Result<()> {
+        let report = packet(op::FACTORY_RESET, &[]);
+        let p = self.pacing;
+        self.wait_until(p.quiet_until.max(p.last_transfer + PRE_SET));
+        let sent = self.transport.set(&report);
+        self.pacing.last_transfer = self.clock.now();
+        self.pacing.quiet_until = self.pacing.last_transfer + RESET_QUIET;
+        sent
+    }
+
     /// A screen picture: the `0xA5` announce until the board answers ready, then the `0x25`
     /// pages. The only path for either opcode, and only for an upload `screen_upload_ok`
     /// accepts. Shares the upload cooldown, counted from its end (the pages outlast
@@ -2837,6 +2858,13 @@ pub fn load_next<T: Transport, C: Clock>(
     Ok(true)
 }
 
+/// Every layer and macro as the board has them now, about 40 s.
+fn load_all<T: Transport, C: Clock>(link: &mut Link<T, C>) -> io::Result<Stored> {
+    let mut stored = Stored::new();
+    while load_next(link, &mut stored, &|| false)? {}
+    Ok(stored)
+}
+
 /// The slot's page, read now. Refused if it isn't as loaded.
 fn read_unchanged<T: Transport, C: Clock>(
     link: &mut Link<T, C>,
@@ -2972,10 +3000,10 @@ pub fn write_macro<T: Transport, C: Clock>(
     let got = decode_macro_steps(&after);
     stored.macros[usize::from(slot)] = Some(after);
     if got.as_ref() != Some(&want) {
-        return Err(io::Error::other(format!(
-            "macro {} read back as {got:?}",
-            slot + 1
-        )));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("macro {} read back as {got:?}", slot + 1),
+        ));
     }
     Ok(())
 }
@@ -3084,6 +3112,472 @@ fn is_vendor_node(interface: Option<u8>, descriptor: &[u8]) -> bool {
     interface == Some(2) && descriptor.starts_with(&[0x06, 0xFF, 0xFF, 0x09, 0x02])
 }
 
+/// The factory reset and its restore (#183). The reset waits for a full keymap and macro load,
+/// as its backup needs them; the restore for a backup and a full load after the reset.
+fn reset_controls(
+    loaded: bool,
+    latest: Option<&std::path::Path>,
+    note: &str,
+    left: &str,
+) -> Vec<Control> {
+    let group = "Factory reset";
+    let readout =
+        |id, label, text: String| Control::new(id, label, Kind::Readout(text)).group(group);
+    let action = |id, label, enabled| Control {
+        enabled,
+        ..Control::new(id, label, Kind::Action).group(group)
+    };
+    let backup = latest.and_then(reset_secs);
+    let unrestored = latest.is_some_and(|p| !p.join(RESTORED).exists());
+    let mut v = vec![
+        readout(
+            "reset_lost",
+            "Lost for good",
+            "Pairings, switch values, maybe screen contents".into(),
+        ),
+        readout(
+            "reset_not_backed_up",
+            "Not backed up",
+            "Other per-key pictures, other effects' colours".into(),
+        ),
+        action("factory_reset", "Factory reset", loaded && !unrestored).confirm(
+            // no longer than this: at a 29 px font, one line more fills the smallest window
+            "This erases the keyboard's Bluetooth and 2.4 GHz pairings, and it can't be undone. \
+             Keymaps, macros, settings and the current lighting are backed up first, for \
+             \"Restore from backup\". That takes about a minute, and closing RGB GUI doesn't stop \
+             the reset. Not backed up: Custom preset switch values, other effects' colours, \
+             per-key pictures not shown now, and the screen's pictures and animation, which may be \
+             erased. The report rate, OS detection and key modes may be reset, and aren't restored.",
+        ),
+        readout(
+            "reset_backup",
+            "Last backup",
+            match (backup, unrestored) {
+                (None, _) => "None yet".into(),
+                (Some(secs), false) => format!("{RESET_DIR}{secs}"),
+                (Some(secs), true) => format!("{RESET_DIR}{secs} (not restored)"),
+            },
+        ),
+        action(
+            "factory_restore",
+            "Restore from backup",
+            loaded && backup.is_some(),
+        )
+        .confirm(
+            "The keymaps, macros, settings and lighting of the last backup replace what is on the \
+             keyboard now. The keys, macros and per-key picture they replace are saved first, in \
+             RGB GUI's backup folder. Reading the keyboard takes about a minute, then each change a \
+             few seconds: leave it plugged in.",
+        ),
+    ];
+    // whenever a button is greyed, a readout says why
+    if !loaded {
+        let why = "Waits until keymaps and macros have loaded".into();
+        v.insert(2, readout("reset_wait", "Reset and restore", why));
+    }
+    if unrestored {
+        let why = "Restore the last backup first".into();
+        v.insert(2, readout("reset_unrestored", "Factory reset", why));
+    }
+    if !note.is_empty() {
+        v.push(readout("restore_note", "Restore", note.into()));
+    }
+    if !left.is_empty() {
+        v.push(readout("restore_left", "Not restored", left.into()));
+    }
+    v
+}
+
+/// The file in the backup folder listing what the last restore left out, one item a line.
+const NOT_RESTORED: &str = "not-restored.txt";
+
+/// The "Not restored" readout: the items, or when they don't fit its 52 characters, how many
+/// and the file that lists them all.
+fn left_readout(left: &[String]) -> String {
+    let all = left.join(", ");
+    if all.len() <= 52 {
+        all
+    } else {
+        format!("{} items, listed in {NOT_RESTORED}", left.len())
+    }
+}
+
+/// A refused restore write, named for the "Not restored" list.
+fn restore_item(write: &RestoreWrite) -> String {
+    match write {
+        RestoreWrite::Frame(name, _) => name.clone(),
+        RestoreWrite::Slot(layer, slot, _) => match key_label(usize::from(*slot)) {
+            Some((side, label)) => format!("{side}{label} ({})", layer.label()),
+            None => format!("slot {slot} ({})", layer.label()),
+        },
+        RestoreWrite::Macro(slot, ..) => format!("macro {}", slot + 1),
+        RestoreWrite::Picture(..) => "per-key picture".into(),
+    }
+}
+
+/// The folders a factory reset's backup goes in: `ak820max-reset-<unix secs>`.
+/// shortcut: one folder series for every AK820 MAX; add the board's USB path to the name if
+/// two are ever plugged in, so one's restore can't pick the other's backup.
+const RESET_DIR: &str = "ak820max-reset-";
+
+/// The mark a restore that ran to the end leaves in its backup folder. Until it's there, a new
+/// reset is refused: its backup of the factory state would become the newest and hide this one.
+const RESTORED: &str = "restored";
+
+/// What a factory reset loses that this driver can read, saved just before it so a restore
+/// finds it after a restart too. Layers by `Layer::index`; `extra` is device layers 5..7 (UI
+/// layer 2's key-mode rows), kept for the record.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResetBackup {
+    layers: [Keymap; 6],
+    extra: [Keymap; 3],
+    /// Raw 256-byte blobs by slot.
+    macros: Vec<Vec<u8>>,
+    /// The settings' write frames, by name (`settings_frames`).
+    settings: Vec<(String, Report)>,
+    /// The per-key picture, when the board showed it (picture mode).
+    picture: Option<[[u8; 3]; 128]>,
+}
+
+/// The settings a backup holds, in the order a restore writes them: the active layer before
+/// the switch preset, which belongs to a layer and is written for layer 0 only.
+const SETTINGS: [&str; 6] = [
+    "lighting", "options", "debounce", "sleep", "layer", "preset",
+];
+
+/// Each of `SETTINGS`' write frames for `s`; `None` where its value doesn't encode.
+fn settings_frames(s: &State) -> Vec<(&'static str, Option<Report>)> {
+    let options = [0, s.options[0], s.options[1], s.options[2]];
+    let frames = [
+        encode_ledparam(&s.led),
+        Some(packet(op::SET_KBOPTION, &options)),
+        encode_debounce(s.debounce),
+        encode_sleep(s.sleep),
+        encode_layer(s.profile),
+        encode_hall_preset(s.hall_preset),
+    ];
+    SETTINGS.into_iter().zip(frames).collect()
+}
+
+/// A backed-up settings frame rebuilt through its encoder from its own bytes; equal to it only
+/// if it's exactly what `settings_frames` writes under that name (opcode, ranges, checksum).
+fn rebuild_setting(name: &str, r: &Report) -> Option<Report> {
+    match name {
+        "lighting" => encode_ledparam(&LedParam {
+            mode: r[1],
+            speed: r[2],
+            brightness: r[3],
+            flags: r[4],
+            rgb: [r[5], r[6], r[7]],
+        }),
+        "options" => Some(packet(op::SET_KBOPTION, &[0, r[2], r[3], r[4]])),
+        "debounce" => encode_debounce(r[2]),
+        "sleep" => {
+            encode_sleep([0, 1, 2, 3].map(|i| u16::from_le_bytes([r[8 + 2 * i], r[9 + 2 * i]])))
+        }
+        "preset" => encode_hall_preset(r[1]),
+        "layer" => encode_layer(r[1]),
+        _ => None,
+    }
+}
+
+fn to_hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+fn from_hex(s: &str) -> Option<Vec<u8>> {
+    s.len()
+        .is_multiple_of(2)
+        .then(|| {
+            (0..s.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok())
+                .collect()
+        })
+        .flatten()
+}
+
+impl ResetBackup {
+    /// Writes the backup to `dir` durably: into a hidden `.<name>.partial` folder beside it,
+    /// every file and the folder synced, then renamed into place and the parent synced. A
+    /// failed save removes the partial folder, which `latest_reset_backup` never picks.
+    fn save(&self, dir: &std::path::Path) -> io::Result<()> {
+        let no_name = || io::Error::other("a backup folder needs a name and a parent");
+        let parent = dir.parent().ok_or_else(no_name)?;
+        let name = dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(no_name)?;
+        let partial = parent.join(format!(".{name}.partial"));
+        let _ = std::fs::remove_dir_all(&partial);
+        let moved = self
+            .write_parts(&partial)
+            .and_then(|()| std::fs::rename(&partial, dir));
+        if moved.is_err() {
+            let _ = std::fs::remove_dir_all(&partial);
+            return moved;
+        }
+        // not known to be on disk: gone again, so it can't stand as a backup
+        let synced = std::fs::File::open(parent).and_then(|f| f.sync_all());
+        if synced.is_err() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        synced
+    }
+
+    /// `save` for the reset, which goes ahead only once the backup has read back whole. The error
+    /// says so: the system's own ("No space left on device") would read as the keyboard's.
+    fn save_checked(&self, dir: &std::path::Path) -> io::Result<()> {
+        self.save(dir).map_err(|e| {
+            io::Error::other(format!(
+                "backing up to {} failed ({e}), so no reset was sent",
+                dir.display()
+            ))
+        })?;
+        match Self::load(dir) {
+            Ok(back) if back == *self => Ok(()),
+            // gone again, so it doesn't stand as an unrestored backup that blocks the next try
+            read => {
+                let _ = std::fs::remove_dir_all(dir);
+                let why = read.err().map_or("it differs".into(), |e| e.to_string());
+                Err(io::Error::other(format!(
+                    "the backup didn't read back whole ({why}), so no reset was sent"
+                )))
+            }
+        }
+    }
+
+    fn write_parts(&self, dir: &std::path::Path) -> io::Result<()> {
+        let flat = |m: &Keymap| m.as_flattened().to_vec();
+        let mut files = Vec::new();
+        for layer in Layer::ALL {
+            files.push((
+                format!("{}.bin", layer.id()),
+                flat(&self.layers[layer.index()]),
+            ));
+        }
+        for (i, m) in self.extra.iter().enumerate() {
+            files.push((format!("layer{}.bin", i + 5), flat(m)));
+        }
+        for (i, m) in self.macros.iter().enumerate() {
+            files.push((format!("macro-{:02}.bin", i + 1), m.clone()));
+        }
+        let mut lines: String = self
+            .settings
+            .iter()
+            .map(|(name, r)| format!("{name} {}\n", to_hex(r)))
+            .collect();
+        // the picture's line says whether it was backed up, so a lost picture.bin is noticed
+        lines += if self.picture.is_some() {
+            "picture yes\n"
+        } else {
+            "picture no\n"
+        };
+        files.push(("settings.txt".into(), lines.into_bytes()));
+        if let Some(p) = &self.picture {
+            files.push(("picture.bin".into(), p.concat()));
+        }
+        write_backup(dir, files)
+    }
+
+    /// Reads a backup back, refusing one with a missing, wrong-sized or extra part: every
+    /// keymap and macro, the six `SETTINGS` in order, and the picture its line names. Other
+    /// files (`restore-plan.txt`, the restored mark) are ignored.
+    fn load(dir: &std::path::Path) -> io::Result<Self> {
+        let bad = |what: &str| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{}: {what} is missing or damaged", dir.display()),
+            )
+        };
+        let keymap = |name: &str| -> io::Result<Keymap> {
+            let b = std::fs::read(dir.join(name)).map_err(|_| bad(name))?;
+            let mut m = [[0; 4]; 128];
+            (b.len() == 512).then_some(()).ok_or_else(|| bad(name))?;
+            for (slot, code) in m.iter_mut().zip(b.chunks(4)) {
+                slot.copy_from_slice(code);
+            }
+            Ok(m)
+        };
+        let mut layers = [[[0; 4]; 128]; 6];
+        for layer in Layer::ALL {
+            layers[layer.index()] = keymap(&format!("{}.bin", layer.id()))?;
+        }
+        let extra = [
+            keymap("layer5.bin")?,
+            keymap("layer6.bin")?,
+            keymap("layer7.bin")?,
+        ];
+        let macros = (1..=MACRO_SLOTS)
+            .map(|n| {
+                let name = format!("macro-{n:02}.bin");
+                let b = std::fs::read(dir.join(&name)).map_err(|_| bad(&name))?;
+                (b.len() == MACRO_BYTES)
+                    .then_some(b)
+                    .ok_or_else(|| bad(&name))
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        let text =
+            std::fs::read_to_string(dir.join("settings.txt")).map_err(|_| bad("settings.txt"))?;
+        let mut lines = text.lines();
+        let settings = SETTINGS
+            .iter()
+            .map(|want| {
+                let (name, hex) = lines.next()?.split_once(' ')?;
+                let r: Report = from_hex(hex)?.try_into().ok()?;
+                // only the frame its own encoder builds goes out under that name
+                (name == *want && rebuild_setting(name, &r) == Some(r))
+                    .then(|| (name.to_string(), r))
+            })
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| bad("settings.txt"))?;
+        let has_picture = match (lines.next(), lines.next()) {
+            (Some("picture yes"), None) => true,
+            (Some("picture no"), None) => false,
+            _ => return Err(bad("settings.txt")),
+        };
+        let picture = match has_picture.then(|| std::fs::read(dir.join("picture.bin"))) {
+            None => None,
+            Some(Ok(b)) if b.len() == USERPIC_BYTES => {
+                let mut p = [[0; 3]; 128];
+                for (c, rgb) in p.iter_mut().zip(b.chunks(3)) {
+                    c.copy_from_slice(rgb);
+                }
+                Some(p)
+            }
+            Some(_) => return Err(bad("picture.bin")),
+        };
+        Ok(Self {
+            layers,
+            extra,
+            macros,
+            settings,
+            picture,
+        })
+    }
+}
+
+/// The newest reset backup under `root`, if any.
+fn latest_reset_backup(root: &std::path::Path) -> Option<std::path::PathBuf> {
+    std::fs::read_dir(root)
+        .ok()?
+        .flatten()
+        .filter_map(|e| Some((reset_secs(&e.path())?, e.path())))
+        .max_by_key(|(secs, _)| *secs)
+        .map(|(_, path)| path)
+}
+
+/// The number a reset backup folder is named by (`RESET_DIR` and unix seconds).
+fn reset_secs(dir: &std::path::Path) -> Option<u64> {
+    dir.file_name()?
+        .to_str()?
+        .strip_prefix(RESET_DIR)?
+        .parse()
+        .ok()
+}
+
+/// One write of a restore, each through the path that guards it.
+#[derive(Debug, Clone, PartialEq)]
+enum RestoreWrite {
+    Frame(String, Report),
+    Slot(Layer, u8, [u8; 4]),
+    Macro(u8, u16, Vec<Step>),
+    /// The stored picture's number and colours.
+    Picture(u8, Box<[[u8; 3]; 128]>),
+}
+
+/// What a restore writes to bring the board from `now` (and the keymaps and macros loaded
+/// since the reset) back to `backup`, and what it can't put back. Settings first, in
+/// `SETTINGS` order, then the keymaps, macros and picture. The switch preset goes only when
+/// the backup's layer is 0 (`layer_guard`), after the layer frame has put the board there.
+/// shortcut: the rows of mod-tap and DKS keys (layers 1..3, 5..7) aren't restored, and whether
+/// a reset clears the key modes is unverified until #183's sitting; set the modes again, then
+/// the rows. Restore them once the sitting shows what the reset keeps.
+fn plan_restore(
+    backup: &ResetBackup,
+    now: &State,
+    stored: &Stored,
+) -> (Vec<RestoreWrite>, Vec<String>) {
+    let mut writes = Vec::new();
+    let mut skipped = Vec::new();
+    let current: Vec<_> = settings_frames(now);
+    let same = |name: &str, frame: &Report| {
+        current
+            .iter()
+            .any(|(n, f)| *n == name && *f == Some(*frame))
+    };
+    let layer = backup.settings.iter().find(|(n, _)| n == "layer");
+    let layer_moves = layer.is_some_and(|(n, f)| !same(n, f));
+    for (name, frame) in &backup.settings {
+        if name == "preset" {
+            if layer.is_none_or(|(_, f)| f[1] != 0) {
+                skipped.push("switch preset (key layer 2)".into());
+                continue;
+            }
+            // after a layer change, the preset read now was another layer's
+            if same(name, frame) && !layer_moves {
+                continue;
+            }
+        } else if same(name, frame) {
+            continue;
+        }
+        writes.push(RestoreWrite::Frame(name.clone(), *frame));
+    }
+    for layer in [Layer::Base1, Layer::Base2, Layer::Fn] {
+        let Some(map) = stored.layers[layer.index()] else {
+            skipped.push(format!("{} (not loaded)", layer.label()));
+            continue;
+        };
+        for (slot, (want, got)) in backup.layers[layer.index()].iter().zip(map).enumerate() {
+            if *want != got {
+                writes.push(RestoreWrite::Slot(layer, slot as u8, *want));
+            }
+        }
+    }
+    let rows = Layer::AUX
+        .iter()
+        .any(|l| backup.layers[l.index()] != [[0; 4]; 128]);
+    if rows || backup.extra.iter().any(|m| *m != [[0; 4]; 128]) {
+        skipped.push("key-mode rows".into());
+    }
+    // write_macro plays a macro at least once, so compare and plan what it sends
+    let once = |(repeat, steps): (u16, Vec<Step>)| (repeat.max(1), steps);
+    for (slot, blob) in backup.macros.iter().enumerate() {
+        if stored.macros[slot].as_ref() == Some(blob) {
+            continue;
+        }
+        let got = stored.macros[slot]
+            .as_deref()
+            .and_then(decode_macro_steps)
+            .map(once);
+        match decode_macro_steps(blob).map(once) {
+            None => skipped.push(format!("macro {}", slot + 1)),
+            want if want == got => {}
+            Some((repeat, steps)) => writes.push(RestoreWrite::Macro(slot as u8, repeat, steps)),
+        }
+    }
+    if let Some(p) = backup.picture {
+        let lighting = backup.settings.iter().find(|(n, _)| *n == "lighting");
+        let number = lighting.map_or(0, |(_, f)| f[4] >> 4);
+        writes.push(RestoreWrite::Picture(number, Box::new(p)));
+    }
+    (writes, skipped)
+}
+
+/// Opens `node`, or after a re-enumeration (a factory reset may cause one) the board's vendor
+/// node now on the same USB path. Any error searches: the old node may be gone, or now another
+/// device's that this user can't open.
+fn reopen(node: &hidraw::HidrawNode) -> io::Result<Hidraw> {
+    Hidraw::open(node).or_else(|e| {
+        let again = hidraw::find(VID, PID).into_iter().find(|n| {
+            n.phys == node.phys
+                && n.report_descriptor()
+                    .is_ok_and(|d| is_vendor_node(n.interface, &d))
+        });
+        Hidraw::open(&again.ok_or(e)?)
+    })
+}
+
 pub fn probe() -> io::Result<Vec<Box<dyn Device>>> {
     Ok(hidraw::find(VID, PID)
         .into_iter()
@@ -3093,7 +3587,7 @@ pub fn probe() -> io::Result<Vec<Box<dyn Device>>> {
         })
         .map(|node| {
             let id = format!("ajazz_ak820_max:{VID:04x}:{PID:04x}:{}", node.phys);
-            let open = Box::new(move || Hidraw::open(&node));
+            let open = Box::new(move || reopen(&node));
             Box::new(Ak820Max::new(id, open, SystemClock(Instant::now()))) as Box<dyn Device>
         })
         .collect())
@@ -3208,6 +3702,15 @@ struct Ak820Max<T: Transport, C: Clock> {
     /// This board's section in `KEY_MODES`, and its marks (`load_marks`).
     modes_key: String,
     marks: Option<[Mark; 128]>,
+    /// Where backups go (`backup_root()`; a scratch folder in tests): each link's keymap and
+    /// macro backups, and a factory reset's folders.
+    reset_root: std::path::PathBuf,
+    /// No reopen before this, after a factory reset (the board is busy, may re-enumerate).
+    reset_until: Option<Duration>,
+    /// What the last restore did, for its readout.
+    restore_note: String,
+    /// What the last restore left out (`left_readout`).
+    restore_left: String,
     /// Each key's last landed switch record, of this run or an earlier one (`load_values`).
     values: Vec<Option<HallKey>>,
 }
@@ -3234,6 +3737,10 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
             detected: false,
             modes_key: KEY_MODES_ID.into(),
             marks: load_marks(KEY_MODES_ID),
+            reset_root: backup_root(),
+            reset_until: None,
+            restore_note: String::new(),
+            restore_left: String::new(),
             values: load_values(KEY_MODES_ID),
         }
     }
@@ -3303,6 +3810,24 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
         }
     }
 
+    /// After a factory reset: what `keep_hall` kept is gone from the keyboard, or unknown.
+    fn forget_hall(&mut self) {
+        self.values = vec![None; 128];
+        let id = values_id(&self.modes_key);
+        let cleared = crate::config::save_in(KEY_MODES, &id, &Default::default());
+        if let Err(e) = cleared {
+            // a section of its own, so `keep_hall`'s next save doesn't take the notice away
+            crate::config::note_unsaved(
+                &format!("{id}/reset"),
+                format!(
+                    "The keyboard was reset, but RGB GUI can't clear its old switch values and \
+                     would use them after a restart: {e}. Close the app and delete the section \
+                     [{id}] from {KEY_MODES}."
+                ),
+            );
+        }
+    }
+
     /// Saves the key's mark, re-reading the file first so other keys' marks (another board's,
     /// in this model's section) stay. Nothing is written if the mark is already so; a failed
     /// save keeps the old marks.
@@ -3333,8 +3858,292 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
         Ok(())
     }
 
+    /// Whether every keymap layer and macro has been read on this link.
+    fn all_loaded(&self) -> bool {
+        self.stored.loaded() == (Layer::ALL.len(), usize::from(MACRO_SLOTS))
+    }
+
+    /// The keyboard's factory reset (#183), after a backup of everything it loses that this
+    /// driver can read; a backup that can't be read or written refuses it. From the SET on the
+    /// board may have reset, whatever the result, so every cache goes and the link stays shut
+    /// for `RESET_QUIET`. The key-mode marks stay: whether the reset clears the per-key modes
+    /// isn't known, and a kept mark only blocks Fn and refuses non-mode changes on that key
+    /// until its Key mode is picked again.
+    fn factory_reset(&mut self) -> io::Result<()> {
+        if let Some(dir) =
+            latest_reset_backup(&self.reset_root).filter(|d| !d.join(RESTORED).exists())
+        {
+            return Err(refusal(
+                io::ErrorKind::Unsupported,
+                format!(
+                    "the last reset's backup ({}) hasn't been restored: restore it first, or \
+                     move that folder out of {} to reset anyway",
+                    dir.file_name().unwrap_or_default().to_string_lossy(),
+                    self.reset_root.display()
+                ),
+            ));
+        }
+        let loading = || {
+            refusal(
+                io::ErrorKind::Other,
+                "the keymaps and macros are still loading, and the backup needs them",
+            )
+        };
+        self.link()?; // a reopen empties the caches, so check what's loaded after it
+        if !self.all_loaded() {
+            return Err(loading());
+        }
+        let (link, _) = self.link.as_mut().expect("opened above");
+        let read = (|| -> io::Result<_> {
+            // what the page loaded may be hours old: another program's changes since then would be
+            // erased without a copy
+            let stored = load_all(link)?;
+            let state = read_state(link)?;
+            let mut extra = [[[0; 4]; 128]; 3];
+            for (i, m) in (5u8..).zip(extra.iter_mut()) {
+                let pages = read_pages(link, op::GET_KEYMATRIX, i, 0..KEYMAP_PAGES)?;
+                *m = decode_keymap(&pages).ok_or_else(|| io::Error::other("a short layer"))?;
+            }
+            let picture = match state.led.mode {
+                13 => {
+                    let colors = read_picture(link)?
+                        .try_into()
+                        .map_err(|_| io::Error::other("the per-key picture read back short"))?;
+                    // the pages don't say whose they are (#327)
+                    let now = decode_ledparam(&get(link, op::GET_LEDPARAM)?);
+                    if now.is_none_or(|l| l.mode != 13 || l.flags >> 4 != state.led.flags >> 4) {
+                        return Err(refusal(
+                            io::ErrorKind::Other,
+                            "the keyboard's picture changed during the backup, so no reset was \
+                             sent: try again",
+                        ));
+                    }
+                    Some(colors)
+                }
+                _ => None,
+            };
+            Ok((stored, state, extra, picture))
+        })();
+        let (stored, state, extra, picture) = read.map_err(|e| {
+            self.drop_link();
+            match e.raw_os_error() == Some(libc::ENODEV) || is_refusal(&e) {
+                true => e, // the worker knows an unplugged keyboard by it; a refusal says so itself
+                false => io::Error::new(e.kind(), format!("{e}, so no reset was sent")),
+            }
+        })?;
+        let mut layers = [[[0; 4]; 128]; 6];
+        for layer in Layer::ALL {
+            layers[layer.index()] = stored.layers[layer.index()].ok_or_else(loading)?;
+        }
+        let macros = stored.macros.into_iter().collect::<Option<Vec<_>>>();
+        let settings = settings_frames(&state)
+            .into_iter()
+            .map(|(name, frame)| {
+                let frame = frame.ok_or_else(|| {
+                    refusal(
+                        io::ErrorKind::Unsupported,
+                        format!(
+                            "the {name} setting can't be backed up as read, so no reset was \
+                             sent: change it first"
+                        ),
+                    )
+                })?;
+                Ok((name.to_string(), frame))
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        let backup = ResetBackup {
+            layers,
+            extra,
+            macros: macros.ok_or_else(loading)?,
+            settings,
+            picture,
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        // a clock set back must not file it below the newest, which a restore picks
+        let newest = latest_reset_backup(&self.reset_root).and_then(|d| reset_secs(&d));
+        let secs = newest.map_or(now, |n| now.max(n + 1));
+        let dir = self.reset_root.join(format!("{RESET_DIR}{secs}"));
+        backup.save_checked(&dir)?;
+        let (link, _) = self.link()?;
+        let sent = link.factory_reset();
+        self.drop_link();
+        self.state = None;
+        self.stored = Stored::new();
+        // key colours painted but not applied stay, as over a replug
+        let edits = std::mem::take(&mut self.host.edits);
+        self.host = Host {
+            edits,
+            ..Host::default()
+        };
+        self.host.picture = self.host.edited(self.host.picture_number);
+        self.forget_hall();
+        self.picture_read = false;
+        self.backup_dir = None;
+        self.backed_up.clear();
+        self.restore_note.clear();
+        self.restore_left.clear();
+        self.reset_until = Some(self.clock.now() + RESET_QUIET);
+        sent.map_err(|e| {
+            let why = format!("the reset was sent, and the keyboard may have reset anyway ({e})");
+            io::Error::new(e.kind(), why)
+        })
+    }
+
+    /// Writes back what the newest reset backup has and the board now lacks (`plan_restore`),
+    /// each write through its own guarded path. A refused write, or a macro the board keeps
+    /// differently, is counted and named; any other error stops the restore.
+    /// shortcut: the whole restore is one command, so a large keymap difference holds the
+    /// worker (and every other device) for seconds per key; split it if that ever matters.
+    fn restore(&mut self) -> io::Result<()> {
+        self.restore_note.clear();
+        self.restore_left.clear();
+        let dir = latest_reset_backup(&self.reset_root).ok_or_else(|| {
+            refusal(
+                io::ErrorKind::Other,
+                "no factory-reset backup to restore from",
+            )
+        })?;
+        let backup = ResetBackup::load(&dir)?;
+        self.link()?; // a reopen empties the caches, so check what's loaded after it
+        if !self.all_loaded() {
+            return Err(refusal(
+                io::ErrorKind::Other,
+                "the keymaps and macros are still loading",
+            ));
+        }
+        let (link, _) = self.link.as_mut().expect("opened above");
+        // what the page loaded may be hours old: what another program changed since would stay
+        // changed, unnamed. With no `left` in it, each layer is also saved before its first write.
+        let read = load_all(link).and_then(|stored| Ok((stored, read_state(link)?)));
+        let (stored, now) = read.inspect_err(|_| {
+            self.drop_link();
+            self.restore_note = "Stopped after 0 writes".into();
+        })?;
+        self.stored = stored;
+        let (writes, mut left) = plan_restore(&backup, &now, &self.stored);
+        let (mut done, mut refused) = (0, 0);
+        for write in writes {
+            let item = restore_item(&write);
+            match self.restore_write(write) {
+                Ok(written) => done += usize::from(written),
+                // a guard's refusal: counted and named, and the restore goes on
+                Err(e)
+                    if e.raw_os_error().is_none()
+                        && matches!(
+                            e.kind(),
+                            io::ErrorKind::Unsupported
+                                | io::ErrorKind::InvalidInput
+                                | io::ErrorKind::PermissionDenied
+                        ) =>
+                {
+                    refused += 1;
+                    left.push(item);
+                }
+                // written, but it reads back different: named, and the rest still goes
+                Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+                    refused += 1;
+                    left.push(format!("{item} (reads back different)"));
+                }
+                Err(e) => {
+                    if e.raw_os_error().is_some() {
+                        self.drop_link();
+                    }
+                    self.restore_note = format!("Stopped after {done} writes");
+                    return Err(if done > 0 { after_write(e) } else { e });
+                }
+            }
+        }
+        self.restore_note = match (done, refused) {
+            (0, 0) if left.is_empty() => "Nothing differs from the backup".into(),
+            (done, 0) => format!("Restored {done} writes"),
+            (done, refused) => format!("Restored {done} writes, {refused} refused"),
+        };
+        let list = dir.join(NOT_RESTORED);
+        let _ = if left.is_empty() {
+            std::fs::remove_file(list)
+        } else {
+            std::fs::write(list, left.join("\n") + "\n")
+        };
+        self.restore_left = left_readout(&left);
+        // ran to the end: a new reset may now back up over this one
+        std::fs::write(dir.join(RESTORED), b"").map_err(|e| {
+            io::Error::other(format!(
+                "the restore is done, but the mark that says so couldn't be written to {} ({e}), \
+                 so a new reset stays off",
+                dir.display()
+            ))
+        })
+    }
+
+    /// One write of a restore; `false` when the board already had it. What a key, a macro (#335)
+    /// or the picture replaces is backed up first.
+    fn restore_write(&mut self, write: RestoreWrite) -> io::Result<bool> {
+        match write {
+            RestoreWrite::Frame(name, frame) => {
+                if name == "preset" {
+                    // it lands on the layer the board is on now: read that, as set() does
+                    layer_guard(&self.fresh_layer()?, "switch presets")?;
+                }
+                let (link, _) = self.link()?;
+                link.write(&frame)?;
+                self.remember(&frame); // the cache follows every SET that lands (#234)
+            }
+            RestoreWrite::Slot(layer, slot, code) => self.write_slot(layer, slot, code, None)?,
+            RestoreWrite::Macro(slot, repeat, steps) => {
+                let now = self.read_macro_now(slot)?;
+                if !macro_is_empty(&now) {
+                    self.backup_again(&format!("macro-{:02}", slot + 1), &now)?;
+                }
+                let (link, _) = self.link.as_mut().expect("just read");
+                write_macro(link, &mut self.stored, slot, repeat, &steps)?;
+            }
+            RestoreWrite::Picture(number, colors) => {
+                // the pages carry no picture number (#327): the backup's lighting frame, before
+                // it, selected this one, so it's checked again before the first page and after
+                // the last
+                let (link, _) = self.link()?;
+                let stored = read_picture(link)?;
+                if !self.picture_selected(number)? {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "the keyboard shows another picture",
+                    ));
+                }
+                if stored[..] == colors[..] {
+                    return Ok(false);
+                }
+                self.backup_again(&format!("picture-{}", number + 1), &stored.concat())?;
+                let (link, _) = self.link()?;
+                link.write_pages(&encode_userpic(&colors))?;
+                if !self.picture_selected(number)? {
+                    // no refusal: pages went out, so the restore stops and can be run again
+                    return Err(io::Error::other(format!(
+                        "the keyboard's picture changed during the upload, so {} and the one \
+                         shown now may have wrong colours: restore again",
+                        picture_name(number)
+                    )));
+                }
+                // the page shows what's on the board now, so Apply finds it as shown (#364), under
+                // the colours painted but not applied
+                self.host.picture_number = number;
+                self.show_picture(colors.to_vec());
+                self.picture_read = true;
+            }
+        }
+        Ok(true)
+    }
+
     fn link(&mut self) -> io::Result<&mut (Link<T, C>, String)> {
         if self.link.is_none() {
+            if self.reset_until.is_some_and(|t| self.clock.now() < t) {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "the keyboard is resetting",
+                ));
+            }
+            self.reset_until = None;
             let mut link = Link::resume((self.open)()?, self.clock.clone(), self.pacing);
             let revision = identify(&mut link)?;
             self.name = "AJAZZ AK820 MAX".into();
@@ -3481,6 +4290,15 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
                 }
             }
         }
+        // the cached path serves these too
+        let loaded = self.stored.loaded() == (Layer::ALL.len(), usize::from(MACRO_SLOTS));
+        let latest = latest_reset_backup(&self.reset_root);
+        controls.extend(reset_controls(
+            loaded,
+            latest.as_deref(),
+            &self.restore_note,
+            &self.restore_left,
+        ));
         controls
     }
 
@@ -3510,12 +4328,8 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
         Ok(map)
     }
 
-    /// A macro slot as the board holds it now, for the write that follows. Refused, and loaded
-    /// for the page, if a save would replace something else than the page showed (#335): another
-    /// program may have changed it, or the link was reopened since. `None` if the slot already
-    /// holds `new`.
-    fn macro_to_replace(&mut self, slot: u8, new: &[u8]) -> io::Result<Option<Vec<u8>>> {
-        let i = usize::from(slot);
+    /// A macro slot as the board holds it now, whatever was loaded before.
+    fn read_macro_now(&mut self, slot: u8) -> io::Result<Vec<u8>> {
         let (link, _) = self.link()?;
         let read = read_macro(link, slot, &|| false).inspect_err(|e| {
             if e.raw_os_error().is_some() {
@@ -3523,8 +4337,17 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
             }
         });
         let now = read?.expect("never stopped");
-        self.stored.macros[i] = Some(now.clone());
-        let why = match &self.shown_macros[i] {
+        self.stored.macros[usize::from(slot)] = Some(now.clone());
+        Ok(now)
+    }
+
+    /// A macro slot as the board holds it now, for the write that follows. Refused, and loaded
+    /// for the page, if a save would replace something else than the page showed (#335): another
+    /// program may have changed it, or the link was reopened since. `None` if the slot already
+    /// holds `new`.
+    fn macro_to_replace(&mut self, slot: u8, new: &[u8]) -> io::Result<Option<Vec<u8>>> {
+        let now = self.read_macro_now(slot)?;
+        let why = match &self.shown_macros[usize::from(slot)] {
             _ if same_macro(new, &now) => return Ok(None),
             _ if macro_is_empty(&now) => return Ok(Some(now)), // nothing to lose
             Some(shown) if same_macro(shown, &now) => return Ok(Some(now)),
@@ -3607,9 +4430,9 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
         Ok(needed)
     }
 
-    /// Writes one keymap slot unless it already holds `code`: the layer is backed up first unless
-    /// it is as our last write on this link left it, and the write is verified by
-    /// `write_key_slot`.
+    /// Writes one keymap slot unless it already holds `code`: Fn onto a layer-1 key that may
+    /// latch is refused, the layer is backed up first unless it is as our last write on this link
+    /// left it, and the write is verified by `write_key_slot`.
     /// `forget`: a key whose Hall values become unknown just before the SET goes out.
     fn write_slot(
         &mut self,
@@ -3618,6 +4441,17 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
         code: [u8; 4],
         forget: Option<u8>,
     ) -> io::Result<()> {
+        // here, so every path that makes a layer-1 key Fn (a restore too) has the check
+        if layer == Layer::Base1 && fn_action(code) && self.marks.is_none() {
+            return Err(unreadable_marks(&self.modes_key));
+        }
+        if layer == Layer::Base1 && fn_action(code) && self.maybe_advanced(slot) {
+            return Err(refusal(
+                io::ErrorKind::Unsupported,
+                "this key may be in a toggle, mod-tap or DKS mode: set its Key mode to Normal \
+                 before making it Fn (a latched Fn would act as Fn combos)",
+            ));
+        }
         let map = self.load_layer(layer)?;
         if map[usize::from(slot)] == code {
             // already so, if the keyboard agrees
@@ -3671,7 +4505,7 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
                 let secs = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_or(0, |d| d.as_secs());
-                backup_root().join(format!("ak820max-{secs}"))
+                self.reset_root.join(format!("ak820max-{secs}"))
             }
         };
         let file = format!("{name}.bin");
@@ -3956,6 +4790,8 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
                 link.upload_screen(&start, &pages)
                     .inspect_err(|_| self.drop_link())
             }
+            ("factory_reset", Value::Trigger) => self.factory_reset(),
+            ("factory_restore", Value::Trigger) => self.restore(),
             ("screen_clock", Value::Trigger) => {
                 let (year, rest) = local_time()?;
                 let report = encode_clock(year, rest).ok_or_else(invalid)?;
@@ -4122,16 +4958,6 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
                 let layer = Layer::from_id(id).expect("matched");
                 let slot = keymap_keys().get(*i).ok_or_else(invalid)?.1;
                 let code = self.actions.encode(action, layer, slot)?;
-                if layer == Layer::Base1 && fn_action(code) && self.marks.is_none() {
-                    return Err(unreadable_marks(&self.modes_key));
-                }
-                if layer == Layer::Base1 && fn_action(code) && self.maybe_advanced(slot) {
-                    return Err(refusal(
-                        io::ErrorKind::Unsupported,
-                        "this key may be in a toggle, mod-tap or DKS mode: set its Key mode to \
-                         Normal before making it Fn (a latched Fn would act as Fn combos)",
-                    ));
-                }
                 let mode = self.known_mode(slot);
                 let uses = match layer {
                     Layer::Tap1 => mode == Some(MOD_TAP) || mode == Some(DKS),
@@ -4221,7 +5047,6 @@ mod tests {
     mod pictures;
 
     use super::*;
-    use crate::model::is_refusal;
 
     fn hex(s: &str) -> Report {
         let mut r = [0u8; REPORT_LEN];
@@ -5369,6 +6194,7 @@ mod tests {
         let open = Box::new(move || once.take().ok_or_else(|| io::Error::other("reopened")));
         let mut dev = Ak820Max::new("sim".into(), open, FakeClock(now));
         dev.state = Some(captured_state());
+        dev.reset_root = scratch_root(); // never the user's data folder
         // its own marks, so tests running at once can't see each other's key modes
         static SIMS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let n = SIMS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -6800,6 +7626,958 @@ mod tests {
         let _ = std::fs::remove_dir_all(dev.backup_dir.clone().unwrap());
     }
 
+    /// A simulated keyboard with every layer and macro loaded and a scratch reset folder.
+    fn sim_loaded(replies: &[&str]) -> Ak820Max<Fake, FakeClock> {
+        let mut dev = sim_with_layers(replies);
+        for layer in Layer::ALL {
+            dev.stored.layers[layer.index()].get_or_insert([[0; 4]; 128]);
+        }
+        dev.stored.macros = vec![Some(vec![0; MACRO_BYTES]); usize::from(MACRO_SLOTS)];
+        dev
+    }
+
+    /// A data folder of its own for each simulated keyboard, so no test reads or writes the
+    /// user's backups, or sees another test's.
+    fn scratch_root() -> std::path::PathBuf {
+        static ROOTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = ROOTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        std::env::temp_dir().join(format!("rgbgui-test-data-{}-{n}", std::process::id()))
+    }
+
+    #[test]
+    fn the_factory_reset_has_one_path_and_one_frame() {
+        let mut l = link(&[]);
+        l.factory_reset().unwrap();
+        let frame = l.transport.frames[0];
+        assert_eq!(&frame[..8], &hex("02000000000000fd")[..8]);
+        assert!(frame[8..].iter().all(|b| *b == 0));
+        let sent = l.transport.log[0].0;
+        assert!(l.pacing.quiet_until >= sent + RESET_QUIET);
+        // every other path refuses it, and its never-send neighbours 01 and 03
+        let denied = |r: io::Result<()>| r.unwrap_err().kind() == io::ErrorKind::PermissionDenied;
+        for opcode in [0x01, op::FACTORY_RESET, 0x03] {
+            let r = packet(opcode, &[]);
+            assert!(
+                denied(l.write(&r)) && denied(l.write_pages(&[r])),
+                "{opcode:#04x}"
+            );
+            assert_eq!(
+                l.query(&r).unwrap_err().kind(),
+                io::ErrorKind::PermissionDenied
+            );
+        }
+        assert_eq!(l.transport.frames.len(), 1);
+    }
+
+    /// The replies to a reset's own read of every layer and macro: `page3` is layer 1's page
+    /// with F10 (slots 48 to 63), `macro1` macro 1's first page, and the rest is empty.
+    fn fresh_load<'a>(page3: &'a str, macro1: &'a str) -> Vec<&'a str> {
+        let mut r = Vec::new();
+        for layer in Layer::ALL {
+            r.push("80010d");
+            for page in 0..KEYMAP_PAGES {
+                let shown = layer == Layer::Base1 && page == 3;
+                r.extend([if shown { page3 } else { "" }; 2]);
+            }
+        }
+        r.extend(page_reads(macro1));
+        if !macro1.is_empty() {
+            r.push("80010d");
+            r.extend([""; 6]);
+        }
+        for _ in 1..MACRO_SLOTS {
+            r.extend(page_reads(""));
+        }
+        r
+    }
+
+    #[test]
+    fn a_factory_reset_backs_up_first_and_waits_for_a_full_load() {
+        // still loading: refused before anything is read or sent
+        let mut dev = sim_with_layers(&[]);
+        let e = dev.set("factory_reset", &Value::Trigger).unwrap_err();
+        assert!(e.to_string().contains("still loading"), "{e}");
+        assert!(is_refusal(&e));
+        assert!(sim_sets(&dev).is_empty());
+        // loaded: every layer and macro again, as another program changed F11 and macro 1 since,
+        // the state, layers 5..7, the backup, then the reset; every cache goes
+        let f11 = format!("{}0000430000004400", "0".repeat(96));
+        let mut replies = fresh_load(&f11, "01000400");
+        replies.extend(PASS);
+        for layer in 5..=7 {
+            replies.push("80010d"); // one sentinel per layer, then each page twice
+            let first = ["00000400", "00000500", "00000600"][layer - 5]; // A, B, C at slot 0
+            replies.extend([first, first]);
+            replies.extend(["", ""].repeat(usize::from(KEYMAP_PAGES) - 1));
+        }
+        let mut dev = sim_loaded(&replies);
+        dev.modes_key = format!("reset-values-{}", std::process::id());
+        dev.keep_hall(60, HALL_DEFAULT);
+        for id in ["keys", "keys@2"] {
+            dev.set(id, &Value::LedColor(5, [255, 0, 0])).unwrap();
+        }
+        dev.set("factory_reset", &Value::Trigger).unwrap();
+        assert!(dev.link.is_none() && dev.state.is_none());
+        assert_eq!(dev.host.edits.len(), 2, "painted, not applied: kept");
+        assert_eq!(dev.host.picture[5], Some([255, 0, 0]));
+        let known = |dev: &Ak820Max<Fake, FakeClock>| {
+            let kept = [&load_values(&dev.modes_key), &dev.values, &dev.host.hall];
+            kept.map(|v| v[60].is_some())
+        };
+        assert_eq!(known(&dev), [false; 3], "the old switch values (#429)");
+        assert_eq!(dev.host.hall_last[60], None);
+        // only the reset's own path leaves this quiet, after the backup was saved
+        assert_eq!(
+            dev.pacing.quiet_until,
+            dev.pacing.last_transfer + RESET_QUIET
+        );
+        assert_eq!(dev.stored.loaded(), (0, 0));
+        let dir = latest_reset_backup(&dev.reset_root).expect("a backup");
+        let backup = ResetBackup::load(&dir).unwrap();
+        assert_eq!(backup.layers[Layer::Base1.index()][61], [0, 0, 0x44, 0]);
+        assert_eq!(backup.macros[0][..4], hex("01000400")[..4]);
+        let firsts: Vec<_> = backup.extra.iter().map(|m| m[0]).collect();
+        assert_eq!(
+            firsts,
+            [[0, 0, 4, 0], [0, 0, 5, 0], [0, 0, 6, 0]],
+            "layers 5..7 read"
+        );
+        assert_eq!(backup.macros.len(), usize::from(MACRO_SLOTS));
+        let names: Vec<_> = backup.settings.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, SETTINGS);
+        // resting: no reopen until the quiet is over
+        assert_eq!(dev.link().err().unwrap().kind(), io::ErrorKind::WouldBlock);
+        dev.clock.0.set(dev.clock.0.get() + RESET_QUIET);
+        assert_ne!(dev.link().err().unwrap().kind(), io::ErrorKind::WouldBlock);
+        // the SET reports an error: the keyboard may have reset anyway
+        let mut dev = sim_loaded(&replies);
+        dev.modes_key = format!("reset-values-{}", std::process::id());
+        dev.keep_hall(60, HALL_DEFAULT);
+        FAIL_SET.set(Some(op::FACTORY_RESET));
+        let e = dev.set("factory_reset", &Value::Trigger).unwrap_err();
+        FAIL_SET.set(None);
+        assert!(e.to_string().contains("may have reset anyway"), "{e}");
+        assert!(!is_refusal(&e));
+        assert_eq!(known(&dev), [false; 3]);
+        let _ = std::fs::remove_dir_all(&dev.reset_root);
+        // a backup that can't be written refuses the reset: nothing sent
+        let mut dev = sim_loaded(&replies);
+        dev.modes_key = format!("reset-values-{}", std::process::id());
+        dev.keep_hall(60, HALL_DEFAULT);
+        let blocker = std::env::temp_dir().join(format!("rgbgui-test-rb-{}", std::process::id()));
+        std::fs::write(&blocker, b"").unwrap();
+        dev.reset_root = blocker.join("inside-a-file");
+        let e = dev.set("factory_reset", &Value::Trigger).unwrap_err();
+        assert!(
+            e.to_string().contains("inside-a-file/ak820max-reset-"),
+            "{e}"
+        );
+        assert!(e.to_string().contains("so no reset was sent"), "{e}");
+        assert!(sim_sets(&dev).is_empty() && dev.link.is_some());
+        assert_eq!(known(&dev), [true; 3], "no reset went out");
+        dev.forget_hall();
+        let _ = std::fs::remove_file(blocker);
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    /// A part the backup can't hold refuses the reset, nothing sent: lighting that doesn't
+    /// encode (a music effect, 20), and in picture mode a picture that can't be read.
+    #[test]
+    fn a_reset_refuses_a_backup_with_a_part_missing() {
+        let extra_layers = || {
+            let mut r = vec![];
+            for _ in 5..=7 {
+                r.push("80010d");
+                r.extend(["", ""].repeat(usize::from(KEYMAP_PAGES)));
+            }
+            r
+        };
+        let reads = |led| {
+            let mut r = fresh_load("", "");
+            r.push(led);
+            r.extend(&PASS[1..]);
+            r.extend(extra_layers());
+            r
+        };
+        let music = reads("8714020402b4b4b4");
+        let mut dev = sim_loaded(&music);
+        let e = dev.set("factory_reset", &Value::Trigger).unwrap_err();
+        assert!(e.to_string().contains("lighting setting"), "{e}");
+        assert!(is_refusal(&e));
+        assert!(sim_sets(&dev).is_empty());
+        assert!(latest_reset_backup(&dev.reset_root).is_none());
+        // a part that saves but doesn't read back (a short macro blob): its folder goes too
+        let mut short = backup_of(&captured_state());
+        short.macros[0] = vec![0; 10];
+        let root = scratch_root();
+        let e = short
+            .save_checked(&root.join(format!("{RESET_DIR}100")))
+            .unwrap_err();
+        assert!(e.to_string().contains("didn't read back whole"), "{e}");
+        assert!(e.to_string().contains("macro-01.bin"), "{e}");
+        assert!(latest_reset_backup(&root).is_none(), "removed");
+        let _ = std::fs::remove_dir_all(root);
+        // the keyboard stalls during the macros: the system's error alone would leave it open
+        let mut dev = sim_loaded(&music);
+        FAIL_SET.set(Some(op::GET_MACRO));
+        let e = dev.set("factory_reset", &Value::Trigger).unwrap_err();
+        FAIL_SET.set(None);
+        assert!(e.to_string().contains("(os error"), "{e}");
+        assert!(e.to_string().contains("so no reset was sent"), "{e}");
+        let after_reset = dev.pacing.last_transfer + RESET_QUIET;
+        assert_ne!(dev.pacing.quiet_until, after_reset, "no reset went out");
+        let picture = reads("870d020402b4b4b4"); // then no reply to the picture read
+        let mut dev = sim_loaded(&picture);
+        let e = dev.set("factory_reset", &Value::Trigger).unwrap_err();
+        assert!(e.to_string().contains("so no reset was sent"), "{e}");
+        assert!(dev.link.is_none(), "dropped, as for the other backup reads");
+        assert!(latest_reset_backup(&dev.reset_root).is_none());
+        assert_ne!(
+            dev.pacing.quiet_until,
+            dev.pacing.last_transfer + RESET_QUIET,
+            "no reset went out"
+        );
+        // #327: the board went to picture 2 while picture 1 was read
+        let mut dev = sim_loaded(&picture);
+        let replies = &mut dev.link.as_mut().unwrap().0.transport.replies;
+        replies.extend(stored_picture([7; 3]));
+        replies.extend([hex(PICTURE_2)]);
+        let e = dev.set("factory_reset", &Value::Trigger).unwrap_err();
+        assert!(e.to_string().contains("changed during the backup"), "{e}");
+        assert!(is_refusal(&e));
+        let after = dev.pacing.last_transfer + RESET_QUIET;
+        assert_ne!(dev.pacing.quiet_until, after, "no reset went out");
+        assert!(latest_reset_backup(&dev.reset_root).is_none());
+    }
+
+    /// Each setting's frame rebuilds only from its own bytes and name: a changed opcode or
+    /// checksum, or another setting's name, doesn't.
+    #[test]
+    fn settings_frames_rebuild_only_under_their_own_name() {
+        let frames = settings_frames(&captured_state());
+        for (name, frame) in &frames {
+            let frame = frame.unwrap();
+            assert_eq!(rebuild_setting(name, &frame), Some(frame), "{name}");
+            let mut keymap = frame;
+            keymap[0] = op::SET_KEY_SLOT;
+            assert_ne!(rebuild_setting(name, &keymap), Some(keymap), "{name}");
+            let mut sum = frame;
+            let at = if *name == "lighting" { 8 } else { 7 };
+            sum[at] ^= 1;
+            assert_ne!(rebuild_setting(name, &sum), Some(sum), "{name}");
+            for (other, _) in frames.iter().filter(|(n, _)| n != name) {
+                assert_ne!(
+                    rebuild_setting(other, &frame),
+                    Some(frame),
+                    "{name} as {other}"
+                );
+            }
+        }
+    }
+
+    /// What a restore reads before it plans: every layer and macro, as the sim has them loaded,
+    /// then the state.
+    fn restore_reads() -> Vec<&'static str> {
+        let mut r = fresh_load(F10_PAGE, "");
+        r.extend(PASS);
+        r
+    }
+
+    /// Layer 1's page with F10 (slots 48 to 63).
+    const F10_PAGE: &str = concat!(
+        "000000000000000000000000000000000000000000000000",
+        "000000000000000000000000000000000000000000000000",
+        "00004300"
+    );
+
+    /// The keys and macros are compared with the board, not with what the page loaded: another
+    /// program changed F10 and emptied macro 1 since, and both come back.
+    #[test]
+    fn a_restore_compares_with_the_board_as_it_is_now() {
+        let press = [Step::Key {
+            usage: 0x0007_0004,
+            down: true,
+        }];
+        let blob = encode_macro_steps(1, &press).unwrap();
+        let good = to_hex(&blob);
+        let mut backup = backup_of(&captured_state());
+        backup.layers[Layer::Base1.index()][60] = [0, 0, 0x43, 0];
+        backup.macros[0][..blob.len()].copy_from_slice(&blob);
+        let changed = F10_PAGE.replace("43", "44");
+        let mut replies = fresh_load(&changed, "");
+        replies.extend(PASS);
+        replies.extend(page_reads(&changed)); // before the key's write, and after it
+        replies.extend(page_reads(F10_PAGE));
+        for page in ["", &good, "", "", ""] {
+            replies.extend(page_reads(page)); // the macro before its write, and after it
+        }
+        let mut dev = sim_loaded(&replies);
+        dev.stored.macros[0] = Some(backup.macros[0].clone()); // as the backup, like F10
+        let dir = dev.reset_root.join(format!("{RESET_DIR}100"));
+        backup.save(&dir).unwrap();
+        dev.set("factory_restore", &Value::Trigger).unwrap();
+        assert_eq!(sim_sets(&dev), [op::SET_KEY_SLOT, op::SET_MACRO]);
+        assert_eq!(dev.restore_note, "Restored 2 writes");
+        // the read breaks off: nothing written, no mark
+        std::fs::remove_file(dir.join(RESTORED)).unwrap();
+        let mut dev2 = sim_loaded(&replies[..50]);
+        dev2.reset_root = dev.reset_root.clone();
+        assert!(dev2.set("factory_restore", &Value::Trigger).is_err());
+        assert!(dev2.link.is_none() && !dir.join(RESTORED).exists());
+        assert_eq!(dev2.restore_note, "Stopped after 0 writes");
+        let _ = std::fs::remove_dir_all(&dev.reset_root);
+    }
+
+    /// A restore's keymap writes pass write_slot's Fn guard: F10 = Fn in the backup, onto a
+    /// key marked as maybe in mod-tap, is refused and counted, with nothing sent.
+    #[test]
+    fn a_restore_refuses_fn_onto_a_key_that_may_latch() {
+        let mut dev = sim_loaded(&restore_reads());
+        dev.modes_key = format!("restore-fn-{}", std::process::id());
+        let tentative = Mark {
+            mode: MOD_TAP,
+            landed: false,
+        };
+        dev.mark(60, tentative).unwrap();
+        let mut backup = backup_of(&captured_state());
+        backup.layers[Layer::Base1.index()][60] = [0x0A, 0x01, 0, 0];
+        backup
+            .save(&dev.reset_root.join(format!("{RESET_DIR}100")))
+            .unwrap();
+        dev.set("factory_restore", &Value::Trigger).unwrap();
+        assert_eq!(dev.restore_note, "Restored 0 writes, 1 refused");
+        assert!(sim_sets(&dev).is_empty());
+        let _ = dev.mark(60, Mark::default());
+        let _ = std::fs::remove_dir_all(&dev.reset_root);
+    }
+
+    /// restore() end to end on the sim. A damaged backup sends nothing; a whole one writes what
+    /// differs, counts a guard's refusal and names everything it leaves out, in the readout
+    /// and in not-restored.txt; an error from the board stops it, and the note says where.
+    #[test]
+    fn a_restore_writes_counts_and_names_what_it_leaves_out() {
+        let state = captured_state();
+        let mut was = state.clone();
+        was.debounce = state.debounce + 1;
+        let mut backup = ResetBackup {
+            settings: settings_frames(&was)
+                .into_iter()
+                .map(|(n, f)| (n.to_string(), f.unwrap()))
+                .collect(),
+            ..backup_of(&state)
+        };
+        backup.layers[Layer::Base1.index()][60] = [0x0A, 0x01, 0, 0]; // Fn, refused below
+        backup.layers[Layer::Tap1.index()][60] = [0, 0, 0x43, 0]; // a key-mode row
+        backup.macros[3][..4].copy_from_slice(&hex("0100ee80")[..4]); // unreadable
+        let mut dev = sim_loaded(&restore_reads());
+        dev.modes_key = format!("restore-left-{}", std::process::id());
+        let tentative = Mark {
+            mode: MOD_TAP,
+            landed: false,
+        };
+        dev.mark(60, tentative).unwrap();
+        let dir = dev.reset_root.join(format!("{RESET_DIR}100"));
+        // damaged: refused before anything is read or sent
+        backup.save(&dir).unwrap();
+        std::fs::write(dir.join("settings.txt"), "").unwrap();
+        assert!(dev.set("factory_restore", &Value::Trigger).is_err());
+        assert!(sim_sets(&dev).is_empty() && dev.restore_note.is_empty());
+        // whole: the debounce goes, Fn is refused, and three items are left out
+        std::fs::remove_dir_all(&dir).unwrap();
+        backup.save(&dir).unwrap();
+        dev.set("factory_restore", &Value::Trigger).unwrap();
+        assert!(dir.join(RESTORED).exists(), "ran to the end");
+        assert_eq!(dev.restore_note, "Restored 1 writes, 1 refused");
+        assert_eq!(sim_sets(&dev), [op::SET_DEBOUNCE]);
+        let left = "key-mode rows, macro 4, F10 (Layer 1)";
+        assert_eq!(dev.restore_left, left);
+        let listed = std::fs::read_to_string(dir.join(NOT_RESTORED)).unwrap();
+        assert_eq!(listed, left.replace(", ", "\n") + "\n");
+        let shown = |dev: &mut Ak820Max<Fake, FakeClock>, id: &str| {
+            let c = reset_controls(true, Some(&dir), &dev.restore_note, &dev.restore_left);
+            c.into_iter().find(|c| c.id == id).map(|c| c.kind)
+        };
+        assert_eq!(
+            shown(&mut dev, "restore_left"),
+            Some(Kind::Readout(left.into()))
+        );
+        // a key the board doesn't verify stops it, after the debounce, and says so
+        let _ = dev.mark(60, Mark::default());
+        backup.layers[Layer::Base1.index()][60] = [0, 0, 0x44, 0]; // F11: no reply to verify
+        std::fs::remove_dir_all(&dir).unwrap();
+        backup.save(&dir).unwrap();
+        let mut dev2 = sim_loaded(&restore_reads());
+        dev2.reset_root = dev.reset_root.clone();
+        std::fs::create_dir_all(dev2.backup_dir.as_ref().unwrap()).unwrap();
+        let e = dev2.set("factory_restore", &Value::Trigger).unwrap_err();
+        assert!(e.to_string().contains("no more replies"), "{e}");
+        assert_eq!(dev2.restore_note, "Stopped after 1 writes");
+        assert!(dev2.restore_left.is_empty());
+        assert!(!dir.join(RESTORED).exists(), "stopped: not marked");
+        // the key's page isn't as loaded: refused, but after the debounce, so not "Not changed"
+        let mut replies = restore_reads();
+        let changed = format!("{}0000040000000000", "0".repeat(88)); // slot 59 now holds A
+        replies.extend(page_reads(&changed));
+        let mut changed = sim_loaded(&replies);
+        changed.reset_root = dev.reset_root.clone();
+        let e = changed.set("factory_restore", &Value::Trigger).unwrap_err();
+        assert!(e.to_string().contains("changed on the keyboard"), "{e}");
+        assert_eq!(changed.restore_note, "Stopped after 1 writes");
+        assert!(!is_refusal(&e));
+        // only rows it can't put back: no write, and never "Nothing differs"
+        let mut rows = backup_of(&state);
+        rows.layers[Layer::Base1.index()][60] = [0, 0, 0x43, 0]; // as the sim's F10
+        rows.layers[Layer::Tap1.index()][60] = [0, 0, 0x43, 0];
+        std::fs::remove_dir_all(&dir).unwrap();
+        rows.save(&dir).unwrap();
+        let mut dev3 = sim_loaded(&restore_reads());
+        dev3.reset_root = dev.reset_root.clone();
+        dev3.set("factory_restore", &Value::Trigger).unwrap();
+        assert_eq!(dev3.restore_note, "Restored 0 writes");
+        assert_eq!(dev3.restore_left, "key-mode rows");
+        // only the mark can't be written: not the system's error alone
+        std::fs::remove_file(dir.join(RESTORED)).unwrap();
+        std::fs::create_dir(dir.join(RESTORED)).unwrap();
+        let mut dev4 = sim_loaded(&restore_reads());
+        dev4.reset_root = dev.reset_root.clone();
+        let e = dev4.set("factory_restore", &Value::Trigger).unwrap_err();
+        assert!(e.to_string().contains("the restore is done, but"), "{e}");
+        assert_eq!(dev4.restore_note, "Restored 0 writes");
+        let _ = std::fs::remove_dir_all(&dev.reset_root);
+    }
+
+    /// A macro the board keeps differently (a very long one, say) is named, and what comes after
+    /// it is still restored, so the backup counts as restored; an unread one stops the restore.
+    #[test]
+    fn a_macro_that_reads_back_different_doesnt_stop_the_restore() {
+        let press = [Step::Key {
+            usage: 0x0007_0004,
+            down: true,
+        }];
+        let blob = encode_macro_steps(1, &press).unwrap();
+        let good = to_hex(&blob);
+        let mut backup = backup_of(&captured_state());
+        backup.layers[Layer::Base1.index()][60] = [0, 0, 0x43, 0]; // as the sim's F10
+        for slot in [3, 5] {
+            backup.macros[slot][..blob.len()].copy_from_slice(&blob);
+        }
+        let run = |shown: &[&str]| {
+            let mut replies = restore_reads();
+            for page in shown {
+                replies.extend(page_reads("")); // the slot before the write, empty
+                for page in [*page, "", "", ""] {
+                    replies.extend(page_reads(page));
+                }
+            }
+            let mut dev = sim_loaded(&replies);
+            let dir = dev.reset_root.join(format!("{RESET_DIR}100"));
+            backup.save(&dir).unwrap();
+            let r = dev.set("factory_restore", &Value::Trigger);
+            let restored = dir.join(RESTORED).exists();
+            let _ = std::fs::remove_dir_all(&dev.reset_root);
+            (r.is_ok(), restored, dev)
+        };
+        let (ok, restored, dev) = run(&["", &good]);
+        assert!(ok && restored);
+        assert_eq!(sim_sets(&dev), [op::SET_MACRO; 2]);
+        assert_eq!(dev.restore_note, "Restored 1 writes, 1 refused");
+        assert_eq!(dev.restore_left, "macro 4 (reads back different)");
+        let (ok, restored, dev) = run(&[]); // no reply
+        assert!(!ok && !restored);
+        assert_eq!(dev.restore_note, "Stopped after 0 writes");
+    }
+
+    /// The restore reads the picture back after the lighting frame that shows it: the same one
+    /// isn't uploaded; one that differs is, and the page shows it under the colours painted but
+    /// not applied, which stay; a picture that can't be read stops the restore.
+    #[test]
+    fn a_restored_picture_goes_only_when_read_and_different() {
+        let state = captured_state();
+        let mut shown = state.clone();
+        shown.led.mode = 13;
+        let mut backup = ResetBackup {
+            settings: settings_frames(&shown)
+                .into_iter()
+                .map(|(n, f)| (n.to_string(), f.unwrap()))
+                .collect(),
+            ..backup_of(&state)
+        };
+        backup.picture = Some([[1, 2, 3]; 128]);
+        backup.layers[Layer::Base1.index()][60] = [0, 0, 0x43, 0]; // as the sim's F10
+        // the six raw 0x8C pages of a picture, each read twice after its sentinel
+        let pages = |rgb: [u8; 3]| -> Vec<String> {
+            rgb.repeat(128).chunks(REPORT_LEN).map(to_hex).collect()
+        };
+        let (same, other) = (pages([1, 2, 3]), pages([7, 7, 7]));
+        // `shows`: the 0x87 before the upload and the one after it
+        let run = |board: &[String], shows: &[&'static str]| {
+            let mut replies: Vec<&str> = restore_reads();
+            for page in board {
+                replies.extend(["80010d", page, page]);
+            }
+            replies.extend(shows);
+            let mut dev = sim_loaded(&replies);
+            backup
+                .save(&dev.reset_root.join(format!("{RESET_DIR}100")))
+                .unwrap();
+            dev.host.picture = vec![Some([9, 9, 9]); 128];
+            dev.set("keys", &Value::LedColor(5, [255, 0, 0])).unwrap();
+            dev.backup_dir = None;
+            let r = dev.set("factory_restore", &Value::Trigger);
+            let saved = dev.backup_dir.take().map(backups);
+            let _ = std::fs::remove_dir_all(&dev.reset_root);
+            (r, dev, saved)
+        };
+        let (r, dev, saved) = run(&same, &[PICTURE_1]);
+        r.unwrap();
+        assert_eq!(saved, None);
+        assert_eq!(sim_sets(&dev), [op::SET_LEDPARAM], "the same picture stays");
+        assert_eq!(dev.restore_note, "Restored 1 writes");
+        let (r, dev, saved) = run(&other, &[PICTURE_1; 2]);
+        r.unwrap();
+        let replaced = ("picture-1.bin".to_string(), [7; USERPIC_BYTES].to_vec());
+        assert_eq!(saved, Some(vec![replaced]), "what it replaced");
+        let mut sets = vec![op::SET_LEDPARAM];
+        sets.extend([op::SET_USERPIC; 7]);
+        assert_eq!(sim_sets(&dev), sets);
+        let mut page = vec![Some([1, 2, 3]); 128];
+        page[5] = Some([255, 0, 0]);
+        assert_eq!(dev.host.picture, page);
+        assert!(dev.host.unsaved() && dev.picture_read);
+        assert_eq!(dev.restore_note, "Restored 2 writes");
+        // #327: the board went to picture 2 before the upload, then during it
+        let mut sets = vec![op::SET_LEDPARAM];
+        let (r, dev, _) = run(&other, &[PICTURE_2]);
+        r.unwrap();
+        assert_eq!(sim_sets(&dev), sets, "not onto picture 2");
+        assert_eq!(dev.restore_note, "Restored 1 writes, 1 refused");
+        assert!(dev.host.unsaved());
+        let (r, dev, _) = run(&other, &[PICTURE_1, PICTURE_2]);
+        assert!(r.unwrap_err().to_string().contains("during the upload"));
+        sets.extend([op::SET_USERPIC; 7]);
+        assert_eq!(sim_sets(&dev), sets);
+        assert_eq!(dev.restore_note, "Stopped after 1 writes");
+        assert!(dev.host.unsaved());
+        let (r, dev, _) = run(&[], &[]); // no reply: unread, so nothing uploaded
+        assert!(r.is_err());
+        assert_eq!(sim_sets(&dev), [op::SET_LEDPARAM]);
+        assert_eq!(dev.restore_note, "Stopped after 1 writes");
+    }
+
+    /// A restore replaces many keys at once, so it saves a layer first, also one that is as our
+    /// own last write left it: no other file has the user's newer keys.
+    #[test]
+    fn a_restore_saves_the_keys_it_replaces() {
+        let f10 = |code: &str| format!("{}0000{code}00", "0".repeat(96));
+        let (now, back) = (f10("43"), f10("44"));
+        let mut replies = restore_reads();
+        replies.extend(page_reads(&now));
+        replies.extend(page_reads(&back));
+        let mut dev = sim_loaded(&replies);
+        dev.backup_dir = None;
+        let base = Layer::Base1.index();
+        dev.stored.left = dev.stored.layers;
+        let replaced = dev.stored.layers[base].unwrap();
+        let mut backup = backup_of(&captured_state());
+        backup.layers[base][60] = [0, 0, 0x44, 0];
+        let dir = dev.reset_root.join(format!("{RESET_DIR}100"));
+        backup.save(&dir).unwrap();
+        dev.set("factory_restore", &Value::Trigger).unwrap();
+        assert_eq!(sim_sets(&dev), [op::SET_KEY_SLOT]);
+        let saved = backups(dev.backup_dir.take().expect("a backup"));
+        let layer = ("keymap_1.bin".to_string(), replaced.as_flattened().to_vec());
+        assert_eq!(saved, [layer]);
+        let _ = std::fs::remove_dir_all(&dev.reset_root);
+    }
+
+    /// A list too long for the readout's 52 characters: how many, and the file with them all.
+    #[test]
+    fn a_long_not_restored_list_points_at_its_file() {
+        let left = vec!["right Shift (Layer 2)".to_string(); 384];
+        let shown = left_readout(&left);
+        assert_eq!(shown, "384 items, listed in not-restored.txt");
+        assert!(shown.len() <= 52);
+        assert_eq!(left_readout(&left[..2]), left[..2].join(", "));
+    }
+
+    /// A second reset before a restore would back up the factory state over the real backup:
+    /// refused, nothing read or sent, and the UI says why, until a restore runs to the end.
+    #[test]
+    fn a_reset_waits_until_the_last_backup_is_restored() {
+        let mut dev = sim_loaded(&[]);
+        let dir = dev.reset_root.join(format!("{RESET_DIR}100"));
+        backup_of(&captured_state()).save(&dir).unwrap();
+        let log =
+            |dev: &Ak820Max<Fake, FakeClock>| dev.link.as_ref().unwrap().0.transport.log.len();
+        let before = log(&dev);
+        let e = dev.set("factory_reset", &Value::Trigger).unwrap_err();
+        assert!(e.to_string().contains("hasn't been restored"), "{e}");
+        assert!(is_refusal(&e));
+        assert!(e.to_string().contains(&format!("{RESET_DIR}100")), "{e}");
+        assert_eq!(log(&dev), before, "nothing read or sent");
+        let c = reset_controls(true, Some(&dir), "", "");
+        let find = |id: &str| c.iter().find(|c| c.id == id).unwrap();
+        assert!(!find("factory_reset").enabled && find("factory_restore").enabled);
+        assert_eq!(
+            find("reset_unrestored").kind,
+            Kind::Readout("Restore the last backup first".into())
+        );
+        assert!(!c.iter().any(|c| c.id == "reset_wait"), "loaded");
+        // right after a reset: unrestored and still loading, so both greyed, both say why
+        let fresh = reset_controls(false, Some(&dir), "", "");
+        let after = |id: &str| fresh.iter().find(|c| c.id == id);
+        assert!(!after("factory_reset").unwrap().enabled);
+        assert!(!after("factory_restore").unwrap().enabled);
+        assert!(after("reset_wait").is_some() && after("reset_unrestored").is_some());
+        let last = format!("{RESET_DIR}100 (not restored)");
+        assert_eq!(find("reset_backup").kind, Kind::Readout(last));
+        // restored: the reset goes ahead to its reads (none scripted here)
+        std::fs::write(dir.join(RESTORED), b"").unwrap();
+        assert!(
+            reset_controls(true, Some(&dir), "", "")
+                .iter()
+                .any(|c| c.id == "factory_reset" && c.enabled)
+        );
+        let e = dev.set("factory_reset", &Value::Trigger).unwrap_err();
+        assert!(!e.to_string().contains("hasn't been restored"), "{e}");
+        let _ = std::fs::remove_dir_all(&dev.reset_root);
+    }
+
+    /// The preset belongs to the layer the board is on when it's written: 0x85 is read fresh
+    /// first, so a board moved to key layer 2 since the plan refuses it; on layer 0 it goes.
+    #[test]
+    fn a_restored_preset_reads_the_layer_first() {
+        let state = captured_state();
+        let mut was = state.clone();
+        was.hall_preset = (state.hall_preset + 1) % 4;
+        let mut backup = ResetBackup {
+            settings: settings_frames(&was)
+                .into_iter()
+                .map(|(n, f)| (n.to_string(), f.unwrap()))
+                .collect(),
+            ..backup_of(&state)
+        };
+        backup.layers[Layer::Base1.index()][60] = [0, 0, 0x43, 0]; // as the sim's F10
+        let cases = [
+            ("8504", vec![], "preset"),
+            ("8500", vec![op::SET_HALL_PRESET], ""),
+        ];
+        for (profile, sets, left) in cases {
+            let mut replies = restore_reads();
+            replies.push(profile);
+            let mut dev = sim_loaded(&replies);
+            backup
+                .save(&dev.reset_root.join(format!("{RESET_DIR}100")))
+                .unwrap();
+            dev.set("factory_restore", &Value::Trigger).unwrap();
+            assert_eq!(sim_sets(&dev), sets, "{profile}");
+            assert_eq!(dev.restore_left, left, "{profile}");
+            let _ = std::fs::remove_dir_all(&dev.reset_root);
+        }
+    }
+
+    /// A clock set back can't file a new backup below the newest, which a restore picks.
+    #[test]
+    fn a_reset_backup_is_filed_above_the_newest() {
+        let mut replies = fresh_load("", "");
+        replies.extend(PASS);
+        for _ in 5..=7 {
+            replies.push("80010d");
+            replies.extend(["", ""].repeat(usize::from(KEYMAP_PAGES)));
+        }
+        let mut dev = sim_loaded(&replies);
+        let future = dev.reset_root.join(format!("{RESET_DIR}99999999999"));
+        backup_of(&captured_state()).save(&future).unwrap();
+        std::fs::write(future.join(RESTORED), b"").unwrap();
+        dev.set("factory_reset", &Value::Trigger).unwrap();
+        let newest = latest_reset_backup(&dev.reset_root).unwrap();
+        assert_eq!(reset_secs(&newest), Some(100_000_000_000));
+        let _ = std::fs::remove_dir_all(&dev.reset_root);
+    }
+
+    /// A backup of `state` with empty keymaps and macros.
+    fn backup_of(state: &State) -> ResetBackup {
+        ResetBackup {
+            layers: [[[0; 4]; 128]; 6],
+            extra: [[[0; 4]; 128]; 3],
+            macros: vec![vec![0; MACRO_BYTES]; usize::from(MACRO_SLOTS)],
+            settings: settings_frames(state)
+                .into_iter()
+                .map(|(n, f)| (n.to_string(), f.unwrap()))
+                .collect(),
+            picture: None,
+        }
+    }
+
+    /// With the link down and the caches full, a reset or a restore reopens first, which
+    /// empties the caches: both refuse as still loading, with nothing sent (#183's review).
+    #[test]
+    fn a_reopen_before_a_reset_or_restore_refuses_while_loading() {
+        let mut dev = sim_reopening(vec![Some(vec![]), Some(vec![]), Some(vec![])]);
+        dev.link().unwrap();
+        dev.reset_root =
+            std::env::temp_dir().join(format!("rgbgui-test-reopen-{}", std::process::id()));
+        let dir = dev.reset_root.join(format!("{RESET_DIR}100"));
+        backup_of(&captured_state()).save(&dir).unwrap();
+        std::fs::write(dir.join(RESTORED), b"").unwrap(); // so a reset may go ahead
+        for id in ["factory_reset", "factory_restore"] {
+            load_everything(&mut dev);
+            dev.drop_link(); // as a raw OS error does
+            let e = dev.set(id, &Value::Trigger).unwrap_err();
+            assert!(e.to_string().contains("still loading"), "{id}: {e}");
+            assert!(is_refusal(&e), "{id}");
+            assert!(sim_sets(&dev).is_empty(), "{id}");
+        }
+        let _ = std::fs::remove_dir_all(&dev.reset_root);
+    }
+
+    #[test]
+    fn a_reset_backup_reads_back_and_refuses_damage() {
+        let state = captured_state();
+        let mut layers = [[[0; 4]; 128]; 6];
+        layers[Layer::Base1.index()][60] = [0, 0, 0x43, 0];
+        let backup = ResetBackup {
+            layers,
+            extra: [[[0; 4]; 128]; 3],
+            macros: vec![vec![0; MACRO_BYTES]; usize::from(MACRO_SLOTS)],
+            settings: settings_frames(&state)
+                .into_iter()
+                .map(|(n, f)| (n.to_string(), f.unwrap()))
+                .collect(),
+            picture: Some([[1, 2, 3]; 128]),
+        };
+        let root = std::env::temp_dir().join(format!("rgbgui-test-rbl-{}", std::process::id()));
+        let (old, new) = (
+            root.join(format!("{RESET_DIR}100")),
+            root.join(format!("{RESET_DIR}200")),
+        );
+        backup.save(&old).unwrap();
+        backup.save(&new).unwrap();
+        assert_eq!(latest_reset_backup(&root), Some(new.clone()));
+        assert_eq!(ResetBackup::load(&new).unwrap(), backup);
+        // a folder in the way: the save fails and leaves no partial folder behind
+        assert!(backup.save(&new).is_err());
+        let left: Vec<_> = std::fs::read_dir(&root).unwrap().flatten().collect();
+        assert_eq!(left.len(), 2, "{left:?}");
+        // each damaged or missing part is named, one at a time, from a whole backup
+        let settings = std::fs::read_to_string(new.join("settings.txt")).unwrap();
+        let cut = settings.lines().take(6).collect::<Vec<_>>().join("\n") + "\n";
+        let damage: [(&str, &dyn Fn()); 7] = [
+            ("layer6.bin", &|| {
+                std::fs::write(new.join("layer6.bin"), [0; 10]).unwrap()
+            }),
+            ("macro-50.bin", &|| {
+                std::fs::remove_file(new.join("macro-50.bin")).unwrap()
+            }),
+            ("settings.txt", &|| {
+                std::fs::write(new.join("settings.txt"), "").unwrap()
+            }),
+            ("settings.txt", &|| {
+                std::fs::write(new.join("settings.txt"), &cut).unwrap()
+            }),
+            ("settings.txt", &|| {
+                let extra = settings.clone() + "debounce 1100\n";
+                std::fs::write(new.join("settings.txt"), extra).unwrap()
+            }),
+            ("picture.bin", &|| {
+                std::fs::remove_file(new.join("picture.bin")).unwrap()
+            }),
+            ("settings.txt", &|| {
+                // debounce's opcode flipped to a keymap write (0x13)
+                let flipped = settings.replace("debounce 11", "debounce 13");
+                std::fs::write(new.join("settings.txt"), flipped).unwrap()
+            }),
+        ];
+        for (part, harm) in damage {
+            let _ = std::fs::remove_dir_all(&new);
+            backup.save(&new).unwrap();
+            harm();
+            let e = ResetBackup::load(&new).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{part}");
+            assert!(e.to_string().contains(part), "{part}: {e}");
+        }
+        // without a picture, its line says so and no picture.bin is needed
+        let none = ResetBackup {
+            picture: None,
+            ..backup.clone()
+        };
+        let _ = std::fs::remove_dir_all(&new);
+        none.save(&new).unwrap();
+        assert!(!new.join("picture.bin").exists());
+        assert_eq!(ResetBackup::load(&new).unwrap(), none);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_restore_writes_only_what_differs_the_layer_before_the_preset() {
+        let state = captured_state();
+        let mut was = state.clone();
+        was.debounce = state.debounce + 1;
+        was.profile = 4;
+        let mut layers = [[[0; 4]; 128]; 6];
+        layers[Layer::Base1.index()][60] = [0, 0, 0x44, 0]; // F10 was F11
+        layers[Layer::Tap1.index()][60] = [0, 0, 0x43, 0]; // a mod-tap row
+        let blob = encode_macro_steps(
+            1,
+            &[Step::Key {
+                usage: 0x0007_0004,
+                down: true,
+            }],
+        )
+        .unwrap();
+        let mut macros = vec![vec![0; MACRO_BYTES]; usize::from(MACRO_SLOTS)];
+        macros[0][..blob.len()].copy_from_slice(&blob);
+        let backup = ResetBackup {
+            layers,
+            extra: [[[0; 4]; 128]; 3],
+            macros,
+            settings: settings_frames(&was)
+                .into_iter()
+                .map(|(n, f)| (n.to_string(), f.unwrap()))
+                .collect(),
+            picture: None,
+        };
+        let mut stored = Stored::new();
+        for layer in Layer::ALL {
+            stored.layers[layer.index()] = Some([[0; 4]; 128]);
+        }
+        stored.macros = vec![Some(vec![0; MACRO_BYTES]); usize::from(MACRO_SLOTS)];
+        let (writes, skipped) = plan_restore(&backup, &state, &stored);
+        let kinds: Vec<String> = writes
+            .iter()
+            .map(|w| match w {
+                RestoreWrite::Frame(n, _) => n.clone(),
+                RestoreWrite::Slot(l, s, _) => format!("{} {s}", l.id()),
+                RestoreWrite::Macro(s, ..) => format!("macro {s}"),
+                RestoreWrite::Picture(n, _) => format!("picture {n}"),
+            })
+            .collect();
+        assert_eq!(kinds, ["debounce", "layer", "keymap_1 60", "macro 0"]);
+        // a backup taken on key layer 2 holds layer 2's preset, which is never written
+        assert_eq!(skipped, ["switch preset (key layer 2)", "key-mode rows"]);
+        let names = |writes: &[RestoreWrite]| -> Vec<String> {
+            let frame = |w: &RestoreWrite| match w {
+                RestoreWrite::Frame(n, _) => Some(n.clone()),
+                _ => None,
+            };
+            writes.iter().filter_map(frame).collect()
+        };
+        let frames = |st: &State| -> Vec<(String, Report)> {
+            settings_frames(st)
+                .into_iter()
+                .map(|(n, f)| (n.to_string(), f.unwrap()))
+                .collect()
+        };
+        // on layer 0 in the backup, the board now on layer 2: the layer, then the preset,
+        // though the preset read on layer 2 looks the same
+        let mut on2 = state.clone();
+        on2.profile = 4;
+        let layer0 = ResetBackup {
+            settings: frames(&state),
+            ..backup_of(&state)
+        };
+        assert_eq!(
+            names(&plan_restore(&layer0, &on2, &stored).0),
+            ["layer", "preset"]
+        );
+        // both on layer 0: a changed preset goes alone
+        let mut comfort = state.clone();
+        comfort.hall_preset = (state.hall_preset + 1) % 4;
+        assert_eq!(
+            names(&plan_restore(&layer0, &comfort, &stored).0),
+            ["preset"]
+        );
+        // nothing differs: nothing to write
+        let mut same = backup.clone();
+        same.settings = settings_frames(&state)
+            .into_iter()
+            .map(|(n, f)| (n.to_string(), f.unwrap()))
+            .collect();
+        same.layers = [[[0; 4]; 128]; 6];
+        same.macros = vec![vec![0; MACRO_BYTES]; usize::from(MACRO_SLOTS)];
+        assert_eq!(plan_restore(&same, &state, &stored), (vec![], vec![]));
+        // the picture goes with the number its lighting frame selects
+        let mut second = state.clone();
+        (second.led.mode, second.led.flags) = (13, 0x10);
+        same.settings = frames(&second);
+        same.picture = Some([[1, 2, 3]; 128]);
+        let writes = plan_restore(&same, &state, &stored).0;
+        assert_eq!(names(&writes), ["lighting"]);
+        let picture = RestoreWrite::Picture(1, Box::new([[1, 2, 3]; 128]));
+        assert_eq!(writes[1..], [picture]);
+    }
+
+    /// Macros are planned as write_macro sends them, at least once: an empty slot with
+    /// repeat 0 equals one read back as 1, and repeat 0 with steps is written as 1. A blob this
+    /// driver can't read is listed, even when the board's can't be read either.
+    #[test]
+    fn a_restore_plans_macros_as_write_macro_sends_them() {
+        let press = [Step::Key {
+            usage: 0x0007_0004,
+            down: true,
+        }];
+        let mut backup = backup_of(&captured_state());
+        let mut twice = encode_macro_steps(1, &press).unwrap();
+        twice[0] = 0; // repeat 0
+        backup.macros[2][..twice.len()].copy_from_slice(&twice);
+        backup.macros[3][..4].copy_from_slice(&hex("0100ee80")[..4]);
+        let mut stored = Stored::new();
+        for layer in Layer::ALL {
+            stored.layers[layer.index()] = Some([[0; 4]; 128]);
+        }
+        stored.macros = vec![Some(vec![0; MACRO_BYTES]); usize::from(MACRO_SLOTS)];
+        stored.macros[1].as_mut().unwrap()[0] = 1; // empty, read back as repeat 1
+        let mut board = vec![0xFF; MACRO_BYTES];
+        board[..4].copy_from_slice(&hex("0100ee81")[..4]);
+        stored.macros[3] = Some(board); // unreadable on the board too
+        let (writes, skipped) = plan_restore(&backup, &captured_state(), &stored);
+        assert_eq!(writes, [RestoreWrite::Macro(2, 1, press.to_vec())]);
+        assert_eq!(skipped, ["macro 4"]);
+    }
+
+    #[test]
+    fn the_reset_controls_wait_for_a_load_and_a_backup() {
+        let c = reset_controls(false, None, "", "");
+        let enabled = |c: &[Control], id: &str| c.iter().find(|c| c.id == id).unwrap().enabled;
+        assert!(!enabled(&c, "factory_reset") && !enabled(&c, "factory_restore"));
+        assert!(
+            c.iter().any(|c| c.id == "reset_wait"),
+            "says why it's greyed"
+        );
+        // the reset never ships without its confirmation, and it names what goes for good
+        let reset = c.iter().find(|c| c.id == "factory_reset").unwrap();
+        let text = reset.confirm.as_deref().expect("a confirmation");
+        assert!(
+            text.contains("pairings") && text.contains("can't be undone"),
+            "{text}"
+        );
+        // closing waits for the running command, so it doesn't call the reset off
+        assert!(
+            text.contains("closing RGB GUI doesn't stop the reset"),
+            "{text}"
+        );
+        // the restore asks too, at any time: it replaces what was changed since the backup
+        let restore = c.iter().find(|c| c.id == "factory_restore").unwrap();
+        let text = restore.confirm.as_deref().expect("a confirmation");
+        assert!(text.contains("replace what is on the keyboard"), "{text}");
+        let root = std::env::temp_dir().join(format!("rgbgui-test-rc-{}", std::process::id()));
+        let dir = root.join(format!("{RESET_DIR}1797960000"));
+        std::fs::create_dir_all(&dir).unwrap();
+        // unrestored, then restored: every readout fits its 52 characters
+        let left = left_readout(&vec!["key-mode rows".to_string(); 9]);
+        let unrestored = reset_controls(true, Some(&dir), "Restored 3 writes", &left);
+        std::fs::write(dir.join(RESTORED), b"").unwrap();
+        let c = reset_controls(true, Some(&dir), "Restored 3 writes", &left);
+        assert!(enabled(&c, "factory_reset") && enabled(&c, "factory_restore"));
+        assert!(!c.iter().any(|c| c.id == "reset_wait"));
+        for c in c.iter().chain(&unrestored) {
+            if let Kind::Readout(t) = &c.kind {
+                assert!(t.len() <= 52, "{}: {t}", c.id);
+            }
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     #[test]
     fn leaving_mod_tap_empties_the_tap_slot_first() {
         let tapped = format!("{}00004300", "0".repeat(96));
@@ -7371,6 +9149,7 @@ mod tests {
         });
         let mut dev = Ak820Max::new("sim".into(), open, FakeClock(now));
         dev.state = Some(captured_state());
+        dev.reset_root = scratch_root();
         dev.detected = true;
         static SIMS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let n = SIMS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -7416,6 +9195,10 @@ mod tests {
         let cached = dev.controls().unwrap();
         assert_eq!(log(&dev), before, "no transfer right after a slice");
         assert!(cached.iter().any(|c| c.id == "keymap_1"));
+        assert!(
+            cached.iter().any(|c| c.id == "factory_reset"),
+            "the reset's too"
+        );
         dev.controls().unwrap();
         assert!(log(&dev) > before, "the next refresh reads the board");
         // everything loaded: nothing to do, and the next refresh reads the board again
@@ -7768,6 +9551,323 @@ mod tests {
                 .unwrap()
         );
         assert_eq!(dev2.load_error, None);
+    }
+
+    /// The inline loads #270 added, pinned by its fix check: a batch after a refused pre-read
+    /// or a reopen, a used macro read and backed up inline, a failed inline read dropping
+    /// the link and backing up nothing, a mode change through an inline tap-layer read.
+    mod inline_loads {
+        use super::*;
+
+        const F10: [u8; 4] = [0, 0, 0x43, 0];
+        const F11: [u8; 4] = [0, 0, 0x44, 0];
+        const F12: [u8; 4] = [0, 0, 0x45, 0];
+
+        /// Page 3 (slots 48..64) as hex, with `entries` set.
+        fn page3(entries: &[(u8, [u8; 4])]) -> String {
+            let mut bytes = [0u8; 64];
+            for (slot, code) in entries {
+                let off = usize::from(slot - 48) * 4;
+                bytes[off..off + 4].copy_from_slice(code);
+            }
+            bytes.iter().map(|b| format!("{b:02x}")).collect()
+        }
+
+        /// A whole layer read: the sentinel, then each page twice; page 3 is `p3`, page 0 is `p0`.
+        fn whole_layer<'a>(p0: &'a str, p3: &'a str) -> Vec<&'a str> {
+            let mut r = vec!["80010d"];
+            for page in 0..8 {
+                let p = match page {
+                    0 => p0,
+                    3 => p3,
+                    _ => "",
+                };
+                r.extend([p, p]);
+            }
+            r
+        }
+
+        /// Idle time after a batch: one layer or macro. A key change on a layer that isn't loaded
+        /// is refused before it (#445).
+        fn idle_loads_one(dev: &mut Ak820Max<Fake, FakeClock>) {
+            let b = dev.actions.decode(F12, Layer::Base1, 61);
+            let first = dev.stored.layers[Layer::Base1.index()].is_none();
+            if first {
+                let e = dev.set("keymap_1", &Value::Action(key(61), b)).unwrap_err();
+                assert!(e.to_string().contains("still loading"), "{e}");
+            }
+            assert!(dev.background(Duration::ZERO, &|| false).unwrap());
+        }
+
+        fn key(slot: u8) -> usize {
+            keymap_keys().iter().position(|(_, s)| *s == slot).unwrap()
+        }
+
+        /// Finding 2, the real sequence: key A's pre-read finds the page changed (layer 1 un-loaded),
+        /// the worker's read-back reads the board (and loads nothing), idle time loads it, then key B
+        /// is written.
+        #[test]
+        fn refused_pre_read_then_read_back_then_next_key_is_written() {
+            let changed = page3(&[(60, F10), (61, F11)]); // F11 appeared at 61 on the keyboard
+            let after_b = page3(&[(60, F10), (61, F12)]);
+            let mut replies: Vec<&str> = Vec::new();
+            replies.extend(page_reads(&changed)); // key A's pre-read: differs from the cache
+            replies.extend(PASS); // the worker's read-back after key A
+            replies.extend(whole_layer("", &changed)); // idle time: layer 1 read whole
+            replies.extend(page_reads(&changed)); // key B's pre-read
+            replies.extend(page_reads(&after_b)); // and its read-back
+            let mut dev = sim_with_layers(&replies);
+            std::fs::create_dir_all(dev.backup_dir.as_ref().unwrap()).unwrap();
+            let a = dev.actions.decode(F12, Layer::Base1, 60);
+            let e = dev.set("keymap_1", &Value::Action(key(60), a)).unwrap_err();
+            assert!(e.to_string().contains("reloading"), "{e}");
+            assert!(dev.stored.layers[Layer::Base1.index()].is_none());
+            dev.controls().unwrap();
+            assert!(
+                dev.stored.layers[Layer::Base1.index()].is_none(),
+                "a refresh never loads"
+            );
+            idle_loads_one(&mut dev);
+            let b = dev.actions.decode(F12, Layer::Base1, 61);
+            dev.set("keymap_1", &Value::Action(key(61), b)).unwrap();
+            assert_eq!(sim_sets(&dev), [op::SET_KEY_SLOT], "only key B's SET");
+            let map = dev.stored.layers[Layer::Base1.index()].unwrap();
+            assert_eq!((map[60], map[61]), (F10, F12));
+            let _ = std::fs::remove_dir_all(dev.backup_dir.as_ref().unwrap());
+        }
+
+        /// Finding 2 after a reopen: key A's SET fails with an OS error (link dropped), the read-back
+        /// reopens (caches emptied, backup folder forgotten), idle time loads layer 1, and key B backs it
+        /// up whole into a new folder under the sim's own data folder, and is written.
+        #[test]
+        fn a_reopen_mid_batch_then_the_next_key_is_written() {
+            let base_s: &'static str = Box::leak(page3(&[(60, F10)]).into_boxed_str());
+            let after_s: &'static str = Box::leak(page3(&[(60, F10), (61, F12)]).into_boxed_str());
+            let first: Vec<&'static str> = page_reads(base_s).to_vec(); // key A's pre-read, then its SET fails
+            let mut second: Vec<&'static str> = PASS.to_vec(); // the read-back after the reopen
+            second.extend(whole_layer("", base_s));
+            second.extend(page_reads(base_s));
+            second.extend(page_reads(after_s));
+            let mut dev = sim_reopening(vec![Some(first), Some(second)]);
+            dev.link().unwrap();
+            let mut map = [[0u8; 4]; 128];
+            map[60] = F10;
+            dev.stored.layers[Layer::Base1.index()] = Some(map);
+            let dir1 = dev.reset_root.join("first");
+            std::fs::create_dir_all(&dir1).unwrap();
+            dev.backup_dir = Some(dir1.clone());
+            FAIL_SET.with(|f| f.set(Some(op::SET_KEY_SLOT)));
+            let a = dev.actions.decode(F12, Layer::Base1, 60);
+            let e = dev.set("keymap_1", &Value::Action(key(60), a)).unwrap_err();
+            FAIL_SET.with(|f| f.set(None));
+            assert!(e.raw_os_error().is_some(), "{e}");
+            assert!(dev.link.is_none(), "an OS error drops the link");
+            dev.controls().unwrap(); // the read-back reopens
+            assert!(dev.backup_dir.is_none() && dev.stored.loaded() == (0, 0));
+            idle_loads_one(&mut dev);
+            let b = dev.actions.decode(F12, Layer::Base1, 61);
+            dev.set("keymap_1", &Value::Action(key(61), b)).unwrap();
+            assert_eq!(sim_sets(&dev), [op::SET_KEY_SLOT]);
+            let dir2 = dev.backup_dir.clone().unwrap();
+            assert!(dir2.starts_with(&dev.reset_root), "{}", dir2.display());
+            let saved = std::fs::read(dir2.join(format!("{}.bin", Layer::Base1.id()))).unwrap();
+            assert_eq!(saved.len(), 512, "the whole layer, as loaded");
+            assert_eq!(
+                &saved[240..244],
+                &F10,
+                "slot 60 as the board had it before key B"
+            );
+            let _ = std::fs::remove_dir_all(&dev.reset_root);
+        }
+
+        /// #335: a restore reads a used (four-page) macro right before it replaces it, and backs up
+        /// that one whole, not the one loaded before.
+        #[test]
+        fn a_restored_macro_backs_up_what_it_replaces() {
+            let used = format!("{:0<128}", "010004b2043200000000");
+            let zero = "00".repeat(64);
+            let press = |down| Step::Key {
+                usage: 0x0007_0004,
+                down,
+            };
+            let steps = vec![press(true), press(false)];
+            let blob = encode_macro_steps(1, &steps).unwrap();
+            let mut full = blob.clone();
+            full.resize(MACRO_BYTES, 0);
+            let pages: Vec<String> = (0..4)
+                .map(|p| {
+                    full[p * 64..p * 64 + 64]
+                        .iter()
+                        .map(|b| format!("{b:02x}"))
+                        .collect()
+                })
+                .collect();
+            let mut replies: Vec<&str> = vec!["80010d", &used, &used, "80010d"];
+            replies.extend([zero.as_str(); 6]);
+            for p in &pages {
+                replies.extend(["80010d", p.as_str(), p.as_str()]);
+            }
+            let mut dev = sim_with_layers(&replies);
+            let dir = dev.backup_dir.clone().unwrap();
+            std::fs::create_dir_all(&dir).unwrap();
+            dev.stored.macros[7] = Some(vec![0; MACRO_BYTES]); // empty when it was loaded
+            assert!(dev.restore_write(RestoreWrite::Macro(7, 1, steps)).unwrap());
+            assert!(
+                sim_sets(&dev).iter().all(|op| *op == op::SET_MACRO) && !sim_sets(&dev).is_empty()
+            );
+            let saved = std::fs::read(dir.join("macro-08.bin")).unwrap();
+            assert_eq!(saved.len(), MACRO_BYTES, "backed up whole");
+            assert_eq!(
+                &saved[..10],
+                &hex("010004b2043200000000")[..10],
+                "the old macro"
+            );
+            assert_eq!(
+                decode_macro_steps(dev.stored.macros[7].as_ref().unwrap())
+                    .unwrap()
+                    .1
+                    .len(),
+                2
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        /// Finding 2, the macro write's inline read failing: refused, nothing sent or backed up, the
+        /// slot still not loaded.
+        #[test]
+        fn a_failed_inline_macro_read_writes_and_backs_up_nothing() {
+            let mut dev = sim_with_layers(&["80010d", "01", "02"]); // page 0 differs between reads
+            let dir = dev.backup_dir.clone().unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let press = |down| Step::Key {
+                usage: 0x0007_0004,
+                down,
+            };
+            let m = Macro {
+                name: "Macro 8".into(),
+                repeat: Some(1),
+                steps: Some(vec![press(true), press(false)]),
+                bound: false,
+            };
+            let e = dev.set("macros", &Value::Macro(7, m)).unwrap_err();
+            assert!(e.to_string().contains("no reply to 0x8b"), "{e}");
+            assert!(sim_sets(&dev).is_empty(), "nothing sent");
+            assert!(dev.stored.macros[7].is_none());
+            assert_eq!(
+                std::fs::read_dir(&dir).unwrap().count(),
+                0,
+                "nothing backed up"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        /// Finding 2 through `plan_bindings`: a mod-tap change after idle time has loaded the tap layer, the
+        /// binding write then using that read (no second read).
+        #[test]
+        fn a_mode_change_uses_the_tap_layer_idle_time_loaded() {
+            let tapped = format!("{}00004300", "0".repeat(96)); // page 3 with F10 at slot 60
+            let mut replies = whole_layer("", ""); // the tap layer, in idle time
+            replies.extend(["8500", "9d03"]);
+            replies.extend(page_reads(&tapped)); // layer 0: F10
+            for _ in 1..=3 {
+                replies.extend(page_reads("")); // the auxiliary slots, empty
+            }
+            replies.extend(page_reads("")); // the binding write's pre-read
+            replies.extend(page_reads(&tapped)); // and its read-back
+            let mut dev = sim_with_layers(&replies);
+            load_everything(&mut dev);
+            dev.stored.layers[Layer::Tap1.index()] = None;
+            std::fs::create_dir_all(dev.backup_dir.as_ref().unwrap()).unwrap();
+            idle_loads_one(&mut dev);
+            dev.set("hall_mode", &Value::KeyValue(60, 4.0)).unwrap();
+            assert_eq!(sim_sets(&dev), [op::SET_KEY_SLOT, op::SET_HALL_KEY]);
+            let mut want: Vec<_> = (0..KEYMAP_PAGES).flat_map(|p| [(1, p); 2]).collect();
+            want.extend(F10_LAYERS_0_TO_3);
+            want.extend([(1, 3); 4]);
+            assert_eq!(page_requests(&dev), want);
+            assert_eq!(dev.host.hall[60].map(|k| k.mode), Some(MOD_TAP));
+            assert_eq!(dev.stored.layers[Layer::Tap1.index()].unwrap()[60], F10);
+            let _ = std::fs::remove_dir_all(dev.backup_dir.as_ref().unwrap());
+        }
+
+        /// The load-error readout on the real path: a slice fails (link dropped), the next refresh
+        /// reopens and shows it, a slice that loads clears it.
+        #[test]
+        fn the_load_error_shows_after_a_reopen_and_clears_on_a_load() {
+            let mut second = PASS.to_vec();
+            second.extend(layer_replies(1));
+            let mut dev = sim_reopening(vec![Some(PASS.to_vec()), Some(second)]);
+            dev.controls().unwrap();
+            FAIL_SET.set(Some(op::GET_REV)); // the connection is lost
+            let lost = dev.background(Duration::from_millis(500), &|| false);
+            FAIL_SET.set(None);
+            assert!(lost.is_err() && dev.link.is_none());
+            let readout = |c: Vec<Control>| match c
+                .into_iter()
+                .find(|c| c.id == "keymap_state")
+                .unwrap()
+                .kind
+            {
+                Kind::Readout(t) => t,
+                k => panic!("{k:?}"),
+            };
+            let shown = readout(dev.controls().unwrap()); // reopens
+            eprintln!("readout after the error: {shown:?}");
+            assert!(shown.starts_with("Loading stopped: "), "{shown}");
+            assert!(
+                dev.background(Duration::from_millis(500), &|| false)
+                    .unwrap()
+            );
+            let shown = readout(dev.controls().unwrap()); // cached, after a slice that loaded
+            eprintln!("readout after a load: {shown:?}");
+            assert!(!shown.starts_with("Loading stopped"), "{shown}");
+        }
+
+        /// A slice cut mid-layer leaves nothing half-loaded: the next slice reads the layer
+        /// whole, and only that read lands in the cache and the backup.
+        #[test]
+        fn a_cut_slice_leaves_no_half_layer_for_a_write() {
+            let p0a = "aa".repeat(64);
+            let p0b = "bb".repeat(64);
+            let p3 = page3(&[(60, F10)]);
+            let after = page3(&[(60, F10), (61, F12)]);
+            let mut replies: Vec<&str> = vec!["80010d", &p0a, &p0a, "", ""]; // cut after page 1
+            replies.extend(whole_layer(&p0b, &p3));
+            replies.extend(page_reads(&p3));
+            replies.extend(page_reads(&after));
+            let mut dev = sim(&replies);
+            dev.link().unwrap();
+            let dir = std::env::temp_dir().join(format!(
+                "rgbgui-fixcheck-{}-{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            dev.backup_dir = Some(dir.clone());
+            let asked = std::cell::Cell::new(0);
+            let stop = || {
+                asked.set(asked.get() + 1);
+                asked.get() > 5
+            };
+            assert!(!dev.background(Duration::from_millis(500), &stop).unwrap());
+            assert_eq!(
+                dev.stored.loaded(),
+                (0, 0),
+                "the half-read layer is dropped"
+            );
+            idle_loads_one(&mut dev);
+            let b = dev.actions.decode(F12, Layer::Base1, 61);
+            dev.set("keymap_1", &Value::Action(key(61), b)).unwrap();
+            let map = dev.stored.layers[Layer::Base1.index()].unwrap();
+            assert_eq!(
+                map[0], [0xbb; 4],
+                "page 0 from the whole read, not the cut one"
+            );
+            let saved = std::fs::read(dir.join(format!("{}.bin", Layer::Base1.id()))).unwrap();
+            assert_eq!(&saved[..4], &[0xbb; 4]);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     fn load_everything(dev: &mut Ak820Max<Fake, FakeClock>) {
@@ -8835,6 +10935,115 @@ mod tests {
             colors[slot] = [0xFF; 3];
         }
         colors
+    }
+
+    /// A device on the real keyboard, with its keymaps and macros all loaded (about 25 s).
+    fn live_device() -> Ak820Max<Hidraw, SystemClock> {
+        let node = hidraw::find(VID, PID)
+            .into_iter()
+            .find(|n| {
+                n.report_descriptor()
+                    .is_ok_and(|d| is_vendor_node(n.interface, &d))
+            })
+            .expect("the keyboard, on its cable");
+        let id = format!("live:{}", node.phys);
+        let open = Box::new(move || reopen(&node));
+        let mut dev = Ak820Max::new(id, open, SystemClock(Instant::now()));
+        // the user's backups, also for `check`, which only reads and so has no live opt-in (#371)
+        dev.reset_root = crate::devices::user_data_dir(|n| std::env::var_os(n)).join("backup");
+        // a refresh opens the link and reads the state; keymaps and macros load in idle time
+        dev.controls().expect("read failed: stop");
+        while dev
+            .background(Duration::from_secs(5), &|| false)
+            .expect("load failed: stop")
+        {}
+        assert!(dev.all_loaded());
+        dev
+    }
+
+    /// Live #183, one step per run, named by `RGBGUI_AK820_STEP`:
+    /// - `reset`: the backup, then the factory reset (the Bluetooth and 2.4 GHz pairings go)
+    /// - `check`: reads only (it writes no frame), after the reset: is the board alive (layer 1's
+    ///   Esc and Fn, the Fn layer populated), and every planned restore frame, whole, into
+    ///   `restore-plan.txt` in the backup folder for the byte check; `restore` may skip some (a
+    ///   key already so, the same picture, a guard's refusal), never add or reorder any
+    /// - `restore`: those writes
+    ///
+    /// `reset` and `restore` run only when `RGBGUI_LIVE_WRITE` names this test.
+    #[test]
+    #[ignore = "resets the keyboard"]
+    fn ak820_live_reset_step() {
+        let step = std::env::var("RGBGUI_AK820_STEP").expect("set RGBGUI_AK820_STEP");
+        if step != "check"
+            && !crate::devices::live_write_opt_in(
+                "devices::ajazz_ak820_max::tests::ak820_live_reset_step",
+            )
+        {
+            return;
+        }
+        let mut dev = live_device();
+        match step.as_str() {
+            "reset" => {
+                dev.set("factory_reset", &Value::Trigger)
+                    .expect("reset failed: stop");
+                let dir = latest_reset_backup(&dev.reset_root).expect("a backup");
+                eprintln!("reset sent; backup in {}", dir.display());
+            }
+            "check" => {
+                let base = dev.stored.layers[Layer::Base1.index()].unwrap();
+                let fn_layer = dev.stored.layers[Layer::Fn.index()].unwrap();
+                let set = fn_layer.iter().filter(|a| **a != [0; 4]).count();
+                eprintln!(
+                    "layer 1: Esc {:02x?}, Fn {:02x?}; Fn layer: {set} keys set",
+                    base[0], base[65]
+                );
+                let dir = latest_reset_backup(&dev.reset_root).expect("a backup");
+                let backup = ResetBackup::load(&dir).unwrap();
+                let (link, _) = dev.link().unwrap();
+                let now = read_state(link).unwrap();
+                eprintln!("now: {now:?}");
+                let (writes, skipped) = plan_restore(&backup, &now, &dev.stored);
+                // every frame whole, one per line, for the byte check: `name hex64`
+                let mut lines = Vec::new();
+                for write in &writes {
+                    match write {
+                        RestoreWrite::Frame(name, f) => lines.push(format!("{name} {}", to_hex(f))),
+                        RestoreWrite::Slot(layer, slot, code) => {
+                            let f = layer.write(*slot, *code).expect("encodes");
+                            lines.push(format!("{} slot {slot} {}", layer.id(), to_hex(&f)));
+                        }
+                        RestoreWrite::Macro(slot, repeat, steps) => {
+                            let blob = encode_macro_steps(*repeat, steps).unwrap();
+                            for page in encode_macro(*slot, &blob).unwrap() {
+                                lines.push(format!("macro-{:02} {}", slot + 1, to_hex(&page)));
+                            }
+                        }
+                        RestoreWrite::Picture(_, colors) => {
+                            for page in encode_userpic(colors) {
+                                lines.push(format!("picture {}", to_hex(&page)));
+                            }
+                        }
+                    }
+                }
+                let plan = dir.join("restore-plan.txt");
+                std::fs::write(&plan, lines.join("\n") + "\n").unwrap();
+                for line in &lines {
+                    eprintln!("{}", &line[..line.len().min(60)]);
+                }
+                eprintln!(
+                    "{} writes, {} frames in {}; not restored: {skipped:?}",
+                    writes.len(),
+                    lines.len(),
+                    plan.display()
+                );
+            }
+            "restore" => {
+                dev.set("factory_restore", &Value::Trigger)
+                    .expect("restore stopped");
+                eprintln!("{}; not restored: {}", dev.restore_note, dev.restore_left);
+            }
+            other => panic!("unknown step {other}"),
+        }
     }
 
     fn live_link() -> Link<Hidraw, SystemClock> {
