@@ -4259,6 +4259,16 @@ mod tests {
             let (_, at_once) = run_board(id, &changes[1..], None, None);
             assert_eq!(saved, at_once, "{}", change.0);
         }
+        // a reset that fails part-way leaves every mode unknown; the white balance stays on the page
+        save_board(id, &RED_LED_C1);
+        let (sim, before) = run_board(id, &[], None, None);
+        let changes = [
+            ("reset", Value::Trigger),
+            ("led_c1.white_balance", Value::Index(1)),
+        ];
+        let sent = sim.lock().unwrap().sent;
+        let (_, saved) = run_board(id, &changes, Some(sent + 3), None);
+        assert_eq!(saved, before, "reset");
         save_board(id, &[]);
     }
 

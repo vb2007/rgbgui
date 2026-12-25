@@ -93,9 +93,9 @@ impl Restore {
     /// shows now. Only what the write named or changed is saved, and only in the scopes it wrote,
     /// so a page left on its defaults by a failed restore can't replace a saved look. Of a write
     /// that isn't complete, that goes for the scopes whose mode arrived. A saved value that can't
-    /// be read is replaced by what is shown, or dropped. A control the mode doesn't have is
-    /// dropped, once the page knows the mode: after a failed write it shows no mode and few
-    /// controls. One that is unknown keeps its saved value: a failed write deletes nothing.
+    /// be read is replaced by what is shown. If nothing is, it's dropped, like a control the mode
+    /// doesn't have, but only once the page knows the mode: after a failed write it shows no mode
+    /// and few controls. An unknown control keeps its saved value: a failed write deletes nothing.
     pub fn record_shown(
         &mut self,
         volatile: &[&str],
