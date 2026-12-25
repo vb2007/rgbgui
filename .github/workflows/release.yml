@@ -90,9 +90,11 @@ jobs:
       - name: Refuse an existing tag
         run: packaging/check-tag.sh "v$VERSION"
       # The notes start with the install steps, then GitHub's generated list of changes,
-      # grouped by label as .github/release.yml says.
+      # grouped by label as .github/release.yml says. A version with a hyphen (1.3.0-rc.1) is a
+      # test version: a pre-release never becomes "latest".
       - name: Tag and release
         run: |
-          gh release create "v$VERSION" --target "$GITHUB_SHA" --generate-notes \
+          case $VERSION in *-*) pre=true ;; *) pre=false ;; esac
+          gh release create "v$VERSION" --prerelease=$pre --target "$GITHUB_SHA" --generate-notes \
             --notes-file dist/release-notes.md \
             "dist/rgbgui-$VERSION-x86_64-linux.tar.gz" dist/SHA256SUMS

@@ -15,6 +15,9 @@
 //! - `scroll-height`: a scroll view whose content layout doesn't set
 //!   `min-height: self.preferred-height`. A scroll view lays its content out at the min height,
 //!   where Slint 1.19 measures a wrapped Text too short and cuts its last lines.
+//! - `scroll-width`: a wrapping Text of data, with no width bound, in a component placed in a
+//!   scroll view of the same file. Its longest word sets its min width, and a scroll view grows
+//!   past its own width with that, which cuts off every row (#322): give it `min-width: 0`.
 //!
 //! A component that inherits Text, directly or through another, is a Text at each use, with
 //! its definition's bindings. Enum values count with or without their type (`TextWrap.no-wrap`).
@@ -48,6 +51,12 @@ const ALLOWED: &[(&str, &str, &str, &str)] = &[
          cursor key's value in full, and so does the key's accessible description",
     ),
     (
+        "widgets/keyboard.slint",
+        "scroll-height",
+        "ScrollView",
+        "the keyboard picture: its keys have set heights and no wrapped text (#376)",
+    ),
+    (
         "widgets/search-list.slint",
         "elide",
         "root.items[idx]",
@@ -66,6 +75,18 @@ const ALLOWED: &[(&str, &str, &str, &str)] = &[
         "option",
         "an open list's row: FitComboBox is as wide as its widest option plus its arrow, so it \
          never elides; the row's accessible label has the whole option",
+    ),
+    (
+        "widgets/number-box.slint",
+        "no-wrap",
+        "root.minimum",
+        "measures the lower limit on one line; hidden",
+    ),
+    (
+        "widgets/number-box.slint",
+        "no-wrap",
+        "root.maximum",
+        "measures the upper limit on one line; hidden",
     ),
     (
         "controls.slint",
@@ -88,6 +109,13 @@ const ALLOWED: &[(&str, &str, &str, &str)] = &[
         "the button is as wide as its caption (the key column floors at its min width, at \
          least 140 px); the longest caption is \"Pick a key\", and when the row wouldn't fit \
          the 636 px editor of a 960 px window, Press/Release moves under the key (#246)",
+    ),
+    (
+        "widgets/keyboard.slint",
+        "button",
+        "\"Apply to selected \" + root.noun + \"s\"",
+        "\"keys\" or \"buttons\": 25 characters at most, which fit the page of a 960 px window \
+         at twice the usual font",
     ),
     (
         "widgets/strip.slint",
@@ -216,6 +244,13 @@ fn scanner_catches_each_rule() {
             "ScrollView { VerticalLayout { Text { text: t; wrap: word-wrap; } } }",
             "scroll-height",
         ),
+        (
+            "component Row inherits Rectangle { HorizontalLayout { \
+             Text { text: d.name; wrap: word-wrap; } } } \
+             component T inherits Rectangle { ScrollPane { VerticalLayout { \
+             min-height: self.preferred-height; for d in ds: Row { } } } }",
+            "scroll-width",
+        ),
     ];
     for (src, rule) in cases {
         let found = scan_snippet(src);
@@ -239,6 +274,11 @@ fn scanner_catches_each_rule() {
         "Text { text: \"a; b { c\"; wrap: word-wrap; }",
         "Text { text: device.name; wrap: TextWrap.word-wrap; }",
         "Rectangle { min-height: 2rem; Text { text: n; wrap: word-wrap; } }",
+        "component Row inherits Rectangle { \
+         Text { text: d.name; wrap: word-wrap; min-width: 0; } \
+         Text { text: d.tip; wrap: word-wrap; max-width: 28rem; } } \
+         component T inherits Rectangle { ScrollPane { VerticalLayout { \
+         min-height: self.preferred-height; for d in ds: Row { } } } }",
         "component Body inherits Text { wrap: word-wrap; } \
          component T inherits Rectangle { Body { text: device.name; } }",
     ];
@@ -287,6 +327,8 @@ fn scan(file: &str, src: &str, texts: &[TextComponent]) -> Vec<Found> {
     let line = |at: usize| src[..at].matches('\n').count() + 1;
     let mut found = Vec::new();
     let mut wrapping_texts = Vec::new(); // start offsets of Texts that wrap
+    let mut unbounded = Vec::new(); // those of data with no width bound: (offset, text)
+    let mut scrolls = Vec::new(); // each scroll view's `{` and `}`
     for (name, start, open) in elements(m, texts) {
         let close = matching(m, open);
         let mut props = properties(src, m, open, close);
@@ -314,6 +356,10 @@ fn scan(file: &str, src: &str, texts: &[TextComponent]) -> Vec<Found> {
                 let wraps = prop("wrap").is_some_and(|w| !has_word(w, "no-wrap"));
                 if wraps {
                     wrapping_texts.push(start);
+                    let bounds = ["width", "min-width", "max-width"];
+                    if !short_literal(text, 20) && bounds.iter().all(|b| prop(b).is_none()) {
+                        unbounded.push((start, text.to_string()));
+                    }
                 }
                 if prop("overflow").is_some_and(|o| has_word(o, "elide")) {
                     hit("elide", text);
@@ -348,6 +394,31 @@ fn scan(file: &str, src: &str, texts: &[TextComponent]) -> Vec<Found> {
                 }
             }
             _ => {}
+        }
+        if matches!(name, "ScrollView" | "ScrollPane") {
+            scrolls.push((open, close));
+        }
+    }
+    // the components of this file that a scroll view holds, and their unbounded Texts
+    for at in words(m, "component") {
+        let name = masked[at + "component".len()..].split_whitespace().next();
+        let held = scrolls.iter().any(|&(open, close)| {
+            elements_any(&m[..close], open + 1).any(|(start, _)| {
+                let end = (start..close).find(|&i| !is_ident(m[i])).unwrap_or(close);
+                Some(&masked[start..end]) == name
+            })
+        });
+        let Some(open) = masked[at..].find('{').map(|i| at + i).filter(|_| held) else {
+            continue;
+        };
+        let close = matching(m, open);
+        for (start, text) in unbounded.iter().filter(|(t, _)| *t > open && *t < close) {
+            found.push(Found {
+                file: file.into(),
+                line: line(*start),
+                rule: "scroll-width",
+                what: text.clone(),
+            });
         }
     }
     // a fixed `height` on a block that holds a wrapping Text

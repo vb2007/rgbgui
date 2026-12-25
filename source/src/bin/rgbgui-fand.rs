@@ -11,10 +11,14 @@
 //! A panic unwinds through `Helper`'s Drop, which hands the fans back: never build this
 //! with `panic = "abort"`.
 
+#[cfg(not(test))]
+#[macro_use(eprintln)] // the one that can't panic (#408)
+extern crate rgbgui;
+
 use rgbgui::devices::fans::NVIDIA_GPUS;
 use rgbgui::fand::gpu::{Nvidia, NvmlGpu};
 use rgbgui::fand::hwmon::Hwmon;
-use rgbgui::fand::{Backend, Helper, restore_file};
+use rgbgui::fand::{Backend, Helper, other_talkers, restore_file};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::net::{UnixDatagram, UnixListener, UnixStream};
@@ -25,8 +29,6 @@ use std::time::{Duration, Instant};
 const STATE: &str = "/run/rgbgui-fand/state";
 const CONF: &str = "/etc/rgbgui/fans.conf";
 const HWMON: &str = "/sys/class/hwmon";
-/// Programs that write fans themselves: one talker per fan (§3.5).
-const OTHERS: [&str; 3] = ["fancontrol", "coolercontrold", "rgbgui-fand"];
 
 static STOP: AtomicBool = AtomicBool::new(false);
 
@@ -94,7 +96,7 @@ fn run() -> io::Result<()> {
             false => Err(io::Error::other("some fans could not be restored")),
         };
     }
-    let others = other_talkers();
+    let others = other_talkers(Path::new("/proc"));
     if !others.is_empty() {
         return Err(io::Error::other(format!(
             "refusing to start: {} running",
@@ -103,6 +105,7 @@ fn run() -> io::Result<()> {
     }
     let listener = listener(&args)?;
     listener.set_nonblocking(true)?;
+    refuse_descriptors(&listener);
     for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
         // SAFETY: a valid handler that only stores to an atomic; sigaction is zero-initialised.
         unsafe {
@@ -190,6 +193,25 @@ fn listener(args: &[String]) -> io::Result<UnixListener> {
     UnixListener::bind(&path)
 }
 
+/// Clients can't pass open files with a request (#409): the helper would have to close them, on
+/// the loop that watches the temperatures, and closing the wrong one takes seconds to minutes.
+/// shortcut: before Linux 6.16 there is no such option, and they still can. A thread for the
+/// clients would close that gap too.
+fn refuse_descriptors(listener: &UnixListener) {
+    const SO_PASSRIGHTS: libc::c_int = 83; // asm-generic/socket.h; not in the libc crate yet
+    let off: libc::c_int = 0;
+    // SAFETY: `off` outlives the call, and its size is passed with it.
+    unsafe {
+        libc::setsockopt(
+            listener.as_raw_fd(),
+            libc::SOL_SOCKET,
+            SO_PASSRIGHTS,
+            (&raw const off).cast(),
+            std::mem::size_of_val(&off) as libc::socklen_t,
+        );
+    }
+}
+
 fn readable(listener: &UnixListener, ms: i32) -> bool {
     let mut pfd = libc::pollfd {
         fd: listener.as_raw_fd(),
@@ -268,28 +290,6 @@ fn notify(msg: &str) {
         }
         None => sock.send_to(msg.as_bytes(), path),
     };
-}
-
-/// Running programs that write fans, this process left out.
-fn other_talkers() -> Vec<String> {
-    let me = std::process::id();
-    let mut found: Vec<String> = std::fs::read_dir("/proc")
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|e| {
-            e.file_name()
-                .to_str()
-                .and_then(|n| n.parse::<u32>().ok())
-                .is_some_and(|p| p != me)
-        })
-        .filter_map(|e| std::fs::read_to_string(e.path().join("comm")).ok())
-        .map(|c| c.trim().to_string())
-        .filter(|c| OTHERS.contains(&c.as_str()))
-        .collect();
-    found.sort();
-    found.dedup();
-    found
 }
 
 #[cfg(test)]
