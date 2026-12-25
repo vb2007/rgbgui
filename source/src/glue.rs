@@ -1177,7 +1177,7 @@ struct Batch {
     /// The batch's first and last command numbers: a refusal from before it isn't its own.
     first: u64,
     last: u64,
-    /// With when it came.
+    /// With when it came, or when the batch ended.
     error: Option<(DeviceState, String, Instant)>,
     /// Its writes' command numbers, and how many of them the device took.
     writes: Vec<u64>,
@@ -1379,6 +1379,12 @@ impl Link {
                             b.error = Some((state, message, Instant::now()));
                         }
                     }
+                }
+                // the count joins the message only now, so the time to read it starts here
+                if let Some(b) = self.batches.get_mut(&d.id).filter(|b| d.seq == b.last)
+                    && let Some((_, _, at)) = &mut b.error
+                {
+                    *at = Instant::now();
                 }
             }
             Update::Pushed(_) => {}
@@ -4037,6 +4043,19 @@ mod tests {
         assert!(refresh(&mut h), "gone at the next refresh");
         assert!(refresh(&mut h));
         // refreshes in between don't make it stay longer
+        age(&mut h, worker::READABLE);
+        assert!(!refresh(&mut h), "it never ends");
+
+        // a series that ran for longer than that: its count came with the last reply
+        for key in [58, 0] {
+            let action = model::Action::Named(1);
+            h.link.set(KB, "layer1", Value::Action(key, action));
+        }
+        h.link.batch(KB, h.link.sent - 1);
+        h.reply();
+        age(&mut h, worker::READABLE);
+        h.reply();
+        assert!(refresh(&mut h), "the count is gone before it can be read");
         age(&mut h, worker::READABLE);
         assert!(!refresh(&mut h), "it never ends");
 
