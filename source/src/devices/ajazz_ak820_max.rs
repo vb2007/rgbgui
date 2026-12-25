@@ -3133,7 +3133,7 @@ fn reset_controls(
         readout(
             "reset_lost",
             "Lost for good",
-            "Pairings, switch values, maybe screen pictures".into(),
+            "Pairings, switch values, maybe screen contents".into(),
         ),
         readout(
             "reset_not_backed_up",
@@ -3146,8 +3146,8 @@ fn reset_controls(
              \"Restore from backup\". That takes about a minute. Once started, closing RGB GUI \
              doesn't stop it: the reset still follows. Not backed up: the Custom preset's switch \
              values, the other effects' colours, the per-key pictures not shown now, and the \
-             screen pictures, which may be erased. The report rate, automatic OS detection and \
-             the key modes (toggle, mod-tap, DKS) may be reset, and aren't restored.",
+             screen pictures and animation, which may be erased. The report rate, automatic OS \
+             detection and the key modes (toggle, mod-tap, DKS) may be reset, and aren't restored.",
         ),
         readout(
             "reset_backup",
