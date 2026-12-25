@@ -232,7 +232,33 @@ XDG_CONFIG_HOME=/home/tester/.config ./install.sh >/dev/null 2>&1
 XDG_CONFIG_HOME=/home/tester/.config ./install.sh --autostart 2>&1 | grep "^At login"
 XDG_CONFIG_HOME=/home/tester/.config ./uninstall.sh 2>&1 | grep autostart
 echo "victim: $(cat /etc/rgbgui-victim); link still there: $(test -L "$a" && echo yes || echo no)"
-rm -f "$a" /etc/rgbgui-victim
+rm -f "$a"
+echo "-- nor one at the menu entry or a unit, in a prefix of the user's"
+p=/home/tester/.local
+runuser -u tester -- mkdir -p $p/share/applications $p/lib/systemd/system
+for f in share/applications/io.github.vb2007.rgbgui.desktop lib/systemd/system/rgbgui-fand.service lib/systemd/system/rgbgui-fand.socket; do
+    echo original >/etc/rgbgui-victim; chmod 600 /etc/rgbgui-victim
+    rm -f $p/$f; runuser -u tester -- ln -s /etc/rgbgui-victim $p/$f
+    ./install.sh --prefix $p >/dev/null 2>&1 || echo "INSTALL FAILED"
+    echo "$f: victim $(stat -c %a /etc/rgbgui-victim) $(head -n 1 /etc/rgbgui-victim); $(test -L $p/$f && echo STILL A LINK || stat -c '%F %a' $p/$f)"
+done
+echo "-- a link to a folder there: replaced (GNU) or refused (uutils), nothing put into the folder"
+mkdir /etc/rgbgui-victimdir2
+for f in bin/rgbgui share/applications/io.github.vb2007.rgbgui.desktop lib/systemd/system/rgbgui-fand.service; do
+    rm -f $p/$f; ln -s /etc/rgbgui-victimdir2 $p/$f
+    ./install.sh --prefix $p >/dev/null 2>&1 || true
+    echo "$f: $(test -z "$(ls /etc/rgbgui-victimdir2)" && echo nothing in the folder || echo WRITTEN INTO THE FOLDER)"
+    rm -f $p/$f /etc/rgbgui-victimdir2/*
+done
+rmdir /etc/rgbgui-victimdir2; ./install.sh --prefix $p >/dev/null 2>&1
+echo "-- a failing sed (a full disk) stops the install and leaves the old menu entry"
+printf '#!/bin/sh\necho half; exit 4\n' >/tmp/stub/sed; chmod +x /tmp/stub/sed
+./install.sh --prefix $p >/dev/null 2>&1 && echo "INSTALL WENT ON" || echo "stopped: rc=$?"
+rm /tmp/stub/sed
+grep "^Exec=" $p/share/applications/io.github.vb2007.rgbgui.desktop || echo "OLD ENTRY LOST"
+./uninstall.sh --prefix $p >/dev/null 2>&1; rm -rf $p /etc/rgbgui-victim
+./install.sh --prefix /etc/passwd >/dev/null 2>&1 && echo "INSTALLED INTO A FILE"
+ls /tmp/rgbgui-install.* 2>/dev/null && echo "LEFT A TEMPORARY FILE" || echo "no temporary file left, also after a failed install"
 echo "-- doas: DOAS_USER"
 DOAS_USER=tester ./install.sh --autostart >/dev/null 2>&1; stat -c '%U:%G %n' "$a"
 DOAS_USER=tester ./uninstall.sh 2>&1 | grep autostart

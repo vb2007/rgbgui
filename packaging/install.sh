@@ -49,16 +49,19 @@ cd "$(dirname "$0")"
 app=io.github.vb2007.rgbgui
 # mkdir, not install's -D and -d (#518): on Ubuntu 26.04 (uutils) -D replaces a folder that is a link
 # with an empty one, and -d resets the rights of a folder that exists. New folders are for everyone,
-# whatever root's umask; the user's own files, below, follow it again.
+# whatever root's umask; the user's own files, below, follow it again. -T: never into a folder at $3.
 put() {
-    mkdir -p "${3%/*}" && install -m "$1" "$2" "$3" || { echo "couldn't install $3" >&2; exit 1; }
+    mkdir -p "${3%/*}" && install -Tm "$1" "$2" "$3" || { echo "couldn't install $3" >&2; exit 1; }
 }
 umask=$(umask)
 umask 022
+# Edited texts go through a file of root's: a redirect to the target follows a link there, and
+# empties the old file even if sed then fails (#530).
+tmp=$(mktemp /tmp/rgbgui-install.XXXXXX)
+trap 'rm -f "$tmp"' EXIT
 put 755 rgbgui "$prefix/bin/rgbgui"
-mkdir -p "$prefix/share/applications"
-sed "s|^Exec=.*|Exec=$prefix/bin/rgbgui|" $app.desktop >"$prefix/share/applications/$app.desktop"
-chmod 644 "$prefix/share/applications/$app.desktop"
+sed "s|^Exec=.*|Exec=$prefix/bin/rgbgui|" $app.desktop >"$tmp"
+put 644 "$tmp" "$prefix/share/applications/$app.desktop"
 put 644 rgbgui.svg "$prefix/share/icons/hicolor/scalable/apps/$app.svg"
 put 644 rgbgui-48.png "$prefix/share/icons/hicolor/48x48/apps/$app.png"
 for f in LICENSE THIRD-PARTY-LICENSES README.md; do
@@ -72,11 +75,11 @@ put 644 udev/rgbgui-i2c.conf "$prefix/lib/modules-load.d/rgbgui-i2c.conf"
 # socket, and it controls no fan until one is set; the units run it from this prefix.
 put 755 rgbgui-fand "$prefix/lib/rgbgui/rgbgui-fand"
 for unit in rgbgui-fand.service rgbgui-fand.socket; do
-    mkdir -p "$prefix/lib/systemd/system"
-    sed "s|/usr/lib/rgbgui/rgbgui-fand|$prefix/lib/rgbgui/rgbgui-fand|g" "systemd/$unit" \
-        >"$prefix/lib/systemd/system/$unit"
-    chmod 644 "$prefix/lib/systemd/system/$unit"
+    sed "s|/usr/lib/rgbgui/rgbgui-fand|$prefix/lib/rgbgui/rgbgui-fand|g" "systemd/$unit" >"$tmp"
+    put 644 "$tmp" "$prefix/lib/systemd/system/$unit"
 done
+rm -f "$tmp"
+trap - EXIT
 umask "$umask"
 # The helper's socket is for this group; the user who ran sudo or doas joins it, below.
 getent group rgbgui >/dev/null || groupadd --system rgbgui ||
