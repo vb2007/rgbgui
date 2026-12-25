@@ -3,8 +3,9 @@ import { ConfirmBody } from "confirm-popup.slint";
 import { Backend } from "model.slint";
 import { Theme } from "theme.slint";
 
-// Asks before quitting drops edits (see glue::on_close). Part of the window rather than a
-// popup, so it stays centred when the window appears from the tray and gets its size.
+// Asks before quitting drops edits or cuts an upload short (see glue::on_close). Part of the
+// window rather than a popup, so it stays centred when the window appears from the tray and
+// gets its size.
 export component QuitQuestion inherits Rectangle {
     callback keep-open();
     background: Theme.page.with-alpha(0.85);
@@ -34,7 +35,7 @@ export component QuitQuestion inherits Rectangle {
             height: panel.preferred-height;
 
             title := Text {
-                text: "Quit without saving?";
+                text: "Quit now?";
                 font-size: 1.25rem;
                 font-weight: 700;
                 color: Theme.text;

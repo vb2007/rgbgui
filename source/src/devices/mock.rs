@@ -73,9 +73,14 @@ struct Mock {
     /// When the last picture upload went out: like the AK820, the screen takes no other for a
     /// while (`COOLDOWN`), and its control reads as disabled meanwhile.
     uploaded: Option<std::time::Instant>,
+    /// An animation upload in progress: when it began and its frames. It runs in idle time,
+    /// `ANIMATION_FRAME` a frame.
+    animation: Option<(std::time::Instant, usize)>,
     /// Changed since "Save to device", see `Device::unsaved`.
     unsaved: bool,
 }
+
+const ANIMATION_FRAME: std::time::Duration = std::time::Duration::from_secs(1);
 
 const COOLDOWN: std::time::Duration = std::time::Duration::from_secs(1);
 
@@ -88,7 +93,16 @@ impl Mock {
             state,
             denied: false,
             uploaded: None,
+            animation: None,
             unsaved: false,
+        }
+    }
+
+    fn animation_note(&mut self, text: String) {
+        for c in &mut self.state {
+            if let Kind::Animation { note, .. } = &mut c.kind {
+                *note = text.clone();
+            }
         }
     }
 
@@ -134,6 +148,18 @@ impl Device for Mock {
             .filter(|c| matches!(c.kind, Kind::Picture { .. }))
         {
             c.enabled = !cooling;
+        }
+        for c in &mut controls {
+            if let Kind::Animation { progress, .. } = &mut c.kind {
+                *progress = self.animation.map(|(start, frames)| {
+                    let all = ANIMATION_FRAME * frames as u32;
+                    (
+                        start.elapsed().min(all).as_millis() as usize,
+                        all.as_millis() as usize,
+                        frames,
+                    )
+                });
+            }
         }
         Ok(controls)
     }
@@ -185,6 +211,20 @@ impl Device for Mock {
             ));
         }
         apply(&mut self.state, control, value)?;
+        if control == "animation" {
+            let note = match value {
+                Value::Animation(frames, _) => {
+                    self.animation = Some((std::time::Instant::now(), frames.len()));
+                    String::new()
+                }
+                _ if self.animation.take().is_some() => {
+                    "Upload stopped. The animation on the keyboard is incomplete. Upload again to replace it.".into()
+                }
+                _ => return Ok(()),
+            };
+            self.animation_note(note);
+            return Ok(());
+        }
         // as on the G502, whose lighting doesn't count, and the AK820's key colours
         self.unsaved = match (self.id, control, value) {
             (_, "save", _) => false,
@@ -203,6 +243,20 @@ impl Device for Mock {
             }
         }
         Ok(())
+    }
+
+    fn background(&mut self, _: std::time::Duration, stop: &dyn Fn() -> bool) -> io::Result<bool> {
+        let Some((start, frames)) = self.animation else {
+            return Ok(false);
+        };
+        if !stop() {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        if start.elapsed() >= ANIMATION_FRAME * frames as u32 {
+            self.animation = None;
+            self.animation_note(format!("Sent {frames} frames."));
+        }
+        Ok(true)
     }
 
     fn unsaved(&self) -> Option<String> {
@@ -415,6 +469,24 @@ fn keyboard() -> Vec<Control> {
         Control::new("layer1", "Layer 1", keymap()).group("Keymap"),
         Control::new("dks", "DKS actions", key_grid()).group("Keymap"),
         Control::new("macros", "Macros", macros()).group("Keymap"),
+        // above the screen, whose path field the e2e test focuses while this one asks (#435)
+        Control::new(
+            "animation",
+            "Animation",
+            Kind::Animation {
+                width: 128,
+                height: 128,
+                max_frames: 25,
+                frame_time: ANIMATION_FRAME,
+                progress: None,
+                note: String::new(),
+            },
+        )
+        .group("Screen")
+        .confirm(
+            "It replaces the animation on the keyboard and may overwrite Pictures 1 to 5. \
+             They can't be read back. Keep the cable plugged in until the upload is done.",
+        ),
         Control::new(
             "screen",
             "Screen picture",
@@ -706,6 +778,14 @@ mod tests {
                 width: 0,
                 height: 0,
                 slots: vec![],
+            },
+            Kind::Animation {
+                width: 0,
+                height: 0,
+                max_frames: 0,
+                frame_time: ANIMATION_FRAME,
+                progress: None,
+                note: String::new(),
             },
             key_grid(),
         ] {

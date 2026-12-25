@@ -413,6 +413,7 @@ async fn scenario() {
         ControlKind::ButtonMap,
         ControlKind::KeyMap,
         ControlKind::Picture,
+        ControlKind::Animation,
         ControlKind::Macros,
         ControlKind::KeyGrid,
     ] {
@@ -1221,6 +1222,10 @@ async fn scenario() {
             "Search Macro 1 step 1 keys",
         ),
         ("mock:keyboard/macros/save", "Keep the macro"),
+        (
+            "mock:keyboard/animation/upload",
+            "Upload and replace the animation",
+        ),
         // a Slint text field's own menu
         (SEARCH, "Select All"),
     ];
@@ -1239,6 +1244,14 @@ async fn scenario() {
         let moved = slint::platform::WindowEvent::PointerMoved { position };
         ui.window().dispatch_event(moved);
     };
+    // as if a GIF were loaded, so its Upload can ask
+    let none = ui.global::<Backend>().get_animation();
+    ui.global::<Backend>().set_animation(crate::AnimationEdit {
+        device: "mock:keyboard".into(),
+        control: "animation".into(),
+        count: 2,
+        ..none.clone()
+    });
     for (opener, inside) in popups {
         if opener.ends_with("/save") {
             // emptied, so saving it asks
@@ -1281,6 +1294,7 @@ async fn scenario() {
         })
         .await;
     }
+    ui.global::<Backend>().set_animation(none);
     set(&ui, "mock:keyboard/mode", &effect);
     by_label(&ui, "Discard the changes to Macro 1").invoke_accessible_default_action();
 
@@ -1494,6 +1508,8 @@ async fn scenario() {
         !control(&ui, "mock:keyboard", "screen").disabled
     })
     .await;
+
+    animation(&ui).await;
 
     // Key grid (DKS): pick a key, stage cells, Apply; the key shows as pending behind a slow
     // save, then the device's reply carries the cells. A cell left unknown is written as its
@@ -1881,13 +1897,67 @@ async fn scenario() {
     crate::glue::bring_forward(&ui).unwrap();
     close();
     assert_eq!(quits.get(), 4);
+    // an animation upload (#319, the GIF loaded earlier): quitting asks first
+    crate::glue::bring_forward(&ui).unwrap();
+    let uploading = || control(&ui, "mock:keyboard", "animation").on;
+    let upload = || backend.invoke_animation_upload("mock:keyboard".into(), "animation".into());
+    let cut_short = || {
+        backend
+            .get_unsaved()
+            .contains("the animation still uploading")
+    };
+    let keep_open = || by_label(&ui, "Keep open").invoke_accessible_default_action();
+    upload();
+    close(); // before the device has answered: waits for that, then asks
+    until("the question", cut_short).await;
+    assert!(ui.window().is_visible() && uploading() && quits.get() == 4);
+    keep_open();
+    assert!(backend.get_unsaved().is_empty() && uploading());
+    close();
+    assert!(cut_short(), "asked once only");
+    key(&ui, "\u{1b}");
+    assert!(
+        backend.get_unsaved().is_empty() && quits.get() == 4,
+        "Escape stays"
+    );
+    // Tab and Shift+Tab reach both buttons and nothing behind them
+    for tabs in [&["\t"][..], &["\u{19}"], &["\t", "\t", "\u{19}"]] {
+        let before = quits.get();
+        close();
+        tabs.iter().for_each(|t| key(&ui, t));
+        key(&ui, "\n");
+        assert_eq!(quits.get(), before + 1, "{tabs:?} then Return");
+        crate::glue::bring_forward(&ui).unwrap();
+    }
+    close();
+    ["\t", "\t", "\n"].iter().for_each(|k| key(&ui, k));
+    assert!(
+        backend.get_unsaved().is_empty() && quits.get() == 7,
+        "back to keep open"
+    );
+    // once the upload is over, there is nothing left to ask
+    close();
+    assert!(cut_short());
+    until("the upload to finish", || !uploading()).await;
+    assert!(backend.get_unsaved().is_empty() && quits.get() == 7);
+    upload();
+    until("another upload", uploading).await;
+    close();
+    by_label(&ui, "Quit anyway").invoke_accessible_default_action();
+    assert_eq!(quits.get(), 8);
+    // hidden to the tray, the upload goes on and nothing asks
+    crate::glue::bring_forward(&ui).unwrap();
+    keep.set(true);
+    close();
+    assert!(!ui.window().is_visible() && backend.get_unsaved().is_empty() && uploading());
+    until("the upload to finish", || !uploading()).await;
     // keep-running: hides, quits nothing, writes or not
     crate::glue::bring_forward(&ui).unwrap();
     keep.set(true);
     save();
     close();
     assert!(
-        !ui.window().is_visible() && quits.get() == 4,
+        !ui.window().is_visible() && quits.get() == 8,
         "keep-running quit"
     );
     until("save ran", || saves() == before + 7).await;
@@ -1899,8 +1969,8 @@ async fn scenario() {
     quit();
     assert!(ui.window().is_visible() && backend.get_finishing());
     save();
-    assert_eq!(quits.get(), 4, "quit with a write queued");
-    until("quit after the writes", || quits.get() == 5).await;
+    assert_eq!(quits.get(), 8, "quit with a write queued");
+    until("quit after the writes", || quits.get() == 9).await;
     assert_eq!(saves(), before + 9, "quit before the later write ran");
     // a show request cancels it: the write's reply doesn't quit, and a close hides again
     crate::glue::bring_forward(&ui).unwrap();
@@ -1910,13 +1980,13 @@ async fn scenario() {
     until("save ran", || saves() == before + 10).await;
     barrier(&ui).await;
     close();
-    assert!(!ui.window().is_visible() && quits.get() == 5);
+    assert!(!ui.window().is_visible() && quits.get() == 9);
     // "Close anyway" doesn't wait
     save();
     quit();
-    assert_eq!(quits.get(), 5);
+    assert_eq!(quits.get(), 9);
     backend.invoke_close_now();
-    assert_eq!(quits.get(), 6);
+    assert_eq!(quits.get(), 10);
     // (the app would be gone now) nothing queued: at once, without showing the window
     crate::glue::bring_forward(&ui).unwrap();
     until("save ran", || saves() == before + 11).await;
@@ -1924,14 +1994,24 @@ async fn scenario() {
     close();
     assert!(!ui.window().is_visible());
     quit();
-    assert!(!ui.window().is_visible() && quits.get() == 7);
+    assert!(!ui.window().is_visible() && quits.get() == 11);
     // unsaved changes (#447): the tray's Quit brings the hidden window forward and asks
     let macro_name = "changes to Macro 1";
     backend.invoke_macro_open("mock:keyboard".into(), "macros".into(), 0);
     backend.invoke_macro_insert(0, 0);
     assert!(backend.get_macro_edit().dirty);
+    // together with an upload in one question, and without it once the upload is over
+    upload();
+    until("a third upload", uploading).await;
     quit();
-    assert_eq!(quits.get(), 7, "quit with an unsaved macro");
+    assert!(ui.window().is_visible() && !backend.get_finishing());
+    assert!(cut_short() && backend.get_unsaved().contains(macro_name));
+    until("the upload to finish", || !uploading()).await;
+    assert!(!cut_short() && backend.get_unsaved().contains(macro_name));
+    close();
+    assert!(!ui.window().is_visible() && backend.get_unsaved().is_empty());
+    quit();
+    assert_eq!(quits.get(), 11, "quit with an unsaved macro");
     assert!(ui.window().is_visible() && !backend.get_finishing());
     assert!(backend.get_unsaved().contains(macro_name));
     // "Keep open" has the focus and says what would be lost; Escape does the same
@@ -1956,13 +2036,13 @@ async fn scenario() {
     close();
     assert!(ui.window().is_visible() && backend.get_unsaved().contains(macro_name));
     by_label(&ui, "Keep open").invoke_accessible_default_action();
-    assert!(backend.get_unsaved().is_empty() && quits.get() == 7);
+    assert!(backend.get_unsaved().is_empty() && quits.get() == 11);
     // a save still queued isn't lost: no question, and it quits once that has run
     save();
     backend.invoke_macro_save();
     close();
     assert!(backend.get_finishing() && backend.get_unsaved().is_empty());
-    until("quit after the macro's save", || quits.get() == 8).await;
+    until("quit after the macro's save", || quits.get() == 12).await;
     assert!(!backend.get_macro_edit().dirty && backend.get_unsaved().is_empty());
     // what a driver reports, from the widget to the question: an edit, then its Save
     crate::glue::bring_forward(&ui).unwrap();
@@ -1973,12 +2053,12 @@ async fn scenario() {
     set(&ui, "mock:mouse/dpi", "1600");
     close();
     until("asked about the mouse", asked).await;
-    assert_eq!((&*backend.get_unsaved(), quits.get()), (on_mouse, 8));
+    assert_eq!((&*backend.get_unsaved(), quits.get()), (on_mouse, 12));
     keep_open();
     press(&ui, "mock:mouse/save");
     close();
     until("quit after the mouse's save", || {
-        quits.get() == 9 || asked()
+        quits.get() == 13 || asked()
     })
     .await;
     assert!(!asked(), "asked about saved changes");
@@ -2002,7 +2082,7 @@ async fn scenario() {
     save();
     close();
     until("quit after the keyboard's save", || {
-        quits.get() == 10 || asked()
+        quits.get() == 14 || asked()
     })
     .await;
     assert!(!asked(), "asked about saved colours");
@@ -2019,7 +2099,7 @@ async fn scenario() {
         backend.get_unsaved(),
         format!("{on_mouse}\n• Mock Keyboard: changes to DKS actions, key Q")
     );
-    assert_eq!(quits.get(), 10);
+    assert_eq!(quits.get(), 14);
     // the answer drops the edits, not a write sent since (a scene from the tray); called off by
     // a show request, the next Quit asks again
     let quit_anyway = || by_label(&ui, "Quit anyway").invoke_accessible_default_action();
@@ -2034,7 +2114,7 @@ async fn scenario() {
     by_label(&ui, "About RGB GUI").invoke_accessible_default_action();
     until("About", || about(&ui).is_some()).await;
     quit();
-    assert!(quits.get() == 10 && !backend.get_unsaved().is_empty());
+    assert!(quits.get() == 14 && !backend.get_unsaved().is_empty());
     assert!(about(&ui).is_none());
     sleep(Duration::from_millis(50)).await;
     key(
@@ -2055,8 +2135,8 @@ async fn scenario() {
     mouse(&ui, at, true);
     mouse(&ui, at, false);
     assert!(backend.get_unsaved().is_empty(), "the first click");
-    assert_eq!(quits.get(), 10, "quit with a write queued");
-    until("quit after the write", || quits.get() == 11).await;
+    assert_eq!(quits.get(), 14, "quit with a write queued");
+    until("quit after the write", || quits.get() == 15).await;
     assert_eq!(saves(), before + 2);
     // Only the clicks meant for the pause after a move fell into it: one after Dismiss, one each
     // after the banner came and went. Any other would have tested nothing.
@@ -2850,6 +2930,104 @@ async fn select(ui: &AppWindow, device: &str) {
         Some(id) => until(&format!("{device} page"), || find(ui, &id).is_some()).await,
         None => sleep(Duration::from_millis(50)).await,
     }
+}
+
+/// The animation picker (#319): nothing is sent unasked, an upload shows its progress and can be
+/// cancelled, and other devices take changes meanwhile.
+async fn animation(ui: &AppWindow) {
+    const ID: &str = "mock:keyboard/animation";
+    let backend = ui.global::<Backend>();
+    let now = || control(ui, "mock:keyboard", "animation");
+    let gif = std::env::temp_dir().join(format!("rgbgui-e2e-{}.gif", std::process::id()));
+    {
+        use image::{Delay, Frame, Rgba, RgbaImage, codecs::gif::GifEncoder};
+        let mut encoder = GifEncoder::new(std::fs::File::create(&gif).unwrap());
+        for c in [[255, 0, 0, 255], [0, 0, 255, 255], [0, 255, 0, 255]] {
+            let picture = RgbaImage::from_pixel(8, 8, Rgba(c));
+            let delay = Delay::from_numer_denom_ms(200, 1);
+            let frame = Frame::from_parts(picture, 0, 0, delay);
+            encoder.encode_frame(frame).unwrap();
+        }
+    }
+    let load = |path: &str| {
+        backend.invoke_animation_load("mock:keyboard".into(), "animation".into(), path.into())
+    };
+    load("/no/such.gif");
+    until("a load error", || !backend.get_animation().error.is_empty()).await;
+    assert!(
+        !element(ui, &format!("{ID}/upload"))
+            .accessible_enabled()
+            .unwrap()
+    );
+    load(gif.to_str().unwrap());
+    until("animation loaded", || backend.get_animation().count == 3).await;
+    std::fs::remove_file(&gif).unwrap();
+    let edit = backend.get_animation();
+    assert_eq!(
+        (&*edit.facts, &*edit.time),
+        ("All 3 frames are used.", "about 3 seconds")
+    );
+    // The preview plays (200 ms a frame): a new frame only repaints. If it touches the page's
+    // layout, every frame costs a new one. A refresh does that rightly, hence three tries.
+    let below = element(ui, &format!("{ID}/upload"));
+    let mut untouched = false;
+    for _ in 0..3 {
+        let layout = Box::pin(i_slint_core::properties::PropertyTracker::<false>::default());
+        layout.as_ref().evaluate(|| below.absolute_position());
+        sleep(Duration::from_millis(300)).await;
+        untouched |= !layout.is_dirty();
+    }
+    assert!(
+        untouched,
+        "a new frame of the preview touches the page's layout"
+    );
+
+    // the time and what it costs are named before anything is sent; Return cancels
+    let ask = || press(ui, &format!("{ID}/upload"));
+    ask();
+    let cost = element(ui, &format!("{ID}/cancel"))
+        .accessible_description()
+        .unwrap();
+    for part in ["about 3 seconds", "Pictures 1 to 5", "cable plugged in"] {
+        assert!(cost.contains(part), "{cost:?} lacks {part:?}");
+    }
+    key(ui, "\n");
+    assert!(
+        !backend.get_animation().starting && !now().on,
+        "sent unasked"
+    );
+
+    let send =
+        || by_label(ui, "Upload and replace the animation").invoke_accessible_default_action();
+    ask();
+    send();
+    until("progress", || now().on && now().value > 0.05).await;
+    assert!(
+        now().text.starts_with("Frame 1 of 3, about "),
+        "{}",
+        now().text
+    );
+    // another device takes a change while it runs (not 1600: the quit question sets that later)
+    backend.invoke_set_value("mock:mouse".into(), "dpi".into(), 2400.0);
+    until("a change on the mouse", || {
+        control(ui, "mock:mouse", "dpi").value == 2400.0
+    })
+    .await;
+    assert!(now().on, "the change ended the upload");
+
+    until("the upload to finish", || !now().on).await;
+    assert_eq!(now().text, "Sent 3 frames.");
+
+    // the same button cancels, and says what is left on the keyboard
+    ask();
+    send();
+    until("a second upload", || now().on).await;
+    ask();
+    until("the cancel", || !now().on).await;
+    assert_eq!(
+        now().text,
+        "Upload stopped. The animation on the keyboard is incomplete. Upload again to replace it."
+    );
 }
 
 /// The macro editor's number boxes (#300), with Macro 1 open and unedited: the mouse wheel

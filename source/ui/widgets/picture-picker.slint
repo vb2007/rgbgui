@@ -117,7 +117,7 @@ export component PicturePicker inherits VerticalLayout {
             }
 
             path := LineEdit {
-                placeholder-text: "Path to a PNG or JPEG file";
+                placeholder-text: "Path to a PNG, JPEG or GIF file";
                 accessible-label: root.label + " file path";
                 enabled: root.enabled && !root.uploading;
                 text: root.mine ? Backend.picture.path : "";

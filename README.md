@@ -12,7 +12,7 @@ The app reads each device's settings back where the device allows it. A value th
 
 | Device | What you can control |
 |---|---|
-| [AJAZZ AK820 MAX](#keyboard-ajazz-ak820-max) keyboard | Lighting, per-key colours, key actions, macros, switch settings, screen picture and clock |
+| [AJAZZ AK820 MAX](#keyboard-ajazz-ak820-max) keyboard | Lighting, per-key colours, key actions, macros, switch settings, screen pictures, animations and clock |
 | [Logitech G502 LIGHTSPEED](#mouse-logitech-g502-lightspeed) mouse | DPI, report rate, lighting, buttons, macros, profiles |
 | [Logitech G733](#headset-logitech-g733) headset | Lighting, sidetone, auto power-off, an equalizer; shows the battery |
 | [Kingston FURY DDR4 RGB](#ram-kingston-fury-ddr4-rgb) RAM | Effects and colours, down to each LED |
@@ -128,7 +128,7 @@ On a desktop with a tray (a StatusNotifierItem host, such as KDE's or waybar's),
 
 When closing quits the app while device writes are still queued, the window stays open with "Finishing device writes…" until they're sent; "Close anyway" drops them. The tray's Quit does the same. When the display goes away, the app has up to 15 seconds for them, after a shutdown or Ctrl+C up to 3 seconds; then it finishes only the one in progress. A scene stops after the device it's at, and the devices after it stay as they were. A second Ctrl+C ends it at once.
 
-Before it quits from the tray's Quit or a closed window, the app asks if something you changed would be lost: mouse settings not saved to the mouse, key colours not applied, or an open macro or dynamic keystroke with changes. The question lists all of it. Unsaved mouse lighting doesn't count, and "Close anyway", a shutdown and Ctrl+C don't ask.
+Before it quits from the tray's Quit or a closed window, the app asks if something you changed would be lost: mouse settings not saved to the mouse, key colours not applied, or an open macro or dynamic keystroke with changes. It also asks while an animation uploads, as quitting leaves that incomplete. The question lists all of it. Unsaved mouse lighting doesn't count, and "Close anyway", a shutdown and Ctrl+C don't ask.
 
 When a wireless device's battery stays below 15 % for a minute, RGB GUI shows a desktop notification. It shows it once, and again only after the device charges or climbs back to 25 %; when a device that warned starts charging, it says so once. That covers the G733 and the Steam Controller. The G502 is supported only on its cable, where it reports external power ([#136](https://github.com/vb2007/rgbgui/issues/136)).
 
@@ -154,7 +154,8 @@ The version with magnetic switches, on its cable (USB `3151:4015`).
 
 **Screen**
 
-- A still picture for the small screen, from a PNG or JPEG file. It overwrites one of the screen's own five stored pictures, and those can't be read back.
+- A still picture for the small screen, from a PNG, JPEG or GIF file. It overwrites one of the screen's own five stored pictures, and those can't be read back.
+- An animation from a GIF, of up to 25 frames, spread evenly over a longer GIF. It replaces the animation on the keyboard and may overwrite the five stored pictures. A frame takes about 12 s to upload, and the keyboard's other settings wait meanwhile. It hasn't been tried on the keyboard yet ([#319](https://github.com/vb2007/rgbgui/issues/319)).
 - The clock, set to this PC's time
 
 **Switches**
@@ -179,7 +180,7 @@ The version with magnetic switches, on its cable (USB `3151:4015`).
 - Switch settings apply to key layer 1 only. The backlight and the Windows-key lock are one setting for both key layers.
 - The four presets, the actuation point and the three key modes were tried on the keyboard and work. It takes the rapid-trigger setting, but a first try by feel was inconclusive ([#45](https://github.com/vb2007/rgbgui/issues/45)).
 
-**Planned:** GIFs on the screen ([#42](https://github.com/vb2007/rgbgui/issues/42)) and the remaining settings ([#45](https://github.com/vb2007/rgbgui/issues/45)).
+**Planned:** the remaining settings ([#45](https://github.com/vb2007/rgbgui/issues/45)).
 
 ### Mouse: Logitech G502 LIGHTSPEED
 
@@ -359,11 +360,11 @@ The app reads `calibration.conf`, `settings.conf` and `sound.conf` only when it 
 - The drivers reach the devices through the kernel's `hidraw` and `i2c-dev` interfaces, and read sensors from its hwmon files.
 - An NVIDIA GPU's temperature and fans are read through NVML (`libnvidia-ml.so.1`), the library that ships with NVIDIA's driver; on Arch it's in `nvidia-utils`, which every NVIDIA driver package pulls in. Without it the app still runs and says what to install; restart the app after that. On a laptop, a sleeping GPU isn't woken for readings: the page says "GPU asleep". Once it's awake, the readings every 30 s, which go on while the window is hidden in the tray, can keep it from going back to sleep.
 - Protocol facts come from the devices themselves, from public projects, and for the keyboard from a static analysis of the vendor's Windows app, which was never run. All of these were read for facts only, never copied.
-- Each driver describes its device as a list of typed controls: choices, sliders, colours, toggles, readouts, LED strips, per-key colours, values and grids, button and key maps, macros, screen pictures and actions. One generic page renders them all, so a new device needs no UI code.
+- Each driver describes its device as a list of typed controls: choices, sliders, colours, toggles, readouts, LED strips, per-key colours, values and grids, button and key maps, macros, screen pictures, animations and actions. One generic page renders them all, so a new device needs no UI code.
 - Device I/O runs on a worker thread, so a slow or unplugged device never blocks the window.
 - **Guards:**
-  - The keyboard and RAM drivers send only the commands on their own allowlists and refuse everything else before it reaches the device. The keyboard's screen pictures go through one upload path of their own, which takes only a whole still picture. The Logitech drivers send a fixed set of HID++ calls.
-  - The keyboard keeps 2 s of silence after each write and uploads at most one picture per 10 s: a per-key picture only when you press "Apply key colours", a screen picture only after you confirm it, its pages 20 ms apart.
+  - The keyboard and RAM drivers send only the commands on their own allowlists and refuse everything else before it reaches the device. The keyboard's screen pictures go through one upload path of their own, which takes only a whole still picture, and its animations through another, which takes only a whole animation of 2 to 25 frames. The Logitech drivers send a fixed set of HID++ calls.
+  - The keyboard keeps 2 s of silence after each write and uploads at most one picture per 10 s: a per-key picture only when you press "Apply key colours", a screen picture or animation only after you confirm it, its pages 20 ms apart. An animation goes out in the background while the other devices keep working, and nothing else is sent to the keyboard until it ends. If it's cancelled or interrupted, the app says that the animation on the keyboard is incomplete.
   - The Steam Controller driver sends only the LED, auto power-off and haptics settings with their read-backs, one fixed test pulse (the kernel's own mode-switch pulse) as an output report, and one fixed turn-off command. It re-checks that Steam isn't running before it opens the controller and before each write, and once more before each refresh's read-backs.
   - Mouse profile edits stay staged until "Save to mouse", and the profile sectors are backed up before the first flash write. Switching to a disabled profile enables it in flash at once (one write, backed up first).
 
@@ -383,6 +384,8 @@ All screenshots are of demo mode.
 | A macro: key presses, delays and mouse steps, with the device's byte limits | A screen picture: the file as it will be sent, and what was sent this session |
 | ![DKS actions](docs/screenshots/dks.png) | ![Scenes page](docs/screenshots/scenes-page.png) |
 | DKS (dynamic keystroke): pick a key, then what it does at each stage of travel | The Scenes page: one look on every device, what each device did, and saved scenes |
+| ![Screen animation](docs/screenshots/screen-animation.png) | |
+| A screen animation uploading: the frames it uses, how far it is, and a cancel | |
 
 ## Development
 

@@ -9,6 +9,7 @@ import { KeyboardEditor } from "widgets/keyboard.slint";
 import { StripEditor } from "widgets/strip.slint";
 import { ButtonMapEditor } from "widgets/button-map.slint";
 import { PicturePicker } from "widgets/picture-picker.slint";
+import { AnimationPicker } from "widgets/animation-picker.slint";
 import { MacroEditor } from "widgets/macro-editor.slint";
 import { KeyGridEditor } from "widgets/key-grid.slint";
 import { FitComboBox } from "widgets/fit-combobox.slint";
@@ -18,7 +19,7 @@ import { FitComboBox } from "widgets/fit-combobox.slint";
 export component ControlRow inherits VerticalLayout {
     in property <string> device;
     in property <Control> control;
-    private property <bool> wide: control.kind == ControlKind.per-key || control.kind == ControlKind.per-key-value || control.kind == ControlKind.key-map || control.kind == ControlKind.strip || control.kind == ControlKind.button-map || control.kind == ControlKind.picture || control.kind == ControlKind.macros || control.kind == ControlKind.key-grid;
+    private property <bool> wide: control.kind == ControlKind.per-key || control.kind == ControlKind.per-key-value || control.kind == ControlKind.key-map || control.kind == ControlKind.strip || control.kind == ControlKind.button-map || control.kind == ControlKind.picture || control.kind == ControlKind.animation || control.kind == ControlKind.macros || control.kind == ControlKind.key-grid;
     private property <bool> enabled: !control.disabled;
     private property <string> aid: device + "/" + control.id; // accessible-id, used by e2e tests
     // The label column stays short: a screen reader hears why a control is off with its name,
@@ -503,6 +504,24 @@ export component ControlRow inherits VerticalLayout {
         slots: control.options;
         pic-width: control.cols;
         pic-height: control.rows;
+    }
+    // in a row of its own, like the macros below: its height is then worked out for the width it gets
+    // shortcut: a Slint 1.19 layout bug (#277); recheck on a Slint upgrade.
+    if control.kind == ControlKind.animation: HorizontalLayout {
+        AnimationPicker {
+            aid: root.aid;
+            enabled: root.enabled;
+            device: root.device;
+            control: control.id;
+            label: control.label;
+            pic-width: control.cols;
+            pic-height: control.rows;
+            max-frames: control.max;
+            running: control.on;
+            progress: control.value;
+            status: control.text;
+            consequence: control.confirm;
+        }
     }
     if control.kind == ControlKind.button-map: ButtonMapEditor {
         aid: root.aid;

@@ -1,6 +1,7 @@
 //! Connects the Slint UI to the I/O worker: converts the device model into the UI's
 //! structs and turns UI callbacks into worker commands.
 
+use crate::animation::{self, AnimationState};
 use crate::grid::GridState;
 use crate::keymap;
 use crate::macros::{self, MacroState};
@@ -341,8 +342,8 @@ pub fn close_popups(ui: &AppWindow) {
     slint::private_unstable_api::re_exports::WindowInner::from_pub(ui.window()).close_all_popups();
 }
 
-/// What quitting now would lose, one line each (#447): the drivers' unsaved edits, and the
-/// macro and the key being edited here.
+/// What quitting now would lose, one line each (#447): the drivers' unsaved edits, animation
+/// uploads still running (#319), and the macro and the key being edited here.
 fn unsaved(ui: &AppWindow, drivers: &HashMap<String, String>) -> String {
     let backend = ui.global::<Backend>();
     let devices: Vec<Device> = backend.get_devices().iter().collect();
@@ -352,6 +353,13 @@ fn unsaved(ui: &AppWindow, drivers: &HashMap<String, String>) -> String {
     };
     let edits = |d: &Device| Some(on(&d.id, drivers.get(d.id.as_str())?));
     let mut lost: Vec<String> = devices.iter().filter_map(edits).collect();
+    let cut = "the animation still uploading, which stays incomplete until you upload it again";
+    lost.extend(
+        devices
+            .iter()
+            .filter(|d| uploading(d))
+            .map(|d| on(&d.id, cut)),
+    );
     let edit = backend.get_macro_edit();
     if edit.dirty {
         lost.push(on(&edit.device, &format!("changes to {}", edit.name)));
@@ -379,8 +387,8 @@ fn unsaved(ui: &AppWindow, drivers: &HashMap<String, String>) -> String {
 /// (`bring_forward`) cancels the close. `quit` stays
 /// the only way out, so the instance is marked closing before the loop stops (#107).
 ///
-/// Before quitting it asks about edits that would be lost (`unsaved`, #447). "Close anyway", a
-/// signal and a lost display don't ask.
+/// Before quitting it asks about edits and uploads that would be lost (`unsaved`, #447).
+/// "Close anyway", a signal and a lost display don't ask.
 pub fn on_close(
     ui: &AppWindow,
     connection: &Connection,
@@ -458,6 +466,12 @@ pub fn on_close(
         l.lock().unwrap().abandon = true;
         quit();
     });
+}
+
+/// Whether an animation upload runs on the device (#319).
+fn uploading(d: &Device) -> bool {
+    let mut controls = d.controls.iter();
+    controls.any(|c| c.kind == ControlKind::Animation && c.on)
 }
 
 /// One line on what a scene did, for the tray tooltip and stderr: how many devices show it,
@@ -735,6 +749,8 @@ pub fn connect(ui: &AppWindow) -> Connection {
     let tray_state = Arc::new(Mutex::new(TrayState::default()));
     let t = tray_state.clone();
     let pictures = Arc::new(Mutex::new(PictureState::default()));
+    let animations = Arc::new(Mutex::new(AnimationState::default()));
+    let an = animations.clone();
     let macro_state = Arc::new(Mutex::new(MacroState::default()));
     let weak = ui.as_weak();
     let grid = Arc::new(Mutex::new(GridState::default()));
@@ -752,10 +768,15 @@ pub fn connect(ui: &AppWindow) -> Connection {
         }
         ps.lock().unwrap().observe(&update);
         gs.lock().unwrap().observe(&update);
+        let started = an.lock().unwrap().observe(&update);
         ms.lock().unwrap().observe(&update);
         let Some(ui) = weak.upgrade() else { return };
         show_file_notices(&ui);
         publish_picture(&ui, &ps.lock().unwrap());
+        if started {
+            ui.global::<Backend>()
+                .set_animation(an.lock().unwrap().view());
+        }
         publish_macro(&ui, ms.lock().unwrap().view());
         let model = ui.global::<Backend>().get_devices();
         let Some(devices) = model.as_any().downcast_ref::<VecModel<Device>>() else {
@@ -811,6 +832,11 @@ pub fn connect(ui: &AppWindow) -> Connection {
         let link = l.lock().unwrap();
         mark_pending(&model, &link);
         hold_batch_errors(devices, &link);
+        // an open quit question: an upload that ends meanwhile can't be cut short any more
+        let backend = ui.global::<Backend>();
+        if !backend.get_unsaved().is_empty() {
+            backend.set_unsaved(unsaved(&ui, &link.unsaved).into());
+        }
         drop(link);
         // A screen cooling down after an upload reads as disabled; ask again shortly rather
         // than at the next periodic refresh, so it's usable as soon as it is (for 30 s after
@@ -819,7 +845,7 @@ pub fn connect(ui: &AppWindow) -> Connection {
             d.controls
                 .iter()
                 .any(|c| c.kind == ControlKind::Picture && c.disabled)
-        });
+        }) && !model.iter().any(|d| uploading(&d));
         // one poll at a time: every update while cooling (a slider drag) would start another
         let mut pictures = ps.lock().unwrap();
         if cooling && pictures.cooling() && !pictures.polling {
@@ -925,6 +951,7 @@ pub fn connect(ui: &AppWindow) -> Connection {
         }
     };
     picture_callbacks(ui, &link, &pictures, found.clone());
+    animation_callbacks(ui, &link, &animations, found.clone());
     grid_callbacks(ui, &link, &grid, found.clone());
     // LED writes: a strip's are dropped past its count as the device will have it when they
     // run (see `Link::led_fits`). `shown` is the count the UI shows, for strips only.
@@ -1555,6 +1582,58 @@ fn picture_callbacks(
     backend.on_picture_sent(move |d, c, slot, _| s.lock().unwrap().sent(&d, &c, index(slot)));
 }
 
+/// The animation picker's callbacks, like the picture picker's. Cancelling is a plain trigger.
+fn animation_callbacks(
+    ui: &AppWindow,
+    link: &Arc<Mutex<Link>>,
+    state: &Arc<Mutex<AnimationState>>,
+    found: impl Fn(&str, &str) -> Option<Control> + Clone + 'static,
+) {
+    let backend = ui.global::<Backend>();
+    let usable = move |d: &str, c: &str| found(d, c).filter(|c| !c.disabled && !c.on);
+    let (weak, s, f) = (ui.as_weak(), state.clone(), usable.clone());
+    backend.on_animation_load(move |d, c, path| {
+        let Some(control) = f(&d, &c) else { return };
+        let Some(load) = s.lock().unwrap().begin_load(&d, &c, &path) else {
+            return;
+        };
+        if let Some(ui) = weak.upgrade() {
+            ui.global::<Backend>()
+                .set_animation(s.lock().unwrap().view());
+        }
+        let size = (control.cols as usize, control.rows as usize);
+        let (max, frame_time) = (
+            control.max as usize,
+            Duration::from_secs_f32(control.step.max(0.0)),
+        );
+        let (weak, s) = (weak.clone(), s.clone());
+        thread::spawn(move || {
+            let result = reported(&path, || animation::load(&path, size, max));
+            let _ = weak.upgrade_in_event_loop(move |ui| {
+                let mut s = s.lock().unwrap();
+                s.loaded(load, result, frame_time);
+                ui.global::<Backend>().set_animation(s.view());
+            });
+        });
+    });
+    let (weak, s, l) = (ui.as_weak(), state.clone(), link.clone());
+    backend.on_animation_upload(move |d, c| {
+        if usable(&d, &c).is_none() {
+            return;
+        }
+        let mut s = s.lock().unwrap();
+        let Some(value) = s.upload(&d, &c) else {
+            return;
+        };
+        let mut link = l.lock().unwrap();
+        link.set(&d, &c, value);
+        s.sending(link.sent);
+        if let Some(ui) = weak.upgrade() {
+            ui.global::<Backend>().set_animation(s.view());
+        }
+    });
+}
+
 /// Shows a batch's first refusal on its device's banner (see `Batch`). Only the status
 /// and message change, so nothing is rebuilt.
 fn hold_batch_errors(devices: &VecModel<Device>, link: &Link) {
@@ -2086,6 +2165,24 @@ fn control(c: model::Control) -> Control {
             out.kind = ControlKind::Picture;
             out.options = model(slots.into_iter().map(SharedString::from));
             (out.cols, out.rows) = (width.into(), height.into());
+        }
+        Kind::Animation {
+            width,
+            height,
+            max_frames,
+            frame_time,
+            progress,
+            note,
+        } => {
+            out.kind = ControlKind::Animation;
+            (out.cols, out.rows) = (width.into(), height.into());
+            (out.max, out.step) = (max_frames as f32, frame_time.as_secs_f32());
+            out.on = progress.is_some();
+            out.text = note.into();
+            if let Some((sent, all, frames)) = progress {
+                out.value = sent as f32 / all.max(1) as f32;
+                out.text = animation::progress(sent, all, frame_time, frames).into();
+            }
         }
         Kind::KeyGrid {
             keys,
