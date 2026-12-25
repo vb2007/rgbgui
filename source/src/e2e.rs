@@ -1942,6 +1942,13 @@ async fn scenario() {
         &slint::SharedString::from(slint::platform::Key::Escape),
     );
     assert!(backend.get_unsaved().is_empty() && ui.window().is_visible());
+    // asked again before anything is drawn: that question has the focus too
+    quit();
+    by_label(&ui, "Keep open").invoke_accessible_default_action();
+    quit();
+    assert!(!backend.get_unsaved().is_empty());
+    key(&ui, "\u{1b}");
+    assert!(backend.get_unsaved().is_empty(), "Escape, asked again");
     // a show request cancels it, and so does closing the window with keep-running on
     quit();
     assert!(!backend.get_unsaved().is_empty());
