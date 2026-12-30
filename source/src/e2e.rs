@@ -2725,9 +2725,12 @@ async fn sliders(ui: &AppWindow) {
     reply(2.0).await;
 
     // reached with Tab, the whole slider is in sight (#664)
-    let small = slint::LogicalSize::new(tall.width, 400.0);
-    ui.window().set_size(small);
     click(2.0);
+    let e = element(ui, id);
+    // the window's edge cuts it in half while the page is at its top
+    let edge = e.absolute_position().y + e.size().height / 2.0;
+    let small = slint::LogicalSize::new(tall.width, edge);
+    ui.window().set_size(small);
     let away = slint::LogicalPosition::new(1.0, 1.0);
     ui.window()
         .dispatch_event(WindowEvent::PointerMoved { position: away });
