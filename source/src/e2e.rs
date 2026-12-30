@@ -2219,6 +2219,7 @@ async fn scenario() {
     crate::glue::bring_forward(&ui).unwrap();
     let send = connection.sender();
     page_starts_at_top(&ui, || assert!(send(rgbgui::worker::Command::Refresh))).await;
+    page_keys(&ui).await;
     sliders(&ui).await;
     crate::glue::bring_forward(&ui).unwrap();
     select(&ui, "mock:motherboard").await;
@@ -2337,6 +2338,65 @@ async fn page_starts_at_top(ui: &AppWindow, refresh: impl Fn()) {
     until("the refresh before it", || nkro() != on).await;
     sleep(Duration::from_millis(50)).await; // `changed` handlers run on the next turn
     assert_eq!(y(FIRST), scrolled, "a refresh scrolled the page");
+    ui.window().set_size(size);
+}
+
+/// Page Up and Page Down scroll the page from the device list and from a control on it, the About
+/// box from its Close button and a long notice from Dismiss (#635).
+async fn page_keys(ui: &AppWindow) {
+    use slint::platform::Key;
+    let size = ui.window().size();
+    (ui.window()).set_size(slint::LogicalSize::new(960.0, 520.0));
+    let press_key = |k: Key| key(ui, &slint::SharedString::from(k));
+    let font = |px: Option<f32>| {
+        let size = px.map(i_slint_core::lengths::LogicalLength::new);
+        i_slint_core::with_existing_context(|c| c.set_platform_default_font_size(size)).unwrap();
+    };
+    let y = |id: &str| {
+        let mut found = ElementHandle::find_by_element_id(ui, id);
+        found.next().map(|e| e.absolute_position().y)
+    };
+    let turns = async |id: &str, at: &str| {
+        sleep(Duration::from_millis(50)).await; // laid out
+        let top = y(id);
+        assert!(top.is_some(), "{at}: no {id}");
+        press_key(Key::PageDown);
+        until(&format!("{at}: a page down"), || y(id) != top).await;
+        press_key(Key::PageUp);
+        until(&format!("{at}: a page up"), || y(id) == top).await;
+    };
+    const PAGE: &str = "DevicePage::list";
+    select(ui, "mock:keyboard").await; // so that the mouse's page starts at its top
+    sleep(Duration::from_millis(50)).await; // `changed` handlers run on the next turn
+    press(ui, "device:mock:mouse"); // takes the focus to the list
+    until("the mouse", || find(ui, "mock:mouse/dpi").is_some()).await;
+    turns(PAGE, "from the device list").await;
+    press_key(Key::Tab);
+    press_key(Key::Tab); // past About
+    turns(PAGE, "from the first control").await;
+    // the last text of the page comes into sight, and further presses stop there
+    (0..20).for_each(|_| press_key(Key::PageDown));
+    sleep(Duration::from_millis(50)).await;
+    let list = ElementHandle::find_by_element_id(ui, PAGE).next().unwrap();
+    let end = list.absolute_position().y + list.size().height;
+    assert!((400.0..=520.0).contains(&end), "the page ends at {end}");
+    (0..20).for_each(|_| press_key(Key::PageUp));
+
+    font(Some(29.33));
+    by_label(ui, "About RGB GUI").invoke_accessible_default_action();
+    until("About", || about(ui).is_some()).await;
+    turns("AboutPanel::content", "About").await;
+    by_label(ui, "Close").invoke_accessible_default_action();
+    font(None);
+
+    let notice = "One more scene that can't be used\n".repeat(20);
+    ui.global::<Backend>().set_file_notice(notice.into());
+    until("the notice", || find(ui, "file-notice/dismiss").is_some()).await;
+    press(ui, "device:mock:mouse");
+    press_key(Key::Tab);
+    press_key(Key::Tab); // past About, to Dismiss
+    turns("AppWindow::notice-text", "the notice").await;
+    ui.global::<Backend>().set_file_notice("".into());
     ui.window().set_size(size);
 }
 
