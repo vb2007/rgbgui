@@ -1643,6 +1643,20 @@ fn all_controls(revision: &str, state: &State, host: &Host) -> Vec<Control> {
                 Kind::Action,
             )
         }
+        .help(
+            "Also switches the effect to Per-key picture, which has its own brightness, if another \
+             one is on.",
+        )
+        .group("Per-key colour"),
+        Control {
+            enabled: host.unsaved(),
+            ..Control::new(
+                &picture_control("keys_discard", host.picture_number),
+                "Discard key colours",
+                Kind::Action,
+            )
+        }
+        .help("Drops the colours not applied yet and shows the keyboard's own again.")
         .group("Per-key colour"),
         readout(
             "keys_state",
@@ -3803,8 +3817,8 @@ fn control_picture(control: &str) -> Option<(&str, u8)> {
         return Some((control, 0));
     };
     let number = n.parse::<u8>().ok()?.checked_sub(1)?;
-    let known =
-        ["keys", "keys_apply"].contains(&id) && usize::from(number) < direction_options(13).len();
+    let known = ["keys", "keys_apply", "keys_discard"].contains(&id)
+        && usize::from(number) < direction_options(13).len();
     known.then_some((id, number))
 }
 
@@ -5059,6 +5073,23 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
                 }
                 // nothing was sent for it
                 (self.cached, self.current) = (current, current);
+                Ok(())
+            }
+            ("keys_discard", Value::Trigger) => {
+                self.host.edits.remove(&picture);
+                if picture == self.host.picture_number {
+                    match self.host.picture_stored.take() {
+                        Some(stored) => {
+                            self.show_picture(stored);
+                            (self.cached, self.current) = (current, current); // nothing was sent
+                        }
+                        // the read after this fetches them, if the effect lets it
+                        None => {
+                            self.host.picture = self.host.edited(picture);
+                            self.picture_read = false;
+                        }
+                    }
+                }
                 Ok(())
             }
             ("keys_apply", Value::Trigger) => {

@@ -201,3 +201,38 @@ fn a_restored_picture_counts_as_shown() {
     assert_eq!(uploaded(&dev)[7..], encode_userpic(&with_red([7; 3])));
     backups(dev.backup_dir.take().unwrap());
 }
+
+/// #944: the way back after a wrong "Fill all".
+#[test]
+fn discard_shows_the_keyboards_colours_again_and_sends_nothing() {
+    let mut dev = showing([1; 3]);
+    dev.host.edits.insert(1, vec![Some(RED); 128]); // unsaved in picture 2
+    let on = |c: Vec<Control>| c.iter().find(|c| c.id == "keys_discard").unwrap().enabled;
+    assert!(on(refresh(&mut dev, PICTURE_1, [1; 3], PICTURE_1)));
+    let log = |dev: &Ak820Max<Fake, FakeClock>| dev.link.as_ref().unwrap().0.transport.log.len();
+    let before = log(&dev);
+    dev.set("keys_discard", &Value::Trigger).unwrap();
+    assert!(!on(dev.controls().unwrap()));
+    assert_eq!(log(&dev), before, "not even a read");
+    assert_eq!(dev.host.picture, vec![Some([1; 3]); 128]);
+    assert_eq!(dev.host.edits.keys().collect::<Vec<_>>(), [&1]);
+    // a press for a picture that isn't shown any more leaves the shown one alone
+    dev.set("keys", &Value::LedColor(5, RED)).unwrap();
+    dev.set("keys_discard@2", &Value::Trigger).unwrap();
+    assert_eq!(dev.host.picture, with_red([1; 3]).map(Some));
+    assert_eq!(dev.host.edits.keys().collect::<Vec<_>>(), [&0]);
+}
+
+/// After an upload that broke off, the page doesn't know what the keyboard has: it's read again.
+#[test]
+fn discard_reads_colours_it_does_not_know() {
+    let mut dev = showing([1; 3]);
+    apply_answers(&mut dev, [1; 3], PICTURE_2);
+    dev.set("keys_apply", &Value::Trigger).unwrap_err();
+    dev.set("keys_discard", &Value::Trigger).unwrap();
+    assert_eq!(dev.host.picture, vec![None; 128]);
+    refresh(&mut dev, PICTURE_1, [9; 3], PICTURE_1);
+    assert_eq!(dev.host.picture, vec![Some([9; 3]); 128]);
+    assert!(!dev.host.unsaved());
+    backups(dev.backup_dir.take().unwrap());
+}
