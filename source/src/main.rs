@@ -4,6 +4,7 @@ extern crate rgbgui;
 
 use rgbgui::instance::{self, Request};
 use rgbgui::scene::SceneArg;
+use rgbgui::tray_host;
 use rgbgui::worker::Command;
 use std::error::Error;
 use std::sync::Arc;
@@ -130,7 +131,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         &connection,
         move || {
             let tray = close_to_tray.as_ref().and_then(|t| t.upgrade());
-            tray.is_some_and(|t| glue::hides_to_tray(&t, glue::tray_host_ready))
+            tray.is_some_and(|t| glue::hides_to_tray(&t, || tray_host::ready(tray_host::CLOSING)))
         },
         quit,
     );

@@ -15,7 +15,6 @@ use rgbgui::model::Fit;
 use rgbgui::model::{self, Kind, Rgb, Scene, Value};
 use rgbgui::scene::SceneResult;
 use rgbgui::tray_host;
-pub(crate) use rgbgui::tray_host::ready as tray_host_ready;
 use rgbgui::worker::{self, Command, Status, Update};
 use slint::winit_030::winit::event::WindowEvent;
 use slint::winit_030::winit::keyboard::{KeyCode, PhysicalKey};
@@ -287,7 +286,7 @@ pub fn tray(ui: &AppWindow, connection: &Connection) -> Option<Tray> {
     state.tray = Some(tray.as_weak());
     tray.set_saved(ModelRc::new(VecModel::from(tray_names(&state.saved))));
     drop(state);
-    if tray_host_ready() {
+    if tray_host::ready(tray_host::TIMEOUT) {
         tray.show().ok()?;
         tray.set_shown(true);
     } else {

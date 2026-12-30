@@ -6,14 +6,17 @@ use zbus::blocking::connection::Builder;
 use zbus::blocking::fdo::DBusProxy;
 
 const WATCHER: &str = "org.kde.StatusNotifierWatcher";
-/// How long the check may take.
+/// How long the check may take at the start, where a frozen tray holds up the first window.
 pub const TIMEOUT: Duration = Duration::from_secs(1);
+/// And as the window closes, where nobody waits for a window: a tray that a loaded PC slows down
+/// isn't a missing one, which would end the app (#938).
+pub const CLOSING: Duration = Duration::from_secs(3);
 /// How often `when_ready` asks, and how many times after each change on the bus: a minute.
 const AGAIN: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 2000 });
 const TRIES: u32 = 30;
 
 /// Whether a tray host is there: the StatusNotifierItem watcher answers on the session bus
-/// within `TIMEOUT` and says a host is registered (a watcher can be up before any host, an
+/// within `limit` and says a host is registered (a watcher can be up before any host, an
 /// exec-once race on Hyprland, and then no icon shows). Asked again when the window closes
 /// (#231), since a host can go away while the app runs. Slint registers the tray on the UI
 /// thread with blocking D-Bus calls and no timeout, so a watcher that's running but frozen (a
@@ -21,13 +24,13 @@ const TRIES: u32 = 30;
 /// watcher at all fails fast.
 // shortcut: a watcher that freezes between this check and Slint's registration still hangs
 // startup; closing that needs Slint to register off the UI thread or with a timeout.
-pub fn ready() -> bool {
-    ready_on(Builder::session())
+pub fn ready(limit: Duration) -> bool {
+    ready_on(Builder::session(), limit)
 }
 
-fn ready_on(bus: zbus::Result<Builder>) -> bool {
+fn ready_on(bus: zbus::Result<Builder>, limit: Duration) -> bool {
     let answer = || -> zbus::Result<bool> {
-        let bus = bus?.method_timeout(TIMEOUT).build()?;
+        let bus = bus?.method_timeout(limit).build()?;
         let reply = bus.call_method(
             Some(WATCHER),
             "/StatusNotifierWatcher",
@@ -64,7 +67,7 @@ fn wait(bus: impl Fn() -> zbus::Result<Builder<'static>>, came: impl FnOnce()) -
         DBusProxy::new(&connection)?.receive_name_owner_changed_with_args(&[(0, WATCHER)])?;
     loop {
         for _ in 0..TRIES {
-            if ready_on(bus()) {
+            if ready_on(bus(), TIMEOUT) {
                 came();
                 return Ok(());
             }
@@ -93,6 +96,38 @@ mod tests {
         fn is_status_notifier_host_registered(&self) -> bool {
             self.0.fetch_add(1, Ordering::AcqRel) >= 5
         }
+    }
+
+    /// A tray on a loaded PC: it answers after a second and a half.
+    struct Slow;
+
+    #[zbus::interface(name = "org.kde.StatusNotifierWatcher")]
+    impl Slow {
+        #[zbus(property)]
+        fn is_status_notifier_host_registered(&self) -> bool {
+            thread::sleep(TIMEOUT + TIMEOUT / 2);
+            true
+        }
+    }
+
+    /// #938: the window hides to a slow tray, and doesn't end the app.
+    #[test]
+    fn a_slow_tray_is_there_as_the_window_closes() {
+        let Some(bus) = Bus::start("slow-tray") else {
+            eprintln!("skipped: needs dbus-daemon, and an account for this user");
+            return;
+        };
+        let ready = |limit| ready_on(Builder::address(bus.address.as_str()), limit);
+        let asked = std::time::Instant::now();
+        assert!(!ready(CLOSING), "no tray");
+        assert!(asked.elapsed() < CLOSING, "no tray is known at once");
+        let bar = bus.connect();
+        bar.object_server()
+            .at("/StatusNotifierWatcher", Slow)
+            .unwrap();
+        bar.request_name(WATCHER).unwrap();
+        assert!(!ready(TIMEOUT), "the start doesn't wait for it");
+        assert!(ready(CLOSING), "closing does");
     }
 
     #[test]
