@@ -37,3 +37,8 @@ lto = true
 [profile.dev]
 # Line tables keep backtraces with file:line but drop variable info: a much smaller target dir.
 debug = "line-tables-only"
+
+# The window test draws a lot, and Slint's drawing is slow without any optimisation: 80 s with
+# this, 300 s without. The app's own code stays as it is.
+[profile.dev.package."*"]
+opt-level = 1
