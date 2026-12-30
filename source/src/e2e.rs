@@ -650,7 +650,7 @@ async fn scenario() {
     let pending = |pos: usize| {
         element(&ui, &format!("mock:keyboard/layer1/{pos}"))
             .accessible_description()
-            .is_some_and(|d| d.ends_with(", being written"))
+            .is_some_and(|d| d.ends_with(", change being written"))
     };
     let before: Vec<String> = (0..6).map(action).collect();
     press(&ui, "mock:keyboard/layer1/2");
@@ -1201,7 +1201,7 @@ async fn scenario() {
     press(&ui, "mock:keyboard/save"); // slow, so the key waits behind it
     by_label(&ui, "Apply Key mode to selected keys").invoke_accessible_default_action();
     let waits = element(&ui, "mock:keyboard/key-mode/2").accessible_description();
-    assert!(waits.is_some_and(|d| d.ends_with(", being written")));
+    assert!(waits.is_some_and(|d| d.ends_with(", change being written")));
     until("key mode applied", || {
         let key = control(&ui, "mock:keyboard", "key-mode")
             .keys
