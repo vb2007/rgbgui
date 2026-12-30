@@ -376,6 +376,16 @@ fn commands(state: &[Control]) -> io::Result<Vec<[u8; 4]>> {
     Ok(cmds)
 }
 
+/// `frames` for comparing two looks: without the speed that Static and Cycle send but don't use.
+fn look(frames: &[[u8; 4]]) -> Vec<[u8; 4]> {
+    let unused = [Mode::Static as u8, Mode::ColorCycle as u8];
+    let speedless = |&f: &[u8; 4]| match f {
+        [0x88, mode, _, bright] if unused.contains(&mode) => [0x88, mode, 0, bright],
+        _ => f,
+    };
+    frames.iter().map(speedless).collect()
+}
+
 fn fill_defaults(state: &mut [Control]) {
     for (id, v) in &DEFAULTS {
         let c = state
@@ -463,7 +473,7 @@ impl Device for Gpu {
             self.change_failed = written.is_err();
             written?;
             self.slept = Some(slept);
-            self.saved = Some(frames == stored);
+            self.saved = Some(look(&frames) == look(&stored));
             self.stored = stored;
             self.sent = frames;
             if mode_of(&next) == Some(OFF) {
@@ -871,6 +881,22 @@ mod tests {
         FAKE.with_borrow_mut(|f| f.fail_at = Some(0));
         g.set("save", &Value::Trigger).unwrap_err();
         assert_eq!(after(&mut g, "mode", RAINBOW), "Not saved");
+        // a speed set for Flash is none of Cycle's or Static's, but Flash keeps it
+        const FLASH: Value = Value::Index(2);
+        g.set("color", &Value::Color([0xFF, 0, 0])).unwrap();
+        for (look, speed) in [(RAINBOW, 3), (Value::Index(0), 4)] {
+            g.set("mode", &look).unwrap();
+            assert_eq!(after(&mut g, "save", Value::Trigger), "Saved");
+            assert_eq!(after(&mut g, "mode", FLASH), "Not saved");
+            g.set("speed", &Value::Number(speed.into())).unwrap();
+            assert_eq!(after(&mut g, "mode", look.clone()), "Saved");
+            take_log();
+            assert_eq!(after(&mut g, "mode", FLASH), "Not saved");
+            assert!(take_log().contains(&vec![0x88, Mode::Flashing as u8, speed, 0x63]));
+            // where the speed is used it counts
+            assert_eq!(after(&mut g, "save", Value::Trigger), "Saved");
+            assert_eq!(after(&mut g, "speed", Value::Number(5.0)), "Not saved");
+        }
     }
 
     #[test]
