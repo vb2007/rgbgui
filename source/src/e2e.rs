@@ -1859,6 +1859,18 @@ async fn scenario() {
     set(&ui, "scenes/kind", "One colour");
     until("a result", || summary().contains("shown on")).await;
     assert_eq!(summary(), first);
+    // the same from the tray or `--scene` while nothing runs: named too, so that its result, which
+    // reads the same, is announced (#915)
+    for _ in 0..3 {
+        ui.global::<Backend>()
+            .invoke_trigger("mock:keyboard".into(), "save".into());
+    }
+    assert!(connection.sender()(rgbgui::worker::Command::Scene(next)));
+    until("its name", || {
+        summary() == "One colour #0a0b0c: sent to the devices…"
+    })
+    .await;
+    until("its result", || summary() == first).await;
     let description = |id: &str| {
         find(&ui, id)
             .and_then(|e| e.accessible_description())
