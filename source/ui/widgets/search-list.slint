@@ -70,14 +70,18 @@ export component SearchList inherits VerticalLayout {
                 root.cursor = -1;
                 // the new list may not show the pick, which would then be applied unseen (#418, #438)
                 root.picked = -1;
+                box.ensure-visible(ScrollBehavior.instant);
             }
             key-pressed(e) => {
                 if e.text == Key.DownArrow {
                     root.pick(min(root.cursor + 1, root.shown.length - 1));
+                    // the page follows the keys only: under a click it would move away
+                    box.ensure-visible(ScrollBehavior.instant);
                     return accept;
                 }
                 if e.text == Key.UpArrow {
                     root.pick(max(root.cursor - 1, 0));
+                    box.ensure-visible(ScrollBehavior.instant);
                     return accept;
                 }
                 if e.text == "\n" {
@@ -93,7 +97,7 @@ export component SearchList inherits VerticalLayout {
         }
     }
 
-    Rectangle {
+    box := Rectangle {
         height: 6 * root.row-height;
 
         entries := ListView {
