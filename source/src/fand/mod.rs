@@ -160,11 +160,23 @@ fn read_text(path: &Path) -> io::Result<String> {
 }
 
 fn bad_line(path: &Path, line: &str) -> String {
-    format!("ignored a bad line in {}: {line:?}", path.display())
+    format!("ignored a bad line in {}: {}", path.display(), quoted(line))
 }
 
-/// The curves file: `id<TAB>sensor<TAB>floor<TAB>t:d t:d …` per line.
-fn parse_conf(path: &Path, text: &str) -> (BTreeMap<String, Setting>, Vec<String>) {
+/// A piece of a file, for the log or a note: cut, and with its control characters escaped.
+fn quoted(text: &str) -> String {
+    let cut: String = text.chars().take(120).collect();
+    format!("{cut:?}")
+}
+
+/// Bad lines of fans.conf that are logged and noted; the others are only counted.
+const BAD_LINES: usize = 20;
+/// The note of a fan whose line in fans.conf is bad.
+const BAD_NOTE: &str =
+    "its line in fans.conf can't be read, so it's on automatic; pick a curve to replace it";
+
+/// The curves file: `id<TAB>sensor<TAB>floor<TAB>t:d t:d …` per line. And its bad lines.
+fn parse_conf(text: &str) -> (BTreeMap<String, Setting>, Vec<&str>) {
     let mut out = BTreeMap::new();
     let mut bad = Vec::new();
     for line in text.lines() {
@@ -188,7 +200,7 @@ fn parse_conf(path: &Path, text: &str) -> (BTreeMap<String, Setting>, Vec<String
         match parsed {
             Some((id, s)) => _ = out.insert(id, s),
             None if line.trim().is_empty() => {}
-            None => bad.push(bad_line(path, line)),
+            None => bad.push(line),
         }
     }
     (out, bad)
@@ -218,7 +230,7 @@ pub struct Helper {
     conf: PathBuf,
     /// fans.conf couldn't be read at the start: its curves aren't known, so it isn't overwritten.
     unread: bool,
-    /// fans.conf doesn't hold what runs: it couldn't be read or saved.
+    /// fans.conf doesn't hold what runs: it (or a line in it) couldn't be read, or it couldn't be saved.
     unsaved: bool,
     settings: BTreeMap<String, Setting>,
     /// Curves from fans.conf whose fan or sensor isn't there (yet): kept in the file and
@@ -271,8 +283,21 @@ impl Helper {
                     .push(format!("{id}: handed back after an earlier run"));
             }
         }
-        let (settings, bad) = parse_conf(conf, &curves.unwrap_or_default());
-        h.log.extend(bad);
+        let curves = curves.unwrap_or_default();
+        let (settings, bad) = parse_conf(&curves);
+        // the next save drops them, also the one of a fan that is set to Automatic
+        h.unsaved |= !bad.is_empty();
+        for line in bad.iter().take(BAD_LINES) {
+            h.log.push(bad_line(conf, line));
+            // whether that is a fan can't be asked yet: at boot the driver may come late (#301)
+            let id = line.split('\t').next().unwrap_or_default();
+            if (1..=100).contains(&id.len()) {
+                h.notes.insert(id.into(), BAD_NOTE.into());
+            }
+        }
+        if let Some(more @ 1..) = bad.len().checked_sub(BAD_LINES) {
+            h.log.push(format!("ignored {more} more bad lines"));
+        }
         h.pending = settings;
         h.retry_pending(0.0, true);
         h
@@ -369,6 +394,7 @@ impl Helper {
                 if self.unsaved {
                     self.save_conf()?;
                 }
+                self.notes.remove(id);
                 return Err("not controlled".into());
             }
             // left to another program (D2), but now it's to be automatic; a card that isn't
@@ -1326,6 +1352,47 @@ mod tests {
         assert!(h.handle(&curve_req()).contains(r#""ok":true"#));
         let kept = fs::read_to_string(p.conf()).unwrap();
         assert!(kept.contains(&line(1)), "{kept}");
+    }
+
+    /// #409, and the page says so, also when the driver comes late, until the user picks a curve
+    /// or Automatic. A file full of rubbish doesn't fill the log.
+    #[test]
+    fn a_fan_whose_line_cant_be_read_says_so() {
+        let (g, p) = (FakeGpu::new(50), Paths::new("bad-note"));
+        let line =
+            |fan: u8, end: &str| format!("nvml@{PCI}/fan{fan}\tnvml@{PCI}/temp\t0\t40:30 {end}\n");
+        let rubbish = format!("\x1b[31m{}\n", "x".repeat(5000)).repeat(100);
+        fs::write(p.conf(), line(0, "70:75%") + &line(1, "70:80") + &rubbish).unwrap();
+        let start = || {
+            let mut h = Helper::start(Vec::new(), &p.state(), &p.conf());
+            let gpu = g.clone();
+            h.add_when_ready(move || Some(Box::new(Nvidia::new(gpu.clone()))));
+            h.tick(10.0);
+            assert_eq!(note(&mut h), BAD_NOTE);
+            assert_eq!(h.ctl.fans().len(), 1, "the other fan has its curve");
+            h
+        };
+        let mut h = start();
+        let log = h.take_log().join("\n");
+        assert!(
+            log.contains("70:75%") && log.contains("ignored 81 more"),
+            "{log}"
+        );
+        assert!(log.len() < 10_000 && !log.contains('\x1b'), "{log}");
+        assert!(h.handle(&curve_req()).contains(r#""ok":true"#));
+        assert_eq!(note(&mut h), "");
+        drop(h);
+
+        fs::write(p.conf(), line(0, "70:75%") + &line(1, "70:80")).unwrap();
+        let release = format!(r#"{{"cmd":"release","channel":"{}"}}"#, fan0());
+        let mut h = start();
+        assert!(h.handle(&release).contains("not controlled"));
+        assert_eq!(note(&mut h), "");
+        assert_eq!(
+            fs::read_to_string(p.conf()).unwrap(),
+            line(1, "70:80"),
+            "for good"
+        );
     }
 
     /// #409: a curves file that can't be read isn't one without curves.
