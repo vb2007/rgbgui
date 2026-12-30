@@ -311,7 +311,7 @@ pub fn run(program: &str, args: &[&str], limit: Duration) -> io::Result<String> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
     fn sh(script: &'static str) -> impl Fn() -> io::Result<Command> + Send {
         move || {
@@ -394,14 +394,22 @@ mod tests {
     fn what_isnt_its_fault_doesnt_count() {
         let f = Filter::default();
         let asked = Arc::new(AtomicU32::new(0));
-        let count = asked.clone();
-        let command = move || match count.fetch_add(1, Ordering::Relaxed) {
-            0..5 => Err(io::ErrorKind::NotConnected.into()),
-            _ => sh("exec sleep 60")(),
+        let there = Arc::new(AtomicBool::new(false));
+        let (count, ready) = (asked.clone(), there.clone());
+        let command = move || {
+            count.fetch_add(1, Ordering::Relaxed);
+            match ready.load(Ordering::Relaxed) {
+                false => Err(io::ErrorKind::NotConnected.into()),
+                true => sh("exec sleep 60")(),
+            }
         };
         f.start_with(command, || None, Duration::from_millis(20), WINDOW)
             .unwrap();
-        until("waiting", || f.away());
+        // more often than a fault may happen
+        until("waiting", || {
+            f.away() && asked.load(Ordering::Relaxed) > TRIES as u32
+        });
+        there.store(true, Ordering::Relaxed);
         until("started", || f.pid().is_some());
         assert!(!f.away());
         for _ in 0..2 * TRIES {
