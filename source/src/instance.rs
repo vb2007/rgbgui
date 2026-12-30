@@ -306,7 +306,7 @@ fn start_within(dir: &Path, name: &str, wait: Duration) -> io::Result<Start> {
         let why = why.unwrap_or_else(|closing| closing);
         if Instant::now() >= deadline {
             return Err(io::Error::other(format!(
-                "rgbgui is already running, but it neither came forward nor exited within {} s \
+                "already running, but it neither came forward nor exited within {} s \
                  ({}: {why})",
                 wait.as_secs(),
                 socket.display()

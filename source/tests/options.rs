@@ -1,4 +1,4 @@
-//! Options that only print something never open the app (#472).
+//! What the program prints: options that never open the app (#472), and a start that fails.
 
 use std::process::{Command, Output};
 
@@ -49,4 +49,14 @@ fn version_and_help_are_printed_and_anything_else_is_refused() {
         assert!(error.starts_with("rgbgui: unknown option: "), "{error}");
         assert!(error.ends_with(&usage), "{error}");
     }
+}
+
+/// With no display the start fails: a plain sentence, not Rust's debug form (#718).
+#[test]
+fn a_failed_start_is_told_in_plain_words() {
+    let failed = rgbgui(&[]);
+    assert_eq!(failed.status.code(), Some(1));
+    let error = String::from_utf8(failed.stderr).unwrap();
+    assert!(error.lines().any(|l| l.starts_with("rgbgui: ")), "{error}");
+    assert!(!error.contains("Error: "), "{error}");
 }
