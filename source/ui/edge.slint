@@ -136,6 +136,23 @@ export component ScrollPane inherits Rectangle {
     // as many, down when it grows.
     in property <int> turns;
     private property <int> turned;
+    // Where the content stops when it's scrolled to its end. Slint 1.19 puts it back there when it
+    // stands beyond, but not while content-y is bound to something else, and at once: also when
+    // rows were taken out and the ones in their place aren't made yet. So it waits a little here.
+    private property <length> end: min(0px, view.visible-height - view.content-height);
+    changed end => {
+        settle.running = true;
+    }
+
+    settle := Timer {
+        interval: 50ms;
+        running: false;
+        triggered => {
+            self.running = false;
+            root.shift(0px);
+        }
+    }
+
     horizontal-stretch: 1;
     vertical-stretch: 1;
 
@@ -149,7 +166,7 @@ export component ScrollPane inherits Rectangle {
 
     // Moves the content down by `by`, no further than it goes.
     public function shift(by: length) {
-        view.content-y = clamp(view.content-y + by, min(0px, view.visible-height - view.content-height), 0px);
+        view.content-y = clamp(view.content-y + by, root.end, 0px);
     }
 
     // Right after a focus() in here: puts the content back to `at`, where it was before. Slint
