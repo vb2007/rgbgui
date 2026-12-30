@@ -58,7 +58,8 @@ export struct MacroEdit {
         control: string,
         slot: int,
         name: string,
-        bound: bool,
+        // a key or button runs it, and saving it empty would leave that one doing nothing
+        asks-empty: bool,
         unread: bool,
         // why an unread slot takes no steps: the driver never replaces it; "" if it does
         kept: string,

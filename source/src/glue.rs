@@ -3267,6 +3267,7 @@ mod tests {
             max_bytes: 64,
             max_total: 64,
             keeps_unread: false,
+            keeps_bound: false,
             size: model::MacroSize(|s| s.len()),
         };
         let dev = |steps| Device {
@@ -3311,6 +3312,7 @@ mod tests {
             max_bytes: 64,
             max_total: 64,
             keeps_unread: false,
+            keeps_bound: false,
             size: model::MacroSize(|s| s.len()),
         };
         let dev = |kinds| Device {

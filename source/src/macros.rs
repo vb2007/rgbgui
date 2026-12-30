@@ -223,6 +223,7 @@ impl Editor {
             size,
             steps: kinds,
             keeps_unread,
+            keeps_bound,
             ..
         } = kind
         else {
@@ -263,7 +264,7 @@ impl Editor {
             control: self.control.as_str().into(),
             slot: self.slot as i32,
             name: m.name.as_str().into(),
-            bound: m.bound,
+            asks_empty: m.bound && !keeps_bound,
             unread: m.steps.is_none(),
             kept: match m.steps.is_none() && *keeps_unread {
                 false => "",
@@ -647,6 +648,7 @@ mod tests {
             max_bytes: 24,
             max_total: 40,
             keeps_unread: false,
+            keeps_bound: false,
             size: MacroSize(size),
         }
     }
@@ -748,6 +750,18 @@ mod tests {
         e.shift(0, -1); // nothing above
         e.shift(1, 1); // nothing below
         assert_eq!(e.steps, vec![Step::Delay(2), Step::Delay(1)]);
+    }
+
+    #[test]
+    fn only_a_driver_that_would_empty_a_macro_in_use_asks_first() {
+        let mut k = kind();
+        let used = Editor::open("d", "macros", &k, 0).unwrap();
+        let unused = Editor::open("d", "macros", &k, 1).unwrap();
+        assert!(used.view(&k).asks_empty && !unused.view(&k).asks_empty);
+        if let Kind::Macros { keeps_bound, .. } = &mut k {
+            *keeps_bound = true;
+        }
+        assert!(!used.view(&k).asks_empty);
     }
 
     fn state_with(kind: Kind) -> MacroState {

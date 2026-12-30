@@ -2562,6 +2562,7 @@ impl<T: Read + Write> Session<T> {
             // a sector for each slot, so none takes room from another (#580)
             max_total: if readable { usize::MAX } else { 0 },
             keeps_unread: true, // see `set_macro`
+            keeps_bound: true,
             size: MacroSize(macro_size),
         })
     }
@@ -2711,36 +2712,52 @@ impl<T: Read + Write> Session<T> {
                 sector: sector as u8,
                 address: 0,
             };
+            // the buttons that run it, and "that button" or "those buttons"
+            let gshift = self.gshift;
             let runs = |p: &Profile| {
-                (0..BUTTONS).any(|b| {
-                    p.binding(b) == target || (self.gshift && p.gshift_binding(b) == target)
+                let on = |held: &str, runs: &dyn Fn(usize) -> bool| -> Vec<String> {
+                    let names = BUTTON_NAMES.iter().enumerate().filter(|(b, _)| runs(*b));
+                    names.map(|(_, name)| format!("{held}{name}")).collect()
+                };
+                let mut names = on("", &|b| p.binding(b) == target);
+                names.extend(on("G-Shift + ", &|b| {
+                    gshift && p.gshift_binding(b) == target
+                }));
+                let (last, rest) = names.split_last()?;
+                Some(match rest {
+                    [] => (last.clone(), "runs", "that button"),
+                    _ => (
+                        format!("{} and {last}", rest.join(", ")),
+                        "run",
+                        "those buttons",
+                    ),
                 })
             };
-            let why = match (runs(&self.staged), runs(&self.flash)) {
-                (true, _) => "unbind it before emptying the macro",
-                (false, true) => "save the unbinding first",
-                (false, false) => {
-                    for n in 1..=self.profiles {
-                        let p = Profile(self.cached_sector(n)?); // read by the scan just now
-                        for (b, button) in BUTTON_NAMES.iter().enumerate() {
-                            let held = if p.binding(b) == target {
-                                ""
-                            } else if self.gshift && p.gshift_binding(b) == target {
-                                " while G-Shift is held"
-                            } else {
-                                continue;
-                            };
-                            return Err(refuse(format!(
-                                "profile {n} still runs {} with {button}{held}; give that button \
-                                 another action there and save it to the mouse first",
-                                now.name
-                            )));
-                        }
-                    }
-                    "it's in another onboard profile, so unbind it there before emptying the macro"
+            let name = now.name;
+            if let Some((buttons, run, those)) = runs(&self.staged) {
+                return Err(refuse(format!(
+                    "{buttons} {run} {name}; give {those} another action and save that to the \
+                     mouse first"
+                )));
+            }
+            if let Some((buttons, run, _)) = runs(&self.flash) {
+                return Err(refuse(format!(
+                    "{buttons} still {run} {name} on the mouse; press Save to mouse first"
+                )));
+            }
+            for n in 1..=self.profiles {
+                let p = Profile(self.cached_sector(n)?); // read by the scan just now
+                if let Some((buttons, _, those)) = runs(&p) {
+                    return Err(refuse(format!(
+                        "profile {n} still runs {name} with {buttons}; give {those} another \
+                         action there and save that to the mouse first"
+                    )));
                 }
-            };
-            return Err(refuse(format!("a button runs {}; {why}", now.name)));
+            }
+            return Err(refuse(format!(
+                "a button runs {name}; it's in another onboard profile, so unbind it there before \
+                 emptying the macro"
+            )));
         }
         match now.steps {
             None => {
@@ -9761,7 +9778,7 @@ mod tests {
         // A bound macro can't be emptied; unbound, emptying writes the sealed empty macro
         // (CRC B9 2A), never raw FF.
         let e = s.set("macros", &Value::Macro(0, m(vec![]))).unwrap_err();
-        assert!(e.to_string().contains("unbind"), "{e}");
+        assert!(e.to_string().contains("another action"), "{e}");
         let battery = actions_names()
             .iter()
             .position(|n| n == "Battery indicator")
@@ -9807,7 +9824,10 @@ mod tests {
         s.controls().unwrap(); // the page shows it
         for steps in [vec![], vec![Step::Scroll { dx: 0, dy: 0 }]] {
             let e = s.set_macro(0, &m(steps.clone())).unwrap_err().to_string();
-            assert!(e.contains("unbind it before emptying"), "{steps:?}: {e}");
+            assert!(
+                e.contains("G9 runs Macro 1; give that button another action"),
+                "{steps:?}: {e}"
+            );
         }
         let battery = actions_names()
             .iter()
@@ -9816,11 +9836,17 @@ mod tests {
         s.set("buttons", &Value::Action(8, Action::Named(battery)))
             .unwrap();
         let e = s.set_macro(0, &m(vec![])).unwrap_err().to_string();
-        assert!(e.contains("save the unbinding first"), "{e}");
+        assert!(
+            e.contains("G9 still runs Macro 1 on the mouse; press Save to mouse first"),
+            "{e}"
+        );
         s.set("save", &Value::Trigger).unwrap();
         s.controls().unwrap();
         let e = s.set_macro(0, &m(vec![])).unwrap_err().to_string();
-        assert!(e.contains("profile 2 still runs Macro 1 with G9;"), "{e}");
+        assert!(
+            e.contains("profile 2 still runs Macro 1 with G9; give that button"),
+            "{e}"
+        );
         // the same button of profile 3, but only while G-Shift is held
         let mut held = Profile(P1.try_into().unwrap());
         held.set_gshift_binding(8, Profile(bound).binding(8));
@@ -9830,7 +9856,17 @@ mod tests {
         s.controls().unwrap();
         let e = s.set_macro(0, &m(vec![])).unwrap_err().to_string();
         assert!(
-            e.contains("profile 3 still runs Macro 1 with G9 while G-Shift is held;"),
+            e.contains("profile 3 still runs Macro 1 with G-Shift + G9;"),
+            "{e}"
+        );
+        // every button of the shown profile that runs it is named, in both banks
+        for (map, i) in [("buttons", 6), ("buttons", 8), ("gshift_buttons", 0)] {
+            s.set(map, &Value::Action(i, Action::Named(macro_1)))
+                .unwrap();
+        }
+        let e = s.set_macro(0, &m(vec![])).unwrap_err().to_string();
+        assert!(
+            e.contains("G7, G9 and G-Shift + Left click run Macro 1; give those buttons"),
             "{e}"
         );
         assert_eq!(st.borrow().sectors[&6], written, "nothing written");
