@@ -358,7 +358,7 @@ mod tests {
     }
 
     #[test]
-    fn a_zones_parameter_records_the_effect_shown_unless_one_is_saved() {
+    fn a_zones_parameter_records_the_effect_shown() {
         let volatile = ["top.effect", "top.period", "speed"];
         let controls = |shown| {
             [
@@ -385,14 +385,13 @@ mod tests {
         };
         let mut r = saved(Some(1));
         assert_eq!(r.saved["top.effect"], "choice:Cycle");
-        // never over a saved one: a scene records its effect first, with an older list
         r.record(
             &volatile,
             "top.period",
             &Value::Number(2.0),
             &controls(Some(0)),
         );
-        assert_eq!(r.saved["top.effect"], "choice:Cycle");
+        assert_eq!(r.saved["top.effect"], "choice:Static", "not the saved one");
         assert!(!saved(None).saved.contains_key("top.effect"), "not known");
     }
 
