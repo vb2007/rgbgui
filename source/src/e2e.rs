@@ -2607,6 +2607,7 @@ async fn cursor_and_sliders_steps() {
     keepalive.show().unwrap();
     refusal_keeps_cursor(&ui).await;
     long_banner_scrolls(&ui).await;
+    pressed_button_stays(&ui).await;
     sliders(&ui).await;
     crate::glue::bring_forward(&ui).unwrap();
     select(&ui, "mock:motherboard").await;
@@ -3308,6 +3309,152 @@ async fn page_keeps_its_end(ui: &AppWindow) {
     tall(800.0);
     let taller = settled().await;
     assert!((taller - end - 200.0).abs() < 1.0, "from {end} to {taller}");
+    backend.set_page_y(0.0);
+    ui.window().set_size(size);
+}
+
+/// The button pressed last stays in its place while rows above it come and go (#955), and nothing
+/// else moves the page then.
+async fn pressed_button_stays(ui: &AppWindow) {
+    const SAVE: &str = "mock:keyboard/save";
+    let backend = ui.global::<Backend>();
+    let size = ui.window().size();
+    select(ui, "mock:keyboard").await;
+    ui.window().set_size(slint::LogicalSize::new(1100.0, 720.0));
+    accepted(ui).await;
+    let y = || find(ui, SAVE).map(|e| e.absolute_position().y);
+    until("Save in the middle", || {
+        frame(ui);
+        y().is_some_and(|y| y < 450.0) || {
+            backend.set_page_y(backend.get_page_y() - 50.0);
+            false
+        }
+    })
+    .await;
+    let rows = || {
+        let keyboard = devices(ui).into_iter().find(|d| d.id == "mock:keyboard");
+        keyboard.unwrap().controls
+    };
+    // two more rows above it, or gone again
+    let more = |on: bool| {
+        let rows = rows();
+        let rows = rows.as_any().downcast_ref::<VecModel<Control>>().unwrap();
+        let place = |id: &str| rows.iter().position(|c| c.id == id).unwrap();
+        for n in ["nkro@2", "nkro@3"] {
+            if on {
+                let (i, id) = (place("nkro"), n.into());
+                rows.insert(
+                    i,
+                    Control {
+                        id,
+                        ..rows.row_data(i).unwrap()
+                    },
+                );
+            } else {
+                rows.remove(place(n));
+            }
+        }
+        frame(ui);
+    };
+    let pressed = async || {
+        sleep(PAUSE).await;
+        single_click(ui, SAVE).await;
+        // its reply comes before this one's, so none takes the rows away later; not `barrier`,
+        // which is another change
+        let q = || {
+            let keys = control(ui, "mock:keyboard", "key-mode").keys;
+            keys.iter().find(|k| k.label == "Q").unwrap()
+        };
+        let mode = q().value;
+        let to = if mode == 0.0 { "DKS" } else { "Normal" };
+        backend.invoke_set_text(
+            "mock:keyboard".into(),
+            "key-mode".into(),
+            q().led,
+            to.into(),
+        );
+        until("the reply", || q().value != mode).await;
+        frame(ui);
+        assert_eq!(backend.get_pressed(), SAVE);
+    };
+    pressed().await;
+    let (at, page) = (y().unwrap(), backend.get_page_y());
+    more(true);
+    assert_eq!(y(), Some(at), "rows that came moved the pressed button");
+    let height = page - backend.get_page_y();
+    assert!(height > 40.0, "the rows are {height} high");
+    more(false);
+    assert_eq!(y(), Some(at), "rows that went moved the pressed button");
+    assert_eq!(backend.get_page_y(), page);
+
+    // out of sight
+    backend.set_page_y(page - 1500.0);
+    frame(ui);
+    assert_eq!(y(), None);
+    for on in [true, false] {
+        more(on);
+        assert_eq!(backend.get_page_y(), page - 1500.0, "held out of sight");
+    }
+    backend.set_page_y(page);
+    frame(ui);
+
+    // the macro being edited: its buttons don't take the focus from a click
+    let edit = |dirty| {
+        let macro_edit = backend.get_macro_edit();
+        backend.set_macro_edit(crate::MacroEdit {
+            dirty,
+            ..macro_edit
+        });
+        frame(ui);
+    };
+    edit(true);
+    more(true);
+    assert_eq!(backend.get_page_y(), page, "held while a macro is edited");
+    more(false);
+    edit(false);
+    more(true);
+    assert_eq!(y(), Some(at), "not held after the edit");
+    more(false);
+
+    // at the top the page can't go on: it isn't tried again later
+    let tall = at - page + 300.0; // Save is in sight there
+    ui.window().set_size(slint::LogicalSize::new(1100.0, tall));
+    backend.set_page_y(height / -2.0);
+    frame(ui);
+    more(true);
+    assert_eq!(backend.get_page_y(), height * -1.5);
+    backend.set_page_y(height / -2.0);
+    frame(ui);
+    more(false);
+    assert_eq!(backend.get_page_y(), 0.0);
+    sleep(Duration::from_millis(100)).await;
+    frame(ui);
+    assert_eq!(backend.get_page_y(), 0.0);
+    ui.window().set_size(slint::LogicalSize::new(1100.0, 720.0));
+    backend.set_page_y(page);
+    frame(ui);
+
+    // another change, and a refusal, end it
+    backend.invoke_set_toggle("mock:keyboard".into(), "nkro".into(), true);
+    accepted(ui).await;
+    more(true);
+    assert_eq!(backend.get_page_y(), page, "held after another change");
+    more(false);
+    pressed().await;
+    refuse(ui).await;
+    assert_eq!(backend.get_pressed(), "");
+    accepted(ui).await;
+    let page = backend.get_page_y();
+    more(true);
+    assert_eq!(backend.get_page_y(), page, "held after a refusal");
+    more(false);
+    // and the next press starts it again
+    pressed().await;
+    let at = y();
+    more(true);
+    assert_eq!(y(), at, "not held after a refusal and a new press");
+    more(false);
+    press(ui, "device:mock:keyboard"); // Slint scrolls to the focus when the window gets smaller
     backend.set_page_y(0.0);
     ui.window().set_size(size);
 }
