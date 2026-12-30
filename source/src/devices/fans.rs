@@ -137,7 +137,10 @@ impl Device for Fans {
                 "only the fan curves can be set",
             )),
         };
-        if let (Ok(()), Some(picked)) = (&done, &self.picked) {
+        // also after an error: the helper may run the curve all the same, only not have saved it
+        if !matches!(&done, Err(e) if is_refusal(e))
+            && let Some(picked) = &self.picked
+        {
             let _ = picked.send(());
         }
         done
@@ -1869,6 +1872,10 @@ mod tests {
         f.set("fand:nvml@0000:01:00.0/fan0.curve", &Value::Index(9))
             .unwrap_err();
         assert!(reads.recv_timeout(Duration::from_millis(300)).is_err());
+        fs::create_dir(sock.dir.join("fans.tmp")).unwrap(); // it can't be saved, but runs
+        f.set("fand:nvml@0000:01:00.0/fan0.curve", &Value::Index(2))
+            .unwrap_err();
+        assert_eq!(count(), READS);
     }
 
     /// The first fan's choice, and its sliders' speeds.
