@@ -1135,11 +1135,45 @@ async fn scenario() {
         colors.row_count() == 40 && colors.iter().all(|c| c == rgb(255, 0, 0))
     })
     .await;
+    // each strip keeps its own brush, also over a page change (#740); this page has only one
+    // strip, so a second one is shown until the device's next update
+    let all = devices(&ui);
+    let board = all.iter().find(|d| d.id == "mock:motherboard").unwrap();
+    let rows = board.controls.as_any().downcast_ref::<VecModel<Control>>();
+    rows.unwrap().push(Control {
+        id: "dled2".into(),
+        spoken: "D_LED2".into(),
+        ..control(&ui, "mock:motherboard", "dled1")
+    });
+    let brush = |strip: &str| by_label(&ui, &format!("{strip} brush colour"));
+    for (strip, preset) in [("D_LED1", "Preset blue"), ("D_LED2", "Preset green")] {
+        brush(strip).invoke_accessible_default_action();
+        by_label(&ui, preset).invoke_accessible_default_action();
+        crate::glue::close_popups(&ui);
+    }
+    let shown = |strip: &str| brush(strip).accessible_value().unwrap();
+    assert_eq!([shown("D_LED1"), shown("D_LED2")], ["#0000ff", "#00ff00"]);
+    // a screen reader can set it too, and a text that is no colour changes nothing
+    for text in ["#123456", "red"] {
+        brush("D_LED2").set_accessible_value(text);
+        assert_eq!(shown("D_LED2"), "#123456");
+    }
+    select(&ui, "mock:keyboard").await;
+    select(&ui, "mock:motherboard").await;
+    assert_eq!(shown("D_LED1"), "#0000ff", "after another page");
+    by_label(&ui, "Fill all D_LED1");
+    press(&ui, "mock:motherboard/dled1/fill");
+    until("filled with the strip's own brush", || {
+        let colors = control(&ui, "mock:motherboard", "dled1").colors;
+        colors.iter().all(|c| c == rgb(0, 0, 255))
+    })
+    .await;
     select(&ui, "mock:keyboard").await;
     // the brush outlasts its page (#652)
     let backend = ui.global::<Backend>();
     let brush = backend.get_key_brush();
-    backend.set_key_brush(rgb(255, 0, 255));
+    let label = control(&ui, "mock:keyboard", "keys").spoken + " brush colour";
+    by_label(&ui, &label).set_accessible_value("#ff00ff");
     // a value picked for selected keys doesn't, so the selection goes with it
     let picked = || {
         let keys = control(&ui, "mock:keyboard", "actuation").keys;
