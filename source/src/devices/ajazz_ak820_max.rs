@@ -359,8 +359,14 @@ fn local_time() -> io::Result<(u16, [u8; 5])> {
 
 /// `local_time` at `secs` since 1970.
 fn local_time_at(secs: libc::time_t) -> io::Result<(u16, [u8; 5])> {
-    // SAFETY: localtime_r writes into the zeroed tm we own
+    unsafe extern "C" {
+        fn tzset(); // the libc crate has it for Windows only
+    }
+    // SAFETY: tzset takes nothing and has a lock of its own; localtime_r writes into the zeroed
+    // tm we own
     let tm = unsafe {
+        // localtime_r alone keeps the time zone of its first call
+        tzset();
         let mut tm: libc::tm = std::mem::zeroed();
         if libc::localtime_r(&secs, &mut tm).is_null() {
             return Err(io::Error::other("local time unavailable"));
@@ -3027,10 +3033,14 @@ pub fn write_key_slot_then<T: Transport, C: Clock>(
     stored.layers[layer.index()] = Some(map);
     let landed = map[usize::from(slot)];
     if landed != code {
-        return Err(io::Error::other(format!(
-            "the keyboard kept {landed:02x?} in {} slot {slot}, not {code:02x?}",
-            layer.label()
-        )));
+        // the kind a restore names and goes on after, as for a macro
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "the keyboard kept {landed:02x?} in {} slot {slot}, not {code:02x?}",
+                layer.label()
+            ),
+        ));
     }
     Ok(())
 }
@@ -4834,7 +4844,8 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
         }
         self.recall_hall();
         if self.state.is_none() {
-            return Err(io::Error::other("state not read yet"));
+            // after a factory reset; while the board is still busy, the read says so
+            self.controls()?;
         }
         let invalid = || {
             refusal(
@@ -6978,6 +6989,28 @@ mod tests {
         assert!(year >= 2026 && (1..=12).contains(&month) && (1..=31).contains(&day));
     }
 
+    /// #586: the zone is read again each time. In a process of its own, as it changes TZ.
+    #[test]
+    fn the_local_time_follows_the_time_zone() {
+        if std::env::var_os("RGBGUI_TEST_ZONE").is_none() {
+            let me = "devices::ajazz_ak820_max::tests::the_local_time_follows_the_time_zone";
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", me, "--nocapture"])
+                .env("RGBGUI_TEST_ZONE", "1")
+                .env("TZ", "UTC0")
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && said.contains("1 passed"), "{said}");
+            return;
+        }
+        let hour = || local_time_at(0).unwrap().1[2];
+        assert_eq!(hour(), 0);
+        // SAFETY: the only test in this process
+        unsafe { std::env::set_var("TZ", "EAST-5") };
+        assert_eq!(hour(), 5);
+    }
+
     #[test]
     fn set_syncs_the_screen_clock_with_one_write() {
         let mut dev = sim(&[]);
@@ -8148,6 +8181,24 @@ mod tests {
         assert_eq!(l.transport.frames.len(), 1);
     }
 
+    /// #585: the first change after a reset comes before the page was read again.
+    #[test]
+    fn the_first_change_after_a_reset_reads_the_state_first() {
+        // the state, then the options as they are before the change: Win lock on
+        let mut replies = PASS.to_vec();
+        replies.push("8600010000000078");
+        let mut dev = sim_reopening(vec![Some(replies)]);
+        // as the reset leaves it
+        dev.state = None;
+        dev.reset_until = Some(dev.clock.now() + RESET_QUIET);
+        let off = Value::Bool(false);
+        let e = dev.set("backlight", &off).unwrap_err();
+        assert_eq!(e.to_string(), "the keyboard is resetting");
+        dev.clock.0.set(dev.clock.0.get() + RESET_QUIET);
+        dev.set("backlight", &off).unwrap();
+        assert_eq!(last_set(&dev, op::SET_KBOPTION)[..5], [6, 0, 0x11, 0, 0]);
+    }
+
     /// The replies to a reset's own read of every layer and macro: `page3` is layer 1's page
     /// with F10 (slots 48 to 63), `macro1` macro 1's first page, and the rest is empty.
     fn fresh_load<'a>(page3: &'a str, macro1: &'a str) -> Vec<&'a str> {
@@ -8583,6 +8634,35 @@ mod tests {
         let (ok, restored, dev) = run(&[]); // no reply
         assert!(!ok && !restored);
         assert_eq!(dev.restore_note, "Stopped after 0 writes");
+    }
+
+    /// #588: so is a key the board doesn't keep.
+    #[test]
+    fn a_key_the_keyboard_doesnt_keep_doesnt_stop_the_restore() {
+        let press = [Step::Key {
+            usage: 0x0007_0004,
+            down: true,
+        }];
+        let blob = encode_macro_steps(1, &press).unwrap();
+        let good = to_hex(&blob);
+        let mut backup = backup_of(&captured_state());
+        backup.layers[Layer::Base1.index()][60] = [0, 0, 0x44, 0];
+        backup.macros[3][..blob.len()].copy_from_slice(&blob);
+        let mut replies = restore_reads();
+        for page in [F10_PAGE, F10_PAGE, "", &good, "", "", ""] {
+            replies.extend(page_reads(page)); // F10 before and after, then macro 4
+        }
+        let mut dev = sim_loaded(&replies);
+        let dir = dev.reset_root.join(format!("{RESET_DIR}100"));
+        backup.save(&dir).unwrap();
+        let done = dev.set("factory_restore", &Value::Trigger);
+        let restored = dir.join(RESTORED).exists();
+        let _ = std::fs::remove_dir_all(&dev.reset_root);
+        done.unwrap();
+        assert!(restored);
+        assert_eq!(sim_sets(&dev), [op::SET_KEY_SLOT, op::SET_MACRO]);
+        assert_eq!(dev.restore_note, "Restored 1 writes, 1 refused");
+        assert_eq!(dev.restore_left, "F10 (Layer 1) (reads back different)");
     }
 
     /// The restore reads the picture back after the lighting frame that shows it: the same one

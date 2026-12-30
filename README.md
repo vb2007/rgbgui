@@ -292,7 +292,8 @@ Valve's Steam Controller, through its wireless puck (USB `28de:1304`).
 
 - **Only NVIDIA GPU fans can be controlled.** CPU and case fans on the motherboard's headers are read-only; controlling them is still open ([#75](https://github.com/vb2007/rgbgui/issues/75)).
 - Every fan stays on Automatic until you pick a curve.
-- Setting a speed and handing the fan back were tried on GPU fan 1 of the RTX 4060 Ti ([#195](https://github.com/vb2007/rgbgui/issues/195)). Its GPU fan 2 and a running curve are still untried.
+- The presets were tried on one card, the Gigabyte RTX 4060 Ti Gaming OC: Quiet and Full speed on both of its fan controls, and Balanced during a game. Automatic and stopping the helper hand the fans back to the card.
+- A card can have fewer fan controls than fans. On the Gigabyte RTX 4060 Ti Gaming OC, GPU fan 1 is the right fan, and GPU fan 2 is the middle and left ones together.
 - A blocked GPU fan may go unnoticed: NVIDIA documents the speed it reports as the intended one, not a measurement.
 
 ## Accessibility
