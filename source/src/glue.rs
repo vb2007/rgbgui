@@ -14,6 +14,8 @@ use rgbgui::config;
 use rgbgui::model::Fit;
 use rgbgui::model::{self, Kind, Rgb, Scene, Value};
 use rgbgui::scene::SceneResult;
+use rgbgui::tray_host;
+pub(crate) use rgbgui::tray_host::ready as tray_host_ready;
 use rgbgui::worker::{self, Command, Status, Update};
 use slint::winit_030::{WinitWindowAccessor, winit::window::UserAttentionType};
 use slint::{
@@ -172,38 +174,6 @@ fn quick_scene(i: i32) -> Option<Scene> {
     QUICK_SCENES.get(i).map(|q| q.1)
 }
 
-/// How long the tray-host check may take.
-const TRAY_HOST_TIMEOUT: Duration = Duration::from_secs(1);
-
-/// Whether a tray host is there: the StatusNotifierItem watcher answers on the session bus
-/// within `TRAY_HOST_TIMEOUT` and says a host is registered (a watcher can be up before any
-/// host, an exec-once race on Hyprland, and then no icon shows). Asked again when the window
-/// closes (#231), since a host can go away while the app runs. Slint registers the tray on the UI thread with blocking D-Bus calls
-/// and no timeout, so a watcher that's running but frozen (a hung waybar) would hang startup
-/// before the first frame, with the instance lock held. No watcher at all fails fast.
-// shortcut: a watcher that freezes between this check and Slint's registration still hangs
-// startup; closing that needs Slint to register off the UI thread or with a timeout.
-pub(crate) fn tray_host_ready() -> bool {
-    let answer = || -> zbus::Result<bool> {
-        let bus = zbus::blocking::connection::Builder::session()?
-            .method_timeout(TRAY_HOST_TIMEOUT)
-            .build()?;
-        let reply = bus.call_method(
-            Some("org.kde.StatusNotifierWatcher"),
-            "/StatusNotifierWatcher",
-            Some("org.freedesktop.DBus.Properties"),
-            "Get",
-            &(
-                "org.kde.StatusNotifierWatcher",
-                "IsStatusNotifierHostRegistered",
-            ),
-        )?;
-        let value: zbus::zvariant::OwnedValue = reply.body().deserialize()?;
-        Ok(bool::try_from(value)?)
-    };
-    answer().unwrap_or(false)
-}
-
 /// Brings the window forward from minimized, hidden or another workspace: un-minimize, show,
 /// then ask the compositor for focus (on Wayland only that works: xdg-activation focuses the
 /// window or marks it urgent; Hyprland: misc:focus_on_activate). A window shown from hidden
@@ -261,14 +231,10 @@ fn show_file_notices(ui: &AppWindow) {
         .set_file_notice(config::notices().into());
 }
 
-/// Creates the tray icon and wires it to the window and the worker. `None` when no tray host
-/// answers in time (see `tray_host_ready`) or the icon can't be made: the app then runs as
-/// usual.
+/// Creates the tray icon and wires it to the window and the worker. It shows once a tray host
+/// is there (see `tray_host`), which can be later than the app (#618). `None` when it can't be
+/// made: the app then runs as usual.
 pub fn tray(ui: &AppWindow, connection: &Connection) -> Option<Tray> {
-    if !tray_host_ready() {
-        eprintln!("rgbgui: no tray host answered within {TRAY_HOST_TIMEOUT:?}; no tray icon");
-        return None;
-    }
     let tray = Tray::new().ok()?;
     tray.set_close_to_tray(keep_running());
     let (window, icon) = (ui.as_weak(), tray.as_weak());
@@ -309,7 +275,21 @@ pub fn tray(ui: &AppWindow, connection: &Connection) -> Option<Tray> {
     state.tray = Some(tray.as_weak());
     tray.set_saved(ModelRc::new(VecModel::from(tray_names(&state.saved))));
     drop(state);
-    tray.show().ok()?;
+    if tray_host_ready() {
+        tray.show().ok()?;
+    } else {
+        // Slint shows an icon by itself on the event loop's first turn, and one that fails then
+        // never comes back: hidden before that, it waits for `show`
+        tray.hide().ok()?;
+        let limit = tray_host::TIMEOUT;
+        eprintln!("rgbgui: no tray host answered within {limit:?}; the icon shows once one does");
+        let icon = tray.as_weak();
+        tray_host::when_ready(move || {
+            let _ = icon.upgrade_in_event_loop(|tray| {
+                let _ = tray.show();
+            });
+        });
+    }
     Some(tray)
 }
 
