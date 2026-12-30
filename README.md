@@ -171,7 +171,7 @@ The version with magnetic switches, on its cable (USB `3151:4015`).
 **Other settings**
 
 - Active key layer (1 or 2), Windows-key lock, debounce, and light-sleep times for Bluetooth and 2.4 GHz
-- Factory reset, after a backup of the keymaps, macros, settings and current lighting. The backup takes about a minute; once started, closing the app doesn't stop the reset. "Restore from backup" asks first, then reads the keyboard again, which takes about another minute. It writes back what differs and names anything from the backup that it leaves out.
+- Factory reset, after a backup of the keymaps, macros, settings and current lighting. The backup takes about a minute; once started, closing the app doesn't stop the reset. "Restore from backup" asks first, then reads the keyboard again, which takes about another minute. It writes back what differs, a few seconds for each change, and names anything from the backup that it leaves out.
 - Read-only: firmware, deep-sleep times, report rate and automatic OS detection
 
 **Good to know**
@@ -179,7 +179,7 @@ The version with magnetic switches, on its cable (USB `3151:4015`).
 - The keyboard can't report the switch values of single keys, so the app shows the ones it last set. A key it never set shows "—", and changing one of its values sets the others to the defaults. If they were changed in any other way (a factory reset on the keyboard itself, another program, another PC, or RGB GUI 1.2.0), quit the app and delete the section ending in `/values` from `key-modes.conf`. Until then it shows the old values, and changing one value of a key writes that key's other old values back. With two AK820 MAX on one PC, the app can't tell them apart and shows the values it last set on either: before you use the other keyboard, quit the app and delete that section too.
 - Switch settings apply to key layer 1 only. The backlight and the Windows-key lock are one setting for both key layers.
 - The four presets, the actuation point and the three key modes were tried on the keyboard and work. It takes the rapid-trigger setting, but a first try by feel was inconclusive ([#45](https://github.com/vb2007/rgbgui/issues/45)).
-- A factory reset loses the pairings, the Custom preset's switch values, the other effects' colours and the per-key pictures that aren't shown. It may also lose the screen pictures and animation, and reset the key modes, the report rate and automatic OS detection, and those three aren't restored ([#183](https://github.com/vb2007/rgbgui/issues/183)).
+- A factory reset loses the pairings, the key modes, the Custom preset's switch values, the other effects' colours and the per-key pictures that aren't shown. It may also reset the report rate and automatic OS detection, and those two aren't restored. The one screen picture that was checked stayed on the keyboard; an animation wasn't tried. "Restore from backup" was tried with a changed lighting only, not yet with changed keys or macros ([#183](https://github.com/vb2007/rgbgui/issues/183)).
 - A second reset waits until the last backup is restored.
 
 **Planned:** GIFs on the screen ([#42](https://github.com/vb2007/rgbgui/issues/42)) and the remaining settings ([#45](https://github.com/vb2007/rgbgui/issues/45)).
