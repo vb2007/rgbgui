@@ -1343,7 +1343,7 @@ async fn scenario() {
     // while changing it, and panic (#435). So each takes the focus before it opens.
     ui.global::<Backend>()
         .invoke_macro_open("mock:keyboard".into(), "macros".into(), 0);
-    const SEARCH: &str = "Search Layer 1 actions";
+    const FIELD: &str = "Animation file path";
     let popups = [
         ("mock:keyboard/reset", "Confirm: Factory reset"),
         ("mock:keyboard/color", "Preset red"),
@@ -1357,7 +1357,7 @@ async fn scenario() {
             "Upload and replace the animation",
         ),
         // a Slint text field's own menu
-        (SEARCH, "Select All"),
+        (FIELD, "Select All"),
     ];
     let keyboard_state = || {
         let all = devices(&ui);
@@ -1404,7 +1404,7 @@ async fn scenario() {
         by_label(&ui, "Screen picture file path")
             .single_click(PointerEventButton::Left)
             .await;
-        if opener == SEARCH {
+        if opener == FIELD {
             by_label(&ui, opener)
                 .single_click(PointerEventButton::Right)
                 .await;
@@ -2872,6 +2872,26 @@ async fn refusal_keeps_cursor(ui: &AppWindow) {
         backend.set_key_brush(brush);
     }
 
+    // the keys selected in a key map and the action picked for them serve the next try
+    accepted(ui).await;
+    let action = || {
+        let keys = control(ui, "mock:keyboard", "layer1").keys;
+        keys.row_data(7).unwrap().text
+    };
+    by_label(ui, "Clear the key selection for Layer 1").invoke_accessible_default_action();
+    press(ui, "mock:keyboard/layer1/7");
+    set_by_label(ui, "Search Layer 1 actions", "vol -");
+    list_item(ui, "Vol -").invoke_accessible_default_action();
+    refuse(ui).await;
+    assert_ne!(action(), "Vol -");
+    let apply = by_label(
+        ui,
+        "Apply the picked action to the keys selected in Layer 1",
+    );
+    assert_eq!(apply.accessible_enabled(), Some(true), "the picks are gone");
+    apply.invoke_accessible_default_action();
+    until("the picked action", || action() == "Vol -").await;
+
     // a click on a key of the map whose "Apply" has the focus
     accepted(ui).await;
     let modes = || control(ui, "mock:keyboard", "key-mode").keys;
@@ -2882,11 +2902,6 @@ async fn refusal_keeps_cursor(ui: &AppWindow) {
     press_key(Key::Escape);
     press_key(Key::Tab);
     turn().await;
-    let on_apply = backend.get_focused();
-    assert!(
-        on_apply.starts_with("mock:keyboard/key-mode/apply"),
-        "{on_apply:?}"
-    );
     let w = modes().iter().find(|k| k.label == "W").unwrap().led;
     single_click(ui, &format!("mock:keyboard/key-mode/{w}")).await;
     turn().await;
@@ -2897,7 +2912,9 @@ async fn refusal_keeps_cursor(ui: &AppWindow) {
         .filter(|k| k.selected)
         .map(|k| k.led)
         .collect();
-    assert_eq!(marked, [w], "the clicked key lost the focus");
+    // both were selected, and Space took the clicked one out again
+    assert_eq!(marked, [q], "the clicked key lost the focus");
+    by_label(ui, "Clear the key selection for Key mode").invoke_accessible_default_action();
 
     // Apply in the key grid, with a hold that never ends: with Return, and with a click while a
     // cell has the focus
@@ -3203,7 +3220,7 @@ async fn refusal_keeps_focus(ui: &AppWindow, fn_led: i32) {
     press_key(Key::DownArrow);
     assert_eq!(selected(), keyboard + 1);
     press_key(Key::UpArrow);
-    // "Apply" is off in the new row, so the keys take over from it
+    // "Apply" keeps the focus, and the keys stay selected for the next try
     accepted(ui).await;
     let marked = || {
         let keys = control(ui, "mock:keyboard", "key-mode").keys;
@@ -3220,14 +3237,17 @@ async fn refusal_keeps_focus(ui: &AppWindow, fn_led: i32) {
     until("refused", || keyboard_refused(ui)).await;
     frame(ui);
     sleep(Duration::from_millis(50)).await;
-    assert_eq!(marked(), 0);
-    key(ui, " ");
-    assert_eq!(marked(), 1, "the keys don't have the focus");
-    // the keys keep it over the next refusal, but don't take it back from elsewhere
+    assert_eq!(marked(), 1);
     accepted(ui).await;
+    press_key(Key::Return);
+    until("refused again", || keyboard_refused(ui)).await;
+    // the keys keep it over a refusal too, but don't take it back from elsewhere
+    accepted(ui).await;
+    single_click(ui, &format!("mock:keyboard/key-mode/{fn_led}")).await;
+    assert_eq!(marked(), 0);
     refuse(ui).await;
     key(ui, " ");
-    assert_eq!(marked(), 1, "the keys lost the focus to a second refusal");
+    assert_eq!(marked(), 1, "the keys lost the focus to a refusal");
     press(ui, "device:mock:keyboard");
     accepted(ui).await;
     refuse(ui).await;

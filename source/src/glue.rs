@@ -2143,12 +2143,20 @@ fn merged(old: Control, mut c: Control) -> Control {
     c
 }
 
+/// Whether the control only stages what it writes, for the keys selected in it: a refused write
+/// leaves no wrong value in it, and the selection and what was picked serve the next try (#941).
+fn stages(c: &Control) -> bool {
+    matches!(c.kind, ControlKind::KeyMap | ControlKind::PerKeyValue)
+}
+
 /// Turns `controls` into `fresh` in place (#272): a control that stays keeps its row, updated
 /// through `merged`, so a focused one keeps the focus when others appear or go (a choice that
 /// shows other controls); the rest are removed or inserted. False, with nothing changed, when
 /// the controls that stay changed their order: the caller then replaces the whole list.
-fn reshape(controls: &VecModel<Control>, fresh: Vec<Control>) -> bool {
-    let stays = |c: &Control, among: &[Control]| among.iter().any(|o| compatible(c, o));
+/// `refused`: after a refused write only the controls that stage a change stay (`stages`).
+fn reshape(controls: &VecModel<Control>, fresh: Vec<Control>, refused: bool) -> bool {
+    let same = |a: &Control, b: &Control| compatible(a, b) && (!refused || stages(a));
+    let stays = |c: &Control, among: &[Control]| among.iter().any(|o| same(c, o));
     let old: Vec<Control> = controls.iter().collect();
     let kept = |list: &[Control], other: &[Control]| -> Vec<SharedString> {
         list.iter()
@@ -2166,7 +2174,7 @@ fn reshape(controls: &VecModel<Control>, fresh: Vec<Control>) -> bool {
     }
     for (i, c) in fresh.into_iter().enumerate() {
         match controls.row_data(i) {
-            Some(old) if compatible(&old, &c) => controls.set_row_data(i, merged(old, c)),
+            Some(old) if same(&old, &c) => controls.set_row_data(i, merged(old, c)),
             _ => controls.insert(i, c),
         }
     }
@@ -2213,12 +2221,9 @@ fn sync_device(devices: &VecModel<Device>, row: usize, mut new: Device, after_wr
     };
     // After a failed write, rebuild the rows so widgets drop the value the device refused.
     // Not on refresh: that would close popups on a device in error every 30 s.
-    if after_write && new.state != DeviceState::Ok {
-        devices.set_row_data(row, new);
-        return;
-    }
+    let refused = after_write && new.state != DeviceState::Ok;
     if let Some(controls) = old.controls.as_any().downcast_ref::<VecModel<Control>>()
-        && reshape(controls, new.controls.iter().collect())
+        && reshape(controls, new.controls.iter().collect(), refused)
     {
         new.controls = old.controls.clone();
     }
@@ -2905,25 +2910,32 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_write_replaces_the_controls_model() {
+    fn a_failed_write_makes_new_rows() {
         let dev = |state| Device {
             id: "mock:a".into(),
             state,
             controls: model([control(model::Control::new(
                 "t",
                 "T",
-                Kind::Toggle(Some(false)),
+                Kind::Choice {
+                    options: vec!["a".into()],
+                    index: Some(0),
+                },
             ))]),
             ..Default::default()
         };
         let devices = VecModel::from(vec![dev(DeviceState::Ok)]);
-        let before = devices.row_data(0).unwrap().controls;
+        // a row that stays keeps its option list, a new one brings its own
+        let options = || {
+            let d = devices.row_data(0).unwrap();
+            d.controls.row_data(0).unwrap().options
+        };
+        let before = options();
         sync_devices(&devices, vec![dev(DeviceState::Error)]);
-        let refreshed = devices.row_data(0).unwrap();
-        assert!(before == refreshed.controls, "a refresh rebuilt the rows");
-        assert_eq!(refreshed.state, DeviceState::Error);
+        assert!(before == options(), "a refresh rebuilt the rows");
+        assert_eq!(devices.row_data(0).unwrap().state, DeviceState::Error);
         sync_device(&devices, 0, dev(DeviceState::Error), true);
-        assert!(before != devices.row_data(0).unwrap().controls);
+        assert!(before != options());
     }
 
     #[test]
@@ -3033,12 +3045,12 @@ mod tests {
         let ids = |m: &VecModel<Control>| m.iter().map(|c| c.id.to_string()).collect::<Vec<_>>();
         let rows = VecModel::from(vec![c("mode"), c("color"), c("speed")]);
         // Colour goes, then Speed goes and Colour comes back
-        assert!(reshape(&rows, vec![c("mode"), c("speed")]));
+        assert!(reshape(&rows, vec![c("mode"), c("speed")], false));
         assert_eq!(ids(&rows), ["mode", "speed"]);
-        assert!(reshape(&rows, vec![c("mode"), c("color")]));
+        assert!(reshape(&rows, vec![c("mode"), c("color")], false));
         assert_eq!(ids(&rows), ["mode", "color"]);
         // the ones that stay swapped places: left for a full rebuild, untouched
-        assert!(!reshape(&rows, vec![c("color"), c("mode")]));
+        assert!(!reshape(&rows, vec![c("color"), c("mode")], false));
         assert_eq!(ids(&rows), ["mode", "color"]);
         // a choice whose options changed is a new row, not an update
         let choice = |opts: &[&str]| {
@@ -3053,12 +3065,16 @@ mod tests {
             ))
         };
         let rows = VecModel::from(vec![choice(&["a", "b"])]);
-        assert!(reshape(&rows, vec![choice(&["a", "b", "c"])]));
+        assert!(reshape(&rows, vec![choice(&["a", "b", "c"])], false));
         assert_eq!(rows.row_data(0).unwrap().options.row_count(), 3);
         // a staying row is kept, not rebuilt: its nested model is the same one after another
         // control was inserted before it
         let kept = rows.row_data(0).unwrap().options;
-        assert!(reshape(&rows, vec![c("speed"), choice(&["a", "b", "c"])]));
+        assert!(reshape(
+            &rows,
+            vec![c("speed"), choice(&["a", "b", "c"])],
+            false
+        ));
         assert!(
             rows.row_data(1).unwrap().options == kept,
             "the staying row kept its model"
