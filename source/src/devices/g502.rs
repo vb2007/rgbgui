@@ -1493,7 +1493,23 @@ impl<T: Read + Write> Session<T> {
         self.cut.is_some() || self.staged.0[..SECTOR_SIZE - 2] != self.flash.0[..SECTOR_SIZE - 2]
     }
 
+    /// One with a wrong checksum is read again until two readings in a row agree: a memory
+    /// answer names no address, so one can be another program's (#604).
     pub fn read_sector(&mut self, sector: u16) -> io::Result<[u8; SECTOR_SIZE]> {
+        let mut last = self.read_sector_once(sector)?;
+        for _ in 0..3 {
+            if crc_ok(&last) || last.iter().all(|&b| b == 0xFF) {
+                break;
+            }
+            let again = self.read_sector_once(sector)?;
+            if std::mem::replace(&mut last, again) == again {
+                break;
+            }
+        }
+        Ok(last)
+    }
+
+    fn read_sector_once(&mut self, sector: u16) -> io::Result<[u8; SECTOR_SIZE]> {
         let mut out = [0u8; SECTOR_SIZE];
         let [sh, sl] = sector.to_be_bytes();
         let mut off = 0;
@@ -2904,7 +2920,7 @@ impl<T: Read + Write> Session<T> {
     }
 
     pub fn set(&mut self, control: &str, value: &Value) -> io::Result<()> {
-        let bad = || refuse(format!("{control} can't take this value"));
+        let bad = || refuse(format!("{value:?} is not valid for {control}"));
         let give_up = control == "discard" && self.cut.as_ref().is_some_and(|c| c.stuck);
         if !give_up
             && !["save", "buttons", "gshift_buttons"].contains(&control)
@@ -3733,6 +3749,8 @@ mod tests {
         fail_next: Option<(u16, u8, u8)>,
         /// Fails the memoryRead after this many more reads, with this error.
         fail_after_reads: Option<(usize, u8)>,
+        /// Before this many answers to a memoryRead comes another program's, with the same ID.
+        foreign: usize,
         /// Runs once when this sector's first chunk is read (another tool acting mid-save).
         trigger: Option<(u16, Trigger)>,
         pending: Option<(u16, Vec<u8>)>,
@@ -3772,6 +3790,7 @@ mod tests {
             onboard_mode: 1,
             fail_next: None,
             fail_after_reads: None,
+            foreign: 0,
             trigger: None,
             pending: None,
             corrupt_next_write: false,
@@ -3906,6 +3925,10 @@ mod tests {
                     r[4..4 + params.len()].copy_from_slice(&params);
                 }
                 Err(code) => r[2..6].copy_from_slice(&[0xFF, b[2], b[3], code]),
+            }
+            if (feature, f) == (F_ONBOARD_PROFILES, 5) && st.foreign > 0 {
+                st.foreign -= 1;
+                st.out.push_back([&b[..4], &[0x5A; 16]].concat());
             }
             st.out.push_back(r);
             Ok(b.len())
@@ -6243,7 +6266,8 @@ mod tests {
     #[test]
     fn a_repair_whose_check_failed_isnt_called_damaged() {
         let mut whole = 0;
-        for n in 0..450 {
+        // the whole repair takes 512 reads
+        for n in 0..520 {
             let mut m = cut_off_save("repair-check", half);
             m.page();
             m.mouse.0.borrow_mut().fail_after_reads = Some((n, HW_ERROR));
@@ -6375,6 +6399,29 @@ mod tests {
     }
 
     const HW_ERROR: u8 = 0x04;
+
+    /// #604: Solaar 1.1.14 to 1.1.19 can use the ID we wait for.
+    #[test]
+    fn another_programs_answer_damages_no_profile_or_macro() {
+        for sector in [0, 1, 6] {
+            let (mut s, st, _tmp) = session(&format!("foreign-{sector}"));
+            let real = st.borrow().sectors[&sector];
+            st.borrow_mut().foreign = 1;
+            let before = memory_reads(&st);
+            assert_eq!(s.read_sector(sector).unwrap(), real, "{sector}");
+            assert_eq!(memory_reads(&st) - before, 32, "{sector}");
+        }
+        // while the app starts: the page doesn't call anything damaged
+        let (mut s, _st, _tmp) = session_with("foreign-start", |f| f.foreign = 20);
+        s.controls().unwrap();
+        assert_eq!(s.read_only, None);
+        // really damaged: one reading more, and the same text as before
+        let (mut s, st, _tmp) = session("foreign-damaged");
+        st.borrow_mut().sectors.get_mut(&2).unwrap()[100] ^= 1;
+        let before = memory_reads(&st);
+        assert!(!crc_ok(&s.read_sector(2).unwrap()));
+        assert_eq!(memory_reads(&st) - before, 32);
+    }
 
     #[test]
     fn failed_reload_keeps_a_corrupt_profile_read_only() {
@@ -6785,8 +6832,8 @@ mod tests {
         s.controls().unwrap(); // the macro scan, once per reload
         assert_eq!(
             memory_reads(&st) - warm,
-            SCAN_READS,
-            "the warm-up is only the scan"
+            SCAN_READS + 16,
+            "the warm-up is only the scan, with the damaged sector read twice"
         );
         let before = memory_reads(&st);
         s.controls().unwrap();
