@@ -281,7 +281,7 @@ grep -q '^Hidden=true$' "$a" && echo "Enter: still Hidden=true" || echo "ENTER T
 SUDO_USER=tester ./install.sh --autostart >/dev/null 2>&1; grep -q Hidden "$a" && echo "STILL HIDDEN" || echo "--autostart: on again"
 rm -f "$a"
 echo "-- on, and edited by hand: a reinstall keeps the edit (#649)"
-for exec in "sh -c 'sleep 5; /usr/local/bin/rgbgui --apply'" 'rgbgui --apply'; do
+for exec in "sh -c 'sleep 5; /usr/local/bin/rgbgui --apply'" 'rgbgui --apply' "sh -c 'cd /opt/rgbgui; /usr/local/bin/rgbgui --apply'"; do
     SUDO_USER=tester ./install.sh --autostart >/dev/null 2>&1; edit "$exec"
     SUDO_USER=tester ./install.sh 2>&1 | grep -c "^At login" | sed 's/^/said to be on: /'; echo "no terminal: $(entry)"
     printf '\n' | SUDO_USER=tester script -qec ./install.sh /dev/null >/dev/null; echo "Enter: $(entry)"
@@ -344,6 +344,15 @@ ls -d /home/tester/.config/rgbgui /home/tester/xdg/rgbgui 2>/dev/null && echo "S
 runuser -u tester -- mkdir -p /home/tester/xdg/rgbgui
 SUDO_USER=tester ./uninstall.sh --purge 2>&1 | grep settings
 test -d /home/tester/xdg/rgbgui && echo "not passed on: still there"
+echo "a relative one, which the app ignores, and a link to ~/.config:"
+runuser -u tester -- mkdir -p /home/tester/rel/rgbgui /home/tester/.config/rgbgui
+runuser -u tester -- ln -s .config /home/tester/linked
+from=$PWD; cd /home/tester
+SUDO_USER=tester XDG_CONFIG_HOME=rel "$from/uninstall.sh" --purge >/dev/null 2>&1
+test -d rel/rgbgui && echo "rel/rgbgui is still there" || echo "DELETED A RELATIVE FOLDER"
+runuser -u tester -- mkdir -p .config/rgbgui
+SUDO_USER=tester XDG_CONFIG_HOME=/home/tester/linked "$from/uninstall.sh" 2>&1 | grep "Kept your"
+rm -r rel linked; cd "$from"
 echo "-- uninstall --purge"
 SUDO_USER=tester ./install.sh --autostart >/dev/null 2>&1
 runuser -u tester -- mkdir -p /home/tester/.config/rgbgui

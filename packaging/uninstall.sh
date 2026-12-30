@@ -174,9 +174,10 @@ remove_entry() {
 removed=
 xdg=
 if [ -n "$home" ]; then
-    if [ "$user" != root ] && [ -n "${XDG_CONFIG_HOME:-}" ]; then
+    # an absolute path only, as in the app, and not ~/.config again, also through a link
+    if [ "$user" != root ] && [ -n "${XDG_CONFIG_HOME:-}" ] && [ "${XDG_CONFIG_HOME#/}" != "$XDG_CONFIG_HOME" ] &&
+        [ "$(realpath -m -- "$XDG_CONFIG_HOME")" != "$(realpath -m -- "$home/.config")" ]; then
         case $(realpath -ms -- "$XDG_CONFIG_HOME") in
-            "$home"/.config) ;;
             "$home"/*) xdg=$XDG_CONFIG_HOME ;;
         esac
     fi
