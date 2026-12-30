@@ -300,10 +300,15 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
             None => "An animation is uploading",
         };
         for c in controls.iter_mut() {
-            if self.busy().is_some() {
+            if let Some(why) = self.busy() {
                 c.enabled = self.clearing.is_some() && c.id == STOP;
-                if c.id == "screen_state" {
+                if ["screen_state", "reset_state"].contains(&&*c.id) {
                     c.kind = Kind::Readout(state.into());
+                }
+                // only where the page always has a line for it: a note under each heading would
+                // move the page when the upload ends by itself. The question says it for all
+                if matches!(c.kind, Kind::KeyMap { .. } | Kind::KeyGrid { .. }) {
+                    c.unavailable = Some(why.into());
                 }
             }
             if let Kind::Picture { clearing, .. } = &mut c.kind {
@@ -475,7 +480,8 @@ pub(super) fn zeros(place: u8) -> Animation {
 /// What the user agrees to. The stored pictures stay, though an animation's first frames have the
 /// same numbers as their slots (tried with 2, 6 and 25 frames, #319).
 const REPLACES: &str = "It replaces the animation on the keyboard, which can't be read back. \
-     Keep the cable plugged in until the upload is done.";
+     Keep the cable plugged in until the upload is done. The keyboard's other settings wait \
+     until then.";
 /// Why the keyboard takes nothing else during an upload.
 pub(super) const BUSY: &str = "an animation is uploading; wait for it or cancel it";
 const CLEARING: &str = "the screen is being cleared; wait for it or stop it";
