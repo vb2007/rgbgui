@@ -327,11 +327,7 @@ impl Helper {
                     self.log
                         .push(format!("{id}: not taken back yet, retrying: {e}"));
                 }
-                // shown once its fan is there
-                self.notes.insert(
-                    id,
-                    format!("its curve in fans.conf can't be used, so it's on automatic: {e}"),
-                );
+                self.notes.insert(id, e); // shown with its curve, once its fan is there
             }
         }
     }
@@ -670,6 +666,8 @@ impl Helper {
             .iter()
             .map(|(id, kind)| {
                 let f = self.ctl.fans().get(id);
+                // a curve that can't start yet is the user's all the same
+                let set = self.settings.get(id).or(self.pending.get(id));
                 json!({
                     "id": id,
                     "kind": match kind { FanKind::Gpu { .. } => "gpu", FanKind::Header { .. } => "header" },
@@ -682,8 +680,8 @@ impl Helper {
                     }),
                     "duty": f.and_then(|f| f.duty),
                     "speed": f.and_then(|f| f.speed),
-                    "sensor": self.settings.get(id).map(|s| s.sensor.clone()),
-                    "curve": self.settings.get(id).map(|s| s.curve.points().to_vec()),
+                    "sensor": set.map(|s| s.sensor.clone()),
+                    "curve": set.map(|s| s.curve.points().to_vec()),
                     "note": self.stranded.get(id).or(self.notes.get(id)),
                 })
             })

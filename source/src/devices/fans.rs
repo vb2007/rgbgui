@@ -1976,6 +1976,31 @@ mod tests {
         assert!(fs::read_to_string(&conf).unwrap().contains("80:95"));
     }
 
+    /// #840: Custom picked for it tries the same curve again, not Balanced's.
+    #[test]
+    fn a_stored_curve_that_cant_start_is_shown_and_stays() {
+        const FAN: &str = "nvml@0000:01:00.0/fan0";
+        let sock = real_helper("waiting", false, 1.0);
+        let (path, conf) = (sock.path(), sock.dir.join("fans.conf"));
+        let line = format!("{FAN}\tk10temp@gone/temp1\t0\t40:35 50:45 60:60 70:70 80:90 85:100\n");
+        fs::write(&conf, &line).unwrap();
+        fand(&path, &json!("restart")).unwrap();
+        let (choice, sliders) = own_curve(&path);
+        assert_eq!(choice, "Custom");
+        assert_eq!(sliders, ["35", "45", "60", "70", "90"]);
+        let state = row(
+            "GPU fan 1",
+            "State",
+            "not following its curve: no sensor \"k10temp@gone/temp1\"",
+        );
+        assert!(shown_fans(&fan_control(&path)).contains(&state));
+        let e = fans_at(path)
+            .set(&format!("fand:{FAN}.curve"), &Value::Index(CUSTOM))
+            .unwrap_err();
+        assert!(e.to_string().contains("no sensor"), "{e}");
+        assert_eq!(fs::read_to_string(&conf).unwrap(), line);
+    }
+
     #[test]
     fn a_curve_written_by_hand_stays_until_a_slider_moves() {
         const FAN: &str = "nvml@0000:01:00.0/fan0";
