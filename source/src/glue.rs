@@ -332,6 +332,7 @@ pub fn ask_to_quit(
 fn close_to_quit(ui: &AppWindow, l: &Mutex<Link>, drop_edits: bool) {
     let idle = l.lock().unwrap().idle();
     if !idle {
+        close_popups(ui); // before the cover takes the focus, as each gives it back to the page
         let _ = bring_forward(ui);
     }
     ui.global::<Backend>().set_finishing(true);
@@ -459,7 +460,11 @@ pub fn on_close(
         if link.closing.is_none() || !finishing {
             link.closing = link.send(Command::Refresh);
         }
+        drop(link);
         if let Some(ui) = weak.upgrade() {
+            if !finishing {
+                close_popups(&ui); // as in close_to_quit
+            }
             ui.global::<Backend>().set_finishing(true);
         }
         slint::CloseRequestResponse::KeepWindowShown

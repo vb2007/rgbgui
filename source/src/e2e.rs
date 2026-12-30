@@ -1861,12 +1861,27 @@ async fn scenario() {
     save_mouse();
     // a write queued: the window waits ("Finishing…"), then quits once it has run
     let before = saves();
+    by_label(&ui, "About RGB GUI").invoke_accessible_default_action();
+    until("About", || about(&ui).is_some()).await;
     save(); // slow (100 ms)
     close();
     assert!(
         ui.window().is_visible() && backend.get_finishing(),
         "closed with a write queued"
     );
+    // the page behind is out of use: pop-ups are closed, and Tab stays on the button (#631)
+    assert!(about(&ui).is_none(), "About is open over the cover");
+    let page = || (backend.get_scenes_page(), backend.get_selected());
+    let shown = page();
+    key(&ui, "\t");
+    key(
+        &ui,
+        &slint::SharedString::from(slint::platform::Key::UpArrow),
+    );
+    assert_eq!(page(), shown, "a key reached the page behind the cover");
+    let button = by_label(&ui, "Close anyway, dropping the device writes still queued");
+    let says = button.accessible_description().unwrap();
+    assert!(says.contains("RGB GUI closes when"), "{says}");
     assert_eq!(quits.get(), 0);
     until("quit after the writes", || quits.get() == 1).await;
     assert_eq!(saves(), before + 1, "quit before the save ran");
