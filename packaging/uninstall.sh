@@ -79,7 +79,7 @@ else
                 "$real/lib/rgbgui/rgbgui-fand" --restore ||
                     echo "warning: the fan helper couldn't hand every fan back; reboot to reset them" >&2
             fi ;;
-        *) if [ -e /run/rgbgui-fand/state ]; then
+        *) if [ -s /run/rgbgui-fand/state ]; then # empty after a clean stop
             echo "warning: a fan helper that was started by hand can still hold fans; reboot to reset them" >&2
         fi ;;
     esac
@@ -249,7 +249,7 @@ else
         if [ -e "$f" ]; then left="$left $f"; fi
     done
     if [ -n "$left" ]; then
-        echo "RGB GUI is uninstalled, but these are still there and keep giving device access:$left"
+        echo "RGB GUI is uninstalled, but these are still there and count at every boot:$left"
         echo "If you put them there for RGB GUI: sudo rm$left"
     else
         echo "RGB GUI is uninstalled. The device access it gave lasts until a reboot (or a replug, for USB"

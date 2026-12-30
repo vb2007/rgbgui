@@ -352,7 +352,12 @@ rmdir /etc/rgbgui-victimdir2; ./install.sh --prefix $p >/dev/null 2>&1
 echo "-- nor is a fan helper that the user put there run as root (#752)"
 runuser -u tester -- sh -c 'mv "$1/rgbgui" "$1/old" && mkdir "$1/rgbgui" && printf "#!/bin/sh\nid -u >>/tmp/ran-as\n" >"$1/rgbgui/rgbgui-fand" && chmod +x "$1/rgbgui/rgbgui-fand"' sh $p/lib
 ./uninstall.sh --prefix $p >/dev/null 2>&1; if test -e /tmp/ran-as; then bad "RUN AS $(cat /tmp/ran-as)"; else echo "not run"; fi
-rm -r $p/lib/old; ./install.sh --prefix $p >/dev/null 2>&1
+rm -r $p/lib/old
+mkdir -p /run/rgbgui-fand; for state in '' 'a fan'; do
+    ./install.sh --prefix $p >/dev/null 2>&1; printf '%s' "$state" >/run/rgbgui-fand/state
+    ./uninstall.sh --prefix $p >/tmp/out 2>&1; is "fans held: ${state:-none}, warnings" "$(grep -c "can still hold fans" /tmp/out || true)" "$(printf '%s' "$state" | grep -c . || true)"
+done
+rm -r /run/rgbgui-fand; ./install.sh --prefix $p >/dev/null 2>&1
 echo "-- a failing sed (a full disk) stops the install and leaves the old menu entry"
 printf '#!/bin/sh\necho half; exit 4\n' >/tmp/stub/sed; chmod +x /tmp/stub/sed
 ./install.sh --prefix $p >/dev/null 2>&1 && bad "INSTALL WENT ON" || echo "stopped: rc=$?"
