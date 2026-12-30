@@ -1090,6 +1090,8 @@ pub const EFFECTS: [&str; 4] = ["Off", "Fixed colour", "Colour cycle", "Breathin
 /// both confirmed by eye on the mouse.
 const ZONE_NAMES: [&str; ZONES] = ["DPI lights", "Logo"];
 const PERIOD_MIN: u16 = 1000;
+/// What an effect starts with when nothing is known from the profile, see `last_led`.
+const FIRST_LED: ([u8; 3], u16, u8) = ([0xFF; 3], 8000, 100);
 const READ_FAILED: &str = "reading the mouse's state failed; discard to try again";
 const LIST_CUT: &str = "turning a profile on was cut off, so the list of profiles on the mouse is incomplete. \
      To repair it, discard any changes and pick a profile under Active profile";
@@ -1129,6 +1131,9 @@ pub struct Session<T: Read + Write> {
     /// Zones whose unsaved look a lost connection may have ended on the mouse: the page keeps
     /// it (`resume`), but nothing sends it again before the next edit of the zone or Save.
     unlit: [bool; ZONES],
+    /// Each zone's last colour, period (ms) and brightness in the shown profile: another effect
+    /// starts with them, as not every effect holds all three.
+    last_led: [([u8; 3], u16, u8); ZONES],
     /// Why the mouse is read-only right now, if it is: a bad CRC, a failed read, host mode,
     /// or no current user profile.
     read_only: Option<String>,
@@ -1319,6 +1324,7 @@ impl<T: Read + Write> Session<T> {
             flash: blank.clone(),
             staged: blank,
             unlit: [false; ZONES],
+            last_led: [FIRST_LED; ZONES],
             read_only: None,
             reload_pending: false,
             backup_root,
@@ -1383,6 +1389,7 @@ impl<T: Read + Write> Session<T> {
         self.staged = flash.clone();
         self.flash = flash;
         self.unlit = [false; ZONES];
+        self.last_led = [FIRST_LED; ZONES];
         self.cut = None;
         self.reload_pending = matches!(self.read_only.as_deref(), Some(HOST_MODE | NO_PROFILE));
         self.sector_cache.clear();
@@ -2145,6 +2152,7 @@ impl<T: Read + Write> Session<T> {
             )));
         }
         self.staged = Profile(self.read_sector(sector)?);
+        self.last_led = [FIRST_LED; ZONES];
         Ok(())
     }
 
@@ -3074,19 +3082,21 @@ impl<T: Read + Write> Session<T> {
                 {
                     return Ok(());
                 }
-                let (color, period, bright) = match led {
-                    Led::Fixed(c) => (c, 8000, 100),
+                let last = &mut self.last_led[zone];
+                match led {
+                    Led::Fixed(c) => last.0 = c,
                     Led::Cycle {
                         period_ms,
                         brightness,
-                    } => ([0xFF; 3], period_ms, brightness),
+                    } => (last.1, last.2) = (period_ms, brightness),
                     Led::Breathing {
                         color,
                         period_ms,
                         brightness,
-                    } => (color, period_ms, brightness),
-                    _ => ([0xFF; 3], 8000, 100),
-                };
+                    } => *last = (color, period_ms, brightness),
+                    _ => {}
+                }
+                let (color, period, bright) = *last;
                 let new = match (&c[4..], v) {
                     ("_effect", Value::Index(0)) => Led::Off,
                     ("_effect", Value::Index(1)) => Led::Fixed(color),
@@ -4356,6 +4366,50 @@ mod tests {
         let c = s.controls().unwrap();
         assert!(c.iter().any(|c| c.id == "led1_color"));
         assert!(!c.iter().any(|c| c.id == "led0_color"));
+    }
+
+    /// #698: trying another effect doesn't cost a zone its colour, period and brightness.
+    #[test]
+    fn an_effect_picked_again_looks_as_before() {
+        let (mut s, st, _tmp) = session("led-again");
+        let red = Led::Fixed([0xFF, 0, 0]);
+        let slow = Led::Breathing {
+            color: [0, 0xFF, 0],
+            period_ms: 3000,
+            brightness: 50,
+        };
+        let pick = |s: &mut Session<Fake>, effect| {
+            s.set("led1_effect", &Value::Index(effect)).unwrap();
+            s.staged.led(1)
+        };
+        // off, fixed, colour cycle, breathing
+        for (led, effect, others) in [(red, 1, [0, 2, 3]), (slow, 3, [0, 1, 2])] {
+            for other in others {
+                s.staged.set_led(1, led);
+                assert_ne!(pick(&mut s, other), led);
+                assert_eq!(pick(&mut s, effect), led, "after effect {other}");
+            }
+        }
+        // the other zone has its own
+        s.set("led0_effect", &Value::Index(0)).unwrap();
+        s.set("led0_effect", &Value::Index(1)).unwrap();
+        assert_eq!(s.staged.led(0), Led::Fixed([0xFF; 3]));
+        // and so has another profile
+        s.set("discard", &Value::Trigger).unwrap();
+        s.staged.set_led(1, red);
+        pick(&mut s, 0);
+        s.set("discard", &Value::Trigger).unwrap();
+        let mut two = Profile(st.borrow().sectors[&2]);
+        two.set_led(1, Led::Off);
+        st.borrow_mut().sectors.insert(2, two.sealed());
+        s.set("profile", &Value::Index(1)).unwrap();
+        assert_eq!(pick(&mut s, 1), Led::Fixed([0xFF; 3]));
+        // the factory profile, too
+        s.staged.set_led(1, slow);
+        pick(&mut s, 0);
+        s.stage_factory().unwrap();
+        s.staged.set_led(1, Led::Off);
+        assert_eq!(pick(&mut s, 1), Led::Fixed([0xFF; 3]));
     }
 
     #[test]
