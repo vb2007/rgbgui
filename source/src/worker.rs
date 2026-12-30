@@ -406,9 +406,13 @@ pub(crate) fn serve(
     let (mut quiet_since, mut turn) = (Instant::now(), 0);
     'run: loop {
         let save = slots.iter().any(|s| s.restore.wants_save());
+        // nothing is restored any more once the worker stops, so nothing to wake for
+        let stopping = stop.load(Ordering::Acquire);
         let retry = slots.iter().filter_map(|s| s.restore.next_check()).min();
-        let retry = retry.map(|t| t.saturating_duration_since(clock()));
-        let idle = !stop.load(Ordering::Acquire) && slots.iter().any(|s| s.idle || s.unsent);
+        let retry = retry
+            .filter(|_| !stopping)
+            .map(|t| t.saturating_duration_since(clock()));
+        let idle = !stopping && slots.iter().any(|s| s.idle || s.unsent);
         let idle =
             idle.then(|| (quiet_since + SAVE_AFTER).saturating_duration_since(Instant::now()));
         let wait = [save.then_some(SAVE_AFTER), retry, idle]
@@ -3120,6 +3124,49 @@ mod tests {
         assert_eq!(until(4), 4, "and again without another command");
         drop(tx);
         worker.join().unwrap();
+        saved_keys(id);
+    }
+
+    /// #676: a restore that is due but not carried out any more mustn't keep the worker busy.
+    #[test]
+    fn a_held_restore_doesnt_keep_a_stopping_worker_busy() {
+        use crate::model::Reconnect::PoweredOn;
+        let id = "test:restore-held-at-the-stop";
+        save_forgetful(id);
+        let device = Forgetful {
+            id,
+            reads: [Some(PoweredOn), Some(PoweredOn)].into(),
+            reconnected: None,
+            writes: Arc::default(),
+            refuse: None,
+            off_reads: 0,
+            ok_reads: usize::MAX,
+        };
+        let (tx, rx) = mpsc::channel();
+        let (stop, looks) = (
+            AtomicBool::new(false),
+            std::sync::atomic::AtomicUsize::new(0),
+        );
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                let start = Instant::now();
+                let ahead = || match stop.load(Ordering::Acquire) {
+                    true => Duration::from_secs(60),
+                    false => Duration::ZERO,
+                };
+                let clock = || {
+                    looks.fetch_add(1, Ordering::Relaxed);
+                    start + start.elapsed() + ahead()
+                };
+                serve(vec![Box::new(device)], rx, |_| {}, &stop, clock, || false);
+            });
+            thread::sleep(Duration::from_millis(300));
+            stop.store(true, Ordering::Release);
+            thread::sleep(Duration::from_millis(1500));
+            drop(tx);
+        });
+        let looks = looks.into_inner();
+        assert!(looks < 100, "{looks} looks at the clock");
         saved_keys(id);
     }
 
