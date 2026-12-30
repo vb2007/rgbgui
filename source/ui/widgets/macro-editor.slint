@@ -207,13 +207,13 @@ component StepRow inherits Rectangle {
             if step.kind >= 4: motion := GridLayout {
                 spacing: 6px;
                 horizontal-stretch: 0;
-                // move: right and down are positive; scroll: up is positive
+                // move: right and down are positive; scroll: right and up are
                 property <int> limit: root.step.kind == 4 ? root.move-limit : 127;
 
                 Text {
                     row: 0;
                     col: 0;
-                    text: root.step.kind == 4 ? "right" : "horizontal";
+                    text: "right";
                     vertical-alignment: center;
                     color: Theme.muted;
                 }
