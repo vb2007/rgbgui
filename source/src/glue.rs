@@ -606,6 +606,11 @@ fn scene_words(scene: &Scene) -> String {
     }
 }
 
+/// What the Scenes page says while the scene is under way.
+fn sent(scene: &Scene) -> SharedString {
+    format!("{}: sent to the devices…", scene_words(scene)).into()
+}
+
 /// The tray's saved entries: the first `TRAY_SAVED` names; the rest are on the page.
 fn tray_names(saved: &[(String, Scene)]) -> Vec<SharedString> {
     let shown = saved.iter().take(rgbgui::scene::TRAY_SAVED);
@@ -666,10 +671,9 @@ fn scenes_page(ui: &AppWindow, link: &Arc<Mutex<Link>>, state: &Arc<Mutex<TraySt
         move |scene: Scene| {
             // until the result comes: the last scene's would pass for this one's, and one that
             // reads the same wouldn't be announced (#666)
-            let sent = format!("{}: sent to the devices…", scene_words(&scene));
             let done = link.lock().unwrap().send(Command::Scene(scene));
             if let (Some(_), Some(ui)) = (done, weak.upgrade()) {
-                ui.global::<Backend>().set_scene_summary(sent.into());
+                ui.global::<Backend>().set_scene_summary(sent(&scene));
             }
         }
     };
@@ -850,9 +854,13 @@ pub fn connect(ui: &AppWindow) -> Connection {
                         }
                     })
                     .collect();
-                // a scene sent since is under way: the page keeps saying so (#844)
-                if l.lock().unwrap().scene.is_none() {
-                    let b = ui.global::<Backend>();
+                let b = ui.global::<Backend>();
+                let next = l.lock().unwrap().scene;
+                // a scene sent since is under way: the page says so (#844), also of one from the
+                // tray or `--scene`
+                if let Some((_, next)) = next {
+                    b.set_scene_summary(sent(&next));
+                } else {
                     b.set_scene_results(ModelRc::new(VecModel::from(rows)));
                     b.set_scene_summary(results_summary(&scene, &results).into());
                 }
@@ -1346,9 +1354,9 @@ struct Link {
     answered: u64,
     /// The number of the last write sent (any command but a Refresh or a Restore).
     written: u64,
-    /// The last scene sent, until its report comes: each device it writes answers with its
-    /// number before that (#529).
-    scene: Option<u64>,
+    /// The last scene sent, with its number, until its report comes: each device it writes
+    /// answers with that number before (#529).
+    scene: Option<(u64, Scene)>,
     /// While closing: the number of the Refresh sent as a barrier. Its list means every
     /// earlier command has run, including writes to a device that never replies.
     closing: Option<u64>,
@@ -1393,11 +1401,14 @@ impl Link {
     fn send(&mut self, command: Command) -> Option<u64> {
         // a Restore gets no reply when no device can restore, so nothing may wait on it
         let write = !matches!(command, Command::Refresh | Command::Restore);
-        let scene = matches!(command, Command::Scene(_));
+        let scene = match command {
+            Command::Scene(scene) => Some(scene),
+            _ => None,
+        };
         self.tx.as_ref()?.send(command).ok()?;
         self.sent += 1;
-        if scene {
-            self.scene = Some(self.sent);
+        if let Some(scene) = scene {
+            self.scene = Some((self.sent, scene));
         }
         if write {
             self.written = self.sent;
@@ -1556,7 +1567,7 @@ impl Link {
         };
         self.answered = self.answered.max(seq);
         let part = matches!(update, Update::Device(_));
-        self.scene = self.scene.filter(|&n| n > seq || part && n == seq);
+        self.scene = self.scene.filter(|&(n, _)| n > seq || part && n == seq);
         // a batch's refusal holds until something after the batch has replied
         let after = |b: &Batch, seq: u64| seq > b.last;
         match update {
