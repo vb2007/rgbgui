@@ -1441,7 +1441,10 @@ fn dks_controls(host: &Host) -> Vec<Control> {
             },
         )
         .group("Switches")
-        .help("Set the key to DKS under Key mode first."),
+        .help(
+            "For keys in the DKS key mode. Action 1 is the key's action on Layer 1. Pick actions \
+             2 to 4 under Keymap, in the maps named after them.",
+        ),
     ]
 }
 
@@ -1563,7 +1566,10 @@ fn all_controls(revision: &str, state: &State, host: &Host) -> Vec<Control> {
             "Effect",
             choice(EFFECTS.iter().map(|(_, n)| *n), effect),
         )
-        .help("Speed, colours and Direction are greyed out for effects without them.")
+        .help(
+            "Speed, colours and Direction are greyed out for effects without them. After a \
+             restart of RGB GUI, an effect you switch to may not get its old colours back.",
+        )
         .group("Lighting"),
         Control::new(
             "brightness",
@@ -1622,6 +1628,10 @@ fn all_controls(revision: &str, state: &State, host: &Host) -> Vec<Control> {
                 keys: keys(),
                 colors: host.picture.clone(),
             },
+        )
+        .help(
+            "The stored colours show while the effect is Per-key picture. Keys you don't paint \
+             keep theirs.",
         )
         .group("Per-key colour"),
         Control {
@@ -1691,7 +1701,7 @@ fn all_controls(revision: &str, state: &State, host: &Host) -> Vec<Control> {
         Control::new(
             "hall_preset",
             "Switch preset",
-            choice(["Comfort", "Sensitive", "Gaming", "Custom"], preset),
+            choice(HALL_PRESETS, preset),
         )
         .group("Switches"),
         Control::new(
@@ -1711,7 +1721,11 @@ fn all_controls(revision: &str, state: &State, host: &Host) -> Vec<Control> {
         )
         .group("Switches")
         // the same on both layers, so the rows below stay where they are
-        .help("DKS (dynamic keystroke, on Layer 1) gives a key up to 4 actions along its travel."),
+        .help(
+            "Toggle (hold) keeps the key's Layer 1 action pressed until the next press; Toggle \
+             (connect the dots) taps it over and over until then. DKS (dynamic keystroke, on \
+             Layer 1) gives a key up to 4 actions along its travel.",
+        ),
         Control::new(
             "hall_mt_time",
             "Mod-tap hold time",
@@ -1726,14 +1740,20 @@ fn all_controls(revision: &str, state: &State, host: &Host) -> Vec<Control> {
             },
         )
         .group("Switches")
-        .help("Used by keys in the Mod-tap key mode."),
+        .help(
+            "Used by keys in the Mod-tap key mode. Held, a key does its Layer 1 action; tapped, \
+             the one under \"Layer 1 taps\" in Keymap.",
+        ),
         // the hold is layer 1's own action, so it stays the key's action (see plan_bindings)
         Control::new(
             "hall_mt_note",
-            "Leaving mod-tap",
-            Kind::Readout("Keeps the hold action; only DKS keeps the tap too".into()),
+            "Leaving mod-tap or DKS",
+            Kind::Readout("Clears the extra actions (tap, DKS actions 2 to 4)".into()),
         )
-        .group("Switches"),
+        .group("Switches")
+        .help(
+            "The Layer 1 action stays. Between mod-tap and DKS, the tap (DKS action 2) stays too.",
+        ),
         Control::new(
             "hall_actuation",
             "Actuation point",
@@ -2018,6 +2038,8 @@ fn set_bit(byte: &mut u8, bit: u8, on: bool) {
 /// Actuation and release travel in mm: the vendor's 0.1..4.0, capped at the default 3.7 mm
 /// bottom dead zone as the vendor app caps it.
 const TRAVEL: (f32, f32) = (0.1, 3.7);
+/// The switch presets, by their byte.
+const HALL_PRESETS: [&str; 4] = ["Comfort", "Sensitive", "Gaming", "Custom"];
 /// Rapid-trigger steps in mm.
 const RT_STEP: (f32, f32) = (0.2, 2.5);
 /// The per-key modes offered, and their 0x1A byte 3 (#137). Toggle repeats or holds the key's
@@ -2264,10 +2286,7 @@ pub fn encode_hall_change(
     }
     let key = hall_change(key, control, v).ok_or_else(bad)?;
     if [0, 65].contains(&slot) && key.mode & 0x7F != 0 {
-        return Err(refusal(
-            io::ErrorKind::Unsupported,
-            "Esc and Fn keep the Normal or rapid-trigger mode",
-        ));
+        return Err(fn_keeps_normal());
     }
     if state.profile != 0 && key.mode & 0x7F != 0 {
         return Err(refusal(
@@ -2427,7 +2446,8 @@ impl Layer {
                  be Fn, and the knob can't run a macro while held"
             }
             Layer::Tap1 | Layer::Dks3 | Layer::Dks4 => {
-                "Esc, Fn and the knob take no extra actions, and an extra action can't be Fn"
+                "Esc, Fn and the knob take no extra actions, and an extra action can't be Fn; \
+                 other keys need the Mod-tap or DKS key mode"
             }
         };
         refusal(io::ErrorKind::Unsupported, why)
@@ -3159,6 +3179,10 @@ pub fn keymap_controls(stored: &Stored, actions: &mut Actions) -> Vec<Control> {
     }
     let options = actions.options(); // after decoding, so new unnamed codes are in it
     for (layer, acts) in decoded {
+        let help = match Layer::AUX.contains(&layer) {
+            true => "Used by mod-tap and DKS keys only. Disabled means no extra action.",
+            false => "",
+        };
         controls.push(
             Control::new(
                 layer.id(),
@@ -3171,6 +3195,7 @@ pub fn keymap_controls(stored: &Stored, actions: &mut Actions) -> Vec<Control> {
                 },
             )
             .group("Keymap")
+            .help(help)
             .unavailable(off(layer)),
         );
     }
@@ -3224,7 +3249,8 @@ pub fn keymap_controls(stored: &Stored, actions: &mut Actions) -> Vec<Control> {
         .group("Macros")
         .help(
             "Mouse buttons: 1 is left, 2 right, 3 middle, 4 back and 5 forward. A key or button \
-             that is pressed needs a release after it.",
+             that is pressed needs a release after it. A pause of 1 to 127 ms takes less room \
+             than no pause.",
         ),
     );
     controls
@@ -3330,7 +3356,11 @@ fn restore_item(write: &RestoreWrite) -> String {
         RestoreWrite::Frame(name, _) => name.clone(),
         RestoreWrite::Slot(layer, slot, _) => match key_label(usize::from(*slot)) {
             Some((side, label)) => format!("{side}{label} ({})", layer.label()),
-            None => format!("slot {slot} ({})", layer.label()),
+            None => {
+                let knob = KNOB.iter().find(|k| k.2 == *slot);
+                let name = knob.map_or(format!("slot {slot}"), |k| k.0.into());
+                format!("{name} ({})", layer.label())
+            }
         },
         RestoreWrite::Macro(slot, ..) => format!("macro {}", slot + 1),
         RestoreWrite::Picture(..) => "per-key picture".into(),
@@ -3642,7 +3672,12 @@ fn plan_restore(
     for (name, frame) in &backup.settings {
         if name == "preset" {
             if layer.is_none_or(|(_, f)| f[1] != 0) {
-                skipped.push("switch preset (key layer 2)".into());
+                let was = HALL_PRESETS
+                    .get(usize::from(frame[1]))
+                    .unwrap_or(&"unknown");
+                skipped.push(format!(
+                    "switch preset (was {was}; it can only be set with Layer 1 active)"
+                ));
                 continue;
             }
             // after a layer change, the preset read now was another layer's
@@ -3727,7 +3762,8 @@ pub fn probe() -> io::Result<Vec<Box<dyn Device>>> {
 fn fn_keeps_normal() -> io::Error {
     refusal(
         io::ErrorKind::Unsupported,
-        "Fn and Right Fn keep Normal or rapid trigger (a latched Fn would act as Fn combos)",
+        "Esc, Fn and any key set to Fn or Right Fn keep Normal or rapid trigger (a latched Fn \
+         would act as Fn combos)",
     )
 }
 
@@ -4031,7 +4067,11 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
                 (slot.to_string(), format!("{:02x}{tentative}", m.mode))
             })
             .collect();
-        crate::config::save_in(KEY_MODES, &self.modes_key, &saved)?;
+        // before the change's first write, so nothing was sent
+        crate::config::save_in(KEY_MODES, &self.modes_key, &saved).map_err(|e| {
+            let why = "the key's mode has to be saved on this PC before it is set, and that failed";
+            refusal(e.kind(), format!("{why}: {e}"))
+        })?;
         self.marks = Some(marks);
         Ok(())
     }
@@ -4501,6 +4541,11 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
         self.host.layers_same = layers_same(&self.stored);
         self.recall_hall();
         let mut controls = controls_for(revision, state, &self.host);
+        if self.marks.is_none()
+            && let Some(note) = controls.iter_mut().find(|c| c.id == "hall_note")
+        {
+            note.kind = Kind::Readout(format!("Unknown: fix {KEY_MODES} or restore its .bak"));
+        }
         controls.extend(keymap_controls(&self.stored, &mut self.actions));
         self.shown_macros.clone_from(&self.stored.macros);
         if let Some(why) = self.load_error.as_ref().filter(|_| !self.all_loaded()) {
@@ -5490,14 +5535,22 @@ mod tests {
     thread_local! {
         /// An opcode whose SETs fail after going out, as an unplugged cable would.
         static FAIL_SET: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+        /// The cable is out: every SET fails with this system error.
+        static GONE: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
         /// The fake clock's `asleep`.
         static ASLEEP: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) };
     }
 
     impl Transport for Fake {
+        fn gone(&self) -> bool {
+            GONE.get().is_some()
+        }
         fn set(&mut self, report: &Report) -> io::Result<()> {
             self.log.push((self.now.get(), 'S', report[0]));
             self.frames.push(*report);
+            if let Some(error) = GONE.get() {
+                return Err(io::Error::from_raw_os_error(error));
+            }
             if FAIL_SET.with(|f| f.get()) == Some(report[0]) {
                 return Err(io::Error::from_raw_os_error(libc::EIO));
             }
@@ -7534,6 +7587,15 @@ mod tests {
             0x04
         );
         assert_eq!(dev.host.hall[60].map(|k| k.mode), Some(0x04));
+        // its mark can't be saved (no section can have this name): refused, nothing sent (#835)
+        let mut dev = sim_with_layers(&replies);
+        dev.modes_key = "bad]mark".into();
+        let e = dev.set("hall_mode", &Value::KeyValue(60, 2.0)).unwrap_err();
+        assert!(
+            is_refusal(&e) && e.to_string().contains("that failed"),
+            "{e}"
+        );
+        assert!(sim_sets(&dev).is_empty());
         // layer 2 holds a DKS action at F10 (slot 60 = page 3, offset 48): a toggle empties it
         // first (backed up), then sends its record
         let bound = format!("{}00004300", "0".repeat(96));
@@ -8367,12 +8429,27 @@ mod tests {
         let e = dev.set("hall_mode", &Value::KeyValue(60, 2.0)).unwrap_err();
         assert!(e.to_string().contains(".bak"), "{e}");
         assert!(sim_sets(&dev).is_empty());
+        // the page says so too (#835)
+        let custom = State {
+            hall_preset: CUSTOM_PRESET,
+            ..captured_state()
+        };
+        let note = |dev: &mut Ak820Max<Fake, FakeClock>| {
+            let controls = dev.assemble("1.13", &custom);
+            match &controls.iter().find(|c| c.id == "hall_note").unwrap().kind {
+                Kind::Readout(text) => text.clone(),
+                k => panic!("{k:?}"),
+            }
+        };
+        let unknown = "Unknown: fix key-modes.conf or restore its .bak";
+        assert_eq!(note(&mut dev), unknown);
         // fixed: the next set() reads it again, no restart needed
         crate::config::save_in(KEY_MODES, &key, &Default::default()).unwrap();
         let mut dev = restarted(&key, &["8500", "9d03"]);
         dev.marks = None;
         dev.set("hall_actuation", &Value::KeyValue(60, 1.5))
             .unwrap();
+        assert_eq!(note(&mut dev), "As last set here");
         assert_eq!(dev.marks, Some([Mark::default(); 128]));
         // two boards (or two runs) on one section keep each other's marks
         let shared = format!("two-boards-{}", std::process::id());
@@ -8403,6 +8480,10 @@ mod tests {
         // Esc and Fn: only Normal or rapid trigger, never a layer read or a row write
         for slot in [0usize, 65] {
             let mut dev = sim_with_layers(&["8500", "9d03"]);
+            // any other in the same words as for a key set to Fn, so one answer fits both (#835)
+            let e =
+                sim_with_layers(&["8500", "9d03"]).set("hall_mode", &Value::KeyValue(slot, 4.0));
+            assert_eq!(e.unwrap_err().to_string(), fn_keeps_normal().to_string());
             dev.set("hall_mode", &Value::KeyValue(slot, 0.0)).unwrap();
             assert_eq!(sim_sets(&dev), [op::SET_HALL_KEY], "slot {slot}");
             assert!(page_requests(&dev).is_empty());
@@ -8793,6 +8874,9 @@ mod tests {
             .unwrap();
         dev.set("factory_restore", &Value::Trigger).unwrap();
         assert_eq!(dev.restore_note, "Changes restored: 0, refused: 1");
+        // the knob has no key label
+        let knob = RestoreWrite::Slot(Layer::Base1, 53, [9, 2, 0, 0]);
+        assert_eq!(restore_item(&knob), "Knob (Layer 1)");
         assert!(sim_sets(&dev).is_empty());
         let _ = dev.mark(60, Mark::default());
         let _ = std::fs::remove_dir_all(&dev.reset_root);
@@ -9351,7 +9435,7 @@ mod tests {
         assert_eq!(
             skipped,
             [
-                "switch preset (key layer 2)",
+                "switch preset (was Comfort; it can only be set with Layer 1 active)",
                 "the extra actions of mod-tap and DKS keys"
             ]
         );
