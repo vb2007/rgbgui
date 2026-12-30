@@ -222,6 +222,11 @@ impl<G: Gpu> Backend for Nvidia<G> {
         }
         self.gpu.set_default(pci, fan)
     }
+
+    fn automatic(&mut self, id: &str) -> io::Result<bool> {
+        let (pci, fan) = parse(id)?;
+        Ok(self.gpu.policy_and_target(pci, fan)?.0 != POLICY_MANUAL)
+    }
 }
 
 #[cfg(test)]
@@ -247,6 +252,10 @@ pub(crate) mod tests {
         pub(crate) fail: bool,
         /// Only `set_default` fails.
         pub(crate) fail_default: bool,
+        /// Only `speed` fails.
+        pub(crate) fail_speed: bool,
+        /// `set_default` works, but the fan still reads as before.
+        pub(crate) slow_default: bool,
     }
 
     pub(crate) const PCI: &str = "0000:01:00.0";
@@ -283,6 +292,9 @@ pub(crate) mod tests {
         }
         fn speed(&mut self, _: &str, fan: u32) -> io::Result<u32> {
             self.check()?;
+            if self.s.borrow().fail_speed {
+                return Err(io::Error::other("NVML_ERROR_UNKNOWN"));
+            }
             Ok(30 * self.s.borrow().fans[fan as usize].1)
         }
         fn policy_and_target(&mut self, _: &str, fan: u32) -> io::Result<(u32, u32)> {
@@ -307,7 +319,9 @@ pub(crate) mod tests {
             }
             s.writes
                 .push(format!("SetDefaultFanSpeed_v2({pci}, {fan})"));
-            s.fans[fan as usize] = (0, 40);
+            if !s.slow_default {
+                s.fans[fan as usize] = (0, 40);
+            }
             Ok(())
         }
     }
