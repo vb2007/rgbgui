@@ -3394,6 +3394,8 @@ async fn refusal_keeps_focus(ui: &AppWindow, fn_led: i32) {
     refuse(ui).await;
     key(ui, " ");
     assert_eq!(marked(), 1, "the keys lost the focus to a refusal");
+    // a request left behind would take the focus from elsewhere one day (#954)
+    assert_eq!(ui.global::<Backend>().get_refocus(), "");
     press(ui, "device:mock:keyboard");
     accepted(ui).await;
     refuse(ui).await;
