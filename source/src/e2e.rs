@@ -1216,7 +1216,7 @@ async fn scenario() {
     const SEARCH: &str = "Search Layer 1 actions";
     let popups = [
         ("mock:keyboard/reset", "Confirm: Factory reset"),
-        ("mock:keyboard/color", "Preset #ff0000"),
+        ("mock:keyboard/color", "Preset red"),
         (
             "mock:keyboard/macros/step/0/key",
             "Search Macro 1 step 1 keys",
@@ -1388,7 +1388,7 @@ async fn scenario() {
     // last: the picker popup stays open after a pick
     // set-color: open the swatch's picker and press a preset
     press(&ui, "mock:mouse/color");
-    by_label(&ui, "Preset #00ffff").invoke_accessible_default_action();
+    by_label(&ui, "Preset cyan").invoke_accessible_default_action();
     until("logo cyan", || {
         control(&ui, "mock:mouse", "color").color == rgb(0, 255, 255)
     })
@@ -1396,14 +1396,14 @@ async fn scenario() {
     // only the left button moves the picker's fields, and a control switched off while its picker
     // is open takes no colour (#441)
     let logo = || control(&ui, "mock:mouse", "color").color;
-    by_label(&ui, "Preset #ff0000").invoke_accessible_default_action();
+    by_label(&ui, "Preset red").invoke_accessible_default_action();
     until("logo red", || logo() == rgb(255, 0, 0)).await;
     // white has no hue of its own: the one before stays (#648)
-    for preset in ["Preset #0000ff", "Preset #ffffff"] {
+    for preset in ["Preset blue", "Preset white"] {
         by_label(&ui, preset).invoke_accessible_default_action();
         assert_eq!(by_label(&ui, "Hue").accessible_value().unwrap(), "240");
     }
-    by_label(&ui, "Preset #ff0000").invoke_accessible_default_action();
+    by_label(&ui, "Preset red").invoke_accessible_default_action();
     until("logo red again", || logo() == rgb(255, 0, 0)).await;
     for (field, dpi) in [("Hue", "850"), ("Saturation and brightness", "900")] {
         by_label(&ui, field)
@@ -1418,7 +1418,7 @@ async fn scenario() {
     let mut off = mouse_controls.row_data(at).unwrap();
     off.disabled = true;
     mouse_controls.set_row_data(at, off);
-    by_label(&ui, "Preset #00ffff").invoke_accessible_default_action();
+    by_label(&ui, "Preset cyan").invoke_accessible_default_action();
     roundtrip(&ui, "mock:mouse", "dpi", "800").await;
     assert_eq!(logo(), rgb(255, 0, 0), "sent for a control that is off");
     // Screen picture. Loading decodes off the UI thread.

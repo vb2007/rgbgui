@@ -201,7 +201,7 @@ component ColorPanel inherits Rectangle {
 
         HorizontalLayout {
             spacing: 6px;
-            for preset in [#ff0000, #ff8000, #ffff00, #00ff00, #00ffff, #0000ff, #ff00ff, #ffffff]: cell := Rectangle {
+            for preset[i] in [#ff0000, #ff8000, #ffff00, #00ff00, #00ffff, #0000ff, #ff00ff, #ffffff]: cell := Rectangle {
                 height: 22px;
                 border-radius: 4px;
                 background: preset;
@@ -226,7 +226,7 @@ component ColorPanel inherits Rectangle {
 
                 fs := FocusScope {
                     accessible-role: button;
-                    accessible-label: "Preset " + Backend.color-hex(preset);
+                    accessible-label: "Preset " + ["red", "orange", "yellow", "green", "cyan", "blue", "magenta", "white"][i];
                     accessible-action-default => {
                         cell.pick();
                     }
