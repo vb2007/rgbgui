@@ -3855,6 +3855,9 @@ struct Ak820Max<T: Transport, C: Clock> {
     pacing: Pacing,
     /// The picture was read back (or tried) on this link.
     picture_read: bool,
+    /// That failed: the next refresh tries again, but no step of loading the keymaps, and no
+    /// painted key.
+    picture_failed: bool,
     /// Keymaps and macros read so far on this link.
     stored: Stored,
     /// The macros as last given to the page, so a save can't replace one it never showed.
@@ -3926,6 +3929,7 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
             },
             pacing: Pacing::default(),
             picture_read: false,
+            picture_failed: false,
             stored: Stored::new(),
             shown_macros: Stored::new().macros,
             actions: Actions::default(),
@@ -4524,6 +4528,7 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
         self.host.picture = self.host.edited(self.host.picture_number);
         fill_unknown(&mut self.host.picture, &stored);
         self.host.picture_stored = Some(stored);
+        self.picture_failed = false;
     }
 
     /// Closes the link after an error, keeping its pacing for the next one.
@@ -4915,8 +4920,8 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
             self.picture_read = false;
         }
         // in picture mode 0x8C reads the stored picture back (seen on this board); once per
-        // link, and only into slots the user hasn't set, so unsaved edits survive
-        if state.led.mode == 13 && !self.picture_read && !detection {
+        // link if it works, and only into slots the user hasn't set, so unsaved edits survive
+        if state.led.mode == 13 && (!self.picture_read || self.picture_failed) && !detection {
             self.picture_read = true;
             let (link, _) = self.link()?;
             if let Ok(stored) = read_picture(link) {
@@ -4928,6 +4933,8 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
                 if self.picture_read {
                     self.show_picture(stored);
                 }
+            } else {
+                self.picture_failed = true;
             }
         }
         // keymaps and macros load in idle time (`background`), never here
@@ -10129,6 +10136,60 @@ mod tests {
         dev.controls().unwrap();
         assert_eq!(log(&dev), before);
         assert_eq!(dev.stored.loaded(), (2, 0), "and the keymaps go on");
+    }
+
+    /// #837: a failed read of the picture is repeated by the next refresh, but not by each step of
+    /// loading the keymaps.
+    #[test]
+    fn a_picture_that_failed_to_read_is_read_again() {
+        let mut replies = PASS.to_vec();
+        replies[0] = "870d020400000000"; // picture mode, picture 1
+        let mut dev = sim(&replies);
+        let half = Duration::from_millis(500);
+        let feed = |dev: &mut Ak820Max<Fake, FakeClock>, replies: Vec<Report>| {
+            dev.link.as_mut().unwrap().0.transport.replies = replies;
+        };
+        let asked = |dev: &Ak820Max<Fake, FakeClock>| {
+            let frames = &dev.link.as_ref().unwrap().0.transport.frames;
+            frames.iter().filter(|f| f[0] == op::GET_USERPIC).count()
+        };
+        let state: Vec<Report> = replies.iter().map(|r| hex(r)).collect();
+        let layer: Vec<Report> = layer_replies(1).iter().map(|r| hex(r)).collect();
+        dev.controls().unwrap();
+        feed(&mut dev, layer.clone());
+        dev.background(half, &|| false).unwrap();
+        // the picture's first page reads different the second time, at each try
+        let mut fails = state.clone();
+        fails.extend([hex(IDENTIFY[1]), [1; 64], [2; 64]]);
+        feed(&mut dev, fails.clone());
+        dev.controls().unwrap();
+        assert_eq!((asked(&dev), dev.host.picture[5]), (2, None));
+        feed(&mut dev, layer);
+        dev.background(half, &|| false).unwrap();
+        dev.controls().unwrap();
+        assert_eq!(asked(&dev), 2, "a loading step");
+        let red = Value::LedColor(5, [255, 0, 0]);
+        dev.set("keys", &red).unwrap();
+        dev.controls().unwrap();
+        assert_eq!(asked(&dev), 2, "a painted key");
+        dev.host.edits.clear();
+        dev.host.picture[5] = None;
+        for refresh in 2..5 {
+            feed(&mut dev, fails.clone());
+            dev.controls().unwrap();
+            assert_eq!(asked(&dev), 2 * refresh, "one try each");
+        }
+        // this one works, and none after it asks again
+        let mut read = state;
+        read.extend(stored_picture([1, 2, 3]));
+        read.push(hex(replies[0]));
+        feed(&mut dev, read);
+        dev.controls().unwrap();
+        assert_eq!(dev.host.picture[5], Some([1, 2, 3]));
+        let all = asked(&dev);
+        feed(&mut dev, fails);
+        dev.controls().unwrap();
+        assert_eq!(asked(&dev), all);
     }
 
     /// A sim whose link can reopen: each open takes the next reply list (IDENTIFY first); a
