@@ -3241,7 +3241,7 @@ fn scene_plan(scene: &Scene, read_only: Option<&str>) -> ScenePlan {
     if let Some(why) = read_only {
         return ScenePlan::unsupported(&format!("the mouse can't show changes now: {why}"));
     }
-    const UNSAVED: &str = "shown, not saved to the mouse: Save or Discard before switching profiles; after a replug the change is still unsaved, but the lights may be the saved ones again";
+    const UNSAVED: &str = "not saved to the mouse: Save or Discard before switching profiles; after a replug the change is still unsaved, but the lights may be the saved ones again";
     let mut changes = Vec::new();
     for z in 0..ZONES {
         let (effect, color) = match *scene {
@@ -3398,6 +3398,13 @@ mod tests {
             Scene::Rainbow,
             Scene::TwoColour([255, 0, 0], [0, 0, 255]),
         ];
+        // the mouse shows these two exactly: only the missing save is remarked on (#666)
+        for sc in &scenes[..2] {
+            let crate::model::Fit::Close(why) = scene_plan(sc, None).fit else {
+                panic!("{sc:?}")
+            };
+            assert!(why.starts_with("not saved to the mouse: "), "{why}");
+        }
         for sc in &scenes {
             let (mut s, st, _tmp) = session("scene");
             let before = st.borrow().log.len();

@@ -507,7 +507,7 @@ fn scene_summary(results: &[SceneResult], name: impl Fn(&str) -> String) -> Stri
         .map(|r| name(&r.device))
         .collect();
     if !close.is_empty() {
-        line += &format!(" (approximately on {})", close.join(", "));
+        line += &format!(" (details on the Scenes page for {})", close.join(", "));
     }
     let missed: Vec<String> = results
         .iter()
@@ -547,7 +547,8 @@ fn tray_status(
         s += &format!(" · {reading} being read");
     }
     if attention > 0 {
-        s += &format!(" · {attention} need attention");
+        let need = if attention == 1 { "needs" } else { "need" };
+        s += &format!(" · {attention} {need} attention");
     }
     if let Some(scene) = scene {
         s += &format!("\n{scene}");
@@ -621,7 +622,7 @@ fn result_row(r: &SceneResult) -> (DeviceState, String) {
     match (&r.error, &r.fit) {
         (Some(e), _) => (DeviceState::Error, format!("Failed: {e}")),
         (None, Fit::Unsupported(why)) => (DeviceState::Disconnected, format!("Not shown: {why}")),
-        (None, Fit::Close(why)) => (DeviceState::Permission, format!("Approximately: {why}")),
+        (None, Fit::Close(why)) => (DeviceState::Permission, format!("Shown, but {why}")),
         (None, Fit::Exact) => (DeviceState::Ok, "Shown".into()),
     }
 }
@@ -652,9 +653,15 @@ fn scenes_page(ui: &AppWindow, link: &Arc<Mutex<Link>>, state: &Arc<Mutex<TraySt
         weak.upgrade().inspect(show_file_notices);
     });
     let send = {
-        let link = link.clone();
+        let (weak, link) = (ui.as_weak(), link.clone());
         move |scene: Scene| {
-            link.lock().unwrap().send(Command::Scene(scene));
+            // until the result comes: the last scene's would pass for this one's, and one that
+            // reads the same wouldn't be announced (#666)
+            let sent = format!("{}: sent to the devices…", scene_words(&scene));
+            let done = link.lock().unwrap().send(Command::Scene(scene));
+            if let (Some(_), Some(ui)) = (done, weak.upgrade()) {
+                ui.global::<Backend>().set_scene_summary(sent.into());
+            }
         }
     };
 
@@ -2010,6 +2017,10 @@ const NO_PERMISSION: &str = "If you have just installed RGB GUI, reboot, or log 
      If that doesn't help, the device rules are missing: see \"Device permissions\" in the README \
      (\"Open repository\" under About RGB GUI).";
 
+/// Also said of parts that nobody plugs in, such as the motherboard's controller.
+const NOT_FOUND: &str = "RGB GUI looks for it again every 30 seconds, on the same USB port. \
+     If you plugged it into another port, restart RGB GUI.";
+
 /// The banner's state and message. Drivers write messages in lowercase ("set the key's mode
 /// to DKS first"), and the banner shows them as a sentence.
 fn status(s: &Status) -> (DeviceState, String) {
@@ -2028,7 +2039,7 @@ fn status(s: &Status) -> (DeviceState, String) {
             format!("{}.\n{NO_PERMISSION}", sentence(m)),
         ),
         Status::PermissionDenied(m) => (DeviceState::Permission, sentence(m)),
-        Status::Disconnected => (DeviceState::Disconnected, String::new()),
+        Status::Disconnected => (DeviceState::Disconnected, NOT_FOUND.into()),
     }
 }
 
@@ -2336,7 +2347,7 @@ mod tests {
         );
         assert_eq!(
             result_row(&r(Fit::Close("zones".into()), None)),
-            (DeviceState::Permission, "Approximately: zones".into())
+            (DeviceState::Permission, "Shown, but zones".into())
         );
         assert_eq!(
             result_row(&r(Fit::Unsupported("no plan".into()), None)),
@@ -2450,7 +2461,7 @@ mod tests {
         let name = |id: &str| id.to_uppercase();
         assert_eq!(
             scene_summary(&results, name),
-            "Last scene: shown on 2 of 4 devices (approximately on HS). \
+            "Last scene: shown on 2 of 4 devices (details on the Scenes page for HS). \
              Not shown: RAM (no scene support yet); MOUSE (led0_effect failed: gone)"
         );
         assert_eq!(
@@ -2471,6 +2482,10 @@ mod tests {
         assert_eq!(
             tray_status(&all, 0, None),
             "RGB GUI · 4 devices · 2 need attention"
+        );
+        assert_eq!(
+            tray_status(&all[..2], 0, None),
+            "RGB GUI · 2 devices · 1 needs attention"
         );
         assert_eq!(
             tray_status(&all, 1, None),
@@ -4276,6 +4291,8 @@ mod tests {
         let (_, m) = status(&Status::Error("set the key's mode to DKS first".into()));
         assert_eq!(m, "Set the key's mode to DKS first");
         assert_eq!(status(&Status::Error(String::new())).1, "");
+        let (_, m) = status(&Status::Disconnected);
+        assert!(m.contains("restart RGB GUI"), "{m}");
         let denied = Status::PermissionDenied("Permission denied (os error 13)".into());
         let (state, m) = status(&denied);
         assert_eq!(state, DeviceState::Permission);
