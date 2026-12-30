@@ -4636,7 +4636,7 @@ mod tests {
         let own = Profile(P1.try_into().unwrap()).led_bytes(0);
         assert_eq!((own[0], own[8]), (0x03, 0));
         for (name, bytes, effect) in [("wave", wave, 3), ("ramp", ramp, 1), ("own", own, 2)] {
-            let (mut s, st, _tmp) = session_with(name, |f| {
+            let (mut s, _st, _tmp) = session_with(name, |f| {
                 let mut p = Profile(f.sectors[&1]);
                 p.set_led(0, Led::Other(bytes));
                 f.sectors.insert(1, p.sealed());
