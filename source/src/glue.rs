@@ -807,7 +807,7 @@ pub fn connect(ui: &AppWindow) -> Connection {
             }
             Update::Device(state) => {
                 if state.status != Status::Ok {
-                    hand_over_focus(&ui, &state.id);
+                    hand_over_focus(&ui, &state);
                 }
                 sync_one(devices, state, true)
             }
@@ -1955,17 +1955,33 @@ fn reshape(controls: &VecModel<Control>, fresh: Vec<Control>) -> bool {
     true
 }
 
-/// Before a reply that builds the rows of `device`'s page anew (`sync_device`, after a refused
-/// write): the control that has the focus now gets it back in its new row (#655).
-fn hand_over_focus(ui: &AppWindow, device: &str) {
+/// Before a reply that builds the rows of a device's page anew (`sync_device`, after a refused
+/// write): the control that has the focus now gets it back in its new row (#655). Not one that
+/// the reply no longer has: it would take the focus from elsewhere when it comes back.
+fn hand_over_focus(ui: &AppWindow, state: &worker::DeviceState) {
     let backend = ui.global::<Backend>();
     let focused = backend.get_focused();
-    let here = focused
+    let ids = state.controls.iter().map(|c| c.id.as_str());
+    let keep = has_control(&focused, &state.id, ids);
+    backend.set_refocus(if keep { focused } else { "".into() });
+}
+
+/// Whether the accessible id `focused` ("device/control" or "device/control/part") belongs to one
+/// of the device's `controls`.
+fn has_control<'a>(
+    focused: &str,
+    device: &str,
+    mut controls: impl Iterator<Item = &'a str>,
+) -> bool {
+    let id = focused
         .strip_prefix(device)
-        .is_some_and(|id| id.starts_with('/'));
-    if here {
-        backend.set_refocus(focused);
-    }
+        .and_then(|f| f.strip_prefix('/'));
+    id.is_some_and(|id| {
+        controls.any(|c| {
+            id.strip_prefix(c)
+                .is_some_and(|r| r.is_empty() || r.starts_with('/'))
+        })
+    })
 }
 
 /// `after_write`: this is the worker's reply to a Set, not a periodic refresh.
@@ -4270,6 +4286,14 @@ mod tests {
         let texts: Vec<String> = c.keys.iter().map(|k| k.text.to_string()).collect();
         assert_eq!(texts, ["—", "set"]);
         assert_eq!(c.keys.row_data(1).unwrap().led, 1, "indexed by position");
+    }
+
+    #[test]
+    fn the_focus_is_kept_only_for_a_control_that_is_still_there() {
+        let kept = |id: &str| has_control(id, "mock:kb", ["mode", "key-mode"].into_iter());
+        assert!(kept("mock:kb/mode") && kept("mock:kb/key-mode/apply"));
+        assert!(!kept("mock:kb/speed") && !kept("mock:kb/mode2"));
+        assert!(!kept("mock:kb2/mode") && !kept("mock:kb") && !kept(""));
     }
 
     #[test]
