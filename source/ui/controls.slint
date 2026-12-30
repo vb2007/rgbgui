@@ -442,6 +442,7 @@ init => {
                         } else if control.confirm == "" {
                             Backend.trigger(device, control.id);
                         } else {
+                            action.ensure-visible(ScrollBehavior.instant);
                             ask.show();
                         }
                     }

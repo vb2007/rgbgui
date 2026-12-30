@@ -295,7 +295,7 @@ component DevicePage inherits VerticalLayout {
             Backend.forget-focus();
         }
         changed shown => {
-            self.content-y = 0;
+            self.back-to(0px); // the last page may still glide from a touchpad
             Backend.forget-focus();
         }
         changed y => {
@@ -501,9 +501,10 @@ export component AppWindow inherits Window {
                 }
 
                 // Always visible: the app has no menu bar, so this is its top-level place.
-                Button {
+                about-button := Button {
                     text: "About RGB GUI";
                     clicked => {
+                        about-button.focus(); // see fit-combobox.slint, show-list
                         about.show();
                     }
                 }
