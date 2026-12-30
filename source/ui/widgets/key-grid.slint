@@ -69,7 +69,7 @@ export component KeyGridEditor inherits VerticalLayout {
     }
     // always one line here, so the first change moves nothing
     if root.enabled: Text {
-        text: root.editing && Backend.grid-edit.applying ? "Applying…" : root.editing && Backend.grid-edit.dirty ? "Apply or discard the changes to pick another key." : "Pick a key to see or set what it does at each stage.";
+        text: root.editing && Backend.grid-edit.applying ? "Applying…" : root.editing && Backend.grid-edit.dirty ? "Apply or discard the changes to pick another key." : "Pick a DKS key to see or set what it does at each stage.";
         color: Theme.muted;
         wrap: word-wrap;
     }

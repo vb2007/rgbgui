@@ -1555,6 +1555,13 @@ async fn scenario() {
         find(&ui, "mock:keyboard/screen").is_some()
     })
     .await;
+    // an error of two lines has its room: too little, and the rows above and below give way (#935)
+    let slot = || element(&ui, "mock:keyboard/screen").absolute_position().y;
+    let place = slot();
+    let missing = format!("/no/such/folder{}.png", "/and/another".repeat(4));
+    backend.invoke_picture_load("mock:keyboard".into(), "screen".into(), missing.into());
+    until("picture error", || !backend.get_picture().error.is_empty()).await;
+    assert_eq!(slot(), place, "the error moved the row above it");
     let png = concat!(env!("CARGO_MANIFEST_DIR"), "/../docs/screenshots/about.png");
     backend.invoke_picture_load("mock:keyboard".into(), "screen".into(), png.into());
     until("picture loaded", || backend.get_picture().loaded).await;
