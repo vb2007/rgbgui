@@ -220,9 +220,15 @@ export component KeyboardEditor inherits VerticalLayout {
                         enabled: root.enabled;
                     }
 
-                    // hovered while the pointer holds the slider, as in controls.slint
-                    press := TouchArea {
-                        enabled: root.enabled;
+                    FocusScope {
+                        focus-on-click: false;
+                        focus-on-tab-navigation: false;
+                        capture-key-released(e) => {
+                            if Backend.tabbed(e) {
+                                ring.ensure-visible(ScrollBehavior.instant);
+                            }
+                            reject
+                        }
 
                         value-slider := Slider {
                             width: parent.width;
@@ -238,12 +244,6 @@ export component KeyboardEditor inherits VerticalLayout {
                             accessible-description: root.unit;
                             released(v) => {
                                 root.pending = root.snap(v);
-                            }
-                        // see controls.slint: Slint scrolls to the slider's top left corner only
-                        changed has-focus => {
-                                if self.has-focus && !press.has-hover {
-                                    ring.ensure-visible(ScrollBehavior.instant);
-                                }
                             }
                         }
                     }
@@ -331,6 +331,10 @@ export component KeyboardEditor inherits VerticalLayout {
                     if Backend.take-focus(root.aid + "/apply") {
                         self.focus();
                     }
+                }
+                // under the same name, so it keeps the focus over the next refusals too
+                changed has-focus => {
+                    Backend.note-focus(root.aid + "/apply", self.has-focus);
                 }
                 y: 0; // at the top: the bar goes under the keys
                 width: root.cols * root.unit-size;

@@ -2121,12 +2121,16 @@ fn reshape(controls: &VecModel<Control>, fresh: Vec<Control>) -> bool {
 
 /// Before a reply that builds the rows of a device's page anew (`sync_device`, after a refused
 /// write): the control that has the focus now gets it back in its new row (#655). Not one that
-/// the reply no longer has: it would take the focus from elsewhere when it comes back.
+/// the reply no longer has, or that is off now: it would take the focus from elsewhere when it
+/// comes back, so it's forgotten.
 fn hand_over_focus(ui: &AppWindow, state: &worker::DeviceState) {
     let backend = ui.global::<Backend>();
     let focused = backend.get_focused();
-    let ids = state.controls.iter().map(|c| c.id.as_str());
-    let keep = has_control(&focused, &state.id, ids);
+    let on = state.controls.iter().filter(|c| c.enabled);
+    let keep = has_control(&focused, &state.id, on.map(|c| c.id.as_str()));
+    if !keep && focused.starts_with(&format!("{}/", state.id)) {
+        backend.set_focused("".into());
+    }
     backend.set_refocus(if keep { focused } else { "".into() });
 }
 

@@ -162,6 +162,12 @@ export component ControlRow inherits VerticalLayout {
                         }
                         reject
                     }
+                    capture-key-released(e) => {
+                        if Backend.tabbed(e) {
+                            ring.ensure-visible(ScrollBehavior.instant);
+                        }
+                        reject
+                    }
 
                     // The slider takes the presses. This one is hovered for as long as the slider
                     // holds one, also with the pointer beside it, and until a scroll takes it over.
@@ -207,11 +213,6 @@ export component ControlRow inherits VerticalLayout {
                             }
                             changed has-focus => {
                                 Backend.note-focus(root.aid, self.has-focus);
-                                // Slint scrolls to the slider's top left corner only (#664); a
-                                // press must not move the page under the pointer
-                                if self.has-focus && !pointer.has-hover {
-                                    ring.ensure-visible(ScrollBehavior.instant);
-                                }
                                 if !self.has-focus && by-key {
                                     send();
                                 } else if !self.has-focus && !pointer.has-hover {
@@ -432,13 +433,14 @@ init => {
                     enabled: root.enabled;
                     text: control.running ? "Working…" : control.text == "" ? control.label : control.text;
                     clicked => {
+                        // a click doesn't give a std Button the focus; for the question it has to
+                        // come from this row (see fit-combobox.slint, show-list)
+                        action.focus();
                         if control.running {
                             // on, though, as an off button would lose the focus
                         } else if control.confirm == "" {
                             Backend.trigger(device, control.id);
                         } else {
-                            // the focus comes from this row: see fit-combobox.slint, show-list
-                            action.focus();
                             ask.show();
                         }
                     }

@@ -32,6 +32,12 @@ export component ScenesPage inherits Rectangle {
     property <string> confirm-name;
     // the row that takes the focus as it's made anew: the one after a deleted scene
     property <int> refocus-new: -1;
+    // it leaves the list where it was
+    property <length> kept-y;
+    property <int> taken;
+    changed taken => {
+        pane.back-to(root.kept-y);
+    }
     // a saved scene was shown last: the list keeps its place when the results above it change
     property <bool> hold-list;
     // the results came, went or changed their height and moved what is below
@@ -318,6 +324,8 @@ export component ScenesPage inherits Rectangle {
                 init => {
                     if root.refocus-new == i {
                         root.refocus-new = -1;
+                        root.kept-y = pane.content-y;
+                        root.taken += 1;
                         delete.focus();
                     }
                 }

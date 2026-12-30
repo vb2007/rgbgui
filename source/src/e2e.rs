@@ -533,6 +533,17 @@ async fn scenario() {
         "per-key slider value {shown:?}"
     );
     assert_eq!(slider.accessible_description().unwrap_or_default(), "mm");
+    // reached with Tab from the control before it, it takes the arrow keys
+    slider.single_click(PointerEventButton::Left).await;
+    let clicked = slider.accessible_value();
+    for k in [
+        slint::platform::Key::Backtab,
+        slint::platform::Key::Tab,
+        slint::platform::Key::RightArrow,
+    ] {
+        key(&ui, &slint::SharedString::from(k));
+    }
+    assert_ne!(slider.accessible_value(), clicked);
     set(&ui, "mock:keyboard/actuation/0", "1.24");
     until("actuation 1.2 mm", || {
         let key = control(&ui, "mock:keyboard", "actuation")
@@ -1113,11 +1124,11 @@ async fn scenario() {
     .await;
     // Negative case: the user tabs away before the reply arrives (two slow saves are queued
     // ahead of it). The known switch must not take focus back, so a later Space can't flip it.
+    press(&ui, "mock:motherboard/save");
+    press(&ui, "mock:motherboard/save");
     count.single_click(PointerEventButton::Left).await;
     key(&ui, &back);
     key(&ui, &back);
-    press(&ui, "mock:motherboard/save");
-    press(&ui, "mock:motherboard/save");
     key(&ui, " ");
     key(&ui, &tab);
     assert_eq!(
@@ -2584,6 +2595,21 @@ async fn page_starts_at_top(ui: &AppWindow, refresh: impl Fn()) {
     until("the refresh before it", || nkro() != on).await;
     sleep(Duration::from_millis(50)).await; // `changed` handlers run on the next turn
     assert_eq!(y(FIRST), scrolled, "a refresh scrolled the page");
+    // and with the Scenes page between them, which makes the device page anew
+    for device in ["mock:keyboard", "mock:mouse"] {
+        select(ui, "mock:keyboard").await;
+        scroll(-300.0);
+        until("the page scrolled", || y("mock:keyboard/mode") != keyboard).await;
+        press(ui, "scenes");
+        until("Scenes", || find(ui, "scenes/kind").is_some()).await;
+        press(ui, &format!("device:{device}"));
+        let (id, at) = match device {
+            "mock:mouse" => (FIRST, top),
+            _ => ("mock:keyboard/mode", keyboard),
+        };
+        until("the page at its top after Scenes", || y(id) == at).await;
+    }
+    select(ui, "mock:mouse").await;
     ui.window().set_size(size);
 }
 
@@ -2696,7 +2722,83 @@ async fn refusal_keeps_focus(ui: &AppWindow, fn_led: i32) {
     assert_eq!(marked(), 0);
     key(ui, " ");
     assert_eq!(marked(), 1, "the keys don't have the focus");
+    // the keys keep it over the next refusal, but don't take it back from elsewhere
+    accepted(ui).await;
+    refuse(ui).await;
+    key(ui, " ");
+    assert_eq!(marked(), 1, "the keys lost the focus to a second refusal");
+    press(ui, "device:mock:keyboard");
+    accepted(ui).await;
+    refuse(ui).await;
+    press_key(Key::DownArrow);
+    assert_eq!(selected(), keyboard + 1, "the keys took the focus back");
+    press_key(Key::UpArrow);
     by_label(ui, "Clear the key selection for Key mode").invoke_accessible_default_action();
+
+    // the page stays where it is, with rows below the box and with the box scrolled out of sight
+    let backend = ui.global::<Backend>();
+    let size = ui.window().size();
+    (ui.window()).set_size(slint::LogicalSize::new(1100.0, 720.0));
+    let scroll = async |by: f32| {
+        sleep(Duration::from_millis(900)).await; // for 0.8 s after a scroll the page has the wheel
+        ui.window()
+            .dispatch_event(slint::platform::WindowEvent::PointerScrolled {
+                position: slint::LogicalPosition::new(700.0, 500.0),
+                delta_x: 0.0,
+                delta_y: by,
+            });
+        sleep(Duration::from_millis(600)).await; // Slint scrolls smoothly
+    };
+    for by in [-100.0, -1500.0] {
+        accepted(ui).await;
+        backend.set_page_y(0.0);
+        frame(ui);
+        element(ui, "mock:keyboard/mode")
+            .single_click(PointerEventButton::Left)
+            .await;
+        press_key(Key::Escape);
+        scroll(by).await;
+        let at = backend.get_page_y();
+        assert!(at < -50.0, "the page is at {at}");
+        refuse(ui).await;
+        sleep(Duration::from_millis(600)).await;
+        assert_eq!(backend.get_page_y(), at, "scrolled by {by}");
+        // the next control notes its focus; lost, it would start at the device list
+        press_key(Key::Tab);
+        sleep(Duration::from_millis(50)).await;
+        let next = backend.get_focused();
+        assert!(
+            next.starts_with("mock:keyboard/") && next != "mock:keyboard/mode",
+            "scrolled by {by}, Tab went to {next:?}"
+        );
+    }
+    backend.set_page_y(0.0);
+    ui.window().set_size(size);
+
+    // a button without a question takes the focus on a click, as the others do
+    accepted(ui).await;
+    let save = "mock:keyboard/save";
+    element(ui, save).invoke_accessible_default_action();
+    sleep(Duration::from_millis(50)).await;
+    assert_eq!(backend.get_focused(), save);
+
+    // a colour's picker goes with its row, and the new swatch has the focus
+    accepted(ui).await;
+    let mode = value(ui, "mock:keyboard/mode");
+    set(ui, "mock:keyboard/mode", "Static");
+    until("the colour", || find(ui, "mock:keyboard/color").is_some()).await;
+    barrier(ui).await;
+    press(ui, "mock:keyboard/color");
+    let picker = || ElementHandle::find_by_accessible_label(ui, "Preset red").count() > 0;
+    until("the picker", picker).await;
+    sleep(Duration::from_millis(50)).await;
+    refuse(ui).await;
+    assert!(!picker());
+    key(ui, " ");
+    assert!(picker(), "the swatch lost the focus");
+    press_key(Key::Escape);
+    set(ui, "mock:keyboard/mode", &mode);
+    barrier(ui).await;
 }
 
 /// The arrow keys keep the selected device in sight in a list longer than the window (#632).
@@ -3078,6 +3180,34 @@ async fn sliders(ui: &AppWindow) {
             "the slider is at {y}, {h} high"
         );
     }
+    // a click leaves the pointer where the slider was: Tab still brings all of it into sight
+    let e = element(ui, id);
+    let (at, size) = (e.absolute_position(), e.size());
+    let position = slint::LogicalPosition::new(at.x + 20.0, at.y + size.height / 2.0);
+    mouse(ui, position, true);
+    mouse(ui, position, false);
+    tab(false);
+    (0..9).for_each(|_| key(ui, &slint::SharedString::from(Key::PageUp)));
+    sleep(PAUSE).await;
+    tab(true);
+    sleep(PAUSE).await;
+    let e = element(ui, id);
+    let end = e.absolute_position().y + e.size().height;
+    assert!(end <= small.height, "hovered, the slider ends at {end}");
+    // scrolled away from it, the page stays when the window is left and comes back (#772)
+    let page = ui.global::<Backend>();
+    page.set_page_y(-600.0);
+    ui.window()
+        .dispatch_event(WindowEvent::PointerMoved { position: away });
+    sleep(Duration::from_millis(50)).await;
+    let there = page.get_page_y();
+    for on in [false, true] {
+        active(on);
+        sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(page.get_page_y(), there, "the page jumped to the slider");
+    page.set_page_y(0.0);
+    sent().await;
     ui.window().set_size(tall);
     sleep(PAUSE).await;
 }
@@ -3110,6 +3240,13 @@ async fn scenes_page_stays(ui: &AppWindow) {
     .await;
     settled().await;
     assert_eq!(y(8, "apply"), before, "Show moved the list");
+    // one in the middle goes: the next one is in its place, and stays there
+    let before = y(5, "delete");
+    press(ui, "scenes/saved/5/delete");
+    press(ui, "scenes/confirm");
+    settled().await;
+    sleep(Duration::from_millis(600)).await; // Slint scrolls smoothly
+    assert_eq!(y(5, "delete"), before, "Delete moved the list");
     // the last scene goes: the one above it stays in sight and has the focus
     ui.window()
         .dispatch_event(slint::platform::WindowEvent::PointerScrolled {
@@ -3673,8 +3810,18 @@ async fn recording(ui: &AppWindow, connection: &crate::glue::Connection) {
     press(ui, &id("record"));
     sleep(Duration::from_millis(100)).await; // the button's focus is noticed in the next turn
     assert!(edit().recording);
-    // and also after a refused change, which builds the button anew (#829)
+    // and also after a refused change, which builds the button anew (#829); the page stays (#872)
+    let backend = ui.global::<Backend>();
+    let size = ui.window().size();
+    (ui.window()).set_size(slint::LogicalSize::new(1100.0, 720.0));
+    backend.set_page_y(200.0 - element(ui, &id("record")).absolute_position().y);
+    sleep(Duration::from_millis(100)).await;
+    let at = backend.get_page_y();
     refuse(ui).await;
+    sleep(Duration::from_millis(600)).await; // Slint scrolls smoothly
+    assert_eq!(backend.get_page_y(), at);
+    backend.set_page_y(0.0);
+    ui.window().set_size(size);
     assert!(edit().recording);
     by_label(ui, "About RGB GUI").invoke_accessible_default_action();
     until("About to stop it", || !edit().recording).await;
@@ -3852,12 +3999,20 @@ async fn macro_keyboard(ui: &AppWindow) {
     sleep(PAUSE).await;
     discard();
 
-    // a refused change builds the page anew, and Save keeps the focus
+    // a refused change builds the page anew, and Save keeps the focus; the page stays (#872)
     backend.invoke_macro_insert(0, 3);
     click("add-kind").await;
     key(ui, "\u{1b}");
     tabs(3); // Add step, Repeat, Save
+    (ui.window()).set_size(slint::LogicalSize::new(1400.0, 720.0));
+    backend.set_page_y(200.0 - element(ui, &id("save")).absolute_position().y);
+    sleep(Duration::from_millis(100)).await;
+    let at = backend.get_page_y();
     refuse(ui).await;
+    sleep(Duration::from_millis(600)).await; // Slint scrolls smoothly
+    assert_eq!(backend.get_page_y(), at);
+    backend.set_page_y(0.0);
+    ui.window().set_size(tall);
     key(ui, "\n");
     until("saved", || {
         !backend.get_macro_edit().dirty && !backend.get_macro_edit().saving
@@ -4231,7 +4386,9 @@ async fn number_boxes(ui: &AppWindow) {
 /// the reply to a toggle of the mock keyboard's N-key rollover comes after theirs.
 async fn barrier(ui: &AppWindow) {
     let on = control(ui, "mock:keyboard", "nkro").on;
-    press(ui, "mock:keyboard/nkro");
+    // not a press: the switch may be scrolled out of sight
+    ui.global::<Backend>()
+        .invoke_set_toggle("mock:keyboard".into(), "nkro".into(), !on);
     until("barrier", || control(ui, "mock:keyboard", "nkro").on != on).await;
 }
 

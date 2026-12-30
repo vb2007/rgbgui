@@ -276,6 +276,8 @@ export component ColorSwatch inherits Rectangle {
         if root.enabled {
             fs.focus(); // see fit-combobox.slint, show-list
             popup.show();
+            // the focus came and went in one turn, which `changed has-focus` doesn't see
+            Backend.note-focus(root.aid, true);
         }
     }
 
@@ -299,7 +301,8 @@ export component ColorSwatch inherits Rectangle {
             }
         }
         changed has-focus => {
-            Backend.note-focus(root.aid, self.has-focus);
+            // the picker gives it back as it closes
+            Backend.note-focus(root.aid, self.has-focus || popup.is-open);
         }
         enabled: root.enabled;
         accessible-role: button;
