@@ -781,21 +781,24 @@ fn show_scene(
                 let outcome = match ran {
                     Ok(Ok(())) => (Ok(()), None),
                     // the state gets the device's own error, so it reads right (Disconnected)
-                    // the report names the control as the app shows it, not by its id
+                    // the report names the control as the app shows it, not by its id; one that
+                    // isn't on the page (a brightness while off), by its nearest neighbour
                     Ok(Err((i, e))) => {
-                        let id = &plan.changes[i].0;
-                        let mut error = match planned(&before, id) {
+                        let (upto, from) = (&plan.changes[..=i], &plan.changes[i..]);
+                        let mut near = upto.iter().rev().chain(from);
+                        let named = near.find_map(|(id, _)| planned(&before, id));
+                        let mut error = match named {
                             Some(c) => match &c.group {
                                 Some(group) => format!("{group}: {}: {e}", c.label),
                                 None => format!("{}: {e}", c.label),
                             },
                             None => e.to_string(),
                         };
-                        // the changes before this one reached the device
+                        // the driver took the changes before this one, and may have sent them
                         let e = match applied {
                             0 => e,
                             _ => {
-                                error += "; part of the scene is shown";
+                                error += "; part of the scene may be shown";
                                 model::after_write(e)
                             }
                         };
@@ -1603,7 +1606,8 @@ mod tests {
         assert_eq!(r.error.as_deref(), Some("disconnected"));
     }
 
-    /// Two zones with an effect each. A change to `fails` ends with `error`.
+    /// Two zones with an effect each. A change to `fails` ends with `error`. The scene also sets
+    /// "dim" and "tint", which the page doesn't have.
     struct Zones {
         fails: &'static str,
         error: Fail,
@@ -1632,7 +1636,11 @@ mod tests {
             }
         }
         fn scene(&self, _: &Scene) -> ScenePlan {
-            ScenePlan::exact(["a", "b"].map(|c| (c.into(), Value::Bool(true))).into())
+            ScenePlan::exact(
+                ["dim", "a", "b", "tint"]
+                    .map(|c| (c.into(), Value::Bool(true)))
+                    .into(),
+            )
         }
     }
 
@@ -1643,15 +1651,21 @@ mod tests {
         let denied = || io::Error::from_raw_os_error(libc::EACCES);
         let guard = || io::Error::new(io::ErrorKind::PermissionDenied, "not by this app");
         let no_node = || io::Error::from_raw_os_error(libc::ENODEV);
-        let cases: [(&str, Fail, &str); 6] = [
-            ("a", refused, "Bottom LEDs: Effect: it's off"),
+        let cases: [(&str, Fail, &str); 7] = [
+            // not on the page: the nearest one that is, before it if there is one
+            ("dim", refused, "Bottom LEDs: Effect: it's off"),
+            (
+                "tint",
+                refused,
+                "Top LEDs: Effect: it's off; part of the scene may be shown",
+            ),
             (
                 "b",
                 refused,
-                "Top LEDs: Effect: it's off; part of the scene is shown",
+                "Top LEDs: Effect: it's off; part of the scene may be shown",
             ),
             ("a", denied, "no permission, see its page"),
-            ("a", guard, "Bottom LEDs: Effect: not by this app"),
+            ("dim", guard, "Bottom LEDs: Effect: not by this app"),
             ("b", no_node, BACK),
             ("", refused, ""),
         ];

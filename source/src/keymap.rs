@@ -89,11 +89,40 @@ pub fn chord_pop(chord: &[i32]) -> Vec<i32> {
     chord[..chord.len().saturating_sub(1)].to_vec()
 }
 
-/// The indices of `items` that contain `query`, ignoring case; all of them for an empty query.
+/// The full names of keys whose name is cut short to fit on a key cap.
+const LONG_NAMES: &[(&str, &str)] = &[
+    ("Bksp", "backspace"),
+    ("Esc", "escape"),
+    ("Caps", "caps lock"),
+    ("PrtSc", "print screen"),
+    ("ScrLk", "scroll lock"),
+    ("NumLk", "num lock"),
+    ("Ins", "insert"),
+    ("Del", "delete"),
+    ("PgUp", "page up"),
+    ("PgDn", "page down"),
+];
+
+/// The start of a name, and what it's short for.
+const LONG_STARTS: &[(&str, &str)] = &[("L ", "left "), ("R ", "right "), ("KP ", "numpad ")];
+
+/// The full name, in lower case, of an item whose name is cut short (#858).
+fn long_name(item: &str) -> Option<String> {
+    let whole = LONG_NAMES.iter().find(|(short, _)| *short == item);
+    let start = |(short, long): &(&str, &str)| Some(format!("{long}{}", item.strip_prefix(short)?));
+    whole
+        .map(|(_, long)| long.to_string())
+        .or_else(|| LONG_STARTS.iter().find_map(start))
+        .map(|name| name.to_lowercase())
+}
+
+/// The indices of `items` that contain `query` in their name or full name, ignoring case; all
+/// of them for an empty query.
 pub fn filter(items: &[SharedString], query: &str) -> Vec<i32> {
     let query = query.trim().to_lowercase();
+    let fits = |name: String| name.contains(&query);
     (0..items.len())
-        .filter(|&i| items[i].to_lowercase().contains(&query))
+        .filter(|&i| fits(items[i].to_lowercase()) || long_name(&items[i]).is_some_and(fits))
         .map(|i| i as i32)
         .collect()
 }
@@ -178,6 +207,33 @@ mod tests {
             .to_vec();
         assert_eq!(filter(&items, "vol"), vec![1, 2]);
         assert_eq!(filter(&items, ""), vec![0, 1, 2, 3]);
+    }
+
+    /// #858: the page's key picture says "Backspace" and "Left Ctrl".
+    #[test]
+    fn filter_finds_keys_by_their_full_names() {
+        let names: Vec<SharedString> = usages().into_iter().map(|u| u.name).collect();
+        let found = |query| -> Vec<&str> {
+            let found = filter(&names, query);
+            found.iter().map(|&i| names[i as usize].as_str()).collect()
+        };
+        assert_eq!(found("Backspace"), ["Bksp"]);
+        assert_eq!(found("bksp"), ["Bksp"]);
+        assert_eq!(found("left ctrl"), ["L Ctrl"]);
+        assert_eq!(found("right alt"), ["R Alt"]);
+        assert_eq!(found("numpad 5"), ["KP 5"]);
+        // the arrow key comes with the modifiers on that side
+        assert_eq!(
+            found("left"),
+            ["Left", "L Ctrl", "L Shift", "L Alt", "L Win"]
+        );
+        // a renamed key would lose its full name
+        for (short, _) in LONG_NAMES {
+            assert!(names.iter().any(|n| n == short), "{short}");
+        }
+        for (start, _) in LONG_STARTS {
+            assert!(names.iter().any(|n| n.starts_with(start)), "{start}");
+        }
     }
 
     #[test]
