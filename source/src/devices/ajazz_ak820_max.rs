@@ -944,6 +944,8 @@ impl<T: Transport, C: Clock> Link<T, C> {
     }
 
     /// The `0xA5` announce until the board answers ready, and the pause after it.
+    /// shortcut: for Picture 2 the request itself begins like a "ready", so one that came back
+    /// unanswered would pass; compare the whole reply once a real one has been recorded.
     fn announce_screen(&mut self, start: &Report) -> io::Result<()> {
         let mut ready = false;
         for attempt in 0..SCREEN_READY_TRIES {
@@ -966,10 +968,17 @@ impl<T: Transport, C: Clock> Link<T, C> {
     }
 
     fn send_screen(&mut self, start: &Report, pages: &[Report]) -> io::Result<()> {
+        let asleep = self.clock.asleep();
         self.announce_screen(start)?;
         for (i, page) in pages.iter().enumerate() {
             if i > 0 {
                 self.clock.sleep(SCREEN_GAP);
+            }
+            // the keyboard may have lost power, and with it the pages so far
+            if self.clock.asleep().saturating_sub(asleep) > Duration::from_millis(100) {
+                return Err(io::Error::other(
+                    "the computer was suspended, so the picture may be incomplete: send it again",
+                ));
             }
             self.transport.set(page)?;
         }
@@ -7173,6 +7182,36 @@ mod tests {
             l.pacing.quiet_until,
             l.transport.log.last().unwrap().0 + POST_SET
         );
+    }
+
+    /// #597: as an animation, a still picture stops when the computer was suspended meanwhile.
+    #[test]
+    fn a_still_picture_stops_after_a_suspend() {
+        /// Sleeps for a minute after the 20th picture page.
+        struct Suspending(Fake);
+        impl Transport for Suspending {
+            fn set(&mut self, report: &Report) -> io::Result<()> {
+                self.0.set(report)?;
+                let pages = self.0.log.iter().filter(|e| e.2 == op::SCREEN_DATA);
+                if pages.count() == 20 {
+                    ASLEEP.with(|a| a.set(Duration::from_secs(60)));
+                }
+                Ok(())
+            }
+            fn get(&mut self) -> io::Result<Report> {
+                self.0.get()
+            }
+        }
+        let l = link(&["a501"]);
+        let clock = l.clock.clone();
+        let mut l = Link::new(Suspending(l.transport), clock);
+        let (start, pages) = still(0);
+        let e = l.upload_screen(&start, &pages);
+        ASLEEP.with(|a| a.set(Duration::ZERO));
+        let e = e.unwrap_err().to_string();
+        assert!(e.contains("suspended") && e.contains("incomplete"), "{e}");
+        assert_eq!(l.transport.0.log.last().unwrap().2, op::SCREEN_DATA);
+        assert_eq!(l.transport.0.frames.len(), 1 + 20);
     }
 
     #[test]
