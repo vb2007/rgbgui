@@ -64,6 +64,10 @@ enum Nvidia {
 const NO_NVML: &str =
     "install the NVIDIA driver's NVML (nvidia-utils) for readings, then restart RGB GUI";
 
+/// Also without NVIDIA's own driver, so it doesn't say that there's no NVIDIA card.
+const NVIDIA_ONLY: &str = "RGB GUI can only control the fans of NVIDIA graphics cards, with \
+     NVIDIA's own driver";
+
 impl Device for Fans {
     fn id(&self) -> String {
         "hwmon:fans".into()
@@ -89,7 +93,15 @@ impl Device for Fans {
         }
         let mut out = sensors(Path::new(HWMON), &mut self.stuck);
         out.extend(nvidia(&self.nvidia, &gpus, &asleep));
-        out.extend(fan_control(&self.fand));
+        let mut fans = fan_control(&self.fand);
+        // the helper would have no fan to control here, so don't tell the user to set it up
+        if matches!(self.nvidia, Nvidia::Absent)
+            && let [only] = &mut fans[..]
+            && only.id == "fand"
+        {
+            only.kind = Kind::Readout(NVIDIA_ONLY.into());
+        }
+        out.extend(fans);
         // the helper's and the drivers' reasons start small
         for c in &mut out {
             if let Kind::Readout(t) = &mut c.kind
@@ -1114,6 +1126,23 @@ mod tests {
             let e = f.set(control, &value).unwrap_err();
             assert_eq!(e.kind(), io::ErrorKind::Unsupported, "{control}");
         }
+    }
+
+    #[test]
+    fn without_an_nvidia_card_no_command_is_offered() {
+        let missing = Sock::new("no-nvidia");
+        let mut f = Fans {
+            stuck: Stuck::new(),
+            nvidia: Nvidia::Absent,
+            fand: missing.path(),
+        };
+        let shown = f.controls().unwrap();
+        let fand = shown.iter().find(|c| c.id == "fand").unwrap();
+        assert_eq!(readout(fand), NVIDIA_ONLY);
+        f.nvidia = Nvidia::Failed(NO_NVML.into());
+        let shown = f.controls().unwrap();
+        let fand = shown.iter().find(|c| c.id == "fand").unwrap();
+        assert!(readout(fand).contains("systemctl"), "{fand:?}");
     }
 
     /// A temp dir for one test's socket, removed when the test ends.
