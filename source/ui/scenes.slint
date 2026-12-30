@@ -252,79 +252,85 @@ export component ScenesPage inherits Rectangle {
                 color: Theme.text;
             }
 
-            HorizontalLayout {
+            // Always there, so that an error text changes its height: only that brings the heading below
+            // into sight, which with the field at the window's lower edge is out of it. Results that
+            // come in above only move this. The text itself can't do it: it has no `changed` as it's made.
+            VerticalLayout {
                 spacing: Theme.gap;
                 alignment: start;
-
-                // In rem, so it grows with the font and the placeholder fits. A name wider than
-                // the field, such as 24 w's, scrolls inside it; the saved list shows it whole.
-                Edged {
-                    // 17rem, rounded to whole pixels so the ring's right side stays sharp
-                    width: ceil(17rem / 1px) * 1px + 2px;
-                    takes-press: !name.has-focus;
-                    focus-field => {
-                        name.focus();
+                changed height => {
+                    if name.has-focus && (root.name-error != "" || Backend.scene-save-error != "") {
+                        saved-heading.ensure-visible(ScrollBehavior.instant);
                     }
+                }
 
-                    name := LineEdit {
-                        text <=> Backend.scene-name;
-                        placeholder-text: "Name, for example evening";
-                        accessible-id: "scenes/save-name";
-                        accessible-label: "Scene name";
-                        accessible-description: root.name-error;
-                        // an old refusal is about another name
-                        edited => {
-                            Backend.scene-save-error = "";
+                HorizontalLayout {
+                    spacing: Theme.gap;
+                    alignment: start;
+
+                    // In rem, so it grows with the font and the placeholder fits. A name wider than
+                    // the field, such as 24 w's, scrolls inside it; the saved list shows it whole.
+                    Edged {
+                        // 17rem, rounded to whole pixels so the ring's right side stays sharp
+                        width: ceil(17rem / 1px) * 1px + 2px;
+                        takes-press: !name.has-focus;
+                        focus-field => {
+                            name.focus();
                         }
-                        accepted => {
-                            if self.text != "" && root.name-error == "" {
-                                root.save();
+
+                        name := LineEdit {
+                            text <=> Backend.scene-name;
+                            placeholder-text: "Name, for example evening";
+                            accessible-id: "scenes/save-name";
+                            accessible-label: "Scene name";
+                            accessible-description: root.name-error;
+                            // an old refusal is about another name
+                            edited => {
+                                Backend.scene-save-error = "";
+                            }
+                            accepted => {
+                                if self.text != "" && root.name-error == "" {
+                                    root.save();
+                                }
                             }
                         }
                     }
-                }
 
-                // Off while the name can't be saved, rather than refusing after the click.
-                save := Button {
-                    text: "Save";
-                    accessible-id: "scenes/save";
-                    // why it's off, for a screen reader (the error text shows it too)
-                    accessible-description: name.text == "" ? "Type a name first" : root.name-error;
-                    enabled: name.text != "" && root.name-error == "";
-                    clicked => {
-                        if Backend.scene-saved-index(name.text) >= 0 {
-                            save.ensure-visible(ScrollBehavior.instant);
-                            save.focus(); // see fit-combobox.slint, show-list
+                    // Off while the name can't be saved, rather than refusing after the click.
+                    save := Button {
+                        text: "Save";
+                        accessible-id: "scenes/save";
+                        // why it's off, for a screen reader (the error text shows it too)
+                        accessible-description: name.text == "" ? "Type a name first" : root.name-error;
+                        enabled: name.text != "" && root.name-error == "";
+                        clicked => {
+                            if Backend.scene-saved-index(name.text) >= 0 {
+                                save.ensure-visible(ScrollBehavior.instant);
+                                save.focus(); // see fit-combobox.slint, show-list
+                            }
+                            root.save();
                         }
-                        root.save();
                     }
+                }
+
+                if root.name-error != "": Text {
+                    text: root.name-error;
+                    wrap: word-wrap;
+                    min-width: 0px; // a long word breaks, and doesn't widen the page
+                    color: Theme.danger;
+                }
+                if Backend.scene-save-error != "": Text {
+                    text: Backend.scene-save-error;
+                    wrap: word-wrap;
+                    min-width: 0px; // a long word breaks, and doesn't widen the page
+                    color: Theme.danger;
+                    accessible-role: text;
+                    accessible-label: self.text;
+                    accessible-live-region: polite;
                 }
             }
 
-            if root.name-error != "": Text {
-                text: root.name-error;
-                wrap: word-wrap;
-                min-width: 0px; // a long word breaks, and doesn't widen the page
-                color: Theme.danger;
-            }
-            if Backend.scene-save-error != "": Text {
-                text: Backend.scene-save-error;
-                wrap: word-wrap;
-                min-width: 0px; // a long word breaks, and doesn't widen the page
-                color: Theme.danger;
-                accessible-role: text;
-                accessible-label: self.text;
-                accessible-live-region: polite;
-            }
-
-            Text {
-                // Moved down by an error text above it, which with the field at the window's lower
-                // edge is out of sight. The text itself can't do it: it has no `changed` as it's made.
-                changed y => {
-                    if name.has-focus && (root.name-error != "" || Backend.scene-save-error != "") {
-                        self.ensure-visible(ScrollBehavior.instant);
-                    }
-                }
+            saved-heading := Text {
                 text: "Saved scenes";
                 font-weight: 700;
                 color: Theme.text;

@@ -2146,6 +2146,7 @@ async fn scenes_and_scrolling_steps() {
     })
     .await;
     scenes_page_stays(&ui).await;
+    show_under_a_name_error(&ui).await;
     rgbgui::config::save_in(rgbgui::config::SCENES, "scenes", &Default::default()).unwrap();
     press(&ui, "device:mock:keyboard");
     until("device page", || find(&ui, "scenes/kind").is_none()).await;
@@ -3881,6 +3882,55 @@ async fn sliders(ui: &AppWindow) {
     sleep(PAUSE).await;
 }
 
+/// New rows and what follows from them come before a frame is drawn, or an event handled.
+async fn settled(ui: &AppWindow) {
+    let position = slint::LogicalPosition::new(1.0, 1.0);
+    ui.window()
+        .dispatch_event(slint::platform::WindowEvent::PointerMoved { position });
+    sleep(Duration::from_millis(100)).await;
+}
+
+/// With an error under the name and the focus in its field, the results that Show brings in above
+/// the list leave it where it is (#959).
+async fn show_under_a_name_error(ui: &AppWindow) {
+    let backend = ui.global::<Backend>();
+    let size = ui.window().size();
+    (ui.window()).set_size(slint::LogicalSize::new(1100.0, 720.0));
+    backend.set_scene_results(Default::default());
+    backend.set_scene_summary("".into());
+    backend.set_page_y(0.0);
+    settled(ui).await;
+    sleep(PAUSE).await;
+    single_click(ui, "scenes/save-name").await;
+    key(ui, "E");
+    settled(ui).await;
+    let why = element(ui, "scenes/save-name").accessible_description();
+    assert!(why.is_some_and(|w| !w.is_empty()), "no error");
+    ui.window()
+        .dispatch_event(slint::platform::WindowEvent::PointerScrolled {
+            position: slint::LogicalPosition::new(1000.0, 400.0),
+            delta_x: 0.0,
+            delta_y: -5000.0,
+        });
+    let last = backend.get_saved_scenes().row_count() - 1;
+    let id = format!("scenes/saved/{last}/apply");
+    let place = || find(ui, &id).map(|e| e.absolute_position().y);
+    until("the end of the list", || place().is_some()).await;
+    settled(ui).await;
+    let before = place();
+    press(ui, &id);
+    until("the results", || {
+        backend.get_scene_results().row_count() > 0
+    })
+    .await;
+    settled(ui).await;
+    assert_eq!(place(), before, "Show moved the list");
+    backend.set_page_y(0.0);
+    settled(ui).await;
+    set(ui, "scenes/save-name", "");
+    ui.window().set_size(size);
+}
+
 /// The Scenes page with a long list of saved scenes (#626): Show and Delete leave the list where it
 /// is, and its rows fit the narrowest window at twice the usual font.
 async fn scenes_page_stays(ui: &AppWindow) {
@@ -3889,13 +3939,7 @@ async fn scenes_page_stays(ui: &AppWindow) {
     (ui.window()).set_size(slint::LogicalSize::new(1100.0, 720.0));
     let row = |i: usize, button: &str| find(ui, &format!("scenes/saved/{i}/{button}"));
     let y = |i, button| row(i, button).map(|e| e.absolute_position().y);
-    // new rows and what follows from them come before a frame is drawn, or an event handled
-    let settled = async || {
-        let position = slint::LogicalPosition::new(1.0, 1.0);
-        ui.window()
-            .dispatch_event(slint::platform::WindowEvent::PointerMoved { position });
-        sleep(Duration::from_millis(100)).await;
-    };
+    let settled = || settled(ui);
     // the first results come in above the list
     backend.set_scene_results(Default::default());
     backend.set_scene_summary("".into());
