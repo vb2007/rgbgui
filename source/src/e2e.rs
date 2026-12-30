@@ -2593,7 +2593,13 @@ async fn scenes_page_stays(ui: &AppWindow) {
     (ui.window()).set_size(slint::LogicalSize::new(1100.0, 720.0));
     let row = |i: usize, button: &str| find(ui, &format!("scenes/saved/{i}/{button}"));
     let y = |i, button| row(i, button).map(|e| e.absolute_position().y);
-    let settled = async || sleep(Duration::from_millis(100)).await;
+    // new rows and what follows from them come before a frame is drawn, or an event handled
+    let settled = async || {
+        let position = slint::LogicalPosition::new(1.0, 1.0);
+        ui.window()
+            .dispatch_event(slint::platform::WindowEvent::PointerMoved { position });
+        sleep(Duration::from_millis(100)).await;
+    };
     // the first results come in above the list
     backend.set_scene_results(Default::default());
     backend.set_scene_summary("".into());
