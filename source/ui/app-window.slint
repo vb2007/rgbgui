@@ -383,7 +383,7 @@ export component AppWindow inherits Window {
 
     HorizontalLayout {
         Rectangle {
-            width: Theme.sidebar-width;
+            width: max(Theme.sidebar-width, 9.5rem); // rem: no word breaks at a large font
             background: Theme.sidebar;
 
             VerticalLayout {
