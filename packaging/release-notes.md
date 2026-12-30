@@ -9,7 +9,21 @@ cd rgbgui-@VERSION@-x86_64-linux
 sudo ./install.sh
 ```
 
-Then log out and back in, or reboot, so your user can open the devices. To remove it, run `sudo ./uninstall.sh` from the same folder; add `--purge` to delete your settings too. If you no longer have the folder, download and extract the same or a newer release; its `uninstall.sh` does the same.
+Then log out and back in, or reboot, so your user can open the devices.
 
-On Arch Linux you can use the pacman package instead: download it and `SHA256SUMS-arch`, then run `sha256sum -c SHA256SUMS-arch` and `sudo pacman -U ./rgbgui-*-x86_64.pkg.tar.zst`. If you used the install script before, run its `sudo ./uninstall.sh` first.
+To update from an older version, quit the app and do the same. Your settings stay.
 
+To remove it, run `sudo ./uninstall.sh` from the same folder; add `--purge` to delete your settings too. If you no longer have the folder, download and extract the same or a newer release; its `uninstall.sh` does the same.
+
+### Arch Linux
+
+You can use the pacman package instead. Download the file that ends in `.pkg.tar.zst` and `SHA256SUMS-arch` from the assets below, then:
+
+```sh
+sha256sum -c SHA256SUMS-arch
+sudo pacman -U ./rgbgui-*-x86_64.pkg.tar.zst
+```
+
+Then log out and back in, or reboot. To update, quit the app and do the same with the new file. `sudo pacman -R rgbgui` removes it and keeps your settings.
+
+If you used the install script before, run its `sudo ./uninstall.sh` first. It keeps your settings, but turns the fan helper off and removes the login autostart. If you used them, set them up again: [fan helper](https://github.com/vb2007/rgbgui/blob/v@VERSION@/README.md#fan-helper), [restoring settings at login](https://github.com/vb2007/rgbgui/blob/v@VERSION@/README.md#restoring-settings-at-login).
