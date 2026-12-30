@@ -1,5 +1,10 @@
 # pacman's own hooks make the group, load i2c-dev and reload udev and systemd.
 units="rgbgui-fand.socket rgbgui-fand.service"
+# As in install.sh: the commands below run as they stand, also in a root shell (#932).
+case ${SUDO_COMMAND:-} in
+    *pacman*) sudo="sudo " ;;
+    *) sudo=${DOAS_USER:+doas } ;;
+esac
 
 # install.sh's copy: never touched, only named. Programs, menu entry, rules and units there come first.
 other_copy() {
@@ -7,7 +12,7 @@ other_copy() {
     cat <<MSG
 warning: another copy of RGB GUI is in /usr/local, from its install script, and it's the one that
 starts, with its own device rules and fan helper. To use this package instead, first run in the
-folder of that release: sudo ./uninstall.sh
+folder of that release: ${sudo}./uninstall.sh
 That keeps your settings, removes its login autostart and turns the fan helper off.
 MSG
 }
@@ -28,9 +33,9 @@ post_install() {
     in_etc "$overrides"
     cat <<MSG
 The fan helper (for NVIDIA graphics cards only) is installed but off. To use it, run this:
-  sudo usermod -aG rgbgui <your user name>
-  sudo systemctl enable --now $units
-To restore your saved device settings at login, run this as yourself, without sudo:
+  ${sudo}usermod -aG rgbgui <your user name>
+  ${sudo}systemctl enable --now $units
+To restore your saved device settings at login, run this as yourself, not as root:
   systemctl --user enable rgbgui-apply.service
 In any case, log out and back in afterwards, or reboot, so your user can open the devices.
 Note: the I2C rule gives the logged-in user the whole chipset SMBus, including the RAM sticks' SPD

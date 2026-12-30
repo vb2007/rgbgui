@@ -53,6 +53,13 @@ if [ -z "$dest" ] && [ "$(id -u)" -ne 0 ]; then
     exit 1
 fi
 cd "$(dirname "$0")"
+# For the commands printed below: they run as they stand in the shell this runs from, also in a root
+# shell without sudo (#932). In one from sudo -i, SUDO_USER is set too, but SUDO_COMMAND is the shell.
+# shortcut: one from doas -s looks like doas itself, which sets nothing else.
+case ${SUDO_COMMAND:-} in
+    *install.sh*) sudo="sudo " ;;
+    *) sudo=${DOAS_USER:+doas } ;;
+esac
 
 app=io.github.vb2007.rgbgui
 # mkdir, not install's -D and -d (#518): on Ubuntu 26.04 (uutils) -D replaces a folder that is a link
@@ -102,7 +109,7 @@ if [ -n "$dest" ]; then exit 0; fi
 umask "$umask"
 # The helper's socket is for this group; the user who ran sudo or doas joins it, below.
 getent group rgbgui >/dev/null || groupadd --system rgbgui ||
-    echo "warning: couldn't make the rgbgui group; to use the fan helper: sudo groupadd --system rgbgui" >&2
+    echo "warning: couldn't make the rgbgui group; to use the fan helper: ${sudo}/usr/sbin/groupadd --system rgbgui" >&2
 
 # These fail inside a container; the files are in place, and a reboot applies them.
 try() { "$@" || echo "warning: '$*' failed; reboot to apply the device rules" >&2; }
@@ -121,7 +128,7 @@ user=${SUDO_USER:-${DOAS_USER:-root}}
 if [ "$user" != root ]; then
     # a user usermod can't edit (LDAP, SSSD, homed) mustn't stop the install half-way
     usermod -aG rgbgui "$user" ||
-        echo "warning: couldn't add $user to the rgbgui group; to use the fan helper: sudo usermod -aG rgbgui $user" >&2
+        echo "warning: couldn't add $user to the rgbgui group; to use the fan helper: ${sudo}/usr/sbin/usermod -aG rgbgui $user" >&2
 fi
 home=$(getent passwd "$user" | cut -d: -f6)
 config=$home/.config
@@ -188,7 +195,7 @@ The installer doesn't know your user name, so it added nobody to the rgbgui grou
 helper needs. To add yourself, run this before you log out:
 /usr/sbin/usermod -aG rgbgui <your user name>"
 else
-    again="sudo $again"
+    again="${sudo:-SUDO_USER=$user }$again"
 fi
 if [ -n "$unit_on" ]; then
     others="rgbgui-apply.service restores your saved device settings at login. To turn it off, run this as
@@ -287,7 +294,7 @@ units="rgbgui-fand.socket rgbgui-fand.service"
 beside="It doesn't start while CoolerControl or fancontrol runs."
 if [ -n "$read_here" ]; then
     fand="The fan helper (for NVIDIA graphics cards only) is installed but off; to turn it on, now and at every boot:
-sudo systemctl enable --now $units
+${sudo}systemctl enable --now $units
 $beside"
 else
     fand="The fan helper can't run from $prefix: systemd reads only /usr and /usr/local."
@@ -312,7 +319,7 @@ run at full speed for a few seconds first."
         else
             fand="The fan helper is on, but its new version didn't start. Your fans should be on automatic; if
 one stays loud or the PC gets hot, reboot. To see why it didn't start:
-sudo journalctl -b -u rgbgui-fand.service"
+${sudo}journalctl -b -u rgbgui-fand.service"
         fi ;;
     # its socket may be stopping too, still "active" until then
     deactivating) [ -z "$read_here" ] || fand="The fan helper is stopping. The next time it starts, it's the new version." ;;
@@ -322,7 +329,7 @@ sudo journalctl -b -u rgbgui-fand.service"
         fand="The fan helper isn't running; the new version starts when the app next asks for it."
     elif [ "$(unit UnitFileState service)" = enabled ] || [ "$(unit UnitFileState socket)" = enabled ]; then
         fand="The fan helper is stopped, but turned on for the next boot. To start it now:
-sudo systemctl start $units
+${sudo}systemctl start $units
 $beside"
     fi ;;
 esac
@@ -369,8 +376,8 @@ case $(ldconfig -p 2>/dev/null || true) in
 
 warning: libxkbcommon-x11 isn't installed. In an X11 session RGB GUI doesn't open without it;
 on Wayland it isn't needed. To install it:
-  Debian, Ubuntu: sudo apt install libxkbcommon-x11-0
-  Fedora:         sudo dnf install libxkbcommon-x11
-  Arch:           sudo pacman -S libxkbcommon-x11
+  Debian, Ubuntu: ${sudo}apt install libxkbcommon-x11-0
+  Fedora:         ${sudo}dnf install libxkbcommon-x11
+  Arch:           ${sudo}pacman -S libxkbcommon-x11
 MSG
 esac

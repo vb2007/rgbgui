@@ -52,6 +52,7 @@ pacman -U --noconfirm /tmp/old/*.pkg.tar.zst >/tmp/out 2>&1 || bad "INSTALL FAIL
 cat /tmp/out
 # "$1" comes before "$2" in what it said, also where a line ends inside one of them (#871)
 order() { if tr '\n' ' ' </tmp/out | grep -qi "$1.*$2"; then echo "$1, then $2"; else bad "NOT IN THIS ORDER: $1, $2"; fi; }
+if grep "sudo\|doas" /tmp/out; then bad "SUDO IN A ROOT SHELL"; fi # (#932)
 order usermod "log out"; is "times it says to log out" "$(tr '\n' ' ' </tmp/out | grep -oi "log out" | wc -l)" 1
 if grep -q enable /tmp/systemctl.log; then bad "ENABLED A UNIT BY ITSELF"; else echo "no unit enabled by itself"; fi
 snap >/tmp/package
@@ -133,7 +134,8 @@ grep -A 4 "^warning: another copy" /tmp/out || bad "NO WORD ABOUT THE OTHER COPY
 order uninstall.sh "systemctl enable"
 is "starts" "$(command -v rgbgui)" /usr/local/bin/rgbgui
 printf '#!/bin/sh\n' >/usr/local/bin/pgrep; chmod +x /usr/local/bin/pgrep # "it runs"
-pacman -U --noconfirm "$pkg" >/tmp/out 2>&1 || bad "INSTALL AGAIN FAILED" # runs post_upgrade
+SUDO_COMMAND="/usr/bin/pacman -U" pacman -U --noconfirm "$pkg" >/tmp/out 2>&1 || bad "INSTALL AGAIN FAILED" # runs post_upgrade
+grep "that release: sudo ./uninstall.sh" /tmp/out || bad "NO SUDO AFTER SUDO" # (#932)
 rm /usr/local/bin/pgrep; if grep "running as the old version" /tmp/out; then bad "TAKES THE OTHER COPY FOR ITS OWN"; fi
 if grep "fan helper keeps running" /tmp/out; then bad "SPOKE FOR THE OTHER COPY'S HELPER"; fi
 : >/tmp/systemctl.log
