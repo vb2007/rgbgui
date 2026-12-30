@@ -1875,19 +1875,19 @@ fn hold_batch_errors(devices: &VecModel<Device>, link: &Link) {
     for (row, mut d) in devices.iter().enumerate() {
         let held = link.batches.get(d.id.as_str()).and_then(|b| {
             let (state, mut message, _) = b.error.clone()?;
-            let mut partial = false;
+            // at once: a long batch runs for minutes, and "Not changed" would be untrue (#933)
+            let partial = b.done > 0;
             // once it has run, not at each reply: a screen reader reads the banner at each change
             if b.last <= link.answered && b.writes.len() > 1 {
                 let all = b.writes.len();
                 message += &format!(" ({} of {all} changes made)", b.done);
-                partial = b.done > 0;
             }
             Some((state, message, partial))
         });
         // a refusal doesn't hide what a read found meanwhile
         if let Some((state, message, partial)) = held
             && (state != DeviceState::Refused || fine(d.state))
-            && (d.state != state || d.message != message.as_str())
+            && (d.state != state || d.message != message.as_str() || d.partial != partial)
         {
             (d.state, d.message, d.partial) = (state, message.into(), partial);
             devices.set_row_data(row, d);
@@ -4453,7 +4453,7 @@ mod tests {
         let running = banner(&h.link);
         assert_eq!(running.state, DeviceState::Refused);
         assert!(!running.message.contains("changes made"), "{running:?}");
-        assert!(!running.partial);
+        assert!(running.partial, "some of it is on the keyboard already");
         h.reply();
         let held = h.link.batches.get(KB).and_then(|b| b.error.clone());
         let Some((DeviceState::Refused, first, _)) = held else {
@@ -4463,6 +4463,20 @@ mod tests {
             !first.contains("Fn"),
             "a later refusal replaced the first: {first}"
         );
+
+        // refused first: "Not changed" is true until the next one is made
+        let mut link = Link::default();
+        let batch = Batch {
+            first: 1,
+            last: 3,
+            writes: [1, 2, 3].into(),
+            error: Some((DeviceState::Refused, first.clone(), Instant::now())),
+            ..Default::default()
+        };
+        link.batches.insert(KB.into(), batch);
+        assert!(!banner(&link).partial);
+        link.batches.get_mut(KB).unwrap().done = 1;
+        assert!(banner(&link).partial, "only the title changes");
 
         // the banner shows it, though most replies were Ok, and now says how much was changed
         let mut row = banner(&h.link);
