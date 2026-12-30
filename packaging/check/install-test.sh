@@ -159,7 +159,10 @@ if cmp -s rgbgui /opt/real/bin/rgbgui && test -e /opt/real/hicolor/48x48/apps/io
 is "rights that were there" "$(stat -c %a /opt/linked/share/applications)" 2775
 closed=$(find /opt/linked/ /opt/real/hicolor -type d ! -perm -755 2>/dev/null) || true; if test -z "$closed"; then echo "umask 077: no closed folder"; else bad "CLOSED FOLDERS: $closed"; fi
 umask 077; SUDO_USER=tester ./install.sh --prefix /opt/linked --autostart >/dev/null 2>&1; umask 022
-is "the user's entry, with umask 077" "$(stat -c %a /home/tester/.config/autostart/rgbgui-apply.desktop)" 600
+# 600, or what runuser sets for the user on this system (644 on Arch, by pam_umask)
+(umask 077; runuser -u tester -- touch /home/tester/probe)
+is "the user's entry, with umask 077" "$(stat -c %a /home/tester/.config/autostart/rgbgui-apply.desktop)" "$(stat -c %a /home/tester/probe)"
+rm /home/tester/probe
 SUDO_USER=tester ./uninstall.sh --prefix /opt/linked >/dev/null 2>&1
 if test -L /opt/linked/bin && test -e /opt/real/bin/mine && ! test -e /opt/real/bin/rgbgui; then echo "uninstalled through them"; else bad "UNINSTALL BROKE A LINK"; fi
 rm -rf /opt/linked /opt/real /home/tester/.config/autostart
