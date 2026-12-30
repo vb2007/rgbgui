@@ -1603,7 +1603,7 @@ impl Link {
             Update::Scene { seq, .. } => self.batches.retain(|_, b| !after(b, *seq)),
             Update::Device(d) => {
                 if let Some(b) = self.batches.get_mut(&d.id) {
-                    let (state, message) = status(&d.status);
+                    let (state, message) = status(&d.status, d.kind);
                     if after(b, d.seq) {
                         self.batches.remove(&d.id);
                     } else if state == DeviceState::Ok {
@@ -2238,15 +2238,17 @@ const NO_PERMISSION: &str = "If you have just installed RGB GUI, reboot, or log 
      If that doesn't help, the device rules are missing: see \"Device permissions\" in the README \
      (\"Open repository\" under About RGB GUI).";
 
-/// Also said of parts that nobody plugs in, such as the motherboard's controller.
 const NOT_FOUND: &str = "RGB GUI looks for it again every 30 seconds, on the same USB port. \
      If you plugged it into another port, restart RGB GUI.";
+
+/// Of a part that nobody plugs into another port.
+const PART_NOT_FOUND: &str = "RGB GUI looks for it again every 30 seconds.";
 
 const TRY_AGAIN: &str = "If you just changed something, check it and try again.";
 
 /// The banner's state and message. Drivers write messages in lowercase ("set the key's mode
 /// to DKS first"), and the banner shows them as a sentence.
-fn status(s: &Status) -> (DeviceState, String) {
+fn status(s: &Status, kind: model::DeviceKind) -> (DeviceState, String) {
     let sentence = |m: &str| {
         let mut c = m.chars();
         c.next()
@@ -2267,7 +2269,12 @@ fn status(s: &Status) -> (DeviceState, String) {
             format!("{}.\n{NO_PERMISSION}", sentence(m)),
         ),
         Status::PermissionDenied(m) => (DeviceState::Permission, sentence(m)),
-        Status::Disconnected => (DeviceState::Disconnected, NOT_FOUND.into()),
+        Status::Disconnected => {
+            use model::DeviceKind::{Gpu, Motherboard, Ram};
+            let part = matches!(kind, Gpu | Motherboard | Ram);
+            let message = if part { PART_NOT_FOUND } else { NOT_FOUND };
+            (DeviceState::Disconnected, message.into())
+        }
     }
 }
 
@@ -2282,7 +2289,7 @@ fn rows(list: Vec<worker::DeviceState>, first: bool) -> Vec<Device> {
 }
 
 fn device(d: worker::DeviceState) -> Device {
-    let (state, message) = status(&d.status);
+    let (state, message) = status(&d.status, d.kind);
     let mut controls: Vec<Control> = d.controls.into_iter().map(control).collect();
     note_unavailable(&mut controls);
     name_repeats(&mut controls);
@@ -4777,6 +4784,8 @@ mod tests {
 
     #[test]
     fn banner_messages_read_as_sentences() {
+        let of_part = |kind| status(&Status::Disconnected, kind).1;
+        let status = |s: &Status| status(s, model::DeviceKind::Other);
         let (_, m) = status(&Status::Error("set the key's mode to DKS first".into()));
         assert_eq!(m, "Set the key's mode to DKS first");
         assert_eq!(status(&Status::Error(String::new())).1, "");
@@ -4787,6 +4796,15 @@ mod tests {
         assert_eq!(status(&Status::Error(advice.into())).1, advice);
         let (_, m) = status(&Status::Disconnected);
         assert!(m.contains("restart RGB GUI"), "{m}");
+        {
+            use model::DeviceKind::{Gpu, Motherboard, Ram};
+            for kind in [Gpu, Motherboard, Ram] {
+                assert!(
+                    !of_part(kind).contains("USB"),
+                    "{kind:?}: nobody plugs it in"
+                );
+            }
+        }
         let denied = Status::PermissionDenied("Permission denied (os error 13)".into());
         let (state, m) = status(&denied);
         assert_eq!(state, DeviceState::Permission);
