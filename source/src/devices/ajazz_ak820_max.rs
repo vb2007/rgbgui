@@ -3033,10 +3033,14 @@ pub fn write_key_slot_then<T: Transport, C: Clock>(
     stored.layers[layer.index()] = Some(map);
     let landed = map[usize::from(slot)];
     if landed != code {
-        return Err(io::Error::other(format!(
-            "the keyboard kept {landed:02x?} in {} slot {slot}, not {code:02x?}",
-            layer.label()
-        )));
+        // the kind a restore names and goes on after, as for a macro
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "the keyboard kept {landed:02x?} in {} slot {slot}, not {code:02x?}",
+                layer.label()
+            ),
+        ));
     }
     Ok(())
 }
@@ -8630,6 +8634,35 @@ mod tests {
         let (ok, restored, dev) = run(&[]); // no reply
         assert!(!ok && !restored);
         assert_eq!(dev.restore_note, "Stopped after 0 writes");
+    }
+
+    /// #588: so is a key the board doesn't keep.
+    #[test]
+    fn a_key_the_keyboard_doesnt_keep_doesnt_stop_the_restore() {
+        let press = [Step::Key {
+            usage: 0x0007_0004,
+            down: true,
+        }];
+        let blob = encode_macro_steps(1, &press).unwrap();
+        let good = to_hex(&blob);
+        let mut backup = backup_of(&captured_state());
+        backup.layers[Layer::Base1.index()][60] = [0, 0, 0x44, 0];
+        backup.macros[3][..blob.len()].copy_from_slice(&blob);
+        let mut replies = restore_reads();
+        for page in [F10_PAGE, F10_PAGE, "", &good, "", "", ""] {
+            replies.extend(page_reads(page)); // F10 before and after, then macro 4
+        }
+        let mut dev = sim_loaded(&replies);
+        let dir = dev.reset_root.join(format!("{RESET_DIR}100"));
+        backup.save(&dir).unwrap();
+        let done = dev.set("factory_restore", &Value::Trigger);
+        let restored = dir.join(RESTORED).exists();
+        let _ = std::fs::remove_dir_all(&dev.reset_root);
+        done.unwrap();
+        assert!(restored);
+        assert_eq!(sim_sets(&dev), [op::SET_KEY_SLOT, op::SET_MACRO]);
+        assert_eq!(dev.restore_note, "Restored 1 writes, 1 refused");
+        assert_eq!(dev.restore_left, "F10 (Layer 1) (reads back different)");
     }
 
     /// The restore reads the picture back after the lighting frame that shows it: the same one
