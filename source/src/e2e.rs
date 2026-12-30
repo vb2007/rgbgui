@@ -3146,6 +3146,20 @@ async fn scenes_page_stays(ui: &AppWindow) {
         });
     let last = backend.get_saved_scenes().row_count() - 1;
     until("the end of the list", || row(last, "delete").is_some()).await;
+    // the results are out of sight now: what a screen reader announces isn't (#874)
+    backend.set_scene_summary("".into());
+    press(ui, &format!("scenes/saved/{last}/apply"));
+    until("the result", || {
+        backend.get_scene_summary().contains("shown on")
+    })
+    .await;
+    settled().await;
+    assert!(
+        find(ui, "scenes/kind").is_none(),
+        "the top of the page shows"
+    );
+    let announced = find(ui, "scenes/summary").and_then(|e| e.accessible_label());
+    assert_eq!(announced, Some(backend.get_scene_summary()));
     press(ui, &format!("scenes/saved/{last}/delete"));
     press(ui, "scenes/confirm");
     until("deleted", || row(last, "delete").is_none()).await;
@@ -3167,13 +3181,20 @@ async fn scenes_page_stays(ui: &AppWindow) {
     };
     font(Some(29.33));
     (ui.window()).set_size(slint::LogicalSize::new(960.0, 6000.0));
-    settled().await;
-    let delete = row(0, "delete").unwrap();
-    let right = delete.absolute_position().x + delete.size().width;
-    assert!(
-        right <= 960.0 - 24.0,
-        "Delete ends at {right}, past the margin"
-    );
+    // and a refused name or a file's path with nothing to break at (#874)
+    let long = "M".repeat(60);
+    for (name, error) in [("", ""), (&long, ""), ("ok", &long)] {
+        set(ui, "scenes/save-name", name);
+        backend.set_scene_save_error(error.into());
+        settled().await;
+        let delete = row(0, "delete").unwrap();
+        let right = delete.absolute_position().x + delete.size().width;
+        assert!(
+            right <= 960.0 - 24.0,
+            "{name:?}, {error:?}: Delete ends at {right}, past the margin"
+        );
+    }
+    set(ui, "scenes/save-name", "");
     font(None);
     ui.window().set_size(size);
 }
