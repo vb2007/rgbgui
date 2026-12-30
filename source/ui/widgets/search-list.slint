@@ -66,6 +66,8 @@ export component SearchList inherits VerticalLayout {
             accessible-description: root.shown.length == 0 ? root.no-match : root.picked >= 0 ? root.items[root.picked] : "";
             edited(t) => {
                 root.query = t;
+                // the row that Enter takes is in sight
+                entries.content-y = 0;
                 // the first Down picks the first match
                 root.cursor = -1;
                 // the new list may not show the pick, which would then be applied unseen (#418, #438)
@@ -85,8 +87,8 @@ export component SearchList inherits VerticalLayout {
                     return accept;
                 }
                 if e.text == "\n" {
-                    // after a search, the first match
-                    root.pick(root.cursor < 0 && root.query != "" ? 0 : root.cursor);
+                    // the first match, after a search that left some out: a space alone doesn't
+                    root.pick(root.cursor < 0 && root.shown.length < root.items.length ? 0 : root.cursor);
                     if root.cursor >= 0 {
                         root.activated(root.shown[root.cursor]);
                     }

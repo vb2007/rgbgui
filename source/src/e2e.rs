@@ -4074,6 +4074,25 @@ async fn macro_keyboard(ui: &AppWindow) {
     let what = element(ui, &id("step/0/delete")).accessible_description();
     assert_eq!(what.as_deref(), Some("Key F5, Press"));
 
+    // the list opened at F5: a search starts at its top, where the row that Enter takes is (#888)
+    press(ui, &id("step/0/key"));
+    list_item(ui, "F5");
+    set_by_label(ui, search, "1");
+    frame(ui);
+    let field = ElementHandle::find_by_accessible_label(ui, search)
+        .next()
+        .unwrap();
+    let bottom = field.absolute_position().y + field.size().height;
+    let first = list_item(ui, "1").absolute_position().y;
+    assert!(first >= bottom && first < bottom + 20.0, "{first} {bottom}");
+    // a search that leaves nothing out picks nothing
+    set_by_label(ui, search, " ");
+    key(ui, "\n");
+    sleep(Duration::from_millis(50)).await;
+    assert!(list() && said().as_deref() == Some("F5"), "{:?}", said());
+    key(ui, "\u{1b}");
+    until("the list closed", || !list()).await;
+
     // the page follows "Add step", whose button moves down with each step
     let add = || element(ui, &id("add"));
     click("add-kind").await;
@@ -4089,6 +4108,21 @@ async fn macro_keyboard(ui: &AppWindow) {
     let (top, height) = (add().absolute_position().y, add().size().height);
     assert_eq!(steps().row_count(), count + 12);
     assert!(top > 0.0 && top + height <= 720.0, "at {top}");
+    // but not a step deleted with the mouse, while the button still has the focus (#888)
+    let followed = backend.get_page_y();
+    backend.set_page_y(followed + 200.0);
+    frame(ui);
+    let at = backend.get_page_y();
+    let delete = middle(&element(ui, &id("step/6/delete")));
+    mouse(ui, delete, true);
+    mouse(ui, delete, false);
+    until("a step less", || steps().row_count() == count + 11).await;
+    sleep(Duration::from_millis(50)).await;
+    assert_eq!(backend.get_page_y(), at, "the page went to Add step");
+    key(ui, "\n"); // it has the focus: the step is back, and the page follows again
+    until("a step more", || steps().row_count() == count + 12).await;
+    sleep(Duration::from_millis(50)).await;
+    assert_ne!(backend.get_page_y(), at);
 
     // a double-click on the last step's key button picks nothing (#875): the list opens above it,
     // or over it and deaf for a moment where neither side has room

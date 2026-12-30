@@ -556,18 +556,21 @@ export component MacroEditor inherits VerticalLayout {
             }
 
             Button {
-                // in view with the step it added above it
+                // in view with the step it added above it; not when another button changed the steps
+                property <bool> added;
                 property <int> count: Backend.macro-edit.steps.length;
                 changed count => {
-                    if self.has-focus {
+                    if self.added && self.has-focus {
                         self.ensure-visible(ScrollBehavior.instant);
                     }
+                    self.added = false;
                 }
                 text: "Add step";
                 accessible-label: "Add a step to " + Backend.macro-edit.name;
                 accessible-id: root.aid + "/add";
                 enabled: root.can-edit;
                 clicked => {
+                    self.added = true;
                     Backend.macro-insert(Backend.macro-edit.steps.length, root.kinds[add.current-index]);
                 }
             }

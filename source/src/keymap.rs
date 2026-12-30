@@ -117,14 +117,24 @@ fn long_name(item: &str) -> Option<String> {
 }
 
 /// The indices of `items` that contain `query` in their name or full name, ignoring case; all
-/// of them for an empty query.
+/// of them for an empty query. An exact name comes first, then those that start with the query:
+/// Enter takes the first one, and "space" is also in "backspace" (#888).
 pub fn filter(items: &[SharedString], query: &str) -> Vec<i32> {
     let query = query.trim().to_lowercase();
-    let fits = |name: String| name.contains(&query);
-    (0..items.len())
-        .filter(|&i| fits(items[i].to_lowercase()) || long_name(&items[i]).is_some_and(fits))
-        .map(|i| i as i32)
-        .collect()
+    let rank = |name: String| match name.find(&query)? {
+        0 if name == query => Some(0),
+        0 => Some(1),
+        _ => Some(2),
+    };
+    let best = |item: &SharedString| {
+        let long = long_name(item).and_then(rank);
+        rank(item.to_lowercase()).into_iter().chain(long).min()
+    };
+    let mut found: Vec<(i32, i32)> = (items.iter().zip(0..))
+        .filter_map(|(item, i)| Some((best(item)?, i)))
+        .collect();
+    found.sort();
+    found.into_iter().map(|(_, i)| i).collect()
 }
 
 /// The usages a chord may use, for the chord picker.
@@ -213,9 +223,12 @@ mod tests {
     #[test]
     fn filter_finds_keys_by_their_full_names() {
         let names: Vec<SharedString> = usages().into_iter().map(|u| u.name).collect();
-        let found = |query| -> Vec<&str> {
+        let found = |query: &str| {
             let found = filter(&names, query);
-            found.iter().map(|&i| names[i as usize].as_str()).collect()
+            found
+                .iter()
+                .map(|&i| names[i as usize].as_str())
+                .collect::<Vec<_>>()
         };
         assert_eq!(found("Backspace"), ["Bksp"]);
         assert_eq!(found("bksp"), ["Bksp"]);
@@ -227,6 +240,15 @@ mod tests {
             found("left"),
             ["Left", "L Ctrl", "L Shift", "L Alt", "L Win"]
         );
+        // the name as typed comes first, also where it's part of another key's name (#888)
+        for name in &names {
+            assert_eq!(found(name)[0], name.as_str());
+            if let Some(long) = long_name(name) {
+                assert_eq!(found(&long)[0], name.as_str(), "{long}");
+            }
+        }
+        assert_eq!(found("space"), ["Space", "Bksp"]);
+        assert_eq!(found("cap")[0], "Caps", "not Esc, from \"escape\"");
         // a renamed key would lose its full name
         for (short, _) in LONG_NAMES {
             assert!(names.iter().any(|n| n == short), "{short}");
