@@ -289,6 +289,7 @@ pub fn tray(ui: &AppWindow, connection: &Connection) -> Option<Tray> {
     drop(state);
     if tray_host_ready() {
         tray.show().ok()?;
+        tray.set_shown(true);
     } else {
         // Slint shows an icon by itself on the event loop's first turn, and one that fails then
         // never comes back: hidden before that, it waits for `show`
@@ -298,11 +299,18 @@ pub fn tray(ui: &AppWindow, connection: &Connection) -> Option<Tray> {
         let icon = tray.as_weak();
         tray_host::when_ready(move || {
             let _ = icon.upgrade_in_event_loop(|tray| {
-                let _ = tray.show();
+                tray.set_shown(tray.show().is_ok());
             });
         });
     }
     Some(tray)
+}
+
+/// Whether closing the window hides it: only while the icon is there to bring it back. Hiding
+/// the window before the icon has come (#750), or after its host went (waybar quit, #231), would
+/// end the app without a question, or leave it running invisibly; close quits as usual then.
+pub fn hides_to_tray(tray: &Tray, host_ready: impl FnOnce() -> bool) -> bool {
+    tray.get_shown() && tray.get_close_to_tray() && host_ready()
 }
 
 /// The tray's Quit: closes the window as if keep-running were off. With device writes still

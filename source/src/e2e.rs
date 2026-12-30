@@ -1892,7 +1892,19 @@ async fn scenario() {
     press(&ui, "device:mock:keyboard");
     until("device page", || find(&ui, "scenes/kind").is_none()).await;
 
-    // Closing (#81, #68). The tray itself isn't created here: it would register on the real
+    // Closing hides the window only once the icon has been shown (#750). This one never is: it's
+    // hidden before the event loop's next turn, and so never registers on the real session bus.
+    let tray = crate::Tray::new().unwrap();
+    tray.hide().unwrap();
+    assert!(!crate::glue::hides_to_tray(&tray, || true));
+    tray.set_shown(true);
+    assert!(crate::glue::hides_to_tray(&tray, || true));
+    assert!(!crate::glue::hides_to_tray(&tray, || false));
+    tray.set_close_to_tray(false);
+    assert!(!crate::glue::hides_to_tray(&tray, || true));
+    drop(tray);
+
+    // Closing (#81, #68). The app's tray isn't created here: it would register on the real
     // session bus. With keep-running on, the window hides and nothing quits; otherwise it
     // quits, but only once queued device writes have run ("Finishing device writes…"), and a
     // show request meanwhile cancels the close.
