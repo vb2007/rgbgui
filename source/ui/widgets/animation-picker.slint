@@ -74,6 +74,9 @@ export component AnimationPicker inherits VerticalLayout {
         text: Backend.animation.error;
         wrap: word-wrap;
         color: Theme.danger;
+        accessible-role: text;
+        accessible-label: self.text;
+        accessible-live-region: polite;
     }
 
     HorizontalLayout {
@@ -154,6 +157,10 @@ export component AnimationPicker inherits VerticalLayout {
                 text: root.starting ? "Starting…" : root.status;
                 wrap: word-wrap;
                 color: Theme.text;
+                accessible-role: text;
+                accessible-label: self.text;
+                // the result, not every frame
+                accessible-live-region: root.running ? off : polite;
             }
         }
     }

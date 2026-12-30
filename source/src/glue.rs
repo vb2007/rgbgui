@@ -483,7 +483,7 @@ fn uploading(d: &Device) -> bool {
     controls.any(|c| c.kind == ControlKind::Animation && c.on)
 }
 
-/// Whether the device's last upload was sent whole, by the driver's own words: "Sent 2 frames."
+/// Whether the device's last upload was sent whole, by the driver's own words: "Sent 2 frames …"
 fn sent_whole(d: &Device) -> bool {
     let mut controls = d.controls.iter();
     controls.any(|c| c.kind == ControlKind::Animation && !c.on && c.text.starts_with("Sent "))
