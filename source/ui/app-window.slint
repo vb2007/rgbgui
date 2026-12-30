@@ -616,6 +616,19 @@ export component AppWindow inherits Window {
         }
     }
 
+    // Announced once the device has taken an "Apply to selected keys". Not on the page: scrolled
+    // out of sight it would stay silent, and the keys themselves show it (#897).
+    Rectangle {
+        x: 0;
+        y: 0;
+        width: 1px;
+        height: 1px;
+        accessible-role: text;
+        accessible-id: "applied";
+        accessible-label: Backend.applied;
+        accessible-live-region: polite;
+    }
+
     // It's centred when opened; close it on a resize rather than leave Close off-screen.
     changed width => {
         about.close();
