@@ -1389,11 +1389,14 @@ impl Fusion2 {
             }
             ("color", Value::Color(c)) => z.e.color = *c,
             // 100 is all Pulse shows of a brighter stored value: writing it back must not dim a
-            // later Static (#200)
+            // later Static (#200). Raised to its full 100, it's full for the other effects too (#679)
             ("brightness", Value::Number(b)) if z.mode == Mode::Effect(EffectKind::Pulse) => {
                 let b = *b as u8;
                 if z.e.brightness.min(MAX_PULSE_BRIGHTNESS) != b {
-                    z.e.brightness = b;
+                    z.e.brightness = match b {
+                        MAX_PULSE_BRIGHTNESS => MAX_BRIGHTNESS,
+                        _ => b,
+                    };
                 }
             }
             ("brightness", Value::Number(b)) => z.e.brightness = *b as u8,
@@ -1748,7 +1751,8 @@ impl Device for Fusion2 {
             } else {
                 Header::DLed2
             });
-            if r.is_err() {
+            // a refusal wrote nothing (#679)
+            if r.as_ref().is_err_and(|e| !model::is_refusal(e)) {
                 self.lose();
             }
             return r;
@@ -4855,7 +4859,8 @@ mod tests {
         let changes = [&changes[..], &[accent]].concat();
         let (sim, _) = run_board(id, &changes, None, Some(3));
         let log = &sim.lock().unwrap().log;
-        assert!(log.ends_with(&[lighting_reset(), white_accent()].concat()));
+        // the page's own reset, then the one that frees the accent
+        assert!(log.ends_with(&[lighting_reset(), lighting_reset(), white_accent()].concat()));
         save_board(id, &[]);
     }
 
@@ -5055,6 +5060,44 @@ mod tests {
         d.set("accent.brightness", &Value::Number(40.0)).unwrap();
         d.set("accent.mode", &mode(EffectKind::Static)).unwrap();
         assert_eq!(last_effects(&log)[&0x22][12], 40);
+    }
+
+    #[test]
+    fn pulse_raised_to_full_is_full_for_the_next_effect_too() {
+        let pulse = mode_index(Zone::LedC1, Mode::Effect(EffectKind::Pulse));
+        let fixed = static_mode(Zone::LedC1);
+        let (mut d, log) = logged_driver();
+        d.set("led_c1.mode", &pulse).unwrap();
+        d.set("led_c1.brightness", &Value::Number(50.0)).unwrap();
+        let changes = d.scene(&Scene::TwoColour([255, 0, 0], [0, 0, 255])).changes;
+        d.apply_scene(&changes).unwrap();
+        assert_eq!(last_effects(&log)[&0x21][12], 100);
+        d.set("led_c1.mode", &fixed).unwrap();
+        assert_eq!(last_effects(&log)[&0x21][12], 255);
+
+        // and that is what a restore brings back
+        let id = "test:board-pulse-full";
+        let changes = [
+            (crate::restore::TOGGLE, Value::Bool(true)),
+            ("led_c1.mode", pulse),
+            ("led_c1.brightness", Value::Number(50.0)),
+            ("led_c1.brightness", Value::Number(100.0)),
+            ("led_c1.mode", fixed),
+        ];
+        let (_, saved) = run_board(id, &changes, None, None);
+        assert_eq!(saved["led_c1.brightness"], "number:255");
+        save_board(id, &[]);
+    }
+
+    #[test]
+    fn a_refused_order_write_forgets_nothing() {
+        let (mut d, log) = logged_driver();
+        d.headers[0].order = None;
+        d.freed = Some((d.asleep)());
+        let e = d.set("d_led1.order_write", &Value::Trigger).unwrap_err();
+        assert!(model::is_refusal(&e), "{e}");
+        assert!(d.freed.is_some() && d.dev.is_some());
+        assert!(log.0.lock().unwrap().is_empty());
     }
 
     #[test]
