@@ -75,11 +75,6 @@ pub enum Kind {
         max_leds: usize,
         colors: Vec<Option<Rgb>>,
     },
-    /// `buttons[i] = (name, index into actions)`.
-    ButtonMap {
-        buttons: Vec<(String, usize)>,
-        actions: Vec<String>,
-    },
     /// What each key or button does: a keyboard layer, or a mouse's buttons in a simple
     /// layout. Indexed by position in `keys`; `led_index` is ignored here.
     KeyMap {
@@ -358,11 +353,6 @@ impl Control {
             ) if *n <= *max_leds => {
                 *led_count = *n;
                 colors.resize(*n, None); // new LEDs are unknown
-            }
-            (Kind::ButtonMap { buttons, actions }, Value::Binding(b, a))
-                if *b < buttons.len() && *a < actions.len() =>
-            {
-                buttons[*b].1 = *a
             }
             (
                 Kind::KeyMap {
