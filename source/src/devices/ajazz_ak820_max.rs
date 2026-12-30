@@ -1103,22 +1103,18 @@ fn knob_ok(r: &Report) -> bool {
 }
 
 /// The settings reads whose real answer can be equal to the request, as the board answers in the
-/// request's buffer, checksum included: key layer 1, OS detection off, and a 0 for the debounce or
-/// the report rate, if it ever has one. A returned request is taken for the answer there: every
-/// write names its own layer, and none is built from the others.
-const LIKE_THE_REQUEST: [u8; 4] = [
-    op::GET_PROFILE,
-    op::GET_AUTO_OS,
-    op::GET_DEBOUNCE,
-    op::GET_REPORT_RATE,
-];
+/// request's buffer, checksum included: OS detection off, and a 0 for the debounce or the report
+/// rate, if it ever has one. A returned request is taken for the answer there: no write is built
+/// from them.
+const LIKE_THE_REQUEST: [u8; 3] = [op::GET_AUTO_OS, op::GET_DEBOUNCE, op::GET_REPORT_RATE];
 
 /// One settings read. A request that comes back instead of the answer isn't one, except for
-/// `LIKE_THE_REQUEST`. 0x86 with all options off is equal to it too, and is asked twice.
+/// `LIKE_THE_REQUEST`. 0x86 with all options off and 0x85 on key layer 1 are equal to it too, and
+/// are asked twice: writes depend on them (the switch preset goes to the active layer, #575).
 fn get<T: Transport, C: Clock>(link: &mut Link<T, C>, opcode: u8) -> io::Result<Report> {
     let request = packet(opcode, &[]);
     let mut reply = link.query(&request)?;
-    if reply == request && opcode == op::GET_KBOPTION {
+    if reply == request && [op::GET_KBOPTION, op::GET_PROFILE].contains(&opcode) {
         // asked again once the board has answered something else
         get(link, op::GET_REV)?;
         reply = link.query(&request)?;
@@ -5455,7 +5451,7 @@ mod tests {
 
     // Replies captured from the board on 2026-12-21.
     const IDENTIFY: [&str; 2] = ["8f9e060000000070", "801301000000007f"];
-    const PASS: [&str; 10] = [
+    const PASS: [&str; 12] = [
         "8701020402b4b4b4",
         "8600000000000079",
         // all off is equal to the request, so it's asked again after another read
@@ -5466,6 +5462,9 @@ mod tests {
         "9701000000000068",
         "9d00000000000000",
         "840001000000007b",
+        "850000000000007a",
+        // key layer 1 is equal to the request, too
+        "801301000000007f",
         "850000000000007a",
     ];
 
@@ -5789,7 +5788,7 @@ mod tests {
         assert_eq!(
             sent(&l),
             [
-                0x8F, 0x80, 0x87, 0x86, 0x80, 0x86, 0x91, 0x92, 0x97, 0x9D, 0x84, 0x85
+                0x8F, 0x80, 0x87, 0x86, 0x80, 0x86, 0x91, 0x92, 0x97, 0x9D, 0x84, 0x85, 0x80, 0x85
             ],
             "reads only"
         );
@@ -5827,27 +5826,28 @@ mod tests {
         ] {
             assert!(read(opcode, &[echo(opcode)]).0.is_err(), "{opcode:#04x}");
         }
-        // key layer 1, say, or a debounce of 0: the page still opens
+        // a debounce of 0, say: the page still opens
         for opcode in LIKE_THE_REQUEST {
             assert!(read(opcode, &[echo(opcode)]).0.is_ok(), "{opcode:#04x}");
         }
         let mut zero = PASS;
         zero[4] = "910000000000006e";
         assert_eq!(read_state(&mut link(&zero)).unwrap().debounce, 0);
-        // all options off look the same as the request, too
-        let (options, rev) = (op::GET_KBOPTION, op::GET_REV);
-        let (off, version) = (echo(options), hex(IDENTIFY[1]));
-        let (all_off, asked) = read(options, &[off, version, off]);
-        assert_eq!(
-            (all_off.unwrap(), asked),
-            (off, vec![options, rev, options])
-        );
-        // Win lock on, but the first read got the request back
-        let on = hex("8600010000000078");
-        assert_eq!(read(options, &[off, version, on]).0.unwrap(), on);
-        // the read in between must be an answer itself
-        assert!(read(options, &[off, echo(rev), off]).0.is_err());
-        assert!(read(options, &[off, off, off]).0.is_err());
+        // all options off and key layer 1 look the same as the request, too; Win lock on and
+        // layer 2 don't, but the first read got the request back
+        let (rev, version) = (op::GET_REV, hex(IDENTIFY[1]));
+        for (opcode, other) in [
+            (op::GET_KBOPTION, "8600010000000078"),
+            (op::GET_PROFILE, "8504000000000076"),
+        ] {
+            let (off, on) = (echo(opcode), hex(other));
+            let (same, asked) = read(opcode, &[off, version, off]);
+            assert_eq!((same.unwrap(), asked), (off, vec![opcode, rev, opcode]));
+            assert_eq!(read(opcode, &[off, version, on]).0.unwrap(), on);
+            // the read in between must be an answer itself
+            assert!(read(opcode, &[off, echo(rev), off]).0.is_err());
+            assert!(read(opcode, &[off, off, off]).0.is_err());
+        }
     }
 
     /// #434: switching the backlight keeps Win lock when the read before it got the request back.
@@ -10665,9 +10665,14 @@ mod tests {
         assert!(sim_sets(&dev).is_empty());
         assert_eq!(dev.state.as_ref().unwrap().profile, 4);
         // still on layer 1: the preset goes out
-        let mut dev = sim(&["850000000000007a"]);
+        let layer1 = "850000000000007a";
+        let mut dev = sim(&[layer1, IDENTIFY[1], layer1]);
         dev.set("hall_preset", &Value::Index(1)).unwrap();
         assert_eq!(sim_sets(&dev), [op::SET_HALL_PRESET]);
+        // on layer 2, but the first read got the request back (#575)
+        let mut dev = sim(&[layer1, IDENTIFY[1], "8504000000000076"]);
+        dev.set("hall_preset", &Value::Index(1)).unwrap_err();
+        assert!(sim_sets(&dev).is_empty());
     }
 
     #[test]
