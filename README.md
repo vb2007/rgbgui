@@ -230,6 +230,7 @@ HyperX Fury and FURY Beast DDR4 RGB sticks (SMBus address `0x27`), on a board wi
 
 - The sticks don't keep their lighting: after a full power-off they start in the factory rainbow ([#43](https://github.com/vb2007/rgbgui/issues/43)). Restoring it is planned ([#287](https://github.com/vb2007/rgbgui/issues/287)).
 - Each change is sent twice, because one stick sometimes misses part of a write ([#64](https://github.com/vb2007/rgbgui/issues/64)).
+- FURY Beast DDR4 without lights looks the same to the PC, so it's listed too; its page then says that no lights were found. Other Kingston models, such as Predator, aren't listed, as they were never tried.
 
 ### Motherboard: Gigabyte Z790 AORUS ELITE DDR4
 
