@@ -4892,7 +4892,9 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
             self.load_error = None;
         }
         // a command that cut the slice may be a refresh: it reads the board
-        self.cached = loaded && !stop();
+        // the first read left the stored picture out: the one after the first slice fetches it
+        let picture = self.state.as_ref().is_some_and(|s| s.led.mode == 13) && !self.picture_read;
+        self.cached = loaded && !stop() && !picture;
         Ok(loaded)
     }
 
@@ -9985,7 +9987,30 @@ mod tests {
             frames.iter().all(|f| f[0] != op::GET_USERPIC),
             "read the picture"
         );
-        assert!(!dev.picture_read, "left for a plain refresh");
+        assert!(!dev.picture_read, "left for the next read");
+        // #787: that is the one after the first idle slice, not the refresh 30 s later. Once: the
+        // reads after the slices that follow take nothing from the board
+        let half = Duration::from_millis(500);
+        let feed = |dev: &mut Ak820Max<Fake, FakeClock>, replies: Vec<Report>| {
+            dev.link.as_mut().unwrap().0.transport.replies = replies;
+        };
+        let layer: Vec<Report> = layer_replies(1).iter().map(|r| hex(r)).collect();
+        feed(&mut dev, layer.clone());
+        assert!(dev.background(half, &|| false).unwrap());
+        let mut read: Vec<Report> = replies.iter().map(|r| hex(r)).collect();
+        read.extend(stored_picture([1, 2, 3]));
+        read.push(hex(replies[0]));
+        feed(&mut dev, read);
+        dev.controls().unwrap();
+        assert_eq!(dev.host.picture[5], Some([1, 2, 3]));
+        feed(&mut dev, layer);
+        assert!(dev.background(half, &|| false).unwrap());
+        let log =
+            |dev: &Ak820Max<Fake, FakeClock>| dev.link.as_ref().unwrap().0.transport.log.len();
+        let before = log(&dev);
+        dev.controls().unwrap();
+        assert_eq!(log(&dev), before);
+        assert_eq!(dev.stored.loaded(), (2, 0), "and the keymaps go on");
     }
 
     /// A sim whose link can reopen: each open takes the next reply list (IDENTIFY first); a
