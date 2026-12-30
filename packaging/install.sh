@@ -64,7 +64,7 @@ sed "s|^Exec=.*|Exec=$prefix/bin/rgbgui|" $app.desktop >"$tmp"
 put 644 "$tmp" "$prefix/share/applications/$app.desktop"
 put 644 rgbgui.svg "$prefix/share/icons/hicolor/scalable/apps/$app.svg"
 put 644 rgbgui-48.png "$prefix/share/icons/hicolor/48x48/apps/$app.png"
-for f in LICENSE THIRD-PARTY-LICENSES README.md; do
+for f in LICENSE THIRD-PARTY-LICENSES RUST-LIBRARY-LICENSES.html README.md; do
     put 644 "$f" "$prefix/share/doc/rgbgui/$f"
 done
 # Under lib/, not /etc, which stays the admin's (a file of the same name there wins).
