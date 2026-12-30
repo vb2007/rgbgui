@@ -8,8 +8,7 @@ use crate::macros::{self, MacroState};
 use crate::picture::{self, PictureState};
 use crate::record;
 use crate::{
-    AppWindow, Backend, Binding, Control, ControlKind, Device, DeviceState, Key, SavedScene,
-    SceneRow, Tray,
+    AppWindow, Backend, Control, ControlKind, Device, DeviceState, Key, SavedScene, SceneRow, Tray,
 };
 use rgbgui::config;
 use rgbgui::model::Fit;
@@ -911,8 +910,6 @@ pub fn connect(ui: &AppWindow) -> Connection {
     backend.on_set_choice(move |d, c, i| s(d, c, Value::Index(index(i))));
     let s = send.clone();
     backend.on_trigger(move |d, c| s(d, c, Value::Trigger));
-    let s = send.clone();
-    backend.on_set_binding(move |d, c, b, a| s(d, c, Value::Binding(index(b), index(a))));
     scenes_page(ui, &link, &tray_state);
     backend.on_color_hex(|c| hex(c).into());
     backend.set_version(env!("CARGO_PKG_VERSION").into());
@@ -1833,7 +1830,6 @@ fn from_text(c: &Control, i: usize, text: &str) -> Option<Value> {
             Value::KeyValue(i, option(&c.options)? as f32)
         }
         ControlKind::PerKeyValue => Value::KeyValue(i, text.trim().parse().ok()?),
-        ControlKind::ButtonMap => Value::Binding(i, option(&c.options)?),
         ControlKind::KeyMap => {
             let options: Vec<String> = c.options.iter().map(|o| o.to_string()).collect();
             Value::Action(i, keymap::parse_action(text, &options, c.max as usize)?)
@@ -1976,7 +1972,7 @@ fn compatible(a: &Control, b: &Control) -> bool {
 /// `c`, keeping `old`'s nested models where they still hold, so repeaters don't rebuild: a
 /// rebuilt row loses keyboard focus and closes its popup. A ComboBox given a new model would
 /// also reset an unknown (-1) selection to the first option. The options, a key grid's shape
-/// and its cells, bindings and keys are kept (the last three updated in place); step kinds and
+/// and its cells and keys are kept (the last two updated in place); step kinds and
 /// slot names are kept only while unchanged, and a change gets a new model (#245, #276).
 fn merged(old: Control, mut c: Control) -> Control {
     c.options = old.options;
@@ -1996,7 +1992,6 @@ fn merged(old: Control, mut c: Control) -> Control {
     (c.grid_rows, c.grid_cols, c.grid_allowed) =
         (old.grid_rows, old.grid_cols, old.grid_allowed.clone());
     c.cells = update_rows(&old.cells, c.cells, |_, _| {});
-    c.bindings = update_rows(&old.bindings, c.bindings, |_, _| {});
     // Selection and the pending mark live only in the UI; mark_pending recalculates the latter
     // after the sync.
     c.keys = update_rows(&old.keys, c.keys, |o, n| {
@@ -2258,14 +2253,6 @@ fn control(c: model::Control) -> Control {
             out.sent_count = led_count as i32; // until mark_pending
             out.max = max_leds as f32;
             out.colors = model(colors.into_iter().map(maybe));
-        }
-        Kind::ButtonMap { buttons, actions } => {
-            out.kind = ControlKind::ButtonMap;
-            out.bindings = model(buttons.into_iter().map(|(button, action)| Binding {
-                button: button.into(),
-                action: action as i32,
-            }));
-            out.options = model(actions.into_iter().map(SharedString::from));
         }
         Kind::KeyMap {
             keys,

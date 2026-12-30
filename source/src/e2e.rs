@@ -410,7 +410,6 @@ async fn scenario() {
         ControlKind::PerKey,
         ControlKind::Strip,
         ControlKind::PerKeyValue,
-        ControlKind::ButtonMap,
         ControlKind::KeyMap,
         ControlKind::Picture,
         ControlKind::Animation,
@@ -457,13 +456,8 @@ async fn scenario() {
     })
     .await;
     set(&ui, "mock:mouse/buttons/5", "Disabled");
-    until("binding", || {
-        control(&ui, "mock:mouse", "buttons")
-            .bindings
-            .row_data(5)
-            .unwrap()
-            .action
-            == 7
+    until("button set", || {
+        value(&ui, "mock:mouse/buttons/5") == "Disabled"
     })
     .await;
 
@@ -1184,24 +1178,6 @@ async fn scenario() {
     press(&ui, "mock:keyboard/key-mode/2");
     assert_eq!((apply(), says("1 key selected")), (Some(true), 1));
     assert_eq!(says("No keys selected"), none - 1);
-    // a mouse's keys are buttons (#502)
-    let rows = devices(&ui)
-        .into_iter()
-        .find(|d| d.id == "mock:keyboard")
-        .unwrap()
-        .controls;
-    let at = rows.iter().position(|c| c.id == "key-mode").unwrap();
-    let keys = rows.row_data(at).unwrap();
-    rows.set_row_data(
-        at,
-        Control {
-            of_buttons: true,
-            ..keys.clone()
-        },
-    );
-    by_label(&ui, "Apply Key mode to selected buttons");
-    assert_eq!(says("1 button selected"), 1);
-    rows.set_row_data(at, keys);
     by_label(&ui, "Apply Key mode to selected keys").invoke_accessible_default_action();
     until("key mode applied", || {
         let key = control(&ui, "mock:keyboard", "key-mode")
@@ -1394,31 +1370,22 @@ async fn scenario() {
         control(&ui, "mock:mouse", "rate").index == 3
     })
     .await;
-    // set-binding: the same on a button-map row (Left click → Right click)
+    // apply-action on a mouse's page, where the keys are called buttons (#502)
     element(&ui, "mock:mouse/buttons/0")
         .single_click(PointerEventButton::Left)
         .await;
-    key(&ui, &down);
-    key(&ui, &enter);
-    until("binding", || {
-        control(&ui, "mock:mouse", "buttons")
-            .bindings
-            .row_data(0)
-            .unwrap()
-            .action
-            == 1
-    })
-    .await;
-    // the row also changes locally at once; check it survives the device's next reply
+    assert_eq!(says("1 button selected, no action picked"), 1);
+    by_label(&ui, "Right click").invoke_accessible_default_action();
+    by_label(
+        &ui,
+        "Apply the picked action to the buttons selected in Buttons",
+    )
+    .invoke_accessible_default_action();
+    let left = || value(&ui, "mock:mouse/buttons/0");
+    until("left button set", || left() == "Right click").await;
+    // the key also changes locally at once; check it survives the device's next reply
     roundtrip(&ui, "mock:mouse", "dpi", "800").await;
-    assert_eq!(
-        control(&ui, "mock:mouse", "buttons")
-            .bindings
-            .row_data(0)
-            .unwrap()
-            .action,
-        1
-    );
+    assert_eq!(left(), "Right click");
     // last: the picker popup stays open after a pick
     // set-color: open the swatch's picker and press a preset
     press(&ui, "mock:mouse/color");
