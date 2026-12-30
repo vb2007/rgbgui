@@ -1981,6 +1981,54 @@ mod driver_tests {
     }
 
     #[test]
+    fn a_parameter_is_saved_with_the_effect_it_was_set_for() {
+        let _config = CONFIG.lock().unwrap_or_else(|e| e.into_inner());
+        let as_is: fn(&mut Sim) = |_| {};
+        let set = |control: &str, value| Command::Set {
+            device: ID.into(),
+            control: control.into(),
+            value,
+            seen: 0,
+        };
+        let saved = |control: &str| {
+            crate::config::load_in(crate::config::SETTINGS, ID)
+                .remove(control)
+                .unwrap_or_default()
+        };
+        let restore_on = (as_is, set(crate::restore::TOGGLE, Value::Bool(true)));
+        let blue = [
+            (as_is, set("primary.effect", Value::Index(1))),
+            (as_is, set("primary.color", Value::Color([0, 0, 255]))),
+        ];
+
+        // #551: restarted with the restore off, then on again, and only the period changed
+        let sim = g733(baseline()).1;
+        let mut steps = blue.to_vec();
+        steps.extend([
+            (Sim::reboot as fn(&mut Sim), Command::Refresh),
+            restore_on.clone(),
+            (as_is, set("primary.period", Value::Number(8.0))),
+        ]);
+        app_run(&sim, steps);
+        assert_eq!(saved("primary.effect"), "choice:Colour cycle");
+        let page = app_run(&sim, vec![]);
+        assert!(
+            matches!(find(&page, "primary.period"), Kind::Slider { value, .. } if *value == 8.0),
+            "and so at the next start"
+        );
+        crate::config::save_in(crate::config::SETTINGS, ID, &Default::default()).unwrap();
+
+        // a scene's colour belongs to the scene's effect, not to the one shown before it
+        let mut steps = blue.to_vec();
+        let scene = Scene::TwoColour([255, 0, 0], [0, 255, 0]);
+        steps.extend([restore_on, (as_is, Command::Scene(scene))]);
+        app_run(&g733(baseline()).1, steps);
+        assert_eq!(saved("primary.effect"), "choice:Breathing");
+        assert_eq!(saved("primary.color"), "color:00ff00");
+        crate::config::save_in(crate::config::SETTINGS, ID, &Default::default()).unwrap();
+    }
+
+    #[test]
     fn an_effect_that_wont_stick_is_restored_once_and_retried_once_through_the_worker() {
         use crate::worker::{self, Command, Update};
         let _config = CONFIG.lock().unwrap_or_else(|e| e.into_inner());

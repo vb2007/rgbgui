@@ -787,7 +787,9 @@ fn show_scene(
             let t = Instant::now();
             let state = slot.state(written, clock);
             read = t.elapsed();
-            for (control, value) in &accepted {
+            // backwards: a colour records the effect shown before the scene, then the scene's
+            // own effect, which comes first in a plan, replaces it (#551)
+            for (control, value) in accepted.iter().rev() {
                 slot.record(control, value, &before);
             }
             send(Update::Device(DeviceState { seq, ..state }));

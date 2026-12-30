@@ -64,9 +64,8 @@ impl Restore {
 
     /// Records a value `set` accepted, if `control` is one the device forgets. `controls` is
     /// the list the value was chosen from, for a choice's label. A zone's parameter
-    /// ("primary.period") also records the effect shown for its zone ("primary.effect") when
-    /// none is saved yet: after a power-on the driver may not know which effect it belongs to
-    /// (#290).
+    /// ("primary.period") also records the effect shown for its zone ("primary.effect"), which
+    /// it belongs to: after a power-on that isn't the saved one (#290, #551).
     pub fn record(
         &mut self,
         volatile: &[&str],
@@ -83,8 +82,9 @@ impl Restore {
         self.saved.insert(control.to_string(), text);
         if let Some((zone, _)) = control.split_once('.') {
             let id = format!("{zone}.effect");
-            if volatile.contains(&&*id)
-                && !self.saved.contains_key(&id)
+            // a chosen effect isn't replaced by the one shown before it
+            if control != id
+                && volatile.contains(&&*id)
                 && let Some(c) = controls.iter().find(|c| c.id == id)
                 && let Kind::Choice { index: Some(i), .. } = c.kind
                 && let Some(text) = encode(&Value::Index(i), Some(c))
@@ -358,7 +358,7 @@ mod tests {
     }
 
     #[test]
-    fn a_zones_parameter_records_the_effect_shown_unless_one_is_saved() {
+    fn a_zones_parameter_records_the_effect_shown() {
         let volatile = ["top.effect", "top.period", "speed"];
         let controls = |shown| {
             [
@@ -385,11 +385,18 @@ mod tests {
         };
         let mut r = saved(Some(1));
         assert_eq!(r.saved["top.effect"], "choice:Cycle");
-        // never over a saved one: a scene records its effect first, with an older list
         r.record(
             &volatile,
             "top.period",
             &Value::Number(2.0),
+            &controls(Some(0)),
+        );
+        assert_eq!(r.saved["top.effect"], "choice:Static", "not the saved one");
+        // an effect the user chose stays, whatever was shown before
+        r.record(
+            &volatile,
+            "top.effect",
+            &Value::Index(1),
             &controls(Some(0)),
         );
         assert_eq!(r.saved["top.effect"], "choice:Cycle");
