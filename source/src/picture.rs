@@ -4,7 +4,7 @@
 
 use crate::PictureEdit;
 use image::{DynamicImage, ImageDecoder, ImageReader, Limits};
-use rgbgui::model::{Control, Kind, Rgb, Value};
+use rgbgui::model::{Clearing, Control, Kind, Rgb, Value};
 use rgbgui::worker::{Status, Update};
 use slint::{Image, Rgb8Pixel, SharedPixelBuffer};
 use std::collections::HashMap;
@@ -134,8 +134,8 @@ pub struct PictureState {
     chosen: HashMap<(String, String), usize>,
     /// Loads started so far: a load's result counts only if it's still the latest.
     loads: u64,
-    /// When a write last left a screen disabled, or an animation upload last ran: it may be
-    /// cooling down for a while after.
+    /// When a write last left a screen disabled, or an animation upload or a clearing last ran:
+    /// it may be cooling down for a while after.
     disabled: Option<std::time::Instant>,
     /// A cooldown poll (a Refresh a second later) is scheduled; see glue's reply closure.
     pub polling: bool,
@@ -210,8 +210,8 @@ impl PictureState {
         })
     }
 
-    /// Whether a write left a screen disabled in the last 30 s, or an animation upload ran then,
-    /// so it's likely cooling down and worth asking again soon. Any write: the AK820's key
+    /// Whether a write left a screen disabled in the last 30 s, or an upload or a clearing ran
+    /// then, so it's likely cooling down and worth asking again soon. Any write: the AK820's key
     /// colours start its cooldown too (#499).
     pub fn cooling(&self) -> bool {
         self.disabled
@@ -235,21 +235,42 @@ impl PictureState {
     /// Settles an upload once its device's reply has come: on success the slot's preview is
     /// recorded; on a refusal the banner says why and the picture stays staged.
     pub fn observe(&mut self, update: &Update) {
-        // an animation goes out in idle time, so its end answers no write. Only that: an update
+        // these go out in idle time, so their end answers no write. Only that: an update
         // of any other kind could come from the poll itself and keep it going for ever
         let states = match update {
             Update::Devices(all) => &all[..],
             Update::Device(d) | Update::Pushed(d) => std::slice::from_ref(d),
             Update::Scene { .. } => &[],
         };
+        let clears = |c: &Control| {
+            matches!(
+                c.kind,
+                Kind::Picture {
+                    clearing: Clearing::Running,
+                    ..
+                }
+            )
+        };
         let runs = |c: &Control| {
-            let Kind::Animation { progress, .. } = &c.kind else {
-                return false;
-            };
-            progress.is_some()
+            matches!(
+                &c.kind,
+                Kind::Animation {
+                    progress: Some(_),
+                    ..
+                }
+            ) || clears(c)
         };
         if states.iter().flat_map(|d| &d.controls).any(runs) {
             self.disabled = Some(std::time::Instant::now());
+        }
+        // what was sent to a screen being cleared isn't there any more, or soon won't be
+        for d in states.iter().filter(|d| d.controls.iter().any(clears)) {
+            let before = self.sent.len();
+            self.sent.retain(|(device, ..), _| *device != d.id);
+            self.generation += i32::from(self.sent.len() < before);
+            if let Some(s) = self.staged.as_mut().filter(|s| s.device == d.id) {
+                s.done = None;
+            }
         }
         let Update::Device(d) = update else { return };
         let screen = |c: &Control| matches!(c.kind, Kind::Picture { .. }) && !c.enabled;
@@ -429,11 +450,43 @@ mod tests {
                     width: 2,
                     height: 1,
                     slots: vec!["Picture 1".into(), "Picture 2".into()],
+                    clearing: Clearing::No,
                 },
             )],
             seq,
             version: 0,
         })
+    }
+
+    /// #552: the page doesn't go on showing pictures that are being cleared.
+    #[test]
+    fn a_clearing_drops_what_was_sent_there() {
+        let mut s = PictureState::default();
+        let load = s.begin_load("d", "screen", "a.png").unwrap();
+        s.loaded(load, Ok(vec![[1, 2, 3]; 2]), 2, 1);
+        s.sending(1);
+        let mut state = reply(1, Status::Ok);
+        s.observe(&state);
+        let sent = |s: &PictureState| s.sent("d", "screen", 0).size().width;
+        assert!(sent(&s) == 2 && s.view().done && !s.cooling());
+        let Update::Device(d) = &mut state else {
+            unreachable!()
+        };
+        let Kind::Picture { clearing, .. } = &mut d.controls[0].kind else {
+            unreachable!()
+        };
+        *clearing = Clearing::Running;
+        let before = s.generation;
+        let Update::Device(d) = state else {
+            unreachable!()
+        };
+        // idle work comes as `Pushed`, twice a second: only the first one changes anything
+        for _ in 0..2 {
+            s.observe(&Update::Pushed(d.clone()));
+            assert_eq!(s.generation, before + 1);
+        }
+        assert!(sent(&s) == 0 && !s.view().done && s.view().loaded);
+        assert!(s.cooling(), "asks again soon after its end");
     }
 
     /// #499: the AK820's key colours start the screen's cooldown too, with no picture sent.

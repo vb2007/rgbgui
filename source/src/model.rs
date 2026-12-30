@@ -117,6 +117,7 @@ pub enum Kind {
         height: u16,
         /// One name per stored slot ("Picture 1").
         slots: Vec<String>,
+        clearing: Clearing,
     },
     /// A screen's one animation. Like `Picture` it can't be read back. An upload runs for
     /// minutes in the background; `Value::Trigger` cancels it.
@@ -465,6 +466,7 @@ impl Control {
                     width,
                     height,
                     slots,
+                    ..
                 },
                 Value::Picture(slot, pixels),
             ) if *slot < slots.len() && pixels.len() == *width as usize * *height as usize => {}
@@ -919,6 +921,15 @@ pub trait Device: Send {
 
 /// See `Device::watcher`.
 pub type Watcher = Box<dyn FnMut() -> io::Result<()> + Send>;
+
+/// Whether a screen's stored pictures are being emptied, in the background (#552).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Clearing {
+    No,
+    Running,
+    /// The last one ended whole, and nothing was uploaded in the background since.
+    Done,
+}
 
 /// Why a device may need its saved settings back.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1423,6 +1434,7 @@ mod tests {
             width: 4,
             height: 2,
             slots: vec!["Picture 1".into(), "Picture 2".into()],
+            clearing: Clearing::No,
         };
         let mut c = Control::new("screen", "Screen", kind.clone());
         c.apply(&Value::Picture(1, vec![[1, 2, 3]; 8])).unwrap();

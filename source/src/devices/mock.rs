@@ -2,8 +2,8 @@
 
 use super::g733_sound::{self, Eq, Status};
 use crate::model::{
-    Action, Control, Device, DeviceKind, Key, Kind, Macro, MacroSize, Rgb, Scene, ScenePlan, Step,
-    StepKind, Value, apply, refusal,
+    Action, Clearing, Control, Device, DeviceKind, Key, Kind, Macro, MacroSize, Rgb, Scene,
+    ScenePlan, Step, StepKind, Value, apply, refusal,
 };
 use std::io;
 
@@ -494,6 +494,7 @@ fn keyboard() -> Vec<Control> {
                 width: 128,
                 height: 128,
                 slots: (1..=5).map(|n| format!("Picture {n}")).collect(),
+                clearing: Clearing::No,
             },
         )
         .group("Screen"),
@@ -778,6 +779,7 @@ mod tests {
                 width: 0,
                 height: 0,
                 slots: vec![],
+                clearing: Clearing::No,
             },
             Kind::Animation {
                 width: 0,

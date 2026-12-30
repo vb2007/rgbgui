@@ -24,7 +24,8 @@ pub mod op {
     /// Factory reset (PROTOCOL.md §5.2): on no list, only `Link::factory_reset` sends it.
     pub const FACTORY_RESET: u8 = 0x02;
     /// Screen picture announce and data: on no allowlist; only `Link::upload_screen` (after
-    /// `screen_upload_ok`) and `Link::send_animation` (after `Animation::whole`) send them.
+    /// `screen_upload_ok`) and `Link::send_animation` (after either that or `Animation::whole`)
+    /// send them.
     pub const SCREEN_START: u8 = 0xA5;
     pub const SCREEN_DATA: u8 = 0x25;
 
@@ -633,8 +634,8 @@ pub const KEYS: &[KeyCap] = &[
 
 use super::{backup_root, write_backup};
 use crate::model::{
-    Action, Control, Device, DeviceKind, Key, Kind, Macro, MacroSize, Rgb, Scene, ScenePlan, Step,
-    StepKind, Value, after_write, is_refusal, refusal,
+    Action, Clearing, Control, Device, DeviceKind, Key, Kind, Macro, MacroSize, Rgb, Scene,
+    ScenePlan, Step, StepKind, Value, after_write, is_refusal, refusal,
 };
 use crate::transport::hidraw::{self, Hidraw};
 use std::collections::BTreeMap;
@@ -1519,6 +1520,7 @@ fn all_controls(revision: &str, state: &State, host: &Host) -> Vec<Control> {
                     width: SCREEN_SIDE as u16,
                     height: SCREEN_SIDE as u16,
                     slots: (1..=SCREEN_SLOTS).map(|n| format!("Picture {n}")).collect(),
+                    clearing: Clearing::No, // `animation_control` knows
                 },
             )
         }
@@ -3788,6 +3790,11 @@ struct Ak820Max<T: Transport, C: Clock> {
     /// The animation being uploaded (`background` sends it), and how the last one ended.
     animation: Option<animation::Animation>,
     animation_note: String,
+    /// What a reset also clears from the screen (`animation::CLEARS`), the clearing under way,
+    /// whose current place `animation` holds, and how the last one ended.
+    clear: usize,
+    clearing: Option<animation::Places>,
+    clear_note: String,
     /// Each key's last landed switch record, of this run or an earlier one (`load_values`).
     values: Vec<Option<HallKey>>,
 }
@@ -3836,6 +3843,9 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
             restore_left: String::new(),
             animation: None,
             animation_note: String::new(),
+            clear: 0,
+            clearing: None,
+            clear_note: String::new(),
             values: load_values(KEY_MODES_ID, 0),
         }
     }
@@ -4093,6 +4103,7 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
         self.backed_up.clear();
         self.restore_note.clear();
         self.restore_left.clear();
+        self.forget_uploads();
         self.reset_until = Some(self.clock.now() + RESET_QUIET);
         sent.map_err(|e| {
             let why = format!("the reset was sent, and the keyboard may have reset anyway ({e})");
@@ -4249,7 +4260,10 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
             if self.reset_until.is_some_and(|t| self.clock.now() < t) {
                 return Err(io::Error::new(
                     io::ErrorKind::WouldBlock,
-                    "the keyboard is resetting",
+                    match self.clearing {
+                        Some(_) => "the keyboard is resetting; its screen is cleared after that",
+                        None => "the keyboard is resetting",
+                    },
                 ));
             }
             self.reset_until = None;
@@ -4426,6 +4440,7 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
             &self.restore_note,
             &self.restore_left,
         ));
+        self.clear_controls(&mut controls);
         self.animation_control(&mut controls);
         controls
     }
@@ -4712,14 +4727,19 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
         true
     }
     fn scene(&self, scene: &Scene) -> ScenePlan {
-        if self.animation.is_some() {
-            return ScenePlan::unsupported(animation::BUSY);
+        if let Some(why) = self.busy() {
+            return ScenePlan::unsupported(why);
         }
         scene_plan(scene)
     }
     fn unsaved(&self) -> Option<String> {
         let pictures: Vec<_> = self.host.edits.keys().map(|n| picture_name(*n)).collect();
-        (!pictures.is_empty()).then(|| format!("key colours not applied ({})", pictures.join(", ")))
+        let edits = (!pictures.is_empty())
+            .then(|| format!("key colours not applied ({})", pictures.join(", ")));
+        let cut = "the screen still being cleared, which stays unfinished until you clear it again";
+        let cut = self.clearing.is_some().then(|| cut.to_string());
+        let lost: Vec<_> = edits.into_iter().chain(cut).collect();
+        (!lost.is_empty()).then(|| lost.join("; "))
     }
     fn id(&self) -> String {
         self.id.clone()
@@ -4737,17 +4757,27 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
 
     fn controls(&mut self) -> io::Result<Vec<Control>> {
         // right after a slice that only loaded keymaps or macros, the state read before holds;
-        // and no read goes between an animation's pages
-        if (std::mem::take(&mut self.cached) || self.animation.is_some())
+        // and no read goes between an animation's pages, or while the screen is cleared
+        if (std::mem::take(&mut self.cached) || self.busy().is_some())
             && let Some(state) = self.state.clone()
         {
             let revision = self.revision.clone();
             return Ok(self.assemble(&revision, &state));
         }
         let detection = !std::mem::replace(&mut self.detected, true);
+        // a keyboard that doesn't come back after a reset ends the clearing that waits for it
+        if let Some(e) = self.link().err() {
+            if self.reset_until.is_none() {
+                self.end_animation(Some(&e.to_string()));
+            }
+            return Err(e);
+        }
         let (link, revision) = self.link()?;
         let revision = revision.clone();
-        let state = read_state(link).inspect_err(|_| self.drop_link())?;
+        let state = read_state(link).inspect_err(|e| {
+            self.drop_link();
+            self.end_animation(Some(&e.to_string()));
+        })?;
         if let Some(m) = self.host.modes.get_mut(usize::from(state.led.mode)) {
             *m = Some(state.led);
         }
@@ -4784,10 +4814,13 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
     /// Loads keymaps and macros in idle time (#239), one layer or macro at a time: at least one
     /// a call, then none started once `budget` is used. `stop()` is checked before every
     /// transfer, and a unit it cuts short is dropped. A closed link waits for the next command.
-    /// An animation being uploaded goes first.
+    /// An animation being uploaded and a clearing of the screen go first.
     fn background(&mut self, budget: Duration, stop: &dyn Fn() -> bool) -> io::Result<bool> {
-        if self.animation.is_some() {
-            self.animation_slice(budget, stop);
+        if self.busy().is_some() {
+            match self.animation {
+                Some(_) => self.animation_slice(budget, stop),
+                None => self.next_place(budget, stop),
+            }
             return Ok(true);
         }
         let Some((link, _)) = self.link.as_mut() else {
@@ -4821,7 +4854,7 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
     fn set(&mut self, control: &str, value: &Value) -> io::Result<()> {
         // or it broke off with this command already waiting: how it ended isn't shown yet, and a
         // read that fails now would leave the page with a running upload
-        if self.animation.is_some() || self.cached && self.link.is_none() {
+        if self.busy().is_some() || self.cached && self.link.is_none() {
             return self.set_during_animation(control, value);
         }
         self.cached = false; // the read-back after a write reads the board
@@ -4841,6 +4874,23 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
                 format!("{control}: {value:?} not valid"),
             )
         };
+        // what this id's question said (`clear_controls`): a reset first? the animation too?
+        let clear = match control {
+            "factory_reset@2" => Some((true, false)),
+            "factory_reset@3" => Some((true, true)),
+            "clear_screen@2" => Some((false, false)),
+            "clear_screen@3" => Some((false, true)),
+            _ => None,
+        };
+        if let (Some((reset, animation)), Value::Trigger) = (clear, value) {
+            if reset {
+                self.factory_reset()?;
+            } else {
+                self.link()?;
+            }
+            self.start_clearing(animation);
+            return Ok(());
+        }
         let (control, effect) = match control.strip_prefix("direction@") {
             Some(mode) => ("direction", mode.parse::<u8>().ok()),
             None => (control, None),
@@ -4938,7 +4988,16 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
             (animation::ID, Value::Animation(frames, delay)) => {
                 self.start_animation(frames, *delay)
             }
-            (animation::ID, Value::Trigger) => Ok(()), // a cancel that came after the last page
+            // a cancel that came after the last page
+            (animation::ID | animation::STOP, Value::Trigger) => Ok(()),
+            (animation::CLEAR, Value::Index(i)) => {
+                if *i >= animation::CLEARS.len() {
+                    return Err(invalid());
+                }
+                self.clear = *i;
+                self.cached = self.link.is_some(); // nothing on the board changed
+                Ok(())
+            }
             ("screen_clock", Value::Trigger) => {
                 let (year, rest) = local_time()?;
                 let report = encode_clock(year, rest).ok_or_else(invalid)?;
@@ -5205,6 +5264,7 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
 #[cfg(test)]
 mod tests {
     mod animation;
+    mod clearing;
     mod macros;
     mod pictures;
 
