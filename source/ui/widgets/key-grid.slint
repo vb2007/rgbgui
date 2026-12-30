@@ -103,7 +103,7 @@ export component KeyGridEditor inherits VerticalLayout {
 
                 for k in min(2, root.width-cols - line * 2): cell := VerticalLayout {
                     property <int> c: line * 2 + k;
-                    min-width: 10.5rem; // the two lines' columns line up
+                    min-width: min(10.5rem, 310px); // the two lines' columns line up
                     alignment: end; // boxes line up under labels of one or two lines
                     spacing: 2px;
 
