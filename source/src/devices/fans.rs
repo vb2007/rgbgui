@@ -13,11 +13,11 @@
 use crate::fand::client::{request as fand, socket as fand_socket};
 use crate::fand::control::{Curve, FLOOR};
 use crate::fand::other_talkers;
-use crate::model::{Control, Device, DeviceKind, Kind, Value, is_refusal, refusal};
+use crate::model::{Control, Device, DeviceKind, Kind, Value, Watcher, is_refusal, refusal};
 use crate::nvml;
 use serde_json::{Value as Json, json};
 use std::collections::HashMap;
-use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel};
 use std::time::{Duration, Instant};
 use std::{
     fs, io,
@@ -44,6 +44,7 @@ pub fn probe() -> io::Result<Vec<Box<dyn Device>>> {
         nvidia,
         stuck: Stuck::new(),
         fand: fand_socket(),
+        picked: None,
     })])
 }
 
@@ -52,7 +53,14 @@ pub struct Fans {
     stuck: Stuck,
     /// rgbgui-fand's socket.
     fand: PathBuf,
+    /// Tells the watcher that a curve was picked.
+    picked: Option<Sender<()>>,
 }
+
+/// After a pick the page is read this often, until the helper is done with its check of the fan
+/// (about 10 s): the timed refresh alone would show "proving" for up to 30 s.
+const READS: u32 = 4;
+const READ_EVERY: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 4000 });
 
 /// The NVIDIA readout's source: no NVIDIA GPU, NVML not loaded yet, loaded, or why it failed.
 enum Nvidia {
@@ -119,7 +127,7 @@ impl Device for Fans {
             .strip_prefix(FAN)
             .and_then(|c| c.rsplit_once(CURVE))
             .unwrap_or_default();
-        match (row, own_at(row), value) {
+        let done = match (row, own_at(row), value) {
             ("", _, Value::Index(i)) if !fan.is_empty() => {
                 set_curve(&self.fand, fan, Change::Pick(*i))
             }
@@ -128,7 +136,29 @@ impl Device for Fans {
                 io::ErrorKind::Unsupported,
                 "only the fan curves can be set",
             )),
+        };
+        if let (Ok(()), Some(picked)) = (&done, &self.picked) {
+            let _ = picked.send(());
         }
+        done
+    }
+
+    fn watcher(&mut self) -> Option<Watcher> {
+        let (picked, picks) = channel();
+        self.picked = Some(picked.clone());
+        let mut left = 0;
+        Some(Box::new(move || {
+            let _open = &picked; // without the device it waits on, like every other watcher
+            if left == 0 {
+                let _ = picks.recv();
+                left = READS;
+            }
+            while picks.recv_timeout(READ_EVERY).is_ok() {
+                left = READS;
+            }
+            left -= 1;
+            Ok(())
+        }))
     }
 }
 
@@ -1261,11 +1291,7 @@ mod tests {
 
     #[test]
     fn only_fan_curves_can_be_set() {
-        let mut f = Fans {
-            stuck: Stuck::new(),
-            nvidia: Nvidia::Absent,
-            fand: "/nonexistent".into(),
-        };
+        let mut f = fans_at("/nonexistent".into());
         for (control, value) in [
             ("x", Value::Index(1)),
             ("fand:nvml@0000:01:00.0/fan0.curve", Value::Trigger),
@@ -1278,11 +1304,7 @@ mod tests {
     #[test]
     fn without_an_nvidia_card_no_command_is_offered() {
         let missing = Sock::new("no-nvidia");
-        let mut f = Fans {
-            stuck: Stuck::new(),
-            nvidia: Nvidia::Absent,
-            fand: missing.path(),
-        };
+        let mut f = fans_at(missing.path());
         let shown = f.controls().unwrap();
         let fand = shown.iter().find(|c| c.id == "fand").unwrap();
         assert_eq!(readout(fand), NVIDIA_ONLY);
@@ -1490,11 +1512,7 @@ mod tests {
     #[test]
     fn a_curve_without_a_helper_fails_with_the_sections_words_not_as_a_lost_device() {
         let missing = Sock::new("set-missing");
-        let mut f = Fans {
-            stuck: Stuck::new(),
-            nvidia: Nvidia::Absent,
-            fand: missing.path(),
-        };
+        let mut f = fans_at(missing.path());
         let e = f
             .set("fand:nvml@0000:01:00.0/fan0.curve", &Value::Index(1))
             .unwrap_err();
@@ -1617,11 +1635,7 @@ mod tests {
     #[test]
     fn a_preset_sends_its_curve_with_the_fans_own_sensor_and_automatic_releases() {
         let (sock, asked) = canned("send", status(json!([]), false));
-        let mut f = Fans {
-            stuck: Stuck::new(),
-            nvidia: Nvidia::Absent,
-            fand: sock.path(),
-        };
+        let mut f = fans_at(sock.path());
         let gpu = "nvml@0000:01:00.0/fan1";
         let header = "it8689@it87.2624/pwm2";
         f.set(&format!("fand:{gpu}.curve"), &Value::Index(1))
@@ -1757,11 +1771,7 @@ mod tests {
                 .2
         };
         assert_eq!(curve(&fan_control(&path)), "Automatic");
-        let mut f = Fans {
-            stuck: Stuck::new(),
-            nvidia: Nvidia::Absent,
-            fand: path.clone(),
-        };
+        let mut f = fans_at(path.clone());
         // Automatic on a fan that was never controlled: the helper says "not controlled"
         f.set("fand:nvml@0000:01:00.0/fan1.curve", &Value::Index(0))
             .unwrap();
@@ -1794,6 +1804,35 @@ mod tests {
         assert_eq!(of("GPU fan 1")[1].1, "automatic");
     }
 
+    fn fans_at(fand: PathBuf) -> Fans {
+        Fans {
+            stuck: Stuck::new(),
+            nvidia: Nvidia::Absent,
+            fand,
+            picked: None,
+        }
+    }
+
+    #[test]
+    fn a_picked_curve_has_the_page_read_a_few_times() {
+        let sock = real_helper("watched", false, 1.0);
+        let mut f = fans_at(sock.path());
+        let mut watch = f.watcher().unwrap();
+        let (tx, reads) = channel();
+        std::thread::spawn(move || while watch().is_ok() && tx.send(()).is_ok() {});
+        let count = || {
+            let first = reads.recv_timeout(Duration::from_secs(10));
+            let more = std::iter::from_fn(|| reads.recv_timeout(Duration::from_secs(1)).ok());
+            first.map_or(0, |()| 1 + more.count() as u32)
+        };
+        f.set("fand:nvml@0000:01:00.0/fan0.curve", &Value::Index(1))
+            .unwrap();
+        assert_eq!(count(), READS);
+        f.set("fand:nvml@0000:01:00.0/fan0.curve", &Value::Index(9))
+            .unwrap_err();
+        assert!(reads.recv_timeout(Duration::from_millis(300)).is_err());
+    }
+
     /// The first fan's choice, and its sliders' speeds.
     fn own_curve(path: &Path) -> (String, Vec<String>) {
         let rows = shown_fans(&fan_control(path)).into_iter();
@@ -1808,11 +1847,7 @@ mod tests {
         const FAN0: &str = "fand:nvml@0000:01:00.0/fan0.curve";
         let sock = real_helper("own", false, 1.0);
         let path = sock.path();
-        let fans = || Fans {
-            stuck: Stuck::new(),
-            nvidia: Nvidia::Absent,
-            fand: path.clone(),
-        };
+        let fans = || fans_at(path.clone());
         let mut f = fans();
         let shows = |choice: &str, duties: &[&str], at: &str| {
             let (now, sliders) = own_curve(&path);
@@ -1906,11 +1941,7 @@ mod tests {
                     "30 °C → 20 %, 50 °C → 52 %, 90 °C → 100 %"
                 )
             );
-            let mut f = Fans {
-                stuck: Stuck::new(),
-                nvidia: Nvidia::Absent,
-                fand: sock.path(),
-            };
+            let mut f = fans_at(sock.path());
             f.set(&format!("fand:{FAN}.curve{slider}"), &value).unwrap();
             let asked = asked.lock().unwrap();
             let mut sent = asked.iter().filter(|r| r["cmd"] != "status").cloned();
@@ -1946,11 +1977,7 @@ mod tests {
         // writes that change nothing: the helper hands the fan back, with its reason
         let sock = real_helper("handed-back", true, 3.0);
         let path = sock.path();
-        let mut f = Fans {
-            stuck: Stuck::new(),
-            nvidia: Nvidia::Absent,
-            fand: path.clone(),
-        };
+        let mut f = fans_at(path.clone());
         f.set("fand:nvml@0000:01:00.0/fan0.curve", &Value::Index(1))
             .unwrap();
         let mut shown = Vec::new();
@@ -1999,6 +2026,7 @@ mod tests {
                 Nvidia::Absent
             },
             fand: PathBuf::new(),
+            picked: None,
         };
         for c in f.controls().unwrap() {
             println!("{:?} | {} | {}", c.group, c.label, readout(&c));
