@@ -2835,7 +2835,9 @@ async fn large_font(ui: &AppWindow) {
     assert!(end("Open repository") < end("Close"));
     by_label(ui, "Close").invoke_accessible_default_action();
     // a long message in the banner scrolls there, with its last line above the window's edge (#665)
+    resize(960.0, 2000.0); // so that the list shows the device's row, whatever the font
     select(ui, "mock:ram").await;
+    resize(960.0, 520.0);
     sleep(PAUSE).await;
     let banner = || {
         let e = element(ui, "status:mock:ram");
