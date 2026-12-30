@@ -606,6 +606,11 @@ fn scene_words(scene: &Scene) -> String {
     }
 }
 
+/// What the Scenes page says while the scene is under way.
+fn sent(scene: &Scene) -> SharedString {
+    format!("{}: sent to the devices…", scene_words(scene)).into()
+}
+
 /// The tray's saved entries: the first `TRAY_SAVED` names; the rest are on the page.
 fn tray_names(saved: &[(String, Scene)]) -> Vec<SharedString> {
     let shown = saved.iter().take(rgbgui::scene::TRAY_SAVED);
@@ -666,10 +671,9 @@ fn scenes_page(ui: &AppWindow, link: &Arc<Mutex<Link>>, state: &Arc<Mutex<TraySt
         move |scene: Scene| {
             // until the result comes: the last scene's would pass for this one's, and one that
             // reads the same wouldn't be announced (#666)
-            let sent = format!("{}: sent to the devices…", scene_words(&scene));
             let done = link.lock().unwrap().send(Command::Scene(scene));
             if let (Some(_), Some(ui)) = (done, weak.upgrade()) {
-                ui.global::<Backend>().set_scene_summary(sent.into());
+                ui.global::<Backend>().set_scene_summary(sent(&scene));
             }
         }
     };
@@ -850,9 +854,13 @@ pub fn connect(ui: &AppWindow) -> Connection {
                         }
                     })
                     .collect();
-                // a scene sent since is under way: the page keeps saying so (#844)
-                if l.lock().unwrap().scene.is_none() {
-                    let b = ui.global::<Backend>();
+                let b = ui.global::<Backend>();
+                let next = l.lock().unwrap().scene;
+                // a scene sent since is under way: the page says so (#844), also of one from the
+                // tray or `--scene`
+                if let Some((_, next)) = next {
+                    b.set_scene_summary(sent(&next));
+                } else {
                     b.set_scene_results(ModelRc::new(VecModel::from(rows)));
                     b.set_scene_summary(results_summary(&scene, &results).into());
                 }
@@ -861,17 +869,14 @@ pub fn connect(ui: &AppWindow) -> Connection {
                 t.lock().unwrap().scene = Some(line);
             }
         }
-        let state = t.lock().unwrap();
-        if let Some(tray) = state.tray.as_ref().and_then(|w| w.upgrade()) {
-            let reading = devices.iter().filter(|d| d.reading).count();
-            let list: Vec<_> = devices.iter().map(|d| (d.name, d.state)).collect();
-            tray.set_status(tray_status(&list, reading, state.scene.as_deref()).into());
-        }
-        drop(state);
         follow_grid(&ui, &mut gs.lock().unwrap());
-        let link = l.lock().unwrap();
+        let mut link = l.lock().unwrap();
         mark_pending(&model, &link);
         hold_batch_errors(devices, &link);
+        if !link.applied.is_empty() {
+            let said = std::mem::take(&mut link.applied);
+            ui.global::<Backend>().set_applied(said.into());
+        }
         // an open quit question: an upload that ends meanwhile can't be cut short any more
         let backend = ui.global::<Backend>();
         let mut quit = false;
@@ -886,6 +891,14 @@ pub fn connect(ui: &AppWindow) -> Connection {
             backend.set_unsaved(lost.into());
         }
         drop(link);
+        // after hold_batch_errors, whose errors count too
+        let state = t.lock().unwrap();
+        if let Some(tray) = state.tray.as_ref().and_then(|w| w.upgrade()) {
+            let reading = devices.iter().filter(|d| d.reading).count();
+            let list: Vec<_> = devices.iter().map(|d| (d.name, d.state)).collect();
+            tray.set_status(tray_status(&list, reading, state.scene.as_deref()).into());
+        }
+        drop(state);
         // A screen cooling down after an upload reads as disabled; ask again shortly rather
         // than at the next periodic refresh, so it's usable as soon as it is (for 30 s after
         // a write, so a screen disabled for another reason isn't polled for ever).
@@ -1048,37 +1061,30 @@ pub fn connect(ui: &AppWindow) -> Connection {
     });
     let (l, f, weak) = (link.clone(), found.clone(), ui.as_weak());
     backend.on_set_selected_keys(move |d, c, v| {
-        let keys = f(&d, &c)
-            .map(|c| c.keys.iter().collect())
-            .unwrap_or(Vec::<Key>::new());
-        // one batch, so a key's refusal stays on the banner past the next key's success
+        let (Some(control), Some(ui)) = (f(&d, &c), weak.upgrade()) else {
+            return;
+        };
+        let backend = ui.global::<Backend>();
+        backend.set_applied("".into()); // or the same words a second time would stay silent
         let mut link = l.lock().unwrap();
-        let first = link.sent + 1;
-        for k in keys.iter().filter(|k| k.selected) {
-            link.set(&d, &c, Value::KeyValue(index(k.led), v));
-        }
-        link.batch(&d, first);
-        if let Some(ui) = weak.upgrade() {
-            mark_pending(&ui.global::<Backend>().get_devices(), &link);
-        }
+        link.apply(&d, &control, |key| Value::KeyValue(key, v));
+        mark_pending(&backend.get_devices(), &link);
     });
     let (l, weak) = (link.clone(), ui.as_weak());
     backend.on_apply_action(move |d, c, named, chord| {
         let Some(ui) = weak.upgrade() else { return };
-        let devices = ui.global::<Backend>().get_devices();
+        let backend = ui.global::<Backend>();
+        let devices = backend.get_devices();
         let Some(control) = find(&devices, &d, &c).filter(|c| !c.disabled) else {
             return;
         };
+        backend.set_applied("".into());
         let action = match usize::try_from(named) {
             Ok(i) => model::Action::Named(i),
             Err(_) => model::Action::Keys(chord.iter().map(|u| u as u32).collect()),
         };
         let mut link = l.lock().unwrap();
-        let first = link.sent + 1;
-        for k in control.keys.iter().filter(|k| k.selected) {
-            link.set(&d, &c, Value::Action(index(k.led), action.clone()));
-        }
-        link.batch(&d, first);
+        link.apply(&d, &control, |key| Value::Action(key, action.clone()));
         mark_pending(&devices, &link);
     });
     let f = found.clone();
@@ -1342,13 +1348,15 @@ struct Link {
     /// device → the per-key batch last applied to it: its last command's number, and the
     /// first refusal among its replies, which the banner keeps (see `Batch`).
     batches: HashMap<String, Batch>,
+    /// What to say about a batch that has just run without an error (see `Batch::applied`).
+    applied: String,
     /// The highest command number a reply has answered: below `written`, writes are queued.
     answered: u64,
     /// The number of the last write sent (any command but a Refresh or a Restore).
     written: u64,
-    /// The last scene sent, until its report comes: each device it writes answers with its
-    /// number before that (#529).
-    scene: Option<u64>,
+    /// The last scene sent, with its number, until its report comes: each device it writes
+    /// answers with that number before (#529).
+    scene: Option<(u64, Scene)>,
     /// While closing: the number of the Refresh sent as a barrier. Its list means every
     /// earlier command has run, including writes to a device that never replies.
     closing: Option<u64>,
@@ -1374,6 +1382,8 @@ struct Batch {
     /// Its writes' command numbers, and how many of them the device took.
     writes: Vec<u64>,
     done: usize,
+    /// What a screen reader hears if all of it was taken: "Layer 1: applied to 3 keys".
+    applied: String,
 }
 
 impl Batch {
@@ -1393,11 +1403,14 @@ impl Link {
     fn send(&mut self, command: Command) -> Option<u64> {
         // a Restore gets no reply when no device can restore, so nothing may wait on it
         let write = !matches!(command, Command::Refresh | Command::Restore);
-        let scene = matches!(command, Command::Scene(_));
+        let scene = match command {
+            Command::Scene(scene) => Some(scene),
+            _ => None,
+        };
         self.tx.as_ref()?.send(command).ok()?;
         self.sent += 1;
-        if scene {
-            self.scene = Some(self.sent);
+        if let Some(scene) = scene {
+            self.scene = Some((self.sent, scene));
         }
         if write {
             self.written = self.sent;
@@ -1479,6 +1492,24 @@ impl Link {
         self.batches.insert(device.into(), batch);
     }
 
+    /// Writes a value to every selected key, as one batch: a key's refusal stays on the banner
+    /// past the next key's success.
+    fn apply(&mut self, device: &str, control: &Control, value: impl Fn(usize) -> Value) {
+        let first = self.sent + 1;
+        for k in control.keys.iter().filter(|k| k.selected) {
+            self.set(device, &control.id, value(index(k.led)));
+        }
+        self.batch(device, first);
+        let n = self.sent + 1 - first;
+        let noun = if control.of_buttons { "button" } else { "key" };
+        let plural = if n == 1 { "" } else { "s" };
+        let said = &mut self.batches.get_mut(device).unwrap().applied;
+        if !said.is_empty() {
+            said.push_str(". "); // the batch before, still running
+        }
+        *said += &format!("{}: applied to {n} {noun}{plural}", control.spoken);
+    }
+
     /// Writes every LED of a strip or of the keys, as one batch: one LED's error stays on the
     /// banner past the next one's success (#825).
     fn fill(&mut self, device: &str, control: &Control, rgb: Rgb) {
@@ -1556,7 +1587,7 @@ impl Link {
         };
         self.answered = self.answered.max(seq);
         let part = matches!(update, Update::Device(_));
-        self.scene = self.scene.filter(|&n| n > seq || part && n == seq);
+        self.scene = self.scene.filter(|&(n, _)| n > seq || part && n == seq);
         // a batch's refusal holds until something after the batch has replied
         let after = |b: &Batch, seq: u64| seq > b.last;
         match update {
@@ -1587,10 +1618,11 @@ impl Link {
                     }
                 }
                 // the count joins the message only now, so the time to read it starts here
-                if let Some(b) = self.batches.get_mut(&d.id).filter(|b| d.seq == b.last)
-                    && let Some((_, _, at)) = &mut b.error
-                {
-                    *at = Instant::now();
+                if let Some(b) = self.batches.get_mut(&d.id).filter(|b| d.seq == b.last) {
+                    match &mut b.error {
+                        Some((_, _, at)) => *at = Instant::now(),
+                        None => self.applied = std::mem::take(&mut b.applied),
+                    }
                 }
             }
             Update::Pushed(_) => {}
@@ -2301,7 +2333,7 @@ fn name_repeats(controls: &mut [Control]) {
 /// Whether a screen reader speaks the changes of the readout `id`: those that say how something
 /// ended or what went wrong. Not the values a refresh changes (temperatures, speeds, batteries).
 fn announced(id: &str) -> bool {
-    matches!(id, "status" | "macro_note" | "fand:failsafe") || id.ends_with(".state")
+    matches!(id, "status" | "macro_note" | "fand:failsafe" | "keys_state") || id.ends_with(".state")
 }
 
 fn control(c: model::Control) -> Control {
@@ -2552,6 +2584,7 @@ mod tests {
         let sound = include_str!("devices/g733_sound.rs");
         let g502 = include_str!("devices/g502.rs");
         let steam = include_str!("devices/steam_controller.rs");
+        let ak820 = include_str!("devices/ajazz_ak820_max.rs");
         for (driver, id, spoken) in [
             (fans, "{FAN}{id}.state", true),
             (fans, "fand:failsafe", true),
@@ -2559,6 +2592,9 @@ mod tests {
             (sound, "status", true),
             (g502, "status", true),
             (g502, "macro_note", true),
+            (ak820, "keys_state", true),
+            (ak820, "screen_state", false), // the upload's own lines are spoken
+            (ak820, "keymap_state", false), // counts while the keymap loads
             (fans, "{FAN}{id}.duty", false),
             (fans, "{FAN}{id}.custom", false),
             (g733, "battery", false),
@@ -2570,6 +2606,7 @@ mod tests {
                 format!("Control::new(\"{id}\","),
                 format!("Control::new(&format!(\"{id}\"),"),
                 format!("letid=format!(\"{id}\");"),
+                format!("readout(\"{id}\","),
             ];
             assert!(made.iter().any(|m| code.contains(m)), "{id}: renamed?");
             let c = control(model::Control::new(id, "A", Kind::Readout("b".into())));
@@ -4566,6 +4603,44 @@ mod tests {
             "an old refusal stuck"
         );
         h.reply();
+        h.link.tx = None;
+        h.worker.join().unwrap();
+    }
+
+    /// #897: an "Apply to selected keys" is spoken when its last key has been taken, not before,
+    /// and never when one was refused. One that joins a running one doesn't silence it.
+    #[test]
+    fn a_whole_batch_is_said_once_it_has_run() {
+        const KB: &str = "mock:keyboard";
+        let mut h = Harness::gating("mock:mouse"); // the keyboard runs freely
+        let control = |label: &str, leds: &[i32]| {
+            let key = |&led| Key {
+                led,
+                selected: true,
+                ..Default::default()
+            };
+            Control {
+                id: "layer1".into(),
+                spoken: label.into(),
+                keys: model(leds.iter().map(key)),
+                ..Default::default()
+            }
+        };
+        let action = |key| Value::Action(key, model::Action::Named(1));
+        h.link.apply(KB, &control("Layer 1", &[0, 1]), action);
+        h.reply();
+        assert_eq!(h.link.applied, "", "said before the last key");
+        h.link.apply(KB, &control("Taps", &[2]), action);
+        h.reply();
+        h.reply();
+        let said = std::mem::take(&mut h.link.applied);
+        assert_eq!(said, "Layer 1: applied to 2 keys. Taps: applied to 1 key");
+        let fn_key = 58; // the mock refuses to remap Fn
+        h.link.apply(KB, &control("Layer 1", &[fn_key, 0]), action);
+        h.reply();
+        h.reply();
+        assert_eq!(h.link.applied, "", "a refused key is the banner's");
+        h.gate = None;
         h.link.tx = None;
         h.worker.join().unwrap();
     }

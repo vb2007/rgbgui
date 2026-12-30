@@ -682,6 +682,8 @@ async fn scenario() {
         action(2) == "Vol -" && action(4) == "Vol -" && !pending(2) && !pending(4)
     })
     .await;
+    let applied = || ui.global::<Backend>().get_applied();
+    assert_eq!(applied(), "Layer 1: applied to 2 keys");
     for pos in [0, 1, 3, 5] {
         assert_eq!(action(pos), before[pos], "key {pos} changed");
     }
@@ -1499,6 +1501,7 @@ async fn scenario() {
     .invoke_accessible_default_action();
     let left = || value(&ui, "mock:mouse/buttons/0");
     until("left button set", || left() == "Right click").await;
+    assert_eq!(applied(), "Buttons: applied to 1 button");
     // the key also changes locally at once; check it survives the device's next reply
     roundtrip(&ui, "mock:mouse", "dpi", "800").await;
     assert_eq!(left(), "Right click");
@@ -1833,16 +1836,23 @@ async fn scenario() {
         summary()
     );
     until("the same result", || summary() == first).await;
-    // another scene, and this one while that runs: the other's result isn't shown (#844). The
-    // slow saves (100 ms each) keep the two results apart.
+    // another scene, and this one while that runs: the other's result isn't shown (#844), and the
+    // page names this one, also when it comes from the tray or `--scene` (#891). The slow saves
+    // (100 ms each) keep the two results apart.
     set(&ui, "scenes/kind", "Off");
     press(&ui, "scenes/apply");
     for _ in 0..3 {
         ui.global::<Backend>()
             .invoke_trigger("mock:keyboard".into(), "save".into());
     }
+    assert_eq!(summary(), "Off: sent to the devices…");
+    let next = rgbgui::model::Scene::Static([10, 11, 12]);
+    assert!(connection.sender()(rgbgui::worker::Command::Scene(next)));
+    until("the next one's name", || {
+        summary() == "One colour #0a0b0c: sent to the devices…"
+    })
+    .await;
     set(&ui, "scenes/kind", "One colour");
-    press(&ui, "scenes/apply");
     until("a result", || summary().contains("shown on")).await;
     assert_eq!(summary(), first);
     let description = |id: &str| {
@@ -2418,9 +2428,11 @@ async fn scenario() {
     crate::glue::bring_forward(&ui).unwrap();
     let send = connection.sender();
     page_starts_at_top(&ui, || assert!(send(rgbgui::worker::Command::Refresh))).await;
+    page_keeps_its_end(&ui).await;
     page_keys(&ui).await;
     device_list_follows(&ui).await;
     page_follows_the_cursor(&ui).await;
+    click_keeps_the_page(&ui).await;
     sliders(&ui).await;
     crate::glue::bring_forward(&ui).unwrap();
     select(&ui, "mock:motherboard").await;
@@ -2582,6 +2594,70 @@ async fn page_follows_the_cursor(ui: &AppWindow) {
     ui.window().set_size(size);
 }
 
+/// A click on a key or an LED gives the picture the focus. With the picture's last row below the
+/// window's edge, the page stays where it is, so that a second click hits the same one.
+async fn click_keeps_the_page(ui: &AppWindow) {
+    let size = ui.window().size();
+    let count = control(ui, "mock:motherboard", "dled1").value;
+    let keys = control(ui, "mock:keyboard", "keys").keys;
+    let lowest = keys.iter().max_by(|a, b| a.y.total_cmp(&b.y)).unwrap().led;
+    let first = keys.iter().next().unwrap().led;
+    for (device, picture, first, last) in [
+        ("mock:motherboard", "dled1", 0, 119),
+        ("mock:keyboard", "keys", first, lowest),
+    ] {
+        (ui.window()).set_size(slint::LogicalSize::new(1400.0, 6000.0));
+        select(ui, device).await;
+        if device == "mock:motherboard" {
+            set(ui, "mock:motherboard/dled1/count", "120");
+            until("120 LEDs", || control(ui, device, picture).value == 120.0).await;
+        }
+        (ui.window()).set_size(slint::LogicalSize::new(960.0, 460.0));
+        let y = |led: i32| {
+            find(ui, &format!("{device}/{picture}/{led}")).map(|e| e.absolute_position().y)
+        };
+        let scroll = |delta_y| {
+            let position = slint::LogicalPosition::new(700.0, 400.0);
+            let event = slint::platform::WindowEvent::PointerScrolled {
+                position,
+                delta_x: 0.0,
+                delta_y,
+            };
+            ui.window().dispatch_event(event);
+        };
+        // only what is in view is found; the page ends at 436
+        until("the last row", || {
+            y(last).is_some() || {
+                scroll(-20.0);
+                false
+            }
+        })
+        .await;
+        scroll(430.0 - y(last).unwrap());
+        until("the last row cut", || {
+            y(last).is_some_and(|y| (y - 430.0).abs() < 0.5)
+        })
+        .await;
+        let at = y(first).expect("the first row in view");
+        assert!(at > 150.0, "{device}: the first row is cut at {at}");
+        sleep(PAUSE).await;
+        element(ui, &format!("{device}/{picture}/{first}"))
+            .single_click(PointerEventButton::Left)
+            .await;
+        sleep(Duration::from_millis(500)).await; // Slint scrolls smoothly to what gains the focus
+        assert_eq!(y(first), Some(at), "{device}: the click scrolled the page");
+    }
+    ui.window()
+        .set_size(slint::LogicalSize::new(1400.0, 6000.0));
+    select(ui, "mock:motherboard").await;
+    set(ui, "mock:motherboard/dled1/count", &count.to_string());
+    until("the LED count", || {
+        control(ui, "mock:motherboard", "dled1").value == count
+    })
+    .await;
+    ui.window().set_size(size);
+}
+
 /// Another device's page starts at its top, however far the one before was scrolled; a refresh of
 /// the same device moves nothing (#622).
 async fn page_starts_at_top(ui: &AppWindow, refresh: impl Fn()) {
@@ -2632,6 +2708,64 @@ async fn page_starts_at_top(ui: &AppWindow, refresh: impl Fn()) {
         until("the page at its top after Scenes", || y(id) == at).await;
     }
     select(ui, "mock:mouse").await;
+    ui.window().set_size(size);
+}
+
+/// The page never stands beyond its end when the window grows or rows go, but rows that are
+/// exchanged for others, as with another picture of the keys, leave it where it is.
+async fn page_keeps_its_end(ui: &AppWindow) {
+    let backend = ui.global::<Backend>();
+    let size = ui.window().size();
+    let tall = |h: f32| {
+        ui.window().set_size(slint::LogicalSize::new(1100.0, h));
+        frame(ui);
+    };
+    select(ui, "mock:keyboard").await;
+    tall(600.0);
+    barrier(ui).await; // no reply of the worker's comes later
+    let rows = devices(ui).into_iter().find(|d| d.id == "mock:keyboard");
+    let rows = rows.unwrap().controls;
+    let rows = rows.as_any().downcast_ref::<VecModel<Control>>().unwrap();
+    let settled = async || {
+        frame(ui);
+        sleep(Duration::from_millis(600)).await;
+        backend.get_page_y()
+    };
+    let to_end = async || {
+        ui.window()
+            .dispatch_event(slint::platform::WindowEvent::PointerScrolled {
+                position: slint::LogicalPosition::new(1050.0, 400.0),
+                delta_x: 0.0,
+                delta_y: -99999.0,
+            });
+        settled().await
+    };
+    let end = to_end().await;
+    assert!(end < -1000.0, "the page ends at {end}");
+
+    let i = rows.iter().position(|c| c.id == "keys").unwrap();
+    let keys = rows.row_data(i).unwrap();
+    rows.remove(i);
+    let other = Control {
+        id: "keys@2".into(),
+        ..keys.clone()
+    };
+    rows.insert(i, other);
+    sleep(Duration::from_millis(1)).await; // `changed` handlers run before the next frame
+    assert_eq!(settled().await, end, "exchanged rows moved the page");
+
+    rows.remove(i);
+    let shorter = settled().await;
+    assert!(shorter > end + 50.0, "the page stands beyond its end");
+    assert_eq!(to_end().await, shorter);
+    rows.insert(i, keys);
+    settled().await;
+
+    let end = to_end().await;
+    tall(800.0);
+    let taller = settled().await;
+    assert!((taller - end - 200.0).abs() < 1.0, "from {end} to {taller}");
+    backend.set_page_y(0.0);
     ui.window().set_size(size);
 }
 
@@ -4002,6 +4136,25 @@ async fn macro_keyboard(ui: &AppWindow) {
     let what = element(ui, &id("step/0/delete")).accessible_description();
     assert_eq!(what.as_deref(), Some("Key F5, Press"));
 
+    // the list opened at F5: a search starts at its top, where the row that Enter takes is (#888)
+    press(ui, &id("step/0/key"));
+    list_item(ui, "F5");
+    set_by_label(ui, search, "1");
+    frame(ui);
+    let field = ElementHandle::find_by_accessible_label(ui, search)
+        .next()
+        .unwrap();
+    let bottom = field.absolute_position().y + field.size().height;
+    let first = list_item(ui, "1").absolute_position().y;
+    assert!(first >= bottom && first < bottom + 20.0, "{first} {bottom}");
+    // a search that leaves nothing out picks nothing
+    set_by_label(ui, search, " ");
+    key(ui, "\n");
+    sleep(Duration::from_millis(50)).await;
+    assert!(list() && said().as_deref() == Some("F5"), "{:?}", said());
+    key(ui, "\u{1b}");
+    until("the list closed", || !list()).await;
+
     // the page follows "Add step", whose button moves down with each step
     let add = || element(ui, &id("add"));
     click("add-kind").await;
@@ -4017,6 +4170,21 @@ async fn macro_keyboard(ui: &AppWindow) {
     let (top, height) = (add().absolute_position().y, add().size().height);
     assert_eq!(steps().row_count(), count + 12);
     assert!(top > 0.0 && top + height <= 720.0, "at {top}");
+    // but not a step deleted with the mouse, while the button still has the focus (#888)
+    let followed = backend.get_page_y();
+    backend.set_page_y(followed + 200.0);
+    frame(ui);
+    let at = backend.get_page_y();
+    let delete = middle(&element(ui, &id("step/6/delete")));
+    mouse(ui, delete, true);
+    mouse(ui, delete, false);
+    until("a step less", || steps().row_count() == count + 11).await;
+    sleep(Duration::from_millis(50)).await;
+    assert_eq!(backend.get_page_y(), at, "the page went to Add step");
+    key(ui, "\n"); // it has the focus: the step is back, and the page follows again
+    until("a step more", || steps().row_count() == count + 12).await;
+    sleep(Duration::from_millis(50)).await;
+    assert_ne!(backend.get_page_y(), at);
 
     // a double-click on the last step's key button picks nothing (#875): the list opens above it,
     // or over it and deaf for a moment where neither side has room

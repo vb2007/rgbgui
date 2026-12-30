@@ -53,6 +53,8 @@ RGB GUI looks for devices only when it starts, so quit it and start it again aft
 
 To remove it, run `sudo ./uninstall.sh` from the same folder, with the same `--prefix` if you gave one. If you no longer have the folder, download and extract the same or a newer release; its `uninstall.sh` does the same. It stops the fan helper first, which hands its fans back, and removes the login autostart, unless that starts another copy that is still installed in `/usr/local` or `/usr`. If no copy is left there, it also turns off `rgbgui-apply.service`. It keeps your settings in `~/.config/rgbgui` unless you add `--purge`, which also deletes the fan helper's curves in `/etc/rgbgui` and the `rgbgui` group. If another copy is still installed in `/usr/local` or `/usr`, `--purge` keeps all of these for it. The backups of the keyboard's and the mouse's memory in `~/.local/share/rgbgui/backup` stay even then; delete that folder yourself if you don't need them. If you copied the two rule files to `/etc`, delete them yourself too.
 
+To go back to an older version, first run the newer one's `sudo ./uninstall.sh`; an older one doesn't know all of its files.
+
 ### Arch Linux package
 
 Releases after v1.3.0 also have a package for pacman. If you used the install script before, first run its `sudo ./uninstall.sh`: a copy in `/usr/local` would still be the one that starts, and pacman refuses to write over one in `/usr`. Download `rgbgui-<version>-1-x86_64.pkg.tar.zst` and `SHA256SUMS-arch` from the [release](https://github.com/vb2007/rgbgui/releases), then run this in the download folder:
@@ -81,7 +83,7 @@ Good to know:
 
 - It leaves every fan alone until you pick a curve. If another program set a GPU fan to a fixed speed, its "State" says so, and picking "Automatic" hands that fan back to the card. A curve never goes below a minimum speed, and if the graphics card gets too hot, its fan runs at full speed.
 - Your curves are saved and run from boot, without the app. After a boot, and when you pick a curve for a fan on Automatic, the fan runs at full speed for about 5 s, as the helper checks that it obeys.
-- They are in `/etc/rgbgui/fans.conf`. After you change a line there by hand, run `sudo systemctl restart rgbgui-fand.service`. If the helper can't read or use a fan's line, that fan stays on automatic and its "State" in the app says so. The next curve you pick for any fan writes the file anew, without the lines that can't be read.
+- They are in `/etc/rgbgui/fans.conf`. After you change a line there by hand, run `sudo systemctl restart rgbgui-fand.service` before you pick anything for a fan in the app: until then, the next pick writes the old curves back over your change. If the helper can't read or use a fan's line, that fan stays on automatic and its "State" in the app says so. The next curve you pick for any fan writes the file anew, without the lines that can't be read.
 - If the card can't be read for a moment, it controls its fan itself meanwhile. The helper takes the fan back once the card can be read again and has been at 75 °C or less for 30 s, three times at most (each time with the 5 s at full speed again); after that, pick the curve again.
 - When the helper stops, it hands every fan back to its firmware. After an NVIDIA driver update, reboot before the helper starts again: until then it can't hand the GPU's fans back.
 - It reads the GPU's temperature every second, which can keep a laptop's NVIDIA GPU from going to sleep.

@@ -87,9 +87,12 @@ const RETRY_EVERY: f64 = 10.0;
 const WELL_FOR: f64 = 30.0;
 const TAKE_BACKS: u8 = 3;
 const KEPT_FOR: f64 = 3600.0;
+/// Loops (1 s each) after a hand-back in which a card that still says "manual" isn't believed.
+const HAND_BACK_SHOWS: u8 = 4;
 
-/// Ends the note of a fan that isn't taken back by itself (#767).
-const AGAIN: &str = "; it's on automatic now. To try again, pick the curve again";
+/// Ends the note of a fan that isn't taken back by itself (#767). The page replaces "it's on
+/// automatic now", here and in `BAD_NOTE`, while another program holds the fan (#892).
+pub(crate) const AGAIN: &str = "; it's on automatic now. To try again, pick the curve again";
 
 #[derive(Default)]
 struct Paused {
@@ -174,8 +177,8 @@ fn quoted(text: &str) -> String {
 /// Bad lines of fans.conf that are logged and noted; the others are only counted.
 const BAD_LINES: usize = 20;
 /// The note of a fan whose line in fans.conf is bad.
-const BAD_NOTE: &str =
-    "its line in fans.conf can't be read, so it's on automatic; pick a curve to replace it";
+pub(crate) const BAD_NOTE: &str =
+    "its line in fans.conf can't be read, and it's on automatic now; pick a curve to replace it";
 
 /// The curves file: `id<TAB>sensor<TAB>floor<TAB>t:d t:d …` per line. And its bad lines.
 fn parse_conf(text: &str) -> (BTreeMap<String, Setting>, Vec<&str>) {
@@ -246,6 +249,8 @@ pub struct Helper {
     notes: BTreeMap<String, String>,
     /// Why a fan can't be handed back. It hides the note until that has worked (#492, #767).
     stranded: BTreeMap<String, String>,
+    /// Fans just handed back, with the loops since (`HAND_BACK_SHOWS`).
+    handed_back: BTreeMap<String, u8>,
     sensors: Vec<Sensor>,
     log: Vec<String>,
 }
@@ -275,6 +280,7 @@ impl Helper {
             late: None,
             notes: BTreeMap::new(),
             stranded: BTreeMap::new(),
+            handed_back: BTreeMap::new(),
             sensors: Vec::new(),
             log,
         };
@@ -459,6 +465,9 @@ impl Helper {
             false => write_atomic(&self.conf, &text),
         };
         self.unsaved = saved.is_err();
+        if !self.unsaved {
+            self.notes.retain(|_, n| n != BAD_NOTE); // the line went with this save
+        }
         saved.map_err(|e| {
             let why = format!("can't save {}: {e}", self.conf.display());
             self.log.push(why.clone());
@@ -472,6 +481,10 @@ impl Helper {
 
     /// One loop at `now` (seconds).
     pub fn tick(&mut self, now: f64) {
+        self.handed_back.retain(|_, loops| {
+            *loops += 1;
+            *loops < HAND_BACK_SHOWS
+        });
         self.retry_pending(now, false);
         self.sensors = self.all_sensors();
         // in the round of its first write, so no other program can take the fan in between; and
@@ -665,6 +678,7 @@ impl Helper {
             Ok(()) => {
                 self.state.saved.remove(id);
                 self.stranded.remove(id);
+                self.handed_back.insert(id.into(), 0);
                 if let Err(e) = self.state.persist() {
                     self.log.push(format!("can't save the state file: {e}"));
                 }
@@ -693,12 +707,21 @@ impl Helper {
             .map(|(id, kind)| {
                 let automatic = match self.ctl.fans().contains_key(id) {
                     true => None,
-                    false => self.gpu_automatic(id),
+                    false => (self.gpu_automatic(id))
+                        .filter(|automatic| *automatic || !self.handed_back.contains_key(id)),
                 };
+                if automatic == Some(true) {
+                    self.handed_back.remove(id);
+                }
+                // what the card says counts from here on: off automatic means another program
+                let back = |n: &String| n == "released" || n == "handed back on a retry";
+                if automatic.is_some() && self.notes.get(id).is_some_and(back) {
+                    self.notes.remove(id);
+                }
                 let f = self.ctl.fans().get(id);
                 // a curve that can't start yet is the user's all the same
                 let set = self.settings.get(id).or(self.pending.get(id));
-                let fan = json!({
+                json!({
                     "id": id,
                     "kind": match kind { FanKind::Gpu { .. } => "gpu", FanKind::Header { .. } => "header" },
                     "floor": kind.floor(),
@@ -714,13 +737,7 @@ impl Helper {
                     "sensor": set.map(|s| s.sensor.clone()),
                     "curve": set.map(|s| s.curve.points().to_vec()),
                     "note": self.stranded.get(id).or(self.notes.get(id)),
-                });
-                // the card has it now: from here on, off automatic means another program
-                let back = |n: &String| n == "released" || n == "handed back on a retry";
-                if automatic == Some(true) && self.notes.get(id).is_some_and(back) {
-                    self.notes.remove(id);
-                }
-                fan
+                })
             })
             .collect();
         let sensors: Vec<Value> = self
@@ -1202,13 +1219,34 @@ mod tests {
             (fan["automatic"].clone(), fan["note"].clone())
         };
         for _ in 0..2 {
-            assert_eq!(shown(&mut h), (json!(false), json!("released")));
+            assert_eq!(shown(&mut h), (Value::Null, json!("released")));
         }
         g.s.borrow_mut().fans[0] = (0, 40); // now the hand-back shows
         h.status();
         assert_eq!(shown(&mut h), (json!(true), Value::Null));
         g.s.borrow_mut().fans[0] = (POLICY_MANUAL, 35);
         assert_eq!(shown(&mut h), (json!(false), Value::Null));
+    }
+
+    /// #892: another program can take the fan before the card has said "automatic". It shows a
+    /// few seconds later, and a start's own hand-back never passes for another program.
+    #[test]
+    fn another_program_shows_even_if_the_card_never_said_automatic() {
+        let (g, p) = (FakeGpu::new(50), Paths::new("never-automatic"));
+        let mut h = helper(&g, &p);
+        h.handle(&curve_req());
+        run_for(&mut h, 0..20);
+        g.s.borrow_mut().slow_default = true;
+        h.release(&fan0()).unwrap();
+        let automatic = |h: &mut Helper| h.status()["fans"][0]["automatic"].take();
+        assert_eq!(automatic(&mut h), Value::Null);
+        run_for(&mut h, 20..20 + u32::from(HAND_BACK_SHOWS));
+        assert_eq!(automatic(&mut h), json!(false));
+        assert_eq!(note(&mut h), "");
+
+        drop(h);
+        fs::write(p.state(), format!("{}\tdefault\n", fan0())).unwrap();
+        assert_eq!(automatic(&mut helper(&g, &p)), Value::Null);
     }
 
     #[test]
@@ -1555,6 +1593,14 @@ mod tests {
             line(1, "70:80"),
             "for good"
         );
+        drop(h);
+
+        // a change to the other fan writes the file without the bad line: the note goes too (#892)
+        fs::write(p.conf(), line(0, "70:75%") + &line(1, "70:80")).unwrap();
+        let mut h = start();
+        h.release(&format!("nvml@{PCI}/fan1")).unwrap();
+        assert_eq!(fs::read_to_string(p.conf()).unwrap(), "");
+        assert_eq!(note(&mut h), "");
     }
 
     #[test]
@@ -1774,7 +1820,7 @@ mod tests {
         h.handle(&curve_req());
         assert_eq!(note(&mut h), "");
         h.release(&fan0()).unwrap();
-        assert_eq!(note(&mut h), "released");
+        assert_eq!(note(&mut h), "");
     }
 
     #[test]

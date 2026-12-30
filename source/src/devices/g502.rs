@@ -298,6 +298,8 @@ pub const SPECIALS: &[(u8, &str)] = &[
     (0x11, "Scroll up"),
 ];
 
+const G_SHIFT: Binding = Binding::Special(0x0B);
+
 /// The physical buttons, in profile slot order (from the factory bindings).
 pub const BUTTON_NAMES: [&str; BUTTONS] = [
     "Left click",
@@ -364,10 +366,11 @@ impl Profile {
         self.put_binding(P_BUTTONS + 4 * i, b);
     }
     /// Writes a binding; a slot that already holds this same special keeps its bytes 2-3,
-    /// and any other special goes in the factory form.
+    /// and any other special goes in the factory form. G-Shift always does: with libratbag's
+    /// bytes it may not work (see `encode`).
     fn put_binding(&mut self, o: usize, b: Binding) {
         let new = b.encode();
-        if !(new[0] == 0x90 && self.0[o..o + 2] == new[..2]) {
+        if b == G_SHIFT || !(new[0] == 0x90 && self.0[o..o + 2] == new[..2]) {
             self.0[o..o + 4].copy_from_slice(&new);
         }
     }
@@ -406,8 +409,15 @@ impl Profile {
     }
     /// `set_led` for a pick on the page. What the page doesn't show (the waveform, the ramp) comes
     /// back with the effect that the zone has in `saved`, and a look it has already is no change.
+    /// The saved look is the saved bytes: brightness 100 % can be stored as 00 or 64 (#899).
     fn pick_led(&mut self, zone: usize, led: Led, saved: &Profile) {
         let bytes = saved.led_bytes(zone);
+        if led == saved.led(zone) {
+            if self.led_bytes(zone) != bytes {
+                self.set_led(zone, Led::Other(bytes));
+            }
+            return;
+        }
         if led.id() != self.led(zone).id() && led.id() == bytes[0] {
             self.set_led(zone, Led::Other(bytes));
         }
@@ -1898,7 +1908,11 @@ impl<T: Read + Write> Session<T> {
             return Ok(());
         };
         let restore = match self.write_sector(sector, original) {
-            Ok(()) => "the old contents were written back".to_string(),
+            Ok(()) => {
+                // the mouse read its profile again, with the saved lights
+                self.unlit = self.unsaved_lights();
+                "the old contents were written back".to_string()
+            }
             Err(r) => {
                 // taken, so the repair makes a new backup before it writes
                 let backup = self.backup_dir.take().unwrap_or(self.backup_root.clone());
@@ -2378,8 +2392,9 @@ impl<T: Read + Write> Session<T> {
                 None => return Err(refuse(format!("no option {n}"))),
             },
         };
-        // byte for byte: the app can't name every byte of an action
-        let binding = match binding == saved {
+        // byte for byte: the app can't name every byte of an action. Not G-Shift: picking it
+        // again repairs one that doesn't work
+        let binding = match binding == saved && binding != G_SHIFT {
             true => Binding::Raw(word),
             false => binding,
         };
@@ -4422,6 +4437,7 @@ mod tests {
     fn bad_read_back_restores_the_old_profile() {
         let (mut s, st, _tmp) = session("restore");
         s.set("dpi1", &Value::Number(500.0)).unwrap();
+        s.set("led1_effect", &Value::Index(0)).unwrap();
         st.borrow_mut().corrupt_next_write = true;
         let e = s.save().unwrap_err();
         assert!(e.to_string().contains("written back"), "{e}");
@@ -4430,6 +4446,7 @@ mod tests {
             <[u8; 255]>::try_from(P1).unwrap()
         );
         assert!(s.dirty(), "edits survive for another try");
+        assert_eq!(s.unlit, [false, true], "the saved lights are back");
     }
 
     #[test]
@@ -4724,6 +4741,70 @@ mod tests {
             // something else is unsaved
             s.set("dpi1", &Value::Number(500.0)).unwrap();
             assert!(unsaved(&s, &scene));
+        }
+    }
+
+    /// #899: profile 1 stores Colour cycle with brightness 00, and the app writes 64 for 100 %.
+    #[test]
+    fn a_look_that_equals_the_saved_one_is_the_saved_one() {
+        let edits: [&[(&str, Value)]; 3] = [
+            &[
+                ("led1_effect", Value::Index(3)),
+                ("led1_brightness", Value::Number(50.0)),
+            ],
+            &[
+                ("led0_effect", Value::Index(3)),
+                ("led0_period", Value::Number(3000.0)),
+            ],
+            &[("led0_brightness", Value::Number(50.0))],
+        ];
+        for edit in edits {
+            let (mut s, _st, _tmp) = session("saved-look");
+            for (id, v) in edit {
+                s.set(id, v).unwrap();
+            }
+            assert!(s.dirty());
+            let plan = s.scene(&Scene::Rainbow);
+            if let crate::model::Fit::Close(why) = &plan.fit {
+                assert!(!why.contains("not saved to the mouse"), "{why}");
+            }
+            for (id, v) in plan.changes {
+                s.set(&id, &v).unwrap();
+            }
+            assert!(!s.dirty(), "{edit:?}");
+        }
+        // by hand, too
+        let (mut s, _st, _tmp) = session("saved-look");
+        for b in [50.0, 100.0] {
+            s.set("led0_brightness", &Value::Number(b)).unwrap();
+        }
+        assert!(!s.dirty());
+        assert_eq!(
+            s.staged.led_bytes(0),
+            [3, 0, 0, 0, 0, 0, 0x1F, 0x40, 0, 0, 0]
+        );
+    }
+
+    /// #899: with the bytes of libratbag and Solaar G-Shift may not work (#97).
+    #[test]
+    fn g_shift_picked_again_goes_in_the_factory_form() {
+        let g_shift = Action::Named(actions().iter().position(|(n, _)| n == "G-Shift").unwrap());
+        let other = Action::Keys(vec![0x0007_0004]);
+        let good = [0x90, 0x0B, 0, 0];
+        for word in [[0x90, 0x0B, 0xFF, 0], good] {
+            for first in [None, Some(&other)] {
+                let (mut s, _st, _tmp) = session_with("g-shift", |f| {
+                    let mut p = Profile(f.sectors[&1]);
+                    p.0[P_BUTTONS + 4 * 8..][..4].copy_from_slice(&word);
+                    f.sectors.insert(1, p.sealed());
+                });
+                if let Some(first) = first {
+                    s.set_action(false, 8, first).unwrap();
+                }
+                s.set_action(false, 8, &g_shift).unwrap();
+                assert_eq!(s.staged.binding_word(8, false), good);
+                assert_eq!(s.dirty(), word != good);
+            }
         }
     }
 

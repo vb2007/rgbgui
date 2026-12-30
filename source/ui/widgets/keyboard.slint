@@ -325,17 +325,7 @@ export component KeyboardEditor inherits VerticalLayout {
             content-width: grid.width;
             content-height: self.height;
 
-            grid := FocusScope {
-                // from "Apply", which is off in the new row: the selection is gone
-                init => {
-                    if Backend.take-focus(root.aid + "/apply") {
-                        self.focus();
-                    }
-                }
-                // under the same name, so it keeps the focus over the next refusals too
-                changed has-focus => {
-                    Backend.note-focus(root.aid + "/apply", self.has-focus);
-                }
+            grid := Rectangle {
                 y: 0; // at the top: the bar goes under the keys
                 width: root.cols * root.unit-size;
                 height: root.rows * root.unit-size;
@@ -344,39 +334,49 @@ export component KeyboardEditor inherits VerticalLayout {
                 // screen readers get the focus on the cursor's key
                 accessible-delegate-focus: root.cursor;
                 accessible-description: root.unavailable == "" ? "" : "Unavailable: " + root.unavailable;
-                key-pressed(e) => {
-                    if e.text == Key.LeftArrow {
-                        root.cursor = Backend.neighbour(root.keys, root.cursor, -1, 0);
-                    } else if e.text == Key.RightArrow {
-                        root.cursor = Backend.neighbour(root.keys, root.cursor, 1, 0);
-                    } else if e.text == Key.UpArrow {
-                        root.cursor = Backend.neighbour(root.keys, root.cursor, 0, -1);
-                    } else if e.text == Key.DownArrow {
-                        root.cursor = Backend.neighbour(root.keys, root.cursor, 0, 1);
-                    } else if e.text == " " || e.text == "\n" {
-                        root.activate(root.cursor);
-                    } else {
-                        return reject;
-                    }
-                    // the line under the keyboard follows the keyboard until the pointer moves again
-                    root.hovered = -1;
-                    here.ensure-visible(ScrollBehavior.instant);
-                    accept
-                }
-                // not on a click, which would move the key away from under the pointer
-                focus-gained(reason) => {
-                    if reason == FocusReason.tab-navigation {
-                        here.ensure-visible(ScrollBehavior.instant);
-                    }
-                }
-
-                // The cursor's key, for the box and the page to scroll to: Slint scrolls by itself
-                // only to what gains the focus, and that's all the keys as one (#657).
-                here := Rectangle {
+                // The cursor's key has the focus for all of them: Slint scrolls the box and the page
+                // to what gains it, so a click on a key in view moves nothing (#657, #884).
+                here := FocusScope {
+                    focus-on-click: false;
                     x: root.cursor < root.keys.length ? root.keys[root.cursor].x * root.unit-size : 0px;
                     y: root.cursor < root.keys.length ? root.keys[root.cursor].y * root.unit-size : 0px;
                     width: root.cursor < root.keys.length ? root.keys[root.cursor].w * root.unit-size : 0px;
                     height: root.cursor < root.keys.length ? root.keys[root.cursor].h * root.unit-size : 0px;
+                    // from "Apply", which is off in the new row: the selection is gone
+                    init => {
+                        if Backend.take-focus(root.aid + "/apply") {
+                            self.focus();
+                        }
+                    }
+                    // under the same name, so it keeps the focus over the next refusals too
+                    changed has-focus => {
+                        Backend.note-focus(root.aid + "/apply", self.has-focus);
+                    }
+                    key-pressed(e) => {
+                        if e.text == Key.LeftArrow {
+                            root.cursor = Backend.neighbour(root.keys, root.cursor, -1, 0);
+                        } else if e.text == Key.RightArrow {
+                            root.cursor = Backend.neighbour(root.keys, root.cursor, 1, 0);
+                        } else if e.text == Key.UpArrow {
+                            root.cursor = Backend.neighbour(root.keys, root.cursor, 0, -1);
+                        } else if e.text == Key.DownArrow {
+                            root.cursor = Backend.neighbour(root.keys, root.cursor, 0, 1);
+                        } else if e.text == " " || e.text == "\n" {
+                            root.activate(root.cursor);
+                        } else {
+                            return reject;
+                        }
+                        // the line under the keyboard follows the keyboard until the pointer moves again
+                        root.hovered = -1;
+                        self.ensure-visible(ScrollBehavior.instant);
+                        accept
+                    }
+                    // not on a click, which would move the key away from under the pointer
+                    focus-gained(reason) => {
+                        if reason == FocusReason.tab-navigation {
+                            self.ensure-visible(ScrollBehavior.instant);
+                        }
+                    }
                 }
 
                 for k[i] in root.keys: Rectangle {
@@ -433,7 +433,7 @@ export component KeyboardEditor inherits VerticalLayout {
                         }
                     }
 
-                    if grid.has-focus && i == root.cursor: FocusRing {
+                    if here.has-focus && i == root.cursor: FocusRing {
                         border-radius: 5px;
                         outer: root.selecting && on ? Theme.page : Theme.focus;
                         inner: root.selecting && on ? Theme.text : Theme.page;
@@ -450,8 +450,8 @@ export component KeyboardEditor inherits VerticalLayout {
                             }
                         }
                         clicked => {
-                            grid.focus();
-                            root.cursor = i;
+                            root.cursor = i; // first, or the focus scrolls to the old key
+                            here.focus();
                             root.activate(i);
                         }
                     }
