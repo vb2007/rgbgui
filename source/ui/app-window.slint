@@ -330,6 +330,10 @@ export component AppWindow inherits Window {
         pause.restart(); // a second move while it runs
     }
 
+    changed minimized => {
+        Backend.out-of-sight = self.minimized;
+    }
+
     // where a drop-down's list has room (#232)
     init => {
         DropDowns.window-height = self.height;
