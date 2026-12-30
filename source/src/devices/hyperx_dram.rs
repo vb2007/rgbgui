@@ -1060,70 +1060,29 @@ impl Planner {
     }
 }
 
-/// How a send failed: before any write landed (opening the bus, the echo check, or the first
-/// write itself), or once one had, so the DIMMs may show part of the change.
-enum Failed {
-    Untouched(io::Error),
-    Partial(io::Error),
-}
-
-/// One change: the new state, its writes checked and handed to `send`. A send that failed
-/// before any write keeps the old state. One that failed part-way may leave the DIMMs on the
-/// old effect, the new one or a mix, so the mode and every control the writes touched become
-/// unknown instead of keeping a value the hardware may not show.
+/// One change: the new state, its writes checked and handed to `send`, whose error says how many
+/// of them landed, over both passes. If the first pass did in full, the DIMMs have the new look.
+/// Before that they may show part of it, and the old look stays: every change that is sent
+/// carries the whole look, so the next one puts it right (#823).
 fn change(
     state: &mut Vec<Control>,
     blocks: &[u8],
     control: &str,
     value: &Value,
-    send: impl FnOnce(&[Write]) -> Result<(), Failed>,
+    send: impl FnOnce(&[Write]) -> Result<(), (usize, io::Error)>,
 ) -> io::Result<()> {
-    let (mut next, writes) = update(state, blocks, control, value)?;
+    let (next, writes) = update(state, blocks, control, value)?;
     if let Some(writes) = writes {
         check(&writes)?;
-        match send(&writes) {
-            Ok(()) => {}
-            Err(Failed::Untouched(e)) => return Err(e),
-            Err(Failed::Partial(e)) => {
-                forget_written(&mut next, blocks, &writes);
+        if let Err((landed, e)) = send(&writes) {
+            if landed >= writes.len() {
                 *state = next;
-                return Err(e);
             }
+            return Err(e);
         }
     }
     *state = next;
     Ok(())
-}
-
-/// Marks unknown: the mode and its timers, the effect colour and brightness if written, and
-/// each LED whose colour registers were written.
-fn forget_written(state: &mut [Control], blocks: &[u8], writes: &[Write]) {
-    let wrote = |r: u8| writes.iter().any(|&(w, _)| w == r);
-    forget_timers(state);
-    for c in state.iter_mut() {
-        match &mut c.kind {
-            Kind::Choice { index, .. } if c.id == "mode" => *index = None,
-            Kind::Color(v) if (REG_EFFECT_RGB..REG_EFFECT_RGB + 3).any(wrote) => *v = None,
-            Kind::Slider { value, .. }
-                if c.id == "brightness" && writes.iter().any(|&(r, _)| is_brightness(r)) =>
-            {
-                *value = f32::NAN
-            }
-            Kind::Strip { colors, .. } => {
-                for &b in blocks {
-                    if c.id != format!("slot{b}") {
-                        continue;
-                    }
-                    for (n, color) in (0..).zip(colors.iter_mut()) {
-                        if led_regs(b, n).is_some_and(|regs| regs[..3].iter().any(|&r| wrote(r))) {
-                            *color = None;
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
 }
 
 impl Device for HyperxDram {
@@ -1168,19 +1127,15 @@ impl Device for HyperxDram {
         } = self;
         change(state, blocks, control, value, |writes| {
             if bus.is_none() {
-                *bus = Some(Box::new(
-                    I2c::open(adapter, ADDR).map_err(Failed::Untouched)?,
-                ));
+                *bus = Some(Box::new(I2c::open(adapter, ADDR).map_err(|e| (0, e))?));
             }
             let bus = bus.as_deref().unwrap();
-            if !*verified && !echoes(bus).map_err(Failed::Untouched)? {
-                return Err(Failed::Untouched(io::Error::other(
-                    "no HyperX controller echo at 0x27, refusing to write",
-                )));
+            if !*verified && !echoes(bus).map_err(|e| (0, e))? {
+                let e = io::Error::other("no HyperX controller echo at 0x27, refusing to write");
+                return Err((0, e));
             }
             *verified = true;
-            // `change` has checked the writes. A failure before any write landed changed
-            // nothing on the DIMMs, so the state stays.
+            // `change` has checked the writes
             let mut landed = 0;
             let wrote = deliver(
                 writes,
@@ -1191,10 +1146,7 @@ impl Device for HyperxDram {
                 },
                 thread::sleep,
             );
-            wrote.map_err(|e| match landed {
-                0 => Failed::Untouched(e),
-                _ => Failed::Partial(e),
-            })
+            wrote.map_err(|e| (landed, e))
         })
     }
 
@@ -1220,7 +1172,12 @@ impl Device for HyperxDram {
         true
     }
     fn forget_shown(&mut self) {
-        forget_written(&mut self.state, &self.blocks, &[]);
+        forget_timers(&mut self.state);
+        for c in self.state.iter_mut().filter(|c| c.id == "mode") {
+            if let Kind::Choice { index, .. } = &mut c.kind {
+                *index = None;
+            }
+        }
     }
     /// Once, when the bus first opens: nothing says whether the DIMMs lost power since.
     fn take_reconnected(&mut self) -> Option<Reconnect> {
@@ -1914,11 +1871,7 @@ mod tests {
                 },
                 |d| slept.push(d),
             )
-            // as `set` does: nothing landed is Untouched
-            .map_err(|e| match sent.len() {
-                0 => Failed::Untouched(e),
-                _ => Failed::Partial(e),
-            })
+            .map_err(|e| (sent.len(), e))
         });
         (sent, slept, r)
     }
@@ -2161,17 +2114,20 @@ mod tests {
     }
 
     #[test]
-    fn set_forgets_what_a_failed_second_pass_touched() {
-        let bus = FakeBus {
-            fail_at: Some(14),
-            ..FakeBus::default()
-        };
-        let mut d = dram_on(&bus);
-        d.set("color", &Value::Color(RED)).unwrap();
-        d.set("brightness", &Value::Number(100.0)).unwrap();
-        assert!(d.set("mode", &Value::Index(STATIC)).is_err());
-        assert_eq!(bus.log.lock().unwrap().len(), 14);
-        assert_eq!(index(&d.state, "mode"), None);
+    fn set_shows_the_look_whose_first_pass_landed() {
+        // Static is 11 writes a pass; the 11th completes the first
+        for (fail_at, mode) in [(10, None), (11, Some(STATIC)), (14, Some(STATIC))] {
+            let bus = FakeBus {
+                fail_at: Some(fail_at),
+                ..FakeBus::default()
+            };
+            let mut d = dram_on(&bus);
+            d.set("color", &Value::Color(RED)).unwrap();
+            d.set("brightness", &Value::Number(100.0)).unwrap();
+            assert!(d.set("mode", &Value::Index(STATIC)).is_err());
+            assert_eq!(bus.log.lock().unwrap().len(), fail_at);
+            assert_eq!(index(&d.state, "mode"), mode, "{fail_at} writes landed");
+        }
     }
 
     #[test]
@@ -2197,38 +2153,31 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_second_pass_leaves_the_mode_and_touched_controls_unknown() {
+    fn a_change_that_fails_half_way_keeps_the_look_and_the_next_one_sends_it() {
         let mut s = state();
+        let red = Value::Color(RED);
         after(
             &mut s,
             &[
-                ("mode", Value::Index(PER_LED)),
-                ("slot1", Value::LedColor(0, RED)),
-                ("color", Value::Color(RED)),
-                ("brightness", Value::Number(100.0)),
+                ("color", red.clone()),
+                ("brightness", Value::Number(60.0)),
                 ("mode", Value::Index(STATIC)),
             ],
         );
-        // Static is 11 writes a pass: write 14 (0-based) is the second pass's mode-frame apply,
-        // so the second pass's colour frame never goes out.
-        let (sent, _, r) =
-            change_on_fake_bus(&mut s, "color", Value::Color([0, 0, 0xFF]), Some(14));
+        let before = format!("{s:?}");
+        let (_, _, r) = change_on_fake_bus(&mut s, "brightness", Value::Number(70.0), Some(5));
         assert!(r.is_err());
-        assert_eq!(sent.len(), 14);
-        assert_eq!(index(&s, "mode"), None);
-        assert!(number(&s, "brightness").is_nan());
-        assert!(
-            s.iter()
-                .any(|c| c.id == "color" && c.kind == Kind::Color(None))
-        );
-        // Static wrote no LED register, so the per-LED colour stays known.
-        assert!(s.iter().any(|c| c.id == "slot1"
-            && matches!(&c.kind, Kind::Strip { colors, .. } if colors[0] == Some(RED))));
-    }
+        assert_eq!(format!("{s:?}"), before);
+        // the same change again carries the colour and the mode too
+        let (sent, _, r) = change_on_fake_bus(&mut s, "brightness", Value::Number(70.0), None);
+        r.unwrap();
+        let w = encode(Effect::Static {
+            color: RED,
+            brightness: 70,
+        });
+        assert_eq!(sent, [w.clone(), w].concat());
 
-    #[test]
-    fn a_failed_per_led_send_forgets_the_leds_it_wrote() {
-        let mut s = state();
+        // painted LEDs stay too
         after(
             &mut s,
             &[
@@ -2237,20 +2186,10 @@ mod tests {
                 ("slot3", Value::LedColor(2, RED)),
             ],
         );
+        let before = format!("{s:?}");
         let (_, _, r) = change_on_fake_bus(&mut s, "slot1", Value::LedColor(1, RED), Some(5));
         assert!(r.is_err());
-        let strip = |id: &str| {
-            s.iter()
-                .find_map(|c| match &c.kind {
-                    Kind::Strip { colors, .. } if c.id == id => Some(colors.clone()),
-                    _ => None,
-                })
-                .unwrap()
-        };
-        // Every known LED was in the send: all forgotten, the never-set ones stay unknown.
-        assert!(strip("slot1").iter().all(Option::is_none));
-        assert!(strip("slot3").iter().all(Option::is_none));
-        assert_eq!(index(&s, "mode"), None);
+        assert_eq!(format!("{s:?}"), before);
     }
 
     #[test]
@@ -2600,14 +2539,14 @@ mod tests {
             ("mode", Value::Index(STATIC)),
             ("color", Value::Color(RED)),
             ("mode", Value::Index(COMET)),
-            // waits behind it, and then only for a mode: nothing is sent
+            // the bus still fails
             ("color", Value::Color([0, 0, 0xFF])),
         ];
         let bus = FakeBus::default();
         let sent = run_worker(name, &bus, by_hand(&id, &changes[..2])).len();
         let look = take_saved(name);
         assert_eq!(look["mode"], "choice:Static");
-        // the bus fails inside the switch to Comet: the page shows "—", the file the last look
+        // the bus fails inside the switch to Comet: the page and the file keep the last look
         for n in [3, 4] {
             let bus = FakeBus {
                 fail_at: Some(sent + 2),
@@ -2615,6 +2554,32 @@ mod tests {
             };
             run_worker(name, &bus, by_hand(&id, &changes[..n]));
             assert_eq!(take_saved(name), look, "{n} changes");
+        }
+    }
+
+    /// From a per-LED look a scene sends Off first, which nobody chose (#823).
+    #[test]
+    fn a_scene_that_fails_after_its_off_doesnt_save_off() {
+        let name = "restore failed scene";
+        let id = format!("hyperx_dram:{name}");
+        let painted = [
+            ("mode", Value::Index(PER_LED)),
+            ("slot1", Value::LedColor(0, RED)),
+        ];
+        let bus = FakeBus::default();
+        let sent = run_worker(name, &bus, by_hand(&id, &painted)).len();
+        let look = take_saved(name);
+        let off = 2 * encode(Effect::Off).len();
+        // before the first write of the scene's own effect, inside its first pass
+        for landed in [0, 2] {
+            let bus = FakeBus {
+                fail_at: Some(sent + off + landed),
+                ..FakeBus::default()
+            };
+            let mut commands = by_hand(&id, &painted);
+            commands.push(Command::Scene(Scene::Rainbow));
+            run_worker(name, &bus, commands);
+            assert_eq!(take_saved(name), look, "{landed} writes landed");
         }
     }
 
