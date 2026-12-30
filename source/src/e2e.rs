@@ -1833,16 +1833,23 @@ async fn scenario() {
         summary()
     );
     until("the same result", || summary() == first).await;
-    // another scene, and this one while that runs: the other's result isn't shown (#844). The
-    // slow saves (100 ms each) keep the two results apart.
+    // another scene, and this one while that runs: the other's result isn't shown (#844), and the
+    // page names this one, also when it comes from the tray or `--scene` (#891). The slow saves
+    // (100 ms each) keep the two results apart.
     set(&ui, "scenes/kind", "Off");
     press(&ui, "scenes/apply");
     for _ in 0..3 {
         ui.global::<Backend>()
             .invoke_trigger("mock:keyboard".into(), "save".into());
     }
+    assert_eq!(summary(), "Off: sent to the devices…");
+    let next = rgbgui::model::Scene::Static([10, 11, 12]);
+    assert!(connection.sender()(rgbgui::worker::Command::Scene(next)));
+    until("the next one's name", || {
+        summary() == "One colour #0a0b0c: sent to the devices…"
+    })
+    .await;
     set(&ui, "scenes/kind", "One colour");
-    press(&ui, "scenes/apply");
     until("a result", || summary().contains("shown on")).await;
     assert_eq!(summary(), first);
     let description = |id: &str| {
