@@ -203,43 +203,43 @@ export component StripEditor inherits VerticalLayout {
     }
 
     // One tab stop for the strip: arrows move a cursor between LEDs, Space or Enter paints.
-    leds := FocusScope {
+    Rectangle {
         height: ((root.count + root.per-row - 1) / root.per-row).floor() * (root.dot + 6px);
         accessible-role: list;
         accessible-label: root.label;
         // screen readers get the focus on the cursor's LED
         accessible-delegate-focus: root.cursor;
-        focus-on-tab-navigation: root.count > 0;
-        key-pressed(e) => {
-            if e.text == Key.LeftArrow {
-                root.cursor = max(0, root.cursor - 1);
-            } else if e.text == Key.RightArrow {
-                root.cursor = min(root.count - 1, root.cursor + 1);
-            } else if e.text == Key.UpArrow {
-                root.cursor = root.cursor >= root.per-row ? root.cursor - root.per-row : root.cursor;
-            } else if e.text == Key.DownArrow {
-                root.cursor = root.cursor + root.per-row < root.count ? root.cursor + root.per-row : root.cursor;
-            } else if e.text == " " || e.text == "\n" {
-                root.paint(root.cursor);
-            } else {
-                return reject;
-            }
-            here.ensure-visible(ScrollBehavior.instant);
-            accept
-        }
-        // not on a click, which would move the LED away from under the pointer
-        focus-gained(reason) => {
-            if reason == FocusReason.tab-navigation {
-                here.ensure-visible(ScrollBehavior.instant);
-            }
-        }
-
-        // the cursor's LED with its ring, for the page to scroll to (see KeyboardEditor)
-        here := Rectangle {
+        // the cursor's LED with its ring has the focus for all of them (see KeyboardEditor)
+        here := FocusScope {
+            focus-on-click: false;
             x: mod(root.cursor, root.per-row) * (root.dot + 6px);
             y: (root.cursor / root.per-row).floor() * (root.dot + 6px) - 3px;
             width: root.dot + 6px;
             height: root.dot + 6px;
+            focus-on-tab-navigation: root.count > 0;
+            key-pressed(e) => {
+                if e.text == Key.LeftArrow {
+                    root.cursor = max(0, root.cursor - 1);
+                } else if e.text == Key.RightArrow {
+                    root.cursor = min(root.count - 1, root.cursor + 1);
+                } else if e.text == Key.UpArrow {
+                    root.cursor = root.cursor >= root.per-row ? root.cursor - root.per-row : root.cursor;
+                } else if e.text == Key.DownArrow {
+                    root.cursor = root.cursor + root.per-row < root.count ? root.cursor + root.per-row : root.cursor;
+                } else if e.text == " " || e.text == "\n" {
+                    root.paint(root.cursor);
+                } else {
+                    return reject;
+                }
+                self.ensure-visible(ScrollBehavior.instant);
+                accept
+            }
+            // not on a click, which would move the LED away from under the pointer
+            focus-gained(reason) => {
+                if reason == FocusReason.tab-navigation {
+                    self.ensure-visible(ScrollBehavior.instant);
+                }
+            }
         }
 
         for i in root.count: Rectangle {
@@ -274,7 +274,7 @@ export component StripEditor inherits VerticalLayout {
                 color: Theme.muted;
             }
 
-            if leds.has-focus && i == root.cursor: FocusRing {
+            if here.has-focus && i == root.cursor: FocusRing {
                 x: -3px;
                 y: -3px;
                 width: parent.width + 6px;
@@ -285,8 +285,8 @@ export component StripEditor inherits VerticalLayout {
             TouchArea {
                 enabled: root.enabled;
                 clicked => {
-                    leds.focus();
-                    root.cursor = i;
+                    root.cursor = i; // first, or the focus scrolls to the old LED
+                    here.focus();
                     root.paint(i);
                 }
             }
