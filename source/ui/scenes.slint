@@ -58,6 +58,8 @@ export component ScenesPage inherits Rectangle {
         if Backend.scene-saved-index(name.text) >= 0 {
             root.confirm-delete = false;
             root.confirm-name = name.text;
+            // Enter may come while the field is scrolled away; Save fills the row's height
+            save.ensure-visible(ScrollBehavior.instant);
             confirm.show();
         } else {
             Backend.save-scene(name.text);
@@ -259,6 +261,10 @@ export component ScenesPage inherits Rectangle {
                 Edged {
                     // 17rem, rounded to whole pixels so the ring's right side stays sharp
                     width: ceil(17rem / 1px) * 1px + 2px;
+                    takes-press: !name.has-focus;
+                    focus-field => {
+                        name.focus();
+                    }
 
                     name := LineEdit {
                         text <=> Backend.scene-name;
@@ -312,6 +318,13 @@ export component ScenesPage inherits Rectangle {
             }
 
             Text {
+                // Moved down by an error text above it, which with the field at the window's lower
+                // edge is out of sight. The text itself can't do it: it has no `changed` as it's made.
+                changed y => {
+                    if name.has-focus && (root.name-error != "" || Backend.scene-save-error != "") {
+                        self.ensure-visible(ScrollBehavior.instant);
+                    }
+                }
                 text: "Saved scenes";
                 font-weight: 700;
                 color: Theme.text;
