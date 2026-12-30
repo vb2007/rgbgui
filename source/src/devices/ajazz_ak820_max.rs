@@ -3197,11 +3197,24 @@ fn reset_controls(
     };
     let backup = latest.and_then(reset_secs);
     let unrestored = latest.is_some_and(|p| !p.join(RESTORED).exists());
-    let mut v = vec![
+    let or = |text: &str, none: &str| if text.is_empty() { none } else { text }.to_string();
+    // every row is always there: one that comes and goes would move the ones below it
+    vec![
         readout(
             "reset_lost",
             "Lost for good",
             "Pairings, switch values, key modes, other per-key pictures and effect colours".into(),
+        ),
+        // whenever a button is greyed, this says why, above both
+        readout(
+            "reset_state",
+            "Reset and restore",
+            match (loaded, unrestored) {
+                (false, _) => "Waits until keymaps and macros have loaded",
+                (true, true) => "Restore the last backup before a new reset",
+                (true, false) => "Ready",
+            }
+            .into(),
         ),
         action("factory_reset", "Factory reset", loaded && !unrestored).confirm(
             // no longer than this: at a 29 px font, one line more fills the smallest window
@@ -3233,23 +3246,9 @@ fn reset_controls(
              RGB GUI's backup folder. Reading the keyboard takes about a minute, then each change a \
              few seconds: leave it plugged in.",
         ),
-    ];
-    // whenever a button is greyed, a readout above both says why
-    if !loaded {
-        let why = "Waits until keymaps and macros have loaded".into();
-        v.insert(1, readout("reset_wait", "Reset and restore", why));
-    }
-    if unrestored {
-        let why = "Restore the last backup first".into();
-        v.insert(1, readout("reset_unrestored", "Reset is off", why));
-    }
-    if !note.is_empty() {
-        v.push(readout("restore_note", "Restore", note.into()));
-    }
-    if !left.is_empty() {
-        v.push(readout("restore_left", "Not restored", left.into()));
-    }
-    v
+        readout("restore_note", "Last restore", or(note, "None yet")),
+        readout("restore_left", "Not restored", or(left, "—")),
+    ]
 }
 
 /// The file in the backup folder listing what the last restore left out, one item a line.
@@ -8716,21 +8715,20 @@ mod tests {
         let c = reset_controls(true, Some(&dir), "", "");
         let find = |id: &str| c.iter().find(|c| c.id == id).unwrap();
         assert!(!find("factory_reset").enabled && find("factory_restore").enabled);
-        assert_eq!(
-            find("reset_unrestored").kind,
-            Kind::Readout("Restore the last backup first".into())
-        );
-        assert!(!c.iter().any(|c| c.id == "reset_wait"), "loaded");
+        let why = "Restore the last backup before a new reset";
+        assert_eq!(find("reset_state").kind, Kind::Readout(why.into()));
         let at = |c: &[Control], id: &str| c.iter().position(|c| c.id == id).unwrap();
-        assert!(at(&c, "reset_unrestored") < at(&c, "factory_reset"));
-        // right after a reset: unrestored and still loading, so both greyed, both say why
+        assert!(at(&c, "reset_state") < at(&c, "factory_reset"));
+        // right after a reset: unrestored and still loading, so both greyed; the load comes first
         let fresh = reset_controls(false, Some(&dir), "", "");
         let after = |id: &str| fresh.iter().find(|c| c.id == id);
         assert!(!after("factory_reset").unwrap().enabled);
         assert!(!after("factory_restore").unwrap().enabled);
-        for why in ["reset_wait", "reset_unrestored"] {
-            assert!(at(&fresh, why) < at(&fresh, "factory_reset"), "{why}");
-        }
+        let why = "Waits until keymaps and macros have loaded";
+        assert_eq!(
+            after("reset_state").unwrap().kind,
+            Kind::Readout(why.into())
+        );
         let last = format!("{} (not restored)", backup_time(100));
         assert_eq!(find("reset_backup").kind, Kind::Readout(last));
         // restored: the reset goes ahead to its reads (none scripted here)
@@ -9042,10 +9040,8 @@ mod tests {
         let c = reset_controls(false, None, "", "");
         let enabled = |c: &[Control], id: &str| c.iter().find(|c| c.id == id).unwrap().enabled;
         assert!(!enabled(&c, "factory_reset") && !enabled(&c, "factory_restore"));
-        assert!(
-            c.iter().any(|c| c.id == "reset_wait"),
-            "says why it's greyed"
-        );
+        let ids = |c: &[Control]| c.iter().map(|c| c.id.clone()).collect::<Vec<_>>();
+        let rows = ids(&c);
         // the reset never ships without its confirmation, and it names what goes for good
         let reset = c.iter().find(|c| c.id == "factory_reset").unwrap();
         let text = reset.confirm.as_deref().expect("a confirmation");
@@ -9073,7 +9069,8 @@ mod tests {
         std::fs::write(dir.join(RESTORED), b"").unwrap();
         let c = reset_controls(true, Some(&dir), "Restored 3 writes", &left);
         assert!(enabled(&c, "factory_reset") && enabled(&c, "factory_restore"));
-        assert!(!c.iter().any(|c| c.id == "reset_wait"));
+        // no row comes or goes, so nothing on the page moves
+        assert_eq!([ids(&c), ids(&unrestored)], [rows.clone(), rows]);
         for c in c.iter().chain(&unrestored) {
             if let Kind::Readout(t) = &c.kind {
                 assert!(c.id == "reset_lost" || t.len() <= 52, "{}: {t}", c.id);
