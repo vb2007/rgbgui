@@ -41,9 +41,11 @@ sudo ./install.sh
 
 The installer puts the app in `/usr/local/bin`, its menu entry and icon in `/usr/local/share`, and the [device rules](#device-permissions) in `/usr/local/lib/udev/rules.d` and `/usr/local/lib/modules-load.d`, leaving `/etc` to you. Then it loads `i2c-dev` and reloads the udev rules. After that, reboot, or log out and back in, so your user can open the devices. A reboot is surest: permissions set by other tools' rules, such as OpenRGB's, stay until the device node is recreated. `--prefix /usr` installs under `/usr` instead; any other prefix works for the app, but udev, modules-load.d and systemd read only `/usr` and `/usr/local`. Running it again upgrades in place, and restarts the [fan helper](#fan-helper) if it's running. After an NVIDIA driver update it leaves the old helper running instead, until you reboot.
 
+If devices show "No permission" after a reboot on a system where `/usr/local` is a link into `/var` (Fedora Silverblue, Kinoite), or without systemd (Void), copy the two rule files to `/etc` as well ([Device permissions](#device-permissions)). The app and the fan helper weren't tried on those systems.
+
 From v1.3.0 on, it also installs the [fan helper](#fan-helper), turned off.
 
-Run in a terminal, the installer also asks whether to restore your saved device settings at login. Yes puts `rgbgui-apply.desktop`, which runs `rgbgui --apply`, in `~/.config/autostart` of the user who ran `sudo` (or in `$XDG_CONFIG_HOME/autostart`, if you pass that variable through `sudo`). The file is written as that user. GNOME, KDE and Xfce run it, and so does Hyprland when started with uwsm; otherwise add it to Hyprland's config yourself ([Restoring settings at login](#restoring-settings-at-login)). `--autostart` or `--no-autostart` answers without asking. Without a terminal or either option, it's off on a first install, and a reinstall keeps your choice, including an entry you turned off in your desktop's settings.
+Run in a terminal, the installer also asks whether to restore your saved device settings at login. Yes puts `rgbgui-apply.desktop`, which runs `rgbgui --apply`, in `~/.config/autostart` of the user who ran `sudo` (or in `$XDG_CONFIG_HOME/autostart`, if you pass that variable through `sudo`). The file is written as that user. GNOME, KDE and Xfce run it, and so does Hyprland when started with uwsm; otherwise add it to Hyprland's config yourself ([Restoring settings at login](#restoring-settings-at-login)). `--autostart` or `--no-autostart` answers without asking. Without a terminal or either option, it's off on a first install, and a reinstall keeps your choice, including an entry you turned off in your desktop's settings. An entry you edited by hand stays as it is, unless it starts a copy in another folder.
 
 RGB GUI runs once per user, so two copies never drive the same devices at the same time. Starting it again, from the app menu or a terminal, brings the running window forward instead of opening a second one. On Wayland the compositor decides whether that focuses the window or only marks it as wanting attention; on Hyprland, `misc:focus_on_activate` makes it focus. Demo mode (`RGBGUI_MOCK=1`) doesn't take part.
 
@@ -68,6 +70,7 @@ Good to know:
 
 - It leaves every fan alone until you pick a curve. A curve never goes below a minimum speed, and if the graphics card gets too hot, its fan runs at full speed.
 - Your curves are saved and run from boot, without the app. After a boot, and when you pick a curve for a fan on Automatic, the fan runs at full speed for about 5 s, as the helper checks that it obeys.
+- If the card can't be read for a moment, it controls its fan itself meanwhile. The helper takes the fan back once the card can be read again and has been at 75 °C or less for 30 s, three times at most; after that, pick the curve again.
 - When the helper stops, it hands every fan back to its firmware. After an NVIDIA driver update, reboot before the helper starts again: until then it can't hand the GPU's fans back.
 - It reads the GPU's temperature every second, which can keep a laptop's NVIDIA GPU from going to sleep.
 - It doesn't start while CoolerControl's service or `fancontrol` runs, so that two programs never drive the same fan. To use it, turn the other one off, for example with `sudo systemctl disable --now coolercontrold` (or `fancontrol`), then repeat step 1.
@@ -126,7 +129,7 @@ Before 0.55, add `exec-once = rgbgui --apply` to `hyprland.conf`.
 
 ## Tray and notifications
 
-On a desktop with a tray (a StatusNotifierItem host, such as KDE's or waybar's), RGB GUI shows an icon. Its tooltip counts the devices and those that need attention, and says what the last scene did. Its menu has three quick scenes (Rainbow, All white and All off), the first 10 saved scenes, Show window, "Keep running when the window closes: on" (or off) and Quit. A click on the icon also shows the window. Closing the window leaves the app running in the tray; choose that menu item to switch it off, and closing the window then quits. The choice is kept in `settings.conf` for the next launch. With no tray, the app runs as usual.
+On a desktop with a tray (a StatusNotifierItem host, such as KDE's or waybar's), RGB GUI shows an icon. Its tooltip counts the devices and those that need attention, and says what the last scene did. Its menu has three quick scenes (Rainbow, All white and All off), the first 10 saved scenes, Show window, "Keep running when the window closes: on" (or off) and Quit. A click on the icon also shows the window. Closing the window leaves the app running in the tray; choose that menu item to switch it off, and closing the window then quits. The choice is kept in `settings.conf` for the next launch. If the tray starts after the app, the icon appears then. With no tray, the app runs as usual.
 
 When closing quits the app while device writes are still queued, the window stays open with "Finishing device writes…" until they're sent; "Close anyway" drops them. The tray's Quit does the same. When the display goes away, the app has up to 15 seconds for them, after a shutdown or Ctrl+C up to 3 seconds; then it finishes only the one in progress. A scene stops after the device it's at, and the devices after it stay as they were. A second Ctrl+C ends it at once.
 
@@ -427,7 +430,7 @@ docker run --rm -e PREP='apt-get update && apt-get install -y libfontconfig1 des
   -v "$PWD/dist:/pkg:ro" -v "$PWD/packaging/check/install-test.sh:/t.sh:ro" ubuntu:22.04 sh /t.sh
 ```
 
-The last command installs, reinstalls, uninstalls and purges inside a throwaway container, and lists the files each step adds or leaves behind. For Arch, whose base image lacks `cmp` and `diff`, use `-e PREP='pacman -Sy --noconfirm fontconfig desktop-file-utils diffutils'` and `archlinux:latest`. Run it with `ubuntu:26.04` too: since 25.10, Ubuntu's basic tools are the Rust versions (uutils), and `install` works differently there.
+The last command installs, reinstalls, uninstalls and purges inside a throwaway container, lists the files each step adds or leaves behind, and ends with an error if anything is wrong. The workflow runs it too, on Ubuntu 22.04 and 26.04, before it releases anything. For Arch, whose base image lacks `cmp` and `diff`, use `-e PREP='pacman -Sy --noconfirm fontconfig desktop-file-utils diffutils'` and `archlinux:latest`. Run it with `ubuntu:26.04` too: since 25.10, Ubuntu's basic tools are the Rust versions (uutils), and `install` works differently there.
 
 Each driver's research, protocol notes and live test results are in its device issue. The development workflow (issues, branches, pull requests) is in [AGENTS.md](AGENTS.md).
 

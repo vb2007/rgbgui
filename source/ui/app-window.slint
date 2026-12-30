@@ -18,6 +18,7 @@ export {
 component ScenesItem inherits Rectangle {
     in property <bool> selected;
     in property <bool> focused;
+    out property <bool> has-hover: touch.has-hover;
     callback clicked();
     height: 44px;
     border-radius: Theme.radius;
@@ -27,6 +28,7 @@ component ScenesItem inherits Rectangle {
     accessible-role: list-item;
     accessible-label: "Scenes";
     accessible-description: "Lighting on every device at once";
+    accessible-item-selectable: true; // or Slint tells nobody that it's selected
     accessible-item-selected: selected;
     accessible-id: "scenes";
     accessible-action-default => {
@@ -71,6 +73,7 @@ component DeviceItem inherits Rectangle {
     in property <Device> device;
     in property <bool> selected;
     in property <bool> focused; // the device list has keyboard focus and this item is selected
+    out property <bool> has-hover: touch.has-hover;
     callback clicked();
     // a refused change says nothing about the device: only its page tells it
     property <DeviceState> state: device.state == DeviceState.refused ? DeviceState.ok : device.state;
@@ -85,6 +88,7 @@ component DeviceItem inherits Rectangle {
     // The dot shows the state only in colour; say it in words too (or that it's still being
     // read), and the id, which the item may cut short.
     accessible-description: (device.reading ? "Reading the device" : Theme.state-text(root.state)) + ", " + device.detail;
+    accessible-item-selectable: true; // or Slint tells nobody that it's selected
     accessible-item-selected: selected;
     accessible-id: "device:" + device.id;
     accessible-action-default => {
@@ -172,6 +176,8 @@ component DeviceItem inherits Rectangle {
 }
 
 // A tinted box with a title.
+// Each use says the whole of it in one accessible-label, in a live region. What stands inside
+// inherits the region, so its texts have no role of their own, or they would be announced again.
 component Banner inherits Rectangle {
     in property <color> tint;
     in property <string> title;
@@ -190,6 +196,7 @@ component Banner inherits Rectangle {
             color: Theme.text;
             font-weight: 700;
             wrap: word-wrap;
+            accessible-role: none;
         }
 
         @children
@@ -204,8 +211,10 @@ component StateBanner inherits Banner {
     accessible-role: text;
     accessible-id: "status:" + device.id;
     accessible-label: device.message == "" ? self.title : self.title + ": " + device.message;
+    accessible-live-region: polite;
 
     Text {
+        accessible-role: none;
         text: device.message;
         color: Theme.text;
         wrap: word-wrap;
@@ -214,6 +223,7 @@ component StateBanner inherits Banner {
 
 component DevicePage inherits VerticalLayout {
     in property <Device> device;
+    in property <int> turns; // see ScrollPane
     // what is above the controls came, went or changed its height (the state banner)
     callback moved();
     padding: Theme.pad * 1.5;
@@ -259,6 +269,7 @@ component DevicePage inherits VerticalLayout {
     }
 
     ScrollPane {
+        turns: root.turns;
         // one page serves every device: another one starts at its top (a refresh keeps the id)
         property <string> shown: device.id;
         changed shown => {
@@ -268,7 +279,7 @@ component DevicePage inherits VerticalLayout {
             root.moved();
         }
 
-        VerticalLayout {
+        list := VerticalLayout {
             // A scroll view lays its content out at the min height, where Slint 1.19 measures
             // a wrapped Text too short and cuts its last lines; the preferred height has them all.
             min-height: self.preferred-height;
@@ -327,6 +338,9 @@ export component AppWindow inherits Window {
         }
     }
 
+    // Page Up and Page Down in the device list turn the page beside it (see ScrollPane)
+    private property <int> page-turns;
+
     // for the e2e test: a press it loses by accident would leave a check empty
     out property <int> ignored-presses;
 
@@ -370,6 +384,8 @@ export component AppWindow inherits Window {
                 device-list := FocusScope {
                     accessible-role: list;
                     accessible-label: "Devices";
+                    // screen readers get the focus on the selected item, Scenes being the first
+                    accessible-delegate-focus: Backend.scenes-page ? 0 : Backend.selected + 1;
                     // Scenes sits above the first device: Up from it, Down back to the devices.
                     key-pressed(e) => {
                         if e.text == Key.UpArrow {
@@ -387,14 +403,28 @@ export component AppWindow inherits Window {
                             } else {
                                 Backend.selected = min(Backend.devices.length - 1, Backend.selected + 1);
                             }
+                        } else if e.text == Key.Home {
+                            Backend.scenes-page = true;
+                        } else if e.text == Key.End && Backend.devices.length > 0 {
+                            Backend.scenes-page = false;
+                            Backend.selected = Backend.devices.length - 1;
+                        } else if e.text == Key.PageDown {
+                            root.page-turns += 1;
+                        } else if e.text == Key.PageUp {
+                            root.page-turns -= 1;
                         } else {
                             return reject;
                         }
                         accept
                     }
 
+                    // the scroll bar has the sidebar's margin, beside the rows and not on them
                     ScrollPane {
+                        x: 0;
+                        width: parent.width + 12px;
+
                         VerticalLayout {
+                            padding-right: 12px;
                             // see the device page: the preferred height keeps wrapped names whole
                             min-height: self.preferred-height;
                             alignment: start;
@@ -407,6 +437,12 @@ export component AppWindow inherits Window {
                                     device-list.focus();
                                     Backend.scenes-page = true;
                                 }
+                                // not under the pointer: a click would move the item away from it
+                                changed focused => {
+                                    if self.focused && !self.has-hover {
+                                        self.ensure-visible(ScrollBehavior.instant);
+                                    }
+                                }
                             }
 
                             for d[i] in Backend.devices: DeviceItem {
@@ -417,6 +453,12 @@ export component AppWindow inherits Window {
                                     device-list.focus();
                                     Backend.scenes-page = false;
                                     Backend.selected = i;
+                                }
+                                // not under the pointer: a click would move the item away from it
+                                changed focused => {
+                                    if self.focused && !self.has-hover {
+                                        self.ensure-visible(ScrollBehavior.instant);
+                                    }
                                 }
                             }
                         }
@@ -454,34 +496,49 @@ export component AppWindow inherits Window {
                             tint: Theme.warn;
                             title: root.notice-title;
 
-                            // several files at a large font scroll, so Dismiss stays in the window
-                            ScrollPane {
-                                height: min(notice-text.preferred-height, 160px);
+                            // Dismiss is the only stop here: the page keys pressed on it scroll the text
+                            FocusScope {
+                                focus-on-click: false;
+                                focus-on-tab-navigation: false;
+                                capture-key-pressed(e) => {
+                                    notice.page-key(e.text)
+                                }
 
-                                notice-text := VerticalLayout {
+                                VerticalLayout {
+                                    spacing: 4px; // as the banner's
+
+                            // several files at a large font scroll, so Dismiss stays in the window
+                            notice := ScrollPane {
+                                        height: min(notice-text.preferred-height, 160px);
+
+                                        notice-text := VerticalLayout {
                                     // see the device page: the preferred height keeps every line
                                     min-height: self.preferred-height;
-                                    padding-right: Theme.pad;
+                                            padding-right: Theme.pad;
 
-                                    Text {
-                                        text: Backend.file-notice;
-                                        color: Theme.text;
-                                        wrap: word-wrap;
-                                        min-width: 0; // a long path breaks anywhere
+                                            Text {
+                                                accessible-role: none;
+                                                text: Backend.file-notice;
+                                                color: Theme.text;
+                                                wrap: word-wrap;
+                                                min-width: 0; // a long path breaks anywhere
+                                            }
+                                        }
                                     }
-                                }
-                            }
 
-                            HorizontalLayout {
-                                alignment: end;
+                                    HorizontalLayout {
+                                        alignment: end;
 
-                                Button {
-                                    text: "Dismiss";
-                                    accessible-label: "Dismiss the problem with your saved settings";
-                                    accessible-id: "file-notice/dismiss";
-                                    clicked => {
-                                        device-list.focus();
-                                        Backend.dismiss-file-notice();
+                                        Button {
+                                            text: "Dismiss";
+                                            accessible-label: "Dismiss the problem with your saved settings";
+                                            accessible-live-region: off;
+                                            accessible-id: "file-notice/dismiss";
+                                            clicked => {
+                                                device-list.focus();
+                                                Backend.dismiss-file-notice();
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -489,7 +546,9 @@ export component AppWindow inherits Window {
                     }
                 }
 
-                if Backend.scenes-page: ScenesPage { }
+                if Backend.scenes-page: ScenesPage {
+                    turns: root.page-turns;
+                }
                 if !Backend.scenes-page && Backend.devices.length == 0: Text {
                     text: Backend.devices-listed ? "No devices found." : "Looking for devices…";
                     accessible-id: "no-devices";
@@ -502,6 +561,7 @@ export component AppWindow inherits Window {
                 }
                 if !Backend.scenes-page && Backend.devices.length > 0: DevicePage {
                     device: Backend.devices[Backend.selected];
+                    turns: root.page-turns;
                     moved => {
                         root.moved();
                     }
@@ -557,40 +617,49 @@ export component AppWindow inherits Window {
 
         TouchArea { } // swallows clicks on the page behind
 
-        Rectangle {
-            width: 360px;
-            height: finishing-body.preferred-height;
-            background: Theme.page;
-            border-radius: Theme.radius;
-            border-width: 1px;
-            border-color: Theme.border;
+        FocusScope {
+            // Tab stays on the only button: the page behind is out of use
+            capture-key-pressed(e) => {
+                e.text == Key.Tab || e.text == Key.Backtab ? accept : reject
+            }
 
-            finishing-body := VerticalLayout {
-                padding: 20px;
-                spacing: Theme.gap;
+            Rectangle {
+                width: 360px;
+                height: finishing-body.preferred-height;
+                background: Theme.page;
+                border-radius: Theme.radius;
+                border-width: 1px;
+                border-color: Theme.border;
 
-                Text {
-                    text: "Finishing device writes…";
-                    font-size: 1.25rem;
-                    font-weight: 700;
-                    color: Theme.text;
-                    wrap: word-wrap;
-                }
+                finishing-body := VerticalLayout {
+                    padding: 20px;
+                    spacing: Theme.gap;
 
-                Text {
-                    text: "RGB GUI closes when the changes you made have reached the devices.";
-                    wrap: word-wrap;
-                    color: Theme.text;
-                }
+                    heading := Text {
+                        text: "Finishing device writes…";
+                        font-size: 1.25rem;
+                        font-weight: 700;
+                        color: Theme.text;
+                        wrap: word-wrap;
+                    }
 
-                HorizontalLayout {
-                    alignment: end;
+                    explanation := Text {
+                        text: "RGB GUI closes when the changes you made have reached the devices.";
+                        wrap: word-wrap;
+                        color: Theme.text;
+                    }
 
-                    close-anyway := Button {
-                        text: "Close anyway";
-                        accessible-label: "Close anyway, dropping the device writes still queued";
-                        clicked => {
-                            Backend.close-now();
+                    HorizontalLayout {
+                        alignment: end;
+
+                        close-anyway := Button {
+                            text: "Close anyway";
+                            accessible-label: "Close anyway, dropping the device writes still queued";
+                            // the texts above, so a screen reader says them with the focus
+                            accessible-description: heading.text + " " + explanation.text;
+                            clicked => {
+                                Backend.close-now();
+                            }
                         }
                     }
                 }
