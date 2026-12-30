@@ -26,11 +26,14 @@ MSG
     other_copy
 }
 
+# systemd takes the units in /usr/local before the package's.
+others_helper() { [ -e /usr/local/lib/systemd/system/rgbgui-fand.service ]; }
+
 post_upgrade() {
     if pgrep -x rgbgui >/dev/null 2>&1; then
         echo "RGB GUI is still running as the old version: quit it, then start it again."
     fi
-    if systemctl is-active --quiet rgbgui-fand.service 2>/dev/null; then
+    if ! others_helper && systemctl is-active --quiet rgbgui-fand.service 2>/dev/null; then
         echo "The fan helper keeps running as the old version until you reboot."
     fi
     other_copy
@@ -38,7 +41,7 @@ post_upgrade() {
 
 # While the program is still there: stopping the helper hands its fans back.
 pre_remove() {
-    if [ -e /usr/local/lib/systemd/system/rgbgui-fand.service ]; then
+    if others_helper; then
         echo "The fan helper belongs to the copy in /usr/local and was left alone."
         return 0
     fi
