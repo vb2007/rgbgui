@@ -484,8 +484,8 @@ fn keyboard() -> Vec<Control> {
         )
         .group("Screen")
         .confirm(
-            "It replaces the animation on the keyboard and may overwrite Pictures 1 to 5. \
-             They can't be read back. Keep the cable plugged in until the upload is done.",
+            "It replaces the animation on the keyboard, which can't be read back. \
+             Keep the cable plugged in until the upload is done.",
         ),
         Control::new(
             "screen",

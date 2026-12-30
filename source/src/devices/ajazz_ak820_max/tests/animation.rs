@@ -441,11 +441,11 @@ fn the_live_test_sends_the_reports_that_were_checked() {
     assert_checked(&two_colours());
 }
 
-/// Live #319: a red and a blue frame, 250 apart, about 24 s. It may replace Picture 1 to 5 for
-/// good: run it only once the user agreed to that. Runs only when `RGBGUI_LIVE_WRITE` names
-/// this test.
+/// Live #319: a red and a blue frame, 250 apart, about 24 s. It replaces the animation on
+/// the screen for good: run it only once the user agreed to that. Runs only when
+/// `RGBGUI_LIVE_WRITE` names this test.
 #[test]
-#[ignore = "replaces the screen's animation, maybe its pictures"]
+#[ignore = "replaces the screen's animation"]
 fn ak820_live_screen_animation() {
     if !crate::devices::live_write_opt_in(
         "devices::ajazz_ak820_max::tests::animation::ak820_live_screen_animation",

@@ -3028,7 +3028,7 @@ async fn animation(ui: &AppWindow) {
     let cost = element(ui, &format!("{ID}/cancel"))
         .accessible_description()
         .unwrap();
-    for part in ["about 3 seconds", "Pictures 1 to 5", "cable plugged in"] {
+    for part in ["about 3 seconds", "can't be read back", "cable plugged in"] {
         assert!(cost.contains(part), "{cost:?} lacks {part:?}");
     }
     key(ui, "\n");

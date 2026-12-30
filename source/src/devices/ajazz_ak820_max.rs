@@ -1493,7 +1493,10 @@ fn all_controls(revision: &str, state: &State, host: &Host) -> Vec<Control> {
                 },
             )
         }
-        .group("Screen"),
+        .group("Screen")
+        .help(
+            "Each picture is a page of its own on the keyboard (Fn + knob). An empty slot has no page.",
+        ),
         readout(
             "screen_state",
             "Picture upload",
@@ -3175,7 +3178,8 @@ fn reset_controls(
              \"Restore from backup\". That takes about a minute, and closing RGB GUI doesn't stop \
              the reset. Not backed up: key modes, Custom preset switch values, other effects' \
              colours and per-key pictures not shown now. The report rate and OS detection may be \
-             reset, and aren't restored. The screen's pictures probably stay.",
+             reset, and aren't restored. The screen's pictures probably stay, the animation \
+             may not.",
         ),
         readout(
             "reset_backup",

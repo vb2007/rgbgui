@@ -33,8 +33,7 @@ pub(super) struct Animation {
 }
 
 /// `frames` (each 128 × 128, row-major) shown `delay` apart: 2 to `MAX_FRAMES` of them, as a
-/// single frame is a still picture. The delay goes out as the vendor app sends it, in ms;
-/// whether the firmware reads it so is unknown.
+/// single frame is a still picture. The delay is in ms, as the vendor app sends it.
 pub(super) fn encode(frames: &[Vec<Rgb>], delay: u8) -> Option<Animation> {
     if !(2..=MAX_FRAMES).contains(&frames.len()) || delay == 0 {
         return None;
@@ -252,10 +251,10 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
     }
 }
 
-/// What the user agrees to. Whether the pictures survive is unknown (#319): an animation's first
-/// frames have the same numbers as the pictures' slots.
-const REPLACES: &str = "It replaces the animation on the keyboard and may overwrite Pictures 1 to 5. \
-     They can't be read back. Keep the cable plugged in until the upload is done.";
+/// What the user agrees to. The stored pictures stay, though an animation's first frames have the
+/// same numbers as their slots (tried with 2, 6 and 25 frames, #319).
+const REPLACES: &str = "It replaces the animation on the keyboard, which can't be read back. \
+     Keep the cable plugged in until the upload is done.";
 /// Why the keyboard takes nothing else during an upload.
 pub(super) const BUSY: &str = "an animation is uploading; wait for it or cancel it";
 pub(super) const INCOMPLETE: &str =
