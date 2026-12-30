@@ -47,6 +47,7 @@ fi
 # explicit --restore covers a helper that was started by hand. But the units can be those of
 # another install (a second --prefix): its helper, curves and group stay (#428).
 fand=$prefix/lib/rgbgui/rgbgui-fand
+real=$(realpath -m -- "$prefix")
 units="rgbgui-fand.socket rgbgui-fand.service"
 # The helper that runs, as install.sh asks, else the one the unit starts: a second copy's unit can
 # hide the running one's, and a unit edited by hand can start it through another program. Only an
@@ -70,9 +71,18 @@ else
         # shellcheck disable=SC2086 # two names
         systemctl disable --now $units 2>/dev/null || true
     fi
-    if [ -x "$fand" ]; then
-        "$fand" --restore || echo "warning: the fan helper couldn't hand every fan back; reboot to reset them" >&2
-    fi
+    # Only from the folders systemd reads. The helper can't run from others, and there somebody else
+    # can have put another program in its place (#752).
+    case $real in
+        "$(realpath -m /usr)" | "$(realpath -m /usr/local)")
+            if [ -x "$real/lib/rgbgui/rgbgui-fand" ]; then
+                "$real/lib/rgbgui/rgbgui-fand" --restore ||
+                    echo "warning: the fan helper couldn't hand every fan back; reboot to reset them" >&2
+            fi ;;
+        *) if [ -e /run/rgbgui-fand/state ]; then
+            echo "warning: a fan helper that was started by hand can still hold fans; reboot to reset them" >&2
+        fi ;;
+    esac
     # v1.3.0-rc.1's socket unit leaves its file when it stops (#345).
     rm -f /run/rgbgui-fand.sock
 fi
@@ -94,7 +104,6 @@ rm -f "$prefix/bin/rgbgui" \
     "$prefix/lib/modules-load.d/rgbgui-i2c.conf"
 # Drop the folders install.sh made, if empty. Under /usr they belong to the system's packages,
 # and so do /usr/local's bin, lib and share; compare the resolved path, symlinks included.
-real=$(realpath -m -- "$prefix")
 if [ "$real" = /usr ]; then
     rmdir "$prefix/share/doc/rgbgui" 2>/dev/null || true
 else
@@ -234,8 +243,18 @@ if [ -z "$found" ]; then
 elif [ -n "$other" ]; then
     echo "RGB GUI is uninstalled from $prefix. Another install is still there: $other"
 else
-    echo "RGB GUI is uninstalled. The device access it gave lasts until a reboot (or a replug, for USB"
-    echo "devices), and i2c-dev stays loaded until the next reboot."
+    # copied there by hand, as the README says for some systems: theirs, so only named (#752)
+    left=
+    for f in /etc/udev/rules.d/70-rgbgui.rules /etc/modules-load.d/rgbgui-i2c.conf; do
+        if [ -e "$f" ]; then left="$left $f"; fi
+    done
+    if [ -n "$left" ]; then
+        echo "RGB GUI is uninstalled, but these are still there and keep giving device access:$left"
+        echo "If you put them there for RGB GUI: sudo rm$left"
+    else
+        echo "RGB GUI is uninstalled. The device access it gave lasts until a reboot (or a replug, for USB"
+        echo "devices), and i2c-dev stays loaded until the next reboot."
+    fi
 fi
 # What this run left behind (#649).
 if [ -z "$other" ] && [ -n "$found$purge" ]; then
