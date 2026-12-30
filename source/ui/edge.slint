@@ -129,14 +129,62 @@ export component SideThumb inherits Rectangle {
     }
 }
 
-// A ScrollView with the thumb above.
+// A ScrollView with the thumb above. Page Up and Page Down scroll it from anywhere inside.
 export component ScrollPane inherits Rectangle {
     in-out property <length> content-y <=> view.content-y;
+    // Pages turned from outside, for a pane that isn't in reach of a call: a change scrolls it by
+    // as many, down when it grows.
+    in property <int> turns;
+    private property <int> turned;
     horizontal-stretch: 1;
     vertical-stretch: 1;
 
-    view := ScrollView {
-        @children
+    init => {
+        self.turned = self.turns;
+    }
+    changed turns => {
+        self.turn(self.turns - self.turned);
+        self.turned = self.turns;
+    }
+
+    // Moves the content down by `by`, no further than it goes.
+    public function shift(by: length) {
+        view.content-y = clamp(view.content-y + by, min(0px, view.visible-height - view.content-height), 0px);
+    }
+
+    // Scrolls just enough that what stands at `y` in the content, `height` tall, shows whole.
+    public function reveal(y: length, height: length) {
+        view.content-y = max(-y, min(view.content-y, view.visible-height - y - height));
+    }
+
+    // a little of the last page stays, to read on from
+    function turn(pages: int) {
+        self.shift(-pages * 0.9 * view.visible-height);
+    }
+
+    // For the keys pressed beside the pane: its own come here by themselves.
+    public function page-key(key: string) -> EventResult {
+        if key == Key.PageDown {
+            self.turn(1);
+        } else if key == Key.PageUp {
+            self.turn(-1);
+        } else {
+            return reject;
+        }
+        accept
+    }
+
+    FocusScope {
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+        // captured, as a text field would keep them, with nothing to do for them
+        capture-key-pressed(e) => {
+            root.page-key(e.text)
+        }
+
+        view := ScrollView {
+            @children
+        }
     }
 
     ScrollThumb {

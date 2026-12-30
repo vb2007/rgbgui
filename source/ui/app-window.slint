@@ -214,6 +214,7 @@ component StateBanner inherits Banner {
 
 component DevicePage inherits VerticalLayout {
     in property <Device> device;
+    in property <int> turns; // see ScrollPane
     // what is above the controls came, went or changed its height (the state banner)
     callback moved();
     padding: Theme.pad * 1.5;
@@ -259,6 +260,7 @@ component DevicePage inherits VerticalLayout {
     }
 
     ScrollPane {
+        turns: root.turns;
         // one page serves every device: another one starts at its top (a refresh keeps the id)
         property <string> shown: device.id;
         changed shown => {
@@ -268,7 +270,7 @@ component DevicePage inherits VerticalLayout {
             root.moved();
         }
 
-        VerticalLayout {
+        list := VerticalLayout {
             // A scroll view lays its content out at the min height, where Slint 1.19 measures
             // a wrapped Text too short and cuts its last lines; the preferred height has them all.
             min-height: self.preferred-height;
@@ -327,6 +329,9 @@ export component AppWindow inherits Window {
         }
     }
 
+    // Page Up and Page Down in the device list turn the page beside it (see ScrollPane)
+    private property <int> page-turns;
+
     // for the e2e test: a press it loses by accident would leave a check empty
     out property <int> ignored-presses;
 
@@ -377,6 +382,10 @@ export component AppWindow inherits Window {
                             } else {
                                 Backend.selected = min(Backend.devices.length - 1, Backend.selected + 1);
                             }
+                        } else if e.text == Key.PageDown {
+                            root.page-turns += 1;
+                        } else if e.text == Key.PageUp {
+                            root.page-turns -= 1;
                         } else {
                             return reject;
                         }
@@ -444,34 +453,47 @@ export component AppWindow inherits Window {
                             tint: Theme.warn;
                             title: root.notice-title;
 
-                            // several files at a large font scroll, so Dismiss stays in the window
-                            ScrollPane {
-                                height: min(notice-text.preferred-height, 160px);
+                            // Dismiss is the only stop here: the page keys pressed on it scroll the text
+                            FocusScope {
+                                focus-on-click: false;
+                                focus-on-tab-navigation: false;
+                                capture-key-pressed(e) => {
+                                    notice.page-key(e.text)
+                                }
 
-                                notice-text := VerticalLayout {
+                                VerticalLayout {
+                                    spacing: 4px; // as the banner's
+
+                            // several files at a large font scroll, so Dismiss stays in the window
+                            notice := ScrollPane {
+                                        height: min(notice-text.preferred-height, 160px);
+
+                                        notice-text := VerticalLayout {
                                     // see the device page: the preferred height keeps every line
                                     min-height: self.preferred-height;
-                                    padding-right: Theme.pad;
+                                            padding-right: Theme.pad;
 
-                                    Text {
-                                        text: Backend.file-notice;
-                                        color: Theme.text;
-                                        wrap: word-wrap;
-                                        min-width: 0; // a long path breaks anywhere
+                                            Text {
+                                                text: Backend.file-notice;
+                                                color: Theme.text;
+                                                wrap: word-wrap;
+                                                min-width: 0; // a long path breaks anywhere
+                                            }
+                                        }
                                     }
-                                }
-                            }
 
-                            HorizontalLayout {
-                                alignment: end;
+                                    HorizontalLayout {
+                                        alignment: end;
 
-                                Button {
-                                    text: "Dismiss";
-                                    accessible-label: "Dismiss the problem with your saved settings";
-                                    accessible-id: "file-notice/dismiss";
-                                    clicked => {
-                                        device-list.focus();
-                                        Backend.dismiss-file-notice();
+                                        Button {
+                                            text: "Dismiss";
+                                            accessible-label: "Dismiss the problem with your saved settings";
+                                            accessible-id: "file-notice/dismiss";
+                                            clicked => {
+                                                device-list.focus();
+                                                Backend.dismiss-file-notice();
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -479,7 +501,9 @@ export component AppWindow inherits Window {
                     }
                 }
 
-                if Backend.scenes-page: ScenesPage { }
+                if Backend.scenes-page: ScenesPage {
+                    turns: root.page-turns;
+                }
                 if !Backend.scenes-page && Backend.devices.length == 0: Text {
                     text: Backend.devices-listed ? "No devices found." : "Looking for devices…";
                     accessible-id: "no-devices";
@@ -492,6 +516,7 @@ export component AppWindow inherits Window {
                 }
                 if !Backend.scenes-page && Backend.devices.length > 0: DevicePage {
                     device: Backend.devices[Backend.selected];
+                    turns: root.page-turns;
                     moved => {
                         root.moved();
                     }
