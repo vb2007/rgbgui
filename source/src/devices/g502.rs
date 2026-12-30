@@ -1090,6 +1090,7 @@ pub const EFFECTS: [&str; 4] = ["Off", "Fixed colour", "Colour cycle", "Breathin
 /// both confirmed by eye on the mouse.
 const ZONE_NAMES: [&str; ZONES] = ["DPI lights", "Logo"];
 const PERIOD_MIN: u16 = 1000;
+const PERIOD_STEP: u16 = 100;
 /// What an effect starts with when nothing is known from the profile, see `last_led`.
 const FIRST_LED: ([u8; 3], u16, u8) = ([0xFF; 3], 8000, 100);
 const READ_FAILED: &str = "reading the mouse's state failed; discard to try again";
@@ -1185,6 +1186,7 @@ struct Unsaved {
     flash: Profile,
     staged: Profile,
     customs: Vec<[u8; 4]>,
+    last_led: [([u8; 3], u16, u8); ZONES],
     cut: Option<Cut>,
 }
 
@@ -1244,6 +1246,7 @@ impl<T: Read + Write> Session<T> {
                 flash: self.flash,
                 staged: self.staged,
                 customs: self.customs,
+                last_led: self.last_led,
                 cut: self.cut,
             });
         }
@@ -1265,6 +1268,7 @@ impl<T: Read + Write> Session<T> {
         self.flash = u.flash;
         self.staged = u.staged;
         self.customs = u.customs;
+        self.last_led = u.last_led;
         self.cut = u.cut;
         // edits on a damaged profile: Save would seal the damage as valid
         if self.cut.is_none() && !crc_ok(&self.flash.0) {
@@ -2309,6 +2313,13 @@ impl<T: Read + Write> Session<T> {
         {
             return Err(refuse(why));
         }
+        // what the button has on the mouse can always come back, whatever it is (#821)
+        let saved = if gshift {
+            self.flash.gshift_binding(i)
+        } else {
+            self.flash.binding(i)
+        };
+        let word = self.flash.binding_word(i, gshift);
         let binding = match action {
             Action::Keys(usages) => usages_binding(usages).ok_or_else(|| {
                 refuse("this mouse binds one key with modifiers, or one media key")
@@ -2319,19 +2330,32 @@ impl<T: Read + Write> Session<T> {
                     if b == current {
                         return Ok(());
                     }
-                    let n = (sector as u16 - self.macro_slot_sectors().start) as usize;
-                    let macros = self.macro_slots()?;
-                    self.check_macro_slot(&macros, n)?;
+                    if b != saved {
+                        let n = (sector as u16 - self.macro_slot_sectors().start) as usize;
+                        let macros = self.macro_slots()?;
+                        self.check_macro_slot(&macros, n)?;
+                    }
                     b
                 }
                 Some(Ok(b)) => b,
                 // A custom word can only stay where it is: nothing to write.
                 Some(Err(word)) if word == self.staged.binding_word(i, gshift) => return Ok(()),
-                Some(Err(_)) => return Err(refuse("pick a named action for this button")),
+                Some(Err(custom)) if custom == word => saved,
+                Some(Err(_)) => {
+                    return Err(refuse(
+                        "another program set this action, and it can only stay on its own button; \
+                         pick another one",
+                    ));
+                }
                 None => return Err(refuse(format!("no option {n}"))),
             },
         };
-        if !gshift && i == 0 && binding != Binding::Mouse(0x01) {
+        // byte for byte: the app can't name every byte of an action
+        let binding = match binding == saved {
+            true => Binding::Raw(word),
+            false => binding,
+        };
+        if !gshift && i == 0 && ![Binding::Mouse(0x01), Binding::Raw(word)].contains(&binding) {
             return Err(refuse("left click must stay bound to left click"));
         }
         if gshift {
@@ -2797,7 +2821,8 @@ impl<T: Read + Write> Session<T> {
         let levels = labels(p);
         for i in 0..DPI_LEVELS {
             let dpi = p.dpi(i);
-            let known = (min..=max).contains(&dpi);
+            // on the slider's step too, or it would show another number
+            let known = (min..=max).contains(&dpi) && (dpi - min).is_multiple_of(step);
             let note = match dpi {
                 0 => " (off)".into(),
                 _ if !known => format!(" ({dpi} DPI)"),
@@ -2905,7 +2930,8 @@ impl<T: Read + Write> Session<T> {
                 ..
             } = led
             {
-                let known = (PERIOD_MIN..=PERIOD_MAX).contains(&period_ms);
+                let known = (PERIOD_MIN..=PERIOD_MAX).contains(&period_ms)
+                    && period_ms.is_multiple_of(PERIOD_STEP);
                 let label = match known {
                     true => format!("{zone} period"),
                     false => format!("{zone} period ({period_ms} ms)"),
@@ -2915,7 +2941,7 @@ impl<T: Read + Write> Session<T> {
                     value: if known { period_ms as f32 } else { f32::NAN },
                     min: PERIOD_MIN as f32,
                     max: PERIOD_MAX as f32,
-                    step: 100.0,
+                    step: PERIOD_STEP as f32,
                     unit: "ms".into(),
                 };
                 v.push(Control::new(&format!("led{z}_period"), &label, speed).group(g));
@@ -3378,7 +3404,8 @@ impl Device for G502 {
     }
 }
 
-/// A scene on both zones (DPI lights, then logo), each zone's effect before its colour.
+/// A scene on both zones (DPI lights, then logo), each zone's effect before its values. Period and
+/// brightness are fixed, so a zone set dim or slow doesn't keep the scene dark.
 /// LED edits only preview and stage: a scene never saves to the mouse's flash, so the staged
 /// profile shows unsaved changes and the plan says so, whatever the look. While the mouse is
 /// read-only (`read_only`: host mode, a bad CRC, no user profile) an edit is staged but not
@@ -3399,6 +3426,15 @@ fn scene_plan(scene: &Scene, read_only: Option<&str>) -> ScenePlan {
         changes.push((format!("led{z}_effect"), Value::Index(effect)));
         if let Some(c) = color {
             changes.push((format!("led{z}_color"), Value::Color(c)));
+        }
+        // after the effect, as Off and Fixed have neither
+        if effect >= 2 {
+            let (_, period, brightness) = FIRST_LED;
+            changes.push((format!("led{z}_period"), Value::Number(period.into())));
+            changes.push((
+                format!("led{z}_brightness"),
+                Value::Number(brightness.into()),
+            ));
         }
     }
     let why = match scene {
@@ -3578,6 +3614,35 @@ mod tests {
         let (mut s, _st, _tmp) = session("scene2");
         for (id, v) in &scene_plan(&Scene::TwoColour([1, 1, 1], [2, 2, 2]), None).changes {
             s.set(id, v).unwrap();
+        }
+        // #815: a dim, slow zone doesn't stay so
+        for sc in &scenes[2..] {
+            let (mut s, _st, _tmp) = session("scene-dim");
+            for (id, v) in [
+                ("led1_effect", Value::Index(3)),
+                ("led1_brightness", Value::Number(2.0)),
+                ("led1_period", Value::Number(20000.0)),
+            ] {
+                s.set(id, &v).unwrap();
+            }
+            for (id, v) in &scene_plan(sc, None).changes {
+                s.set(id, v).unwrap();
+            }
+            for z in 0..ZONES {
+                let (Led::Cycle {
+                    period_ms,
+                    brightness,
+                }
+                | Led::Breathing {
+                    period_ms,
+                    brightness,
+                    ..
+                }) = s.staged.led(z)
+                else {
+                    panic!("{sc:?}")
+                };
+                assert_eq!((period_ms, brightness), (8000, 100), "{sc:?}, zone {z}");
+            }
         }
         assert!(matches!(
             s.staged.led(0),
@@ -6505,9 +6570,12 @@ mod tests {
             let Kind::Slider { value, .. } = level2.kind else {
                 panic!()
             };
-            assert_eq!(value.is_nan(), name == "dpi-max", "{name}: {value}");
-            if name == "dpi-max" {
-                assert_eq!(level2.label, "DPI level 2 (30000 DPI)");
+            let foreign = ["dpi-step", "dpi-max"].contains(&name);
+            assert_eq!(value.is_nan(), foreign, "{name}: {value}");
+            match name {
+                "dpi-step" => assert_eq!(level2.label, "DPI level 2 (825 DPI)"),
+                "dpi-max" => assert_eq!(level2.label, "DPI level 2 (30000 DPI)"),
+                _ => {}
             }
 
             s.set("dpi1", &Value::Number(500.0)).unwrap();
@@ -8467,6 +8535,80 @@ mod tests {
         assert!(value.is_nan() && told, "the other effect has it too");
         s.set("led0_period", &Value::Number(1000.0)).unwrap();
         assert_eq!(shown(&mut s), (1000.0, false));
+        // nor one between two steps (#821)
+        let between = Led::Cycle {
+            period_ms: 3260,
+            brightness: 100,
+        };
+        s.staged.set_led(0, between);
+        assert!(shown(&mut s).0.is_nan());
+    }
+
+    /// #821: a zone's old look comes back after a replug too.
+    #[test]
+    fn an_effect_picked_again_after_a_replug_looks_as_before() {
+        let mut m = Cabled::new("led-replug");
+        m.page();
+        let look = Led::Breathing {
+            color: [0, 0x78, 0xFF],
+            period_ms: 3000,
+            brightness: 80,
+        };
+        m.with(|s| {
+            s.staged.set_led(1, look);
+            Ok(())
+        })
+        .unwrap();
+        m.press("led1_effect@1", Value::Index(0)).unwrap();
+        m.drop_out(|_| {});
+        m.press("led1_effect@1", Value::Index(3)).unwrap();
+        assert_eq!(m.with(|s| Ok(s.staged.led(1))).unwrap(), look);
+    }
+
+    /// #821: what a button has on the mouse can be picked again, byte for byte.
+    #[test]
+    fn a_buttons_saved_action_can_come_back() {
+        // no name for it, a special with a parameter, and a macro the app can't show
+        let words = [
+            (5, [0x80, 0x01, 0x00, 0x20]),
+            (6, [0x90, 0x0D, 0x00, 0x03]),
+            (7, [0x00, 0x06, 0x00, 0x00]),
+        ];
+        let (mut s, st, _tmp) = session_with("saved-action", |f| {
+            let mut p = Profile(f.sectors[&1]);
+            for (i, word) in words {
+                p.set_binding(i, Binding::Raw(word));
+                p.0[P_BUTTONS + 4 * i..][..4].copy_from_slice(&word);
+            }
+            f.sectors.insert(1, p.sealed());
+            f.sectors.insert(6, sealed_macro(&[MacroOp::Flow(0x02)]));
+        });
+        let Kind::KeyMap { actions, .. } = s.key_map(false) else {
+            panic!()
+        };
+        let other = Action::Keys(vec![0x0007_0004]);
+        let before = st.borrow().sectors.clone();
+        for (i, word) in words {
+            let old = actions[i].clone().unwrap();
+            s.set_action(false, i, &other).unwrap();
+            assert!(s.dirty());
+            s.set_action(false, i, &old).unwrap();
+            assert_eq!(s.staged.binding_word(i, false), word);
+            assert!(!s.dirty(), "{word:02x?}");
+        }
+        assert!(no_writes(&st) && st.borrow().sectors == before);
+        // on another button it's still refused
+        let e = s.set_action(false, 8, actions[5].as_ref().unwrap());
+        assert!(e.unwrap_err().to_string().contains("its own button"));
+        // and a save of something else keeps them
+        s.set_action(false, 7, &other).unwrap();
+        s.set_action(false, 7, actions[7].as_ref().unwrap())
+            .unwrap();
+        s.set("dpi1", &Value::Number(500.0)).unwrap();
+        s.save().unwrap();
+        let mut want = Profile(before[&1]);
+        want.set_dpi(0, 500);
+        assert_eq!(st.borrow().sectors[&1], want.sealed());
     }
 
     #[test]
