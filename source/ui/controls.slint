@@ -576,17 +576,21 @@ init => {
         options: control.options;
         unavailable: control.unavailable;
     }
-    if control.kind == ControlKind.picture: PicturePicker {
-        aid: root.aid;
-        enabled: root.enabled;
-        device: root.device;
-        control: control.id;
-        label: control.label;
-        slots: control.options;
-        pic-width: control.cols;
-        pic-height: control.rows;
-    }
     // in a row of its own, like the macros below: its height is then worked out for the width it gets
+    // shortcut: a Slint 1.19 layout bug (#277); recheck on a Slint upgrade.
+    if control.kind == ControlKind.picture: HorizontalLayout {
+        PicturePicker {
+            aid: root.aid;
+            enabled: root.enabled;
+            device: root.device;
+            control: control.id;
+            label: control.label;
+            slots: control.options;
+            pic-width: control.cols;
+            pic-height: control.rows;
+        }
+    }
+    // in a row of its own, for the same reason
     // shortcut: a Slint 1.19 layout bug (#277); recheck on a Slint upgrade.
     if control.kind == ControlKind.animation: HorizontalLayout {
         AnimationPicker {
