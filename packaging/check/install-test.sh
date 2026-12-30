@@ -60,8 +60,25 @@ if test -x /usr/bin/systemd-analyze; then
     find /etc/systemd/system -name 'rgbgui-fand*' | sort
     /usr/bin/systemctl --root=/ disable rgbgui-fand.socket rgbgui-fand.service 2>&1
     test -z "$(find /etc/systemd/system -name 'rgbgui-fand*')" && echo "disabled: no links left" || bad "LINKS LEFT"
+    echo "-- the user unit for the login (#756): not on by itself, and the README's command turns it on"
+    unit=/usr/local/lib/systemd/user/rgbgui-apply.service
+    is "starts" "$(grep ^ExecStart= $unit)" "ExecStart=/usr/local/bin/rgbgui --apply"
+    mkdir -p -m 700 /tmp/run; out=$(XDG_RUNTIME_DIR=/tmp/run systemd-analyze --user verify $unit 2>&1) || out="$out rc=$?"
+    # Ubuntu 22.04's asks for the system's bus, which a container has not
+    case $out in *"connect to system bus"*) echo "verify: not possible here" ;; *) is "verify" "$out" "" ;; esac
+    link=/home/tester/.config/systemd/user/graphical-session.target.wants/rgbgui-apply.service
+    is "links" "$(find /etc/systemd /home -name 'rgbgui-apply*')" ""
+    turn_on() { runuser -u tester -- env HOME=/home/tester SYSTEMD_OFFLINE=1 /usr/bin/systemctl --user enable rgbgui-apply.service 2>&1; }
+    turn_on; is "link" "$(readlink $link)" $unit
+    touch /usr/bin/rgbgui; SUDO_USER=tester ./uninstall.sh >/dev/null 2>&1; rm /usr/bin/rgbgui
+    is "another copy is there, link" "$(readlink $link)" $unit
+    runuser -u tester -- ln -sf /home/tester/mine.service $link; SUDO_USER=tester ./uninstall.sh >/dev/null 2>&1
+    is "a unit of the user's own, link" "$(readlink $link)" /home/tester/mine.service
+    runuser -u tester -- ln -sf $unit $link; SUDO_USER=tester ./install.sh >/dev/null 2>&1; SUDO_USER=tester ./uninstall.sh 2>&1 | grep "^Turned off rgbgui-apply" || bad "NO WORD THAT IT'S OFF"
+    is "links after an uninstall" "$(find /home/tester -name 'rgbgui-apply*' -o -name '*.wants')" ""
+    rm -rf /home/tester/.config/systemd; SUDO_USER=tester ./install.sh >/dev/null 2>&1
     # made by these tools, not by the install
-    rm -rf /run/systemd/systemd-units-load; rmdir /run/systemd 2>/dev/null || true
+    rm -rf /tmp/run /run/systemd/systemd-units-load; rmdir /run/systemd 2>/dev/null || true
 fi
 echo "== rgbgui group, tester in it"; id -nG tester; id -nG tester | grep -qw rgbgui || bad "TESTER ISN'T IN THE GROUP"
 valid() { if command -v desktop-file-validate >/dev/null; then desktop-file-validate "$1" && echo "desktop-file-validate OK" || bad "NOT VALID: $1"; fi; }

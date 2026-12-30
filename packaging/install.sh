@@ -91,6 +91,9 @@ for unit in rgbgui-fand.service rgbgui-fand.socket; do
     sed "s|/usr/lib/rgbgui/rgbgui-fand|$prefix/lib/rgbgui/rgbgui-fand|g" "systemd/$unit" >"$tmp"
     put 644 "$tmp" "$prefix/lib/systemd/system/$unit"
 done
+# For the login on desktops without XDG autostart (#756): installed, not enabled.
+sed "s|/usr/bin/rgbgui|$prefix/bin/rgbgui|g" systemd/rgbgui-apply.service >"$tmp"
+put 644 "$tmp" "$prefix/lib/systemd/user/rgbgui-apply.service"
 rm -f "$tmp"
 trap - EXIT
 # The rest is about this system, not about the files (#708).
@@ -175,14 +178,25 @@ helper needs. To add yourself: /usr/sbin/usermod -aG rgbgui <your user name>"
 else
     again="sudo $again"
 fi
+real=$(realpath -m -- "$prefix")
+if [ "$real" = "$(realpath -m /usr)" ] || [ "$real" = "$(realpath -m /usr/local)" ]; then
+    read_here=1
+    others="On desktops
+that don't run XDG autostart, such as Hyprland without uwsm, run this as yourself instead:
+systemctl --user enable rgbgui-apply.service"
+else
+    read_here=
+    others="With
+others, run $prefix/bin/rgbgui --apply from their own config (the README has the lines for Hyprland)."
+fi
 at_login="$at_login Desktops that
-follow XDG autostart (GNOME, KDE, Xfce, and Hyprland when started with uwsm) run it; with
-others, run rgbgui --apply from their own config (the README has the lines for Hyprland)."
+follow XDG autostart (GNOME, KDE, Xfce, and Hyprland when started with uwsm) run it. $others"
 off="No login autostart: run $again to restore saved settings at login."
 if [ "$user" = root ]; then
     off="No login autostart for root. Your own, if you have one, stays as it is; to set it up anew:
 $again"
 fi
+off="$off $others"
 # The program of another copy in the entry, also inside another command; nothing if it names this one
 # too, as the other path can be a folder or a log then. Read as the user, and only its start, as in
 # uninstall.sh's starts_ours.
@@ -256,14 +270,11 @@ esac
 unit() { systemctl show -p "$1" --value "rgbgui-fand.$2" 2>/dev/null || true; }
 units="rgbgui-fand.socket rgbgui-fand.service"
 beside="It doesn't start while CoolerControl or fancontrol runs."
-real=$(realpath -m -- "$prefix")
-if [ "$real" = "$(realpath -m /usr)" ] || [ "$real" = "$(realpath -m /usr/local)" ]; then
-    read_here=1
+if [ -n "$read_here" ]; then
     fand="The fan helper (for NVIDIA graphics cards only) is installed but off; to turn it on, now and at every boot:
 sudo systemctl enable --now $units
 $beside"
 else
-    read_here=
     fand="The fan helper can't run from $prefix: systemd reads only /usr and /usr/local."
 fi
 case $(unit ActiveState service) in

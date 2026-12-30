@@ -17,12 +17,12 @@ cargo build --manifest-path source/Cargo.toml --release --locked --target "$trip
 
 rm -rf dist
 mkdir -p "$out/udev" "$out/systemd"
-# the app, and the root fan helper (#195) with its units
+# the app, the root fan helper (#195) with its units, and the user unit for the login (#756)
 for bin in rgbgui rgbgui-fand; do
     cp "$target/$triple/release/$bin" "$out/"
     strip "$out/$bin"
 done
-cp packaging/rgbgui-fand.service packaging/rgbgui-fand.socket "$out/systemd/"
+cp packaging/rgbgui-fand.service packaging/rgbgui-fand.socket packaging/rgbgui-apply.service "$out/systemd/"
 cp packaging/install.sh packaging/uninstall.sh packaging/io.github.vb2007.rgbgui.desktop \
     packaging/rgbgui.svg packaging/rgbgui-48.png LICENSE README.md "$out/"
 cp udev/70-rgbgui.rules udev/rgbgui-i2c.conf "$out/udev/"

@@ -87,7 +87,7 @@ else
     rm -f /run/rgbgui-fand.sock
 fi
 rm -f "$fand" "$prefix/lib/systemd/system/rgbgui-fand.service" \
-    "$prefix/lib/systemd/system/rgbgui-fand.socket"
+    "$prefix/lib/systemd/system/rgbgui-fand.socket" "$prefix/lib/systemd/user/rgbgui-apply.service"
 rmdir "$prefix/lib/rgbgui" 2>/dev/null || true
 
 app=io.github.vb2007.rgbgui
@@ -110,7 +110,7 @@ else
     for d in share/doc/rgbgui share/doc share/applications \
         share/icons/hicolor/48x48/apps share/icons/hicolor/48x48 \
         share/icons/hicolor/scalable/apps share/icons/hicolor/scalable share/icons/hicolor share/icons \
-        lib/udev/rules.d lib/udev lib/modules-load.d lib/systemd/system lib/systemd; do
+        lib/udev/rules.d lib/udev lib/modules-load.d lib/systemd/system lib/systemd/user lib/systemd; do
         rmdir "$prefix/$d" 2>/dev/null || true
     done
     if [ "$real" != /usr/local ]; then
@@ -181,6 +181,20 @@ remove_entry() {
         echo "warning: couldn't remove $entry as $user" >&2
     fi
 }
+# What systemctl --user enable made: with it, a later install would be on by itself (#756). Another
+# copy's unit is started by the same link.
+remove_link() {
+    wants=$1/systemd/user/graphical-session.target.wants
+    link=$wants/rgbgui-apply.service
+    if [ "$user" = root ] || [ -n "$other" ] || ! as_user test -L "$link"; then return 0; fi
+    [ "$(as_user realpath -m -- "$link")" = "$real/lib/systemd/user/rgbgui-apply.service" ] || return 0
+    if as_user rm -f "$link"; then
+        as_user rmdir "$wants" 2>/dev/null || true
+        echo "Turned off rgbgui-apply.service, which restored your settings at login."
+    else
+        echo "warning: couldn't remove $link as $user" >&2
+    fi
+}
 removed=
 xdg=
 if [ -n "$home" ]; then
@@ -192,12 +206,16 @@ if [ -n "$home" ]; then
         esac
     fi
     remove_entry "$home/.config"
-    if [ -n "$xdg" ]; then remove_entry "$xdg"; fi
+    remove_link "$home/.config"
+    if [ -n "$xdg" ]; then
+        remove_entry "$xdg"
+        remove_link "$xdg"
+    fi
 fi
 if [ -n "$removed" ] && [ -n "$other" ]; then
     echo "It started this copy. To restore your settings at login with the other install, $other,"
-    echo "run its install.sh --autostart, with the --prefix you gave it. If it came as a package, let your"
-    echo "desktop run rgbgui --apply instead."
+    echo "run its install.sh --autostart, with the --prefix you gave it. If it came as a package, run this"
+    echo "as yourself instead: systemctl --user enable rgbgui-apply.service"
 fi
 
 # The app's settings under the config folder $1.

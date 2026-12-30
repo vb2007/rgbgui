@@ -21,7 +21,8 @@ The fan helper (for NVIDIA graphics cards only) is installed but off. To use it,
 out and back in:
   sudo usermod -aG rgbgui <your user name>
   sudo systemctl enable --now $units
-To restore your saved device settings at login, let your desktop run: rgbgui --apply
+To restore your saved device settings at login, run this as yourself, without sudo:
+  systemctl --user enable rgbgui-apply.service
 MSG
     other_copy
 }
@@ -53,4 +54,7 @@ pre_remove() {
 
 post_remove() {
     echo "Kept: your settings in ~/.config/rgbgui, fan curves in /etc/rgbgui and the rgbgui group."
+    # systemctl --user disable would do it too, but with an error, as the unit is gone by now
+    echo "If you turned on restoring at login, a later install turns it on again, unless you run this as"
+    echo "yourself: rm ~/.config/systemd/user/graphical-session.target.wants/rgbgui-apply.service"
 }
