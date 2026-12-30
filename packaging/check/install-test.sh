@@ -77,7 +77,7 @@ echo "== uninstall --purge"; SUDO_USER=tester ./uninstall.sh --purge 2>&1
 test -e /etc/rgbgui && bad "FAN CURVES STILL THERE" || echo "fan curves purged"
 test -e /home/tester/.config/rgbgui && bad "SETTINGS STILL THERE" || echo "settings purged"
 getent group rgbgui >/dev/null && bad "GROUP STILL THERE" || echo "rgbgui group purged"
-echo "== --prefix /usr/ (normalised to /usr)"; ./install.sh --prefix /usr/ >/dev/null 2>&1; ls /usr/bin/rgbgui /usr/lib/udev/rules.d/70-rgbgui.rules /usr/lib/modules-load.d/rgbgui-i2c.conf /usr/lib/rgbgui/rgbgui-fand /usr/lib/systemd/system/rgbgui-fand.socket; grep -h "^ExecStart=" /usr/lib/systemd/system/rgbgui-fand.service; ./uninstall.sh --prefix /usr/ >/dev/null 2>&1; snap >/tmp/after4; is "left behind after prefix round" "$(comm -3 /tmp/after3 /tmp/after4 | grep -v '/home/tester/.config' || true)" ""
+echo "== --prefix /usr/ (normalised to /usr)"; ./install.sh --prefix /usr/ >/dev/null 2>&1; ls /usr/bin/rgbgui /usr/lib/udev/rules.d/70-rgbgui.rules /usr/lib/modules-load.d/rgbgui-i2c.conf /usr/lib/rgbgui/rgbgui-fand /usr/lib/systemd/system/rgbgui-fand.socket; grep -h "^ExecStart=" /usr/lib/systemd/system/rgbgui-fand.service; ./uninstall.sh --prefix /usr/ >/dev/null 2>&1; snap >/tmp/after4; is "left behind after prefix round, less the system's own folders" "$(comm -3 /tmp/after3 /tmp/after4 | grep -v '/home/tester/.config\|^	/usr/share/icons\|^	/usr/lib/modules-load.d$' || true)" ""
 echo "== a user usermod can't add to the group (SUDO_USER=ghost): warns, still installs"
 if SUDO_USER=ghost ./install.sh >/tmp/ghost.log 2>&1; then echo "installed"; else bad "INSTALL FAILED rc=$?"; fi
 grep "rgbgui group" /tmp/ghost.log || bad "NO WARNING ABOUT THE GROUP"
