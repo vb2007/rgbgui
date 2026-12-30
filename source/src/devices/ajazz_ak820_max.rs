@@ -2527,7 +2527,8 @@ pub fn keymap_keys() -> Vec<(Key, u8)> {
 }
 
 /// Named actions with a fixed code. Positions 0 and 1 share the all-zero code: "Disabled" in a
-/// base layer, "Base layer" (fall through) in the Fn layer.
+/// base layer, "Base layer" (fall through) in the Fn layer. Key layers 1 and 2 show position 1 as
+/// `OWN_FUNCTION`.
 const NAMED: &[(&str, [u8; 4])] = &[
     ("Disabled", [0, 0, 0, 0]),
     ("Base layer", [0, 0, 0, 0]),
@@ -2546,6 +2547,18 @@ const NAMED: &[(&str, [u8; 4])] = &[
 ];
 const DISABLED: usize = 0;
 const BASE_LAYER: usize = 1;
+/// `BASE_LAYER`'s name in key layers 1 and 2, which have nothing below them: `own_code`.
+const OWN_FUNCTION: &str = "The key's own function";
+/// What each key types by itself, as keyboard usages in the order of `KEYS`; 0 for Fn.
+#[rustfmt::skip]
+const OWN_USAGES: [u8; 81] = [
+    0x29, 0x3A, 0x3B, 0x3C, 0x3D, 0x3E, 0x3F, 0x40, 0x41, 0x42, 0x43, 0x44, 0x45, // Esc, F1..F12
+    0x35, 0x1E, 0x1F, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x2D, 0x2E, 0x2A, 0x4C, // ` 1..0 ..Del
+    0x2B, 0x14, 0x1A, 0x08, 0x15, 0x17, 0x1C, 0x18, 0x0C, 0x12, 0x13, 0x2F, 0x30, 0x31, 0x4B, // Tab Q..PgUp
+    0x39, 0x04, 0x16, 0x07, 0x09, 0x0A, 0x0B, 0x0D, 0x0E, 0x0F, 0x33, 0x34, 0x28, 0x4E, // Caps A..PgDn
+    0xE1, 0x1D, 0x1B, 0x06, 0x19, 0x05, 0x11, 0x10, 0x36, 0x37, 0x38, 0xE5, 0x52, 0x4D, // Shift Z..End
+    0xE0, 0xE3, 0xE2, 0x2C, 0xE6, 0, 0xE4, 0x50, 0x51, 0x4F, // Ctrl..Right
+];
 /// What some of the board's own codes do, as Fn with their key showed: names to read only. Such a
 /// code still goes back only to the key it came from (`Actions::unnamed`), so it's not in `NAMED`.
 const SYSTEM: [(&str, [u8; 4]); 4] = [
@@ -2598,6 +2611,21 @@ pub struct Actions {
     unnamed: Vec<([u8; 4], Vec<Source>)>,
 }
 
+/// The code with which a key of key layers 1 and 2 does what it does by itself, as the keyboard
+/// left the factory (both layers of the backup from before the first write).
+fn own_code(slot: u8) -> Option<[u8; 4]> {
+    Some(match slot {
+        65 => [0x0A, 0x01, 0x00, 0x00], // Fn
+        53 => [0x03, 0x00, 0xE2, 0x00], // the knob: mute, volume up and down
+        90 => [0x03, 0x00, 0xE9, 0x00],
+        91 => [0x03, 0x00, 0xEA, 0x00],
+        _ => {
+            let i = KEYS.iter().position(|k| k.led_index == slot)?;
+            [0, 0, OWN_USAGES[i], 0]
+        }
+    })
+}
+
 /// Where a code was read: its layer and slot.
 type Source = (Layer, u8);
 
@@ -2607,6 +2635,9 @@ impl Actions {
     /// would find it, not say where keys are (#781).
     pub fn options(&self, layer: Layer) -> Vec<String> {
         let mut options: Vec<String> = NAMED.iter().map(|(n, _)| n.to_string()).collect();
+        if matches!(layer, Layer::Base1 | Layer::Base2) {
+            options[BASE_LAYER] = OWN_FUNCTION.into();
+        }
         for slot in 0..MACRO_SLOTS {
             for mode in MACRO_MODES {
                 options.push(format!("Macro {} ({mode})", slot + 1));
@@ -2685,6 +2716,9 @@ impl Actions {
                 "a key can't be disabled on the Fn layer; \"Base layer\" lets it do what it does \
                  without Fn",
             )),
+            Action::Named(BASE_LAYER) if matches!(layer, Layer::Base1 | Layer::Base2) => {
+                own_code(slot).ok_or_else(|| bad("no such key"))
+            }
             Action::Named(BASE_LAYER) if layer != Layer::Fn => {
                 Err(bad("\"Base layer\" works on the Fn layer only"))
             }
@@ -12590,6 +12624,69 @@ mod tests {
         assert_eq!(options[NAMED.len()], "Macro 1 (repeat)");
     }
 
+    /// #946: on key layers 1 and 2, for every key and the knob, what the vendor's defaults have.
+    #[test]
+    fn a_keys_own_function_is_the_factory_code() {
+        let mut a = Actions::default();
+        let base = dump_map(LAYER0_DUMP);
+        let own = Action::Named(BASE_LAYER);
+        assert_eq!(keymap_keys().len(), 84);
+        for layer in [Layer::Base1, Layer::Base2] {
+            for (key, slot) in keymap_keys() {
+                let code = a.encode(&own, layer, slot).unwrap();
+                assert_eq!(code, base[usize::from(slot)], "{layer:?} {}", key.label);
+                assert!(
+                    layer
+                        .write(slot, code)
+                        .is_some_and(|r| layer.write_ok(&r).is_ok())
+                );
+                // the map shows the key again, not the option
+                assert_ne!(a.decode(code, layer, slot), own);
+            }
+            assert!(a.encode(&own, layer, 10).is_err(), "no key there");
+            assert_eq!(a.options(layer)[BASE_LAYER], OWN_FUNCTION);
+            assert!(!a.options(layer).contains(&"Base layer".into()));
+        }
+        assert_eq!(a.options(Layer::Fn)[BASE_LAYER], "Base layer");
+        assert_eq!(a.encode(&own, Layer::Fn, 8).unwrap(), [0; 4]);
+    }
+
+    /// "Select all" with one key changed: only that one is written, Esc and Fn stop nothing.
+    #[test]
+    fn own_function_writes_only_the_keys_that_changed() {
+        let base = dump_map(LAYER0_DUMP);
+        let mut changed = base;
+        changed[14] = [0, 0, 0x04, 0]; // W types A
+        let page = |map: &Keymap, slot: u8| -> String {
+            let page = usize::from(slot / 16) * 16;
+            let bytes = map[page..page + 16].as_flattened();
+            bytes.iter().map(|b| format!("{b:02x}")).collect()
+        };
+        let mut pages = Vec::new();
+        let mut now = changed;
+        for (_, slot) in keymap_keys() {
+            pages.push(page(&now, slot));
+            if slot == 14 {
+                now = base;
+                pages.push(page(&now, slot)); // the read-back
+            }
+        }
+        let replies: Vec<&str> = pages.iter().flat_map(|p| page_reads(p)).collect();
+        let mut dev = sim_with_layers(&replies);
+        let dir = dev.backup_dir.clone().unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        dev.stored.layers[Layer::Base2.index()] = Some(changed);
+        for i in 0..keymap_keys().len() {
+            let own = Value::Action(i, Action::Named(BASE_LAYER));
+            dev.set("keymap_2", &own).unwrap();
+        }
+        let frames = &dev.link.as_ref().unwrap().0.transport.frames;
+        let sets: Vec<_> = frames.iter().filter(|f| f[0] == op::SET_KEY_SLOT).collect();
+        assert_eq!(sets, [&hex("13040e00000000da00001a00")]);
+        assert_eq!(dev.stored.layers[Layer::Base2.index()], Some(base));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn actions_refuse_what_the_keyboard_cant_store() {
         let a = Actions::default();
@@ -12610,7 +12707,7 @@ mod tests {
         );
         for (action, layer) in [
             (Action::Named(DISABLED), Layer::Fn),
-            (Action::Named(BASE_LAYER), Layer::Base2),
+            (Action::Named(BASE_LAYER), Layer::Tap1),
             (Action::Keys(vec![0x0007_00E0, 0x000C_00E9]), Layer::Base1),
             (Action::Keys(vec![0x000C_00E9, 0x000C_00EA]), Layer::Base1),
             (Action::Keys(vec![0x0007_0004; 4]), Layer::Base1),
