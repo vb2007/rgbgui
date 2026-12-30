@@ -2387,7 +2387,9 @@ async fn page_keys(ui: &AppWindow) {
         press_key(Key::PageDown);
         until(&format!("{at}: a page down"), || y(id) != top).await;
         press_key(Key::PageUp);
-        until(&format!("{at}: a page up"), || y(id) == top).await;
+        // near enough: the way down and up again can leave a rounding error
+        let back = || y(id).zip(top).is_some_and(|(y, top)| (y - top).abs() < 0.5);
+        until(&format!("{at}: a page up"), back).await;
     };
     const PAGE: &str = "DevicePage::list";
     select(ui, "mock:keyboard").await; // so that the mouse's page starts at its top
