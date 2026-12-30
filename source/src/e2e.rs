@@ -2182,6 +2182,7 @@ async fn scenario() {
     // after the banner came and went. Any other would have tested nothing.
     assert_eq!(ui.get_ignored_presses(), 3, "presses lost in the pause");
     crate::glue::bring_forward(&ui).unwrap();
+    page_follows_the_cursor(&ui).await;
     sliders(&ui).await;
     crate::glue::bring_forward(&ui).unwrap();
     select(&ui, "mock:motherboard").await;
@@ -2263,6 +2264,84 @@ async fn scenario() {
     connection.finish(Duration::from_secs(5));
     drop(keepalive);
     DONE.set(true);
+}
+
+/// The page follows the keyboard cursor in a key picture or LED strip that is taller than the
+/// visible part of the page (#657).
+async fn page_follows_the_cursor(ui: &AppWindow) {
+    use slint::platform::Key;
+    let size = ui.window().size();
+    let small = |on: bool| {
+        let px = on.then_some(i_slint_core::lengths::LogicalLength::new(29.33));
+        i_slint_core::with_existing_context(|c| c.set_platform_default_font_size(px)).unwrap();
+        let (w, h) = if on { (960.0, 520.0) } else { (1400.0, 6000.0) };
+        ui.window().set_size(slint::LogicalSize::new(w, h));
+    };
+    let go = |k: Key, times: usize| {
+        (0..times).for_each(|_| key(ui, &slint::SharedString::from(k)));
+    };
+    let shows = async |id: &str, at: &str| {
+        let span = |e: &ElementHandle| {
+            let y = e.absolute_position().y;
+            (y, y + e.size().height)
+        };
+        until(at, || {
+            // the list's pane is left of the page's
+            let panes = ElementHandle::find_by_element_type_name(ui, "ScrollPane");
+            let right = |e: &ElementHandle| e.absolute_position().x;
+            let page = panes.max_by(|a, b| right(a).total_cmp(&right(b))).unwrap();
+            let (top, bottom) = span(&page);
+            find(ui, id).is_some_and(|e| {
+                let (from, to) = span(&e);
+                from >= top - 0.5 && to <= bottom + 0.5
+            })
+        })
+        .await;
+    };
+
+    small(false);
+    select(ui, "mock:motherboard").await;
+    let count = control(ui, "mock:motherboard", "dled1").value;
+    let leds = async |n: f32| {
+        set(ui, "mock:motherboard/dled1/count", &n.to_string());
+        until("the LED count", || {
+            control(ui, "mock:motherboard", "dled1").value == n
+        })
+        .await;
+    };
+    leds(120.0).await;
+    let first = element(ui, "mock:motherboard/dled1/0");
+    sleep(PAUSE).await;
+    first.single_click(PointerEventButton::Left).await;
+    small(true);
+    go(Key::RightArrow, 119);
+    shows("mock:motherboard/dled1/119", "the last LED").await;
+    go(Key::LeftArrow, 119);
+    shows("mock:motherboard/dled1/0", "the first LED").await;
+    go(Key::Tab, 1);
+    sleep(Duration::from_millis(500)).await; // Slint scrolls smoothly to what gains the focus
+    go(Key::Backtab, 1);
+    shows("mock:motherboard/dled1/0", "back with Shift+Tab").await;
+    small(false);
+    leds(count).await;
+
+    select(ui, "mock:keyboard").await;
+    let keys: Vec<_> = control(ui, "mock:keyboard", "keys").keys.iter().collect();
+    let id = |i: usize| format!("mock:keyboard/keys/{}", keys[i].led);
+    let bottom = keys.iter().map(|k| k.y).fold(0.0, f32::max);
+    let last = keys.iter().position(|k| k.y == bottom).unwrap();
+    let first = element(ui, &id(0));
+    sleep(PAUSE).await;
+    first.single_click(PointerEventButton::Left).await;
+    small(true);
+    go(Key::DownArrow, 6);
+    go(Key::LeftArrow, 20);
+    shows(&id(last), "the last row").await;
+    go(Key::UpArrow, 6);
+    go(Key::LeftArrow, 20);
+    shows(&id(0), "the first key").await;
+    small(false);
+    ui.window().set_size(size);
 }
 
 /// What a slider sends, and when (#485, #486). Near the end, as it takes the worker's place: it
