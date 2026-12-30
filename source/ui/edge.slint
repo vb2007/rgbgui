@@ -131,6 +131,7 @@ export component SideThumb inherits Rectangle {
 
 // A ScrollView with the thumb above.
 export component ScrollPane inherits Rectangle {
+    in-out property <length> content-y <=> view.content-y;
     horizontal-stretch: 1;
     vertical-stretch: 1;
 
