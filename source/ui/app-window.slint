@@ -565,6 +565,9 @@ export component AppWindow inherits Window {
 
                 if Backend.scenes-page: ScenesPage {
                     turns: root.page-turns;
+                    moved => {
+                        root.moved();
+                    }
                 }
                 if !Backend.scenes-page && Backend.devices.length == 0: Text {
                     text: Backend.devices-listed ? "No devices found." : "Looking for devices…";

@@ -168,9 +168,9 @@ pub fn saved_from(section: &BTreeMap<String, String>) -> (Vec<(String, Scene)>, 
     let (mut saved, mut unused) = (Vec::new(), Vec::new());
     for (name, text) in section {
         match valid_name(name).and_then(|()| parse(text).map_err(|e| format!("{name:?}: {e}"))) {
-            Ok(_) if saved.len() == MAX_SAVED => {
-                unused.push(format!("{name:?} is over the limit of {MAX_SAVED} scenes"))
-            }
+            Ok(_) if saved.len() == MAX_SAVED => unused.push(format!(
+                "{name:?} is over the limit of {MAX_SAVED} scenes: delete another one first"
+            )),
             Ok(scene) => saved.push((name.clone(), scene)),
             Err(e) => unused.push(e),
         }
@@ -238,9 +238,20 @@ pub fn store_saved(
     };
     let known = page.iter().find(|(n, _)| n == name).map(|(_, s)| *s);
     let now = section.remove(name);
-    if now.is_some_and(|text| parse(&text).map_or(true, |s| known != Some(s))) {
+    let why = match now.map(|text| parse(&text)) {
+        Some(Err(_)) => Some(format!(
+            "has a line {name:?} that RGB GUI can't use. Correct or remove it there and restart RGB GUI"
+        )),
+        Some(Ok(s)) if known != Some(s) => Some(format!(
+            "has another scene {name:?} than this page. Restart RGB GUI to see it"
+        )),
+        _ => None,
+    };
+    if let Some(why) = why {
+        // another name helps a save, not a delete
+        let or = scene.map_or("", |_| ", or use another name");
         return Err(io::Error::other(format!(
-            "Nothing was changed: {SCENES} has another scene {name:?} than this page. Restart RGB GUI to see it, or use another name."
+            "Nothing was changed: {SCENES} {why}{or}."
         )));
     }
     for (other, text) in saved_to(page).into_iter().filter(|(n, _)| n != name) {
@@ -471,7 +482,8 @@ mod tests {
         let names: Vec<&str> = list.iter().map(|s| s.0.as_str()).collect();
         assert_eq!(names, ["by-hand", "day", "newer"]);
         let e = save(&mut list.clone(), "later").unwrap_err().to_string();
-        assert!(e.contains("\"later\""), "{e}");
+        assert!(e.contains("a line \"later\" that RGB GUI can't use"), "{e}");
+        assert!(e.ends_with(", or use another name."), "{e}");
         for file in [&path, &bak] {
             let text = std::fs::read_to_string(file).unwrap();
             for line in stray.lines() {
@@ -487,7 +499,7 @@ mod tests {
         let mut list = load_saved();
         let told = crate::config::notices();
         assert!(
-            told.contains("\"s20\" is over the limit of 20 scenes"),
+            told.contains("\"s20\" is over the limit of 20 scenes: delete another one first"),
             "{told}"
         );
         assert!(
@@ -509,9 +521,10 @@ mod tests {
         write("day=static:00ff00\nevening=static:112233\n");
         for name in ["day", "evening"] {
             let e = save(&mut list.clone(), name).unwrap_err().to_string();
-            assert!(e.contains(name), "{e}");
+            assert!(e.contains(&format!("another scene {name:?}")), "{e}");
         }
-        assert!(store_saved(&list, "day", None).is_err(), "a delete");
+        let e = store_saved(&list, "day", None).unwrap_err().to_string();
+        assert!(e.ends_with("Restart RGB GUI to see it."), "a delete: {e}");
         let same = store_saved(&list, "day", Some(Scene::Rainbow));
         assert!(same.is_err(), "saved again as the page has it");
         for name in ["new", "newer"] {
