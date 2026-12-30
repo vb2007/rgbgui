@@ -56,6 +56,13 @@ export component KeyboardEditor inherits VerticalLayout {
     // The staged value: an option index, or a number in the range.
     private property <float> pending: options.length > 0 ? 0 : snap((min + max) / 2);
     spacing: Theme.gap;
+    // The staged value starts anew with the page, so the selection does too: Apply would write the
+    // default to keys picked for another value.
+    init => {
+        if root.value-mode && root.selected > 0 {
+            root.select-all(false);
+        }
+    }
 
     function activate(i: int) {
         if !root.enabled {
