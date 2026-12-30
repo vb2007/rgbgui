@@ -298,12 +298,13 @@ impl Controller {
         &self.fans
     }
 
-    /// Whether everything the fan `id` heeds can be read and is below its limit (§3.2).
+    /// Whether everything the fan `id` heeds can be read and is as cool as the end of the failsafe
+    /// asks for (§3.2): a fan taken again no longer knows that it was in one.
     pub fn cool_enough(&self, id: &str, kind: FanKind, sensors: &[Sensor]) -> bool {
         let mut heeded = (self.limited.iter()).filter(|(s, _)| kind.heeds(id, s));
         heeded.all(|(s, limit)| {
             let t = sensors.iter().find(|x| x.id == *s).and_then(|x| x.celsius);
-            t.is_some_and(|t| t < *limit)
+            t.is_some_and(|t| t <= *limit - COOL_MARGIN)
         })
     }
 

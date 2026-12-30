@@ -423,6 +423,9 @@ impl Helper {
     pub fn tick(&mut self, now: f64) {
         self.retry_pending(now, false);
         self.sensors = self.all_sensors();
+        // in the round of its first write, so no other program can take the fan in between; and
+        // never in the round that handed it back, as the card may still say "manual" then
+        self.take_back(now);
         let fans: Vec<(String, Option<u8>)> = self
             .ctl
             .fans()
@@ -448,7 +451,6 @@ impl Helper {
             }
             (p.waiting, p.well) = (true, None);
         }
-        self.take_back(now);
         // a fan whose restore failed is out of control and out of the failsafe: retry
         let stranded: Vec<String> = (self.state.saved.keys())
             .filter(|id| !self.ctl.fans().contains_key(*id))
@@ -497,7 +499,7 @@ impl Helper {
     }
 
     /// Whether the fan `id` can be taken again: it was handed back, it and its sensors can be
-    /// read, and nothing it cools is too hot. The error: another program has it now.
+    /// read, and all that it cools is cool enough. The error: another program has it now.
     fn is_well(&mut self, id: &str) -> Result<bool, String> {
         let Some(sensor) = self.settings.get(id).map(|s| s.sensor.clone()) else {
             return Ok(false);
@@ -927,12 +929,59 @@ mod tests {
         h.handle(&curve_req());
         let slowed = || g.s.borrow().writes.iter().any(|w| !w.ends_with("0, 100)"));
         assert!(run_for(&mut h, 0..10) && !slowed(), "100 % all the time");
-        assert!(!run_for(&mut h, 10..100), "still hot");
+        assert!(!run_for(&mut h, 10..60), "still hot");
         assert!(h.notes[&fan0()].starts_with("couldn't be checked"));
-        g.s.borrow_mut().temp = 80;
+        g.s.borrow_mut().temp = 80; // below the limit, but not cool yet
+        assert!(!run_for(&mut h, 60..100));
+        g.s.borrow_mut().temp = 75;
         assert!(!run_for(&mut h, 100..130));
         assert!(run_for(&mut h, 130..150), "{:?}", h.notes);
         assert_eq!(h.ctl.fans()[&fan0()].phase, Phase::Running);
+    }
+
+    /// #561: the heat isn't forgotten with a read error: no fan is slowed at 80 °C after a failsafe.
+    #[test]
+    fn a_read_error_doesnt_end_the_failsafe_early() {
+        let (g, p) = (FakeGpu::new(50), Paths::new("hot-error"));
+        let mut h = helper(&g, &p);
+        h.handle(&curve_req());
+        run_for(&mut h, 0..20);
+        g.s.borrow_mut().temp = 86;
+        run_for(&mut h, 20..25);
+        g.s.borrow_mut().temp = 80;
+        run_for(&mut h, 25..60);
+        assert_eq!(g.s.borrow().fans[0], (POLICY_MANUAL, 100));
+        g.s.borrow_mut().fail = true;
+        run_for(&mut h, 60..62);
+        g.s.borrow_mut().fail = false;
+        assert!(
+            !run_for(&mut h, 62..200),
+            "left to the card until it's cool"
+        );
+        g.s.borrow_mut().temp = 75;
+        assert!(run_for(&mut h, 200..240));
+    }
+
+    /// #561: a fan is taken and written in one round, so a program that takes it before that isn't
+    /// overwritten. A card that says "manual" for a moment after the hand-back is no such program.
+    #[test]
+    fn a_fan_is_taken_back_in_one_round_and_not_in_the_one_that_handed_it_back() {
+        let (g, p) = (FakeGpu::new(50), Paths::new("one-round"));
+        let mut h = helper(&g, &p);
+        h.handle(&curve_req());
+        run_for(&mut h, 0..20);
+        g.s.borrow_mut().fail_speed = true;
+        g.s.borrow_mut().slow_default = true;
+        assert!(!run_for(&mut h, 20..21));
+        g.s.borrow_mut().fail_speed = false;
+        g.s.borrow_mut().fans[0] = (0, 40); // now the hand-back shows
+        let taken = (21..60).find(|t| run_for(&mut h, *t..*t + 1));
+        assert_eq!(taken, Some(51), "{:?}", h.notes);
+        assert_eq!(
+            g.s.borrow().fans[0],
+            (POLICY_MANUAL, 100),
+            "written at once"
+        );
     }
 
     #[test]
