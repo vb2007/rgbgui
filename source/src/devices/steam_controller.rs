@@ -715,6 +715,9 @@ struct Status {
 /// What the user can run themselves to turn hid-steam's mouse mode off.
 pub const LIZARD_OFF_COMMANDS: &str = "Now: echo N | sudo tee /sys/module/hid_steam/parameters/lizard_mode\n\
      For every boot: echo 'options hid_steam lizard_mode=N' | sudo tee /etc/modprobe.d/hid-steam.conf";
+/// And the way back.
+const LIZARD_ON_COMMANDS: &str = "echo Y | sudo tee /sys/module/hid_steam/parameters/lizard_mode\n\
+     If you turned it off for every boot, also: sudo rm /etc/modprobe.d/hid-steam.conf";
 
 /// hid-steam's `lizard_mode` module parameter (`Y`/`N`); root changes it, we only read it.
 fn lizard_mode(sys: &Path) -> Option<bool> {
@@ -1193,8 +1196,8 @@ impl SteamController {
             );
         }
         const ADVANCED: &str = "Advanced: keep the settings without holding";
-        out.push(if kept {
-            Control::new(
+        if kept {
+            out.push(Control::new(
                 "led_note",
                 "Mouse mode",
                 Kind::Readout("Off (hid_steam lizard_mode=N)".into()),
@@ -1203,10 +1206,19 @@ impl SteamController {
             .help(
                 "The LED and settings stay until the controller powers off, with no need to hold \
                  it. Outside Steam the controller works as a gamepad, but not as a mouse.",
-            )
+            ));
+            out.push(
+                Control::new(
+                    "lizard_on",
+                    "Turn on mouse mode",
+                    Kind::Readout(LIZARD_ON_COMMANDS.into()),
+                )
+                .group(ADVANCED)
+                .help("Run these yourself in a terminal; this app never asks for root."),
+            );
         } else {
             // This app never asks for root: it shows the commands for the user to run.
-            Control::new(
+            out.push(Control::new(
                 "lizard_how",
                 "Turn off mouse mode",
                 Kind::Readout(LIZARD_OFF_COMMANDS.into()),
@@ -1217,8 +1229,8 @@ impl SteamController {
                  (lizard_mode) of hid-steam, the kernel's driver. The LED and settings then stay \
                  until the controller powers off, and outside Steam it works as a gamepad, but not \
                  as a mouse. The commands need root, so run them yourself in a terminal; this app never asks for root.",
-            )
-        });
+            ));
+        }
         out
     }
 
@@ -1261,10 +1273,10 @@ impl SteamController {
         what: &str,
         mut send: impl FnMut(&dyn SlotIo) -> io::Result<()>,
     ) -> io::Result<()> {
-        if self.status.steam || self.status.connected != Some(true) {
+        if let Some(why) = self.blocked() {
             return Err(refusal(
                 io::ErrorKind::Other,
-                format!("{what} unavailable: Steam runs or the controller isn't connected"),
+                format!("{what} unavailable: {why}"),
             ));
         }
         if self.held.is_some() {
@@ -2841,7 +2853,11 @@ mod tests {
         r.steam();
         r.d.poll().unwrap();
         assert!(!r.control("buzz").unwrap().enabled);
-        assert!(r.d.set("buzz", &Value::Trigger).is_err());
+        let e = r.d.set("buzz", &Value::Trigger).unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            "test buzz unavailable: Steam or another program is using the controller"
+        );
         assert_eq!(r.outputs().len(), 1, "nothing while Steam runs");
         assert_eq!(
             r.opens(),
@@ -3279,6 +3295,10 @@ mod tests {
         let c = device(st(false, Some(true), Some(false))).build_controls();
         assert!(find(&c, "led_brightness").unwrap().enabled);
         assert!(find(&c, "hold").is_none() && find(&c, "led_note").is_some());
+        let back = find(&c, "lizard_on").unwrap();
+        assert!(
+            matches!(back.kind, Kind::Readout(t) if t.contains("echo Y") && t.contains("modprobe.d"))
+        );
     }
 
     /// The page's layout in each state (#295): short labels, the hold above what it unlocks,
@@ -3307,9 +3327,9 @@ mod tests {
                 want.push("hold");
             }
             want.extend(["led_brightness", "sleep_timeout", "haptics"]);
-            want.push(match lizard {
-                Some(false) => "led_note",
-                _ => "lizard_how",
+            want.extend_from_slice(match lizard {
+                Some(false) => &["led_note", "lizard_on"],
+                _ => &["lizard_how"],
             });
             assert_eq!(ids, want, "{state}");
             for c in &c {
