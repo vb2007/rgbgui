@@ -277,6 +277,9 @@ pub fn tray(ui: &AppWindow, connection: &Connection) -> Option<Tray> {
     if tray_host_ready() {
         tray.show().ok()?;
     } else {
+        // Slint shows an icon by itself on the event loop's first turn, and one that fails then
+        // never comes back: hidden before that, it waits for `show`
+        tray.hide().ok()?;
         let limit = tray_host::TIMEOUT;
         eprintln!("rgbgui: no tray host answered within {limit:?}; the icon shows once one does");
         let icon = tray.as_weak();
