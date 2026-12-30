@@ -329,6 +329,8 @@ pub fn ask_to_quit(
 
 /// Closes the window to quit, whatever keep-running says. Call it with the Link unlocked.
 fn close_to_quit(ui: &AppWindow, l: &Mutex<Link>, drop_edits: bool) {
+    // the question or the cover needs the keys, and this close doesn't pass the winit filter
+    ui.global::<Backend>().invoke_macro_record(false, false);
     let idle = l.lock().unwrap().idle();
     if !idle {
         close_popups(ui); // before the cover takes the focus, as each gives it back to the page

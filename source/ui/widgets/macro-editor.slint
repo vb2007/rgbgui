@@ -454,7 +454,7 @@ export component MacroEditor inherits VerticalLayout {
                     text: "With pauses";
                     accessible-id: root.aid + "/pauses";
                     enabled: root.can-edit;
-                    checked: true;
+                    checked <=> Backend.macro-pauses;
                 }
 
                 record := Button {
@@ -465,6 +465,12 @@ export component MacroEditor inherits VerticalLayout {
                     clicked => {
                         record.focus(); // out of a number field, where an input method takes keys
                         Backend.macro-record(!root.recording, pauses.checked);
+                    }
+                    // the keys are for whatever has the focus now: About, a field, a list
+                    changed has-focus => {
+                        if !self.has-focus && root.recording {
+                            Backend.macro-record(false, false);
+                        }
                     }
                 }
             }
