@@ -1145,6 +1145,8 @@ pub struct Session<T: Read + Write> {
     shown_macros: Vec<Option<Vec<Step>>>,
     /// Where this session's backup is, once it's made.
     backup_dir: Option<PathBuf>,
+    /// The last backup made, for the page: it stays when `backup_dir` is cleared for a new one.
+    shown_backup: Option<PathBuf>,
     /// Our Save left the shown profile half written on the mouse: only Save works until then.
     cut: Option<Cut>,
     /// The macro sectors (#391) and the directory (#413) our own write left half written: only
@@ -1219,10 +1221,11 @@ type CutSectors = HashMap<([u8; 4], u16), Vec<[u8; SECTOR_SIZE]>>;
 struct Kept {
     unsaved: Vec<Unsaved>,
     cut_sectors: CutSectors,
-    /// The last mouse, with its `on_page` and `changed`.
+    /// The last mouse, with its `on_page`, `changed` and `shown_backup`.
     unit: Option<[u8; 4]>,
     on_page: HashMap<u16, [u8; SECTOR_SIZE]>,
     changed: Option<Changed>,
+    shown_backup: Option<PathBuf>,
 }
 
 /// In a backup folder: the `unit` of the mouse it's from. Never shown.
@@ -1330,6 +1333,7 @@ impl<T: Read + Write> Session<T> {
             backup_root,
             shown_macros: Vec::new(),
             backup_dir: None,
+            shown_backup: None,
             cut: None,
             cut_sectors: HashMap::new(),
             macro_note: None,
@@ -1759,6 +1763,7 @@ impl<T: Read + Write> Session<T> {
                 dir.display()
             ))
         })?;
+        self.shown_backup = Some(dir.clone());
         self.backup_dir = Some(dir);
         Ok(())
     }
@@ -2643,6 +2648,23 @@ impl<T: Read + Write> Session<T> {
                 (true, _) => "unbind it before emptying the macro",
                 (false, true) => "save the unbinding first",
                 (false, false) => {
+                    for n in 1..=self.profiles {
+                        let p = Profile(self.cached_sector(n)?); // read by the scan just now
+                        for (b, button) in BUTTON_NAMES.iter().enumerate() {
+                            let held = if p.binding(b) == target {
+                                ""
+                            } else if self.gshift && p.gshift_binding(b) == target {
+                                " while G-Shift is held"
+                            } else {
+                                continue;
+                            };
+                            return Err(refuse(format!(
+                                "profile {n} still runs {} with {button}{held}; give that button \
+                                 another action there and save it to the mouse first",
+                                now.name
+                            )));
+                        }
+                    }
                     "it's in another onboard profile, so unbind it there before emptying the macro"
                 }
             };
@@ -2921,7 +2943,11 @@ impl<T: Read + Write> Session<T> {
         ));
         if self.gshift {
             let bank = self.key_map(true);
-            v.push(Control::new("gshift_buttons", "G-Shift buttons", bank).group("Buttons"));
+            let bank = Control::new("gshift_buttons", "G-Shift buttons", bank).group("Buttons");
+            v.push(bank.help(
+                "What each button does while you hold a button that is set to G-Shift under \
+                 Buttons. Without such a button, these are never used.",
+            ));
         }
         let macros = self.macros_kind()?;
         if let Kind::Macros { macros, .. } = &macros {
@@ -2934,10 +2960,10 @@ impl<T: Read + Write> Session<T> {
         }
         let macros = Control::new("macros", "Macros", macros).group("Macros");
         v.push(macros.help(
-            "Mouse buttons: 1 is left, 2 right, 3 middle, 4 back and 5 forward. A button that is \
-             pressed needs a release after it.",
+            "Mouse buttons: 1 is left, 2 right, 3 middle, 4 back and 5 forward. A key or \
+             button that is pressed needs a release after it.",
         ));
-        if let Some(dir) = &self.backup_dir {
+        if let Some(dir) = &self.shown_backup {
             let text = format!(
                 "What your changes replaced on the mouse is in {}; earlier backups are beside it",
                 dir.display()
@@ -3033,7 +3059,11 @@ impl<T: Read + Write> Session<T> {
                 self.show_staged_leds(); // skipped while read-only, see preview_led
                 Ok(())
             }
-            ("factory", Value::Trigger) => self.stage_factory(),
+            ("factory", Value::Trigger) => {
+                self.stage_factory()?;
+                self.show_staged_leds();
+                Ok(())
+            }
             ("dpi_active", Value::Index(i)) if *i < DPI_LEVELS => {
                 self.check_shown()?;
                 // The mouse runs the saved levels, not the staged ones.
@@ -3277,6 +3307,7 @@ fn with_session<T: Read + Write, R>(
         } else {
             new.on_page = std::mem::take(&mut kept.on_page);
             new.changed = kept.changed.take();
+            new.shown_backup = kept.shown_backup.take();
         }
         kept.unit = Some(new.unit);
         new.cut_sectors = std::mem::take(&mut kept.cut_sectors);
@@ -3296,6 +3327,7 @@ fn with_session<T: Read + Write, R>(
         kept.cut_sectors = std::mem::take(&mut old.cut_sectors);
         kept.on_page = std::mem::take(&mut old.on_page);
         kept.changed = old.changed;
+        kept.shown_backup = old.shown_backup.take();
         kept.unsaved = old.unsaved();
     }
     r
@@ -4487,6 +4519,10 @@ mod tests {
         );
         s.set("factory", &Value::Trigger).unwrap();
         assert_eq!(s.staged.0[..253], P2[..253]);
+        // both zones show it at once (#735), and nothing is stored
+        let shown = |f: &(u16, u8, Vec<u8>)| (f.0, f.1) == (F_COLOR_LED_EFFECTS, 3);
+        assert_eq!(st.borrow().log.iter().filter(|f| shown(f)).count(), 2);
+        assert!(no_writes(&st));
         s.save().unwrap();
         assert!(crc_ok(&st.borrow_mut().sectors[&1]));
         assert_eq!(st.borrow_mut().sectors[&1][..], P2[..]);
@@ -5381,6 +5417,12 @@ mod tests {
             panic!("no line");
         };
         assert!(text.contains(dir.to_str().unwrap()), "{text}");
+        // still there after a replug (#735), but not for another mouse
+        m.drop_out(|_| {});
+        let again = line(&mut m).map(|c| c.kind);
+        assert!(matches!(again, Some(Kind::Readout(t)) if t == text));
+        m.drop_out(|f| f.unit = [9; 4]);
+        assert!(line(&mut m).is_none(), "another mouse");
     }
 
     #[test]
@@ -9284,7 +9326,8 @@ mod tests {
 
     /// A macro that encodes to End only (a zero scroll writes no op) empties the slot just as
     /// no steps do, so a bound slot refuses it too; after an unsaved unbind, the refusal says
-    /// to save it first (#222 fix check).
+    /// to save it first (#222 fix check). One that only another profile runs names that profile
+    /// and the button (#736).
     #[test]
     fn a_bound_macro_refuses_anything_that_encodes_empty() {
         let (mut s, st, _tmp) = session("bound-empty");
@@ -9322,7 +9365,19 @@ mod tests {
         s.set("save", &Value::Trigger).unwrap();
         s.controls().unwrap();
         let e = s.set_macro(0, &m(vec![])).unwrap_err().to_string();
-        assert!(e.contains("in another onboard profile"), "{e}");
+        assert!(e.contains("profile 2 still runs Macro 1 with G9;"), "{e}");
+        // the same button of profile 3, but only while G-Shift is held
+        let mut held = Profile(P1.try_into().unwrap());
+        held.set_gshift_binding(8, Profile(bound).binding(8));
+        st.borrow_mut().sectors.insert(2, P1.try_into().unwrap());
+        st.borrow_mut().sectors.insert(3, held.sealed());
+        s.reload().unwrap();
+        s.controls().unwrap();
+        let e = s.set_macro(0, &m(vec![])).unwrap_err().to_string();
+        assert!(
+            e.contains("profile 3 still runs Macro 1 with G9 while G-Shift is held;"),
+            "{e}"
+        );
         assert_eq!(st.borrow().sectors[&6], written, "nothing written");
     }
 

@@ -8,8 +8,7 @@ use crate::macros::{self, MacroState};
 use crate::picture::{self, PictureState};
 use crate::record;
 use crate::{
-    AppWindow, Backend, Binding, Control, ControlKind, Device, DeviceState, Key, SavedScene,
-    SceneRow, Tray,
+    AppWindow, Backend, Control, ControlKind, Device, DeviceState, Key, SavedScene, SceneRow, Tray,
 };
 use rgbgui::config;
 use rgbgui::model::Fit;
@@ -289,6 +288,7 @@ pub fn tray(ui: &AppWindow, connection: &Connection) -> Option<Tray> {
     drop(state);
     if tray_host_ready() {
         tray.show().ok()?;
+        tray.set_shown(true);
     } else {
         // Slint shows an icon by itself on the event loop's first turn, and one that fails then
         // never comes back: hidden before that, it waits for `show`
@@ -298,11 +298,18 @@ pub fn tray(ui: &AppWindow, connection: &Connection) -> Option<Tray> {
         let icon = tray.as_weak();
         tray_host::when_ready(move || {
             let _ = icon.upgrade_in_event_loop(|tray| {
-                let _ = tray.show();
+                tray.set_shown(tray.show().is_ok());
             });
         });
     }
     Some(tray)
+}
+
+/// Whether closing the window hides it: only while the icon is there to bring it back. Hiding
+/// the window before the icon has come (#750), or after its host went (waybar quit, #231), would
+/// end the app without a question, or leave it running invisibly; close quits as usual then.
+pub fn hides_to_tray(tray: &Tray, host_ready: impl FnOnce() -> bool) -> bool {
+    tray.get_shown() && tray.get_close_to_tray() && host_ready()
 }
 
 /// The tray's Quit: closes the window as if keep-running were off. With device writes still
@@ -932,8 +939,6 @@ pub fn connect(ui: &AppWindow) -> Connection {
     backend.on_set_choice(move |d, c, i| s(d, c, Value::Index(index(i))));
     let s = send.clone();
     backend.on_trigger(move |d, c| s(d, c, Value::Trigger));
-    let s = send.clone();
-    backend.on_set_binding(move |d, c, b, a| s(d, c, Value::Binding(index(b), index(a))));
     scenes_page(ui, &link, &tray_state);
     backend.on_color_hex(|c| hex(c).into());
     backend.set_version(env!("CARGO_PKG_VERSION").into());
@@ -1864,7 +1869,6 @@ fn from_text(c: &Control, i: usize, text: &str) -> Option<Value> {
             Value::KeyValue(i, option(&c.options)? as f32)
         }
         ControlKind::PerKeyValue => Value::KeyValue(i, text.trim().parse().ok()?),
-        ControlKind::ButtonMap => Value::Binding(i, option(&c.options)?),
         ControlKind::KeyMap => {
             let options: Vec<String> = c.options.iter().map(|o| o.to_string()).collect();
             Value::Action(i, keymap::parse_action(text, &options, c.max as usize)?)
@@ -2007,7 +2011,7 @@ fn compatible(a: &Control, b: &Control) -> bool {
 /// `c`, keeping `old`'s nested models where they still hold, so repeaters don't rebuild: a
 /// rebuilt row loses keyboard focus and closes its popup. A ComboBox given a new model would
 /// also reset an unknown (-1) selection to the first option. The options, a key grid's shape
-/// and its cells, bindings and keys are kept (the last three updated in place); step kinds and
+/// and its cells and keys are kept (the last two updated in place); step kinds and
 /// slot names are kept only while unchanged, and a change gets a new model (#245, #276).
 fn merged(old: Control, mut c: Control) -> Control {
     c.options = old.options;
@@ -2027,7 +2031,6 @@ fn merged(old: Control, mut c: Control) -> Control {
     (c.grid_rows, c.grid_cols, c.grid_allowed) =
         (old.grid_rows, old.grid_cols, old.grid_allowed.clone());
     c.cells = update_rows(&old.cells, c.cells, |_, _| {});
-    c.bindings = update_rows(&old.bindings, c.bindings, |_, _| {});
     // Selection and the pending mark live only in the UI; mark_pending recalculates the latter
     // after the sync.
     c.keys = update_rows(&old.keys, c.keys, |o, n| {
@@ -2324,14 +2327,6 @@ fn control(c: model::Control) -> Control {
             out.max = max_leds as f32;
             out.colors = model(colors.into_iter().map(maybe));
         }
-        Kind::ButtonMap { buttons, actions } => {
-            out.kind = ControlKind::ButtonMap;
-            out.bindings = model(buttons.into_iter().map(|(button, action)| Binding {
-                button: button.into(),
-                action: action as i32,
-            }));
-            out.options = model(actions.into_iter().map(SharedString::from));
-        }
         Kind::KeyMap {
             keys,
             actions,
@@ -2625,13 +2620,13 @@ mod tests {
             r("kb", Fit::Exact, None),
             r("hs", Fit::Close("cycles together".into()), None),
             r("ram", Fit::Unsupported("no scene support yet".into()), None),
-            r("mouse", Fit::Exact, Some("led0_effect failed: gone")),
+            r("mouse", Fit::Exact, Some("disconnected")),
         ];
         let name = |id: &str| id.to_uppercase();
         assert_eq!(
             scene_summary(&results, name),
             "Last scene: shown on 2 of 4 devices (details on the Scenes page for HS). \
-             Not shown: RAM (no scene support yet); MOUSE (led0_effect failed: gone)"
+             Not shown: RAM (no scene support yet); MOUSE (disconnected)"
         );
         assert_eq!(
             scene_summary(&[r("kb", Fit::Exact, None)], name),
@@ -3323,6 +3318,32 @@ mod tests {
         let ended = crate::end(lost, connection, None);
         assert_eq!(counts.1.load(Ordering::SeqCst), 20, "queue cut off");
         assert!(ended.unwrap_err().to_string().contains("compositor"));
+    }
+
+    /// #733: a copy started now would talk to the devices during the last writes.
+    #[test]
+    fn the_end_keeps_the_instance_lock_until_the_queue_is_done() {
+        use rgbgui::instance::{Start, start, try_start};
+        use std::sync::atomic::AtomicBool;
+        let dir = std::env::temp_dir().join(format!("rgbgui-end-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let Start::First(guard) = start(&dir, "end").unwrap() else {
+            unreachable!()
+        };
+        let free = Arc::new(AtomicBool::new(false));
+        let (seen, at) = (free.clone(), dir.clone());
+        // noted, not asserted here: `finish` ignores a worker that panics
+        let work = move |stop: &AtomicBool| {
+            quick(stop);
+            if !matches!(try_start(&at, "end"), Ok(None)) {
+                seen.store(true, Ordering::SeqCst);
+            }
+        };
+        let (connection, _slot, counts, _) = stand_in(20, work);
+        crate::end(Ok(()), connection, Some(guard)).unwrap();
+        assert_eq!(counts.1.load(Ordering::SeqCst), 20, "queue cut off");
+        assert!(!free.load(Ordering::SeqCst), "the lock was released early");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

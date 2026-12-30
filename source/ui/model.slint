@@ -13,7 +13,6 @@ export enum ControlKind {
     per-key,
     per-key-value,
     strip,
-    button-map,
     key-map,
     picture,
     animation,
@@ -45,7 +44,6 @@ export struct Key {
 // A HID usage a key-map chord may use (page << 16 | id), with its short name.
 export struct Usage { code: int, name: string }
 
-export struct Binding { button: string, action: int }
 
 // One macro step. kind: 0 key, 1 consumer key, 2 mouse button, 3 delay, 4 move, 5 scroll.
 // key/consumer: usage, down · button: button (1 = left), down · delay: ms · move/scroll: dx, dy
@@ -79,7 +77,7 @@ export struct MacroEdit {
 // One flat struct for every kind; each kind reads only its own fields:
 // color: color · choice: options, index · slider: value, min, max, step, unit · toggle: on
 // readout: text · per-key: keys, cols × rows (layout extent in key units)
-// per-key-value: keys (with value), cols × rows, min, max, step, unit, or options for an option index per key · strip: colors, value (LED count), max · button-map: bindings, options
+// per-key-value: keys (with value), cols × rows, min, max, step, unit, or options for an option index per key · strip: colors, value (LED count), max
 // Unknown values (write-only devices that can't report them) show as "—":
 // colours and LEDs are transparent, a choice has index -1, toggles and sliders set `unknown`.
 export struct Control {
@@ -126,7 +124,6 @@ export struct Control {
         colors: [color],
     // a strip's LED count sent last, until the device has replied; its own count otherwise
         sent-count: int,
-        bindings: [Binding],
     // key-grid (DKS): row and column names, the option indices each column allows (options
     // holds their names), and every key's cells, row-major per key (-1 = unknown)
         grid-rows: [string],
@@ -253,7 +250,6 @@ export global Backend {
         callback set-selected-keys(string, string, float); // every selected key of a per-key-value control
     callback select-all-keys(string, string, bool);
         callback set-led-count(string, string, int);
-        callback set-binding(string, string, int, int);
     // Accessibility (and e2e): set a control from text: "#rrggbb", an option or an action name.
     // The int is the LED or button index, or -1 for the control itself.
     callback set-text(string, string, int, string);

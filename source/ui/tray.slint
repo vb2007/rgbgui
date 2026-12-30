@@ -15,6 +15,8 @@ export component Tray inherits SystemTrayIcon {
     // app in the tray); set from settings.conf. Closing hides the window only while a host
     // still shows the icon (checked again then), so the icon can bring the window back.
     in-out property <bool> close-to-tray: true;
+    // Set from Rust once the icon has been shown: it can come later than the app (#618).
+    in-out property <bool> shown;
     // The user switched it: saved, so it holds at the next launch.
     callback close-to-tray-changed(bool);
     callback scene(int);
