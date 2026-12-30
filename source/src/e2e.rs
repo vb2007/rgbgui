@@ -3395,7 +3395,7 @@ async fn number_boxes(ui: &AppWindow) {
         ("step/0/dx", -32768.0, 32767.0, 1.0),
         ("step/0/dy", -32768.0, 32767.0, 1.0),
         ("step/1/button", 1.0, 5.0, 1.0),
-        ("step/3/delay", 0.0, 60000.0, 10.0),
+        ("step/3/delay", 0.0, 65535.0, 10.0),
         ("repeat", 1.0, 65535.0, 1.0),
     ]
     .map(|(field, min, max, step)| (id(field), min, max, step));

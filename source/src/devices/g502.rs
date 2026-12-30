@@ -1140,6 +1140,8 @@ pub struct Session<T: Read + Write> {
     shown_macros: Vec<Option<Vec<Step>>>,
     /// Where this session's backup is, once it's made.
     backup_dir: Option<PathBuf>,
+    /// The last backup made, for the page: it stays when `backup_dir` is cleared for a new one.
+    shown_backup: Option<PathBuf>,
     /// Our Save left the shown profile half written on the mouse: only Save works until then.
     cut: Option<Cut>,
     /// The macro sectors (#391) and the directory (#413) our own write left half written: only
@@ -1214,10 +1216,11 @@ type CutSectors = HashMap<([u8; 4], u16), Vec<[u8; SECTOR_SIZE]>>;
 struct Kept {
     unsaved: Vec<Unsaved>,
     cut_sectors: CutSectors,
-    /// The last mouse, with its `on_page` and `changed`.
+    /// The last mouse, with its `on_page`, `changed` and `shown_backup`.
     unit: Option<[u8; 4]>,
     on_page: HashMap<u16, [u8; SECTOR_SIZE]>,
     changed: Option<Changed>,
+    shown_backup: Option<PathBuf>,
 }
 
 /// In a backup folder: the `unit` of the mouse it's from. Never shown.
@@ -1324,6 +1327,7 @@ impl<T: Read + Write> Session<T> {
             backup_root,
             shown_macros: Vec::new(),
             backup_dir: None,
+            shown_backup: None,
             cut: None,
             cut_sectors: HashMap::new(),
             macro_note: None,
@@ -1752,6 +1756,7 @@ impl<T: Read + Write> Session<T> {
                 dir.display()
             ))
         })?;
+        self.shown_backup = Some(dir.clone());
         self.backup_dir = Some(dir);
         Ok(())
     }
@@ -2908,7 +2913,11 @@ impl<T: Read + Write> Session<T> {
         ));
         if self.gshift {
             let bank = self.key_map(true);
-            v.push(Control::new("gshift_buttons", "G-Shift buttons", bank).group("Buttons"));
+            let bank = Control::new("gshift_buttons", "G-Shift buttons", bank).group("Buttons");
+            v.push(bank.help(
+                "What each button does while you hold a button that is set to G-Shift under \
+                 Buttons. Without such a button, these are never used.",
+            ));
         }
         let macros = self.macros_kind()?;
         if let Kind::Macros { macros, .. } = &macros {
@@ -2921,10 +2930,10 @@ impl<T: Read + Write> Session<T> {
         }
         let macros = Control::new("macros", "Macros", macros).group("Macros");
         v.push(macros.help(
-            "Mouse buttons: 1 is left, 2 right, 3 middle, 4 back and 5 forward. A button that is \
-             pressed needs a release after it.",
+            "Mouse buttons: 1 is left, 2 right, 3 middle, 4 back and 5 forward. A key or \
+             button that is pressed needs a release after it.",
         ));
-        if let Some(dir) = &self.backup_dir {
+        if let Some(dir) = &self.shown_backup {
             let text = format!(
                 "What your changes replaced on the mouse is in {}; earlier backups are beside it",
                 dir.display()
@@ -3020,7 +3029,11 @@ impl<T: Read + Write> Session<T> {
                 self.show_staged_leds(); // skipped while read-only, see preview_led
                 Ok(())
             }
-            ("factory", Value::Trigger) => self.stage_factory(),
+            ("factory", Value::Trigger) => {
+                self.stage_factory()?;
+                self.show_staged_leds();
+                Ok(())
+            }
             ("dpi_active", Value::Index(i)) if *i < DPI_LEVELS => {
                 self.check_shown()?;
                 // The mouse runs the saved levels, not the staged ones.
@@ -3262,6 +3275,7 @@ fn with_session<T: Read + Write, R>(
         } else {
             new.on_page = std::mem::take(&mut kept.on_page);
             new.changed = kept.changed.take();
+            new.shown_backup = kept.shown_backup.take();
         }
         kept.unit = Some(new.unit);
         new.cut_sectors = std::mem::take(&mut kept.cut_sectors);
@@ -3281,6 +3295,7 @@ fn with_session<T: Read + Write, R>(
         kept.cut_sectors = std::mem::take(&mut old.cut_sectors);
         kept.on_page = std::mem::take(&mut old.on_page);
         kept.changed = old.changed;
+        kept.shown_backup = old.shown_backup.take();
         kept.unsaved = old.unsaved();
     }
     r
@@ -4386,6 +4401,10 @@ mod tests {
         );
         s.set("factory", &Value::Trigger).unwrap();
         assert_eq!(s.staged.0[..253], P2[..253]);
+        // both zones show it at once (#735), and nothing is stored
+        let shown = |f: &(u16, u8, Vec<u8>)| (f.0, f.1) == (F_COLOR_LED_EFFECTS, 3);
+        assert_eq!(st.borrow().log.iter().filter(|f| shown(f)).count(), 2);
+        assert!(no_writes(&st));
         s.save().unwrap();
         assert!(crc_ok(&st.borrow_mut().sectors[&1]));
         assert_eq!(st.borrow_mut().sectors[&1][..], P2[..]);
@@ -5280,6 +5299,12 @@ mod tests {
             panic!("no line");
         };
         assert!(text.contains(dir.to_str().unwrap()), "{text}");
+        // still there after a replug (#735), but not for another mouse
+        m.drop_out(|_| {});
+        let again = line(&mut m).map(|c| c.kind);
+        assert!(matches!(again, Some(Kind::Readout(t)) if t == text));
+        m.drop_out(|f| f.unit = [9; 4]);
+        assert!(line(&mut m).is_none(), "another mouse");
     }
 
     #[test]
