@@ -1952,7 +1952,13 @@ async fn scenario() {
     );
     key(&ui, "\u{1b}");
     assert!(find(&ui, "scenes/confirm").is_none(), "Escape left it open");
-    press(&ui, "scenes/saved/0/delete");
+    // opened with the mouse, too, it gives the focus back to its button
+    sleep(PAUSE).await; // the rows may just have moved
+    single_click(&ui, "scenes/saved/0/delete").await;
+    until("confirm", || find(&ui, "scenes/confirm").is_some()).await;
+    key(&ui, "\u{1b}");
+    assert!(find(&ui, "scenes/confirm").is_none(), "Escape left it open");
+    key(&ui, "\n");
     until("confirm", || find(&ui, "scenes/confirm").is_some()).await;
     press(&ui, "scenes/confirm");
     until("deleted", || find(&ui, "scenes/saved/0/apply").is_none()).await;
@@ -2429,6 +2435,8 @@ async fn scenario() {
     device_list_follows(&ui).await;
     page_follows_the_cursor(&ui).await;
     click_keeps_the_page(&ui).await;
+    popups_keep_the_page(&ui).await;
+    glide_ends(&ui).await;
     sliders(&ui).await;
     crate::glue::bring_forward(&ui).unwrap();
     select(&ui, "mock:motherboard").await;
@@ -2493,12 +2501,15 @@ async fn scenario() {
     set(&ui, "mock:motherboard/dled1/count", "300");
     assert_eq!(field().0, "300");
     until("the refusal", || field() == shows(3.0)).await;
-    // the end of the app with About open over a text field: no panic (#470, see main)
-    element(&ui, "mock:motherboard/dled1/count")
-        .single_click(PointerEventButton::Left)
-        .await;
-    by_label(&ui, "About RGB GUI").invoke_accessible_default_action();
-    by_label(&ui, "Open repository"); // it is open
+    // the end of the app with a question open over a text field: no panic (#470, see main)
+    press(&ui, "scenes");
+    until("Scenes", || find(&ui, "scenes/save-name").is_some()).await;
+    let saved = ui.global::<Backend>().get_saved_scenes().row_data(0);
+    set(&ui, "scenes/save-name", &saved.unwrap().name);
+    sleep(PAUSE).await;
+    single_click(&ui, "scenes/save-name").await;
+    key(&ui, "\n");
+    until("Replace?", || find(&ui, "scenes/confirm").is_some()).await;
     ui.hide().unwrap();
     crate::glue::close_popups(&ui);
     let window = ui.as_weak();
@@ -2651,6 +2662,102 @@ async fn click_keeps_the_page(ui: &AppWindow) {
         control(ui, "mock:motherboard", "dled1").value == count
     })
     .await;
+    ui.window().set_size(size);
+}
+
+/// A pop-up that closes gives the focus back to the control that opened it, and the page stays:
+/// also when a key opened it out of sight, and for About, opened with the mouse (#907).
+async fn popups_keep_the_page(ui: &AppWindow) {
+    const MODE: &str = "mock:keyboard/mode";
+    let size = ui.window().size();
+    let page_y = || ui.global::<Backend>().get_page_y();
+    select(ui, "mock:keyboard").await;
+    (ui.window()).set_size(slint::LogicalSize::new(1100.0, 600.0));
+    let away = async || {
+        let position = slint::LogicalPosition::new(700.0, 400.0);
+        let event = slint::platform::WindowEvent::PointerScrolled {
+            position,
+            delta_x: 0.0,
+            delta_y: -500.0,
+        };
+        ui.window().dispatch_event(event);
+        until("the drop-down out of sight", || find(ui, MODE).is_none()).await;
+        sleep(PAUSE).await;
+        page_y()
+    };
+    let list = || {
+        let mut found = ElementHandle::find_by_element_type_name(ui, "OptionList");
+        found.next()
+    };
+    single_click(ui, MODE).await;
+    until("the list", || list().is_some()).await;
+    key(ui, "\u{1b}");
+    until("no list", || list().is_none()).await;
+
+    // the key brings the drop-down back, and closing its list moves nothing more
+    away().await;
+    key(
+        ui,
+        &slint::SharedString::from(slint::platform::Key::DownArrow),
+    );
+    let at = page_y();
+    until("the list", || list().is_some()).await;
+    assert!(find(ui, MODE).is_some(), "the list opened out of sight");
+    key(ui, "\u{1b}");
+    until("no list", || list().is_none()).await;
+    sleep(PAUSE).await;
+    assert_eq!(page_y(), at, "the closed list scrolled the page");
+
+    let at = away().await;
+    let button = by_label(ui, "About RGB GUI");
+    button.single_click(PointerEventButton::Left).await;
+    until("About", || about(ui).is_some()).await;
+    key(ui, "\u{1b}");
+    until("no About", || about(ui).is_none()).await;
+    sleep(PAUSE).await;
+    assert_eq!(page_y(), at, "closing About scrolled the page");
+    key(ui, "\n");
+    until("About from its button again", || about(ui).is_some()).await;
+    key(ui, "\u{1b}");
+    ui.global::<Backend>().set_page_y(0.0);
+    ui.window().set_size(size);
+}
+
+/// A page that glides on after a quick scroll by touch doesn't take the next one along (#907).
+async fn glide_ends(ui: &AppWindow) {
+    use i_slint_core::input::TouchPhase::{self, Ended, Moved, Started};
+    let size = ui.window().size();
+    let page_y = || ui.global::<Backend>().get_page_y();
+    select(ui, "mock:keyboard").await;
+    (ui.window()).set_size(slint::LogicalSize::new(1100.0, 600.0));
+    let finger = |y: f32, phase: TouchPhase| {
+        let touch = i_slint_core::platform::InternalEvent::Touch {
+            id: 0,
+            position: i_slint_core::lengths::LogicalPoint::new(300.0, y),
+            phase,
+            event_time: None,
+            history: Default::default(),
+        };
+        (ui.window()).dispatch_event(slint::platform::WindowEvent::internal(touch));
+    };
+    let flick = async || {
+        finger(500.0, Started);
+        for step in 1..=10 {
+            sleep(Duration::from_millis(8)).await;
+            finger(500.0 - 25.0 * step as f32, Moved);
+        }
+        finger(250.0, Ended);
+        page_y()
+    };
+    let from = flick().await;
+    sleep(Duration::from_secs(2)).await;
+    let glided = from - page_y();
+    assert!(glided > 100.0, "the page glides on by {glided} only");
+    ui.global::<Backend>().set_page_y(0.0);
+    flick().await;
+    select(ui, "mock:mouse").await;
+    sleep(Duration::from_secs(2)).await;
+    assert_eq!(page_y(), 0.0, "the glide moved the next page");
     ui.window().set_size(size);
 }
 
@@ -3843,6 +3950,11 @@ fn element(ui: &AppWindow, id: &str) -> ElementHandle {
 
 fn set(ui: &AppWindow, id: &str, value: &str) {
     element(ui, id).set_accessible_value(value);
+}
+
+async fn single_click(ui: &AppWindow, id: &str) {
+    let button = PointerEventButton::Left;
+    element(ui, id).single_click(button).await;
 }
 
 fn press(ui: &AppWindow, id: &str) {

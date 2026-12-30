@@ -135,6 +135,7 @@ component StepRow inherits Rectangle {
                     accessible-description: Backend.chord-text([root.step.usage]); // its text isn't read (#576)
                     accessible-id: root.aid + "/key";
                     clicked => {
+                        key-button.ensure-visible(ScrollBehavior.instant);
                         key-button.focus(); // see fit-combobox.slint, show-list
                         keys.show();
                     }
@@ -636,6 +637,7 @@ export component MacroEditor inherits VerticalLayout {
                 }
                 clicked => {
                     if Backend.macro-edit.bound && Backend.macro-edit.steps.length == 0 {
+                        save.ensure-visible(ScrollBehavior.instant);
                         save.focus(); // see fit-combobox.slint, show-list
                         confirm.show();
                     } else {

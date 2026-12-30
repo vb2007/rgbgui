@@ -280,6 +280,10 @@ export component ScenesPage inherits Rectangle {
                     accessible-description: name.text == "" ? "Type a name first" : root.name-error;
                     enabled: name.text != "" && root.name-error == "";
                     clicked => {
+                        if Backend.scene-saved-index(name.text) >= 0 {
+                            save.ensure-visible(ScrollBehavior.instant);
+                            save.focus(); // see fit-combobox.slint, show-list
+                        }
                         root.save();
                     }
                 }
@@ -394,6 +398,8 @@ export component ScenesPage inherits Rectangle {
                             accessible-id: "scenes/saved/" + i + "/delete";
                             accessible-label: "Delete " + s.name;
                             clicked => {
+                                delete.ensure-visible(ScrollBehavior.instant);
+                                delete.focus(); // see fit-combobox.slint, show-list
                                 root.ask-delete(i);
                             }
                         }
@@ -438,8 +444,8 @@ export component ScenesPage inherits Rectangle {
 
                 // Focus goes back where it came from: the row's Delete, or Save for a replace.
                 // Escape closes the popup without these handlers, and Slint then gives focus
-                // back to the item focused before it opened: the same button when the confirm
-                // was opened from the keyboard. Opened with the mouse, that's whatever had focus.
+                // back to the item focused before it opened: the same button, or the name field
+                // when Enter in it asked.
                 cancel := Button {
                     text: "Cancel";
                     accessible-id: "scenes/cancel";

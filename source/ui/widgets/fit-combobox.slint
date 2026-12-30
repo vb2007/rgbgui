@@ -188,6 +188,9 @@ export component FitComboBox inherits Rectangle {
             // focused first, so a click outside or the window's own Escape leave it there. Every
             // popup in a row of the device page needs this: Slint 1.19 gives the focus back when a
             // popup's row goes, and panics if that is in another row of the list it changes (#435)
+            // In sight before that: a key opens it also where the wheel has scrolled it away, and the
+            // page would jump to it as the list closes and gives the focus back.
+            root.ensure-visible(ScrollBehavior.instant);
             combo.focus();
             list.show();
         }

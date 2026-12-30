@@ -274,6 +274,7 @@ export component ColorSwatch inherits Rectangle {
 
     function open() {
         if root.enabled {
+            root.ensure-visible(ScrollBehavior.instant);
             fs.focus(); // see fit-combobox.slint, show-list
             popup.show();
             // the focus came and went in one turn, which `changed has-focus` doesn't see
