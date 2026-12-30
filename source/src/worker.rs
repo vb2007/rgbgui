@@ -906,7 +906,8 @@ impl Slot {
         }
         let device = self.device.as_mut();
         catch(|| call(device)).unwrap_or_else(|panic| {
-            let message = format!("driver panicked: {panic}");
+            let message =
+                format!("driver panicked: {panic}; restart RGB GUI to use this device again");
             self.panicked = Some(message.clone());
             Err(io::Error::other(message))
         })
@@ -2157,7 +2158,10 @@ mod tests {
         };
         assert_eq!(
             d.status,
-            Status::Error("driver panicked: controls exploded".into())
+            Status::Error(
+                "driver panicked: controls exploded; restart RGB GUI to use this device again"
+                    .into()
+            )
         );
     }
 

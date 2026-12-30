@@ -4726,7 +4726,7 @@ fn scene_plan(scene: &Scene) -> ScenePlan {
         ),
         Scene::TwoColour(a, _) => (
             vec![effect("Breathing"), set("colour", Value::Color(a))],
-            Some("breathes in the first colour; the keyboard has no two-colour effect"),
+            Some("it breathes in the first colour; the keyboard has no two-colour effect"),
         ),
     };
     let changes: Vec<_> = std::iter::once(backlight).chain(rest).collect();

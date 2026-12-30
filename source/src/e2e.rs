@@ -1744,7 +1744,18 @@ async fn scenario() {
     until("one colour", || find(&ui, "scenes/color/0").is_some()).await;
     set(&ui, "scenes/color/0", "#0a0b0c");
     until("colour set", || value(&ui, "scenes/color/0") == "#0a0b0c").await;
+    let summary = || ui.global::<Backend>().get_scene_summary();
     press(&ui, "scenes/apply");
+    until("the first result", || summary().contains("shown on")).await;
+    let first = summary();
+    // the same scene again: the page says that it's under way, not the last result (#666)
+    press(&ui, "scenes/apply");
+    assert!(
+        summary().ends_with(": sent to the devices…"),
+        "{}",
+        summary()
+    );
+    until("the same result", || summary() == first).await;
     let description = |id: &str| {
         find(&ui, id)
             .and_then(|e| e.accessible_description())
