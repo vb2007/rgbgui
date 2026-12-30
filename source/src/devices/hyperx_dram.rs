@@ -61,13 +61,6 @@ pub enum Effect {
         brightness: u8,
         timer: u16,
     },
-    Breathing {
-        color: Rgb,
-        brightness: u8,
-        fade_in: u16,
-        fade_out: u16,
-        off: u16,
-    },
     Blink {
         color: Rgb,
         brightness: u8,
@@ -115,7 +108,6 @@ pub enum Effect {
 impl Effect {
     /// Slow and fast ends of each effect's time range, from the OpenRGB wiki: `(slow, fast)`.
     pub const BOUNCE_TIMER: (u16, u16) = (2000, 100);
-    pub const BREATHING_FADE: (u16, u16) = (2000, 500);
     pub const BLINK_OFF: (u16, u16) = (2000, 500);
     pub const BLINK_ON: u16 = 2000;
     pub const HEARTBEAT_ON_OFF: (u16, u16) = (2000, 500);
@@ -125,8 +117,8 @@ impl Effect {
     pub const RAINBOW_TIMER: (u16, u16) = (2000, 100);
 }
 
-/// Per-LED modes, written to Mode Control 3 (E5). Breathing stays dark on the DIMMs (#71), and
-/// Heartbeat was never sent.
+/// Per-LED modes, written to Mode Control 3 (E5). Left out: Breathing (0x24) stays dark on the
+/// DIMMs (#71), and Heartbeat (0x26) was never sent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Independent {
@@ -135,9 +127,7 @@ pub enum Independent {
     ChaseDown = 0x22,
     /// The same, up towards LED 1.
     ChaseUp = 0x23,
-    Breathing = 0x24,
     Blink = 0x25,
-    Heartbeat = 0x26,
 }
 
 /// Whether the driver may write `reg`: the documented registers only.
@@ -217,19 +207,6 @@ pub fn encode(effect: Effect) -> Vec<Write> {
         } => {
             m.push((REG_MODE2, 0x02));
             m.extend(time(REG_TIMER, timer));
-            c.extend(colour(color, brightness));
-        }
-        Breathing {
-            color,
-            brightness,
-            fade_in,
-            fade_out,
-            off,
-        } => {
-            m.push((REG_MODE2, 0x03));
-            m.extend(time(REG_FADE_IN, fade_in));
-            m.extend(time(REG_FADE_OUT, fade_out));
-            m.extend(time(REG_OFF, off));
             c.extend(colour(color, brightness));
         }
         Blink {
@@ -476,16 +453,7 @@ impl Bus for I2c {
     }
 }
 
-/// Sends `writes` to [`ADDR`] in order, after `check`. Stops at the first error, no retry.
-pub fn send(bus: &dyn Bus, writes: &[Write]) -> io::Result<()> {
-    check(writes)?;
-    for &(r, v) in writes {
-        bus.write_byte_data(r, v)?;
-    }
-    Ok(())
-}
-
-/// How many times `send_repeated` sends each change.
+/// How many times `deliver` sends each change.
 ///
 /// Workaround, not a fix: one DIMM sometimes misses part of a send (#44 live run: a colour
 /// frame once, a burst of LED writes once), and the other DIMM's ACK on the shared address
@@ -529,12 +497,6 @@ fn deliver(
         }
     }
     Ok(())
-}
-
-/// Sends `writes` to [`ADDR`] by [`schedule`], after `check`. Stops at the first error.
-pub fn send_repeated(bus: &dyn Bus, writes: &[Write]) -> io::Result<()> {
-    check(writes)?;
-    deliver(writes, |(r, v)| bus.write_byte_data(r, v), thread::sleep)
 }
 
 /// The controller answers a register read with the register's own number (dossier §8). A
@@ -681,8 +643,6 @@ impl HyperxDram {
             )
             .group("Lighting"),
             ms("timer", "Speed timer"),
-            ms("fade_in", "Fade in"),
-            ms("fade_out", "Fade out"),
             ms("on_time", "On time"),
             ms("off_time", "Off time"),
             ms("delay", "Delay"),
@@ -978,7 +938,7 @@ fn update(
 
 /// A scene on every detected DIMM, brightness first (a scene is meant to be seen) and the
 /// mode last, so the final write carries the whole look. Off is the Off mode (E3←01, dark on
-/// both DIMMs by eye in #8). Every change goes out twice (`send_repeated`), which its `cost` counts.
+/// both DIMMs by eye in #8). Every change goes out twice (`deliver`), which its `cost` counts.
 /// From a per-LED mode (`current`), the scene starts with Off: there every LED colour and the
 /// brightness would each resend the whole per-LED frame, and in Off they're only kept.
 fn scene_plan(scene: &Scene, blocks: &[u8], current: Option<usize>) -> ScenePlan {
@@ -1319,30 +1279,6 @@ mod tests {
     }
 
     #[test]
-    fn breathing() {
-        let e = Effect::Breathing {
-            color: [1, 2, 3],
-            brightness: 100,
-            fade_in: 0x07D0,
-            fade_out: 0x01F4,
-            off: 0,
-        };
-        let mode = [
-            (0xE4, 0x03),
-            (0xD7, 0x07),
-            (0xD8, 0xD0),
-            (0xD9, 0x01),
-            (0xDA, 0xF4),
-            (0xDB, 0x00),
-            (0xDC, 0x00),
-        ];
-        assert_eq!(
-            encode(e),
-            two(&mode, &[(0xEC, 1), (0xED, 2), (0xEE, 3), (0xDD, 0x64)])
-        );
-    }
-
-    #[test]
     fn blink_and_heartbeat() {
         let c = [(0xEC, 1), (0xED, 2), (0xEE, 3), (0xDD, 0x0A)];
         let e = Effect::Blink {
@@ -1436,10 +1372,6 @@ mod tests {
             }
         }
         assert_eq!(w, two(&[(0xE5, 0x21)], &p)); // block 7 is skipped, brightness clamped to 100
-        assert_eq!(
-            encode_independent(Independent::Heartbeat, &[])[1],
-            (0xE5, 0x26)
-        );
     }
 
     #[test]
@@ -1540,13 +1472,6 @@ mod tests {
                 color: c,
                 brightness: 1,
                 timer: 1,
-            },
-            Effect::Breathing {
-                color: c,
-                brightness: 1,
-                fade_in: 1,
-                fade_out: 1,
-                off: 1,
             },
             Effect::Blink {
                 color: c,
@@ -1955,6 +1880,18 @@ mod tests {
         let mut d = HyperxDram::new(adapter, &[1, 3]);
         d.bus = Some(Box::new(bus.clone()));
         d
+    }
+
+    #[test]
+    fn every_control_shows_in_some_mode() {
+        for c in dram_on(&FakeBus::default()).state {
+            let id = c.id.as_str();
+            let always = ["mode", "reset"].contains(&id) || id.starts_with("slot");
+            assert!(
+                always || (0..MODES.len()).any(|m| params(m).contains(&id)),
+                "{id}"
+            );
+        }
     }
 
     #[test]
