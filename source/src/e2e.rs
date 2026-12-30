@@ -1118,8 +1118,25 @@ async fn scenario() {
         colors.row_count() == 40 && colors.iter().all(|c| c == rgb(255, 0, 0))
     })
     .await;
-    // set-led-color: a key's default action paints it with the keyboard's brush (#00c8ff)
     select(&ui, "mock:keyboard").await;
+    // the brush outlasts its page (#652)
+    let backend = ui.global::<Backend>();
+    let brush = backend.get_key_brush();
+    backend.set_key_brush(rgb(255, 0, 255));
+    select(&ui, "mock:motherboard").await;
+    select(&ui, "mock:keyboard").await;
+    press(&ui, "mock:keyboard/keys/1");
+    until("key painted with the brush from before", || {
+        control(&ui, "mock:keyboard", "keys")
+            .keys
+            .row_data(1)
+            .unwrap()
+            .color
+            == rgb(255, 0, 255)
+    })
+    .await;
+    backend.set_key_brush(brush);
+    // set-led-color: a key's default action paints it with the keyboard's brush (#00c8ff)
     press(&ui, "mock:keyboard/keys/1");
     until("key painted", || {
         control(&ui, "mock:keyboard", "keys")

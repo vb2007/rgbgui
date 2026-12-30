@@ -302,6 +302,9 @@ export global Backend {
         in-out property <int> scene-kind: 1;
         in-out property <color> scene-a: #ff0000;
         in-out property <color> scene-b: #0000ff;
+        // The brushes of the per-key colours and the LED strips: a page's rows are rebuilt (#652).
+        in-out property <color> key-brush: #00c8ff;
+        in-out property <color> strip-brush: #ff0000;
         callback apply-scene(); // the scene above, on every device
         callback scene-kind-text(string); // accessibility: a kind by its name
         callback scene-color-text(int, string); // accessibility: colour 0 or 1 as "#rrggbb"
