@@ -526,8 +526,6 @@ pub enum Value {
     /// (led_index, value) for `PerKeyValue`.
     KeyValue(usize, f32),
     LedCount(usize),
-    /// (button index, action index)
-    Binding(usize, usize),
     /// (key index in `KeyMap::keys`, action)
     Action(usize, Action),
     /// Replaces one macro slot.

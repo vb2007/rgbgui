@@ -57,7 +57,7 @@ export component ControlRow inherits VerticalLayout {
 
         // Long labels wrap: the reason a control is off is often at the end.
         Text {
-            width: Theme.label-width;
+            width: max(Theme.label-width, 6.5rem); // rem: no word breaks at a large font
             text: control.label;
             vertical-alignment: center;
             color: Theme.text;
@@ -341,7 +341,7 @@ init => {
         min-height: 32px;
 
         Text {
-            width: Theme.label-width;
+            width: max(Theme.label-width, 6.5rem); // rem: no word breaks at a large font
             text: control.label;
             vertical-alignment: center;
             color: Theme.text;

@@ -2240,8 +2240,8 @@ fn device(d: worker::DeviceState) -> Device {
     }
 }
 
-/// Puts why a group's controls are off on its first row, each reason once: the page shows it
-/// under the heading. A key map and a key grid say it under their own keys, where there's always a
+/// Puts why a group's controls are off on the first one that is, each reason once: the page shows
+/// it above that row, so it never moves a switch before it that turns them on (#782). A key map and a key grid say it under their own keys, where there's always a
 /// line: a note that comes and goes while the layers load would move the page (#469).
 fn note_unavailable(controls: &mut [Control]) {
     for group in controls.chunk_by_mut(|a, b| a.group == b.group) {
@@ -2254,7 +2254,9 @@ fn note_unavailable(controls: &mut [Control]) {
                 notes.push(note);
             }
         }
-        group[0].group_note = notes.join("\n").into();
+        if let Some(first) = group.iter_mut().find(|c| noted(&&**c)) {
+            first.group_note = notes.join("\n").into();
+        }
     }
 }
 
@@ -2996,7 +2998,7 @@ mod tests {
 
     /// Why controls are off shows once per group, on its first row, whichever controls they are.
     #[test]
-    fn a_group_shows_each_reason_once_on_its_first_row() {
+    fn a_group_shows_each_reason_once_on_its_first_row_that_is_off() {
         let c = |id: &str, group: &str, why| {
             control(
                 model::Control::new(id, id, Kind::Action)
@@ -3015,10 +3017,11 @@ mod tests {
         note_unavailable(&mut rows);
         let notes: Vec<_> = rows.iter().map(|r| r.group_note.as_str()).collect();
         let both = "Unavailable: x\nUnavailable: y";
-        assert_eq!(notes, [both, "", "", "", "Unavailable: x", ""]);
+        assert_eq!(notes, ["", both, "", "", "Unavailable: x", ""]);
         // a key map and a key grid say it under their own keys (#469)
         for kind in [ControlKind::KeyMap, ControlKind::KeyGrid] {
             rows[4].kind = kind;
+            rows[4].group_note = "".into();
             note_unavailable(&mut rows);
             assert_eq!(rows[4].group_note, "");
         }
