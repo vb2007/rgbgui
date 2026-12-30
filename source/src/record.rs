@@ -57,7 +57,7 @@ pub struct Recorder {
     held: Vec<u32>,
     /// When the last step was recorded.
     last: Option<Instant>,
-    /// Escape is down and nothing came after it: since when, and the steps before it.
+    /// Escape is down and no other key was pressed after it: since when, and the steps before it.
     escape: Option<(Instant, usize)>,
 }
 
@@ -105,7 +105,10 @@ impl Recorder {
         }
         self.held = held;
         self.last = Some(at);
-        self.escape = (down && usage == ESCAPE).then_some((at, before));
+        // letting go of a key pressed earlier doesn't take it back
+        if down || usage == ESCAPE {
+            self.escape = (down && usage == ESCAPE).then_some((at, before));
+        }
         true
     }
 
@@ -114,7 +117,17 @@ impl Recorder {
         let Some((_, before)) = self.escape.filter(|(at, _)| *at == since) else {
             return false;
         };
-        steps.truncate(before);
+        let press = Step::Key {
+            usage: ESCAPE,
+            down: true,
+        };
+        if let Some(i) = steps[before..].iter().position(|s| *s == press) {
+            steps.remove(before + i);
+            // the pause before it goes too, unless other keys were let go since
+            if before + i == steps.len() {
+                steps.truncate(before);
+            }
+        }
         self.held.retain(|u| *u != ESCAPE);
         true
     }
@@ -252,7 +265,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_long_escape_with_nothing_after_it_ends_a_recording() {
+    fn only_a_long_escape_with_no_press_after_it_ends_a_recording() {
         // the long one, and the pause before it, aren't part of the macro
         let mut steps = Vec::new();
         let keys = [(A, true, 0), (A, false, 10), (ESCAPE, true, 50)];
@@ -262,6 +275,14 @@ mod tests {
         assert!(r.held_escape(&mut steps, pressed));
         r.finish(&mut steps);
         assert_eq!(steps, [key(A, true), Step::Delay(10), key(A, false)]);
+        // A is let go only after Escape went down
+        let mut steps = Vec::new();
+        let keys = [(A, true, 0), (ESCAPE, true, 10), (A, false, 20)];
+        let (mut r, _, start) = record(true, &mut steps, &keys, 99);
+        assert!(r.held_escape(&mut steps, start + Duration::from_millis(10)));
+        r.finish(&mut steps);
+        let pause = Step::Delay(10);
+        assert_eq!(steps, [key(A, true), pause, pause, key(A, false)]);
         // released, or another key pressed: a key like any other
         for next in [(ESCAPE, false, 60), (A, true, 60)] {
             let mut steps = Vec::new();
