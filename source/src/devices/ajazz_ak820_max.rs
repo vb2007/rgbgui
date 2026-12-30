@@ -2517,6 +2517,35 @@ const SYSTEM: [(&str, [u8; 4]); 4] = [
     ("Backlight on/off", [0x0A, 0x09, 0x00, 0x00]),
     ("Screen: time or animation", [0x0A, 0x21, 0x00, 0x00]),
 ];
+/// The firmware `FN_FACTORY` was read from.
+const FN_FACTORY_REVISION: &str = "1.13";
+/// The Fn layer's codes without an entry in `NAMED`, by slot, as the keyboard left the factory:
+/// offered even when a key no longer holds its own, which only a factory reset would bring back.
+const FN_FACTORY: [(u8, [u8; 4]); 23] = [
+    (1, [0x0D, 0x06, 0x80, 0x00]),  // `
+    (7, [0x0D, 0x06, 0x00, 0x00]),  // 1
+    (8, [0x0E, 0x00, 0x00, 0x00]),  // Q
+    (13, [0x0D, 0x06, 0x01, 0x00]), // 2
+    (14, [0x0E, 0x00, 0x01, 0x00]), // W
+    (17, [0x0A, 0x03, 0x00, 0x00]), // Win
+    (19, [0x0D, 0x06, 0x02, 0x00]), // 3
+    (20, [0x0E, 0x00, 0x02, 0x00]), // E
+    (22, [0x0A, 0x09, 0x00, 0x00]), // X
+    (26, [0x0E, 0x00, 0x05, 0x00]), // R
+    (28, [0x0A, 0x19, 0x00, 0x00]), // C
+    (34, [0x0A, 0x20, 0x00, 0x00]), // V
+    (40, [0x0A, 0x21, 0x00, 0x00]), // B
+    (41, [0x0A, 0x02, 0x00, 0x00]), // Space
+    (46, [0x0A, 0x22, 0x00, 0x00]), // N
+    (67, [0x0D, 0x03, 0x01, 0x00]), // -
+    (73, [0x0D, 0x03, 0x02, 0x00]), // =
+    (77, [0x0D, 0x05, 0x00, 0x00]), // Left
+    (79, [0x0A, 0x08, 0x00, 0x00]), // Backspace
+    (80, [0x0D, 0x01, 0x00, 0x00]), // \
+    (82, [0x0D, 0x02, 0x01, 0x00]), // Up
+    (83, [0x0D, 0x02, 0x02, 0x00]), // Down
+    (89, [0x0D, 0x05, 0x01, 0x00]), // Right
+];
 /// Macro binding modes, `09 mode slot 00`.
 const MACRO_MODES: [&str; 3] = ["repeat", "toggle", "while held"];
 const MACRO_OPTIONS: usize = MACRO_SLOTS as usize * MACRO_MODES.len();
@@ -4317,6 +4346,11 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
                 }
             })?;
             self.name = "AJAZZ AK820 MAX".into();
+            if revision == FN_FACTORY_REVISION {
+                for (slot, code) in FN_FACTORY {
+                    self.actions.decode(code, Layer::Fn, slot);
+                }
+            }
             self.revision = revision.clone();
             self.link = Some((link, revision));
             self.picture_read = false;
@@ -12686,6 +12720,49 @@ mod tests {
         let again = a.decode([0x0E, 0, 0, 0], Layer::Fn, 14);
         assert_eq!(again, bt);
         assert!(a.encode(&bt, Layer::Fn, 14).is_ok() && a.encode(&bt, Layer::Fn, 8).is_ok());
+    }
+
+    /// #852: the Fn layer's own functions can be put back after a restart, though the keyboard no
+    /// longer holds them, each only on its own key.
+    #[test]
+    fn factory_fn_functions_are_offered_after_a_restart() {
+        // the whole table is what the board held
+        let mut read = Actions::default();
+        for (slot, code) in dump_map(FN_DUMP).iter().enumerate() {
+            read.decode(*code, Layer::Fn, slot as u8);
+        }
+        let mut dev = sim(&[]);
+        dev.link().unwrap();
+        assert_eq!(dev.actions, read);
+
+        let options = dev.actions.options();
+        for (name, code, slot) in [
+            ("Win key lock", [0x0A, 0x03, 0, 0], 17),
+            ("System 0E 00 01 00", [0x0E, 0, 1, 0], 14),
+        ] {
+            let action = Action::Named(options.iter().position(|o| o == name).expect(name));
+            let on = |layer, slot| dev.actions.encode(&action, layer, slot);
+            assert_eq!(on(Layer::Fn, slot).unwrap(), code);
+            assert!(on(Layer::Fn, slot + 1).is_err(), "another key");
+            assert!(on(Layer::Base1, slot).is_err(), "Layer 1");
+        }
+        // read from the keyboard as well: still there once
+        dev.actions.decode([0x0A, 0x03, 0, 0], Layer::Fn, 17);
+        assert_eq!(dev.actions, read);
+
+        // another firmware may use other codes: only what it holds
+        let mut other = sim(&[]);
+        let open = Fake {
+            replies: vec![hex(IDENTIFY[0]), hex("801401000000007e")],
+            log: vec![],
+            frames: vec![],
+            board_led: None,
+            now: Now::default(),
+        };
+        let mut once = Some(open);
+        other.open = Box::new(move || once.take().ok_or_else(|| io::Error::other("reopened")));
+        assert_eq!(other.link().unwrap().1, "1.14");
+        assert_eq!(other.actions, Actions::default());
     }
 
     #[test]
