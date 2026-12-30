@@ -88,7 +88,7 @@ The **Scenes** page, at the top of the device list, shows one lighting look on e
 Its exit code is:
 
 - 0 once the app has queued the scene
-- 1 if the app isn't running, didn't take it or has no saved scene of that name
+- 1 if the app isn't running, didn't take it or has no saved scene of that name, and always in [demo mode](#demo-mode)
 - 2 for something that is neither a scene nor a name
 
 To bind it to keys in Hyprland 0.55 and later, add this to `~/.config/hypr/hyprland.lua`, for example:
