@@ -1,0 +1,106 @@
+#!/bin/sh
+# Runs only inside a throwaway archlinux:base-devel container (see "Releases" in the README): installs,
+# upgrades and removes the Arch package. Needs /dist with both packages, and /arch (packaging/arch).
+# Ends with an error if anything is wrong, and lists that at the end.
+set -eu
+bad() { echo "BAD: $1" | tee -a /tmp/bad; }
+is() { if [ "$2" = "$3" ]; then echo "$1: $2"; else bad "$1: $2 (expected: $3)"; fi; }
+# without the caches that desktop-file-utils writes, and what systemctl leaves without a running systemd
+snap() { find / -xdev \( -name mimeinfo.cache -o -name intent.cache -o -path /run/systemd -o -path /proc -o -path /sys -o -path /dev -o -path /tmp -o -path /var/cache -o -path /var/lib/pacman -o -path /var/log -o -path /root \) -prune -o -print 2>/dev/null | sort; }
+for pkg in /dist/rgbgui-*.pkg.tar.zst; do :; done
+# The image leaves out /usr/share/doc and more, which a real system has.
+sed -i '/^NoExtract/d' /etc/pacman.conf
+pacman -Syu --noconfirm --needed namcap desktop-file-utils >/dev/null 2>&1
+echo "== the package"; pacman -Qip "$pkg"
+# shellcheck disable=SC2046 # one word each
+pacman -S --noconfirm --needed --asdeps $(bsdtar -xOf "$pkg" .PKGINFO | sed -n 's/^depend = //p') >/dev/null 2>&1
+echo "== namcap"; namcap "$pkg" >/tmp/namcap 2>&1 || true; cat /tmp/namcap
+if grep -q " E: " /tmp/namcap; then bad "NAMCAP FOUND AN ERROR"; fi
+mkdir /tmp/old /tmp/t && PKGREL=0.1 OUT=/tmp/old sh /arch/build-package.sh >/tmp/old.log 2>&1 || { bad "NO OLDER PACKAGE"; cat /tmp/old.log; }
+tar xzf /dist/rgbgui-*-x86_64-linux.tar.gz -C /tmp/t && cd /tmp/t/rgbgui-*-x86_64-linux
+useradd -m tester
+# Notes what systemd is asked and whether the helper's program is still there, then asks the real one.
+cat >/usr/local/bin/systemctl <<'STUB'
+#!/bin/sh
+echo "$* (program there: $([ -e /usr/lib/rgbgui/rgbgui-fand ] && echo yes || echo no))" >>/tmp/systemctl.log
+exec /usr/bin/systemctl "$@"
+STUB
+# The scripts' own calls never try to reach the host's kernel or its udev.
+for c in udevadm modprobe; do printf '#!/bin/sh\n' >/usr/local/bin/$c; done
+chmod +x /usr/local/bin/systemctl /usr/local/bin/udevadm /usr/local/bin/modprobe
+snap >/tmp/before
+
+echo "== the checksum, and --destdir as an ordinary user: the files, and nothing else"
+(cd /dist && sha256sum -c SHA256SUMS-arch) || bad "CHECKSUM"
+runuser -u tester -- ./install.sh --prefix /usr --destdir /tmp/tester 2>&1 || bad "--destdir FAILED"
+is "outside of it" "$(snap | comm -3 /tmp/before -)" ""
+is "wrong paths" "$(grep -rlF /tmp/tester /tmp/tester || true)" ""
+
+echo "== a copy from install.sh --prefix /usr: pacman refuses to write over it"
+./install.sh --prefix /usr >/dev/null 2>&1; snap >/tmp/script
+if pacman -U --noconfirm "$pkg" >/tmp/out 2>&1; then bad "INSTALLED OVER IT"; else grep -m 2 "exists in filesystem" /tmp/out || bad "ANOTHER ERROR: $(cat /tmp/out)"; fi
+./uninstall.sh --prefix /usr --purge >/dev/null 2>&1
+is "left by the script" "$(snap | comm -3 /tmp/before -)" ""
+
+echo "== install, an older pkgrel"
+: >/tmp/systemctl.log
+pacman -U --noconfirm /tmp/old/*.pkg.tar.zst 2>&1 || bad "INSTALL FAILED"
+if grep -q enable /tmp/systemctl.log; then bad "ENABLED A UNIT BY ITSELF"; else echo "no unit enabled by itself"; fi
+snap >/tmp/package
+echo "-- against install.sh --prefix /usr: only the group's file, and the licences in Arch's folder"
+comm -3 /tmp/script /tmp/package | tee /tmp/difference
+is "files that differ" "$(tr -d '\t' </tmp/difference | sort | tr '\n' ' ')" "/usr/lib/sysusers.d/rgbgui.conf /usr/share/doc/rgbgui/LICENSE /usr/share/doc/rgbgui/THIRD-PARTY-LICENSES /usr/share/licenses/rgbgui /usr/share/licenses/rgbgui/LICENSE /usr/share/licenses/rgbgui/THIRD-PARTY-LICENSES "
+getent group rgbgui || bad "NO GROUP"
+for f in rgbgui:/usr/bin/rgbgui rgbgui-fand:/usr/lib/rgbgui/rgbgui-fand; do
+    if cmp "${f%%:*}" "${f#*:}"; then echo "${f#*:}: the release's own program"; else bad "ANOTHER PROGRAM: ${f#*:}"; fi
+done
+if [ -z "$(find $(pacman -Qlq rgbgui) -maxdepth 0 \( ! -user root -o ! -group root -o -perm /022 \) ! -type l)" ]; then echo "all root's, nobody else can write"; else bad "WRONG OWNER OR RIGHTS"; fi
+grep Exec /usr/share/applications/io.github.vb2007.rgbgui.desktop
+desktop-file-validate /usr/share/applications/io.github.vb2007.rgbgui.desktop || bad "MENU ENTRY"
+units="rgbgui-fand.socket rgbgui-fand.service"
+out=$(cd /usr/lib/systemd/system && systemd-analyze verify $units 2>&1) || out="$out rc=$?"
+is "systemd-analyze verify" "$out" ""
+
+echo "== libraries: those it's linked with, and those it loads itself"
+if ldd /usr/bin/rgbgui /usr/lib/rgbgui/rgbgui-fand | grep "not found"; then bad "A LIBRARY IS MISSING"; fi
+ldconfig -p >/tmp/libs
+for lib in $(grep -aoE 'lib[A-Za-z0-9_+-]+\.so\.[0-9]+' /usr/bin/rgbgui | sort -u); do
+    case $lib in libnvidia-ml.so.1) continue ;; esac # optional
+    if grep -qF "$lib (libc6,x86-64" /tmp/libs; then echo "$lib"; else bad "NOT IN THE DEPENDENCIES: $lib"; fi
+done
+echo "-- start (no display: a platform error, not a loader error)"
+RGBGUI_MOCK=1 timeout 10 runuser -u tester -- /usr/bin/rgbgui 2>&1 | head -3 || true
+
+echo "== upgrade, with the fan helper turned on"
+/usr/bin/systemctl enable $units 2>&1
+find /etc/systemd/system -name 'rgbgui-fand*' | sort >/tmp/links; is "links" "$(wc -l </tmp/links)" 2
+pacman -U --noconfirm "$pkg" 2>&1 || bad "UPGRADE FAILED"
+is "installed" "$(pacman -Q rgbgui)" "rgbgui $(bsdtar -xOf "$pkg" .PKGINFO | sed -n 's/^pkgver = //p')"
+is "links kept" "$(find /etc/systemd/system -name 'rgbgui-fand*' | sort)" "$(cat /tmp/links)"
+is "altered files" "$(pacman -Qkk rgbgui 2>&1 | grep -v ' 0 altered files')" ""
+
+echo "== remove"
+: >/tmp/systemctl.log
+pacman -R --noconfirm rgbgui 2>&1 || bad "REMOVE FAILED"
+grep fand /tmp/systemctl.log || true
+grep -q '^stop .*program there: yes' /tmp/systemctl.log || bad "THE HELPER WASN'T STOPPED BEFORE ITS PROGRAM WENT"
+is "left behind" "$(snap | comm -3 /tmp/before -)" ""
+getent group rgbgui >/dev/null && echo "rgbgui group kept, as it says"
+
+echo "== next to a copy from install.sh in /usr/local"
+SUDO_USER=tester ./install.sh --autostart >/dev/null 2>&1; snap >/tmp/local
+pacman -U --noconfirm "$pkg" >/tmp/out 2>&1 || bad "INSTALL FAILED"
+grep -A 4 "^warning: another copy" /tmp/out || bad "NO WORD ABOUT THE OTHER COPY"
+is "starts" "$(command -v rgbgui)" /usr/local/bin/rgbgui
+: >/tmp/systemctl.log
+pacman -R --noconfirm rgbgui >/tmp/out 2>&1; grep "fan helper" /tmp/out || bad "NO WORD ABOUT ITS HELPER"
+if grep -q "fand" /tmp/systemctl.log; then bad "TOUCHED THE OTHER COPY'S HELPER"; fi
+is "the other copy" "$(snap | comm -3 /tmp/local -)" ""
+echo "-- the other copy goes, as the message says: the package stays whole"
+pacman -U --noconfirm "$pkg" >/dev/null 2>&1; SUDO_USER=tester ./uninstall.sh 2>&1
+is "altered files" "$(pacman -Qkk rgbgui 2>&1 | grep -v ' 0 altered files')" ""
+hash -r; is "starts" "$(realpath "$(command -v rgbgui)")" /usr/bin/rgbgui
+if test -e /home/tester/.config/autostart/rgbgui-apply.desktop; then bad "AUTOSTART OF THE OTHER COPY LEFT"; fi
+
+if [ -e /tmp/bad ]; then echo; echo "== WRONG:"; cat /tmp/bad; exit 1; fi
+echo "== all as expected"
