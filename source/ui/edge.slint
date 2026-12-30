@@ -152,11 +152,6 @@ export component ScrollPane inherits Rectangle {
         view.content-y = clamp(view.content-y + by, min(0px, view.visible-height - view.content-height), 0px);
     }
 
-    // Scrolls just enough that what stands at `y` in the content, `height` tall, shows whole.
-    public function reveal(y: length, height: length) {
-        view.content-y = max(-y, min(view.content-y, view.visible-height - y - height));
-    }
-
     // a little of the last page stays, to read on from
     function turn(pages: int) {
         self.shift(-pages * 0.9 * view.visible-height);

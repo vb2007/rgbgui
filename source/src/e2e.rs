@@ -2331,6 +2331,8 @@ async fn page_keys(ui: &AppWindow) {
         until(&format!("{at}: a page up"), || y(id) == top).await;
     };
     const PAGE: &str = "DevicePage::list";
+    select(ui, "mock:keyboard").await; // so that the mouse's page starts at its top
+    sleep(Duration::from_millis(50)).await; // `changed` handlers run on the next turn
     press(ui, "device:mock:mouse"); // takes the focus to the list
     until("the mouse", || find(ui, "mock:mouse/dpi").is_some()).await;
     turns(PAGE, "from the device list").await;
