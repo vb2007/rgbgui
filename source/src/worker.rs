@@ -1140,7 +1140,7 @@ impl Slot {
             };
             let toggle = Control::new(restore::TOGGLE, label, Kind::Toggle(Some(self.restore.on)));
             let help = format!(
-                "Writes your settings back when {when}. Only what you set while this is on, or \
+                "Writes your lighting back when {when}. Only what you set while this is on, or \
                  since RGB GUI started, is kept."
             );
             controls.push(toggle.group("Restore").help(&help));
