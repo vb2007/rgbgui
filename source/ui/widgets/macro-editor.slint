@@ -74,16 +74,6 @@ component StepRow inherits Rectangle {
     // The kind drop-down follows the step by assignment too: the ComboBox writes its own
     // current-index (on a model change, and when it looks its value up), which replaces the
     // binding below, and after a move ↑ or ↓ the row showed the old step's kind (#245).
-    changed focus-row => {
-        if root.focus-row == root.index {
-            if root.index > 0 && (root.focus-up || root.index + 1 == root.count) {
-                up.focus();
-            } else {
-                down.focus();
-            }
-            root.focus-row = -1;
-        }
-    }
     changed step => {
         kind-box.current-index = Backend.position(root.kinds, root.step.kind);
     }
