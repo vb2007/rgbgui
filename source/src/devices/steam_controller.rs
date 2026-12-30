@@ -717,11 +717,14 @@ struct Status {
 }
 
 /// What the user can run themselves to turn hid-steam's mouse mode off.
-pub const LIZARD_OFF_COMMANDS: &str = "Now: echo N | sudo tee /sys/module/hid_steam/parameters/lizard_mode\n\
-     For every boot: echo 'options hid_steam lizard_mode=N' | sudo tee /etc/modprobe.d/hid-steam.conf";
+pub const LIZARD_OFF_COMMANDS: &str = "Now:\n\
+     echo N | sudo tee /sys/module/hid_steam/parameters/lizard_mode\n\
+     For every boot:\n\
+     echo 'options hid_steam lizard_mode=N' | sudo tee /etc/modprobe.d/hid-steam.conf";
 /// And the way back.
 const LIZARD_ON_COMMANDS: &str = "echo Y | sudo tee /sys/module/hid_steam/parameters/lizard_mode\n\
-     If you turned it off for every boot, also: sudo rm /etc/modprobe.d/hid-steam.conf";
+     If you turned it off for every boot, also:\n\
+     sudo rm /etc/modprobe.d/hid-steam.conf";
 
 /// hid-steam's `lizard_mode` module parameter (`Y`/`N`); root changes it, we only read it.
 fn lizard_mode(sys: &Path) -> Option<bool> {

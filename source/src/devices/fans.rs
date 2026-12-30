@@ -312,7 +312,7 @@ fn why_beside(e: &io::Error, others: &[String]) -> String {
         // the helper's own refusal
         io::ErrorKind::Other => e.to_string(),
         io::ErrorKind::PermissionDenied => {
-            "join the rgbgui group, then log in again: sudo usermod -aG rgbgui $USER".into()
+            "join the rgbgui group, then log in again:\nsudo usermod -aG rgbgui $USER".into()
         }
         _ if refused => {
             let names: Vec<&str> = others
@@ -324,14 +324,14 @@ fn why_beside(e: &io::Error, others: &[String]) -> String {
                 .collect();
             format!(
                 "only one program can control the fans. Running now: {}. To use the fan helper \
-                 instead, once it's installed: sudo systemctl disable --now {}; sudo systemctl \
+                 instead, once it's installed:\nsudo systemctl disable --now {}; sudo systemctl \
                  enable --now rgbgui-fand.socket rgbgui-fand.service",
                 names.join(" and "),
                 others.join(" ")
             )
         }
         io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => {
-            "the fan helper isn't running; once it's installed: \
+            "the fan helper isn't running; once it's installed:\n\
              sudo systemctl enable --now rgbgui-fand.socket rgbgui-fand.service"
                 .into()
         }
@@ -1442,9 +1442,9 @@ mod tests {
         (group.into(), label.into(), value.into())
     }
 
-    const NOT_RUNNING: &str = "the fan helper isn't running; once it's installed: sudo systemctl enable --now rgbgui-fand.socket rgbgui-fand.service";
+    const NOT_RUNNING: &str = "the fan helper isn't running; once it's installed:\nsudo systemctl enable --now rgbgui-fand.socket rgbgui-fand.service";
     const NO_GROUP: &str =
-        "join the rgbgui group, then log in again: sudo usermod -aG rgbgui $USER";
+        "join the rgbgui group, then log in again:\nsudo usermod -aG rgbgui $USER";
 
     #[test]
     fn no_helper_says_why() {
@@ -1478,7 +1478,7 @@ mod tests {
             let others: Vec<String> = others.iter().map(|o| o.to_string()).collect();
             why_beside(&io::Error::new(kind, "its own words"), &others)
         };
-        let cooler = "only one program can control the fans. Running now: CoolerControl. To use the fan helper instead, once it's installed: sudo systemctl disable --now coolercontrold; sudo systemctl enable --now rgbgui-fand.socket rgbgui-fand.service";
+        let cooler = "only one program can control the fans. Running now: CoolerControl. To use the fan helper instead, once it's installed:\nsudo systemctl disable --now coolercontrold; sudo systemctl enable --now rgbgui-fand.socket rgbgui-fand.service";
         use io::ErrorKind::*;
         // no socket, a dead one, one that closes on us, and one nobody answers
         for kind in [
