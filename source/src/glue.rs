@@ -2200,7 +2200,12 @@ fn control(c: model::Control) -> Control {
             out.step_kinds = model(steps.into_iter().map(macros::kind_index));
             out.buttons = buttons.into();
             out.max = max_bytes as f32;
-            out.max_total = max_total as f32;
+            // 0 there: not shown
+            out.max_total = if max_total == usize::MAX {
+                0.0
+            } else {
+                max_total as f32
+            };
         }
         Kind::Picture {
             width,
