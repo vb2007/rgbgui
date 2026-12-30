@@ -287,7 +287,8 @@ export component ColorSwatch inherits Rectangle {
         color: Theme.muted;
     }
 
-    if fs.has-focus: FocusRing {
+    ring := FocusRing {
+        visible: fs.has-focus;
         x: -3px;
         y: -3px;
         width: parent.width + 6px;
@@ -304,6 +305,12 @@ export component ColorSwatch inherits Rectangle {
         changed has-focus => {
             // the picker gives it back as it closes
             Backend.note-focus(root.aid, self.has-focus || popup.is-open);
+        }
+        // with its ring, which Slint wouldn't scroll to
+        focus-gained(reason) => {
+            if reason == FocusReason.tab-navigation {
+                ring.ensure-visible(ScrollBehavior.instant);
+            }
         }
         enabled: root.enabled;
         accessible-role: button;

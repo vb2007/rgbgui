@@ -2445,6 +2445,8 @@ async fn scenario() {
     click_keeps_the_page(&ui).await;
     popups_keep_the_page(&ui).await;
     glide_ends(&ui).await;
+    refusal_keeps_cursor(&ui).await;
+    long_banner_scrolls(&ui).await;
     sliders(&ui).await;
     crate::glue::bring_forward(&ui).unwrap();
     select(&ui, "mock:motherboard").await;
@@ -2766,6 +2768,158 @@ async fn glide_ends(ui: &AppWindow) {
     select(ui, "mock:mouse").await;
     sleep(Duration::from_secs(2)).await;
     assert_eq!(page_y(), 0.0, "the glide moved the next page");
+    ui.window().set_size(size);
+}
+
+/// After a refused change the LED strip and the key picture have the focus again, on the same LED
+/// or key, and so do "Fill all" and the key grid's Apply (#921).
+async fn refusal_keeps_cursor(ui: &AppWindow) {
+    use slint::platform::Key;
+    let backend = ui.global::<Backend>();
+    let press_key = |k: Key| key(ui, &slint::SharedString::from(k));
+    let turn = || sleep(Duration::from_millis(50)); // `changed` handlers run on the next turn
+    let size = ui.window().size();
+    (ui.window()).set_size(slint::LogicalSize::new(1400.0, 6000.0));
+    let red = slint::Color::from_rgb_u8(201, 2, 3);
+
+    let count = control(ui, "mock:motherboard", "dled1").value;
+    let far = Control {
+        max: 500.0,
+        ..control(ui, "mock:motherboard", "dled1")
+    };
+    let board = || {
+        let all = devices(ui);
+        let board = all.iter().find(|d| d.id == "mock:motherboard").unwrap();
+        board.state == crate::DeviceState::Refused
+    };
+    for fill in [false, true] {
+        select(ui, "mock:motherboard").await;
+        let brush = backend.invoke_strip_brush("mock:motherboard/dled1".into());
+        set(ui, "mock:motherboard/dled1/count", &count.to_string());
+        until("no refusal", || !board()).await;
+        frame(ui);
+        sleep(PAUSE).await; // the page moved as the banner went
+        single_click(ui, "mock:motherboard/dled1/3").await;
+        if fill {
+            press_key(Key::Backtab);
+        }
+        turn().await;
+        backend.invoke_keep_strip_brush("mock:motherboard/dled1".into(), red);
+        replace(ui, "mock:motherboard", far.clone());
+        set(ui, "mock:motherboard/dled1/count", "300");
+        until("refused", board).await;
+        frame(ui);
+        turn().await;
+        key(ui, " ");
+        let colors = control(ui, "mock:motherboard", "dled1").colors;
+        let painted: Vec<_> = (0..)
+            .zip(colors.iter())
+            .filter(|(_, c)| *c == red)
+            .collect();
+        match fill {
+            false => assert_eq!(painted, [(3, red)], "the strip lost its cursor"),
+            true => assert_eq!(painted.len(), colors.row_count(), "Fill all lost the focus"),
+        }
+        backend.invoke_keep_strip_brush("mock:motherboard/dled1".into(), brush);
+    }
+    set(ui, "mock:motherboard/dled1/count", &count.to_string());
+    until("no refusal", || !board()).await;
+
+    select(ui, "mock:keyboard").await;
+    let brush = backend.get_key_brush();
+    let q = control(ui, "mock:keyboard", "keys").keys;
+    let q = q.iter().find(|k| k.label == "Q").unwrap().led;
+    for fill in [false, true] {
+        accepted(ui).await;
+        single_click(ui, &format!("mock:keyboard/keys/{q}")).await;
+        if fill {
+            press_key(Key::Backtab);
+        }
+        turn().await;
+        refuse(ui).await;
+        backend.set_key_brush(red);
+        key(ui, " ");
+        let keys = control(ui, "mock:keyboard", "keys").keys;
+        let painted: Vec<_> = keys.iter().filter(|k| k.color == red).collect();
+        match fill {
+            false => assert!(
+                painted.len() == 1 && painted[0].led == q,
+                "the keys lost their cursor"
+            ),
+            true => assert_eq!(painted.len(), keys.row_count(), "Fill all lost the focus"),
+        }
+        backend.set_key_brush(brush);
+    }
+
+    // Apply in the key grid, with a hold that never ends
+    accepted(ui).await;
+    press(ui, "mock:keyboard/dks/15");
+    backend.invoke_grid_set(5, 3);
+    turn().await;
+    single_click(ui, "mock:keyboard/dks/15/3/3").await; // its list opens
+    press_key(Key::Escape);
+    press_key(Key::Tab);
+    turn().await;
+    press_key(Key::Return);
+    until("refused", || keyboard_refused(ui)).await;
+    frame(ui);
+    turn().await;
+    assert!(backend.get_grid_edit().dirty);
+    press_key(Key::Tab);
+    press_key(Key::Return); // Discard is next
+    assert!(!backend.get_grid_edit().dirty, "Apply lost the focus");
+    accepted(ui).await;
+    ui.window().set_size(size);
+}
+
+/// A state message too long for its banner is a Tab stop, for Page Up and Page Down (#921).
+async fn long_banner_scrolls(ui: &AppWindow) {
+    use slint::platform::Key;
+    const STOP: &str = "status:mock:keyboard/message";
+    let press_key = |k: Key| key(ui, &slint::SharedString::from(k));
+    let size = ui.window().size();
+    (ui.window()).set_size(slint::LogicalSize::new(960.0, 520.0));
+    select(ui, "mock:keyboard").await;
+    barrier(ui).await;
+    let list = ui.global::<Backend>().get_devices();
+    let row = devices(ui)
+        .iter()
+        .position(|d| d.id == "mock:keyboard")
+        .unwrap();
+    let device = list.row_data(row).unwrap();
+    let say = |message: &str| {
+        list.set_row_data(
+            row,
+            crate::Device {
+                state: crate::DeviceState::Error,
+                message: message.into(),
+                ..device.clone()
+            },
+        );
+    };
+    say("Short.");
+    frame(ui);
+    sleep(PAUSE).await;
+    assert!(find(ui, STOP).is_none(), "a stop for a short message");
+    say(&"A long message that says what to do. ".repeat(40));
+    frame(ui);
+    sleep(PAUSE).await;
+    press(ui, "device:mock:keyboard");
+    let text = || {
+        let mut found = ElementHandle::find_by_element_id(ui, "StateBanner::message");
+        found.next().unwrap().absolute_position().y
+    };
+    let top = text();
+    let page_y = ui.global::<Backend>().get_page_y();
+    press_key(Key::Tab);
+    sleep(PAUSE).await;
+    assert_eq!(text(), top, "the focus scrolled the message");
+    press_key(Key::PageDown);
+    until("the message scrolled", || text() < top).await;
+    press_key(Key::PageUp);
+    until("the message at its top", || text() == top).await;
+    assert_eq!(ui.global::<Backend>().get_page_y(), page_y);
+    list.set_row_data(row, device);
     ui.window().set_size(size);
 }
 

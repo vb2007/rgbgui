@@ -220,6 +220,9 @@ export global Backend {
     // yet in its `init`.
     in-out property <string> focused;
         in-out property <string> refocus;
+        // In the strip or key picture that has the focus: the LED or key its cursor is on. The new row
+        // takes it over with the focus, as Enter there would paint another one.
+        in-out property <int> cursor;
         in-out property <length> page-y; // the open page's content-y
         out property <length> kept-y; // the same at the last keep-page
         out property <int> kept; // counts them
