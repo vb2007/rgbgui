@@ -18,6 +18,7 @@ export {
 component ScenesItem inherits Rectangle {
     in property <bool> selected;
     in property <bool> focused;
+    out property <bool> has-hover: touch.has-hover;
     callback clicked();
     height: 44px;
     border-radius: Theme.radius;
@@ -27,6 +28,7 @@ component ScenesItem inherits Rectangle {
     accessible-role: list-item;
     accessible-label: "Scenes";
     accessible-description: "Lighting on every device at once";
+    accessible-item-selectable: true; // or Slint tells nobody that it's selected
     accessible-item-selected: selected;
     accessible-id: "scenes";
     accessible-action-default => {
@@ -71,6 +73,7 @@ component DeviceItem inherits Rectangle {
     in property <Device> device;
     in property <bool> selected;
     in property <bool> focused; // the device list has keyboard focus and this item is selected
+    out property <bool> has-hover: touch.has-hover;
     callback clicked();
     // a refused change says nothing about the device: only its page tells it
     property <DeviceState> state: device.state == DeviceState.refused ? DeviceState.ok : device.state;
@@ -85,6 +88,7 @@ component DeviceItem inherits Rectangle {
     // The dot shows the state only in colour; say it in words too (or that it's still being
     // read), and the id, which the item may cut short.
     accessible-description: (device.reading ? "Reading the device" : Theme.state-text(root.state)) + ", " + device.detail;
+    accessible-item-selectable: true; // or Slint tells nobody that it's selected
     accessible-item-selected: selected;
     accessible-id: "device:" + device.id;
     accessible-action-default => {
@@ -369,6 +373,8 @@ export component AppWindow inherits Window {
                 device-list := FocusScope {
                     accessible-role: list;
                     accessible-label: "Devices";
+                    // screen readers get the focus on the selected item, Scenes being the first
+                    accessible-delegate-focus: Backend.scenes-page ? 0 : Backend.selected + 1;
                     // Scenes sits above the first device: Up from it, Down back to the devices.
                     key-pressed(e) => {
                         if e.text == Key.UpArrow {
@@ -386,6 +392,11 @@ export component AppWindow inherits Window {
                             } else {
                                 Backend.selected = min(Backend.devices.length - 1, Backend.selected + 1);
                             }
+                        } else if e.text == Key.Home {
+                            Backend.scenes-page = true;
+                        } else if e.text == Key.End && Backend.devices.length > 0 {
+                            Backend.scenes-page = false;
+                            Backend.selected = Backend.devices.length - 1;
                         } else if e.text == Key.PageDown {
                             root.page-turns += 1;
                         } else if e.text == Key.PageUp {
@@ -396,8 +407,13 @@ export component AppWindow inherits Window {
                         accept
                     }
 
+                    // the scroll bar has the sidebar's margin, beside the rows and not on them
                     ScrollPane {
+                        x: 0;
+                        width: parent.width + 12px;
+
                         VerticalLayout {
+                            padding-right: 12px;
                             // see the device page: the preferred height keeps wrapped names whole
                             min-height: self.preferred-height;
                             alignment: start;
@@ -410,6 +426,12 @@ export component AppWindow inherits Window {
                                     device-list.focus();
                                     Backend.scenes-page = true;
                                 }
+                                // not under the pointer: a click would move the item away from it
+                                changed focused => {
+                                    if self.focused && !self.has-hover {
+                                        self.ensure-visible(ScrollBehavior.instant);
+                                    }
+                                }
                             }
 
                             for d[i] in Backend.devices: DeviceItem {
@@ -420,6 +442,12 @@ export component AppWindow inherits Window {
                                     device-list.focus();
                                     Backend.scenes-page = false;
                                     Backend.selected = i;
+                                }
+                                // not under the pointer: a click would move the item away from it
+                                changed focused => {
+                                    if self.focused && !self.has-hover {
+                                        self.ensure-visible(ScrollBehavior.instant);
+                                    }
                                 }
                             }
                         }

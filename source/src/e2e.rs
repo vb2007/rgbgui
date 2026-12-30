@@ -6,10 +6,10 @@
 //!
 //! One `#[test]`, because the platform can only be set once per process.
 
-use crate::{AppWindow, Backend, Control, ControlKind};
+use crate::{AppWindow, Backend, Control, ControlKind, Device};
 use i_slint_backend_testing::{ElementHandle, ElementQuery};
 use slint::platform::PointerEventButton;
-use slint::{Color, ComponentHandle, Model};
+use slint::{Color, ComponentHandle, Model, ModelRc, VecModel};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::task::{Poll, Waker};
@@ -701,6 +701,14 @@ async fn scenario() {
     press(&ui, "mock:keyboard/layer1/7");
     by_label(&ui, "A key combination").invoke_accessible_default_action();
     pick_key("l shift", "L Shift");
+    // the focus stays in the search field, so its description says the pick (#632)
+    let said = || {
+        let field = by_label(&ui, "Search Layer 1 keys");
+        field.accessible_description().unwrap_or_default()
+    };
+    assert_eq!(said(), "L Shift");
+    set_by_label(&ui, "Search Layer 1 keys", "no such key");
+    until("No match said", || said() == "No match").await;
     pick_key("z", "Z");
     pick_key("x", "X");
     assert!(
@@ -2220,6 +2228,7 @@ async fn scenario() {
     let send = connection.sender();
     page_starts_at_top(&ui, || assert!(send(rgbgui::worker::Command::Refresh))).await;
     page_keys(&ui).await;
+    device_list_follows(&ui).await;
     sliders(&ui).await;
     crate::glue::bring_forward(&ui).unwrap();
     select(&ui, "mock:motherboard").await;
@@ -2397,6 +2406,51 @@ async fn page_keys(ui: &AppWindow) {
     press_key(Key::Tab); // past About, to Dismiss
     turns("AppWindow::notice-text", "the notice").await;
     ui.global::<Backend>().set_file_notice("".into());
+    ui.window().set_size(size);
+}
+
+/// The arrow keys keep the selected device in sight in a list longer than the window (#632).
+async fn device_list_follows(ui: &AppWindow) {
+    let size = ui.window().size();
+    (ui.window()).set_size(slint::LogicalSize::new(960.0, 520.0));
+    let all = ui.global::<Backend>().get_devices();
+    let mut rows: Vec<Device> = all.iter().collect();
+    let real = rows.len();
+    let one = rows[0].clone();
+    rows.extend((0..8).map(|i| Device {
+        id: format!("more:{i}").into(),
+        ..one.clone()
+    }));
+    // mapped, so it isn't the glue's own model and a refresh meanwhile leaves it alone
+    let long = slint::MapModel::new(VecModel::from(rows), |d: Device| d);
+    ui.global::<Backend>().set_devices(ModelRc::new(long));
+    // between the list's heading and the button below it
+    let end = || by_label(ui, "About RGB GUI").absolute_position().y;
+    let whole = |id: &str| {
+        find(ui, id).is_some_and(|e| {
+            let y = e.absolute_position().y;
+            y >= 0.0 && y + e.size().height <= end()
+        })
+    };
+    press(ui, "scenes"); // takes the focus to the list
+    until("Scenes", || whole("scenes")).await;
+    assert!(
+        !whole("device:more:7"),
+        "the list isn't longer than the window"
+    );
+    let down: slint::SharedString = slint::platform::Key::DownArrow.into();
+    let up: slint::SharedString = slint::platform::Key::UpArrow.into();
+    (0..real + 8).for_each(|_| key(ui, &down));
+    until("the last device in sight", || whole("device:more:7")).await;
+    assert!(!whole("scenes"));
+    (0..real + 8).for_each(|_| key(ui, &up));
+    until("Scenes in sight again", || whole("scenes")).await;
+    key(ui, &slint::SharedString::from(slint::platform::Key::End));
+    until("the last device again", || whole("device:more:7")).await;
+    key(ui, &slint::SharedString::from(slint::platform::Key::Home));
+    until("Scenes again", || whole("scenes")).await;
+    ui.global::<Backend>().set_devices(all);
+    select(ui, "mock:keyboard").await;
     ui.window().set_size(size);
 }
 
