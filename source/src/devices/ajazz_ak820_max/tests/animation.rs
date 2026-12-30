@@ -166,6 +166,15 @@ fn nothing_else_reaches_the_keyboard_during_an_upload() {
         .map(|c| &*c.id)
         .collect();
     assert_eq!(usable, [ID], "only the cancel");
+    // the page says why, on rows that are there anyway
+    let state = controls.iter().find(|c| c.id == "reset_state").unwrap();
+    let uploading = Kind::Readout("An animation is uploading".into());
+    assert_eq!(state.kind, uploading);
+    for c in &controls {
+        let line = matches!(c.kind, Kind::KeyMap { .. } | Kind::KeyGrid { .. });
+        let why = c.unavailable.as_deref();
+        assert_eq!(why, line.then_some(BUSY), "{}", c.id);
+    }
     assert_eq!(log(&dev).len(), before);
 }
 

@@ -24,7 +24,8 @@ pub mod op {
     /// Factory reset (PROTOCOL.md §5.2): on no list, only `Link::factory_reset` sends it.
     pub const FACTORY_RESET: u8 = 0x02;
     /// Screen picture announce and data: on no allowlist; only `Link::upload_screen` (after
-    /// `screen_upload_ok`) and `Link::send_animation` (after `Animation::whole`) send them.
+    /// `screen_upload_ok`) and `Link::send_animation` (after either that or `Animation::whole`)
+    /// send them.
     pub const SCREEN_START: u8 = 0xA5;
     pub const SCREEN_DATA: u8 = 0x25;
 
@@ -644,8 +645,8 @@ pub const KEYS: &[KeyCap] = &[
 
 use super::{backup_root, write_backup};
 use crate::model::{
-    Action, Control, Device, DeviceKind, Key, Kind, Macro, MacroSize, Rgb, Scene, ScenePlan, Step,
-    StepKind, Value, after_write, is_refusal, refusal,
+    Action, Clearing, Control, Device, DeviceKind, Key, Kind, Macro, MacroSize, Rgb, Scene,
+    ScenePlan, Step, StepKind, Value, after_write, is_refusal, refusal,
 };
 use crate::transport::hidraw::{self, Hidraw};
 use std::collections::BTreeMap;
@@ -1538,6 +1539,7 @@ fn all_controls(revision: &str, state: &State, host: &Host) -> Vec<Control> {
                     width: SCREEN_SIDE as u16,
                     height: SCREEN_SIDE as u16,
                     slots: (1..=SCREEN_SLOTS).map(|n| format!("Picture {n}")).collect(),
+                    clearing: Clearing::No, // `animation_control` knows
                 },
             )
         }
@@ -3346,11 +3348,24 @@ fn reset_controls(
     };
     let backup = latest.and_then(reset_secs);
     let unrestored = latest.is_some_and(|p| !p.join(RESTORED).exists());
-    let mut v = vec![
+    let or = |text: &str, none: &str| if text.is_empty() { none } else { text }.to_string();
+    // every row is always there: one that comes and goes would move the ones below it
+    vec![
         readout(
             "reset_lost",
             "Lost for good",
             "Pairings, switch values, key modes, other per-key pictures and effect colours".into(),
+        ),
+        // whenever a button is greyed, this says why, above both
+        readout(
+            "reset_state",
+            "Reset and restore",
+            match (loaded, unrestored) {
+                (false, _) => "Waits until keymaps and macros have loaded",
+                (true, true) => "Restore the last backup before a new reset",
+                (true, false) => "Ready",
+            }
+            .into(),
         ),
         action("factory_reset", "Factory reset", loaded && !unrestored).confirm(
             // no longer than this: at a 29 px font, one line more fills the smallest window
@@ -3382,23 +3397,9 @@ fn reset_controls(
              RGB GUI's backup folder. Reading the keyboard takes about a minute, then each change a \
              few seconds: leave it plugged in.",
         ),
-    ];
-    // whenever a button is greyed, a readout above both says why
-    if !loaded {
-        let why = "Waits until keymaps and macros have loaded".into();
-        v.insert(1, readout("reset_wait", "Reset and restore", why));
-    }
-    if unrestored {
-        let why = "Restore the last backup first".into();
-        v.insert(1, readout("reset_unrestored", "Reset is off", why));
-    }
-    if !note.is_empty() {
-        v.push(readout("restore_note", "Restore", note.into()));
-    }
-    if !left.is_empty() {
-        v.push(readout("restore_left", "Not restored", left.into()));
-    }
-    v
+        readout("restore_note", "Last restore", or(note, "None yet")),
+        readout("restore_left", "Not restored", or(left, "—")),
+    ]
 }
 
 /// The file in the backup folder listing what the last restore left out, one item a line.
@@ -3960,6 +3961,11 @@ struct Ak820Max<T: Transport, C: Clock> {
     /// The animation being uploaded (`background` sends it), and how the last one ended.
     animation: Option<animation::Animation>,
     animation_note: String,
+    /// What a reset also clears from the screen (`animation::CLEARS`), the clearing under way,
+    /// whose current place `animation` holds, and how the last one ended.
+    clear: usize,
+    clearing: Option<animation::Places>,
+    clear_note: String,
     /// Each key's last landed switch record, of this run or an earlier one (`load_values`).
     values: Vec<Option<HallKey>>,
     /// The landed switch records no save has kept yet, by key layer (0x85) and slot.
@@ -4013,6 +4019,9 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
             restore_left: String::new(),
             animation: None,
             animation_note: String::new(),
+            clear: 0,
+            clearing: None,
+            clear_note: String::new(),
             values: load_values(KEY_MODES_ID, 0),
             unsaved_hall: BTreeMap::new(),
         }
@@ -4280,6 +4289,7 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
         self.backed_up.clear();
         self.restore_note.clear();
         self.restore_left.clear();
+        self.forget_uploads();
         self.reset_until = Some(self.clock.now() + RESET_QUIET);
         if sent.is_ok() {
             self.clock.sleep(RESET_QUIET);
@@ -4656,6 +4666,7 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
             &self.restore_note,
             &self.restore_left,
         ));
+        self.clear_controls(&mut controls);
         self.animation_control(&mut controls);
         controls
     }
@@ -4942,8 +4953,8 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
         true
     }
     fn scene(&self, scene: &Scene) -> ScenePlan {
-        if self.animation.is_some() {
-            return ScenePlan::unsupported(animation::BUSY);
+        if let Some(why) = self.busy() {
+            return ScenePlan::unsupported(why);
         }
         if self.other_model.is_some() {
             return ScenePlan::unsupported("this keyboard isn't supported");
@@ -4952,7 +4963,12 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
     }
     fn unsaved(&self) -> Option<String> {
         let pictures: Vec<_> = self.host.edits.keys().map(|n| picture_name(*n)).collect();
-        (!pictures.is_empty()).then(|| format!("key colours not applied ({})", pictures.join(", ")))
+        let edits = (!pictures.is_empty())
+            .then(|| format!("key colours not applied ({})", pictures.join(", ")));
+        let cut = "the screen still being cleared, which stays unfinished until you clear it again";
+        let cut = self.clearing.is_some().then(|| cut.to_string());
+        let lost: Vec<_> = edits.into_iter().chain(cut).collect();
+        (!lost.is_empty()).then(|| lost.join("; "))
     }
     fn id(&self) -> String {
         self.id.clone()
@@ -4971,8 +4987,8 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
 
     fn controls(&mut self) -> io::Result<Vec<Control>> {
         // right after a slice that only loaded keymaps or macros, the state read before holds;
-        // and no read goes between an animation's pages
-        if (std::mem::take(&mut self.cached) || self.animation.is_some())
+        // and no read goes between an animation's pages, or while the screen is cleared
+        if (std::mem::take(&mut self.cached) || self.busy().is_some())
             && let Some(state) = self.state.clone()
         {
             let revision = self.revision.clone();
@@ -4980,6 +4996,8 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
         }
         let detection = !std::mem::replace(&mut self.detected, true);
         if let Err(e) = self.link() {
+            // a keyboard that doesn't come back after a reset ends the clearing that waits for it
+            self.end_animation(Some(&e.to_string()));
             // not a fault, and nothing to do about it
             let why = self.other_model.clone().ok_or(e)?;
             return Ok(vec![Control::new(
@@ -4990,7 +5008,10 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
         }
         let (link, revision) = self.link()?;
         let revision = revision.clone();
-        let state = read_state(link).inspect_err(|_| self.drop_link())?;
+        let state = read_state(link).inspect_err(|e| {
+            self.drop_link();
+            self.end_animation(Some(&e.to_string()));
+        })?;
         if let Some(m) = self.host.modes.get_mut(usize::from(state.led.mode)) {
             *m = Some(state.led);
         }
@@ -5031,10 +5052,13 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
     /// Loads keymaps and macros in idle time (#239), one layer or macro at a time: at least one
     /// a call, then none started once `budget` is used. `stop()` is checked before every
     /// transfer, and a unit it cuts short is dropped. A closed link waits for the next command.
-    /// An animation being uploaded goes first.
+    /// An animation being uploaded and a clearing of the screen go first.
     fn background(&mut self, budget: Duration, stop: &dyn Fn() -> bool) -> io::Result<bool> {
-        if self.animation.is_some() {
-            self.animation_slice(budget, stop);
+        if self.busy().is_some() {
+            match self.animation {
+                Some(_) => self.animation_slice(budget, stop),
+                None => self.next_place(budget, stop),
+            }
             return Ok(true);
         }
         let Some((link, _)) = self.link.as_mut() else {
@@ -5070,7 +5094,7 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
     fn set(&mut self, control: &str, value: &Value) -> io::Result<()> {
         // or it broke off with this command already waiting: how it ended isn't shown yet, and a
         // read that fails now would leave the page with a running upload
-        if self.animation.is_some() || self.cached && self.link.is_none() {
+        if self.busy().is_some() || self.cached && self.link.is_none() {
             return self.set_during_animation(control, value);
         }
         self.cached = false; // the read-back after a write reads the board
@@ -5090,6 +5114,23 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
                 format!("{control}: {value:?} not valid"),
             )
         };
+        // what this id's question said (`clear_controls`): a reset first? the animation too?
+        let clear = match control {
+            "factory_reset@2" => Some((true, false)),
+            "factory_reset@3" => Some((true, true)),
+            "clear_screen@2" => Some((false, false)),
+            "clear_screen@3" => Some((false, true)),
+            _ => None,
+        };
+        if let (Some((reset, animation)), Value::Trigger) = (clear, value) {
+            if reset {
+                self.factory_reset()?;
+            } else {
+                self.link()?;
+            }
+            self.start_clearing(animation);
+            return Ok(());
+        }
         let (control, effect) = match control.strip_prefix("direction@") {
             Some(mode) => ("direction", mode.parse::<u8>().ok()),
             None => (control, None),
@@ -5213,7 +5254,16 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
             (animation::ID, Value::Animation(frames, delay)) => {
                 self.start_animation(frames, *delay)
             }
-            (animation::ID, Value::Trigger) => Ok(()), // a cancel that came after the last page
+            // a cancel that came after the last page
+            (animation::ID | animation::STOP, Value::Trigger) => Ok(()),
+            (animation::CLEAR, Value::Index(i)) => {
+                if *i >= animation::CLEARS.len() {
+                    return Err(invalid());
+                }
+                self.clear = *i;
+                self.cached = self.link.is_some(); // nothing on the board changed
+                Ok(())
+            }
             ("screen_clock", Value::Trigger) => {
                 let (year, rest) = local_time()?;
                 let report = encode_clock(year, rest).ok_or_else(invalid)?;
@@ -5495,6 +5545,7 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
 #[cfg(test)]
 mod tests {
     mod animation;
+    mod clearing;
     mod macros;
     mod pictures;
 
@@ -9345,21 +9396,20 @@ mod tests {
         let c = reset_controls(true, Some(&dir), "", "");
         let find = |id: &str| c.iter().find(|c| c.id == id).unwrap();
         assert!(!find("factory_reset").enabled && find("factory_restore").enabled);
-        assert_eq!(
-            find("reset_unrestored").kind,
-            Kind::Readout("Restore the last backup first".into())
-        );
-        assert!(!c.iter().any(|c| c.id == "reset_wait"), "loaded");
+        let why = "Restore the last backup before a new reset";
+        assert_eq!(find("reset_state").kind, Kind::Readout(why.into()));
         let at = |c: &[Control], id: &str| c.iter().position(|c| c.id == id).unwrap();
-        assert!(at(&c, "reset_unrestored") < at(&c, "factory_reset"));
-        // right after a reset: unrestored and still loading, so both greyed, both say why
+        assert!(at(&c, "reset_state") < at(&c, "factory_reset"));
+        // right after a reset: unrestored and still loading, so both greyed; the load comes first
         let fresh = reset_controls(false, Some(&dir), "", "");
         let after = |id: &str| fresh.iter().find(|c| c.id == id);
         assert!(!after("factory_reset").unwrap().enabled);
         assert!(!after("factory_restore").unwrap().enabled);
-        for why in ["reset_wait", "reset_unrestored"] {
-            assert!(at(&fresh, why) < at(&fresh, "factory_reset"), "{why}");
-        }
+        let why = "Waits until keymaps and macros have loaded";
+        assert_eq!(
+            after("reset_state").unwrap().kind,
+            Kind::Readout(why.into())
+        );
         let last = format!("{} (not restored)", backup_time(100));
         assert_eq!(find("reset_backup").kind, Kind::Readout(last));
         // restored: the reset goes ahead to its reads (none scripted here)
@@ -9677,10 +9727,8 @@ mod tests {
         let c = reset_controls(false, None, "", "");
         let enabled = |c: &[Control], id: &str| c.iter().find(|c| c.id == id).unwrap().enabled;
         assert!(!enabled(&c, "factory_reset") && !enabled(&c, "factory_restore"));
-        assert!(
-            c.iter().any(|c| c.id == "reset_wait"),
-            "says why it's greyed"
-        );
+        let ids = |c: &[Control]| c.iter().map(|c| c.id.clone()).collect::<Vec<_>>();
+        let rows = ids(&c);
         // the reset never ships without its confirmation, and it names what goes for good
         let reset = c.iter().find(|c| c.id == "factory_reset").unwrap();
         let text = reset.confirm.as_deref().expect("a confirmation");
@@ -9708,7 +9756,8 @@ mod tests {
         std::fs::write(dir.join(RESTORED), b"").unwrap();
         let c = reset_controls(true, Some(&dir), "Changes restored: 3", &left);
         assert!(enabled(&c, "factory_reset") && enabled(&c, "factory_restore"));
-        assert!(!c.iter().any(|c| c.id == "reset_wait"));
+        // no row comes or goes, so nothing on the page moves
+        assert_eq!([ids(&c), ids(&unrestored)], [rows.clone(), rows]);
         for c in c.iter().chain(&unrestored) {
             if let Kind::Readout(t) = &c.kind {
                 let wraps = ["reset_lost", "restore_left"].contains(&&*c.id);

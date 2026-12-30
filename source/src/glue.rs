@@ -12,7 +12,7 @@ use crate::{
 };
 use rgbgui::config;
 use rgbgui::model::Fit;
-use rgbgui::model::{self, Kind, Rgb, Scene, Value};
+use rgbgui::model::{self, Clearing, Kind, Rgb, Scene, Value};
 use rgbgui::scene::SceneResult;
 use rgbgui::tray_host;
 use rgbgui::worker::{self, Command, Status, Update};
@@ -365,12 +365,8 @@ fn unsaved(ui: &AppWindow, drivers: &HashMap<String, String>) -> String {
     let edits = |d: &Device| Some(on(&d.id, drivers.get(d.id.as_str())?));
     let mut lost: Vec<String> = devices.iter().filter_map(edits).collect();
     let cut = "the animation still uploading, which stays incomplete until you upload it again";
-    lost.extend(
-        devices
-            .iter()
-            .filter(|d| uploading(d))
-            .map(|d| on(&d.id, cut)),
-    );
+    let animates = |d: &&Device| runs(d, ControlKind::Animation);
+    lost.extend(devices.iter().filter(animates).map(|d| on(&d.id, cut)));
     let edit = backend.get_macro_edit();
     if edit.dirty || edit.recording {
         lost.push(on(&edit.device, &format!("changes to {}", edit.name)));
@@ -485,17 +481,27 @@ pub fn on_close(
     });
 }
 
-/// Whether an animation upload runs on the device (#319).
+/// Whether an animation upload (#319) or a clearing of the screen (#552) runs on the device.
 fn uploading(d: &Device) -> bool {
-    let mut controls = d.controls.iter();
-    controls.any(|c| c.kind == ControlKind::Animation && c.on)
+    runs(d, ControlKind::Animation) || runs(d, ControlKind::Picture)
 }
 
-/// Whether the device's last upload was sent whole, by the driver's own words: "Sent 2 frames …"
-fn sent_whole(d: &Device) -> bool {
-    let mut controls = d.controls.iter();
-    controls.any(|c| c.kind == ControlKind::Animation && !c.on && c.text.starts_with("Sent "))
+fn runs(d: &Device, kind: ControlKind) -> bool {
+    d.controls.iter().any(|c| c.kind == kind && c.on)
 }
+
+/// Whether the device's last upload was sent whole, by the driver's own words: "Sent 2 frames …",
+/// or its screen's clearing ended whole.
+fn sent_whole(d: &Device) -> bool {
+    d.controls.iter().any(|c| match c.kind {
+        ControlKind::Animation => !c.on && c.text.starts_with("Sent "),
+        ControlKind::Picture => c.text == CLEARED,
+        _ => false,
+    })
+}
+
+/// A picture control's text once its screen was cleared whole. The page doesn't show it.
+const CLEARED: &str = "Cleared";
 
 /// One line on what a scene did, for the tray tooltip and stderr: how many devices show it,
 /// which only approximately, and which don't and why.
@@ -2509,8 +2515,13 @@ fn control(c: model::Control) -> Control {
             width,
             height,
             slots,
+            clearing,
         } => {
             out.kind = ControlKind::Picture;
+            out.on = clearing == Clearing::Running;
+            if clearing == Clearing::Done {
+                out.text = CLEARED.into();
+            }
             out.options = model(slots.into_iter().map(SharedString::from));
             (out.cols, out.rows) = (width.into(), height.into());
         }
