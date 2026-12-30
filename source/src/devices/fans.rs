@@ -11,6 +11,7 @@
 //! without it the GPU gets a readout saying what to install.
 
 use crate::fand::client::{request as fand, socket as fand_socket};
+use crate::fand::control::{Curve, FLOOR};
 use crate::fand::other_talkers;
 use crate::model::{Control, Device, DeviceKind, Kind, Value, is_refusal, refusal};
 use crate::nvml;
@@ -114,13 +115,15 @@ impl Device for Fans {
     }
 
     fn set(&mut self, control: &str, value: &Value) -> io::Result<()> {
-        match (
-            control
-                .strip_prefix(FAN)
-                .and_then(|c| c.strip_suffix(CURVE)),
-            value,
-        ) {
-            (Some(fan), Value::Index(i)) => set_curve(&self.fand, fan, *i),
+        let (fan, row) = control
+            .strip_prefix(FAN)
+            .and_then(|c| c.rsplit_once(CURVE))
+            .unwrap_or_default();
+        match (row, own_at(row), value) {
+            ("", _, Value::Index(i)) if !fan.is_empty() => {
+                set_curve(&self.fand, fan, Change::Pick(*i))
+            }
+            (_, Some(i), Value::Number(duty)) => set_curve(&self.fand, fan, Change::Move(i, *duty)),
             _ => Err(refusal(
                 io::ErrorKind::Unsupported,
                 "only the fan curves can be set",
@@ -143,33 +146,73 @@ const PRESETS: [(&str, &[(f32, u8)]); 5] = [
     ("Full speed", &[(0.0, 100)]),
 ];
 
+/// The last choice, after the presets: a curve of the user's own, with a slider for each of these
+/// temperatures (°C), in steps of `OWN_STEP` %. No preset has the same ones.
+const CUSTOM: usize = PRESETS.len();
+const OWN: [u8; 5] = [40, 50, 60, 70, 80];
+const OWN_STEP: u8 = 5;
+/// Its fixed end, as the presets have it: a card this hot is in the helper's failsafe anyway.
+const OWN_END: (f32, u8) = (85.0, 100);
+/// What Custom starts from on a fan that has no curve yet.
+const BALANCED: usize = 2;
+
+const NO_FANS: &str = "the fan helper found no fan it can control. After an update of the NVIDIA \
+     driver, restart the PC; otherwise see: journalctl -u rgbgui-fand";
 const FAN: &str = "fand:";
 const CURVE: &str = ".curve";
+const OWN_HELP: &str = "From 85 °C on, the fan always runs at full speed. A slider moves the \
+     others along where needed, so that the fan never slows down as it gets hotter.";
 
-/// The preset a fan is set to: Automatic while the helper keeps no curve for it, None for a
-/// curve that is none of them (written into fans.conf by hand). A fan the helper handed back
-/// (a stall, a failed write) keeps its curve and shows it, with the note saying why, so
-/// picking Automatic is what clears it.
-fn preset_of(fan: &Json) -> Option<usize> {
+/// The slider of the control id's end `.40`, by its place in `OWN`.
+fn own_at(id: &str) -> Option<usize> {
+    let at = id.strip_prefix('.')?;
+    OWN.iter().position(|t| t.to_string() == at)
+}
+
+/// The curve the helper keeps for a fan, or None while it has none.
+fn curve_of(fan: &Json) -> Option<Curve> {
+    let points = fan["curve"].as_array()?.iter();
+    let points = points.map(|p| Some((p[0].as_f64()? as f32, u8::try_from(p[1].as_u64()?).ok()?)));
+    Curve::new(points.collect::<Option<_>>()?).ok()
+}
+
+/// The choice a fan is set to: Automatic while the helper keeps no curve for it, Custom for a
+/// curve that is no preset (from the sliders, or written into fans.conf by hand). A fan the
+/// helper handed back (a stall, a failed write) keeps its curve and shows it, with the note
+/// saying why, so picking Automatic is what clears it.
+fn choice_of(fan: &Json) -> usize {
     if fan["curve"].is_null() {
-        return Some(0);
+        return 0;
     }
-    let points: Vec<(f64, u64)> = fan["curve"]
-        .as_array()?
-        .iter()
-        .map(|p| Some((p[0].as_f64()?, p[1].as_u64()?)))
-        .collect::<Option<_>>()?;
-    PRESETS
-        .iter()
-        .skip(1)
-        .position(|(_, preset)| {
-            preset.len() == points.len()
-                && preset
-                    .iter()
-                    .zip(&points)
-                    .all(|(a, b)| f64::from(a.0) == b.0 && u64::from(a.1) == b.1)
-        })
-        .map(|i| i + 1)
+    let curve = curve_of(fan);
+    let points = curve.as_ref().map(Curve::points);
+    let preset = PRESETS.iter().position(|(_, p)| Some(*p) == points);
+    preset.unwrap_or(CUSTOM)
+}
+
+/// The lowest speed the sliders offer: the helper's own minimum for this fan.
+fn own_floor(fan: &Json) -> u8 {
+    let floor = fan["floor"].as_u64().map_or(FLOOR, |f| f.min(100) as u8);
+    floor.max(FLOOR).next_multiple_of(OWN_STEP)
+}
+
+/// What the sliders show for `curve`: its speeds at their temperatures, rounded to their step,
+/// and never falling with the heat.
+fn own_duties(curve: &Curve, floor: u8) -> [u8; OWN.len()] {
+    let mut least = floor;
+    OWN.map(|t| {
+        least = least.max(own_step(curve.duty(t.into()).into()));
+        least
+    })
+}
+
+fn own_step(duty: f32) -> u8 {
+    (duty.clamp(0.0, 100.0) / f32::from(OWN_STEP)).round() as u8 * OWN_STEP
+}
+
+fn own_points(duties: [u8; OWN.len()]) -> Vec<(f32, u8)> {
+    let points = OWN.iter().map(|&t| f32::from(t)).zip(duties);
+    points.chain([OWN_END]).collect()
 }
 
 /// `[[50.0, 60], [70.0, 80]]` → "50 °C → 60 %, 70 °C → 80 %".
@@ -274,20 +317,24 @@ fn why_beside(e: &io::Error, others: &[String]) -> String {
     }
 }
 
+/// What the user changed on a fan: another choice in its list, or one of Custom's sliders (its
+/// place in `OWN`, and the speed in %).
+enum Change {
+    Pick(usize),
+    Move(usize, f32),
+}
+
 /// Errors carry the same words as the section, as `Other`: a missing helper isn't a
 /// disconnected device, nor a missing device permission.
-fn set_curve(socket: &Path, fan: &str, preset: usize) -> io::Result<()> {
-    send_curve(socket, fan, preset).map_err(|e| match is_refusal(&e) {
+fn set_curve(socket: &Path, fan: &str, change: Change) -> io::Result<()> {
+    send_curve(socket, fan, change).map_err(|e| match is_refusal(&e) {
         true => e,
         false => io::Error::other(why(&e)),
     })
 }
 
-fn send_curve(socket: &Path, fan: &str, preset: usize) -> io::Result<()> {
-    let (_, points) = PRESETS
-        .get(preset)
-        .ok_or_else(|| refusal(io::ErrorKind::Other, "no such curve"))?;
-    if points.is_empty() {
+fn send_curve(socket: &Path, fan: &str, change: Change) -> io::Result<()> {
+    if let Change::Pick(0) = change {
         return match fand(socket, &json!({"cmd": "release", "channel": fan})) {
             // nothing to hand back: it already runs on its own
             Err(e) if e.to_string() == "not controlled" => Ok(()),
@@ -295,7 +342,48 @@ fn send_curve(socket: &Path, fan: &str, preset: usize) -> io::Result<()> {
         };
     }
     let status = fand(socket, &json!({"cmd": "status"}))?;
-    let sensor = sensor_for(fan, &status).ok_or_else(|| {
+    let mut fans = status["fans"].as_array().into_iter().flatten();
+    let now = fans.find(|f| f["id"] == fan).unwrap_or(&Json::Null);
+    let floor = own_floor(now);
+    let own = curve_of(now).filter(|_| choice_of(now) == CUSTOM);
+    // a custom curve keeps the temperature it follows, which fans.conf may set to another one
+    let kept = match (&change, &own) {
+        (Change::Pick(CUSTOM) | Change::Move(..), Some(_)) => now["sensor"].as_str(),
+        _ => None,
+    };
+    let sensor = kept.map(String::from).or_else(|| sensor_for(fan, &status));
+    // shortcut: a minimum speed written into fans.conf by hand isn't kept, as the helper doesn't
+    // report it; add it to the helper's status if somebody uses one
+    let points = match (change, own) {
+        (Change::Pick(CUSTOM), Some(_)) if now["controlled"] == true => return Ok(()),
+        // picked again for a fan the helper handed back
+        (Change::Pick(CUSTOM), Some(own)) => own.points().to_vec(),
+        (Change::Pick(CUSTOM), None) => {
+            let balanced = || Curve::new(PRESETS[BALANCED].1.to_vec());
+            let from = curve_of(now).map_or_else(balanced, Ok);
+            own_points(own_duties(&from.map_err(io::Error::other)?, floor))
+        }
+        (Change::Pick(preset), _) => match PRESETS.get(preset) {
+            Some((_, points)) => points.to_vec(),
+            None => return Err(refusal(io::ErrorKind::Other, "no such curve")),
+        },
+        (Change::Move(i, duty), Some(own)) => {
+            let duty = own_step(duty).clamp(floor, 100);
+            let mut duties = own_duties(&own, floor);
+            duties[..i].iter_mut().for_each(|d| *d = duty.min(*d));
+            duties[i..].iter_mut().for_each(|d| *d = duty.max(*d));
+            duties[i] = duty;
+            own_points(duties)
+        }
+        // never a way onto a curve: the fan may be on Automatic again by now
+        (Change::Move(..), None) => {
+            return Err(refusal(
+                io::ErrorKind::Other,
+                "this fan isn't on a custom curve now",
+            ));
+        }
+    };
+    let sensor = sensor.ok_or_else(|| {
         refusal(
             io::ErrorKind::Other,
             "no CPU temperature for this fan to follow",
@@ -339,14 +427,7 @@ fn fan_control(socket: &Path) -> Vec<Control> {
     cards.sort();
     cards.dedup();
     if fans.is_empty() {
-        out.push(
-            Control::new(
-                "fand",
-                "Fan control",
-                Kind::Readout("the fan helper offers no fans".into()),
-            )
-            .group(GROUP),
-        );
+        out.push(Control::new("fand", "Fan control", Kind::Readout(NO_FANS.into())).group(GROUP));
     }
     fans.sort_by_key(|f| f["kind"] != "gpu"); // stable: the helper's order within each kind
     for fan in fans {
@@ -354,18 +435,43 @@ fn fan_control(socket: &Path) -> Vec<Control> {
             continue;
         };
         let group = fan_label(id, cards.len());
+        let choice = choice_of(fan);
+        let names = PRESETS.iter().map(|(name, _)| *name).chain(["Custom"]);
         out.push(
             Control::new(
                 &format!("{FAN}{id}{CURVE}"),
                 "Curve",
                 Kind::Choice {
-                    options: PRESETS.iter().map(|(name, _)| name.to_string()).collect(),
-                    index: preset_of(fan),
+                    options: names.map(String::from).collect(),
+                    index: Some(choice),
                 },
             )
             .group(&group),
         );
-        if preset_of(fan).is_none() {
+        let own = curve_of(fan).filter(|_| choice == CUSTOM);
+        let duties = own.as_ref().map(|c| own_duties(c, own_floor(fan)));
+        for (t, duty) in OWN.iter().zip(duties.into_iter().flatten()) {
+            let slider = Control::new(
+                &format!("{FAN}{id}{CURVE}.{t}"),
+                &format!("At {t} °C"),
+                Kind::Slider {
+                    value: duty.into(),
+                    min: own_floor(fan).into(),
+                    max: 100.0,
+                    step: OWN_STEP.into(),
+                    unit: "%".into(),
+                },
+            )
+            .group(&group);
+            out.push(match OWN.last() == Some(t) {
+                true => slider.help(OWN_HELP),
+                false => slider,
+            });
+        }
+        // written into fans.conf by hand: the sliders don't show all of it
+        if let Some(c) = own
+            && duties.is_none_or(|d| own_points(d) != c.points())
+        {
             out.push(
                 Control::new(
                     &format!("{FAN}{id}.custom"),
@@ -375,40 +481,31 @@ fn fan_control(socket: &Path) -> Vec<Control> {
                 .group(&group),
             );
         }
-        if let Some(duty) = fan["duty"].as_u64() {
-            out.push(
-                Control::new(
-                    &format!("{FAN}{id}.duty"),
-                    "Duty",
-                    Kind::Readout(format!("{duty} %")),
-                )
-                .group(&group),
-            );
+        // the same rows always, so that a picked curve or a refresh moves no other fan's
+        if fan["kind"] != "gpu" {
+            // (a GPU's own section above shows its fans' duty)
+            let duty = (fan["duty"].as_u64()).map_or("—".into(), |duty| format!("{duty} %"));
+            let id = format!("{FAN}{id}.duty");
+            out.push(Control::new(&id, "Duty", Kind::Readout(duty)).group(&group));
         }
-        let note = fan["note"].as_str();
-        let state = if fan["controlled"] != true && !fan["curve"].is_null() {
+        let state = match (fan["note"].as_str(), fan["phase"].as_str()) {
             // its curve is kept, but the helper doesn't run it (handed back, left to another
             // program, or a restore that failed): the note says which
-            Some(match note {
+            (note, _) if fan["controlled"] != true && !fan["curve"].is_null() => match note {
                 Some(n) => format!("not following its curve: {n}"),
                 None => "not following its curve".into(),
-            })
-        } else {
-            note.or(fan["phase"].as_str()).map(|state| {
-                // a new curve first proves its writes: about 5 s loud, then about 5 s down to the curve
-                if state.starts_with("proving") {
-                    format!("{state}, about 5 s")
-                } else {
-                    state.into()
-                }
-            })
+            },
+            // the helper's notes on a fan that is back on Automatic as it should be
+            (None | Some("released" | "handed back on a retry"), None) => "automatic".into(),
+            // a new curve first proves its writes: about 5 s loud, then about 5 s down to the curve
+            (Some(state), _) | (None, Some(state)) if state.starts_with("proving") => {
+                format!("{state}, about 5 s")
+            }
+            (Some(state), _) | (None, Some(state)) => state.into(),
         };
-        if let Some(state) = state {
-            out.push(
-                Control::new(&format!("{FAN}{id}.state"), "State", Kind::Readout(state))
-                    .group(&group),
-            );
-        }
+        out.push(
+            Control::new(&format!("{FAN}{id}.state"), "State", Kind::Readout(state)).group(&group),
+        );
     }
     out
 }
@@ -1264,7 +1361,8 @@ mod tests {
         }
     }
 
-    /// The real helper on a fake card, `step` seconds of its clock per request.
+    /// The real helper on a fake card, `step` seconds of its clock per request. It starts anew on
+    /// the line "restart".
     fn real_helper(test: &str, stuck: bool, step: f64) -> Sock {
         use crate::fand::Helper;
         use crate::fand::gpu::Nvidia as NvidiaFans;
@@ -1275,16 +1373,25 @@ mod tests {
         std::thread::spawn(move || {
             let g = FakeGpu::new(50);
             g.s.borrow_mut().stuck = stuck;
-            let mut h = Helper::start(
-                vec![Box::new(NvidiaFans::new(g))],
-                &dir.join("state"),
-                &dir.join("fans.conf"),
-            );
+            let start = || {
+                Helper::start(
+                    vec![Box::new(NvidiaFans::new(g.clone()))],
+                    &dir.join("state"),
+                    &dir.join("fans.conf"),
+                )
+            };
+            let mut h = start();
             for (t, stream) in listener.incoming().enumerate() {
                 let Ok(mut stream) = stream else { return };
                 let mut line = String::new();
                 BufReader::new(&stream).read_line(&mut line).unwrap();
-                let answer = h.handle(line.trim());
+                let answer = if line == "\"restart\"\n" {
+                    drop(h);
+                    h = start();
+                    json!({"ok": true}).to_string()
+                } else {
+                    h.handle(line.trim())
+                };
                 h.tick(t as f64 * step);
                 let _ = writeln!(stream, "{answer}");
             }
@@ -1301,6 +1408,7 @@ mod tests {
                         index.map_or("none".into(), |i| options[i].clone())
                     }
                     Kind::Readout(s) => s.clone(),
+                    Kind::Slider { value, unit, .. } => format!("{value} {unit}"),
                     k => format!("{k:?}"),
                 };
                 (c.group.clone().unwrap(), c.label.clone(), value)
@@ -1337,11 +1445,7 @@ mod tests {
         let (sock, _) = canned("none", status(json!([]), false));
         assert_eq!(
             shown_fans(&fan_control(&sock.path())),
-            [row(
-                "Fan control",
-                "Fan control",
-                "the fan helper offers no fans"
-            )]
+            [row("Fan control", "Fan control", NO_FANS)]
         );
     }
 
@@ -1418,10 +1522,12 @@ mod tests {
             shown_fans(&fan_control(&sock.path())),
             [
                 row("GPU fan 1", "Curve", "Automatic"),
+                row("GPU fan 1", "State", "automatic"),
                 row("GPU fan 2", "Curve", "Balanced"),
-                row("GPU fan 2", "Duty", "45 %"),
                 row("GPU fan 2", "State", "running"),
                 row("Fan header 2 (it8689)", "Curve", "Automatic"),
+                row("Fan header 2 (it8689)", "Duty", "—"),
+                row("Fan header 2 (it8689)", "State", "automatic"),
             ]
         );
     }
@@ -1449,9 +1555,13 @@ mod tests {
                     "Failsafe",
                     "too hot: the hot card's fans run at full speed"
                 ),
-                row("GPU fan 1", "Curve", "none"),
+                row("GPU fan 1", "Curve", "Custom"),
+                row("GPU fan 1", "At 40 °C", "60 %"),
+                row("GPU fan 1", "At 50 °C", "60 %"),
+                row("GPU fan 1", "At 60 °C", "60 %"),
+                row("GPU fan 1", "At 70 °C", "60 %"),
+                row("GPU fan 1", "At 80 °C", "60 %"),
                 row("GPU fan 1", "Custom curve", "37.3 °C → 60 %"),
-                row("GPU fan 1", "Duty", "100 %"),
                 row("GPU fan 1", "State", "running"),
                 row("GPU fan 2", "Curve", "Quiet"),
                 row(
@@ -1474,7 +1584,10 @@ mod tests {
         );
         assert_eq!(
             shown_fans(&fan_control(&sock.path())),
-            [row("GPU fan 1", "Curve", "Automatic")]
+            [
+                row("GPU fan 1", "Curve", "Automatic"),
+                row("GPU fan 1", "State", "automatic"),
+            ]
         );
     }
 
@@ -1490,10 +1603,11 @@ mod tests {
                 false,
             ),
         );
-        let groups: Vec<String> = shown_fans(&fan_control(&sock.path()))
+        let mut groups: Vec<String> = shown_fans(&fan_control(&sock.path()))
             .into_iter()
             .map(|r| r.0)
             .collect();
+        groups.dedup();
         assert_eq!(
             groups,
             ["GPU fan 1 (0000:01:00.0)", "GPU fan 1 (0000:02:00.0)"]
@@ -1538,7 +1652,7 @@ mod tests {
             "the helper's floors are the only ones"
         );
         assert!(
-            f.set(&format!("fand:{gpu}.curve"), &Value::Index(5))
+            f.set(&format!("fand:{gpu}.curve"), &Value::Index(6))
                 .is_err()
         );
     }
@@ -1561,7 +1675,7 @@ mod tests {
             Some("status") => status(json!([]), false)(req),
             _ => json!({"ok": false, "error": "not a fan this helper can control"}),
         });
-        let e = set_curve(&sock.path(), "nvml@0000:01:00.0/fan0", 2).unwrap_err();
+        let e = set_curve(&sock.path(), "nvml@0000:01:00.0/fan0", Change::Pick(2)).unwrap_err();
         assert_eq!(e.to_string(), "not a fan this helper can control");
     }
 
@@ -1584,7 +1698,7 @@ mod tests {
                 shown_fans(&fan_control(&sock.path())),
                 [row("Fan control", "Fan control", closed)]
             );
-            let e = set_curve(&sock.path(), "nvml@0000:01:00.0/fan0", 0).unwrap_err();
+            let e = set_curve(&sock.path(), "nvml@0000:01:00.0/fan0", Change::Pick(0)).unwrap_err();
             assert_eq!(e.to_string(), closed);
         }
     }
@@ -1661,7 +1775,6 @@ mod tests {
                 .collect::<Vec<_>>(),
             [
                 row("GPU fan 1", "Curve", "Quiet"),
-                row("GPU fan 1", "Duty", "100 %"),
                 row("GPU fan 1", "State", "proving: full speed, about 5 s"),
             ]
         );
@@ -1671,7 +1784,161 @@ mod tests {
             assert_eq!(curve(&fan_control(&path)), *name);
         }
         f.set(fan0, &Value::Index(0)).unwrap();
-        assert_eq!(curve(&fan_control(&path)), "Automatic");
+        // both fans read the same again: one was never touched
+        let shown = shown_fans(&fan_control(&path));
+        let of = |fan: &str| -> Vec<_> {
+            let rows = shown.iter().filter(|r| r.0 == fan);
+            rows.map(|r| (r.1.clone(), r.2.clone())).collect()
+        };
+        assert_eq!(of("GPU fan 1"), of("GPU fan 2"));
+        assert_eq!(of("GPU fan 1")[1].1, "automatic");
+    }
+
+    /// The first fan's choice, and its sliders' speeds.
+    fn own_curve(path: &Path) -> (String, Vec<String>) {
+        let rows = shown_fans(&fan_control(path)).into_iter();
+        let mut rows = rows.filter(|r| r.0 == "GPU fan 1");
+        let choice = rows.next().unwrap().2;
+        let sliders = rows.take_while(|r| r.1.starts_with("At "));
+        (choice, sliders.map(|r| r.2.replace(" %", "")).collect())
+    }
+
+    #[test]
+    fn a_custom_curve_starts_from_the_one_before_and_never_falls_with_the_heat() {
+        const FAN0: &str = "fand:nvml@0000:01:00.0/fan0.curve";
+        let sock = real_helper("own", false, 1.0);
+        let path = sock.path();
+        let fans = || Fans {
+            stuck: Stuck::new(),
+            nvidia: Nvidia::Absent,
+            fand: path.clone(),
+        };
+        let mut f = fans();
+        let shows = |choice: &str, duties: &[&str], at: &str| {
+            let (now, sliders) = own_curve(&path);
+            assert_eq!(
+                (&*now, sliders),
+                (choice, duties.iter().map(|d| d.to_string()).collect()),
+                "{at}"
+            );
+        };
+        for (before, duties) in [
+            (0, ["35", "45", "55", "70", "90"]), // Automatic: Balanced's
+            (1, ["30", "35", "40", "60", "85"]),
+            (2, ["35", "45", "55", "70", "90"]),
+            (3, ["55", "65", "80", "100", "100"]),
+            (4, ["100"; 5]),
+        ] {
+            f.set(FAN0, &Value::Index(before)).unwrap();
+            shows(PRESETS[before].0, &[], "a preset");
+            f.set(FAN0, &Value::Index(CUSTOM)).unwrap();
+            shows("Custom", &duties, PRESETS[before].0);
+        }
+        f.set(FAN0, &Value::Index(2)).unwrap();
+        f.set(FAN0, &Value::Index(CUSTOM)).unwrap();
+        let mut slide = |at: u8, duty: f32| f.set(&format!("{FAN0}.{at}"), &Value::Number(duty));
+        slide(50, 80.0).unwrap();
+        shows("Custom", &["35", "80", "80", "80", "90"], "one up");
+        slide(80, 40.0).unwrap();
+        shows(
+            "Custom",
+            &["35", "40", "40", "40", "40"],
+            "the last one down",
+        );
+        slide(40, 7.0).unwrap();
+        shows(
+            "Custom",
+            &["30", "40", "40", "40", "40"],
+            "no lower than the floor",
+        );
+        slide(70, 1e9).unwrap();
+        shows(
+            "Custom",
+            &["30", "40", "40", "100", "100"],
+            "no higher than 100 %",
+        );
+        assert!(slide(45, 50.0).is_err(), "no such slider");
+
+        // a restart of the helper and of the app
+        fand(&path, &json!("restart")).unwrap(); // refused by a helper that didn't
+        shows(
+            "Custom",
+            &["30", "40", "40", "100", "100"],
+            "after a restart",
+        );
+
+        // a slider let go after the fan went back to Automatic doesn't take it again
+        let mut f = fans();
+        f.set(FAN0, &Value::Index(0)).unwrap();
+        let e = f
+            .set(&format!("{FAN0}.40"), &Value::Number(60.0))
+            .unwrap_err();
+        assert!(is_refusal(&e), "{e}");
+        shows("Automatic", &[], "after the late slider");
+    }
+
+    #[test]
+    fn a_curve_written_by_hand_stays_until_a_slider_moves() {
+        const FAN: &str = "nvml@0000:01:00.0/fan0";
+        let by_hand = |controlled: bool| {
+            status(
+                json!([{"id": FAN, "kind": "gpu", "floor": 43, "controlled": controlled,
+                    "sensor": "k10temp@pci0000:00/temp1",
+                    "curve": [[30.0, 20], [50.0, 52], [90.0, 100]]}]),
+                false,
+            )
+        };
+        let sent = |controlled, slider: &str, value| {
+            let (sock, asked) = canned("by-hand", by_hand(controlled));
+            let shown = shown_fans(&fan_control(&sock.path()));
+            assert_eq!(shown[0], row("GPU fan 1", "Curve", "Custom"));
+            assert_eq!(
+                shown[1],
+                row("GPU fan 1", "At 40 °C", "45 %"),
+                "the floor, in the sliders' steps"
+            );
+            assert_eq!(shown[5], row("GPU fan 1", "At 80 °C", "90 %"));
+            assert_eq!(
+                shown[6],
+                row(
+                    "GPU fan 1",
+                    "Custom curve",
+                    "30 °C → 20 %, 50 °C → 52 %, 90 °C → 100 %"
+                )
+            );
+            let mut f = Fans {
+                stuck: Stuck::new(),
+                nvidia: Nvidia::Absent,
+                fand: sock.path(),
+            };
+            f.set(&format!("fand:{FAN}.curve{slider}"), &value).unwrap();
+            let asked = asked.lock().unwrap();
+            let mut sent = asked.iter().filter(|r| r["cmd"] != "status").cloned();
+            sent.next()
+        };
+        let curve = |points: Json| {
+            Some(
+                json!({"cmd": "set-curve", "channel": FAN, "sensor": "k10temp@pci0000:00/temp1",
+                "points": points}),
+            )
+        };
+        assert_eq!(sent(true, "", Value::Index(CUSTOM)), None, "picked again");
+        // the helper handed it back: picking it again takes the fan with the same curve
+        assert_eq!(
+            sent(false, "", Value::Index(CUSTOM)),
+            curve(json!([[30.0, 20], [50.0, 52], [90.0, 100]]))
+        );
+        assert_eq!(
+            sent(true, ".60", Value::Number(70.0)),
+            curve(json!([
+                [40.0, 45],
+                [50.0, 50],
+                [60.0, 70],
+                [70.0, 75],
+                [80.0, 90],
+                [85.0, 100]
+            ]))
+        );
     }
 
     #[test]
@@ -1703,7 +1970,6 @@ mod tests {
                 && r.2.len() > 25),
             "{shown:?}"
         );
-        assert!(!shown.iter().any(|r| r.1 == "Duty"), "{shown:?}");
     }
 
     #[test]

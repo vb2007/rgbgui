@@ -8,7 +8,7 @@ use rgbgui::worker::{self, Status, Update};
 use slint::winit_030::winit::keyboard::PhysicalKey;
 use slint::{ModelRc, SharedString, VecModel};
 use std::collections::HashMap;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Step kinds in the order the UI numbers them (`MacroStep::kind`).
 pub const KINDS: [StepKind; 6] = [
@@ -352,7 +352,13 @@ pub struct MacroState {
     withheld: Vec<PhysicalKey>,
     /// How the last recording ended.
     note: String,
+    /// The last key typed straight on after a recording had ended by itself, or that end.
+    quiet: Option<Instant>,
 }
+
+/// After a recording has ended by itself, the user may type on: keys that follow each other
+/// faster than this don't reach the app, where Space or Enter would press "Record keys" again.
+const QUIET: Duration = Duration::from_secs(1);
 
 struct Recording {
     recorder: Recorder,
@@ -372,8 +378,9 @@ impl MacroState {
             // a scene's device changes come as Device updates of their own
             Update::Scene { .. } => vec![],
         };
+        // an error can be an earlier change's, on a device that answers
         let gone = |e: &Editor, d: &worker::DeviceState| {
-            d.id == e.device && !matches!(d.status, Status::Ok | Status::Refused(_))
+            d.id == e.device && d.status == Status::Disconnected
         };
         let editor = self.editor.as_ref();
         if editor.is_some_and(|e| states.iter().any(|d| gone(e, d))) {
@@ -397,6 +404,7 @@ impl MacroState {
                 return; // keep the staged edits: the banner says why
             }
             e.dirty = false; // saved: reopened from the device below
+            self.note.clear();
         }
         // With nothing staged, the editor follows the device: an unread slot ("not read") that has
         // loaded since, or a saved one, shows what the device holds, so a later Save never
@@ -405,7 +413,9 @@ impl MacroState {
         if updated && !e.dirty && e.saving.is_none() {
             let (device, control, slot) = (e.device.clone(), e.control.clone(), e.slot);
             self.editor = None;
+            let note = std::mem::take(&mut self.note);
             self.open(&device, &control, slot);
+            self.note = note;
         }
     }
 
@@ -484,6 +494,7 @@ impl MacroState {
             dirty,
         });
         self.note.clear();
+        self.quiet = None;
     }
 
     /// Ends the recording. Whether there was one; `why` goes on after "Recording stopped".
@@ -500,6 +511,7 @@ impl MacroState {
             n => format!("{n} steps were added"),
         };
         self.note = format!("Recording stopped{why}. {steps}.");
+        self.quiet = (!why.is_empty()).then(Instant::now);
         true
     }
 
@@ -507,18 +519,32 @@ impl MacroState {
     /// ended a recording.
     pub fn unfocused(&mut self) -> bool {
         self.withheld.clear();
-        self.stop(" because this window lost the keyboard")
+        let ended = self.stop(" because this window lost the keyboard");
+        self.quiet = None;
+        ended
     }
 
     /// A key of the window's went down (or repeats) or up. Whether to keep that from the app:
-    /// while recording, and until the keys pressed meanwhile are released.
+    /// while recording, until the keys pressed meanwhile are released, and while the user types
+    /// straight on after a recording that ended by itself.
     pub fn key(&mut self, key: PhysicalKey, down: bool, repeat: bool, at: Instant) -> bool {
         let known = self.withheld.contains(&key);
         if !down {
             self.withheld.retain(|k| *k != key);
         }
-        if self.recording.is_none() || !known && !down {
-            return known;
+        if self.recording.is_none() {
+            let since = self.quiet.map(|t| at.saturating_duration_since(t));
+            if !down || since.is_none_or(|t| t >= QUIET) {
+                return known;
+            }
+            self.quiet = Some(at);
+            if !known && !repeat {
+                self.withheld.push(key);
+            }
+            return true;
+        }
+        if !known && !down {
+            return false;
         }
         if repeat {
             return true;
@@ -774,7 +800,7 @@ mod tests {
 
     #[test]
     fn a_recording_keeps_its_keys_from_the_app_until_they_are_released() {
-        use slint::winit_030::winit::keyboard::KeyCode::{AudioVolumeUp, Enter, KeyA, KeyB};
+        use slint::winit_030::winit::keyboard::KeyCode::{AudioVolumeUp, Enter, KeyA, KeyB, Space};
         let mut s = state_with(kind());
         s.open("d", "macros", 0);
         let key = |s: &mut MacroState, code, down, repeat| {
@@ -811,6 +837,22 @@ mod tests {
         assert!(!s.view().recording && steps(&s).len() == 4);
         assert!(s.view().record_note.contains("the macro is full"));
         assert!(s.view().dirty, "the edits from before");
+        // typed straight on, Space doesn't press "Record keys" again, nor does a held Enter
+        let note = s.view().record_note;
+        let end = s.quiet.unwrap();
+        let mut at = |code, down, repeat, ms| {
+            let at = end + Duration::from_millis(ms);
+            s.key(PhysicalKey::Code(code), down, repeat, at)
+        };
+        assert!(at(Space, true, false, 900) && at(Enter, true, true, 1000));
+        assert!(at(Space, false, false, 1100) && !at(Enter, false, false, 1200));
+        assert!(at(Space, true, false, 1900) && at(Space, false, false, 3500));
+        assert!(!at(Space, true, false, 3600), "a new press, later");
+        assert_eq!(s.view().record_note, note);
+        // the user's own stop keeps nothing back
+        s.record(false);
+        s.stop("");
+        assert!(!key(&mut s, Enter, true, false));
     }
 
     #[test]
@@ -819,13 +861,19 @@ mod tests {
         s.open("d", "macros", 0);
         s.record(true);
         s.observe(&reply(1, Status::Refused("no".into()), kind()));
+        s.observe(&reply(1, Status::Error("an earlier change".into()), kind()));
         assert!(s.view().recording, "the device is there");
         s.observe(&reply(2, Status::Disconnected, kind()));
         assert!(!s.view().recording && !s.view().dirty);
+        assert!(s.view().record_note.contains("doesn't answer"));
         s.record(true);
         assert!(s.unfocused() && !s.view().recording);
         assert!(s.view().record_note.contains("Nothing was added"));
         assert!(!s.unfocused(), "nothing to end");
+        s.observe(&reply(3, Status::Ok, kind()));
+        assert!(s.view().record_note.contains("lost the keyboard"));
+        s.open("d", "macros", 0);
+        assert_eq!(s.view().record_note, "");
     }
 
     /// From the #141 review: a device that can't encode a step (the AK820's moves past
