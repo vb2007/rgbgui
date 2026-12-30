@@ -853,6 +853,9 @@ pub struct Fusion2 {
     /// Keeps that for the app's next start, until the PC restarts or the user's last login ends.
     /// `None`: only this session knows.
     freed_file: Option<PathBuf>,
+    /// A reset for the accent began and didn't end well, so any zone may be dark: reported once
+    /// to `take_reconnected`, for a restore.
+    emptied: bool,
     /// A `0x32` was sent, or tried, in this session: an unknown bit may then be one of ours.
     direct_touched: bool,
     /// User calibration as last saved to the config store (#22).
@@ -920,6 +923,7 @@ impl Fusion2 {
             direct: [None; 2],
             freed: None,
             freed_file: None,
+            emptied: false,
             direct_touched: false,
             saved: Settings::new(),
             last_effect: None,
@@ -1082,7 +1086,7 @@ impl Fusion2 {
     fn note_reset(&mut self, sent: &[Packet], asleep: Duration) {
         let rest = sent.strip_prefix(&lighting_reset()[..]);
         if rest.is_some_and(|r| r.first().is_some_and(|p| p[1] == CMD_ACCENT)) {
-            self.freed = Some(asleep);
+            (self.freed, self.emptied) = (Some(asleep), false);
             if let Some(file) = &self.freed_file {
                 // not written: the next start sends the reset once more
                 let _ = fs::create_dir_all(file.parent().unwrap());
@@ -1105,7 +1109,7 @@ impl Fusion2 {
             }
         }
         // shortcut: after a failed send the reset may have left other zones dark that still show
-        // their look here, until the accent's next change or a restore sets them all again
+        // their look here; with the restore switch off, until the accent's next change
         self.lose();
     }
 
@@ -1503,6 +1507,7 @@ impl Fusion2 {
             self.direct_touched,
             self.info,
         ) = before;
+        self.emptied = true; // until note_reset
         let mut out: Vec<_> = self.reset().into_iter().map(|p| (0, p)).collect();
         let (mut packets, refused) = self.plan_each(changes);
         let done = refused.as_ref().map_or(changes.len(), |(i, _)| *i);
@@ -1821,12 +1826,19 @@ impl Device for Fusion2 {
         // the length classes went with the power too; a lost node is opened again
         match self.dev.as_deref().map(read_info) {
             Some(Ok(info)) => self.set_info(info),
-            _ => self.dev = None,
+            Some(Err(_)) => self.lose(),
+            None => {}
         }
     }
-    /// Once, when the node first opens: nothing says whether the board lost power since.
+    /// Once, when the node first opens: nothing says whether the board lost power since. And after
+    /// a reset for the accent that failed (`emptied`), when the board can be read again.
     fn take_reconnected(&mut self) -> Option<Reconnect> {
-        (self.dev.is_some() && std::mem::take(&mut self.fresh)).then_some(Reconnect::PoweredOn)
+        self.dev.as_ref()?;
+        let emptied = std::mem::take(&mut self.emptied);
+        match std::mem::take(&mut self.fresh) {
+            true => Some(Reconnect::PoweredOn),
+            false => emptied.then_some(Reconnect::Diverged),
+        }
     }
 }
 
@@ -4345,6 +4357,19 @@ mod tests {
         }))
     }
 
+    thread_local! {
+        /// How long the PC of this test has slept, in seconds.
+        static SLEPT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+
+    /// This test's marker file for the freed accent, gone as after a boot.
+    fn no_marker() -> PathBuf {
+        let (pid, thread) = (std::process::id(), std::thread::current().id());
+        let file = std::env::temp_dir().join(format!("rgbgui-test-marker-{pid}-{thread:?}"));
+        let _ = fs::remove_file(&file);
+        file
+    }
+
     /// Runs the app's worker over `commands` on a fresh driver for `sim`, with the
     /// calibration verified on this PC: accent Strong, D_LED2 24 LEDs in GRB order.
     fn run_worker(
@@ -4354,6 +4379,7 @@ mod tests {
         let mut d = Fusion2::new(None);
         d.save_calibration = false;
         d.sleep = |_| {};
+        d.freed_file = Some(no_marker());
         let calibration = [
             ("accent.white_balance.value", "Strong"),
             ("d_led2.leds.count", "24"),
@@ -4366,6 +4392,7 @@ mod tests {
         commands.into_iter().for_each(|c| tx.send(c).unwrap());
         drop(tx);
         crate::worker::run(vec![Box::new(d)], rx, |_| {});
+        no_marker();
     }
 
     /// The driver on `sim` under an id of its own, so each test has its saved section. It opens
@@ -4418,6 +4445,7 @@ mod tests {
                 let mut s = self.sim.lock().unwrap();
                 (s.mask, s.lengths, s.applied) = (0, [0; 3], [None; 8]);
             }
+            SLEPT.set(SLEPT.get() + 60);
             self.d.forget_shown();
         }
         fn take_reconnected(&mut self) -> Option<Reconnect> {
@@ -4439,6 +4467,8 @@ mod tests {
         let mut d = Fusion2::new(None);
         d.save_calibration = false;
         d.sleep = |_| {};
+        d.asleep = || Duration::from_secs(SLEPT.get());
+        d.freed_file = Some(no_marker());
         let (tx, rx) = std::sync::mpsc::channel();
         for (i, (control, value)) in changes.iter().enumerate() {
             if wake == Some(i) {
@@ -4462,6 +4492,7 @@ mod tests {
             id,
         };
         crate::worker::run(vec![Box::new(board)], rx, |_| {});
+        no_marker();
         (sim, config::load_in(config::SETTINGS, id))
     }
 
@@ -4652,6 +4683,78 @@ mod tests {
         assert!(!freed_accent(&next), "the app's next start");
         assert_eq!(effects(&next), effects(first));
         fs::remove_dir_all(&dir).unwrap();
+        save_board(id, &[]);
+    }
+
+    /// The app's next start on `sim`, in the same boot if `file` is there.
+    fn start_app(
+        id: &'static str,
+        sim: &std::sync::Arc<std::sync::Mutex<SimState>>,
+        file: &std::path::Path,
+    ) -> Vec<Packet> {
+        let mut d = Fusion2::new(None);
+        d.save_calibration = false;
+        d.sleep = |_| {};
+        d.asleep = || Duration::ZERO;
+        d.freed_file = Some(file.into());
+        let sim_ = sim.clone();
+        let board = Board { d, sim: sim_, id };
+        let (_, rx) = std::sync::mpsc::channel();
+        crate::worker::run(vec![Box::new(board)], rx, |_| {});
+        std::mem::take(&mut sim.lock().unwrap().log)
+    }
+
+    #[test]
+    fn a_restore_that_fails_at_any_frame_keeps_the_saved_look_and_resets_again() {
+        let id = "test:board-restore-fails";
+        let saved = [
+            (crate::restore::TOGGLE, "on"),
+            ("led_c1.mode", "choice:Static"),
+            ("accent.mode", "choice:Static"),
+            ("accent.color", "color:00ff00"),
+            ("d_led2.mode", "choice:Static"),
+            ("d_led2.color", "color:ff0000"),
+        ];
+        save_board(id, &saved);
+        let section = || config::load_in(config::SETTINGS, id);
+        let whole = powered_on();
+        let file = no_marker();
+        let want = start_app(id, &whole, &file);
+        assert!(freed_accent(&want) && file.exists());
+        let before = section();
+        for k in 0..want.len() {
+            let (sim, file) = (powered_on(), no_marker());
+            sim.lock().unwrap().fail_at = Some(k);
+            start_app(id, &sim, &file);
+            assert_eq!(section(), before, "frame {k}");
+            assert!(!file.exists(), "frame {k}");
+            assert_eq!(start_app(id, &sim, &file), want, "frame {k}");
+            assert_eq!(sim.lock().unwrap().applied, whole.lock().unwrap().applied);
+        }
+        no_marker();
+        save_board(id, &[]);
+    }
+
+    /// The reset for the accent had emptied the cooler's slot when the change failed.
+    #[test]
+    fn an_accent_change_that_fails_at_any_frame_brings_the_saved_zones_back() {
+        let id = "test:board-accent-fails";
+        let changes = [
+            (crate::restore::TOGGLE, Value::Bool(true)),
+            ("d_led2.mode", static_mode(Zone::DLed2)),
+            ("accent.mode", static_mode(Zone::ChipsetAccent)),
+        ];
+        let run = |n: usize, fail_at| {
+            save_board(id, &[]);
+            let (sim, _) = run_board(id, &changes[..n], fail_at, None);
+            let sim = sim.lock().unwrap();
+            (sim.sent, sim.applied[Zone::DLed2.slot() as usize])
+        };
+        let ((first, cooler), (all, _)) = (run(2, None), run(3, None));
+        assert!(cooler.is_some() && all > first + 17);
+        for k in first..all {
+            assert_eq!(run(3, Some(k)).1, cooler, "frame {}", k - first);
+        }
         save_board(id, &[]);
     }
 
@@ -4909,8 +5012,8 @@ mod tests {
                 Command::Restore,
             ],
         );
-        // once by hand, once restored: the reset for the accent (#292), its effect and the
-        // header's, so nothing the app sent before the suspend counts as still there
+        // by hand the reset for the accent (#292), its effect and the header's; restored without a
+        // sleep in between, the effects again but no reset, so nothing the app sent before the suspend counts as still there
         let log = std::mem::take(&mut sim.lock().unwrap().log);
         let mut once = lighting_reset();
         let white = |zone| encode_effect(zone, &Effect::default());
@@ -4921,7 +5024,10 @@ mod tests {
         };
         once.extend([encode_effect(Accent, &accent), apply(Accent.mask())]);
         once.extend([white(DLed2), apply(DLed2.mask())]);
-        assert_eq!(log, [once.clone(), once].concat());
+        let mut again = once[17..19].to_vec();
+        again.push(direct_mode(false, false));
+        again.extend(&once[19..]);
+        assert_eq!(log, [once, again].concat());
 
         // a reset leaves nothing to restore
         let sim = powered_on();
