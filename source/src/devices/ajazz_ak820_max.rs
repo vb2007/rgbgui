@@ -4231,7 +4231,11 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
             self.clock.sleep(RESET_QUIET);
         }
         sent.map_err(|e| {
-            let why = format!("the reset was sent, and the keyboard may have reset anyway ({e})");
+            // not a bare system error at the end: the page would say to try again
+            let why = format!(
+                "{e}: the reset was sent, and the keyboard may have reset anyway. If it has, use \
+                 \"Restore from backup\""
+            );
             io::Error::new(e.kind(), why)
         })
     }
@@ -8749,7 +8753,9 @@ mod tests {
         FAIL_SET.set(Some(op::FACTORY_RESET));
         let e = dev.set("factory_reset", &Value::Trigger).unwrap_err();
         FAIL_SET.set(None);
-        assert!(e.to_string().contains("may have reset anyway"), "{e}");
+        let text = e.to_string();
+        assert!(text.contains("may have reset anyway"), "{text}");
+        assert!(text.ends_with("\"Restore from backup\""), "{text}");
         assert!(!is_refusal(&e));
         assert_eq!(known(&dev), ([false; 3], [false; 2]));
         let kept = [dev.marks, load_marks(&dev.modes_key)];
