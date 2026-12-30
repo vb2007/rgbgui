@@ -684,7 +684,7 @@ impl Helper {
                 let f = self.ctl.fans().get(id);
                 // a curve that can't start yet is the user's all the same
                 let set = self.settings.get(id).or(self.pending.get(id));
-                json!({
+                let fan = json!({
                     "id": id,
                     "kind": match kind { FanKind::Gpu { .. } => "gpu", FanKind::Header { .. } => "header" },
                     "floor": kind.floor(),
@@ -700,7 +700,13 @@ impl Helper {
                     "sensor": set.map(|s| s.sensor.clone()),
                     "curve": set.map(|s| s.curve.points().to_vec()),
                     "note": self.stranded.get(id).or(self.notes.get(id)),
-                })
+                });
+                // the card has it now: from here on, off automatic means another program
+                let back = |n: &String| n == "released" || n == "handed back on a retry";
+                if automatic == Some(true) && self.notes.get(id).is_some_and(back) {
+                    self.notes.remove(id);
+                }
+                fan
             })
             .collect();
         let sensors: Vec<Value> = self
@@ -1100,6 +1106,30 @@ mod tests {
             h.handle(&release(0)).contains("not controlled"),
             "unreadable"
         );
+    }
+
+    /// #868: "released" stands for a card that still says "manual" for a moment. Once it says
+    /// "automatic", the note goes, so that another program's hold shows.
+    #[test]
+    fn the_note_on_a_hand_back_goes_once_the_card_says_automatic() {
+        let (g, p) = (FakeGpu::new(50), Paths::new("note-goes"));
+        let mut h = helper(&g, &p);
+        h.handle(&curve_req());
+        run_for(&mut h, 0..20);
+        g.s.borrow_mut().slow_default = true;
+        h.release(&fan0()).unwrap();
+        let shown = |h: &mut Helper| {
+            let fan = h.status()["fans"][0].take();
+            (fan["automatic"].clone(), fan["note"].clone())
+        };
+        for _ in 0..2 {
+            assert_eq!(shown(&mut h), (json!(false), json!("released")));
+        }
+        g.s.borrow_mut().fans[0] = (0, 40); // now the hand-back shows
+        h.status();
+        assert_eq!(shown(&mut h), (json!(true), Value::Null));
+        g.s.borrow_mut().fans[0] = (POLICY_MANUAL, 35);
+        assert_eq!(shown(&mut h), (json!(false), Value::Null));
     }
 
     #[test]
