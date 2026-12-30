@@ -800,6 +800,8 @@ struct ZoneState {
 struct HeaderState {
     /// Strip colours; the length is the user-calibrated LED count (0 = not set up).
     leds: Vec<Option<Rgb>>,
+    /// The colours past a lowered LED count, for when it goes up again (#724).
+    tail: Vec<Option<Rgb>>,
     order: Option<ColorOrder>,
     ruler: bool,
     order_test: bool,
@@ -1291,11 +1293,10 @@ impl Fusion2 {
                 max_leds: MAX_ARGB_LEDS,
                 colors: hs.leds.clone(),
             };
-            out.push(
-                Control::new(&id("leds"), "LEDs", strip)
-                    .group(group)
-                    .help("These colours show only with the effect Per LED."),
-            );
+            out.push(Control::new(&id("leds"), "LEDs", strip).group(group).help(
+                "These colours show only with the effect Per LED. Set the LED count first: \
+                         at 0, nothing lights up, the ruler included.",
+            ));
             out.push(
                 Control::new(
                     &id("ruler"),
@@ -1333,14 +1334,6 @@ impl Fusion2 {
                      is set.",
                 ),
             );
-            // The firmware's own effects use the controller's stored order, not ours.
-            let mut write = Control::new(
-                &id("order_write"),
-                "Use this order for hardware effects too",
-                Kind::Action,
-            );
-            write.enabled = CALIBRATION_FIELD_ORDER_VERIFIED;
-            out.push(write.group(group));
             if hs.order_test {
                 for (k, label) in [
                     "LED 1 is sent red; it shows",
@@ -1357,6 +1350,21 @@ impl Fusion2 {
                     );
                 }
             }
+            // The firmware's own effects use the controller's stored order, not ours.
+            let mut write = Control::new(
+                &id("order_write"),
+                "Use this order for hardware effects too",
+                Kind::Action,
+            );
+            write.enabled = CALIBRATION_FIELD_ORDER_VERIFIED;
+            if let Some(info) = &self.info {
+                let c = info.calibration;
+                let word = [c.d_led1, c.d_led2][h as usize];
+                let order = ColorOrder::from_calibration(word).ok().flatten();
+                let name = order.map_or("no set order".into(), |o| format!("{o:?}").to_uppercase());
+                write = write.help(&format!("The board's own effects use {name} now."));
+            }
+            out.push(write.group(group));
         }
         out
     }
@@ -1384,8 +1392,16 @@ impl Fusion2 {
         let z = &mut self.zones[zi];
         match (field, value) {
             ("mode", Value::Index(i)) => {
-                z.mode = modes(zone)[*i];
-                z.e.colors = 0; // palette counts mean different things per effect
+                let mode = modes(zone)[*i];
+                if z.mode != mode {
+                    z.mode = mode;
+                    z.e.colors = 0; // palette counts mean different things per effect
+                }
+                // They'd hide the effect just chosen (#724).
+                if let Some(h) = header_of(zone) {
+                    let hs = &mut self.headers[h as usize];
+                    (hs.ruler, hs.order_test) = (false, false);
+                }
             }
             ("color", Value::Color(c)) => z.e.color = *c,
             // 100 is all Pulse shows of a brighter stored value: writing it back must not dim a
@@ -1409,7 +1425,12 @@ impl Fusion2 {
                     ("leds", Value::LedColor(i, c)) => hs.leds[*i] = Some(*c),
                     ("leds", Value::LedCount(n)) => {
                         // The class follows in length_for, once the header is shown.
+                        let mut cut = hs.leds.split_off(hs.leds.len().min(*n));
+                        cut.append(&mut hs.tail);
+                        let back = cut.len().min(*n - hs.leds.len());
+                        hs.leds.extend(cut.drain(..back));
                         hs.leds.resize(*n, None);
+                        hs.tail = cut;
                     }
                     ("ruler", Value::Bool(b)) => {
                         hs.ruler = *b;
@@ -1422,7 +1443,15 @@ impl Fusion2 {
                         hs.ruler &= !*b;
                     }
                     ("seen_red" | "seen_green", Value::Index(i)) => {
-                        hs.seen[usize::from(field == "seen_green")] = SEEN[*i];
+                        let k = usize::from(field == "seen_green");
+                        if SEEN[*i].is_some() && SEEN[*i] == hs.seen[1 - k] {
+                            return Err(refusal(
+                                io::ErrorKind::InvalidInput,
+                                "the two LEDs can't both show the same colour: check the other \
+                                 answer first",
+                            ));
+                        }
+                        hs.seen[k] = SEEN[*i];
                         if let [Some(r), Some(g)] = hs.seen
                             && let Some(o) = ColorOrder::from_answers(r, g)
                         {
@@ -1939,6 +1968,7 @@ fn scene_plan(scene: &Scene, headers: &[HeaderState; 2], brightness: [u8; 5]) ->
             Scene::Rainbow => {
                 set("mode", mode(ColorCycle));
                 set("brightness", full(ColorCycle));
+                set("colors", Value::Number(7.0));
                 set("fade", Value::Bool(true));
             }
             // Pulse's palette is the board's own, so each zone pulses in one of the two colours.
@@ -1953,6 +1983,7 @@ fn scene_plan(scene: &Scene, headers: &[HeaderState; 2], brightness: [u8; 5]) ->
                     set("brightness", full(Pulse));
                 }
                 set("color", Value::Color(if zi % 2 == 1 { a } else { b }));
+                set("colors", Value::Number(0.0));
             }
         }
     }
@@ -2562,7 +2593,7 @@ mod tests {
         // Full brightness stays stored: pulse caps it to 100 on the wire by itself.
         assert_eq!(two[1], ("led_c1.color".into(), Value::Color([2, 2, 2])));
         assert_eq!(
-            two[3],
+            two[4],
             ("accent.color".into(), Value::Color([1, 1, 1])),
             "the first colour"
         );
@@ -2962,6 +2993,26 @@ mod tests {
     }
 
     #[test]
+    fn the_page_names_the_order_the_boards_own_effects_use() {
+        let mut d = driver();
+        for (word, name) in [
+            (ColorOrder::Rgb.to_calibration(), "RGB"),
+            (0, "no set order"),
+            (0x05, "no set order"),
+        ] {
+            // as write_order_unchecked leaves it after its last read
+            d.info.as_mut().unwrap().calibration.d_led1 = word;
+            let help = |id: &str| {
+                let c = d.build_controls().into_iter().find(|c| c.id == id);
+                c.unwrap().help.unwrap()
+            };
+            let want = |name: &str| format!("The board's own effects use {name} now.");
+            assert_eq!(help("d_led1.order_write"), want(name));
+            assert_eq!(help("d_led2.order_write"), want("GRB"), "its own word");
+        }
+    }
+
+    #[test]
     fn identical_effects_are_not_rewritten() {
         let mut d = driver();
         let mode = mode_index(Zone::LedC2, Mode::Effect(EffectKind::Static));
@@ -2987,6 +3038,81 @@ mod tests {
         // The effect itself didn't change, but the slot must show again.
         let p = d.plan("d_led2.ruler", &Value::Bool(false)).unwrap();
         assert_eq!(p, vec![direct_mode(false, false), effect, apply(0x40)]);
+    }
+
+    #[test]
+    fn choosing_the_same_effect_keeps_the_palette_and_a_scene_sets_its_own() {
+        let mut d = driver();
+        let pulse = mode_index(Zone::LedC1, Mode::Effect(EffectKind::Pulse));
+        d.plan("led_c1.mode", &pulse).unwrap();
+        d.plan("led_c1.colors", &Value::Number(3.0)).unwrap();
+        assert!(d.plan("led_c1.mode", &pulse).unwrap().is_empty());
+        assert_eq!(d.zones[0].e.colors, 3);
+        for (scene, colors) in [
+            (Scene::TwoColour([1, 1, 1], [2, 2, 2]), 0),
+            (Scene::Rainbow, 7),
+        ] {
+            let mut changes = scene_plan(&scene, &d.headers, [255; 5]).changes;
+            changes.retain(|(id, _)| id.starts_with("led_c1."));
+            let (mode, rest) = changes.split_first().unwrap();
+            d.plan(&mode.0, &mode.1).unwrap();
+            d.plan("led_c1.colors", &Value::Number(3.0)).unwrap();
+            for (id, v) in std::iter::once(mode).chain(rest) {
+                d.plan(id, v).unwrap();
+            }
+            assert_eq!(d.zones[0].e.colors, colors, "{scene:?}");
+        }
+    }
+
+    #[test]
+    fn a_lowered_led_count_keeps_the_painted_colours_for_later() {
+        let mut d = driver();
+        let count = |d: &mut Fusion2, n| {
+            d.plan("d_led1.leds", &Value::LedCount(n)).unwrap();
+        };
+        count(&mut d, 4);
+        let painted = [1, 2, 3, 4].map(|n| Some([n; 3]));
+        for (i, c) in painted.iter().enumerate() {
+            d.plan("d_led1.leds", &Value::LedColor(i, c.unwrap()))
+                .unwrap();
+        }
+        count(&mut d, 3);
+        count(&mut d, 1);
+        assert_eq!(d.headers[0].leds, painted[..1]);
+        count(&mut d, 2);
+        assert_eq!(d.headers[0].leds, painted[..2]);
+        d.plan("d_led1.leds", &Value::LedColor(1, [9; 3])).unwrap();
+        count(&mut d, 5);
+        let want = [painted[0], Some([9; 3]), painted[2], painted[3], None];
+        assert_eq!(d.headers[0].leds, want);
+    }
+
+    #[test]
+    fn two_equal_answers_of_the_colour_test_are_refused() {
+        let mut d = driver();
+        d.plan("d_led1.order_test", &Value::Bool(true)).unwrap();
+        d.plan("d_led1.seen_red", &Value::Index(1)).unwrap();
+        let e = d.plan("d_led1.seen_green", &Value::Index(1)).unwrap_err();
+        assert!(e.to_string().starts_with("the two LEDs can't both"), "{e}");
+        assert_eq!(d.headers[0].seen, [Some(Channel::Red), None]);
+        d.plan("d_led1.seen_red", &Value::Index(2)).unwrap();
+        d.plan("d_led1.seen_green", &Value::Index(1)).unwrap();
+        assert_eq!(d.headers[0].order, Some(ColorOrder::Grb));
+        assert!(!d.headers[0].order_test);
+    }
+
+    #[test]
+    fn choosing_an_effect_ends_the_ruler_and_the_colour_test() {
+        for overlay in ["d_led2.ruler", "d_led2.order_test"] {
+            let mut d = driver();
+            let stat = mode_index(Zone::DLed2, Mode::Effect(EffectKind::Static));
+            let effect = d.plan("d_led2.mode", &stat).unwrap()[1];
+            d.plan(overlay, &Value::Bool(true)).unwrap();
+            // also when it's the effect from before
+            let p = d.plan("d_led2.mode", &stat).unwrap();
+            assert_eq!(p, vec![direct_mode(false, false), effect, apply(0x40)]);
+            assert!(!d.headers[1].ruler && !d.headers[1].order_test);
+        }
     }
 
     #[test]
