@@ -217,10 +217,14 @@ if [ -n "$home" ]; then
         remove_link "$xdg"
     fi
 fi
-if [ -n "$removed" ] && [ -n "$other" ]; then
-    echo "It started this copy. To restore your settings at login with the other install, $other,"
+login_with_other() {
+    echo "To restore your settings at login with the other install, $other,"
     echo "run its install.sh --autostart, with the --prefix you gave it. If it came as a package, run this"
     echo "as yourself instead: systemctl --user enable rgbgui-apply.service"
+}
+if [ -n "$removed" ] && [ -n "$other" ]; then
+    echo "It started this copy."
+    login_with_other
 fi
 
 # The app's settings under the config folder $1.
@@ -265,6 +269,11 @@ if [ -z "$found" ]; then
     echo "it with."
 elif [ -n "$other" ]; then
     echo "RGB GUI is uninstalled from $prefix. Another install is still there: $other"
+    if [ "$user" = root ]; then
+        echo "The uninstaller doesn't know your user name, so it looked only for root's login autostart."
+        echo "If yours, ~/.config/autostart/rgbgui-apply.desktop, started this copy, delete it."
+        if [ -z "$removed" ]; then login_with_other; fi
+    fi
 else
     # copied there by hand, as the README says for some systems: theirs, so only named (#752)
     left=

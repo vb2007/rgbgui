@@ -53,6 +53,8 @@ RGB GUI looks for devices only when it starts, so quit it and start it again aft
 
 To remove it, run `sudo ./uninstall.sh` from the same folder, with the same `--prefix` if you gave one. If you no longer have the folder, download and extract the same or a newer release; its `uninstall.sh` does the same. It stops the fan helper first, which hands its fans back, and removes the login autostart, unless that starts another copy that is still installed in `/usr/local` or `/usr`. If no copy is left there, it also turns off `rgbgui-apply.service`. It keeps your settings in `~/.config/rgbgui` unless you add `--purge`, which also deletes the fan helper's curves in `/etc/rgbgui` and the `rgbgui` group. If another copy is still installed in `/usr/local` or `/usr`, `--purge` keeps all of these for it. The backups of the keyboard's and the mouse's memory in `~/.local/share/rgbgui/backup` stay even then; delete that folder yourself if you don't need them. If you copied the two rule files to `/etc`, delete them yourself too.
 
+To go back to an older version, first run the newer one's `sudo ./uninstall.sh`; an older one doesn't know all of its files.
+
 ### Arch Linux package
 
 Releases after v1.3.0 also have a package for pacman. If you used the install script before, first run its `sudo ./uninstall.sh`: a copy in `/usr/local` would still be the one that starts, and pacman refuses to write over one in `/usr`. Download `rgbgui-<version>-1-x86_64.pkg.tar.zst` and `SHA256SUMS-arch` from the [release](https://github.com/vb2007/rgbgui/releases), then run this in the download folder:

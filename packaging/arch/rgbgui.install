@@ -69,8 +69,9 @@ pre_remove() {
 post_remove() {
     echo "Kept: your settings in ~/.config/rgbgui, fan curves in /etc/rgbgui and the rgbgui group."
     in_etc "is still there and counts at every boot. If you put it there for RGB GUI, delete it."
-    # the same link starts the unit of a copy in /usr/local
-    if [ -e /usr/local/lib/systemd/user/rgbgui-apply.service ]; then return 0; fi
+    # the same link starts the unit of a copy in /usr/local; an older version's uninstall.sh leaves
+    # the unit there without its program (#890)
+    if [ -e /usr/local/bin/rgbgui ] && [ -e /usr/local/lib/systemd/user/rgbgui-apply.service ]; then return 0; fi
     # systemctl --user disable would do it too, but with an error, as the unit is gone by now
     echo "If you turned on restoring at login, a later install turns it on again, unless you run this as"
     echo "yourself: rm ~/.config/systemd/user/graphical-session.target.wants/rgbgui-apply.service"
