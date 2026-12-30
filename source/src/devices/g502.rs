@@ -2306,7 +2306,7 @@ impl<T: Read + Write> Session<T> {
         }
         let binding = match action {
             Action::Keys(usages) => usages_binding(usages).ok_or_else(|| {
-                refuse("this mouse binds one key with modifiers, or one consumer key")
+                refuse("this mouse binds one key with modifiers, or one media key")
             })?,
             Action::Named(n) => match self.option_target(*n) {
                 Some(Ok(b @ Binding::Macro { sector, .. })) => {
@@ -2710,6 +2710,11 @@ impl<T: Read + Write> Session<T> {
                 "Active profile",
                 choice(profiles, self.active as usize - 1),
             )
+            // always there, so the page doesn't move once every profile is on
+            .help(
+                "Picking a profile marked (off) also turns it on in the mouse's memory at once, \
+                 and RGB GUI can't turn it off again.",
+            )
             .group("Profile"),
         );
         let status = match (&self.read_only, dirty) {
@@ -2912,7 +2917,7 @@ impl<T: Read + Write> Session<T> {
         // the Status that says so is at the top, out of view here
         v.push(buttons.help(
             "Changes wait until you press Save to mouse at the top of the page. A key combination \
-             is one key with any of Ctrl, Shift, Alt and Super, or a single media key.",
+             is one key with any of Ctrl, Shift, Alt and Win, or a single media key.",
         ));
         if self.gshift {
             let bank = self.key_map(true);
@@ -4139,6 +4144,14 @@ mod tests {
         );
         assert!(
             matches!(find(&c, "profile"), Kind::Choice { index: Some(0), options } if options[1] == "Profile 2 (off)")
+        );
+        let help = |id: &str| c.iter().find(|c| c.id == id).unwrap().help.clone().unwrap();
+        assert!(help("profile").contains("can't turn it off again"));
+        // as the key list calls it
+        assert!(
+            help("buttons").contains("Alt and Win"),
+            "{}",
+            help("buttons")
         );
         let Kind::KeyMap {
             actions, options, ..
