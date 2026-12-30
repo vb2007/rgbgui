@@ -171,12 +171,14 @@ fn read_bytes(stream: &UnixStream) -> Option<Vec<u8>> {
     (eof || buf.is_empty()).then_some(buf)
 }
 
-/// `$XDG_RUNTIME_DIR`, or else a private `/tmp/rgbgui-<uid>` directory.
-/// shortcut: a launch with XDG_RUNTIME_DIR set and one without get different locks; desktop
-/// sessions always set it, so both launches see the same one.
+/// `$XDG_RUNTIME_DIR`, or else `/run/user/<uid>`, or else a private `/tmp/rgbgui-<uid>` directory.
+/// A cron job can lack the variable, and has to find the app a desktop session started (#707).
+/// shortcut: a launch with XDG_RUNTIME_DIR set to another place and one without get different
+/// locks; a login session sets it to `/run/user/<uid>`, so both launches see the same one.
 pub fn runtime_dir() -> io::Result<PathBuf> {
     runtime_dir_from(
         std::env::var_os("XDG_RUNTIME_DIR"),
+        Path::new("/run/user"),
         Path::new("/tmp"),
         uid(),
     )
@@ -187,8 +189,17 @@ pub(crate) fn uid() -> u32 {
     unsafe { libc::getuid() }
 }
 
-fn runtime_dir_from(xdg: Option<OsString>, base: &Path, uid: u32) -> io::Result<PathBuf> {
+fn runtime_dir_from(
+    xdg: Option<OsString>,
+    run_user: &Path,
+    base: &Path,
+    uid: u32,
+) -> io::Result<PathBuf> {
     if let Some(dir) = xdg.map(PathBuf::from).filter(|p| p.is_absolute()) {
+        return Ok(dir);
+    }
+    let dir = run_user.join(uid.to_string());
+    if is_own(&dir, uid, 0o077).unwrap_or(false) {
         return Ok(dir);
     }
     let dir = base.join(format!("rgbgui-{uid}"));
@@ -208,6 +219,10 @@ pub(crate) fn own_dir(dir: &Path, uid: u32, refused: u32) -> io::Result<bool> {
         Err(e) if e.kind() != ErrorKind::AlreadyExists => return Err(at(dir, e)),
         _ => {}
     }
+    is_own(dir, uid, refused)
+}
+
+fn is_own(dir: &Path, uid: u32, refused: u32) -> io::Result<bool> {
     let meta = fs::symlink_metadata(dir).map_err(|e| at(dir, e))?;
     Ok(meta.is_dir() && meta.uid() == uid && meta.mode() & refused == 0)
 }
@@ -636,29 +651,56 @@ mod tests {
     fn the_fallback_runtime_dir_must_be_private() {
         use std::os::unix::fs::PermissionsExt;
         let base = temp_dir();
+        let none = base.join("no-run-user");
         let uid = unsafe { libc::getuid() };
         let xdg = Some(OsString::from("/run/user/x"));
         assert_eq!(
-            runtime_dir_from(xdg, &base, uid).unwrap(),
+            runtime_dir_from(xdg, &none, &base, uid).unwrap(),
             PathBuf::from("/run/user/x")
         );
         // relative XDG_RUNTIME_DIR is ignored; the fallback is created 0700
-        let dir = runtime_dir_from(Some("rel".into()), &base, uid).unwrap();
+        let dir = runtime_dir_from(Some("rel".into()), &none, &base, uid).unwrap();
         assert_eq!(dir, base.join(format!("rgbgui-{uid}")));
         assert_eq!(fs::metadata(&dir).unwrap().mode() & 0o777, 0o700);
         // planted with group/other access: refused
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(runtime_dir_from(None, &base, uid).is_err());
+        assert!(runtime_dir_from(None, &none, &base, uid).is_err());
         fs::remove_dir(&dir).unwrap();
         // a link to a private directory: refused too
         let real = base.join("real");
         fs::DirBuilder::new().mode(0o700).create(&real).unwrap();
         std::os::unix::fs::symlink(&real, &dir).unwrap();
-        assert!(runtime_dir_from(None, &base, uid).is_err());
+        assert!(runtime_dir_from(None, &none, &base, uid).is_err());
         // another user's uid: refused
         fs::remove_file(&dir).unwrap();
-        runtime_dir_from(None, &base, uid).unwrap();
-        assert!(runtime_dir_from(None, &base, uid + 1).is_err());
+        runtime_dir_from(None, &none, &base, uid).unwrap();
+        assert!(runtime_dir_from(None, &none, &base, uid + 1).is_err());
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    /// Without XDG_RUNTIME_DIR (#707): the login session's own directory, if it's surely that.
+    #[test]
+    fn without_the_variable_the_sessions_directory_is_used() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = temp_dir();
+        let uid = uid();
+        let run_user = base.join("run-user");
+        let session = run_user.join(uid.to_string());
+        let tmp = base.join(format!("rgbgui-{uid}"));
+        let found = || runtime_dir_from(None, &run_user, &base, uid).unwrap();
+        assert_eq!(found(), tmp, "missing");
+        assert!(!session.exists(), "it isn't ours to make");
+        fs::create_dir_all(&session).unwrap();
+        fs::set_permissions(&session, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(found(), tmp, "open to others");
+        fs::set_permissions(&session, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(found(), session);
+        let xdg = runtime_dir_from(Some("/run/user/x".into()), &run_user, &base, uid);
+        assert_eq!(xdg.unwrap(), PathBuf::from("/run/user/x"));
+        let real = base.join("real");
+        fs::rename(&session, &real).unwrap();
+        std::os::unix::fs::symlink(&real, &session).unwrap();
+        assert_eq!(found(), tmp, "a link");
         fs::remove_dir_all(base).unwrap();
     }
 
