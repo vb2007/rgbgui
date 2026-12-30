@@ -64,9 +64,8 @@ impl Restore {
 
     /// Records a value `set` accepted, if `control` is one the device forgets. `controls` is
     /// the list the value was chosen from, for a choice's label. A zone's parameter
-    /// ("primary.period") also records the effect shown for its zone ("primary.effect") when
-    /// none is saved yet: after a power-on the driver may not know which effect it belongs to
-    /// (#290).
+    /// ("primary.period") also records the effect shown for its zone ("primary.effect"), which
+    /// it belongs to: after a power-on that isn't the saved one (#290, #551).
     pub fn record(
         &mut self,
         volatile: &[&str],
@@ -84,7 +83,6 @@ impl Restore {
         if let Some((zone, _)) = control.split_once('.') {
             let id = format!("{zone}.effect");
             if volatile.contains(&&*id)
-                && !self.saved.contains_key(&id)
                 && let Some(c) = controls.iter().find(|c| c.id == id)
                 && let Kind::Choice { index: Some(i), .. } = c.kind
                 && let Some(text) = encode(&Value::Index(i), Some(c))
