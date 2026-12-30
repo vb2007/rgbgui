@@ -160,11 +160,23 @@ fn read_text(path: &Path) -> io::Result<String> {
 }
 
 fn bad_line(path: &Path, line: &str) -> String {
-    format!("ignored a bad line in {}: {line:?}", path.display())
+    format!("ignored a bad line in {}: {}", path.display(), quoted(line))
 }
 
-/// The curves file: `id<TAB>sensor<TAB>floor<TAB>t:d t:d …` per line.
-fn parse_conf(path: &Path, text: &str) -> (BTreeMap<String, Setting>, Vec<String>) {
+/// A piece of a file, for the log or a note: cut, and with its control characters escaped.
+fn quoted(text: &str) -> String {
+    let cut: String = text.chars().take(120).collect();
+    format!("{cut:?}")
+}
+
+/// Bad lines of fans.conf that are logged and noted; the others are only counted.
+const BAD_LINES: usize = 20;
+/// The note of a fan whose line in fans.conf is bad.
+const BAD_NOTE: &str =
+    "its line in fans.conf can't be read, so it's on automatic; pick a curve to replace it";
+
+/// The curves file: `id<TAB>sensor<TAB>floor<TAB>t:d t:d …` per line. And its bad lines.
+fn parse_conf(text: &str) -> (BTreeMap<String, Setting>, Vec<&str>) {
     let mut out = BTreeMap::new();
     let mut bad = Vec::new();
     for line in text.lines() {
@@ -188,7 +200,7 @@ fn parse_conf(path: &Path, text: &str) -> (BTreeMap<String, Setting>, Vec<String
         match parsed {
             Some((id, s)) => _ = out.insert(id, s),
             None if line.trim().is_empty() => {}
-            None => bad.push(bad_line(path, line)),
+            None => bad.push(line),
         }
     }
     (out, bad)
@@ -218,7 +230,7 @@ pub struct Helper {
     conf: PathBuf,
     /// fans.conf couldn't be read at the start: its curves aren't known, so it isn't overwritten.
     unread: bool,
-    /// fans.conf doesn't hold what runs: it couldn't be read or saved.
+    /// fans.conf doesn't hold what runs: it (or a line in it) couldn't be read, or it couldn't be saved.
     unsaved: bool,
     settings: BTreeMap<String, Setting>,
     /// Curves from fans.conf whose fan or sensor isn't there (yet): kept in the file and
@@ -271,8 +283,21 @@ impl Helper {
                     .push(format!("{id}: handed back after an earlier run"));
             }
         }
-        let (settings, bad) = parse_conf(conf, &curves.unwrap_or_default());
-        h.log.extend(bad);
+        let curves = curves.unwrap_or_default();
+        let (settings, bad) = parse_conf(&curves);
+        // the next save drops them, also the one of a fan that is set to Automatic
+        h.unsaved |= !bad.is_empty();
+        for line in bad.iter().take(BAD_LINES) {
+            h.log.push(bad_line(conf, line));
+            // whether that is a fan can't be asked yet: at boot the driver may come late (#301)
+            let id = line.split('\t').next().unwrap_or_default();
+            if (1..=100).contains(&id.len()) {
+                h.notes.insert(id.into(), BAD_NOTE.into());
+            }
+        }
+        if let Some(more @ 1..) = bad.len().checked_sub(BAD_LINES) {
+            h.log.push(format!("ignored {more} more bad lines"));
+        }
         h.pending = settings;
         h.retry_pending(0.0, true);
         h
@@ -296,11 +321,13 @@ impl Helper {
         }
         // each stays in `pending` (and so in fans.conf) until its enable succeeds
         for (id, s) in self.pending.clone() {
-            if let Err(e) = self.enable(&id, s)
-                && log
-            {
-                self.log
-                    .push(format!("{id}: not taken back yet, retrying: {e}"));
+            if let Err(e) = self.enable(&id, s) {
+                if log {
+                    let id = quoted(&id);
+                    self.log
+                        .push(format!("{id}: not taken back yet, retrying: {e}"));
+                }
+                self.notes.insert(id, e); // shown with its curve, once its fan is there
             }
         }
     }
@@ -312,6 +339,15 @@ impl Helper {
 
     fn backend(&mut self, id: &str) -> Option<&mut Box<dyn Backend>> {
         self.backends.iter_mut().find(|b| b.owns(id))
+    }
+
+    /// Whether the card controls its fan `id` now. None for any other id, or if it can't be read.
+    fn gpu_automatic(&mut self, id: &str) -> Option<bool> {
+        let gpu = |(f, kind): &(String, FanKind)| f == id && matches!(kind, FanKind::Gpu { .. });
+        if !self.offered().iter().any(gpu) {
+            return None;
+        }
+        self.backend(id)?.automatic(id).ok()
     }
 
     fn offered(&mut self) -> Vec<(String, FanKind)> {
@@ -328,7 +364,7 @@ impl Helper {
             .map(|(_, k)| k)
             .ok_or("not a fan this helper can control")?;
         if !self.all_sensors().iter().any(|s| s.id == setting.sensor) {
-            return Err(format!("no sensor {}", setting.sensor));
+            return Err(format!("no sensor {}", quoted(&setting.sensor)));
         }
         // an entry left by a failed restore holds the real original: never overwrite it
         if !self.ctl.update(id, setting.clone()) && !self.state.saved.contains_key(id) {
@@ -363,12 +399,16 @@ impl Helper {
     /// any restore entry a failed restore kept go too.
     pub fn release(&mut self, id: &str) -> Result<(), String> {
         if !self.state.saved.contains_key(id) {
-            if !self.settings.contains_key(id) && !self.pending.contains_key(id) {
+            if !self.settings.contains_key(id)
+                && !self.pending.contains_key(id)
+                && self.gpu_automatic(id) != Some(false)
+            {
                 // the app takes "not controlled" for done, so an earlier change that isn't in
                 // the file yet has to get there first
                 if self.unsaved {
                     self.save_conf()?;
                 }
+                self.notes.remove(id);
                 return Err("not controlled".into());
             }
             // left to another program (D2), but now it's to be automatic; a card that isn't
@@ -637,12 +677,19 @@ impl Helper {
         let fans: Vec<Value> = offered
             .iter()
             .map(|(id, kind)| {
+                let automatic = match self.ctl.fans().contains_key(id) {
+                    true => None,
+                    false => self.gpu_automatic(id),
+                };
                 let f = self.ctl.fans().get(id);
+                // a curve that can't start yet is the user's all the same
+                let set = self.settings.get(id).or(self.pending.get(id));
                 json!({
                     "id": id,
                     "kind": match kind { FanKind::Gpu { .. } => "gpu", FanKind::Header { .. } => "header" },
                     "floor": kind.floor(),
                     "controlled": f.is_some(),
+                    "automatic": automatic,
                     "phase": f.map(|f| match f.phase {
                         Phase::ProveFull { .. } => "proving: full speed",
                         Phase::ProveFollow { .. } => "proving: following the curve",
@@ -650,8 +697,8 @@ impl Helper {
                     }),
                     "duty": f.and_then(|f| f.duty),
                     "speed": f.and_then(|f| f.speed),
-                    "sensor": self.settings.get(id).map(|s| s.sensor.clone()),
-                    "curve": self.settings.get(id).map(|s| s.curve.points().to_vec()),
+                    "sensor": set.map(|s| s.sensor.clone()),
+                    "curve": set.map(|s| s.curve.points().to_vec()),
                     "note": self.stranded.get(id).or(self.notes.get(id)),
                 })
             })
@@ -663,6 +710,7 @@ impl Helper {
             .collect();
         json!({
             "failsafe": self.ctl.in_failsafe(),
+            "unsaved": self.unsaved,
             "fans": fans,
             "sensors": sensors,
             "note": BEST_EFFORT,
@@ -1022,6 +1070,38 @@ mod tests {
         );
     }
 
+    /// #848: another program left the fan at a fixed speed. The helper lets it be, until the user
+    /// picks Automatic; the card's own fan is never written.
+    #[test]
+    fn automatic_takes_a_fan_back_from_another_program() {
+        let (g, p) = (FakeGpu::new(50), Paths::new("held"));
+        g.s.borrow_mut().fans[0] = (POLICY_MANUAL, 35);
+        let mut h = helper(&g, &p);
+        run_for(&mut h, 0..5);
+        let automatic = |h: &mut Helper| {
+            let status = h.status();
+            [0, 1].map(|i| status["fans"][i]["automatic"].clone())
+        };
+        assert_eq!(automatic(&mut h), [json!(false), json!(true)]);
+        let release = |fan| format!(r#"{{"cmd":"release","channel":"nvml@{PCI}/fan{fan}"}}"#);
+        assert!(h.handle(&release(1)).contains("not controlled"));
+        assert!(g.s.borrow().writes.is_empty(), "left alone until now");
+        assert!(h.handle(&release(0)).contains(r#""ok":true"#));
+        assert!(h.handle(&release(0)).contains("not controlled"), "once");
+        run_for(&mut h, 5..10);
+        assert_eq!(
+            g.s.borrow().writes,
+            [format!("SetDefaultFanSpeed_v2({PCI}, 0)")]
+        );
+        assert_eq!(automatic(&mut h), [json!(true), json!(true)]);
+        g.s.borrow_mut().fans[0] = (POLICY_MANUAL, 35);
+        g.s.borrow_mut().fail = true;
+        assert!(
+            h.handle(&release(0)).contains("not controlled"),
+            "unreadable"
+        );
+    }
+
     #[test]
     fn dropping_the_helper_hands_back_but_keeps_the_curve() {
         let (g, p) = (FakeGpu::new(50), Paths::new("drop"));
@@ -1325,6 +1405,64 @@ mod tests {
         assert!(h.handle(&curve_req()).contains(r#""ok":true"#));
         let kept = fs::read_to_string(p.conf()).unwrap();
         assert!(kept.contains(&line(1)), "{kept}");
+    }
+
+    /// #409, and the page says so, also when the driver comes late, until the user picks a curve
+    /// or Automatic. A file full of rubbish doesn't fill the log.
+    #[test]
+    fn a_fan_whose_line_cant_be_read_says_so() {
+        let (g, p) = (FakeGpu::new(50), Paths::new("bad-note"));
+        let line =
+            |fan: u8, end: &str| format!("nvml@{PCI}/fan{fan}\tnvml@{PCI}/temp\t0\t40:30 {end}\n");
+        let rubbish = format!("\x1b[31m{}\n", "x".repeat(5000)).repeat(100);
+        fs::write(p.conf(), line(0, "70:75%") + &line(1, "70:80") + &rubbish).unwrap();
+        let start = || {
+            let mut h = Helper::start(Vec::new(), &p.state(), &p.conf());
+            let gpu = g.clone();
+            h.add_when_ready(move || Some(Box::new(Nvidia::new(gpu.clone()))));
+            h.tick(10.0);
+            assert_eq!(note(&mut h), BAD_NOTE);
+            assert_eq!(h.ctl.fans().len(), 1, "the other fan has its curve");
+            h
+        };
+        let mut h = start();
+        let log = h.take_log().join("\n");
+        assert!(
+            log.contains("70:75%") && log.contains("ignored 81 more"),
+            "{log}"
+        );
+        assert!(log.len() < 10_000 && !log.contains('\x1b'), "{log}");
+        assert!(h.handle(&curve_req()).contains(r#""ok":true"#));
+        assert_eq!(note(&mut h), "");
+        drop(h);
+
+        fs::write(p.conf(), line(0, "70:75%") + &line(1, "70:80")).unwrap();
+        let release = format!(r#"{{"cmd":"release","channel":"{}"}}"#, fan0());
+        let mut h = start();
+        assert!(h.handle(&release).contains("not controlled"));
+        assert_eq!(note(&mut h), "");
+        assert_eq!(
+            fs::read_to_string(p.conf()).unwrap(),
+            line(1, "70:80"),
+            "for good"
+        );
+    }
+
+    #[test]
+    fn a_curve_that_follows_an_unknown_sensor_says_so_and_stays_in_the_file() {
+        let (g, p) = (FakeGpu::new(50), Paths::new("bad-sensor"));
+        let line = format!("{}\tnvml@{PCI}/tmep\x1b\t0\t40:30 70:80\n", fan0());
+        fs::write(p.conf(), &line).unwrap();
+        let mut h = helper(&g, &p);
+        let shown = note(&mut h);
+        assert!(
+            shown.contains(r#"no sensor "nvml@"#) && shown.contains("tmep"),
+            "{shown}"
+        );
+        assert!(!shown.contains('\x1b') && !h.take_log().join("").contains('\x1b'));
+        assert_eq!(fs::read_to_string(p.conf()).unwrap(), line);
+        assert!(h.handle(&curve_req()).contains(r#""ok":true"#));
+        assert_eq!(note(&mut h), "");
     }
 
     /// #409: a curves file that can't be read isn't one without curves.

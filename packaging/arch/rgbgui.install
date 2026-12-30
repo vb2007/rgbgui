@@ -12,6 +12,16 @@ That keeps your settings, removes its login autostart and turns the fan helper o
 MSG
 }
 
+# Says $1 about each of our files that somebody copied to /etc by hand, where it counts instead of
+# the package's (#850).
+in_etc() {
+    for f in /etc/udev/rules.d/70-rgbgui.rules /etc/modules-load.d/rgbgui-i2c.conf; do
+        if [ -e "$f" ]; then echo "$f $1"; fi
+    done
+}
+overrides="overrides the package's copy. If you put it there because devices showed
+\"No permission\", copy the new one from /usr/lib over it; otherwise delete it."
+
 post_install() {
     cat <<MSG
 Log out and back in, or reboot, so your user can open the devices.
@@ -24,6 +34,7 @@ out and back in:
 To restore your saved device settings at login, run this as yourself, without sudo:
   systemctl --user enable rgbgui-apply.service
 MSG
+    in_etc "$overrides"
     other_copy
 }
 
@@ -37,13 +48,15 @@ post_upgrade() {
     if ! others_helper && systemctl is-active --quiet rgbgui-fand.service 2>/dev/null; then
         echo "The fan helper keeps running as the old version until you reboot."
     fi
+    in_etc "$overrides"
     other_copy
 }
 
 # While the program is still there: stopping the helper hands its fans back.
 pre_remove() {
     if others_helper; then
-        echo "The fan helper belongs to the copy in /usr/local and was left alone."
+        echo "The fan helper was left alone, as its unit is now the one of the copy in /usr/local. If it was"
+        echo "started from this package, the old program runs until you reboot."
         return 0
     fi
     systemctl disable $units 2>/dev/null || true
@@ -54,6 +67,9 @@ pre_remove() {
 
 post_remove() {
     echo "Kept: your settings in ~/.config/rgbgui, fan curves in /etc/rgbgui and the rgbgui group."
+    in_etc "is still there and counts at every boot. If you put it there for RGB GUI, delete it."
+    # the same link starts the unit of a copy in /usr/local
+    if [ -e /usr/local/lib/systemd/user/rgbgui-apply.service ]; then return 0; fi
     # systemctl --user disable would do it too, but with an error, as the unit is gone by now
     echo "If you turned on restoring at login, a later install turns it on again, unless you run this as"
     echo "yourself: rm ~/.config/systemd/user/graphical-session.target.wants/rgbgui-apply.service"
