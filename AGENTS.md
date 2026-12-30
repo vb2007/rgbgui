@@ -151,6 +151,14 @@ gh pr view --json closingIssuesReferences   # check that the issue is linked
 
 `.github/pull_request_template.md` has the same `Closes #` line.
 
+### 5. Release from a branch
+
+The Release workflow runs on `main`, or on a branch named `release-*`, such as `release-1.3`.
+Use such a branch when a version waits for its last tests and `main` has to move on.
+Changes reach it through PRs too, with the release branch as their base.
+GitHub runs the branch's own `release.yml`.
+After the release, a PR brings the branch back into `main`.
+
 ## Build and Run
 
 Run cargo in `source/`:
