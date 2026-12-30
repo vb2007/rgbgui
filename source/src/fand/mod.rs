@@ -87,7 +87,8 @@ const RETRY_EVERY: f64 = 10.0;
 const WELL_FOR: f64 = 30.0;
 const TAKE_BACKS: u8 = 3;
 const KEPT_FOR: f64 = 3600.0;
-/// Loops (1 s each) after a hand-back in which a card that still says "manual" isn't believed.
+/// Loops (1 s each) after a hand-back in which a card that still says "manual" isn't believed,
+/// neither for what `status` shows nor for taking the fan back.
 const HAND_BACK_SHOWS: u8 = 4;
 
 /// Ends the note of a fan that isn't taken back by itself (#767). The page replaces "it's on
@@ -595,11 +596,13 @@ impl Helper {
         if !self.ctl.cool_enough(id, kind, &self.sensors) {
             return Ok(false);
         }
+        let just_handed_back = self.handed_back.contains_key(id);
         let Some(b) = self.backend(id) else {
             return Ok(false);
         };
         match b.automatic(id) {
             Ok(true) => Ok(b.read(id, None).is_ok_and(|r| r.speed.is_some())),
+            Ok(false) if just_handed_back => Ok(false),
             Ok(false) => {
                 Err("another program changed this fan; it was left as that program set it".into())
             }
@@ -1162,14 +1165,36 @@ mod tests {
         g.s.borrow_mut().slow_default = true;
         assert!(!run_for(&mut h, 20..21));
         g.s.borrow_mut().fail_speed = false;
+        assert!(!run_for(&mut h, 21..23)); // still "manual" for two rounds
         g.s.borrow_mut().fans[0] = (0, 40); // now the hand-back shows
-        let taken = (21..60).find(|t| run_for(&mut h, *t..*t + 1));
-        assert_eq!(taken, Some(51), "{:?}", h.notes);
+        let taken = (23..60).find(|t| run_for(&mut h, *t..*t + 1));
+        assert_eq!(taken, Some(53), "{:?}", h.notes);
         assert_eq!(
             g.s.borrow().fans[0],
             (POLICY_MANUAL, 100),
             "written at once"
         );
+    }
+
+    /// A card that stays "manual" after the hand-back is another program's, from the fourth round on.
+    #[test]
+    fn a_fan_that_stays_manual_after_a_hand_back_is_left_to_another_program() {
+        let (g, p) = (FakeGpu::new(50), Paths::new("stays-manual"));
+        let mut h = helper(&g, &p);
+        h.handle(&curve_req());
+        run_for(&mut h, 0..20);
+        g.s.borrow_mut().fail_speed = true;
+        g.s.borrow_mut().slow_default = true;
+        assert!(!run_for(&mut h, 20..21));
+        g.s.borrow_mut().fail_speed = false;
+        g.s.borrow_mut().writes.clear();
+        let mut blamed = |t| {
+            run_for(&mut h, t..t + 1);
+            note(&mut h).contains("another program changed this fan")
+        };
+        assert_eq!((21..60).find(|t| blamed(*t)), Some(24));
+        assert!(!run_for(&mut h, 25..90));
+        assert_eq!(g.s.borrow().writes, [""; 0], "left alone");
     }
 
     /// #848: another program left the fan at a fixed speed. The helper lets it be, until the user
