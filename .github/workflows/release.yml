@@ -71,8 +71,55 @@ jobs:
           path: dist/
           if-no-files-found: error
 
-  release:
+  # Installs, upgrades and removes the finished package, also in a dry run. 26.04 has the Rust basic tools.
+  install:
     needs: [check, build]
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        image: ["ubuntu:22.04", "ubuntu:26.04"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: rgbgui-${{ needs.check.outputs.version }}
+          path: dist/
+      - name: Install test
+        run: |
+          docker run --rm -e PREP='apt-get update && apt-get install -y libfontconfig1 desktop-file-utils systemd' \
+            -v "$PWD/dist:/pkg:ro" -v "$PWD/packaging/check/install-test.sh:/t.sh:ro" ${{ matrix.image }} sh /t.sh
+
+  # The Arch Linux package, made from the finished one and tested, also in a dry run.
+  arch:
+    needs: [check, build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: rgbgui-${{ needs.check.outputs.version }}
+          path: dist/
+      - name: Build the package
+        run: |
+          docker run --rm --network none -v "$PWD/dist:/dist" -v "$PWD/packaging/arch:/arch:ro" \
+            archlinux:base-devel@sha256:b24d40a3edadc14246e3a45f250e92e4f3b64a2ba56d0ba9af91e22e3f5f9dd8 \
+            sh /arch/build-package.sh
+      # On today's Arch, as a user would have it, not the image above. If Arch's servers or packages
+      # are at fault, run the failed jobs again later: the finished package stays the same.
+      - name: Install, upgrade and remove it
+        run: |
+          docker run --rm -v "$PWD/dist:/dist:ro" -v "$PWD/packaging/arch:/arch:ro" \
+            -v "$PWD/packaging/check/arch-test.sh:/t.sh:ro" archlinux:base-devel sh /t.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rgbgui-${{ needs.check.outputs.version }}-arch
+          path: |
+            dist/*.pkg.tar.zst
+            dist/SHA256SUMS-arch
+          if-no-files-found: error
+
+  release:
+    needs: [check, build, install, arch]
     if: ${{ !inputs.dry_run }}
     runs-on: ubuntu-latest
     permissions:
@@ -87,6 +134,10 @@ jobs:
         with:
           name: rgbgui-${{ needs.check.outputs.version }}
           path: dist/
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: rgbgui-${{ needs.check.outputs.version }}-arch
+          path: dist/
       - name: Refuse an existing tag
         run: packaging/check-tag.sh "v$VERSION"
       # The notes start with the install steps, then GitHub's generated list of changes,
@@ -97,4 +148,5 @@ jobs:
           case $VERSION in *-*) pre=true ;; *) pre=false ;; esac
           gh release create "v$VERSION" --prerelease=$pre --target "$GITHUB_SHA" --generate-notes \
             --notes-file dist/release-notes.md \
-            "dist/rgbgui-$VERSION-x86_64-linux.tar.gz" dist/SHA256SUMS
+            "dist/rgbgui-$VERSION-x86_64-linux.tar.gz" dist/SHA256SUMS \
+            dist/*.pkg.tar.zst dist/SHA256SUMS-arch

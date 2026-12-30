@@ -27,6 +27,7 @@ pub mod resume;
 pub mod scene;
 pub mod signals;
 pub mod transport;
+pub mod tray_host;
 pub mod worker;
 
 /// Tries a check with a time limit up to 20 times. A busy machine makes some tries late, a fault

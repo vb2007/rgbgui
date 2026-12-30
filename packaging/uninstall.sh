@@ -9,7 +9,8 @@ usage() {
     echo "Use the same --prefix as for install.sh (default /usr/local)."
     echo "It stops the fan helper first, which hands its fans back."
     echo "--purge also deletes your settings in ~/.config/rgbgui, the fan helper's curves in"
-    echo "/etc/rgbgui and the rgbgui group, unless another install still uses them."
+    echo "/etc/rgbgui and the rgbgui group, unless another install still uses them. If you set"
+    echo "XDG_CONFIG_HOME, pass it on: sudo XDG_CONFIG_HOME=\"\$XDG_CONFIG_HOME\" ./uninstall.sh"
 }
 
 prefix=/usr/local
@@ -46,6 +47,7 @@ fi
 # explicit --restore covers a helper that was started by hand. But the units can be those of
 # another install (a second --prefix): its helper, curves and group stay (#428).
 fand=$prefix/lib/rgbgui/rgbgui-fand
+real=$(realpath -m -- "$prefix")
 units="rgbgui-fand.socket rgbgui-fand.service"
 # The helper that runs, as install.sh asks, else the one the unit starts: a second copy's unit can
 # hide the running one's, and a unit edited by hand can start it through another program. Only an
@@ -69,9 +71,18 @@ else
         # shellcheck disable=SC2086 # two names
         systemctl disable --now $units 2>/dev/null || true
     fi
-    if [ -x "$fand" ]; then
-        "$fand" --restore || echo "warning: the fan helper couldn't hand every fan back; reboot to reset them" >&2
-    fi
+    # Only from the folders systemd reads. The helper can't run from others, and there somebody else
+    # can have put another program in its place (#752).
+    case $real in
+        "$(realpath -m /usr)" | "$(realpath -m /usr/local)")
+            if [ -x "$real/lib/rgbgui/rgbgui-fand" ]; then
+                "$real/lib/rgbgui/rgbgui-fand" --restore ||
+                    echo "warning: the fan helper couldn't hand every fan back; reboot to reset them" >&2
+            fi ;;
+        *) if [ -e /run/rgbgui-fand/state ]; then
+            echo "warning: a fan helper that was started by hand can still hold fans; reboot to reset them" >&2
+        fi ;;
+    esac
     # v1.3.0-rc.1's socket unit leaves its file when it stops (#345).
     rm -f /run/rgbgui-fand.sock
 fi
@@ -93,7 +104,6 @@ rm -f "$prefix/bin/rgbgui" \
     "$prefix/lib/modules-load.d/rgbgui-i2c.conf"
 # Drop the folders install.sh made, if empty. Under /usr they belong to the system's packages,
 # and so do /usr/local's bin, lib and share; compare the resolved path, symlinks included.
-real=$(realpath -m -- "$prefix")
 if [ "$real" = /usr ]; then
     rmdir "$prefix/share/doc/rgbgui" 2>/dev/null || true
 else
@@ -172,52 +182,88 @@ remove_entry() {
     fi
 }
 removed=
+xdg=
 if [ -n "$home" ]; then
-    remove_entry "$home/.config"
-    if [ "$user" != root ] && [ -n "${XDG_CONFIG_HOME:-}" ]; then
+    # an absolute path only, as in the app, and not ~/.config again, also through a link
+    if [ "$user" != root ] && [ -n "${XDG_CONFIG_HOME:-}" ] && [ "${XDG_CONFIG_HOME#/}" != "$XDG_CONFIG_HOME" ] &&
+        [ "$(realpath -m -- "$XDG_CONFIG_HOME")" != "$(realpath -m -- "$home/.config")" ]; then
         case $(realpath -ms -- "$XDG_CONFIG_HOME") in
-            "$home"/.config) ;;
-            "$home"/*) remove_entry "$XDG_CONFIG_HOME" ;;
+            "$home"/*) xdg=$XDG_CONFIG_HOME ;;
         esac
     fi
+    remove_entry "$home/.config"
+    if [ -n "$xdg" ]; then remove_entry "$xdg"; fi
 fi
 if [ -n "$removed" ] && [ -n "$other" ]; then
     echo "It started this copy. To restore your settings at login with the other install, $other,"
-    echo "run its install.sh --autostart, with the --prefix you gave it."
+    echo "run its install.sh --autostart, with the --prefix you gave it. If it came as a package, let your"
+    echo "desktop run rgbgui --apply instead."
 fi
 
-config=$home/.config/rgbgui
-if [ -n "$purge" ] && [ -n "$other" ]; then
-    echo "Kept your settings, the fan curves and the rgbgui group for another install: $other"
-elif [ -n "$purge" ]; then
-    groupdel rgbgui 2>/dev/null || true
-    # the helper's curves and state: a reinstall would otherwise bring old curves back
-    if [ -d /etc/rgbgui ]; then
-        rm -rf /etc/rgbgui /run/rgbgui-fand
-        echo "Deleted the fan helper's curves in /etc/rgbgui."
-    fi
-    if [ -n "$home" ] && [ -d "$config" ]; then
+# The app's settings under the config folder $1.
+settings() {
+    config=$1/rgbgui
+    [ -d "$config" ] || return 0
+    seen=1
+    if [ -n "$purge" ]; then
         if as_user rm -rf -- "$config"; then
             echo "Deleted your settings in $config."
         else
             echo "warning: couldn't delete $config as $user; if it's really yours, run: sudo rm -rf $config" >&2
         fi
-    fi
-elif [ -n "$home" ] && [ -d "$config" ]; then
-    if [ -n "$other" ]; then
+    elif [ -n "$other" ]; then
         echo "Kept your settings in $config."
     else
         echo "Kept your settings in $config; run with --purge to delete them."
+    fi
+}
+seen=
+if [ -n "$purge" ] && [ -n "$other" ]; then
+    echo "Kept your settings, the fan curves and the rgbgui group for another install: $other"
+else
+    if [ -n "$purge" ]; then
+        groupdel rgbgui 2>/dev/null || true
+        # the helper's curves and state: a reinstall would otherwise bring old curves back
+        if [ -d /etc/rgbgui ]; then
+            rm -rf /etc/rgbgui /run/rgbgui-fand
+            echo "Deleted the fan helper's curves in /etc/rgbgui."
+        fi
+    fi
+    if [ -n "$home" ]; then
+        settings "$home/.config"
+        if [ -n "$xdg" ]; then settings "$xdg"; fi
+    fi
+    if [ -n "$purge" ] && [ -z "$seen" ] && [ "$user" != root ]; then
+        echo "No settings found${home:+ in $home/.config/rgbgui}. If you set XDG_CONFIG_HOME, delete the rgbgui folder in it yourself."
     fi
 fi
 if [ -z "$found" ]; then
     echo "There is no RGB GUI in $prefix. If yours is somewhere else, use the --prefix you installed"
     echo "it with."
-    exit 0
-fi
-if [ -n "$other" ]; then
+elif [ -n "$other" ]; then
     echo "RGB GUI is uninstalled from $prefix. Another install is still there: $other"
-    exit 0
+else
+    # copied there by hand, as the README says for some systems: theirs, so only named (#752)
+    left=
+    for f in /etc/udev/rules.d/70-rgbgui.rules /etc/modules-load.d/rgbgui-i2c.conf; do
+        if [ -e "$f" ]; then left="$left $f"; fi
+    done
+    if [ -n "$left" ]; then
+        echo "RGB GUI is uninstalled, but these are still there and keep giving device access:$left"
+        echo "If you put them there for RGB GUI: sudo rm$left"
+    else
+        echo "RGB GUI is uninstalled. The device access it gave lasts until a reboot (or a replug, for USB"
+        echo "devices), and i2c-dev stays loaded until the next reboot."
+    fi
 fi
-echo "RGB GUI is uninstalled. The device access it gave lasts until a reboot (or a replug, for USB"
-echo "devices), and i2c-dev stays loaded until the next reboot."
+# What this run left behind (#649).
+if [ -z "$other" ] && [ -n "$found$purge" ]; then
+    if [ "$user" = root ]; then
+        echo "The uninstaller doesn't know your user name, so it looked only for root's own settings and"
+        echo "login autostart. Yours are in ~/.config/rgbgui and ~/.config/autostart/rgbgui-apply.desktop."
+    fi
+    if pgrep -x rgbgui >/dev/null 2>&1; then
+        echo "RGB GUI is still running: quit it (in its tray menu, if there is one) or log out. Until then it"
+        echo "can save settings again.${purge:+ If it does, run this again with --purge.}"
+    fi
+fi

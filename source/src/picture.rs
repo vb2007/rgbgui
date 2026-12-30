@@ -77,7 +77,12 @@ pub fn regular_file(path: &str) -> Result<PathBuf, String> {
 pub fn load(path: &str, w: usize, h: usize) -> Result<Vec<Rgb>, String> {
     let path = path.trim();
     let file = regular_file(path)?;
-    let no = |e: image::ImageError| format!("Couldn't read {path} as a PNG, JPEG or GIF ({e}).");
+    let no = |e: image::ImageError| {
+        format!(
+            "Couldn't read {path}: it isn't a PNG, JPEG or GIF, is damaged, or is larger than \
+             {MAX_SIDE} × {MAX_SIDE} pixels ({e})."
+        )
+    };
     let mut reader = ImageReader::open(&file)
         .map_err(|e| format!("Couldn't open {path}: {e}."))?
         .with_guessed_format()

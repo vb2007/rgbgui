@@ -21,6 +21,7 @@ mod grid;
 mod keymap;
 mod macros;
 mod picture;
+mod record;
 
 slint::include_modules!();
 
@@ -44,7 +45,15 @@ static PRIVATE_TEST_ENV: extern "C" fn() = {
     set
 };
 
-fn main() -> Result<(), Box<dyn Error>> {
+fn main() {
+    // not returned: Rust would print the error's debug form (#718)
+    if let Err(e) = run() {
+        eprintln!("rgbgui: {e}");
+        std::process::exit(1);
+    }
+}
+
+fn run() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let mock = std::env::var_os("RGBGUI_MOCK").is_some();
     // `--scene=off` and other near misses get the usage line, not the window
@@ -124,9 +133,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         &connection,
         move || {
             let tray = close_to_tray.as_ref().and_then(|t| t.upgrade());
-            // and a host still shows the icon (#231): if it went away (waybar quit), hiding
-            // the window would leave the app running invisibly, so close quits as usual
-            tray.is_some_and(|t| t.get_close_to_tray()) && glue::tray_host_ready()
+            tray.is_some_and(|t| glue::hides_to_tray(&t, glue::tray_host_ready))
         },
         quit,
     );
@@ -482,11 +489,7 @@ mod tests {
         let (window_closer, closer) = (guard.closer(), guard.closer());
         let send = move |c| tx.send(c).is_ok();
         guard
-            .on_request(move |request| match request {
-                Request::Apply(ack) if closer.is_closing() => ack.closing(),
-                Request::Apply(ack) => queue(&send, Command::Restore, ack),
-                _ => panic!("not the apply expected"),
-            })
+            .on_request(request_handler(slint::Weak::default(), closer, send))
             .unwrap();
         let here = || panic!("restored beside a running instance");
         assert_eq!(apply_command(&apply, false, || Ok(dir.clone()), here), 0);

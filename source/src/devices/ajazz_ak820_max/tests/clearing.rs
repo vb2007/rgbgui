@@ -109,11 +109,6 @@ fn a_reset_then_clears_place_by_place() {
     dev.set("factory_reset@3", &Value::Trigger).unwrap();
     let reset = dev.pacing.last_transfer;
     assert!(latest_reset_backup(&dev.reset_root).is_some());
-    let e = dev.controls().unwrap_err(); // a refresh meanwhile
-    assert!(
-        e.to_string().contains("its screen is cleared after that"),
-        "{e}"
-    );
     assert!(dev.unsaved().unwrap().contains("still being cleared"));
     slices(&mut dev, |d| d.link.is_some());
     assert_eq!(
@@ -340,7 +335,7 @@ fn a_keyboard_that_stays_away_after_the_reset_ends_the_clearing() {
 #[test]
 fn an_upload_and_a_clearing_forget_each_other() {
     let mut dev = sim(&[]);
-    dev.animation_note = "Sent 2 frames.".into();
+    dev.animation_note = "Sent 2 frames in the last upload.".into();
     dev.set("clear_screen@2", &Value::Trigger).unwrap();
     assert!(dev.animation_note.is_empty());
     dev.set(STOP, &Value::Trigger).unwrap();

@@ -1,5 +1,6 @@
 import { ComboBox, ListView, Palette } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
+import { Backend } from "../model.slint";
 import { Edge, ScrollThumb } from "../edge.slint";
 
 // The window's height, for placing a drop-down's list (#232). AppWindow keeps it up to date;
@@ -241,6 +242,14 @@ export component FitComboBox inherits Rectangle {
             enabled: root.enabled && !root.wheel;
             accessible-label: root.label;
             accessible-description: root.description;
+            init => {
+                if Backend.take-focus(root.aid) {
+                    self.focus();
+                }
+            }
+            changed has-focus => {
+                Backend.note-focus(root.aid, self.has-focus);
+            }
             accessible-id: root.aid;
             accessible-expanded: root.open;
             accessible-action-expand => {

@@ -254,7 +254,7 @@ impl Device for Mock {
         }
         if start.elapsed() >= ANIMATION_FRAME * frames as u32 {
             self.animation = None;
-            self.animation_note(format!("Sent {frames} frames."));
+            self.animation_note(format!("Sent {frames} frames in the last upload."));
         }
         Ok(true)
     }
@@ -285,7 +285,7 @@ impl Device for Mock {
             ]),
             ("mock:keyboard", Scene::Rainbow) => ScenePlan::close(
                 vec![set("mode", Value::Index(2))],
-                "a wave in the keyboard's own colours",
+                "as a wave in the keyboard's own colours",
             ),
             ("mock:keyboard", Scene::TwoColour(a, _)) => ScenePlan::close(
                 vec![set("mode", Value::Index(1)), set("color", Value::Color(a))],
@@ -296,7 +296,7 @@ impl Device for Mock {
             }
             ("mock:mouse", Scene::Off) => ScenePlan::close(
                 vec![set("color", Value::Color([0, 0, 0]))],
-                "no off switch: the logo is set to black",
+                "the mouse has no off switch: the logo is set to black",
             ),
             ("mock:mouse", _) => {
                 ScenePlan::unsupported("the logo has a single colour and no effects")
@@ -513,10 +513,18 @@ fn mouse() -> Vec<Control> {
         "DPI down",
         "Disabled",
     ];
-    let buttons = names
+    // one wide key per button, as the G502's
+    let keys = names
         .iter()
         .enumerate()
-        .map(|(i, n)| (n.to_string(), i.min(7)))
+        .map(|(i, n)| Key {
+            label: n.to_string(),
+            x: 0.0,
+            y: i as f32,
+            w: 4.0,
+            h: 1.0,
+            led_index: 0,
+        })
         .collect();
     vec![
         Control::new("dpi", "DPI", slider(1600.0, 100.0, 25600.0, 50.0, "dpi")).group("Sensor"),
@@ -530,9 +538,11 @@ fn mouse() -> Vec<Control> {
         Control::new(
             "buttons",
             "Buttons",
-            Kind::ButtonMap {
-                buttons,
-                actions: actions.iter().map(|s| s.to_string()).collect(),
+            Kind::KeyMap {
+                keys,
+                actions: (0..names.len()).map(|i| Some(Action::Named(i))).collect(),
+                options: actions.map(String::from).to_vec(),
+                max_keys: 9,
             },
         )
         .group("Buttons"),
@@ -653,6 +663,7 @@ fn macros() -> Kind {
         buttons: 5,
         max_bytes: 64,
         max_total: 96,
+        keeps_unread: false,
         size: MacroSize(mock_macro_size),
     }
 }
@@ -768,10 +779,6 @@ mod tests {
                 step: 0.0,
                 unit: String::new(),
                 options: vec![],
-            },
-            Kind::ButtonMap {
-                buttons: vec![],
-                actions: vec![],
             },
             keymap(),
             macros(),

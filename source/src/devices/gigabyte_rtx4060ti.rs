@@ -202,7 +202,7 @@ struct Gpu {
     open: Open,
     bus: Option<Box<dyn Bus>>,
     firmware: Option<Identity>,
-    /// What we last wrote; the device can't report it.
+    /// What we last wrote in full; the device can't report it.
     state: Vec<Control>,
     /// The last change failed, so the card may show only part of it: Save would keep that for
     /// good (#336). Cleared by a change that was written in full.
@@ -210,10 +210,14 @@ struct Gpu {
     /// How long the PC had slept when a change was last written in full. A sleep since then may
     /// have brought back the card's saved lighting, which Save would store again (#431).
     slept: Option<Duration>,
+    /// Whether the last look sent is the saved one; None before the first change or save.
+    saved: Option<bool>,
     /// `resume::asleep`, except in tests.
     asleep: fn() -> Duration,
 }
 
+/// The group of the save button, so that the reason why it's off stands right above it.
+const CARD: &str = "Card";
 const SAVE_OFF: &str = "saving is off, because the last change may be only partly on the card. Change the lighting again first";
 const SAVE_OFF_SLEPT: &str = "saving is off, because the card may have lost the last change while the PC slept. Change the lighting again first";
 
@@ -225,9 +229,6 @@ const DEFAULTS: [(&str, Value); 3] = [
     ("speed", Value::Number(6.0)),
     ("brightness", Value::Number(BRIGHTNESS_MAX as f32)),
 ];
-
-/// The controls whose values live on the card.
-const DEVICE_STATE: [&str; 4] = ["mode", "color", "speed", "brightness"];
 
 fn initial_state() -> Vec<Control> {
     let slider = |max: f32| Kind::Slider {
@@ -252,7 +253,7 @@ fn initial_state() -> Vec<Control> {
         Control::new("raw_color", "Raw colour", Kind::Toggle(Some(false))).help(
             "Sends the colour exactly as chosen. Off, it's dimmed as Gigabyte Control Center does.",
         ),
-        Control::new("save", "Save to card", Kind::Action),
+        Control::new("save", "Save to card", Kind::Action).group(CARD),
     ]
 }
 
@@ -266,6 +267,7 @@ impl Gpu {
             state: initial_state(),
             change_failed: false,
             slept: None,
+            saved: None,
             asleep: resume::asleep,
         }
     }
@@ -291,21 +293,11 @@ impl Gpu {
         let bus = self.bus()?;
         let result = frames.iter().try_for_each(|f| bus.write(f));
         if result.is_err() {
-            // A partial sequence leaves the card in an unknown state.
+            // The page keeps the last look written in full, and every change sends a whole one.
             self.bus = None;
-            self.state = initial_state_keeping_host(&self.state);
         }
         result
     }
-}
-
-/// A fresh state that keeps host-only settings.
-fn initial_state_keeping_host(old: &[Control]) -> Vec<Control> {
-    let mut s = initial_state();
-    for c in s.iter_mut().filter(|c| !DEVICE_STATE.contains(&&*c.id)) {
-        c.kind = kind(old, &c.id).clone();
-    }
-    s
 }
 
 fn kind<'a>(state: &'a [Control], id: &str) -> &'a Kind {
@@ -413,13 +405,16 @@ impl Device for Gpu {
         let mut list: Vec<_> = self.state.iter().filter(shown).cloned().collect();
         let save = list.iter_mut().find(|c| c.id == "save");
         if let Some(save) = save {
-            *save = save.clone().unavailable(self.save_off());
+            let off = self.save_off();
+            // about equally long, so that the page doesn't move
+            let help = match self.saved.filter(|_| off.is_none()) {
+                None => "Keeps the lighting through a power-off.",
+                Some(false) => "Not saved: this look is lost at power-off.",
+                Some(true) => "Saved: this look stays after a power-off.",
+            };
+            *save = save.clone().help(help).unavailable(off);
         }
-        list.push(Control::new(
-            "firmware",
-            "Controller firmware",
-            Kind::Readout(fw),
-        ));
+        list.push(Control::new("firmware", "Controller firmware", Kind::Readout(fw)).group(CARD));
         Ok(list)
     }
 
@@ -434,7 +429,7 @@ impl Device for Gpu {
             // a press can already be queued when the change before it fails
             return match self.save_off() {
                 Some(why) => Err(refusal(io::ErrorKind::Other, why)),
-                None => self.write_all(&[SAVE]),
+                None => self.write_all(&[SAVE]).map(|()| self.saved = Some(true)),
             };
         }
         // Raw colour is host-only: resend only when it changes what the card shows.
@@ -445,6 +440,7 @@ impl Device for Gpu {
             // before the first frame: a sleep between two of them counts too
             let slept = (self.asleep)();
             self.bus()?; // a failure here sent no frame, so Save stays as it was
+            self.saved = Some(false);
             let written = self.write_all(&frames);
             self.change_failed = written.is_err();
             written?;
@@ -481,11 +477,11 @@ fn scene_plan(scene: &Scene) -> ScenePlan {
         Scene::Static(c) => ScenePlan::exact(vec![bright, mode(0), color(c)]),
         Scene::Rainbow => ScenePlan::close(
             vec![bright, mode(4)],
-            "the card's own colour cycle, where red shows only briefly",
+            "as the card's own colour cycle, where red shows only briefly",
         ),
         Scene::TwoColour(a, _) => ScenePlan::close(
             vec![mode(1), color(a)],
-            "one zone and no two-colour effect: the logo pulses in the first colour",
+            "the card has one zone and no two-colour effect: the logo pulses in the first colour",
         ),
     }
 }
@@ -708,22 +704,27 @@ mod tests {
     }
 
     #[test]
-    fn partial_write_failure_forgets_device_state_and_reopens() {
+    fn a_failed_write_keeps_the_last_whole_look_and_reopens() {
         let mut g = gpu();
         g.set("raw_color", &Value::Bool(true)).unwrap();
         g.set("color", &Value::Color([9, 9, 9])).unwrap();
         take_log();
+        let before = g.state.clone();
         FAKE.with_borrow_mut(|f| f.fail_at = Some(1)); // the 88 frame
         assert!(g.set("brightness", &Value::Number(10.0)).is_err());
-        assert!(DEVICE_STATE.iter().all(|id| is_unknown(kind(&g.state, id))));
-        assert_eq!(kind(&g.state, "raw_color"), &Kind::Toggle(Some(true)));
+        assert_eq!(g.state, before);
         assert!(g.bus.is_none());
-        g.set("mode", &Value::Index(4)).unwrap();
-        assert_eq!(
-            take_log()[1],
-            IDENTIFY.to_vec(),
-            "re-identified after reopening"
-        );
+        take_log();
+        g.set("brightness", &Value::Number(10.0)).unwrap();
+        let retried = take_log();
+        assert_eq!(retried[0], IDENTIFY.to_vec(), "after reopening");
+        let mut look = before;
+        apply_value(&mut look, "brightness", &Value::Number(10.0)).unwrap();
+        assert_eq!(retried[1..], commands(&look).unwrap());
+        // a failed Save changes no lighting
+        FAKE.with_borrow_mut(|f| f.fail_at = Some(0));
+        assert!(g.set("save", &Value::Trigger).is_err());
+        assert_eq!(g.state, look);
     }
 
     #[test]
@@ -771,7 +772,6 @@ mod tests {
             take_log();
             assert_eq!(save(&mut g).unavailable.as_deref(), Some(SAVE_OFF));
             // nor does what never reaches the card turn it on again
-            g.set("raw_color", &Value::Bool(frame == 0)).unwrap();
             g.set("speed", &Value::Number(99.0)).unwrap_err();
             let refused = g.set("save", &Value::Trigger).unwrap_err();
             assert_eq!(refused.to_string(), SAVE_OFF);
@@ -787,6 +787,27 @@ mod tests {
         g.set("save", &Value::Trigger).unwrap_err();
         g.set("save", &Value::Trigger).unwrap();
         assert_eq!(take_log(), [IDENTIFY.to_vec(), SAVE.to_vec()]);
+    }
+
+    #[test]
+    fn the_save_button_says_whether_the_look_is_saved() {
+        let help = |g: &mut Gpu| {
+            let mut list = g.controls().unwrap().into_iter();
+            list.find(|c| c.id == "save").unwrap().help.unwrap()
+        };
+        let mut g = gpu();
+        const FOR: &str = "Keeps the lighting through a power-off.";
+        assert_eq!(help(&mut g), FOR);
+        g.set("color", &Value::Color([0xFF, 0, 0])).unwrap();
+        assert!(help(&mut g).starts_with("Not saved"));
+        g.set("save", &Value::Trigger).unwrap();
+        assert!(help(&mut g).starts_with("Saved"));
+        take_log();
+        FAKE.with_borrow_mut(|f| f.fail_at = Some(1));
+        g.set("mode", &Value::Index(1)).unwrap_err();
+        assert_eq!(help(&mut g), FOR, "off: its reason is beside it");
+        g.set("mode", &Value::Index(1)).unwrap();
+        assert!(help(&mut g).starts_with("Not saved"));
     }
 
     #[test]

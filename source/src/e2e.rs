@@ -6,10 +6,10 @@
 //!
 //! One `#[test]`, because the platform can only be set once per process.
 
-use crate::{AppWindow, Backend, Control, ControlKind};
+use crate::{AppWindow, Backend, Control, ControlKind, Device};
 use i_slint_backend_testing::{ElementHandle, ElementQuery};
 use slint::platform::PointerEventButton;
-use slint::{Color, ComponentHandle, Model};
+use slint::{Color, ComponentHandle, Model, ModelRc, VecModel};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::task::{Poll, Waker};
@@ -410,7 +410,6 @@ async fn scenario() {
         ControlKind::PerKey,
         ControlKind::Strip,
         ControlKind::PerKeyValue,
-        ControlKind::ButtonMap,
         ControlKind::KeyMap,
         ControlKind::Picture,
         ControlKind::Animation,
@@ -457,13 +456,8 @@ async fn scenario() {
     })
     .await;
     set(&ui, "mock:mouse/buttons/5", "Disabled");
-    until("binding", || {
-        control(&ui, "mock:mouse", "buttons")
-            .bindings
-            .row_data(5)
-            .unwrap()
-            .action
-            == 7
+    until("button set", || {
+        value(&ui, "mock:mouse/buttons/5") == "Disabled"
     })
     .await;
 
@@ -701,6 +695,14 @@ async fn scenario() {
     press(&ui, "mock:keyboard/layer1/7");
     by_label(&ui, "A key combination").invoke_accessible_default_action();
     pick_key("l shift", "L Shift");
+    // the focus stays in the search field, so its description says the pick (#632)
+    let said = || {
+        let field = by_label(&ui, "Search Layer 1 keys");
+        field.accessible_description().unwrap_or_default()
+    };
+    assert_eq!(said(), "L Shift");
+    set_by_label(&ui, "Search Layer 1 keys", "no such key");
+    until("No match said", || said() == "No match").await;
     pick_key("z", "Z");
     pick_key("x", "X");
     assert!(
@@ -780,7 +782,7 @@ async fn scenario() {
     // The banner says so to screen readers too; the sidebar's item stays as it was (#511).
     let label = |id| element(&ui, id).accessible_label().unwrap();
     let banner = label("status:mock:keyboard");
-    assert_eq!(banner, format!("Not changed: {}", kb.message));
+    assert_eq!(banner, format!("Partly changed: {}", kb.message));
     let item = element(&ui, "device:mock:keyboard").accessible_description();
     assert_eq!(item.unwrap(), "Ready, mock:keyboard");
     assert_eq!(action(fn_key), fn_before);
@@ -828,6 +830,19 @@ async fn scenario() {
             .to_string()
     };
     assert!(summary().contains("3 steps"), "{}", summary());
+    // #749: the list of slots changes, as when the macros load: still none is picked
+    let slot_box = || by_label(&ui, "Macros slot").accessible_description();
+    assert_eq!(slot_box().as_deref(), Some("none picked"));
+    let read = control(&ui, "mock:keyboard", "macros");
+    let loading = Control {
+        slots: slint::ModelRc::from(["Macro 1 — not read", "Macro 2 — empty"].map(Into::into)),
+        ..read.clone()
+    };
+    for c in [loading, read] {
+        replace(&ui, "mock:keyboard", c);
+        sleep(Duration::from_millis(100)).await;
+        assert_eq!(slot_box().as_deref(), Some("none picked"));
+    }
     ui.global::<Backend>()
         .invoke_macro_open("mock:keyboard".into(), "macros".into(), 0);
     by_label(&ui, "Add a step to Macro 1").invoke_accessible_default_action();
@@ -965,6 +980,8 @@ async fn scenario() {
     .await;
 
     number_boxes(&ui).await;
+    recording(&ui, &connection).await;
+    macro_keyboard(&ui).await;
 
     // A write-only controller: everything reads "unknown" until the user sets it, and one
     // write never makes up values for the others.
@@ -1118,8 +1135,67 @@ async fn scenario() {
         colors.row_count() == 40 && colors.iter().all(|c| c == rgb(255, 0, 0))
     })
     .await;
-    // set-led-color: a key's default action paints it with the keyboard's brush (#00c8ff)
+    // each strip keeps its own brush, also over a page change (#740); this page has only one
+    // strip, so a second one is shown until the device's next update
+    let all = devices(&ui);
+    let board = all.iter().find(|d| d.id == "mock:motherboard").unwrap();
+    let rows = board.controls.as_any().downcast_ref::<VecModel<Control>>();
+    rows.unwrap().push(Control {
+        id: "dled2".into(),
+        spoken: "D_LED2".into(),
+        ..control(&ui, "mock:motherboard", "dled1")
+    });
+    let brush = |strip: &str| by_label(&ui, &format!("{strip} brush colour"));
+    for (strip, preset) in [("D_LED1", "Preset blue"), ("D_LED2", "Preset green")] {
+        brush(strip).invoke_accessible_default_action();
+        by_label(&ui, preset).invoke_accessible_default_action();
+        crate::glue::close_popups(&ui);
+    }
+    let shown = |strip: &str| brush(strip).accessible_value().unwrap();
+    assert_eq!([shown("D_LED1"), shown("D_LED2")], ["#0000ff", "#00ff00"]);
+    // a screen reader can set it too, and a text that is no colour changes nothing
+    for text in ["#123456", "red"] {
+        brush("D_LED2").set_accessible_value(text);
+        assert_eq!(shown("D_LED2"), "#123456");
+    }
     select(&ui, "mock:keyboard").await;
+    select(&ui, "mock:motherboard").await;
+    assert_eq!(shown("D_LED1"), "#0000ff", "after another page");
+    by_label(&ui, "Fill all D_LED1");
+    press(&ui, "mock:motherboard/dled1/fill");
+    until("filled with the strip's own brush", || {
+        let colors = control(&ui, "mock:motherboard", "dled1").colors;
+        colors.iter().all(|c| c == rgb(0, 0, 255))
+    })
+    .await;
+    select(&ui, "mock:keyboard").await;
+    // the brush outlasts its page (#652)
+    let backend = ui.global::<Backend>();
+    let brush = backend.get_key_brush();
+    let label = control(&ui, "mock:keyboard", "keys").spoken + " brush colour";
+    by_label(&ui, &label).set_accessible_value("#ff00ff");
+    // a value picked for selected keys doesn't, so the selection goes with it
+    let picked = || {
+        let keys = control(&ui, "mock:keyboard", "actuation").keys;
+        keys.iter().any(|k| k.selected)
+    };
+    press(&ui, "mock:keyboard/actuation/2");
+    assert!(picked());
+    select(&ui, "mock:motherboard").await;
+    select(&ui, "mock:keyboard").await;
+    assert!(!picked(), "selected keys without the value picked for them");
+    press(&ui, "mock:keyboard/keys/1");
+    until("key painted with the brush from before", || {
+        control(&ui, "mock:keyboard", "keys")
+            .keys
+            .row_data(1)
+            .unwrap()
+            .color
+            == rgb(255, 0, 255)
+    })
+    .await;
+    backend.set_key_brush(brush);
+    // set-led-color: a key's default action paints it with the keyboard's brush (#00c8ff)
     press(&ui, "mock:keyboard/keys/1");
     until("key painted", || {
         control(&ui, "mock:keyboard", "keys")
@@ -1150,24 +1226,6 @@ async fn scenario() {
     press(&ui, "mock:keyboard/key-mode/2");
     assert_eq!((apply(), says("1 key selected")), (Some(true), 1));
     assert_eq!(says("No keys selected"), none - 1);
-    // a mouse's keys are buttons (#502)
-    let rows = devices(&ui)
-        .into_iter()
-        .find(|d| d.id == "mock:keyboard")
-        .unwrap()
-        .controls;
-    let at = rows.iter().position(|c| c.id == "key-mode").unwrap();
-    let keys = rows.row_data(at).unwrap();
-    rows.set_row_data(
-        at,
-        Control {
-            of_buttons: true,
-            ..keys.clone()
-        },
-    );
-    by_label(&ui, "Apply Key mode to selected buttons");
-    assert_eq!(says("1 button selected"), 1);
-    rows.set_row_data(at, keys);
     by_label(&ui, "Apply Key mode to selected keys").invoke_accessible_default_action();
     until("key mode applied", || {
         let key = control(&ui, "mock:keyboard", "key-mode")
@@ -1194,6 +1252,11 @@ async fn scenario() {
         value(&ui, &format!("mock:keyboard/key-mode/{after}")) == "Normal"
     })
     .await;
+    let title = || find(&ui, "status:mock:keyboard").and_then(|e| e.accessible_label());
+    until("Partly changed", || {
+        title().is_some_and(|t| t.starts_with("Partly changed: "))
+    })
+    .await;
     let kb = devices(&ui)
         .into_iter()
         .find(|d| d.id == "mock:keyboard")
@@ -1208,6 +1271,7 @@ async fn scenario() {
         "banner says {}",
         kb.message
     );
+    refusal_keeps_focus(&ui, fn_led).await;
     // A refused write rebuilds the page's rows. A popup open meanwhile closes with its row, and
     // the focus it gives back must not be in another row: Slint would read the list of rows
     // while changing it, and panic (#435). So each takes the focus before it opens.
@@ -1216,7 +1280,7 @@ async fn scenario() {
     const SEARCH: &str = "Search Layer 1 actions";
     let popups = [
         ("mock:keyboard/reset", "Confirm: Factory reset"),
-        ("mock:keyboard/color", "Preset #ff0000"),
+        ("mock:keyboard/color", "Preset red"),
         (
             "mock:keyboard/macros/step/0/key",
             "Search Macro 1 step 1 keys",
@@ -1360,35 +1424,26 @@ async fn scenario() {
         control(&ui, "mock:mouse", "rate").index == 3
     })
     .await;
-    // set-binding: the same on a button-map row (Left click → Right click)
+    // apply-action on a mouse's page, where the keys are called buttons (#502)
     element(&ui, "mock:mouse/buttons/0")
         .single_click(PointerEventButton::Left)
         .await;
-    key(&ui, &down);
-    key(&ui, &enter);
-    until("binding", || {
-        control(&ui, "mock:mouse", "buttons")
-            .bindings
-            .row_data(0)
-            .unwrap()
-            .action
-            == 1
-    })
-    .await;
-    // the row also changes locally at once; check it survives the device's next reply
+    assert_eq!(says("1 button selected, no action picked"), 1);
+    by_label(&ui, "Right click").invoke_accessible_default_action();
+    by_label(
+        &ui,
+        "Apply the picked action to the buttons selected in Buttons",
+    )
+    .invoke_accessible_default_action();
+    let left = || value(&ui, "mock:mouse/buttons/0");
+    until("left button set", || left() == "Right click").await;
+    // the key also changes locally at once; check it survives the device's next reply
     roundtrip(&ui, "mock:mouse", "dpi", "800").await;
-    assert_eq!(
-        control(&ui, "mock:mouse", "buttons")
-            .bindings
-            .row_data(0)
-            .unwrap()
-            .action,
-        1
-    );
+    assert_eq!(left(), "Right click");
     // last: the picker popup stays open after a pick
     // set-color: open the swatch's picker and press a preset
     press(&ui, "mock:mouse/color");
-    by_label(&ui, "Preset #00ffff").invoke_accessible_default_action();
+    by_label(&ui, "Preset cyan").invoke_accessible_default_action();
     until("logo cyan", || {
         control(&ui, "mock:mouse", "color").color == rgb(0, 255, 255)
     })
@@ -1396,8 +1451,15 @@ async fn scenario() {
     // only the left button moves the picker's fields, and a control switched off while its picker
     // is open takes no colour (#441)
     let logo = || control(&ui, "mock:mouse", "color").color;
-    by_label(&ui, "Preset #ff0000").invoke_accessible_default_action();
+    by_label(&ui, "Preset red").invoke_accessible_default_action();
     until("logo red", || logo() == rgb(255, 0, 0)).await;
+    // white has no hue of its own: the one before stays (#648)
+    for preset in ["Preset blue", "Preset white"] {
+        by_label(&ui, preset).invoke_accessible_default_action();
+        assert_eq!(by_label(&ui, "Hue").accessible_value().unwrap(), "240");
+    }
+    by_label(&ui, "Preset red").invoke_accessible_default_action();
+    until("logo red again", || logo() == rgb(255, 0, 0)).await;
     for (field, dpi) in [("Hue", "850"), ("Saturation and brightness", "900")] {
         by_label(&ui, field)
             .single_click(PointerEventButton::Middle)
@@ -1411,7 +1473,7 @@ async fn scenario() {
     let mut off = mouse_controls.row_data(at).unwrap();
     off.disabled = true;
     mouse_controls.set_row_data(at, off);
-    by_label(&ui, "Preset #00ffff").invoke_accessible_default_action();
+    by_label(&ui, "Preset cyan").invoke_accessible_default_action();
     roundtrip(&ui, "mock:mouse", "dpi", "800").await;
     assert_eq!(logo(), rgb(255, 0, 0), "sent for a control that is off");
     // Screen picture. Loading decodes off the UI thread.
@@ -1697,7 +1759,18 @@ async fn scenario() {
     until("one colour", || find(&ui, "scenes/color/0").is_some()).await;
     set(&ui, "scenes/color/0", "#0a0b0c");
     until("colour set", || value(&ui, "scenes/color/0") == "#0a0b0c").await;
+    let summary = || ui.global::<Backend>().get_scene_summary();
     press(&ui, "scenes/apply");
+    until("the first result", || summary().contains("shown on")).await;
+    let first = summary();
+    // the same scene again: the page says that it's under way, not the last result (#666)
+    press(&ui, "scenes/apply");
+    assert!(
+        summary().ends_with(": sent to the devices…"),
+        "{}",
+        summary()
+    );
+    until("the same result", || summary() == first).await;
     let description = |id: &str| {
         find(&ui, id)
             .and_then(|e| e.accessible_description())
@@ -1762,6 +1835,19 @@ async fn scenario() {
     .await;
     assert_eq!(backend.get_saved_scenes().row_count(), 1);
     assert_eq!(std::fs::read_to_string(&conf).unwrap(), by_hand);
+    // the refusal goes with the next edit; the name stays over a look at another page (#628)
+    set(&ui, "scenes/save-name", "another");
+    until("the refusal gone", || {
+        backend.get_scene_save_error().is_empty()
+    })
+    .await;
+    press(&ui, "device:mock:mouse");
+    until("the mouse", || find(&ui, "scenes/save-name").is_none()).await;
+    press(&ui, "scenes");
+    until("the name again", || {
+        find(&ui, "scenes/save-name").is_some() && value(&ui, "scenes/save-name") == "another"
+    })
+    .await;
     std::fs::write(&conf, by_hand.replace("later=pulse:ff0000\n", "")).unwrap();
     press(&ui, "scenes/saved/0/delete");
     until("confirm", || find(&ui, "scenes/confirm").is_some()).await;
@@ -1815,12 +1901,25 @@ async fn scenario() {
         description("scenes/save-name").as_deref() == Some("")
     })
     .await;
+    scenes_page_stays(&ui).await;
     rgbgui::config::save_in(rgbgui::config::SCENES, "scenes", &Default::default()).unwrap();
     // back to a device page, as the rest of the run expects
     press(&ui, "device:mock:keyboard");
     until("device page", || find(&ui, "scenes/kind").is_none()).await;
 
-    // Closing (#81, #68). The tray itself isn't created here: it would register on the real
+    // Closing hides the window only once the icon has been shown (#750). This one never is: it's
+    // hidden before the event loop's next turn, and so never registers on the real session bus.
+    let tray = crate::Tray::new().unwrap();
+    tray.hide().unwrap();
+    assert!(!crate::glue::hides_to_tray(&tray, || true));
+    tray.set_shown(true);
+    assert!(crate::glue::hides_to_tray(&tray, || true));
+    assert!(!crate::glue::hides_to_tray(&tray, || false));
+    tray.set_close_to_tray(false);
+    assert!(!crate::glue::hides_to_tray(&tray, || true));
+    drop(tray);
+
+    // Closing (#81, #68). The app's tray isn't created here: it would register on the real
     // session bus. With keep-running on, the window hides and nothing quits; otherwise it
     // quits, but only once queued device writes have run ("Finishing device writes…"), and a
     // show request meanwhile cancels the close.
@@ -1853,12 +1952,27 @@ async fn scenario() {
     save_mouse();
     // a write queued: the window waits ("Finishing…"), then quits once it has run
     let before = saves();
+    by_label(&ui, "About RGB GUI").invoke_accessible_default_action();
+    until("About", || about(&ui).is_some()).await;
     save(); // slow (100 ms)
     close();
     assert!(
         ui.window().is_visible() && backend.get_finishing(),
         "closed with a write queued"
     );
+    // the page behind is out of use: pop-ups are closed, and Tab stays on the button (#631)
+    assert!(about(&ui).is_none(), "About is open over the cover");
+    let page = || (backend.get_scenes_page(), backend.get_selected());
+    let shown = page();
+    key(&ui, "\t");
+    key(
+        &ui,
+        &slint::SharedString::from(slint::platform::Key::UpArrow),
+    );
+    assert_eq!(page(), shown, "a key reached the page behind the cover");
+    let button = by_label(&ui, "Close anyway, dropping the device writes still queued");
+    let says = button.accessible_description().unwrap();
+    assert!(says.contains("RGB GUI closes when"), "{says}");
     assert_eq!(quits.get(), 0);
     until("quit after the writes", || quits.get() == 1).await;
     assert_eq!(saves(), before + 1, "quit before the save ran");
@@ -1930,7 +2044,9 @@ async fn scenario() {
     until("the preview rests, minimised", || !plays()).await;
     ui.window().set_minimized(false);
     playing().await;
-    // an animation upload (#319, the GIF loaded earlier): quitting asks first
+    // an animation upload (#319): quitting asks first. A long one, as on a busy PC the steps up to
+    // its cancelling take longer than the 3 s of the GIF loaded earlier.
+    load_gif(&ui, 25).await;
     let uploading = || control(&ui, "mock:keyboard", "animation").on;
     let upload = || backend.invoke_animation_upload("mock:keyboard".into(), "animation".into());
     let cut_short = || {
@@ -1981,11 +2097,12 @@ async fn scenario() {
     assert!(backend.get_unsaved().is_empty() && ui.window().is_visible());
     assert_eq!(quits.get(), 7, "quit over a failed upload");
     // sent whole, with something else unsaved: the question stays, with that alone
-    upload();
-    until("an upload", uploading).await;
+    load_gif(&ui, 3).await;
     backend.invoke_set_value("mock:mouse".into(), "dpi".into(), 1200.0);
     barrier(&ui).await;
-    quit();
+    upload();
+    until("an upload", uploading).await;
+    quit(); // with no wait in between: the upload is short
     assert!(cut_short() && backend.get_unsaved().contains("Mock Mouse"));
     until("the upload to finish", || !uploading()).await;
     barrier(&ui).await;
@@ -2216,6 +2333,9 @@ async fn scenario() {
     crate::glue::bring_forward(&ui).unwrap();
     let send = connection.sender();
     page_starts_at_top(&ui, || assert!(send(rgbgui::worker::Command::Refresh))).await;
+    page_keys(&ui).await;
+    device_list_follows(&ui).await;
+    page_follows_the_cursor(&ui).await;
     sliders(&ui).await;
     crate::glue::bring_forward(&ui).unwrap();
     select(&ui, "mock:motherboard").await;
@@ -2299,6 +2419,84 @@ async fn scenario() {
     DONE.set(true);
 }
 
+/// The page follows the keyboard cursor in a key picture or LED strip that is taller than the
+/// visible part of the page (#657).
+async fn page_follows_the_cursor(ui: &AppWindow) {
+    use slint::platform::Key;
+    let size = ui.window().size();
+    let small = |on: bool| {
+        let px = on.then_some(i_slint_core::lengths::LogicalLength::new(29.33));
+        i_slint_core::with_existing_context(|c| c.set_platform_default_font_size(px)).unwrap();
+        let (w, h) = if on { (960.0, 520.0) } else { (1400.0, 6000.0) };
+        ui.window().set_size(slint::LogicalSize::new(w, h));
+    };
+    let go = |k: Key, times: usize| {
+        (0..times).for_each(|_| key(ui, &slint::SharedString::from(k)));
+    };
+    let shows = async |id: &str, at: &str| {
+        let span = |e: &ElementHandle| {
+            let y = e.absolute_position().y;
+            (y, y + e.size().height)
+        };
+        until(at, || {
+            // the list's pane is left of the page's
+            let panes = ElementHandle::find_by_element_type_name(ui, "ScrollPane");
+            let right = |e: &ElementHandle| e.absolute_position().x;
+            let page = panes.max_by(|a, b| right(a).total_cmp(&right(b))).unwrap();
+            let (top, bottom) = span(&page);
+            find(ui, id).is_some_and(|e| {
+                let (from, to) = span(&e);
+                from >= top - 0.5 && to <= bottom + 0.5
+            })
+        })
+        .await;
+    };
+
+    small(false);
+    select(ui, "mock:motherboard").await;
+    let count = control(ui, "mock:motherboard", "dled1").value;
+    let leds = async |n: f32| {
+        set(ui, "mock:motherboard/dled1/count", &n.to_string());
+        until("the LED count", || {
+            control(ui, "mock:motherboard", "dled1").value == n
+        })
+        .await;
+    };
+    leds(120.0).await;
+    let first = element(ui, "mock:motherboard/dled1/0");
+    sleep(PAUSE).await;
+    first.single_click(PointerEventButton::Left).await;
+    small(true);
+    go(Key::RightArrow, 119);
+    shows("mock:motherboard/dled1/119", "the last LED").await;
+    go(Key::LeftArrow, 119);
+    shows("mock:motherboard/dled1/0", "the first LED").await;
+    go(Key::Tab, 1);
+    sleep(Duration::from_millis(500)).await; // Slint scrolls smoothly to what gains the focus
+    go(Key::Backtab, 1);
+    shows("mock:motherboard/dled1/0", "back with Shift+Tab").await;
+    small(false);
+    leds(count).await;
+
+    select(ui, "mock:keyboard").await;
+    let keys: Vec<_> = control(ui, "mock:keyboard", "keys").keys.iter().collect();
+    let id = |i: usize| format!("mock:keyboard/keys/{}", keys[i].led);
+    let bottom = keys.iter().map(|k| k.y).fold(0.0, f32::max);
+    let last = keys.iter().position(|k| k.y == bottom).unwrap();
+    let first = element(ui, &id(0));
+    sleep(PAUSE).await;
+    first.single_click(PointerEventButton::Left).await;
+    small(true);
+    go(Key::DownArrow, 6);
+    go(Key::LeftArrow, 20);
+    shows(&id(last), "the last row").await;
+    go(Key::UpArrow, 6);
+    go(Key::LeftArrow, 20);
+    shows(&id(0), "the first key").await;
+    small(false);
+    ui.window().set_size(size);
+}
+
 /// Another device's page starts at its top, however far the one before was scrolled; a refresh of
 /// the same device moves nothing (#622).
 async fn page_starts_at_top(ui: &AppWindow, refresh: impl Fn()) {
@@ -2334,6 +2532,190 @@ async fn page_starts_at_top(ui: &AppWindow, refresh: impl Fn()) {
     until("the refresh before it", || nkro() != on).await;
     sleep(Duration::from_millis(50)).await; // `changed` handlers run on the next turn
     assert_eq!(y(FIRST), scrolled, "a refresh scrolled the page");
+    ui.window().set_size(size);
+}
+
+/// Page Up and Page Down scroll the page from the device list and from a control on it, the About
+/// box from its Close button and a long notice from Dismiss (#635).
+async fn page_keys(ui: &AppWindow) {
+    use slint::platform::Key;
+    let size = ui.window().size();
+    (ui.window()).set_size(slint::LogicalSize::new(960.0, 520.0));
+    let press_key = |k: Key| key(ui, &slint::SharedString::from(k));
+    let font = |px: Option<f32>| {
+        let size = px.map(i_slint_core::lengths::LogicalLength::new);
+        i_slint_core::with_existing_context(|c| c.set_platform_default_font_size(size)).unwrap();
+    };
+    let y = |id: &str| {
+        let mut found = ElementHandle::find_by_element_id(ui, id);
+        found.next().map(|e| e.absolute_position().y)
+    };
+    let turns = async |id: &str, at: &str| {
+        sleep(Duration::from_millis(50)).await; // laid out
+        let top = y(id);
+        assert!(top.is_some(), "{at}: no {id}");
+        press_key(Key::PageDown);
+        until(&format!("{at}: a page down"), || y(id) != top).await;
+        press_key(Key::PageUp);
+        // near enough: the way down and up again can leave a rounding error
+        let back = || y(id).zip(top).is_some_and(|(y, top)| (y - top).abs() < 0.5);
+        until(&format!("{at}: a page up"), back).await;
+    };
+    const PAGE: &str = "DevicePage::list";
+    select(ui, "mock:keyboard").await; // so that the mouse's page starts at its top
+    sleep(Duration::from_millis(50)).await; // `changed` handlers run on the next turn
+    press(ui, "device:mock:mouse"); // takes the focus to the list
+    until("the mouse", || find(ui, "mock:mouse/dpi").is_some()).await;
+    turns(PAGE, "from the device list").await;
+    press_key(Key::Tab);
+    press_key(Key::Tab); // past About
+    turns(PAGE, "from the first control").await;
+    // the last text of the page comes into sight, and further presses stop there
+    (0..20).for_each(|_| press_key(Key::PageDown));
+    sleep(Duration::from_millis(50)).await;
+    let list = ElementHandle::find_by_element_id(ui, PAGE).next().unwrap();
+    let end = list.absolute_position().y + list.size().height;
+    assert!((400.0..=520.0).contains(&end), "the page ends at {end}");
+    (0..20).for_each(|_| press_key(Key::PageUp));
+
+    font(Some(29.33));
+    by_label(ui, "About RGB GUI").invoke_accessible_default_action();
+    until("About", || about(ui).is_some()).await;
+    turns("AboutPanel::content", "About").await;
+    by_label(ui, "Close").invoke_accessible_default_action();
+    font(None);
+
+    let notice = "One more scene that can't be used\n".repeat(20);
+    ui.global::<Backend>().set_file_notice(notice.into());
+    until("the notice", || find(ui, "file-notice/dismiss").is_some()).await;
+    press(ui, "device:mock:mouse");
+    press_key(Key::Tab);
+    press_key(Key::Tab); // past About, to Dismiss
+    turns("AppWindow::notice-text", "the notice").await;
+    ui.global::<Backend>().set_file_notice("".into());
+    ui.window().set_size(size);
+}
+
+/// A refused change gives the focus back to the control that had it, though its row is new; not
+/// when the user has gone on to something else (#655).
+async fn refusal_keeps_focus(ui: &AppWindow, fn_led: i32) {
+    use slint::platform::{Key, WindowEvent};
+    let press_key = |k: Key| key(ui, &slint::SharedString::from(k));
+    let refused = || {
+        let all = devices(ui);
+        let keyboard = all.iter().find(|d| d.id == "mock:keyboard").unwrap();
+        keyboard.state == crate::DeviceState::Refused
+    };
+    // builds the new rows, as a frame would
+    let frame = || {
+        let position = slint::LogicalPosition::new(1.0, 1.0);
+        (ui.window()).dispatch_event(WindowEvent::PointerMoved { position });
+    };
+    let accepted = async || {
+        barrier(ui).await; // a change it takes ends the last one's refusal
+        until("no refusal", || !refused()).await;
+        frame();
+        sleep(Duration::from_millis(600)).await; // the pause after the banner went
+    };
+    let refuse = async || {
+        ui.global::<Backend>().invoke_set_text(
+            "mock:keyboard".into(),
+            "key-mode".into(),
+            fn_led,
+            "Normal".into(),
+        );
+        until("refused", &refused).await;
+        frame();
+        sleep(Duration::from_millis(50)).await; // `changed` handlers run on the next turn
+    };
+    accepted().await;
+    let box_ = element(ui, "mock:keyboard/mode");
+    box_.single_click(PointerEventButton::Left).await;
+    press_key(Key::Escape); // the list goes, the focus stays on the box
+    sleep(Duration::from_millis(50)).await;
+    refuse().await;
+    let listed = || ElementHandle::find_by_accessible_label(ui, "Starlight").count() > 0;
+    assert!(!listed());
+    press_key(Key::Return);
+    assert!(listed(), "the box doesn't have the focus after a refusal");
+    press_key(Key::Escape);
+    // a refusal while the focus is in the device list leaves it there
+    accepted().await;
+    press(ui, "device:mock:keyboard");
+    sleep(Duration::from_millis(50)).await;
+    refuse().await;
+    press_key(Key::Return);
+    assert!(!listed(), "the box took the focus from the device list");
+    let selected = || ui.global::<Backend>().get_selected();
+    let keyboard = selected();
+    press_key(Key::DownArrow);
+    assert_eq!(selected(), keyboard + 1);
+    press_key(Key::UpArrow);
+    // "Apply" is off in the new row, so the keys take over from it
+    accepted().await;
+    let marked = || {
+        let keys = control(ui, "mock:keyboard", "key-mode").keys;
+        keys.iter().filter(|k| k.selected).count()
+    };
+    press(ui, &format!("mock:keyboard/key-mode/{fn_led}"));
+    // reached with Tab from the box before it: a click doesn't give a button the focus
+    let value_box = by_label(ui, "Key mode for selected keys");
+    value_box.single_click(PointerEventButton::Left).await;
+    press_key(Key::Escape);
+    press_key(Key::Tab);
+    sleep(Duration::from_millis(50)).await; // `changed` handlers run on the next turn
+    press_key(Key::Return);
+    until("refused", &refused).await;
+    frame();
+    sleep(Duration::from_millis(50)).await;
+    assert_eq!(marked(), 0);
+    key(ui, " ");
+    assert_eq!(marked(), 1, "the keys don't have the focus");
+    by_label(ui, "Clear the key selection for Key mode").invoke_accessible_default_action();
+}
+
+/// The arrow keys keep the selected device in sight in a list longer than the window (#632).
+async fn device_list_follows(ui: &AppWindow) {
+    let size = ui.window().size();
+    (ui.window()).set_size(slint::LogicalSize::new(960.0, 520.0));
+    let all = ui.global::<Backend>().get_devices();
+    let mut rows: Vec<Device> = all.iter().collect();
+    let real = rows.len();
+    let one = rows[0].clone();
+    rows.extend((0..8).map(|i| Device {
+        id: format!("more:{i}").into(),
+        ..one.clone()
+    }));
+    // mapped, so it isn't the glue's own model and a refresh meanwhile leaves it alone
+    let long = slint::MapModel::new(VecModel::from(rows), |d: Device| d);
+    ui.global::<Backend>().set_devices(ModelRc::new(long));
+    // between the list's heading and the button below it
+    let end = || by_label(ui, "About RGB GUI").absolute_position().y;
+    let whole = |id: &str| {
+        find(ui, id).is_some_and(|e| {
+            let y = e.absolute_position().y;
+            y >= 0.0 && y + e.size().height <= end()
+        })
+    };
+    press(ui, "scenes"); // takes the focus to the list
+    until("Scenes", || whole("scenes")).await;
+    assert!(
+        !whole("device:more:7"),
+        "the list isn't longer than the window"
+    );
+    let down: slint::SharedString = slint::platform::Key::DownArrow.into();
+    let up: slint::SharedString = slint::platform::Key::UpArrow.into();
+    (0..real + 8).for_each(|_| key(ui, &down));
+    until("the last device in sight", || whole("device:more:7")).await;
+    assert!(!whole("scenes"));
+    (0..real + 8).for_each(|_| key(ui, &up));
+    until("Scenes in sight again", || whole("scenes")).await;
+    key(ui, &slint::SharedString::from(slint::platform::Key::End));
+    until("the last device again", || whole("device:more:7")).await;
+    key(ui, &slint::SharedString::from(slint::platform::Key::Home));
+    until("Scenes again", || whole("scenes")).await;
+    ui.global::<Backend>().set_devices(all);
+    select(ui, "mock:keyboard").await;
     ui.window().set_size(size);
 }
 
@@ -2538,11 +2920,11 @@ async fn sliders(ui: &AppWindow) {
         .set_size(slint::LogicalSize::new(tall.width, 400.0));
     sleep(PAUSE).await;
     // a little down, so that the finger can pull the page back with the slider in sight
-    let down = |ui: &AppWindow| {
+    let wheel = |delta_y: f32| {
         ui.window().dispatch_event(WindowEvent::PointerScrolled {
             position: slider()(1.0),
             delta_x: 0.0,
-            delta_y: -50.0,
+            delta_y,
         });
     };
     let rest = async || {
@@ -2554,7 +2936,7 @@ async fn sliders(ui: &AppWindow) {
     let mut tries = 0..20;
     loop {
         assert!(tries.next().is_some(), "the page never scrolled");
-        down(ui);
+        wheel(-50.0);
         rest().await;
         let mut at = slider()(4.0);
         let y = at.y;
@@ -2568,6 +2950,7 @@ async fn sliders(ui: &AppWindow) {
             break;
         }
         assert_eq!(sent().await, speed(4.0));
+        wheel(50.0); // back, or many tries push the slider out of the window
         reply(4.0).await;
         reply(2.0).await;
     }
@@ -2601,6 +2984,122 @@ async fn sliders(ui: &AppWindow) {
     assert!(reads_unknown(ui, id));
     click(1.0);
     assert_eq!(sent().await, vec![]);
+    // the keys and a screen reader can set the lowest value there (#664)
+    for k in [Key::Home, Key::LeftArrow] {
+        send(k, true);
+        send(k, false);
+        assert_eq!((sent().await, shown()), (speed(1.0), "1".into()));
+        reply(1.0).await;
+        reply(f32::NAN).await;
+        assert!(reads_unknown(ui, id));
+    }
+    set(ui, id, "1");
+    assert_eq!((sent().await, shown()), (speed(1.0), "1".into()));
+    set(ui, id, "1");
+    assert_eq!(sent().await, vec![]);
+    reply(2.0).await;
+
+    // reached with Tab, the whole slider is in sight (#664)
+    click(2.0);
+    let e = element(ui, id);
+    // the window's edge cuts it in half while the page is at its top
+    let edge = e.absolute_position().y + e.size().height / 2.0;
+    let small = slint::LogicalSize::new(tall.width, edge);
+    ui.window().set_size(small);
+    let away = slint::LogicalPosition::new(1.0, 1.0);
+    ui.window()
+        .dispatch_event(WindowEvent::PointerMoved { position: away });
+    let tab = |back: bool| {
+        let k = if back { Key::Backtab } else { Key::Tab };
+        send(k, true);
+        send(k, false);
+    };
+    for back in [false, true] {
+        tab(!back); // off the slider, and the page to its top
+        (0..9).for_each(|_| key(ui, &slint::SharedString::from(Key::PageUp)));
+        sleep(PAUSE).await;
+        let below = |e: ElementHandle| e.absolute_position().y + e.size().height > small.height;
+        assert!(find(ui, id).is_none_or(below), "the slider is in sight");
+        tab(back);
+        sleep(PAUSE).await;
+        let e = element(ui, id);
+        let (y, h) = (e.absolute_position().y, e.size().height);
+        assert!(
+            y >= 0.0 && y + h <= small.height,
+            "the slider is at {y}, {h} high"
+        );
+    }
+    ui.window().set_size(tall);
+    sleep(PAUSE).await;
+}
+
+/// The Scenes page with a long list of saved scenes (#626): Show and Delete leave the list where it
+/// is, and its rows fit the narrowest window at twice the usual font.
+async fn scenes_page_stays(ui: &AppWindow) {
+    let backend = ui.global::<Backend>();
+    let size = ui.window().size();
+    (ui.window()).set_size(slint::LogicalSize::new(1100.0, 720.0));
+    let row = |i: usize, button: &str| find(ui, &format!("scenes/saved/{i}/{button}"));
+    let y = |i, button| row(i, button).map(|e| e.absolute_position().y);
+    // new rows and what follows from them come before a frame is drawn, or an event handled
+    let settled = async || {
+        let position = slint::LogicalPosition::new(1.0, 1.0);
+        ui.window()
+            .dispatch_event(slint::platform::WindowEvent::PointerMoved { position });
+        sleep(Duration::from_millis(100)).await;
+    };
+    // the first results come in above the list
+    backend.set_scene_results(Default::default());
+    backend.set_scene_summary("".into());
+    settled().await;
+    let before = y(8, "apply");
+    assert!(before.is_some());
+    press(ui, "scenes/saved/8/apply");
+    until("the results", || {
+        backend.get_scene_results().row_count() > 0
+    })
+    .await;
+    settled().await;
+    assert_eq!(y(8, "apply"), before, "Show moved the list");
+    // the last scene goes: the one above it stays in sight and has the focus
+    ui.window()
+        .dispatch_event(slint::platform::WindowEvent::PointerScrolled {
+            position: slint::LogicalPosition::new(1000.0, 400.0),
+            delta_x: 0.0,
+            delta_y: -5000.0,
+        });
+    let last = backend.get_saved_scenes().row_count() - 1;
+    until("the end of the list", || row(last, "delete").is_some()).await;
+    press(ui, &format!("scenes/saved/{last}/delete"));
+    press(ui, "scenes/confirm");
+    until("deleted", || row(last, "delete").is_none()).await;
+    settled().await;
+    assert!(row(last - 1, "delete").is_some(), "Delete moved the list");
+    key(ui, "\n");
+    let asks = find(ui, "scenes/cancel").and_then(|e| e.accessible_description());
+    let name = backend.get_saved_scenes().row_data(last - 1).unwrap().name;
+    assert_eq!(asks, Some(format!("Delete the scene \"{name}\"?").into()));
+    key(ui, "\u{1b}");
+    // the longest description, in the narrowest window at twice the font
+    let rows = backend.get_saved_scenes();
+    let mut two = rows.row_data(0).unwrap();
+    (two.kind, two.text) = (3, "Two colours #102030, #405060".into());
+    rows.set_row_data(0, two);
+    let font = |px: Option<f32>| {
+        let size = px.map(i_slint_core::lengths::LogicalLength::new);
+        i_slint_core::with_existing_context(|c| c.set_platform_default_font_size(size)).unwrap();
+    };
+    font(Some(29.33));
+    (ui.window()).set_size(slint::LogicalSize::new(960.0, 6000.0));
+    settled().await;
+    let delete = row(0, "delete").unwrap();
+    let right = delete.absolute_position().x + delete.size().width;
+    assert!(
+        right <= 960.0 - 24.0,
+        "Delete ends at {right}, past the margin"
+    );
+    font(None);
+    ui.window().set_size(size);
 }
 
 /// Every page fits the narrowest window at twice the usual desktop font (#376): nothing runs
@@ -2747,6 +3246,22 @@ async fn large_font(ui: &AppWindow) {
     assert!(end("Close") < 520.0, "Close ends at {}", end("Close"));
     assert!(end("Open repository") < end("Close"));
     by_label(ui, "Close").invoke_accessible_default_action();
+    // a long message in the banner scrolls there, with its last line above the window's edge (#665)
+    resize(960.0, 2000.0); // so that the list shows the device's row, whatever the font
+    select(ui, "mock:ram").await;
+    resize(960.0, 520.0);
+    sleep(PAUSE).await;
+    let banner = || {
+        let e = element(ui, "status:mock:ram");
+        (e.absolute_position().y + e.size().height, e.size().height)
+    };
+    let (small_end, small) = banner();
+    assert!(small_end <= 520.0, "the banner ends at {small_end}");
+    resize(960.0, 2000.0);
+    sleep(PAUSE).await;
+    let (_, whole) = banner();
+    assert!(whole > small, "all of it shows in {small} px already");
+    assert!(whole < 500.0, "the banner fills the page: {whole} px");
     desktop_font(None);
     resize(1400.0, 6000.0);
 }
@@ -3033,6 +3548,178 @@ fn press(ui: &AppWindow, id: &str) {
     element(ui, id).invoke_accessible_default_action();
 }
 
+/// #550: the keys pressed while recording become steps of the open macro.
+async fn recording(ui: &AppWindow, connection: &crate::glue::Connection) {
+    use slint::winit_030::winit::keyboard::KeyCode::{Escape, KeyA, Tab};
+    let edit = || ui.global::<Backend>().get_macro_edit();
+    let key = |key, down| connection.key(ui, key, down, false);
+    let id = |part: &str| format!("mock:keyboard/macros/{part}");
+    let note = || element(ui, &id("record-note")).accessible_label().unwrap();
+    ui.global::<Backend>()
+        .invoke_macro_open("mock:keyboard".into(), "macros".into(), 0);
+    let before = edit().steps.row_count();
+    assert!(!key(KeyA, true), "taken with no recording");
+    press(ui, &id("pauses")); // off
+    press(ui, &id("record"));
+    assert!(edit().recording);
+    assert!(note().contains("hold Escape for 2 seconds"), "{}", note());
+    // the steps stay where they are, but nothing edits them
+    let delete = || element(ui, &id("step/0/delete")).accessible_enabled();
+    assert_eq!(delete(), Some(false));
+    let shown = edit().steps;
+    assert!(!key(KeyA, false), "the app saw its press");
+    assert!(key(Tab, true) && key(Tab, false));
+    press(ui, &id("record")); // stop
+    assert!(!edit().recording && edit().dirty);
+    let steps = edit().steps;
+    assert!(steps == shown, "a new model: every row was rebuilt");
+    let added: Vec<_> = steps
+        .iter()
+        .skip(before)
+        .map(|s| (s.usage, s.down))
+        .collect();
+    assert_eq!(added, [(0x0007_002B, true), (0x0007_002B, false)]);
+    assert!(note().contains("2 steps were added"), "{}", note());
+    let key_of = element(ui, &id(&format!("step/{before}/key")));
+    assert_eq!(key_of.accessible_description().as_deref(), Some("Tab"));
+    assert_eq!(delete(), Some(true));
+    // held Escape stops it and isn't recorded
+    press(ui, &id("record"));
+    assert!(key(Escape, true));
+    until("a held Escape to stop it", || !edit().recording).await;
+    assert_eq!(edit().steps.row_count(), before + 2);
+    assert!(key(Escape, false), "its press was kept from the app");
+    // another page does, too
+    press(ui, &id("record"));
+    select(ui, "mock:mouse").await;
+    until("another page to stop it", || !edit().recording).await;
+    select(ui, "mock:keyboard").await;
+    by_label(ui, "Discard the changes to Macro 1").invoke_accessible_default_action();
+    assert!(!edit().dirty && edit().record_note.is_empty());
+}
+
+/// The macro editor without a mouse (#702): the focus stays in it, and looking changes nothing.
+async fn macro_keyboard(ui: &AppWindow) {
+    use slint::platform::Key;
+    let backend = ui.global::<Backend>();
+    let id = |part: &str| format!("mock:keyboard/macros/{part}");
+    let down = slint::SharedString::from(Key::DownArrow);
+    let steps = || backend.get_macro_edit().steps;
+    // whether the box of this id has the focus: Down opens its list
+    let focused = async |part: &str| {
+        let open = || element(ui, &id(part)).accessible_expanded() == Some(true);
+        key(ui, &down);
+        until(&format!("the focus on {part}"), open).await;
+        key(ui, "\u{1b}");
+        until("closed by Escape", || !open()).await;
+    };
+    let click = async |part: &str| {
+        let e = element(ui, &id(part));
+        e.single_click(PointerEventButton::Left).await;
+    };
+    let discard = || press(ui, &id("discard"));
+    backend.invoke_macro_open("mock:keyboard".into(), "macros".into(), 0);
+    let shown = steps();
+    let kinds = || steps().iter().map(|s| s.kind).collect::<Vec<_>>();
+    let was = kinds();
+    let count = was.len();
+    assert!(count >= 3 && was[..3] == [0, 3, 0], "{was:?}");
+
+    // another kind: the focus stays on the box
+    click("step/2/kind").await;
+    key(ui, &down);
+    key(ui, "\n");
+    until("another kind", || kinds()[2] != 0).await;
+    focused("step/2/kind").await;
+    discard();
+    until("discarded", || kinds() == was).await;
+
+    // up twice: the same step both times
+    let tabs = |n: usize| (0..n).for_each(|_| key(ui, "\t"));
+    focused("step/2/kind").await;
+    tabs(3); // the key, Press/Release, ↑
+    key(ui, " ");
+    until("moved", || kinds()[..3] == [0, 0, 3]).await;
+    sleep(Duration::from_millis(50)).await; // the focus follows with the next frame
+    key(ui, " ");
+    let down_of = || steps().iter().take(2).map(|s| s.down).collect::<Vec<_>>();
+    until("moved again", || down_of() == [false, true]).await;
+    assert_eq!(kinds()[..3], [0, 0, 3]);
+    discard();
+    until("discarded", || kinds() == was).await;
+
+    // delete a step in the middle: the focus stays in its place, so Space deletes the next one
+    click("step/1/kind").await;
+    key(ui, "\u{1b}");
+    focused("step/1/kind").await;
+    tabs(4); // the delay, ↑, ↓, ✕
+    for left in (1..count).rev() {
+        key(ui, " ");
+        until("one less", || kinds().len() == left).await;
+        sleep(Duration::from_millis(50)).await;
+    }
+    // the last one gave it to "Add step"'s box
+    focused("add-kind").await;
+    discard();
+    until("discarded", || kinds() == was).await;
+    assert!(steps() == shown, "a new model: every row was rebuilt");
+
+    // the key list opens at the step's key, and only Enter takes another
+    let search = "Search Macro 1 step 1 keys";
+    let list = || {
+        ElementHandle::find_by_accessible_label(ui, search)
+            .next()
+            .is_some()
+    };
+    let usage = || steps().row_data(0).unwrap().usage;
+    let a = usage();
+    press(ui, &id("step/0/key"));
+    key(ui, &down);
+    assert_eq!(
+        list_item(ui, "B").accessible_item_selected(),
+        Some(true),
+        "Down didn't start at A"
+    );
+    key(ui, "\u{1b}");
+    until("the list closed", || !list()).await;
+    assert!(usage() == a && !backend.get_macro_edit().dirty);
+    press(ui, &id("step/0/key"));
+    key(ui, &down);
+    key(ui, "\n");
+    until("B", || usage() == a + 1 && !list()).await;
+    // a key further down is in view, and marked, as soon as the list opens
+    let mut pause = steps().row_data(0).unwrap();
+    pause.usage = 0x0007_0048;
+    backend.invoke_macro_set_step(0, pause);
+    press(ui, &id("step/0/key"));
+    let said = || element(ui, &id("step/0/key")).accessible_description();
+    assert_eq!(said().as_deref(), Some("Pause"));
+    let marked = list_item(ui, "Pause").accessible_item_selected();
+    assert_eq!(marked, Some(true));
+    key(ui, "\u{1b}");
+    until("the list closed", || !list()).await;
+
+    // a key without a name, from another program, is told by its number
+    let mut other = steps().row_data(0).unwrap();
+    other.usage = 0x0007_0087;
+    backend.invoke_macro_set_step(0, other);
+    until("the number", || said().as_deref() == Some("0x00070087")).await;
+
+    // the device takes no changes now, as during an upload: Discard still works
+    let control = control(ui, "mock:keyboard", "macros");
+    let off = Control {
+        disabled: true,
+        ..control.clone()
+    };
+    replace(ui, "mock:keyboard", off);
+    let on = |part: &str| element(ui, &id(part)).accessible_enabled();
+    until("the editor is off", || on("save") == Some(false)).await;
+    assert_eq!(on("discard"), Some(true));
+    discard();
+    assert!(!backend.get_macro_edit().dirty && usage() == a);
+    replace(ui, "mock:keyboard", control);
+}
+
 async fn select(ui: &AppWindow, device: &str) {
     press(ui, &format!("device:{device}"));
     let first = controls(ui, device)
@@ -3044,36 +3731,47 @@ async fn select(ui: &AppWindow, device: &str) {
     }
 }
 
+/// Loads a GIF with that many frames for the keyboard. Its upload takes a second a frame.
+async fn load_gif(ui: &AppWindow, frames: i32) {
+    use image::{Delay, Frame, Rgba, RgbaImage, codecs::gif::GifEncoder};
+    let gif = std::env::temp_dir().join(format!("rgbgui-e2e-{}.gif", std::process::id()));
+    let mut encoder = GifEncoder::new(std::fs::File::create(&gif).unwrap());
+    let colours = [[255, 0, 0, 255], [0, 0, 255, 255], [0, 255, 0, 255]];
+    for c in colours.into_iter().cycle().take(frames as usize) {
+        let picture = RgbaImage::from_pixel(8, 8, Rgba(c));
+        let delay = Delay::from_numer_denom_ms(200, 1);
+        let frame = Frame::from_parts(picture, 0, 0, delay);
+        encoder.encode_frame(frame).unwrap();
+    }
+    drop(encoder); // writes the file's end
+    let backend = ui.global::<Backend>();
+    let path = gif.to_str().unwrap().into();
+    backend.invoke_animation_load("mock:keyboard".into(), "animation".into(), path);
+    until("animation loaded", || {
+        backend.get_animation().count == frames
+    })
+    .await;
+    std::fs::remove_file(&gif).unwrap();
+}
+
 /// The animation picker (#319): nothing is sent unasked, an upload shows its progress and can be
 /// cancelled, and other devices take changes meanwhile.
 async fn animation(ui: &AppWindow) {
     const ID: &str = "mock:keyboard/animation";
     let backend = ui.global::<Backend>();
     let now = || control(ui, "mock:keyboard", "animation");
-    let gif = std::env::temp_dir().join(format!("rgbgui-e2e-{}.gif", std::process::id()));
-    {
-        use image::{Delay, Frame, Rgba, RgbaImage, codecs::gif::GifEncoder};
-        let mut encoder = GifEncoder::new(std::fs::File::create(&gif).unwrap());
-        for c in [[255, 0, 0, 255], [0, 0, 255, 255], [0, 255, 0, 255]] {
-            let picture = RgbaImage::from_pixel(8, 8, Rgba(c));
-            let delay = Delay::from_numer_denom_ms(200, 1);
-            let frame = Frame::from_parts(picture, 0, 0, delay);
-            encoder.encode_frame(frame).unwrap();
-        }
-    }
-    let load = |path: &str| {
-        backend.invoke_animation_load("mock:keyboard".into(), "animation".into(), path.into())
-    };
-    load("/no/such.gif");
+    backend.invoke_animation_load(
+        "mock:keyboard".into(),
+        "animation".into(),
+        "/no/such.gif".into(),
+    );
     until("a load error", || !backend.get_animation().error.is_empty()).await;
     assert!(
         !element(ui, &format!("{ID}/upload"))
             .accessible_enabled()
             .unwrap()
     );
-    load(gif.to_str().unwrap());
-    until("animation loaded", || backend.get_animation().count == 3).await;
-    std::fs::remove_file(&gif).unwrap();
+    load_gif(ui, 3).await;
     let edit = backend.get_animation();
     assert_eq!(
         (&*edit.facts, &*edit.time),
@@ -3126,11 +3824,20 @@ async fn animation(ui: &AppWindow) {
         || by_label(ui, "Upload and replace the animation").invoke_accessible_default_action();
     ask();
     send();
+    until("an upload", || now().on).await;
+    until("the upload to finish", || !now().on).await;
+    assert_eq!(now().text, "Sent 3 frames in the last upload.");
+
+    // the rest needs an upload that still runs on a slow machine (#770); which frame is shown
+    // depends on how old the first progress is
+    load_gif(ui, 25).await;
+    ask();
+    send();
     until("progress", || now().on && now().value > 0.05).await;
+    let text = now().text;
     assert!(
-        now().text.starts_with("Frame 1 of 3, about "),
-        "{}",
-        now().text
+        text.starts_with("Frame ") && text.contains(" of 25, about "),
+        "{text}"
     );
     // another device takes a change while it runs (not 1600: the quit question sets that later)
     backend.invoke_set_value("mock:mouse".into(), "dpi".into(), 2400.0);
@@ -3140,13 +3847,7 @@ async fn animation(ui: &AppWindow) {
     .await;
     assert!(now().on, "the change ended the upload");
 
-    until("the upload to finish", || !now().on).await;
-    assert_eq!(now().text, "Sent 3 frames.");
-
     // the same button cancels, and says what is left on the keyboard
-    ask();
-    send();
-    until("a second upload", || now().on).await;
     ask();
     until("the cancel", || !now().on).await;
     assert_eq!(
@@ -3169,7 +3870,7 @@ async fn number_boxes(ui: &AppWindow) {
         ("step/0/dx", -32768.0, 32767.0, 1.0),
         ("step/0/dy", -32768.0, 32767.0, 1.0),
         ("step/1/button", 1.0, 5.0, 1.0),
-        ("step/3/delay", 0.0, 60000.0, 10.0),
+        ("step/3/delay", 0.0, 65535.0, 10.0),
         ("repeat", 1.0, 65535.0, 1.0),
     ]
     .map(|(field, min, max, step)| (id(field), min, max, step));
@@ -3214,7 +3915,10 @@ async fn number_boxes(ui: &AppWindow) {
     let first = &boxes[0].0;
     let top = y(first);
     ui.window().set_size(slint::LogicalSize::new(1400.0, 700.0));
-    turn(slint::LogicalPosition::new(1300.0, 400.0), 250.0 - top);
+    // from the top: the smaller window scrolled to the box that has the focus
+    let middle = slint::LogicalPosition::new(1300.0, 400.0);
+    turn(middle, 6000.0);
+    turn(middle, 250.0 - top);
     until("the boxes scrolled into view", || {
         find(ui, first).is_some_and(|e| (e.absolute_position().y - 250.0).abs() < 0.5)
     })

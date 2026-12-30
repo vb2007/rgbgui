@@ -75,11 +75,6 @@ pub enum Kind {
         max_leds: usize,
         colors: Vec<Option<Rgb>>,
     },
-    /// `buttons[i] = (name, index into actions)`.
-    ButtonMap {
-        buttons: Vec<(String, usize)>,
-        actions: Vec<String>,
-    },
     /// What each key or button does: a keyboard layer, or a mouse's buttons in a simple
     /// layout. Indexed by position in `keys`; `led_index` is ignored here.
     KeyMap {
@@ -105,8 +100,10 @@ pub enum Kind {
         max_bytes: usize,
         /// Encoded bytes all macros together may use. Unread slots count as 0 here, so a
         /// driver with a shared pool subtracts their bytes from this itself. 0: no slot can be
-        /// read, so none can be changed.
+        /// read, so none can be changed. `usize::MAX`: no limit but `max_bytes`.
         max_total: usize,
+        /// The driver never replaces a slot it couldn't read, so the page takes no steps for it.
+        keeps_unread: bool,
         /// The driver's encoder size, for a live "N of M bytes" while editing.
         size: MacroSize,
     },
@@ -358,11 +355,6 @@ impl Control {
                 *led_count = *n;
                 colors.resize(*n, None); // new LEDs are unknown
             }
-            (Kind::ButtonMap { buttons, actions }, Value::Binding(b, a))
-                if *b < buttons.len() && *a < actions.len() =>
-            {
-                buttons[*b].1 = *a
-            }
             (
                 Kind::KeyMap {
                     keys,
@@ -390,6 +382,7 @@ impl Control {
                     buttons,
                     max_bytes,
                     max_total,
+                    keeps_unread,
                     size,
                 },
                 Value::Macro(i, new),
@@ -437,6 +430,8 @@ impl Control {
                                 "the app can't read any macro on this device, so it changes none"
                                     .to_string(),
                             )
+                        } else if *keeps_unread && macros[*i].steps.is_none() {
+                            Some("it holds a macro the app can't show, so it stays".to_string())
                         } else if bytes > *max_bytes {
                             Some(format!("{bytes} bytes, the limit is {max_bytes}"))
                         } else if total > *max_total {
@@ -1023,6 +1018,7 @@ mod tests {
             buttons: 5,
             max_bytes: 64,
             max_total: 0,
+            keeps_unread: false,
             size: MacroSize(|s| s.len()),
         };
         let mut controls = vec![Control::new("macros", "Macros", macros), slider()];
@@ -1167,6 +1163,7 @@ mod tests {
                 buttons: 3,
                 max_bytes: 16,
                 max_total: 20,
+                keeps_unread: false,
                 size: MacroSize(size),
             },
         )

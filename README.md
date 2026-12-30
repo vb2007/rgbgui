@@ -41,15 +41,28 @@ sudo ./install.sh
 
 The installer puts the app in `/usr/local/bin`, its menu entry and icon in `/usr/local/share`, and the [device rules](#device-permissions) in `/usr/local/lib/udev/rules.d` and `/usr/local/lib/modules-load.d`, leaving `/etc` to you. Then it loads `i2c-dev` and reloads the udev rules. After that, reboot, or log out and back in, so your user can open the devices. A reboot is surest: permissions set by other tools' rules, such as OpenRGB's, stay until the device node is recreated. `--prefix /usr` installs under `/usr` instead; any other prefix works for the app, but udev, modules-load.d and systemd read only `/usr` and `/usr/local`. Running it again upgrades in place, and restarts the [fan helper](#fan-helper) if it's running. After an NVIDIA driver update it leaves the old helper running instead, until you reboot.
 
+If devices show "No permission" after a reboot on a system where `/usr/local` is a link into `/var` (Fedora Silverblue, Kinoite), or without systemd (Void), copy the two rule files to `/etc` as well ([Device permissions](#device-permissions)). Keep them there, and copy the new ones over them after each upgrade. The app and the fan helper weren't tried on those systems.
+
 From v1.3.0 on, it also installs the [fan helper](#fan-helper), turned off.
 
-Run in a terminal, the installer also asks whether to restore your saved device settings at login. Yes puts `rgbgui-apply.desktop`, which runs `rgbgui --apply`, in `~/.config/autostart` of the user who ran `sudo` (or in `$XDG_CONFIG_HOME/autostart`, if you pass that variable through `sudo`). The file is written as that user. GNOME, KDE and Xfce run it, and so does Hyprland when started with uwsm; otherwise add it to Hyprland's config yourself ([Restoring settings at login](#restoring-settings-at-login)). `--autostart` or `--no-autostart` answers without asking. Without a terminal or either option, it's off on a first install, and a reinstall keeps your choice, including an entry you turned off in your desktop's settings.
+Run in a terminal through `sudo` or `doas`, the installer also asks whether to restore your saved device settings at login. Yes puts `rgbgui-apply.desktop`, which runs `rgbgui --apply`, in `~/.config/autostart` of the user who ran `sudo` (or in `$XDG_CONFIG_HOME/autostart`, if you pass that variable through `sudo`). The file is written as that user. GNOME, KDE and Xfce run it, and so does Hyprland when started with uwsm; otherwise add it to Hyprland's config yourself ([Restoring settings at login](#restoring-settings-at-login)). `--autostart` or `--no-autostart` answers without asking. Without a terminal or either option, it's off on a first install, and a reinstall keeps your choice, including an entry you turned off in your desktop's settings. An entry you edited by hand stays as it is, unless it starts a copy in another folder or you give `--autostart`, which writes it anew.
 
 RGB GUI runs once per user, so two copies never drive the same devices at the same time. Starting it again, from the app menu or a terminal, brings the running window forward instead of opening a second one. On Wayland the compositor decides whether that focuses the window or only marks it as wanting attention; on Hyprland, `misc:focus_on_activate` makes it focus. Demo mode (`RGBGUI_MOCK=1`) doesn't take part.
 
 RGB GUI looks for devices only when it starts, so quit it and start it again after you plug in a new device or move one to another USB port. A device plugged back into the same port is found again by itself.
 
-To remove it, run `sudo ./uninstall.sh` from the same folder, with the same `--prefix` if you gave one. If you no longer have the folder, download and extract the same or a newer release; its `uninstall.sh` does the same. It stops the fan helper first, which hands its fans back, and removes the login autostart, unless that starts another copy that is still installed in `/usr/local` or `/usr`. It keeps your settings in `~/.config/rgbgui` unless you add `--purge`, which also deletes the fan helper's curves in `/etc/rgbgui` and the `rgbgui` group. If another copy is still installed in `/usr/local` or `/usr`, `--purge` keeps all of these for it. The backups of the keyboard's and the mouse's memory in `~/.local/share/rgbgui/backup` stay even then; delete that folder yourself if you don't need them.
+To remove it, run `sudo ./uninstall.sh` from the same folder, with the same `--prefix` if you gave one. If you no longer have the folder, download and extract the same or a newer release; its `uninstall.sh` does the same. It stops the fan helper first, which hands its fans back, and removes the login autostart, unless that starts another copy that is still installed in `/usr/local` or `/usr`. It keeps your settings in `~/.config/rgbgui` unless you add `--purge`, which also deletes the fan helper's curves in `/etc/rgbgui` and the `rgbgui` group. If another copy is still installed in `/usr/local` or `/usr`, `--purge` keeps all of these for it. The backups of the keyboard's and the mouse's memory in `~/.local/share/rgbgui/backup` stay even then; delete that folder yourself if you don't need them. If you copied the two rule files to `/etc`, delete them yourself too.
+
+### Arch Linux package
+
+Releases after v1.3.0 also have a package for pacman. Download `rgbgui-<version>-1-x86_64.pkg.tar.zst` and `SHA256SUMS-arch` from the [release](https://github.com/vb2007/rgbgui/releases), then run this in the download folder:
+
+```sh
+sha256sum -c SHA256SUMS-arch
+sudo pacman -U ./rgbgui-*-x86_64.pkg.tar.zst
+```
+
+pacman doesn't take it straight from a link, because it isn't signed. Then log out and back in, or reboot. The package doesn't know your user, so the [fan helper](#fan-helper) also needs `sudo usermod -aG rgbgui <your user name>`, and [restoring settings at login](#restoring-settings-at-login) is yours to set up. If you used the install script before, first run its `sudo ./uninstall.sh`: a copy in `/usr/local` would still be the one that starts, and pacman refuses to write over one in `/usr`. `sudo pacman -R rgbgui` removes the package and keeps your settings.
 
 ### Fan helper
 
@@ -61,13 +74,14 @@ The app itself never controls a fan. A small service that runs as root, `rgbgui-
    sudo systemctl enable --now rgbgui-fand.socket rgbgui-fand.service
    ```
 
-2. Log out and back in. The installer added your user to the `rgbgui` group, which may use the helper, and that counts from your next login. If the app still asks you to join the group, reboot.
+2. Log out and back in. The installer added your user to the `rgbgui` group, which may use the helper (with the [Arch package](#arch-linux-package) you do that yourself), and that counts from your next login. If the app still asks you to join the group, reboot.
 3. In the app, open "Fans and temperatures" and pick a curve under "GPU fan 1" (each fan has its own heading).
 
 Good to know:
 
 - It leaves every fan alone until you pick a curve. A curve never goes below a minimum speed, and if the graphics card gets too hot, its fan runs at full speed.
 - Your curves are saved and run from boot, without the app. After a boot, and when you pick a curve for a fan on Automatic, the fan runs at full speed for about 5 s, as the helper checks that it obeys.
+- If the card can't be read for a moment, it controls its fan itself meanwhile. The helper takes the fan back once the card can be read again and has been at 75 °C or less for 30 s, three times at most (each time with the 5 s at full speed again); after that, pick the curve again.
 - When the helper stops, it hands every fan back to its firmware. After an NVIDIA driver update, reboot before the helper starts again: until then it can't hand the GPU's fans back.
 - It reads the GPU's temperature every second, which can keep a laptop's NVIDIA GPU from going to sleep.
 - It doesn't start while CoolerControl's service or `fancontrol` runs, so that two programs never drive the same fan. To use it, turn the other one off, for example with `sudo systemctl disable --now coolercontrold` (or `fancontrol`), then repeat step 1.
@@ -126,7 +140,7 @@ Before 0.55, add `exec-once = rgbgui --apply` to `hyprland.conf`.
 
 ## Tray and notifications
 
-On a desktop with a tray (a StatusNotifierItem host, such as KDE's or waybar's), RGB GUI shows an icon. Its tooltip counts the devices and those that need attention, and says what the last scene did. Its menu has three quick scenes (Rainbow, All white and All off), the first 10 saved scenes, Show window, "Keep running when the window closes: on" (or off) and Quit. A click on the icon also shows the window. Closing the window leaves the app running in the tray; choose that menu item to switch it off, and closing the window then quits. The choice is kept in `settings.conf` for the next launch. With no tray, the app runs as usual.
+On a desktop with a tray (a StatusNotifierItem host, such as KDE's or waybar's), RGB GUI shows an icon. Its tooltip counts the devices and those that need attention, and says what the last scene did. Its menu has three quick scenes (Rainbow, All white and All off), the first 10 saved scenes, Show window, "Keep running when the window closes: on" (or off) and Quit. A click on the icon also shows the window. Closing the window leaves the app running in the tray; choose that menu item to switch it off, and closing the window then quits. The choice is kept in `settings.conf` for the next launch. If the tray starts after the app, the icon appears then. With no tray, the app runs as usual.
 
 When closing quits the app while device writes are still queued, the window stays open with "Finishing device writes…" until they're sent; "Close anyway" drops them. The tray's Quit does the same. When the display goes away, the app has up to 15 seconds for them, after a shutdown or Ctrl+C up to 3 seconds; then it finishes only the one in progress. A scene stops after the device it's at, and the devices after it stay as they were. A second Ctrl+C ends it at once.
 
@@ -138,7 +152,7 @@ When a wireless device's battery stays below 15 % for a minute, RGB GUI shows a 
 
 The entry "G733 sound (on this PC)" is there if the G733's receiver was plugged in when the app started, or if the equalizer is on. It has an equalizer (off by default) with four presets, Flat, Warm, Bright and Voice, and a bass boost of 0 to 6 dB. It needs PipeWire and WirePlumber 0.5 or newer; otherwise the page says what's missing.
 
-While it's on, RGB GUI runs PipeWire's own filter as a child process, and WirePlumber puts it in front of the headset's output only. The default output and your volume settings stay as they are. The sound gets up to 10 dB quieter, so that nothing distorts. If you turned the volume up, turn it down before you switch the equalizer off. It works while RGB GUI runs, also in the tray. When RGB GUI ends, even by a crash, the headset plays as usual again. A filter that ends, freezes or hangs is replaced, and after three failures within 10 minutes it stays off and the page says why.
+While it's on, RGB GUI runs PipeWire's own filter as a child process, and WirePlumber puts it in front of the headset's output only. The default output and your volume settings stay as they are. The sound gets up to 10 dB quieter, so that nothing distorts. If you turned the volume up, turn it down before you switch the equalizer off. It works while RGB GUI runs, also in the tray. When RGB GUI ends, even by a crash, the headset plays as usual again. A filter that ends, freezes or hangs is replaced, and after three failures within 10 minutes it stays off and the page says why. If PipeWire itself restarts, the equalizer comes back with it, within about half a minute.
 
 ![The headset equalizer's page in demo mode](docs/screenshots/headset-equalizer.png)
 
@@ -169,7 +183,7 @@ The version with magnetic switches, on its cable (USB `3151:4015`). Other keyboa
 **Keys and macros**
 
 - Key maps for key layers 1 and 2, the Fn layer and the extra actions that mod-tap and DKS use. A key can be a key or a combination of up to 3 keys, a mouse button, Fn, power or sleep, a macro (repeat, toggle or while held) and more. Esc and Fn keep their own actions on key layers 1 and 2, as Fn and the knob's turns do on the Fn layer.
-- 50 macros of key presses, mouse buttons, delays and mouse moves, up to 248 bytes each, with a repeat count
+- 50 macros of key presses, mouse buttons, delays and mouse moves, up to 248 bytes each, with a repeat count. "Record keys" adds the keys you press to a macro, with or without the pauses between them. It only sees keys pressed in the app's window, and no shortcuts your desktop keeps to itself. Media keys aren't recorded: add them by hand.
 
 **Other settings**
 
@@ -194,7 +208,7 @@ On its cable (USB `046d:c08d`).
 - The active onboard profile: 5 DPI levels, the default and sniper level, report rate, the lighting of the DPI lights and the logo (effect, colour, period, brightness) and the 11 buttons (left click stays left click; only its G-Shift action can change)
 - "G-Shift buttons": what each button does while a button set to G-Shift is held, where the mouse reports them
 - Button actions: mouse buttons, DPI and profile functions, G-Shift, media, browser and system keys (such as browser back, calculator and lock screen), shortcuts (such as copy, Alt+Tab and new tab), a key with modifiers, or one of the macros 1–10
-- Macros of keys, media keys, mouse buttons, delays, scrolling (also sideways) and pointer moves. All were tried on the mouse; of the mouse buttons, only the left one.
+- Macros of keys, media keys, mouse buttons, delays, scrolling (also sideways) and pointer moves. Keys can be recorded, as in the keyboard's macros. All were tried on the mouse; of the mouse buttons, only the left one.
 - The current DPI level, switching profiles and loading the factory settings
 - Read-only: battery and firmware
 
@@ -273,7 +287,7 @@ Its temperature and fans are under [Fans and temperatures](#fans-and-temperature
 Valve's Steam Controller, through its wireless puck (USB `28de:1304`).
 
 - Brightness of the light in the Steam button
-- Auto power-off after a time without use, in seconds
+- Auto power-off after a time without use, in minutes
 - The trackpads' haptic ticks, on or off
 - A test buzz on the right trackpad
 - Turning the controller off, after a confirmation
@@ -284,19 +298,19 @@ Valve's Steam Controller, through its wireless puck (USB `28de:1304`).
 - It needs Linux 7.3 or newer: the `hid-steam` driver of older kernels doesn't know this controller, so the page shows it as not connected unless Steam runs.
 - Nothing is sent to the controller while Steam runs or another program has it open.
 - To change the light, the auto power-off or the haptic ticks, turn on "Hold the controller". They last while it's on, until the controller powers off. Meanwhile the controller isn't a gamepad outside Steam, only a desktop mouse.
-- To keep them until then without holding, the page's "Advanced" section has commands that turn off the controller's mouse mode (`lizard_mode`). You run those yourself; the app never asks for root.
+- To keep them until then without holding, the page's "Advanced" section has commands that turn off the controller's mouse mode (`lizard_mode`), and then the ones that turn it on again. You run those yourself; the app never asks for root.
 
 ### Fans and temperatures
 
 - Temperatures of the CPU, motherboard, NVMe drives and network adapter, fan speeds, and PWM channels with their mode, wherever the kernel has a driver for them
 - The temperature and fan speeds of an NVIDIA graphics card, through NVIDIA's driver
-- A curve for each NVIDIA GPU fan: Automatic, Quiet, Balanced, Performance or Full speed. It needs the optional [fan helper](#fan-helper).
+- A curve for each NVIDIA GPU fan: Automatic, Quiet, Balanced, Performance, Full speed or Custom. Custom starts from the curve that was on before, and has a slider for the speed at 40, 50, 60, 70 and 80 °C; from 85 °C on it's always full speed. It needs the optional [fan helper](#fan-helper).
 
 **Good to know**
 
 - **Only NVIDIA GPU fans can be controlled.** CPU and case fans on the motherboard's headers are read-only; controlling them is still open ([#75](https://github.com/vb2007/rgbgui/issues/75)).
 - Every fan stays on Automatic until you pick a curve.
-- The presets were tried on one card, the Gigabyte RTX 4060 Ti Gaming OC: Quiet and Full speed on both of its fan controls, and Balanced during a game. Automatic and stopping the helper hand the fans back to the card.
+- The presets were tried on one card, the Gigabyte RTX 4060 Ti Gaming OC: Quiet and Full speed on both of its fan controls, and Balanced during a game. A Custom curve goes to the card the same way, but wasn't tried on one yet. Automatic and stopping the helper hand the fans back to the card.
 - A card can have fewer fan controls than fans. On the Gigabyte RTX 4060 Ti Gaming OC, GPU fan 1 is the right fan, and GPU fan 2 is the middle and left ones together.
 - A blocked GPU fan may go unnoticed: NVIDIA documents the speed it reports as the intended one, not a measurement.
 
@@ -344,7 +358,7 @@ sudo udevadm control --reload
 sudo udevadm trigger --subsystem-match=hidraw --subsystem-match=i2c-dev
 ```
 
-Then reboot, or log out and back in. A reboot is surest: permissions set by other tools' rules stay until the device node is recreated, and replugging does that only for USB devices. To check, run `getfacl /dev/hidrawN /dev/i2c-N`: your user should be listed. A device the app can't open shows "No permission", with the reason and what to do; the graphics card's lighting shows it only at your first change. If you later install a release, delete the two files from `/etc` first, because files there override the installer's copies.
+Then reboot, or log out and back in. A reboot is surest: permissions set by other tools' rules stay until the device node is recreated, and replugging does that only for USB devices. To check, run `getfacl /dev/hidrawN /dev/i2c-N`: your user should be listed. A device the app can't open shows "No permission", with the reason and what to do; the graphics card's lighting shows it only at your first change. If you later install a release, delete the two files from `/etc` first, because files there override the installer's copies, unless you need them there ([Install from a release](#install-from-a-release)).
 
 ![A device without permission](docs/screenshots/permission.png)
 
@@ -416,7 +430,7 @@ RGBGUI_LIVE_WRITE=devices::g733::live::sidetone_and_auto_off_round_trip \
 
 ### Releases
 
-A release is started by hand: run the "Release" workflow from the Actions tab, on `main`. It releases the version in `source/Cargo.toml`, so first bump it in a normal pull request, together with `Cargo.lock` (`cargo update -p rgbgui`); the build uses `--locked`. The workflow refuses any other branch and a version whose tag already exists. It runs the CI checks, builds the package in an Ubuntu 22.04 container for the glibc floor, then tags `v<version>` on that commit and publishes a GitHub release. A version with a hyphen, such as `1.4.0-rc.1`, becomes a pre-release and never the latest one. The release notes are the install steps plus the changes GitHub lists, grouped by label. With "dry run" ticked, it only uploads the package as a workflow artifact.
+A release is started by hand: run the "Release" workflow from the Actions tab, on `main` or on a branch named `release-*`, such as `release-1.3`. It releases the version in `source/Cargo.toml`, so first bump it in a normal pull request, together with `Cargo.lock` (`cargo update -p rgbgui`); the build uses `--locked`. The workflow refuses any other branch and a version whose tag already exists. It runs the CI checks, builds the package in an Ubuntu 22.04 container for the glibc floor, then tags `v<version>` on that commit and publishes a GitHub release. A version with a hyphen, such as `1.4.0-rc.1`, becomes a pre-release and never the latest one. The release notes are the install steps plus the changes GitHub lists, grouped by label. With "dry run" ticked, it only uploads the package as a workflow artifact.
 
 `packaging/build-release.sh` builds the package, and the workflow runs the same script. To check a package locally in Docker, with no devices passed in, run this in the repository's top folder:
 
@@ -428,7 +442,16 @@ docker run --rm -e PREP='apt-get update && apt-get install -y libfontconfig1 des
   -v "$PWD/dist:/pkg:ro" -v "$PWD/packaging/check/install-test.sh:/t.sh:ro" ubuntu:22.04 sh /t.sh
 ```
 
-The last command installs, reinstalls, uninstalls and purges inside a throwaway container, and lists the files each step adds or leaves behind. For Arch, whose base image lacks `cmp` and `diff`, use `-e PREP='pacman -Sy --noconfirm fontconfig desktop-file-utils diffutils'` and `archlinux:latest`. Run it with `ubuntu:26.04` too: since 25.10, Ubuntu's basic tools are the Rust versions (uutils), and `install` works differently there.
+The last command installs, reinstalls, uninstalls and purges inside a throwaway container, lists the files each step adds or leaves behind, and ends with an error if anything is wrong. The workflow runs it too, on Ubuntu 22.04 and 26.04, before it releases anything. For Arch, whose base image lacks `cmp` and `diff`, use `-e PREP='pacman -Sy --noconfirm fontconfig desktop-file-utils diffutils'` and `archlinux:latest`. Run it with `ubuntu:26.04` too: since 25.10, Ubuntu's basic tools are the Rust versions (uutils), and `install` works differently there.
+
+The Arch package is made from that tar.gz and tested the same way, which the workflow does too:
+
+```sh
+docker run --rm -v "$PWD/dist:/dist" -v "$PWD/packaging/arch:/arch:ro" \
+  archlinux:base-devel sh /arch/build-package.sh
+docker run --rm -v "$PWD/dist:/dist:ro" -v "$PWD/packaging/arch:/arch:ro" \
+  -v "$PWD/packaging/check/arch-test.sh:/t.sh:ro" archlinux:base-devel sh /t.sh
+```
 
 Each driver's research, protocol notes and live test results are in its device issue. The development workflow (issues, branches, pull requests) is in [AGENTS.md](AGENTS.md).
 

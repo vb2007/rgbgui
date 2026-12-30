@@ -3,16 +3,18 @@ import { Theme } from "../theme.slint";
 import { Backend } from "../model.slint";
 import { Edged, ScrollThumb } from "../edge.slint";
 
-// A filterable list: type to narrow it; Up and Down (or a click) pick, as in a list box, so the
-// pick is what screen readers announce and what the accent fill shows. Picking only stages.
+// A filterable list: type to narrow it; Up and Down (or a click) pick, as in a list box. The
+// accent fill shows the pick, and the search field's description says it: the focus stays in the
+// field, so that's where screen readers hear it. Picking only stages.
 export component SearchList inherits VerticalLayout {
     in property <[string]> items;
     in property <string> label; // what is being picked, for accessible names
     in property <bool> enabled: true;
     in-out property <int> picked: -1; // index into items
-    // Enter or a click on an item, with its index into items: for a list in a popup, which
-    // closes then. It carries the item because a closing popup drops the queued `changed
-    // picked` (Slint runs change callbacks later), so the pick must be taken from here.
+    // Enter, a click or a screen reader's action on an item, with its index into items: for a
+    // list in a popup, which closes then. It carries the item because a closing popup drops the
+    // queued `changed picked` (Slint runs change callbacks later), so the pick must be taken
+    // from here.
     callback activated(int);
     private property <string> query;
     private property <[int]> shown: Backend.filter(root.items, root.query);
@@ -25,6 +27,14 @@ export component SearchList inherits VerticalLayout {
         if root.enabled && i >= 0 && i < root.shown.length {
             root.cursor = i;
             root.picked = root.shown[i];
+        }
+    }
+
+    // starts at the pick it's given, in view, as a drop-down's list does
+    init => {
+        root.cursor = Backend.position(root.shown, root.picked);
+        if root.cursor >= 0 {
+            entries.ensure-row-visible(root.cursor, ScrollBehavior.instant);
         }
     }
 
@@ -52,6 +62,7 @@ export component SearchList inherits VerticalLayout {
             enabled: root.enabled;
             placeholder-text: "Search";
             accessible-label: "Search " + root.label;
+            accessible-description: root.shown.length == 0 ? "No match" : root.picked >= 0 ? root.items[root.picked] : "";
             edited(t) => {
                 root.query = t;
                 // the first Down picks the first match
@@ -92,9 +103,11 @@ export component SearchList inherits VerticalLayout {
                 background: idx == root.picked ? Palette.accent-background : transparent;
                 accessible-role: list-item;
                 accessible-label: root.items[idx];
+                accessible-item-selectable: true;
                 accessible-item-selected: idx == root.picked;
                 accessible-action-default => {
                     root.pick(i);
+                    root.activated(idx);
                 }
 
                 // while the search has focus (where Up and Down act), an inner ring in the pick's
@@ -134,10 +147,15 @@ export component SearchList inherits VerticalLayout {
             content-height: entries.content-height;
             content-y: entries.content-y;
         }
-    }
 
-    if root.shown.length == 0: Text {
-        text: "No match";
-        color: Theme.muted;
+        // where the first row would be, so nothing below moves
+        if root.shown.length == 0: Text {
+            x: 8px;
+            y: 0;
+            height: root.row-height;
+            text: "No match";
+            vertical-alignment: center;
+            color: Theme.muted;
+        }
     }
 }

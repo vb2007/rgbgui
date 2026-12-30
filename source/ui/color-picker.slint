@@ -1,6 +1,7 @@
 import { Theme } from "theme.slint";
 import { Backend } from "model.slint";
 import { FocusRing } from "focus-ring.slint";
+import { DropDowns } from "widgets/fit-combobox.slint";
 
 // A focusable area that acts as a slider for keyboard and assistive tech: arrows move it,
 // Escape asks to close the picker.
@@ -89,14 +90,14 @@ component ColorPanel inherits Rectangle {
                 background: @linear-gradient(0deg, #000000 0%, #00000000 100%);
             }
 
-            Rectangle {
+            FocusRing {
                 x: s * parent.width - 6px;
                 y: (1 - v) * parent.height - 6px;
                 width: 12px;
                 height: 12px;
                 border-radius: 6px;
-                border-width: 2px;
-                border-color: white;
+                outer: white;
+                inner: black;
             }
 
             if sv.has-focus: FocusRing {
@@ -146,13 +147,13 @@ component ColorPanel inherits Rectangle {
             border-radius: 7px;
             background: @linear-gradient(90deg, #ff0000 0%, #ffff00 16.67%, #00ff00 33.33%, #00ffff 50%, #0000ff 66.67%, #ff00ff 83.33%, #ff0000 100%);
 
-            Rectangle {
+            FocusRing {
                 x: h / 360 * parent.width - 7px;
                 width: 14px;
                 height: 14px;
                 border-radius: 7px;
-                border-width: 2px;
-                border-color: white;
+                outer: white;
+                inner: black;
             }
 
             if hue.has-focus: FocusRing {
@@ -200,7 +201,7 @@ component ColorPanel inherits Rectangle {
 
         HorizontalLayout {
             spacing: 6px;
-            for preset in [#ff0000, #ff8000, #ffff00, #00ff00, #00ffff, #0000ff, #ff00ff, #ffffff]: cell := Rectangle {
+            for preset[i] in [#ff0000, #ff8000, #ffff00, #00ff00, #00ffff, #0000ff, #ff00ff, #ffffff]: cell := Rectangle {
                 height: 22px;
                 border-radius: 4px;
                 background: preset;
@@ -216,7 +217,8 @@ component ColorPanel inherits Rectangle {
                 }
 
                 function pick() {
-                    h = preset.to-hsv().hue;
+                    // white has no hue of its own
+                    h = preset.to-hsv().saturation > 0 ? preset.to-hsv().hue : h;
                     s = preset.to-hsv().saturation;
                     v = preset.to-hsv().value;
                     emit();
@@ -224,7 +226,7 @@ component ColorPanel inherits Rectangle {
 
                 fs := FocusScope {
                     accessible-role: button;
-                    accessible-label: "Preset " + Backend.color-hex(preset);
+                    accessible-label: "Preset " + ["red", "orange", "yellow", "green", "cyan", "blue", "magenta", "white"][i];
                     accessible-action-default => {
                         cell.pick();
                     }
@@ -291,6 +293,14 @@ export component ColorSwatch inherits Rectangle {
     }
 
     fs := FocusScope {
+        init => {
+            if Backend.take-focus(root.aid) {
+                self.focus();
+            }
+        }
+        changed has-focus => {
+            Backend.note-focus(root.aid, self.has-focus);
+        }
         enabled: root.enabled;
         accessible-role: button;
         accessible-id: root.aid;
@@ -325,7 +335,8 @@ export component ColorSwatch inherits Rectangle {
 
     popup := PopupWindow {
         x: 0;
-        y: root.height + 4px;
+        // above the swatch where there's no room below, so that it stays in view
+        y: DropDowns.window-height > 0 && root.absolute-position.y + root.height + 4px + panel.height > DropDowns.window-height && root.absolute-position.y >= panel.height + 4px ? -panel.height - 4px : root.height + 4px;
         // A popup takes its parent's size by default; size it to the panel, or presses on
         // the panel land outside the popup and close it.
         width: panel.width;

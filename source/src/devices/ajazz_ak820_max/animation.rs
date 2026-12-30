@@ -207,14 +207,13 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
         Ok(())
     }
 
-    /// One idle slice between two places: waits out a reset's silence and the cooldown, then
-    /// readies the next upload. After a reset the state has to be read first, by `controls`.
+    /// One idle slice between two places: waits out the cooldown, then readies the next upload.
+    /// After a reset the state has to be read first, by `controls`.
     pub(super) fn next_place(&mut self, budget: Duration, stop: &dyn Fn() -> bool) {
         let pacing = self.link.as_ref().map_or(self.pacing, |(l, _)| l.pacing());
-        let cooled = pacing
+        let ready = pacing
             .last_upload
             .map_or(Duration::ZERO, |t| t + UPLOAD_INTERVAL);
-        let ready = cooled.max(self.reset_until.unwrap_or_default());
         let begin = self.clock.now();
         while self.clock.now() < ready {
             if stop() || self.clock.now() - begin >= budget {
@@ -258,7 +257,9 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
                             self.clearing = None;
                         }
                     }
-                    None => self.animation_note = format!("Sent {frames} frames."),
+                    None => {
+                        self.animation_note = format!("Sent {frames} frames in the last upload.")
+                    }
                 }
             }
             Ok(()) => {}
