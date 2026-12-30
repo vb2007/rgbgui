@@ -2240,9 +2240,11 @@ fn hand_over_focus(ui: &AppWindow, new: &Device, refused: &str) {
     if control.is_none() && focused.starts_with(&format!("{}/", new.id)) {
         backend.set_focused("".into());
     }
+    // A refusal just before may have asked already: its new row doesn't exist until the next frame.
+    let waits = backend.get_refocus() == focused;
     let new_row = control.is_some_and(|c| {
         let old = find(&backend.get_devices(), &new.id, &c.id);
-        !old.is_some_and(|old| stays(&old, &c, Some(refused)))
+        waits || !old.is_some_and(|old| stays(&old, &c, Some(refused)))
     });
     backend.set_refocus(if new_row { focused } else { "".into() });
 }

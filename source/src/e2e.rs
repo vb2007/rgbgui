@@ -2992,6 +2992,7 @@ async fn refusal_keeps_cursor(ui: &AppWindow) {
     sleep(PAUSE).await;
     let field = || element(ui, "mock:motherboard/dled1/count");
     field().single_click(PointerEventButton::Left).await;
+    let again = far.clone();
     replace(ui, "mock:motherboard", far);
     key(ui, &slint::SharedString::from(Key::End));
     key(ui, "0"); // ten times as many
@@ -3003,6 +3004,26 @@ async fn refusal_keeps_cursor(ui: &AppWindow) {
     assert_eq!(shown(), count.to_string());
     key(ui, "7");
     assert!(shown().contains('7'), "the LED count lost the focus");
+    // sent with Tab, the button after it has the focus
+    set(ui, "mock:motherboard/dled1/count", &count.to_string());
+    until("no refusal", || !board()).await;
+    frame(ui);
+    sleep(PAUSE).await;
+    field().single_click(PointerEventButton::Left).await;
+    replace(ui, "mock:motherboard", again);
+    press_key(Key::End);
+    key(ui, "0");
+    press_key(Key::Tab);
+    until("refused", board).await;
+    frame(ui);
+    turn().await;
+    let focused = backend.get_focused();
+    assert_eq!(focused, "mock:motherboard/dled1/count/-10");
+    press_key(Key::Return);
+    until("ten fewer", || {
+        control(ui, "mock:motherboard", "dled1").value == count - 10.0
+    })
+    .await;
     set(ui, "mock:motherboard/dled1/count", &count.to_string());
     until("no refusal", || !board()).await;
 
@@ -3367,6 +3388,15 @@ async fn refusal_keeps_focus(ui: &AppWindow, fn_led: i32) {
     assert!(!listed());
     press_key(Key::Return);
     assert!(listed(), "the box doesn't have the focus after a refusal");
+    press_key(Key::Escape);
+    // and after another control's refusal before the next frame
+    accepted(ui).await;
+    send_wrong(ui, "mode");
+    send_wrong(ui, "speed");
+    barrier(ui).await;
+    frame(ui);
+    press_key(Key::Return);
+    assert!(listed(), "the second refusal dropped the box's focus");
     press_key(Key::Escape);
     // a refusal while the focus is in the device list leaves it there
     accepted(ui).await;
