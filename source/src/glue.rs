@@ -2037,6 +2037,7 @@ fn device(d: worker::DeviceState) -> Device {
     let (state, message) = status(&d.status);
     let mut controls: Vec<Control> = d.controls.into_iter().map(control).collect();
     note_unavailable(&mut controls);
+    name_repeats(&mut controls);
     let of_buttons = d.kind == model::DeviceKind::Mouse;
     controls.iter_mut().for_each(|c| c.of_buttons = of_buttons);
     Device {
@@ -2068,9 +2069,23 @@ fn note_unavailable(controls: &mut [Control]) {
     }
 }
 
+/// Puts the group in front of the spoken label where a page has the same one in several groups,
+/// such as "Effect" for each zone: with Tab, nobody hears the headings between them (#642).
+fn name_repeats(controls: &mut [Control]) {
+    let labels: Vec<_> = controls.iter().map(|c| c.label.clone()).collect();
+    let repeats = |c: &Control| labels.iter().filter(|l| **l == c.label).count() > 1;
+    for c in controls
+        .iter_mut()
+        .filter(|c| repeats(c) && !c.group.is_empty())
+    {
+        c.spoken = format!("{}, {}", c.group, c.label).into();
+    }
+}
+
 fn control(c: model::Control) -> Control {
     let mut out = Control {
         id: c.id.into(),
+        spoken: c.label.clone().into(),
         label: c.label.into(),
         group: c.group.unwrap_or_default().into(),
         disabled: !c.enabled,
@@ -2720,6 +2735,34 @@ mod tests {
             sync_device(&devices, 0, device(state(read.clone())), true);
             assert!(!devices.row_data(0).unwrap().reading, "{read:?}");
         }
+    }
+
+    /// Labels that a page has more than once are spoken with their group, the others as they are.
+    #[test]
+    fn repeated_labels_are_spoken_with_their_group() {
+        let c = |label: &str, group: &str| {
+            model::Control::new(&format!("{group}{label}"), label, Kind::Action).group(group)
+        };
+        let shown = device(worker::DeviceState {
+            controls: vec![
+                c("Curve", "GPU fan 1"),
+                c("Curve", "GPU fan 2"),
+                c("Speed", "GPU fan 2"),
+                model::Control::new("e", "Curve", Kind::Action),
+            ],
+            id: "fans".into(),
+            name: "Fans".into(),
+            kind: model::DeviceKind::Other,
+            status: worker::Status::Ok,
+            unsaved: None,
+            seq: 0,
+            version: 0,
+        });
+        let rows: Vec<_> = shown.controls.iter().collect();
+        let spoken: Vec<_> = rows.iter().map(|c| c.spoken.as_str()).collect();
+        let want = ["GPU fan 1, Curve", "GPU fan 2, Curve", "Speed", "Curve"];
+        assert_eq!(spoken, want);
+        assert_eq!(rows[1].label, "Curve", "what is shown stays");
     }
 
     /// Why controls are off shows once per group, on its first row, whichever controls they are.
