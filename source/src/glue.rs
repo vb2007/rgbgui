@@ -571,23 +571,28 @@ fn scene_from(kind: i32, a: Rgb, b: Rgb) -> Option<Scene> {
 
 /// A saved scene as the page shows it: kind, colours for its solid chips, and a description.
 fn saved_row(name: &str, scene: &Scene) -> SavedScene {
-    let (kind, a, b, text) = match *scene {
-        Scene::Off => (0, [0; 3], [0; 3], "Off".to_string()),
-        Scene::Static(c) => (1, c, c, format!("One colour {}", hex(color(c)))),
-        Scene::Rainbow => (2, [0; 3], [0; 3], "Rainbow".to_string()),
-        Scene::TwoColour(a, b) => (
-            3,
-            a,
-            b,
-            format!("Two colours {}, {}", hex(color(a)), hex(color(b))),
-        ),
+    let (kind, a, b) = match *scene {
+        Scene::Off => (0, [0; 3], [0; 3]),
+        Scene::Static(c) => (1, c, c),
+        Scene::Rainbow => (2, [0; 3], [0; 3]),
+        Scene::TwoColour(a, b) => (3, a, b),
     };
     SavedScene {
         name: name.into(),
         kind,
         a: color(a),
         b: color(b),
-        text: text.into(),
+        text: scene_words(scene).into(),
+    }
+}
+
+/// A scene in the page's words, with its colours.
+fn scene_words(scene: &Scene) -> String {
+    match *scene {
+        Scene::Off => "Off".into(),
+        Scene::Static(c) => format!("One colour {}", hex(color(c))),
+        Scene::Rainbow => "Rainbow".into(),
+        Scene::TwoColour(a, b) => format!("Two colours {}, {}", hex(color(a)), hex(color(b))),
     }
 }
 
@@ -598,12 +603,16 @@ fn tray_names(saved: &[(String, Scene)]) -> Vec<SharedString> {
 }
 
 /// The page's one-line summary of a scene's result, announced to a screen reader.
-fn results_summary(results: &[SceneResult]) -> String {
+fn results_summary(scene: &Scene, results: &[SceneResult]) -> String {
     let shown = results
         .iter()
         .filter(|r| r.error.is_none() && !matches!(r.fit, Fit::Unsupported(_)))
         .count();
-    format!("Shown on {shown} of {}", devices(results.len()))
+    format!(
+        "{}: shown on {shown} of {}",
+        scene_words(scene),
+        devices(results.len())
+    )
 }
 
 /// One device's line in a scene's result: the dot (see `SceneRow`) and what happened, in the
@@ -810,7 +819,7 @@ pub fn connect(ui: &AppWindow) -> Connection {
             Update::Pushed(state) => sync_one(devices, state, false),
             // The rows go to the Scenes page, the summary to the tray tooltip and stderr; each
             // written device already updated above.
-            Update::Scene { results, .. } => {
+            Update::Scene { scene, results, .. } => {
                 let name = |id: &str| {
                     devices
                         .iter()
@@ -831,7 +840,7 @@ pub fn connect(ui: &AppWindow) -> Connection {
                     .collect();
                 let b = ui.global::<Backend>();
                 b.set_scene_results(ModelRc::new(VecModel::from(rows)));
-                b.set_scene_summary(results_summary(&results).into());
+                b.set_scene_summary(results_summary(&scene, &results).into());
                 let line = scene_summary(&results, name);
                 eprintln!("rgbgui: {line}");
                 t.lock().unwrap().scene = Some(line);
@@ -2352,8 +2361,15 @@ mod tests {
             r(Fit::Unsupported("no plan".into()), None),
             r(Fit::Exact, Some("gone")),
         ];
-        assert_eq!(results_summary(&all), "Shown on 2 of 4 devices");
-        assert_eq!(results_summary(&all[..1]), "Shown on 1 of 1 device");
+        let two = Scene::TwoColour([16, 32, 48], [64, 80, 96]);
+        assert_eq!(
+            results_summary(&two, &all),
+            "Two colours #102030, #405060: shown on 2 of 4 devices"
+        );
+        assert_eq!(
+            results_summary(&Scene::Off, &all[..1]),
+            "Off: shown on 1 of 1 device"
+        );
     }
 
     #[test]

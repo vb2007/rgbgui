@@ -36,6 +36,10 @@ export component ScenesPage inherits Rectangle {
     // the results came, went or changed their height and moved what is below
     callback moved();
 
+    init => {
+        Backend.scene-save-error = "";
+    }
+
     function ask-delete(i: int) {
         root.confirm-delete = true;
         root.confirm-index = i;
@@ -246,10 +250,15 @@ export component ScenesPage inherits Rectangle {
                     width: ceil(17rem / 1px) * 1px + 2px;
 
                     name := LineEdit {
+                        text <=> Backend.scene-name;
                         placeholder-text: "Name, for example evening";
                         accessible-id: "scenes/save-name";
                         accessible-label: "Scene name";
                         accessible-description: root.name-error;
+                        // an old refusal is about another name
+                        edited => {
+                            Backend.scene-save-error = "";
+                        }
                         accepted => {
                             if self.text != "" && root.name-error == "" {
                                 root.save();
@@ -280,6 +289,9 @@ export component ScenesPage inherits Rectangle {
                 text: Backend.scene-save-error;
                 wrap: word-wrap;
                 color: Theme.danger;
+                accessible-role: text;
+                accessible-label: self.text;
+                accessible-live-region: polite;
             }
 
             Text {

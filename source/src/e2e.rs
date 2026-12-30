@@ -1754,6 +1754,19 @@ async fn scenario() {
     .await;
     assert_eq!(backend.get_saved_scenes().row_count(), 1);
     assert_eq!(std::fs::read_to_string(&conf).unwrap(), by_hand);
+    // the refusal goes with the next edit; the name stays over a look at another page (#628)
+    set(&ui, "scenes/save-name", "another");
+    until("the refusal gone", || {
+        backend.get_scene_save_error().is_empty()
+    })
+    .await;
+    press(&ui, "device:mock:mouse");
+    until("the mouse", || find(&ui, "scenes/save-name").is_none()).await;
+    press(&ui, "scenes");
+    until("the name again", || {
+        find(&ui, "scenes/save-name").is_some() && value(&ui, "scenes/save-name") == "another"
+    })
+    .await;
     std::fs::write(&conf, by_hand.replace("later=pulse:ff0000\n", "")).unwrap();
     press(&ui, "scenes/saved/0/delete");
     until("confirm", || find(&ui, "scenes/confirm").is_some()).await;

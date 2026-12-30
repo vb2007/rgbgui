@@ -302,6 +302,7 @@ export global Backend {
         in-out property <int> scene-kind: 1;
         in-out property <color> scene-a: #ff0000;
         in-out property <color> scene-b: #0000ff;
+        in-out property <string> scene-name; // typed under "Save as"; outlives the page
         callback apply-scene(); // the scene above, on every device
         callback scene-kind-text(string); // accessibility: a kind by its name
         callback scene-color-text(int, string); // accessibility: colour 0 or 1 as "#rrggbb"
@@ -316,8 +317,8 @@ export global Backend {
         // The saved scene with this name, or -1.
         pure callback scene-saved-index(string) -> int;
         callback save-scene(string); // saves the scene above under a name (replacing one)
-        // Why the last save failed (too many scenes, the file), or "".
-        in property <string> scene-save-error;
+        // Why the last save or delete failed (too many scenes, the file), or "". The page clears it.
+        in-out property <string> scene-save-error;
         callback apply-saved(int);
         callback delete-saved(int);
 

@@ -85,7 +85,11 @@ pub enum Update {
     Device(DeviceState),
     /// After a `Scene`, once every device's own update is out: what each device could show,
     /// in the order they were written. `seq` numbers the scene like `DeviceState::seq`.
-    Scene { seq: u64, results: Vec<SceneResult> },
+    Scene {
+        seq: u64,
+        scene: Scene,
+        results: Vec<SceneResult>,
+    },
     /// A device's state after it pushed an event (`Device::watcher`) or did idle work
     /// (`Device::background`, #239). It answers no command:
     /// `seq` is the last one finished, and an error in it is the last command's, still shown, or
@@ -527,7 +531,11 @@ fn serve(
                 }
                 Command::Scene(scene) => {
                     let results = show_scene(&mut slots, &scene, seq, &send, stop, &clock);
-                    send(Update::Scene { seq, results });
+                    send(Update::Scene {
+                        seq,
+                        scene,
+                        results,
+                    });
                 }
                 Command::Restore => {
                     // read first: the list may date from before a suspend, and a device that is
@@ -1812,6 +1820,7 @@ mod tests {
         assert_eq!(written, ["mock:keyboard", "mock:mouse", "mock:motherboard"]);
         let Update::Scene {
             seq: 1,
+            scene: Scene::Static([1, 2, 3]),
             results: report,
         } = &updates[4]
         else {
