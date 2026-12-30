@@ -145,20 +145,10 @@ pub fn parse_effect_info(p: &[u8]) -> (u8, u8, u16) {
     (p[0], p[1], u16::from_be_bytes([p[2], p[3]]))
 }
 
-/// `getZoneEffect`: the active effect's index for `zone`, or None if the reply is for another
-/// zone or an unknown effect. Byte 1 is the effect ID (live, #38: 0x0A after a Breathing write);
-/// index 2 is accepted too, since 2 is no other effect's ID on this table.
-pub fn parse_zone_effect(zone: u8, p: &[u8]) -> Option<u8> {
-    match (p[0] == zone).then_some(p[1])? {
-        i @ 0..=3 => Some(i),
-        0x0A => Some(2),
-        _ => None,
-    }
-}
-
-/// What `getZoneEffect` reports after the zone byte: an effect ID and its 10 parameters. The
-/// zone written last reads back what `set_zone_effect` sent it. The other one reports that same
-/// effect ID, with the parameters it last got for it, whatever it shows (live, #290).
+/// What `getZoneEffect` reports after the zone byte: an effect ID (live, #38: 0x0A after a
+/// Breathing write, not its index 2) and its 10 parameters. The zone written last reads back
+/// what `set_zone_effect` sent it. The other one reports that same effect ID, with the
+/// parameters it last got for it, whatever it shows (live, #290).
 pub type Echo = [u8; 11];
 /// The echo after a power-on, before any write: the factory cycle, with no parameters (#38).
 /// The app's own cycles always carry a period.
@@ -1223,10 +1213,6 @@ mod tests {
             parse_zone_info(&reply(&[0x01, 0x00, 0x01, 0x04])),
             (1, 1, 4)
         );
-        assert_eq!(parse_zone_effect(0, &reply(&[0x00, 0x03])), Some(3));
-        assert_eq!(parse_zone_effect(1, &reply(&[0x00, 0x03])), None);
-        assert_eq!(parse_zone_effect(1, &reply(&[0x01, 0x0A])), Some(2));
-        assert_eq!(parse_zone_effect(1, &reply(&[0x01, 0x04])), None);
         assert_eq!(echo(&reply(&[0x00, 0x03])), FACTORY);
         // captured (#290): both zones on a 3 s cycle, as either zone reads back
         let cycle = Effect::Cycle {
@@ -3081,11 +3067,7 @@ mod live {
                 )
                 .unwrap();
             println!("q2: logo now {:02x?}", &now[..2]);
-            assert_eq!(
-                parse_zone_effect(ZONE_LOGO, &now),
-                Some(3),
-                "logo back on the cycle"
-            );
+            assert_eq!(echo(&now)[0], 3, "logo back on the cycle");
             return;
         }
         let writes: &[(u8, Effect)] = match step.as_str() {
@@ -3111,9 +3093,9 @@ mod live {
                 )
                 .unwrap();
             println!(
-                "zone {zone}: getZoneEffect {:02x?} -> effect {:?}",
+                "zone {zone}: getZoneEffect {:02x?} -> effect ID {}",
                 &p[..2],
-                parse_zone_effect(zone, &p)
+                echo(&p)[0]
             );
         }
     }
