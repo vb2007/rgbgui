@@ -137,7 +137,10 @@ impl Device for Fans {
                 "only the fan curves can be set",
             )),
         };
-        if let (Ok(()), Some(picked)) = (&done, &self.picked) {
+        // also after an error: the helper may run the curve all the same, only not have saved it
+        if !matches!(&done, Err(e) if is_refusal(e))
+            && let Some(picked) = &self.picked
+        {
             let _ = picked.send(());
         }
         done
@@ -386,7 +389,12 @@ fn send_curve(socket: &Path, fan: &str, change: Change) -> io::Result<()> {
     // shortcut: a minimum speed written into fans.conf by hand isn't kept, as the helper doesn't
     // report it; add it to the helper's status if somebody uses one
     let points = match (change, own) {
-        (Change::Pick(CUSTOM), Some(_)) if now["controlled"] == true => return Ok(()),
+        // unless fans.conf is behind: then it's sent once more, so that the helper saves it
+        (Change::Pick(CUSTOM), Some(_))
+            if now["controlled"] == true && status["unsaved"] != true =>
+        {
+            return Ok(());
+        }
         // picked again for a fan the helper handed back
         (Change::Pick(CUSTOM), Some(own)) => own.points().to_vec(),
         (Change::Pick(CUSTOM), None) => {
@@ -525,6 +533,9 @@ fn fan_control(socket: &Path) -> Vec<Control> {
             {
                 "too hot: full speed".into()
             }
+            // no curve here, yet the card doesn't control it. With a note it was only just handed
+            // back, and the card may still say so
+            (None, None) if fan["automatic"] == false => "set by another program".into(),
             // the helper's notes on a fan that is back on Automatic as it should be
             (None | Some("released" | "handed back on a retry"), None) => "automatic".into(),
             // a new curve first proves its writes: about 5 s loud, then about 5 s down to the curve
@@ -1625,6 +1636,21 @@ mod tests {
     }
 
     #[test]
+    fn a_fan_that_another_program_holds_says_so() {
+        let state = |automatic: Json, note: Json| {
+            let id = "nvml@0000:01:00.0/fan0";
+            let fans = json!([{"id": id, "kind": "gpu", "automatic": automatic, "note": note}]);
+            let (sock, _) = canned("held", status(fans, true));
+            shown_fans(&fan_control(&sock.path())).pop().unwrap().2
+        };
+        assert_eq!(state(json!(false), Json::Null), "set by another program");
+        assert_eq!(state(json!(false), json!("released")), "automatic");
+        for automatic in [json!(true), Json::Null] {
+            assert_eq!(state(automatic, Json::Null), "automatic"); // null: an older helper
+        }
+    }
+
+    #[test]
     fn the_failsafe_shows_only_while_a_fan_is_on_a_curve() {
         let (sock, _) = canned(
             "failsafe-auto",
@@ -1864,6 +1890,10 @@ mod tests {
         f.set("fand:nvml@0000:01:00.0/fan0.curve", &Value::Index(9))
             .unwrap_err();
         assert!(reads.recv_timeout(Duration::from_millis(300)).is_err());
+        fs::create_dir(sock.dir.join("fans.tmp")).unwrap(); // it can't be saved, but runs
+        f.set("fand:nvml@0000:01:00.0/fan0.curve", &Value::Index(2))
+            .unwrap_err();
+        assert_eq!(count(), READS);
     }
 
     /// The first fan's choice, and its sliders' speeds.
@@ -1943,6 +1973,50 @@ mod tests {
             .unwrap_err();
         assert!(is_refusal(&e), "{e}");
         shows("Automatic", &[], "after the late slider");
+    }
+
+    /// #836: "Custom" picked again saves a curve that couldn't be saved, or says so again.
+    #[test]
+    fn custom_picked_again_saves_a_curve_that_couldnt_be_saved() {
+        let sock = real_helper("unsaved", false, 1.0);
+        let mut f = fans_at(sock.path());
+        let mut set = |end, v| f.set(&format!("fand:nvml@0000:01:00.0/fan0.curve{end}"), &v);
+        set("", Value::Index(CUSTOM)).unwrap();
+        let (conf, tmp) = (sock.dir.join("fans.conf"), sock.dir.join("fans.tmp"));
+        fs::create_dir(&tmp).unwrap(); // in the way of every save, also for root
+        for (end, v) in [(".80", Value::Number(95.0)), ("", Value::Index(CUSTOM))] {
+            let e = set(end, v).unwrap_err().to_string();
+            assert!(e.contains("isn't kept"), "{end}: {e}");
+        }
+        fs::remove_dir(&tmp).unwrap();
+        assert!(!fs::read_to_string(&conf).unwrap().contains("80:95"));
+        set("", Value::Index(CUSTOM)).unwrap();
+        assert!(fs::read_to_string(&conf).unwrap().contains("80:95"));
+    }
+
+    /// #840: Custom picked for it tries the same curve again, not Balanced's.
+    #[test]
+    fn a_stored_curve_that_cant_start_is_shown_and_stays() {
+        const FAN: &str = "nvml@0000:01:00.0/fan0";
+        let sock = real_helper("waiting", false, 1.0);
+        let (path, conf) = (sock.path(), sock.dir.join("fans.conf"));
+        let line = format!("{FAN}\tk10temp@gone/temp1\t0\t40:35 50:45 60:60 70:70 80:90 85:100\n");
+        fs::write(&conf, &line).unwrap();
+        fand(&path, &json!("restart")).unwrap();
+        let (choice, sliders) = own_curve(&path);
+        assert_eq!(choice, "Custom");
+        assert_eq!(sliders, ["35", "45", "60", "70", "90"]);
+        let state = row(
+            "GPU fan 1",
+            "State",
+            "not following its curve: no sensor \"k10temp@gone/temp1\"",
+        );
+        assert!(shown_fans(&fan_control(&path)).contains(&state));
+        let e = fans_at(path)
+            .set(&format!("fand:{FAN}.curve"), &Value::Index(CUSTOM))
+            .unwrap_err();
+        assert!(e.to_string().contains("no sensor"), "{e}");
+        assert_eq!(fs::read_to_string(&conf).unwrap(), line);
     }
 
     #[test]
