@@ -172,6 +172,8 @@ component DeviceItem inherits Rectangle {
 }
 
 // A tinted box with a title.
+// Each use says the whole of it in one accessible-label, in a live region. What stands inside
+// inherits the region, so its texts have no role of their own, or they would be announced again.
 component Banner inherits Rectangle {
     in property <color> tint;
     in property <string> title;
@@ -190,6 +192,7 @@ component Banner inherits Rectangle {
             color: Theme.text;
             font-weight: 700;
             wrap: word-wrap;
+            accessible-role: none;
         }
 
         @children
@@ -204,8 +207,10 @@ component StateBanner inherits Banner {
     accessible-role: text;
     accessible-id: "status:" + device.id;
     accessible-label: device.message == "" ? self.title : self.title + ": " + device.message;
+    accessible-live-region: polite;
 
     Text {
+        accessible-role: none;
         text: device.message;
         color: Theme.text;
         wrap: word-wrap;
@@ -474,6 +479,7 @@ export component AppWindow inherits Window {
                                             padding-right: Theme.pad;
 
                                             Text {
+                                                accessible-role: none;
                                                 text: Backend.file-notice;
                                                 color: Theme.text;
                                                 wrap: word-wrap;
@@ -488,6 +494,7 @@ export component AppWindow inherits Window {
                                         Button {
                                             text: "Dismiss";
                                             accessible-label: "Dismiss the problem with your saved settings";
+                                            accessible-live-region: off;
                                             accessible-id: "file-notice/dismiss";
                                             clicked => {
                                                 device-list.focus();
