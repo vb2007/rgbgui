@@ -221,16 +221,14 @@ Through its receiver (USB `046d:0afe`).
 
 HyperX Fury and FURY Beast DDR4 RGB sticks (SMBus address `0x27`), on a board with an Intel 700-series chipset.
 
-- Effects: static, blink, heartbeat, comet, comet in random colours, bounce, cycle, rainbow or off, with colour, brightness and timings
-- A colour or a blink for each LED of each stick
+- Effects: static, blink, heartbeat, comet, bounce, cycle, rainbow or off, with colour, brightness and timings. Blink, comet and bounce also come in random colours
+- A colour for each LED of each stick: steady, blinking, or moving down or up the stick
 - Reset to factory
 
 **Good to know**
 
 - The sticks don't keep their lighting: after a full power-off they start in the factory rainbow ([#43](https://github.com/vb2007/rgbgui/issues/43)). Restoring it is planned ([#287](https://github.com/vb2007/rgbgui/issues/287)).
 - Each change is sent twice, because one stick sometimes misses part of a write ([#64](https://github.com/vb2007/rgbgui/issues/64)).
-
-**Planned:** the remaining protocol experiments ([#71](https://github.com/vb2007/rgbgui/issues/71)).
 
 ### Motherboard: Gigabyte Z790 AORUS ELITE DDR4
 
