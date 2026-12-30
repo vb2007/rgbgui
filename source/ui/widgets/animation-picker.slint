@@ -110,7 +110,7 @@ export component AnimationPicker inherits VerticalLayout {
 
                     Timer {
                         interval: Backend.animation.delay;
-                        running: root.count > 0;
+                        running: root.count > 0 && !Backend.out-of-sight;
                         triggered => {
                             parent.frame = mod(parent.frame + 1, max(1, root.count));
                         }
@@ -166,7 +166,8 @@ export component AnimationPicker inherits VerticalLayout {
             text: root.running ? "Cancel upload" : "Upload…";
             accessible-label: root.running ? "Cancel the animation upload" : "Upload the animation";
             accessible-id: root.aid + "/upload";
-            enabled: root.running || (root.enabled && root.count > 0);
+            // not while the box names another file than the one loaded
+            enabled: root.running || (root.enabled && root.count > 0 && path.text == Backend.animation.path);
             clicked => {
                 if root.running {
                     Backend.trigger(root.device, root.control);

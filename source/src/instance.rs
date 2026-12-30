@@ -175,9 +175,16 @@ fn read_bytes(stream: &UnixStream) -> Option<Vec<u8>> {
 /// shortcut: a launch with XDG_RUNTIME_DIR set and one without get different locks; desktop
 /// sessions always set it, so both launches see the same one.
 pub fn runtime_dir() -> io::Result<PathBuf> {
+    runtime_dir_from(
+        std::env::var_os("XDG_RUNTIME_DIR"),
+        Path::new("/tmp"),
+        uid(),
+    )
+}
+
+pub(crate) fn uid() -> u32 {
     // SAFETY: getuid has no preconditions and can't fail.
-    let uid = unsafe { libc::getuid() };
-    runtime_dir_from(std::env::var_os("XDG_RUNTIME_DIR"), Path::new("/tmp"), uid)
+    unsafe { libc::getuid() }
 }
 
 fn runtime_dir_from(xdg: Option<OsString>, base: &Path, uid: u32) -> io::Result<PathBuf> {
@@ -185,19 +192,24 @@ fn runtime_dir_from(xdg: Option<OsString>, base: &Path, uid: u32) -> io::Result<
         return Ok(dir);
     }
     let dir = base.join(format!("rgbgui-{uid}"));
-    match fs::DirBuilder::new().mode(0o700).create(&dir) {
-        Err(e) if e.kind() != ErrorKind::AlreadyExists => return Err(at(&dir, e)),
-        _ => {}
-    }
-    // /tmp is shared: refuse a directory (or link) someone else planted there
-    let meta = fs::symlink_metadata(&dir).map_err(|e| at(&dir, e))?;
-    if !meta.is_dir() || meta.uid() != uid || meta.mode() & 0o077 != 0 {
-        return Err(io::Error::other(format!(
+    match own_dir(&dir, uid, 0o077)? {
+        true => Ok(dir),
+        false => Err(io::Error::other(format!(
             "{} is not a private directory of this user; set XDG_RUNTIME_DIR",
             dir.display()
-        )));
+        ))),
     }
-    Ok(dir)
+}
+
+/// Makes `dir`, open to nobody else, unless it is there. /tmp is shared, so `false` for one (or
+/// a link) that someone else planted there: not `uid`'s, or with any of the rights in `refused`.
+pub(crate) fn own_dir(dir: &Path, uid: u32, refused: u32) -> io::Result<bool> {
+    match fs::DirBuilder::new().mode(0o700).create(dir) {
+        Err(e) if e.kind() != ErrorKind::AlreadyExists => return Err(at(dir, e)),
+        _ => {}
+    }
+    let meta = fs::symlink_metadata(dir).map_err(|e| at(dir, e))?;
+    Ok(meta.is_dir() && meta.uid() == uid && meta.mode() & refused == 0)
 }
 
 /// Takes `<name>.lock` in `dir`, or asks the instance that holds it to come forward.
