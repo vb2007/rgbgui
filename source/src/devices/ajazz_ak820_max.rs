@@ -11458,7 +11458,7 @@ mod tests {
         let open = Box::new(move || reopen(&node));
         let mut dev = Ak820Max::new(id, open, SystemClock(Instant::now()));
         // the user's backups, also for `check`, which only reads and so has no live opt-in (#371)
-        dev.reset_root = crate::devices::user_data_dir(|n| std::env::var_os(n)).join("backup");
+        dev.reset_root = crate::devices::user_backup_root();
         // a refresh opens the link and reads the state; keymaps and macros load in idle time
         dev.controls().expect("read failed: stop");
         while dev
