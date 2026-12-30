@@ -226,6 +226,7 @@ pub fn bring_forward(ui: &AppWindow) -> Result<(), slint::PlatformError> {
     ui.global::<Backend>().set_finishing(false);
     ui.global::<Backend>().set_unsaved("".into());
     ui.window().set_minimized(false);
+    ui.global::<Backend>().set_out_of_sight(false);
     ui.show()?;
     // showing a visible window again makes Slint 1.19 forget a pending redraw: it froze on X11 (#540)
     ui.window().request_redraw();
@@ -435,6 +436,7 @@ pub fn on_close(
             if let Some(ui) = weak.upgrade() {
                 ui.global::<Backend>().set_finishing(false);
                 ui.global::<Backend>().set_unsaved("".into());
+                ui.global::<Backend>().set_out_of_sight(true);
             }
             return slint::CloseRequestResponse::HideWindow;
         }

@@ -1493,7 +1493,23 @@ impl<T: Read + Write> Session<T> {
         self.cut.is_some() || self.staged.0[..SECTOR_SIZE - 2] != self.flash.0[..SECTOR_SIZE - 2]
     }
 
+    /// One with a wrong checksum is read again until two readings in a row agree: a memory
+    /// answer names no address, so one can be another program's (#604).
     pub fn read_sector(&mut self, sector: u16) -> io::Result<[u8; SECTOR_SIZE]> {
+        let mut last = self.read_sector_once(sector)?;
+        for _ in 0..3 {
+            if crc_ok(&last) || last.iter().all(|&b| b == 0xFF) {
+                break;
+            }
+            let again = self.read_sector_once(sector)?;
+            if std::mem::replace(&mut last, again) == again {
+                break;
+            }
+        }
+        Ok(last)
+    }
+
+    fn read_sector_once(&mut self, sector: u16) -> io::Result<[u8; SECTOR_SIZE]> {
         let mut out = [0u8; SECTOR_SIZE];
         let [sh, sl] = sector.to_be_bytes();
         let mut off = 0;
@@ -3733,6 +3749,8 @@ mod tests {
         fail_next: Option<(u16, u8, u8)>,
         /// Fails the memoryRead after this many more reads, with this error.
         fail_after_reads: Option<(usize, u8)>,
+        /// Before this many answers to a memoryRead comes another program's, with the same ID.
+        foreign: usize,
         /// Runs once when this sector's first chunk is read (another tool acting mid-save).
         trigger: Option<(u16, Trigger)>,
         pending: Option<(u16, Vec<u8>)>,
@@ -3772,6 +3790,7 @@ mod tests {
             onboard_mode: 1,
             fail_next: None,
             fail_after_reads: None,
+            foreign: 0,
             trigger: None,
             pending: None,
             corrupt_next_write: false,
@@ -3906,6 +3925,10 @@ mod tests {
                     r[4..4 + params.len()].copy_from_slice(&params);
                 }
                 Err(code) => r[2..6].copy_from_slice(&[0xFF, b[2], b[3], code]),
+            }
+            if (feature, f) == (F_ONBOARD_PROFILES, 5) && st.foreign > 0 {
+                st.foreign -= 1;
+                st.out.push_back([&b[..4], &[0x5A; 16]].concat());
             }
             st.out.push_back(r);
             Ok(b.len())
@@ -6243,10 +6266,11 @@ mod tests {
     #[test]
     fn a_repair_whose_check_failed_isnt_called_damaged() {
         let mut whole = 0;
-        for n in 0..450 {
+        // the whole repair takes 512 reads
+        for n in 0..520 {
             let mut m = cut_off_save("repair-check", half);
             m.page();
-            m.mouse.0.borrow_mut().fail_after_reads = Some((n, BUSY));
+            m.mouse.0.borrow_mut().fail_after_reads = Some((n, HW_ERROR));
             let _ = m.press("save@1", Value::Trigger);
             m.mouse.0.borrow_mut().fail_after_reads = None;
             if m.dpi1(1) == 1200 && crc_ok(&m.mouse.0.borrow().sectors[&1]) {
@@ -6374,13 +6398,36 @@ mod tests {
         let _ = std::fs::remove_file(&blocker.0);
     }
 
-    const BUSY: u8 = 0x08;
+    const HW_ERROR: u8 = 0x04;
+
+    /// #604: Solaar 1.1.14 to 1.1.19 can use the ID we wait for.
+    #[test]
+    fn another_programs_answer_damages_no_profile_or_macro() {
+        for sector in [0, 1, 6] {
+            let (mut s, st, _tmp) = session(&format!("foreign-{sector}"));
+            let real = st.borrow().sectors[&sector];
+            st.borrow_mut().foreign = 1;
+            let before = memory_reads(&st);
+            assert_eq!(s.read_sector(sector).unwrap(), real, "{sector}");
+            assert_eq!(memory_reads(&st) - before, 32, "{sector}");
+        }
+        // while the app starts: the page doesn't call anything damaged
+        let (mut s, _st, _tmp) = session_with("foreign-start", |f| f.foreign = 20);
+        s.controls().unwrap();
+        assert_eq!(s.read_only, None);
+        // really damaged: one reading more, and the same text as before
+        let (mut s, st, _tmp) = session("foreign-damaged");
+        st.borrow_mut().sectors.get_mut(&2).unwrap()[100] ^= 1;
+        let before = memory_reads(&st);
+        assert!(!crc_ok(&s.read_sector(2).unwrap()));
+        assert_eq!(memory_reads(&st) - before, 32);
+    }
 
     #[test]
     fn failed_reload_keeps_a_corrupt_profile_read_only() {
         let (mut s, st, _tmp) = session_with("brk1", |f| f.sectors.get_mut(&1).unwrap()[100] ^= 1);
         assert!(s.read_only.is_some());
-        st.borrow_mut().fail_next = Some((F_ONBOARD_PROFILES, 5, BUSY));
+        st.borrow_mut().fail_next = Some((F_ONBOARD_PROFILES, 5, HW_ERROR));
         assert!(s.set("discard", &Value::Trigger).is_err());
         s.set("dpi1", &Value::Number(500.0)).unwrap();
         assert!(s.save().is_err());
@@ -6392,7 +6439,7 @@ mod tests {
     #[test]
     fn failed_reload_keeps_host_mode_read_only() {
         let (mut s, st, _tmp) = session_with("brk2", |f| f.onboard_mode = 2);
-        st.borrow_mut().fail_next = Some((F_ONBOARD_PROFILES, 5, BUSY));
+        st.borrow_mut().fail_next = Some((F_ONBOARD_PROFILES, 5, HW_ERROR));
         assert!(s.set("discard", &Value::Trigger).is_err());
         s.set("dpi1", &Value::Number(500.0)).unwrap();
         assert!(s.save().is_err());
@@ -6479,7 +6526,7 @@ mod tests {
         for n in 16..32 {
             let (mut s, st, _tmp) = session(&format!("switch-{n}"));
             st.borrow_mut().current = 2; // the profile button switched profiles
-            st.borrow_mut().fail_after_reads = Some((n, BUSY));
+            st.borrow_mut().fail_after_reads = Some((n, HW_ERROR));
             assert!(s.controls().is_err(), "n={n}");
             assert_eq!((s.active, &s.flash.0[..]), (1, P1), "n={n}");
             assert!(s.read_only.is_some());
@@ -6496,7 +6543,7 @@ mod tests {
     #[test]
     fn a_failed_reload_can_be_retried() {
         let (mut s, st, _tmp) = session("retry");
-        st.borrow_mut().fail_next = Some((F_ONBOARD_PROFILES, 5, BUSY));
+        st.borrow_mut().fail_next = Some((F_ONBOARD_PROFILES, 5, HW_ERROR));
         assert!(s.set("discard", &Value::Trigger).is_err());
         assert_eq!(s.read_only.as_deref(), Some(READ_FAILED));
         // No staged edits: the next poll retries, and Discard is offered meanwhile.
@@ -6785,8 +6832,8 @@ mod tests {
         s.controls().unwrap(); // the macro scan, once per reload
         assert_eq!(
             memory_reads(&st) - warm,
-            SCAN_READS,
-            "the warm-up is only the scan"
+            SCAN_READS + 16,
+            "the warm-up is only the scan, with the damaged sector read twice"
         );
         let before = memory_reads(&st);
         s.controls().unwrap();
@@ -6910,7 +6957,7 @@ mod tests {
             f.onboard_mode = 2;
             f.current = 0;
         });
-        st.borrow_mut().fail_next = Some((F_ONBOARD_PROFILES, 5, BUSY));
+        st.borrow_mut().fail_next = Some((F_ONBOARD_PROFILES, 5, HW_ERROR));
         assert!(s.set("discard", &Value::Trigger).is_err());
         assert_eq!(s.read_only.as_deref(), Some(READ_FAILED));
         s.controls().unwrap();
@@ -6959,7 +7006,7 @@ mod tests {
     fn keeping_staged_edits_leaves_a_failed_read_alone() {
         let (mut s, st, _tmp) = session("dirty-read-failed");
         s.set("dpi1", &Value::Number(500.0)).unwrap();
-        st.borrow_mut().fail_next = Some((F_ONBOARD_PROFILES, 5, BUSY));
+        st.borrow_mut().fail_next = Some((F_ONBOARD_PROFILES, 5, HW_ERROR));
         assert!(s.set("discard", &Value::Trigger).is_err()); // the reload fails, edits stay
         assert!(s.dirty());
         assert_eq!(s.read_only.as_deref(), Some(READ_FAILED));
@@ -7042,19 +7089,19 @@ mod tests {
         for (function, what) in [(2u8, "fn2"), (4, "fn4")] {
             let (mut s, st, _tmp) = session(&format!("modefail-save-{function}"));
             s.set("dpi1", &Value::Number(500.0)).unwrap();
-            st.borrow_mut().fail_next = Some((F_ONBOARD_PROFILES, function, BUSY));
+            st.borrow_mut().fail_next = Some((F_ONBOARD_PROFILES, function, HW_ERROR));
             assert!(s.save().is_err(), "Save, {what}");
             let (mut s, st2, _tmp2) = session(&format!("modefail-select-{function}"));
-            st2.borrow_mut().fail_next = Some((F_ONBOARD_PROFILES, function, BUSY));
+            st2.borrow_mut().fail_next = Some((F_ONBOARD_PROFILES, function, HW_ERROR));
             assert!(s.select_profile(2).is_err(), "select, {what}");
             let (mut s, st3, _tmp3) = session(&format!("modefail-level-{function}"));
-            st3.borrow_mut().fail_next = Some((F_ONBOARD_PROFILES, function, BUSY));
+            st3.borrow_mut().fail_next = Some((F_ONBOARD_PROFILES, function, HW_ERROR));
             assert!(
                 s.set("dpi_active", &Value::Index(0)).is_err(),
                 "level, {what}"
             );
             let (mut s, st4, _tmp4) = session(&format!("modefail-led-{function}"));
-            st4.borrow_mut().fail_next = Some((F_ONBOARD_PROFILES, function, BUSY));
+            st4.borrow_mut().fail_next = Some((F_ONBOARD_PROFILES, function, HW_ERROR));
             s.set("led1_effect", &Value::Index(1)).unwrap(); // staged; preview skipped
             assert_eq!(led_frames(&st4), 0, "preview, {what}");
             for st in [&st, &st2, &st3, &st4] {

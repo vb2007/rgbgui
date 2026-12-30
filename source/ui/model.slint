@@ -207,6 +207,8 @@ export global Backend {
     // Set once the worker has sent its first device list: until then the app is still looking.
     in property <bool> devices-listed;
         in-out property <int> selected;
+    // Closed to the tray or minimised: what only moves for the eye rests.
+    in-out property <bool> out-of-sight;
     // Every callback takes (device id, control id, ...).
     callback set-color(string, string, color);
         callback set-value(string, string, float);
