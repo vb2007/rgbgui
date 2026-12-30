@@ -518,7 +518,13 @@ fn fan_control(socket: &Path) -> Vec<Control> {
             let id = format!("{FAN}{id}.duty");
             out.push(Control::new(&id, "Duty", Kind::Readout(duty)).group(&group));
         }
-        let state = match (fan["note"].as_str(), fan["phase"].as_str()) {
+        let mut note = fan["note"].as_str().map(String::from);
+        // two of the helper's notes say this without knowing it (`AGAIN` and `BAD_NOTE` there)
+        if fan["automatic"] == false {
+            note =
+                note.map(|n| n.replace("it's on automatic now", "another program has set it now"));
+        }
+        let state = match (note.as_deref(), fan["phase"].as_str()) {
             // its curve is kept, but the helper doesn't run it (handed back, left to another
             // program, or a restore that failed): the note says which
             (note, _) if fan["controlled"] != true && !fan["curve"].is_null() => match note {
@@ -542,7 +548,11 @@ fn fan_control(socket: &Path) -> Vec<Control> {
             (Some(state), _) | (None, Some(state)) if state.starts_with("proving") => {
                 // short: a second line, in a narrow window with a large font, would move the next
                 // fan's sliders when it comes and goes
-                let state = state.replace("following the curve", "slowing");
+                let follows = match fan["duty"] == 100 {
+                    true => "full speed", // as with the curve "Full speed"
+                    false => "slowing",
+                };
+                let state = state.replace("following the curve", follows);
                 format!("{state}, 5 s")
             }
             (Some(state), _) | (None, Some(state)) => state.into(),
@@ -899,6 +909,7 @@ fn read_chip(dir: &Path, name: &str, group: &str) -> Vec<Control> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fand::{AGAIN, BAD_NOTE};
     use std::io::{BufRead, BufReader, Write};
 
     /// A fake `/sys/class/hwmon` under the temp dir, unique per test.
@@ -1619,11 +1630,16 @@ mod tests {
     /// The helper doesn't say which card is hot.
     #[test]
     fn with_two_cards_no_fan_is_called_too_hot() {
-        let fan = |card, phase| {
-            json!({"id": format!("nvml@0000:0{card}:00.0/fan0"), "kind": "gpu",
+        let fan = |card, phase, duty| {
+            json!({"id": format!("nvml@0000:0{card}:00.0/fan0"), "kind": "gpu", "duty": duty,
             "controlled": true, "phase": phase, "curve": [[0.0, 100]]})
         };
-        let fans = json!([fan(1, "running"), fan(2, "proving: following the curve")]);
+        let follows = "proving: following the curve";
+        let fans = json!([
+            fan(1, "running", 100),
+            fan(2, follows, 100),
+            fan(3, follows, 95)
+        ]);
         let (sock, _) = canned("two-cards", status(fans, true));
         let shown = shown_fans(&fan_control(&sock.path()));
         let states: Vec<_> = shown
@@ -1632,22 +1648,41 @@ mod tests {
             .map(|r| &*r.2)
             .collect();
         let hot = "too hot: the hot card's fans run at full speed";
-        assert_eq!(states, ["running", "proving: slowing, 5 s", hot]);
+        let (loud, slowing) = ("proving: full speed, 5 s", "proving: slowing, 5 s");
+        assert_eq!(states, ["running", loud, slowing, hot]);
     }
 
     #[test]
     fn a_fan_that_another_program_holds_says_so() {
-        let state = |automatic: Json, note: Json| {
+        let shown = |automatic: Json, note: Json, curve: Json| {
             let id = "nvml@0000:01:00.0/fan0";
-            let fans = json!([{"id": id, "kind": "gpu", "automatic": automatic, "note": note}]);
+            let fans = json!([{"id": id, "kind": "gpu", "automatic": automatic, "note": note,
+                "curve": curve}]);
             let (sock, _) = canned("held", status(fans, true));
             shown_fans(&fan_control(&sock.path())).pop().unwrap().2
         };
+        let state = |automatic, note| shown(automatic, note, Json::Null);
         assert_eq!(state(json!(false), Json::Null), "set by another program");
         assert_eq!(state(json!(false), json!("released")), "automatic");
         for automatic in [json!(true), Json::Null] {
             assert_eq!(state(automatic, Json::Null), "automatic"); // null: an older helper
         }
+        // the helper's notes that say "automatic" without asking the card (#892)
+        let curve = json!([[0.0, 50]]);
+        for (note, curve) in [
+            (BAD_NOTE.to_string(), Json::Null),
+            (format!("stalled{AGAIN}"), curve.clone()),
+        ] {
+            let held = shown(json!(false), json!(note), curve.clone());
+            assert!(!held.contains("on automatic"), "{held}");
+            assert!(held.contains("another program has set it now"), "{held}");
+            for automatic in [json!(true), Json::Null] {
+                let shown = shown(automatic, json!(note), curve.clone());
+                assert!(shown.ends_with(&note), "{shown}");
+            }
+        }
+        let stuck = "restore failed (x); left at 100 %";
+        assert_eq!(state(json!(false), json!(stuck)), stuck);
     }
 
     #[test]
