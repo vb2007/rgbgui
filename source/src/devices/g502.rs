@@ -2129,7 +2129,20 @@ impl<T: Read + Write> Session<T> {
         self.check_writable()?;
         self.check_unchanged()?;
         let data = self.staged.sealed();
-        self.write_or_restore(self.active, &data, &original, "saving the profile")?;
+        if let Err(e) = self.write_or_restore(self.active, &data, &original, "Saving the profile") {
+            // `cut`: the write-back failed too, so only a look tells whether the old one is whole
+            let whole = self.cut.is_none()
+                || self
+                    .read_sector(self.active)
+                    .is_ok_and(|now| now == original);
+            return Err(match whole {
+                // first: the banner of a small window cuts a long text at its end
+                true => io::Error::other(format!(
+                    "Your changes are still on this page: press Save to mouse again.\n{e}"
+                )),
+                false => e, // the Status says what to do
+            });
+        }
         self.flash = Profile(data);
         self.staged = self.flash.clone();
         self.unlit = [false; ZONES];
@@ -6422,6 +6435,70 @@ mod tests {
         assert_eq!(backups(&m).pop().unwrap().1, broken, "backed up first");
         assert_eq!(says(&mut m), "Saved");
         assert_eq!(m.dpi1(1), 1200);
+    }
+
+    // only while the old profile is whole on the mouse; the Status speaks for a broken one
+    #[test]
+    fn a_failed_save_says_that_the_changes_are_still_there() {
+        let again = "Your changes are still on this page: press Save to mouse again.\nSaving";
+        let mut m = Cabled::new("save-again");
+        m.press("dpi1@1", Value::Number(1200.0)).unwrap();
+        m.mouse.0.borrow_mut().corrupt_next_write = true;
+        let e = m.press("save@1", Value::Trigger).unwrap_err().to_string();
+        assert!(e.starts_with(again) && e.contains("written back"), "{e}");
+        assert_eq!(says(&mut m), "Unsaved changes");
+        m.press("save@1", Value::Trigger).unwrap();
+        assert_eq!((says(&mut m).as_str(), m.dpi1(1)), ("Saved", 1200));
+    }
+
+    // Both writes refused: one more look at the mouse, and only the whole old profile gets the
+    // sentence. A half-written one, or one that can't be read, keeps the text without it.
+    #[test]
+    fn a_failed_write_back_tells_only_of_a_whole_profile_that_the_changes_are_there() {
+        fn at_read(n: usize, fault: Trigger) -> Option<(u16, Trigger)> {
+            Some(match n {
+                1 => (1, fault),
+                _ => (1, Box::new(move |f| f.trigger = at_read(n - 1, fault))),
+            })
+        }
+        // the save's error, and how often it read profile 1
+        let save = |name: &str, fault: Option<(u16, Trigger)>| {
+            let mut m = Cabled::new(name);
+            m.press("dpi1@1", Value::Number(1200.0)).unwrap();
+            m.mouse.0.borrow_mut().fail_writes = true;
+            m.mouse.0.borrow_mut().trigger = fault;
+            let from = sent(&m);
+            let e = m.press("save@1", Value::Trigger).unwrap_err().to_string();
+            assert!(m.mouse.0.borrow().trigger.is_none(), "{name}: never fired");
+            assert!(
+                e.contains("writing the old contents back failed too"),
+                "{e}"
+            );
+            let starts = |l: &&(u16, u8, Vec<u8>)| {
+                (l.0, l.1) == (F_ONBOARD_PROFILES, 5) && l.2[..4] == [0, 1, 0, 0]
+            };
+            let reads = m.mouse.0.borrow().log[from..].iter().filter(starts).count();
+            assert!(
+                m.session.as_ref().unwrap().dirty(),
+                "{name}: lost the changes"
+            );
+            (e, reads)
+        };
+        let (whole, reads) = save("look-whole", None);
+        let again = "Your changes are still on this page: press Save to mouse again.\nSaving";
+        assert!(whole.starts_with(again), "{whole}");
+        assert!(whole.contains("A backup is in"), "{whole}");
+        // the last of these reads is the look
+        let half: Trigger = Box::new(|f| f.sectors.get_mut(&1).unwrap()[3] ^= 0xFF);
+        let (e, _) = save("look-half", at_read(reads, half));
+        assert!(!e.contains("Your changes"), "{e}");
+        let unread: Trigger = Box::new(|f| f.fail_after_reads = Some((0, HW_ERROR)));
+        let (e, _) = save("look-unread", at_read(reads, unread));
+        assert!(!e.contains("Your changes"), "{e}");
+        assert!(
+            e.contains("Saving the profile failed"),
+            "the first error: {e}"
+        );
     }
 
     // the copy is gone with the app
