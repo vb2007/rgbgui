@@ -1247,6 +1247,7 @@ async fn scenario() {
         "banner says {}",
         kb.message
     );
+    refusal_keeps_focus(&ui, fn_led).await;
     // A refused write rebuilds the page's rows. A popup open meanwhile closes with its row, and
     // the focus it gives back must not be in another row: Slint would read the list of rows
     // while changing it, and panic (#435). So each takes the focus before it opens.
@@ -2539,6 +2540,84 @@ async fn page_keys(ui: &AppWindow) {
     turns("AppWindow::notice-text", "the notice").await;
     ui.global::<Backend>().set_file_notice("".into());
     ui.window().set_size(size);
+}
+
+/// A refused change gives the focus back to the control that had it, though its row is new; not
+/// when the user has gone on to something else (#655).
+async fn refusal_keeps_focus(ui: &AppWindow, fn_led: i32) {
+    use slint::platform::{Key, WindowEvent};
+    let press_key = |k: Key| key(ui, &slint::SharedString::from(k));
+    let refused = || {
+        let all = devices(ui);
+        let keyboard = all.iter().find(|d| d.id == "mock:keyboard").unwrap();
+        keyboard.state == crate::DeviceState::Refused
+    };
+    // builds the new rows, as a frame would
+    let frame = || {
+        let position = slint::LogicalPosition::new(1.0, 1.0);
+        (ui.window()).dispatch_event(WindowEvent::PointerMoved { position });
+    };
+    let accepted = async || {
+        barrier(ui).await; // a change it takes ends the last one's refusal
+        until("no refusal", || !refused()).await;
+        frame();
+        sleep(Duration::from_millis(600)).await; // the pause after the banner went
+    };
+    let refuse = async || {
+        ui.global::<Backend>().invoke_set_text(
+            "mock:keyboard".into(),
+            "key-mode".into(),
+            fn_led,
+            "Normal".into(),
+        );
+        until("refused", &refused).await;
+        frame();
+        sleep(Duration::from_millis(50)).await; // `changed` handlers run on the next turn
+    };
+    accepted().await;
+    let box_ = element(ui, "mock:keyboard/mode");
+    box_.single_click(PointerEventButton::Left).await;
+    press_key(Key::Escape); // the list goes, the focus stays on the box
+    sleep(Duration::from_millis(50)).await;
+    refuse().await;
+    let listed = || ElementHandle::find_by_accessible_label(ui, "Starlight").count() > 0;
+    assert!(!listed());
+    press_key(Key::Return);
+    assert!(listed(), "the box doesn't have the focus after a refusal");
+    press_key(Key::Escape);
+    // a refusal while the focus is in the device list leaves it there
+    accepted().await;
+    press(ui, "device:mock:keyboard");
+    sleep(Duration::from_millis(50)).await;
+    refuse().await;
+    press_key(Key::Return);
+    assert!(!listed(), "the box took the focus from the device list");
+    let selected = || ui.global::<Backend>().get_selected();
+    let keyboard = selected();
+    press_key(Key::DownArrow);
+    assert_eq!(selected(), keyboard + 1);
+    press_key(Key::UpArrow);
+    // "Apply" is off in the new row, so the keys take over from it
+    accepted().await;
+    let marked = || {
+        let keys = control(ui, "mock:keyboard", "key-mode").keys;
+        keys.iter().filter(|k| k.selected).count()
+    };
+    press(ui, &format!("mock:keyboard/key-mode/{fn_led}"));
+    // reached with Tab from the box before it: a click doesn't give a button the focus
+    let value_box = by_label(ui, "Key mode for selected keys");
+    value_box.single_click(PointerEventButton::Left).await;
+    press_key(Key::Escape);
+    press_key(Key::Tab);
+    sleep(Duration::from_millis(50)).await; // `changed` handlers run on the next turn
+    press_key(Key::Return);
+    until("refused", &refused).await;
+    frame();
+    sleep(Duration::from_millis(50)).await;
+    assert_eq!(marked(), 0);
+    key(ui, " ");
+    assert_eq!(marked(), 1, "the keys don't have the focus");
+    by_label(ui, "Clear the key selection for Key mode").invoke_accessible_default_action();
 }
 
 /// The arrow keys keep the selected device in sight in a list longer than the window (#632).
