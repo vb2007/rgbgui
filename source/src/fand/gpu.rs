@@ -5,6 +5,7 @@
 
 use super::Backend;
 use super::control::{FanKind, FanReading, Sensor, SensorClass};
+use crate::nvml::{Api, Nvml};
 use std::io;
 
 /// `NVML_FAN_POLICY_MANUAL`; 0 is the driver's own temperature control.
@@ -34,8 +35,8 @@ pub trait Gpu {
 }
 
 /// The real cards, through NVML. GPUs are the ones `/proc/driver/nvidia/gpus` lists.
-pub struct NvmlGpu {
-    nvml: crate::nvml::Nvml,
+pub struct NvmlGpu<N = Nvml> {
+    nvml: N,
     /// The GPUs listed when the fans were read, and those fans: read again only when the list
     /// changes (at boot the driver may still be adding GPUs).
     fans: Option<(Vec<String>, Vec<GpuFan>)>,
@@ -49,24 +50,27 @@ pub struct NvmlGpu {
 impl NvmlGpu {
     /// `NotFound` without the NVIDIA driver's NVML.
     pub fn load() -> io::Result<NvmlGpu> {
-        Ok(NvmlGpu {
-            nvml: crate::nvml::load()?,
-            fans: None,
-            rpm: Default::default(),
-            noted: Default::default(),
-        })
+        Ok(NvmlGpu::new(crate::nvml::load()?))
     }
 }
 
-impl Gpu for NvmlGpu {
-    fn fans(&mut self) -> io::Result<Vec<GpuFan>> {
-        use crate::nvml::Api;
-        let dir = std::path::Path::new(crate::devices::fans::NVIDIA_GPUS);
-        let gpus = crate::devices::fans::gpus(dir);
+/// What takes more than passing a call on, over any `Api`, so tests run it on a fake.
+impl<N: Api> NvmlGpu<N> {
+    fn new(nvml: N) -> Self {
+        NvmlGpu {
+            nvml,
+            fans: None,
+            rpm: Default::default(),
+            noted: Default::default(),
+        }
+    }
+
+    /// The fans of the cards `gpus`.
+    fn fans_of(&mut self, gpus: Vec<String>) -> Vec<GpuFan> {
         if let Some((of, fans)) = &self.fans
             && *of == gpus
         {
-            return Ok(fans.clone());
+            return fans.clone();
         }
         let mut out = Vec::new();
         // one GPU's error skips that GPU only; the list is kept once every GPU has answered
@@ -95,14 +99,11 @@ impl Gpu for NvmlGpu {
         if all {
             self.fans = Some((gpus, out.clone()));
         }
-        Ok(out)
+        out
     }
-    fn temperature(&mut self, pci: &str) -> io::Result<u32> {
-        use crate::nvml::Api;
-        self.nvml.temperature(pci)
-    }
-    fn speed(&mut self, pci: &str, fan: u32) -> io::Result<u32> {
-        use crate::nvml::Api;
+
+    /// RPM, or % where the card has no RPM read.
+    fn rpm_or_duty(&mut self, pci: &str, fan: u32) -> io::Result<u32> {
         let key = (pci.to_string(), fan);
         if self.rpm.get(&key) != Some(&false) {
             match self.nvml.fan_rpm(pci, fan) {
@@ -121,8 +122,20 @@ impl Gpu for NvmlGpu {
         }
         self.nvml.fan_duty(pci, fan)
     }
+}
+
+impl Gpu for NvmlGpu {
+    fn fans(&mut self) -> io::Result<Vec<GpuFan>> {
+        let dir = std::path::Path::new(crate::devices::fans::NVIDIA_GPUS);
+        Ok(self.fans_of(crate::devices::fans::gpus(dir)))
+    }
+    fn temperature(&mut self, pci: &str) -> io::Result<u32> {
+        self.nvml.temperature(pci)
+    }
+    fn speed(&mut self, pci: &str, fan: u32) -> io::Result<u32> {
+        self.rpm_or_duty(pci, fan)
+    }
     fn policy_and_target(&mut self, pci: &str, fan: u32) -> io::Result<(u32, u32)> {
-        use crate::nvml::Api;
         Ok((
             self.nvml.fan_policy(pci, fan)?,
             self.nvml.target_fan_duty(pci, fan)?,
@@ -358,6 +371,83 @@ pub(crate) mod tests {
         assert!(!n.read(&id, None).unwrap().foreign);
     }
 
+    /// NVML with a card of two fans ("a") and another one ("b").
+    struct FakeNvml {
+        /// Card "b"'s number of fans.
+        b: Result<u32, io::ErrorKind>,
+        rpm: Result<u32, io::ErrorKind>,
+    }
+    impl Api for FakeNvml {
+        fn name(&self, _: &str) -> io::Result<String> {
+            unreachable!()
+        }
+        fn temperature(&self, _: &str) -> io::Result<u32> {
+            unreachable!()
+        }
+        fn num_fans(&self, gpu: &str) -> io::Result<u32> {
+            if gpu == "a" { Ok(2) } else { Ok(self.b?) }
+        }
+        fn min_max_fan_duty(&self, _: &str) -> io::Result<(u32, u32)> {
+            Ok((35, 100))
+        }
+        fn fan_duty(&self, _: &str, _: u32) -> io::Result<u32> {
+            Ok(40)
+        }
+        fn fan_rpm(&self, _: &str, _: u32) -> io::Result<u32> {
+            Ok(self.rpm?)
+        }
+    }
+
+    #[test]
+    fn each_cards_fans_are_listed_whatever_the_other_answers() {
+        let list = |g: &mut NvmlGpu<FakeNvml>| -> Vec<_> {
+            let fans = g.fans_of(vec!["a".into(), "b".into()]);
+            fans.into_iter().map(|f| (f.pci, f.fan, f.min)).collect()
+        };
+        let a = [("a".to_string(), 0, 35), ("a".to_string(), 1, 35)];
+        let mut g = NvmlGpu::new(FakeNvml {
+            b: Err(io::ErrorKind::Other),
+            rpm: Ok(0),
+        });
+        assert_eq!(list(&mut g), a);
+        // not kept while a card hasn't answered
+        g.nvml.b = Ok(1);
+        assert_eq!(list(&mut g)[..2], a);
+        assert_eq!(list(&mut g)[2..], [("b".to_string(), 0, 35)]);
+        // kept from then on
+        g.nvml.b = Err(io::ErrorKind::Other);
+        assert_eq!(list(&mut g).len(), 3);
+        // a fanless card has answered, too
+        let mut g = NvmlGpu::new(FakeNvml {
+            b: Err(io::ErrorKind::Unsupported),
+            rpm: Ok(0),
+        });
+        assert_eq!(list(&mut g), a);
+        assert!(g.fans.is_some());
+    }
+
+    #[test]
+    fn a_fans_speeds_are_all_rpm_or_all_percent() {
+        let unsupported = Err(io::ErrorKind::Unsupported);
+        let mut g = NvmlGpu::new(FakeNvml {
+            b: Ok(0),
+            rpm: Ok(1200),
+        });
+        assert_eq!(g.rpm_or_duty("a", 0).unwrap(), 1200);
+        g.nvml.rpm = unsupported;
+        assert!(g.rpm_or_duty("a", 0).is_err(), "not 40 %");
+        // a fan without an RPM read stays on %
+        assert_eq!(g.rpm_or_duty("a", 1).unwrap(), 40);
+        g.nvml.rpm = Ok(1200);
+        assert_eq!(g.rpm_or_duty("a", 1).unwrap(), 40);
+        assert_eq!(g.rpm_or_duty("a", 0).unwrap(), 1200);
+        // any other error decides nothing
+        g.nvml.rpm = Err(io::ErrorKind::Other);
+        assert!(g.rpm_or_duty("b", 0).is_err());
+        g.nvml.rpm = Ok(900);
+        assert_eq!(g.rpm_or_duty("b", 0).unwrap(), 900);
+    }
+
     /// #195's first live step, run by the user who watches and listens, through the stack the
     /// helper ships: `Nvidia::new(NvmlGpu::load())`. GPU `0000:01:00.0`'s fan 0 goes to 100 %
     /// with the backend's `set` for 10 s (read every 0.5 s, to show whether the speed ramps or
@@ -376,7 +466,6 @@ pub(crate) mod tests {
     #[ignore]
     fn fan_live() {
         use crate::fand::Backend;
-        use crate::nvml::Api;
         use std::io::Write as _;
         use std::sync::atomic::{AtomicBool, Ordering};
         if !crate::devices::live_write_opt_in("fand::gpu::tests::fan_live") {
