@@ -359,6 +359,7 @@ export component KeyboardEditor inherits VerticalLayout {
                     accessible-value: root.value-of(k);
                     // AT-SPI drops string values (#151), so the description says the value too.
                     accessible-description: root.value-of(k) + (k.pending ? ", being written" : "") + (root.unavailable == "" ? "" : ". Unavailable: " + root.unavailable);
+                    accessible-item-selectable: root.selecting; // while painting nothing is selected
                     accessible-item-selected: on;
                     accessible-enabled: root.enabled;
                     accessible-action-default => {
