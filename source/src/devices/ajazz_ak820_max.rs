@@ -1616,7 +1616,8 @@ fn all_controls(revision: &str, state: &State, host: &Host) -> Vec<Control> {
         },
         Control::new(
             &picture_control("keys", host.picture_number),
-            "Key colours",
+            // with the colours, so it's right under any effect and while another one is fetched
+            &format!("Key colours, {}", picture_name(host.picture_number)),
             Kind::PerKey {
                 keys: keys(),
                 colors: host.picture.clone(),
@@ -1624,7 +1625,7 @@ fn all_controls(revision: &str, state: &State, host: &Host) -> Vec<Control> {
         )
         .group("Per-key colour"),
         Control {
-            enabled: host.upload_ready,
+            enabled: host.upload_ready && host.unsaved(),
             ..Control::new(
                 &picture_control("keys_apply", host.picture_number),
                 "Apply key colours",
@@ -3784,8 +3785,11 @@ struct Ak820Max<T: Transport, C: Clock> {
     backed_up: Vec<String>,
     /// A `background` slice loaded something, ran to its end (no command cut it short), and
     /// nothing was written since: the next `controls()` serves the cached state, with no
-    /// transfer (#255). Also after an animation ended, however it did, so its outcome shows.
+    /// transfer (#255). Also after a painted key, and after an animation ended, however it did,
+    /// so its outcome shows.
     cached: bool,
+    /// `state` and its picture were read over this link, with only painted keys since.
+    current: bool,
     /// Why the last `background` slice stopped with an error, until a slice loads again.
     load_error: Option<String>,
     /// Whether the first `controls()` (detection) has run; it skips the stored-picture read.
@@ -3846,6 +3850,7 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
             backup_dir: None,
             backed_up: Vec::new(),
             cached: false,
+            current: false,
             load_error: None,
             detected: false,
             modes_key: KEY_MODES_ID.into(),
@@ -4425,6 +4430,7 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
     /// Closes the link after an error, keeping its pacing for the next one.
     fn drop_link(&mut self) {
         self.cached = false;
+        self.current = false;
         if let Some((link, _)) = self.link.take() {
             self.pacing = link.pacing();
         }
@@ -4821,7 +4827,9 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
         }
         // keymaps and macros load in idle time (`background`), never here
         let controls = self.assemble(&revision, &state);
+        let picture = state.led.mode == 13;
         self.state = Some(state);
+        self.current = !picture || self.picture_read;
         Ok(controls)
     }
 
@@ -4869,6 +4877,7 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
             return self.set_during_animation(control, value);
         }
         self.cached = false; // the read-back after a write reads the board
+        let current = std::mem::take(&mut self.current);
         if self.marks.is_none() {
             // a fixed or restored file counts without a restart
             self.marks = load_marks(&self.modes_key);
@@ -4902,6 +4911,8 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
                 if picture == self.host.picture_number {
                     self.host.picture[*i] = Some(*c);
                 }
+                // nothing was sent for it
+                (self.cached, self.current) = (current, current);
                 Ok(())
             }
             ("keys_apply", Value::Trigger) => {
@@ -5902,6 +5913,28 @@ mod tests {
         assert!(!dev.scene(&Scene::Off).changes.is_empty());
     }
 
+    /// #712: the picture row is "Direction" while another effect runs, and shows a newly chosen
+    /// picture before its colours are here.
+    #[test]
+    fn the_key_colours_name_their_picture_and_apply_needs_some() {
+        let state = read_state(&mut link(&PASS)).unwrap();
+        let mut host = Host {
+            picture_number: 1,
+            ..Host::default()
+        };
+        let rows = |host: &Host| {
+            let c = controls_for("1.13", &state, host);
+            let row = |id: &str| c.iter().find(|c| c.id == id).unwrap().clone();
+            (row("keys@2").label, row("keys_apply@2").enabled)
+        };
+        host.edits.insert(0, vec![None; 128]); // Picture 1's don't count
+        assert_eq!(rows(&host), ("Key colours, Picture 2".into(), false));
+        host.edits.insert(1, vec![None; 128]);
+        assert!(rows(&host).1);
+        host.upload_ready = false;
+        assert!(!rows(&host).1);
+    }
+
     /// #434: the app's own request, read back before the board answered, isn't an answer.
     #[test]
     fn a_request_that_comes_back_is_no_answer() {
@@ -6892,6 +6925,7 @@ mod tests {
         replies.extend(stored_picture(stored));
         replies.push(hex(after));
         dev.link.as_mut().unwrap().0.transport.replies = replies;
+        dev.cached = false; // not the read right after a painted key
         dev.controls().unwrap()
     }
 
@@ -10163,8 +10197,9 @@ mod tests {
         refresh_during_get(replies, 2 + PASS.len() + 17);
     }
 
-    /// A write ends the cache: the `controls()` after a set reads the board, even for a change
-    /// that sent nothing.
+    /// A set ends the cache: the `controls()` after it reads the board, even if it sent nothing.
+    /// Not after a painted key, which changes only what the page holds: "Fill all" is 81 of them,
+    /// and a read takes about a second (#712).
     #[test]
     fn a_set_ends_the_cached_controls() {
         let mut replies = PASS.to_vec();
@@ -10176,12 +10211,28 @@ mod tests {
             dev.background(Duration::from_millis(500), &|| false)
                 .unwrap()
         );
-        dev.set("keys", &Value::LedColor(0, [1, 2, 3])).unwrap();
         let log =
             |dev: &Ak820Max<Fake, FakeClock>| dev.link.as_ref().unwrap().0.transport.log.len();
         let before = log(&dev);
+        for key in 0..3 {
+            dev.set("keys", &Value::LedColor(key, [1, 2, 3])).unwrap();
+            let c = dev.controls().unwrap();
+            let shown = c.iter().find_map(|c| match &c.kind {
+                Kind::PerKey { colors, .. } => Some(colors[key]),
+                _ => None,
+            });
+            assert_eq!(shown, Some(Some([1, 2, 3])));
+        }
+        assert_eq!(log(&dev), before, "a painted key reads nothing");
+        // another change ends it, also with a painted key before the next read
+        dev.set("keys", &Value::Bool(true)).unwrap_err();
+        dev.set("keys", &Value::LedColor(0, [1, 2, 3])).unwrap();
         dev.controls().unwrap();
         assert!(log(&dev) > before, "read the board after a set");
+        // and so does a read that failed: the board has no answer left
+        dev.controls().unwrap_err();
+        dev.set("keys", &Value::LedColor(0, [1, 2, 3])).unwrap();
+        assert!(!dev.cached);
     }
 
     /// #270's review: a key whose layer our own write un-loaded (its read-back failed) loads that
