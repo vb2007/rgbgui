@@ -20,6 +20,8 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::time::{Duration, Instant};
 
 /// One source of fans and temperatures. Fan ids are stable across boots and say which
 /// backend owns them (`nvml@<pci>/fanN`, `<chip>@<device>/pwmN`).
@@ -226,6 +228,48 @@ fn conf_text<'a>(settings: impl Iterator<Item = (&'a String, &'a Setting)>) -> S
         .collect()
 }
 
+/// How long a request waits for its save, and with it the loop. Tests on a busy machine need long.
+const SAVE_WAIT: Duration = Duration::from_millis(if cfg!(test) { 30_000 } else { 500 });
+
+/// Saves fans.conf on a thread of its own: a disk that hangs doesn't hold up the loop that
+/// watches the temperatures (#930).
+struct Saver {
+    /// The numbered texts to save; None once the helper ends.
+    texts: Option<Sender<(u64, String)>>,
+    done: Receiver<(u64, io::Result<()>)>,
+    newest: u64,
+    wait: Duration,
+}
+
+impl Saver {
+    fn new(conf: PathBuf) -> Saver {
+        let (texts, todo) = mpsc::channel::<(u64, String)>();
+        let (tell, done) = mpsc::channel();
+        // if it can't start, `done` says so at the first save
+        _ = std::thread::Builder::new()
+            .name("save".into())
+            .spawn(move || {
+                while let Ok(next) = todo.recv() {
+                    let (n, text) = todo.try_iter().last().unwrap_or(next);
+                    _ = tell.send((n, write_atomic(&conf, &text)));
+                }
+            });
+        Saver {
+            texts: Some(texts),
+            done,
+            newest: 0,
+            wait: SAVE_WAIT,
+        }
+    }
+
+    fn start(&mut self, text: String) {
+        self.newest += 1;
+        if let Some(texts) = &self.texts {
+            _ = texts.send((self.newest, text)); // no thread: `done` says so
+        }
+    }
+}
+
 /// Gives the backend once it's ready.
 type Late = Box<dyn FnMut() -> Option<Box<dyn Backend>>>;
 
@@ -234,9 +278,11 @@ pub struct Helper {
     ctl: Controller,
     state: State,
     conf: PathBuf,
+    saver: Saver,
     /// fans.conf couldn't be read at the start: its curves aren't known, so it isn't overwritten.
     unread: bool,
-    /// fans.conf doesn't hold what runs: it (or a line in it) couldn't be read, or it couldn't be saved.
+    /// fans.conf doesn't hold what runs: it (or a line in it) couldn't be read, or it couldn't be saved,
+    /// or that is still under way.
     unsaved: bool,
     settings: BTreeMap<String, Setting>,
     /// Curves from fans.conf whose fan or sensor isn't there (yet): kept in the file and
@@ -272,6 +318,7 @@ impl Helper {
             ctl: Controller::default(),
             state,
             conf: conf.into(),
+            saver: Saver::new(conf.into()),
             unread: curves.is_none(),
             unsaved: curves.is_none(),
             settings: BTreeMap::new(),
@@ -431,7 +478,7 @@ impl Helper {
         self.settings.remove(id);
         self.paused.remove(id);
         self.pending.remove(id);
-        // the fan first: the save waits for the disk
+        // the fan first: the answer waits for the save
         self.run(vec![Action::Release(id.into(), "released".into())]);
         self.save_conf()
     }
@@ -457,22 +504,56 @@ impl Helper {
 
     /// The error is for the user: the change itself is made all the same.
     fn save_conf(&mut self) -> Result<(), String> {
-        let text = conf_text(self.settings.iter().chain(&self.pending));
-        let saved = match self.unread {
-            true => Err(io::Error::other(
-                "it couldn't be read, so it's left as it is",
-            )),
-            false => write_atomic(&self.conf, &text),
-        };
-        self.unsaved = saved.is_err();
-        if !self.unsaved {
-            self.notes.retain(|_, n| n != BAD_NOTE); // the line went with this save
+        self.unsaved = true;
+        if self.unread {
+            return Err(self.not_saved("it couldn't be read, so it's left as it is"));
         }
-        saved.map_err(|e| {
-            let why = format!("can't save {}: {e}", self.conf.display());
-            self.log.push(why.clone());
-            format!("this change works until the fan helper restarts, but isn't kept: {why}")
-        })
+        let text = conf_text(self.settings.iter().chain(&self.pending));
+        self.saver.start(text);
+        let end = Instant::now() + self.saver.wait;
+        loop {
+            let left = end.saturating_duration_since(Instant::now());
+            match self.saver.done.recv_timeout(left) {
+                Ok((n, result)) => {
+                    let answer = self.saved(n, result);
+                    if n == self.saver.newest {
+                        return answer;
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    let conf = self.conf.display();
+                    self.log.push(format!("saving {conf} takes long"));
+                    return Err(format!(
+                        "this change works, but isn't kept yet: saving {conf} takes long. To make \
+                         sure that it's kept, set it again later"
+                    ));
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err(self.not_saved("the thread for it doesn't run"));
+                }
+            }
+        }
+    }
+
+    /// Save number `n` has ended.
+    fn saved(&mut self, n: u64, result: io::Result<()>) -> Result<(), String> {
+        result.map_err(|e| self.not_saved(&e.to_string()))?;
+        self.unsaved &= n != self.saver.newest;
+        self.notes.retain(|_, n| n != BAD_NOTE); // the line went with this save
+        Ok(())
+    }
+
+    fn not_saved(&mut self, why: &str) -> String {
+        let why = format!("can't save {}: {why}", self.conf.display());
+        self.log.push(why.clone());
+        format!("this change works until the fan helper restarts, but isn't kept: {why}")
+    }
+
+    /// Notes the saves that ended after their request was answered.
+    fn late_saves(&mut self) {
+        while let Ok((n, result)) = self.saver.done.try_recv() {
+            _ = self.saved(n, result); // a failed one is in the log
+        }
     }
 
     fn all_sensors(&mut self) -> Vec<Sensor> {
@@ -481,6 +562,7 @@ impl Helper {
 
     /// One loop at `now` (seconds).
     pub fn tick(&mut self, now: f64) {
+        self.late_saves();
         self.handed_back.retain(|_, loops| {
             *loops += 1;
             *loops < HAND_BACK_SHOWS
@@ -770,6 +852,7 @@ impl Helper {
     }
 
     fn request(&mut self, req: &Value) -> Result<Value, String> {
+        self.late_saves();
         let text = |key: &str| {
             req.get(key)
                 .and_then(Value::as_str)
@@ -815,6 +898,14 @@ impl Drop for Helper {
     /// Normal exit, SIGTERM (the loop ends) and a panic's unwind all hand the fans back.
     fn drop(&mut self) {
         self.shutdown("the helper stopped");
+        for line in self.take_log() {
+            eprintln!("{line}");
+        }
+        // the fans are back, so the last save may take its time; systemd ends a wait without end
+        self.saver.texts = None;
+        while let Ok((n, result)) = self.saver.done.recv() {
+            _ = self.saved(n, result);
+        }
         for line in self.take_log() {
             eprintln!("{line}");
         }
@@ -1196,6 +1287,89 @@ mod tests {
         assert_eq!(g.s.borrow().writes, [""; 0], "left alone");
     }
 
+    /// The next save hangs until something opens the pipe, and then fails: it can't be synced.
+    fn hang_saves(p: &Paths) -> PathBuf {
+        let pipe = p.conf().with_extension("tmp");
+        let name = std::ffi::CString::new(pipe.to_str().unwrap()).unwrap();
+        // SAFETY: a valid path that outlives the call.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        pipe
+    }
+
+    /// Ends the hanging save; the ones after it get the disk.
+    fn free_saves(pipe: &Path) -> fs::File {
+        let aside = pipe.with_extension("aside");
+        fs::rename(pipe, &aside).unwrap();
+        fs::File::options()
+            .read(true)
+            .write(true)
+            .open(aside)
+            .unwrap()
+    }
+
+    /// #930: while the disk hangs, the fans follow their curves and can be handed back, and the
+    /// answers say that nothing is kept yet, "not controlled" included. Its error comes late.
+    #[test]
+    fn a_hanging_save_holds_up_no_fan() {
+        let (g, p) = (FakeGpu::new(50), Paths::new("hangs"));
+        let mut h = helper(&g, &p);
+        h.saver.wait = Duration::from_millis(50);
+        let pipe = hang_saves(&p);
+        let not_yet = |r: String| assert!(r.contains("isn't kept yet"), "{r}");
+        not_yet(h.handle(&curve_req()));
+        assert!(run_for(&mut h, 0..20), "under its curve");
+        assert_eq!(h.status()["fans"][0]["phase"], "running");
+        g.s.borrow_mut().temp = 95;
+        run_for(&mut h, 20..23);
+        assert_eq!(g.s.borrow().fans[0], (POLICY_MANUAL, 100), "failsafe");
+        let release = json!({"cmd": "release", "channel": fan0()}).to_string();
+        not_yet(h.handle(&release));
+        assert_eq!(g.s.borrow().fans[0], (0, 40), "handed back");
+        not_yet(h.handle(&release));
+        assert_eq!(h.status()["unsaved"], true);
+        assert!(!h.take_log().iter().any(|l| l.contains("can't save")));
+
+        let _disk = free_saves(&pipe);
+        for t in 23.. {
+            assert!(t < 2000, "never saved");
+            std::thread::sleep(Duration::from_millis(5));
+            h.tick(f64::from(t));
+            if h.status()["unsaved"] == false {
+                break;
+            }
+        }
+        assert_eq!(fs::read_to_string(p.conf()).unwrap(), "");
+        assert!(h.take_log().iter().any(|l| l.contains("can't save")));
+        assert!(h.handle(&release).contains("not controlled"));
+    }
+
+    /// #930: the last of quick picks is what's on the disk once the helper has ended, however
+    /// long that takes, and the fans don't wait for it.
+    #[test]
+    fn the_end_waits_for_the_last_save_but_hands_the_fans_back_first() {
+        let (g, p) = (FakeGpu::new(50), Paths::new("last-save"));
+        let mut h = helper(&g, &p);
+        h.saver.wait = Duration::from_millis(50);
+        let pipe = hang_saves(&p);
+        for to in ["80", "90", "70"] {
+            let r = h.handle(&curve_req().replace("[70,80]", &format!("[70,{to}]")));
+            assert!(r.contains("isn't kept yet"), "{r}");
+        }
+        run_for(&mut h, 0..3);
+        let state = p.state();
+        let disk = std::thread::spawn(move || {
+            let back = (0..500).any(|_| {
+                std::thread::sleep(Duration::from_millis(10));
+                fs::read_to_string(&state).unwrap().is_empty()
+            });
+            (back, free_saves(&pipe))
+        });
+        drop(h);
+        let conf = fs::read_to_string(p.conf()).unwrap();
+        assert!(conf.contains("40:30 70:70"), "{conf}");
+        assert!(disk.join().unwrap().0, "still held during the save");
+    }
+
     /// #929: a save waits for the disk, so the fan has to be handed back before it. Here the save
     /// hangs until the state file shows the hand-back, and then fails: a pipe can't be synced.
     #[test]
@@ -1205,10 +1379,7 @@ mod tests {
             let mut h = helper(&g, &p);
             h.handle(&curve_req());
             run_for(&mut h, 0..20);
-            let pipe = p.conf().with_extension("tmp");
-            let name = std::ffi::CString::new(pipe.to_str().unwrap()).unwrap();
-            // SAFETY: a valid path that outlives the call.
-            assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+            let pipe = hang_saves(&p);
             let state = p.state();
             let disk = std::thread::spawn(move || {
                 let back = (0..200).any(|_| {
