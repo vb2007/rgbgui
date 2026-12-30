@@ -1643,10 +1643,7 @@ fn all_controls(revision: &str, state: &State, host: &Host) -> Vec<Control> {
                 Kind::Action,
             )
         }
-        .help(
-            "Also switches the effect to Per-key picture, which has its own brightness, if another \
-             one is on.",
-        )
+        .help("Also switches the effect to Per-key picture, which has its own brightness.")
         .group("Per-key colour"),
         Control {
             enabled: host.unsaved(),
