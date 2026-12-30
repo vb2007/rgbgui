@@ -850,9 +850,12 @@ pub fn connect(ui: &AppWindow) -> Connection {
                         }
                     })
                     .collect();
-                let b = ui.global::<Backend>();
-                b.set_scene_results(ModelRc::new(VecModel::from(rows)));
-                b.set_scene_summary(results_summary(&scene, &results).into());
+                // a scene sent since is under way: the page keeps saying so (#844)
+                if l.lock().unwrap().scene.is_none() {
+                    let b = ui.global::<Backend>();
+                    b.set_scene_results(ModelRc::new(VecModel::from(rows)));
+                    b.set_scene_summary(results_summary(&scene, &results).into());
+                }
                 let line = scene_summary(&results, name);
                 eprintln!("rgbgui: {line}");
                 t.lock().unwrap().scene = Some(line);
