@@ -2706,6 +2706,8 @@ async fn device_list_follows(ui: &AppWindow) {
         sleep(Duration::from_millis(100)).await;
     }
     assert!(whole("device:more:7"), "the list jumped back");
+    key(ui, &slint::SharedString::from(slint::platform::Key::Home));
+    until("Scenes for the next step", || whole("scenes")).await;
     ui.global::<Backend>().set_devices(all);
     select(ui, "mock:keyboard").await;
     ui.window().set_size(size);
