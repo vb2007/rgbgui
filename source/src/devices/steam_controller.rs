@@ -391,7 +391,8 @@ fn other_pids(proc: &Path, me: u32) -> impl Iterator<Item = PathBuf> {
         .map(|e| e.path())
 }
 
-/// A process named `steam` (the client or its launcher) runs.
+/// A process named `steam` (the client or its launcher) runs. Another account's counts too: its
+/// open files can't be seen, so it may hold the controller.
 fn steam_process(proc: &Path, me: u32) -> bool {
     other_pids(proc, me)
         .any(|p| fs::read_to_string(p.join("comm")).is_ok_and(|c| c.trim() == "steam"))
@@ -929,6 +930,16 @@ impl SteamController {
 
     fn poll(&mut self) -> io::Result<()> {
         self.refresh_guards();
+        if self.slots.iter().all(|s| s.as_os_str().is_empty()) {
+            self.release();
+            self.released_at = None; // nothing re-registers until it's back
+            self.forget_levels();
+            (self.status.connected, self.status.battery) = (None, None);
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "the puck isn't plugged in",
+            ));
+        }
         if self.turned_off_at.is_some_and(|t| t.elapsed() < OFF_SETTLE) {
             return Ok(()); // still off, as `set` left it
         }
@@ -1949,6 +1960,31 @@ mod tests {
         t.plug(3, "12"); // another device under the first number
         rig.d.refresh_guards();
         assert_eq!(rig.d.slots, [PathBuf::new()], "none");
+    }
+
+    #[test]
+    fn an_unplugged_puck_is_disconnected_until_its_back() {
+        let mut r = Rig::new("unplugged", "Y");
+        let t = hidraw::tests::Tree::new("puck-out");
+        t.plug(3, "11");
+        r.d.nodes = vec![t.found()];
+        r.d.poll().unwrap();
+        assert_eq!(r.d.status.connected, Some(true));
+        r.d.held = Some((Box::new(r.fake.clone()), 0));
+        t.unplug(3);
+        r.battery(false);
+        // the worker shows NotFound as Disconnected
+        for _ in 0..2 {
+            let e = r.d.controls().unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::NotFound);
+        }
+        assert!(r.d.held.is_none(), "let go");
+        t.plug(5, "11");
+        r.d.controls().unwrap();
+        assert_eq!(r.d.status.connected, Some(false), "the controller is off");
+        r.battery(true);
+        r.d.controls().unwrap();
+        assert_eq!(r.d.status.connected, Some(true));
     }
 
     #[test]
