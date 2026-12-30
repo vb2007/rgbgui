@@ -269,6 +269,7 @@ export global Backend {
         callback macro-open(string, string, int); // (device, control, slot)
     callback macro-set-step(int, MacroStep);
         callback macro-insert(int, int); // (index, step kind)
+    callback macro-set-kind(int, int); // (index, step kind): a fresh step in the same place
     callback macro-remove(int);
         callback macro-move(int, int); // (index, -1 up or +1 down)
     callback macro-repeat(int);

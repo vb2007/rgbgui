@@ -42,6 +42,11 @@ component StepRow inherits Rectangle {
     in property <bool> enabled;
     in property <string> label; // e.g. "Macro 1", for accessible names
     in property <string> aid; // accessible-id prefix: <device>/<control>/step/<index>
+    // The row to focus after a move (-1: none), and its button: ↑, or else ↓. The focus goes
+    // along with the step, so a second press moves the same one.
+    in-out property <int> focus-row: -1;
+    in-out property <bool> focus-up;
+    callback last-deleted(); // before the last row goes, with the focus
     private property <string> name: "step " + (index + 1);
     // ↑ ↓ ✕ are placed by hand: in a layout, the row's min width would depend on where they
     // go, and so on its own width, a binding loop
@@ -59,6 +64,16 @@ component StepRow inherits Rectangle {
     // The kind drop-down follows the step by assignment too: the ComboBox writes its own
     // current-index (on a model change, and when it looks its value up), which replaces the
     // binding below, and after a move ↑ or ↓ the row showed the old step's kind (#245).
+    changed focus-row => {
+        if root.focus-row == root.index {
+            if root.index > 0 && (root.focus-up || root.index + 1 == root.count) {
+                up.focus();
+            } else {
+                down.focus();
+            }
+            root.focus-row = -1;
+        }
+    }
     changed step => {
         kind-box.current-index = Backend.position(root.kinds, root.step.kind);
     }
@@ -96,13 +111,12 @@ component StepRow inherits Rectangle {
                 current-index: Backend.position(root.kinds, root.step.kind);
                 selected => {
                     if root.kinds[self.current-index] != root.step.kind {
-                        Backend.macro-remove(root.index);
-                        Backend.macro-insert(root.index, root.kinds[self.current-index]);
+                        Backend.macro-set-kind(root.index, root.kinds[self.current-index]);
                     }
                 }
             }
 
-            // the key: a button that opens a searchable list; a pick is staged like any edit
+            // the key: a button that opens a searchable list; Enter or a click takes a key
             if step.kind <= 1: VerticalLayout {
                 // as wide as the button's caption, never narrower (#246)
                 min-width: max(140px, key-button.min-width);
@@ -146,15 +160,6 @@ component StepRow inherits Rectangle {
                             items: names;
                             label: root.label + " " + root.name + " keys";
                             picked: at;
-                            changed picked => {
-                                if self.picked >= 0 && self.picked != at {
-                                    root.set({
-                                        kind: root.step.kind,
-                                        usage: codes[self.picked],
-                                        down: root.step.down,
-                                    });
-                                }
-                            }
                             activated(item) => {
                                 if item != at {
                                     root.set({
@@ -288,23 +293,31 @@ component StepRow inherits Rectangle {
         height: self.preferred-height;
         spacing: 6px;
 
-        Button {
+        up := Button {
             text: "↑";
             accessible-label: "Move " + root.label + " " + root.name + " up";
             accessible-id: root.aid + "/up";
             enabled: root.enabled && root.index > 0;
             clicked => {
                 Backend.macro-move(root.index, -1);
+                if self.has-focus {
+                    root.focus-up = true;
+                    root.focus-row = root.index - 1;
+                }
             }
         }
 
-        Button {
+        down := Button {
             text: "↓";
             accessible-label: "Move " + root.label + " " + root.name + " down";
             accessible-id: root.aid + "/down";
             enabled: root.enabled && root.index + 1 < root.count;
             clicked => {
                 Backend.macro-move(root.index, 1);
+                if self.has-focus {
+                    root.focus-up = false;
+                    root.focus-row = root.index + 1;
+                }
             }
         }
 
@@ -314,6 +327,9 @@ component StepRow inherits Rectangle {
             accessible-id: root.aid + "/delete";
             enabled: root.enabled;
             clicked => {
+                if root.index + 1 == root.count {
+                    root.last-deleted();
+                }
                 Backend.macro-remove(root.index);
             }
         }
@@ -336,6 +352,8 @@ export component MacroEditor inherits VerticalLayout {
     in property <string> aid;
     private property <bool> editing: Backend.macro-edit.open && Backend.macro-edit.device == root.device && Backend.macro-edit.control == root.control;
     private property <bool> dirty: editing && Backend.macro-edit.dirty;
+    private property <int> focus-row: -1; // see StepRow
+    private property <bool> focus-up;
     // keeps ↑ ↓ ✕ near the steps, and in view at the 960 px minimum window
     max-width: 640px;
     private property <bool> recording: editing && Backend.macro-edit.recording;
@@ -476,6 +494,11 @@ export component MacroEditor inherits VerticalLayout {
             move-limit: root.move-limit;
             enabled: root.can-edit;
             label: Backend.macro-edit.name;
+            focus-row <=> root.focus-row;
+            focus-up <=> root.focus-up;
+            last-deleted => {
+                add.focus();
+            }
         }
 
         HorizontalLayout {
@@ -537,6 +560,9 @@ export component MacroEditor inherits VerticalLayout {
             text: "Can't save: " + Backend.macro-edit.problem;
             wrap: word-wrap;
             color: Theme.danger;
+            accessible-role: text;
+            accessible-label: self.text;
+            accessible-live-region: polite;
         }
 
         HorizontalLayout {
@@ -562,7 +588,8 @@ export component MacroEditor inherits VerticalLayout {
                 text: "Discard changes";
                 accessible-label: "Discard the changes to " + Backend.macro-edit.name;
                 accessible-id: root.aid + "/discard";
-                enabled: root.can-edit && Backend.macro-edit.dirty;
+                // also while the device takes no changes: an unsaved macro blocks every editor
+                enabled: Backend.macro-edit.dirty && !Backend.macro-edit.saving && !root.recording;
                 clicked => {
                     Backend.macro-discard();
                 }

@@ -1114,19 +1114,22 @@ fn close_when_drained(ui: &AppWindow, link: &Arc<Mutex<Link>>) {
 fn publish_macro(ui: &AppWindow, mut view: crate::MacroEdit) {
     let backend = ui.global::<Backend>();
     let old = backend.get_macro_edit().steps;
-    let rows = old.as_any().downcast_ref::<VecModel<crate::MacroStep>>();
-    view.steps = match rows {
-        // Only the end differs, as while recording: a new model would rebuild every row at
-        // each key.
-        Some(rows) if old.iter().zip(view.steps.iter()).all(|(a, b)| a == b) => {
-            rows.extend(view.steps.iter().skip(rows.row_count()));
-            while rows.row_count() > view.steps.row_count() {
-                rows.remove(rows.row_count() - 1);
-            }
-            old.clone()
+    if let Some(rows) = old.as_any().downcast_ref::<VecModel<crate::MacroStep>>() {
+        // Rows come and go at the end only: a new model would rebuild every row, at each key
+        // while recording, and take the focus out of the editor.
+        let count = view.steps.row_count();
+        while rows.row_count() > count {
+            rows.remove(rows.row_count() - 1);
         }
-        _ => update_rows(&old, view.steps, |_, _| {}),
-    };
+        for (i, step) in view.steps.iter().enumerate() {
+            match rows.row_data(i) {
+                None => rows.push(step),
+                Some(shown) if shown != step => rows.set_row_data(i, step),
+                Some(_) => {}
+            }
+        }
+        view.steps = old.clone();
+    }
     backend.set_macro_edit(view);
 }
 
@@ -1152,6 +1155,11 @@ fn macro_callbacks(ui: &AppWindow, link: &Arc<Mutex<Link>>, state: &Arc<Mutex<Ma
         }
     });
     backend.on_macro_insert(insert);
+    backend.on_macro_set_kind(edit(|e, i, kind| {
+        if let Some(kind) = macros::KINDS.get(kind as usize) {
+            e.set(index(i), macros::new_step(*kind));
+        }
+    }));
     let remove = edit(|e, i, _| e.remove(index(i)));
     backend.on_macro_remove(move |i| remove(i, 0));
     backend.on_macro_move(edit(|e, i, delta| e.shift(index(i), delta)));
