@@ -3427,6 +3427,7 @@ mod tests {
         while entries(&log, "bg").is_empty() && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(5));
         }
+        let sent = Instant::now();
         tx.send(set_on("spin", "x", Value::Trigger)).unwrap();
         // the slice only ends through stop(), so this update proves it stopped mid-call
         let reply = loop {
@@ -3439,9 +3440,10 @@ mod tests {
         assert_eq!(reply.status, Status::Ok);
         // re-armed by the command, but idle work waits for the queue to be quiet first
         thread::sleep(SAVE_AFTER / 2);
-        assert_eq!(
-            entries(&log, "bg").len(),
-            1,
+        // counted before the time is read: on a busy PC this thread can wake after the quiet time
+        let slices = entries(&log, "bg").len();
+        assert!(
+            slices == 1 || sent.elapsed() >= SAVE_AFTER,
             "idle work right after a command"
         );
         let log_now = log.lock().unwrap().clone();
@@ -3564,6 +3566,7 @@ mod tests {
                 break;
             }
         }
+        wait_for(&log, "bg none", 2);
         // past the quiet time after the refresh, so a re-armed device would have been called
         thread::sleep(SAVE_AFTER * 2);
         drop(tx);
