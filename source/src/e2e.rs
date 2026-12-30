@@ -714,6 +714,13 @@ async fn scenario() {
     press(&ui, "mock:keyboard/layer1/7");
     by_label(&ui, "A key combination").invoke_accessible_default_action();
     pick_key("l shift", "L Shift");
+    // a key that's in it can't be added again, nor any key once it's full (#906)
+    let add_off = |why: &str| {
+        let add = by_label(&ui, "Add the picked key to the Layer 1 key combination");
+        assert_eq!(add.accessible_enabled(), Some(false), "{why}");
+        assert_eq!(add.accessible_description().as_deref(), Some(why));
+    };
+    add_off("L Shift is in the combination already");
     // the focus stays in the search field, so its description says the pick (#632)
     let said = || {
         let field = by_label(&ui, "Search Layer 1 keys");
@@ -724,11 +731,8 @@ async fn scenario() {
     until("No match said", || said() == "No match").await;
     pick_key("z", "Z");
     pick_key("x", "X");
-    assert!(
-        by_label(&ui, "Add the picked key to the Layer 1 key combination").accessible_enabled()
-            == Some(false),
-        "Add key stops at the device's limit"
-    );
+    add_off("The combination is full");
+    by_label(&ui, "L Shift + Z + X (full)");
     by_label(&ui, "Remove the last key from the Layer 1 key combination")
         .invoke_accessible_default_action();
     by_label(
