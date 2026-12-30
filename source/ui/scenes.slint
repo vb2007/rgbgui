@@ -29,6 +29,12 @@ export component ScenesPage inherits Rectangle {
     property <bool> confirm-delete;
     property <int> confirm-index;
     property <string> confirm-name;
+    // the row that takes the focus as it's made anew: the one after a deleted scene
+    property <int> refocus-new: -1;
+    // a saved scene was shown last: the list keeps its place when the results above it change
+    property <bool> hold-list;
+    // the results came, went or changed their height and moved what is below
+    callback moved();
 
     function ask-delete(i: int) {
         root.confirm-delete = true;
@@ -47,7 +53,7 @@ export component ScenesPage inherits Rectangle {
         }
     }
 
-    ScrollPane {
+    pane := ScrollPane {
         VerticalLayout {
             // as on the device page: the preferred height keeps every wrapped line
             min-height: self.preferred-height;
@@ -150,63 +156,77 @@ export component ScenesPage inherits Rectangle {
                     text: "Show on all devices";
                     accessible-id: "scenes/apply";
                     clicked => {
+                        root.hold-list = false;
                         Backend.apply-scene();
                     }
                 }
             }
 
-            if Backend.scene-results.length > 0: Text {
-                text: "What each device did";
-                font-weight: 700;
-                color: Theme.text;
-            }
-            // Announced after Show, so a screen reader hears the outcome without looking for it.
-            if Backend.scene-summary != "": Text {
-                text: Backend.scene-summary;
-                wrap: word-wrap;
-                color: Theme.text;
-                accessible-role: text;
-                accessible-label: self.text;
-                accessible-live-region: polite;
-            }
-            for r in Backend.scene-results: Rectangle {
-                accessible-role: list-item;
-                accessible-id: "scenes/result/" + r.device;
-                accessible-label: r.name;
-                accessible-description: r.text;
-                height: row.preferred-height;
-
-                row := HorizontalLayout {
-                    spacing: Theme.gap;
-
-                    // The dot shows the outcome in colour; the text says it.
-                    Rectangle {
-                        y: (1.2rem - self.height) / 2; // level with the name's first line
-                        width: 10px;
-                        height: 10px;
-                        border-radius: 5px;
-                        background: Theme.state-color(r.state);
+            // always there, so its changes of height are noticed
+            results := VerticalLayout {
+                property <length> before;
+                spacing: Theme.gap;
+                changed height => {
+                    if root.hold-list {
+                        pane.shift(self.before - self.height);
                     }
+                    self.before = self.height;
+                    root.moved();
+                }
 
-                    // Names wrap: nothing else on this page shows them.
-                    result-name := Text {
-                        width: max(Theme.label-width - 20px, 8rem); // rem: no word breaks at a large font
-                        text: r.name;
-                        font-weight: 600;
-                        wrap: word-wrap;
-                        color: Theme.text;
-                    }
+                if Backend.scene-results.length > 0: Text {
+                    text: "What each device did";
+                    font-weight: 700;
+                    color: Theme.text;
+                }
+                // Announced after Show, so a screen reader hears the outcome without looking for it.
+                if Backend.scene-summary != "": Text {
+                    text: Backend.scene-summary;
+                    wrap: word-wrap;
+                    color: Theme.text;
+                    accessible-role: text;
+                    accessible-label: self.text;
+                    accessible-live-region: polite;
+                }
+                for r in Backend.scene-results: Rectangle {
+                    accessible-role: list-item;
+                    accessible-id: "scenes/result/" + r.device;
+                    accessible-label: r.name;
+                    accessible-description: r.text;
+                    height: row.preferred-height;
 
-                    Text {
-                        text: r.text;
-                        wrap: word-wrap;
-                        color: Theme.text;
+                    row := HorizontalLayout {
+                        spacing: Theme.gap;
+
+                        // The dot shows the outcome in colour; the text says it.
+                        Rectangle {
+                            y: (1.2rem - self.height) / 2; // level with the name's first line
+                            width: 10px;
+                            height: 10px;
+                            border-radius: 5px;
+                            background: Theme.state-color(r.state);
+                        }
+
+                        // Names wrap: nothing else on this page shows them.
+                        result-name := Text {
+                            width: max(Theme.label-width - 20px, 8rem); // rem: no word breaks at a large font
+                            text: r.name;
+                            font-weight: 600;
+                            wrap: word-wrap;
+                            color: Theme.text;
+                        }
+
+                        Text {
+                            text: r.text;
+                            wrap: word-wrap;
+                            color: Theme.text;
+                        }
                     }
                 }
-            }
 
-            Rectangle {
-                height: 8px;
+                Rectangle {
+                    height: 8px;
+                }
             }
 
             Text {
@@ -282,6 +302,12 @@ export component ScenesPage inherits Rectangle {
                         delete.focus();
                     }
                 }
+                init => {
+                    if root.refocus-new == i {
+                        root.refocus-new = -1;
+                        delete.focus();
+                    }
+                }
 
                 // A name has no spaces; a fixed width breaks a long one anywhere.
                 Text {
@@ -314,7 +340,10 @@ export component ScenesPage inherits Rectangle {
 
                 // wraps rather than drop the second colour's code, which the chips don't show
                 Text {
-                    width: 200px;
+                    // gives way to the buttons at a large font
+                    preferred-width: 200px;
+                    max-width: 200px;
+                    min-width: 100px;
                     text: s.text;
                     vertical-alignment: center;
                     wrap: word-wrap;
@@ -333,6 +362,8 @@ export component ScenesPage inherits Rectangle {
                             accessible-id: "scenes/saved/" + i + "/apply";
                             accessible-label: "Show " + s.name;
                             clicked => {
+                                root.hold-list = true;
+                                results.before = results.height;
                                 Backend.apply-saved(i);
                             }
                         }
@@ -397,9 +428,15 @@ export component ScenesPage inherits Rectangle {
                     clicked => {
                         confirm.close();
                         if root.confirm-delete {
+                            // the rows are made anew: the next one takes the focus, or the new last
+                            root.refocus-new = min(root.confirm-index, Backend.saved-scenes.length - 2);
                             Backend.delete-saved(root.confirm-index);
-                            // the row is gone: a deliberate target instead of the list's top
-                            apply.focus();
+                            if Backend.scene-save-error != "" {
+                                root.refocus-new = -1;
+                                name.focus(); // why it's still there stands below the name
+                            } else if Backend.saved-scenes.length == 0 {
+                                apply.focus();
+                            }
                         } else {
                             Backend.save-scene(root.confirm-name);
                             save.focus();

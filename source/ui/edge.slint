@@ -135,6 +135,11 @@ export component ScrollPane inherits Rectangle {
     horizontal-stretch: 1;
     vertical-stretch: 1;
 
+    // Moves the content down by `by`, no further than it goes.
+    public function shift(by: length) {
+        view.content-y = clamp(view.content-y + by, min(0px, view.visible-height - view.content-height), 0px);
+    }
+
     view := ScrollView {
         @children
     }

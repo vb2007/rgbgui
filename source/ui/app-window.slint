@@ -479,7 +479,11 @@ export component AppWindow inherits Window {
                     }
                 }
 
-                if Backend.scenes-page: ScenesPage { }
+                if Backend.scenes-page: ScenesPage {
+                    moved => {
+                        root.moved();
+                    }
+                }
                 if !Backend.scenes-page && Backend.devices.length == 0: Text {
                     text: Backend.devices-listed ? "No devices found." : "Looking for devices…";
                     accessible-id: "no-devices";

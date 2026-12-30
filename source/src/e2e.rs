@@ -1807,6 +1807,7 @@ async fn scenario() {
         description("scenes/save-name").as_deref() == Some("")
     })
     .await;
+    scenes_page_stays(&ui).await;
     rgbgui::config::save_in(rgbgui::config::SCENES, "scenes", &Default::default()).unwrap();
     // back to a device page, as the rest of the run expects
     press(&ui, "device:mock:keyboard");
@@ -2569,6 +2570,69 @@ async fn sliders(ui: &AppWindow) {
     assert!(reads_unknown(ui, id));
     click(1.0);
     assert_eq!(sent().await, vec![]);
+}
+
+/// The Scenes page with a long list of saved scenes (#626): Show and Delete leave the list where it
+/// is, and its rows fit the narrowest window at twice the usual font.
+async fn scenes_page_stays(ui: &AppWindow) {
+    let backend = ui.global::<Backend>();
+    let size = ui.window().size();
+    (ui.window()).set_size(slint::LogicalSize::new(1100.0, 720.0));
+    let row = |i: usize, button: &str| find(ui, &format!("scenes/saved/{i}/{button}"));
+    let y = |i, button| row(i, button).map(|e| e.absolute_position().y);
+    let settled = async || sleep(Duration::from_millis(100)).await;
+    // the first results come in above the list
+    backend.set_scene_results(Default::default());
+    backend.set_scene_summary("".into());
+    settled().await;
+    let before = y(8, "apply");
+    assert!(before.is_some());
+    press(ui, "scenes/saved/8/apply");
+    until("the results", || {
+        backend.get_scene_results().row_count() > 0
+    })
+    .await;
+    settled().await;
+    assert_eq!(y(8, "apply"), before, "Show moved the list");
+    // the last scene goes: the one above it stays in sight and has the focus
+    ui.window()
+        .dispatch_event(slint::platform::WindowEvent::PointerScrolled {
+            position: slint::LogicalPosition::new(1000.0, 400.0),
+            delta_x: 0.0,
+            delta_y: -5000.0,
+        });
+    let last = backend.get_saved_scenes().row_count() - 1;
+    until("the end of the list", || row(last, "delete").is_some()).await;
+    press(ui, &format!("scenes/saved/{last}/delete"));
+    press(ui, "scenes/confirm");
+    until("deleted", || row(last, "delete").is_none()).await;
+    settled().await;
+    assert!(row(last - 1, "delete").is_some(), "Delete moved the list");
+    key(ui, "\n");
+    let asks = find(ui, "scenes/cancel").and_then(|e| e.accessible_description());
+    let name = backend.get_saved_scenes().row_data(last - 1).unwrap().name;
+    assert_eq!(asks, Some(format!("Delete the scene \"{name}\"?").into()));
+    key(ui, "\u{1b}");
+    // the longest description, in the narrowest window at twice the font
+    let rows = backend.get_saved_scenes();
+    let mut two = rows.row_data(0).unwrap();
+    (two.kind, two.text) = (3, "Two colours #102030, #405060".into());
+    rows.set_row_data(0, two);
+    let font = |px: Option<f32>| {
+        let size = px.map(i_slint_core::lengths::LogicalLength::new);
+        i_slint_core::with_existing_context(|c| c.set_platform_default_font_size(size)).unwrap();
+    };
+    font(Some(29.33));
+    (ui.window()).set_size(slint::LogicalSize::new(960.0, 6000.0));
+    settled().await;
+    let delete = row(0, "delete").unwrap();
+    let right = delete.absolute_position().x + delete.size().width;
+    assert!(
+        right <= 960.0 - 24.0,
+        "Delete ends at {right}, past the margin"
+    );
+    font(None);
+    ui.window().set_size(size);
 }
 
 /// Every page fits the narrowest window at twice the usual desktop font (#376): nothing runs
