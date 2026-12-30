@@ -50,6 +50,7 @@ export component ActionPicker inherits VerticalLayout {
             }
 
             selected(value) => {
+                Backend.pressed = ""; // a click here takes no focus, and the rows below change height
                 root.chord-mode = value == "A key combination";
                 // the other list starts at its top, where the pick may not show (#438)
                 root.picked = -1;
