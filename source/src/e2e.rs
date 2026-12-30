@@ -772,6 +772,28 @@ async fn scenario() {
             .is_none()
     })
     .await;
+    // in a low window the list comes into view with the keys that change it (#875)
+    let search = by_label(&ui, "Search Layer 1 actions");
+    search.single_click(PointerEventButton::Left).await;
+    let tall = ui.window().size();
+    for typed in ["v", "\u{f701}"] {
+        ui.window().set_size(slint::LogicalSize::new(1400.0, 520.0));
+        sleep(PAUSE).await;
+        let search = by_label(&ui, "Search Layer 1 actions");
+        let place = search.absolute_position().y + search.size().height;
+        assert!(
+            place > 460.0,
+            "at the lower edge, or this shows nothing: {place}"
+        );
+        key(&ui, typed);
+        sleep(Duration::from_millis(50)).await;
+        let list = by_label(&ui, "Layer 1 actions");
+        let end = list.absolute_position().y + list.size().height;
+        assert!(end <= 520.0, "after {typed:?} the list ends at {end}");
+        ui.window().set_size(tall);
+        sleep(PAUSE).await;
+    }
+    set_by_label(&ui, "Search Layer 1 actions", "");
     list_item(&ui, "Vol -").invoke_accessible_default_action();
     by_label(&ui, "A key combination").invoke_accessible_default_action();
     by_label(&ui, "An action").invoke_accessible_default_action();
@@ -3815,6 +3837,41 @@ async fn macro_keyboard(ui: &AppWindow) {
     let (top, height) = (add().absolute_position().y, add().size().height);
     assert_eq!(steps().row_count(), count + 12);
     assert!(top > 0.0 && top + height <= 720.0, "at {top}");
+
+    // a double-click on the last step's key button picks nothing (#875): the list opens above it,
+    // or over it and deaf for a moment where neither side has room
+    let last = count + 11;
+    let key_id = id(&format!("step/{last}/key"));
+    let once = |up: f32| {
+        let mut at = middle(&element(ui, &key_id));
+        at.y -= up;
+        mouse(ui, at, true);
+        mouse(ui, at, false);
+    };
+    let field = format!("Search Macro 1 step {} keys", last + 1);
+    let open = || {
+        ElementHandle::find_by_accessible_label(ui, &field)
+            .next()
+            .is_some()
+    };
+    let used = || steps().row_data(last).unwrap().usage;
+    for height in [720.0, 260.0] {
+        (ui.window()).set_size(slint::LogicalSize::new(1400.0, height));
+        sleep(PAUSE).await;
+        let before = used();
+        once(0.0);
+        assert!(open(), "the list didn't open at {height}");
+        once(0.0);
+        sleep(Duration::from_millis(50)).await;
+        assert_eq!(used(), before, "picked by a double-click at {height}");
+        crate::glue::close_popups(ui);
+        sleep(PAUSE).await;
+        if height == 720.0 {
+            once(0.0);
+            once(60.0);
+            until("a row above the button", || used() != before && !open()).await;
+        }
+    }
     ui.window().set_size(tall);
     sleep(PAUSE).await;
     discard();

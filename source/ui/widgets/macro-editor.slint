@@ -1,9 +1,9 @@
 import { Button, Switch } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
-import { ConfirmBody } from "../confirm-popup.slint";
+import { ConfirmBody, PressGuard } from "../confirm-popup.slint";
 import { Backend, MacroStep } from "../model.slint";
 import { SearchList } from "search-list.slint";
-import { FitComboBox } from "fit-combobox.slint";
+import { DropDowns, FitComboBox } from "fit-combobox.slint";
 import { NumberBox } from "number-box.slint";
 
 // A key or button step's Press/Release drop-down. It follows the step after a pick replaced
@@ -141,7 +141,12 @@ component StepRow inherits Rectangle {
                 }
 
                 keys := PopupWindow {
-                    y: key-button.height + 4px;
+                    property <length> room: list-box.preferred-height + 4px;
+                    property <bool> below: DropDowns.window-height <= 0 || key-button.absolute-position.y + key-button.height + room <= DropDowns.window-height;
+                    property <bool> above: key-button.absolute-position.y >= room;
+                    // above the button where there's no room below, as the colour picker: over the
+                    // button, a double-click would pick a key (#875)
+                    y: below || !above ? key-button.height + 4px : -room;
                     // the longest key name fits at any font size
                     width: max(300px, 20.4rem);
                     height: list-box.preferred-height;
@@ -174,6 +179,9 @@ component StepRow inherits Rectangle {
                             }
                         }
                     }
+
+                    // over the button, where neither side has room
+                    if !below && !above: PressGuard { }
                 }
             }
 

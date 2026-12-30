@@ -1,5 +1,22 @@
 import { Theme } from "theme.slint";
 
+// Over a popup's content: ignores the pointer until 500 ms after the popup opens (each show()
+// makes it afresh, unarmed). Keys and assistive tech work at once.
+export component PressGuard inherits Rectangle {
+    property <bool> armed;
+
+    Timer {
+        interval: 500ms;
+        running: !root.armed;
+        triggered => {
+            root.armed = true;
+        }
+    }
+
+    // takes the pointer while unarmed, so the buttons under it don't get it
+    if !root.armed: TouchArea { }
+}
+
 // The body of a popup that asks before something that can't be undone (#190, #237). Its
 // children go in a padded column: a title (with word-wrap), what happens, then a row with
 // Cancel first. Use it as the only child of a PopupWindow (Slint 1.19 won't put a component
@@ -14,11 +31,8 @@ import { Theme } from "theme.slint";
 //     }
 //
 // A popup opens over or near what opened it, and near the window's bottom edge Slint pushes it
-// up, so its confirm button can sit under the second click of a double-click. This ignores the
-// pointer until 500 ms after the popup opens (each show() makes it afresh, unarmed); keys and
-// assistive tech work at once.
+// up, so its confirm button can sit under the second click of a double-click: PressGuard.
 export component ConfirmBody inherits Rectangle {
-    property <bool> armed;
     background: Theme.page;
     border-radius: Theme.radius;
     border-width: 1px;
@@ -30,14 +44,5 @@ export component ConfirmBody inherits Rectangle {
         @children
     }
 
-    Timer {
-        interval: 500ms;
-        running: !root.armed;
-        triggered => {
-            root.armed = true;
-        }
-    }
-
-    // takes the pointer while unarmed, so the buttons under it don't get it
-    if !root.armed: TouchArea { }
+    PressGuard { }
 }
