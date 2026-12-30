@@ -177,9 +177,9 @@ The version with magnetic switches, on its cable (USB `3151:4015`).
 **Good to know**
 
 - The keyboard can't report the switch values of single keys, so the app shows the ones it last set. A key it never set shows "—", and changing one of its values sets the others to the defaults. If they were changed in any other way (a factory reset on the keyboard itself, another program, another PC, or RGB GUI 1.2.0), quit the app and delete the sections ending in `/values` and `/values2` (key layer 2) from `key-modes.conf`. Until then it shows the old values, and changing one value of a key writes that key's other old values back. With two AK820 MAX on one PC, the app can't tell them apart and shows the values it last set on either: before you use the other keyboard, quit the app and delete those sections too.
-- The per-key switch values are set for the active key layer. On layer 2 they work with Normal and rapid trigger only, and they haven't been tried on the keyboard yet ([#285](https://github.com/vb2007/rgbgui/issues/285)).
-- The preset and the key modes are set on key layer 1. The backlight and the Windows-key lock are one setting for both key layers.
-- The four presets, the actuation point and the three key modes were tried on the keyboard and work. It takes the rapid-trigger setting, but a first try by feel was inconclusive ([#45](https://github.com/vb2007/rgbgui/issues/45)).
+- The per-key switch values are set for the active key layer. On layer 2 only Normal and rapid trigger can be chosen; the actuation point was tried there on the keyboard, rapid trigger wasn't yet.
+- The preset and the key modes toggle, mod-tap and DKS are set on key layer 1. The backlight and the Windows-key lock are one setting for both key layers.
+- The four presets, the actuation point, rapid trigger (by feel, on one key) and the three key modes were tried on the keyboard's key layer 1 and work.
 - A factory reset loses the pairings, the key modes, the Custom preset's switch values, the other effects' colours and the per-key pictures that aren't shown. It may also reset the report rate and automatic OS detection, and those two aren't restored. The one screen picture that was checked stayed on the keyboard; an animation wasn't tried. "Restore from backup" was tried with a changed lighting only, not yet with changed keys or macros ([#183](https://github.com/vb2007/rgbgui/issues/183)).
 - A second reset waits until the last backup is restored.
 
