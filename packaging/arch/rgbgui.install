@@ -32,7 +32,7 @@ post_install() {
     other_copy
     in_etc "$overrides"
     cat <<MSG
-The fan helper (for NVIDIA graphics cards only) is installed but off. To use it, run this:
+The fan helper (for NVIDIA graphics cards only) is installed but off. To use it, run this as root:
   ${sudo}usermod -aG rgbgui <your user name>
   ${sudo}systemctl enable --now $units
 To restore your saved device settings at login, run this as yourself, not as root:
