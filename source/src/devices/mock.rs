@@ -285,7 +285,7 @@ impl Device for Mock {
             ]),
             ("mock:keyboard", Scene::Rainbow) => ScenePlan::close(
                 vec![set("mode", Value::Index(2))],
-                "a wave in the keyboard's own colours",
+                "as a wave in the keyboard's own colours",
             ),
             ("mock:keyboard", Scene::TwoColour(a, _)) => ScenePlan::close(
                 vec![set("mode", Value::Index(1)), set("color", Value::Color(a))],
@@ -296,7 +296,7 @@ impl Device for Mock {
             }
             ("mock:mouse", Scene::Off) => ScenePlan::close(
                 vec![set("color", Value::Color([0, 0, 0]))],
-                "no off switch: the logo is set to black",
+                "the mouse has no off switch: the logo is set to black",
             ),
             ("mock:mouse", _) => {
                 ScenePlan::unsupported("the logo has a single colour and no effects")

@@ -481,11 +481,11 @@ fn scene_plan(scene: &Scene) -> ScenePlan {
         Scene::Static(c) => ScenePlan::exact(vec![bright, mode(0), color(c)]),
         Scene::Rainbow => ScenePlan::close(
             vec![bright, mode(4)],
-            "the card's own colour cycle, where red shows only briefly",
+            "as the card's own colour cycle, where red shows only briefly",
         ),
         Scene::TwoColour(a, _) => ScenePlan::close(
             vec![mode(1), color(a)],
-            "one zone and no two-colour effect: the logo pulses in the first colour",
+            "the card has one zone and no two-colour effect: the logo pulses in the first colour",
         ),
     }
 }

@@ -45,7 +45,15 @@ static PRIVATE_TEST_ENV: extern "C" fn() = {
     set
 };
 
-fn main() -> Result<(), Box<dyn Error>> {
+fn main() {
+    // not returned: Rust would print the error's debug form (#718)
+    if let Err(e) = run() {
+        eprintln!("rgbgui: {e}");
+        std::process::exit(1);
+    }
+}
+
+fn run() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let mock = std::env::var_os("RGBGUI_MOCK").is_some();
     // `--scene=off` and other near misses get the usage line, not the window

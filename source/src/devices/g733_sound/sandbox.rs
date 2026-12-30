@@ -131,23 +131,170 @@ fn default_output() -> String {
     all.lines().last().unwrap_or_default().to_string()
 }
 
-#[test]
-#[ignore = "tests/sound-sandbox.sh runs it"]
-fn in_the_sandbox() {
+/// False anywhere but in the sandbox. Else its fake session is there, and `/tmp/tones.wav`.
+fn sandbox() -> bool {
     let real = ["/run/user", "/dev/snd"]
         .iter()
         .any(|p| Path::new(p).exists());
     if std::env::var_os("RGBGUI_SOUND_SANDBOX").is_none() || real {
-        return eprintln!("skipped: only tests/sound-sandbox.sh runs this");
+        eprintln!("skipped: only tests/sound-sandbox.sh runs this");
+        return false;
     }
-    let before = default_output();
+    let output = default_output();
     assert!(
-        before.contains("headset"),
-        "the fake session isn't there: {before}"
+        output.contains("headset"),
+        "the fake session isn't there: {output}"
     );
     wav("/tmp/tones.wav", |n| {
         TONES.iter().map(|f| 0.1 * sine(*f, n)).sum()
     });
+    true
+}
+
+/// One of the sandbox's own daemons, by the variable with its process number.
+struct Daemon(&'static [&'static str], i32);
+
+impl Daemon {
+    fn new(command: &'static [&'static str], pid: &str) -> Self {
+        Self(command, std::env::var(pid).unwrap().parse().unwrap())
+    }
+    fn end(&self) {
+        // SAFETY: plain syscalls on a child of this process: the script's shell became it.
+        unsafe {
+            libc::kill(self.1, libc::SIGKILL);
+            libc::waitpid(self.1, std::ptr::null_mut(), 0);
+        }
+    }
+    fn start(&mut self) {
+        let mut command = Command::new(self.0[0]);
+        let child = command.args(&self.0[1..]).stderr(Stdio::null()).spawn();
+        self.1 = child.unwrap().id() as i32;
+        sleep(500);
+    }
+}
+
+fn daemons() -> [Daemon; 2] {
+    [
+        Daemon::new(&["pipewire"], "PIPEWIRE_PID"),
+        Daemon::new(&["wireplumber", "-p", "policy"], "WIREPLUMBER_PID"),
+    ]
+}
+
+/// A timed refresh, and the page's status once its check is done.
+fn refreshed(sound: &mut Sound) -> String {
+    sound.checked = None;
+    sound.controls().unwrap();
+    let start = Instant::now();
+    while sound.checker.busy.load(Ordering::Acquire) && start.elapsed() < Duration::from_secs(8) {
+        sleep(20);
+    }
+    match &sound.page()[0].kind {
+        Kind::Readout(text) => text.clone(),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Fails unless the headset plays the equalizer's curve.
+fn assert_heard(sound: &Sound, what: &str) {
+    let player = Player::start("/tmp/tones.wav", &["--target", "headset"]);
+    let got = record(|| ());
+    drop(player);
+    for f in TONES {
+        let (got, want) = (level(&got, f), tests::gain(&sound.eq(), f));
+        assert!(
+            (got - want).abs() < 0.2,
+            "{what}: {f} Hz at {got} dB, not {want}"
+        );
+    }
+    eprintln!("ok: {what}");
+}
+
+fn equalizer_on() -> Sound {
+    let eq = Eq {
+        on: true,
+        preset: 3,
+        bass: MAX_BASS,
+    };
+    let mut sound = Sound::new(eq, Tools::system().unwrap());
+    sound.controls().unwrap();
+    sound
+}
+
+/// #706: a PipeWire that restarts or is late isn't the filter's failure.
+#[test]
+#[ignore = "tests/sound-sandbox.sh runs it"]
+fn comes_back_with_pipewire() {
+    if !sandbox() {
+        return;
+    }
+    let mut daemons = daemons();
+    daemons.iter().for_each(Daemon::end);
+    let mut sound = equalizer_on();
+    sleep(12_000); // longer than three tries
+    let away = "PipeWire doesn't answer; trying again";
+    assert_eq!(refreshed(&mut sound), away);
+    daemons.iter_mut().for_each(Daemon::start);
+    sleep(5000);
+    assert_eq!(refreshed(&mut sound), "On");
+    assert_heard(&sound, "PipeWire came after the equalizer");
+    for _ in 0..=TRIES {
+        daemons.iter().for_each(Daemon::end);
+        daemons.iter_mut().for_each(Daemon::start);
+        sleep(1000);
+        assert_eq!(refreshed(&mut sound), "On");
+    }
+    assert_heard(
+        &sound,
+        "PipeWire restarted more often than the filter may fail",
+    );
+    // away while the old filter still runs
+    daemons.iter().for_each(Daemon::end);
+    assert_eq!(refreshed(&mut sound), away);
+    daemons.iter_mut().for_each(Daemon::start);
+    sleep(1000);
+    assert_eq!(refreshed(&mut sound), "On");
+    assert_heard(&sound, "PipeWire was away for a while");
+}
+
+#[test]
+#[ignore = "tests/sound-sandbox.sh runs it"]
+fn comes_back_with_the_rest() {
+    if !sandbox() {
+        return;
+    }
+    let mut sound = equalizer_on();
+    sleep(2500);
+    let pid = sound.checker.filter.pid();
+    let [_, mut wireplumber] = daemons();
+    wireplumber.end();
+    wireplumber.start();
+    sleep(1500);
+    assert_heard(&sound, "WirePlumber restarted");
+    filter::run("pw-cli", &["destroy", &node_id("headset")], LIMIT).unwrap();
+    sleep(1000);
+    assert_eq!(
+        refreshed(&mut sound),
+        "On, waiting for the headset's sound output"
+    );
+    let card = "{ factory.name = support.null-audio-sink node.name = headset \
+                media.class = Audio/Sink audio.position = [ FL FR ] priority.session = 1000 \
+                monitor.channel-volumes = false alsa.components = \"USB046d:0afe\" \
+                object.linger = true }";
+    filter::run("pw-cli", &["create-node", "adapter", card], LIMIT).unwrap();
+    sleep(2000);
+    assert!(default_output().contains("headset"), "{}", default_output());
+    assert_heard(&sound, "the headset's sound card came back");
+    assert_eq!(refreshed(&mut sound), "On");
+    assert_eq!(sound.checker.filter.pid(), pid, "replaced");
+}
+
+#[test]
+#[ignore = "tests/sound-sandbox.sh runs it"]
+fn in_the_sandbox() {
+    if !sandbox() {
+        return;
+    }
+    let before = default_output();
     wav("/tmp/low.wav", |n| 0.5 * sine(50.0, n));
     wav(
         "/tmp/square.wav",

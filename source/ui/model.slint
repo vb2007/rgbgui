@@ -175,7 +175,7 @@ export struct GridEdit {
     }
 
 // One device's line in a scene's result (#76). `state` picks the dot's colour: ok = shown,
-// permission = only approximately, disconnected = not shown, error = failed. `text` says it.
+// permission = shown, but not quite so, disconnected = not shown, error = failed. `text` says it.
 export struct SceneRow {
         device: string,
         name: string,
@@ -199,13 +199,40 @@ export struct Device {
         detail: string,
         state: DeviceState,
         message: string,
+        // Refused, but other changes of the same press were made (hold_batch_errors, glue.rs).
+        partial: bool,
         controls: [Control],
         // Listed at startup but not read yet (#226): the page says so instead of "no controls".
         reading: bool,
     }
 
 export global Backend {
-    // Set once the worker has sent its first device list: until then the app is still looking.
+    // The accessible id of the page's control with the focus, or "". A refused change builds the
+    // page's rows anew (glue.rs, sync_device): the glue then copies it to `refocus`, and the new
+    // control with that id takes the focus back (#655). Every control that can be refused calls
+    // note-focus in `changed has-focus` and asks take-focus in `init`.
+    in-out property <string> focused;
+        in-out property <string> refocus;
+        public function note-focus(id: string, has: bool) {
+            if has {
+                self.focused = id;
+            } else if self.focused == id {
+                self.focused = "";
+            }
+        }
+        public function take-focus(id: string) -> bool {
+            if self.refocus != id || id == "" {
+                return false;
+            }
+            self.refocus = "";
+            true
+        }
+        public function forget-focus() {
+            self.focused = "";
+            self.refocus = "";
+        }
+
+        // Set once the worker has sent its first device list: until then the app is still looking.
     in property <bool> devices-listed;
         in-out property <int> selected;
     // Closed to the tray or minimised: what only moves for the eye rests.
@@ -309,6 +336,7 @@ export global Backend {
         in-out property <int> scene-kind: 1;
         in-out property <color> scene-a: #ff0000;
         in-out property <color> scene-b: #0000ff;
+        in-out property <string> scene-name; // typed under "Save as"; outlives the page
         // The brushes of the per-key colours and the LED strips: a page's rows are rebuilt (#652).
         in-out property <color> key-brush: #00c8ff;
         in-out property <color> strip-brush: #ff0000;
@@ -326,8 +354,8 @@ export global Backend {
         // The saved scene with this name, or -1.
         pure callback scene-saved-index(string) -> int;
         callback save-scene(string); // saves the scene above under a name (replacing one)
-        // Why the last save failed (too many scenes, the file), or "".
-        in property <string> scene-save-error;
+        // Why the last save or delete failed (too many scenes, the file), or "". The page clears it.
+        in-out property <string> scene-save-error;
         callback apply-saved(int);
         callback delete-saved(int);
 

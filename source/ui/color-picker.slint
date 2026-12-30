@@ -293,6 +293,14 @@ export component ColorSwatch inherits Rectangle {
     }
 
     fs := FocusScope {
+        init => {
+            if Backend.take-focus(root.aid) {
+                self.focus();
+            }
+        }
+        changed has-focus => {
+            Backend.note-focus(root.aid, self.has-focus);
+        }
         enabled: root.enabled;
         accessible-role: button;
         accessible-id: root.aid;
