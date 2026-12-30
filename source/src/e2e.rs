@@ -836,6 +836,19 @@ async fn scenario() {
             .to_string()
     };
     assert!(summary().contains("3 steps"), "{}", summary());
+    // #749: the list of slots changes, as when the macros load: still none is picked
+    let slot_box = || by_label(&ui, "Macros slot").accessible_description();
+    assert_eq!(slot_box().as_deref(), Some("none picked"));
+    let read = control(&ui, "mock:keyboard", "macros");
+    let loading = Control {
+        slots: slint::ModelRc::from(["Macro 1 — not read", "Macro 2 — empty"].map(Into::into)),
+        ..read.clone()
+    };
+    for c in [loading, read] {
+        replace(&ui, "mock:keyboard", c);
+        sleep(Duration::from_millis(100)).await;
+        assert_eq!(slot_box().as_deref(), Some("none picked"));
+    }
     ui.global::<Backend>()
         .invoke_macro_open("mock:keyboard".into(), "macros".into(), 0);
     by_label(&ui, "Add a step to Macro 1").invoke_accessible_default_action();

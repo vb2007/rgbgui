@@ -183,7 +183,7 @@ The version with magnetic switches, on its cable (USB `3151:4015`). Other keyboa
 **Keys and macros**
 
 - Key maps for key layers 1 and 2, the Fn layer and the extra actions that mod-tap and DKS use. A key can be a key or a combination of up to 3 keys, a mouse button, Fn, power or sleep, a macro (repeat, toggle or while held) and more. Esc and Fn keep their own actions on key layers 1 and 2, as Fn and the knob's turns do on the Fn layer.
-- 50 macros of key presses, mouse buttons, delays and mouse moves, up to 248 bytes each, with a repeat count. "Record keys" adds the keys you press to a macro, with or without the pauses between them. It only sees keys pressed in the app's window, and no shortcuts your desktop keeps to itself.
+- 50 macros of key presses, mouse buttons, delays and mouse moves, up to 248 bytes each, with a repeat count. "Record keys" adds the keys you press to a macro, with or without the pauses between them. It only sees keys pressed in the app's window, and no shortcuts your desktop keeps to itself. Media keys aren't recorded: add them by hand.
 
 **Other settings**
 
