@@ -1,7 +1,11 @@
 #!/bin/sh
 # Runs only inside a throwaway container (see "Releases" in the README): install, reinstall,
 # uninstall and purge, listing the files each step adds or leaves behind. Needs $PREP and /pkg.
+# Ends with an error if anything is wrong, and lists that at the end.
 set -eu
+# a file, because some checks run in a subshell
+bad() { echo "BAD: $1" | tee -a /tmp/bad; }
+is() { if [ "$2" = "$3" ]; then echo "$1: $2"; else bad "$1: $2 (expected: $3)"; fi; }
 snap() { find / -xdev \( -path /proc -o -path /sys -o -path /dev -o -path /tmp -o -path /var/cache -o -path /var/lib/apt -o -path /var/lib/pacman -o -path /var/log -o -path /root \) -prune -o -print 2>/dev/null | sort; }
 # Stubs, so nothing here even tries to reach the host kernel or its udev.
 mkdir -p /tmp/stub && for c in udevadm modprobe systemctl; do printf "#!/bin/sh\necho stub: %s \"\$*\"\n" $c >/tmp/stub/$c; chmod +x /tmp/stub/$c; done
@@ -13,31 +17,31 @@ mkdir /t && tar xzf /pkg/rgbgui-*-x86_64-linux.tar.gz -C /t && cd /t/rgbgui-*-x8
 echo "== ldd"; ldd ./rgbgui | sed 's/ (0x[0-9a-f]*)//'
 echo "== ldd rgbgui-fand"; ldd ./rgbgui-fand | sed 's/ (0x[0-9a-f]*)//'
 echo "== fan helper --restore with no state (nothing to hand back: exits 0 without loading NVML)"
-./rgbgui-fand --restore --state /tmp/no-such-state --hwmon /tmp/no-such-hwmon 2>&1 && echo "rc=0" || echo "rc=$?"
+./rgbgui-fand --restore --state /tmp/no-such-state --hwmon /tmp/no-such-hwmon 2>&1 && rc=0 || rc=$?; is "exit code" $rc 0
 echo "== fan helper as at boot, no driver and no saved curve: stays up, writes nothing, stops cleanly"
 mkdir -p /tmp/fand /tmp/no-hwmon
 fand() { # runs the helper for 3 s on /tmp/fand/fans.conf
     ./rgbgui-fand --socket /tmp/fand/sock --state /tmp/fand/state --conf /tmp/fand/fans.conf --hwmon /tmp/no-hwmon 2>/tmp/fand/log &
     pid=$!; sleep 3
-    if kill -TERM $pid 2>/dev/null; then echo "still running after 3 s"; else echo "HELPER STOPPED BY ITSELF"; fi
-    wait $pid && echo "rc=0" || echo "rc=$?"
-    cat /tmp/fand/log; if test -e /tmp/fand/state; then echo "A FAN WAS TAKEN"; else echo "no fan taken"; fi
+    if kill -TERM $pid 2>/dev/null; then echo "still running after 3 s"; else bad "HELPER STOPPED BY ITSELF"; fi
+    wait $pid && rc=0 || rc=$?; is "exit code" $rc 0
+    cat /tmp/fand/log; if test -e /tmp/fand/state; then bad "A FAN WAS TAKEN"; else echo "no fan taken"; fi
 }
-fand; if test -e /tmp/fand/fans.conf; then echo "WROTE A CURVES FILE"; else echo "no curves file"; fi
+fand; if test -e /tmp/fand/fans.conf; then bad "WROTE A CURVES FILE"; else echo "no curves file"; fi
 echo "-- with a saved GPU curve: kept until the driver comes"
 printf 'nvml@0000:01:00.0/fan0\tnvml@0000:01:00.0/temp\t0\t40:30 60:40\n' >/tmp/fand/fans.conf
 saved=$(cat /tmp/fand/fans.conf); fand
-if [ "$(cat /tmp/fand/fans.conf)" = "$saved" ]; then echo "curve kept"; else echo "CURVE LOST"; fi
-echo "== runtime packages"; sh -c "$PREP" >/dev/null 2>&1; ldd ./rgbgui | grep "not found" || echo "all libraries found"
+if [ "$(cat /tmp/fand/fans.conf)" = "$saved" ]; then echo "curve kept"; else bad "CURVE LOST"; fi
+echo "== runtime packages"; sh -c "$PREP" >/dev/null 2>&1; if ldd ./rgbgui | grep "not found"; then bad "A LIBRARY IS MISSING"; else echo "all libraries found"; fi
 echo "== start (no display: expect a platform error, not a loader error)"; RGBGUI_MOCK=1 timeout 10 ./rgbgui 2>&1 | head -3 || true
 snap >/tmp/before
 echo "== install (as sudo from tester)"; SUDO_USER=tester ./install.sh >/tmp/install.log 2>&1; cat /tmp/install.log
-if grep -q "^stub: systemctl.*enable" /tmp/install.log; then echo "ENABLED A UNIT BY ITSELF"; else echo "no unit enabled by itself"; fi
+if grep -q "^stub: systemctl.*enable" /tmp/install.log; then bad "ENABLED A UNIT BY ITSELF"; else echo "no unit enabled by itself"; fi
 snap >/tmp/after1
 echo "== added by install"; comm -13 /tmp/before /tmp/after1
 grep -q "Rust Standard Library" /usr/local/share/doc/rgbgui/RUST-LIBRARY-LICENSES.html && echo "standard library notices: ok" || echo "NOTICES MISSING"
 echo "== install again"; ./install.sh >/dev/null 2>&1; snap >/tmp/after2
-if cmp -s /tmp/after1 /tmp/after2; then echo "idempotent: same files"; else echo "DIFFERENT after reinstall"; diff /tmp/after1 /tmp/after2 || true; fi
+if cmp -s /tmp/after1 /tmp/after2; then echo "idempotent: same files"; else bad "DIFFERENT after reinstall"; diff /tmp/after1 /tmp/after2 || true; fi
 echo "== installed desktop entry"; cat /usr/local/share/applications/io.github.vb2007.rgbgui.desktop | grep Exec
 echo "== fan helper units (paths point into the prefix)"; grep -h "^Exec" /usr/local/lib/systemd/system/rgbgui-fand.service
 grep -h "^ListenStream\|^SocketGroup\|^RemoveOnStop" /usr/local/lib/systemd/system/rgbgui-fand.socket
@@ -45,12 +49,12 @@ if test -x /usr/bin/systemd-analyze; then
     echo "== fan helper units, systemd's own tools (no running systemd: files and links only)"
     # it exits 0 on an unknown key too: only silence is a pass
     out=$(systemd-analyze verify /usr/local/lib/systemd/system/rgbgui-fand.service /usr/local/lib/systemd/system/rgbgui-fand.socket 2>&1) || out="$out rc=$?"
-    if [ -z "$out" ]; then echo "verify OK"; else echo "VERIFY FAILED: $out"; fi
+    if [ -z "$out" ]; then echo "verify OK"; else bad "VERIFY FAILED: $out"; fi
     # the command the README gives, less --now
     /usr/bin/systemctl --root=/ enable rgbgui-fand.socket rgbgui-fand.service 2>&1
     find /etc/systemd/system -name 'rgbgui-fand*' | sort
     /usr/bin/systemctl --root=/ disable rgbgui-fand.socket rgbgui-fand.service 2>&1
-    test -z "$(find /etc/systemd/system -name 'rgbgui-fand*')" && echo "disabled: no links left" || echo "LINKS LEFT"
+    test -z "$(find /etc/systemd/system -name 'rgbgui-fand*')" && echo "disabled: no links left" || bad "LINKS LEFT"
     # made by these tools, not by the install
     rm -rf /run/systemd/systemd-units-load; rmdir /run/systemd 2>/dev/null || true
 fi
@@ -59,106 +63,109 @@ command -v desktop-file-validate >/dev/null && desktop-file-validate /usr/local/
 touch /run/rgbgui-fand.sock # as v1.3.0-rc.1's helper leaves it (#345)
 echo "== uninstall (as sudo from tester)"; SUDO_USER=tester ./uninstall.sh 2>&1
 snap >/tmp/after3
-echo "== left behind vs before"; comm -3 /tmp/before /tmp/after3
+is "== left behind vs before" "$(comm -3 /tmp/before /tmp/after3)" ""
 test -f /home/tester/.config/rgbgui/calibration.conf && echo "settings kept"
-getent group rgbgui >/dev/null && echo "rgbgui group kept" || echo "GROUP REMOVED without --purge"
+getent group rgbgui >/dev/null && echo "rgbgui group kept" || bad "GROUP REMOVED without --purge"
 mkdir -p /etc/rgbgui && echo x >/etc/rgbgui/fans.conf  # curves the helper would have saved
 echo "== uninstall --purge"; SUDO_USER=tester ./uninstall.sh --purge 2>&1
-test -e /etc/rgbgui && echo "FAN CURVES STILL THERE" || echo "fan curves purged"
-test -e /home/tester/.config/rgbgui && echo "SETTINGS STILL THERE" || echo "settings purged"
-getent group rgbgui >/dev/null && echo "GROUP STILL THERE" || echo "rgbgui group purged"
+test -e /etc/rgbgui && bad "FAN CURVES STILL THERE" || echo "fan curves purged"
+test -e /home/tester/.config/rgbgui && bad "SETTINGS STILL THERE" || echo "settings purged"
+getent group rgbgui >/dev/null && bad "GROUP STILL THERE" || echo "rgbgui group purged"
 echo "== --prefix /usr/ (normalised to /usr)"; ./install.sh --prefix /usr/ >/dev/null 2>&1; ls /usr/bin/rgbgui /usr/lib/udev/rules.d/70-rgbgui.rules /usr/lib/modules-load.d/rgbgui-i2c.conf /usr/lib/rgbgui/rgbgui-fand /usr/lib/systemd/system/rgbgui-fand.socket; grep -h "^ExecStart=" /usr/lib/systemd/system/rgbgui-fand.service; ./uninstall.sh --prefix /usr/ >/dev/null 2>&1; snap >/tmp/after4; echo "left behind after prefix round:"; comm -3 /tmp/after3 /tmp/after4 | grep -v '/home/tester/.config' || true
 echo "== a user usermod can't add to the group (SUDO_USER=ghost): warns, still installs"
-if SUDO_USER=ghost ./install.sh >/tmp/ghost.log 2>&1; then echo "installed"; else echo "INSTALL FAILED rc=$?"; fi
-grep "rgbgui group" /tmp/ghost.log || true
+if SUDO_USER=ghost ./install.sh >/tmp/ghost.log 2>&1; then echo "installed"; else bad "INSTALL FAILED rc=$?"; fi
+grep "rgbgui group" /tmp/ghost.log || bad "NO WARNING ABOUT THE GROUP"
 ./uninstall.sh >/dev/null 2>&1
 echo "== root with a user's PATH, as after a plain su on Debian: installs, and makes and removes the group"
 groupdel rgbgui
-if PATH=/tmp/stub:/usr/local/bin:/usr/bin:/bin ./install.sh >/tmp/su.log 2>&1; then echo "installed"; else echo "INSTALL FAILED rc=$?"; tail -3 /tmp/su.log; fi
-getent group rgbgui >/dev/null && echo "rgbgui group made" || echo "NO GROUP"
+if PATH=/tmp/stub:/usr/local/bin:/usr/bin:/bin ./install.sh >/tmp/su.log 2>&1; then echo "installed"; else bad "INSTALL FAILED rc=$?"; tail -3 /tmp/su.log; fi
+getent group rgbgui >/dev/null && echo "rgbgui group made" || bad "NO GROUP"
 PATH=/tmp/stub:/usr/local/bin:/usr/bin:/bin ./uninstall.sh --purge >/dev/null 2>&1
-getent group rgbgui >/dev/null && echo "GROUP STILL THERE" || echo "rgbgui group purged"
+getent group rgbgui >/dev/null && bad "GROUP STILL THERE" || echo "rgbgui group purged"
 echo "== the fan helper's SELinux label (#532)"
 real=$(command -v chcon) || real=
 ./install.sh >/tmp/label.log 2>&1; echo "this system's chcon: ${real:-none}"
 label() { # with the stand-in's script: the install goes on, and says the same as above
     printf '#!/bin/sh\n%s\n' "$2" >/tmp/stub/chcon; chmod +x /tmp/stub/chcon
-    if ./install.sh >/tmp/out 2>&1 && cmp -s /tmp/label.log /tmp/out; then echo "$1: installed, no word about it"; else echo "INSTALL FAILED OR SAID MORE: $1"; fi
+    if ./install.sh >/tmp/out 2>&1 && cmp -s /tmp/label.log /tmp/out; then echo "$1: installed, no word about it"; else bad "INSTALL FAILED OR SAID MORE: $1"; fi
 }
 # shellcheck disable=SC2016 # the stand-in expands it
 label "it works" 'echo "chcon $*" >>/tmp/chcon.log'; cat /tmp/chcon.log
 label "it fails" 'echo half; echo "no SELinux" >&2; exit 1'
 rm /tmp/stub/chcon; if test -n "$real"; then mv "$real" /tmp/chcon.away; fi
-if ./install.sh >/tmp/out 2>&1 && cmp -s /tmp/label.log /tmp/out; then echo "it's missing: installed, no word about it"; else echo "INSTALL FAILED OR SAID MORE: it's missing"; fi
+if ./install.sh >/tmp/out 2>&1 && cmp -s /tmp/label.log /tmp/out; then echo "it's missing: installed, no word about it"; else bad "INSTALL FAILED OR SAID MORE: it's missing"; fi
 if test -n "$real"; then mv /tmp/chcon.away "$real"; fi
 ./uninstall.sh >/dev/null 2>&1
 echo "== libxkbcommon-x11, which only X11 needs (#536)"
 echo "this system: $(ldconfig -p | grep -c 'libxkbcommon-x11.so.0 (libc6,x86-64' || true) found, $(./install.sh 2>&1 | grep -c "libxkbcommon-x11 isn't installed" || true) warning"
-xkb() { # with the stand-in's script
+xkb() { # with the stand-in's script, and how many warnings to expect
     printf '#!/bin/sh\n%s\n' "$2" >/tmp/stub/ldconfig; chmod +x /tmp/stub/ldconfig
-    if ./install.sh >/tmp/out 2>&1; then echo "$1: installed, $(grep -c "libxkbcommon-x11 isn't installed" /tmp/out || true) warning"; else echo "INSTALL FAILED: $1"; fi
+    if ./install.sh >/tmp/out 2>&1; then is "$1: installed, warnings" "$(grep -c "libxkbcommon-x11 isn't installed" /tmp/out || true)" "$3"; else bad "INSTALL FAILED: $1"; fi
 }
 libc='libc.so.6 (libc6,x86-64) => /lib/libc.so.6'; x11='libxkbcommon-x11.so.0 (libc6'
-xkb "it's there" "echo '$libc'; echo '$x11,x86-64) => /lib/libxkbcommon-x11.so.0'"
-xkb "it's missing" "echo '$libc'"; grep -A5 "libxkbcommon-x11 isn't" /tmp/out
-xkb "only for 32 bits" "echo '$libc'; echo '$x11) => /lib32/libxkbcommon-x11.so.0'"
-xkb "an empty list" "echo '0 libs found in cache'"
-xkb "ldconfig fails" "echo 'no cache' >&2; exit 1"
+xkb "it's there" "echo '$libc'; echo '$x11,x86-64) => /lib/libxkbcommon-x11.so.0'" 0
+xkb "it's missing" "echo '$libc'" 1; grep -A5 "libxkbcommon-x11 isn't" /tmp/out
+xkb "only for 32 bits" "echo '$libc'; echo '$x11) => /lib32/libxkbcommon-x11.so.0'" 1
+xkb "an empty list" "echo '0 libs found in cache'" 0
+xkb "ldconfig fails" "echo 'no cache' >&2; exit 1" 0
 rm /tmp/stub/ldconfig; ./uninstall.sh >/dev/null 2>&1
 echo "== an app that is still running is the old version (#538)"
-app() { # with the stand-in's script
+app() { # with the stand-in's script, and how often it should say so
     printf '#!/bin/sh\n%s\n' "$2" >/tmp/stub/pgrep; chmod +x /tmp/stub/pgrep
-    if ./install.sh >/tmp/out 2>&1; then echo "$1: installed, $(grep -c "old version is still running" /tmp/out || true) time said, $(grep -c "^Start it from your app menu" /tmp/out || true) usual sentence"; else echo "INSTALL FAILED: $1"; fi
+    if ./install.sh >/tmp/out 2>&1; then is "$1: installed, said" "$(grep -c "old version is still running" /tmp/out || true)" "$3"; is "the usual sentence" "$(grep -c "^Start it from your app menu" /tmp/out || true)" $((1 - $3)); else bad "INSTALL FAILED: $1"; fi
 }
 # shellcheck disable=SC2016 # the stand-in expands it
-app "it runs" '[ "$*" = "-x rgbgui" ] && echo 4711'; grep -A1 "old version" /tmp/out
-app "it doesn't" "exit 1"
-app "no pgrep" "exit 127"
+app "it runs" '[ "$*" = "-x rgbgui" ] && echo 4711' 1; grep -A1 "old version" /tmp/out
+app "it doesn't" "exit 1" 0
+app "no pgrep" "exit 127" 0
 echo "-- and the uninstaller says that it still runs (#649)"
-gone() { # with the stand-in's script, then uninstall.sh's options
-    printf '#!/bin/sh\n%s\n' "$2" >/tmp/stub/pgrep; name=$1; shift 2
-    SUDO_USER=tester ./uninstall.sh "$@" >/tmp/out 2>&1 || echo "UNINSTALL FAILED"
-    echo "$name: $(grep -c "still running" /tmp/out || true) time said"; grep "can save settings" /tmp/out || true
+gone() { # with the stand-in's script, how often it should say so, then uninstall.sh's options
+    printf '#!/bin/sh\n%s\n' "$2" >/tmp/stub/pgrep; name=$1; want=$3; shift 3
+    SUDO_USER=tester ./uninstall.sh "$@" >/tmp/out 2>&1 || bad "UNINSTALL FAILED"
+    is "$name: said" "$(grep -c "still running" /tmp/out || true)" "$want"; grep "can save settings" /tmp/out || true
 }
-gone "it runs" "echo 4711"; gone "nothing is left to remove" "echo 4711"; gone "the same with --purge" "echo 4711" --purge
-./install.sh >/dev/null 2>&1; gone "it doesn't" "exit 1"
-./install.sh >/dev/null 2>&1; gone "no pgrep" "exit 127"
-./install.sh >/dev/null 2>&1; ./install.sh --prefix /usr >/dev/null 2>&1; gone "another copy stays" "echo 4711" --prefix /usr
+gone "it runs" "echo 4711" 1; gone "nothing is left to remove" "echo 4711" 0; gone "the same with --purge" "echo 4711" 1 --purge
+./install.sh >/dev/null 2>&1; gone "it doesn't" "exit 1" 0
+./install.sh >/dev/null 2>&1; gone "no pgrep" "exit 127" 0
+./install.sh >/dev/null 2>&1; ./install.sh --prefix /usr >/dev/null 2>&1; gone "another copy stays" "echo 4711" 0 --prefix /usr
 rm /tmp/stub/pgrep; ./uninstall.sh >/dev/null 2>&1
 echo "== GTK's icon index in /usr counts as outdated after an install (#649)"
 hicolor=/usr/share/icons/hicolor; mkdir -p $hicolor/48x48/apps $hicolor/scalable/apps
 touch -d '1 hour ago' $hicolor; touch -d '1 minute ago' $hicolor/icon-theme.cache
 ./install.sh --prefix /usr >/dev/null 2>&1
-if test $hicolor -nt $hicolor/icon-theme.cache; then echo "outdated"; else echo "GTK STILL TRUSTS THE OLD INDEX"; fi
+if test $hicolor -nt $hicolor/icon-theme.cache; then echo "outdated"; else bad "GTK STILL TRUSTS THE OLD INDEX"; fi
 rm $hicolor/icon-theme.cache; ./uninstall.sh --prefix /usr >/dev/null 2>&1
 echo "== bad args"; ./install.sh --prefix relative || echo "rc=$?"
 echo "== refused prefixes"
 for p in / /. /usr/..; do
     for s in install uninstall; do
-        if ./$s.sh --prefix "$p" >/dev/null 2>&1; then echo "ACCEPTED: $s --prefix $p"; else echo "refused: $s --prefix $p"; fi
+        if ./$s.sh --prefix "$p" >/dev/null 2>&1; then bad "ACCEPTED: $s --prefix $p"; else echo "refused: $s --prefix $p"; fi
     done
 done
 mkdir -p /etc/udev/rules.d; echo "== custom prefix /opt/rgbgui"; snap >/tmp/before5
 touch /etc/udev/rules.d/70-rgbgui.rules
 ./install.sh --prefix /opt/rgbgui >/tmp/out 2>&1; grep -A1 "systemd reads only\|udev doesn't read\|^Start it" /tmp/out
-if grep "can open the devices\|app menu\|delete it" /tmp/out; then echo "PROMISES TOO MUCH"; else echo "promises no access and no menu entry, and leaves the rules in /etc alone"; fi
-SUDO_USER=tester ./install.sh 2>&1 | grep -c "delete it" | sed 's/^/the same rules, installed in \/usr\/local, warnings: /'
+if grep "can open the devices\|app menu\|delete it" /tmp/out; then bad "PROMISES TOO MUCH"; else echo "promises no access and no menu entry, and leaves the rules in /etc alone"; fi
+SUDO_USER=tester ./install.sh >/tmp/out 2>&1; is "the same rules, installed in /usr/local, warnings" "$(grep -c "delete it" /tmp/out || true)" 1
 SUDO_USER=tester ./uninstall.sh >/dev/null 2>&1; rm /etc/udev/rules.d/70-rgbgui.rules
 ./uninstall.sh --prefix /opt/rgbgui >/dev/null 2>&1; snap >/tmp/after5
-echo "left behind:"; comm -3 /tmp/before5 /tmp/after5 | grep -v '/home/tester/.config' || true
+is "left behind, less the prefix itself" "$(comm -3 /tmp/before5 /tmp/after5 | grep -v '/home/tester/.config\|^	/opt/rgbgui$')" ""
 echo "== folders that are links stay links, and new ones are open to everyone (#518)"
 mkdir -p /opt/real/bin /opt/linked && echo mine >/opt/real/bin/mine && ln -s /opt/real/bin /opt/linked/bin
 mkdir /opt/linked/share && ln -s ../../real /opt/linked/share/icons
 mkdir /opt/linked/share/applications && chmod 2775 /opt/linked/share/applications
 (umask 077; ./install.sh --prefix /opt/linked >/dev/null 2>&1)
-for d in bin share/icons; do if test -L /opt/linked/$d; then echo "$d is still a link"; else echo "LINK REPLACED: $d"; fi; done
-if cmp -s rgbgui /opt/real/bin/rgbgui && test -e /opt/real/hicolor/48x48/apps/io.github.vb2007.rgbgui.png; then echo "installed through them"; else echo "NOT INSTALLED THROUGH THEM"; fi
-echo "rights that were there: $(stat -c %a /opt/linked/share/applications)"
-closed=$(find /opt/linked/ /opt/real/hicolor -type d ! -perm -755 2>/dev/null) || true; if test -z "$closed"; then echo "umask 077: no closed folder"; else echo "CLOSED FOLDERS: $closed"; fi
+for d in bin share/icons; do if test -L /opt/linked/$d; then echo "$d is still a link"; else bad "LINK REPLACED: $d"; fi; done
+if cmp -s rgbgui /opt/real/bin/rgbgui && test -e /opt/real/hicolor/48x48/apps/io.github.vb2007.rgbgui.png; then echo "installed through them"; else bad "NOT INSTALLED THROUGH THEM"; fi
+is "rights that were there" "$(stat -c %a /opt/linked/share/applications)" 2775
+closed=$(find /opt/linked/ /opt/real/hicolor -type d ! -perm -755 2>/dev/null) || true; if test -z "$closed"; then echo "umask 077: no closed folder"; else bad "CLOSED FOLDERS: $closed"; fi
 umask 077; SUDO_USER=tester ./install.sh --prefix /opt/linked --autostart >/dev/null 2>&1; umask 022
-stat -c 'the user'"'"'s entry, with umask 077: %a' /home/tester/.config/autostart/rgbgui-apply.desktop
+# 600, or what runuser sets for the user on this system (644 on Arch, by pam_umask)
+(umask 077; runuser -u tester -- touch /home/tester/probe)
+is "the user's entry, with umask 077" "$(stat -c %a /home/tester/.config/autostart/rgbgui-apply.desktop)" "$(stat -c %a /home/tester/probe)"
+rm /home/tester/probe
 SUDO_USER=tester ./uninstall.sh --prefix /opt/linked >/dev/null 2>&1
-if test -L /opt/linked/bin && test -e /opt/real/bin/mine && ! test -e /opt/real/bin/rgbgui; then echo "uninstalled through them"; else echo "UNINSTALL BROKE A LINK"; fi
+if test -L /opt/linked/bin && test -e /opt/real/bin/mine && ! test -e /opt/real/bin/rgbgui; then echo "uninstalled through them"; else bad "UNINSTALL BROKE A LINK"; fi
 rm -rf /opt/linked /opt/real /home/tester/.config/autostart
 echo "== another install's fan helper, its curves and the group stay (#428)"
 cp /tmp/stub/systemctl /tmp/stub-systemctl
@@ -173,21 +180,23 @@ case $* in
     *) echo "stub: systemctl $*" ;;
 esac
 STUB
-helper() { # what the last uninstall did, from its output
-    if grep -q "systemctl disable" /tmp/out; then echo "helper turned off"; else echo "helper left alone"; fi
-    if test -e /etc/rgbgui/fans.conf && getent group rgbgui >/dev/null; then echo "curves and group kept"; else echo "curves and group gone"; fi
-    if test -e /home/tester/.config/rgbgui/scenes.conf; then echo "settings kept"; else echo "settings gone"; fi
+helper() { # what the last uninstall did, from its output: $1 to the helper, $2 with the curves, the group and the settings
+    if grep -q "systemctl disable" /tmp/out; then did="turned off"; else did="left alone"; fi
+    is "helper" "$did" "$1"
+    if test -e /etc/rgbgui/fans.conf; then did=kept; else did=gone; fi; is "curves" $did "$2"
+    if getent group rgbgui >/dev/null; then did=kept; else did=gone; fi; is "group" $did "$2"
+    if test -e /home/tester/.config/rgbgui/scenes.conf; then did=kept; else did=gone; fi; is "settings" $did "$2"
     grep -E "another install|other install|no RGB GUI" /tmp/out || true
 }
 ./install.sh >/dev/null 2>&1; ./install.sh --prefix /opt/rgbgui >/dev/null 2>&1
 mkdir -p /etc/rgbgui && echo x >/etc/rgbgui/fans.conf
 runuser -u tester -- sh -c 'mkdir -p ~/.config/rgbgui && echo x >~/.config/rgbgui/scenes.conf'
 export SUDO_USER=tester
-echo "-- a second copy goes"; ./uninstall.sh --prefix /opt/rgbgui --purge >/tmp/out 2>&1; helper
-echo "-- the wrong prefix"; ./uninstall.sh --prefix /usr >/tmp/out 2>&1; helper
+echo "-- a second copy goes"; ./uninstall.sh --prefix /opt/rgbgui --purge >/tmp/out 2>&1; helper "left alone" kept
+echo "-- the wrong prefix"; ./uninstall.sh --prefix /usr >/tmp/out 2>&1; helper "left alone" kept
 echo "-- moved to /usr, the old copy goes"
-./install.sh --prefix /usr >/dev/null 2>&1; ./uninstall.sh --purge >/tmp/out 2>&1; helper
-echo "-- the last one goes"; ./uninstall.sh --prefix /usr --purge >/tmp/out 2>&1; helper
+./install.sh --prefix /usr >/dev/null 2>&1; ./uninstall.sh --purge >/tmp/out 2>&1; helper "turned off" kept
+echo "-- the last one goes"; ./uninstall.sh --prefix /usr --purge >/tmp/out 2>&1; helper "turned off" gone
 echo "== --purge keeps the settings for a copy that systemd doesn't name (#476)"
 both() { # a copy in each prefix, with settings and curves
     ./install.sh >/dev/null 2>&1; ./install.sh --prefix /usr >/dev/null 2>&1
@@ -198,20 +207,23 @@ for p in /usr/local /usr; do
     if [ $p = /usr ]; then q=/usr/local; else q=/usr; fi
     echo "-- one without a helper, as v1.2.0, stays in $p"
     both; rm -r $p/lib/rgbgui $p/lib/systemd/system/rgbgui-fand.*
-    ./uninstall.sh --prefix $q --purge >/tmp/out 2>&1; helper
-    ./uninstall.sh --prefix $p --purge >/tmp/out 2>&1; echo "then it goes too:"; helper
+    ./uninstall.sh --prefix $q --purge >/tmp/out 2>&1; helper "turned off" kept
+    ./uninstall.sh --prefix $p --purge >/tmp/out 2>&1; echo "then it goes too:"; helper "turned off" gone
 done
 mv /tmp/stub-systemctl /tmp/stub/systemctl # names no unit's program, as without a running systemd
 for p in /usr/local /usr; do
     if [ $p = /usr ]; then q=/usr/local; else q=/usr; fi
     echo "-- no systemd, the copy in $p stays"
-    both; ./uninstall.sh --prefix $q --purge >/tmp/out 2>&1; helper
-    ./uninstall.sh --prefix $p --purge >/tmp/out 2>&1; echo "then it goes too:"; helper
+    both; ./uninstall.sh --prefix $q --purge >/tmp/out 2>&1; helper "turned off" kept
+    ./uninstall.sh --prefix $p --purge >/tmp/out 2>&1; echo "then it goes too:"; helper "turned off" gone
 done
 unset SUDO_USER
 echo "== login autostart (#257)"
 a=/home/tester/.config/autostart/rgbgui-apply.desktop
-on() { if test -e "$a"; then echo "$1"; else echo "$2"; fi; }
+on() { # says $1 if the entry is there, else $2; the wrong one is in capitals
+    if test -e "$a"; then said=$1; else said=$2; fi
+    case $said in *[A-Z][A-Z][A-Z]*) bad "$said" ;; *) echo "$said" ;; esac
+}
 prompt() { grep -ao 'Restore your saved[^]]*]' || echo "(no question)"; }
 SUDO_USER=tester ./install.sh >/dev/null 2>&1; on "CREATED WITHOUT ASKING" "no terminal, no flag: off"
 SUDO_USER=tester ./install.sh --autostart 2>&1 | grep -A2 "^At login"
@@ -219,7 +231,7 @@ stat -c '%U:%G %a %n' /home/tester/.config/autostart "$a"
 grep -E '^(Try)?Exec=' "$a"
 if command -v desktop-file-validate >/dev/null; then desktop-file-validate "$a" && echo "desktop-file-validate OK"; fi
 SUDO_USER=tester ./install.sh >/dev/null 2>&1; on "kept on reinstall" "LOST ON REINSTALL"
-SUDO_USER=tester ./install.sh --prefix /usr >/dev/null 2>&1; echo "reinstalled under /usr: $(grep '^Exec=' "$a")"
+SUDO_USER=tester ./install.sh --prefix /usr >/dev/null 2>&1; is "reinstalled under /usr" "$(grep '^Exec=' "$a")" "Exec=/usr/bin/rgbgui --apply"
 SUDO_USER=tester ./uninstall.sh --prefix /usr >/dev/null 2>&1; on "LEFT BY UNINSTALL" "removed by uninstall"
 SUDO_USER=tester ./install.sh --autostart >/dev/null 2>&1
 SUDO_USER=tester ./install.sh --no-autostart 2>&1 | grep "login autostart"; on "LEFT BY --no-autostart" "removed by --no-autostart"
@@ -227,43 +239,47 @@ SUDO_USER=tester ./install.sh --prefix /opt/rgbgui 2>&1 | grep "login autostart"
 echo "-- two copies: the entry goes with the copy it starts (#478)"
 export SUDO_USER=tester
 entry() { if test -e "$a"; then grep "^Exec=" "$a"; else echo "no entry"; fi; }
-drop() { ./uninstall.sh "$@" 2>&1 | grep -E "autostart" || true; entry; }
+drop() { # $1: the entry's command afterwards, or nothing; then uninstall.sh's options
+    want=${1:+Exec=$1}; shift
+    ./uninstall.sh "$@" 2>&1 | grep -E "autostart" || true; is "then" "$(entry)" "${want:-no entry}"
+}
 edit() { runuser -u tester -- sed -i "s|^Exec=.*|Exec=$1|; /^TryExec=/d" "$a"; }
 echo "a trial without autostart goes:"
-./install.sh --prefix /usr >/dev/null 2>&1; ./install.sh --autostart >/dev/null 2>&1; drop --prefix /usr
+./install.sh --prefix /usr >/dev/null 2>&1; ./install.sh --autostart >/dev/null 2>&1; drop "/usr/local/bin/rgbgui --apply" --prefix /usr
 echo "a trial that took the entry over goes:"
-./install.sh --prefix /usr >/dev/null 2>&1; drop --prefix /usr
+./install.sh --prefix /usr >/dev/null 2>&1; drop "" --prefix /usr
 echo "edited by hand, for the copy that stays:"
 ./install.sh --prefix /usr >/dev/null 2>&1; ./install.sh --autostart >/dev/null 2>&1
 for exec in '"/usr/local/bin/rgbgui" --apply' 'rgbgui --apply' '/opt/usr/bin/rgbgui --apply' '/usr/bin/rgbgui-mine'; do
-    edit "$exec"; drop --prefix /usr; install -Dm755 rgbgui /usr/bin/rgbgui
+    edit "$exec"; drop "$exec" --prefix /usr; install -Dm755 rgbgui /usr/bin/rgbgui
 done
 echo "edited by hand, for the copy that goes:"
 for exec in '"/usr/bin/rgbgui" --apply' 'env A=1 /usr/bin/rgbgui --apply --quiet' "sh -c 'sleep 5; /usr/bin/rgbgui'"; do
-    ./install.sh --autostart >/dev/null 2>&1; install -Dm755 rgbgui /usr/bin/rgbgui; edit "$exec"; drop --prefix /usr
+    ./install.sh --autostart >/dev/null 2>&1; install -Dm755 rgbgui /usr/bin/rgbgui; edit "$exec"; drop "" --prefix /usr
 done
 echo "through a link to the copy that goes, then to the one that stays:"
 ln -s /usr /tmp/link; ln -s /usr/local /tmp/link2
 for l in /tmp/link /tmp/link2; do
-    ./install.sh --autostart >/dev/null 2>&1; install -Dm755 rgbgui /usr/bin/rgbgui; edit "$l/bin/rgbgui --apply"; drop --prefix /usr
+    if [ $l = /tmp/link ]; then left=; else left="$l/bin/rgbgui --apply"; fi
+    ./install.sh --autostart >/dev/null 2>&1; install -Dm755 rgbgui /usr/bin/rgbgui; edit "$l/bin/rgbgui --apply"; drop "$left" --prefix /usr
 done
 rm /tmp/link /tmp/link2
 echo "/usr/local/bin is a link, and its copy goes:"
 mv /usr/local/bin /opt/bin; ln -s /opt/bin /usr/local/bin
-./install.sh --prefix /usr >/dev/null 2>&1; ./install.sh --autostart >/dev/null 2>&1; drop
+./install.sh --prefix /usr >/dev/null 2>&1; ./install.sh --autostart >/dev/null 2>&1; drop ""
 rm /usr/local/bin; mv /opt/bin /usr/local/bin
 echo "one entry for each copy, the second in XDG_CONFIG_HOME:"
 ./install.sh --autostart >/dev/null 2>&1; XDG_CONFIG_HOME=/home/tester/xdg ./install.sh --prefix /usr --autostart >/dev/null 2>&1
-XDG_CONFIG_HOME=/home/tester/xdg drop --prefix /usr
+XDG_CONFIG_HOME=/home/tester/xdg; export XDG_CONFIG_HOME; drop "/usr/local/bin/rgbgui --apply" --prefix /usr; unset XDG_CONFIG_HOME
 echo "no Exec=, a named pipe, a huge file:"
 # shellcheck disable=SC2016 # the inner sh expands it
 for make in 'echo x >"$1"' 'mkfifo "$1"' 'truncate -s 20G "$1"'; do
     rm -f "$a"; runuser -u tester -- sh -c "$make" sh "$a"; install -Dm755 rgbgui /usr/bin/rgbgui
-    timeout 20 ./uninstall.sh --prefix /usr 2>&1 | grep autostart || echo "HUNG OR FAILED"
+    timeout 20 ./uninstall.sh --prefix /usr 2>&1 | grep autostart || bad "HUNG OR FAILED"
 done
 rm -f "$a"
 echo "the last copy goes, the entry starts a program that is gone:"
-./install.sh --autostart >/dev/null 2>&1; edit "/opt/gone/bin/rgbgui --apply"; drop
+./install.sh --autostart >/dev/null 2>&1; edit "/opt/gone/bin/rgbgui --apply"; drop ""
 unset SUDO_USER
 echo "-- at the prompt (a terminal through script)"
 printf 'y\n' | SUDO_USER=tester script -qec ./install.sh /dev/null | prompt; on "y: on" "Y DIDN'T TURN IT ON"
@@ -276,32 +292,32 @@ echo "-- turned off in the desktop (Hidden=true)"
 SUDO_USER=tester ./install.sh --autostart >/dev/null 2>&1
 runuser -u tester -- sh -c "echo Hidden=true >>$a"
 SUDO_USER=tester ./install.sh 2>&1 | grep "login autostart"
-grep -q '^Hidden=true$' "$a" && echo "still Hidden=true" || echo "TURNED BACK ON"
+grep -q '^Hidden=true$' "$a" && echo "still Hidden=true" || bad "TURNED BACK ON"
 printf '\n' | SUDO_USER=tester script -qec ./install.sh /dev/null | prompt
-grep -q '^Hidden=true$' "$a" && echo "Enter: still Hidden=true" || echo "ENTER TURNED IT BACK ON"
-SUDO_USER=tester ./install.sh --autostart >/dev/null 2>&1; grep -q Hidden "$a" && echo "STILL HIDDEN" || echo "--autostart: on again"
+grep -q '^Hidden=true$' "$a" && echo "Enter: still Hidden=true" || bad "ENTER TURNED IT BACK ON"
+SUDO_USER=tester ./install.sh --autostart >/dev/null 2>&1; grep -q Hidden "$a" && bad "STILL HIDDEN" || echo "--autostart: on again"
 rm -f "$a"
 echo "-- on, and edited by hand: a reinstall keeps the edit (#649)"
 for exec in "sh -c 'sleep 5; /usr/local/bin/rgbgui --apply'" 'rgbgui --apply' "sh -c 'cd /opt/rgbgui; /usr/local/bin/rgbgui --apply'"; do
     SUDO_USER=tester ./install.sh --autostart >/dev/null 2>&1; edit "$exec"
-    SUDO_USER=tester ./install.sh 2>&1 | grep -c "^At login" | sed 's/^/said to be on: /'; echo "no terminal: $(entry)"
-    printf '\n' | SUDO_USER=tester script -qec ./install.sh /dev/null >/dev/null; echo "Enter: $(entry)"
-    printf 'y\n' | SUDO_USER=tester script -qec ./install.sh /dev/null >/dev/null; echo "y: $(entry)"
+    SUDO_USER=tester ./install.sh >/tmp/out 2>&1; is "said to be on" "$(grep -c "^At login" /tmp/out || true)" 1; is "no terminal" "$(entry)" "Exec=$exec"
+    printf '\n' | SUDO_USER=tester script -qec ./install.sh /dev/null >/dev/null; is "Enter" "$(entry)" "Exec=$exec"
+    printf 'y\n' | SUDO_USER=tester script -qec ./install.sh /dev/null >/dev/null; is "y" "$(entry)" "Exec=$exec"
 done
-SUDO_USER=tester ./install.sh --autostart >/dev/null 2>&1; echo "--autostart: $(entry)"
+SUDO_USER=tester ./install.sh --autostart >/dev/null 2>&1; is "--autostart" "$(entry)" "Exec=/usr/local/bin/rgbgui --apply"
 edit "sh -c 'sleep 5; /usr/bin/rgbgui --apply'"
-SUDO_USER=tester ./install.sh 2>&1 | grep "another copy"; echo "it ran another copy: $(entry)"
+SUDO_USER=tester ./install.sh 2>&1 | grep "another copy"; is "it ran another copy" "$(entry)" "Exec=/usr/local/bin/rgbgui --apply"
 rm -f "$a"
 echo "-- a link planted in the user's folder isn't followed as root"
 echo original >/etc/rgbgui-victim
 runuser -u tester -- ln -s /etc/rgbgui-victim "$a"
 SUDO_USER=tester ./install.sh --autostart 2>&1 | grep -E "warning|autostart"
-echo "victim: $(cat /etc/rgbgui-victim)"
+is "victim" "$(cat /etc/rgbgui-victim)" original
 echo "-- nor as plain root with the user's XDG_CONFIG_HOME (su without -)"
 XDG_CONFIG_HOME=/home/tester/.config ./install.sh >/dev/null 2>&1
 XDG_CONFIG_HOME=/home/tester/.config ./install.sh --autostart 2>&1 | grep "^When root logs in"
 XDG_CONFIG_HOME=/home/tester/.config ./uninstall.sh 2>&1 | grep autostart
-echo "victim: $(cat /etc/rgbgui-victim); link still there: $(test -L "$a" && echo yes || echo no)"
+is "victim" "$(cat /etc/rgbgui-victim)" original; is "link still there" "$(test -L "$a" && echo yes || echo no)" yes
 rm -f "$a"
 echo "-- nor one at the menu entry or a unit, in a prefix of the user's"
 p=/home/tester/.local
@@ -309,26 +325,27 @@ runuser -u tester -- mkdir -p $p/share/applications $p/lib/systemd/system
 for f in share/applications/io.github.vb2007.rgbgui.desktop lib/systemd/system/rgbgui-fand.service lib/systemd/system/rgbgui-fand.socket; do
     echo original >/etc/rgbgui-victim; chmod 600 /etc/rgbgui-victim
     rm -f $p/$f; runuser -u tester -- ln -s /etc/rgbgui-victim $p/$f
-    ./install.sh --prefix $p >/dev/null 2>&1 || echo "INSTALL FAILED"
-    echo "$f: victim $(stat -c %a /etc/rgbgui-victim) $(head -n 1 /etc/rgbgui-victim); $(test -L $p/$f && echo STILL A LINK || stat -c '%F %a' $p/$f)"
+    ./install.sh --prefix $p >/dev/null 2>&1 || bad "INSTALL FAILED"
+    is "$f: victim" "$(stat -c %a /etc/rgbgui-victim) $(cat /etc/rgbgui-victim)" "600 original"
+    is "$f" "$(stat -c '%F %a' $p/$f)" "regular file 644"
 done
 echo "-- a link to a folder there: replaced (GNU) or refused (uutils), nothing put into the folder"
 mkdir /etc/rgbgui-victimdir2
 for f in bin/rgbgui share/applications/io.github.vb2007.rgbgui.desktop lib/systemd/system/rgbgui-fand.service; do
     rm -f $p/$f; ln -s /etc/rgbgui-victimdir2 $p/$f
     ./install.sh --prefix $p >/dev/null 2>&1 || true
-    echo "$f: $(test -z "$(ls /etc/rgbgui-victimdir2)" && echo nothing in the folder || echo WRITTEN INTO THE FOLDER)"
+    is "$f: put into the folder" "$(ls /etc/rgbgui-victimdir2)" ""
     rm -f $p/$f /etc/rgbgui-victimdir2/*
 done
 rmdir /etc/rgbgui-victimdir2; ./install.sh --prefix $p >/dev/null 2>&1
 echo "-- a failing sed (a full disk) stops the install and leaves the old menu entry"
 printf '#!/bin/sh\necho half; exit 4\n' >/tmp/stub/sed; chmod +x /tmp/stub/sed
-./install.sh --prefix $p >/dev/null 2>&1 && echo "INSTALL WENT ON" || echo "stopped: rc=$?"
+./install.sh --prefix $p >/dev/null 2>&1 && bad "INSTALL WENT ON" || echo "stopped: rc=$?"
 rm /tmp/stub/sed
-grep "^Exec=" $p/share/applications/io.github.vb2007.rgbgui.desktop || echo "OLD ENTRY LOST"
+grep "^Exec=" $p/share/applications/io.github.vb2007.rgbgui.desktop || bad "OLD ENTRY LOST"
 ./uninstall.sh --prefix $p >/dev/null 2>&1; rm -rf $p /etc/rgbgui-victim
-./install.sh --prefix /etc/passwd >/dev/null 2>&1 && echo "INSTALLED INTO A FILE"
-ls /tmp/rgbgui-install.* 2>/dev/null && echo "LEFT A TEMPORARY FILE" || echo "no temporary file left, also after a failed install"
+./install.sh --prefix /etc/passwd >/dev/null 2>&1 && bad "INSTALLED INTO A FILE"
+ls /tmp/rgbgui-install.* 2>/dev/null && bad "LEFT A TEMPORARY FILE" || echo "no temporary file left, also after a failed install"
 echo "-- doas: DOAS_USER"
 DOAS_USER=tester ./install.sh --autostart >/dev/null 2>&1; stat -c '%U:%G %n' "$a"
 DOAS_USER=tester ./uninstall.sh 2>&1 | grep autostart
@@ -341,18 +358,18 @@ SUDO_USER=tester XDG_CONFIG_HOME=/home/tester/xdg ./uninstall.sh 2>&1 | grep aut
 echo "-- uninstall --purge with settings in XDG_CONFIG_HOME (#649)"
 runuser -u tester -- mkdir -p /home/tester/.config/rgbgui /home/tester/xdg/rgbgui
 SUDO_USER=tester XDG_CONFIG_HOME=/home/tester/xdg ./uninstall.sh --purge 2>&1 | grep settings
-ls -d /home/tester/.config/rgbgui /home/tester/xdg/rgbgui 2>/dev/null && echo "SETTINGS STILL THERE" || echo "both gone"
+ls -d /home/tester/.config/rgbgui /home/tester/xdg/rgbgui 2>/dev/null && bad "SETTINGS STILL THERE" || echo "both gone"
 runuser -u tester -- mkdir -p /home/tester/xdg/rgbgui
 SUDO_USER=tester ./uninstall.sh --purge 2>&1 | grep settings
-test -d /home/tester/xdg/rgbgui && echo "not passed on: still there"
+if test -d /home/tester/xdg/rgbgui; then echo "not passed on: still there"; else bad "NOT PASSED ON, AND GONE"; fi
 echo "a relative one, which the app ignores, and a link to ~/.config:"
 runuser -u tester -- mkdir -p /home/tester/rel/rgbgui /home/tester/.config/rgbgui
 runuser -u tester -- ln -s .config /home/tester/linked
 from=$PWD; cd /home/tester
 SUDO_USER=tester XDG_CONFIG_HOME=rel "$from/uninstall.sh" --purge >/dev/null 2>&1
-test -d rel/rgbgui && echo "rel/rgbgui is still there" || echo "DELETED A RELATIVE FOLDER"
+test -d rel/rgbgui && echo "rel/rgbgui is still there" || bad "DELETED A RELATIVE FOLDER"
 runuser -u tester -- mkdir -p .config/rgbgui
-SUDO_USER=tester XDG_CONFIG_HOME=/home/tester/linked "$from/uninstall.sh" 2>&1 | grep "Kept your"
+SUDO_USER=tester XDG_CONFIG_HOME=/home/tester/linked "$from/uninstall.sh" >/tmp/out 2>&1; is "kept, times said" "$(grep -c "Kept your settings" /tmp/out || true)" 1
 rm -r rel linked; cd "$from"
 echo "-- uninstall --purge"
 SUDO_USER=tester ./install.sh --autostart >/dev/null 2>&1
@@ -362,24 +379,24 @@ on "LEFT BY --purge" "removed by --purge"
 echo "-- an entry the user can't remove: a warning, and --purge still runs"
 SUDO_USER=tester ./install.sh --autostart >/dev/null 2>&1
 runuser -u tester -- sh -c 'mkdir -p ~/.config/rgbgui && chmod 555 ~/.config/autostart'
-if SUDO_USER=tester ./uninstall.sh --purge >/tmp/out 2>&1; then echo "uninstall finished"; else echo "UNINSTALL STOPPED: rc=$?"; fi
+if SUDO_USER=tester ./uninstall.sh --purge >/tmp/out 2>&1; then echo "uninstall finished"; else bad "UNINSTALL STOPPED: rc=$?"; fi
 grep -E "warning|settings" /tmp/out
 runuser -u tester -- chmod 755 /home/tester/.config/autostart; rm -f "$a"
 echo "-- --purge removes as the user: a linked ~/.config isn't followed"
 useradd -m tester2; mkdir -p /etc/rgbgui-victimdir/rgbgui && echo keep >/etc/rgbgui-victimdir/rgbgui/keep
 runuser -u tester2 -- ln -s /etc/rgbgui-victimdir /home/tester2/.config
 SUDO_USER=tester2 ./uninstall.sh --purge 2>&1 | grep -E "warning|settings"
-echo "victim dir: $(cat /etc/rgbgui-victimdir/rgbgui/keep)"
+is "victim dir" "$(cat /etc/rgbgui-victimdir/rgbgui/keep)" keep
 echo "-- as root without sudo: root's own folder"
 ./install.sh --autostart >/dev/null 2>&1; stat -c '%U:%G %a %n' /root/.config/autostart/rgbgui-apply.desktop
-./uninstall.sh >/dev/null 2>&1; test -e /root/.config/autostart/rgbgui-apply.desktop && echo "LEFT FOR ROOT" || echo "removed for root"
+./uninstall.sh >/dev/null 2>&1; test -e /root/.config/autostart/rgbgui-apply.desktop && bad "LEFT FOR ROOT" || echo "removed for root"
 echo "-- as root without sudo, in a terminal: no question, and it says what is left to do (#649)"
-printf 'y\n' | script -qec ./install.sh /dev/null | tr -d '\r' >/tmp/out; prompt </tmp/out
+printf 'y\n' | script -qec ./install.sh /dev/null | tr -d '\r' >/tmp/out; is "asked" "$(prompt </tmp/out)" "(no question)"
 grep -A3 "<your user name>\|doesn't know" /tmp/out
-test -e /root/.config/autostart/rgbgui-apply.desktop && echo "SET UP FOR ROOT" || echo "nothing set up for root"
+test -e /root/.config/autostart/rgbgui-apply.desktop && bad "SET UP FOR ROOT" || echo "nothing set up for root"
 runuser -u tester -- mkdir -p /home/tester/.config/rgbgui
 ./uninstall.sh --purge 2>&1 | grep -A1 "doesn't know\|No settings"
-test -d /home/tester/.config/rgbgui && echo "the user's settings are still there"; rm -r /home/tester/.config/rgbgui
+if test -d /home/tester/.config/rgbgui; then echo "the user's settings are still there"; else bad "THE USER'S SETTINGS ARE GONE"; fi; rm -r /home/tester/.config/rgbgui
 echo "-- a link at root's autostart into a user's folder"
 rm -rf /root/.config/autostart && runuser -u tester -- mkdir -p /home/tester/.config/autostart
 ln -s /home/tester/.config/autostart /root/.config/autostart
@@ -393,14 +410,14 @@ echo "-- XDG_CONFIG_HOME with a space"
 SUDO_USER=tester XDG_CONFIG_HOME="/home/tester/my config" ./install.sh --autostart >/dev/null 2>&1
 stat -c '%U %n' "/home/tester/my config/autostart/rgbgui-apply.desktop"
 SUDO_USER=tester XDG_CONFIG_HOME="/home/tester/my config" ./uninstall.sh 2>&1 | grep autostart
-test -e "/home/tester/my config/autostart/rgbgui-apply.desktop" && echo "LEFT WITH A SPACE" || echo "removed with a space"
+test -e "/home/tester/my config/autostart/rgbgui-apply.desktop" && bad "LEFT WITH A SPACE" || echo "removed with a space"
 echo "-- other spellings of off"
 for off in 'Hidden = true' "$(printf 'Hidden=true\r')" 'X-MATE-Autostart-enabled=false' ' X-GNOME-Autostart-enabled = false'; do
     SUDO_USER=tester ./install.sh --autostart >/dev/null 2>&1
     runuser -u tester -- sh -c 'printf "%s\n" "$1" >>"$2"' sh "$off" "$a"
     SUDO_USER=tester ./install.sh >/dev/null 2>&1
     shown=$(printf '%s' "$off" | awk '{gsub(/\r/, "<CR>")} 1')
-    if grep -qF -- "$off" "$a"; then echo "kept off: $shown"; else echo "TURNED BACK ON: $shown"; fi
+    if grep -qF -- "$off" "$a"; then echo "kept off: $shown"; else bad "TURNED BACK ON: $shown"; fi
 done
 rm -f "$a"
 echo "-- a folder at the entry's path"
@@ -410,5 +427,8 @@ rmdir "$a"
 echo "-- pam_env's XDG_CONFIG_HOME=/root/.config under sudo"
 SUDO_USER=tester XDG_CONFIG_HOME=/root/.config ./install.sh --autostart >/dev/null 2>&1
 on "made in the user's ~/.config" "NOT MADE"
-test -e /root/.config/autostart/rgbgui-apply.desktop && echo "WRITTEN TO ROOT'S" || echo "nothing in root's"
+test -e /root/.config/autostart/rgbgui-apply.desktop && bad "WRITTEN TO ROOT'S" || echo "nothing in root's"
 SUDO_USER=tester XDG_CONFIG_HOME=/root/.config ./uninstall.sh 2>&1 | grep autostart
+echo "== result"
+if test -e /tmp/bad; then cat /tmp/bad; exit 1; fi
+echo "all as expected"
