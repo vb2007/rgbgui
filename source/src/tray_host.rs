@@ -80,16 +80,18 @@ fn wait(bus: impl Fn() -> zbus::Result<Builder<'static>>, came: impl FnOnce()) -
 mod tests {
     use super::*;
     use crate::resume::tests::Bus;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::{Arc, mpsc};
 
-    struct Watcher(Arc<AtomicBool>);
+    /// Has a host from the sixth question on: counted, since a slow machine can use up all the
+    /// tries before a test that waits some time sets it (#770).
+    struct Watcher(Arc<AtomicU32>);
 
     #[zbus::interface(name = "org.kde.StatusNotifierWatcher")]
     impl Watcher {
         #[zbus(property)]
         fn is_status_notifier_host_registered(&self) -> bool {
-            self.0.load(Ordering::Acquire)
+            self.0.fetch_add(1, Ordering::AcqRel) >= 5
         }
     }
 
@@ -106,15 +108,14 @@ mod tests {
         // no watcher: longer than all the tries, so only the bus can tell it now
         assert!(rx.recv_timeout(AGAIN * TRIES * 2).is_err(), "no tray");
         // a watcher with no host yet, as KDE has it at login: no icon would show
-        let host = Arc::new(AtomicBool::new(false));
+        let asked = Arc::new(AtomicU32::new(0));
         let bar = bus.connect();
         bar.object_server()
-            .at("/StatusNotifierWatcher", Watcher(host.clone()))
+            .at("/StatusNotifierWatcher", Watcher(asked.clone()))
             .unwrap();
         bar.request_name(WATCHER).unwrap();
-        assert!(rx.recv_timeout(AGAIN * 5).is_err(), "no host");
-        host.store(true, Ordering::Release);
         rx.recv_timeout(Duration::from_secs(10)).unwrap();
         waiting.join().unwrap().unwrap();
+        assert!(asked.load(Ordering::Acquire) > 5, "no host yet");
     }
 }

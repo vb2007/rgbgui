@@ -2098,11 +2098,11 @@ async fn scenario() {
     assert_eq!(quits.get(), 7, "quit over a failed upload");
     // sent whole, with something else unsaved: the question stays, with that alone
     load_gif(&ui, 3).await;
-    upload();
-    until("an upload", uploading).await;
     backend.invoke_set_value("mock:mouse".into(), "dpi".into(), 1200.0);
     barrier(&ui).await;
-    quit();
+    upload();
+    until("an upload", uploading).await;
+    quit(); // with no wait in between: the upload is short
     assert!(cut_short() && backend.get_unsaved().contains("Mock Mouse"));
     until("the upload to finish", || !uploading()).await;
     barrier(&ui).await;
@@ -3816,11 +3816,20 @@ async fn animation(ui: &AppWindow) {
         || by_label(ui, "Upload and replace the animation").invoke_accessible_default_action();
     ask();
     send();
+    until("an upload", || now().on).await;
+    until("the upload to finish", || !now().on).await;
+    assert_eq!(now().text, "Sent 3 frames in the last upload.");
+
+    // the rest needs an upload that still runs on a slow machine (#770); which frame is shown
+    // depends on how old the first progress is
+    load_gif(ui, 25).await;
+    ask();
+    send();
     until("progress", || now().on && now().value > 0.05).await;
+    let text = now().text;
     assert!(
-        now().text.starts_with("Frame 1 of 3, about "),
-        "{}",
-        now().text
+        text.starts_with("Frame ") && text.contains(" of 25, about "),
+        "{text}"
     );
     // another device takes a change while it runs (not 1600: the quit question sets that later)
     backend.invoke_set_value("mock:mouse".into(), "dpi".into(), 2400.0);
@@ -3830,13 +3839,7 @@ async fn animation(ui: &AppWindow) {
     .await;
     assert!(now().on, "the change ended the upload");
 
-    until("the upload to finish", || !now().on).await;
-    assert_eq!(now().text, "Sent 3 frames in the last upload.");
-
     // the same button cancels, and says what is left on the keyboard
-    ask();
-    send();
-    until("a second upload", || now().on).await;
     ask();
     until("the cancel", || !now().on).await;
     assert_eq!(
