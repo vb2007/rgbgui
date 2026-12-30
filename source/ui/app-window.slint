@@ -315,7 +315,7 @@ component DevicePage inherits VerticalLayout {
         device: root.device;
     }
 
-    ScrollPane {
+    pane := ScrollPane {
         turns: root.turns;
         // one page serves every device: another one starts at its top (a refresh keeps the id)
         property <string> shown: device.id;
@@ -343,8 +343,23 @@ component DevicePage inherits VerticalLayout {
             alignment: start;
             spacing: 6px;
             padding-right: Theme.pad;
-            for c[i] in device.controls: VerticalLayout {
+            for c[i] in device.controls: row := VerticalLayout {
                 spacing: 6px;
+                // The action pressed last stays in its place when rows above it change height, as
+                // a macro does that is read again after a reset. Only while it has the focus; not
+                // when the user edits the macro, as those buttons would move away from the pointer.
+                property <bool> held: Backend.pressed == root.device.id + "/" + c.id && Backend.focused == Backend.pressed && !Backend.macro-edit.dirty;
+                property <length> at: row.y + control-row.y;
+                property <length> was: -1px; // `at` before, once it's held
+                changed held => {
+                    was = held ? at : -1px;
+                }
+                changed at => {
+                    if held && was >= 0px && pane.shows(was, control-row.height) {
+                        pane.shift(was - at);
+                    }
+                    was = held ? at : -1px;
+                }
                 if c.group != "" && (i == 0 || device.controls[i - 1].group != c.group): Text {
                     text: c.group;
                     font-size: 1.25rem;
@@ -358,7 +373,7 @@ component DevicePage inherits VerticalLayout {
                     color: Theme.text;
                     wrap: word-wrap;
                 }
-                ControlRow {
+                control-row := ControlRow {
                     device: root.device.id;
                     control: c;
                 }
