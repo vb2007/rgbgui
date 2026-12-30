@@ -331,10 +331,17 @@ impl Tools {
         self.dir.join("g733-sound.log")
     }
 
-    /// Writes the child's configuration and returns its command. `NotConnected` while PipeWire
-    /// doesn't answer: the child would only fail.
+    /// `NotConnected` while PipeWire doesn't answer: the child would only fail.
+    /// shortcut: the filter asks every 2 s for as long as PipeWire is away, wait longer each time
+    /// if that ever costs anything.
+    fn pipewire_answers(&self) -> io::Result<()> {
+        let dump = (self.run)("pw-dump", &[]);
+        dump.map(drop)
+            .map_err(|e| io::Error::new(io::ErrorKind::NotConnected, e))
+    }
+
+    /// Writes the child's configuration and returns its command.
     fn command(&self, eq: &Eq) -> io::Result<Command> {
-        (self.run)("pw-dump", &[]).map_err(|e| io::Error::new(io::ErrorKind::NotConnected, e))?;
         match fs::DirBuilder::new().mode(0o700).create(&self.dir) {
             Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
             _ => {}
@@ -572,7 +579,11 @@ impl Sound {
         *self.checker.status.lock().unwrap() = Status::Starting;
         self.checked = Some(Instant::now());
         self.checker.filter.start(
-            move || tools.command(&eq.lock().unwrap()),
+            move || {
+                // before the lock, which the page needs too: a hung PipeWire takes 2 s
+                tools.pipewire_answers()?;
+                tools.command(&eq.lock().unwrap())
+            },
             move || first_error(&fs::read_to_string(&log).ok()?),
         )?;
         self.checker.spawn(SETTLE);
@@ -1002,10 +1013,32 @@ mod tests {
     }
 
     #[test]
-    fn a_start_waits_for_pipewire() {
-        let tools = tools(|_| Err(io::ErrorKind::TimedOut.into()));
-        let error = tools.command(&eq(0, 0.0)).unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::NotConnected);
+    fn a_start_waits_for_pipewire_and_the_page_doesnt() {
+        let mut sound = Sound::new(
+            eq(0, 0.0),
+            tools(|program| match program {
+                "pw-dump" => {
+                    std::thread::sleep(Duration::from_secs(1));
+                    Err(io::ErrorKind::TimedOut.into())
+                }
+                _ => Ok("Linked with libwireplumber 0.5.21".into()),
+            }),
+        );
+        sound.controls().unwrap();
+        std::thread::sleep(Duration::from_millis(300)); // it asks now
+        let start = Instant::now();
+        sound.controls().unwrap();
+        sound.set("bass", &Value::Number(1.0)).unwrap();
+        assert!(start.elapsed() < Duration::from_millis(500));
+        // off and on meanwhile
+        sound.set("equalizer", &Value::Bool(false)).unwrap();
+        sound.set("equalizer", &Value::Bool(true)).unwrap();
+        std::thread::sleep(Duration::from_millis(3500));
+        assert!(sound.checker.filter.running() && sound.checker.filter.away());
+        let Kind::Readout(text) = &sound.page()[0].kind else {
+            panic!()
+        };
+        assert_eq!(text, "PipeWire doesn't answer; trying again");
     }
 
     #[test]
