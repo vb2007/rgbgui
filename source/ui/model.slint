@@ -343,6 +343,7 @@ export global Backend {
         in-out property <string> scene-name; // typed under "Save as"; outlives the page
         // The brush of the per-key colours: a page's rows are rebuilt (#652).
         in-out property <color> key-brush: #00c8ff;
+        in-out property <bool> macro-pauses: true; // "With pauses" beside "Record keys"; as the brush
         // An LED strip's brush, by the strip's accessible-id prefix.
         pure callback strip-brush(string) -> color;
         callback keep-strip-brush(string, color);

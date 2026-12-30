@@ -2210,6 +2210,13 @@ async fn scenario() {
     assert!(!ui.window().is_visible());
     quit();
     assert!(!ui.window().is_visible() && quits.get() == 11);
+    // a recording ends first (#769): nothing was added, so there is nothing to ask
+    backend.invoke_macro_open("mock:keyboard".into(), "macros".into(), 0);
+    backend.invoke_macro_record(true, true);
+    assert!(backend.get_macro_edit().recording);
+    quit();
+    assert!(!backend.get_macro_edit().recording && quits.get() == 12);
+    quits.set(11);
     // unsaved changes (#447): the tray's Quit brings the hidden window forward and asks
     let macro_name = "changes to Macro 1";
     backend.invoke_macro_open("mock:keyboard".into(), "macros".into(), 0);
@@ -3651,8 +3658,20 @@ async fn recording(ui: &AppWindow, connection: &crate::glue::Connection) {
     select(ui, "mock:mouse").await;
     until("another page to stop it", || !edit().recording).await;
     select(ui, "mock:keyboard").await;
+    let pauses = element(ui, &id("pauses")).accessible_checked();
+    assert_eq!(pauses, Some(false), "on again after another page (#769)");
     by_label(ui, "Discard the changes to Macro 1").invoke_accessible_default_action();
     assert!(!edit().dirty && edit().record_note.is_empty());
+    // About does, too, and gets the keys (#769)
+    sleep(Duration::from_millis(100)).await; // the page change above also ends one, a turn later
+    press(ui, &id("record"));
+    sleep(Duration::from_millis(100)).await; // the button's focus is noticed in the next turn
+    assert!(edit().recording);
+    by_label(ui, "About RGB GUI").invoke_accessible_default_action();
+    until("About to stop it", || !edit().recording).await;
+    assert!(!key(Escape, true) && !key(Escape, false));
+    assert!(!edit().dirty, "nothing was added");
+    crate::glue::close_popups(ui);
 }
 
 /// The macro editor without a mouse (#702): the focus stays in it, and looking changes nothing.
