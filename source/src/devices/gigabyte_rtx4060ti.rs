@@ -396,7 +396,8 @@ impl Device for Gpu {
             (_, Some(OFF)) => matches!(&*c.id, "mode" | "save"),
             ("color" | "raw_color", Some(m)) => MODE_VALUES[m].uses_color(),
             // Cycle ignores speed on this card: 0 and 9 looked the same in the #26 sitting.
-            ("speed", Some(0 | 4)) | ("brightness", Some(1)) => false,
+            // Unknown: the first change makes it Static, and the slider would vanish while in use.
+            ("speed", None | Some(0 | 4)) | ("brightness", Some(1)) => false,
             _ => true,
         };
         let fw = self
@@ -962,28 +963,17 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         let mut g = gpu();
-        let all = [
+        let without_speed = [
             "mode",
             "color",
-            "speed",
             "brightness",
             "raw_color",
             "save",
             "firmware",
         ];
-        assert_eq!(ids(&mut g), all);
+        assert_eq!(ids(&mut g), without_speed, "the effect is unknown");
         set(&mut g.state, "mode", &Value::Index(0)).unwrap();
-        assert_eq!(
-            ids(&mut g),
-            [
-                "mode",
-                "color",
-                "brightness",
-                "raw_color",
-                "save",
-                "firmware"
-            ]
-        );
+        assert_eq!(ids(&mut g), without_speed);
         set(&mut g.state, "mode", &Value::Index(1)).unwrap();
         assert_eq!(
             ids(&mut g),
