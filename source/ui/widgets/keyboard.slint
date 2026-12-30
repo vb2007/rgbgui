@@ -78,13 +78,6 @@ export component KeyboardEditor inherits VerticalLayout {
         }
     }
 
-    // Scrolls the box so that the cursor's key shows whole.
-    function reveal() {
-        if root.keys.length > 0 {
-            box.content-x = Math.min(0px, Math.max(box.width - (root.keys[root.cursor].x + root.keys[root.cursor].w) * root.unit-size, Math.min(-root.keys[root.cursor].x * root.unit-size, box.content-x)));
-        }
-    }
-
     pure function snap(v: float) -> float {
         step > 0 ? Math.min(root.max, root.min + round((v - root.min) / root.step) * root.step) : v
     }
@@ -336,14 +329,23 @@ export component KeyboardEditor inherits VerticalLayout {
                     }
                     // the line under the keyboard follows the keyboard until the pointer moves again
                     root.hovered = -1;
-                    root.reveal();
+                    here.ensure-visible(ScrollBehavior.instant);
                     accept
                 }
                 // not on a click, which would move the key away from under the pointer
                 focus-gained(reason) => {
                     if reason == FocusReason.tab-navigation {
-                        root.reveal();
+                        here.ensure-visible(ScrollBehavior.instant);
                     }
+                }
+
+                // The cursor's key, for the box and the page to scroll to: Slint scrolls by itself
+                // only to what gains the focus, and that's all the keys as one (#657).
+                here := Rectangle {
+                    x: root.cursor < root.keys.length ? root.keys[root.cursor].x * root.unit-size : 0px;
+                    y: root.cursor < root.keys.length ? root.keys[root.cursor].y * root.unit-size : 0px;
+                    width: root.cursor < root.keys.length ? root.keys[root.cursor].w * root.unit-size : 0px;
+                    height: root.cursor < root.keys.length ? root.keys[root.cursor].h * root.unit-size : 0px;
                 }
 
                 for k[i] in root.keys: Rectangle {
