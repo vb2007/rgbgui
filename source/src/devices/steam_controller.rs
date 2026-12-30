@@ -391,7 +391,8 @@ fn other_pids(proc: &Path, me: u32) -> impl Iterator<Item = PathBuf> {
         .map(|e| e.path())
 }
 
-/// A process named `steam` (the client or its launcher) runs.
+/// A process named `steam` (the client or its launcher) runs. Another account's counts too: its
+/// open files can't be seen, so it may hold the controller.
 fn steam_process(proc: &Path, me: u32) -> bool {
     other_pids(proc, me)
         .any(|p| fs::read_to_string(p.join("comm")).is_ok_and(|c| c.trim() == "steam"))
@@ -498,7 +499,8 @@ struct Pushed {
     /// again.
     gone: bool,
     back: bool,
-    /// When the thread wakes the worker by itself, once: a read is due then.
+    /// When the thread wakes the worker by itself, once: a read is due then, because a Turn off
+    /// has settled or hid-steam should have registered the controller again.
     wake_at: Option<Instant>,
 }
 
@@ -522,6 +524,9 @@ impl Push {
     fn listen(&self, ear: Option<fs::File>) {
         {
             let mut s = self.state();
+            if ear.is_some() {
+                s.wake_at = None; // the grace's: `hear` takes a set one for a Turn off
+            }
             s.ear = ear.map(Arc::new);
             (s.connected, s.battery, s.heard_at) = (true, None, Some(Instant::now()));
         }
@@ -929,6 +934,16 @@ impl SteamController {
 
     fn poll(&mut self) -> io::Result<()> {
         self.refresh_guards();
+        if self.slots.iter().all(|s| s.as_os_str().is_empty()) {
+            self.release();
+            self.released_at = None; // nothing re-registers until it's back
+            self.forget_levels();
+            (self.status.connected, self.status.battery) = (None, None);
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "the puck isn't plugged in",
+            ));
+        }
         if self.turned_off_at.is_some_and(|t| t.elapsed() < OFF_SETTLE) {
             return Ok(()); // still off, as `set` left it
         }
@@ -1015,7 +1030,7 @@ impl SteamController {
             // hid-steam shows its placeholder battery after every re-register (ours, Steam's
             // close, a puck plug-in, the controller coming on) until a real report comes: the
             // controller is connected, its battery not known yet.
-            if push.is_some_and(|p| p.state().back) {
+            if push.as_ref().is_some_and(|p| p.state().back) {
                 self.released_at = None;
             }
             let psy = find_power_supply(&self.env.sys);
@@ -1024,6 +1039,9 @@ impl SteamController {
                 .released_at
                 .is_some_and(|t| t.elapsed() < REREGISTER_GRACE);
             let connected = if psy.is_none() && settling {
+                if let (Some(push), Some(at)) = (&push, self.released_at) {
+                    push.wake_at(at + REREGISTER_GRACE); // no event follows if it went off
+                }
                 previous.connected
             } else {
                 Some(psy.is_some())
@@ -1952,6 +1970,31 @@ mod tests {
     }
 
     #[test]
+    fn an_unplugged_puck_is_disconnected_until_its_back() {
+        let mut r = Rig::new("unplugged", "Y");
+        let t = hidraw::tests::Tree::new("puck-out");
+        t.plug(3, "11");
+        r.d.nodes = vec![t.found()];
+        r.d.poll().unwrap();
+        assert_eq!(r.d.status.connected, Some(true));
+        r.d.held = Some((Box::new(r.fake.clone()), 0));
+        t.unplug(3);
+        r.battery(false);
+        // the worker shows NotFound as Disconnected
+        for _ in 0..2 {
+            let e = r.d.controls().unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::NotFound);
+        }
+        assert!(r.d.held.is_none(), "let go");
+        t.plug(5, "11");
+        r.d.controls().unwrap();
+        assert_eq!(r.d.status.connected, Some(false), "the controller is off");
+        r.battery(true);
+        r.d.controls().unwrap();
+        assert_eq!(r.d.status.connected, Some(true));
+    }
+
+    #[test]
     fn a_held_send_re_checks_steam_right_before_writing() {
         let mut r = Rig::new("rig-presend", "Y");
         r.d.poll().unwrap();
@@ -2479,6 +2522,50 @@ mod tests {
         assert_eq!(r.d.status.connected, Some(true));
         r.unregistered(&w);
         assert_eq!(r.d.status.connected, Some(false), "really gone");
+    }
+
+    /// The controller goes off while hid-steam hasn't registered it again: no event follows.
+    #[test]
+    fn a_disconnect_before_hid_steam_re_registers_shows_when_the_grace_ends() {
+        for let_go in [false, true] {
+            let mut r = Rig::new(&format!("rig-push-never-back-{let_go}"), "Y");
+            r.d.poll().unwrap();
+            let w = Watching::new(&mut r);
+            if let_go {
+                r.d.set("hold", &Value::Bool(true)).unwrap();
+                r.unregistered(&w);
+                r.d.set("hold", &Value::Bool(false)).unwrap();
+                r.d.poll().unwrap();
+            } else {
+                r.d.set("buzz", &Value::Trigger).unwrap();
+                r.unregistered(&w);
+            }
+            assert_eq!(r.d.status.connected, Some(true), "only re-registering");
+            let push = r.d.push.upgrade().unwrap();
+            let end = r.d.released_at.unwrap() + REREGISTER_GRACE;
+            assert_eq!(push.state().wake_at, Some(end), "let go: {let_go}");
+            r.d.released_at = Some(Instant::now() - REREGISTER_GRACE); // the grace is over
+            push.wake_at(Instant::now());
+            w.woke();
+            r.d.poll().unwrap();
+            assert_eq!(r.d.status.connected, Some(false));
+            w.quiet(); // woken once
+        }
+    }
+
+    #[test]
+    fn a_hold_during_the_grace_hears_the_controller_at_once() {
+        let mut r = Rig::new("rig-push-grace-hold", "Y");
+        r.d.poll().unwrap();
+        let w = Watching::new(&mut r);
+        r.d.set("buzz", &Value::Trigger).unwrap();
+        r.unregistered(&w); // arms the wake at the grace's end
+        r.registered(&w);
+        r.d.set("hold", &Value::Bool(true)).unwrap();
+        w.slot.send(&battery_input(55)).unwrap();
+        w.woke();
+        r.d.poll().unwrap();
+        assert_eq!(r.d.status.battery.map(|b| b.level), Some(55));
     }
 
     #[test]

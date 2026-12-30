@@ -217,7 +217,9 @@ fn dir() -> Option<PathBuf> {
 /// `rgbgui-demo-config-<pid>-<start>/rgbgui`. Process numbers come round again, and an older
 /// run's files would be found, so the process's start time is in it too. Not the clock: a
 /// script can read the start time from `/proc/$$/stat`, prepare the directory, and `exec` the
-/// program, which keeps both numbers.
+/// program, which keeps both numbers. Another account can read them too, so the program ends
+/// when that one made the directory first: its links would lead a save to the user's own files
+/// (#612). Never `None` then: that means the user's directory.
 pub(crate) fn private_dir(what: &str) -> Option<PathBuf> {
     let private = match () {
         _ if cfg!(test) => "test",
@@ -232,7 +234,24 @@ pub(crate) fn private_dir(what: &str) -> Option<PathBuf> {
             start_time(&stat).unwrap_or("0")
         )
     });
-    Some(std::env::temp_dir().join(format!("rgbgui-{private}-{what}-{}/rgbgui", *RUN)))
+    let dir = std::env::temp_dir().join(format!("rgbgui-{private}-{what}-{}", *RUN));
+    // at each call: something may have cleaned /tmp since the last one
+    if let Err(e) = private_or_refuse(&dir) {
+        eprintln!("rgbgui: {e}");
+        std::process::exit(1);
+    }
+    Some(dir.join("rgbgui"))
+}
+
+/// Others may look into a directory that a script prepared, but not write.
+fn private_or_refuse(dir: &Path) -> io::Result<()> {
+    match crate::instance::own_dir(dir, crate::instance::uid(), 0o022)? {
+        true => Ok(()),
+        false => Err(io::Error::other(format!(
+            "{} is another user's, or others can write to it; not used",
+            dir.display()
+        ))),
+    }
 }
 
 /// The start time in `/proc/<pid>/stat`: field 22. Field 2, the program's name in brackets, can
@@ -690,6 +709,33 @@ mod tests {
         let run = format!("-{}-{}", std::process::id(), start_time(&own).unwrap());
         let dir = private_dir("config").unwrap();
         assert!(dir.parent().unwrap().to_str().unwrap().ends_with(&run));
+    }
+
+    #[test]
+    fn a_directory_someone_else_can_write_to_is_refused() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let base = dir("planted");
+        let mode = |d: &Path, m| fs::set_permissions(d, fs::Permissions::from_mode(m)).unwrap();
+        let demo = base.join("demo");
+        private_or_refuse(&demo).unwrap();
+        let made = fs::metadata(&demo).unwrap().permissions().mode();
+        assert_eq!(made & 0o777, 0o700);
+        private_or_refuse(&demo).unwrap();
+        // a script's own `mkdir`
+        mode(&demo, 0o755);
+        private_or_refuse(&demo).unwrap();
+        for planted in [0o777, 0o775, 0o1777] {
+            mode(&demo, planted);
+            let e = private_or_refuse(&demo).unwrap_err().to_string();
+            assert!(e.contains(demo.to_str().unwrap()), "{e}");
+        }
+        // a link, even to a private directory
+        mode(&demo, 0o700);
+        let link = base.join("link");
+        symlink(&demo, &link).unwrap();
+        assert!(private_or_refuse(&link).is_err());
+        // nobody's directory to use, and none can be made
+        assert!(private_or_refuse(&base.join("missing/demo")).is_err());
     }
 
     #[test]
