@@ -512,10 +512,18 @@ fn mouse() -> Vec<Control> {
         "DPI down",
         "Disabled",
     ];
-    let buttons = names
+    // one wide key per button, as the G502's
+    let keys = names
         .iter()
         .enumerate()
-        .map(|(i, n)| (n.to_string(), i.min(7)))
+        .map(|(i, n)| Key {
+            label: n.to_string(),
+            x: 0.0,
+            y: i as f32,
+            w: 4.0,
+            h: 1.0,
+            led_index: 0,
+        })
         .collect();
     vec![
         Control::new("dpi", "DPI", slider(1600.0, 100.0, 25600.0, 50.0, "dpi")).group("Sensor"),
@@ -529,9 +537,11 @@ fn mouse() -> Vec<Control> {
         Control::new(
             "buttons",
             "Buttons",
-            Kind::ButtonMap {
-                buttons,
-                actions: actions.iter().map(|s| s.to_string()).collect(),
+            Kind::KeyMap {
+                keys,
+                actions: (0..names.len()).map(|i| Some(Action::Named(i))).collect(),
+                options: actions.map(String::from).to_vec(),
+                max_keys: 9,
             },
         )
         .group("Buttons"),
@@ -767,10 +777,6 @@ mod tests {
                 step: 0.0,
                 unit: String::new(),
                 options: vec![],
-            },
-            Kind::ButtonMap {
-                buttons: vec![],
-                actions: vec![],
             },
             keymap(),
             macros(),

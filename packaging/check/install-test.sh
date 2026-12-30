@@ -147,7 +147,8 @@ touch /etc/udev/rules.d/70-rgbgui.rules
 ./install.sh --prefix /opt/rgbgui >/tmp/out 2>&1; grep -A1 "systemd reads only\|udev doesn't read\|^Start it" /tmp/out
 if grep "can open the devices\|app menu\|delete it" /tmp/out; then bad "PROMISES TOO MUCH"; else echo "promises no access and no menu entry, and leaves the rules in /etc alone"; fi
 SUDO_USER=tester ./install.sh >/tmp/out 2>&1; is "the same rules, installed in /usr/local, warnings" "$(grep -c "delete it" /tmp/out || true)" 1
-SUDO_USER=tester ./uninstall.sh >/dev/null 2>&1; rm /etc/udev/rules.d/70-rgbgui.rules
+SUDO_USER=tester ./uninstall.sh >/tmp/out 2>&1; is "says that they stay" "$(grep "^If you put them" /tmp/out || true)" "If you put them there for RGB GUI: sudo rm /etc/udev/rules.d/70-rgbgui.rules"
+if grep "lasts until a reboot" /tmp/out; then bad "SAYS THE ACCESS ENDS"; fi; rm /etc/udev/rules.d/70-rgbgui.rules
 ./uninstall.sh --prefix /opt/rgbgui >/dev/null 2>&1; snap >/tmp/after5
 is "left behind, less the prefix itself" "$(comm -3 /tmp/before5 /tmp/after5 | grep -v '/home/tester/.config\|^	/opt/rgbgui$')" ""
 echo "== folders that are links stay links, and new ones are open to everyone (#518)"
@@ -298,7 +299,9 @@ grep -q '^Hidden=true$' "$a" && echo "Enter: still Hidden=true" || bad "ENTER TU
 SUDO_USER=tester ./install.sh --autostart >/dev/null 2>&1; grep -q Hidden "$a" && bad "STILL HIDDEN" || echo "--autostart: on again"
 rm -f "$a"
 echo "-- on, and edited by hand: a reinstall keeps the edit (#649)"
-for exec in "sh -c 'sleep 5; /usr/local/bin/rgbgui --apply'" 'rgbgui --apply' "sh -c 'cd /opt/rgbgui; /usr/local/bin/rgbgui --apply'"; do
+mkdir -p /opt/src/rgbgui; touch /opt/src/rgbgui/rgbgui # a folder and a log file, not another copy (#752)
+for exec in "sh -c 'sleep 5; /usr/local/bin/rgbgui --apply'" 'rgbgui --apply' "sh -c 'cd /opt/rgbgui; /usr/local/bin/rgbgui --apply'" \
+    "sh -c 'cd /opt/src/rgbgui; rgbgui --apply'" "sh -c 'rgbgui --apply >/opt/src/rgbgui/rgbgui'"; do
     SUDO_USER=tester ./install.sh --autostart >/dev/null 2>&1; edit "$exec"
     SUDO_USER=tester ./install.sh >/tmp/out 2>&1; is "said to be on" "$(grep -c "^At login" /tmp/out || true)" 1; is "no terminal" "$(entry)" "Exec=$exec"
     printf '\n' | SUDO_USER=tester script -qec ./install.sh /dev/null >/dev/null; is "Enter" "$(entry)" "Exec=$exec"
@@ -307,6 +310,14 @@ done
 SUDO_USER=tester ./install.sh --autostart >/dev/null 2>&1; is "--autostart" "$(entry)" "Exec=/usr/local/bin/rgbgui --apply"
 edit "sh -c 'sleep 5; /usr/bin/rgbgui --apply'"
 SUDO_USER=tester ./install.sh 2>&1 | grep "another copy"; is "it ran another copy" "$(entry)" "Exec=/usr/local/bin/rgbgui --apply"
+rm -r /opt/src
+echo "-- an entry that starts nothing: said, and a yes writes it anew (#752)"
+for line in '' '#Exec=rgbgui --apply'; do
+    runuser -u tester -- sh -c 'printf "%s\n" "$1" >"$2"' sh "$line" "$a"
+    SUDO_USER=tester ./install.sh >/tmp/out 2>&1; grep "starts nothing" /tmp/out || bad "NO WORD ABOUT IT"
+    if grep "^At login" /tmp/out; then bad "SAYS IT'S ON"; fi; is "no terminal" "$(cat "$a")" "$line"
+    printf 'y\n' | SUDO_USER=tester script -qec ./install.sh /dev/null | prompt; is "y" "$(entry)" "Exec=/usr/local/bin/rgbgui --apply"
+done
 rm -f "$a"
 echo "-- a link planted in the user's folder isn't followed as root"
 echo original >/etc/rgbgui-victim
@@ -338,6 +349,10 @@ for f in bin/rgbgui share/applications/io.github.vb2007.rgbgui.desktop lib/syste
     rm -f $p/$f /etc/rgbgui-victimdir2/*
 done
 rmdir /etc/rgbgui-victimdir2; ./install.sh --prefix $p >/dev/null 2>&1
+echo "-- nor is a fan helper that the user put there run as root (#752)"
+runuser -u tester -- sh -c 'mv "$1/rgbgui" "$1/old" && mkdir "$1/rgbgui" && printf "#!/bin/sh\nid -u >>/tmp/ran-as\n" >"$1/rgbgui/rgbgui-fand" && chmod +x "$1/rgbgui/rgbgui-fand"' sh $p/lib
+./uninstall.sh --prefix $p >/dev/null 2>&1; if test -e /tmp/ran-as; then bad "RUN AS $(cat /tmp/ran-as)"; else echo "not run"; fi
+rm -r $p/lib/old; ./install.sh --prefix $p >/dev/null 2>&1
 echo "-- a failing sed (a full disk) stops the install and leaves the old menu entry"
 printf '#!/bin/sh\necho half; exit 4\n' >/tmp/stub/sed; chmod +x /tmp/stub/sed
 ./install.sh --prefix $p >/dev/null 2>&1 && bad "INSTALL WENT ON" || echo "stopped: rc=$?"
@@ -393,6 +408,7 @@ echo "-- as root without sudo: root's own folder"
 echo "-- as root without sudo, in a terminal: no question, and it says what is left to do (#649)"
 printf 'y\n' | script -qec ./install.sh /dev/null | tr -d '\r' >/tmp/out; is "asked" "$(prompt </tmp/out)" "(no question)"
 grep -A3 "<your user name>\|doesn't know" /tmp/out
+grep "^No login autostart for root" /tmp/out || bad "SAYS THERE IS NONE AT ALL"
 test -e /root/.config/autostart/rgbgui-apply.desktop && bad "SET UP FOR ROOT" || echo "nothing set up for root"
 runuser -u tester -- mkdir -p /home/tester/.config/rgbgui
 ./uninstall.sh --purge 2>&1 | grep -A1 "doesn't know\|No settings"

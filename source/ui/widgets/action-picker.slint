@@ -32,6 +32,8 @@ export component ActionPicker inherits VerticalLayout {
 
         RadioGroup {
             orientation: horizontal;
+            // as wide as the list below, or as both choices need: a click beside them counts
+            max-width: max(480px, self.min-width);
             enabled: root.enabled;
             accessible-label: title.text;
 
@@ -65,7 +67,8 @@ export component ActionPicker inherits VerticalLayout {
         spacing: Theme.gap;
 
         Text {
-            text: root.chord.length == 0 ? "No keys yet: pick a key and add it (up to " + root.max-keys + ")." : Backend.chord-text(root.chord);
+            // 9 is one key with the eight modifiers, so no limit that ordinary keys can reach
+            text: root.chord.length > 0 ? Backend.chord-text(root.chord) : root.max-keys > 8 ? "No keys yet: pick a key and add it." : "No keys yet: pick a key and add it (up to " + root.max-keys + ").";
             color: root.chord.length == 0 ? Theme.muted : Theme.text;
             wrap: word-wrap;
         }
