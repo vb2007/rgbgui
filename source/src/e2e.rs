@@ -597,7 +597,13 @@ async fn scenario() {
     press(&ui, "mock:keyboard/reset");
     press(&ui, "mock:keyboard/reset/confirm");
     assert!(!asking(), "an immediate confirm left it open");
+    // until it has run the button says so, and doesn't ask again (#766)
+    let says = || element(&ui, "mock:keyboard/reset").accessible_description();
+    assert_eq!(says().as_deref(), Some("Working…"));
+    press(&ui, "mock:keyboard/reset");
+    assert!(!asking(), "it asks again while it works");
     barrier(&ui).await;
+    assert_ne!(says().as_deref(), Some("Working…"));
     assert_eq!(presses(), "4", "an immediate confirm sent no reset");
     // The popup opens over its button, so a quick second click (of a double-click) may land
     // on Confirm: the pointer does nothing there until 500 ms have passed.
@@ -644,7 +650,7 @@ async fn scenario() {
     let pending = |pos: usize| {
         element(&ui, &format!("mock:keyboard/layer1/{pos}"))
             .accessible_description()
-            .is_some_and(|d| d.ends_with(", being written"))
+            .is_some_and(|d| d.ends_with(", change being written"))
     };
     let before: Vec<String> = (0..6).map(action).collect();
     press(&ui, "mock:keyboard/layer1/2");
@@ -746,6 +752,26 @@ async fn scenario() {
         })
         .await;
     }
+    // a key isn't an action: the list says where keys are (#781)
+    let hint = "No match. Keys and media keys are under \"A key combination\".";
+    set_by_label(&ui, "Search Layer 1 actions", "f13");
+    until("the hint", || {
+        let search = by_label(&ui, "Search Layer 1 actions");
+        search.accessible_description().as_deref() == Some(hint)
+    })
+    .await;
+    assert!(
+        ElementHandle::find_by_accessible_label(&ui, hint)
+            .next()
+            .is_some()
+    );
+    set_by_label(&ui, "Search Layer 1 actions", "");
+    until("the whole list", || {
+        ElementHandle::find_by_accessible_label(&ui, hint)
+            .next()
+            .is_none()
+    })
+    .await;
     list_item(&ui, "Vol -").invoke_accessible_default_action();
     by_label(&ui, "A key combination").invoke_accessible_default_action();
     by_label(&ui, "An action").invoke_accessible_default_action();
@@ -1226,7 +1252,10 @@ async fn scenario() {
     press(&ui, "mock:keyboard/key-mode/2");
     assert_eq!((apply(), says("1 key selected")), (Some(true), 1));
     assert_eq!(says("No keys selected"), none - 1);
+    press(&ui, "mock:keyboard/save"); // slow, so the key waits behind it
     by_label(&ui, "Apply Key mode to selected keys").invoke_accessible_default_action();
+    let waits = element(&ui, "mock:keyboard/key-mode/2").accessible_description();
+    assert!(waits.is_some_and(|d| d.ends_with(", change being written")));
     until("key mode applied", || {
         let key = control(&ui, "mock:keyboard", "key-mode")
             .keys
@@ -2167,7 +2196,11 @@ async fn scenario() {
     save();
     quit();
     assert_eq!(quits.get(), 9);
-    backend.invoke_close_now();
+    // a click beside the button leaves the keyboard on it (#772)
+    let beside = middle(&by_label(&ui, "Finishing device writes…"));
+    mouse(&ui, beside, true);
+    mouse(&ui, beside, false);
+    key(&ui, " ");
     assert_eq!(quits.get(), 10);
     // (the app would be gone now) nothing queued: at once, without showing the window
     crate::glue::bring_forward(&ui).unwrap();
@@ -2714,6 +2747,30 @@ async fn device_list_follows(ui: &AppWindow) {
     until("the last device again", || whole("device:more:7")).await;
     key(ui, &slint::SharedString::from(slint::platform::Key::Home));
     until("Scenes again", || whole("scenes")).await;
+    // the same with the pointer resting where Scenes was clicked (#772)
+    let at = middle(&element(ui, "scenes"));
+    mouse(ui, at, true);
+    mouse(ui, at, false);
+    key(ui, &slint::SharedString::from(slint::platform::Key::End));
+    until("the last device, clicked", || whole("device:more:7")).await;
+    key(ui, &slint::SharedString::from(slint::platform::Key::Home));
+    until("Scenes, clicked", || whole("scenes")).await;
+    // scrolled elsewhere, the list stays there when the window is left and comes back
+    use slint::platform::WindowEvent;
+    ui.window().dispatch_event(WindowEvent::PointerScrolled {
+        position: at,
+        delta_x: 0.0,
+        delta_y: -2000.0,
+    });
+    until("scrolled by the wheel", || whole("device:more:7")).await;
+    for active in [false, true] {
+        ui.window()
+            .dispatch_event(WindowEvent::WindowActiveChanged(active));
+        sleep(Duration::from_millis(100)).await;
+    }
+    assert!(whole("device:more:7"), "the list jumped back");
+    key(ui, &slint::SharedString::from(slint::platform::Key::Home));
+    until("Scenes for the next step", || whole("scenes")).await;
     ui.global::<Backend>().set_devices(all);
     select(ui, "mock:keyboard").await;
     ui.window().set_size(size);

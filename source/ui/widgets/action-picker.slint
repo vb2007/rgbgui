@@ -61,6 +61,7 @@ export component ActionPicker inherits VerticalLayout {
         enabled: root.enabled;
         items: root.options;
         label: root.label + " actions";
+        no-match: "No match. Keys and media keys are under \"A key combination\".";
         picked <=> root.picked;
     }
     if chord-mode: VerticalLayout {

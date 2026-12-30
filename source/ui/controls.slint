@@ -394,11 +394,13 @@ init => {
                     accessible-id: root.aid;
                     // the caption may be short; the name is the whole label
                     accessible-label: root.name;
-                    accessible-description: control.help;
+                    accessible-description: control.running ? self.text : control.help;
                     enabled: root.enabled;
-                    text: control.text == "" ? control.label : control.text;
+                    text: control.running ? "Working…" : control.text == "" ? control.label : control.text;
                     clicked => {
-                        if control.confirm == "" {
+                        if control.running {
+                            // on, though, as an off button would lose the focus
+                        } else if control.confirm == "" {
                             Backend.trigger(device, control.id);
                         } else {
                             // the focus comes from this row: see fit-combobox.slint, show-list
