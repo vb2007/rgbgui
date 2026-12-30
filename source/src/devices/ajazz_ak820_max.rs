@@ -1167,7 +1167,7 @@ pub fn identify<T: Transport, C: Clock>(link: &mut Link<T, C>) -> io::Result<Str
     let id = decode_identify(&get(link, op::IDENTIFY)?).unwrap_or_default();
     if id != DEVICE_ID {
         // Other boards share this USB id and opcodes mean other registers there.
-        return Err(io::Error::new(
+        return Err(refusal(
             io::ErrorKind::Unsupported,
             format!(
                 "This keyboard isn't supported: it only shares its USB number with the AK820 \
@@ -4785,8 +4785,9 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
         DeviceKind::Keyboard
     }
     fn gone(&self) -> bool {
+        // where another model was, the AK820 MAX may be by now: a scene reads first, too (#757)
         let link = self.link.as_ref();
-        link.is_some_and(|(link, _)| link.transport.gone())
+        self.other_model.is_some() || link.is_some_and(|(link, _)| link.transport.gone())
     }
 
     fn controls(&mut self) -> io::Result<Vec<Control>> {
@@ -5902,7 +5903,7 @@ mod tests {
     #[test]
     fn another_model_is_no_broken_keyboard() {
         let mut dev = sim_reopening(vec![Some(PASS.to_vec())]);
-        let mut others = 2;
+        let mut others = 3;
         let mut ak820 = std::mem::replace(&mut dev.open, Box::new(|| unreachable!()));
         dev.open = Box::new(move || {
             if others == 0 {
@@ -5925,8 +5926,16 @@ mod tests {
         let e = dev.set("backlight", &Value::Bool(false)).unwrap_err();
         assert!(e.to_string().contains("isn't supported"), "{e}");
         assert!(dev.link.is_none());
+        // #757: swapped while the page showed the AK820 MAX: refused too, and no device error
+        dev.state = Some(captured_state());
+        let e = dev.set("backlight", &Value::Bool(false)).unwrap_err();
+        assert!(e.to_string().contains("isn't supported"), "{e}");
+        assert!(is_refusal(&e));
+        // the AK820 MAX is back: a scene shown before the next refresh reads first
+        assert!(dev.gone());
         let c = dev.controls().unwrap();
         assert!(c.iter().any(|c| c.id == "backlight"));
+        assert!(!dev.gone());
         assert!(!dev.scene(&Scene::Off).changes.is_empty());
     }
 
