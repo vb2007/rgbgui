@@ -5000,6 +5000,17 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
                 // the mode off and leaves the rows
                 let c = c.replacen("hall2_", "hall_", 1);
                 let hall = self.host.hall_on(4);
+                if self.marks.is_none() && hall.get(*slot).is_some_and(|k| k.is_none()) {
+                    // the record would send defaults for the key's other values
+                    let why = read_marks(&self.modes_key).err().unwrap_or_default();
+                    return Err(refusal(
+                        io::ErrorKind::Unsupported,
+                        format!(
+                            "the key's other switch values aren't known, because the file with \
+                             them can't be read ({why}): fix it or restore {KEY_MODES}.bak"
+                        ),
+                    ));
+                }
                 let state = self.fresh_switches_on(4)?;
                 let (slot, key, report) = encode_hall_change(&state, &hall, &c, *slot, *v)?;
                 self.host.hall2[usize::from(slot)] = None; // unknown until the write has landed
@@ -8035,6 +8046,26 @@ mod tests {
             a.keep_hall(profile, 62, at(10));
             assert_eq!(saved(), [Some(7), Some(9), Some(10)], "layer {profile}");
         }
+    }
+
+    /// #570: with an unreadable file, a key's other values on layer 2 aren't known either.
+    #[test]
+    fn a_layer_2_change_needs_the_keys_other_values() {
+        let key = format!("bad-marks-2-{}", std::process::id());
+        let bad = [("60".to_string(), "zz".to_string())].into_iter().collect();
+        crate::config::save_in(KEY_MODES, &key, &bad).unwrap();
+        let mut dev = sim_layer2(&["8504", "9d03"]);
+        dev.link().unwrap();
+        dev.modes_key = key;
+        dev.marks = None;
+        let e = dev.set("hall2_release", &Value::KeyValue(60, 0.6));
+        let e = e.unwrap_err().to_string();
+        assert!(e.contains("60=zz") && e.contains(".bak"), "{e}");
+        assert!(sim_sets(&dev).is_empty());
+        // known since this start: goes on
+        dev.host.hall2[60] = Some(HALL_DEFAULT);
+        dev.set("hall2_release", &Value::KeyValue(60, 0.6)).unwrap();
+        assert_eq!(sim_sets(&dev), [op::SET_HALL_KEY]);
     }
 
     #[test]
