@@ -218,9 +218,13 @@ if [ -n "$home" ]; then
     fi
 fi
 login_with_other() {
+    run="./install.sh --autostart"
+    # after a plain su, install.sh would set it up for root (#910)
+    if [ "$user" = root ]; then run="SUDO_USER=<your user name> $run"; fi
     echo "To restore your settings at login with the other install, $other,"
-    echo "run its install.sh --autostart, with the --prefix you gave it. If it came as a package, run this"
-    echo "as yourself instead: systemctl --user enable rgbgui-apply.service"
+    echo "run its install.sh like this, with the --prefix you gave it:"
+    echo "$run"
+    echo "If it came as a package, run this as yourself instead: systemctl --user enable rgbgui-apply.service"
 }
 if [ -n "$removed" ] && [ -n "$other" ]; then
     echo "It started this copy."

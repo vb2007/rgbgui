@@ -464,6 +464,10 @@ SUDO_USER=tester ./install.sh --autostart >/dev/null 2>&1; ./install.sh --prefix
 grep -q "^If yours, ~/.config/autostart/rgbgui-apply.desktop" /tmp/out || bad "DOESN'T NAME THE USER'S ENTRY"
 is "how to restore with the other copy, times said" "$(grep -c "^To restore your settings at login with the other install, /usr/bin/rgbgui" /tmp/out || true)" 1
 if grep "wants/rgbgui-apply.service" /tmp/out; then bad "NAMES A LINK THE OTHER COPY CAN USE"; fi
+rm -f "$a"; run=$(sed -n "s/^SUDO_USER=<your user name> \(.* --autostart\)$/SUDO_USER=tester \1 --prefix \/usr/p" /tmp/out)
+eval "${run:-false}" >/dev/null 2>&1 || bad "NO COMMAND FOR A PLAIN SU, OR IT FAILED: $run"
+is "that command's entry" "$(stat -c %U "$a" 2>&1) $(entry)" "tester Exec=/usr/bin/rgbgui --apply"
+if test -e /root/.config/autostart/rgbgui-apply.desktop; then bad "SET UP FOR ROOT"; fi
 ./install.sh --autostart >/dev/null 2>&1; ./uninstall.sh >/tmp/out 2>&1
 is "root's own entry went too, times said" "$(grep -c "^To restore your settings at login with the other" /tmp/out || true)" 1
 ./uninstall.sh --prefix /usr >/dev/null 2>&1; rm -f "$a"
