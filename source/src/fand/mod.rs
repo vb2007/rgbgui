@@ -1068,6 +1068,10 @@ mod tests {
         assert_eq!(State::parse(&p.state(), &text).0.saved.len(), 1);
         write_atomic(&p.state(), "c\tdefault\n").unwrap();
         assert_eq!(fs::read_to_string(p.state()).unwrap(), "c\tdefault\n");
+        // never in place: without its temp file a write fails, and the old text stays (#713)
+        fs::create_dir(p.state().with_extension("tmp")).unwrap();
+        write_atomic(&p.state(), "d\tdefault\n").unwrap_err();
+        assert_eq!(fs::read_to_string(p.state()).unwrap(), "c\tdefault\n");
     }
 
     #[test]
