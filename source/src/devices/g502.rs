@@ -2485,6 +2485,7 @@ impl<T: Read + Write> Session<T> {
             max_bytes: body,
             // a sector for each slot, so none takes room from another (#580)
             max_total: if readable { usize::MAX } else { 0 },
+            keeps_unread: true, // see `set_macro`
             size: MacroSize(macro_size),
         })
     }
@@ -2882,17 +2883,20 @@ impl<T: Read + Write> Session<T> {
                 ..
             } = led
             {
+                let known = (PERIOD_MIN..=PERIOD_MAX).contains(&period_ms);
+                let label = match known {
+                    true => format!("{zone} period"),
+                    false => format!("{zone} period ({period_ms} ms)"),
+                };
                 let speed = Kind::Slider {
-                    value: period_ms.clamp(PERIOD_MIN, PERIOD_MAX) as f32,
+                    // no value for another program's, as for the DPI levels
+                    value: if known { period_ms as f32 } else { f32::NAN },
                     min: PERIOD_MIN as f32,
                     max: PERIOD_MAX as f32,
                     step: 100.0,
                     unit: "ms".into(),
                 };
-                v.push(
-                    Control::new(&format!("led{z}_period"), &format!("{zone} period"), speed)
-                        .group(g),
-                );
+                v.push(Control::new(&format!("led{z}_period"), &label, speed).group(g));
                 let b = Kind::Slider {
                     value: brightness as f32,
                     min: 1.0,
@@ -8378,6 +8382,51 @@ mod tests {
         assert_eq!(later[..options.len()], options[..]);
     }
 
+    /// #761: a slot the driver won't replace refuses the steps on the page already.
+    #[test]
+    fn a_slot_that_stays_takes_no_steps() {
+        let (mut s, st, _tmp) = session("macros-stay");
+        let looping = sealed_macro(&[MacroOp::Flow(0x02)]);
+        st.borrow_mut().sectors.insert(6, looping);
+        let mut page = Control::new("macros", "Macros", s.macros_kind().unwrap());
+        let typed = |slot| match one_key(0x0007_0004).0 {
+            Value::Macro(_, m) => Value::Macro(slot, m),
+            _ => unreachable!(),
+        };
+        let e = page.apply(&typed(0)).unwrap_err().to_string();
+        assert!(e.contains("so it stays"), "{e}");
+        s.set("macros", &typed(0)).unwrap_err();
+        page.apply(&typed(1)).unwrap();
+        s.set("macros", &typed(1)).unwrap();
+        assert_eq!(st.borrow().sectors[&6], looping);
+    }
+
+    /// #761: another program's period isn't shown as the nearest one the slider has.
+    #[test]
+    fn a_period_out_of_range_is_told_as_it_is() {
+        let (mut s, _st, _tmp) = session_with("period", |f| {
+            let mut p = Profile(f.sectors[&1]);
+            let led = [0x0A, 0xFF, 0, 0, 0x01, 0xF4, 0, 0x64, 0, 0, 0];
+            p.0[P_LEDS..P_LEDS + 11].copy_from_slice(&led);
+            f.sectors.insert(1, p.sealed());
+        });
+        let shown = |s: &mut Session<Fake>| {
+            let page = s.controls().unwrap();
+            let c = page.into_iter().find(|c| c.id == "led0_period").unwrap();
+            let Kind::Slider { value, .. } = c.kind else {
+                panic!()
+            };
+            (value, c.label.contains("(500 ms)"))
+        };
+        let (value, told) = shown(&mut s);
+        assert!(value.is_nan() && told);
+        s.set("led0_effect", &Value::Index(2)).unwrap();
+        let (value, told) = shown(&mut s);
+        assert!(value.is_nan() && told, "the other effect has it too");
+        s.set("led0_period", &Value::Number(1000.0)).unwrap();
+        assert_eq!(shown(&mut s), (1000.0, false));
+    }
+
     #[test]
     fn macros_show_slots_read_only() {
         let (mut s, st, _tmp) = session("macros-kind");
@@ -8400,6 +8449,7 @@ mod tests {
             max_total,
             size,
             steps,
+            ..
         } = s.macros_kind().unwrap()
         else {
             panic!()

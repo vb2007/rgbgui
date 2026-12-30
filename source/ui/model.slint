@@ -62,6 +62,8 @@ export struct MacroEdit {
         name: string,
         bound: bool,
         unread: bool,
+        // unread, and the driver never replaces it: no steps for it
+        kept: bool,
         // the device holds something else than the editing started from
         changed: bool,
         steps: [MacroStep],

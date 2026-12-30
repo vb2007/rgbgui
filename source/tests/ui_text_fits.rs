@@ -105,9 +105,9 @@ const ALLOWED: &[(&str, &str, &str, &str)] = &[
     (
         "widgets/macro-editor.slint",
         "button",
-        "(at >= 0 ? names[at] : \"Pick a key\") + \"  ▾\"",
+        "Backend.chord-text([root.step.usage]) + \"  ▾\"",
         "the button is as wide as its caption (the key column floors at its min width, at \
-         least 140 px); the longest caption is \"Pick a key\", and when the row wouldn't fit \
+         least 140 px); the longest is a key's number, \"0x00070087\", and when the row wouldn't fit \
          the 636 px editor of a 960 px window, Press/Release moves under the key (#246)",
     ),
     (
