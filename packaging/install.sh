@@ -70,6 +70,8 @@ done
 # Under lib/, not /etc, which stays the admin's (a file of the same name there wins).
 put 644 udev/70-rgbgui.rules "$prefix/lib/udev/rules.d/70-rgbgui.rules"
 put 644 udev/rgbgui-i2c.conf "$prefix/lib/modules-load.d/rgbgui-i2c.conf"
+# GTK trusts an icon index that isn't older than this folder, and the new icons lie deeper (#649).
+touch "$prefix/share/icons/hicolor"
 
 # The root fan helper (#195): installed, not enabled. The app sets its curves over the
 # socket, and it controls no fan until one is set; the units run it from this prefix.
@@ -94,12 +96,6 @@ try modprobe i2c-dev
 try udevadm control --reload
 try udevadm trigger --subsystem-match=hidraw --subsystem-match=i2c-dev
 try systemctl daemon-reload
-
-for f in /etc/udev/rules.d/70-rgbgui.rules /etc/modules-load.d/rgbgui-i2c.conf; do
-    if [ -e "$f" ]; then
-        echo "warning: $f, from an earlier setup by hand, overrides the installed copy; delete it to use this release's." >&2
-    fi
-done
 
 # The login autostart belongs to the user who ran sudo (or doas), not root, and is written as
 # that user, so a link planted in their folder can't make root overwrite another file. Plain
@@ -139,9 +135,10 @@ for d in "$config" "$config/autostart"; do
         home=
     fi
 done
+option=$autostart
 if [ -z "$home" ]; then
     autostart=
-elif [ -z "$autostart" ] && [ -t 0 ] && [ -t 1 ]; then
+elif [ -z "$autostart" ] && [ "$user" != root ] && [ -t 0 ] && [ -t 1 ]; then
     if enabled; then choices=Y/n; else choices=y/N; fi
     printf "Restore your saved device settings at login (rgbgui --apply)? [%s] " "$choices"
     read -r answer || answer=
@@ -150,13 +147,49 @@ elif [ -z "$autostart" ] && [ -t 0 ] && [ -t 1 ]; then
         [Nn]*) autostart=no ;;
     esac
 fi
-again="sudo ./install.sh --autostart"
-if [ "$prefix" != /usr/local ]; then again="sudo ./install.sh --prefix $prefix --autostart"; fi
+again="./install.sh --autostart"
+if [ "$prefix" != /usr/local ]; then again="./install.sh --prefix $prefix --autostart"; fi
+at_login="At login, $entry restores your saved device settings."
+group=
+if [ "$user" = root ]; then
+    # after a plain su, say so instead of promising it to somebody else (#649)
+    again="SUDO_USER=<your user name> $again"
+    at_login="When root logs in, $entry restores root's saved device settings."
+    group="
+The installer doesn't know your user name, so it added nobody to the rgbgui group, which the fan
+helper needs. To add yourself: usermod -aG rgbgui <your user name>"
+else
+    again="sudo $again"
+fi
+at_login="$at_login Desktops that
+follow XDG autostart (GNOME, KDE, Xfce, and Hyprland when started with uwsm) run it; with
+others, run rgbgui --apply from their own config (the README has the lines for Hyprland)."
 off="No login autostart: run $again to restore saved settings at login."
-# Kept as it was: an entry that's on is rewritten so it runs this install's copy, and one turned
-# off in the desktop is left alone.
-if [ -z "$autostart" ] && [ -n "$home" ] && enabled; then autostart=yes; fi
+# The first program of another copy in the entry, also inside another command. Read as the user, and
+# only its start, as in uninstall.sh's starts_ours.
+other_copy() {
+    ours=$(realpath -m -- "$prefix/bin/rgbgui")
+    as_user head -c 65536 -- "$entry" | grep -aE '^(Try)?Exec[[:space:]]*=' |
+        grep -aoE '[A-Za-z0-9._/-]+' | while read -r word; do
+        case $word in
+            /*/rgbgui) if [ "$(realpath -m -- "$word")" != "$ours" ]; then echo "$word"; break; fi ;;
+        esac
+    done
+}
+# Without an option, an entry that's on stays as it is, with what the user changed in it, unless it
+# starts another copy (#649). One turned off in the desktop is left alone too.
+if [ -z "$option" ] && [ "$autostart" != no ] && [ -n "$home" ] && enabled; then
+    other=$(other_copy)
+    if [ -n "$other" ]; then
+        autostart=yes
+        at_login="The login autostart ran another copy, $other. It was written anew for this one.
+$at_login"
+    else
+        autostart=keep
+    fi
+fi
 case $autostart in
+    keep) login=$at_login ;;
     yes)
         if as_user mkdir -p "$config/autostart" && as_user sh -c 'cat >"$1"' sh "$entry" <<ENTRY
 [Desktop Entry]
@@ -169,9 +202,7 @@ Icon=$app
 Terminal=false
 ENTRY
         then
-            login="At login, $entry restores your saved device settings. Desktops that
-follow XDG autostart (GNOME, KDE, Xfce, and Hyprland when started with uwsm) run it; with
-others, run rgbgui --apply from their own config (the README has the lines for Hyprland)."
+            login=$at_login
         else
             echo "warning: couldn't write $entry as $user; no login autostart" >&2
             login=$off
@@ -245,24 +276,38 @@ $beside"
     fi ;;
 esac
 
+if [ -n "$read_here" ]; then
+    for f in /etc/udev/rules.d/70-rgbgui.rules /etc/modules-load.d/rgbgui-i2c.conf; do
+        if [ -e "$f" ]; then
+            echo "warning: $f, from an earlier setup by hand, overrides the installed copy; delete it to use this release's." >&2
+        fi
+    done
+    next="Next: log out and back in, or reboot, so your user can open the devices. Access goes
+to the user logged in at the seat (logind's uaccess), and access set by other software,
+such as OpenRGB's rules, stays until the device node is recreated: a reboot is surest.
+Note: the I2C rule gives the logged-in user the whole chipset SMBus, including the
+RAM sticks' SPD EEPROMs, as the README explains."
+    run="from your app menu, or run: rgbgui"
+else
+    next="Next: udev doesn't read the device rules in $prefix. Unless they are already installed
+somewhere else, copy them to /etc as the README's \"Device permissions\" describes, then reboot."
+    run="with: $prefix/bin/rgbgui"
+fi
+
 # A start only brings the running app's window forward, so the old version would show again (#538).
-start="Start it from your app menu, or run: rgbgui"
+start="Start it $run"
 if pgrep -x rgbgui >/dev/null 2>&1; then
     start="The old version is still running: quit it (in its tray menu, if there is one) or log out.
-Then start RGB GUI from your app menu, or run: rgbgui"
+Then start RGB GUI $run"
 fi
 
 cat <<MSG
 
 RGB GUI is installed in $prefix/bin/rgbgui.
-Next: log out and back in, or reboot, so your user can open the devices. Access goes
-to the user logged in at the seat (logind's uaccess), and access set by other software,
-such as OpenRGB's rules, stays until the device node is recreated: a reboot is surest.
-Note: the I2C rule gives the logged-in user the whole chipset SMBus, including the
-RAM sticks' SPD EEPROMs, as the README explains.
+$next
 $start
 $login
-$fand
+$fand$group
 MSG
 # The app loads this one itself, so ldd doesn't show it, and Xfce and MATE often come without it (#536).
 # No ldconfig, or a list without even libc: nobody knows, so not a word.

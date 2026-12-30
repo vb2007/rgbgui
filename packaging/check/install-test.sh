@@ -113,7 +113,23 @@ app() { # with the stand-in's script
 app "it runs" '[ "$*" = "-x rgbgui" ] && echo 4711'; grep -A1 "old version" /tmp/out
 app "it doesn't" "exit 1"
 app "no pgrep" "exit 127"
+echo "-- and the uninstaller says that it still runs (#649)"
+gone() { # with the stand-in's script, then uninstall.sh's options
+    printf '#!/bin/sh\n%s\n' "$2" >/tmp/stub/pgrep; name=$1; shift 2
+    SUDO_USER=tester ./uninstall.sh "$@" >/tmp/out 2>&1 || echo "UNINSTALL FAILED"
+    echo "$name: $(grep -c "still running" /tmp/out || true) time said"; grep "can save settings" /tmp/out || true
+}
+gone "it runs" "echo 4711"; gone "nothing is left to remove" "echo 4711"; gone "the same with --purge" "echo 4711" --purge
+./install.sh >/dev/null 2>&1; gone "it doesn't" "exit 1"
+./install.sh >/dev/null 2>&1; gone "no pgrep" "exit 127"
+./install.sh >/dev/null 2>&1; ./install.sh --prefix /usr >/dev/null 2>&1; gone "another copy stays" "echo 4711" --prefix /usr
 rm /tmp/stub/pgrep; ./uninstall.sh >/dev/null 2>&1
+echo "== GTK's icon index in /usr counts as outdated after an install (#649)"
+hicolor=/usr/share/icons/hicolor; mkdir -p $hicolor/48x48/apps $hicolor/scalable/apps
+touch -d '1 hour ago' $hicolor; touch -d '1 minute ago' $hicolor/icon-theme.cache
+./install.sh --prefix /usr >/dev/null 2>&1
+if test $hicolor -nt $hicolor/icon-theme.cache; then echo "outdated"; else echo "GTK STILL TRUSTS THE OLD INDEX"; fi
+rm $hicolor/icon-theme.cache; ./uninstall.sh --prefix /usr >/dev/null 2>&1
 echo "== bad args"; ./install.sh --prefix relative || echo "rc=$?"
 echo "== refused prefixes"
 for p in / /. /usr/..; do
@@ -121,8 +137,13 @@ for p in / /. /usr/..; do
         if ./$s.sh --prefix "$p" >/dev/null 2>&1; then echo "ACCEPTED: $s --prefix $p"; else echo "refused: $s --prefix $p"; fi
     done
 done
-echo "== custom prefix /opt/rgbgui"; snap >/tmp/before5
-./install.sh --prefix /opt/rgbgui 2>&1 | grep "systemd reads only"; ./uninstall.sh --prefix /opt/rgbgui >/dev/null 2>&1; snap >/tmp/after5
+mkdir -p /etc/udev/rules.d; echo "== custom prefix /opt/rgbgui"; snap >/tmp/before5
+touch /etc/udev/rules.d/70-rgbgui.rules
+./install.sh --prefix /opt/rgbgui >/tmp/out 2>&1; grep -A1 "systemd reads only\|udev doesn't read\|^Start it" /tmp/out
+if grep "can open the devices\|app menu\|delete it" /tmp/out; then echo "PROMISES TOO MUCH"; else echo "promises no access and no menu entry, and leaves the rules in /etc alone"; fi
+SUDO_USER=tester ./install.sh 2>&1 | grep -c "delete it" | sed 's/^/the same rules, installed in \/usr\/local, warnings: /'
+SUDO_USER=tester ./uninstall.sh >/dev/null 2>&1; rm /etc/udev/rules.d/70-rgbgui.rules
+./uninstall.sh --prefix /opt/rgbgui >/dev/null 2>&1; snap >/tmp/after5
 echo "left behind:"; comm -3 /tmp/before5 /tmp/after5 | grep -v '/home/tester/.config' || true
 echo "== folders that are links stay links, and new ones are open to everyone (#518)"
 mkdir -p /opt/real/bin /opt/linked && echo mine >/opt/real/bin/mine && ln -s /opt/real/bin /opt/linked/bin
@@ -259,6 +280,17 @@ printf '\n' | SUDO_USER=tester script -qec ./install.sh /dev/null | prompt
 grep -q '^Hidden=true$' "$a" && echo "Enter: still Hidden=true" || echo "ENTER TURNED IT BACK ON"
 SUDO_USER=tester ./install.sh --autostart >/dev/null 2>&1; grep -q Hidden "$a" && echo "STILL HIDDEN" || echo "--autostart: on again"
 rm -f "$a"
+echo "-- on, and edited by hand: a reinstall keeps the edit (#649)"
+for exec in "sh -c 'sleep 5; /usr/local/bin/rgbgui --apply'" 'rgbgui --apply'; do
+    SUDO_USER=tester ./install.sh --autostart >/dev/null 2>&1; edit "$exec"
+    SUDO_USER=tester ./install.sh 2>&1 | grep -c "^At login" | sed 's/^/said to be on: /'; echo "no terminal: $(entry)"
+    printf '\n' | SUDO_USER=tester script -qec ./install.sh /dev/null >/dev/null; echo "Enter: $(entry)"
+    printf 'y\n' | SUDO_USER=tester script -qec ./install.sh /dev/null >/dev/null; echo "y: $(entry)"
+done
+SUDO_USER=tester ./install.sh --autostart >/dev/null 2>&1; echo "--autostart: $(entry)"
+edit "sh -c 'sleep 5; /usr/bin/rgbgui --apply'"
+SUDO_USER=tester ./install.sh 2>&1 | grep "another copy"; echo "it ran another copy: $(entry)"
+rm -f "$a"
 echo "-- a link planted in the user's folder isn't followed as root"
 echo original >/etc/rgbgui-victim
 runuser -u tester -- ln -s /etc/rgbgui-victim "$a"
@@ -266,7 +298,7 @@ SUDO_USER=tester ./install.sh --autostart 2>&1 | grep -E "warning|autostart"
 echo "victim: $(cat /etc/rgbgui-victim)"
 echo "-- nor as plain root with the user's XDG_CONFIG_HOME (su without -)"
 XDG_CONFIG_HOME=/home/tester/.config ./install.sh >/dev/null 2>&1
-XDG_CONFIG_HOME=/home/tester/.config ./install.sh --autostart 2>&1 | grep "^At login"
+XDG_CONFIG_HOME=/home/tester/.config ./install.sh --autostart 2>&1 | grep "^When root logs in"
 XDG_CONFIG_HOME=/home/tester/.config ./uninstall.sh 2>&1 | grep autostart
 echo "victim: $(cat /etc/rgbgui-victim); link still there: $(test -L "$a" && echo yes || echo no)"
 rm -f "$a"
@@ -305,6 +337,13 @@ stat -c '%U:%G %n' /home/tester/xdg/autostart/rgbgui-apply.desktop
 on "ALSO IN ~/.config" "not in ~/.config"
 SUDO_USER=tester ./install.sh --autostart >/dev/null 2>&1
 SUDO_USER=tester XDG_CONFIG_HOME=/home/tester/xdg ./uninstall.sh 2>&1 | grep autostart
+echo "-- uninstall --purge with settings in XDG_CONFIG_HOME (#649)"
+runuser -u tester -- mkdir -p /home/tester/.config/rgbgui /home/tester/xdg/rgbgui
+SUDO_USER=tester XDG_CONFIG_HOME=/home/tester/xdg ./uninstall.sh --purge 2>&1 | grep settings
+ls -d /home/tester/.config/rgbgui /home/tester/xdg/rgbgui 2>/dev/null && echo "SETTINGS STILL THERE" || echo "both gone"
+runuser -u tester -- mkdir -p /home/tester/xdg/rgbgui
+SUDO_USER=tester ./uninstall.sh --purge 2>&1 | grep settings
+test -d /home/tester/xdg/rgbgui && echo "not passed on: still there"
 echo "-- uninstall --purge"
 SUDO_USER=tester ./install.sh --autostart >/dev/null 2>&1
 runuser -u tester -- mkdir -p /home/tester/.config/rgbgui
@@ -324,6 +363,13 @@ echo "victim dir: $(cat /etc/rgbgui-victimdir/rgbgui/keep)"
 echo "-- as root without sudo: root's own folder"
 ./install.sh --autostart >/dev/null 2>&1; stat -c '%U:%G %a %n' /root/.config/autostart/rgbgui-apply.desktop
 ./uninstall.sh >/dev/null 2>&1; test -e /root/.config/autostart/rgbgui-apply.desktop && echo "LEFT FOR ROOT" || echo "removed for root"
+echo "-- as root without sudo, in a terminal: no question, and it says what is left to do (#649)"
+printf 'y\n' | script -qec ./install.sh /dev/null | tr -d '\r' >/tmp/out; prompt </tmp/out
+grep -A3 "<your user name>\|doesn't know" /tmp/out
+test -e /root/.config/autostart/rgbgui-apply.desktop && echo "SET UP FOR ROOT" || echo "nothing set up for root"
+runuser -u tester -- mkdir -p /home/tester/.config/rgbgui
+./uninstall.sh --purge 2>&1 | grep -A1 "doesn't know\|No settings"
+test -d /home/tester/.config/rgbgui && echo "the user's settings are still there"; rm -r /home/tester/.config/rgbgui
 echo "-- a link at root's autostart into a user's folder"
 rm -rf /root/.config/autostart && runuser -u tester -- mkdir -p /home/tester/.config/autostart
 ln -s /home/tester/.config/autostart /root/.config/autostart
