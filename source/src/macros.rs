@@ -265,7 +265,17 @@ impl Editor {
             name: m.name.as_str().into(),
             bound: m.bound,
             unread: m.steps.is_none(),
-            kept: m.steps.is_none() && *keeps_unread,
+            kept: match m.steps.is_none() && *keeps_unread {
+                false => "",
+                true if macros.iter().all(|m| m.steps.is_none()) => {
+                    "The app can't read the macros on this device, so it changes none."
+                }
+                true => {
+                    "This slot holds a macro the app can't show, so it stays as it is. Pick \
+                     another slot."
+                }
+            }
+            .into(),
             changed: self.dirty
                 && m.steps.is_some()
                 && (&m.steps, m.repeat) != (&self.base.0, self.base.1)
@@ -717,15 +727,20 @@ mod tests {
         let k = kind();
         let mut e = Editor::open("d", "macros", &k, 1).unwrap();
         assert!(e.steps.is_empty() && e.view(&k).unread);
-        // only a driver that never replaces such a slot closes the editor for it (#761)
-        assert!(!e.view(&k).kept);
+        // only a driver that never replaces such a slot closes the editor for it (#761, #802)
+        assert_eq!(e.view(&k).kept, "");
         let mut stays = kind();
         if let Kind::Macros { keeps_unread, .. } = &mut stays {
             *keeps_unread = true;
         }
-        assert!(e.view(&stays).kept);
+        assert!(e.view(&stays).kept.contains("Pick another slot"));
         let readable = Editor::open("d", "macros", &stays, 0).unwrap();
-        assert!(!readable.view(&stays).kept);
+        assert_eq!(readable.view(&stays).kept, "");
+        if let Kind::Macros { macros, .. } = &mut stays {
+            macros[0].steps = None;
+        }
+        let none = e.view(&stays).kept;
+        assert!(none.contains("changes none"), "no other slot works: {none}");
         e.insert(0, Step::Delay(1));
         e.insert(1, Step::Delay(2));
         e.shift(1, -1);
