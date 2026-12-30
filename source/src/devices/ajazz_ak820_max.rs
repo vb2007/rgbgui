@@ -359,8 +359,14 @@ fn local_time() -> io::Result<(u16, [u8; 5])> {
 
 /// `local_time` at `secs` since 1970.
 fn local_time_at(secs: libc::time_t) -> io::Result<(u16, [u8; 5])> {
-    // SAFETY: localtime_r writes into the zeroed tm we own
+    unsafe extern "C" {
+        fn tzset(); // the libc crate has it for Windows only
+    }
+    // SAFETY: tzset takes nothing and has a lock of its own; localtime_r writes into the zeroed
+    // tm we own
     let tm = unsafe {
+        // localtime_r alone keeps the time zone of its first call
+        tzset();
         let mut tm: libc::tm = std::mem::zeroed();
         if libc::localtime_r(&secs, &mut tm).is_null() {
             return Err(io::Error::other("local time unavailable"));
@@ -6977,6 +6983,28 @@ mod tests {
         let (year, [month, day, hour, minute, second]) = local_time().unwrap();
         eprintln!("local_time {year}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}");
         assert!(year >= 2026 && (1..=12).contains(&month) && (1..=31).contains(&day));
+    }
+
+    /// #586: the zone is read again each time. In a process of its own, as it changes TZ.
+    #[test]
+    fn the_local_time_follows_the_time_zone() {
+        if std::env::var_os("RGBGUI_TEST_ZONE").is_none() {
+            let me = "devices::ajazz_ak820_max::tests::the_local_time_follows_the_time_zone";
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", me, "--nocapture"])
+                .env("RGBGUI_TEST_ZONE", "1")
+                .env("TZ", "UTC0")
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && said.contains("1 passed"), "{said}");
+            return;
+        }
+        let hour = || local_time_at(0).unwrap().1[2];
+        assert_eq!(hour(), 0);
+        // SAFETY: the only test in this process
+        unsafe { std::env::set_var("TZ", "EAST-5") };
+        assert_eq!(hour(), 5);
     }
 
     #[test]
