@@ -186,7 +186,8 @@ if [ -n "$home" ]; then
 fi
 if [ -n "$removed" ] && [ -n "$other" ]; then
     echo "It started this copy. To restore your settings at login with the other install, $other,"
-    echo "run its install.sh --autostart, with the --prefix you gave it."
+    echo "run its install.sh --autostart, with the --prefix you gave it. If it came as a package, let your"
+    echo "desktop run rgbgui --apply instead."
 fi
 
 # The app's settings under the config folder $1.

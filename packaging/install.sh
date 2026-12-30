@@ -12,14 +12,17 @@ usage() {
     echo "--autostart restores your saved device settings at login (rgbgui --apply), through"
     echo "your autostart folder; --no-autostart removes that. Without either it asks in a"
     echo "terminal, and otherwise leaves it as it was (off on a first install)."
+    echo "--destdir DIR is for making packages: it only puts the files, under DIR, and stops."
 }
 
 prefix=/usr/local
 autostart=
+dest=
 while [ $# -gt 0 ]; do
     case $1 in
         --prefix) prefix=${2:?--prefix needs a directory}; shift 2 ;;
         --prefix=*) prefix=${1#--prefix=}; shift ;;
+        --destdir) dest=${2:?--destdir needs a directory}; shift 2 ;;
         --autostart) autostart=yes; shift ;;
         --no-autostart) autostart=no; shift ;;
         -h | --help) usage; exit 0 ;;
@@ -29,6 +32,10 @@ done
 case $prefix in
     /*) ;;
     *) echo "--prefix must be an absolute path" >&2; exit 2 ;;
+esac
+case $dest in
+    "" | /*) ;;
+    *) echo "--destdir must be an absolute path" >&2; exit 2 ;;
 esac
 # One spelling per folder (/usr/, //usr and /usr/. are /usr), and nothing sed or Exec= would misread.
 prefix=$(realpath -ms -- "$prefix")
@@ -40,7 +47,7 @@ if [ "$(realpath -m -- "$prefix")" = / ]; then
     echo "--prefix / is not supported; use /usr or /usr/local" >&2
     exit 2
 fi
-if [ "$(id -u)" -ne 0 ]; then
+if [ -z "$dest" ] && [ "$(id -u)" -ne 0 ]; then
     echo "Run it as root: sudo $0" >&2
     exit 1
 fi
@@ -49,9 +56,10 @@ cd "$(dirname "$0")"
 app=io.github.vb2007.rgbgui
 # mkdir, not install's -D and -d (#518): on Ubuntu 26.04 (uutils) -D replaces a folder that is a link
 # with an empty one, and -d resets the rights of a folder that exists. New folders are for everyone,
-# whatever root's umask; the user's own files, below, follow it again. -T: never into a folder at $3.
+# whatever root's umask; the user's own files, below, follow it again. -T: never into a folder at $to.
 put() {
-    mkdir -p "${3%/*}" && install -Tm "$1" "$2" "$3" || { echo "couldn't install $3" >&2; exit 1; }
+    to=$dest$3
+    mkdir -p "${to%/*}" && install -Tm "$1" "$2" "$to" || { echo "couldn't install $to" >&2; exit 1; }
 }
 umask=$(umask)
 umask 022
@@ -71,20 +79,22 @@ done
 put 644 udev/70-rgbgui.rules "$prefix/lib/udev/rules.d/70-rgbgui.rules"
 put 644 udev/rgbgui-i2c.conf "$prefix/lib/modules-load.d/rgbgui-i2c.conf"
 # GTK trusts an icon index that isn't older than this folder, and the new icons lie deeper (#649).
-touch "$prefix/share/icons/hicolor"
+touch "$dest$prefix/share/icons/hicolor"
 
 # The root fan helper (#195): installed, not enabled. The app sets its curves over the
 # socket, and it controls no fan until one is set; the units run it from this prefix.
 put 755 rgbgui-fand "$prefix/lib/rgbgui/rgbgui-fand"
 # On Fedora, SELinux keeps a service with lib/'s label from the NVIDIA card (#532). Relabelling the
 # whole system undoes this; installing again brings it back. Without SELinux it does nothing.
-chcon -h -t bin_t "$prefix/lib/rgbgui/rgbgui-fand" >/dev/null 2>&1 || true
+chcon -h -t bin_t "$dest$prefix/lib/rgbgui/rgbgui-fand" >/dev/null 2>&1 || true
 for unit in rgbgui-fand.service rgbgui-fand.socket; do
     sed "s|/usr/lib/rgbgui/rgbgui-fand|$prefix/lib/rgbgui/rgbgui-fand|g" "systemd/$unit" >"$tmp"
     put 644 "$tmp" "$prefix/lib/systemd/system/$unit"
 done
 rm -f "$tmp"
 trap - EXIT
+# The rest is about this system, not about the files (#708).
+if [ -n "$dest" ]; then exit 0; fi
 umask "$umask"
 # The helper's socket is for this group; the user who ran sudo or doas joins it, below.
 getent group rgbgui >/dev/null || groupadd --system rgbgui ||
