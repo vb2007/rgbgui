@@ -1020,8 +1020,7 @@ pub fn connect(ui: &AppWindow) -> Connection {
     animation_callbacks(ui, &link, &animations, found.clone());
     grid_callbacks(ui, &link, &grid, found.clone());
     // LED writes: a strip's are dropped past its count as the device will have it when they
-    // run (see `Link::led_fits`). `shown` is the count the UI shows, for strips only.
-    let shown = |c: &Control| (c.kind == ControlKind::Strip).then_some(c.value as usize);
+    // run (see `Link::led_fits`).
     let s = send.clone();
     let (l, weak) = (link.clone(), ui.as_weak());
     backend.on_set_led_count(move |d, c, n| {
@@ -1035,16 +1034,13 @@ pub fn connect(ui: &AppWindow) -> Connection {
         if let Some(control) = f(&d, &c) {
             l.lock()
                 .unwrap()
-                .led(&d, &c, index(i), rgb(v), shown(&control));
+                .led(&d, &c, index(i), rgb(v), shown_leds(&control));
         }
     });
     let (f, l) = (found.clone(), link.clone());
     backend.on_fill_leds(move |d, c, v| {
         if let Some(control) = f(&d, &c) {
-            let mut link = l.lock().unwrap();
-            for led in leds(&control) {
-                link.led(&d, &c, led, rgb(v), shown(&control));
-            }
+            l.lock().unwrap().fill(&d, &control, rgb(v));
         }
     });
     let (l, f, weak) = (link.clone(), found.clone(), ui.as_weak());
@@ -1099,7 +1095,7 @@ pub fn connect(ui: &AppWindow) -> Connection {
         let Some(control) = value else { return };
         let mut link = l.lock().unwrap();
         match from_text(&control, index(i), &text) {
-            Some(Value::LedColor(led, rgb)) => link.led(&d, &c, led, rgb, shown(&control)),
+            Some(Value::LedColor(led, rgb)) => link.led(&d, &c, led, rgb, shown_leds(&control)),
             Some(value) => link.set(&d, &c, value),
             None => return,
         }
@@ -1478,6 +1474,16 @@ impl Link {
         batch.last = self.sent;
         batch.writes.extend(first..=self.sent);
         self.batches.insert(device.into(), batch);
+    }
+
+    /// Writes every LED of a strip or of the keys, as one batch: one LED's error stays on the
+    /// banner past the next one's success (#825).
+    fn fill(&mut self, device: &str, control: &Control, rgb: Rgb) {
+        let first = self.sent + 1;
+        for led in leds(control) {
+            self.led(device, &control.id, led, rgb, shown_leds(control));
+        }
+        self.batch(device, first);
     }
 
     fn action_pending(&self, device: &str, control: &str, key: usize) -> bool {
@@ -1891,6 +1897,11 @@ fn leds(c: &Control) -> Vec<usize> {
     }
 }
 
+/// The LED count the page shows for a strip; keys have none.
+fn shown_leds(c: &Control) -> Option<usize> {
+    (c.kind == ControlKind::Strip).then_some(c.value as usize)
+}
+
 /// A value from text, as accessibility (and e2e) set-value sends it: "#rrggbb" for colours,
 /// an option or action name for choices, a number for per-key values. `i` is the LED or button index.
 fn from_text(c: &Control, i: usize, text: &str) -> Option<Value> {
@@ -2189,6 +2200,8 @@ const NO_PERMISSION: &str = "If you have just installed RGB GUI, reboot, or log 
 const NOT_FOUND: &str = "RGB GUI looks for it again every 30 seconds, on the same USB port. \
      If you plugged it into another port, restart RGB GUI.";
 
+const TRY_AGAIN: &str = "If you just changed something, check it and try again.";
+
 /// The banner's state and message. Drivers write messages in lowercase ("set the key's mode
 /// to DKS first"), and the banner shows them as a sentence.
 fn status(s: &Status) -> (DeviceState, String) {
@@ -2200,6 +2213,11 @@ fn status(s: &Status) -> (DeviceState, String) {
     match s {
         Status::Ok => (DeviceState::Ok, String::new()),
         Status::Refused(m) => (DeviceState::Refused, sentence(m)),
+        // the system's own words, from a write or a read, name no next step; a driver's own
+        // advice comes after them
+        Status::Error(m) if m.contains("(os error") && m.ends_with(')') => {
+            (DeviceState::Error, format!("{}.\n{TRY_AGAIN}", sentence(m)))
+        }
         Status::Error(m) => (DeviceState::Error, sentence(m)),
         // only the system's own error: a driver's guard may refuse with the same kind
         Status::PermissionDenied(m) if m.contains("(os error") => (
@@ -4268,6 +4286,24 @@ mod tests {
         h.worker.join().unwrap();
     }
 
+    #[test]
+    fn a_fill_is_one_batch() {
+        let strip = Control {
+            id: "dled1".into(),
+            kind: ControlKind::Strip,
+            value: 3.0,
+            ..Default::default()
+        };
+        let (tx, _worker) = std::sync::mpsc::channel();
+        let mut link = Link {
+            tx: Some(tx),
+            ..Default::default()
+        };
+        link.fill("board", &strip, rgb(Color::from_rgb_u8(0, 0, 255)));
+        let batch = &link.batches["board"];
+        assert_eq!((batch.first, batch.last, batch.writes.len()), (1, 3, 3));
+    }
+
     /// From rgbgui-92: a refusal in the middle of an "Apply to selected keys" stays on the
     /// banner after the next key's success, until something after the batch replies.
     #[test]
@@ -4617,6 +4653,11 @@ mod tests {
         let (_, m) = status(&Status::Error("set the key's mode to DKS first".into()));
         assert_eq!(m, "Set the key's mode to DKS first");
         assert_eq!(status(&Status::Error(String::new())).1, "");
+        let failed = Status::Error("Input/output error (os error 5)".into());
+        let said = format!("Input/output error (os error 5).\n{TRY_AGAIN}");
+        assert_eq!(status(&failed), (DeviceState::Error, said));
+        let advice = "Repairing failed: broken pipe (os error 32); save again to retry";
+        assert_eq!(status(&Status::Error(advice.into())).1, advice);
         let (_, m) = status(&Status::Disconnected);
         assert!(m.contains("restart RGB GUI"), "{m}");
         let denied = Status::PermissionDenied("Permission denied (os error 13)".into());
