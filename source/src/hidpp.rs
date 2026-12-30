@@ -23,6 +23,13 @@ pub const FEATURE_SET: u16 = 0x0001;
 const LONG_LEN: usize = 20;
 const ERR_HIDPP20: u8 = 0xFF;
 const ERR_HIDPP10: u8 = 0x8F;
+/// HID++ 2.0 only: the device can't take the request now, for example because another program
+/// is asking it. In HID++ 1.0 the same number means "unknown device".
+const ERR20_BUSY: u8 = 0x08;
+/// How often a request is sent while the device is busy, as the kernel's driver does.
+const BUSY_TRIES: usize = 3;
+/// The reports a hidraw handle queues at most.
+const QUEUE_LEN: usize = 64;
 
 #[derive(Debug)]
 pub enum Error {
@@ -179,7 +186,9 @@ pub fn decode_notification(report: &[u8], device_index: u8) -> Option<Notificati
 
 /// Our software IDs. Others on the same node hold the rest: 0x1 the kernel's
 /// hid_logitech_hidpp, 0x7 OpenRGB, 0x8 libratbag, 0xA LGSTrayEx, 0xB Solaar, 0xD G HUB,
-/// 0xF wired firmware; 0x0 marks notifications.
+/// 0xF wired firmware; 0x0 marks notifications. Solaar 1.1.14 to 1.1.19 steps through 2 to 15
+/// though, so one of its answers can be taken for ours: hence the second look in
+/// `feature_index` and in the G502's `read_sector` (#604).
 const SW_ID_FIRST: u8 = 0x2;
 const SW_ID_LAST: u8 = 0x6;
 
@@ -205,8 +214,8 @@ impl<T: Read + Write> Hidpp<T> {
         &self.io
     }
 
-    /// `io` should return `WouldBlock` when no report is waiting (open hidraw with
-    /// [`open_hidraw`]); a blocking handle works, but then the timeout can't fire.
+    /// `io` must return `WouldBlock` when no report is waiting (open hidraw with
+    /// [`open_hidraw`]): the queue is emptied before each request.
     pub fn new(io: T, device_index: u8) -> Self {
         Hidpp {
             io,
@@ -222,8 +231,27 @@ impl<T: Read + Write> Hidpp<T> {
         self
     }
 
-    /// Sends one request by feature index and waits for its reply's 16 parameter bytes.
+    /// Sends one request by feature index and waits for its reply's 16 parameter bytes. A busy
+    /// device didn't carry it out, so it is asked again, for a write too.
     pub fn request(&mut self, feature_index: u8, function: u8, params: &[u8]) -> Result<[u8; 16]> {
+        for _ in 1..BUSY_TRIES {
+            match self.request_once(feature_index, function, params) {
+                Err(Error::Hidpp20(ERR20_BUSY)) => std::thread::sleep(Duration::from_millis(10)),
+                result => return result,
+            }
+        }
+        self.request_once(feature_index, function, params)
+    }
+
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        // hidraw's read reports a removed device as EIO, its write as ENODEV
+        self.io.read(buf).map_err(|e| match e.raw_os_error() {
+            Some(libc::EIO) => io::Error::from_raw_os_error(libc::ENODEV),
+            _ => e,
+        })
+    }
+
+    fn request_once(&mut self, feature_index: u8, function: u8, params: &[u8]) -> Result<[u8; 16]> {
         // Rotate within our range, so a late reply to a timed-out request can't match
         // the next one.
         let sw_id = self.sw_id;
@@ -233,16 +261,26 @@ impl<T: Read + Write> Hidpp<T> {
             sw_id + 1
         };
         let req = encode_request(self.device_index, feature_index, function, sw_id, params)?;
+        let mut buf = [0u8; 64];
+        // what came since the last request can't be the answer to this one
+        for _ in 0..QUEUE_LEN {
+            match self.read(&mut buf) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
         self.io.write_all(&req)?;
         let fn_sw = req[3];
         let deadline = Instant::now().checked_add(self.timeout);
-        let mut buf = [0u8; 64];
         loop {
             // Checked before every read, so a stream of foreign reports can't stall us.
             if deadline.is_some_and(|d| Instant::now() >= d) {
                 return Err(Error::Timeout);
             }
-            match self.io.read(&mut buf) {
+            match self.read(&mut buf) {
                 Ok(n) if n > 0 => {
                     match decode_reply(&buf[..n], self.device_index, feature_index, fn_sw) {
                         Reply::Ok(p) => return Ok(p),
@@ -261,7 +299,8 @@ impl<T: Read + Write> Hidpp<T> {
         }
     }
 
-    /// Looks up a feature's index with root function 0 (`getFeature`); cached.
+    /// Looks up a feature's index with root function 0 (`getFeature`); cached once two answers
+    /// in a row agree, as one can be another program's (see `SW_ID_FIRST`).
     pub fn feature_index(&mut self, feature_id: u16) -> Result<Option<u8>> {
         if feature_id == FEATURE_ROOT {
             return Ok(Some(0));
@@ -269,10 +308,17 @@ impl<T: Read + Write> Hidpp<T> {
         if let Some(&i) = self.index_cache.get(&feature_id) {
             return Ok(i);
         }
-        let r = self.request(0, 0, &feature_id.to_be_bytes())?;
-        let i = (r[0] != 0).then_some(r[0]);
-        self.index_cache.insert(feature_id, i);
-        Ok(i)
+        let mut last = None;
+        for _ in 0..4 {
+            let r = self.request(0, 0, &feature_id.to_be_bytes())?;
+            let i = (r[0] != 0).then_some(r[0]);
+            if last.replace(i) == Some(i) {
+                self.index_cache.insert(feature_id, i);
+                return Ok(i);
+            }
+        }
+        // no answer to trust: a wrong index would send the next request to another feature
+        Err(Error::Timeout)
     }
 
     /// Calls `function` of feature `feature_id`, looking its index up first.
@@ -491,6 +537,93 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_busy_device_is_asked_three_times() {
+        // answers "busy" this often, as HID++ 2.0 or 1.0, then normally
+        let ask = |busy: usize, version: u8| {
+            let mut left = busy;
+            let fake = Fake::new(move |req: &[u8]| {
+                if left == 0 {
+                    return vec![long(&[0x11, 0xFF, req[2], req[3], 0x42])];
+                }
+                left -= 1;
+                vec![long(&[0x11, 0xFF, version, req[2], req[3], ERR20_BUSY])]
+            });
+            let mut h = Hidpp::new(fake, 0xFF);
+            let answer = h.request(3, 1, &[7]).map(|p| p[0]);
+            let sent = &h.io.written;
+            assert!(sent.iter().all(|w| (w[2], w[3] >> 4, w[4]) == (3, 1, 7)));
+            assert!(sent.windows(2).all(|w| w[0][3] != w[1][3]), "a new ID each");
+            (answer, sent.len())
+        };
+        assert!(matches!(ask(2, ERR_HIDPP20), (Ok(0x42), 3)));
+        assert!(matches!(ask(9, ERR_HIDPP20), (Err(Error::Hidpp20(8)), 3)));
+        assert!(matches!(ask(9, ERR_HIDPP10), (Err(Error::Hidpp10(8)), 1)));
+    }
+
+    #[test]
+    fn a_device_removed_during_a_request_is_gone() {
+        struct Removed {
+            written: bool,
+        }
+        impl Read for Removed {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(match self.written {
+                    true => io::Error::from_raw_os_error(libc::EIO),
+                    false => ErrorKind::WouldBlock.into(),
+                })
+            }
+        }
+        impl Write for Removed {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.written = true;
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let e = Hidpp::new(Removed { written: false }, 0xFF).request(1, 0, &[]);
+        assert!(matches!(e, Err(Error::Io(e)) if e.raw_os_error() == Some(libc::ENODEV)));
+    }
+
+    /// Solaar 1.1.14 to 1.1.19 can use the software ID we're waiting for.
+    #[test]
+    fn another_programs_answers_dont_decide_a_feature_index() {
+        // one that came before the request, with each of our IDs
+        let fake = Fake::new(|req: &[u8]| vec![long(&[0x11, 0xFF, req[2], req[3], 0x42])]);
+        let mut h = Hidpp::new(fake, 0xFF);
+        let old = (SW_ID_FIRST..=SW_ID_LAST).map(|id| long(&[0x11, 0xFF, 3, 0x10 | id, 0xEE]));
+        h.io.inbox.extend(old);
+        assert_eq!(h.request(3, 1, &[]).unwrap()[0], 0x42);
+
+        // one that comes before ours, for the first request or the second
+        for nth in 0..2 {
+            let mut n = 0;
+            let fake = Fake::new(move |req: &[u8]| {
+                let foreign = (n == nth).then(|| long(&[0x11, 0xFF, req[2], req[3], 0x09]));
+                n += 1;
+                let own = long(&[0x11, 0xFF, req[2], req[3], 0x04]);
+                foreign.into_iter().chain([own]).collect()
+            });
+            let mut h = Hidpp::new(fake, 0xFF);
+            assert_eq!(h.feature_index(0x8070).unwrap(), Some(4), "{nth}");
+            let asked = h.io.written.len();
+            assert_eq!(h.feature_index(0x8070).unwrap(), Some(4));
+            assert_eq!(h.io.written.len(), asked, "kept");
+        }
+
+        // answers that never agree
+        let mut n = 0;
+        let fake = Fake::new(move |req: &[u8]| {
+            n += 1;
+            vec![long(&[0x11, 0xFF, req[2], req[3], n])]
+        });
+        let mut h = Hidpp::new(fake, 0xFF);
+        assert!(matches!(h.feature_index(0x8070), Err(Error::Timeout)));
+        assert_eq!(h.io.written.len(), 4);
     }
 
     #[test]

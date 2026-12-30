@@ -1429,6 +1429,14 @@ async fn scenario() {
             .next()
             .is_some()
     };
+    // no upload while the box names another file than the one loaded (#621)
+    let can_upload = || by_label(&ui, "Upload the picture to Picture 1").accessible_enabled();
+    assert_eq!(can_upload(), Some(true));
+    let file = by_label(&ui, "Screen picture file path");
+    file.set_accessible_value("/another.png");
+    assert_eq!(can_upload(), Some(false), "it would send {png}");
+    file.set_accessible_value(png);
+    assert_eq!(can_upload(), Some(true));
     // "Upload…" only asks; Return there presses Cancel, which has the focus, and Escape
     // closes it too. Nothing is sent.
     for close in ["\n", "\u{1b}"] {
@@ -2185,6 +2193,8 @@ async fn scenario() {
     // after the banner came and went. Any other would have tested nothing.
     assert_eq!(ui.get_ignored_presses(), 3, "presses lost in the pause");
     crate::glue::bring_forward(&ui).unwrap();
+    let send = connection.sender();
+    page_starts_at_top(&ui, || assert!(send(rgbgui::worker::Command::Refresh))).await;
     sliders(&ui).await;
     crate::glue::bring_forward(&ui).unwrap();
     select(&ui, "mock:motherboard").await;
@@ -2266,6 +2276,44 @@ async fn scenario() {
     connection.finish(Duration::from_secs(5));
     drop(keepalive);
     DONE.set(true);
+}
+
+/// Another device's page starts at its top, however far the one before was scrolled; a refresh of
+/// the same device moves nothing (#622).
+async fn page_starts_at_top(ui: &AppWindow, refresh: impl Fn()) {
+    const FIRST: &str = "mock:mouse/dpi";
+    let size = ui.window().size();
+    (ui.window()).set_size(slint::LogicalSize::new(1100.0, 520.0));
+    let y = |id: &str| find(ui, id).map(|e| e.absolute_position().y);
+    let scroll = |delta_y| {
+        let position = slint::LogicalPosition::new(700.0, 400.0);
+        let event = slint::platform::WindowEvent::PointerScrolled {
+            position,
+            delta_x: 0.0,
+            delta_y,
+        };
+        ui.window().dispatch_event(event);
+    };
+    select(ui, "mock:mouse").await;
+    let top = y(FIRST);
+    select(ui, "mock:keyboard").await;
+    let keyboard = y("mock:keyboard/mode");
+    scroll(-300.0);
+    until("the page scrolled", || y("mock:keyboard/mode") != keyboard).await;
+    press(ui, "device:mock:mouse");
+    until("the mouse's page at its top", || y(FIRST) == top).await;
+    scroll(-20.0);
+    until("the page scrolled", || y(FIRST) != top).await;
+    let scrolled = y(FIRST);
+    refresh();
+    let nkro = || control(ui, "mock:keyboard", "nkro").on;
+    let on = nkro();
+    ui.global::<Backend>()
+        .invoke_set_toggle("mock:keyboard".into(), "nkro".into(), !on);
+    until("the refresh before it", || nkro() != on).await;
+    sleep(Duration::from_millis(50)).await; // `changed` handlers run on the next turn
+    assert_eq!(y(FIRST), scrolled, "a refresh scrolled the page");
+    ui.window().set_size(size);
 }
 
 /// What a slider sends, and when (#485, #486). Near the end, as it takes the worker's place: it
@@ -3035,6 +3083,19 @@ async fn animation(ui: &AppWindow) {
         untouched,
         "a new frame of the preview touches the page's layout"
     );
+
+    // no upload while the box names another file than the one loaded (#621)
+    let can_upload = || element(ui, &format!("{ID}/upload")).accessible_enabled();
+    assert_eq!(can_upload(), Some(true));
+    let file = element(ui, &format!("{ID}/path"));
+    file.set_accessible_value("/another.gif");
+    assert_eq!(
+        can_upload(),
+        Some(false),
+        "it would send the GIF loaded before"
+    );
+    file.set_accessible_value(edit.path.clone());
+    assert_eq!(can_upload(), Some(true));
 
     // the time and what it costs are named before anything is sent; Return cancels
     let ask = || press(ui, &format!("{ID}/upload"));
