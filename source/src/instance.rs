@@ -291,14 +291,22 @@ fn start_within(dir: &Path, name: &str, wait: Duration) -> io::Result<Start> {
 
 /// Connects (the connection is the request) and returns the running instance's one-byte answer.
 fn ask(socket: &Path) -> io::Result<u8> {
-    let mut stream = UnixStream::connect(socket)?;
+    let stream = UnixStream::connect(socket)?;
     // an empty request: newer instances read EOF and show at once; older ones never read.
     // Not fatal: a closing instance may have answered already.
     let _ = stream.shutdown(Shutdown::Write);
+    answer(stream)
+}
+
+/// The running instance's one-byte answer. A reset means that it ended with the connection still
+/// unanswered, so it counts as closing (#565).
+fn answer(mut stream: UnixStream) -> io::Result<u8> {
     stream.set_read_timeout(Some(ACK_TIMEOUT))?;
     let mut answer = [0u8; 1];
-    stream.read_exact(&mut answer)?;
-    Ok(answer[0])
+    match stream.read_exact(&mut answer) {
+        Err(e) if e.kind() == ErrorKind::ConnectionReset => Ok(CLOSING),
+        read => read.map(|()| answer[0]),
+    }
 }
 
 /// Sends one request line (`line`, ending in its newline) to the running instance and waits for
@@ -318,13 +326,7 @@ pub fn send(dir: &Path, name: &str, line: &str) -> Result<(), String> {
     // already waiting: only the read decides.
     let _ = stream.write_all(line.as_bytes());
     let _ = stream.shutdown(Shutdown::Write);
-    let answer = (|| {
-        stream.set_read_timeout(Some(ACK_TIMEOUT))?;
-        let mut answer = [0u8; 1];
-        stream.read_exact(&mut answer)?;
-        io::Result::Ok(answer[0])
-    })();
-    match answer {
+    match answer(stream) {
         Ok(QUEUED) => Ok(()),
         // an instance from before #143 took it for a show request
         Ok(SHOWN) => Err("the running rgbgui is too old for this; restart it".into()),
@@ -892,6 +894,37 @@ mod tests {
         let e = send(&dir, "t", line).unwrap_err();
         assert!(e.contains("answered 0x78"), "{e}");
         server.join().unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// #565: a connection the ending instance never took is reset by the kernel.
+    #[test]
+    fn a_request_the_ending_instance_never_took_is_reported_as_closing() {
+        let dir = temp_dir();
+        let sent = |ask: fn(&Path) -> Result<u8, String>| {
+            let guard = first(&dir); // takes no connections
+            let client = std::thread::spawn({
+                let dir = dir.clone();
+                move || ask(&dir)
+            });
+            let mut waiting = libc::pollfd {
+                fd: std::os::fd::AsRawFd::as_raw_fd(&guard.listener),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: one valid pollfd, whose listener outlives the call.
+            assert_eq!(unsafe { libc::poll(&mut waiting, 1, 10_000) }, 1);
+            drop(guard);
+            client.join().unwrap()
+        };
+        assert_eq!(
+            sent(|dir| send(dir, "t", "scene off\n").map(|()| QUEUED)),
+            Err("rgbgui is closing".into())
+        );
+        assert_eq!(
+            sent(|dir| ask(&dir.join("t.sock")).map_err(|e| e.to_string())),
+            Ok(CLOSING)
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 
