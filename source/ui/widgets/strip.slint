@@ -58,6 +58,14 @@ component CountRow inherits FlexboxLayout {
             accessible-id: root.aid + "/count";
             accessible-label: root.label + ": LED count";
             accessible-description: root.pending-count ? "Press Enter to apply" : "";
+            init => {
+                if Backend.take-focus(root.aid + "/count") {
+                    self.focus();
+                }
+            }
+            changed has-focus => {
+                Backend.note-focus(root.aid + "/count", self.has-focus);
+            }
             accessible-action-set-value(v) => {
                 if v.is-float() {
                     root.commit(v.to-float());

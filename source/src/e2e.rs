@@ -1456,7 +1456,7 @@ async fn popups_mouse_and_closing_steps() {
     let (ui, connection) = open_changed().await;
     let fn_led = fn_key(&ui);
     let says = |line: &str| ElementHandle::find_by_accessible_label(&ui, line).count();
-    // A refused write rebuilds the page's rows. A popup open meanwhile closes with its row, and
+    // A refused write rebuilds the control's row. Its popup, open meanwhile, closes with it, and
     // the focus it gives back must not be in another row: Slint would read the list of rows
     // while changing it, and panic (#435). So each takes the focus before it opens.
     ui.global::<Backend>()
@@ -1530,12 +1530,7 @@ async fn popups_mouse_and_closing_steps() {
             press(&ui, opener);
         }
         assert!(open(), "{opener} opened nothing");
-        ui.global::<Backend>().invoke_set_text(
-            "mock:keyboard".into(),
-            "key-mode".into(),
-            fn_led,
-            "Normal".into(),
-        );
+        send_wrong(&ui, opener.split('/').nth(1).unwrap_or("animation"));
         until("closed with its row", || {
             frame();
             !open()
@@ -2509,7 +2504,7 @@ async fn closing(ui: AppWindow, connection: crate::glue::Connection, fn_led: i32
     })
     .await;
     assert!(!asked(), "asked about saved changes");
-    // the same with a refused write in between, which rebuilds the page's row
+    // the same with a refused write in between
     crate::glue::bring_forward(&ui).unwrap();
     select(&ui, "mock:keyboard").await;
     let red = slint::Color::from_rgb_u8(255, 0, 0);
@@ -2989,6 +2984,24 @@ async fn refusal_keeps_cursor(ui: &AppWindow) {
         }
         backend.invoke_keep_strip_brush("mock:motherboard/dled1".into(), brush);
     }
+    // the count itself, typed (#964)
+    set(ui, "mock:motherboard/dled1/count", &count.to_string());
+    until("no refusal", || !board()).await;
+    frame(ui);
+    sleep(PAUSE).await;
+    let field = || element(ui, "mock:motherboard/dled1/count");
+    field().single_click(PointerEventButton::Left).await;
+    replace(ui, "mock:motherboard", far);
+    key(ui, &slint::SharedString::from(Key::End));
+    key(ui, "0"); // ten times as many
+    key(ui, "\n");
+    until("refused", board).await;
+    frame(ui);
+    turn().await;
+    let shown = || field().accessible_value().unwrap().to_string();
+    assert_eq!(shown(), count.to_string());
+    key(ui, "7");
+    assert!(shown().contains('7'), "the LED count lost the focus");
     set(ui, "mock:motherboard/dled1/count", &count.to_string());
     until("no refusal", || !board()).await;
 
@@ -3003,7 +3016,7 @@ async fn refusal_keeps_cursor(ui: &AppWindow) {
             press_key(Key::Backtab);
         }
         turn().await;
-        refuse(ui).await;
+        refuse_own(ui, "keys").await;
         backend.set_key_brush(red);
         key(ui, " ");
         let keys = || control(ui, "mock:keyboard", "keys").keys;
@@ -3348,7 +3361,7 @@ async fn refusal_keeps_focus(ui: &AppWindow, fn_led: i32) {
     box_.single_click(PointerEventButton::Left).await;
     press_key(Key::Escape); // the list goes, the focus stays on the box
     sleep(Duration::from_millis(50)).await;
-    refuse(ui).await;
+    refuse_own(ui, "mode").await;
     let listed = || ElementHandle::find_by_accessible_label(ui, "Starlight").count() > 0;
     assert!(!listed());
     press_key(Key::Return);
@@ -3358,7 +3371,7 @@ async fn refusal_keeps_focus(ui: &AppWindow, fn_led: i32) {
     accepted(ui).await;
     press(ui, "device:mock:keyboard");
     sleep(Duration::from_millis(50)).await;
-    refuse(ui).await;
+    refuse_own(ui, "mode").await;
     press_key(Key::Return);
     assert!(!listed(), "the box took the focus from the device list");
     let selected = || ui.global::<Backend>().get_selected();
@@ -3427,7 +3440,7 @@ async fn refusal_keeps_focus(ui: &AppWindow, fn_led: i32) {
         scroll(by).await;
         let at = backend.get_page_y();
         assert!(at < -50.0, "the page is at {at}");
-        refuse(ui).await;
+        refuse_own(ui, "mode").await;
         sleep(Duration::from_millis(600)).await;
         assert_eq!(backend.get_page_y(), at, "scrolled by {by}");
         // the next control notes its focus; lost, it would start at the device list
@@ -3459,11 +3472,25 @@ async fn refusal_keeps_focus(ui: &AppWindow, fn_led: i32) {
     let picker = || ElementHandle::find_by_accessible_label(ui, "Preset red").count() > 0;
     until("the picker", picker).await;
     sleep(Duration::from_millis(50)).await;
-    refuse(ui).await;
+    refuse_own(ui, "color").await;
     assert!(!picker());
     key(ui, " ");
     assert!(picker(), "the swatch lost the focus");
+    // another control's refusal leaves the picker open, and a typed path with the focus (#964)
+    accepted(ui).await;
+    refuse_own(ui, "mode").await;
+    assert!(picker(), "the picker closed with another control's row");
     press_key(Key::Escape);
+    accepted(ui).await;
+    let path = by_label(ui, "Animation file path");
+    path.single_click(PointerEventButton::Left).await;
+    key(ui, "a");
+    refuse_own(ui, "mode").await;
+    key(ui, "b");
+    let typed = by_label(ui, "Animation file path").accessible_value();
+    assert_eq!(typed.as_deref(), Some("ab"), "another control's refusal");
+    key(ui, &slint::SharedString::from(Key::Backspace));
+    key(ui, &slint::SharedString::from(Key::Backspace));
     set(ui, "mock:keyboard/mode", &mode);
     barrier(ui).await;
 }
@@ -4568,7 +4595,7 @@ async fn recording(ui: &AppWindow, connection: &crate::glue::Connection) {
     backend.set_page_y(200.0 - element(ui, &id("record")).absolute_position().y);
     sleep(Duration::from_millis(100)).await;
     let at = backend.get_page_y();
-    refuse(ui).await;
+    refuse_own(ui, "macros").await;
     sleep(Duration::from_millis(600)).await; // Slint scrolls smoothly
     assert_eq!(backend.get_page_y(), at);
     backend.set_page_y(0.0);
@@ -4605,7 +4632,21 @@ fn keyboard_refused(ui: &AppWindow) -> bool {
     keyboard.state == crate::DeviceState::Refused
 }
 
-/// A change the mock keyboard refuses (a key mode for Fn): its page is built anew.
+/// A value of another kind for this control of the mock keyboard, which refuses it.
+fn send_wrong(ui: &AppWindow, control: &str) {
+    ui.global::<Backend>()
+        .invoke_set_toggle("mock:keyboard".into(), control.into(), true);
+}
+
+/// A refused change of this control: its row is built anew, the others stay (#964).
+async fn refuse_own(ui: &AppWindow, control: &str) {
+    send_wrong(ui, control);
+    until("refused", || keyboard_refused(ui)).await;
+    frame(ui);
+    sleep(Duration::from_millis(50)).await; // `changed` handlers run on the next turn
+}
+
+/// A change the mock keyboard refuses, a key mode for Fn: every row stays.
 async fn refuse(ui: &AppWindow) {
     let fn_led = fn_key(ui);
     let (keyboard, mode) = ("mock:keyboard".into(), "key-mode".into());
@@ -4828,7 +4869,7 @@ async fn macro_keyboard(ui: &AppWindow) {
     sleep(PAUSE).await;
     discard();
 
-    // a refused change builds the page anew, and Save keeps the focus; the page stays (#872)
+    // a refused change builds the editor anew, and Save keeps the focus; the page stays (#872)
     backend.invoke_macro_insert(0, 3);
     click("add-kind").await;
     key(ui, "\u{1b}");
@@ -4837,7 +4878,7 @@ async fn macro_keyboard(ui: &AppWindow) {
     backend.set_page_y(200.0 - element(ui, &id("save")).absolute_position().y);
     sleep(Duration::from_millis(100)).await;
     let at = backend.get_page_y();
-    refuse(ui).await;
+    refuse_own(ui, "macros").await;
     sleep(Duration::from_millis(600)).await; // Slint scrolls smoothly
     assert_eq!(backend.get_page_y(), at);
     backend.set_page_y(0.0);
