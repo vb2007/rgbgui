@@ -181,22 +181,23 @@ fi
 real=$(realpath -m -- "$prefix")
 if [ "$real" = "$(realpath -m /usr)" ] || [ "$real" = "$(realpath -m /usr/local)" ]; then
     read_here=1
-    others="On desktops
-that don't run XDG autostart, such as Hyprland without uwsm, run this as yourself instead:
+    others="On desktops that don't run XDG autostart, such as Hyprland without uwsm, run this as yourself:
 systemctl --user enable rgbgui-apply.service"
 else
     read_here=
-    others="With
-others, run $prefix/bin/rgbgui --apply from their own config (the README has the lines for Hyprland)."
+    others="On desktops that don't run XDG autostart, such as Hyprland without uwsm, let your desktop's
+config run this (the README has the lines for Hyprland): $prefix/bin/rgbgui --apply"
 fi
 at_login="$at_login Desktops that
-follow XDG autostart (GNOME, KDE, Xfce, and Hyprland when started with uwsm) run it. $others"
+follow XDG autostart (GNOME, KDE, Xfce, and Hyprland when started with uwsm) run it.
+$others"
 off="No login autostart: run $again to restore saved settings at login."
 if [ "$user" = root ]; then
     off="No login autostart for root. Your own, if you have one, stays as it is; to set it up anew:
 $again"
 fi
-off="$off $others"
+off="$off
+$others"
 # The program of another copy in the entry, also inside another command; nothing if it names this one
 # too, as the other path can be a folder or a log then. Read as the user, and only its start, as in
 # uninstall.sh's starts_ours.
