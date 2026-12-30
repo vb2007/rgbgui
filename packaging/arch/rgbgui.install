@@ -1,0 +1,52 @@
+# pacman's own hooks make the group, load i2c-dev and reload udev and systemd.
+units="rgbgui-fand.socket rgbgui-fand.service"
+
+# install.sh's copy: never touched, only named. Programs, menu entry, rules and units there come first.
+other_copy() {
+    [ -e /usr/local/bin/rgbgui ] || return 0
+    cat <<MSG
+warning: another copy of RGB GUI is in /usr/local, from its install script, and it's the one that
+starts, with its own device rules and fan helper. To use this package instead, run in the folder of
+that release: sudo ./uninstall.sh
+That keeps your settings, removes its login autostart and turns the fan helper off.
+MSG
+}
+
+post_install() {
+    cat <<MSG
+Log out and back in, or reboot, so your user can open the devices.
+Note: the I2C rule gives the logged-in user the whole chipset SMBus, including the RAM sticks' SPD
+EEPROMs, as the README explains.
+The fan helper is installed but off. To use it, then log out and back in:
+  sudo usermod -aG rgbgui <your user name>
+  sudo systemctl enable --now $units
+To restore your saved device settings at login, let your desktop run: rgbgui --apply
+MSG
+    other_copy
+}
+
+post_upgrade() {
+    if pgrep -x rgbgui >/dev/null 2>&1; then
+        echo "RGB GUI is still running as the old version: quit it, then start it again."
+    fi
+    if systemctl is-active --quiet rgbgui-fand.service 2>/dev/null; then
+        echo "The fan helper keeps running as the old version until you reboot."
+    fi
+    other_copy
+}
+
+# While the program is still there: stopping the helper hands its fans back.
+pre_remove() {
+    if [ -e /usr/local/lib/systemd/system/rgbgui-fand.service ]; then
+        echo "The fan helper belongs to the copy in /usr/local and was left alone."
+        return 0
+    fi
+    systemctl disable $units 2>/dev/null || true
+    systemctl stop $units 2>/dev/null || true
+    /usr/lib/rgbgui/rgbgui-fand --restore ||
+        echo "warning: the fan helper couldn't hand every fan back; reboot to reset them"
+}
+
+post_remove() {
+    echo "Kept: your settings in ~/.config/rgbgui, fan curves in /etc/rgbgui and the rgbgui group."
+}
