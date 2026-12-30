@@ -2867,25 +2867,62 @@ async fn refusal_keeps_cursor(ui: &AppWindow) {
         backend.set_key_brush(brush);
     }
 
-    // Apply in the key grid, with a hold that never ends
+    // a click on a key of the map whose "Apply" has the focus
     accepted(ui).await;
-    press(ui, "mock:keyboard/dks/15");
-    backend.invoke_grid_set(5, 3);
-    turn().await;
-    single_click(ui, "mock:keyboard/dks/15/3/3").await; // its list opens
+    let modes = || control(ui, "mock:keyboard", "key-mode").keys;
+    let q = modes().iter().find(|k| k.label == "Q").unwrap().led;
+    single_click(ui, &format!("mock:keyboard/key-mode/{q}")).await;
+    let value_box = by_label(ui, "Key mode for selected keys");
+    value_box.single_click(PointerEventButton::Left).await;
     press_key(Key::Escape);
     press_key(Key::Tab);
     turn().await;
-    // 100 ms first, so the button is seen while it applies
-    backend.invoke_trigger("mock:keyboard".into(), "save".into());
-    press_key(Key::Return);
-    until("refused", || keyboard_refused(ui)).await;
-    frame(ui);
+    let on_apply = backend.get_focused();
+    assert!(
+        on_apply.starts_with("mock:keyboard/key-mode/apply"),
+        "{on_apply:?}"
+    );
+    let w = modes().iter().find(|k| k.label == "W").unwrap().led;
+    single_click(ui, &format!("mock:keyboard/key-mode/{w}")).await;
     turn().await;
-    assert!(backend.get_grid_edit().dirty);
-    press_key(Key::Tab);
-    press_key(Key::Return); // Discard is next
-    assert!(!backend.get_grid_edit().dirty, "Apply lost the focus");
+    refuse(ui).await;
+    key(ui, " ");
+    let marked: Vec<_> = modes()
+        .iter()
+        .filter(|k| k.selected)
+        .map(|k| k.led)
+        .collect();
+    assert_eq!(marked, [w], "the clicked key lost the focus");
+
+    // Apply in the key grid, with a hold that never ends: with Return, and with a click while a
+    // cell has the focus
+    for click in [false, true] {
+        accepted(ui).await;
+        press(ui, "mock:keyboard/dks/15");
+        backend.invoke_grid_set(5, 3);
+        turn().await;
+        single_click(ui, "mock:keyboard/dks/15/3/3").await; // its list opens
+        press_key(Key::Escape);
+        // 100 ms first, so the cells and the button go off while it applies
+        backend.invoke_trigger("mock:keyboard".into(), "save".into());
+        if click {
+            single_click(ui, "mock:keyboard/dks/apply").await;
+        } else {
+            press_key(Key::Tab);
+            turn().await;
+            press_key(Key::Return);
+        }
+        until("refused", || keyboard_refused(ui)).await;
+        frame(ui);
+        turn().await;
+        assert!(backend.get_grid_edit().dirty);
+        press_key(Key::Tab);
+        press_key(Key::Return); // Discard is next
+        assert!(
+            !backend.get_grid_edit().dirty,
+            "Apply lost the focus, clicked: {click}"
+        );
+    }
     accepted(ui).await;
     ui.window().set_size(size);
 }
