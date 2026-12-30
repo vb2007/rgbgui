@@ -658,6 +658,9 @@ impl HyperxDram {
             Control::new(id, label, kind).group("Timing")
         };
         let mut state = vec![
+            // first, so it stays under the mouse when the controls of the effect change
+            Control::new("reset", "Reset to factory", Kind::Action)
+                .help("The sticks show the rainbow effect again."),
             Control::new(
                 "mode",
                 "Effect",
@@ -709,10 +712,6 @@ impl HyperxDram {
                 .group("Per-LED"),
             );
         }
-        state.push(
-            Control::new("reset", "Reset to factory", Kind::Action)
-                .help("The sticks show the rainbow effect again."),
-        );
         Self {
             adapter,
             blocks: blocks.to_vec(),
@@ -1806,7 +1805,7 @@ mod tests {
         let ids: Vec<&str> = shown.iter().map(|c| &*c.id).collect();
         assert_eq!(
             ids,
-            ["mode", "brightness", "timer", "slot1", "slot3", "reset"]
+            ["reset", "mode", "brightness", "timer", "slot1", "slot3"]
         );
         d.set("slot3", &Value::LedColor(0, RED)).unwrap();
         assert!(bus.log.lock().unwrap().contains(&(0xA1, 0xFF)));
