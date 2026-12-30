@@ -796,16 +796,21 @@ pub fn connect(ui: &AppWindow) -> Connection {
         grid.clone(),
     );
     let (tx, worker) = worker::spawn(move |mut update| {
-        {
+        let under_way = {
             let mut link = l.lock().unwrap();
             link.replied(&update);
             link.keep_open_values(&mut update);
-        }
+            link.scene
+        };
         ps.lock().unwrap().observe(&update);
         gs.lock().unwrap().observe(&update);
         let started = an.lock().unwrap().observe(&update);
         ms.lock().unwrap().observe(&update);
         let Some(ui) = weak.upgrade() else { return };
+        // also one from the tray or `--scene`, which the page didn't send itself (#844, #915)
+        if let Some((_, scene)) = under_way {
+            ui.global::<Backend>().set_scene_summary(sent(&scene));
+        }
         show_file_notices(&ui);
         publish_picture(&ui, &ps.lock().unwrap());
         if started {
@@ -855,12 +860,8 @@ pub fn connect(ui: &AppWindow) -> Connection {
                     })
                     .collect();
                 let b = ui.global::<Backend>();
-                let next = l.lock().unwrap().scene;
-                // a scene sent since is under way: the page says so (#844), also of one from the
-                // tray or `--scene`
-                if let Some((_, next)) = next {
-                    b.set_scene_summary(sent(&next));
-                } else {
+                // else a scene sent since is under way, and the page names that one
+                if under_way.is_none() {
                     b.set_scene_results(ModelRc::new(VecModel::from(rows)));
                     b.set_scene_summary(results_summary(&scene, &results).into());
                 }
