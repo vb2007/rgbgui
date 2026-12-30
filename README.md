@@ -261,6 +261,7 @@ Its RGB Fusion 2 lighting (USB `048d:5702`).
 - With the effect per LED, an LED that shows "—" is off. The colours you paint aren't kept when the app quits, unless "Restore at start and after sleep" is on.
 - White balance doesn't correct colours the board picks itself, in the cycle, random and palette effects.
 - The two zones that could be checked don't keep their lighting: after a full power-off, the D_LED2 header came back white and the chipset accent orange-ish ([#74](https://github.com/vb2007/rgbgui/issues/74)). Turn on "Restore at start and after sleep" to get the last look of every zone back ([details](#restoring-the-ram-and-the-motherboard)).
+- The first change to the chipset accent after the PC had no power or slept resets all of the board's lights once, as the accent stays stuck otherwise ([#292](https://github.com/vb2007/rgbgui/issues/292)). The app then sets what it knows again; a zone that shows "—" stays as the reset left it until you set it.
 
 ### Graphics card: Gigabyte GeForce RTX 4060 Ti Gaming OC 16G
 

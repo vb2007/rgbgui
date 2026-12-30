@@ -224,7 +224,7 @@ fn fusion2_writes(look: Look) -> Vec<(String, Value)> {
 
 fn fusion2_frames(look: Look) -> Vec<String> {
     use super::gigabyte_fusion2::{
-        Effect, EffectKind, Zone, accent_clears, apply, direct_mode, encode_effect,
+        Effect, EffectKind, Zone, apply, direct_mode, encode_effect, lighting_reset,
     };
     let effect = match look {
         Look::Solid(_, color) => Effect {
@@ -237,7 +237,7 @@ fn fusion2_frames(look: Look) -> Vec<String> {
             ..Effect::default()
         },
     };
-    let clears: Vec<_> = accent_clears().iter().map(|p| hex(p)).collect();
+    let reset: Vec<_> = lighting_reset().iter().map(|p| hex(p)).collect();
     let mut frames = vec![
         format!(
             "first D_LED write: direct mode {} (both headers out of per-LED mode); a cc 34 length \
@@ -245,8 +245,9 @@ fn fusion2_frames(look: Look) -> Vec<String> {
             hex(&direct_mode(false, false))
         ),
         format!(
-            "first accent write: its slot and the unused ones emptied: {}",
-            clears.join(", ")
+            "first accent write after a power loss: the whole reset: {}, then the accent's effect, \
+             then the other zones the app knows",
+            reset.join(", ")
         ),
     ];
     frames.extend(Zone::ALL.iter().flat_map(|z| {
