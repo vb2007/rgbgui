@@ -290,8 +290,10 @@ pub fn run(program: &str, args: &[&str], limit: Duration) -> io::Result<String> 
     let mut out = child.stdout.take().unwrap();
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
-        let mut text = String::new();
-        let _ = tx.send(io::Read::read_to_string(&mut out, &mut text).map(|_| text));
+        let mut bytes = Vec::new();
+        let read = io::Read::read_to_end(&mut out, &mut bytes);
+        // another program's name in PipeWire's list needn't be UTF-8
+        let _ = tx.send(read.map(|_| String::from_utf8_lossy(&bytes).into_owned()));
     });
     let Ok(text) = rx.recv_timeout(limit) else {
         let _ = child.kill();
@@ -516,6 +518,8 @@ mod tests {
     fn a_tool_has_a_deadline() {
         let limit = Duration::from_millis(200);
         assert_eq!(run("echo", &["a b"], limit * 20).unwrap(), "a b\n");
+        let odd = run("printf", &[r"a\377b"], limit * 20).unwrap();
+        assert_eq!(odd, "a\u{fffd}b", "not UTF-8");
         assert!(run("false", &[], limit * 20).is_err());
         let hung = run("sleep", &["60"], limit).unwrap_err();
         assert_eq!(hung.kind(), io::ErrorKind::TimedOut);
