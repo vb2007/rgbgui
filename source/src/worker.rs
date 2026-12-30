@@ -1108,7 +1108,6 @@ fn coalesce_by<T>(queued: Vec<T>, command: impl Fn(&T) -> &Command) -> Vec<T> {
         } => {
             let slot = match value {
                 Value::LedColor(i, _)
-                | Value::Binding(i, _)
                 | Value::KeyValue(i, _)
                 | Value::Action(i, _)
                 | Value::Macro(i, _)
@@ -1460,7 +1459,6 @@ mod tests {
         let stored = [
             Value::Trigger,
             Value::Macro(0, macro_),
-            Value::Binding(0, 0),
             Value::Action(0, Action::Named(0)),
             Value::KeyValue(0, 1.0),
             Value::KeyGrid(0, vec![]),
