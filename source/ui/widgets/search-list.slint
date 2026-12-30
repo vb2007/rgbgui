@@ -9,6 +9,7 @@ import { Edged, ScrollThumb } from "../edge.slint";
 export component SearchList inherits VerticalLayout {
     in property <[string]> items;
     in property <string> label; // what is being picked, for accessible names
+    in property <string> no-match: "No match"; // shown and spoken when a search finds nothing
     in property <bool> enabled: true;
     in-out property <int> picked: -1; // index into items
     // Enter, a click or a screen reader's action on an item, with its index into items: for a
@@ -62,7 +63,7 @@ export component SearchList inherits VerticalLayout {
             enabled: root.enabled;
             placeholder-text: "Search";
             accessible-label: "Search " + root.label;
-            accessible-description: root.shown.length == 0 ? "No match" : root.picked >= 0 ? root.items[root.picked] : "";
+            accessible-description: root.shown.length == 0 ? root.no-match : root.picked >= 0 ? root.items[root.picked] : "";
             edited(t) => {
                 root.query = t;
                 // the first Down picks the first match
@@ -151,10 +152,10 @@ export component SearchList inherits VerticalLayout {
         // where the first row would be, so nothing below moves
         if root.shown.length == 0: Text {
             x: 8px;
-            y: 0;
-            height: root.row-height;
-            text: "No match";
-            vertical-alignment: center;
+            y: 4px;
+            width: parent.width - 16px;
+            text: root.no-match;
+            wrap: word-wrap;
             color: Theme.muted;
         }
     }
