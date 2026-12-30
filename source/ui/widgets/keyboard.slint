@@ -90,7 +90,7 @@ export component KeyboardEditor inherits VerticalLayout {
     }
     // A key cap's second line, which a small key cuts short.
     pure function cap(k: Key) -> string {
-        root.action-mode || root.pick-mode ? (k.pending ? "… " : "") + k.text : root.show(k)
+        (k.pending ? "… " : "") + (root.action-mode || root.pick-mode ? k.text : root.show(k))
     }
     // A key's value in full, for the line under the keyboard and for screen readers.
     pure function value-of(k: Key) -> string {

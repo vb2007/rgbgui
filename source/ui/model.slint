@@ -23,7 +23,7 @@ export enum ControlKind {
 // Geometry in key units (1 = one standard key); led is the index the driver writes.
 // value/known: the key's value in a per-key-value control (known is false while the device can't tell).
 // selected: UI-only selection for editing values; the glue keeps it across updates.
-// text: in a key-map, the key's action ("—" when unknown); pending: its write hasn't run yet.
+// text: in a key-map, the key's action ("—" when unknown); pending: its write hasn't run yet (its value's, too).
 // In a key-map, led is the key's position: the model indexes key maps by position.
 // name: the label, with the side where two keys share one ("Left Shift").
 export struct Key {
@@ -110,6 +110,7 @@ export struct Control {
         text: string,
     // an Action that can't be undone: what it does, asked before the trigger is sent
         confirm: string,
+        running: bool, // such an Action was sent and hasn't run yet
         keys: [Key],
         of-buttons: bool, // the keys are a mouse's buttons, and called that
     // macros: a summary of each slot (kept in place across updates, unlike options, so a

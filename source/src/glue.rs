@@ -931,7 +931,13 @@ pub fn connect(ui: &AppWindow) -> Connection {
     let s = send.clone();
     backend.on_set_choice(move |d, c, i| s(d, c, Value::Index(index(i))));
     let s = send.clone();
-    backend.on_trigger(move |d, c| s(d, c, Value::Trigger));
+    let (l, weak) = (link.clone(), ui.as_weak());
+    backend.on_trigger(move |d, c| {
+        s(d, c, Value::Trigger);
+        if let Some(ui) = weak.upgrade() {
+            mark_pending(&ui.global::<Backend>().get_devices(), &l.lock().unwrap());
+        }
+    });
     let s = send.clone();
     backend.on_set_binding(move |d, c, b, a| s(d, c, Value::Binding(index(b), index(a))));
     scenes_page(ui, &link, &tray_state);
@@ -1030,7 +1036,7 @@ pub fn connect(ui: &AppWindow) -> Connection {
             }
         }
     });
-    let (l, f) = (link.clone(), found.clone());
+    let (l, f, weak) = (link.clone(), found.clone(), ui.as_weak());
     backend.on_set_selected_keys(move |d, c, v| {
         let keys = f(&d, &c)
             .map(|c| c.keys.iter().collect())
@@ -1042,6 +1048,9 @@ pub fn connect(ui: &AppWindow) -> Connection {
             link.set(&d, &c, Value::KeyValue(index(k.led), v));
         }
         link.batch(&d, first);
+        if let Some(ui) = weak.upgrade() {
+            mark_pending(&ui.global::<Backend>().get_devices(), &link);
+        }
     });
     let (l, weak) = (link.clone(), ui.as_weak());
     backend.on_apply_action(move |d, c, named, chord| {
@@ -1314,9 +1323,12 @@ struct Link {
     /// (device, control) → the last value sent to a slider, a switch, a drop-down or a colour,
     /// with its number, until it has run: see `keep_open_values`.
     values: HashMap<(String, String), (u64, Value)>,
-    /// (device, control, key position) → the number of the last key-map action sent to that
-    /// key, until it has run: the key shows as pending meanwhile.
+    /// (device, control, key) → the number of the last action or value sent to that key (its
+    /// position in a key map, its LED index otherwise), until it has run: the key shows as
+    /// pending meanwhile.
     actions: HashMap<(String, String, usize), u64>,
+    /// (device, control) → the number of the last press of an action button, until it has run.
+    triggers: HashMap<(String, String), u64>,
     /// device → the per-key batch last applied to it: its last command's number, and the
     /// first refusal among its replies, which the banner keeps (see `Batch`).
     batches: HashMap<String, Batch>,
@@ -1389,9 +1401,10 @@ impl Link {
             _ => None,
         };
         let action_key = match value {
-            Value::Action(i, _) | Value::KeyGrid(i, _) => Some(i),
+            Value::Action(i, _) | Value::KeyGrid(i, _) | Value::KeyValue(i, _) => Some(i),
             _ => None,
         };
+        let trigger = value == Value::Trigger;
         use Value::{Bool, Color, Index, Number};
         let open =
             matches!(value, Number(_) | Bool(_) | Index(_) | Color(_)).then(|| value.clone());
@@ -1410,6 +1423,9 @@ impl Link {
         }
         if let Some(i) = action_key {
             self.actions.insert((device.into(), control.into(), i), seq);
+        }
+        if trigger {
+            self.triggers.insert((device.into(), control.into()), seq);
         }
         if let Some(value) = open {
             let key = (device.into(), control.into());
@@ -1569,6 +1585,7 @@ impl Link {
         }
         self.counts.retain(|_, pending| !pending.is_empty());
         self.actions.retain(|_, &mut seq| seq > ran);
+        self.triggers.retain(|_, &mut seq| seq > ran);
         self.values.retain(|_, (seq, _)| *seq > ran);
     }
 }
@@ -1813,8 +1830,9 @@ fn hold_batch_errors(devices: &VecModel<Device>, link: &Link) {
     }
 }
 
-/// Marks each key-map key whose action the worker hasn't run yet (see `Link::actions`), and
-/// gives each strip the LED count sent last, which its buttons count from (#508).
+/// Marks each key whose action or value the worker hasn't run yet (see `Link::actions`) and each
+/// button that asks first and is still at work: those can take a minute (#766). Gives each strip
+/// the LED count sent last, which its buttons count from (#508).
 fn mark_pending(devices: &ModelRc<Device>, link: &Link) {
     for d in devices.iter() {
         for (row, mut c) in d.controls.iter().enumerate() {
@@ -1828,7 +1846,17 @@ fn mark_pending(devices: &ModelRc<Device>, link: &Link) {
                 }
             }
         }
-        let per_key = |c: &Control| matches!(c.kind, ControlKind::KeyMap | ControlKind::KeyGrid);
+        for (row, mut c) in d.controls.iter().enumerate() {
+            let key = (d.id.to_string(), c.id.to_string());
+            let asks = c.kind == ControlKind::Action && !c.confirm.is_empty();
+            let running = asks && link.triggers.contains_key(&key);
+            if c.running != running {
+                c.running = running;
+                d.controls.set_row_data(row, c);
+            }
+        }
+        use ControlKind::{KeyGrid, KeyMap, PerKeyValue};
+        let per_key = |c: &Control| matches!(c.kind, KeyMap | KeyGrid | PerKeyValue);
         for c in d.controls.iter().filter(per_key) {
             for row in 0..c.keys.row_count() {
                 let mut k = c.keys.row_data(row).unwrap();
@@ -2011,6 +2039,7 @@ fn compatible(a: &Control, b: &Control) -> bool {
 /// slot names are kept only while unchanged, and a change gets a new model (#245, #276).
 fn merged(old: Control, mut c: Control) -> Control {
     c.options = old.options;
+    c.running = old.running; // until mark_pending
     // A macro's step kinds feed every step row's kind drop-down: a new list made a ComboBox
     // reassign its index, which broke the row's binding, so after a move it showed the old
     // step's kind (#245).
@@ -4161,6 +4190,37 @@ mod tests {
         assert!(!h.link.action_pending(KB, "layer1", 3));
         mark_pending(&devices, &h.link);
         assert!(!keys.row_data(0).unwrap().pending);
+
+        // so does a key's value, and an action button that asks first (#766)
+        let control = |id: &str, kind, confirm: &str| Control {
+            id: id.into(),
+            kind,
+            confirm: confirm.into(),
+            keys: keys.clone(),
+            ..Default::default()
+        };
+        let controls = model([
+            control("key-mode", ControlKind::PerKeyValue, ""),
+            control("reset", ControlKind::Action, "It can't be undone."),
+            control("save", ControlKind::Action, ""),
+        ]);
+        let mut device = devices.row_data(0).unwrap();
+        device.controls = controls.clone();
+        devices.set_row_data(0, device);
+        let seen = |link: &Link| {
+            mark_pending(&devices, link);
+            let running: Vec<bool> = controls.iter().map(|c| c.running).collect();
+            (keys.row_data(1).unwrap().pending, running)
+        };
+        h.link.set(KB, "key-mode", Value::KeyValue(4, 1.0)); // #4
+        h.link.set(KB, "reset", Value::Trigger); // #5
+        h.link.set(KB, "save", Value::Trigger); // #6
+        assert_eq!(seen(&h.link), (true, vec![false, true, false]));
+        h.reply(); // #4
+        assert_eq!(seen(&h.link), (false, vec![false, true, false]));
+        h.reply(); // #5
+        assert_eq!(seen(&h.link), (false, vec![false; 3]));
+        h.reply(); // #6
         h.link.tx = None;
         h.worker.join().unwrap();
     }
