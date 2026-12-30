@@ -154,8 +154,8 @@ The version with magnetic switches, on its cable (USB `3151:4015`).
 
 **Screen**
 
-- A still picture for the small screen, from a PNG, JPEG or GIF file. It overwrites one of the screen's own five stored pictures, and those can't be read back.
-- An animation from a GIF, of up to 25 frames, spread evenly over a longer GIF. It replaces the animation on the keyboard and may overwrite the five stored pictures. A frame takes about 12 s to upload, and the keyboard's other settings wait meanwhile. It hasn't been tried on the keyboard yet ([#319](https://github.com/vb2007/rgbgui/issues/319)).
+- A still picture for the small screen, from a PNG or JPEG file, or the first frame of a GIF. It overwrites one of the screen's own five stored pictures, and those can't be read back. On the keyboard, each stored picture is a page of its own (Fn + knob), and an empty slot has no page.
+- An animation from a GIF, of up to 25 frames, spread evenly over a longer GIF. It replaces the animation on the keyboard, and the stored pictures stay. Fn + B on the keyboard switches between the time and the animation. A frame takes about 12 s to upload, and the keyboard's other settings wait meanwhile.
 - The clock, set to this PC's time
 
 **Switches**
@@ -180,7 +180,7 @@ The version with magnetic switches, on its cable (USB `3151:4015`).
 - The keyboard can't report the switch values of single keys, so the app shows the ones it last set. A key it never set shows "—", and changing one of its values sets the others to the defaults. If they were changed in any other way (a factory reset on the keyboard itself, another program, another PC, or RGB GUI 1.2.0), quit the app and delete the section ending in `/values` from `key-modes.conf`. Until then it shows the old values, and changing one value of a key writes that key's other old values back. With two AK820 MAX on one PC, the app can't tell them apart and shows the values it last set on either: before you use the other keyboard, quit the app and delete that section too.
 - Switch settings apply to key layer 1 only. The backlight and the Windows-key lock are one setting for both key layers.
 - The four presets, the actuation point and the three key modes were tried on the keyboard and work. It takes the rapid-trigger setting, but a first try by feel was inconclusive ([#45](https://github.com/vb2007/rgbgui/issues/45)).
-- A factory reset loses the pairings, the key modes, the Custom preset's switch values, the other effects' colours and the per-key pictures that aren't shown. It may also reset the report rate and automatic OS detection, and those two aren't restored. The one screen picture that was checked stayed on the keyboard; an animation wasn't tried. "Restore from backup" was tried with a changed lighting only, not yet with changed keys or macros ([#183](https://github.com/vb2007/rgbgui/issues/183)).
+- A factory reset loses the pairings, the key modes, the Custom preset's switch values, the other effects' colours and the per-key pictures that aren't shown. It may also reset the report rate and automatic OS detection, and those two aren't restored. The one screen picture that was checked stayed on the keyboard; an animation may be erased. "Restore from backup" was tried with a changed lighting only, not yet with changed keys or macros ([#183](https://github.com/vb2007/rgbgui/issues/183)).
 - A second reset waits until the last backup is restored.
 
 **Planned:** the remaining settings ([#45](https://github.com/vb2007/rgbgui/issues/45)).
