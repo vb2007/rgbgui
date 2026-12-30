@@ -1,6 +1,6 @@
 //! Gigabyte GeForce RTX 4060 Ti Gaming OC 16G (PCI subsystem 1458:4112).
 //!
-//! RGB Fusion GPU controller at I2C 0x71 on "NVIDIA i2c adapter 1 at 1:00.0".
+//! RGB Fusion GPU controller at I2C 0x71 on the card's "NVIDIA i2c adapter 1".
 //! Framing follows Gigabyte Control Center's own captures on this card
 //! (OpenRGB issue #4047): every command is one 4-byte plain I2C write;
 //! identify is an 8-byte write followed by a 4-byte read.
@@ -17,7 +17,8 @@ use std::time::Duration;
 
 pub const PCI_DEVICE: (u16, u16) = (0x10de, 0x2805);
 pub const SUBSYSTEM: (u16, u16) = (0x1458, 0x4112);
-pub const ADAPTER_NAME: &str = "NVIDIA i2c adapter 1 at 1:00.0";
+/// The card's PCI address follows, for example `1:00.0`; it depends on the PC and the slot.
+const ADAPTER_PREFIX: &str = "NVIDIA i2c adapter 1 at ";
 pub const ADDRESS: u8 = 0x71;
 
 pub const IDENTIFY: [u8; 8] = [0xAB, 0, 0, 0, 0, 0, 0, 0];
@@ -146,7 +147,7 @@ fn find_adapter() -> io::Result<Option<Adapter>> {
 }
 
 fn is_our_adapter(a: &Adapter) -> bool {
-    a.name == ADAPTER_NAME
+    a.name.starts_with(ADAPTER_PREFIX)
         && a.pci.is_some_and(|p| {
             (p.vendor, p.device) == PCI_DEVICE
                 && (p.subsystem_vendor, p.subsystem_device) == SUBSYSTEM
@@ -449,8 +450,12 @@ impl Device for Gpu {
             written?;
             self.slept = Some(slept);
             if mode_of(&next) == Some(OFF) {
-                // Off is Static + black: that is now the card's colour.
-                apply_value(&mut next, "color", &Value::Color([0, 0, 0])).map_err(after_write)?;
+                // Off is Static + black: the card's colour now, but one the user chose is kept
+                // for the next effect, which sends it again.
+                if is_unknown(kind(&next, "color")) {
+                    let black = Value::Color([0, 0, 0]);
+                    apply_value(&mut next, "color", &black).map_err(after_write)?;
+                }
             } else {
                 fill_defaults(&mut next);
             }
@@ -490,6 +495,8 @@ mod tests {
     use super::*;
     use crate::model::apply as set;
     use crate::transport::i2c::PciId;
+
+    const ADAPTER_NAME: &str = "NVIDIA i2c adapter 1 at 1:00.0";
 
     fn adapter(name: &str, sub: (u16, u16)) -> Adapter {
         Adapter {
@@ -818,14 +825,19 @@ mod tests {
     }
 
     #[test]
-    fn adapter_match_needs_exact_name_and_subsystem() {
+    fn adapter_match_needs_adapter_1_and_the_subsystem_at_any_address() {
         assert!(is_our_adapter(&adapter(ADAPTER_NAME, SUBSYSTEM)));
         assert!(!is_our_adapter(&adapter(
             "NVIDIA i2c adapter 3 at 1:00.0",
             SUBSYSTEM
         )));
         assert!(!is_our_adapter(&adapter(
-            "NVIDIA i2c adapter 1 at 2:00.0",
+            "NVIDIA i2c adapter 11 at 1:00.0",
+            SUBSYSTEM
+        )));
+        // the address depends on the PC and the slot
+        assert!(is_our_adapter(&adapter(
+            "NVIDIA i2c adapter 1 at 7:00.0",
             SUBSYSTEM
         )));
         assert!(!is_our_adapter(&adapter(ADAPTER_NAME, (0x1458, 0x4111))));
@@ -897,12 +909,22 @@ mod tests {
     }
 
     #[test]
-    fn off_sends_black_and_a_later_colour_mode_stays_black_until_set() {
+    fn the_colour_comes_back_after_off() {
         let mut g = gpu();
         g.set("color", &Value::Color([0xFF, 0, 0])).unwrap();
         g.set("mode", &Value::Index(OFF)).unwrap();
         let shown: Vec<_> = g.controls().unwrap().into_iter().map(|c| c.id).collect();
         assert_eq!(shown, ["mode", "save", "firmware"]);
+        assert_eq!(take_log().last().unwrap(), &vec![0x40, 0x00, 0x00, 0x00]);
+        assert_eq!(kind(&g.state, "color"), &Kind::Color(Some([0xFF, 0, 0])));
+        g.set("mode", &Value::Index(0)).unwrap();
+        assert_eq!(take_log().last().unwrap(), &vec![0x40, 0x99, 0x00, 0x00]);
+    }
+
+    #[test]
+    fn without_a_known_colour_off_leaves_black() {
+        let mut g = gpu();
+        g.set("mode", &Value::Index(OFF)).unwrap();
         assert_eq!(kind(&g.state, "color"), &Kind::Color(Some([0, 0, 0])));
         take_log();
         g.set("mode", &Value::Index(0)).unwrap();

@@ -124,7 +124,6 @@ export component StripEditor inherits VerticalLayout {
     callback led-edited(int, color);
     callback fill(color);
     callback led-text(int, string); // (led index, "#rrggbb")
-    private property <color> brush: #ff0000;
     // 22 px at the desktop's 14.67 px font, growing with it (#147)
     private property <length> dot: 1.5rem;
     private property <int> per-row: max(1, (self.width / (dot + 6px)).floor());
@@ -132,8 +131,8 @@ export component StripEditor inherits VerticalLayout {
 
     function paint(i: int) {
         if root.enabled && i >= 0 && i < root.usable {
-            root.colors[i] = root.brush;
-            root.led-edited(i, root.brush);
+            root.colors[i] = Backend.strip-brush;
+            root.led-edited(i, Backend.strip-brush);
         }
     }
     // room under the controls for the hint below the LED count field
@@ -177,7 +176,7 @@ export component StripEditor inherits VerticalLayout {
         ColorSwatch {
             label: root.label + " brush colour";
             enabled: root.enabled;
-            value <=> root.brush;
+            value <=> Backend.strip-brush;
         }
 
         Button {
@@ -186,7 +185,7 @@ export component StripEditor inherits VerticalLayout {
             accessible-label: "Fill all " + root.label + " LEDs";
             enabled: root.enabled && root.count > 0;
             clicked => {
-                root.fill(root.brush);
+                root.fill(Backend.strip-brush);
             }
         }
     }
@@ -198,6 +197,7 @@ export component StripEditor inherits VerticalLayout {
         accessible-label: root.label;
         // screen readers get the focus on the cursor's LED
         accessible-delegate-focus: root.cursor;
+        focus-on-tab-navigation: root.count > 0;
         key-pressed(e) => {
             if e.text == Key.LeftArrow {
                 root.cursor = max(0, root.cursor - 1);
@@ -216,7 +216,8 @@ export component StripEditor inherits VerticalLayout {
         }
 
         for i in root.count: Rectangle {
-            x: mod(i, root.per-row) * (root.dot + 6px);
+            // room for the first one's focus ring
+            x: 3px + mod(i, root.per-row) * (root.dot + 6px);
             y: (i / root.per-row).floor() * (root.dot + 6px);
             width: root.dot;
             height: root.dot;

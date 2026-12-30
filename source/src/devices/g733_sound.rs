@@ -652,7 +652,8 @@ impl Device for Sound {
     }
 
     fn controls(&mut self) -> io::Result<Vec<Control>> {
-        if self.missing.is_none() {
+        // what was missing may be installed by now
+        if self.missing != Some(None) {
             self.missing = Some(self.checker.tools.missing());
         }
         if self.eq().on && self.missing == Some(None) {
@@ -874,6 +875,29 @@ mod tests {
         assert!(why.contains("pipewire isn't installed"), "{why}");
         assert!(sound.set("equalizer", &Value::Bool(true)).is_err());
         assert!(!sound.checker.filter.running());
+    }
+
+    #[test]
+    fn what_was_missing_is_asked_again_until_it_is_there() {
+        let answers = Arc::new(AtomicBool::new(false));
+        let installed = answers.clone();
+        let mut sound = Sound::new(
+            Eq::default(),
+            tools(move |_| match installed.load(Ordering::Relaxed) {
+                true => Ok("Linked with libwireplumber 0.5.21".into()),
+                false => Err(io::ErrorKind::NotFound.into()),
+            }),
+        );
+        let mut greyed = || {
+            let page = sound.controls().unwrap();
+            page[1..].iter().filter(|c| c.unavailable.is_some()).count()
+        };
+        assert_eq!(greyed(), 3);
+        answers.store(true, Ordering::Relaxed);
+        assert_eq!(greyed(), 0);
+        // once all is there, that stays: a check of the running filter finds what goes wrong later
+        answers.store(false, Ordering::Relaxed);
+        assert_eq!(greyed(), 0);
     }
 
     #[test]

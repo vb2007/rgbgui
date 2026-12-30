@@ -3,8 +3,9 @@ import { Theme } from "../theme.slint";
 import { Backend } from "../model.slint";
 import { Edged, ScrollThumb } from "../edge.slint";
 
-// A filterable list: type to narrow it; Up and Down (or a click) pick, as in a list box, so the
-// pick is what screen readers announce and what the accent fill shows. Picking only stages.
+// A filterable list: type to narrow it; Up and Down (or a click) pick, as in a list box. The
+// accent fill shows the pick, and the search field's description says it: the focus stays in the
+// field, so that's where screen readers hear it. Picking only stages.
 export component SearchList inherits VerticalLayout {
     in property <[string]> items;
     in property <string> label; // what is being picked, for accessible names
@@ -52,6 +53,7 @@ export component SearchList inherits VerticalLayout {
             enabled: root.enabled;
             placeholder-text: "Search";
             accessible-label: "Search " + root.label;
+            accessible-description: root.shown.length == 0 ? "No match" : root.picked >= 0 ? root.items[root.picked] : "";
             edited(t) => {
                 root.query = t;
                 // the first Down picks the first match
@@ -92,6 +94,7 @@ export component SearchList inherits VerticalLayout {
                 background: idx == root.picked ? Palette.accent-background : transparent;
                 accessible-role: list-item;
                 accessible-label: root.items[idx];
+                accessible-item-selectable: true;
                 accessible-item-selected: idx == root.picked;
                 accessible-action-default => {
                     root.pick(i);

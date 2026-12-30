@@ -20,6 +20,7 @@ component Chip inherits Rectangle {
 // The scenes page (#76): make a scene, show it on every device, see what each device did,
 // and keep scenes under a name (also in the tray menu and for `rgbgui --scene <name>`).
 export component ScenesPage inherits Rectangle {
+    in property <int> turns; // see ScrollPane
     // Bound, not set on edit: it follows the name and the saved list (a delete frees a place).
     property <string> name-error: name.text == "" ? "" : Backend.scene-name-check(name.text, Backend.saved-scenes.length);
     // Asks the saved row `refocus-index` to take the focus back (Cancel on its Delete).
@@ -58,6 +59,8 @@ export component ScenesPage inherits Rectangle {
     }
 
     pane := ScrollPane {
+        turns: root.turns;
+
         VerticalLayout {
             // as on the device page: the preferred height keeps every wrapped line
             min-height: self.preferred-height;

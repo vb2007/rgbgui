@@ -254,7 +254,7 @@ impl Device for Mock {
         }
         if start.elapsed() >= ANIMATION_FRAME * frames as u32 {
             self.animation = None;
-            self.animation_note(format!("Sent {frames} frames."));
+            self.animation_note(format!("Sent {frames} frames in the last upload."));
         }
         Ok(true)
     }

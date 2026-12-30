@@ -21,6 +21,7 @@ mod grid;
 mod keymap;
 mod macros;
 mod picture;
+mod record;
 
 slint::include_modules!();
 
@@ -46,18 +47,18 @@ static PRIVATE_TEST_ENV: extern "C" fn() = {
 
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let mock = std::env::var_os("RGBGUI_MOCK").is_some();
     // `--scene=off` and other near misses get the usage line, not the window
     if args
         .iter()
         .any(|a| a.to_string_lossy().starts_with("--scene"))
     {
-        std::process::exit(scene_command(&args, instance::runtime_dir));
+        std::process::exit(scene_command(&args, mock, instance::runtime_dir));
     }
     if args
         .iter()
         .any(|a| a.to_string_lossy().starts_with("--apply"))
     {
-        let mock = std::env::var_os("RGBGUI_MOCK").is_some();
         let stop = Arc::new(AtomicBool::new(false));
         let hurry = stop.clone();
         // the process ends by itself once the restore is done
@@ -71,7 +72,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     // One instance per user (#105). Mock runs drive no hardware, so they skip the guard and
     // never meet a real instance or each other.
-    let guard = if std::env::var_os("RGBGUI_MOCK").is_some() {
+    let guard = if mock {
         None
     } else {
         match instance::start(&instance::runtime_dir()?, "rgbgui")? {
@@ -324,9 +325,11 @@ Without an option, rgbgui opens the app.
 }
 
 /// `rgbgui --scene <scene>` (#143): hands the scene to the running instance in `runtime_dir`
-/// and returns the exit code. It never starts a worker of its own.
+/// and returns the exit code. It never starts a worker of its own. In demo mode it sends nothing:
+/// the running instance would show the scene on the real devices (#584).
 fn scene_command(
     args: &[std::ffi::OsString],
+    mock: bool,
     runtime_dir: impl FnOnce() -> std::io::Result<std::path::PathBuf>,
 ) -> i32 {
     let arg = match args {
@@ -344,6 +347,10 @@ fn scene_command(
     if let Err(e) = rgbgui::scene::parse_arg(arg) {
         eprintln!("rgbgui: {e}");
         return 2;
+    }
+    if mock {
+        eprintln!("rgbgui: demo mode takes no scenes from the command line");
+        return 1;
     }
     let sent = runtime_dir()
         .map_err(|e| e.to_string())
@@ -412,14 +419,21 @@ mod tests {
             &["--scene", "Off"],
             &["--scene", "static:#ff0000"],
         ] {
-            assert_eq!(scene_command(&args(bad), never), 2, "{bad:?}");
+            assert_eq!(scene_command(&args(bad), false, never), 2, "{bad:?}");
+            assert_eq!(scene_command(&args(bad), true, never), 2, "{bad:?}");
         }
         let off = args(&["--scene", "off"]);
+        // demo mode: 1, and the instance that drives the real devices isn't asked (#584)
+        assert_eq!(scene_command(&off, true, never), 1);
         // no runtime dir, or nothing running in it: 1
         let no_dir = || Err(std::io::Error::other("no runtime dir"));
-        assert_eq!(scene_command(&off, no_dir), 1);
+        assert_eq!(scene_command(&off, false, no_dir), 1);
         let dir = temp_dir("exit-codes");
-        assert_eq!(scene_command(&off, || Ok(dir.clone())), 1, "not running");
+        assert_eq!(
+            scene_command(&off, false, || Ok(dir.clone())),
+            1,
+            "not running"
+        );
         // queued: 0
         let guard = running(&dir);
         let (tx, rx) = std::sync::mpsc::channel();
@@ -430,14 +444,14 @@ mod tests {
             })
             .unwrap();
         let rainbow = args(&["--scene", "rainbow"]);
-        assert_eq!(scene_command(&rainbow, || Ok(dir.clone())), 0);
+        assert_eq!(scene_command(&rainbow, false, || Ok(dir.clone())), 0);
         assert_eq!(
             rx.try_recv().unwrap(),
             Command::Scene(rgbgui::model::Scene::Rainbow)
         );
         // closing: 1
         guard.closing();
-        assert_eq!(scene_command(&off, || Ok(dir.clone())), 1, "closing");
+        assert_eq!(scene_command(&off, false, || Ok(dir.clone())), 1, "closing");
         drop(guard);
         std::fs::remove_dir_all(dir).unwrap();
     }

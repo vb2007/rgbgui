@@ -25,7 +25,9 @@ Each name leads to the details: every setting, the limits and what's still plann
 
 ## Install from a release
 
-Each [release](https://github.com/vb2007/rgbgui/releases) has a prebuilt package for x86_64 Linux with glibc 2.35 or newer (Ubuntu 22.04, Debian 12, Fedora 36, Arch and later). It needs fontconfig and the usual desktop libraries (Wayland or X11, xkbcommon, OpenGL), which any desktop already has. In an X11 session it also needs libxkbcommon-x11, which Xfce and MATE desktops don't always have: install `libxkbcommon-x11-0` on Debian and Ubuntu, or `libxkbcommon-x11` on Fedora and Arch. The installer says so if it's missing. The latest release is [v1.2.0](https://github.com/vb2007/rgbgui/releases/tag/v1.2.0). To download, check and install it, run:
+Each [release](https://github.com/vb2007/rgbgui/releases) has a prebuilt package for x86_64 Linux with glibc 2.35 or newer (Ubuntu 22.04, Debian 12, Fedora 36, Arch and later). It needs fontconfig and the usual desktop libraries (Wayland or X11, xkbcommon, OpenGL), which any desktop already has. In an X11 session it also needs libxkbcommon-x11, which Xfce and MATE desktops don't always have: install `libxkbcommon-x11-0` on Debian and Ubuntu, or `libxkbcommon-x11` on Fedora and Arch. The installer says so if it's missing. The latest release is [v1.2.0](https://github.com/vb2007/rgbgui/releases/tag/v1.2.0). On GitHub, this page follows the `main` branch and can describe things the latest release doesn't have yet; the README of the version you installed is in `/usr/local/share/doc/rgbgui/README.md`.
+
+To download, check and install it, run the commands below. They need curl (Debian and Ubuntu: `sudo apt install curl`).
 
 ```sh
 v=1.2.0
@@ -39,15 +41,17 @@ sudo ./install.sh
 
 The installer puts the app in `/usr/local/bin`, its menu entry and icon in `/usr/local/share`, and the [device rules](#device-permissions) in `/usr/local/lib/udev/rules.d` and `/usr/local/lib/modules-load.d`, leaving `/etc` to you. Then it loads `i2c-dev` and reloads the udev rules. After that, reboot, or log out and back in, so your user can open the devices. A reboot is surest: permissions set by other tools' rules, such as OpenRGB's, stay until the device node is recreated. `--prefix /usr` installs under `/usr` instead; any other prefix works for the app, but udev, modules-load.d and systemd read only `/usr` and `/usr/local`. Running it again upgrades in place, and restarts the [fan helper](#fan-helper) if it's running. After an NVIDIA driver update it leaves the old helper running instead, until you reboot.
 
+If devices show "No permission" after a reboot on a system where `/usr/local` is a link into `/var` (Fedora Silverblue, Kinoite), or without systemd (Void), copy the two rule files to `/etc` as well ([Device permissions](#device-permissions)). The app and the fan helper weren't tried on those systems.
+
 From v1.3.0 on, it also installs the [fan helper](#fan-helper), turned off.
 
-Run in a terminal, the installer also asks whether to restore your saved device settings at login. Yes puts `rgbgui-apply.desktop`, which runs `rgbgui --apply`, in `~/.config/autostart` of the user who ran `sudo` (or in `$XDG_CONFIG_HOME/autostart`, if you pass that variable through `sudo`). The file is written as that user. GNOME, KDE and Xfce run it, and so does Hyprland when started with uwsm; otherwise add it to Hyprland's config yourself ([Restoring settings at login](#restoring-settings-at-login)). `--autostart` or `--no-autostart` answers without asking. Without a terminal or either option, it's off on a first install, and a reinstall keeps your choice, including an entry you turned off in your desktop's settings.
+Run in a terminal, the installer also asks whether to restore your saved device settings at login. Yes puts `rgbgui-apply.desktop`, which runs `rgbgui --apply`, in `~/.config/autostart` of the user who ran `sudo` (or in `$XDG_CONFIG_HOME/autostart`, if you pass that variable through `sudo`). The file is written as that user. GNOME, KDE and Xfce run it, and so does Hyprland when started with uwsm; otherwise add it to Hyprland's config yourself ([Restoring settings at login](#restoring-settings-at-login)). `--autostart` or `--no-autostart` answers without asking. Without a terminal or either option, it's off on a first install, and a reinstall keeps your choice, including an entry you turned off in your desktop's settings. An entry you edited by hand stays as it is, unless it starts a copy in another folder.
 
 RGB GUI runs once per user, so two copies never drive the same devices at the same time. Starting it again, from the app menu or a terminal, brings the running window forward instead of opening a second one. On Wayland the compositor decides whether that focuses the window or only marks it as wanting attention; on Hyprland, `misc:focus_on_activate` makes it focus. Demo mode (`RGBGUI_MOCK=1`) doesn't take part.
 
 RGB GUI looks for devices only when it starts, so quit it and start it again after you plug in a new device or move one to another USB port. A device plugged back into the same port is found again by itself.
 
-To remove it, run `sudo ./uninstall.sh` from the same folder, with the same `--prefix` if you gave one. It stops the fan helper first, which hands its fans back, and removes the login autostart, unless that starts another copy that is still installed in `/usr/local` or `/usr`. It keeps your settings in `~/.config/rgbgui` unless you add `--purge`, which also deletes the fan helper's curves in `/etc/rgbgui` and the `rgbgui` group. If another copy is still installed in `/usr/local` or `/usr`, `--purge` keeps all of these for it. The backups of the keyboard's and the mouse's memory in `~/.local/share/rgbgui/backup` stay even then; delete that folder yourself if you don't need them.
+To remove it, run `sudo ./uninstall.sh` from the same folder, with the same `--prefix` if you gave one. If you no longer have the folder, download and extract the same or a newer release; its `uninstall.sh` does the same. It stops the fan helper first, which hands its fans back, and removes the login autostart, unless that starts another copy that is still installed in `/usr/local` or `/usr`. It keeps your settings in `~/.config/rgbgui` unless you add `--purge`, which also deletes the fan helper's curves in `/etc/rgbgui` and the `rgbgui` group. If another copy is still installed in `/usr/local` or `/usr`, `--purge` keeps all of these for it. The backups of the keyboard's and the mouse's memory in `~/.local/share/rgbgui/backup` stay even then; delete that folder yourself if you don't need them.
 
 ### Fan helper
 
@@ -59,13 +63,14 @@ The app itself never controls a fan. A small service that runs as root, `rgbgui-
    sudo systemctl enable --now rgbgui-fand.socket rgbgui-fand.service
    ```
 
-2. Log out and back in. The installer added your user to the `rgbgui` group, which may use the helper, and that counts from your next login.
+2. Log out and back in. The installer added your user to the `rgbgui` group, which may use the helper, and that counts from your next login. If the app still asks you to join the group, reboot.
 3. In the app, open "Fans and temperatures" and pick a curve under "GPU fan 1" (each fan has its own heading).
 
 Good to know:
 
 - It leaves every fan alone until you pick a curve. A curve never goes below a minimum speed, and if the graphics card gets too hot, its fan runs at full speed.
 - Your curves are saved and run from boot, without the app. After a boot, and when you pick a curve for a fan on Automatic, the fan runs at full speed for about 5 s, as the helper checks that it obeys.
+- If the card can't be read for a moment, it controls its fan itself meanwhile. The helper takes the fan back once the card can be read again and has been at 75 °C or less for 30 s, three times at most; after that, pick the curve again.
 - When the helper stops, it hands every fan back to its firmware. After an NVIDIA driver update, reboot before the helper starts again: until then it can't hand the GPU's fans back.
 - It reads the GPU's temperature every second, which can keep a laptop's NVIDIA GPU from going to sleep.
 - It doesn't start while CoolerControl's service or `fancontrol` runs, so that two programs never drive the same fan. To use it, turn the other one off, for example with `sudo systemctl disable --now coolercontrold` (or `fancontrol`), then repeat step 1.
@@ -88,7 +93,7 @@ The **Scenes** page, at the top of the device list, shows one lighting look on e
 Its exit code is:
 
 - 0 once the app has queued the scene
-- 1 if the app isn't running, didn't take it or has no saved scene of that name
+- 1 if the app isn't running, didn't take it or has no saved scene of that name, and always in [demo mode](#demo-mode)
 - 2 for something that is neither a scene nor a name
 
 To bind it to keys in Hyprland 0.55 and later, add this to `~/.config/hypr/hyprland.lua`, for example:
@@ -124,7 +129,7 @@ Before 0.55, add `exec-once = rgbgui --apply` to `hyprland.conf`.
 
 ## Tray and notifications
 
-On a desktop with a tray (a StatusNotifierItem host, such as KDE's or waybar's), RGB GUI shows an icon. Its tooltip counts the devices and those that need attention, and says what the last scene did. Its menu has three quick scenes (Rainbow, All white and All off), the first 10 saved scenes, Show window, "Keep running when the window closes: on" (or off) and Quit. A click on the icon also shows the window. Closing the window leaves the app running in the tray; choose that menu item to switch it off, and closing the window then quits. The choice is kept in `settings.conf` for the next launch. With no tray, the app runs as usual.
+On a desktop with a tray (a StatusNotifierItem host, such as KDE's or waybar's), RGB GUI shows an icon. Its tooltip counts the devices and those that need attention, and says what the last scene did. Its menu has three quick scenes (Rainbow, All white and All off), the first 10 saved scenes, Show window, "Keep running when the window closes: on" (or off) and Quit. A click on the icon also shows the window. Closing the window leaves the app running in the tray; choose that menu item to switch it off, and closing the window then quits. The choice is kept in `settings.conf` for the next launch. If the tray starts after the app, the icon appears then. With no tray, the app runs as usual.
 
 When closing quits the app while device writes are still queued, the window stays open with "Finishing device writes…" until they're sent; "Close anyway" drops them. The tray's Quit does the same. When the display goes away, the app has up to 15 seconds for them, after a shutdown or Ctrl+C up to 3 seconds; then it finishes only the one in progress. A scene stops after the device it's at, and the devices after it stay as they were. A second Ctrl+C ends it at once.
 
@@ -144,7 +149,7 @@ While it's on, RGB GUI runs PipeWire's own filter as a child process, and WirePl
 
 ### Keyboard: AJAZZ AK820 MAX
 
-The version with magnetic switches, on its cable (USB `3151:4015`).
+The version with magnetic switches, on its cable (USB `3151:4015`). Other keyboards use the same USB number; the app says that they aren't supported and changes nothing on them.
 
 **Lighting**
 
@@ -167,7 +172,7 @@ The version with magnetic switches, on its cable (USB `3151:4015`).
 **Keys and macros**
 
 - Key maps for key layers 1 and 2, the Fn layer and the extra actions that mod-tap and DKS use. A key can be a key or a combination of up to 3 keys, a mouse button, Fn, power or sleep, a macro (repeat, toggle or while held) and more. Esc and Fn keep their own actions on key layers 1 and 2, as Fn and the knob's turns do on the Fn layer.
-- 50 macros of key presses, mouse buttons, delays and mouse moves, up to 248 bytes each, with a repeat count
+- 50 macros of key presses, mouse buttons, delays and mouse moves, up to 248 bytes each, with a repeat count. "Record keys" adds the keys you press to a macro, with or without the pauses between them. It only sees keys pressed in the app's window, and no shortcuts your desktop keeps to itself.
 
 **Other settings**
 
@@ -191,7 +196,7 @@ On its cable (USB `046d:c08d`).
 - The active onboard profile: 5 DPI levels, the default and sniper level, report rate, the lighting of the DPI lights and the logo (effect, colour, period, brightness) and the 11 buttons (left click stays left click; only its G-Shift action can change)
 - "G-Shift buttons": what each button does while a button set to G-Shift is held, where the mouse reports them
 - Button actions: mouse buttons, DPI and profile functions, G-Shift, media, browser and system keys (such as browser back, calculator and lock screen), shortcuts (such as copy, Alt+Tab and new tab), a key with modifiers, or one of the macros 1–10
-- Macros of keys, media keys, mouse buttons, delays, scrolling (also sideways) and pointer moves. All were tried on the mouse; of the mouse buttons, only the left one.
+- Macros of keys, media keys, mouse buttons, delays, scrolling (also sideways) and pointer moves. Keys can be recorded, as in the keyboard's macros. All were tried on the mouse; of the mouse buttons, only the left one.
 - The current DPI level, switching profiles and loading the factory settings
 - Read-only: battery and firmware
 
@@ -230,6 +235,7 @@ HyperX Fury and FURY Beast DDR4 RGB sticks (SMBus address `0x27`), on a board wi
 
 - The sticks don't keep their lighting: after a full power-off they start in the factory rainbow ([#43](https://github.com/vb2007/rgbgui/issues/43)). Restoring it is planned ([#287](https://github.com/vb2007/rgbgui/issues/287)).
 - Each change is sent twice, because one stick sometimes misses part of a write ([#64](https://github.com/vb2007/rgbgui/issues/64)).
+- FURY Beast DDR4 without lights looks the same to the PC, so it's listed too; its page then says that no lights were found. Other Kingston models, such as Predator, aren't listed, as they were never tried.
 
 ### Motherboard: Gigabyte Z790 AORUS ELITE DDR4
 
@@ -305,6 +311,7 @@ The window follows the desktop's light or dark scheme and its font size. It work
 You need Linux, a current stable [Rust](https://www.rust-lang.org/learn/get-started) toolchain, Git, a C compiler, `pkg-config` and the fontconfig development files:
 
 - Debian and Ubuntu: `sudo apt install git gcc pkg-config libfontconfig-dev`
+- Fedora: `sudo dnf install git gcc pkgconf-pkg-config fontconfig-devel`
 - Arch: `sudo pacman -S --needed git gcc pkgconf fontconfig`
 
 ```sh
@@ -312,6 +319,8 @@ git clone https://github.com/vb2007/rgbgui.git
 cd rgbgui/source
 cargo run --release
 ```
+
+This doesn't set up the [fan helper](#fan-helper), which fan curves need: it comes with the release package, or with one you build yourself ([Releases](#releases)).
 
 ### Demo mode
 
@@ -421,7 +430,7 @@ docker run --rm -e PREP='apt-get update && apt-get install -y libfontconfig1 des
   -v "$PWD/dist:/pkg:ro" -v "$PWD/packaging/check/install-test.sh:/t.sh:ro" ubuntu:22.04 sh /t.sh
 ```
 
-The last command installs, reinstalls, uninstalls and purges inside a throwaway container, and lists the files each step adds or leaves behind. For Arch, whose base image lacks `cmp` and `diff`, use `-e PREP='pacman -Sy --noconfirm fontconfig desktop-file-utils diffutils'` and `archlinux:latest`. Run it with `ubuntu:26.04` too: since 25.10, Ubuntu's basic tools are the Rust versions (uutils), and `install` works differently there.
+The last command installs, reinstalls, uninstalls and purges inside a throwaway container, lists the files each step adds or leaves behind, and ends with an error if anything is wrong. The workflow runs it too, on Ubuntu 22.04 and 26.04, before it releases anything. For Arch, whose base image lacks `cmp` and `diff`, use `-e PREP='pacman -Sy --noconfirm fontconfig desktop-file-utils diffutils'` and `archlinux:latest`. Run it with `ubuntu:26.04` too: since 25.10, Ubuntu's basic tools are the Rust versions (uutils), and `install` works differently there.
 
 Each driver's research, protocol notes and live test results are in its device issue. The development workflow (issues, branches, pull requests) is in [AGENTS.md](AGENTS.md).
 
@@ -433,4 +442,4 @@ The app icon (`packaging/rgbgui.svg`, `packaging/rgbgui-48.png` and the tray ico
 
 Its interface uses [Slint](https://slint.dev), which is licensed separately: under GPLv3, the Slint Royalty-free Desktop, Mobile and Web Applications License 2.0, or a commercial licence. Anyone who distributes compiled binaries must meet the terms of the Slint licence they choose. For the royalty-free licence, that means showing the `AboutSlint` widget in an About screen, or the Slint badge on the download page. Whatever Slint licence they choose, distributors must also ship the dependencies' licence notices.
 
-Release builds use Slint under its Royalty-free License 2.0. The required attribution, the `AboutSlint` badge, is in the app's About dialog: the "About RGB GUI" button at the foot of the device list. Each release package ships the dependencies' licence notices in `THIRD-PARTY-LICENSES`. These include Slint's licence and those of the Made with Slint logo (CC BY-ND 4.0), Microsoft's Fluent UI System Icons in the widgets (MIT), KDE's Wayland protocol files that the window system bindings are generated from (mostly LGPL-2.1-or-later, which the public source at each release tag satisfies), the Cantarell font that the Wayland window decorations embed (SIL Open Font License 1.1) and the Tux credit and terms above.
+Release builds use Slint under its Royalty-free License 2.0. The required attribution, the `AboutSlint` badge, is in the app's About dialog: the "About RGB GUI" button at the foot of the device list. Each release package ships the dependencies' licence notices in `THIRD-PARTY-LICENSES`. These include Slint's licence and those of the Made with Slint logo (CC BY-ND 4.0), Microsoft's Fluent UI System Icons in the widgets (MIT), KDE's Wayland protocol files that the window system bindings are generated from (mostly LGPL-2.1-or-later, which the public source at each release tag satisfies), the Cantarell font that the Wayland window decorations embed (SIL Open Font License 1.1) and the Tux credit and terms above. Those of Rust's standard library are in `RUST-LIBRARY-LICENSES.html`.
