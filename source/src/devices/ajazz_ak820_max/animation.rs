@@ -193,7 +193,7 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
             }
             Ok(()) if up.sent == up.pages.len() => {
                 self.animation = None;
-                self.animation_note = format!("Sent {frames} frames.");
+                self.animation_note = format!("Sent {frames} frames in the last upload.");
             }
             Ok(()) => {}
         }

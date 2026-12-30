@@ -3316,7 +3316,7 @@ async fn animation(ui: &AppWindow) {
     assert!(now().on, "the change ended the upload");
 
     until("the upload to finish", || !now().on).await;
-    assert_eq!(now().text, "Sent 3 frames.");
+    assert_eq!(now().text, "Sent 3 frames in the last upload.");
 
     // the same button cancels, and says what is left on the keyboard
     ask();
