@@ -81,7 +81,8 @@ export component SearchList inherits VerticalLayout {
                     return accept;
                 }
                 if e.text == "\n" {
-                    root.pick(root.cursor);
+                    // after a search, the first match
+                    root.pick(root.cursor < 0 && root.query != "" ? 0 : root.cursor);
                     if root.cursor >= 0 {
                         root.activated(root.shown[root.cursor]);
                     }

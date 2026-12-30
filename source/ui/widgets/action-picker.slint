@@ -72,6 +72,10 @@ export component ActionPicker inherits VerticalLayout {
             text: root.chord.length > 0 ? Backend.chord-text(root.chord) : root.max-keys > 8 ? "No keys yet: pick a key and add it." : "No keys yet: pick a key and add it (up to " + root.max-keys + ").";
             color: root.chord.length == 0 ? Theme.muted : Theme.text;
             wrap: word-wrap;
+            // the buttons below change it, and their names stay the same
+            accessible-role: text;
+            accessible-label: self.text;
+            accessible-live-region: polite;
         }
 
         SearchList {
