@@ -49,7 +49,7 @@ if [ "$(realpath -m -- "$prefix")" = / ]; then
     exit 2
 fi
 if [ -z "$dest" ] && [ "$(id -u)" -ne 0 ]; then
-    echo "Run it as root: sudo $0" >&2
+    echo "Run the same command again as root, for example with sudo." >&2
     exit 1
 fi
 cd "$(dirname "$0")"

@@ -11,7 +11,7 @@ sudo ./install.sh
 
 Then log out and back in, or reboot, so your user can open the devices.
 
-To update from an older version, quit the app and do the same in an empty folder. Your settings stay.
+To update from an older version, quit the app and do the same in an empty folder, with the same `--prefix` if you gave one. Your settings stay.
 
 To remove it, run `sudo ./uninstall.sh` from the same folder; add `--purge` to delete your settings too. If you no longer have the folder, download and extract the same or a newer release; its `uninstall.sh` does the same.
 

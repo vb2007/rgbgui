@@ -39,7 +39,7 @@ if [ "$(realpath -m -- "$prefix")" = / ]; then
     exit 2
 fi
 if [ "$(id -u)" -ne 0 ]; then
-    echo "Run it as root: sudo $0" >&2
+    echo "Run the same command again as root, for example with sudo." >&2
     exit 1
 fi
 # As in install.sh: the commands printed below run as they stand, also in a root shell (#932).
@@ -252,7 +252,8 @@ settings() {
         if as_user rm -rf -- "$config"; then
             echo "Deleted your settings in $config."
         else
-            echo "warning: couldn't delete $config as $user; if it's really yours, run: ${sudo}rm -rf $config" >&2
+            # no command: the path can have a space in it (#956)
+            echo "warning: couldn't delete $config as $user; if it's really yours, delete that folder as root" >&2
         fi
     elif [ -n "$other" ]; then
         echo "Kept your settings in $config."

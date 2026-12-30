@@ -53,7 +53,7 @@ cat /tmp/out
 # "$1" comes before "$2" in what it said, also where a line ends inside one of them (#871)
 order() { if tr '\n' ' ' </tmp/out | grep -qi "$1.*$2"; then echo "$1, then $2"; else bad "NOT IN THIS ORDER: $1, $2"; fi; }
 if grep "sudo\|doas" /tmp/out; then bad "SUDO IN A ROOT SHELL"; fi # (#932)
-order usermod "log out"; is "times it says to log out" "$(tr '\n' ' ' </tmp/out | grep -oi "log out" | wc -l)" 1
+order "run this as root:" usermod; order usermod "log out"; is "times it says to log out" "$(tr '\n' ' ' </tmp/out | grep -oi "log out" | wc -l)" 1
 if grep -q enable /tmp/systemctl.log; then bad "ENABLED A UNIT BY ITSELF"; else echo "no unit enabled by itself"; fi
 snap >/tmp/package
 echo "-- against install.sh --prefix /usr: only the group's file, and the licences in Arch's folder"
