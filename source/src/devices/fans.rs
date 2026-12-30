@@ -533,6 +533,9 @@ fn fan_control(socket: &Path) -> Vec<Control> {
             {
                 "too hot: full speed".into()
             }
+            // no curve here, yet the card doesn't control it. With a note it was only just handed
+            // back, and the card may still say so
+            (None, None) if fan["automatic"] == false => "set by another program".into(),
             // the helper's notes on a fan that is back on Automatic as it should be
             (None | Some("released" | "handed back on a retry"), None) => "automatic".into(),
             // a new curve first proves its writes: about 5 s loud, then about 5 s down to the curve
@@ -1630,6 +1633,21 @@ mod tests {
             .collect();
         let hot = "too hot: the hot card's fans run at full speed";
         assert_eq!(states, ["running", "proving: slowing, 5 s", hot]);
+    }
+
+    #[test]
+    fn a_fan_that_another_program_holds_says_so() {
+        let state = |automatic: Json, note: Json| {
+            let id = "nvml@0000:01:00.0/fan0";
+            let fans = json!([{"id": id, "kind": "gpu", "automatic": automatic, "note": note}]);
+            let (sock, _) = canned("held", status(fans, true));
+            shown_fans(&fan_control(&sock.path())).pop().unwrap().2
+        };
+        assert_eq!(state(json!(false), Json::Null), "set by another program");
+        assert_eq!(state(json!(false), json!("released")), "automatic");
+        for automatic in [json!(true), Json::Null] {
+            assert_eq!(state(automatic, Json::Null), "automatic"); // null: an older helper
+        }
     }
 
     #[test]

@@ -341,6 +341,15 @@ impl Helper {
         self.backends.iter_mut().find(|b| b.owns(id))
     }
 
+    /// Whether the card controls its fan `id` now. None for any other id, or if it can't be read.
+    fn gpu_automatic(&mut self, id: &str) -> Option<bool> {
+        let gpu = |(f, kind): &(String, FanKind)| f == id && matches!(kind, FanKind::Gpu { .. });
+        if !self.offered().iter().any(gpu) {
+            return None;
+        }
+        self.backend(id)?.automatic(id).ok()
+    }
+
     fn offered(&mut self) -> Vec<(String, FanKind)> {
         self.backends.iter_mut().flat_map(|b| b.fans()).collect()
     }
@@ -390,7 +399,10 @@ impl Helper {
     /// any restore entry a failed restore kept go too.
     pub fn release(&mut self, id: &str) -> Result<(), String> {
         if !self.state.saved.contains_key(id) {
-            if !self.settings.contains_key(id) && !self.pending.contains_key(id) {
+            if !self.settings.contains_key(id)
+                && !self.pending.contains_key(id)
+                && self.gpu_automatic(id) != Some(false)
+            {
                 // the app takes "not controlled" for done, so an earlier change that isn't in
                 // the file yet has to get there first
                 if self.unsaved {
@@ -665,6 +677,10 @@ impl Helper {
         let fans: Vec<Value> = offered
             .iter()
             .map(|(id, kind)| {
+                let automatic = match self.ctl.fans().contains_key(id) {
+                    true => None,
+                    false => self.gpu_automatic(id),
+                };
                 let f = self.ctl.fans().get(id);
                 // a curve that can't start yet is the user's all the same
                 let set = self.settings.get(id).or(self.pending.get(id));
@@ -673,6 +689,7 @@ impl Helper {
                     "kind": match kind { FanKind::Gpu { .. } => "gpu", FanKind::Header { .. } => "header" },
                     "floor": kind.floor(),
                     "controlled": f.is_some(),
+                    "automatic": automatic,
                     "phase": f.map(|f| match f.phase {
                         Phase::ProveFull { .. } => "proving: full speed",
                         Phase::ProveFollow { .. } => "proving: following the curve",
@@ -1050,6 +1067,38 @@ mod tests {
             g.s.borrow().fans[0],
             (POLICY_MANUAL, 100),
             "written at once"
+        );
+    }
+
+    /// #848: another program left the fan at a fixed speed. The helper lets it be, until the user
+    /// picks Automatic; the card's own fan is never written.
+    #[test]
+    fn automatic_takes_a_fan_back_from_another_program() {
+        let (g, p) = (FakeGpu::new(50), Paths::new("held"));
+        g.s.borrow_mut().fans[0] = (POLICY_MANUAL, 35);
+        let mut h = helper(&g, &p);
+        run_for(&mut h, 0..5);
+        let automatic = |h: &mut Helper| {
+            let status = h.status();
+            [0, 1].map(|i| status["fans"][i]["automatic"].clone())
+        };
+        assert_eq!(automatic(&mut h), [json!(false), json!(true)]);
+        let release = |fan| format!(r#"{{"cmd":"release","channel":"nvml@{PCI}/fan{fan}"}}"#);
+        assert!(h.handle(&release(1)).contains("not controlled"));
+        assert!(g.s.borrow().writes.is_empty(), "left alone until now");
+        assert!(h.handle(&release(0)).contains(r#""ok":true"#));
+        assert!(h.handle(&release(0)).contains("not controlled"), "once");
+        run_for(&mut h, 5..10);
+        assert_eq!(
+            g.s.borrow().writes,
+            [format!("SetDefaultFanSpeed_v2({PCI}, 0)")]
+        );
+        assert_eq!(automatic(&mut h), [json!(true), json!(true)]);
+        g.s.borrow_mut().fans[0] = (POLICY_MANUAL, 35);
+        g.s.borrow_mut().fail = true;
+        assert!(
+            h.handle(&release(0)).contains("not controlled"),
+            "unreadable"
         );
     }
 
