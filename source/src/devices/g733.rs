@@ -158,7 +158,7 @@ pub fn parse_zone_effect(zone: u8, p: &[u8]) -> Option<u8> {
 
 /// What `getZoneEffect` reports after the zone byte: an effect ID and its 10 parameters. The
 /// zone written last reads back what `set_zone_effect` sent it. The other one reports that same
-/// effect ID with parameters of its own, whatever it shows (live, #290).
+/// effect ID, with the parameters it last got for it, whatever it shows (live, #290).
 pub type Echo = [u8; 11];
 /// The echo after a power-on, before any write: the factory cycle, with no parameters (#38).
 /// The app's own cycles always carry a period.
@@ -308,7 +308,8 @@ fn headsets(nodes: Vec<hidraw::HidrawNode>) -> Vec<G733<std::fs::File>> {
         .collect()
 }
 
-/// What the app last wrote to one lighting zone: the headset can't report it per zone (#290).
+/// What the app last wrote to one lighting zone: the headset can't report which effect a zone
+/// shows (#290).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Light {
     /// The effect index last written, or None when the zone's effect isn't known.
@@ -409,12 +410,14 @@ pub struct G733<T: Read + Write> {
     /// a watcher's event since then counts as a power-on, and lights whose echo can't be read
     /// are forgotten.
     lost: bool,
-    /// The headset's last known echo, read or written. The factory one after any other means
-    /// the headset restarted; one that is neither means something else wrote to it.
+    /// The last known echo of the zone in `wrote`, read or written. The factory one after any
+    /// other means the headset restarted; one that is neither means something else wrote to it.
     /// shortcut: relies on the echo lasting (checked for 5 minutes, #213); if it ever faded,
     /// each fade would restore the saved lights once more.
     echo: Option<Echo>,
-    /// The zone written last, an index in `ZONES`: the only one whose echo is known.
+    /// The zone written last, an index in `ZONES`: the one whose echo is checked.
+    /// shortcut: another program giving the other zone the same effect isn't noticed; read both
+    /// zones if that ever matters.
     wrote: usize,
 }
 
@@ -646,7 +649,7 @@ impl<T: Read + Write> G733<T> {
         );
         if matches!(written, Err(hidpp::Error::Timeout)) {
             // it may have landed, and the echo can't tell when the other zone was just
-            // written the same
+            // written the same effect
             self.lights[zone] = Light::default();
         }
         written?;
@@ -671,7 +674,6 @@ impl<T: Read + Write> G733<T> {
             }
             // first, since this write would hide a restart from the next read (#290)
             self.check_lights(&info)?;
-            let factory = self.echo == Some(FACTORY);
             // Changes go into a copy, kept only once the headset accepted them.
             let mut next = Light {
                 effect: self.lights[zone].effect,
@@ -704,14 +706,18 @@ impl<T: Read + Write> G733<T> {
                     effect
                 }
             };
-            self.write_light(zone, next, index, &info)?;
-            if factory {
-                // The factory cycle runs on both zones, and a write to one of them ends it: the
-                // other would stay dark (live, #290), so it gets a cycle of its own.
+            if self.echo == Some(FACTORY) {
+                // The factory cycle runs on both zones, and the first write to one of them ends
+                // it and leaves the other one dark (live, #290): that one gets a cycle of its
+                // own. It goes first, so that a try after a lost reply still lights both.
                 let other = 1 - zone;
-                self.write_light(other, self.own[other], CYCLE, &info)?;
+                match self.write_light(other, self.own[other], CYCLE, &info) {
+                    // refused: no reason to keep back the change asked for
+                    Ok(()) | Err(hidpp::Error::Hidpp20(_)) => {}
+                    Err(e) => return Err(e),
+                }
             }
-            return Ok(());
+            return self.write_light(zone, next, index, &info);
         }
         match (control, value) {
             ("sidetone", Value::Number(v)) => {
@@ -1298,7 +1304,7 @@ mod tests {
 mod driver_tests {
     use super::*;
     use crate::worker::{Command, Update};
-    use std::collections::VecDeque;
+    use std::collections::{BTreeMap, VecDeque};
     use std::sync::{Arc, Mutex};
 
     /// A simulated G733 answering HID++ requests from the replies read off the real headset.
@@ -1310,6 +1316,8 @@ mod driver_tests {
         effects: [u8; 2],
         /// What getZoneEffect returns after each zone's byte.
         echo: [Echo; 2],
+        /// By effect ID, what each zone last got for it.
+        kept: [BTreeMap<u8, Echo>; 2],
         sidetone: u8,
         eq: [i8; 10],
         auto_off: u8,
@@ -1317,6 +1325,8 @@ mod driver_tests {
         fne_error: Option<u8>,
         /// Error code for every 8070 setZoneEffect (fn3) call.
         set_effect_error: Option<u8>,
+        /// setZoneEffect (fn3) for this zone alone is refused.
+        refused_zone: Option<u8>,
         /// getFrequencies echoes offset 0 whatever was asked.
         bad_eq_echo: bool,
         /// 8070 getInfo extended capabilities (the real headset: 0x0003).
@@ -1366,6 +1376,7 @@ mod driver_tests {
                 (0x8070, 3) if self.set_effect_error.is_some() => {
                     return Err(self.set_effect_error.unwrap());
                 }
+                (0x8070, 3) if self.refused_zone == Some(p[0]) => return Err(0x02),
                 (0x8070, 0xE) if self.fne_error.is_some() => return Err(self.fne_error.unwrap()),
                 (0x8070, 3) => {
                     if !self.ignore_effect_writes {
@@ -1394,9 +1405,11 @@ mod driver_tests {
         fn reboot(&mut self) {
             self.effects = [3, 3];
             self.echo = [FACTORY; 2];
+            self.kept = Default::default();
         }
 
-        /// A setZoneEffect that reached the headset, as the real one took it (live, #290).
+        /// A setZoneEffect that reached the headset, as the real one took it (live, #290): both
+        /// zones then read back its effect ID, each with what it last got for that effect.
         fn land(&mut self, p: &[u8]) {
             let (zone, id) = (p[0] as usize, p[1]);
             if self.echo == [FACTORY; 2] {
@@ -1404,15 +1417,14 @@ mod driver_tests {
                 self.effects[1 - zone] = 0;
             }
             self.effects[zone] = id;
-            self.echo[zone] = echo(p);
-            // the other zone reads back the same effect ID, but not these parameters: a static
-            // one its own colour (black here), one that had no cycle yet 5 s at 100%
-            let mut other = [0; 11];
-            other[0] = id;
+            self.kept[zone].insert(id, echo(p));
+            // for one it never got: black, or a cycle of 5 s at 100%
+            let mut new = [0; 11];
+            new[0] = id;
             if id == 3 {
-                other[6..9].copy_from_slice(&[0x13, 0x88, 0x64]);
+                new[6..9].copy_from_slice(&[0x13, 0x88, 0x64]);
             }
-            self.echo[1 - zone] = other;
+            self.echo = [0, 1].map(|z| *self.kept[z].get(&id).unwrap_or(&new));
         }
 
         /// Requests that set something: (feature index, function, params).
@@ -1586,7 +1598,7 @@ mod driver_tests {
             .unwrap();
         d.set("primary.period", &Value::Number(4.0)).unwrap();
         let writes = sim.lock().unwrap().writes();
-        // the second one keeps the factory cycle going on the other zone
+        // the first one keeps the other zone cycling
         assert_eq!(writes.len(), 4);
         // breathing (ID 0x0A), colour 00B6FF, 4000 ms, 100%, p12 = 0
         let mut last = vec![
@@ -2103,8 +2115,9 @@ mod driver_tests {
         assert_eq!(refused.kind(), io::ErrorKind::InvalidInput);
         assert!(sim.lock().unwrap().writes().is_empty());
         d.set("logo.effect", &Value::Index(1)).unwrap();
+        let before = sim.lock().unwrap().writes().len();
         assert!(d.set("logo.period", &Value::Number(4.0)).is_err());
-        assert_eq!(sim.lock().unwrap().writes().len(), 1, "only the effect");
+        assert_eq!(sim.lock().unwrap().writes().len(), before);
     }
 
     #[test]
@@ -2339,7 +2352,7 @@ mod driver_tests {
             (effect(&c, "logo"), effect(&c, "primary")),
             (Some(3), Some(1))
         );
-        // only that first write needs a second one
+        // only the first change needs that
         let before = sim.lock().unwrap().writes().len();
         d.set("primary.effect", &Value::Index(0)).unwrap();
         assert_eq!(sim.lock().unwrap().writes().len(), before + 1);
@@ -2361,8 +2374,42 @@ mod driver_tests {
     }
 
     #[test]
+    fn a_request_lost_after_a_power_on_leaves_no_zone_dark() {
+        // the read before them is answered, then the other zone's cycle or the change is lost
+        for answered in [1, 2] {
+            let (mut d, sim) = g733(baseline());
+            d.controls().unwrap();
+            let mut s = sim.lock().unwrap();
+            s.mute_after = Some(s.log.len() + answered);
+            drop(s);
+            assert!(d.set("primary.effect", &Value::Index(1)).is_err());
+            sim.lock().unwrap().mute_after = None;
+            // tried again, as a restore does
+            d.set("primary.effect", &Value::Index(1)).unwrap();
+            assert_eq!(sim.lock().unwrap().effects, [3, 1], "{answered}");
+            let c = d.controls().unwrap();
+            let shown = (effect(&c, "logo"), effect(&c, "primary"));
+            assert_eq!(shown, (Some(3), Some(1)), "{answered}");
+        }
+    }
+
+    #[test]
+    fn a_refused_cycle_for_the_other_zone_doesnt_keep_back_the_change() {
+        let (mut d, sim) = g733(Sim {
+            refused_zone: Some(ZONE_LOGO),
+            ..baseline()
+        });
+        d.controls().unwrap();
+        d.set("primary.effect", &Value::Index(1)).unwrap();
+        assert_eq!(sim.lock().unwrap().effects[1], 1);
+        let c = d.controls().unwrap();
+        assert_eq!((effect(&c, "logo"), effect(&c, "primary")), (None, Some(1)));
+    }
+
+    #[test]
     fn zones_with_different_lights_both_stay_known() {
-        // the live check of 2026-12-30: only the zone written last reads back what it was sent
+        // the live check of 2026-12-30: after a write both zones read back its effect ID, so
+        // only the zone written last surely reads back what it was sent
         let (mut d, sim) = g733(baseline());
         d.controls().unwrap();
         d.take_reconnected();
@@ -2686,8 +2733,10 @@ mod driver_tests {
         drop(tx);
         worker.join().unwrap();
         let s = sim.lock().unwrap();
-        assert_eq!(s.writes().len(), 1, "one restore: {:?}", s.writes());
-        assert_eq!(s.effects[1], 1, "back to Static");
+        let writes = s.writes();
+        let restored = writes.iter().filter(|(_, _, p)| p[0] == 1).count();
+        assert_eq!(restored, 1, "one restore: {writes:?}");
+        assert_eq!(s.effects, [3, 1], "back to Static, the other one as it was");
         crate::config::save_in(crate::config::SETTINGS, &id, &Default::default()).unwrap();
     }
 
