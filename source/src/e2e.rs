@@ -2640,11 +2640,11 @@ async fn sliders(ui: &AppWindow) {
         .set_size(slint::LogicalSize::new(tall.width, 400.0));
     sleep(PAUSE).await;
     // a little down, so that the finger can pull the page back with the slider in sight
-    let down = |ui: &AppWindow| {
+    let wheel = |delta_y: f32| {
         ui.window().dispatch_event(WindowEvent::PointerScrolled {
             position: slider()(1.0),
             delta_x: 0.0,
-            delta_y: -50.0,
+            delta_y,
         });
     };
     let rest = async || {
@@ -2656,7 +2656,7 @@ async fn sliders(ui: &AppWindow) {
     let mut tries = 0..20;
     loop {
         assert!(tries.next().is_some(), "the page never scrolled");
-        down(ui);
+        wheel(-50.0);
         rest().await;
         let mut at = slider()(4.0);
         let y = at.y;
@@ -2670,6 +2670,7 @@ async fn sliders(ui: &AppWindow) {
             break;
         }
         assert_eq!(sent().await, speed(4.0));
+        wheel(50.0); // back, or many tries push the slider out of the window
         reply(4.0).await;
         reply(2.0).await;
     }
