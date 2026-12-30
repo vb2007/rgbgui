@@ -415,9 +415,8 @@ impl Profile {
 /// One step of an onboard macro (0x8100 macro format 1). An op's length follows its
 /// opcode range (0x00-1F: 1, 0x20-3F: 2, 0x40-5F: 3, 0x60-7F: 5 bytes), multi-byte values
 /// are big-endian, and a jump carries a full address, as cvuchener/hidpp's MacroFormat
-/// reads and writes them. Verified on the mouse (#24): Key, Consumer, Delay, vertical Wheel
-/// (both ways) and Move (all four ways) ran live; Buttons, horizontal Wheel, loops and jumps
-/// haven't.
+/// reads and writes them. Verified on the mouse (#24): Key, Consumer, Delay, Wheel and Move
+/// (every way) and Buttons (the left one) ran live; loops and jumps haven't.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MacroOp {
     /// Waits one macro step.
@@ -640,7 +639,7 @@ pub fn encode_macro(ops: &[MacroOp]) -> Vec<u8> {
 
 // ---------------------------------------------------------------------------------------
 // Conversions to the device model's actions and macro steps (#41), for the key-map and
-// macro editors; `set_macro` writes only the step kinds run live (`MACRO_STEPS`).
+// macro editors.
 // ---------------------------------------------------------------------------------------
 
 const MODIFIER_BASE: u32 = 0x0007_00E0;
@@ -700,8 +699,7 @@ pub fn usages_binding(usages: &[u32]) -> Option<Binding> {
 
 /// Model steps as macro ops (without the End). `None` if a step can't be stored: an invalid
 /// usage, or a button outside 1..=16. Long delays are split into 65535 ms ops. Wheel signs
-/// follow HID (dy > 0 up, dx > 0 right); the mouse shares them (vertical verified both ways,
-/// #24; horizontal never run).
+/// follow HID (dy > 0 up, dx > 0 right); the mouse shares them (verified every way, #24).
 pub fn steps_to_ops(steps: &[Step]) -> Option<Vec<MacroOp>> {
     let mut ops = Vec::new();
     for &step in steps {
@@ -1068,15 +1066,12 @@ pub fn actions() -> Vec<(String, Binding)> {
     a
 }
 
-/// The macro step kinds the app writes: the ones run on the mouse in a live test (#24). Key
-/// down and up ran in #202's sitting; Delay, Consumer, vertical Scroll (down) and Move
-/// (right) in the mixed-macro sitting; scroll up and moves left and up in the sign check, so
-/// both move fields and the wheel byte are signed. Button waits for `live_macro`'s
-/// "left-click" variant, and `set_macro` refuses sideways scroll (its own op, 0x21) until
-/// "side-scroll" has run.
-const MACRO_STEPS: [StepKind; 5] = [
+/// The macro step kinds the app writes, all run on the mouse in live tests (#24). Of the
+/// buttons only the left one ran; the others differ by their bit in the mask, as in a binding.
+const MACRO_STEPS: [StepKind; 6] = [
     StepKind::Key,
     StepKind::Consumer,
+    StepKind::Button,
     StepKind::Delay,
     StepKind::Move,
     StepKind::Scroll,
@@ -2505,9 +2500,9 @@ impl<T: Read + Write> Session<T> {
 
     /// Replaces macro slot `i` (its sector, at offset 0) right away, like the other devices'
     /// macro editors; bindings to it stay staged until Save. Refused, before anything is
-    /// written, for a mouse button left pressed (`held_button`), a step kind not run on the
-    /// mouse yet (`MACRO_STEPS`), a macro over one sector, or a slot the app can't read (#24 caution 1). An unchanged macro, compared as
-    /// steps (caution 4), writes nothing. An empty macro is written as a sealed End.
+    /// written, for a mouse button left pressed (`held_button`), a macro over one sector, or a
+    /// slot the app can't read (#24 caution 1). An unchanged macro, compared as steps
+    /// (caution 4), writes nothing. An empty macro is written as a sealed End.
     pub fn set_macro(&mut self, i: usize, m: &Macro) -> io::Result<()> {
         let sector = self
             .macro_slot_sectors()
@@ -2521,19 +2516,6 @@ impl<T: Read + Write> Session<T> {
             return Err(refuse(format!(
                 "the macro presses mouse button {b} but doesn't release it afterwards; add its release"
             )));
-        }
-        if steps.iter().any(|s| !MACRO_STEPS.contains(&s.kind())) {
-            return Err(refuse(
-                "mouse-button steps aren't verified on this mouse yet; they wait for a live check",
-            ));
-        }
-        if steps
-            .iter()
-            .any(|s| matches!(s, Step::Scroll { dx, .. } if *dx != 0))
-        {
-            return Err(refuse(
-                "sideways scrolling isn't verified on this mouse yet; scroll up or down instead",
-            ));
         }
         let bytes = steps_to_ops(steps)
             .map(|ops| encode_macro(&ops))
@@ -2857,7 +2839,11 @@ impl<T: Read + Write> Session<T> {
             let note = Control::new("macro_note", "Status", Kind::Readout(note));
             v.push(note.group("Macros"));
         }
-        v.push(Control::new("macros", "Macros", macros).group("Macros"));
+        let macros = Control::new("macros", "Macros", macros).group("Macros");
+        v.push(macros.help(
+            "Mouse buttons: 1 is left, 2 right, 3 middle, 4 back and 5 forward. A button that is \
+             pressed needs a release after it.",
+        ));
         if let Some(dir) = &self.backup_dir {
             let text = format!(
                 "What your changes replaced on the mouse is in {}; earlier backups are beside it",
@@ -4037,7 +4023,6 @@ mod tests {
             "all erased"
         );
         assert_eq!(*steps, MACRO_STEPS, "the kinds run live");
-        assert!(!steps.contains(&StepKind::Button));
         assert!(!c.iter().find(|c| c.id == "save").unwrap().enabled);
         // Reading never writes.
         let writes = |&(f, n): &(u16, u8)| {
@@ -8581,7 +8566,7 @@ mod tests {
     }
 
     /// #24's last two step kinds, one macro each in sector 7, bound like the others: a left
-    /// click, and a sideways scroll right, then back left 2 s later.
+    /// click, and a sideways scroll right, then back left 2 s later. Both passed on 2026-12-30.
     fn last_kinds_test_sectors(
         p1: &[u8; SECTOR_SIZE],
         variant: &str,
@@ -8746,26 +8731,26 @@ mod tests {
             .unwrap();
         s.set("save", &Value::Trigger).unwrap();
         assert_eq!(st.borrow().sectors[&1], live_p1);
-        // Steps not run live yet (a button, sideways scrolling), and a macro over one sector,
-        // are refused before any write.
+        // A macro over one sector is refused before any write.
         let writes = flash_frames(&st);
-        for steps in [
-            vec![
-                Step::Button {
-                    button: 1,
-                    down: true,
-                },
-                Step::Button {
-                    button: 1,
-                    down: false,
-                },
-            ],
-            vec![Step::Scroll { dx: 1, dy: 0 }],
-            vec![key(true); 90], // 270 bytes
-        ] {
-            assert!(s.set("macros", &Value::Macro(1, m(steps))).is_err());
-        }
+        let long = vec![key(true); 90]; // 270 bytes
+        assert!(s.set("macros", &Value::Macro(1, m(long))).is_err());
         assert_eq!(flash_frames(&st), writes);
+        // The left click and the sideways scroll write the sectors that ran live on 2026-12-30.
+        let left = |down| Step::Button { button: 1, down };
+        let click = vec![left(true), Step::Delay(50), left(false)];
+        let sideways = vec![
+            Step::Scroll { dx: 5, dy: 0 },
+            Step::Delay(2000),
+            Step::Scroll { dx: -5, dy: 0 },
+        ];
+        for (slot, steps, variant) in [(3, click, "left-click"), (4, sideways, "side-scroll")] {
+            s.set("macros", &Value::Macro(slot, m(steps))).unwrap();
+            assert_eq!(
+                st.borrow().sectors[&(6 + slot as u16)],
+                last_kinds_test_sectors(&original, variant).0
+            );
+        }
         // The sign check's steps (scroll up, move left and up) are offered and write its sector.
         let signs = vec![
             Step::Scroll { dx: 0, dy: 3 },
