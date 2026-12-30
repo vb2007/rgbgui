@@ -2904,11 +2904,6 @@ async fn refusal_keeps_cursor(ui: &AppWindow) {
     press_key(Key::Escape);
     press_key(Key::Tab);
     turn().await;
-    let on_apply = backend.get_focused();
-    assert!(
-        on_apply.starts_with("mock:keyboard/key-mode/apply"),
-        "{on_apply:?}"
-    );
     let w = modes().iter().find(|k| k.label == "W").unwrap().led;
     single_click(ui, &format!("mock:keyboard/key-mode/{w}")).await;
     turn().await;

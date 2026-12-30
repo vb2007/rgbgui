@@ -158,11 +158,6 @@ export component KeyboardEditor inherits VerticalLayout {
             Button {
                 text: "Apply to selected " + root.noun + "s";
                 accessible-label: "Apply the picked action to the " + root.noun + "s selected in " + root.label;
-                changed has-focus => {
-                    // not the keys' name: a click on a key would note it, and this then clear it
-                    Backend.note-focus(root.aid + "/apply-selected", self.has-focus);
-                    Backend.cursor = root.cursor; // the keys take the focus over from here
-                }
                 enabled: root.enabled && picker.ready && root.selected > 0;
                 clicked => {
                     root.apply-action(picker.named, picker.chord);
@@ -291,11 +286,6 @@ export component KeyboardEditor inherits VerticalLayout {
             Button {
                 text: "Apply to selected " + root.noun + "s";
                 accessible-label: "Apply " + root.label + " to selected " + root.noun + "s";
-                changed has-focus => {
-                    // not the keys' name: a click on a key would note it, and this then clear it
-                    Backend.note-focus(root.aid + "/apply-selected", self.has-focus);
-                    Backend.cursor = root.cursor; // the keys take the focus over from here
-                }
                 enabled: root.enabled && root.selected > 0;
                 clicked => {
                     root.set-selected(root.options.length > 0 ? root.pending : root.snap(root.pending));
@@ -360,17 +350,14 @@ export component KeyboardEditor inherits VerticalLayout {
                     y: root.cursor < root.keys.length ? root.keys[root.cursor].y * root.unit-size : 0px;
                     width: root.cursor < root.keys.length ? root.keys[root.cursor].w * root.unit-size : 0px;
                     height: root.cursor < root.keys.length ? root.keys[root.cursor].h * root.unit-size : 0px;
-                    // from "Apply", which is off in the new row: the selection is gone
                     init => {
-                        if Backend.take-focus(root.aid + "/apply") || Backend.take-focus(root.aid + "/apply-selected") {
+                        if Backend.take-focus(root.aid + "/keys") {
                             root.cursor = Math.clamp(Backend.cursor, 0, Math.max(0, root.keys.length - 1));
                             self.focus();
-                            Backend.note-focus(root.aid + "/apply", true); // no longer the button's
                         }
                     }
-                    // under the same name, so it keeps the focus over the next refusals too
                     changed has-focus => {
-                        Backend.note-focus(root.aid + "/apply", self.has-focus);
+                        Backend.note-focus(root.aid + "/keys", self.has-focus);
                         if self.has-focus {
                             Backend.cursor = root.cursor;
                         }
