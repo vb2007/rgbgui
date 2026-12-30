@@ -9,7 +9,8 @@ use zbus::blocking::{Connection, MessageIterator};
 use zbus::message::Message;
 
 /// How long after a wake-up the restore waits, for USB devices to come back.
-// shortcut: a guess, not measured; check it in the #84 suspend test.
+// shortcut: a guess, not measured, and no test with a suspend is planned (#84); measure it if a
+// device misses its restore after a wake-up.
 const SETTLE: Duration = Duration::from_secs(if cfg!(test) { 0 } else { 2 });
 /// How often the fallback compares the clocks.
 const TICK: Duration = Duration::from_secs(30);

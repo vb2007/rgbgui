@@ -389,7 +389,7 @@ pub struct Effect {
     pub colors: u8,
     /// Flash only: flashes per period, 1..=7.
     pub flashes: u8,
-    /// Colour cycle only: fade between colours, or cut hard (period1 = 0, pending a visual check).
+    /// Colour cycle only: fade between colours, or cut hard (period1 = 0, seen on 2026-12-21, #6).
     pub fade: bool,
 }
 

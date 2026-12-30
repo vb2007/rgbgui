@@ -636,8 +636,8 @@ impl<T: Read + Write> G733<T> {
         info: &Info,
     ) -> hidpp::Result<()> {
         let effect = light.effect(index);
-        // shortcut: always RAM-intent (p12 = 0); persistence is unverified (dossier Q1), add a
-        // "save to headset" action once the power-cycle test shows what p12 does.
+        // p12 = 0: the headset forgets the light when it's switched off (seen on 2026-12-21, #10),
+        // so the app restores it (#47). Another p12 was never sent.
         let params = set_zone_effect(ZONES[zone].0, &effect, false);
         let s = self.session.as_mut().expect("open session");
         let written = s.hidpp.call(
@@ -870,7 +870,7 @@ impl<T: Read + Write + Send> Device for G733<T> {
         scene_plan(scene)
     }
     /// The lighting is RAM-only: a power cycle restores the factory cycle (#38). Sidetone and
-    /// auto-off aren't listed until a power-cycle check shows whether the headset keeps them.
+    /// auto-off aren't listed, as the headset keeps them itself (seen on 2026-12-23, #47).
     /// Each zone's effect goes before its parameters, which need it; bottom before top, as in
     /// a scene.
     fn volatile_controls(&self) -> &'static [&'static str] {

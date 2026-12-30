@@ -6,7 +6,8 @@
 //! Register numbers here are command bytes sent to 0x27, never bus addresses.
 //!
 //! Safety: `encode` only emits registers on the allowlist (`writable`), and the driver refuses
-//! to send anything else. Readback isn't known to work, so the state lives on the host.
+//! to send anything else. Nothing can be read back: a read returns the register's own number
+//! (2026-12-21, #8), so the state lives on the host.
 
 use crate::model::{Control, Device, DeviceKind, Kind, Scene, ScenePlan, Value, apply, refusal};
 use crate::transport::i2c::{self, Adapter, I2c};
@@ -45,10 +46,11 @@ pub struct Led {
     pub brightness: u8,
 }
 
-/// Global effects. Times are in the controller's 16-bit units, probably milliseconds.
+/// Global effects. Times are 16-bit milliseconds: blinking with 2000 was 2 s dark, 2 s lit
+/// (2026-12-30, #71). Rainbow runs slower than its number.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Effect {
-    /// Wiki only (E3←01); no implementation has sent it yet.
+    /// E3←01, from the wiki; both DIMMs went dark (2026-12-21, #8).
     Off,
     Static {
         color: Rgb,
