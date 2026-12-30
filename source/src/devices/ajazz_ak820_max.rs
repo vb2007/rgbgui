@@ -2509,6 +2509,14 @@ const NAMED: &[(&str, [u8; 4])] = &[
 ];
 const DISABLED: usize = 0;
 const BASE_LAYER: usize = 1;
+/// What some of the board's own codes do, as Fn with their key showed: names to read only. Such a
+/// code still goes back only to the key it came from (`Actions::unnamed`), so it's not in `NAMED`.
+const SYSTEM: [(&str, [u8; 4]); 4] = [
+    ("Factory reset (hold)", [0x0A, 0x02, 0x00, 0x00]),
+    ("Win key lock", [0x0A, 0x03, 0x00, 0x00]),
+    ("Backlight on/off", [0x0A, 0x09, 0x00, 0x00]),
+    ("Screen: time or animation", [0x0A, 0x21, 0x00, 0x00]),
+];
 /// Macro binding modes, `09 mode slot 00`.
 const MACRO_MODES: [&str; 3] = ["repeat", "toggle", "while held"];
 const MACRO_OPTIONS: usize = MACRO_SLOTS as usize * MACRO_MODES.len();
@@ -2536,9 +2544,10 @@ impl Actions {
             }
         }
         for (c, _) in &self.unnamed {
-            options.push(format!(
-                "System {:02X} {:02X} {:02X} {:02X}",
-                c[0], c[1], c[2], c[3]
+            let known = SYSTEM.iter().find(|(_, code)| code == c);
+            options.push(known.map_or_else(
+                || format!("System {:02X} {:02X} {:02X} {:02X}", c[0], c[1], c[2], c[3]),
+                |(name, _)| name.to_string(),
             ));
         }
         options
@@ -2621,9 +2630,7 @@ impl Actions {
                 if from.contains(&(layer, slot)) {
                     Ok(*code)
                 } else {
-                    Err(bad(
-                        "a \"System\" action can only go back to the key it came from",
-                    ))
+                    Err(bad("this action can only go back to the key it came from"))
                 }
             }
             Action::Keys(usages) => {
@@ -3184,7 +3191,11 @@ pub fn keymap_controls(stored: &Stored, actions: &mut Actions) -> Vec<Control> {
                 size: MacroSize(macro_size),
             },
         )
-        .group("Macros"),
+        .group("Macros")
+        .help(
+            "Mouse buttons: 1 is left, 2 right, 3 middle, 4 back and 5 forward. A key or button \
+             that is pressed needs a release after it.",
+        ),
     );
     controls
 }
@@ -3628,7 +3639,7 @@ fn plan_restore(
         .iter()
         .any(|l| backup.layers[l.index()] != [[0; 4]; 128]);
     if rows || backup.extra.iter().any(|m| *m != [[0; 4]; 128]) {
-        skipped.push("key-mode rows".into());
+        skipped.push("the extra actions of mod-tap and DKS keys".into());
     }
     // write_macro plays a macro at least once, so compare and plan what it sends
     let once = |(repeat, steps): (u16, Vec<Step>)| (repeat.max(1), steps);
@@ -8795,7 +8806,7 @@ mod tests {
         assert!(dir.join(RESTORED).exists(), "ran to the end");
         assert_eq!(dev.restore_note, "Changes restored: 1, refused: 1");
         assert_eq!(sim_sets(&dev), [op::SET_DEBOUNCE]);
-        let left = "key-mode rows, macro 4, F10 (Layer 1)";
+        let left = "the extra actions of mod-tap and DKS keys, macro 4, F10 (Layer 1)";
         assert_eq!(dev.restore_left, left);
         let listed = std::fs::read_to_string(dir.join(NOT_RESTORED)).unwrap();
         assert_eq!(listed, left.replace(", ", "\n") + "\n");
@@ -8840,7 +8851,10 @@ mod tests {
         dev3.reset_root = dev.reset_root.clone();
         dev3.set("factory_restore", &Value::Trigger).unwrap();
         assert_eq!(dev3.restore_note, "Changes restored: 0");
-        assert_eq!(dev3.restore_left, "key-mode rows");
+        assert_eq!(
+            dev3.restore_left,
+            "the extra actions of mod-tap and DKS keys"
+        );
         // only the mark can't be written: not the system's error alone
         std::fs::remove_file(dir.join(RESTORED)).unwrap();
         std::fs::create_dir(dir.join(RESTORED)).unwrap();
@@ -9297,7 +9311,13 @@ mod tests {
             .collect();
         assert_eq!(kinds, ["debounce", "layer", "keymap_1 60", "macro 0"]);
         // a backup taken on key layer 2 holds layer 2's preset, which is never written
-        assert_eq!(skipped, ["switch preset (key layer 2)", "key-mode rows"]);
+        assert_eq!(
+            skipped,
+            [
+                "switch preset (key layer 2)",
+                "the extra actions of mod-tap and DKS keys"
+            ]
+        );
         let names = |writes: &[RestoreWrite]| -> Vec<String> {
             let frame = |w: &RestoreWrite| match w {
                 RestoreWrite::Frame(n, _) => Some(n.clone()),
@@ -9409,7 +9429,7 @@ mod tests {
         let made = backup_time(1_797_960_000); // 2026-12-22 17:20 UTC
         assert!(made.starts_with("2026-12-2") && made.len() == 16, "{made}");
         // unrestored, then restored: every readout but the wrapping lists fits its 52 characters
-        let left = left_readout(&vec!["key-mode rows".to_string(); 9], &dir);
+        let left = left_readout(&vec!["macro 4".to_string(); 20], &dir);
         let unrestored = reset_controls(true, Some(&dir), "Changes restored: 3", &left);
         std::fs::write(dir.join(RESTORED), b"").unwrap();
         let c = reset_controls(true, Some(&dir), "Changes restored: 3", &left);
@@ -12630,6 +12650,10 @@ mod tests {
             a.encode(&factory, Layer::Base1, 41).is_err(),
             "not onto a base layer"
         );
+        // #786: named by what it does; one nobody has tried keeps its code
+        assert_eq!(a.options().last().unwrap(), "Factory reset (hold)");
+        a.decode([0x0A, 0x22, 0, 0], Layer::Fn, 46);
+        assert_eq!(a.options().last().unwrap(), "System 0A 22 00 00");
         let bt = a.decode([0x0E, 0, 0, 0], Layer::Fn, 8);
         assert!(a.encode(&bt, Layer::Base2, 8).is_err());
         // the same code read from a second slot may go back to either
