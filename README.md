@@ -286,7 +286,7 @@ Its temperature and fans are under [Fans and temperatures](#fans-and-temperature
 Valve's Steam Controller, through its wireless puck (USB `28de:1304`).
 
 - Brightness of the light in the Steam button
-- Auto power-off after a time without use, in seconds
+- Auto power-off after a time without use, in minutes
 - The trackpads' haptic ticks, on or off
 - A test buzz on the right trackpad
 - Turning the controller off, after a confirmation
