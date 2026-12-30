@@ -18,6 +18,10 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 # Already in the graph through accesskit, atspi and ksni: desktop notifications over D-Bus,
 # and the tray-host check before Slint registers the tray.
 zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
+# Not used here, only held back for zbus: 1.7.0 keeps idle threads for ever, each waking twice a
+# second (smol-rs/blocking#83, repaired there but not released yet). Drop this line once a
+# later version is out (#611).
+blocking = ">=1.6.2, <1.7.0"
 
 # Already in the graph through Slint: the fan helper's JSON-lines socket (#186).
 serde_json = "1"
@@ -37,3 +41,8 @@ lto = true
 [profile.dev]
 # Line tables keep backtraces with file:line but drop variable info: a much smaller target dir.
 debug = "line-tables-only"
+
+# The window test draws a lot, and Slint's drawing is slow without any optimisation: 80 s with
+# this, 300 s without. The app's own code stays as it is.
+[profile.dev.package."*"]
+opt-level = 1

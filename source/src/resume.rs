@@ -114,7 +114,7 @@ fn clock(id: libc::clockid_t) -> Duration {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::io::{BufRead, BufReader};
     use std::process::{Child, Command, Stdio};
@@ -135,20 +135,21 @@ mod tests {
 
     /// A private dbus-daemon with no service directories, so nothing on it can start a real
     /// service; killed by its own PID on drop.
-    struct Bus {
+    pub(crate) struct Bus {
         daemon: Child,
-        address: String,
+        pub(crate) address: String,
         dir: std::path::PathBuf,
     }
 
     impl Bus {
-        fn start() -> Option<Bus> {
+        /// `name` keeps the buses of tests that run at the same time apart.
+        pub(crate) fn start(name: &str) -> Option<Bus> {
             // the daemon hangs up on a user without an account (`docker run --user 1000`)
             // SAFETY: the entry is only compared with null, never read
             if unsafe { libc::getpwuid(libc::geteuid()) }.is_null() {
                 return None;
             }
-            let dir = std::env::temp_dir().join(format!("rgbgui-resume-{}", std::process::id()));
+            let dir = std::env::temp_dir().join(format!("rgbgui-{name}-{}", std::process::id()));
             std::fs::create_dir_all(&dir).unwrap();
             let config = dir.join("bus.conf");
             let policy = r#"<policy context="default"><allow send_destination="*"/>
@@ -179,7 +180,7 @@ mod tests {
             })
         }
 
-        fn connect(&self) -> Connection {
+        pub(crate) fn connect(&self) -> Connection {
             zbus::blocking::connection::Builder::address(self.address.as_str())
                 .unwrap()
                 .build()
@@ -197,7 +198,7 @@ mod tests {
 
     #[test]
     fn a_resume_from_logind_is_one_call_and_going_to_sleep_none() {
-        let Some(bus) = Bus::start() else {
+        let Some(bus) = Bus::start("resume") else {
             eprintln!("skipped: needs dbus-daemon, and an account for this user");
             return;
         };

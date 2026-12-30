@@ -44,7 +44,6 @@ export component KeyboardEditor inherits VerticalLayout {
     callback select-all(bool);
     private property <int> selected: value-mode || action-mode ? Backend.selected-count(keys) : 0;
     private property <string> selected-text: (selected == 0 ? "No" : selected) + " " + noun + (selected == 1 ? "" : "s") + " selected";
-    private property <color> brush: #00c8ff;
     // A key unit is 3rem (44 px at the desktop's 14.67 px font) and grows with the font (#147).
     // Keys shrink with the page so the layout fits a narrow window, but not below two lines
     // of cap text (2.4rem; 28 px at least): past that the keys scroll sideways in a box of
@@ -57,6 +56,13 @@ export component KeyboardEditor inherits VerticalLayout {
     // The staged value: an option index, or a number in the range.
     private property <float> pending: options.length > 0 ? 0 : snap((min + max) / 2);
     spacing: Theme.gap;
+    // The staged value starts anew with the page, so the selection does too: Apply would write the
+    // default to keys picked for another value.
+    init => {
+        if root.value-mode && root.selected > 0 {
+            root.select-all(false);
+        }
+    }
 
     function activate(i: int) {
         if !root.enabled {
@@ -67,8 +73,8 @@ export component KeyboardEditor inherits VerticalLayout {
         } else if root.selecting {
             root.keys[i].selected = !root.keys[i].selected;
         } else {
-            root.keys[i].color = root.brush;
-            root.key-edited(root.keys[i].led, root.brush);
+            root.keys[i].color = Backend.key-brush;
+            root.key-edited(root.keys[i].led, Backend.key-brush);
         }
     }
 
@@ -112,7 +118,7 @@ export component KeyboardEditor inherits VerticalLayout {
         ColorSwatch {
             label: root.label + " brush colour";
             enabled: root.enabled;
-            value <=> root.brush;
+            value <=> Backend.key-brush;
         }
 
         Button {
@@ -121,7 +127,7 @@ export component KeyboardEditor inherits VerticalLayout {
             accessible-label: "Fill all " + root.label;
             enabled: root.enabled;
             clicked => {
-                root.fill(root.brush);
+                root.fill(Backend.key-brush);
             }
         }
     }
@@ -354,7 +360,7 @@ export component KeyboardEditor inherits VerticalLayout {
                     border-width: 1px;
                     border-color: Theme.border;
                     accessible-role: button;
-                    accessible-label: (root.noun == "key" ? "Key " : "Button ") + k.label;
+                    accessible-label: (root.noun == "key" ? "Key " : "Button ") + k.name;
                     accessible-id: root.aid + "/" + k.led;
                     accessible-value: root.value-of(k);
                     // AT-SPI drops string values (#151), so the description says the value too.
@@ -431,7 +437,7 @@ export component KeyboardEditor inherits VerticalLayout {
     // Small keys cut their name and value short: the key under the pointer, else the one
     // under the keyboard cursor, shows here in full.
     if root.keys.length > 0: Text {
-        text: root.unavailable != "" ? "Unavailable: " + root.unavailable : root.keys[root.shown].label + ": " + root.value-of(root.keys[root.shown]) + (root.keys[root.shown].pending ? " (being written)" : "");
+        text: root.unavailable != "" ? "Unavailable: " + root.unavailable : root.keys[root.shown].name + ": " + root.value-of(root.keys[root.shown]) + (root.keys[root.shown].pending ? " (being written)" : "");
         color: Theme.muted;
         wrap: word-wrap;
     }

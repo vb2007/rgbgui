@@ -34,6 +34,12 @@ pub trait Backend {
     fn save(&mut self, id: &str) -> io::Result<String>;
     fn set(&mut self, id: &str, duty: u8) -> io::Result<()>;
     fn restore(&mut self, id: &str, saved: &str) -> io::Result<()>;
+    /// Whether the firmware controls the fan now, so nobody else took it since `restore`.
+    /// shortcut: false for motherboard headers, so none is taken back; read it once they are
+    /// enabled (#75).
+    fn automatic(&mut self, _id: &str) -> io::Result<bool> {
+        Ok(false)
+    }
 }
 
 /// Programs that write fans themselves: one talker per fan (§3.5).
@@ -72,6 +78,23 @@ pub fn other_talkers(proc: &Path) -> Vec<String> {
 
 /// How often curves that couldn't be taken back are tried again (s).
 const RETRY_EVERY: f64 = 10.0;
+
+/// A fan handed back for a reason that can pass (#561) is taken again once all has been well for
+/// `WELL_FOR` seconds, `TAKE_BACKS` times at most, so a failing card isn't switched back and
+/// forth. A fan that then kept its curve for `KEPT_FOR` seconds starts over.
+const WELL_FOR: f64 = 30.0;
+const TAKE_BACKS: u8 = 3;
+const KEPT_FOR: f64 = 3600.0;
+
+#[derive(Default)]
+struct Paused {
+    /// Handed back now, not only earlier.
+    waiting: bool,
+    /// Since when all has been well.
+    well: Option<f64>,
+    taken: u8,
+    last_taken: f64,
+}
 
 pub const BEST_EFFORT: &str =
     "stall and prove-writes checks on GPU fans are best effort: NVML may report the intended speed";
@@ -199,6 +222,7 @@ pub struct Helper {
     /// retried, dropped only by an explicit release.
     pending: BTreeMap<String, Setting>,
     last_retry: f64,
+    paused: BTreeMap<String, Paused>,
     /// Makes a backend that wasn't ready at start (`add_when_ready`).
     late: Option<Late>,
     /// Why each fan last left control, or what went wrong with it.
@@ -228,6 +252,7 @@ impl Helper {
             settings: BTreeMap::new(),
             pending: BTreeMap::new(),
             last_retry: f64::NEG_INFINITY,
+            paused: BTreeMap::new(),
             late: None,
             notes: BTreeMap::new(),
             sensors: Vec::new(),
@@ -347,6 +372,7 @@ impl Helper {
         }
         self.ctl.release(id, "released");
         self.settings.remove(id);
+        self.paused.remove(id);
         self.pending.remove(id);
         let saved = self.save_conf();
         self.run(vec![Action::Release(id.into(), "released".into())]);
@@ -356,6 +382,7 @@ impl Helper {
     pub fn release_all(&mut self) -> Result<(), String> {
         self.settings.clear();
         self.pending.clear();
+        self.paused.clear();
         let saved = self.save_conf();
         self.shutdown("released");
         saved
@@ -396,6 +423,9 @@ impl Helper {
     pub fn tick(&mut self, now: f64) {
         self.retry_pending(now, false);
         self.sensors = self.all_sensors();
+        // in the round of its first write, so no other program can take the fan in between; and
+        // never in the round that handed it back, as the card may still say "manual" then
+        self.take_back(now);
         let fans: Vec<(String, Option<u8>)> = self
             .ctl
             .fans()
@@ -414,7 +444,13 @@ impl Helper {
             }
         }
         let actions = self.ctl.tick(now, &self.sensors, &readings);
-        self.run(actions);
+        for id in self.run(actions) {
+            let p = self.paused.entry(id).or_default();
+            if now - p.last_taken >= KEPT_FOR {
+                p.taken = 0;
+            }
+            (p.waiting, p.well) = (true, None);
+        }
         // a fan whose restore failed is out of control and out of the failsafe: retry
         let stranded: Vec<String> = (self.state.saved.keys())
             .filter(|id| !self.ctl.fans().contains_key(*id))
@@ -422,6 +458,71 @@ impl Helper {
             .collect();
         for id in stranded {
             self.retry_restore(&id);
+        }
+    }
+
+    /// Takes the paused fans under control again once their reason has passed.
+    fn take_back(&mut self, now: f64) {
+        let waiting = (self.paused.iter()).filter(|(_, p)| p.waiting && p.taken < TAKE_BACKS);
+        for id in waiting.map(|(id, _)| id.clone()).collect::<Vec<_>>() {
+            let well = match self.is_well(&id) {
+                Ok(well) => well,
+                Err(taken) => {
+                    self.paused.remove(&id);
+                    self.log.push(format!("{id}: {taken}"));
+                    self.notes.insert(id, taken);
+                    continue;
+                }
+            };
+            let p = self.paused.get_mut(&id).unwrap();
+            if !well {
+                p.well = None;
+                continue;
+            }
+            if now - *p.well.get_or_insert(now) < WELL_FOR {
+                continue;
+            }
+            (p.waiting, p.last_taken) = (false, now);
+            p.taken += 1;
+            let n = p.taken;
+            let setting = self.settings[&id].clone();
+            let line = match self.enable(&id, setting) {
+                Ok(()) => format!("{id}: under its curve again (try {n} of {TAKE_BACKS})"),
+                Err(e) => {
+                    let p = self.paused.get_mut(&id).unwrap();
+                    (p.waiting, p.well) = (true, None);
+                    format!("{id}: not under its curve again: {e}")
+                }
+            };
+            self.log.push(line);
+        }
+    }
+
+    /// Whether the fan `id` can be taken again: it was handed back, it and its sensors can be
+    /// read, and all that it cools is cool enough. The error: another program has it now.
+    fn is_well(&mut self, id: &str) -> Result<bool, String> {
+        let Some(sensor) = self.settings.get(id).map(|s| s.sensor.clone()) else {
+            return Ok(false);
+        };
+        let read = |s: &Sensor| s.id == sensor && s.celsius.is_some();
+        if self.state.saved.contains_key(id) || !self.sensors.iter().any(read) {
+            return Ok(false);
+        }
+        let Some((_, kind)) = self.offered().into_iter().find(|(f, _)| f == id) else {
+            return Ok(false);
+        };
+        if !self.ctl.cool_enough(id, kind, &self.sensors) {
+            return Ok(false);
+        }
+        let Some(b) = self.backend(id) else {
+            return Ok(false);
+        };
+        match b.automatic(id) {
+            Ok(true) => Ok(b.read(id, None).is_ok_and(|r| r.speed.is_some())),
+            Ok(false) => {
+                Err("another program changed this fan; it was left as that program set it".into())
+            }
+            Err(_) => Ok(false),
         }
     }
 
@@ -435,8 +536,13 @@ impl Helper {
         }
     }
 
-    fn run(&mut self, actions: Vec<Action>) {
+    /// Returns the fans handed back for a reason that can pass.
+    fn run(&mut self, actions: Vec<Action>) -> Vec<String> {
+        let mut paused = Vec::new();
         for a in actions {
+            if let Action::Pause(id, _) = &a {
+                paused.push(id.clone());
+            }
             match a {
                 Action::Set(id, duty) => {
                     let r = match self.backend(&id) {
@@ -448,9 +554,10 @@ impl Helper {
                         self.log.push(format!("{id}: write {duty} % failed: {e}"));
                         self.notes.insert(id.clone(), format!("write failed: {e}"));
                         self.restore(&id);
+                        paused.push(id);
                     }
                 }
-                Action::Release(id, why) => {
+                Action::Release(id, why) | Action::Pause(id, why) => {
                     self.notes.insert(id.clone(), why.clone());
                     let how = match self.restore(&id) {
                         true => "handed back",
@@ -468,6 +575,7 @@ impl Helper {
                 }
             }
         }
+        paused
     }
 
     /// Back to the saved state. If that fails the fan goes to 100 % and its entry stays, so
@@ -591,6 +699,7 @@ impl Helper {
                     floor,
                 };
                 self.enable(text("channel")?, setting)?;
+                self.paused.remove(text("channel")?);
                 self.save_conf().map(|()| Value::Null)
             }
             "release" => self.release(text("channel")?).map(|()| Value::Null),
@@ -743,6 +852,136 @@ mod tests {
         );
         assert_eq!(fs::read_to_string(p.state()).unwrap(), "");
         assert_eq!(fs::read_to_string(p.conf()).unwrap(), "");
+    }
+
+    /// Ticks once a second through `seconds`; whether the fan is under its curve at the end.
+    fn run_for(h: &mut Helper, seconds: std::ops::Range<u32>) -> bool {
+        seconds.for_each(|t| h.tick(f64::from(t)));
+        h.ctl.fans().contains_key(&fan0())
+    }
+
+    /// #561: the card can't be read for 2 s. The fan gets its curve back 30 s after that, three
+    /// times at most, and the user's own pick starts over.
+    #[test]
+    fn a_fan_gets_its_curve_back_after_a_short_read_error() {
+        let (g, p) = (FakeGpu::new(50), Paths::new("read-error"));
+        let mut h = helper(&g, &p);
+        h.handle(&curve_req());
+        let error = |h: &mut Helper, t: u32| {
+            assert!(run_for(h, t..t + 20), "{t}: under its curve");
+            g.s.borrow_mut().fail = true;
+            assert!(!run_for(h, t + 20..t + 22));
+            g.s.borrow_mut().fail = false;
+            assert!(!run_for(h, t + 22..t + 51), "{t}: too early");
+            assert_eq!(g.s.borrow().fans[0], (0, 40), "{t}: the card has it");
+        };
+        for t in [0, 100, 200] {
+            error(&mut h, t);
+            assert!(run_for(&mut h, t + 51..t + 100), "{t}: {:?}", h.notes);
+            assert_eq!(h.ctl.fans()[&fan0()].phase, Phase::Running);
+        }
+        error(&mut h, 300);
+        assert!(!run_for(&mut h, 351..1000), "a failing card is left alone");
+        h.handle(&curve_req());
+        error(&mut h, 1000);
+        assert!(run_for(&mut h, 1051..1100), "picked again: starts over");
+        // kept for an hour: the earlier errors don't count any more
+        for t in [1100, 1200, 4900, 5000] {
+            error(&mut h, t);
+            assert!(run_for(&mut h, t + 51..t + 100), "{t}");
+            run_for(&mut h, 1300..if t == 1200 { 4900 } else { 0 });
+        }
+    }
+
+    /// #561: a fan is only taken back for a reason that has passed.
+    #[test]
+    fn a_fan_stays_with_who_took_it_or_with_the_card_when_it_ignores_writes() {
+        let (g, p) = (FakeGpu::new(50), Paths::new("not-back"));
+        let mut h = helper(&g, &p);
+        h.handle(&curve_req());
+        run_for(&mut h, 0..20);
+        g.s.borrow_mut().fail = true;
+        run_for(&mut h, 20..22);
+        g.s.borrow_mut().fail = false;
+        run_for(&mut h, 22..30);
+        g.s.borrow_mut().fans[0] = (POLICY_MANUAL, 70); // another program, while it waits
+        assert!(!run_for(&mut h, 30..200));
+        assert_eq!(g.s.borrow().fans[0], (POLICY_MANUAL, 70));
+        assert!(h.notes[&fan0()].contains("another program"));
+
+        let (g, p) = (FakeGpu::new(50), Paths::new("no-effect"));
+        g.s.borrow_mut().stuck = true;
+        let mut h = helper(&g, &p);
+        h.handle(&curve_req());
+        assert!(!run_for(&mut h, 0..200));
+        let writes = g.s.borrow().writes.len();
+        assert!(!run_for(&mut h, 200..400));
+        assert_eq!(g.s.borrow().writes.len(), writes, "not tried again");
+    }
+
+    /// #561: a fan that already ran at the top can't be checked while its card is too hot, as it
+    /// has to stay at 100 %. It gets its curve back once the card has been cooler for 30 s.
+    #[test]
+    fn a_fan_that_couldnt_be_checked_in_the_heat_is_checked_again_later() {
+        let (g, p) = (FakeGpu::new(86), Paths::new("hot-top"));
+        g.s.borrow_mut().fans[0] = (POLICY_MANUAL, 100);
+        let mut h = helper(&g, &p);
+        h.handle(&curve_req());
+        let slowed = || g.s.borrow().writes.iter().any(|w| !w.ends_with("0, 100)"));
+        assert!(run_for(&mut h, 0..10) && !slowed(), "100 % all the time");
+        assert!(!run_for(&mut h, 10..60), "still hot");
+        assert!(h.notes[&fan0()].starts_with("couldn't be checked"));
+        g.s.borrow_mut().temp = 80; // below the limit, but not cool yet
+        assert!(!run_for(&mut h, 60..100));
+        g.s.borrow_mut().temp = 75;
+        assert!(!run_for(&mut h, 100..130));
+        assert!(run_for(&mut h, 130..150), "{:?}", h.notes);
+        assert_eq!(h.ctl.fans()[&fan0()].phase, Phase::Running);
+    }
+
+    /// #561: the heat isn't forgotten with a read error: no fan is slowed at 80 °C after a failsafe.
+    #[test]
+    fn a_read_error_doesnt_end_the_failsafe_early() {
+        let (g, p) = (FakeGpu::new(50), Paths::new("hot-error"));
+        let mut h = helper(&g, &p);
+        h.handle(&curve_req());
+        run_for(&mut h, 0..20);
+        g.s.borrow_mut().temp = 86;
+        run_for(&mut h, 20..25);
+        g.s.borrow_mut().temp = 80;
+        run_for(&mut h, 25..60);
+        assert_eq!(g.s.borrow().fans[0], (POLICY_MANUAL, 100));
+        g.s.borrow_mut().fail = true;
+        run_for(&mut h, 60..62);
+        g.s.borrow_mut().fail = false;
+        assert!(
+            !run_for(&mut h, 62..200),
+            "left to the card until it's cool"
+        );
+        g.s.borrow_mut().temp = 75;
+        assert!(run_for(&mut h, 200..240));
+    }
+
+    /// #561: a fan is taken and written in one round, so a program that takes it before that isn't
+    /// overwritten. A card that says "manual" for a moment after the hand-back is no such program.
+    #[test]
+    fn a_fan_is_taken_back_in_one_round_and_not_in_the_one_that_handed_it_back() {
+        let (g, p) = (FakeGpu::new(50), Paths::new("one-round"));
+        let mut h = helper(&g, &p);
+        h.handle(&curve_req());
+        run_for(&mut h, 0..20);
+        g.s.borrow_mut().fail_speed = true;
+        g.s.borrow_mut().slow_default = true;
+        assert!(!run_for(&mut h, 20..21));
+        g.s.borrow_mut().fail_speed = false;
+        g.s.borrow_mut().fans[0] = (0, 40); // now the hand-back shows
+        let taken = (21..60).find(|t| run_for(&mut h, *t..*t + 1));
+        assert_eq!(taken, Some(51), "{:?}", h.notes);
+        assert_eq!(
+            g.s.borrow().fans[0],
+            (POLICY_MANUAL, 100),
+            "written at once"
+        );
     }
 
     #[test]

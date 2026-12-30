@@ -973,6 +973,7 @@ async fn scenario() {
     .await;
 
     number_boxes(&ui).await;
+    recording(&ui, &connection).await;
 
     // A write-only controller: everything reads "unknown" until the user sets it, and one
     // write never makes up values for the others.
@@ -1126,8 +1127,33 @@ async fn scenario() {
         colors.row_count() == 40 && colors.iter().all(|c| c == rgb(255, 0, 0))
     })
     .await;
-    // set-led-color: a key's default action paints it with the keyboard's brush (#00c8ff)
     select(&ui, "mock:keyboard").await;
+    // the brush outlasts its page (#652)
+    let backend = ui.global::<Backend>();
+    let brush = backend.get_key_brush();
+    backend.set_key_brush(rgb(255, 0, 255));
+    // a value picked for selected keys doesn't, so the selection goes with it
+    let picked = || {
+        let keys = control(&ui, "mock:keyboard", "actuation").keys;
+        keys.iter().any(|k| k.selected)
+    };
+    press(&ui, "mock:keyboard/actuation/2");
+    assert!(picked());
+    select(&ui, "mock:motherboard").await;
+    select(&ui, "mock:keyboard").await;
+    assert!(!picked(), "selected keys without the value picked for them");
+    press(&ui, "mock:keyboard/keys/1");
+    until("key painted with the brush from before", || {
+        control(&ui, "mock:keyboard", "keys")
+            .keys
+            .row_data(1)
+            .unwrap()
+            .color
+            == rgb(255, 0, 255)
+    })
+    .await;
+    backend.set_key_brush(brush);
+    // set-led-color: a key's default action paints it with the keyboard's brush (#00c8ff)
     press(&ui, "mock:keyboard/keys/1");
     until("key painted", || {
         control(&ui, "mock:keyboard", "keys")
@@ -1229,7 +1255,7 @@ async fn scenario() {
     const SEARCH: &str = "Search Layer 1 actions";
     let popups = [
         ("mock:keyboard/reset", "Confirm: Factory reset"),
-        ("mock:keyboard/color", "Preset #ff0000"),
+        ("mock:keyboard/color", "Preset red"),
         (
             "mock:keyboard/macros/step/0/key",
             "Search Macro 1 step 1 keys",
@@ -1401,7 +1427,7 @@ async fn scenario() {
     // last: the picker popup stays open after a pick
     // set-color: open the swatch's picker and press a preset
     press(&ui, "mock:mouse/color");
-    by_label(&ui, "Preset #00ffff").invoke_accessible_default_action();
+    by_label(&ui, "Preset cyan").invoke_accessible_default_action();
     until("logo cyan", || {
         control(&ui, "mock:mouse", "color").color == rgb(0, 255, 255)
     })
@@ -1409,8 +1435,15 @@ async fn scenario() {
     // only the left button moves the picker's fields, and a control switched off while its picker
     // is open takes no colour (#441)
     let logo = || control(&ui, "mock:mouse", "color").color;
-    by_label(&ui, "Preset #ff0000").invoke_accessible_default_action();
+    by_label(&ui, "Preset red").invoke_accessible_default_action();
     until("logo red", || logo() == rgb(255, 0, 0)).await;
+    // white has no hue of its own: the one before stays (#648)
+    for preset in ["Preset blue", "Preset white"] {
+        by_label(&ui, preset).invoke_accessible_default_action();
+        assert_eq!(by_label(&ui, "Hue").accessible_value().unwrap(), "240");
+    }
+    by_label(&ui, "Preset red").invoke_accessible_default_action();
+    until("logo red again", || logo() == rgb(255, 0, 0)).await;
     for (field, dpi) in [("Hue", "850"), ("Saturation and brightness", "900")] {
         by_label(&ui, field)
             .single_click(PointerEventButton::Middle)
@@ -1424,7 +1457,7 @@ async fn scenario() {
     let mut off = mouse_controls.row_data(at).unwrap();
     off.disabled = true;
     mouse_controls.set_row_data(at, off);
-    by_label(&ui, "Preset #00ffff").invoke_accessible_default_action();
+    by_label(&ui, "Preset cyan").invoke_accessible_default_action();
     roundtrip(&ui, "mock:mouse", "dpi", "800").await;
     assert_eq!(logo(), rgb(255, 0, 0), "sent for a control that is off");
     // Screen picture. Loading decodes off the UI thread.
@@ -1442,6 +1475,14 @@ async fn scenario() {
             .next()
             .is_some()
     };
+    // no upload while the box names another file than the one loaded (#621)
+    let can_upload = || by_label(&ui, "Upload the picture to Picture 1").accessible_enabled();
+    assert_eq!(can_upload(), Some(true));
+    let file = by_label(&ui, "Screen picture file path");
+    file.set_accessible_value("/another.png");
+    assert_eq!(can_upload(), Some(false), "it would send {png}");
+    file.set_accessible_value(png);
+    assert_eq!(can_upload(), Some(true));
     // "Upload…" only asks; Return there presses Cancel, which has the focus, and Escape
     // closes it too. Nothing is sent.
     for close in ["\n", "\u{1b}"] {
@@ -1858,12 +1899,27 @@ async fn scenario() {
     save_mouse();
     // a write queued: the window waits ("Finishing…"), then quits once it has run
     let before = saves();
+    by_label(&ui, "About RGB GUI").invoke_accessible_default_action();
+    until("About", || about(&ui).is_some()).await;
     save(); // slow (100 ms)
     close();
     assert!(
         ui.window().is_visible() && backend.get_finishing(),
         "closed with a write queued"
     );
+    // the page behind is out of use: pop-ups are closed, and Tab stays on the button (#631)
+    assert!(about(&ui).is_none(), "About is open over the cover");
+    let page = || (backend.get_scenes_page(), backend.get_selected());
+    let shown = page();
+    key(&ui, "\t");
+    key(
+        &ui,
+        &slint::SharedString::from(slint::platform::Key::UpArrow),
+    );
+    assert_eq!(page(), shown, "a key reached the page behind the cover");
+    let button = by_label(&ui, "Close anyway, dropping the device writes still queued");
+    let says = button.accessible_description().unwrap();
+    assert!(says.contains("RGB GUI closes when"), "{says}");
     assert_eq!(quits.get(), 0);
     until("quit after the writes", || quits.get() == 1).await;
     assert_eq!(saves(), before + 1, "quit before the save ran");
@@ -1910,8 +1966,34 @@ async fn scenario() {
     crate::glue::bring_forward(&ui).unwrap();
     close();
     assert_eq!(quits.get(), 4);
-    // an animation upload (#319, the GIF loaded earlier): quitting asks first
     crate::glue::bring_forward(&ui).unwrap();
+    // that GIF's preview (200 ms a frame) plays only in sight: in the tray and minimised, its
+    // timer would wake the app for nobody (#568)
+    select(&ui, "mock:keyboard").await;
+    let next = i_slint_core::platform::duration_until_next_timer_update;
+    let plays = || next().is_some_and(|t| t <= Duration::from_millis(200));
+    let playing = async || {
+        by_label(
+            &ui,
+            "The animation to upload, cropped and scaled to 128 × 128",
+        );
+        sleep(Duration::from_millis(300)).await; // other short timers are over
+        until("the preview plays", plays).await;
+    };
+    playing().await;
+    keep.set(true);
+    close();
+    until("the preview rests in the tray", || !plays()).await;
+    keep.set(false);
+    crate::glue::bring_forward(&ui).unwrap();
+    playing().await;
+    ui.window().set_minimized(true);
+    until("the preview rests, minimised", || !plays()).await;
+    ui.window().set_minimized(false);
+    playing().await;
+    // an animation upload (#319): quitting asks first. A long one, as on a busy PC the steps up to
+    // its cancelling take longer than the 3 s of the GIF loaded earlier.
+    load_gif(&ui, 25).await;
     let uploading = || control(&ui, "mock:keyboard", "animation").on;
     let upload = || backend.invoke_animation_upload("mock:keyboard".into(), "animation".into());
     let cut_short = || {
@@ -1962,6 +2044,7 @@ async fn scenario() {
     assert!(backend.get_unsaved().is_empty() && ui.window().is_visible());
     assert_eq!(quits.get(), 7, "quit over a failed upload");
     // sent whole, with something else unsaved: the question stays, with that alone
+    load_gif(&ui, 3).await;
     upload();
     until("an upload", uploading).await;
     backend.invoke_set_value("mock:mouse".into(), "dpi".into(), 1200.0);
@@ -3136,6 +3219,56 @@ fn press(ui: &AppWindow, id: &str) {
     element(ui, id).invoke_accessible_default_action();
 }
 
+/// #550: the keys pressed while recording become steps of the open macro.
+async fn recording(ui: &AppWindow, connection: &crate::glue::Connection) {
+    use slint::winit_030::winit::keyboard::KeyCode::{Escape, KeyA, Tab};
+    let edit = || ui.global::<Backend>().get_macro_edit();
+    let key = |key, down| connection.key(ui, key, down, false);
+    let id = |part: &str| format!("mock:keyboard/macros/{part}");
+    let note = || element(ui, &id("record-note")).accessible_label().unwrap();
+    ui.global::<Backend>()
+        .invoke_macro_open("mock:keyboard".into(), "macros".into(), 0);
+    let before = edit().steps.row_count();
+    assert!(!key(KeyA, true), "taken with no recording");
+    press(ui, &id("pauses")); // off
+    press(ui, &id("record"));
+    assert!(edit().recording);
+    assert!(note().contains("hold Escape for 2 seconds"), "{}", note());
+    // the steps stay where they are, but nothing edits them
+    let delete = || element(ui, &id("step/0/delete")).accessible_enabled();
+    assert_eq!(delete(), Some(false));
+    let shown = edit().steps;
+    assert!(!key(KeyA, false), "the app saw its press");
+    assert!(key(Tab, true) && key(Tab, false));
+    press(ui, &id("record")); // stop
+    assert!(!edit().recording && edit().dirty);
+    let steps = edit().steps;
+    assert!(steps == shown, "a new model: every row was rebuilt");
+    let added: Vec<_> = steps
+        .iter()
+        .skip(before)
+        .map(|s| (s.usage, s.down))
+        .collect();
+    assert_eq!(added, [(0x0007_002B, true), (0x0007_002B, false)]);
+    assert!(note().contains("2 steps were added"), "{}", note());
+    let key_of = element(ui, &id(&format!("step/{before}/key")));
+    assert_eq!(key_of.accessible_description().as_deref(), Some("Tab"));
+    assert_eq!(delete(), Some(true));
+    // held Escape stops it and isn't recorded
+    press(ui, &id("record"));
+    assert!(key(Escape, true));
+    until("a held Escape to stop it", || !edit().recording).await;
+    assert_eq!(edit().steps.row_count(), before + 2);
+    assert!(key(Escape, false), "its press was kept from the app");
+    // another page does, too
+    press(ui, &id("record"));
+    select(ui, "mock:mouse").await;
+    until("another page to stop it", || !edit().recording).await;
+    select(ui, "mock:keyboard").await;
+    by_label(ui, "Discard the changes to Macro 1").invoke_accessible_default_action();
+    assert!(!edit().dirty && edit().record_note.is_empty());
+}
+
 async fn select(ui: &AppWindow, device: &str) {
     press(ui, &format!("device:{device}"));
     let first = controls(ui, device)
@@ -3147,36 +3280,47 @@ async fn select(ui: &AppWindow, device: &str) {
     }
 }
 
+/// Loads a GIF with that many frames for the keyboard. Its upload takes a second a frame.
+async fn load_gif(ui: &AppWindow, frames: i32) {
+    use image::{Delay, Frame, Rgba, RgbaImage, codecs::gif::GifEncoder};
+    let gif = std::env::temp_dir().join(format!("rgbgui-e2e-{}.gif", std::process::id()));
+    let mut encoder = GifEncoder::new(std::fs::File::create(&gif).unwrap());
+    let colours = [[255, 0, 0, 255], [0, 0, 255, 255], [0, 255, 0, 255]];
+    for c in colours.into_iter().cycle().take(frames as usize) {
+        let picture = RgbaImage::from_pixel(8, 8, Rgba(c));
+        let delay = Delay::from_numer_denom_ms(200, 1);
+        let frame = Frame::from_parts(picture, 0, 0, delay);
+        encoder.encode_frame(frame).unwrap();
+    }
+    drop(encoder); // writes the file's end
+    let backend = ui.global::<Backend>();
+    let path = gif.to_str().unwrap().into();
+    backend.invoke_animation_load("mock:keyboard".into(), "animation".into(), path);
+    until("animation loaded", || {
+        backend.get_animation().count == frames
+    })
+    .await;
+    std::fs::remove_file(&gif).unwrap();
+}
+
 /// The animation picker (#319): nothing is sent unasked, an upload shows its progress and can be
 /// cancelled, and other devices take changes meanwhile.
 async fn animation(ui: &AppWindow) {
     const ID: &str = "mock:keyboard/animation";
     let backend = ui.global::<Backend>();
     let now = || control(ui, "mock:keyboard", "animation");
-    let gif = std::env::temp_dir().join(format!("rgbgui-e2e-{}.gif", std::process::id()));
-    {
-        use image::{Delay, Frame, Rgba, RgbaImage, codecs::gif::GifEncoder};
-        let mut encoder = GifEncoder::new(std::fs::File::create(&gif).unwrap());
-        for c in [[255, 0, 0, 255], [0, 0, 255, 255], [0, 255, 0, 255]] {
-            let picture = RgbaImage::from_pixel(8, 8, Rgba(c));
-            let delay = Delay::from_numer_denom_ms(200, 1);
-            let frame = Frame::from_parts(picture, 0, 0, delay);
-            encoder.encode_frame(frame).unwrap();
-        }
-    }
-    let load = |path: &str| {
-        backend.invoke_animation_load("mock:keyboard".into(), "animation".into(), path.into())
-    };
-    load("/no/such.gif");
+    backend.invoke_animation_load(
+        "mock:keyboard".into(),
+        "animation".into(),
+        "/no/such.gif".into(),
+    );
     until("a load error", || !backend.get_animation().error.is_empty()).await;
     assert!(
         !element(ui, &format!("{ID}/upload"))
             .accessible_enabled()
             .unwrap()
     );
-    load(gif.to_str().unwrap());
-    until("animation loaded", || backend.get_animation().count == 3).await;
-    std::fs::remove_file(&gif).unwrap();
+    load_gif(ui, 3).await;
     let edit = backend.get_animation();
     assert_eq!(
         (&*edit.facts, &*edit.time),
@@ -3196,6 +3340,19 @@ async fn animation(ui: &AppWindow) {
         untouched,
         "a new frame of the preview touches the page's layout"
     );
+
+    // no upload while the box names another file than the one loaded (#621)
+    let can_upload = || element(ui, &format!("{ID}/upload")).accessible_enabled();
+    assert_eq!(can_upload(), Some(true));
+    let file = element(ui, &format!("{ID}/path"));
+    file.set_accessible_value("/another.gif");
+    assert_eq!(
+        can_upload(),
+        Some(false),
+        "it would send the GIF loaded before"
+    );
+    file.set_accessible_value(edit.path.clone());
+    assert_eq!(can_upload(), Some(true));
 
     // the time and what it costs are named before anything is sent; Return cancels
     let ask = || press(ui, &format!("{ID}/upload"));
@@ -3231,7 +3388,7 @@ async fn animation(ui: &AppWindow) {
     assert!(now().on, "the change ended the upload");
 
     until("the upload to finish", || !now().on).await;
-    assert_eq!(now().text, "Sent 3 frames.");
+    assert_eq!(now().text, "Sent 3 frames in the last upload.");
 
     // the same button cancels, and says what is left on the keyboard
     ask();
