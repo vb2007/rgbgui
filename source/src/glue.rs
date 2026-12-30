@@ -702,17 +702,8 @@ fn scenes_page(ui: &AppWindow, link: &Arc<Mutex<Link>>, state: &Arc<Mutex<TraySt
     });
     let st = state.clone();
     backend.on_scene_name_check(move |name, _count| {
-        let state = st.lock().unwrap();
-        let known = state.saved.iter().any(|(n, _)| *n == name.as_str());
-        match rgbgui::scene::valid_name(&name) {
-            Err(e) => e.into(),
-            Ok(()) if !known && state.saved.len() >= rgbgui::scene::MAX_SAVED => format!(
-                "{} scenes are saved already: delete one first",
-                rgbgui::scene::MAX_SAVED
-            )
-            .into(),
-            Ok(()) => SharedString::new(),
-        }
+        let checked = rgbgui::scene::can_save(&st.lock().unwrap().saved, &name);
+        checked.err().unwrap_or_default().into()
     });
     let st = state.clone();
     backend.on_scene_saved_index(move |name| {
@@ -735,7 +726,7 @@ fn scenes_page(ui: &AppWindow, link: &Arc<Mutex<Link>>, state: &Arc<Mutex<TraySt
             return;
         };
         let page = st.lock().unwrap().saved.clone();
-        let saved = rgbgui::scene::save_named(&mut page.clone(), &name, scene).and_then(|()| {
+        let saved = rgbgui::scene::can_save(&page, &name).and_then(|()| {
             rgbgui::scene::store_saved(&page, &name, Some(scene)).map_err(|e| e.to_string())
         });
         match saved {

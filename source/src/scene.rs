@@ -269,22 +269,14 @@ pub fn saved_to(saved: &[(String, Scene)]) -> BTreeMap<String, String> {
     saved.iter().map(|(n, s)| (n.clone(), to_text(s))).collect()
 }
 
-/// Saves `scene` as `name` (replacing a scene of that name), keeping the list in name order.
-/// Refused for an invalid name, or a new name once `MAX_SAVED` scenes exist.
-pub fn save_named(
-    saved: &mut Vec<(String, Scene)>,
-    name: &str,
-    scene: Scene,
-) -> Result<(), String> {
+/// Whether a scene can be saved as `name` beside `saved`: not with an invalid name, or a new one
+/// once `MAX_SAVED` scenes exist.
+pub fn can_save(saved: &[(String, Scene)], name: &str) -> Result<(), String> {
     valid_name(name)?;
-    match saved.binary_search_by(|(n, _)| n.as_str().cmp(name)) {
-        Ok(i) => saved[i].1 = scene,
-        Err(_) if saved.len() >= MAX_SAVED => {
-            return Err(format!(
-                "{MAX_SAVED} scenes are saved already: delete one first"
-            ));
-        }
-        Err(i) => saved.insert(i, (name.to_string(), scene)),
+    if saved.len() >= MAX_SAVED && !saved.iter().any(|(n, _)| n == name) {
+        return Err(format!(
+            "{MAX_SAVED} scenes are saved already: delete one first"
+        ));
     }
     Ok(())
 }
@@ -590,20 +582,16 @@ mod tests {
     }
 
     #[test]
-    fn save_named_replaces_inserts_in_order_and_refuses_past_the_cap() {
-        let mut saved = Vec::new();
-        save_named(&mut saved, "night", Scene::Off).unwrap();
-        save_named(&mut saved, "day", Scene::Rainbow).unwrap();
-        save_named(&mut saved, "night", Scene::Static([1, 1, 1])).unwrap();
-        let names: Vec<&str> = saved.iter().map(|s| s.0.as_str()).collect();
-        assert_eq!(names, ["day", "night"]);
-        assert_eq!(saved[1].1, Scene::Static([1, 1, 1]));
-        assert!(save_named(&mut saved, "Off", Scene::Off).is_err());
-        for i in saved.len()..MAX_SAVED {
-            save_named(&mut saved, &format!("s{i:02}"), Scene::Off).unwrap();
-        }
-        assert!(save_named(&mut saved, "one-more", Scene::Off).is_err());
-        assert!(save_named(&mut saved, "day", Scene::Off).is_ok()); // replacing is fine at the cap
+    fn at_the_limit_only_a_known_name_can_be_saved() {
+        let mut saved: Vec<_> = (1..MAX_SAVED)
+            .map(|i| (format!("s{i:02}"), Scene::Off))
+            .collect();
+        assert_eq!(can_save(&saved, "one-more"), Ok(()));
+        assert!(can_save(&saved, "Off").is_err(), "not a name");
+        saved.push(("day".into(), Scene::Rainbow));
+        let e = can_save(&saved, "one-more").unwrap_err();
+        assert!(e.contains("delete one first"), "{e}");
+        assert_eq!(can_save(&saved, "day"), Ok(()));
     }
 
     #[test]
