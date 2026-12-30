@@ -188,7 +188,7 @@ On its cable (USB `046d:c08d`).
 - The active onboard profile: 5 DPI levels, the default and sniper level, report rate, the lighting of the DPI lights and the logo (effect, colour, period, brightness) and the 11 buttons (left click stays left click; only its G-Shift action can change)
 - "G-Shift buttons": what each button does while a button set to G-Shift is held, where the mouse reports them
 - Button actions: mouse buttons, DPI and profile functions, G-Shift, media, browser and system keys (such as browser back, calculator and lock screen), shortcuts (such as copy, Alt+Tab and new tab), a key with modifiers, or one of the macros 1–10
-- Macros of keys, media keys, delays, vertical scrolling and pointer moves, all tried on the mouse
+- Macros of keys, media keys, mouse buttons, delays, scrolling (also sideways) and pointer moves. All were tried on the mouse; of the mouse buttons, only the left one.
 - The current DPI level, switching profiles and loading the factory settings
 - Read-only: battery and firmware
 
@@ -199,8 +199,6 @@ On its cable (USB `046d:c08d`).
 - If the connection is lost in the middle of a Save, press "Save to mouse" again to repair the profile. This was tried on a simulated mouse only.
 - Picking a profile marked "(off)" turns it on in the mouse's memory at once. The app can't turn it off again.
 - The current DPI level and the macros don't wait: each is written to the mouse as soon as you apply it. If another program changed the macro meanwhile, the app says so before it replaces it.
-
-**Planned:** mouse buttons and sideways scrolling in macros ([#24](https://github.com/vb2007/rgbgui/issues/24)).
 
 ### Headset: Logitech G733
 
@@ -221,16 +219,14 @@ Through its receiver (USB `046d:0afe`).
 
 HyperX Fury and FURY Beast DDR4 RGB sticks (SMBus address `0x27`), on a board with an Intel 700-series chipset.
 
-- Effects: static, blink, heartbeat, comet, comet in random colours, bounce, cycle, rainbow or off, with colour, brightness and timings
-- A colour or a blink for each LED of each stick
+- Effects: static, blink, heartbeat, comet, bounce, cycle, rainbow or off, with colour, brightness and timings. Blink, comet and bounce also come in random colours
+- A colour for each LED of each stick: steady, blinking, or moving down or up the stick
 - Reset to factory
 
 **Good to know**
 
 - The sticks don't keep their lighting: after a full power-off they start in the factory rainbow ([#43](https://github.com/vb2007/rgbgui/issues/43)). Restoring it is planned ([#287](https://github.com/vb2007/rgbgui/issues/287)).
 - Each change is sent twice, because one stick sometimes misses part of a write ([#64](https://github.com/vb2007/rgbgui/issues/64)).
-
-**Planned:** the remaining protocol experiments ([#71](https://github.com/vb2007/rgbgui/issues/71)).
 
 ### Motherboard: Gigabyte Z790 AORUS ELITE DDR4
 
