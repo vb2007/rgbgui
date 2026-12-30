@@ -1398,6 +1398,13 @@ async fn scenario() {
     let logo = || control(&ui, "mock:mouse", "color").color;
     by_label(&ui, "Preset #ff0000").invoke_accessible_default_action();
     until("logo red", || logo() == rgb(255, 0, 0)).await;
+    // white has no hue of its own: the one before stays (#648)
+    for preset in ["Preset #0000ff", "Preset #ffffff"] {
+        by_label(&ui, preset).invoke_accessible_default_action();
+        assert_eq!(by_label(&ui, "Hue").accessible_value().unwrap(), "240");
+    }
+    by_label(&ui, "Preset #ff0000").invoke_accessible_default_action();
+    until("logo red again", || logo() == rgb(255, 0, 0)).await;
     for (field, dpi) in [("Hue", "850"), ("Saturation and brightness", "900")] {
         by_label(&ui, field)
             .single_click(PointerEventButton::Middle)
