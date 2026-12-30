@@ -32,6 +32,8 @@ export component ActionPicker inherits VerticalLayout {
 
         RadioGroup {
             orientation: horizontal;
+            // as wide as the list below, or as both choices need: a click beside them counts
+            max-width: max(480px, self.min-width);
             enabled: root.enabled;
             accessible-label: title.text;
 
