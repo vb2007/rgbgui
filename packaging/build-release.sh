@@ -138,7 +138,8 @@ fi
 # Fixed owner, order and dates, so the same commit packs to the same bytes.
 # safe.directory: in release.yml's container the checkout belongs to another user.
 mtime=$(git -c safe.directory='*' log -1 --format=%cI 2>/dev/null || date -u +%FT%TZ)
-tar -C dist --sort=name --owner=0 --group=0 --numeric-owner --mtime="$mtime" -cf - "$name" | gzip -n >"$out.tar.gz"
+tar -C dist --sort=name --owner=0 --group=0 --numeric-owner --mtime="$mtime" -cf "$out.tar" "$name"
+gzip -nf "$out.tar" # not through a pipe, which would hide that tar failed (#678)
 rm -r "$out"
 (cd dist && sha256sum "$name.tar.gz" >SHA256SUMS)
 sed "s/@VERSION@/$version/g" packaging/release-notes.md >dist/release-notes.md
