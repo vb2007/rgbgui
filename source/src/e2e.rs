@@ -410,7 +410,6 @@ async fn scenario() {
         ControlKind::PerKey,
         ControlKind::Strip,
         ControlKind::PerKeyValue,
-        ControlKind::ButtonMap,
         ControlKind::KeyMap,
         ControlKind::Picture,
         ControlKind::Animation,
@@ -457,13 +456,8 @@ async fn scenario() {
     })
     .await;
     set(&ui, "mock:mouse/buttons/5", "Disabled");
-    until("binding", || {
-        control(&ui, "mock:mouse", "buttons")
-            .bindings
-            .row_data(5)
-            .unwrap()
-            .action
-            == 7
+    until("button set", || {
+        value(&ui, "mock:mouse/buttons/5") == "Disabled"
     })
     .await;
 
@@ -836,6 +830,19 @@ async fn scenario() {
             .to_string()
     };
     assert!(summary().contains("3 steps"), "{}", summary());
+    // #749: the list of slots changes, as when the macros load: still none is picked
+    let slot_box = || by_label(&ui, "Macros slot").accessible_description();
+    assert_eq!(slot_box().as_deref(), Some("none picked"));
+    let read = control(&ui, "mock:keyboard", "macros");
+    let loading = Control {
+        slots: slint::ModelRc::from(["Macro 1 — not read", "Macro 2 — empty"].map(Into::into)),
+        ..read.clone()
+    };
+    for c in [loading, read] {
+        replace(&ui, "mock:keyboard", c);
+        sleep(Duration::from_millis(100)).await;
+        assert_eq!(slot_box().as_deref(), Some("none picked"));
+    }
     ui.global::<Backend>()
         .invoke_macro_open("mock:keyboard".into(), "macros".into(), 0);
     by_label(&ui, "Add a step to Macro 1").invoke_accessible_default_action();
@@ -1185,24 +1192,6 @@ async fn scenario() {
     press(&ui, "mock:keyboard/key-mode/2");
     assert_eq!((apply(), says("1 key selected")), (Some(true), 1));
     assert_eq!(says("No keys selected"), none - 1);
-    // a mouse's keys are buttons (#502)
-    let rows = devices(&ui)
-        .into_iter()
-        .find(|d| d.id == "mock:keyboard")
-        .unwrap()
-        .controls;
-    let at = rows.iter().position(|c| c.id == "key-mode").unwrap();
-    let keys = rows.row_data(at).unwrap();
-    rows.set_row_data(
-        at,
-        Control {
-            of_buttons: true,
-            ..keys.clone()
-        },
-    );
-    by_label(&ui, "Apply Key mode to selected buttons");
-    assert_eq!(says("1 button selected"), 1);
-    rows.set_row_data(at, keys);
     by_label(&ui, "Apply Key mode to selected keys").invoke_accessible_default_action();
     until("key mode applied", || {
         let key = control(&ui, "mock:keyboard", "key-mode")
@@ -1401,31 +1390,22 @@ async fn scenario() {
         control(&ui, "mock:mouse", "rate").index == 3
     })
     .await;
-    // set-binding: the same on a button-map row (Left click → Right click)
+    // apply-action on a mouse's page, where the keys are called buttons (#502)
     element(&ui, "mock:mouse/buttons/0")
         .single_click(PointerEventButton::Left)
         .await;
-    key(&ui, &down);
-    key(&ui, &enter);
-    until("binding", || {
-        control(&ui, "mock:mouse", "buttons")
-            .bindings
-            .row_data(0)
-            .unwrap()
-            .action
-            == 1
-    })
-    .await;
-    // the row also changes locally at once; check it survives the device's next reply
+    assert_eq!(says("1 button selected, no action picked"), 1);
+    by_label(&ui, "Right click").invoke_accessible_default_action();
+    by_label(
+        &ui,
+        "Apply the picked action to the buttons selected in Buttons",
+    )
+    .invoke_accessible_default_action();
+    let left = || value(&ui, "mock:mouse/buttons/0");
+    until("left button set", || left() == "Right click").await;
+    // the key also changes locally at once; check it survives the device's next reply
     roundtrip(&ui, "mock:mouse", "dpi", "800").await;
-    assert_eq!(
-        control(&ui, "mock:mouse", "buttons")
-            .bindings
-            .row_data(0)
-            .unwrap()
-            .action,
-        1
-    );
+    assert_eq!(left(), "Right click");
     // last: the picker popup stays open after a pick
     // set-color: open the swatch's picker and press a preset
     press(&ui, "mock:mouse/color");
@@ -1893,7 +1873,19 @@ async fn scenario() {
     press(&ui, "device:mock:keyboard");
     until("device page", || find(&ui, "scenes/kind").is_none()).await;
 
-    // Closing (#81, #68). The tray itself isn't created here: it would register on the real
+    // Closing hides the window only once the icon has been shown (#750). This one never is: it's
+    // hidden before the event loop's next turn, and so never registers on the real session bus.
+    let tray = crate::Tray::new().unwrap();
+    tray.hide().unwrap();
+    assert!(!crate::glue::hides_to_tray(&tray, || true));
+    tray.set_shown(true);
+    assert!(crate::glue::hides_to_tray(&tray, || true));
+    assert!(!crate::glue::hides_to_tray(&tray, || false));
+    tray.set_close_to_tray(false);
+    assert!(!crate::glue::hides_to_tray(&tray, || true));
+    drop(tray);
+
+    // Closing (#81, #68). The app's tray isn't created here: it would register on the real
     // session bus. With keep-running on, the window hides and nothing quits; otherwise it
     // quits, but only once queued device writes have run ("Finishing device writes…"), and a
     // show request meanwhile cancels the close.
@@ -2531,7 +2523,9 @@ async fn page_keys(ui: &AppWindow) {
         press_key(Key::PageDown);
         until(&format!("{at}: a page down"), || y(id) != top).await;
         press_key(Key::PageUp);
-        until(&format!("{at}: a page up"), || y(id) == top).await;
+        // near enough: the way down and up again can leave a rounding error
+        let back = || y(id).zip(top).is_some_and(|(y, top)| (y - top).abs() < 0.5);
+        until(&format!("{at}: a page up"), back).await;
     };
     const PAGE: &str = "DevicePage::list";
     select(ui, "mock:keyboard").await; // so that the mouse's page starts at its top
@@ -3831,7 +3825,7 @@ async fn number_boxes(ui: &AppWindow) {
         ("step/0/dx", -32768.0, 32767.0, 1.0),
         ("step/0/dy", -32768.0, 32767.0, 1.0),
         ("step/1/button", 1.0, 5.0, 1.0),
-        ("step/3/delay", 0.0, 60000.0, 10.0),
+        ("step/3/delay", 0.0, 65535.0, 10.0),
         ("repeat", 1.0, 65535.0, 1.0),
     ]
     .map(|(field, min, max, step)| (id(field), min, max, step));

@@ -3271,14 +3271,15 @@ fn reset_controls(
 /// The file in the backup folder listing what the last restore left out, one item a line.
 const NOT_RESTORED: &str = "not-restored.txt";
 
-/// The "Not restored" readout: the items, or when they don't fit its 52 characters, how many
-/// and the file that lists them all.
-fn left_readout(left: &[String]) -> String {
+/// The "Not restored" readout, which wraps: the items, or when they take over 120 characters,
+/// how many and the file in the backup folder `dir` that lists them all.
+fn left_readout(left: &[String], dir: &std::path::Path) -> String {
     let all = left.join(", ");
-    if all.len() <= 52 {
+    if all.len() <= 120 {
         all
     } else {
-        format!("{} items, listed in {NOT_RESTORED}", left.len())
+        let list = dir.join(NOT_RESTORED);
+        format!("{} items, listed in {}", left.len(), list.display())
     }
 }
 
@@ -4002,10 +4003,11 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
     /// The keyboard's factory reset (#183), after a backup of everything it loses that this
     /// driver can read; a backup that can't be read or written refuses it. From the SET on the
     /// board may have reset, whatever the result, so every cache goes and the link stays shut
-    /// for `RESET_QUIET`. The key-mode marks go once the SET went through: the reset cleared
-    /// F10's toggle (2026-12-30), and every mode is a byte of that same record. After a failed
-    /// SET they stay: a wrong one only blocks Fn and refuses non-mode changes on that key until
-    /// its Key mode is picked again.
+    /// for `RESET_QUIET`. After a SET that went through, that time is waited out here, so the
+    /// read that follows finds the keyboard, and no error (#751). The key-mode marks go once the
+    /// SET went through: the reset cleared F10's toggle (2026-12-30), and every mode is a byte
+    /// of that same record. After a failed SET they stay: a wrong one only blocks Fn and refuses
+    /// non-mode changes on that key until its Key mode is picked again.
     fn factory_reset(&mut self) -> io::Result<()> {
         if let Some(dir) =
             latest_reset_backup(&self.reset_root).filter(|d| !d.join(RESTORED).exists())
@@ -4128,6 +4130,9 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
         self.restore_note.clear();
         self.restore_left.clear();
         self.reset_until = Some(self.clock.now() + RESET_QUIET);
+        if sent.is_ok() {
+            self.clock.sleep(RESET_QUIET);
+        }
         sent.map_err(|e| {
             let why = format!("the reset was sent, and the keyboard may have reset anyway ({e})");
             io::Error::new(e.kind(), why)
@@ -4148,7 +4153,11 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
                 "no factory-reset backup to restore from",
             )
         })?;
-        let backup = ResetBackup::load(&dir)?;
+        let backup = ResetBackup::load(&dir).map_err(|e| {
+            let why = "so nothing was restored. Put the file back, or move that folder elsewhere \
+                       to reset without it";
+            refusal(e.kind(), format!("{e}, {why}"))
+        })?;
         self.link()?; // a reopen empties the caches, so check what's loaded after it
         if !self.all_loaded() {
             return Err(refusal(
@@ -4209,7 +4218,7 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
         } else {
             std::fs::write(list, left.join("\n") + "\n")
         };
-        self.restore_left = left_readout(&left);
+        self.restore_left = left_readout(&left, &dir);
         // ran to the end: a new reset may now back up over this one
         std::fs::write(dir.join(RESTORED), b"").map_err(|e| {
             io::Error::other(format!(
@@ -8516,10 +8525,10 @@ mod tests {
         assert_eq!(backup.macros.len(), usize::from(MACRO_SLOTS));
         let names: Vec<_> = backup.settings.iter().map(|(n, _)| n.as_str()).collect();
         assert_eq!(names, SETTINGS);
-        // resting: no reopen until the quiet is over
-        assert_eq!(dev.link().err().unwrap().kind(), io::ErrorKind::WouldBlock);
-        dev.clock.0.set(dev.clock.0.get() + RESET_QUIET);
-        assert_ne!(dev.link().err().unwrap().kind(), io::ErrorKind::WouldBlock);
+        // the quiet was waited out, all of it, so the read that follows opens the keyboard again
+        assert_eq!(dev.clock.now(), dev.pacing.last_transfer + RESET_QUIET);
+        let e = dev.controls().err().unwrap(); // the sim can't be reopened
+        assert_ne!(e.kind(), io::ErrorKind::WouldBlock, "{e}");
         // the SET reports an error: the keyboard may have reset anyway
         let mut dev = sim_loaded(&replies);
         dev.modes_key = format!("reset-values-{}", std::process::id());
@@ -8534,6 +8543,10 @@ mod tests {
         assert_eq!(known(&dev), ([false; 3], [false; 2]));
         let kept = [dev.marks, load_marks(&dev.modes_key)];
         assert_eq!(kept.map(|m| m.unwrap()[60]), [tapped; 2], "maybe no reset");
+        // no reopen until the quiet is over
+        assert_eq!(dev.link().err().unwrap().kind(), io::ErrorKind::WouldBlock);
+        dev.clock.0.set(dev.clock.0.get() + RESET_QUIET);
+        assert_ne!(dev.link().err().unwrap().kind(), io::ErrorKind::WouldBlock);
         let _ = std::fs::remove_dir_all(&dev.reset_root);
         // a backup that can't be written refuses the reset: nothing sent
         let mut dev = sim_loaded(&replies);
@@ -8757,7 +8770,14 @@ mod tests {
         // damaged: refused before anything is read or sent
         backup.save(&dir).unwrap();
         std::fs::write(dir.join("settings.txt"), "").unwrap();
-        assert!(dev.set("factory_restore", &Value::Trigger).is_err());
+        let e = dev.set("factory_restore", &Value::Trigger).unwrap_err();
+        assert!(is_refusal(&e), "{e}");
+        let e = e.to_string();
+        assert!(
+            e.contains("settings.txt is missing or damaged, so nothing was restored"),
+            "{e}"
+        );
+        assert!(e.contains("move that folder elsewhere"), "{e}");
         assert!(sim_sets(&dev).is_empty() && dev.restore_note.is_empty());
         // whole: the debounce goes, Fn is refused, and three items are left out
         std::fs::remove_dir_all(&dir).unwrap();
@@ -8996,14 +9016,18 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dev.reset_root);
     }
 
-    /// A list too long for the readout's 52 characters: how many, and the file with them all.
+    /// A few keys are named; of a longer list the readout says how many, and where the file is.
     #[test]
     fn a_long_not_restored_list_points_at_its_file() {
         let left = vec!["right Shift (Layer 2)".to_string(); 384];
-        let shown = left_readout(&left);
-        assert_eq!(shown, "384 items, listed in not-restored.txt");
-        assert!(shown.len() <= 52);
-        assert_eq!(left_readout(&left[..2]), left[..2].join(", "));
+        let dir = std::path::Path::new("/backup/ak820max-reset-100");
+        assert_eq!(
+            left_readout(&left, dir),
+            "384 items, listed in /backup/ak820max-reset-100/not-restored.txt"
+        );
+        let refused = ["F10 (Layer 1)", "F11 (Layer 1)", "F12 (Layer 2)"]
+            .map(|key| format!("{key} (reads back different)"));
+        assert_eq!(left_readout(&refused, dir), refused.join(", "));
     }
 
     /// A second reset before a restore would back up the factory state over the real backup:
@@ -9375,8 +9399,8 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let made = backup_time(1_797_960_000); // 2026-12-22 17:20 UTC
         assert!(made.starts_with("2026-12-2") && made.len() == 16, "{made}");
-        // unrestored, then restored: every readout but the wrapping list fits its 52 characters
-        let left = left_readout(&vec!["key-mode rows".to_string(); 9]);
+        // unrestored, then restored: every readout but the wrapping lists fits its 52 characters
+        let left = left_readout(&vec!["key-mode rows".to_string(); 9], &dir);
         let unrestored = reset_controls(true, Some(&dir), "Changes restored: 3", &left);
         std::fs::write(dir.join(RESTORED), b"").unwrap();
         let c = reset_controls(true, Some(&dir), "Changes restored: 3", &left);
@@ -9384,7 +9408,8 @@ mod tests {
         assert!(!c.iter().any(|c| c.id == "reset_wait"));
         for c in c.iter().chain(&unrestored) {
             if let Kind::Readout(t) = &c.kind {
-                assert!(c.id == "reset_lost" || t.len() <= 52, "{}: {t}", c.id);
+                let wraps = ["reset_lost", "restore_left"].contains(&&*c.id);
+                assert!(wraps || t.len() <= 52, "{}: {t}", c.id);
             }
         }
         let _ = std::fs::remove_dir_all(root);

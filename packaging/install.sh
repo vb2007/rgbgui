@@ -11,7 +11,7 @@ usage() {
     echo "helper's units to work. The fan helper (rgbgui-fand) is installed but not enabled."
     echo "--autostart restores your saved device settings at login (rgbgui --apply), through"
     echo "your autostart folder; --no-autostart removes that. Without either it asks in a"
-    echo "terminal, and otherwise leaves it as it was (off on a first install)."
+    echo "terminal, if run through sudo or doas, and otherwise leaves it as it was (off on a first install)."
     echo "--destdir DIR is for making packages: it only puts the files, under DIR, and stops."
 }
 
@@ -133,7 +133,11 @@ as_user() { if [ "$user" = root ]; then "$@"; else runuser -u "$user" -- "$@"; f
 off_in_desktop() {
     as_user grep -qsE '^[[:space:]]*(Hidden[[:space:]]*=[[:space:]]*true|X-(GNOME|MATE)-Autostart-enabled[[:space:]]*=[[:space:]]*false)[[:space:]]*$' "$entry"
 }
-enabled() { as_user test -f "$entry" && ! off_in_desktop; }
+# One without an Exec line, as a full disk leaves it, starts nothing (#752).
+enabled() {
+    as_user test -f "$entry" && ! off_in_desktop &&
+        as_user head -c 65536 -- "$entry" | grep -aqE '^[[:space:]]*Exec[[:space:]]*='
+}
 if [ "$user" != root ] && ! command -v runuser >/dev/null; then
     echo "warning: runuser (util-linux) isn't installed; skipped the login autostart" >&2
     home=
@@ -175,6 +179,10 @@ at_login="$at_login Desktops that
 follow XDG autostart (GNOME, KDE, Xfce, and Hyprland when started with uwsm) run it; with
 others, run rgbgui --apply from their own config (the README has the lines for Hyprland)."
 off="No login autostart: run $again to restore saved settings at login."
+if [ "$user" = root ]; then
+    off="No login autostart for root. Your own, if you have one, stays as it is; to set it up anew:
+$again"
+fi
 # The program of another copy in the entry, also inside another command; nothing if it names this one
 # too, as the other path can be a folder or a log then. Read as the user, and only its start, as in
 # uninstall.sh's starts_ours.
@@ -186,6 +194,8 @@ other_copy() {
         case $word in
             /*/rgbgui)
                 if [ "$(realpath -m -- "$word")" = "$ours" ]; then return 0; fi
+                # a folder or a log file of that name (#752); a program that is gone still counts
+                if [ -d "$word" ] || { [ -f "$word" ] && [ ! -x "$word" ]; }; then continue; fi
                 first=${first:-$word} ;;
         esac
     done
@@ -233,7 +243,7 @@ ENTRY
     elif off_in_desktop; then
         login="The login autostart $entry is turned off in your desktop's settings; kept as it is."
     else
-        echo "warning: couldn't read $entry as $user; left as it is" >&2
+        echo "warning: $entry can't be read as $user, or starts nothing; left as it is" >&2
         login=$off
     fi ;;
 esac
@@ -294,7 +304,8 @@ esac
 if [ -n "$read_here" ]; then
     for f in /etc/udev/rules.d/70-rgbgui.rules /etc/modules-load.d/rgbgui-i2c.conf; do
         if [ -e "$f" ]; then
-            echo "warning: $f, from an earlier setup by hand, overrides the installed copy; delete it to use this release's." >&2
+            echo "warning: $f overrides the installed copy. If you put it there because devices showed" >&2
+            echo "\"No permission\", copy this release's file over it; otherwise delete it." >&2
         fi
     done
     next="Next: log out and back in, or reboot, so your user can open the devices. Access goes
