@@ -1,4 +1,5 @@
-//! One app instance per user, so two workers never drive the same devices at once (#105).
+//! One app instance per user, so two workers of one user never drive the same devices at once
+//! (#105). Another user's instance isn't noticed.
 //!
 //! The first instance holds an exclusive lock on `<name>.lock` in the runtime directory and
 //! listens on `<name>.sock` beside it. A later launch finds the lock taken and connects: the

@@ -279,6 +279,8 @@ if [ -z "$other" ] && [ -n "$found$purge" ]; then
     if [ "$user" = root ]; then
         echo "The uninstaller doesn't know your user name, so it looked only for root's own settings and"
         echo "login autostart. Yours are in ~/.config/rgbgui and ~/.config/autostart/rgbgui-apply.desktop."
+        echo "If you turned on rgbgui-apply.service, a later install turns it on again, unless you run this as"
+        echo "yourself: rm ~/.config/systemd/user/graphical-session.target.wants/rgbgui-apply.service"
     fi
     if pgrep -x rgbgui >/dev/null 2>&1; then
         echo "RGB GUI is still running: quit it (in its tray menu, if there is one) or log out. Until then it"

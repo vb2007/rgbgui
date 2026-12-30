@@ -47,7 +47,7 @@ From v1.3.0 on, it also installs the [fan helper](#fan-helper), turned off.
 
 Run in a terminal through `sudo` or `doas`, the installer also asks whether to restore your saved device settings at login. Yes puts `rgbgui-apply.desktop`, which runs `rgbgui --apply`, in `~/.config/autostart` of the user who ran `sudo` (or in `$XDG_CONFIG_HOME/autostart`, if you pass that variable through `sudo`). The file is written as that user. GNOME, KDE and Xfce run it, and so does Hyprland when started with uwsm; for other desktops there is a systemd unit ([Restoring settings at login](#restoring-settings-at-login)). `--autostart` or `--no-autostart` answers without asking. Without a terminal or either option, it's off on a first install, and a reinstall keeps your choice, including an entry you turned off in your desktop's settings. An entry you edited by hand stays as it is, unless it starts a copy in another folder or you give `--autostart`, which writes it anew.
 
-RGB GUI runs once per user, so two copies never drive the same devices at the same time. Starting it again, from the app menu or a terminal, brings the running window forward instead of opening a second one. On Wayland the compositor decides whether that focuses the window or only marks it as wanting attention; on Hyprland, `misc:focus_on_activate` makes it focus. Demo mode (`RGBGUI_MOCK=1`) doesn't take part.
+RGB GUI runs once per user, so your own copies never drive the same devices at the same time. It doesn't notice another user's copy: quit it from the tray before you switch users, or both copies can write to the same devices. Starting it again, from the app menu or a terminal, brings the running window forward instead of opening a second one. On Wayland the compositor decides whether that focuses the window or only marks it as wanting attention; on Hyprland, `misc:focus_on_activate` makes it focus. Demo mode (`RGBGUI_MOCK=1`) doesn't take part.
 
 RGB GUI looks for devices only when it starts, so quit it and start it again after you plug in a new device or move one to another USB port. A device plugged back into the same port is found again by itself.
 
@@ -129,7 +129,7 @@ Before 0.55, `hyprland.conf` takes the same binds as `bind = SUPER, F9, exec, rg
 There are two ways to set it up, and you need only one:
 
 - **An autostart entry**, for desktops that run XDG autostart (GNOME, KDE, Xfce, and Hyprland when started with uwsm): `sudo ./install.sh --autostart` ([Install from a release](#install-from-a-release)).
-- **A systemd user unit**, from v1.4.0 on, for other desktops, such as Hyprland without uwsm, and for the Arch package on any desktop. Run `systemctl --user enable rgbgui-apply.service` as yourself, without `sudo`; nothing else is needed. It works if your session starts `graphical-session.target`: `systemctl --user is-active graphical-session.target` says "active" while you're logged in. `systemctl --user disable rgbgui-apply.service` turns it off.
+- **A systemd user unit**, from v1.4.0 on, for other desktops, such as Hyprland without uwsm, and for the Arch package on any desktop. Run `systemctl --user enable rgbgui-apply.service` as yourself, without `sudo`; nothing else is needed, unless you set `XDG_CONFIG_HOME` in your shell's profile or your desktop's config: systemd doesn't read those, so set it in `~/.config/environment.d/rgbgui.conf` as well (`XDG_CONFIG_HOME=/path/to/folder`), then log in again. It works if your session starts `graphical-session.target`: `systemctl --user is-active graphical-session.target` says "active" while you're logged in. `systemctl --user disable rgbgui-apply.service` turns it off.
 
 If both are on, nothing breaks: the later one leaves the work to the first, or writes the same settings once more.
 
@@ -310,7 +310,7 @@ Valve's Steam Controller, through its wireless puck (USB `28de:1304`).
 
 - Temperatures of the CPU, motherboard, NVMe drives and network adapter, fan speeds, and PWM channels with their mode, wherever the kernel has a driver for them
 - The temperature and fan speeds of an NVIDIA graphics card, through NVIDIA's driver
-- A curve for each NVIDIA GPU fan: Automatic, Quiet, Balanced, Performance, Full speed or Custom. Custom starts from the curve that was on before, and has a slider for the speed at 40, 50, 60, 70 and 80 °C; from 85 °C on it's always full speed. It needs the optional [fan helper](#fan-helper).
+- A curve for each NVIDIA GPU fan: Automatic, Quiet, Balanced, Performance, Full speed or Custom. Custom starts from the curve that was on before (from Automatic: Balanced), and has a slider for the speed at 40, 50, 60, 70 and 80 °C; from 85 °C on it's always full speed. Picking another curve replaces your own speeds. It needs the optional [fan helper](#fan-helper).
 
 **Good to know**
 

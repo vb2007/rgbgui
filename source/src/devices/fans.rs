@@ -191,7 +191,8 @@ const NO_FANS: &str = "the fan helper found no fan it can control. After an upda
 const FAN: &str = "fand:";
 const CURVE: &str = ".curve";
 const OWN_HELP: &str = "From 85 °C on, the fan always runs at full speed. A slider moves the \
-     others along where needed, so that the fan never slows down as it gets hotter.";
+     others along where needed, so that the fan never slows down as it gets hotter. Picking \
+     another curve replaces these speeds.";
 
 /// The slider of the control id's end `.40`, by its place in `OWN`.
 fn own_at(id: &str) -> Option<usize> {
@@ -312,7 +313,7 @@ fn why_beside(e: &io::Error, others: &[String]) -> String {
         // the helper's own refusal
         io::ErrorKind::Other => e.to_string(),
         io::ErrorKind::PermissionDenied => {
-            "join the rgbgui group, then log in again: sudo usermod -aG rgbgui $USER".into()
+            "join the rgbgui group, then log in again:\nsudo usermod -aG rgbgui $USER".into()
         }
         _ if refused => {
             let names: Vec<&str> = others
@@ -324,14 +325,14 @@ fn why_beside(e: &io::Error, others: &[String]) -> String {
                 .collect();
             format!(
                 "only one program can control the fans. Running now: {}. To use the fan helper \
-                 instead, once it's installed: sudo systemctl disable --now {}; sudo systemctl \
+                 instead, once it's installed:\nsudo systemctl disable --now {}; sudo systemctl \
                  enable --now rgbgui-fand.socket rgbgui-fand.service",
                 names.join(" and "),
                 others.join(" ")
             )
         }
         io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => {
-            "the fan helper isn't running; once it's installed: \
+            "the fan helper isn't running; once it's installed:\n\
              sudo systemctl enable --now rgbgui-fand.socket rgbgui-fand.service"
                 .into()
         }
@@ -440,16 +441,7 @@ fn fan_control(socket: &Path) -> Vec<Control> {
     let mut out = Vec::new();
     let mut fans: Vec<&Json> = status["fans"].as_array().into_iter().flatten().collect();
     // the failsafe drives only the fans the helper controls
-    if status["failsafe"] == true && fans.iter().any(|f| f["controlled"] == true) {
-        out.push(
-            Control::new(
-                "fand:failsafe",
-                "Failsafe",
-                Kind::Readout("too hot: the hot card's fans run at full speed".into()),
-            )
-            .group(GROUP),
-        );
-    }
+    let failsafe = status["failsafe"] == true && fans.iter().any(|f| f["controlled"] == true);
     let mut cards: Vec<&str> = fans
         .iter()
         .filter_map(|f| f["id"].as_str()?.strip_prefix("nvml@")?.split('/').next())
@@ -525,16 +517,38 @@ fn fan_control(socket: &Path) -> Vec<Control> {
                 Some(n) => format!("not following its curve: {n}"),
                 None => "not following its curve".into(),
             },
+            // the helper doesn't say which card is hot, so only if there's one
+            _ if failsafe
+                && cards.len() == 1
+                && fan["kind"] == "gpu"
+                && fan["controlled"] == true =>
+            {
+                "too hot: full speed".into()
+            }
             // the helper's notes on a fan that is back on Automatic as it should be
             (None | Some("released" | "handed back on a retry"), None) => "automatic".into(),
             // a new curve first proves its writes: about 5 s loud, then about 5 s down to the curve
             (Some(state), _) | (None, Some(state)) if state.starts_with("proving") => {
-                format!("{state}, about 5 s")
+                // short: a second line, in a narrow window with a large font, would move the next
+                // fan's sliders when it comes and goes
+                let state = state.replace("following the curve", "slowing");
+                format!("{state}, 5 s")
             }
             (Some(state), _) | (None, Some(state)) => state.into(),
         };
         out.push(
             Control::new(&format!("{FAN}{id}.state"), "State", Kind::Readout(state)).group(&group),
+        );
+    }
+    // last, so that it moves no fan's sliders when it comes and goes
+    if failsafe {
+        out.push(
+            Control::new(
+                "fand:failsafe",
+                "Failsafe",
+                Kind::Readout("too hot: the hot card's fans run at full speed".into()),
+            )
+            .group(GROUP),
         );
     }
     out
@@ -1442,9 +1456,9 @@ mod tests {
         (group.into(), label.into(), value.into())
     }
 
-    const NOT_RUNNING: &str = "the fan helper isn't running; once it's installed: sudo systemctl enable --now rgbgui-fand.socket rgbgui-fand.service";
+    const NOT_RUNNING: &str = "the fan helper isn't running; once it's installed:\nsudo systemctl enable --now rgbgui-fand.socket rgbgui-fand.service";
     const NO_GROUP: &str =
-        "join the rgbgui group, then log in again: sudo usermod -aG rgbgui $USER";
+        "join the rgbgui group, then log in again:\nsudo usermod -aG rgbgui $USER";
 
     #[test]
     fn no_helper_says_why() {
@@ -1478,7 +1492,7 @@ mod tests {
             let others: Vec<String> = others.iter().map(|o| o.to_string()).collect();
             why_beside(&io::Error::new(kind, "its own words"), &others)
         };
-        let cooler = "only one program can control the fans. Running now: CoolerControl. To use the fan helper instead, once it's installed: sudo systemctl disable --now coolercontrold; sudo systemctl enable --now rgbgui-fand.socket rgbgui-fand.service";
+        let cooler = "only one program can control the fans. Running now: CoolerControl. To use the fan helper instead, once it's installed:\nsudo systemctl disable --now coolercontrold; sudo systemctl enable --now rgbgui-fand.socket rgbgui-fand.service";
         use io::ErrorKind::*;
         // no socket, a dead one, one that closes on us, and one nobody answers
         for kind in [
@@ -1568,11 +1582,6 @@ mod tests {
         assert_eq!(
             shown_fans(&fan_control(&sock.path())),
             [
-                row(
-                    "Fan control",
-                    "Failsafe",
-                    "too hot: the hot card's fans run at full speed"
-                ),
                 row("GPU fan 1", "Curve", "Custom"),
                 row("GPU fan 1", "At 40 °C", "60 %"),
                 row("GPU fan 1", "At 50 °C", "60 %"),
@@ -1580,15 +1589,39 @@ mod tests {
                 row("GPU fan 1", "At 70 °C", "60 %"),
                 row("GPU fan 1", "At 80 °C", "60 %"),
                 row("GPU fan 1", "Custom curve", "37.3 °C → 60 %"),
-                row("GPU fan 1", "State", "running"),
+                row("GPU fan 1", "State", "too hot: full speed"),
                 row("GPU fan 2", "Curve", "Quiet"),
                 row(
                     "GPU fan 2",
                     "State",
                     "not following its curve: stalled: 0 RPM at 30 %"
                 ),
+                row(
+                    "Fan control",
+                    "Failsafe",
+                    "too hot: the hot card's fans run at full speed"
+                ),
             ]
         );
+    }
+
+    /// The helper doesn't say which card is hot.
+    #[test]
+    fn with_two_cards_no_fan_is_called_too_hot() {
+        let fan = |card, phase| {
+            json!({"id": format!("nvml@0000:0{card}:00.0/fan0"), "kind": "gpu",
+            "controlled": true, "phase": phase, "curve": [[0.0, 100]]})
+        };
+        let fans = json!([fan(1, "running"), fan(2, "proving: following the curve")]);
+        let (sock, _) = canned("two-cards", status(fans, true));
+        let shown = shown_fans(&fan_control(&sock.path()));
+        let states: Vec<_> = shown
+            .iter()
+            .filter(|r| r.1 != "Curve")
+            .map(|r| &*r.2)
+            .collect();
+        let hot = "too hot: the hot card's fans run at full speed";
+        assert_eq!(states, ["running", "proving: slowing, 5 s", hot]);
     }
 
     #[test]
@@ -1785,7 +1818,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             [
                 row("GPU fan 1", "Curve", "Quiet"),
-                row("GPU fan 1", "State", "proving: full speed, about 5 s"),
+                row("GPU fan 1", "State", "proving: full speed, 5 s"),
             ]
         );
         // every preset is a curve the helper takes, and reads back as itself

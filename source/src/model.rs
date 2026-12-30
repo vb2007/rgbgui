@@ -391,7 +391,10 @@ impl Control {
                         Some(format!("usage {usage:#x} isn't a key or consumer key"))
                     }
                     Step::Button { button, .. } if *button == 0 || button > buttons => {
-                        Some(format!("button {button} isn't 1..={buttons}"))
+                        Some(format!(
+                            "the app can only store mouse buttons 1 to {buttons}; change or \
+                             delete the step with button {button}"
+                        ))
                     }
                     s if !steps.contains(&s.kind()) => {
                         Some(format!("{:?} steps aren't supported", s.kind()))

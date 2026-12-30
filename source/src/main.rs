@@ -242,8 +242,8 @@ fn queue(send: &impl Fn(Command) -> bool, command: Command, ack: instance::Ack) 
     }
 }
 
-/// `rgbgui --apply` (#82): restores the saved settings of each device whose "Restore on
-/// reconnect" is on, and returns the exit code. A running instance is asked to, so no second
+/// `rgbgui --apply` (#82): restores the saved settings of each device whose restore switch
+/// is on, and returns the exit code. A running instance is asked to, so no second
 /// worker starts beside it; with none, `here` restores them in this process, holding the
 /// instance lock meanwhile. Mock runs drive no hardware and skip the lock, as the window does.
 /// A second `--apply` meanwhile, as from an autostart entry beside the systemd user unit
@@ -321,8 +321,8 @@ Without an option, rgbgui opens the app.
   --scene <scene>  show a scene on every device through the running app:
                    {},
                    or {}
-  --apply          write back the saved settings of each device whose \"Restore on
-                   reconnect\" switch is on
+  --apply          write back the saved settings of each device whose restore switch
+                   is on
   --version        print the version
   --help           print this text",
         rgbgui::scene::FORMS,
@@ -514,6 +514,23 @@ mod tests {
         window_closer.close();
         assert_eq!(apply_command(&apply, false, || Ok(dir.clone()), here), 1);
         drop(guard);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// #841: each try waits 2 s for an answer. The connections are counted, not the time, so a
+    /// slow machine changes nothing.
+    #[test]
+    fn apply_command_asks_an_app_that_hangs_once() {
+        let dir = temp_dir("apply-hangs");
+        let lock = std::fs::File::create(dir.join("rgbgui.lock")).unwrap();
+        lock.lock().unwrap();
+        // never accepted while it runs: the connections wait in the listener, as with a hung app
+        let app = std::os::unix::net::UnixListener::bind(dir.join("rgbgui.sock")).unwrap();
+        let here = || panic!("restored beside a running instance");
+        let code = apply_command(&args(&["--apply"]), false, || Ok(dir.clone()), here);
+        app.set_nonblocking(true).unwrap();
+        let asked = std::iter::from_fn(|| app.accept().ok()).count();
+        assert_eq!((asked, code), (1, 1));
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
