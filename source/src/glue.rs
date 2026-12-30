@@ -17,8 +17,8 @@ use rgbgui::scene::SceneResult;
 use rgbgui::tray_host;
 pub(crate) use rgbgui::tray_host::ready as tray_host_ready;
 use rgbgui::worker::{self, Command, Status, Update};
-use slint::winit_030::winit::event::WindowEvent;
 use slint::winit_030::winit::keyboard::{KeyCode, PhysicalKey};
+use slint::winit_030::winit::{self, event::WindowEvent};
 use slint::winit_030::{EventResult, WinitWindowAccessor, winit::window::UserAttentionType};
 use slint::{
     Color, ComponentHandle, Model, ModelExt, ModelRc, SharedString, Timer, TimerMode, VecModel,
@@ -1264,7 +1264,9 @@ fn record_callbacks(ui: &AppWindow, state: &Arc<Mutex<MacroState>>) {
                 ..
             } => {
                 let down = event.state.is_pressed();
-                if record_key(&weak, &s, event.physical_key, down, event.repeat) {
+                if record_key(&weak, &s, event.physical_key, down, event.repeat)
+                    || event.repeat && presses(&event.logical_key)
+                {
                     return EventResult::PreventDefault;
                 }
             }
@@ -1280,6 +1282,14 @@ fn record_callbacks(ui: &AppWindow, state: &Arc<Mutex<MacroState>>) {
         }
         EventResult::Propagate
     });
+}
+
+/// Whether a key presses the button that has the focus. Held down, it does so once: Slint's Button
+/// takes every repeat as a press, and each may write to a device (#942). Kept from the whole
+/// window, as pop-ups don't pass their keys through the page. The price: a held Space types one
+/// space in a text field.
+fn presses(key: &winit::keyboard::Key) -> bool {
+    matches!(key.to_text(), Some("\r" | " "))
 }
 
 /// A key event of the window's: whether to keep it from Slint.
@@ -3054,6 +3064,20 @@ mod tests {
             rows.row_data(1).unwrap().options == kept,
             "the staying row kept its model"
         );
+    }
+
+    /// #942: with the numpad's Enter; what is held to move or to delete goes on.
+    #[test]
+    fn only_enter_and_space_press_once_when_held() {
+        use winit::keyboard::{Key, NamedKey::*};
+        for key in [Enter, Space] {
+            assert!(presses(&Key::Named(key)), "{key:?}");
+        }
+        assert!(presses(&Key::Character(" ".into())));
+        for key in [ArrowDown, ArrowRight, Backspace, Delete, PageDown, Tab] {
+            assert!(!presses(&Key::Named(key)), "{key:?}");
+        }
+        assert!(!presses(&Key::Character("a".into())));
     }
 
     #[test]
