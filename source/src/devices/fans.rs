@@ -481,11 +481,13 @@ fn fan_control(socket: &Path) -> Vec<Control> {
                 .group(&group),
             );
         }
-        // both rows always, so that a picked curve or a refresh moves no other fan's
-        let duty = (fan["duty"].as_u64()).map_or("—".into(), |duty| format!("{duty} %"));
-        out.push(
-            Control::new(&format!("{FAN}{id}.duty"), "Duty", Kind::Readout(duty)).group(&group),
-        );
+        // the same rows always, so that a picked curve or a refresh moves no other fan's
+        if fan["kind"] != "gpu" {
+            // (a GPU's own section above shows its fans' duty)
+            let duty = (fan["duty"].as_u64()).map_or("—".into(), |duty| format!("{duty} %"));
+            let id = format!("{FAN}{id}.duty");
+            out.push(Control::new(&id, "Duty", Kind::Readout(duty)).group(&group));
+        }
         let state = match (fan["note"].as_str(), fan["phase"].as_str()) {
             // its curve is kept, but the helper doesn't run it (handed back, left to another
             // program, or a restore that failed): the note says which
@@ -1520,10 +1522,8 @@ mod tests {
             shown_fans(&fan_control(&sock.path())),
             [
                 row("GPU fan 1", "Curve", "Automatic"),
-                row("GPU fan 1", "Duty", "—"),
                 row("GPU fan 1", "State", "automatic"),
                 row("GPU fan 2", "Curve", "Balanced"),
-                row("GPU fan 2", "Duty", "45 %"),
                 row("GPU fan 2", "State", "running"),
                 row("Fan header 2 (it8689)", "Curve", "Automatic"),
                 row("Fan header 2 (it8689)", "Duty", "—"),
@@ -1562,10 +1562,8 @@ mod tests {
                 row("GPU fan 1", "At 70 °C", "60 %"),
                 row("GPU fan 1", "At 80 °C", "60 %"),
                 row("GPU fan 1", "Custom curve", "37.3 °C → 60 %"),
-                row("GPU fan 1", "Duty", "100 %"),
                 row("GPU fan 1", "State", "running"),
                 row("GPU fan 2", "Curve", "Quiet"),
-                row("GPU fan 2", "Duty", "—"),
                 row(
                     "GPU fan 2",
                     "State",
@@ -1588,7 +1586,6 @@ mod tests {
             shown_fans(&fan_control(&sock.path())),
             [
                 row("GPU fan 1", "Curve", "Automatic"),
-                row("GPU fan 1", "Duty", "—"),
                 row("GPU fan 1", "State", "automatic"),
             ]
         );
@@ -1778,7 +1775,6 @@ mod tests {
                 .collect::<Vec<_>>(),
             [
                 row("GPU fan 1", "Curve", "Quiet"),
-                row("GPU fan 1", "Duty", "100 %"),
                 row("GPU fan 1", "State", "proving: full speed, about 5 s"),
             ]
         );
@@ -1795,7 +1791,7 @@ mod tests {
             rows.map(|r| (r.1.clone(), r.2.clone())).collect()
         };
         assert_eq!(of("GPU fan 1"), of("GPU fan 2"));
-        assert_eq!(of("GPU fan 1")[2].1, "automatic");
+        assert_eq!(of("GPU fan 1")[1].1, "automatic");
     }
 
     /// The first fan's choice, and its sliders' speeds.
@@ -1974,7 +1970,6 @@ mod tests {
                 && r.2.len() > 25),
             "{shown:?}"
         );
-        assert!(shown.contains(&row("GPU fan 1", "Duty", "—")), "{shown:?}");
     }
 
     #[test]
