@@ -111,6 +111,14 @@ pub fn read_in(file: &str, device_id: &str) -> io::Result<Settings> {
     read_from(&dir.join(file), device_id)
 }
 
+/// The ids of the sections in `file` that hold `key=value`; none when it can't be read.
+pub fn ids_with(file: &str, key: &str, value: &str) -> Vec<String> {
+    let sections = file_path(file).and_then(|path| read(&path));
+    let sections = sections.unwrap_or_default().into_iter();
+    let has = sections.filter(|(_, s)| s.get(key).is_some_and(|v| v == value));
+    has.map(|(id, _)| id).collect()
+}
+
 /// `save` to `file` in the config directory, after copying the old file to `<file>.bak`
 /// (one generation: the file as it was before this save). A failed copy fails the save.
 pub fn save_in(file: &str, device_id: &str, settings: &Settings) -> io::Result<()> {
@@ -678,6 +686,16 @@ mod tests {
     fn parse_tolerates_comments_blank_lines_and_spaces() {
         let s = parse("# saved by rgbgui\n\n[z790:048d:5702]\n dled1.count = 60 \n").unwrap();
         assert_eq!(s["z790:048d:5702"], settings(&[("dled1.count", "60")]));
+    }
+
+    #[test]
+    fn ids_with_finds_the_sections_that_hold_a_value() {
+        let file = "ids-with-test.conf";
+        assert!(ids_with(file, "a", "on").is_empty(), "no file");
+        for (id, a) in [("x:1", "on"), ("x:2", "off"), ("x:3", "on")] {
+            save_in(file, id, &settings(&[("a", a)])).unwrap();
+        }
+        assert_eq!(ids_with(file, "a", "on"), ["x:1", "x:3"]);
     }
 
     #[test]
