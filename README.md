@@ -223,6 +223,7 @@ On its cable (USB `046d:c08d`).
 
 - Changes to the profile, scenes included, wait until you press "Save to mouse"; "Discard changes" drops them.
 - They stay on the page if the mouse is unplugged and plugged back in, but until you save, its lights may be the saved ones again.
+- After a restart of the app the mouse may still show an unsaved look, such as a scene. "Discard changes" shows the saved lighting again.
 - If the connection is lost in the middle of a Save, press "Save to mouse" again to repair the profile. This was tried on a simulated mouse only.
 - Picking a profile marked "(off)" turns it on in the mouse's memory at once. The app can't turn it off again.
 - The current DPI level and the macros don't wait: each is written to the mouse as soon as you apply it. If another program changed the macro meanwhile, the app says so before it replaces it.
