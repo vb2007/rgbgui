@@ -3055,10 +3055,15 @@ mod tests {
     fn a_first_accent_change_that_fails_at_any_frame_sends_the_whole_reset_again() {
         let cooler = ("d_led2.mode", mode_index(Zone::DLed2, Mode::Direct));
         let change = [accent(EffectKind::Static)];
-        let frames = sent_for(&mut sim_board(24, &[cooler.clone()]), &change, false).len();
+        let frames = sent_for(
+            &mut sim_board(24, std::slice::from_ref(&cooler)),
+            &change,
+            false,
+        )
+        .len();
         assert!(frames > 17 + 2 + 1, "{frames}");
         for k in 0..frames {
-            let mut board = sim_board(24, &[cooler.clone()]);
+            let mut board = sim_board(24, std::slice::from_ref(&cooler));
             board.1.lock().unwrap().fail_at = Some(k);
             board.0.set(change[0].0, &change[0].1).unwrap_err();
             let sim = Box::new(Sim(board.1.clone()));
@@ -3083,8 +3088,8 @@ mod tests {
         };
         let frees =
             |board: &mut (Fusion2, _), kind| freed_accent(&sent_for(board, &[accent(kind)], false));
-        let (none, minute): (fn() -> Duration, fn() -> Duration) =
-            (|| Duration::ZERO, || Duration::from_secs(60));
+        let none: fn() -> Duration = || Duration::ZERO;
+        let minute: fn() -> Duration = || Duration::from_secs(60);
         use EffectKind::{Off, Static};
         assert!(frees(&mut start(none), Static), "the first start");
         let mut app = start(none);
