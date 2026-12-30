@@ -186,14 +186,10 @@ export component ScenesPage inherits Rectangle {
                     font-weight: 700;
                     color: Theme.text;
                 }
-                // Announced after Show, so a screen reader hears the outcome without looking for it.
                 if Backend.scene-summary != "": Text {
                     text: Backend.scene-summary;
                     wrap: word-wrap;
                     color: Theme.text;
-                    accessible-role: text;
-                    accessible-label: self.text;
-                    accessible-live-region: polite;
                 }
                 for r in Backend.scene-results: Rectangle {
                     accessible-role: list-item;
@@ -286,11 +282,13 @@ export component ScenesPage inherits Rectangle {
             if root.name-error != "": Text {
                 text: root.name-error;
                 wrap: word-wrap;
+                min-width: 0px; // a long word breaks, and doesn't widen the page
                 color: Theme.danger;
             }
             if Backend.scene-save-error != "": Text {
                 text: Backend.scene-save-error;
                 wrap: word-wrap;
+                min-width: 0px; // a long word breaks, and doesn't widen the page
                 color: Theme.danger;
                 accessible-role: text;
                 accessible-label: self.text;
@@ -395,6 +393,19 @@ export component ScenesPage inherits Rectangle {
                 }
             }
         }
+    }
+
+    // Announced after Show, so a screen reader hears the outcome without looking for it. Not the
+    // text in the pane: scrolled out of sight, that one is hidden and stays silent (#874).
+    Rectangle {
+        x: 0;
+        y: 0;
+        width: 1px;
+        height: 1px;
+        accessible-role: text;
+        accessible-id: "scenes/summary";
+        accessible-label: Backend.scene-summary;
+        accessible-live-region: polite;
     }
 
     confirm := PopupWindow {
