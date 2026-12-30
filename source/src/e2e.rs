@@ -788,7 +788,7 @@ async fn scenario() {
     // The banner says so to screen readers too; the sidebar's item stays as it was (#511).
     let label = |id| element(&ui, id).accessible_label().unwrap();
     let banner = label("status:mock:keyboard");
-    assert_eq!(banner, format!("Not changed: {}", kb.message));
+    assert_eq!(banner, format!("Partly changed: {}", kb.message));
     let item = element(&ui, "device:mock:keyboard").accessible_description();
     assert_eq!(item.unwrap(), "Ready, mock:keyboard");
     assert_eq!(action(fn_key), fn_before);
@@ -1229,6 +1229,11 @@ async fn scenario() {
         value(&ui, &format!("mock:keyboard/key-mode/{after}")) == "Normal"
     })
     .await;
+    let title = || find(&ui, "status:mock:keyboard").and_then(|e| e.accessible_label());
+    until("Partly changed", || {
+        title().is_some_and(|t| t.starts_with("Partly changed: "))
+    })
+    .await;
     let kb = devices(&ui)
         .into_iter()
         .find(|d| d.id == "mock:keyboard")
@@ -1243,6 +1248,7 @@ async fn scenario() {
         "banner says {}",
         kb.message
     );
+    refusal_keeps_focus(&ui, fn_led).await;
     // A refused write rebuilds the page's rows. A popup open meanwhile closes with its row, and
     // the focus it gives back must not be in another row: Slint would read the list of rows
     // while changing it, and panic (#435). So each takes the focus before it opens.
@@ -1739,7 +1745,18 @@ async fn scenario() {
     until("one colour", || find(&ui, "scenes/color/0").is_some()).await;
     set(&ui, "scenes/color/0", "#0a0b0c");
     until("colour set", || value(&ui, "scenes/color/0") == "#0a0b0c").await;
+    let summary = || ui.global::<Backend>().get_scene_summary();
     press(&ui, "scenes/apply");
+    until("the first result", || summary().contains("shown on")).await;
+    let first = summary();
+    // the same scene again: the page says that it's under way, not the last result (#666)
+    press(&ui, "scenes/apply");
+    assert!(
+        summary().ends_with(": sent to the devices…"),
+        "{}",
+        summary()
+    );
+    until("the same result", || summary() == first).await;
     let description = |id: &str| {
         find(&ui, id)
             .and_then(|e| e.accessible_description())
@@ -1804,6 +1821,19 @@ async fn scenario() {
     .await;
     assert_eq!(backend.get_saved_scenes().row_count(), 1);
     assert_eq!(std::fs::read_to_string(&conf).unwrap(), by_hand);
+    // the refusal goes with the next edit; the name stays over a look at another page (#628)
+    set(&ui, "scenes/save-name", "another");
+    until("the refusal gone", || {
+        backend.get_scene_save_error().is_empty()
+    })
+    .await;
+    press(&ui, "device:mock:mouse");
+    until("the mouse", || find(&ui, "scenes/save-name").is_none()).await;
+    press(&ui, "scenes");
+    until("the name again", || {
+        find(&ui, "scenes/save-name").is_some() && value(&ui, "scenes/save-name") == "another"
+    })
+    .await;
     std::fs::write(&conf, by_hand.replace("later=pulse:ff0000\n", "")).unwrap();
     press(&ui, "scenes/saved/0/delete");
     until("confirm", || find(&ui, "scenes/confirm").is_some()).await;
@@ -1857,6 +1887,7 @@ async fn scenario() {
         description("scenes/save-name").as_deref() == Some("")
     })
     .await;
+    scenes_page_stays(&ui).await;
     rgbgui::config::save_in(rgbgui::config::SCENES, "scenes", &Default::default()).unwrap();
     // back to a device page, as the rest of the run expects
     press(&ui, "device:mock:keyboard");
@@ -2278,6 +2309,7 @@ async fn scenario() {
     page_starts_at_top(&ui, || assert!(send(rgbgui::worker::Command::Refresh))).await;
     page_keys(&ui).await;
     device_list_follows(&ui).await;
+    page_follows_the_cursor(&ui).await;
     sliders(&ui).await;
     crate::glue::bring_forward(&ui).unwrap();
     select(&ui, "mock:motherboard").await;
@@ -2359,6 +2391,84 @@ async fn scenario() {
     connection.finish(Duration::from_secs(5));
     drop(keepalive);
     DONE.set(true);
+}
+
+/// The page follows the keyboard cursor in a key picture or LED strip that is taller than the
+/// visible part of the page (#657).
+async fn page_follows_the_cursor(ui: &AppWindow) {
+    use slint::platform::Key;
+    let size = ui.window().size();
+    let small = |on: bool| {
+        let px = on.then_some(i_slint_core::lengths::LogicalLength::new(29.33));
+        i_slint_core::with_existing_context(|c| c.set_platform_default_font_size(px)).unwrap();
+        let (w, h) = if on { (960.0, 520.0) } else { (1400.0, 6000.0) };
+        ui.window().set_size(slint::LogicalSize::new(w, h));
+    };
+    let go = |k: Key, times: usize| {
+        (0..times).for_each(|_| key(ui, &slint::SharedString::from(k)));
+    };
+    let shows = async |id: &str, at: &str| {
+        let span = |e: &ElementHandle| {
+            let y = e.absolute_position().y;
+            (y, y + e.size().height)
+        };
+        until(at, || {
+            // the list's pane is left of the page's
+            let panes = ElementHandle::find_by_element_type_name(ui, "ScrollPane");
+            let right = |e: &ElementHandle| e.absolute_position().x;
+            let page = panes.max_by(|a, b| right(a).total_cmp(&right(b))).unwrap();
+            let (top, bottom) = span(&page);
+            find(ui, id).is_some_and(|e| {
+                let (from, to) = span(&e);
+                from >= top - 0.5 && to <= bottom + 0.5
+            })
+        })
+        .await;
+    };
+
+    small(false);
+    select(ui, "mock:motherboard").await;
+    let count = control(ui, "mock:motherboard", "dled1").value;
+    let leds = async |n: f32| {
+        set(ui, "mock:motherboard/dled1/count", &n.to_string());
+        until("the LED count", || {
+            control(ui, "mock:motherboard", "dled1").value == n
+        })
+        .await;
+    };
+    leds(120.0).await;
+    let first = element(ui, "mock:motherboard/dled1/0");
+    sleep(PAUSE).await;
+    first.single_click(PointerEventButton::Left).await;
+    small(true);
+    go(Key::RightArrow, 119);
+    shows("mock:motherboard/dled1/119", "the last LED").await;
+    go(Key::LeftArrow, 119);
+    shows("mock:motherboard/dled1/0", "the first LED").await;
+    go(Key::Tab, 1);
+    sleep(Duration::from_millis(500)).await; // Slint scrolls smoothly to what gains the focus
+    go(Key::Backtab, 1);
+    shows("mock:motherboard/dled1/0", "back with Shift+Tab").await;
+    small(false);
+    leds(count).await;
+
+    select(ui, "mock:keyboard").await;
+    let keys: Vec<_> = control(ui, "mock:keyboard", "keys").keys.iter().collect();
+    let id = |i: usize| format!("mock:keyboard/keys/{}", keys[i].led);
+    let bottom = keys.iter().map(|k| k.y).fold(0.0, f32::max);
+    let last = keys.iter().position(|k| k.y == bottom).unwrap();
+    let first = element(ui, &id(0));
+    sleep(PAUSE).await;
+    first.single_click(PointerEventButton::Left).await;
+    small(true);
+    go(Key::DownArrow, 6);
+    go(Key::LeftArrow, 20);
+    shows(&id(last), "the last row").await;
+    go(Key::UpArrow, 6);
+    go(Key::LeftArrow, 20);
+    shows(&id(0), "the first key").await;
+    small(false);
+    ui.window().set_size(size);
 }
 
 /// Another device's page starts at its top, however far the one before was scrolled; a refresh of
@@ -2456,6 +2566,84 @@ async fn page_keys(ui: &AppWindow) {
     turns("AppWindow::notice-text", "the notice").await;
     ui.global::<Backend>().set_file_notice("".into());
     ui.window().set_size(size);
+}
+
+/// A refused change gives the focus back to the control that had it, though its row is new; not
+/// when the user has gone on to something else (#655).
+async fn refusal_keeps_focus(ui: &AppWindow, fn_led: i32) {
+    use slint::platform::{Key, WindowEvent};
+    let press_key = |k: Key| key(ui, &slint::SharedString::from(k));
+    let refused = || {
+        let all = devices(ui);
+        let keyboard = all.iter().find(|d| d.id == "mock:keyboard").unwrap();
+        keyboard.state == crate::DeviceState::Refused
+    };
+    // builds the new rows, as a frame would
+    let frame = || {
+        let position = slint::LogicalPosition::new(1.0, 1.0);
+        (ui.window()).dispatch_event(WindowEvent::PointerMoved { position });
+    };
+    let accepted = async || {
+        barrier(ui).await; // a change it takes ends the last one's refusal
+        until("no refusal", || !refused()).await;
+        frame();
+        sleep(Duration::from_millis(600)).await; // the pause after the banner went
+    };
+    let refuse = async || {
+        ui.global::<Backend>().invoke_set_text(
+            "mock:keyboard".into(),
+            "key-mode".into(),
+            fn_led,
+            "Normal".into(),
+        );
+        until("refused", &refused).await;
+        frame();
+        sleep(Duration::from_millis(50)).await; // `changed` handlers run on the next turn
+    };
+    accepted().await;
+    let box_ = element(ui, "mock:keyboard/mode");
+    box_.single_click(PointerEventButton::Left).await;
+    press_key(Key::Escape); // the list goes, the focus stays on the box
+    sleep(Duration::from_millis(50)).await;
+    refuse().await;
+    let listed = || ElementHandle::find_by_accessible_label(ui, "Starlight").count() > 0;
+    assert!(!listed());
+    press_key(Key::Return);
+    assert!(listed(), "the box doesn't have the focus after a refusal");
+    press_key(Key::Escape);
+    // a refusal while the focus is in the device list leaves it there
+    accepted().await;
+    press(ui, "device:mock:keyboard");
+    sleep(Duration::from_millis(50)).await;
+    refuse().await;
+    press_key(Key::Return);
+    assert!(!listed(), "the box took the focus from the device list");
+    let selected = || ui.global::<Backend>().get_selected();
+    let keyboard = selected();
+    press_key(Key::DownArrow);
+    assert_eq!(selected(), keyboard + 1);
+    press_key(Key::UpArrow);
+    // "Apply" is off in the new row, so the keys take over from it
+    accepted().await;
+    let marked = || {
+        let keys = control(ui, "mock:keyboard", "key-mode").keys;
+        keys.iter().filter(|k| k.selected).count()
+    };
+    press(ui, &format!("mock:keyboard/key-mode/{fn_led}"));
+    // reached with Tab from the box before it: a click doesn't give a button the focus
+    let value_box = by_label(ui, "Key mode for selected keys");
+    value_box.single_click(PointerEventButton::Left).await;
+    press_key(Key::Escape);
+    press_key(Key::Tab);
+    sleep(Duration::from_millis(50)).await; // `changed` handlers run on the next turn
+    press_key(Key::Return);
+    until("refused", &refused).await;
+    frame();
+    sleep(Duration::from_millis(50)).await;
+    assert_eq!(marked(), 0);
+    key(ui, " ");
+    assert_eq!(marked(), 1, "the keys don't have the focus");
+    by_label(ui, "Clear the key selection for Key mode").invoke_accessible_default_action();
 }
 
 /// The arrow keys keep the selected device in sight in a list longer than the window (#632).
@@ -2704,11 +2892,11 @@ async fn sliders(ui: &AppWindow) {
         .set_size(slint::LogicalSize::new(tall.width, 400.0));
     sleep(PAUSE).await;
     // a little down, so that the finger can pull the page back with the slider in sight
-    let down = |ui: &AppWindow| {
+    let wheel = |delta_y: f32| {
         ui.window().dispatch_event(WindowEvent::PointerScrolled {
             position: slider()(1.0),
             delta_x: 0.0,
-            delta_y: -50.0,
+            delta_y,
         });
     };
     let rest = async || {
@@ -2720,7 +2908,7 @@ async fn sliders(ui: &AppWindow) {
     let mut tries = 0..20;
     loop {
         assert!(tries.next().is_some(), "the page never scrolled");
-        down(ui);
+        wheel(-50.0);
         rest().await;
         let mut at = slider()(4.0);
         let y = at.y;
@@ -2734,6 +2922,7 @@ async fn sliders(ui: &AppWindow) {
             break;
         }
         assert_eq!(sent().await, speed(4.0));
+        wheel(50.0); // back, or many tries push the slider out of the window
         reply(4.0).await;
         reply(2.0).await;
     }
@@ -2767,6 +2956,122 @@ async fn sliders(ui: &AppWindow) {
     assert!(reads_unknown(ui, id));
     click(1.0);
     assert_eq!(sent().await, vec![]);
+    // the keys and a screen reader can set the lowest value there (#664)
+    for k in [Key::Home, Key::LeftArrow] {
+        send(k, true);
+        send(k, false);
+        assert_eq!((sent().await, shown()), (speed(1.0), "1".into()));
+        reply(1.0).await;
+        reply(f32::NAN).await;
+        assert!(reads_unknown(ui, id));
+    }
+    set(ui, id, "1");
+    assert_eq!((sent().await, shown()), (speed(1.0), "1".into()));
+    set(ui, id, "1");
+    assert_eq!(sent().await, vec![]);
+    reply(2.0).await;
+
+    // reached with Tab, the whole slider is in sight (#664)
+    click(2.0);
+    let e = element(ui, id);
+    // the window's edge cuts it in half while the page is at its top
+    let edge = e.absolute_position().y + e.size().height / 2.0;
+    let small = slint::LogicalSize::new(tall.width, edge);
+    ui.window().set_size(small);
+    let away = slint::LogicalPosition::new(1.0, 1.0);
+    ui.window()
+        .dispatch_event(WindowEvent::PointerMoved { position: away });
+    let tab = |back: bool| {
+        let k = if back { Key::Backtab } else { Key::Tab };
+        send(k, true);
+        send(k, false);
+    };
+    for back in [false, true] {
+        tab(!back); // off the slider, and the page to its top
+        (0..9).for_each(|_| key(ui, &slint::SharedString::from(Key::PageUp)));
+        sleep(PAUSE).await;
+        let below = |e: ElementHandle| e.absolute_position().y + e.size().height > small.height;
+        assert!(find(ui, id).is_none_or(below), "the slider is in sight");
+        tab(back);
+        sleep(PAUSE).await;
+        let e = element(ui, id);
+        let (y, h) = (e.absolute_position().y, e.size().height);
+        assert!(
+            y >= 0.0 && y + h <= small.height,
+            "the slider is at {y}, {h} high"
+        );
+    }
+    ui.window().set_size(tall);
+    sleep(PAUSE).await;
+}
+
+/// The Scenes page with a long list of saved scenes (#626): Show and Delete leave the list where it
+/// is, and its rows fit the narrowest window at twice the usual font.
+async fn scenes_page_stays(ui: &AppWindow) {
+    let backend = ui.global::<Backend>();
+    let size = ui.window().size();
+    (ui.window()).set_size(slint::LogicalSize::new(1100.0, 720.0));
+    let row = |i: usize, button: &str| find(ui, &format!("scenes/saved/{i}/{button}"));
+    let y = |i, button| row(i, button).map(|e| e.absolute_position().y);
+    // new rows and what follows from them come before a frame is drawn, or an event handled
+    let settled = async || {
+        let position = slint::LogicalPosition::new(1.0, 1.0);
+        ui.window()
+            .dispatch_event(slint::platform::WindowEvent::PointerMoved { position });
+        sleep(Duration::from_millis(100)).await;
+    };
+    // the first results come in above the list
+    backend.set_scene_results(Default::default());
+    backend.set_scene_summary("".into());
+    settled().await;
+    let before = y(8, "apply");
+    assert!(before.is_some());
+    press(ui, "scenes/saved/8/apply");
+    until("the results", || {
+        backend.get_scene_results().row_count() > 0
+    })
+    .await;
+    settled().await;
+    assert_eq!(y(8, "apply"), before, "Show moved the list");
+    // the last scene goes: the one above it stays in sight and has the focus
+    ui.window()
+        .dispatch_event(slint::platform::WindowEvent::PointerScrolled {
+            position: slint::LogicalPosition::new(1000.0, 400.0),
+            delta_x: 0.0,
+            delta_y: -5000.0,
+        });
+    let last = backend.get_saved_scenes().row_count() - 1;
+    until("the end of the list", || row(last, "delete").is_some()).await;
+    press(ui, &format!("scenes/saved/{last}/delete"));
+    press(ui, "scenes/confirm");
+    until("deleted", || row(last, "delete").is_none()).await;
+    settled().await;
+    assert!(row(last - 1, "delete").is_some(), "Delete moved the list");
+    key(ui, "\n");
+    let asks = find(ui, "scenes/cancel").and_then(|e| e.accessible_description());
+    let name = backend.get_saved_scenes().row_data(last - 1).unwrap().name;
+    assert_eq!(asks, Some(format!("Delete the scene \"{name}\"?").into()));
+    key(ui, "\u{1b}");
+    // the longest description, in the narrowest window at twice the font
+    let rows = backend.get_saved_scenes();
+    let mut two = rows.row_data(0).unwrap();
+    (two.kind, two.text) = (3, "Two colours #102030, #405060".into());
+    rows.set_row_data(0, two);
+    let font = |px: Option<f32>| {
+        let size = px.map(i_slint_core::lengths::LogicalLength::new);
+        i_slint_core::with_existing_context(|c| c.set_platform_default_font_size(size)).unwrap();
+    };
+    font(Some(29.33));
+    (ui.window()).set_size(slint::LogicalSize::new(960.0, 6000.0));
+    settled().await;
+    let delete = row(0, "delete").unwrap();
+    let right = delete.absolute_position().x + delete.size().width;
+    assert!(
+        right <= 960.0 - 24.0,
+        "Delete ends at {right}, past the margin"
+    );
+    font(None);
+    ui.window().set_size(size);
 }
 
 /// Every page fits the narrowest window at twice the usual desktop font (#376): nothing runs
@@ -2913,6 +3218,22 @@ async fn large_font(ui: &AppWindow) {
     assert!(end("Close") < 520.0, "Close ends at {}", end("Close"));
     assert!(end("Open repository") < end("Close"));
     by_label(ui, "Close").invoke_accessible_default_action();
+    // a long message in the banner scrolls there, with its last line above the window's edge (#665)
+    resize(960.0, 2000.0); // so that the list shows the device's row, whatever the font
+    select(ui, "mock:ram").await;
+    resize(960.0, 520.0);
+    sleep(PAUSE).await;
+    let banner = || {
+        let e = element(ui, "status:mock:ram");
+        (e.absolute_position().y + e.size().height, e.size().height)
+    };
+    let (small_end, small) = banner();
+    assert!(small_end <= 520.0, "the banner ends at {small_end}");
+    resize(960.0, 2000.0);
+    sleep(PAUSE).await;
+    let (_, whole) = banner();
+    assert!(whole > small, "all of it shows in {small} px already");
+    assert!(whole < 500.0, "the banner fills the page: {whole} px");
     desktop_font(None);
     resize(1400.0, 6000.0);
 }

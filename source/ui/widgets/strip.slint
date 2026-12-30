@@ -212,7 +212,22 @@ export component StripEditor inherits VerticalLayout {
             } else {
                 return reject;
             }
+            here.ensure-visible(ScrollBehavior.instant);
             accept
+        }
+        // not on a click, which would move the LED away from under the pointer
+        focus-gained(reason) => {
+            if reason == FocusReason.tab-navigation {
+                here.ensure-visible(ScrollBehavior.instant);
+            }
+        }
+
+        // the cursor's LED with its ring, for the page to scroll to (see KeyboardEditor)
+        here := Rectangle {
+            x: mod(root.cursor, root.per-row) * (root.dot + 6px);
+            y: (root.cursor / root.per-row).floor() * (root.dot + 6px) - 3px;
+            width: root.dot + 6px;
+            height: root.dot + 6px;
         }
 
         for i in root.count: Rectangle {
