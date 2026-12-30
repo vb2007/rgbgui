@@ -4,16 +4,18 @@
 # Ends with an error if anything is wrong, and lists that at the end.
 set -eu
 bad() { echo "BAD: $1" | tee -a /tmp/bad; }
+# only a failure shows what it said
+quiet() { "$@" >/tmp/quiet 2>&1 || { cat /tmp/quiet; bad "FAILED: $*"; exit 1; }; }
 is() { if [ "$2" = "$3" ]; then echo "$1: $2"; else bad "$1: $2 (expected: $3)"; fi; }
 # without the caches that desktop-file-utils writes, and what systemctl leaves without a running systemd
 snap() { find / -xdev \( -name mimeinfo.cache -o -name intent.cache -o -path /run/systemd -o -path /proc -o -path /sys -o -path /dev -o -path /tmp -o -path /var/cache -o -path /var/lib/pacman -o -path /var/log -o -path /root \) -prune -o -print 2>/dev/null | sort; }
 for pkg in /dist/rgbgui-*.pkg.tar.zst; do :; done
 # The image leaves out /usr/share/doc and more, which a real system has.
 sed -i '/^NoExtract/d' /etc/pacman.conf
-pacman -Syu --noconfirm --needed namcap desktop-file-utils >/dev/null 2>&1
+quiet pacman -Syu --noconfirm --needed namcap desktop-file-utils
 echo "== the package"; pacman -Qip "$pkg"
 # shellcheck disable=SC2046 # one word each
-pacman -S --noconfirm --needed --asdeps $(bsdtar -xOf "$pkg" .PKGINFO | sed -n 's/^depend = //p') >/dev/null 2>&1
+quiet pacman -S --noconfirm --needed --asdeps $(bsdtar -xOf "$pkg" .PKGINFO | sed -n 's/^depend = //p')
 echo "== namcap"; namcap "$pkg" >/tmp/namcap 2>&1 || true; cat /tmp/namcap
 if grep -q " E: " /tmp/namcap; then bad "NAMCAP FOUND AN ERROR"; fi
 mkdir /tmp/old /tmp/t && PKGREL=0.1 OUT=/tmp/old sh /arch/build-package.sh >/tmp/old.log 2>&1 || { bad "NO OLDER PACKAGE"; cat /tmp/old.log; }
@@ -23,6 +25,8 @@ useradd -m tester
 cat >/usr/local/bin/systemctl <<'STUB'
 #!/bin/sh
 echo "$* (program there: $([ -e /usr/lib/rgbgui/rgbgui-fand ] && echo yes || echo no))" >>/tmp/systemctl.log
+# no systemd runs here: the helper counts as running when the test says so
+if [ "$1" = is-active ]; then [ -e /tmp/active ]; exit; fi
 exec /usr/bin/systemctl "$@"
 STUB
 # The scripts' own calls never try to reach the host's kernel or its udev.
@@ -74,7 +78,9 @@ RGBGUI_MOCK=1 timeout 10 runuser -u tester -- /usr/bin/rgbgui 2>&1 | head -3 || 
 echo "== upgrade, with the fan helper turned on"
 /usr/bin/systemctl enable $units 2>&1
 find /etc/systemd/system -name 'rgbgui-fand*' | sort >/tmp/links; is "links" "$(wc -l </tmp/links)" 2
-pacman -U --noconfirm "$pkg" 2>&1 || bad "UPGRADE FAILED"
+touch /tmp/active
+pacman -U --noconfirm "$pkg" >/tmp/out 2>&1 || bad "UPGRADE FAILED"
+cat /tmp/out; grep -q "^The fan helper keeps running as the old version" /tmp/out || bad "NO WORD ABOUT THE OLD HELPER"
 is "installed" "$(pacman -Q rgbgui)" "rgbgui $(bsdtar -xOf "$pkg" .PKGINFO | sed -n 's/^pkgver = //p')"
 is "links kept" "$(find /etc/systemd/system -name 'rgbgui-fand*' | sort)" "$(cat /tmp/links)"
 is "altered files" "$(pacman -Qkk rgbgui 2>&1 | grep -v ' 0 altered files')" ""
@@ -92,6 +98,8 @@ SUDO_USER=tester ./install.sh --autostart >/dev/null 2>&1; snap >/tmp/local
 pacman -U --noconfirm "$pkg" >/tmp/out 2>&1 || bad "INSTALL FAILED"
 grep -A 4 "^warning: another copy" /tmp/out || bad "NO WORD ABOUT THE OTHER COPY"
 is "starts" "$(command -v rgbgui)" /usr/local/bin/rgbgui
+pacman -U --noconfirm "$pkg" >/tmp/out 2>&1 || bad "INSTALL AGAIN FAILED" # runs post_upgrade
+if grep "fan helper keeps running" /tmp/out; then bad "SPOKE FOR THE OTHER COPY'S HELPER"; fi
 : >/tmp/systemctl.log
 pacman -R --noconfirm rgbgui >/tmp/out 2>&1; grep "fan helper" /tmp/out || bad "NO WORD ABOUT ITS HELPER"
 if grep -q "fand" /tmp/systemctl.log; then bad "TOUCHED THE OTHER COPY'S HELPER"; fi
