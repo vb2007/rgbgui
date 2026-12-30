@@ -540,9 +540,17 @@ impl<T: Read + Write> G733<T> {
         )];
         if info.lighting {
             self.check_lights(&info)?;
+            // why it shows "—", once
+            let unknown = (0..ZONES.len()).find(|&i| self.effect(i).is_none());
             for (i, &(_, id, label)) in ZONES.iter().enumerate() {
                 let effect = self.effect(i);
-                out.extend(light_controls(id, label, effect, &self.lights[i]));
+                let mut zone = light_controls(id, label, effect, &self.lights[i]);
+                if unknown == Some(i) {
+                    let why =
+                        "The headset can't report which effect it shows. Pick one to change it.";
+                    zone[0] = zone[0].clone().help(why);
+                }
+                out.extend(zone);
             }
         }
         let s = self.session.as_mut().expect("open session");
@@ -841,13 +849,19 @@ impl<T: Read + Write + Send> Device for G733<T> {
                 .split_once('.')
                 .and_then(|(z, _)| ZONES.iter().position(|&(_, id, _)| id == z));
             match zone {
-                Some(z) if is_refusal(&e) && self.effect(z).is_none() => refusal(
-                    io::ErrorKind::InvalidInput,
-                    format!(
-                        "pick the {} effect first: the headset can't report it",
-                        ZONES[z].2
-                    ),
-                ),
+                Some(z)
+                    if is_refusal(&e)
+                        && e.kind() == io::ErrorKind::InvalidInput
+                        && self.effect(z).is_none() =>
+                {
+                    refusal(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "pick the {} effect first: the headset can't report it",
+                            ZONES[z].2
+                        ),
+                    )
+                }
                 _ => e,
             }
         })
@@ -919,13 +933,21 @@ impl<T: Read + Write + Send> Device for G733<T> {
 /// A scene on both zones, bottom then top: a write to one zone can take the other off its
 /// effect (#38), so a scene never writes only one. Each zone's effect goes first, then its
 /// colour: a colour needs a known effect, which after a reconnect only the effect write gives
-/// (the zone flashes briefly in between). RAM-intent, like every write here.
+/// (the zone flashes briefly in between). The moving effects also get the default period and full
+/// brightness: a scene is meant to be seen, and both zones to keep time. RAM-intent, like every
+/// write here.
 fn scene_plan(scene: &Scene) -> ScenePlan {
     let mut changes = Vec::new();
     let mut zone = |id: &str, effect: usize, color: Option<Rgb>| {
         changes.push((format!("{id}.effect"), Value::Index(effect)));
         if let Some(c) = color {
             changes.push((format!("{id}.color"), Value::Color(c)));
+        }
+        if matches!(effect, 2 | 3) {
+            let period = f32::from(DEFAULT_PERIOD_MS) / 1000.0;
+            changes.push((format!("{id}.period"), Value::Number(period)));
+            let full = Value::Number(DEFAULT_INTENSITY.into());
+            changes.push((format!("{id}.intensity"), full));
         }
     };
     let [(_, bottom, _), (_, top, _)] = ZONES;
@@ -1060,7 +1082,8 @@ fn to_io(e: hidpp::Error) -> io::Error {
         hidpp::Error::Io(e) => e,
         hidpp::Error::Timeout => io::Error::new(io::ErrorKind::TimedOut, "G733 did not answer"),
         hidpp::Error::Hidpp20(ERR_NOT_ALLOWED) => {
-            io::Error::other("the headset is off or out of range")
+            // nothing was written; Other, so that a restore stops here
+            refusal(io::ErrorKind::Other, "the headset is off or out of range")
         }
         hidpp::Error::BadParams => {
             refusal(io::ErrorKind::InvalidInput, "invalid G733 control value")
@@ -1097,8 +1120,12 @@ mod tests {
             [
                 ("logo.effect".into(), Value::Index(2)),
                 ("logo.color".into(), Value::Color([1, 1, 1])),
+                ("logo.period".into(), Value::Number(5.0)),
+                ("logo.intensity".into(), Value::Number(100.0)),
                 ("primary.effect".into(), Value::Index(2)),
                 ("primary.color".into(), Value::Color([2, 2, 2])),
+                ("primary.period".into(), Value::Number(5.0)),
+                ("primary.intensity".into(), Value::Number(100.0)),
             ]
         );
         let one = scene_plan(&Scene::Static([3, 3, 3])).changes;
@@ -1954,15 +1981,16 @@ mod driver_tests {
 
         // the headset off at the start, or later, and an effect chosen before the app has read
         // that it's back on
+        // (a scene brings its own period, #716)
         let rainbow = Command::Scene(Scene::Rainbow);
-        for command in [set("logo.effect", cycle.clone()), rainbow] {
+        for (command, shown) in [(set("logo.effect", cycle.clone()), 3.0), (rainbow, 5.0)] {
             for off_at_start in [true, false] {
                 save(&blue_fixed);
                 let sim = g733(baseline()).1;
                 sim.lock().unwrap().off = off_at_start;
                 let steps = vec![(off, Command::Refresh), (on, command.clone())];
-                assert_eq!(period(&app_run(&sim, steps)), 3.0);
-                assert_eq!(saved("logo.period"), "number:3");
+                assert_eq!(period(&app_run(&sim, steps)), shown);
+                assert_eq!(saved("logo.period"), format!("number:{shown}"));
             }
         }
 
@@ -2605,6 +2633,12 @@ mod driver_tests {
         );
     }
 
+    /// The controls that say why the effect isn't known.
+    fn helps(controls: &[Control]) -> Vec<&str> {
+        let why = |c: &&Control| c.help.as_ref().is_some_and(|h| h.contains("can't report"));
+        controls.iter().filter(why).map(|c| &*c.id).collect()
+    }
+
     #[test]
     fn lights_something_else_wrote_are_unknown() {
         // written before the app started
@@ -2619,6 +2653,7 @@ mod driver_tests {
         });
         let c = d.controls().unwrap();
         assert_eq!((effect(&c, "logo"), effect(&c, "primary")), (None, None));
+        assert_eq!(helps(&c), ["logo.effect"], "once is enough");
         assert!(d.set("logo.color", &Value::Color([1, 2, 3])).is_err());
         // and by another program while it runs
         d.set("logo.effect", &Value::Index(3)).unwrap();
@@ -2694,6 +2729,9 @@ mod driver_tests {
         drop(s);
         let c = d.controls().unwrap();
         assert_eq!((effect(&c, "logo"), effect(&c, "primary")), (Some(0), None));
+        assert_eq!(helps(&c), ["primary.effect"]);
+        d.set("primary.effect", &Value::Index(0)).unwrap();
+        assert!(helps(&d.controls().unwrap()).is_empty());
         assert_eq!(d.take_reconnected(), None);
     }
 
@@ -2711,6 +2749,26 @@ mod driver_tests {
         assert!(e.to_string().starts_with("pick the Top LEDs effect"), "{e}");
         assert!(is_refusal(&e), "nothing was sent for it");
         assert!(sim.lock().unwrap().writes().is_empty());
+    }
+
+    /// #715: a headset that is switched off is no device error.
+    #[test]
+    fn a_change_while_the_headset_is_off_is_refused() {
+        let (mut d, sim) = g733(baseline());
+        d.controls().unwrap();
+        sim.lock().unwrap().off = true;
+        let refused = |d: &mut G733<Link>, control: &str, value| {
+            let e = d.set(control, &value).unwrap_err();
+            assert!(is_refusal(&e), "{control}: {e}");
+            assert_eq!(e.kind(), io::ErrorKind::Other, "a restore stops");
+            assert_eq!(e.to_string(), "the headset is off or out of range");
+        };
+        refused(&mut d, "logo.period", Value::Number(3.0));
+        refused(&mut d, "sidetone", Value::Number(10.0));
+        refused(&mut d, "logo.effect", Value::Index(1));
+        d.controls().unwrap(); // the page knows by now
+        refused(&mut d, "logo.effect", Value::Index(1));
+        assert_eq!(sim.lock().unwrap().echo, baseline().echo, "nothing landed");
     }
 
     #[test]

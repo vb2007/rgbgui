@@ -11,9 +11,10 @@ export component SearchList inherits VerticalLayout {
     in property <string> label; // what is being picked, for accessible names
     in property <bool> enabled: true;
     in-out property <int> picked: -1; // index into items
-    // Enter or a click on an item, with its index into items: for a list in a popup, which
-    // closes then. It carries the item because a closing popup drops the queued `changed
-    // picked` (Slint runs change callbacks later), so the pick must be taken from here.
+    // Enter, a click or a screen reader's action on an item, with its index into items: for a
+    // list in a popup, which closes then. It carries the item because a closing popup drops the
+    // queued `changed picked` (Slint runs change callbacks later), so the pick must be taken
+    // from here.
     callback activated(int);
     private property <string> query;
     private property <[int]> shown: Backend.filter(root.items, root.query);
@@ -26,6 +27,14 @@ export component SearchList inherits VerticalLayout {
         if root.enabled && i >= 0 && i < root.shown.length {
             root.cursor = i;
             root.picked = root.shown[i];
+        }
+    }
+
+    // starts at the pick it's given, in view, as a drop-down's list does
+    init => {
+        root.cursor = Backend.position(root.shown, root.picked);
+        if root.cursor >= 0 {
+            entries.ensure-row-visible(root.cursor, ScrollBehavior.instant);
         }
     }
 
@@ -98,6 +107,7 @@ export component SearchList inherits VerticalLayout {
                 accessible-item-selected: idx == root.picked;
                 accessible-action-default => {
                     root.pick(i);
+                    root.activated(idx);
                 }
 
                 // while the search has focus (where Up and Down act), an inner ring in the pick's
@@ -137,10 +147,15 @@ export component SearchList inherits VerticalLayout {
             content-height: entries.content-height;
             content-y: entries.content-y;
         }
-    }
 
-    if root.shown.length == 0: Text {
-        text: "No match";
-        color: Theme.muted;
+        // where the first row would be, so nothing below moves
+        if root.shown.length == 0: Text {
+            x: 8px;
+            y: 0;
+            height: root.row-height;
+            text: "No match";
+            vertical-alignment: center;
+            color: Theme.muted;
+        }
     }
 }

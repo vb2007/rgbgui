@@ -85,7 +85,10 @@ export component NumberBox inherits Rectangle {
     // the number as it is now, with the text cursor after it
     function show() {
         input.text = root.value;
-        input.set-selection-offsets(input.text.character-count, input.text.character-count);
+        // it also starts the cursor's blinking, which only the box with the focus should have
+        if input.has-focus {
+            input.set-selection-offsets(input.text.character-count, input.text.character-count);
+        }
     }
 
     function change(to: int) {

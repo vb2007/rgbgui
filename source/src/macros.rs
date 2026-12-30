@@ -154,7 +154,7 @@ pub fn summaries(macros: &[Macro]) -> Vec<SharedString> {
         .iter()
         .map(|m| {
             let steps = match m.steps.as_deref() {
-                None => "—".to_string(),
+                None => "not read".to_string(),
                 Some([]) => "empty".into(),
                 Some([_]) => "1 step".into(),
                 Some(s) => format!("{} steps", s.len()),
@@ -396,7 +396,7 @@ impl MacroState {
             }
             e.dirty = false; // saved: reopened from the device below
         }
-        // With nothing staged, the editor follows the device: an unread slot ("—") that has
+        // With nothing staged, the editor follows the device: an unread slot ("not read") that has
         // loaded since, or a saved one, shows what the device holds, so a later Save never
         // overwrites steps the user never saw.
         let updated = states.iter().any(|d| d.id == e.device);
