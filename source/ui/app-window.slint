@@ -1,4 +1,5 @@
 import { ScrollPane } from "edge.slint";
+import { FocusRing } from "focus-ring.slint";
 import { Theme } from "theme.slint";
 import { Backend, Device, DeviceState } from "model.slint";
 import { ControlRow } from "controls.slint";
@@ -215,21 +216,54 @@ component StateBanner inherits Banner {
     accessible-live-region: polite;
 
     // scrolls where the window has no room for all of it: a small one with a very large font
-    ScrollPane {
+    Rectangle {
         height: min(message.preferred-height, max(3rem, DropDowns.window-height * 0.35 - 3rem));
+        // the stop below has the focus; it can go without saying so
+        property <bool> focused;
+        property <bool> scrolls: message.preferred-height > pane.height;
 
-        message := VerticalLayout {
-            // see the device page: the preferred height keeps every line
-            min-height: self.preferred-height;
-            padding-right: Theme.pad;
+        pane := ScrollPane {
+            message := VerticalLayout {
+                // see the device page: the preferred height keeps every line
+                min-height: self.preferred-height;
+                padding-right: Theme.pad;
 
-            Text {
-                accessible-role: none;
-                text: device.message;
-                color: Theme.text;
-                wrap: word-wrap;
-                min-width: 0;
+                Text {
+                    accessible-role: none;
+                    text: device.message;
+                    color: Theme.text;
+                    wrap: word-wrap;
+                    min-width: 0;
+                }
             }
+
+            // a Tab stop only while it scrolls, for Page Up and Page Down; it covers what shows,
+            // so the focus scrolls nothing
+            if scrolls: FocusScope {
+                x: 0;
+                y: -pane.content-y;
+                width: pane.width;
+                height: pane.height;
+                focus-on-click: false;
+                accessible-role: text;
+                accessible-label: device.message;
+                accessible-live-region: off; // the banner announces it
+                accessible-id: "status:" + device.id + "/message";
+                init => {
+                    focused = false;
+                }
+                changed has-focus => {
+                    focused = self.has-focus;
+                }
+            }
+        }
+
+        if focused && scrolls: FocusRing {
+            x: -4px;
+            y: -4px;
+            width: parent.width + 8px;
+            height: parent.height + 8px;
+            border-radius: 5px;
         }
     }
 }

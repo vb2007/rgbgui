@@ -134,6 +134,12 @@ export component StripEditor inherits VerticalLayout {
         root.brush = Backend.strip-brush(root.aid);
     }
 
+    changed cursor => {
+        if here.has-focus {
+            Backend.cursor = root.cursor;
+        }
+    }
+
     function paint(i: int) {
         if root.enabled && i >= 0 && i < root.usable {
             root.colors[i] = root.brush;
@@ -196,6 +202,14 @@ export component StripEditor inherits VerticalLayout {
             text: "Fill all";
             accessible-label: "Fill all " + root.label;
             enabled: root.enabled && root.count > 0;
+            init => {
+                if Backend.take-focus(root.aid + "/fill") {
+                    self.focus();
+                }
+            }
+            changed has-focus => {
+                Backend.note-focus(root.aid + "/fill", self.has-focus);
+            }
             clicked => {
                 root.fill(root.brush);
             }
@@ -217,6 +231,18 @@ export component StripEditor inherits VerticalLayout {
             width: root.dot + 6px;
             height: root.dot + 6px;
             focus-on-tab-navigation: root.count > 0;
+            init => {
+                if Backend.take-focus(root.aid + "/leds") {
+                    root.cursor = clamp(Backend.cursor, 0, max(0, root.count - 1));
+                    self.focus();
+                }
+            }
+            changed has-focus => {
+                Backend.note-focus(root.aid + "/leds", self.has-focus);
+                if self.has-focus {
+                    Backend.cursor = root.cursor;
+                }
+            }
             key-pressed(e) => {
                 if e.text == Key.LeftArrow {
                     root.cursor = max(0, root.cursor - 1);
