@@ -2142,7 +2142,11 @@ impl<T: Read + Write> Session<T> {
     pub fn select_profile(&mut self, sector: u16) -> io::Result<()> {
         self.check_pick()?;
         if self.dirty() {
-            return Err(refuse("save or discard the changes first"));
+            // Save is off then
+            return Err(refuse(match self.read_only {
+                Some(_) => "discard the changes first",
+                None => "save or discard the changes first",
+            }));
         }
         if !(1..=self.profiles).contains(&sector) {
             return Err(refuse(format!("no profile {sector}")));
@@ -6621,10 +6625,10 @@ mod tests {
                 text.contains("Active profile") && !text.contains("mouse itself"),
                 "{text}"
             );
-            // not over unsaved changes
+            // not over unsaved changes, which can't be saved here (#906)
             m.press("dpi1@1", Value::Number(1300.0)).unwrap();
             let e = m.press("profile", Value::Index(1)).unwrap_err().to_string();
-            assert!(e.contains("save or discard"), "{e}");
+            assert_eq!(e, "discard the changes first");
             m.press("discard", Value::Trigger).unwrap();
             let from = sent(&m);
             m.press("profile", Value::Index(pick as usize - 1)).unwrap();

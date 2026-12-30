@@ -682,6 +682,8 @@ async fn scenario() {
         action(2) == "Vol -" && action(4) == "Vol -" && !pending(2) && !pending(4)
     })
     .await;
+    let applied = || ui.global::<Backend>().get_applied();
+    assert_eq!(applied(), "Layer 1: applied to 2 keys");
     for pos in [0, 1, 3, 5] {
         assert_eq!(action(pos), before[pos], "key {pos} changed");
     }
@@ -712,6 +714,13 @@ async fn scenario() {
     press(&ui, "mock:keyboard/layer1/7");
     by_label(&ui, "A key combination").invoke_accessible_default_action();
     pick_key("l shift", "L Shift");
+    // a key that's in it can't be added again, nor any key once it's full (#906)
+    let add_off = |why: &str| {
+        let add = by_label(&ui, "Add the picked key to the Layer 1 key combination");
+        assert_eq!(add.accessible_enabled(), Some(false), "{why}");
+        assert_eq!(add.accessible_description().as_deref(), Some(why));
+    };
+    add_off("L Shift is in the combination already");
     // the focus stays in the search field, so its description says the pick (#632)
     let said = || {
         let field = by_label(&ui, "Search Layer 1 keys");
@@ -722,11 +731,8 @@ async fn scenario() {
     until("No match said", || said() == "No match").await;
     pick_key("z", "Z");
     pick_key("x", "X");
-    assert!(
-        by_label(&ui, "Add the picked key to the Layer 1 key combination").accessible_enabled()
-            == Some(false),
-        "Add key stops at the device's limit"
-    );
+    add_off("The combination is full");
+    by_label(&ui, "L Shift + Z + X (full)");
     by_label(&ui, "Remove the last key from the Layer 1 key combination")
         .invoke_accessible_default_action();
     by_label(
@@ -1499,6 +1505,7 @@ async fn scenario() {
     .invoke_accessible_default_action();
     let left = || value(&ui, "mock:mouse/buttons/0");
     until("left button set", || left() == "Right click").await;
+    assert_eq!(applied(), "Buttons: applied to 1 button");
     // the key also changes locally at once; check it survives the device's next reply
     roundtrip(&ui, "mock:mouse", "dpi", "800").await;
     assert_eq!(left(), "Right click");
@@ -2431,6 +2438,7 @@ async fn scenario() {
     crate::glue::bring_forward(&ui).unwrap();
     let send = connection.sender();
     page_starts_at_top(&ui, || assert!(send(rgbgui::worker::Command::Refresh))).await;
+    page_keeps_its_end(&ui).await;
     page_keys(&ui).await;
     device_list_follows(&ui).await;
     page_follows_the_cursor(&ui).await;
@@ -2811,6 +2819,64 @@ async fn page_starts_at_top(ui: &AppWindow, refresh: impl Fn()) {
         until("the page at its top after Scenes", || y(id) == at).await;
     }
     select(ui, "mock:mouse").await;
+    ui.window().set_size(size);
+}
+
+/// The page never stands beyond its end when the window grows or rows go, but rows that are
+/// exchanged for others, as with another picture of the keys, leave it where it is.
+async fn page_keeps_its_end(ui: &AppWindow) {
+    let backend = ui.global::<Backend>();
+    let size = ui.window().size();
+    let tall = |h: f32| {
+        ui.window().set_size(slint::LogicalSize::new(1100.0, h));
+        frame(ui);
+    };
+    select(ui, "mock:keyboard").await;
+    tall(600.0);
+    barrier(ui).await; // no reply of the worker's comes later
+    let rows = devices(ui).into_iter().find(|d| d.id == "mock:keyboard");
+    let rows = rows.unwrap().controls;
+    let rows = rows.as_any().downcast_ref::<VecModel<Control>>().unwrap();
+    let settled = async || {
+        frame(ui);
+        sleep(Duration::from_millis(600)).await;
+        backend.get_page_y()
+    };
+    let to_end = async || {
+        ui.window()
+            .dispatch_event(slint::platform::WindowEvent::PointerScrolled {
+                position: slint::LogicalPosition::new(1050.0, 400.0),
+                delta_x: 0.0,
+                delta_y: -99999.0,
+            });
+        settled().await
+    };
+    let end = to_end().await;
+    assert!(end < -1000.0, "the page ends at {end}");
+
+    let i = rows.iter().position(|c| c.id == "keys").unwrap();
+    let keys = rows.row_data(i).unwrap();
+    rows.remove(i);
+    let other = Control {
+        id: "keys@2".into(),
+        ..keys.clone()
+    };
+    rows.insert(i, other);
+    sleep(Duration::from_millis(1)).await; // `changed` handlers run before the next frame
+    assert_eq!(settled().await, end, "exchanged rows moved the page");
+
+    rows.remove(i);
+    let shorter = settled().await;
+    assert!(shorter > end + 50.0, "the page stands beyond its end");
+    assert_eq!(to_end().await, shorter);
+    rows.insert(i, keys);
+    settled().await;
+
+    let end = to_end().await;
+    tall(800.0);
+    let taller = settled().await;
+    assert!((taller - end - 200.0).abs() < 1.0, "from {end} to {taller}");
+    backend.set_page_y(0.0);
     ui.window().set_size(size);
 }
 

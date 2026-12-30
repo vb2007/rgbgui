@@ -870,9 +870,13 @@ pub fn connect(ui: &AppWindow) -> Connection {
             }
         }
         follow_grid(&ui, &mut gs.lock().unwrap());
-        let link = l.lock().unwrap();
+        let mut link = l.lock().unwrap();
         mark_pending(&model, &link);
         hold_batch_errors(devices, &link);
+        if !link.applied.is_empty() {
+            let said = std::mem::take(&mut link.applied);
+            ui.global::<Backend>().set_applied(said.into());
+        }
         // an open quit question: an upload that ends meanwhile can't be cut short any more
         let backend = ui.global::<Backend>();
         let mut quit = false;
@@ -1057,37 +1061,30 @@ pub fn connect(ui: &AppWindow) -> Connection {
     });
     let (l, f, weak) = (link.clone(), found.clone(), ui.as_weak());
     backend.on_set_selected_keys(move |d, c, v| {
-        let keys = f(&d, &c)
-            .map(|c| c.keys.iter().collect())
-            .unwrap_or(Vec::<Key>::new());
-        // one batch, so a key's refusal stays on the banner past the next key's success
+        let (Some(control), Some(ui)) = (f(&d, &c), weak.upgrade()) else {
+            return;
+        };
+        let backend = ui.global::<Backend>();
+        backend.set_applied("".into()); // or the same words a second time would stay silent
         let mut link = l.lock().unwrap();
-        let first = link.sent + 1;
-        for k in keys.iter().filter(|k| k.selected) {
-            link.set(&d, &c, Value::KeyValue(index(k.led), v));
-        }
-        link.batch(&d, first);
-        if let Some(ui) = weak.upgrade() {
-            mark_pending(&ui.global::<Backend>().get_devices(), &link);
-        }
+        link.apply(&d, &control, |key| Value::KeyValue(key, v));
+        mark_pending(&backend.get_devices(), &link);
     });
     let (l, weak) = (link.clone(), ui.as_weak());
     backend.on_apply_action(move |d, c, named, chord| {
         let Some(ui) = weak.upgrade() else { return };
-        let devices = ui.global::<Backend>().get_devices();
+        let backend = ui.global::<Backend>();
+        let devices = backend.get_devices();
         let Some(control) = find(&devices, &d, &c).filter(|c| !c.disabled) else {
             return;
         };
+        backend.set_applied("".into());
         let action = match usize::try_from(named) {
             Ok(i) => model::Action::Named(i),
             Err(_) => model::Action::Keys(chord.iter().map(|u| u as u32).collect()),
         };
         let mut link = l.lock().unwrap();
-        let first = link.sent + 1;
-        for k in control.keys.iter().filter(|k| k.selected) {
-            link.set(&d, &c, Value::Action(index(k.led), action.clone()));
-        }
-        link.batch(&d, first);
+        link.apply(&d, &control, |key| Value::Action(key, action.clone()));
         mark_pending(&devices, &link);
     });
     let f = found.clone();
@@ -1351,6 +1348,8 @@ struct Link {
     /// device → the per-key batch last applied to it: its last command's number, and the
     /// first refusal among its replies, which the banner keeps (see `Batch`).
     batches: HashMap<String, Batch>,
+    /// What to say about a batch that has just run without an error (see `Batch::applied`).
+    applied: String,
     /// The highest command number a reply has answered: below `written`, writes are queued.
     answered: u64,
     /// The number of the last write sent (any command but a Refresh or a Restore).
@@ -1383,6 +1382,8 @@ struct Batch {
     /// Its writes' command numbers, and how many of them the device took.
     writes: Vec<u64>,
     done: usize,
+    /// What a screen reader hears if all of it was taken: "Layer 1: applied to 3 keys".
+    applied: String,
 }
 
 impl Batch {
@@ -1489,6 +1490,24 @@ impl Link {
         batch.last = self.sent;
         batch.writes.extend(first..=self.sent);
         self.batches.insert(device.into(), batch);
+    }
+
+    /// Writes a value to every selected key, as one batch: a key's refusal stays on the banner
+    /// past the next key's success.
+    fn apply(&mut self, device: &str, control: &Control, value: impl Fn(usize) -> Value) {
+        let first = self.sent + 1;
+        for k in control.keys.iter().filter(|k| k.selected) {
+            self.set(device, &control.id, value(index(k.led)));
+        }
+        self.batch(device, first);
+        let n = self.sent + 1 - first;
+        let noun = if control.of_buttons { "button" } else { "key" };
+        let plural = if n == 1 { "" } else { "s" };
+        let said = &mut self.batches.get_mut(device).unwrap().applied;
+        if !said.is_empty() {
+            said.push_str(". "); // the batch before, still running
+        }
+        *said += &format!("{}: applied to {n} {noun}{plural}", control.spoken);
     }
 
     /// Writes every LED of a strip or of the keys, as one batch: one LED's error stays on the
@@ -1599,10 +1618,11 @@ impl Link {
                     }
                 }
                 // the count joins the message only now, so the time to read it starts here
-                if let Some(b) = self.batches.get_mut(&d.id).filter(|b| d.seq == b.last)
-                    && let Some((_, _, at)) = &mut b.error
-                {
-                    *at = Instant::now();
+                if let Some(b) = self.batches.get_mut(&d.id).filter(|b| d.seq == b.last) {
+                    match &mut b.error {
+                        Some((_, _, at)) => *at = Instant::now(),
+                        None => self.applied = std::mem::take(&mut b.applied),
+                    }
                 }
             }
             Update::Pushed(_) => {}
@@ -4583,6 +4603,44 @@ mod tests {
             "an old refusal stuck"
         );
         h.reply();
+        h.link.tx = None;
+        h.worker.join().unwrap();
+    }
+
+    /// #897: an "Apply to selected keys" is spoken when its last key has been taken, not before,
+    /// and never when one was refused. One that joins a running one doesn't silence it.
+    #[test]
+    fn a_whole_batch_is_said_once_it_has_run() {
+        const KB: &str = "mock:keyboard";
+        let mut h = Harness::gating("mock:mouse"); // the keyboard runs freely
+        let control = |label: &str, leds: &[i32]| {
+            let key = |&led| Key {
+                led,
+                selected: true,
+                ..Default::default()
+            };
+            Control {
+                id: "layer1".into(),
+                spoken: label.into(),
+                keys: model(leds.iter().map(key)),
+                ..Default::default()
+            }
+        };
+        let action = |key| Value::Action(key, model::Action::Named(1));
+        h.link.apply(KB, &control("Layer 1", &[0, 1]), action);
+        h.reply();
+        assert_eq!(h.link.applied, "", "said before the last key");
+        h.link.apply(KB, &control("Taps", &[2]), action);
+        h.reply();
+        h.reply();
+        let said = std::mem::take(&mut h.link.applied);
+        assert_eq!(said, "Layer 1: applied to 2 keys. Taps: applied to 1 key");
+        let fn_key = 58; // the mock refuses to remap Fn
+        h.link.apply(KB, &control("Layer 1", &[fn_key, 0]), action);
+        h.reply();
+        h.reply();
+        assert_eq!(h.link.applied, "", "a refused key is the banner's");
+        h.gate = None;
         h.link.tx = None;
         h.worker.join().unwrap();
     }
