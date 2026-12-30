@@ -2327,14 +2327,19 @@ fn note_unavailable(controls: &mut [Control]) {
     }
 }
 
-/// Puts the group in front of the spoken label where a page has the same one in several groups,
-/// such as "Effect" for each zone: with Tab, nobody hears the headings between them (#642).
+/// Puts the group in front of the spoken labels of groups that share one, such as "Effect" of
+/// each zone: with Tab, nobody hears the headings between them (#642). All of such a group's
+/// labels, or a zone's "Colour" would have no zone while the others show none (#914).
 fn name_repeats(controls: &mut [Control]) {
-    let labels: Vec<_> = controls.iter().map(|c| c.label.clone()).collect();
-    let repeats = |c: &Control| labels.iter().filter(|l| **l == c.label).count() > 1;
+    let labels: Vec<_> = controls
+        .iter()
+        .map(|c| (c.group.clone(), c.label.clone()))
+        .collect();
+    let repeats = |l: &SharedString| labels.iter().filter(|(_, o)| o == l).count() > 1;
+    let shares = |g: &SharedString| labels.iter().any(|(o, l)| o == g && repeats(l));
     for c in controls
         .iter_mut()
-        .filter(|c| repeats(c) && !c.group.is_empty())
+        .filter(|c| !c.group.is_empty() && shares(&c.group))
     {
         c.spoken = format!("{}, {}", c.group, c.label).into();
     }
@@ -3083,7 +3088,7 @@ mod tests {
         }
     }
 
-    /// Labels that a page has more than once are spoken with their group, the others as they are.
+    /// Groups that share a label are spoken with every label, the others as they are.
     #[test]
     fn repeated_labels_are_spoken_with_their_group() {
         let c = |label: &str, group: &str| {
@@ -3094,6 +3099,7 @@ mod tests {
                 c("Curve", "GPU fan 1"),
                 c("Curve", "GPU fan 2"),
                 c("Speed", "GPU fan 2"),
+                c("Driver", "Card"),
                 model::Control::new("e", "Curve", Kind::Action),
             ],
             id: "fans".into(),
@@ -3106,7 +3112,13 @@ mod tests {
         });
         let rows: Vec<_> = shown.controls.iter().collect();
         let spoken: Vec<_> = rows.iter().map(|c| c.spoken.as_str()).collect();
-        let want = ["GPU fan 1, Curve", "GPU fan 2, Curve", "Speed", "Curve"];
+        let want = [
+            "GPU fan 1, Curve",
+            "GPU fan 2, Curve",
+            "GPU fan 2, Speed",
+            "Driver",
+            "Curve",
+        ];
         assert_eq!(spoken, want);
         assert_eq!(rows[1].label, "Curve", "what is shown stays");
     }
