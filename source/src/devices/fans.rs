@@ -1383,11 +1383,13 @@ mod tests {
                 let Ok(mut stream) = stream else { return };
                 let mut line = String::new();
                 BufReader::new(&stream).read_line(&mut line).unwrap();
-                if line == "\"restart\"\n" {
+                let answer = if line == "\"restart\"\n" {
                     drop(h);
                     h = start();
-                }
-                let answer = h.handle(line.trim());
+                    json!({"ok": true}).to_string()
+                } else {
+                    h.handle(line.trim())
+                };
                 h.tick(t as f64 * step);
                 let _ = writeln!(stream, "{answer}");
             }
@@ -1862,7 +1864,7 @@ mod tests {
         assert!(slide(45, 50.0).is_err(), "no such slider");
 
         // a restart of the helper and of the app
-        fand(&path, &json!("restart")).unwrap_err();
+        fand(&path, &json!("restart")).unwrap(); // refused by a helper that didn't
         shows(
             "Custom",
             &["30", "40", "40", "100", "100"],
