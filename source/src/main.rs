@@ -269,9 +269,8 @@ fn apply_command(
             return 1;
         }
     };
-    let mut tries = 0;
+    let started = std::time::Instant::now();
     loop {
-        tries += 1;
         match instance::try_start(&dir, "rgbgui") {
             Ok(Some(guard)) => {
                 // a launch meanwhile hears that rgbgui is closing, and waits for the lock
@@ -292,8 +291,11 @@ fn apply_command(
                     eprintln!("rgbgui: asked the running rgbgui to restore the saved settings");
                     return 0;
                 }
-                // one that only just took the lock isn't listening yet, or it has just ended
-                Err(_) if tries < 5 => std::thread::sleep(std::time::Duration::from_millis(50)),
+                // one that only just took the lock isn't listening yet, or it has just ended; one
+                // that hangs has used up the time with its first try
+                Err(_) if started.elapsed().as_millis() < 200 => {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
                 // these messages already name rgbgui
                 Err(e) => {
                     eprintln!("{e}");
