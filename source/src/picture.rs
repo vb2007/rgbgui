@@ -234,11 +234,13 @@ impl PictureState {
         };
         if let Some(s) = &mut self.staged {
             (s.uploading, s.done) = (Some((slot, seq)), None);
+            s.error.clear();
         }
     }
 
     /// Settles an upload once its device's reply has come: on success the slot's preview is
-    /// recorded; on a refusal the banner says why and the picture stays staged.
+    /// recorded; on a refusal the banner says why and the picture stays staged. An upload that
+    /// broke off may have overwritten a part of the slot.
     pub fn observe(&mut self, update: &Update) {
         // an animation goes out in idle time, so its end answers no write. Only that: an update
         // of any other kind could come from the poll itself and keep it going for ever
@@ -269,12 +271,27 @@ impl PictureState {
             return;
         }
         s.uploading = None;
-        if d.status == Status::Ok {
-            s.done = Some(slot);
-            if let Some((pixels, w, h)) = &s.picture {
-                let key = (s.device.clone(), s.control.clone(), slot);
-                self.sent.insert(key, (pixels.clone(), *w, *h));
+        let key = (s.device.clone(), s.control.clone(), slot);
+        match d.status {
+            Status::Ok => {
+                s.done = Some(slot);
+                if let Some((pixels, w, h)) = &s.picture {
+                    self.sent.insert(key, (pixels.clone(), *w, *h));
+                    self.generation += 1;
+                }
+            }
+            Status::Refused(_) | Status::PermissionDenied(_) => {} // nothing was written
+            Status::Error(_) | Status::Disconnected => {
+                self.sent.remove(&key);
                 self.generation += 1;
+                let name = d.controls.iter().find_map(|c| match &c.kind {
+                    Kind::Picture { slots, .. } if c.id == s.control => slots.get(slot),
+                    _ => None,
+                });
+                s.error = format!(
+                    "The upload to {} broke off, so that picture may be incomplete. Upload again to replace it.",
+                    name.map_or("the screen", String::as_str)
+                );
             }
         }
     }
@@ -524,12 +541,13 @@ mod tests {
         );
         s.observe(&reply(4, Status::Ok)); // older
         assert!(s.view().uploading);
-        s.observe(&reply(5, Status::Error("cooling down".into())));
+        s.observe(&reply(5, Status::Refused("cooling down".into())));
         let v = s.view();
         assert!(
             !v.uploading && !v.done && v.loaded,
             "a refusal keeps the picture"
         );
+        assert_eq!(v.error, "");
         assert_eq!(s.sent("d", "screen", 1).size().width, 0);
         assert_eq!(s.chosen("d", "screen"), 1, "and the slot");
 
@@ -538,5 +556,16 @@ mod tests {
         let v = s.view();
         assert!(v.done && v.slot == 1);
         assert_eq!(s.sent("d", "screen", 1).size().width, 2);
+
+        // one that breaks off may have overwritten a part of it (#796)
+        s.sending(7);
+        s.observe(&reply(7, Status::Disconnected));
+        let v = s.view();
+        assert!(!v.uploading && !v.done && v.loaded);
+        let told = "The upload to Picture 2 broke off";
+        assert!(v.error.starts_with(told), "{}", v.error);
+        assert_eq!(s.sent("d", "screen", 1).size().width, 0);
+        s.sending(8);
+        assert_eq!(s.view().error, "", "the next upload clears it");
     }
 }
