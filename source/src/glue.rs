@@ -945,8 +945,13 @@ pub fn connect(ui: &AppWindow) -> Connection {
         l.lock().unwrap().send(Command::Refresh);
     });
 
-    let l = link.clone();
+    let (l, weak) = (link.clone(), ui.as_weak());
     let send = move |device: SharedString, control: SharedString, value: Value| {
+        if let Some(ui) = weak.upgrade() {
+            let action = matches!(value, Value::Trigger).then(|| format!("{device}/{control}"));
+            let backend = ui.global::<Backend>();
+            backend.set_pressed(action.unwrap_or_default().into());
+        }
         l.lock().unwrap().set(&device, &control, value)
     };
     let s = send.clone();
@@ -2227,6 +2232,7 @@ fn hand_over_focus(ui: &AppWindow, new: &Device) {
         !old.is_some_and(|old| stays(&old, &c, true))
     });
     backend.set_refocus(if new_row { focused } else { "".into() });
+    backend.set_pressed("".into()); // its new row stands where the page was kept
 }
 
 /// Whether the accessible id `focused` ("device/control" or "device/control/part") belongs to the
