@@ -12,7 +12,7 @@ The app reads each device's settings back where the device allows it. A value th
 
 | Device | What you can control |
 |---|---|
-| [AJAZZ AK820 MAX](#keyboard-ajazz-ak820-max) keyboard | Lighting, per-key colours, key actions, macros, switch settings, screen picture and clock |
+| [AJAZZ AK820 MAX](#keyboard-ajazz-ak820-max) keyboard | Lighting, per-key colours, key actions, macros, switch settings, screen pictures, animations and clock |
 | [Logitech G502 LIGHTSPEED](#mouse-logitech-g502-lightspeed) mouse | DPI, report rate, lighting, buttons, macros, profiles |
 | [Logitech G733](#headset-logitech-g733) headset | Lighting, sidetone, auto power-off, an equalizer; shows the battery |
 | [Kingston FURY DDR4 RGB](#ram-kingston-fury-ddr4-rgb) RAM | Effects and colours, down to each LED |
@@ -128,7 +128,7 @@ On a desktop with a tray (a StatusNotifierItem host, such as KDE's or waybar's),
 
 When closing quits the app while device writes are still queued, the window stays open with "Finishing device writes…" until they're sent; "Close anyway" drops them. The tray's Quit does the same. When the display goes away, the app has up to 15 seconds for them, after a shutdown or Ctrl+C up to 3 seconds; then it finishes only the one in progress. A scene stops after the device it's at, and the devices after it stay as they were. A second Ctrl+C ends it at once.
 
-Before it quits from the tray's Quit or a closed window, the app asks if something you changed would be lost: mouse settings not saved to the mouse, key colours not applied, or an open macro or dynamic keystroke with changes. The question lists all of it. Unsaved mouse lighting doesn't count, and "Close anyway", a shutdown and Ctrl+C don't ask.
+Before it quits from the tray's Quit or a closed window, the app asks if something you changed would be lost: mouse settings not saved to the mouse, key colours not applied, or an open macro or dynamic keystroke with changes. It also asks while an animation uploads, as quitting leaves that incomplete. The question lists all of it. Unsaved mouse lighting doesn't count, and "Close anyway", a shutdown and Ctrl+C don't ask.
 
 When a wireless device's battery stays below 15 % for a minute, RGB GUI shows a desktop notification. It shows it once, and again only after the device charges or climbs back to 25 %; when a device that warned starts charging, it says so once. That covers the G733 and the Steam Controller. The G502 is supported only on its cable, where it reports external power ([#136](https://github.com/vb2007/rgbgui/issues/136)).
 
@@ -154,7 +154,8 @@ The version with magnetic switches, on its cable (USB `3151:4015`).
 
 **Screen**
 
-- A still picture for the small screen, from a PNG or JPEG file. It overwrites one of the screen's own five stored pictures, and those can't be read back.
+- A still picture for the small screen, from a PNG or JPEG file, or the first frame of a GIF. It overwrites one of the screen's own five stored pictures, and those can't be read back. On the keyboard, each stored picture is a page of its own (Fn + knob), and an empty slot has no page.
+- An animation from a GIF, of up to 25 frames, spread evenly over a longer GIF. It replaces the animation on the keyboard, and the stored pictures stay. Fn + B on the keyboard switches between the time and the animation. A frame takes about 12 s to upload, and the keyboard's other settings wait meanwhile.
 - The clock, set to this PC's time
 
 **Switches**
@@ -176,13 +177,12 @@ The version with magnetic switches, on its cable (USB `3151:4015`).
 
 **Good to know**
 
-- The keyboard can't report the switch values of single keys, so the app shows the ones it last set. A key it never set shows "—", and changing one of its values sets the others to the defaults. If they were changed in any other way (a factory reset on the keyboard itself, another program, another PC, or RGB GUI 1.2.0), quit the app and delete the section ending in `/values` from `key-modes.conf`. Until then it shows the old values, and changing one value of a key writes that key's other old values back. With two AK820 MAX on one PC, the app can't tell them apart and shows the values it last set on either: before you use the other keyboard, quit the app and delete that section too.
-- Switch settings apply to key layer 1 only. The backlight and the Windows-key lock are one setting for both key layers.
-- The four presets, the actuation point and the three key modes were tried on the keyboard and work. It takes the rapid-trigger setting, but a first try by feel was inconclusive ([#45](https://github.com/vb2007/rgbgui/issues/45)).
-- A factory reset loses the pairings, the key modes, the Custom preset's switch values, the other effects' colours and the per-key pictures that aren't shown. It may also reset the report rate and automatic OS detection, and those two aren't restored. The one screen picture that was checked stayed on the keyboard; an animation wasn't tried. "Restore from backup" was tried with a changed lighting only, not yet with changed keys or macros ([#183](https://github.com/vb2007/rgbgui/issues/183)).
+- The keyboard can't report the switch values of single keys, so the app shows the ones it last set. A key it never set shows "—", and changing one of its values sets the others to the defaults. If they were changed in any other way (a factory reset on the keyboard itself, another program, another PC, or RGB GUI 1.2.0), quit the app and delete the sections ending in `/values` and `/values2` (key layer 2) from `key-modes.conf`. Until then it shows the old values, and changing one value of a key writes that key's other old values back. With two AK820 MAX on one PC, the app can't tell them apart and shows the values it last set on either: before you use the other keyboard, quit the app and delete those sections too.
+- The per-key switch values are set for the active key layer. On layer 2 only Normal and rapid trigger can be chosen; the actuation point was tried there on the keyboard, rapid trigger wasn't yet.
+- The preset and the key modes toggle, mod-tap and DKS are set on key layer 1. The backlight and the Windows-key lock are one setting for both key layers.
+- The four presets, the actuation point, rapid trigger (by feel, on one key) and the three key modes were tried on the keyboard's key layer 1 and work.
+- A factory reset loses the pairings, the key modes, the Custom preset's switch values, the other effects' colours and the per-key pictures that aren't shown. It may also reset the report rate and automatic OS detection, and those two aren't restored. The one screen picture that was checked stayed on the keyboard; an animation may be erased. "Restore from backup" was tried with a changed lighting only, not yet with changed keys or macros ([#183](https://github.com/vb2007/rgbgui/issues/183)).
 - A second reset waits until the last backup is restored.
-
-**Planned:** GIFs on the screen ([#42](https://github.com/vb2007/rgbgui/issues/42)) and the remaining settings ([#45](https://github.com/vb2007/rgbgui/issues/45)).
 
 ### Mouse: Logitech G502 LIGHTSPEED
 
@@ -358,11 +358,11 @@ The app reads `calibration.conf`, `settings.conf` and `sound.conf` only when it 
 - The drivers reach the devices through the kernel's `hidraw` and `i2c-dev` interfaces, and read sensors from its hwmon files.
 - An NVIDIA GPU's temperature and fans are read through NVML (`libnvidia-ml.so.1`), the library that ships with NVIDIA's driver; on Arch it's in `nvidia-utils`, which every NVIDIA driver package pulls in. Without it the app still runs and says what to install; restart the app after that. On a laptop, a sleeping GPU isn't woken for readings: the page says "GPU asleep". Once it's awake, the readings every 30 s, which go on while the window is hidden in the tray, can keep it from going back to sleep.
 - Protocol facts come from the devices themselves, from public projects, and for the keyboard from a static analysis of the vendor's Windows app, which was never run. All of these were read for facts only, never copied.
-- Each driver describes its device as a list of typed controls: choices, sliders, colours, toggles, readouts, LED strips, per-key colours, values and grids, button and key maps, macros, screen pictures and actions. One generic page renders them all, so a new device needs no UI code.
+- Each driver describes its device as a list of typed controls: choices, sliders, colours, toggles, readouts, LED strips, per-key colours, values and grids, button and key maps, macros, screen pictures, animations and actions. One generic page renders them all, so a new device needs no UI code.
 - Device I/O runs on a worker thread, so a slow or unplugged device never blocks the window.
 - **Guards:**
-  - The keyboard and RAM drivers send only the commands on their own allowlists and refuse everything else before it reaches the device. The keyboard's screen pictures go through one upload path of their own, which takes only a whole still picture, and its factory reset through another, only after its backup is written. The Logitech drivers send a fixed set of HID++ calls.
-  - The keyboard keeps 2 s of silence after each write and uploads at most one picture per 10 s: a per-key picture only when you press "Apply key colours" or "Restore from backup" (and then only if it differs), a screen picture only after you confirm it, its pages 20 ms apart.
+  - The keyboard and RAM drivers send only the commands on their own allowlists and refuse everything else before it reaches the device. Three keyboard actions have upload or command paths of their own: a screen picture (only a whole still picture), an animation (only a whole one of 2 to 25 frames) and the factory reset (only after its backup is written). The Logitech drivers send a fixed set of HID++ calls.
+  - The keyboard keeps 2 s of silence after each write and uploads at most one picture per 10 s: a per-key picture only when you press "Apply key colours" or "Restore from backup" (and then only if it differs), a screen picture or animation only after you confirm it, its pages 20 ms apart. An animation goes out in the background while the other devices keep working, and nothing else is sent to the keyboard until it ends. If it's cancelled or interrupted, the app says that the animation on the keyboard is incomplete.
   - The Steam Controller driver sends only the LED, auto power-off and haptics settings with their read-backs, one fixed test pulse (the kernel's own mode-switch pulse) as an output report, and one fixed turn-off command. It re-checks that Steam isn't running before it opens the controller and before each write, and once more before each refresh's read-backs.
   - Mouse profile edits stay staged until "Save to mouse", and the profile sectors are backed up before the first flash write. Switching to a disabled profile enables it in flash at once (one write, backed up first).
 
@@ -382,6 +382,8 @@ All screenshots are of demo mode.
 | A macro: key presses, delays and mouse steps, with the device's byte limits | A screen picture: the file as it will be sent, and what was sent this session |
 | ![DKS actions](docs/screenshots/dks.png) | ![Scenes page](docs/screenshots/scenes-page.png) |
 | DKS (dynamic keystroke): pick a key, then what it does at each stage of travel | The Scenes page: one look on every device, what each device did, and saved scenes |
+| ![Screen animation](docs/screenshots/screen-animation.png) | |
+| A screen animation uploading: the frames it uses, how far it is, and a cancel | |
 
 ## Development
 

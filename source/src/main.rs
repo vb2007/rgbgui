@@ -13,6 +13,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 // needs Slint debug info, which only debug builds carry (build.rs)
+mod animation;
 #[cfg(all(test, debug_assertions))]
 mod e2e;
 mod glue;
