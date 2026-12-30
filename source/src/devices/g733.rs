@@ -2102,6 +2102,86 @@ mod driver_tests {
         crate::config::save_in(crate::config::SETTINGS, &id, &Default::default()).unwrap();
     }
 
+    /// #672: the first try of a restore is cut off by a timeout, and the headset restarts before the
+    /// second one, which works: the next restart must be restored too.
+    #[test]
+    fn a_restart_before_the_second_try_doesnt_make_it_a_failure() {
+        let _config = CONFIG.lock().unwrap_or_else(|e| e.into_inner());
+        let (d, sim) = g733(baseline());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (utx, urx) = std::sync::mpsc::channel();
+        // stands still unless moved, so the second try waits for the restart
+        let now = Arc::new(Mutex::new(std::time::Instant::now()));
+        let clock = now.clone();
+        let later = |secs| *now.lock().unwrap() += Duration::from_secs(secs);
+        let worker = std::thread::spawn(move || {
+            crate::worker::serve(
+                vec![Box::new(d)],
+                rx,
+                move |u| utx.send(u).unwrap(),
+                &AtomicBool::new(false),
+                move || *clock.lock().unwrap(),
+                || false,
+            )
+        });
+        let wait = |what: &dyn Fn(&crate::worker::DeviceState) -> bool| {
+            loop {
+                match urx.recv_timeout(Duration::from_secs(10)).unwrap() {
+                    Update::Devices(all) if what(&all[0]) => break,
+                    Update::Device(d) | Update::Pushed(d) if what(&d) => break,
+                    _ => {}
+                }
+            }
+        };
+        let mut sent = 0;
+        let mut send = |c: Command| {
+            tx.send(c).unwrap();
+            sent += 1;
+            wait(&|d| d.seq == sent);
+        };
+        let set = |control: &str, value| Command::Set {
+            device: ID.into(),
+            control: control.into(),
+            value,
+            seen: 0,
+        };
+        send(set("logo.effect", Value::Index(1)));
+        send(set(crate::restore::TOGGLE, Value::Bool(true)));
+        let before = sim.lock().unwrap().log.len();
+        send(Command::Refresh);
+        {
+            let mut s = sim.lock().unwrap();
+            let read = s.log.len() - before;
+            s.reboot();
+            // the read, the echo and the other zone's write are answered, the zone's own isn't
+            s.mute_after = Some(s.log.len() + read + 2);
+        }
+        send(Command::Refresh);
+        wait(&|d| matches!(d.status, crate::worker::Status::Error(_)));
+        {
+            let mut s = sim.lock().unwrap();
+            assert_eq!(s.effects, [0, 3], "cut off between the zones");
+            s.reboot();
+            s.mute_after = None;
+        }
+        let restored = || sim.lock().unwrap().effects == [1, 3];
+        later(4);
+        let start = std::time::Instant::now();
+        while !restored() {
+            assert!(start.elapsed() < Duration::from_secs(10), "no second try");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        send(Command::Refresh);
+        later(20);
+        sim.lock().unwrap().reboot();
+        send(Command::Refresh);
+        send(Command::Refresh);
+        assert!(restored(), "{:?}", sim.lock().unwrap().effects);
+        drop(tx);
+        worker.join().unwrap();
+        crate::config::save_in(crate::config::SETTINGS, ID, &Default::default()).unwrap();
+    }
+
     #[test]
     fn headset_off_forgets_lighting_parameters() {
         let (mut d, sim) = g733(baseline());

@@ -317,7 +317,7 @@ pub(crate) fn timing() -> bool {
 
 /// `run_until` with the clock the restore's 10 s gap is measured on, so tests can step it,
 /// and the check for a live hardware test, so another session's test can't decide one here.
-fn serve(
+pub(crate) fn serve(
     devices: Vec<Box<dyn Device>>,
     commands: Receiver<Command>,
     send: impl Fn(Update),
@@ -672,6 +672,14 @@ fn restore_reconnected(
         // between two devices nothing is half written
         if stop.load(Ordering::Acquire) {
             break;
+        }
+        // a second try comes from a timer: read first, or a restart since the last read, which the
+        // driver finds before its first write, would count as this try not sticking (#672)
+        if slot.reconnected.is_none() && slot.restore.second_try().is_some_and(|t| now >= t) {
+            let state = slot.unasked(Ok(()));
+            send(Update::Pushed(DeviceState { seq: done, ..state }));
+            // this try writes everything anyway, and a power-on would earn it a third
+            slot.reconnected = None;
         }
         // none now may still find a reconnect held back by the 10 s gap
         let why = slot.reconnected.take();
@@ -3053,8 +3061,14 @@ mod tests {
         let refresh = || [Command::Refresh, set_on("none", "x", Value::Trigger)];
         let commands = [refresh(), refresh(), refresh()].concat();
         let timed_out = Some(("fx", io::ErrorKind::TimedOut));
-        let (writes, _) = run_refusing(id, &[Some(PoweredOn)], commands, timed_out);
+        let (writes, _) = run_refusing(id, &[Some(PoweredOn)], commands.clone(), timed_out);
         assert_eq!(writes.len(), 2, "the restore and its retry: {writes:?}");
+        // a link that breaks at each write: the read before the retry, the one after the first
+        // refresh's, reports a power-on (#672)
+        save_forgetful(id);
+        let reads = [Some(PoweredOn), None, None, Some(PoweredOn)];
+        let (writes, _) = run_refusing(id, &reads, commands, timed_out);
+        assert_eq!(writes.len(), 2, "never a third try: {writes:?}");
         saved_keys(id);
     }
 
