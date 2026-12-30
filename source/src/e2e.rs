@@ -3400,6 +3400,33 @@ async fn pressed_button_stays(ui: &AppWindow) {
     backend.set_page_y(page);
     frame(ui);
 
+    // clicks that take no focus and change only the page end it, or what was clicked would move
+    // away from the pointer (#973)
+    ui.window()
+        .set_size(slint::LogicalSize::new(1100.0, 6000.0));
+    backend.set_page_y(0.0);
+    frame(ui);
+    for path in ["Screen picture file path", "Animation file path"] {
+        set_by_label(ui, path, "/none.gif");
+    }
+    let clicked = [
+        "A key combination",
+        "An action",
+        "Load the file for Screen picture",
+        "Load the file for Animation",
+    ];
+    for label in clicked {
+        pressed().await;
+        by_label(ui, label)
+            .single_click(PointerEventButton::Left)
+            .await;
+        assert_eq!(backend.get_pressed(), "", "held after a click on {label}");
+    }
+    ui.window().set_size(slint::LogicalSize::new(1100.0, 720.0));
+    backend.set_page_y(page);
+    frame(ui);
+    pressed().await;
+
     // another change, and a refusal, end it
     backend.invoke_set_toggle("mock:keyboard".into(), "nkro".into(), true);
     accepted(ui).await;

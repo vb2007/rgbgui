@@ -135,6 +135,7 @@ export component PicturePicker inherits VerticalLayout {
             accessible-label: "Load the file for " + root.label;
             enabled: root.enabled && !root.uploading && !root.loading && path.text != "";
             clicked => {
+                Backend.pressed = ""; // a click here takes no focus, and an error comes below
                 Backend.picture-load(root.device, root.control, path.text);
             }
         }
