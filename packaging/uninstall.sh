@@ -88,6 +88,7 @@ rm -f "$prefix/bin/rgbgui" \
     "$prefix/share/icons/hicolor/48x48/apps/$app.png" \
     "$prefix/share/doc/rgbgui/LICENSE" \
     "$prefix/share/doc/rgbgui/THIRD-PARTY-LICENSES" \
+    "$prefix/share/doc/rgbgui/RUST-LIBRARY-LICENSES.html" \
     "$prefix/share/doc/rgbgui/README.md" \
     "$prefix/lib/udev/rules.d/70-rgbgui.rules" \
     "$prefix/lib/modules-load.d/rgbgui-i2c.conf"

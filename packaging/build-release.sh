@@ -26,6 +26,9 @@ cp packaging/rgbgui-fand.service packaging/rgbgui-fand.socket "$out/systemd/"
 cp packaging/install.sh packaging/uninstall.sh packaging/io.github.vb2007.rgbgui.desktop \
     packaging/rgbgui.svg packaging/rgbgui-48.png LICENSE README.md "$out/"
 cp udev/70-rgbgui.rules udev/rgbgui-i2c.conf "$out/udev/"
+# cargo-about doesn't know the standard library, which is in both programs: the toolchain has its
+# notices.
+cp "$(rustc --print sysroot)/share/doc/rust/COPYRIGHT-library.html" "$out/RUST-LIBRARY-LICENSES.html"
 
 # Licence notices: every bundled crate, then Slint's licence and the embedded Cantarell font.
 # The only warnings allowed are the Slint texts appended below. A bare template text means a

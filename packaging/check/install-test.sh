@@ -39,6 +39,7 @@ echo "== install (as sudo from tester)"; SUDO_USER=tester ./install.sh >/tmp/ins
 if grep -q "^stub: systemctl.*enable" /tmp/install.log; then bad "ENABLED A UNIT BY ITSELF"; else echo "no unit enabled by itself"; fi
 snap >/tmp/after1
 echo "== added by install"; comm -13 /tmp/before /tmp/after1
+grep -q "Rust Standard Library" /usr/local/share/doc/rgbgui/RUST-LIBRARY-LICENSES.html && echo "standard library notices: ok" || echo "NOTICES MISSING"
 echo "== install again"; ./install.sh >/dev/null 2>&1; snap >/tmp/after2
 if cmp -s /tmp/after1 /tmp/after2; then echo "idempotent: same files"; else bad "DIFFERENT after reinstall"; diff /tmp/after1 /tmp/after2 || true; fi
 echo "== installed desktop entry"; cat /usr/local/share/applications/io.github.vb2007.rgbgui.desktop | grep Exec

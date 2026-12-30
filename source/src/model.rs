@@ -105,7 +105,7 @@ pub enum Kind {
         max_bytes: usize,
         /// Encoded bytes all macros together may use. Unread slots count as 0 here, so a
         /// driver with a shared pool subtracts their bytes from this itself. 0: no slot can be
-        /// read, so none can be changed.
+        /// read, so none can be changed. `usize::MAX`: no limit but `max_bytes`.
         max_total: usize,
         /// The driver's encoder size, for a live "N of M bytes" while editing.
         size: MacroSize,
