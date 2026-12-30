@@ -1041,31 +1041,43 @@ mod tests {
     #[test]
     fn a_start_waits_for_pipewire_and_the_page_doesnt() {
         let _file = FILE.lock().unwrap_or_else(|e| e.into_inner());
+        let until = |what: &str, done: &dyn Fn() -> bool| {
+            let start = Instant::now();
+            while !done() {
+                assert!(start.elapsed() < Duration::from_secs(10), "{what}");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        // pw-dump hangs until the gate is dropped
+        let (gate, closed) = std::sync::mpsc::channel::<()>();
+        let (closed, asked) = (Mutex::new(closed), Arc::new(AtomicBool::new(false)));
+        let asks = asked.clone();
         let mut sound = Sound::new(
             eq(0, 0.0),
-            tools(|program| match program {
-                "pw-dump" => {
-                    std::thread::sleep(Duration::from_secs(1));
-                    Err(io::ErrorKind::TimedOut.into())
-                }
-                _ => Ok("Linked with libwireplumber 0.5.21".into()),
+            tools(move |_| {
+                asks.store(true, Ordering::Relaxed);
+                let _ = closed.lock().unwrap().recv_timeout(Duration::from_secs(10));
+                Err(io::ErrorKind::TimedOut.into())
             }),
         );
+        sound.missing = Some(None); // the versions aren't asked for
         sound.controls().unwrap();
-        std::thread::sleep(Duration::from_millis(300)); // it asks now
+        until("asked", &|| asked.load(Ordering::Relaxed));
         let start = Instant::now();
         sound.controls().unwrap();
         sound.set("bass", &Value::Number(1.0)).unwrap();
-        assert!(start.elapsed() < Duration::from_millis(500));
+        // half of what pw-dump takes; a slow disk's save fits
+        assert!(start.elapsed() < Duration::from_secs(5), "the page waited");
+        drop(gate);
         // off and on meanwhile
         sound.set("equalizer", &Value::Bool(false)).unwrap();
         sound.set("equalizer", &Value::Bool(true)).unwrap();
-        std::thread::sleep(Duration::from_millis(3500));
-        assert!(sound.checker.filter.running() && sound.checker.filter.away());
-        let Kind::Readout(text) = &sound.page()[0].kind else {
-            panic!()
-        };
-        assert_eq!(text, "PipeWire doesn't answer; trying again");
+        let sound = &sound;
+        until("the page says so", &|| {
+            let filter = &sound.checker.filter;
+            let said = Kind::Readout("PipeWire doesn't answer; trying again".into());
+            filter.running() && filter.away() && sound.page()[0].kind == said
+        });
     }
 
     #[test]

@@ -290,8 +290,10 @@ pub fn run(program: &str, args: &[&str], limit: Duration) -> io::Result<String> 
     let mut out = child.stdout.take().unwrap();
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
-        let mut text = String::new();
-        let _ = tx.send(io::Read::read_to_string(&mut out, &mut text).map(|_| text));
+        let mut bytes = Vec::new();
+        let read = io::Read::read_to_end(&mut out, &mut bytes);
+        // another program's name in PipeWire's list needn't be UTF-8
+        let _ = tx.send(read.map(|_| String::from_utf8_lossy(&bytes).into_owned()));
     });
     let Ok(text) = rx.recv_timeout(limit) else {
         let _ = child.kill();
@@ -311,7 +313,7 @@ pub fn run(program: &str, args: &[&str], limit: Duration) -> io::Result<String> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
     fn sh(script: &'static str) -> impl Fn() -> io::Result<Command> + Send {
         move || {
@@ -394,14 +396,22 @@ mod tests {
     fn what_isnt_its_fault_doesnt_count() {
         let f = Filter::default();
         let asked = Arc::new(AtomicU32::new(0));
-        let count = asked.clone();
-        let command = move || match count.fetch_add(1, Ordering::Relaxed) {
-            0..5 => Err(io::ErrorKind::NotConnected.into()),
-            _ => sh("exec sleep 60")(),
+        let there = Arc::new(AtomicBool::new(false));
+        let (count, ready) = (asked.clone(), there.clone());
+        let command = move || {
+            count.fetch_add(1, Ordering::Relaxed);
+            match ready.load(Ordering::Relaxed) {
+                false => Err(io::ErrorKind::NotConnected.into()),
+                true => sh("exec sleep 60")(),
+            }
         };
         f.start_with(command, || None, Duration::from_millis(20), WINDOW)
             .unwrap();
-        until("waiting", || f.away());
+        // more often than a fault may happen
+        until("waiting", || {
+            f.away() && asked.load(Ordering::Relaxed) > TRIES as u32
+        });
+        there.store(true, Ordering::Relaxed);
         until("started", || f.pid().is_some());
         assert!(!f.away());
         for _ in 0..2 * TRIES {
@@ -508,6 +518,8 @@ mod tests {
     fn a_tool_has_a_deadline() {
         let limit = Duration::from_millis(200);
         assert_eq!(run("echo", &["a b"], limit * 20).unwrap(), "a b\n");
+        let odd = run("printf", &[r"a\377b"], limit * 20).unwrap();
+        assert_eq!(odd, "a\u{fffd}b", "not UTF-8");
         assert!(run("false", &[], limit * 20).is_err());
         let hung = run("sleep", &["60"], limit).unwrap_err();
         assert_eq!(hung.kind(), io::ErrorKind::TimedOut);
