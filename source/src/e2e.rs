@@ -2505,12 +2505,12 @@ async fn closing(ui: AppWindow, connection: crate::glue::Connection, fn_led: i32
     })
     .await;
     assert!(!asked(), "asked about saved changes");
-    // the same with a refused write in between
+    // the same with a refused write in between, which rebuilds the colours' row
     crate::glue::bring_forward(&ui).unwrap();
     select(&ui, "mock:keyboard").await;
     let red = slint::Color::from_rgb_u8(255, 0, 0);
     backend.invoke_set_led_color("mock:keyboard".into(), "keys".into(), 0, red);
-    set(&ui, &format!("mock:keyboard/key-mode/{fn_led}"), "Normal");
+    send_wrong(&ui, "keys");
     until("the refusal", || {
         devices(&ui)[0].state == crate::DeviceState::Refused
     })
@@ -3064,7 +3064,7 @@ async fn refusal_keeps_cursor(ui: &AppWindow) {
     press(ui, "mock:keyboard/layer1/7");
     set_by_label(ui, "Search Layer 1 actions", "vol -");
     list_item(ui, "Vol -").invoke_accessible_default_action();
-    refuse(ui).await;
+    refuse_own(ui, "layer1").await;
     assert_ne!(action(), "Vol -");
     let apply = by_label(
         ui,
