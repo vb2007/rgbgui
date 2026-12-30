@@ -59,7 +59,7 @@ for f in rgbgui:/usr/bin/rgbgui rgbgui-fand:/usr/lib/rgbgui/rgbgui-fand; do
     if cmp "${f%%:*}" "${f#*:}"; then echo "${f#*:}: the release's own program"; else bad "ANOTHER PROGRAM: ${f#*:}"; fi
 done
 if [ -z "$(find $(pacman -Qlq rgbgui) -maxdepth 0 \( ! -user root -o ! -group root -o -perm /022 \) ! -type l)" ]; then echo "all root's, nobody else can write"; else bad "WRONG OWNER OR RIGHTS"; fi
-grep Exec /usr/share/applications/io.github.vb2007.rgbgui.desktop
+is "Exec" "$(grep "^Exec=" /usr/share/applications/io.github.vb2007.rgbgui.desktop)" "Exec=/usr/bin/rgbgui"
 desktop-file-validate /usr/share/applications/io.github.vb2007.rgbgui.desktop || bad "MENU ENTRY"
 units="rgbgui-fand.socket rgbgui-fand.service"
 out=$(cd /usr/lib/systemd/system && systemd-analyze verify $units 2>&1) || out="$out rc=$?"
@@ -73,7 +73,8 @@ for lib in $(grep -aoE 'lib[A-Za-z0-9_+-]+\.so\.[0-9]+' /usr/bin/rgbgui | sort -
     if grep -qF "$lib (libc6,x86-64" /tmp/libs; then echo "$lib"; else bad "NOT IN THE DEPENDENCIES: $lib"; fi
 done
 echo "-- start (no display: a platform error, not a loader error)"
-RGBGUI_MOCK=1 timeout 10 runuser -u tester -- /usr/bin/rgbgui 2>&1 | head -3 || true
+RGBGUI_MOCK=1 timeout 10 runuser -u tester -- /usr/bin/rgbgui >/tmp/out 2>&1 && rc=0 || rc=$?
+head -3 /tmp/out; is "exit code" $rc 1 # 101: a panic, 124: it hangs, 127: the loader
 
 echo "== upgrade, with the fan helper turned on"
 /usr/bin/systemctl enable $units 2>&1
