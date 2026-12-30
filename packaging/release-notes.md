@@ -15,6 +15,8 @@ To update from an older version, quit the app and do the same in an empty folder
 
 To remove it, run `sudo ./uninstall.sh` from the same folder; add `--purge` to delete your settings too. If you no longer have the folder, download and extract the same or a newer release; its `uninstall.sh` does the same.
 
+To go back to an older version, first run the newer one's `sudo ./uninstall.sh`; an older one doesn't know all of its files.
+
 ### Arch Linux
 
 You can use the pacman package instead.

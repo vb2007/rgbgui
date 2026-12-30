@@ -458,6 +458,15 @@ runuser -u tester -- mkdir -p /home/tester/.config/rgbgui
 ./uninstall.sh --purge >/tmp/out 2>&1; grep -A1 "doesn't know\|No settings" /tmp/out
 grep "^yourself: rm .*/graphical-session.target.wants/rgbgui-apply.service" /tmp/out || bad "DOESN'T NAME THE UNIT'S LINK"
 if test -d /home/tester/.config/rgbgui; then echo "the user's settings are still there"; else bad "THE USER'S SETTINGS ARE GONE"; fi; rm -r /home/tester/.config/rgbgui
+echo "-- the same with another copy left: it names the user's entry, but not the unit's link (#890)"
+SUDO_USER=tester ./install.sh --autostart >/dev/null 2>&1; ./install.sh --prefix /usr >/dev/null 2>&1
+./uninstall.sh >/tmp/out 2>&1; grep -A4 "doesn't know" /tmp/out || bad "DOESN'T SAY WHOSE AUTOSTART IT LOOKED FOR"
+grep -q "^If yours, ~/.config/autostart/rgbgui-apply.desktop" /tmp/out || bad "DOESN'T NAME THE USER'S ENTRY"
+is "how to restore with the other copy, times said" "$(grep -c "^To restore your settings at login with the other install, /usr/bin/rgbgui" /tmp/out || true)" 1
+if grep "wants/rgbgui-apply.service" /tmp/out; then bad "NAMES A LINK THE OTHER COPY CAN USE"; fi
+./install.sh --autostart >/dev/null 2>&1; ./uninstall.sh >/tmp/out 2>&1
+is "root's own entry went too, times said" "$(grep -c "^To restore your settings at login with the other" /tmp/out || true)" 1
+./uninstall.sh --prefix /usr >/dev/null 2>&1; rm -f "$a"
 echo "-- a link at root's autostart into a user's folder"
 rm -rf /root/.config/autostart && runuser -u tester -- mkdir -p /home/tester/.config/autostart
 ln -s /home/tester/.config/autostart /root/.config/autostart
