@@ -869,13 +869,6 @@ pub fn connect(ui: &AppWindow) -> Connection {
                 t.lock().unwrap().scene = Some(line);
             }
         }
-        let state = t.lock().unwrap();
-        if let Some(tray) = state.tray.as_ref().and_then(|w| w.upgrade()) {
-            let reading = devices.iter().filter(|d| d.reading).count();
-            let list: Vec<_> = devices.iter().map(|d| (d.name, d.state)).collect();
-            tray.set_status(tray_status(&list, reading, state.scene.as_deref()).into());
-        }
-        drop(state);
         follow_grid(&ui, &mut gs.lock().unwrap());
         let link = l.lock().unwrap();
         mark_pending(&model, &link);
@@ -894,6 +887,14 @@ pub fn connect(ui: &AppWindow) -> Connection {
             backend.set_unsaved(lost.into());
         }
         drop(link);
+        // after hold_batch_errors, whose errors count too
+        let state = t.lock().unwrap();
+        if let Some(tray) = state.tray.as_ref().and_then(|w| w.upgrade()) {
+            let reading = devices.iter().filter(|d| d.reading).count();
+            let list: Vec<_> = devices.iter().map(|d| (d.name, d.state)).collect();
+            tray.set_status(tray_status(&list, reading, state.scene.as_deref()).into());
+        }
+        drop(state);
         // A screen cooling down after an upload reads as disabled; ask again shortly rather
         // than at the next periodic refresh, so it's usable as soon as it is (for 30 s after
         // a write, so a screen disabled for another reason isn't polled for ever).
