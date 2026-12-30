@@ -17,7 +17,8 @@ post_install() {
 Log out and back in, or reboot, so your user can open the devices.
 Note: the I2C rule gives the logged-in user the whole chipset SMBus, including the RAM sticks' SPD
 EEPROMs, as the README explains.
-The fan helper is installed but off. To use it, then log out and back in:
+The fan helper (for NVIDIA graphics cards only) is installed but off. To use it, run this, then log
+out and back in:
   sudo usermod -aG rgbgui <your user name>
   sudo systemctl enable --now $units
 To restore your saved device settings at login, let your desktop run: rgbgui --apply

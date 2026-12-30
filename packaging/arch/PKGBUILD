@@ -7,7 +7,7 @@ pkgrel=1
 pkgdesc="Lighting and settings for RGB devices, with its own drivers"
 arch=(x86_64)
 url="https://github.com/vb2007/rgbgui"
-license=(MIT LicenseRef-THIRD-PARTY-LICENSES) # that file has Slint's licence too
+license=(MIT LicenseRef-THIRD-PARTY-LICENSES LicenseRef-RUST-LIBRARY-LICENSES) # Slint's is in the second
 # The app loads most of these itself, so namcap can't see that they're needed.
 depends=(fontconfig glibc hicolor-icon-theme libgcc libglvnd libx11 libxcursor libxi libxkbcommon
     libxkbcommon-x11 libxrender wayland)
@@ -26,5 +26,5 @@ package() {
     ./install.sh --prefix /usr --destdir "$pkgdir"
     install -Dm644 "$srcdir/rgbgui.sysusers" "$pkgdir/usr/lib/sysusers.d/rgbgui.conf"
     mkdir -p "$pkgdir/usr/share/licenses/rgbgui"
-    mv "$pkgdir"/usr/share/doc/rgbgui/{LICENSE,THIRD-PARTY-LICENSES} "$pkgdir/usr/share/licenses/rgbgui/"
+    mv "$pkgdir"/usr/share/doc/rgbgui/*LICENSE* "$pkgdir/usr/share/licenses/rgbgui/"
 }

@@ -49,7 +49,7 @@ if grep -q enable /tmp/systemctl.log; then bad "ENABLED A UNIT BY ITSELF"; else 
 snap >/tmp/package
 echo "-- against install.sh --prefix /usr: only the group's file, and the licences in Arch's folder"
 comm -3 /tmp/script /tmp/package | tee /tmp/difference
-is "files that differ" "$(tr -d '\t' </tmp/difference | sort | tr '\n' ' ')" "/usr/lib/sysusers.d/rgbgui.conf /usr/share/doc/rgbgui/LICENSE /usr/share/doc/rgbgui/THIRD-PARTY-LICENSES /usr/share/licenses/rgbgui /usr/share/licenses/rgbgui/LICENSE /usr/share/licenses/rgbgui/THIRD-PARTY-LICENSES "
+is "files that differ" "$(tr -d '\t' </tmp/difference | sort | tr '\n' ' ')" "/usr/lib/sysusers.d/rgbgui.conf /usr/share/doc/rgbgui/LICENSE /usr/share/doc/rgbgui/RUST-LIBRARY-LICENSES.html /usr/share/doc/rgbgui/THIRD-PARTY-LICENSES /usr/share/licenses/rgbgui /usr/share/licenses/rgbgui/LICENSE /usr/share/licenses/rgbgui/RUST-LIBRARY-LICENSES.html /usr/share/licenses/rgbgui/THIRD-PARTY-LICENSES "
 getent group rgbgui || bad "NO GROUP"
 for f in rgbgui:/usr/bin/rgbgui rgbgui-fand:/usr/lib/rgbgui/rgbgui-fand; do
     if cmp "${f%%:*}" "${f#*:}"; then echo "${f#*:}: the release's own program"; else bad "ANOTHER PROGRAM: ${f#*:}"; fi
