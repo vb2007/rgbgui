@@ -1134,7 +1134,7 @@ impl SteamController {
         let mut out = vec![
             Control::new("steam", "Steam client", Kind::Readout(steam.into())),
             Control::new("connection", "Controller", Kind::Readout(connection.into()))
-                .help("Needs Linux 7.3 or newer."),
+                .help("Linux before 7.3 shows it as not connected unless Steam runs."),
             Control::new("battery", "Battery", Kind::Readout(battery)),
             Control::new("buzz", "Test buzz (right pad)", Kind::Action)
                 .group("Actions")
