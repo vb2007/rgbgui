@@ -292,13 +292,13 @@ Valve's Steam Controller, through its wireless puck (USB `28de:1304`).
 
 - Temperatures of the CPU, motherboard, NVMe drives and network adapter, fan speeds, and PWM channels with their mode, wherever the kernel has a driver for them
 - The temperature and fan speeds of an NVIDIA graphics card, through NVIDIA's driver
-- A curve for each NVIDIA GPU fan: Automatic, Quiet, Balanced, Performance or Full speed. It needs the optional [fan helper](#fan-helper).
+- A curve for each NVIDIA GPU fan: Automatic, Quiet, Balanced, Performance, Full speed or Custom. Custom starts from the curve that was on before, and has a slider for the speed at 40, 50, 60, 70 and 80 °C; from 85 °C on it's always full speed. It needs the optional [fan helper](#fan-helper).
 
 **Good to know**
 
 - **Only NVIDIA GPU fans can be controlled.** CPU and case fans on the motherboard's headers are read-only; controlling them is still open ([#75](https://github.com/vb2007/rgbgui/issues/75)).
 - Every fan stays on Automatic until you pick a curve.
-- The presets were tried on one card, the Gigabyte RTX 4060 Ti Gaming OC: Quiet and Full speed on both of its fan controls, and Balanced during a game. Automatic and stopping the helper hand the fans back to the card.
+- The presets were tried on one card, the Gigabyte RTX 4060 Ti Gaming OC: Quiet and Full speed on both of its fan controls, and Balanced during a game. A Custom curve goes to the card the same way, but wasn't tried on one yet. Automatic and stopping the helper hand the fans back to the card.
 - A card can have fewer fan controls than fans. On the Gigabyte RTX 4060 Ti Gaming OC, GPU fan 1 is the right fan, and GPU fan 2 is the middle and left ones together.
 - A blocked GPU fan may go unnoticed: NVIDIA documents the speed it reports as the intended one, not a measurement.
 
