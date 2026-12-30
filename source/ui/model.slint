@@ -195,6 +195,8 @@ export struct Device {
         detail: string,
         state: DeviceState,
         message: string,
+        // Refused, but other changes of the same press were made (hold_batch_errors, glue.rs).
+        partial: bool,
         controls: [Control],
         // Listed at startup but not read yet (#226): the page says so instead of "no controls".
         reading: bool,
