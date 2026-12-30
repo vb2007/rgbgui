@@ -4834,7 +4834,8 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
         }
         self.recall_hall();
         if self.state.is_none() {
-            return Err(io::Error::other("state not read yet"));
+            // after a factory reset; while the board is still busy, the read says so
+            self.controls()?;
         }
         let invalid = || {
             refusal(
@@ -8146,6 +8147,24 @@ mod tests {
             );
         }
         assert_eq!(l.transport.frames.len(), 1);
+    }
+
+    /// #585: the first change after a reset comes before the page was read again.
+    #[test]
+    fn the_first_change_after_a_reset_reads_the_state_first() {
+        // the state, then the options as they are before the change: Win lock on
+        let mut replies = PASS.to_vec();
+        replies.push("8600010000000078");
+        let mut dev = sim_reopening(vec![Some(replies)]);
+        // as the reset leaves it
+        dev.state = None;
+        dev.reset_until = Some(dev.clock.now() + RESET_QUIET);
+        let off = Value::Bool(false);
+        let e = dev.set("backlight", &off).unwrap_err();
+        assert_eq!(e.to_string(), "the keyboard is resetting");
+        dev.clock.0.set(dev.clock.0.get() + RESET_QUIET);
+        dev.set("backlight", &off).unwrap();
+        assert_eq!(last_set(&dev, op::SET_KBOPTION)[..5], [6, 0, 0x11, 0, 0]);
     }
 
     /// The replies to a reset's own read of every layer and macro: `page3` is layer 1's page
