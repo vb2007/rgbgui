@@ -112,6 +112,9 @@ export component KeyboardEditor inherits VerticalLayout {
             label: root.label + " brush colour";
             enabled: root.enabled;
             value <=> Backend.key-brush;
+            text-edited(t) => {
+                self.value = Backend.color-of(t, self.value);
+            }
         }
 
         Button {
