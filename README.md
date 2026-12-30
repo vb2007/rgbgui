@@ -129,7 +129,7 @@ Before 0.55, `hyprland.conf` takes the same binds as `bind = SUPER, F9, exec, rg
 There are two ways to set it up, and you need only one:
 
 - **An autostart entry**, for desktops that run XDG autostart (GNOME, KDE, Xfce, and Hyprland when started with uwsm): `sudo ./install.sh --autostart` ([Install from a release](#install-from-a-release)).
-- **A systemd user unit**, from v1.4.0 on, for other desktops, such as Hyprland without uwsm, and for the Arch package on any desktop. Run `systemctl --user enable rgbgui-apply.service` as yourself, without `sudo`; nothing else is needed. It works if your session starts `graphical-session.target`: `systemctl --user is-active graphical-session.target` says "active" while you're logged in. `systemctl --user disable rgbgui-apply.service` turns it off.
+- **A systemd user unit**, from v1.4.0 on, for other desktops, such as Hyprland without uwsm, and for the Arch package on any desktop. Run `systemctl --user enable rgbgui-apply.service` as yourself, without `sudo`; nothing else is needed, unless you set `XDG_CONFIG_HOME` in your shell's profile or your desktop's config: systemd doesn't read those, so set it in `~/.config/environment.d/rgbgui.conf` as well (`XDG_CONFIG_HOME=/path/to/folder`), then log in again. It works if your session starts `graphical-session.target`: `systemctl --user is-active graphical-session.target` says "active" while you're logged in. `systemctl --user disable rgbgui-apply.service` turns it off.
 
 If both are on, nothing breaks: the later one leaves the work to the first, or writes the same settings once more.
 

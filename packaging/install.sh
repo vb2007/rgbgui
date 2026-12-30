@@ -152,10 +152,20 @@ for d in "$config" "$config/autostart"; do
         home=
     fi
 done
+real=$(realpath -m -- "$prefix")
+read_here=
+if [ "$real" = "$(realpath -m /usr)" ] || [ "$real" = "$(realpath -m /usr/local)" ]; then read_here=1; fi
+# Turned on by the user (#842); any copy's unit is started by that link. Only looked at, never changed.
+unit_on=
+if [ -n "$home" ] && [ "$user" != root ] && [ -n "$read_here" ]; then
+    for d in "$home/.config" "$config"; do
+        if as_user test -L "$d/systemd/user/graphical-session.target.wants/rgbgui-apply.service"; then unit_on=1; fi
+    done
+fi
 option=$autostart
 if [ -z "$home" ]; then
     autostart=
-elif [ -z "$autostart" ] && [ "$user" != root ] && [ -t 0 ] && [ -t 1 ]; then
+elif [ -z "$autostart" ] && [ "$user" != root ] && [ -t 0 ] && [ -t 1 ] && { [ -z "$unit_on" ] || enabled; }; then
     if enabled; then choices=Y/n; else choices=y/N; fi
     printf "Restore your saved device settings at login (rgbgui --apply)? [%s] " "$choices"
     read -r answer || answer=
@@ -178,13 +188,13 @@ helper needs. To add yourself: /usr/sbin/usermod -aG rgbgui <your user name>"
 else
     again="sudo $again"
 fi
-real=$(realpath -m -- "$prefix")
-if [ "$real" = "$(realpath -m /usr)" ] || [ "$real" = "$(realpath -m /usr/local)" ]; then
-    read_here=1
+if [ -n "$unit_on" ]; then
+    others="rgbgui-apply.service restores your saved device settings at login. To turn it off, run this as
+yourself: systemctl --user disable rgbgui-apply.service"
+elif [ -n "$read_here" ]; then
     others="On desktops that don't run XDG autostart, such as Hyprland without uwsm, run this as yourself:
 systemctl --user enable rgbgui-apply.service"
 else
-    read_here=
     others="On desktops that don't run XDG autostart, such as Hyprland without uwsm, let your desktop's
 config run this (the README has the lines for Hyprland): $prefix/bin/rgbgui --apply"
 fi
@@ -198,6 +208,7 @@ $again"
 fi
 off="$off
 $others"
+if [ -n "$unit_on" ]; then off=$others; fi
 # The program of another copy in the entry, also inside another command; nothing if it names this one
 # too, as the other path can be a folder or a log then. Read as the user, and only its start, as in
 # uninstall.sh's starts_ours.
@@ -256,7 +267,8 @@ ENTRY
         echo "warning: $entry is a folder, not an autostart entry; left as it is" >&2
         login=$off
     elif off_in_desktop; then
-        login="The login autostart $entry is turned off in your desktop's settings; kept as it is."
+        login="The login autostart $entry is turned off in your desktop's settings; kept as it is.${unit_on:+
+$others}"
     else
         echo "warning: $entry can't be read as $user, or starts nothing; left as it is" >&2
         login=$off

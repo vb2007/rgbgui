@@ -70,13 +70,23 @@ if test -x /usr/bin/systemd-analyze; then
     is "links" "$(find /etc/systemd /home -name 'rgbgui-apply*')" ""
     turn_on() { runuser -u tester -- env HOME=/home/tester SYSTEMD_OFFLINE=1 /usr/bin/systemctl --user enable rgbgui-apply.service 2>&1; }
     turn_on; is "link" "$(readlink $link)" $unit
+    echo "-- the installer sees that it's on, asks nothing and leaves it (#842)"
+    said() { grep -c "^No login autostart\|^systemctl --user enable\|^Restore your saved" /tmp/out || true; }
+    on_text() { grep -A1 "^rgbgui-apply.service restores" /tmp/out | grep "^yourself: systemctl --user disable rgbgui-apply" || bad "DOESN'T SAY IT'S ON"; }
+    SUDO_USER=tester ./install.sh >/tmp/out 2>&1; on_text; is "wrong words" "$(said)" 0
+    SUDO_USER=tester ./install.sh --no-autostart >/tmp/out 2>&1; on_text; is "wrong words, --no-autostart" "$(said)" 0
+    SUDO_USER=tester script -qec ./install.sh /dev/null </dev/null | tr -d '\r' >/tmp/out; on_text; is "wrong words, in a terminal" "$(said)" 0
+    SUDO_USER=tester XDG_CONFIG_HOME=/home/tester/xdg ./install.sh >/tmp/out 2>&1; on_text
+    SUDO_USER=tester ./install.sh --autostart >/tmp/out 2>&1; on_text; grep "^At login, /home/tester/.config/autostart" /tmp/out || bad "NO WORD ABOUT THE ENTRY"
+    printf 'n\n' | SUDO_USER=tester script -qec ./install.sh /dev/null | tr -d '\r' >/tmp/out; on_text; is "asked, as the entry is on too" "$(grep -c "^Restore your saved" /tmp/out || true)" 1
+    is "link, untouched" "$(readlink $link)" $unit
     touch /usr/bin/rgbgui; SUDO_USER=tester ./uninstall.sh >/dev/null 2>&1; rm /usr/bin/rgbgui
     is "another copy is there, link" "$(readlink $link)" $unit
     runuser -u tester -- ln -sf /home/tester/mine.service $link; SUDO_USER=tester ./uninstall.sh >/dev/null 2>&1
     is "a unit of the user's own, link" "$(readlink $link)" /home/tester/mine.service
     runuser -u tester -- ln -sf $unit $link; SUDO_USER=tester ./install.sh >/dev/null 2>&1; SUDO_USER=tester ./uninstall.sh 2>&1 | grep "^Turned off rgbgui-apply" || bad "NO WORD THAT IT'S OFF"
     is "links after an uninstall" "$(find /home/tester -name 'rgbgui-apply*' -o -name '*.wants')" ""
-    rm -rf /home/tester/.config/systemd; SUDO_USER=tester ./install.sh >/dev/null 2>&1
+    rm -rf /home/tester/.config/systemd /home/tester/.config/autostart; SUDO_USER=tester ./install.sh >/dev/null 2>&1
     # made by these tools, not by the install
     rm -rf /tmp/run /run/systemd/systemd-units-load; rmdir /run/systemd 2>/dev/null || true
 fi
@@ -440,7 +450,8 @@ grep "^No login autostart for root" /tmp/out || bad "SAYS THERE IS NONE AT ALL"
 grep "^SUDO_USER=.* --autostart$" /tmp/out || bad "THE COMMAND ISN'T ALONE ON ITS LINE" # (#820)
 test -e /root/.config/autostart/rgbgui-apply.desktop && bad "SET UP FOR ROOT" || echo "nothing set up for root"
 runuser -u tester -- mkdir -p /home/tester/.config/rgbgui
-./uninstall.sh --purge 2>&1 | grep -A1 "doesn't know\|No settings"
+./uninstall.sh --purge >/tmp/out 2>&1; grep -A1 "doesn't know\|No settings" /tmp/out
+grep "^yourself: rm .*/graphical-session.target.wants/rgbgui-apply.service" /tmp/out || bad "DOESN'T NAME THE UNIT'S LINK"
 if test -d /home/tester/.config/rgbgui; then echo "the user's settings are still there"; else bad "THE USER'S SETTINGS ARE GONE"; fi; rm -r /home/tester/.config/rgbgui
 echo "-- a link at root's autostart into a user's folder"
 rm -rf /root/.config/autostart && runuser -u tester -- mkdir -p /home/tester/.config/autostart
