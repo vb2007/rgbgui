@@ -780,7 +780,7 @@ async fn scenario() {
     // The banner says so to screen readers too; the sidebar's item stays as it was (#511).
     let label = |id| element(&ui, id).accessible_label().unwrap();
     let banner = label("status:mock:keyboard");
-    assert_eq!(banner, format!("Not changed: {}", kb.message));
+    assert_eq!(banner, format!("Partly changed: {}", kb.message));
     let item = element(&ui, "device:mock:keyboard").accessible_description();
     assert_eq!(item.unwrap(), "Ready, mock:keyboard");
     assert_eq!(action(fn_key), fn_before);
