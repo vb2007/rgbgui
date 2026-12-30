@@ -215,9 +215,14 @@ export global Backend {
     // The accessible id of the page's control with the focus, or "". A refused change builds the
     // page's rows anew (glue.rs, sync_device): the glue then copies it to `refocus`, and the new
     // control with that id takes the focus back (#655). Every control that can be refused calls
-    // note-focus in `changed has-focus` and asks take-focus in `init`.
+    // note-focus in `changed has-focus` and asks take-focus in `init`. The page stays where it is
+    // (app-window.slint), as the control may be out of sight, and as the rows below it don't exist
+    // yet in its `init`.
     in-out property <string> focused;
         in-out property <string> refocus;
+        in-out property <length> page-y; // the device page's content-y
+        out property <length> kept-y; // the same at the last keep-page
+        out property <int> kept; // counts them
         public function note-focus(id: string, has: bool) {
             if has {
                 self.focused = id;
@@ -230,7 +235,21 @@ export global Backend {
                 return false;
             }
             self.refocus = "";
+            // `focused` stays: a control that takes the focus in its `init` gets no `changed
+            // has-focus` for it, only the one for losing it
+            self.keep-page();
             true
+        }
+        // Before a focus() in a new row's `init`: the page stays where it is.
+        public function keep-page() {
+            self.kept-y = self.page-y;
+            self.kept += 1;
+        }
+        // Whether the release of `e` ends a Tab that brought the focus: Tab moves it on the press.
+        // Slint scrolls to a slider's top left corner only (#664), so the sliders scroll on this;
+        // not on the focus, which also comes back with the window or by a press.
+        public pure function tabbed(e: KeyEvent) -> bool {
+            (e.text == Key.Tab || e.text == Key.Backtab) && !e.modifiers.alt && !e.modifiers.control && !e.modifiers.meta
         }
         public function forget-focus() {
             self.focused = "";

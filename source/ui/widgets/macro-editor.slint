@@ -481,6 +481,7 @@ export component MacroEditor inherits VerticalLayout {
                     // a refused change builds the page anew, and the recording goes on (#829)
                     init => {
                         if root.recording {
+                            Backend.keep-page();
                             self.focus();
                         }
                     }

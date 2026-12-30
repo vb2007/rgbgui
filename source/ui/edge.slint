@@ -152,6 +152,19 @@ export component ScrollPane inherits Rectangle {
         view.content-y = clamp(view.content-y + by, min(0px, view.visible-height - view.content-height), 0px);
     }
 
+    // Right after a focus() in here: puts the content back to `at`, where it was before. Slint
+    // scrolls smoothly to what gains the focus, and that goes on past an assignment. Only a jump
+    // ends it, so the content jumps by a pixel first.
+    public function back-to(at: length) {
+        if view.content-y < 0px {
+            above.ensure-visible(ScrollBehavior.instant);
+        } else {
+            below.ensure-visible(ScrollBehavior.instant);
+        }
+        view.content-y = at;
+        self.shift(0px); // the content may have become shorter
+    }
+
     // a little of the last page stays, to read on from
     function turn(pages: int) {
         self.shift(-pages * 0.9 * view.visible-height);
@@ -179,6 +192,21 @@ export component ScrollPane inherits Rectangle {
 
         view := ScrollView {
             @children
+
+            // a pixel out of sight, for back-to
+            above := Rectangle {
+                x: -view.content-x;
+                y: -view.content-y - 1px;
+                width: 0;
+                height: 0;
+            }
+
+            below := Rectangle {
+                x: -view.content-x;
+                y: view.visible-height - view.content-y + 1px;
+                width: 0;
+                height: 0;
+            }
         }
     }
 

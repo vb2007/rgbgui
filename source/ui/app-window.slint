@@ -285,7 +285,13 @@ component DevicePage inherits VerticalLayout {
         turns: root.turns;
         // one page serves every device: another one starts at its top (a refresh keeps the id)
         property <string> shown: device.id;
+        content-y <=> Backend.page-y;
+        property <int> kept: Backend.kept;
+        changed kept => {
+            self.back-to(Backend.kept-y);
+        }
         init => {
+            self.content-y = 0; // the last page's, through page-y
             Backend.forget-focus();
         }
         changed shown => {
