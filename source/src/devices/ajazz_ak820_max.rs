@@ -1166,7 +1166,10 @@ pub fn identify<T: Transport, C: Clock>(link: &mut Link<T, C>) -> io::Result<Str
         // Other boards share this USB id and opcodes mean other registers there.
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            format!("ROYUAN board id {id} is not the AK820 MAX ({DEVICE_ID})"),
+            format!(
+                "This keyboard isn't supported: it only shares its USB number with the AK820 \
+                 MAX. Nothing was changed on it. (Board id {id})"
+            ),
         ));
     }
     Ok(decode_revision(&get(link, op::GET_REV)?).unwrap_or_default())
@@ -3745,6 +3748,9 @@ pub fn key_slots<T: Transport, C: Clock>(
     Ok(out)
 }
 
+/// The keyboard's name until it has said that it's the AK820 MAX.
+const OTHER_MODEL: &str = "ROYUAN keyboard";
+
 /// One AK820 MAX. Generic over the transport and the clock, so tests drive `set()` and
 /// `controls()` against a simulated keyboard (the G733 driver does the same).
 struct Ak820Max<T: Transport, C: Clock> {
@@ -3756,6 +3762,8 @@ struct Ak820Max<T: Transport, C: Clock> {
     clock: C,
     /// The open link and the firmware revision it identified.
     link: Option<(Link<T, C>, String)>,
+    /// Why the keyboard isn't supported, when the last one that answered is another model.
+    other_model: Option<String>,
     /// The last link's firmware revision, for a cached state shown after it dropped.
     revision: String,
     state: Option<State>,
@@ -3819,7 +3827,8 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
     fn new(id: String, open: Box<dyn FnMut() -> io::Result<T> + Send>, clock: C) -> Self {
         Self {
             id,
-            name: "ROYUAN keyboard".into(),
+            name: OTHER_MODEL.into(),
+            other_model: None,
             open,
             clock,
             link: None,
@@ -4269,8 +4278,14 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
                 ));
             }
             self.reset_until = None;
+            self.other_model = None;
             let mut link = Link::resume((self.open)()?, self.clock.clone(), self.pacing);
-            let revision = identify(&mut link)?;
+            let revision = identify(&mut link).inspect_err(|e| {
+                if e.kind() == io::ErrorKind::Unsupported {
+                    self.other_model = Some(e.to_string());
+                    self.name = OTHER_MODEL.into();
+                }
+            })?;
             self.name = "AJAZZ AK820 MAX".into();
             self.revision = revision.clone();
             self.link = Some((link, revision));
@@ -4732,6 +4747,9 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
         if self.animation.is_some() {
             return ScenePlan::unsupported(animation::BUSY);
         }
+        if self.other_model.is_some() {
+            return ScenePlan::unsupported("this keyboard isn't supported");
+        }
         scene_plan(scene)
     }
     fn unsaved(&self) -> Option<String> {
@@ -4762,6 +4780,15 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
             return Ok(self.assemble(&revision, &state));
         }
         let detection = !std::mem::replace(&mut self.detected, true);
+        if let Err(e) = self.link() {
+            // not a fault, and nothing to do about it
+            let why = self.other_model.clone().ok_or(e)?;
+            return Ok(vec![Control::new(
+                "other_model",
+                "This keyboard",
+                Kind::Readout(why),
+            )]);
+        }
         let (link, revision) = self.link()?;
         let revision = revision.clone();
         let state = read_state(link).inspect_err(|_| self.drop_link())?;
@@ -4852,6 +4879,9 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
         if self.state.is_none() {
             // after a factory reset; while the board is still busy, the read says so
             self.controls()?;
+            if let Some(why) = &self.other_model {
+                return Err(refusal(io::ErrorKind::Unsupported, why.as_str()));
+            }
         }
         let invalid = || {
             refusal(
@@ -5837,6 +5867,39 @@ mod tests {
         let mut replies = PASS.to_vec();
         replies[1] = PASS[0]; // 0x86 answered with the previous reply
         assert!(read_state(&mut link(&replies)).is_err());
+    }
+
+    /// #634: it isn't a fault, nothing is sent to it, and it's asked again each time, as the
+    /// keyboard on this port may be another one by then.
+    #[test]
+    fn another_model_is_no_broken_keyboard() {
+        let mut dev = sim_reopening(vec![Some(PASS.to_vec())]);
+        let mut others = 2;
+        let mut ak820 = std::mem::replace(&mut dev.open, Box::new(|| unreachable!()));
+        dev.open = Box::new(move || {
+            if others == 0 {
+                return ak820();
+            }
+            others -= 1;
+            Ok(link(&["8f9f060000000070"]).transport) // id 1695
+        });
+        dev.state = None;
+        let c = dev.controls().unwrap();
+        let [Kind::Readout(text)] = &c.iter().map(|c| c.kind.clone()).collect::<Vec<_>>()[..]
+        else {
+            panic!("{c:?}")
+        };
+        assert!(
+            text.contains("isn't supported") && text.contains("1695"),
+            "{text}"
+        );
+        assert!(dev.scene(&Scene::Off).changes.is_empty());
+        let e = dev.set("backlight", &Value::Bool(false)).unwrap_err();
+        assert!(e.to_string().contains("isn't supported"), "{e}");
+        assert!(dev.link.is_none());
+        let c = dev.controls().unwrap();
+        assert!(c.iter().any(|c| c.id == "backlight"));
+        assert!(!dev.scene(&Scene::Off).changes.is_empty());
     }
 
     /// #434: the app's own request, read back before the board answered, isn't an answer.
