@@ -663,6 +663,7 @@ fn macros() -> Kind {
         max_bytes: 64,
         max_total: 96,
         keeps_unread: false,
+        keeps_bound: false,
         size: MacroSize(mock_macro_size),
     }
 }

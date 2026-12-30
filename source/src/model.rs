@@ -104,6 +104,9 @@ pub enum Kind {
         max_total: usize,
         /// The driver never replaces a slot it couldn't read, so the page takes no steps for it.
         keeps_unread: bool,
+        /// The driver refuses to empty a macro that a key or button runs, and says which one, so
+        /// the page doesn't ask first.
+        keeps_bound: bool,
         /// The driver's encoder size, for a live "N of M bytes" while editing.
         size: MacroSize,
     },
@@ -382,6 +385,7 @@ impl Control {
                     max_bytes,
                     max_total,
                     keeps_unread,
+                    keeps_bound: _,
                     size,
                 },
                 Value::Macro(i, new),
@@ -1009,6 +1013,7 @@ mod tests {
             max_bytes: 64,
             max_total: 0,
             keeps_unread: false,
+            keeps_bound: false,
             size: MacroSize(|s| s.len()),
         };
         let mut controls = vec![Control::new("macros", "Macros", macros), slider()];
@@ -1154,6 +1159,7 @@ mod tests {
                 max_bytes: 16,
                 max_total: 20,
                 keeps_unread: false,
+                keeps_bound: false,
                 size: MacroSize(size),
             },
         )

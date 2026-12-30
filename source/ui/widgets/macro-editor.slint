@@ -636,7 +636,7 @@ export component MacroEditor inherits VerticalLayout {
                     Backend.note-focus(root.aid + "/save", self.has-focus);
                 }
                 clicked => {
-                    if Backend.macro-edit.bound && Backend.macro-edit.steps.length == 0 {
+                    if Backend.macro-edit.asks-empty && Backend.macro-edit.steps.length == 0 {
                         save.ensure-visible(ScrollBehavior.instant);
                         save.focus(); // see fit-combobox.slint, show-list
                         confirm.show();
@@ -667,7 +667,7 @@ export component MacroEditor inherits VerticalLayout {
 
             confirm-body := ConfirmBody {
                 consequence := Text {
-                    text: Backend.macro-edit.name + " is bound to a key or button. Saving it empty, if the device allows it, leaves that key doing nothing.";
+                    text: Backend.macro-edit.name + " is bound to a key or button. Saving it empty leaves that key doing nothing.";
                     wrap: word-wrap;
                     color: Theme.text;
                 }
