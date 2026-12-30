@@ -86,6 +86,9 @@ const WELL_FOR: f64 = 30.0;
 const TAKE_BACKS: u8 = 3;
 const KEPT_FOR: f64 = 3600.0;
 
+/// Ends the note of a fan that isn't taken back by itself (#767).
+const AGAIN: &str = "; it's on automatic now. To try again, pick the curve again";
+
 #[derive(Default)]
 struct Paused {
     /// Handed back now, not only earlier.
@@ -227,6 +230,8 @@ pub struct Helper {
     late: Option<Late>,
     /// Why each fan last left control, or what went wrong with it.
     notes: BTreeMap<String, String>,
+    /// Why a fan can't be handed back. It hides the note until that has worked (#492, #767).
+    stranded: BTreeMap<String, String>,
     sensors: Vec<Sensor>,
     log: Vec<String>,
 }
@@ -255,6 +260,7 @@ impl Helper {
             paused: BTreeMap::new(),
             late: None,
             notes: BTreeMap::new(),
+            stranded: BTreeMap::new(),
             sensors: Vec::new(),
             log,
         };
@@ -332,6 +338,7 @@ impl Helper {
             self.ctl.enable(id, kind, setting.clone());
         }
         self.notes.remove(id);
+        self.stranded.remove(id);
         self.pending.remove(id);
         self.settings.insert(id.into(), setting);
         Ok(())
@@ -383,6 +390,7 @@ impl Helper {
         self.settings.clear();
         self.pending.clear();
         self.paused.clear();
+        self.notes.clear();
         let saved = self.save_conf();
         self.shutdown("released");
         saved
@@ -445,11 +453,14 @@ impl Helper {
         }
         let actions = self.ctl.tick(now, &self.sensors, &readings);
         for id in self.run(actions) {
-            let p = self.paused.entry(id).or_default();
+            let p = self.paused.entry(id.clone()).or_default();
             if now - p.last_taken >= KEPT_FOR {
                 p.taken = 0;
             }
             (p.waiting, p.well) = (true, None);
+            if p.taken >= TAKE_BACKS {
+                self.notes.entry(id).or_default().push_str(AGAIN);
+            }
         }
         // a fan whose restore failed is out of control and out of the failsafe: retry
         let stranded: Vec<String> = (self.state.saved.keys())
@@ -491,6 +502,9 @@ impl Helper {
                 Err(e) => {
                     let p = self.paused.get_mut(&id).unwrap();
                     (p.waiting, p.well) = (true, None);
+                    if n >= TAKE_BACKS {
+                        self.notes.entry(id.clone()).or_default().push_str(AGAIN);
+                    }
                     format!("{id}: not under its curve again: {e}")
                 }
             };
@@ -526,13 +540,10 @@ impl Helper {
         }
     }
 
-    /// Another try at a fan whose restore failed. Once it works, the failure's note has to go
-    /// from the page too (#492).
+    /// Another try at a fan whose restore failed.
     fn retry_restore(&mut self, id: &str) {
         if self.restore(id) {
-            let msg = "handed back on a retry";
-            self.log.push(format!("{id}: {msg}"));
-            self.notes.insert(id.into(), msg.into());
+            self.log.push(format!("{id}: handed back on a retry"));
         }
     }
 
@@ -540,6 +551,8 @@ impl Helper {
     fn run(&mut self, actions: Vec<Action>) -> Vec<String> {
         let mut paused = Vec::new();
         for a in actions {
+            // it has a curve, but isn't taken back by itself
+            let ended = matches!(&a, Action::Release(id, _) if self.settings.contains_key(id));
             if let Action::Pause(id, _) = &a {
                 paused.push(id.clone());
             }
@@ -558,7 +571,8 @@ impl Helper {
                     }
                 }
                 Action::Release(id, why) | Action::Pause(id, why) => {
-                    self.notes.insert(id.clone(), why.clone());
+                    let next = if ended { AGAIN } else { "" };
+                    self.notes.insert(id.clone(), format!("{why}{next}"));
                     let how = match self.restore(&id) {
                         true => "handed back",
                         false => "not handed back yet",
@@ -587,15 +601,16 @@ impl Helper {
         let Some(b) = self.backend(id) else {
             // retried every second: log it once, not each time
             let msg = "no backend to restore it; entry kept".to_string();
-            if self.notes.get(id) != Some(&msg) {
+            if self.stranded.get(id) != Some(&msg) {
                 self.log.push(format!("{id}: {msg}"));
-                self.notes.insert(id.into(), msg);
+                self.stranded.insert(id.into(), msg);
             }
             return false;
         };
         match b.restore(id, &saved) {
             Ok(()) => {
                 self.state.saved.remove(id);
+                self.stranded.remove(id);
                 if let Err(e) = self.state.persist() {
                     self.log.push(format!("can't save the state file: {e}"));
                 }
@@ -608,9 +623,9 @@ impl Helper {
                     Err(f) => format!("restore failed ({e}), and 100 % failed too ({f})"),
                 };
                 // retried every second: log a failure once, not each time
-                if self.notes.get(id) != Some(&msg) {
+                if self.stranded.get(id) != Some(&msg) {
                     self.log.push(format!("{id}: {msg}"));
-                    self.notes.insert(id.into(), msg);
+                    self.stranded.insert(id.into(), msg);
                 }
                 false
             }
@@ -637,7 +652,7 @@ impl Helper {
                     "speed": f.and_then(|f| f.speed),
                     "sensor": self.settings.get(id).map(|s| s.sensor.clone()),
                     "curve": self.settings.get(id).map(|s| s.curve.points().to_vec()),
-                    "note": self.notes.get(id),
+                    "note": self.stranded.get(id).or(self.notes.get(id)),
                 })
             })
             .collect();
@@ -791,6 +806,12 @@ mod tests {
         )
     }
 
+    /// What the page shows for the first fan.
+    fn note(h: &mut Helper) -> String {
+        let note = &h.status()["fans"][0]["note"];
+        note.as_str().unwrap_or_default().into()
+    }
+
     fn curve_req() -> String {
         format!(
             r#"{{"cmd":"set-curve","channel":"{}","sensor":"nvml@{PCI}/temp","points":[[40,30],[70,80]]}}"#,
@@ -882,6 +903,7 @@ mod tests {
         }
         error(&mut h, 300);
         assert!(!run_for(&mut h, 351..1000), "a failing card is left alone");
+        assert_eq!(note(&mut h), format!("can't read the fan back{AGAIN}"));
         h.handle(&curve_req());
         error(&mut h, 1000);
         assert!(run_for(&mut h, 1051..1100), "picked again: starts over");
@@ -907,7 +929,7 @@ mod tests {
         g.s.borrow_mut().fans[0] = (POLICY_MANUAL, 70); // another program, while it waits
         assert!(!run_for(&mut h, 30..200));
         assert_eq!(g.s.borrow().fans[0], (POLICY_MANUAL, 70));
-        assert!(h.notes[&fan0()].contains("another program"));
+        assert!(note(&mut h).ends_with("left as that program set it"));
 
         let (g, p) = (FakeGpu::new(50), Paths::new("no-effect"));
         g.s.borrow_mut().stuck = true;
@@ -917,6 +939,22 @@ mod tests {
         let writes = g.s.borrow().writes.len();
         assert!(!run_for(&mut h, 200..400));
         assert_eq!(g.s.borrow().writes.len(), writes, "not tried again");
+        assert!(note(&mut h).ends_with(AGAIN), "{:?}", h.notes);
+
+        // the card is well again, but its state can't be saved, so no try works
+        let (g, p) = (FakeGpu::new(50), Paths::new("no-try-works"));
+        let mut h = helper(&g, &p);
+        h.handle(&curve_req());
+        run_for(&mut h, 0..20);
+        g.s.borrow_mut().fail = true;
+        run_for(&mut h, 20..22);
+        g.s.borrow_mut().fail = false;
+        run_for(&mut h, 22..30);
+        fs::create_dir(p.state().with_extension("tmp")).unwrap();
+        run_for(&mut h, 30..110);
+        assert_eq!(note(&mut h), "can't read the fan back", "a try is left");
+        assert!(!run_for(&mut h, 110..200));
+        assert_eq!(note(&mut h), format!("can't read the fan back{AGAIN}"));
     }
 
     /// #561: a fan that already ran at the top can't be checked while its card is too hot, as it
@@ -1085,23 +1123,23 @@ mod tests {
         h.tick(1.0);
         assert!(h.ctl.fans().is_empty());
         assert!(fs::read_to_string(p.state()).unwrap().contains(&fan0()));
-        assert!(h.notes[&fan0()].starts_with("restore failed"));
+        assert!(h.stranded[&fan0()].starts_with("restore failed"));
         // retried while running, not only at exit, and the page hears of it (#492)
         g.s.borrow_mut().fail = false;
         h.tick(2.0);
         assert_eq!(fs::read_to_string(p.state()).unwrap(), "");
         assert_eq!(g.s.borrow().fans[0], (0, 40));
-        assert_eq!(h.notes[&fan0()], "handed back on a retry");
+        assert_eq!(note(&mut h), "can't read the fan back", "the reason (#767)");
         // the same when "release-all" is what hands it back
         h.handle(&curve_req());
         h.tick(3.0);
         g.s.borrow_mut().fail = true;
         h.tick(4.0);
-        assert!(h.notes[&fan0()].starts_with("restore failed"));
+        assert!(h.stranded[&fan0()].starts_with("restore failed"));
         g.s.borrow_mut().fail = false;
         h.handle(r#"{"cmd":"release-all"}"#);
         assert_eq!(g.s.borrow().fans[0], (0, 40));
-        assert_eq!(h.notes[&fan0()], "handed back on a retry");
+        assert_eq!(note(&mut h), "", "no curve, no reason");
     }
 
     #[test]
@@ -1467,6 +1505,29 @@ mod tests {
             h.tick(61.0);
             assert_eq!(g.s.borrow().fans[0], (POLICY_MANUAL, 100), "{name}");
         }
+    }
+
+    /// #767: the page tells of the failed hand-back while it lasts, then of the reason again.
+    #[test]
+    fn a_failed_hand_back_doesnt_hide_the_reason_for_good() {
+        let (g, p) = (FakeGpu::new(50), Paths::new("reason"));
+        (g.s.borrow_mut().stuck, g.s.borrow_mut().fail_default) = (true, true);
+        let mut h = helper(&g, &p);
+        h.handle(&curve_req());
+        run_for(&mut h, 0..5);
+        assert!(note(&mut h).starts_with("restore failed"), "{:?}", h.notes);
+        g.s.borrow_mut().fail_default = false;
+        run_for(&mut h, 5..7);
+        let n = note(&mut h);
+        assert!(
+            n.starts_with("the fan didn't take") && n.ends_with(AGAIN),
+            "{n}"
+        );
+        // picked again, it starts anew; Automatic leaves no reason
+        h.handle(&curve_req());
+        assert_eq!(note(&mut h), "");
+        h.release(&fan0()).unwrap();
+        assert_eq!(note(&mut h), "released");
     }
 
     #[test]
