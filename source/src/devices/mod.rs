@@ -108,6 +108,7 @@ pub fn live_write_opt_in(test: &str) -> bool {
 /// Where drivers save what they're about to overwrite: `$XDG_DATA_HOME/rgbgui/backup`, or
 /// `~/.local/share/rgbgui/backup`. Unit tests and demo mode get a private folder, so a test's
 /// data never looks like a real backup (#371); an opted-in live write test keeps the real one.
+/// Empty if there's no home folder: nothing is found there, and `write_backup` refuses it.
 pub fn backup_root() -> PathBuf {
     #[cfg(test)]
     let live = LIVE_LOCK.get().is_some();
@@ -117,9 +118,20 @@ pub fn backup_root() -> PathBuf {
         true => None,
         false => crate::config::private_dir("backup"),
     };
-    private
-        .unwrap_or_else(|| user_data_dir(|name| std::env::var_os(name)))
-        .join("backup")
+    private.map_or_else(user_backup_root, |dir| dir.join("backup"))
+}
+
+fn user_backup_root() -> PathBuf {
+    backup_root_in(std::env::var_os("XDG_DATA_HOME"), std::env::home_dir())
+}
+
+/// As for the settings (`config`), only absolute folders count (#600).
+fn backup_root_in(xdg: Option<OsString>, home: Option<PathBuf>) -> PathBuf {
+    let absolute = |p: &PathBuf| p.is_absolute();
+    xdg.map(PathBuf::from)
+        .filter(absolute)
+        .or_else(|| Some(home.filter(absolute)?.join(".local/share")))
+        .map_or_else(PathBuf::new, |data| data.join("rgbgui/backup"))
 }
 
 /// Writes backup files into `dir` and syncs them, so they outlive a power cut during the device
@@ -128,6 +140,11 @@ pub fn write_backup<N: AsRef<Path>, B: AsRef<[u8]>>(
     dir: &Path,
     files: impl IntoIterator<Item = (N, B)>,
 ) -> io::Result<()> {
+    if !dir.is_absolute() {
+        return Err(io::Error::other(
+            "no folder for backups: neither XDG_DATA_HOME nor HOME is an absolute path",
+        ));
+    }
     std::fs::create_dir_all(dir)?;
     for (name, bytes) in files {
         let path = dir.join(name);
@@ -146,14 +163,6 @@ pub fn write_backup<N: AsRef<Path>, B: AsRef<[u8]>>(
         let _ = File::open(dir).and_then(|d| d.sync_all());
     }
     Ok(())
-}
-
-fn user_data_dir(var: impl Fn(&str) -> Option<OsString>) -> PathBuf {
-    var("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .or_else(|| var("HOME").map(|h| PathBuf::from(h).join(".local/share")))
-        .unwrap_or_else(std::env::temp_dir)
-        .join("rgbgui")
 }
 
 fn live_lock_path() -> Option<PathBuf> {
@@ -239,15 +248,24 @@ mod tests {
         let root = backup_root();
         assert!(root.starts_with(std::env::temp_dir()), "{}", root.display());
         // the app does, where it always has
-        let user = |set: &[(&str, &str)]| {
-            user_data_dir(|n| set.iter().find(|(k, _)| *k == n).map(|(_, v)| v.into()))
+        let root = |xdg: Option<&str>, home: Option<&str>| {
+            backup_root_in(xdg.map(OsString::from), home.map(PathBuf::from))
         };
-        assert_eq!(
-            user(&[("HOME", "/home/u")]),
-            Path::new("/home/u/.local/share/rgbgui")
-        );
-        let both = [("HOME", "/home/u"), ("XDG_DATA_HOME", "/data")];
-        assert_eq!(user(&both), Path::new("/data/rgbgui"));
+        let home = Path::new("/home/u/.local/share/rgbgui/backup");
+        // an empty or relative XDG_DATA_HOME doesn't count (#600)
+        for xdg in [None, Some(""), Some("data"), Some("~/.local/share")] {
+            assert_eq!(root(xdg, Some("/home/u")), home, "{xdg:?}");
+        }
+        let data = root(Some("/data"), Some("/home/u"));
+        assert_eq!(data, Path::new("/data/rgbgui/backup"));
+        // nowhere to go: no backup is found or made, so no device is written
+        for home in [None, Some(""), Some("u")] {
+            let none = root(Some("data"), home);
+            assert!(std::fs::read_dir(&none).is_err());
+            let e = write_backup(&none.join("dev-1"), [("a.bin", [1])]).unwrap_err();
+            assert!(e.to_string().contains("no folder for backups"), "{e}");
+            assert!(!Path::new("dev-1").exists());
+        }
     }
 
     #[test]

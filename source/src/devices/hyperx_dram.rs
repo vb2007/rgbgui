@@ -1,4 +1,4 @@
-//! Kingston HyperX Fury / Predator and FURY Beast DDR4 RGB (legacy 0x27 protocol) driver (#8).
+//! Kingston HyperX Fury and FURY Beast DDR4 RGB (legacy 0x27 protocol) driver (#8).
 //!
 //! All DIMMs share one controller address, 0x27, on the chipset SMBus. Every access is an
 //! SMBus write-byte-data `(0x27, register, value)`, wrapped in a frame:
@@ -545,23 +545,18 @@ pub fn echoes(bus: &dyn Bus) -> io::Result<bool> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Dimm {
     pub part: String,
-    /// OpenRGB's flag: manufacturer-specific byte 6 (SPD byte 359) is 1 on Fury, else Predator.
-    pub fury: bool,
 }
 
-/// A Kingston DDR4 module with a HyperX/FURY part number, or `None`.
+/// A Kingston DDR4 module with a HyperX/FURY part number and OpenRGB's flag for Fury
+/// (manufacturer-specific byte 6, SPD byte 359, is 1), or `None`: Predator was never tried here.
+/// Fury sticks without lights look the same in the SPD; only [`echoes`] tells them apart (#625).
 pub fn identify(spd: &[u8]) -> Option<Dimm> {
     if spd.len() < 384 || spd[2] != 0x0C || spd[320..322] != [0x01, 0x98] {
         return None;
     }
     let part = String::from_utf8_lossy(&spd[329..349]).trim().to_string();
-    ["KF", "KHX", "HX"]
-        .iter()
-        .any(|p| part.starts_with(p))
-        .then(|| Dimm {
-            part,
-            fury: spd[359] == 0x01,
-        })
+    let named = ["KF", "KHX", "HX"].iter().any(|p| part.starts_with(p));
+    (named && spd[359] == 0x01).then_some(Dimm { part })
 }
 
 // ---- Device: one per adapter, covering every HyperX DIMM on it (they share 0x27). ----
@@ -636,6 +631,8 @@ pub struct HyperxDram {
     /// Colour blocks of the detected DIMMs: their SPD slot index.
     blocks: Vec<u8>,
     state: Vec<Control>,
+    /// Nothing answered like the controller at the last read: these sticks have no lights.
+    unlit: bool,
     bus: Option<Box<dyn Bus>>,
     /// The 0xEC echo was seen on this handle, so writes may go out.
     verified: bool,
@@ -713,6 +710,7 @@ impl HyperxDram {
             adapter,
             blocks: blocks.to_vec(),
             state,
+            unlit: false,
             bus: None,
             verified: false,
         }
@@ -1121,6 +1119,9 @@ fn forget_written(state: &mut [Control], blocks: &[u8], writes: &[Write]) {
 
 impl Device for HyperxDram {
     fn scene(&self, scene: &Scene) -> ScenePlan {
+        if self.unlit {
+            return ScenePlan::unsupported("no lights found on these sticks");
+        }
         scene_plan(scene, &self.blocks, index(&self.state, "mode"))
     }
     fn id(&self) -> String {
@@ -1133,9 +1134,27 @@ impl Device for HyperxDram {
         DeviceKind::Ram
     }
 
-    /// The state the app last wrote: the controller can't be read back (dossier §8).
+    /// The state the app last wrote: the controller can't be read back (dossier §8). Without an
+    /// answer from it there is nothing to control; every read asks again until it answers.
     fn controls(&mut self) -> io::Result<Vec<Control>> {
         self.open()?;
+        if !self.verified {
+            let answer = echoes(self.open()?);
+            self.verified = matches!(answer, Ok(true));
+            if !self.verified {
+                // an open bus would count as a start of the sticks, and one missed answer
+                // would then use up their restore (#287)
+                self.bus = None;
+            }
+            self.unlit = match answer {
+                Err(e) if e.raw_os_error() != Some(libc::ENXIO) => return Err(e),
+                _ => !self.verified,
+            };
+        }
+        if self.unlit {
+            let none = Kind::Readout("None found on these sticks".into());
+            return Ok(vec![Control::new("lights", "Lights", none)]);
+        }
         let mode = index(&self.state, "mode");
         Ok(self
             .state
@@ -1157,6 +1176,7 @@ impl Device for HyperxDram {
             state,
             bus,
             verified,
+            ..
         } = self;
         change(state, blocks, control, value, |writes| {
             if bus.is_none() {
@@ -1884,17 +1904,21 @@ mod tests {
         (sent, slept, r)
     }
 
-    /// A bus that records writes, echoes reads (like the DIMMs) unless `mute`, and fails the
-    /// write numbered `fail_at`.
+    /// A bus that records writes, echoes reads (like the DIMMs) unless `mute`, fails reads with
+    /// the OS error `read_error`, and fails the write numbered `fail_at`.
     #[derive(Clone, Default)]
     struct FakeBus {
         log: std::sync::Arc<std::sync::Mutex<Vec<Write>>>,
         mute: bool,
+        read_error: Option<i32>,
         fail_at: Option<usize>,
     }
 
     impl Bus for FakeBus {
         fn read_byte_data(&self, reg: u8) -> io::Result<u8> {
+            if let Some(e) = self.read_error {
+                return Err(io::Error::from_raw_os_error(e));
+            }
             Ok(if self.mute { 0 } else { reg })
         }
         fn write_byte_data(&self, reg: u8, value: u8) -> io::Result<()> {
@@ -1916,6 +1940,47 @@ mod tests {
         let mut d = HyperxDram::new(adapter, &[1, 3]);
         d.bus = Some(Box::new(bus.clone()));
         d
+    }
+
+    /// #625: FURY sticks without lights have the same SPD.
+    #[test]
+    fn sticks_without_lights_offer_nothing_until_a_controller_answers() {
+        let ids = |d: &mut HyperxDram| -> Vec<String> {
+            let c = d.controls().unwrap();
+            c.into_iter().map(|c| c.id.to_string()).collect()
+        };
+        let nobody = FakeBus {
+            read_error: Some(libc::ENXIO),
+            ..FakeBus::default()
+        };
+        let other = FakeBus {
+            mute: true,
+            ..FakeBus::default()
+        };
+        for bus in [nobody, other] {
+            let mut d = dram_on(&bus);
+            assert_eq!(ids(&mut d), ["lights"]);
+            assert!(d.bus.is_none(), "the sticks' start is still to come");
+            let plan = d.scene(&Scene::Off);
+            assert!(
+                matches!(plan.fit, crate::model::Fit::Unsupported(_)) && plan.changes.is_empty()
+            );
+            assert!(d.set("mode", &Value::Index(STATIC)).is_err());
+            assert!(bus.log.lock().unwrap().is_empty(), "nothing written");
+            // one missed answer hides nothing for good
+            d.bus = Some(Box::new(FakeBus::default()));
+            assert_eq!(ids(&mut d), ["mode", "reset"]);
+            assert!(!d.scene(&Scene::Off).changes.is_empty());
+        }
+        // a busy bus says nothing about the sticks
+        let mut d = dram_on(&FakeBus {
+            read_error: Some(libc::EAGAIN),
+            ..FakeBus::default()
+        });
+        let e = d.controls().unwrap_err();
+        assert_eq!(e.raw_os_error(), Some(libc::EAGAIN));
+        assert!(d.bus.is_none());
+        assert!(!d.scene(&Scene::Off).changes.is_empty());
     }
 
     #[test]
@@ -2365,12 +2430,8 @@ mod tests {
             identify(&spd()),
             Some(Dimm {
                 part: "KF3600C18D4/16GX".into(),
-                fury: true
             })
         );
-        let mut predator = spd();
-        predator[359] = 0;
-        assert!(!identify(&predator).unwrap().fury);
     }
 
     #[test]
@@ -2381,7 +2442,9 @@ mod tests {
         other_vendor[321] = 0x2C;
         let mut other_part = spd();
         other_part[329..331].copy_from_slice(b"CM");
-        for s in [ddr5, other_vendor, other_part, vec![0; 100]] {
+        let mut predator = spd();
+        predator[359] = 0;
+        for s in [ddr5, other_vendor, other_part, predator, vec![0; 100]] {
             assert_eq!(identify(&s), None);
         }
     }

@@ -145,20 +145,10 @@ pub fn parse_effect_info(p: &[u8]) -> (u8, u8, u16) {
     (p[0], p[1], u16::from_be_bytes([p[2], p[3]]))
 }
 
-/// `getZoneEffect`: the active effect's index for `zone`, or None if the reply is for another
-/// zone or an unknown effect. Byte 1 is the effect ID (live, #38: 0x0A after a Breathing write);
-/// index 2 is accepted too, since 2 is no other effect's ID on this table.
-pub fn parse_zone_effect(zone: u8, p: &[u8]) -> Option<u8> {
-    match (p[0] == zone).then_some(p[1])? {
-        i @ 0..=3 => Some(i),
-        0x0A => Some(2),
-        _ => None,
-    }
-}
-
-/// What `getZoneEffect` reports after the zone byte: an effect ID and its 10 parameters. The
-/// zone written last reads back what `set_zone_effect` sent it. The other one reports that same
-/// effect ID, with the parameters it last got for it, whatever it shows (live, #290).
+/// What `getZoneEffect` reports after the zone byte: an effect ID (live, #38: 0x0A after a
+/// Breathing write, not its index 2) and its 10 parameters. The zone written last reads back
+/// what `set_zone_effect` sent it. The other one reports that same effect ID, with the
+/// parameters it last got for it, whatever it shows (live, #290).
 pub type Echo = [u8; 11];
 /// The echo after a power-on, before any write: the factory cycle, with no parameters (#38).
 /// The app's own cycles always carry a period.
@@ -701,7 +691,11 @@ impl<T: Read + Write> G733<T> {
                     if !uses {
                         // not sent, but kept for when an effect that uses it is chosen (#380)
                         self.own[zone] = next;
-                        return Err(hidpp::Error::BadParams);
+                        // done, if the app chose the effect: a restore has nothing to report (#569)
+                        return match self.lights[zone].effect {
+                            Some(_) => Ok(()),
+                            None => Err(hidpp::Error::BadParams),
+                        };
                     }
                     effect
                 }
@@ -1223,10 +1217,6 @@ mod tests {
             parse_zone_info(&reply(&[0x01, 0x00, 0x01, 0x04])),
             (1, 1, 4)
         );
-        assert_eq!(parse_zone_effect(0, &reply(&[0x00, 0x03])), Some(3));
-        assert_eq!(parse_zone_effect(1, &reply(&[0x00, 0x03])), None);
-        assert_eq!(parse_zone_effect(1, &reply(&[0x01, 0x0A])), Some(2));
-        assert_eq!(parse_zone_effect(1, &reply(&[0x01, 0x04])), None);
         assert_eq!(echo(&reply(&[0x00, 0x03])), FACTORY);
         // captured (#290): both zones on a 3 s cycle, as either zone reads back
         let cycle = Effect::Cycle {
@@ -1303,7 +1293,7 @@ mod tests {
 #[cfg(test)]
 mod driver_tests {
     use super::*;
-    use crate::worker::{Command, Update};
+    use crate::worker::{Command, Status, Update};
     use std::collections::{BTreeMap, VecDeque};
     use std::sync::{Arc, Mutex};
 
@@ -1333,6 +1323,10 @@ mod driver_tests {
         ext_caps: u16,
         /// Every write to the node fails with an I/O error, like an unplugged dongle.
         io_error: bool,
+        /// Unplugged while the app waits for its next answer.
+        unplugged: bool,
+        /// Plugged in again right away.
+        replugged: bool,
         /// setZoneEffect (fn3) answers but changes nothing: an effect that won't stick.
         ignore_effect_writes: bool,
         /// Requests after this many are never answered, so the HID++ core times out.
@@ -1448,6 +1442,7 @@ mod driver_tests {
     struct Link {
         sim: Arc<Mutex<Sim>>,
         queue: VecDeque<Vec<u8>>,
+        removed: bool,
     }
 
     impl Write for Link {
@@ -1461,6 +1456,11 @@ mod driver_tests {
                 "long reports to index 0xFF only"
             );
             let mut sim = self.sim.lock().unwrap();
+            if sim.unplugged {
+                self.removed = true;
+                sim.unplugged = !sim.replugged;
+                return Ok(r.len());
+            }
             if sim.mute_after.is_some_and(|n| sim.log.len() >= n) {
                 return Ok(r.len());
             }
@@ -1486,6 +1486,10 @@ mod driver_tests {
 
     impl Read for Link {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.removed {
+                // as hidraw's read reports it
+                return Err(io::Error::from_raw_os_error(libc::EIO));
+            }
             let r = self.queue.pop_front().ok_or(io::ErrorKind::WouldBlock)?;
             buf[..r.len()].copy_from_slice(&r);
             Ok(r.len())
@@ -1499,6 +1503,7 @@ mod driver_tests {
             Ok(Link {
                 sim: shared.clone(),
                 queue: VecDeque::new(),
+                removed: false,
             })
         };
         (G733::new(open), sim)
@@ -1800,6 +1805,7 @@ mod driver_tests {
             Ok(Link {
                 sim: shared.clone(),
                 queue: VecDeque::new(),
+                removed: false,
             })
         });
         let (tx, rx) = std::sync::mpsc::channel();
@@ -2102,6 +2108,56 @@ mod driver_tests {
         crate::config::save_in(crate::config::SETTINGS, &id, &Default::default()).unwrap();
     }
 
+    /// #604: hidraw's read ends with EIO then, which the page showed as a device error.
+    #[test]
+    fn unplugged_during_a_request_reads_as_disconnected() {
+        for (replugged, change) in [(false, false), (false, true), (true, true)] {
+            let (d, sim) = g733(baseline());
+            let (tx, rx) = std::sync::mpsc::channel();
+            let (utx, urx) = std::sync::mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                crate::worker::run(vec![Box::new(d)], rx, move |u| utx.send(u).unwrap())
+            });
+            let send = |c: Command, seq| {
+                tx.send(c).unwrap();
+                loop {
+                    let state = match urx.recv_timeout(Duration::from_secs(5)).unwrap() {
+                        Update::Devices(mut all) => all.remove(0),
+                        Update::Device(d) | Update::Pushed(d) => d,
+                        Update::Scene { .. } => continue,
+                    };
+                    if state.seq == seq {
+                        return state.status;
+                    }
+                }
+            };
+            assert_eq!(send(Command::Refresh, 1), Status::Ok);
+            {
+                let mut s = sim.lock().unwrap();
+                (s.unplugged, s.replugged) = (true, replugged);
+            }
+            let command = match change {
+                true => Command::Set {
+                    device: ID.into(),
+                    control: "sidetone".into(),
+                    value: Value::Number(50.0),
+                    seen: 0,
+                },
+                false => Command::Refresh,
+            };
+            let status = send(command, 2);
+            match replugged {
+                false => assert_eq!(status, Status::Disconnected, "change: {change}"),
+                true => assert!(
+                    matches!(&status, Status::Error(e) if e.contains("is back")),
+                    "{status:?}"
+                ),
+            }
+            drop(tx);
+            worker.join().unwrap();
+        }
+    }
+
     #[test]
     fn headset_off_forgets_lighting_parameters() {
         let (mut d, sim) = g733(baseline());
@@ -2158,14 +2214,50 @@ mod driver_tests {
         assert!(d.set("logo.effect", &Value::Index(4)).is_err());
         assert!(d.set("eq.10", &Value::Number(1.0)).is_err());
         assert!(d.set("firmware", &Value::Trigger).is_err());
-        // the colour cycle uses no colour, Static no period: refused, not a cycle re-sent
+        // the factory cycle uses no colour: refused, not a cycle re-sent
         let refused = d.set("logo.color", &Value::Color([0, 0, 255])).unwrap_err();
         assert_eq!(refused.kind(), io::ErrorKind::InvalidInput);
         assert!(sim.lock().unwrap().writes().is_empty());
-        d.set("logo.effect", &Value::Index(1)).unwrap();
-        let before = sim.lock().unwrap().writes().len();
-        assert!(d.set("logo.period", &Value::Number(4.0)).is_err());
-        assert_eq!(sim.lock().unwrap().writes().len(), before);
+    }
+
+    /// #569: the worker prints every failed change of a restore as "not restored".
+    #[test]
+    fn a_restore_fails_only_for_what_the_headset_misses() {
+        let failed = |sim: Sim, changes: &[(&str, Value)]| {
+            let (mut d, sim) = g733(sim);
+            d.controls().unwrap();
+            let changes: Vec<_> = changes
+                .iter()
+                .map(|(id, v)| (id.to_string(), v.clone()))
+                .collect();
+            let r = crate::scene::replay(&mut d, &changes, crate::restore::keep_going);
+            let failed: Vec<_> = r
+                .failed
+                .iter()
+                .map(|(i, _)| changes[*i].0.clone())
+                .collect();
+            (failed, sim.lock().unwrap().writes().len())
+        };
+        let fixed = ("logo.effect", Value::Index(1));
+        let blue = ("logo.color", Value::Color([0, 0, 255]));
+        let period = ("logo.period", Value::Number(4.0));
+        // Static uses no period: neither sent nor missing (the third write is the other zone's)
+        let all = [fixed.clone(), blue.clone(), period.clone()];
+        assert_eq!(failed(baseline(), &all), (vec![], 3));
+        // a colour whose effect wasn't saved, on the factory cycle
+        assert_eq!(
+            failed(baseline(), std::slice::from_ref(&blue)).0,
+            ["logo.color"]
+        );
+        // one that no effect can take
+        let bad = [fixed.clone(), ("logo.color", Value::Number(1.0))];
+        assert_eq!(failed(baseline(), &bad).0, ["logo.color"]);
+        // the effect itself refused: the restore ends there
+        let refusing = Sim {
+            set_effect_error: Some(0x02),
+            ..baseline()
+        };
+        assert_eq!(failed(refusing, &[fixed, period]).0, ["logo.effect"]);
     }
 
     #[test]
@@ -2498,8 +2590,11 @@ mod driver_tests {
         d.set("logo.period", &Value::Number(3.0)).unwrap();
         d.set("primary.color", &Value::Color([1, 2, 3])).unwrap();
         assert_eq!(sim.lock().unwrap().effects, [3, 1]);
-        assert!(
-            d.set("logo.color", &Value::Color([1, 2, 3])).is_err(),
+        let writes = sim.lock().unwrap().writes().len();
+        d.set("logo.color", &Value::Color([1, 2, 3])).unwrap();
+        assert_eq!(
+            sim.lock().unwrap().writes().len(),
+            writes,
             "no colour under the cycle"
         );
         d.set("primary.effect", &Value::Index(0)).unwrap();
@@ -3081,11 +3176,7 @@ mod live {
                 )
                 .unwrap();
             println!("q2: logo now {:02x?}", &now[..2]);
-            assert_eq!(
-                parse_zone_effect(ZONE_LOGO, &now),
-                Some(3),
-                "logo back on the cycle"
-            );
+            assert_eq!(echo(&now)[0], 3, "logo back on the cycle");
             return;
         }
         let writes: &[(u8, Effect)] = match step.as_str() {
@@ -3111,9 +3202,9 @@ mod live {
                 )
                 .unwrap();
             println!(
-                "zone {zone}: getZoneEffect {:02x?} -> effect {:?}",
+                "zone {zone}: getZoneEffect {:02x?} -> effect ID {}",
                 &p[..2],
-                parse_zone_effect(zone, &p)
+                echo(&p)[0]
             );
         }
     }

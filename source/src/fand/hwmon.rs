@@ -183,8 +183,21 @@ fn read_chip(dir: &Path, chip: &str, slot: &Slot, all: &AtomicBool, own: &Atomic
     publish(None);
 }
 
+/// Whether the chip in `dir` is on a PCI graphics card (class 03) that may switch itself off.
+/// Its sensors are never read: that wakes a sleeping AMD card before Linux 6.13, and at `READ_EVERY`
+/// it keeps an awake one from falling asleep, on current kernels too (#607). No curve the app sets
+/// follows one: NVIDIA's temperatures come through NVML.
+fn may_sleep(dir: &Path) -> bool {
+    let card = dir.join("device");
+    read(&card, "class").is_some_and(|c| c.starts_with("0x03"))
+        && read(&card, "power/control").as_deref() == Some("auto")
+}
+
 /// The temperatures of one chip, `chip` being its stable name.
 fn chip_sensors(dir: &Path, chip: &str) -> Vec<Sensor> {
+    if may_sleep(dir) {
+        return Vec::new();
+    }
     let name = chip.split('@').next().unwrap_or_default();
     channels(dir)
         .into_iter()
@@ -481,6 +494,36 @@ pub(crate) mod tests {
         let s = Hwmon::new(&root, false).sensors();
         let cpu = s.iter().find(|s| s.class == SensorClass::Cpu).unwrap();
         assert_eq!(cpu.celsius, None);
+    }
+
+    #[test]
+    fn a_graphics_card_that_may_switch_itself_off_isnt_read() {
+        let root = fake("sleepy");
+        let card = root.join("devices/0000:03:00.0");
+        fs::create_dir_all(card.join("power")).unwrap();
+        let d = root.join("hwmon4");
+        fs::create_dir_all(&d).unwrap();
+        fs::write(d.join("name"), "amdgpu\n").unwrap();
+        fs::write(d.join("temp1_input"), "50000\n").unwrap();
+        std::os::unix::fs::symlink(&card, d.join("device")).unwrap();
+        let read = |class: &str, control: &str| {
+            fs::write(card.join("class"), class).unwrap();
+            fs::write(card.join("power/control"), control).unwrap();
+            let s = Hwmon::new(&root, false).sensors();
+            assert_eq!(s.iter().filter(|s| !s.id.starts_with("amdgpu@")).count(), 3);
+            s.iter().any(|s| s.id == "amdgpu@0000:03:00.0/temp1")
+        };
+        assert!(!read("0x030000\n", "auto\n"));
+        assert!(!read("0x038000\n", "auto\n"), "a card without a screen");
+        // it always stays on: nothing to keep awake
+        assert!(read("0x030000\n", "on\n"));
+        // another kind of device is read as before, whatever its power setting
+        assert!(read("0x010802\n", "auto\n"));
+        // and it doesn't hold up the start
+        read("0x030000\n", "auto\n");
+        let start = Instant::now();
+        assert_eq!(Hwmon::threaded(&root, false).sensors().len(), 3);
+        assert!(start.elapsed() < FIRST_PASS, "{:?}", start.elapsed());
     }
 
     #[test]
