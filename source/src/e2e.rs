@@ -3480,6 +3480,8 @@ async fn refusal_keeps_focus(ui: &AppWindow, fn_led: i32) {
     accepted(ui).await;
     refuse_own(ui, "mode").await;
     assert!(picker(), "the picker closed with another control's row");
+    let waits = backend.get_refocus();
+    assert_eq!(waits, "", "it would take the focus some day (#954)");
     press_key(Key::Escape);
     accepted(ui).await;
     let path = by_label(ui, "Animation file path");
