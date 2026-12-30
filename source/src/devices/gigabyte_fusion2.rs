@@ -23,6 +23,8 @@ pub const MAX_PULSE_BRIGHTNESS: u8 = 100;
 pub type Packet = [u8; PACKET_LEN];
 
 const CMD_EFFECT_BASE: u8 = 0x20; // 0x20..=0x27, one per slot
+/// The accent's slot.
+const CMD_ACCENT: u8 = CMD_EFFECT_BASE + Zone::ChipsetAccent.slot();
 const CMD_APPLY: u8 = 0x28;
 const CMD_DIRECT_MASK: u8 = 0x32;
 const CMD_CALIBRATION: u8 = 0x33;
@@ -492,12 +494,15 @@ pub fn encode_effect(zone: Zone, e: &Effect) -> Packet {
     p
 }
 
-/// Empties all eight slots (type 0, an empty body; a cleared slot shows dark), each with its own apply: Gigabyte's start-up sequence, and the
-/// only thing that brought D_LED2 back after a stuck effect in the visual session.
-pub fn clear_all_slots() -> Vec<Packet> {
-    (0..8u8)
-        .flat_map(|s| [packet(CMD_EFFECT_BASE + s), apply(1 << s)])
-        .collect()
+/// Gigabyte's start-up sequence: both headers out of per-LED mode, then each of the eight slots
+/// emptied (type 0, an empty body) with an apply of its own. An emptied slot is dark, or shows its
+/// boot look after a power loss. Nothing less is known to free a stuck D_LED2 (visual session) or
+/// accent: after a power loss the accent ignored every effect, also with each slot emptied one by
+/// one, until all of this went out right before it (#292).
+pub fn lighting_reset() -> Vec<Packet> {
+    let mut out = vec![direct_mode(false, false)];
+    out.extend((0..8).flat_map(|s| [packet(CMD_EFFECT_BASE + s), apply(1 << s)]));
+    out
 }
 
 /// `cc 28`: apply the staged effects of every zone in `mask`.
@@ -613,10 +618,15 @@ pub fn ruler_frame(n: usize, len: usize) -> Vec<Rgb> {
 // ---------------------------------------------------------------------------------------
 
 use crate::config::{self, Settings};
-use crate::model::{self, Control, Device, DeviceKind, Kind, Scene, ScenePlan, Value, refusal};
+use crate::instance;
+use crate::model::{
+    self, Control, Device, DeviceKind, Kind, Reconnect, Scene, ScenePlan, Value, refusal,
+};
+use crate::resume;
 use crate::transport::hidraw::{self, Hidraw, HidrawNode};
-use std::io;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
+use std::{fs, io};
 
 /// Boards whose slot map (§3 of the #6 dossier) has been checked by eye.
 /// shortcut: other RGB Fusion 2 boards put their zones on other slots (OpenRGB keeps a table);
@@ -640,7 +650,7 @@ pub fn probe() -> io::Result<Vec<Box<dyn Device>>> {
             n.report_descriptor()
                 .is_ok_and(|d| is_fusion2_descriptor(&d))
         })
-        .map(|n| Box::new(Fusion2::new(Some(n))) as Box<dyn Device>)
+        .map(|n| Box::new(Fusion2::real(n)) as Box<dyn Device>)
         .collect())
 }
 
@@ -830,11 +840,22 @@ pub struct Fusion2 {
     /// Saved calibration is applied on the first open only: re-opening after a failed send
     /// must not reset the user's painted per-LED colours.
     calibration_loaded: bool,
+    /// Not reported to `take_reconnected` yet: the board may have booted into its own lighting.
+    fresh: bool,
     info: Option<Info>,
     zones: [ZoneState; 5],
     headers: [HeaderState; 2],
     /// The `0x32` bits as last sent; `None` until then, since the register can't be read back.
     direct: [Option<bool>; 2],
+    /// `asleep` right before the [`lighting_reset`] that last freed the accent (`note_reset`), so
+    /// a sleep ends it; `None` before it and after a failure.
+    freed: Option<Duration>,
+    /// Keeps that for the app's next start, until the PC restarts or the user's last login ends.
+    /// `None`: only this session knows.
+    freed_file: Option<PathBuf>,
+    /// A reset for the accent began and didn't end well, so any zone may be dark: reported once
+    /// to `take_reconnected`, for a restore.
+    emptied: bool,
     /// A `0x32` was sent, or tried, in this session: an unknown bit may then be one of ours.
     direct_touched: bool,
     /// User calibration as last saved to the config store (#22).
@@ -849,6 +870,8 @@ pub struct Fusion2 {
     save_calibration: bool,
     /// How waits happen; a test swaps in a recorder to prove the waits above are kept.
     sleep: fn(Duration),
+    /// How long the PC has slept since its boot; a test sets its own.
+    asleep: fn() -> Duration,
 }
 
 const EFFECT_INTERVAL: Duration = Duration::from_millis(100);
@@ -874,11 +897,21 @@ fn decode_reply(reply: &[u8]) -> io::Result<Info> {
 }
 
 impl Fusion2 {
+    /// For the real board: the accent's reset is remembered from one start of the app to the next.
+    fn real(node: HidrawNode) -> Self {
+        let dir = instance::runtime_dir().ok();
+        Self {
+            freed_file: dir.map(|d| d.join("rgbgui/accent-freed")),
+            ..Self::new(Some(node))
+        }
+    }
+
     fn new(node: Option<HidrawNode>) -> Self {
         Self {
             node,
             dev: None,
             calibration_loaded: false,
+            fresh: true,
             info: None,
             zones: std::array::from_fn(|_| ZoneState {
                 wb: WhiteBalance::None,
@@ -888,6 +921,9 @@ impl Fusion2 {
             }),
             headers: Default::default(),
             direct: [None; 2],
+            freed: None,
+            freed_file: None,
+            emptied: false,
             direct_touched: false,
             saved: Settings::new(),
             last_effect: None,
@@ -895,6 +931,7 @@ impl Fusion2 {
             switch_wait: DIRECT_SWITCH_WAIT,
             save_calibration: true,
             sleep: std::thread::sleep,
+            asleep: resume::asleep,
         }
     }
 
@@ -902,8 +939,7 @@ impl Fusion2 {
     fn open(&mut self) -> io::Result<&dyn FeatureIo> {
         if self.dev.as_ref().is_some_and(|d| d.gone()) {
             // a refresh sends nothing, so no send would tell; what comes back starts afresh
-            self.forget_hardware_state();
-            self.dev = None;
+            self.lose();
         }
         if self.dev.is_none() {
             let node = self
@@ -1020,6 +1056,45 @@ impl Fusion2 {
         }
     }
 
+    /// The controller is gone or a send failed: it may have lost power, so nothing is assumed.
+    fn lose(&mut self) {
+        self.forget_hardware_state();
+        self.freed = None;
+        if let Some(file) = &self.freed_file {
+            let _ = fs::remove_file(file);
+        }
+        self.dev = None;
+    }
+
+    /// Whether the accent takes effects: this session or an earlier one freed it since the PC last
+    /// started or slept (#292).
+    fn accent_freed(&self) -> bool {
+        let saved = || {
+            let text = fs::read_to_string(self.freed_file.as_ref()?).ok()?;
+            let (boot, ms) = text.split_once(' ')?;
+            let ms = (boot == boot_id()).then(|| ms.parse().ok())??;
+            Some(Duration::from_millis(ms))
+        };
+        let now = (self.asleep)();
+        let fits = |then| !resume::woke(then, now);
+        self.freed.is_some_and(fits) || saved().is_some_and(fits)
+    }
+
+    /// Call after `sent` reached the board, with `asleep` from before its first packet: a sleep
+    /// between two of them may have undone it. Only a [`lighting_reset`] with the accent's effect
+    /// right after it counts, as nothing else was seen to free it.
+    fn note_reset(&mut self, sent: &[Packet], asleep: Duration) {
+        let rest = sent.strip_prefix(&lighting_reset()[..]);
+        if rest.is_some_and(|r| r.first().is_some_and(|p| p[1] == CMD_ACCENT)) {
+            (self.freed, self.emptied) = (Some(asleep), false);
+            if let Some(file) = &self.freed_file {
+                // not written: the next start sends the reset once more
+                let _ = fs::create_dir_all(file.parent().unwrap());
+                let _ = fs::write(file, format!("{} {}", boot_id(), asleep.as_millis()));
+            }
+        }
+    }
+
     /// After a failed send: the page shows `before` again, the last state the board got. Painted
     /// colours stay, so they can be sent again. Nothing is assumed on the controller, and the
     /// next call re-reads 0x60 (length classes).
@@ -1033,8 +1108,9 @@ impl Fusion2 {
                 h.leds = painted;
             }
         }
-        self.forget_hardware_state();
-        self.dev = None;
+        // shortcut: after a failed send the reset may have left other zones dark that still show
+        // their look here; with the restore switch off, until the accent's next change
+        self.lose();
     }
 
     /// Stores the calibration if it changed since the last save (set and apply_scene alike).
@@ -1297,11 +1373,7 @@ impl Fusion2 {
                 h.ruler = false;
                 h.order_test = false;
             }
-            self.forget_hardware_state();
-            self.direct = [Some(false); 2];
-            let mut out = vec![direct_mode(false, false)];
-            out.extend(clear_all_slots());
-            return Ok(out);
+            return Ok(self.reset());
         }
         let (key, field) = id.split_once('.').unwrap_or((id, ""));
         let zi = ZONE_KEYS
@@ -1309,7 +1381,6 @@ impl Fusion2 {
             .position(|k| *k == key)
             .ok_or_else(|| refusal(io::ErrorKind::InvalidInput, format!("{id} is read-only")))?;
         let zone = Zone::ALL[zi];
-        let mut out = Vec::new();
         let z = &mut self.zones[zi];
         match (field, value) {
             ("mode", Value::Index(i)) => {
@@ -1317,6 +1388,14 @@ impl Fusion2 {
                 z.e.colors = 0; // palette counts mean different things per effect
             }
             ("color", Value::Color(c)) => z.e.color = *c,
+            // 100 is all Pulse shows of a brighter stored value: writing it back must not dim a
+            // later Static (#200)
+            ("brightness", Value::Number(b)) if z.mode == Mode::Effect(EffectKind::Pulse) => {
+                let b = *b as u8;
+                if z.e.brightness.min(MAX_PULSE_BRIGHTNESS) != b {
+                    z.e.brightness = b;
+                }
+            }
             ("brightness", Value::Number(b)) => z.e.brightness = *b as u8,
             ("speed", Value::Index(i)) => z.e.speed = SPEEDS[*i].0,
             ("colors", Value::Number(n)) => z.e.colors = *n as u8,
@@ -1355,12 +1434,23 @@ impl Fusion2 {
                 }
             }
         }
-        // Bring the board in line, in one order for every header touched: length classes,
-        // then the shared 0x32, then each header's content (frame, or effect and apply).
+        Ok(self.bring_in_line(zone))
+    }
+
+    /// The [`lighting_reset`], and what is known of the board after it.
+    fn reset(&mut self) -> Vec<Packet> {
+        self.forget_hardware_state();
+        self.direct = [Some(false); 2];
+        lighting_reset()
+    }
+
+    /// What `zone` still needs to show its state, in one order for every header touched: length
+    /// classes, then the shared 0x32, then each header's content (frame, or effect and apply).
+    fn bring_in_line(&mut self, zone: Zone) -> Vec<Packet> {
         let Some(h) = header_of(zone) else {
-            out.extend(self.content(zone));
-            return Ok(out);
+            return self.content(zone);
         };
+        let mut out = Vec::new();
         let stale = self.mask_change(h);
         let mut targets = vec![h];
         if stale.is_some_and(|s| s[other(h) as usize]) {
@@ -1376,7 +1466,61 @@ impl Fusion2 {
         for &t in &targets {
             out.extend(self.content(header_zone(t)));
         }
-        Ok(out)
+        out
+    }
+
+    /// `plan` for each of `changes`, each packet with the index of its change, up to the one that
+    /// is refused.
+    fn plan_each(&mut self, changes: &[(String, Value)]) -> Batch {
+        let mut packets = Vec::new();
+        for (i, (id, value)) in changes.iter().enumerate() {
+            // plan() checks before it changes anything, so a refusal leaves the state as is.
+            match self.plan(id, value) {
+                Ok(ps) => packets.extend(ps.into_iter().map(|p| (i, p))),
+                Err(e) => return (packets, Some((i, e))),
+            }
+        }
+        (packets, None)
+    }
+
+    /// `plan_each`, with each slot written once. If the accent gets its first effect since a power
+    /// loss (`accent_freed`), the reset goes first and that effect right after it, the only order
+    /// seen to work (#292). At the end comes what else the app shows, as the reset took that too;
+    /// it counts as part of the last change.
+    fn plan_all(&mut self, changes: &[(String, Value)]) -> Batch {
+        let before = (
+            self.zones.clone(),
+            self.headers.clone(),
+            self.direct,
+            self.direct_touched,
+            self.info.clone(),
+        );
+        let accent = |(_, p): &(usize, Packet)| p[1] == CMD_ACCENT && p[11] != 0;
+        let (packets, refused) = self.plan_each(changes);
+        if !packets.iter().any(accent) || self.accent_freed() {
+            return (coalesce(packets), refused);
+        }
+        (
+            self.zones,
+            self.headers,
+            self.direct,
+            self.direct_touched,
+            self.info,
+        ) = before;
+        self.emptied = true; // until note_reset
+        let mut out: Vec<_> = self.reset().into_iter().map(|p| (0, p)).collect();
+        let (mut packets, refused) = self.plan_each(changes);
+        let done = refused.as_ref().map_or(changes.len(), |(i, _)| *i);
+        for zone in Zone::ALL {
+            let rest = self.bring_in_line(zone);
+            packets.extend(rest.into_iter().map(|p| (done - 1, p)));
+        }
+        let mut packets = coalesce(packets);
+        if let Some(at) = packets.iter().position(accent) {
+            packets[..at + 2].rotate_right(2); // with its apply
+        }
+        out.extend(packets);
+        (out, refused)
     }
 
     /// `cc 34` for a header that is shown (effect, frame, ruler or test) and calibrated, when
@@ -1540,9 +1684,11 @@ impl Device for Fusion2 {
     /// The whole scene at once (#200): every change is checked and planned before anything
     /// is sent, then an effect write that a later one to the same slot replaces is dropped
     /// with its apply. A zone that changes mode and colour gets one effect write (no flash of
-    /// its old colour), and a scene takes at most one paced write per zone. The trait's
-    /// contract holds: on `Err((i, _))` exactly `changes[..i]` reached the board, so a refused
-    /// change still gets the ones before it sent, as one `set` at a time would.
+    /// its old colour), and a scene takes at most one paced write per zone, plus the reset the
+    /// first time (`plan_all`). The trait's contract holds: on `Err((i, _))` exactly `changes[..i]`
+    /// reached the board, so a refused change still gets the ones before it sent, as one `set` at
+    /// a time would. Only the accent, sent first after a reset, may be further than that when a
+    /// send fails; it's sent again then.
     fn apply_scene(&mut self, changes: &[(String, Value)]) -> Result<(), (usize, io::Error)> {
         self.open().map_err(|e| (0, e))?;
         let before = (
@@ -1551,19 +1697,8 @@ impl Device for Fusion2 {
             self.direct,
             self.info.clone(),
         );
-        let mut packets = Vec::new();
-        let mut refused = None;
-        for (i, (id, value)) in changes.iter().enumerate() {
-            // plan() checks before it changes anything, so a refusal leaves the state as is.
-            match self.plan(id, value) {
-                Ok(ps) => packets.extend(ps.into_iter().map(|p| (i, p))),
-                Err(e) => {
-                    refused = Some((i, e));
-                    break;
-                }
-            }
-        }
-        let sent = coalesce(packets);
+        let asleep = (self.asleep)();
+        let (sent, refused) = self.plan_all(changes);
         if sent.is_empty()
             && let Err(e) = self.send_all(&[])
         {
@@ -1587,6 +1722,8 @@ impl Device for Fusion2 {
                 return Err((i, e));
             }
         }
+        let sent: Vec<Packet> = sent.into_iter().map(|(_, p)| p).collect();
+        self.note_reset(&sent, asleep);
         if let Some((i, e)) = refused {
             // changes[..i] were sent: keep their calibration, as set() would have (#247).
             // If that save fails, its error is reported in place of the refusal.
@@ -1612,13 +1749,17 @@ impl Device for Fusion2 {
                 Header::DLed2
             });
             if r.is_err() {
-                self.forget_hardware_state();
-                self.dev = None;
+                self.lose();
             }
             return r;
         }
         let before = (self.zones.clone(), self.headers.clone());
-        let packets = self.plan(control, value)?;
+        let asleep = (self.asleep)();
+        let (packets, refused) = self.plan_all(&[(control.to_string(), value.clone())]);
+        if let Some((_, e)) = refused {
+            return Err(e);
+        }
+        let packets: Vec<Packet> = packets.into_iter().map(|(_, p)| p).collect();
         if let Err(e) = self.send_all(&packets) {
             // A failed reset may have emptied some slots: the modes stay unknown.
             let shown = match control {
@@ -1628,16 +1769,95 @@ impl Device for Fusion2 {
             self.roll_back(shown);
             return Err(e);
         }
+        self.note_reset(&packets, asleep);
         self.save_calibration_if_changed()
     }
+
+    /// Each zone's mode before its parameters, which `plan` refuses without it; a header's LED
+    /// colours before it, so per-LED mode starts with one whole frame. The firmware can't save
+    /// any of this (`support_cmd_flag` 0). The calibration isn't listed: `calibration.conf`
+    /// keeps it.
+    fn volatile_controls(&self) -> &'static [&'static str] {
+        &[
+            "led_c1.mode",
+            "led_c1.brightness",
+            "led_c1.color",
+            "led_c1.speed",
+            "led_c1.colors",
+            "led_c1.flashes",
+            "led_c1.fade",
+            "accent.mode",
+            "accent.brightness",
+            "accent.color",
+            "accent.speed",
+            "accent.colors",
+            "accent.flashes",
+            "accent.fade",
+            "led_c2.mode",
+            "led_c2.brightness",
+            "led_c2.color",
+            "led_c2.speed",
+            "led_c2.colors",
+            "led_c2.flashes",
+            "led_c2.fade",
+            "d_led1.leds",
+            "d_led1.mode",
+            "d_led1.brightness",
+            "d_led1.color",
+            "d_led1.speed",
+            "d_led1.colors",
+            "d_led1.flashes",
+            "d_led1.fade",
+            "d_led2.leds",
+            "d_led2.mode",
+            "d_led2.brightness",
+            "d_led2.color",
+            "d_led2.speed",
+            "d_led2.colors",
+            "d_led2.flashes",
+            "d_led2.fade",
+        ]
+    }
+    fn write_only(&self) -> bool {
+        true
+    }
+    fn forget_shown(&mut self) {
+        self.forget_hardware_state();
+        // the length classes went with the power too; a lost node is opened again
+        match self.dev.as_deref().map(read_info) {
+            Some(Ok(info)) => self.set_info(info),
+            Some(Err(_)) => self.lose(),
+            None => {}
+        }
+    }
+    /// Once, when the node first opens: nothing says whether the board lost power since. And after
+    /// a reset for the accent that failed (`emptied`), when the board can be read again.
+    fn take_reconnected(&mut self) -> Option<Reconnect> {
+        self.dev.as_ref()?;
+        let emptied = std::mem::take(&mut self.emptied);
+        match std::mem::take(&mut self.fresh) {
+            true => Some(Reconnect::PoweredOn),
+            false => emptied.then_some(Reconnect::Diverged),
+        }
+    }
+}
+
+/// Planned packets, each with the index of its change, and the change that was refused.
+type Batch = (Vec<(usize, Packet)>, Option<(usize, io::Error)>);
+
+/// This start of the PC: the runtime folder can outlast it when it's in `/tmp`.
+fn boot_id() -> String {
+    let id = fs::read_to_string("/proc/sys/kernel/random/boot_id");
+    id.unwrap_or_default().trim().into()
 }
 
 /// Drops each effect write that a later write to the same slot replaces, with the apply of
 /// exactly that slot right after it. Everything else keeps its order. Each packet carries the
 /// first change it stands for: its own, or that of a write it replaced, so a failed send can
-/// say which changes never reached the board.
+/// say which changes never reached the board. Emptying a slot (type 0) isn't an effect write:
+/// the one after it doesn't replace it.
 fn coalesce(packets: Vec<(usize, Packet)>) -> Vec<(usize, Packet)> {
-    let effect = |p: &Packet| (CMD_EFFECT_BASE..CMD_APPLY).contains(&p[1]);
+    let effect = |p: &Packet| (CMD_EFFECT_BASE..CMD_APPLY).contains(&p[1]) && p[11] != 0;
     let n = packets.len();
     let mut keep = vec![true; n];
     let mut first: Vec<usize> = packets.iter().map(|(i, _)| *i).collect();
@@ -1674,10 +1894,11 @@ fn coalesce(packets: Vec<(usize, Packet)>) -> Vec<(usize, Packet)> {
 
 /// A scene on every zone, each zone's mode before its colour (the colour control exists only
 /// in a colour mode). A header with its calibration ruler or colour test on would stay in
-/// per-LED mode, so those go off first. Sends no save command: D_LED2 came back white
-/// after a full power-off; whether the accent keeps its effect is open (#74). Effect writes are
+/// per-LED mode, so those go off first. Sends no save command, so nothing here survives a full
+/// power-off: D_LED2 came back white and the accent orange-ish (#74). Effect writes are
 /// paced 100 ms apart (EFFECT_INTERVAL); [`Fusion2`]'s `apply_scene` sends one per zone, which
-/// is the plan's cost.
+/// is the plan's cost. The first scene after a power loss also sends the reset for the accent
+/// (#292), about 1.3 s in all; the cost only orders the devices, so it leaves that out.
 /// `brightness` is each zone's stored brightness: pulse's cap of 100 is only raised to, never
 /// stored over a brighter one, so a later static white still goes out at 255.
 fn scene_plan(scene: &Scene, headers: &[HeaderState; 2], brightness: [u8; 5]) -> ScenePlan {
@@ -2796,6 +3017,230 @@ mod tests {
         assert_eq!(d.plan("led_c1.mode", &stat).unwrap().len(), 2);
     }
 
+    /// What `accent-slots.py full` sent on the real board on 2026-12-30, up to its green: the one
+    /// sequence that freed a stuck accent, whose effect came right after it (#292).
+    const RESET: [&str; 17] = [
+        "cc 32", "cc 20", "cc 28 01", "cc 21", "cc 28 02", "cc 22", "cc 28 04", "cc 23",
+        "cc 28 08", "cc 24", "cc 28 10", "cc 25", "cc 28 20", "cc 26", "cc 28 40", "cc 27",
+        "cc 28 80",
+    ];
+
+    /// Whether `sent` starts with the reset and the accent's effect with its apply, with no other
+    /// reset after them. Without a reset: false.
+    fn freed_accent(sent: &[Packet]) -> bool {
+        let clear = |p: &&Packet| (0x20..0x28).contains(&p[1]) && p[11] == 0;
+        let clears = sent.iter().filter(clear).count();
+        if clears == 0 {
+            return false;
+        }
+        assert_eq!(clears, 8, "one reset");
+        for (p, want) in sent.iter().zip(RESET) {
+            expect(p, want);
+        }
+        assert_eq!((sent[17][1], sent[17][11] != 0), (0x22, true));
+        assert_eq!(sent[18], apply(Zone::ChipsetAccent.mask()));
+        true
+    }
+
+    /// The packets `d` sends for `changes`, in one batch or one by one.
+    fn sent_for(
+        (d, sim): &mut (Fusion2, std::sync::Arc<std::sync::Mutex<SimState>>),
+        changes: &[(&str, Value)],
+        batch: bool,
+    ) -> Vec<Packet> {
+        sim.lock().unwrap().log.clear();
+        let owned = |(id, v): &(&str, Value)| (id.to_string(), v.clone());
+        match batch {
+            true => {
+                let changes: Vec<_> = changes.iter().map(owned).collect();
+                d.apply_scene(&changes).unwrap()
+            }
+            false => changes.iter().for_each(|(id, v)| d.set(id, v).unwrap()),
+        }
+        for zone in Zone::ALL {
+            shows(d, &sim.lock().unwrap(), zone).unwrap();
+        }
+        sim.lock().unwrap().log.clone()
+    }
+
+    fn accent(kind: EffectKind) -> (&'static str, Value) {
+        let zone = Zone::ChipsetAccent;
+        ("accent.mode", mode_index(zone, Mode::Effect(kind)))
+    }
+
+    #[test]
+    fn the_accents_first_effect_goes_out_right_after_a_whole_reset() {
+        let mut board = sim_board(24, &[]);
+        let stat = |z| mode_index(z, Mode::Effect(EffectKind::Static));
+        let cooler = [("d_led2.mode", stat(Zone::DLed2))];
+        assert!(!freed_accent(&sent_for(&mut board, &cooler, false)));
+        // refused without a mode: nothing is sent, and the accent still has to be freed
+        let dim = Value::Number(9.0);
+        board.0.set("accent.brightness", &dim).unwrap_err();
+        let first = sent_for(&mut board, &[accent(EffectKind::Static)], false);
+        assert!(freed_accent(&first));
+        assert_eq!(first.len(), 17 + 2 + 2, "the reset, the accent, the cooler");
+        expect(
+            &first[17],
+            "cc 22 04 00 00 00 00 00 00 00 00 01 ff 00 ff ff ff",
+        );
+        let red = [("accent.color", Value::Color([255, 0, 0]))];
+        assert_eq!(sent_for(&mut board, &red, false).len(), 2, "only once");
+        board.0.set("reset", &Value::Trigger).unwrap();
+        let again = sent_for(&mut board, &[accent(EffectKind::Static)], false);
+        assert_eq!(again.len(), 2, "free since the first one");
+        // the page's reset alone doesn't count: another zone may be written right after it
+        let mut board = sim_board(24, &[]);
+        board.0.set("reset", &Value::Trigger).unwrap();
+        let c1 = [("led_c1.mode", stat(Zone::LedC1))];
+        assert_eq!(sent_for(&mut board, &c1, false).len(), 2);
+        let first = sent_for(&mut board, &[accent(EffectKind::Static)], false);
+        assert!(freed_accent(&first));
+    }
+
+    #[test]
+    fn what_the_reset_for_the_accent_took_from_other_zones_comes_back_once() {
+        let stat = |z| mode_index(z, Mode::Effect(EffectKind::Static));
+        let others = [
+            ("led_c1.mode", stat(Zone::LedC1)),
+            ("d_led1.mode", mode_index(Zone::DLed1, Mode::Direct)),
+            ("d_led2.mode", stat(Zone::DLed2)),
+            ("d_led2.color", Value::Color([255, 0, 0])),
+        ];
+        let green = [
+            accent(EffectKind::Static),
+            ("accent.color", Value::Color([0, 255, 0])),
+        ];
+        let once = |sent: &[Packet]| {
+            assert!(freed_accent(sent));
+            let count = |cmd| sent[17..].iter().filter(|p| p[1] == cmd).count();
+            let effects = [0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27].map(count);
+            assert_eq!(effects, [0, 1, 1, 0, 0, 0, 1, 0], "LED_C1, accent, D_LED2");
+            assert_eq!(count(0x32), 1, "D_LED1 back in per-LED mode");
+            assert_eq!(count(0x58), 2, "a frame for 24 LEDs");
+        };
+        // set before: written back after the accent
+        let mut board = sim_board(24, &others);
+        let paint = Value::LedColor(3, [1, 2, 3]);
+        board.0.set("d_led1.leds", &paint).unwrap();
+        once(&sent_for(&mut board, &green, true));
+        // in one batch, before the accent and after it
+        once(&sent_for(
+            &mut sim_board(24, &[]),
+            &[&others[..], &green].concat(),
+            true,
+        ));
+        once(&sent_for(
+            &mut sim_board(24, &[]),
+            &[&green[..], &others].concat(),
+            true,
+        ));
+        // a zone the app doesn't know gets nothing
+        let sent = sent_for(&mut sim_board(24, &[]), &green, true);
+        // and this is, byte by byte, all that `full` sent
+        let green = [
+            "cc 22 04 00 00 00 00 00 00 00 00 01 ff 00 00 ff",
+            "cc 28 04",
+        ];
+        assert_eq!(sent.len(), 17 + 2);
+        for (p, want) in sent.iter().zip(RESET.iter().chain(&green)) {
+            expect(p, want);
+        }
+        // a scene, whose LED_C1 comes before the accent
+        let mut board = sim_board(24, &[]);
+        let scene = board.0.scene(&Scene::Static([1, 2, 3])).changes;
+        let scene: Vec<_> = scene.iter().map(|(id, v)| (&**id, v.clone())).collect();
+        let sent = sent_for(&mut board, &scene, true);
+        assert!(freed_accent(&sent));
+        assert_eq!(sent.len(), 17 + 2 * Zone::ALL.len());
+    }
+
+    #[test]
+    fn a_first_accent_change_that_fails_at_any_frame_sends_the_whole_reset_again() {
+        let cooler = ("d_led2.mode", mode_index(Zone::DLed2, Mode::Direct));
+        let change = [accent(EffectKind::Static)];
+        let frames = sent_for(
+            &mut sim_board(24, std::slice::from_ref(&cooler)),
+            &change,
+            false,
+        )
+        .len();
+        assert!(frames > 17 + 2 + 1, "{frames}");
+        for k in 0..frames {
+            let mut board = sim_board(24, std::slice::from_ref(&cooler));
+            board.1.lock().unwrap().fail_at = Some(k);
+            board.0.set(change[0].0, &change[0].1).unwrap_err();
+            let sim = Box::new(Sim(board.1.clone()));
+            board.0.attach(sim, Settings::new).unwrap(); // back again
+            // sent_for checks that every zone shows its state, the cooler too
+            assert!(
+                freed_accent(&sent_for(&mut board, &change, false)),
+                "frame {k}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_sleep_between_the_packets_of_the_reset_sends_it_again() {
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        static SLEPT: AtomicU64 = AtomicU64::new(0);
+        for batch in [false, true] {
+            SLEPT.store(0, Relaxed);
+            let mut board = sim_board(24, &[]);
+            board.0.asleep = || Duration::from_secs(SLEPT.load(Relaxed));
+            board.0.sleep = |_| SLEPT.store(60, Relaxed); // the PC, in the wait after `cc 32`
+            let mut frees = |kind| freed_accent(&sent_for(&mut board, &[accent(kind)], batch));
+            assert!(frees(EffectKind::Static));
+            assert!(frees(EffectKind::Off), "slept, batch: {batch}");
+            assert!(!frees(EffectKind::Static), "not since, batch: {batch}");
+        }
+    }
+
+    #[test]
+    fn the_accent_is_freed_once_per_start_or_sleep_of_the_pc_not_of_the_app() {
+        let dir = std::env::temp_dir().join(format!("rgbgui-test-accent-{}", std::process::id()));
+        let file = dir.join("rgbgui/accent-freed");
+        let start = |asleep| {
+            let mut board = sim_board(24, &[]);
+            board.0.freed_file = Some(file.clone());
+            board.0.asleep = asleep;
+            board
+        };
+        let frees =
+            |board: &mut (Fusion2, _), kind| freed_accent(&sent_for(board, &[accent(kind)], false));
+        let none: fn() -> Duration = || Duration::ZERO;
+        let minute: fn() -> Duration = || Duration::from_secs(60);
+        use EffectKind::{Off, Static};
+        assert!(frees(&mut start(none), Static), "the first start");
+        let mut app = start(none);
+        assert!(!frees(&mut app, Static), "the app's next start");
+        app.0.asleep = minute;
+        assert!(frees(&mut app, Off), "the PC slept while the app ran");
+        assert!(!frees(&mut start(minute), Static), "and the next start");
+        app.0.asleep = || Duration::from_secs(120);
+        app.0.forget_hardware_state(); // as before a restore
+        assert!(frees(&mut app, Off), "another sleep");
+        app.0.forget_hardware_state();
+        assert!(!frees(&mut app, Off), "a restore with no sleep before it");
+        // a failed send: the board may have lost power
+        let sent = app.1.lock().unwrap().sent;
+        app.1.lock().unwrap().fail_at = Some(sent);
+        let (id, v) = accent(Static);
+        app.0.set(id, &v).unwrap_err();
+        assert!(!file.exists());
+        for text in ["", "x", "0", "another-boot 0", &format!("{} x", boot_id())] {
+            fs::write(&file, text).unwrap();
+            assert!(frees(&mut start(none), Static), "{text:?}");
+        }
+        // no folder to write to: once per session
+        fs::remove_dir_all(&dir).unwrap();
+        fs::write(&dir, "").unwrap();
+        let mut app = start(none);
+        assert!(frees(&mut app, Static));
+        assert!(!frees(&mut app, Off));
+        fs::remove_file(&dir).unwrap();
+    }
+
     /// Stands in for the hidraw node: replies with the live 0x60 block, optionally short,
     /// and can fail every send like an unplugged device.
     /// Always replies with the live `0x60` block, so a `0x33` never shows in the read-back.
@@ -2982,6 +3427,15 @@ mod tests {
     /// again or the one before it is sent in full.
     #[test]
     fn after_a_scene_failed_at_any_frame_both_scenes_are_sent_again() {
+        scene_failing_at_any_frame(false);
+    }
+
+    #[test]
+    fn after_a_scene_with_the_accents_reset_failed_at_any_frame_both_are_sent_again() {
+        scene_failing_at_any_frame(true);
+    }
+
+    fn scene_failing_at_any_frame(reset: bool) {
         let old = Scene::Static([1, 2, 3]);
         let start = || {
             let (mut d, sim) = sim_board(100, &[("d_led1.ruler", Value::Bool(true))]);
@@ -2989,6 +3443,9 @@ mod tests {
             d.set("d_led2.mode", &mode_index(Zone::DLed2, Mode::Direct))
                 .unwrap();
             sim.lock().unwrap().sent = 0;
+            if reset {
+                d.freed = None;
+            }
             (d, sim)
         };
         let new = Scene::TwoColour([255, 0, 0], [0, 0, 255]);
@@ -2996,7 +3453,7 @@ mod tests {
         let changes = d.scene(&new).changes;
         d.apply_scene(&changes).unwrap();
         let frames = sim.lock().unwrap().sent;
-        assert!(frames > 10, "{frames}");
+        assert!(frames > if reset { 17 + 9 } else { 10 }, "{frames}");
         for (k, next) in (0..frames).flat_map(|k| [(k, new), (k, old)]) {
             let (mut want, want_sim) = start();
             want.apply_scene(&want.scene(&next).changes).unwrap();
@@ -3699,7 +4156,7 @@ mod tests {
             let sent = log.0.lock().unwrap().clone();
             let effects = sent
                 .iter()
-                .filter(|p| (CMD_EFFECT_BASE..CMD_APPLY).contains(&p[1]));
+                .filter(|p| (CMD_EFFECT_BASE..CMD_APPLY).contains(&p[1]) && p[11] != 0);
             counts.push((sent.len(), effects.count()));
         }
         let mut last = std::collections::BTreeMap::new();
@@ -3724,8 +4181,8 @@ mod tests {
             );
             assert_eq!(
                 packets,
-                effects * 2 + usize::from(i == 0),
-                "scene {i}: an apply each, plus cc 32 once"
+                effects * 2 + if i == 0 { RESET.len() } else { 0 },
+                "scene {i}: an apply each, plus the reset for the accent once"
             );
         }
         assert_eq!(end_batched, end_one, "the board ends up the same");
@@ -3817,9 +4274,11 @@ mod tests {
             })
         };
         let (mut d, _) = logged_driver();
+        d.freed = Some((d.asleep)()); // no reset due
         d.dev = Some(failing());
         let (i, _) = d.apply_scene(&changes).unwrap_err();
         let (mut one, _) = logged_driver();
+        one.freed = Some((one.asleep)());
         one.dev = Some(failing());
         let j = changes
             .iter()
@@ -3884,9 +4343,724 @@ mod tests {
         config::save(&id, &Settings::new()).unwrap();
     }
 
+    /// A simulated board just powered on: nothing shown, default length classes.
+    fn powered_on() -> std::sync::Arc<std::sync::Mutex<SimState>> {
+        std::sync::Arc::new(std::sync::Mutex::new(SimState {
+            mask: 0,
+            lengths: [0; 3],
+            staged: [None; 8],
+            applied: [None; 8],
+            frames: [vec![0; 3072], vec![0; 3072]],
+            fail_at: None,
+            sent: 0,
+            log: Vec::new(),
+        }))
+    }
+
+    thread_local! {
+        /// How long the PC of this test has slept, in seconds.
+        static SLEPT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+
+    /// This test's marker file for the freed accent, gone as after a boot.
+    fn no_marker() -> PathBuf {
+        let (pid, thread) = (std::process::id(), std::thread::current().id());
+        let file = std::env::temp_dir().join(format!("rgbgui-test-marker-{pid}-{thread:?}"));
+        let _ = fs::remove_file(&file);
+        file
+    }
+
+    /// Runs the app's worker over `commands` on a fresh driver for `sim`, with the
+    /// calibration verified on this PC: accent Strong, D_LED2 24 LEDs in GRB order.
+    fn run_worker(
+        sim: &std::sync::Arc<std::sync::Mutex<SimState>>,
+        commands: Vec<crate::worker::Command>,
+    ) {
+        let mut d = Fusion2::new(None);
+        d.save_calibration = false;
+        d.sleep = |_| {};
+        d.freed_file = Some(no_marker());
+        let calibration = [
+            ("accent.white_balance.value", "Strong"),
+            ("d_led2.leds.count", "24"),
+            ("d_led2.order.value", "GRB"),
+        ];
+        let calibration = calibration.map(|(k, v)| (k.into(), v.into())).into();
+        d.attach(Box::new(Sim(sim.clone())), || calibration)
+            .unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        commands.into_iter().for_each(|c| tx.send(c).unwrap());
+        drop(tx);
+        crate::worker::run(vec![Box::new(d)], rx, |_| {});
+        no_marker();
+    }
+
+    /// The driver on `sim` under an id of its own, so each test has its saved section. It opens
+    /// the board again after a failed send, as the real node is. D_LED2 has 100 LEDs.
+    struct Board {
+        d: Fusion2,
+        sim: std::sync::Arc<std::sync::Mutex<SimState>>,
+        id: &'static str,
+    }
+
+    impl Board {
+        fn open(&mut self) -> &mut Fusion2 {
+            if self.d.dev.is_none() {
+                let leds = || [("d_led2.leds.count".into(), "100".into())].into();
+                let sim = Box::new(Sim(self.sim.clone()));
+                self.d.attach(sim, leds).unwrap();
+            }
+            &mut self.d
+        }
+    }
+
+    impl Device for Board {
+        fn id(&self) -> String {
+            self.id.into()
+        }
+        fn name(&self) -> String {
+            self.d.name()
+        }
+        fn kind(&self) -> DeviceKind {
+            self.d.kind()
+        }
+        fn controls(&mut self) -> io::Result<Vec<Control>> {
+            self.open().controls()
+        }
+        fn set(&mut self, control: &str, value: &Value) -> io::Result<()> {
+            self.open().set(control, value)
+        }
+        fn apply_scene(&mut self, c: &[(String, Value)]) -> Result<(), (usize, io::Error)> {
+            self.open().apply_scene(c)
+        }
+        fn volatile_controls(&self) -> &'static [&'static str] {
+            self.d.volatile_controls()
+        }
+        fn write_only(&self) -> bool {
+            self.d.write_only()
+        }
+        /// Called when the board may have lost power, so here it has.
+        fn forget_shown(&mut self) {
+            {
+                let mut s = self.sim.lock().unwrap();
+                (s.mask, s.lengths, s.applied) = (0, [0; 3], [None; 8]);
+            }
+            SLEPT.set(SLEPT.get() + 60);
+            self.d.forget_shown();
+        }
+        fn take_reconnected(&mut self) -> Option<Reconnect> {
+            self.d.take_reconnected()
+        }
+    }
+
+    /// Runs the worker over `changes` on a `Board` just powered on, whose send number `fail_at`
+    /// fails, with a wake before change number `wake`: the board, and what is saved then.
+    fn run_board(
+        id: &'static str,
+        changes: &[(&str, Value)],
+        fail_at: Option<usize>,
+        wake: Option<usize>,
+    ) -> (std::sync::Arc<std::sync::Mutex<SimState>>, Settings) {
+        use crate::worker::Command;
+        let sim = powered_on();
+        sim.lock().unwrap().fail_at = fail_at;
+        let mut d = Fusion2::new(None);
+        d.save_calibration = false;
+        d.sleep = |_| {};
+        d.asleep = || Duration::from_secs(SLEPT.get());
+        d.freed_file = Some(no_marker());
+        let (tx, rx) = std::sync::mpsc::channel();
+        for (i, (control, value)) in changes.iter().enumerate() {
+            if wake == Some(i) {
+                tx.send(Command::Woke).unwrap();
+            }
+            let set = Command::Set {
+                device: id.into(),
+                control: control.to_string(),
+                value: value.clone(),
+                seen: 0,
+            };
+            tx.send(set).unwrap();
+        }
+        if wake == Some(changes.len()) {
+            tx.send(Command::Woke).unwrap();
+        }
+        drop(tx);
+        let board = Board {
+            d,
+            sim: sim.clone(),
+            id,
+        };
+        crate::worker::run(vec![Box::new(board)], rx, |_| {});
+        no_marker();
+        (sim, config::load_in(config::SETTINGS, id))
+    }
+
+    fn save_board(id: &str, saved: &[(&str, &str)]) {
+        let saved = saved.iter().map(|(k, v)| (k.to_string(), v.to_string()));
+        config::save_in(config::SETTINGS, id, &saved.collect()).unwrap();
+    }
+
+    const RED_LED_C1: [(&str, &str); 4] = [
+        (crate::restore::TOGGLE, "on"),
+        ("led_c1.mode", "choice:Static"),
+        ("led_c1.color", "color:ff0000"),
+        ("led_c1.brightness", "number:60"),
+    ];
+
+    /// The accent's effect and apply, set to Static on a fresh driver.
+    fn white_accent() -> Vec<Packet> {
+        let zone = Zone::ChipsetAccent;
+        vec![encode_effect(zone, &Effect::default()), apply(zone.mask())]
+    }
+
+    fn static_mode(zone: Zone) -> Value {
+        mode_index(zone, Mode::Effect(EffectKind::Static))
+    }
+
+    #[test]
+    fn a_failed_start_restore_doesnt_replace_the_saved_look() {
+        let id = "test:board-failed-start";
+        let red = |sim: &std::sync::Mutex<SimState>| {
+            let slot = sim.lock().unwrap().applied[Zone::LedC1.slot() as usize];
+            let look = Effect {
+                color: [255, 0, 0],
+                brightness: 60,
+                ..Effect::default()
+            };
+            slot == Some(encode_effect(Zone::LedC1, &look))
+        };
+        save_board(id, &RED_LED_C1);
+        // its first send fails, then the user sets another zone
+        let accent = [("accent.mode", static_mode(Zone::ChipsetAccent))];
+        let (sim, saved) = run_board(id, &accent, Some(0), None);
+        assert!(!red(&sim));
+        for (key, text) in RED_LED_C1 {
+            assert_eq!(saved[key], text);
+        }
+        assert_eq!(saved["accent.mode"], "choice:Static");
+        let (sim, _) = run_board(id, &[], None, None);
+        assert!(red(&sim), "the next start, with no command");
+        // the page shows the zone as unknown, so its brightness can't be changed (#343)
+        let dim = [("led_c1.brightness", Value::Number(40.0))];
+        let (_, saved) = run_board(id, &dim, Some(0), None);
+        for (key, text) in RED_LED_C1 {
+            assert_eq!(saved[key], text);
+        }
+        save_board(id, &[]);
+    }
+
+    #[test]
+    fn a_failed_board_write_saves_and_deletes_nothing() {
+        let id = "test:board-failed-write";
+        let cycle = mode_index(Zone::LedC1, Mode::Effect(EffectKind::ColorCycle));
+        let look = |s: &Settings| -> Settings {
+            let zone = s.iter().filter(|(k, _)| k.starts_with("led_c1."));
+            zone.map(|(k, v)| (k.clone(), v.clone())).collect()
+        };
+        for change in [
+            ("led_c1.color", Value::Color([0, 0, 255])),
+            ("led_c1.mode", cycle.clone()),
+        ] {
+            save_board(id, &RED_LED_C1);
+            let (sim, before) = run_board(id, &[], None, None);
+            let sent = sim.lock().unwrap().sent;
+            // the change fails; then a write to another zone works
+            let accent = ("accent.mode", static_mode(Zone::ChipsetAccent));
+            let changes = [change.clone(), accent, change.clone()];
+            let (_, saved) = run_board(id, &changes[..1], Some(sent), None);
+            assert_eq!(saved, before, "{}", change.0);
+            save_board(id, &RED_LED_C1);
+            let (_, saved) = run_board(id, &changes[..2], Some(sent), None);
+            assert_eq!(look(&saved), look(&before), "{}", change.0);
+            // and once it works, its whole look is saved
+            save_board(id, &RED_LED_C1);
+            let (_, saved) = run_board(id, &changes, Some(sent), None);
+            save_board(id, &RED_LED_C1);
+            let (_, at_once) = run_board(id, &changes[1..], None, None);
+            assert_eq!(saved, at_once, "{}", change.0);
+        }
+        // a reset that fails part-way leaves every mode unknown; the white balance stays on the page
+        save_board(id, &RED_LED_C1);
+        let (sim, before) = run_board(id, &[], None, None);
+        let changes = [
+            ("reset", Value::Trigger),
+            ("led_c1.white_balance", Value::Index(1)),
+        ];
+        let sent = sim.lock().unwrap().sent;
+        let (_, saved) = run_board(id, &changes, Some(sent + 3), None);
+        assert_eq!(saved, before, "reset");
+        save_board(id, &[]);
+    }
+
+    #[test]
+    fn a_zone_that_cant_be_read_in_full_isnt_restored() {
+        let id = "test:board-damaged";
+        let mut saved = [RED_LED_C1.as_slice(), &[("accent.mode", "choice:Static")]].concat();
+        saved[2].1 = "color:ff00";
+        save_board(id, &saved);
+        let (sim, _) = run_board(id, &[], None, None);
+        let applied = sim.lock().unwrap().applied;
+        let emptied = Some(packet(0x21)); // by the reset for the accent
+        assert_eq!(applied[Zone::LedC1.slot() as usize], emptied, "not white");
+        assert!(applied[Zone::ChipsetAccent.slot() as usize].is_some());
+        save_board(id, &[]);
+    }
+
+    #[test]
+    fn a_wake_right_after_the_start_restores_a_board_that_lost_power() {
+        let id = "test:board-wake";
+        let saved = [
+            (crate::restore::TOGGLE, "on"),
+            ("d_led2.mode", "choice:Static"),
+            ("d_led2.color", "color:ff0000"),
+        ];
+        save_board(id, &saved);
+        let (start, _) = run_board(id, &[], None, None);
+        let (woke, _) = run_board(id, &[], None, Some(0));
+        let (start, woke) = (start.lock().unwrap(), woke.lock().unwrap());
+        assert_ne!(start.lengths, [0; 3], "100 LEDs need their length class");
+        assert_eq!(woke.log, [start.log.clone(), start.log.clone()].concat());
+        assert_eq!((woke.lengths, woke.applied), (start.lengths, start.applied));
+        save_board(id, &[]);
+    }
+
+    /// The first start and a wake restore the board after the whole reset (#292), the app's next
+    /// start without it: a zone the app doesn't know keeps its look then.
+    #[test]
+    fn a_restore_frees_the_accent_once_per_start_or_sleep_of_the_pc() {
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        static SLEPT: AtomicU64 = AtomicU64::new(0);
+        let id = "test:board-freed";
+        let dir = std::env::temp_dir().join(format!("rgbgui-test-freed-{}", std::process::id()));
+        let saved = [
+            (crate::restore::TOGGLE, "on"),
+            ("led_c1.mode", "choice:Static"),
+            ("accent.mode", "choice:Static"),
+            ("accent.color", "color:00ff00"),
+            ("d_led2.mode", "choice:Static"),
+            ("d_led2.color", "color:ff0000"),
+        ];
+        save_board(id, &saved);
+        // what an app's start sends, and then a wake
+        let start = |wake: bool| {
+            let sim = powered_on();
+            let mut d = Fusion2::new(None);
+            d.save_calibration = false;
+            d.sleep = |_| {};
+            d.freed_file = Some(dir.join("rgbgui/accent-freed"));
+            d.asleep = || Duration::from_secs(SLEPT.load(Relaxed));
+            let take = || std::mem::take(&mut sim.lock().unwrap().log);
+            let (tx, rx) = std::sync::mpsc::channel();
+            let tx = std::cell::Cell::new(wake.then_some(tx));
+            let sent = std::cell::RefCell::new(Vec::new());
+            let device = Board {
+                d,
+                sim: sim.clone(),
+                id,
+            };
+            crate::worker::run(vec![Box::new(device)], rx, |_| {
+                sent.borrow_mut().extend(take());
+                if !sent.borrow().is_empty()
+                    && let Some(tx) = tx.take()
+                {
+                    SLEPT.fetch_add(60, Relaxed);
+                    tx.send(crate::worker::Command::Woke).unwrap();
+                }
+            });
+            sent.into_inner()
+        };
+        let sent = start(true);
+        let (first, woke) = sent.split_at(sent.len() / 2);
+        assert!(freed_accent(first));
+        assert_eq!(first, woke);
+        let effects = |sent: &[Packet]| -> std::collections::BTreeSet<Packet> {
+            let effect = |p: &&Packet| (0x20..0x28).contains(&p[1]) && p[11] != 0;
+            sent.iter().filter(effect).copied().collect()
+        };
+        assert_eq!(effects(woke).len(), 3, "every saved zone");
+        let next = start(false);
+        assert!(!freed_accent(&next), "the app's next start");
+        assert_eq!(effects(&next), effects(first));
+        fs::remove_dir_all(&dir).unwrap();
+        save_board(id, &[]);
+    }
+
+    /// The app's next start on `sim`, in the same boot if `file` is there.
+    fn start_app(
+        id: &'static str,
+        sim: &std::sync::Arc<std::sync::Mutex<SimState>>,
+        file: &std::path::Path,
+    ) -> Vec<Packet> {
+        let mut d = Fusion2::new(None);
+        d.save_calibration = false;
+        d.sleep = |_| {};
+        d.asleep = || Duration::ZERO;
+        d.freed_file = Some(file.into());
+        let sim_ = sim.clone();
+        let board = Board { d, sim: sim_, id };
+        let (_, rx) = std::sync::mpsc::channel();
+        crate::worker::run(vec![Box::new(board)], rx, |_| {});
+        std::mem::take(&mut sim.lock().unwrap().log)
+    }
+
+    #[test]
+    fn a_restore_that_fails_at_any_frame_keeps_the_saved_look_and_resets_again() {
+        let id = "test:board-restore-fails";
+        let saved = [
+            (crate::restore::TOGGLE, "on"),
+            ("led_c1.mode", "choice:Static"),
+            ("accent.mode", "choice:Static"),
+            ("accent.color", "color:00ff00"),
+            ("d_led2.mode", "choice:Static"),
+            ("d_led2.color", "color:ff0000"),
+        ];
+        save_board(id, &saved);
+        let section = || config::load_in(config::SETTINGS, id);
+        let whole = powered_on();
+        let file = no_marker();
+        let want = start_app(id, &whole, &file);
+        assert!(freed_accent(&want) && file.exists());
+        let before = section();
+        for k in 0..want.len() {
+            let (sim, file) = (powered_on(), no_marker());
+            sim.lock().unwrap().fail_at = Some(k);
+            start_app(id, &sim, &file);
+            assert_eq!(section(), before, "frame {k}");
+            assert!(!file.exists(), "frame {k}");
+            assert_eq!(start_app(id, &sim, &file), want, "frame {k}");
+            assert_eq!(sim.lock().unwrap().applied, whole.lock().unwrap().applied);
+        }
+        no_marker();
+        save_board(id, &[]);
+    }
+
+    /// The reset for the accent had emptied the cooler's slot when the change failed.
+    #[test]
+    fn an_accent_change_that_fails_at_any_frame_brings_the_saved_zones_back() {
+        let id = "test:board-accent-fails";
+        let changes = [
+            (crate::restore::TOGGLE, Value::Bool(true)),
+            ("d_led2.mode", static_mode(Zone::DLed2)),
+            ("accent.mode", static_mode(Zone::ChipsetAccent)),
+        ];
+        let run = |n: usize, fail_at| {
+            save_board(id, &[]);
+            let (sim, _) = run_board(id, &changes[..n], fail_at, None);
+            let sim = sim.lock().unwrap();
+            (sim.sent, sim.applied[Zone::DLed2.slot() as usize])
+        };
+        let ((first, cooler), (all, _)) = (run(2, None), run(3, None));
+        assert!(cooler.is_some() && all > first + 17);
+        for k in first..all {
+            assert_eq!(run(3, Some(k)).1, cooler, "frame {}", k - first);
+        }
+        save_board(id, &[]);
+    }
+
+    /// Reads 1 to 3 are the start's: the list, and two around its restore.
+    #[test]
+    fn a_board_that_comes_back_late_after_a_wake_is_restored_once_it_can_be_read() {
+        use crate::worker::{Away, Command, run};
+        let id = "test:board-late";
+        let late = |after: Vec<Command>| {
+            save_board(id, &RED_LED_C1);
+            let sim = powered_on();
+            let mut d = Fusion2::new(None);
+            d.save_calibration = false;
+            d.sleep = |_| {};
+            let device = Box::new(Board {
+                d,
+                sim: sim.clone(),
+                id,
+            });
+            let (tx, rx) = std::sync::mpsc::channel();
+            let wake = [Command::Woke, Command::Refresh];
+            wake.into_iter()
+                .chain(after)
+                .for_each(|c| tx.send(c).unwrap());
+            drop(tx);
+            let (away, reads) = (4..6, 0);
+            run(
+                vec![Box::new(Away {
+                    device,
+                    away,
+                    reads,
+                })],
+                rx,
+                |_| {},
+            );
+            (sim, config::load_in(config::SETTINGS, id))
+        };
+        // a set between two refreshes, or the worker would merge them
+        let on = || Command::Set {
+            device: id.into(),
+            control: crate::restore::TOGGLE.into(),
+            value: Value::Bool(true),
+            seen: 0,
+        };
+        save_board(id, &RED_LED_C1);
+        let (start, _) = run_board(id, &[], None, None);
+        let once = start.lock().unwrap().log.clone();
+        let (sim, _) = late(vec![]);
+        assert_eq!(sim.lock().unwrap().log, once, "still away");
+        let (sim, _) = late(vec![on(), Command::Refresh]);
+        assert_eq!(sim.lock().unwrap().log, [once.clone(), once].concat());
+        // the user sets the zone before a refresh found it: its red isn't lost to a default white
+        let mode = Command::Set {
+            device: id.into(),
+            control: "led_c1.mode".into(),
+            value: static_mode(Zone::LedC1),
+            seen: 0,
+        };
+        let (sim, saved) = late(vec![mode]);
+        assert_eq!(saved["led_c1.color"], "color:ff0000");
+        let slot = sim.lock().unwrap().applied[Zone::LedC1.slot() as usize];
+        assert_eq!(
+            slot,
+            start.lock().unwrap().applied[Zone::LedC1.slot() as usize]
+        );
+        save_board(id, &[]);
+    }
+
+    #[test]
+    fn a_new_look_replaces_a_damaged_one() {
+        let id = "test:board-damaged-new";
+        let mut saved = RED_LED_C1;
+        saved[2].1 = "color:ff00";
+        for kind in [EffectKind::Pulse, EffectKind::ColorCycle] {
+            save_board(id, &saved);
+            let mode = [("led_c1.mode", mode_index(Zone::LedC1, Mode::Effect(kind)))];
+            let (hand, _) = run_board(id, &mode, None, None);
+            let (next, _) = run_board(id, &[], None, None);
+            let (hand, next) = (hand.lock().unwrap(), next.lock().unwrap());
+            assert!(!next.log.is_empty());
+            assert_eq!(next.applied, hand.applied);
+        }
+        save_board(id, &[]);
+    }
+
+    #[test]
+    fn a_reset_leaves_nothing_saved_and_a_wake_after_it_frees_the_accent_again() {
+        let id = "test:board-reset";
+        let accent = ("accent.mode", static_mode(Zone::ChipsetAccent));
+        let changes = [
+            (crate::restore::TOGGLE, Value::Bool(true)),
+            accent.clone(),
+            ("reset", Value::Trigger),
+        ];
+        let (_, saved) = run_board(id, &changes, None, None);
+        assert_eq!(saved.keys().collect::<Vec<_>>(), [crate::restore::TOGGLE]);
+        // nothing saved, so nothing is restored; the board still lost what the reset wrote
+        let changes = [&changes[..], &[accent]].concat();
+        let (sim, _) = run_board(id, &changes, None, Some(3));
+        let log = &sim.lock().unwrap().log;
+        assert!(log.ends_with(&[lighting_reset(), white_accent()].concat()));
+        save_board(id, &[]);
+    }
+
+    /// One test for every look: the driver has one id, so one saved section.
+    #[test]
+    fn a_restore_brings_back_the_last_look_with_one_effect_write_per_zone() {
+        use crate::config::{SETTINGS, load_in, save_in};
+        use crate::worker::Command;
+        let id = Fusion2::new(None).id();
+        let set = |control: &str, value| Command::Set {
+            device: id.clone(),
+            control: control.into(),
+            value,
+            seen: 0,
+        };
+        let mode = |zone: Zone, k| {
+            let id = format!("{}.mode", ZONE_KEYS[zone_index(zone)]);
+            set(&id, mode_index(zone, Mode::Effect(k)))
+        };
+        use EffectKind::*;
+        use Zone::{ChipsetAccent as Accent, DLed2};
+        let red = Value::Color([255, 0, 0]);
+        let speed = |s| Value::Index(SPEEDS.iter().position(|x| x.0 == s).unwrap());
+        // slots given an effect, or emptied (type 0)
+        let slots = |log: &[Packet], emptied: bool| {
+            let slot = |p: &&Packet| {
+                (CMD_EFFECT_BASE..CMD_APPLY).contains(&p[1]) && (p[11] == 0) == emptied
+            };
+            log.iter().filter(slot).count()
+        };
+        // (look, what the user does, effect writes a restore takes)
+        let looks = [
+            (
+                "accent static red",
+                vec![mode(Accent, Static), set("accent.color", red.clone())],
+                1,
+            ),
+            (
+                "D_LED2 static red",
+                vec![mode(DLed2, Static), set("d_led2.color", red.clone())],
+                1,
+            ),
+            (
+                "D_LED2 per LED",
+                vec![
+                    set("d_led2.mode", mode_index(DLed2, Mode::Direct)),
+                    set("d_led2.leds", Value::LedColor(0, [255, 0, 0])),
+                    set("d_led2.leds", Value::LedColor(2, [0, 0, 255])),
+                    set("d_led2.leds", Value::LedColor(23, [0, 255, 0])),
+                ],
+                0,
+            ),
+            // Flash's palette count and the colour must not follow into the cycle. The speed is
+            // resolved by its label once the mode is set, which takes a second write.
+            (
+                "a fast colour cycle over a flash",
+                vec![
+                    mode(DLed2, Flash),
+                    set("d_led2.color", red.clone()),
+                    set("d_led2.colors", Value::Number(3.0)),
+                    mode(DLed2, ColorCycle),
+                    set("d_led2.speed", speed(Speed::Ludicrous)),
+                ],
+                2,
+            ),
+            (
+                "D_LED2 fast red pulse",
+                vec![
+                    mode(DLed2, Pulse),
+                    set("d_led2.color", red.clone()),
+                    set("d_led2.speed", speed(Speed::Fastest)),
+                ],
+                2,
+            ),
+            (
+                "a scene over static red",
+                vec![
+                    mode(DLed2, Static),
+                    set("d_led2.color", red.clone()),
+                    Command::Scene(Scene::TwoColour([255, 0, 0], [0, 0, 255])),
+                ],
+                5,
+            ),
+        ];
+        for (look, commands, writes) in looks {
+            let hand = powered_on();
+            let on = set(crate::restore::TOGGLE, Value::Bool(true));
+            run_worker(&hand, [vec![on], commands].concat());
+            // the next app start after a power-off, on its own and however often it is asked
+            let restored = powered_on();
+            run_worker(&restored, vec![Command::Refresh]);
+            let asked = powered_on();
+            let again = vec![Command::Refresh, Command::Restore, Command::Refresh];
+            run_worker(&asked, again);
+            assert_eq!(asked.lock().unwrap().log, restored.lock().unwrap().log);
+            let (h, r) = (hand.lock().unwrap(), restored.lock().unwrap());
+            println!("Z790, {look}");
+            for (who, log) in [("by hand", &h.log), ("restored", &r.log)] {
+                for p in log {
+                    let end = match p[1] {
+                        0x58 | 0x59 => 5 + usize::from(p[4]), // LED data in full
+                        _ => p.iter().rposition(|&b| b != 0).unwrap() + 1,
+                    };
+                    println!(" {who}: {:02x?}", &p[..end]);
+                }
+            }
+            assert_eq!(r.applied, h.applied, "{look}: effects");
+            assert_eq!((r.mask, &r.lengths), (h.mask, &h.lengths), "{look}");
+            assert_eq!(r.frames, h.frames, "{look}: per-LED frames");
+            assert_eq!(slots(&r.log, false), writes, "{look}: effect writes");
+            // the accent is freed first, once (#292); without it no slot is emptied
+            let accent = r.applied[2].map_or(0, |_| 8);
+            assert_eq!(slots(&r.log, true), accent, "{look}: slots emptied");
+            // every packet but LED data is one the look set by hand sends too
+            let is_leds = |p: &&Packet| matches!(p[1], 0x58 | 0x59);
+            let mut rest = r.log.iter().filter(|p| !is_leds(p));
+            assert!(rest.all(|p| h.log.contains(p)), "{look}");
+            // LED data: by hand the strip goes dark in one full write and then gets each colour;
+            // a restore sends the same full write (command, offset, length) with the colours in
+            let leds = |s: &SimState| s.log.iter().filter(is_leds).copied().collect::<Vec<_>>();
+            let (by_hand, sent) = (leds(&h), leds(&r));
+            assert!(
+                sent.len() <= by_hand.len()
+                    && sent.iter().zip(&by_hand).all(|(a, b)| a[..5] == b[..5]),
+                "{look}: the full-strip write"
+            );
+            if look == "D_LED2 per LED" {
+                let data: Vec<u8> = sent
+                    .iter()
+                    .flat_map(|p| p[5..5 + usize::from(p[4])].to_vec())
+                    .collect();
+                let mut want = vec![0; 24 * 3];
+                want[..3].copy_from_slice(&[0, 255, 0]); // red, in the saved GRB order
+                want[6..9].copy_from_slice(&[0, 0, 255]); // blue
+                want[69..].copy_from_slice(&[255, 0, 0]); // green, the last LED
+                let (strip, past) = data.split_at(want.len());
+                assert_eq!(strip, want);
+                assert!(past.iter().all(|&b| b == 0), "dark past the saved count");
+            } else {
+                assert!(sent.is_empty(), "{look}");
+            }
+            save_in(SETTINGS, &id, &Default::default()).unwrap();
+        }
+
+        // asked while running (a resume, --apply): written again though nothing changed here
+        let sim = powered_on();
+        run_worker(
+            &sim,
+            vec![
+                set(crate::restore::TOGGLE, Value::Bool(true)),
+                mode(Accent, Static),
+                mode(DLed2, Static),
+                Command::Refresh,
+                Command::Restore,
+            ],
+        );
+        // by hand the reset for the accent (#292), its effect and the header's; restored without a
+        // sleep in between, the effects again but no reset, so nothing the app sent before the suspend counts as still there
+        let log = std::mem::take(&mut sim.lock().unwrap().log);
+        let mut once = lighting_reset();
+        let white = |zone| encode_effect(zone, &Effect::default());
+        let strong = WhiteBalance::Strong.scale([255; 3]);
+        let accent = Effect {
+            color: strong,
+            ..Effect::default()
+        };
+        once.extend([encode_effect(Accent, &accent), apply(Accent.mask())]);
+        once.extend([white(DLed2), apply(DLed2.mask())]);
+        let mut again = once[17..19].to_vec();
+        again.push(direct_mode(false, false));
+        again.extend(&once[19..]);
+        assert_eq!(log, [once, again].concat());
+
+        // a reset leaves nothing to restore
+        let sim = powered_on();
+        run_worker(
+            &sim,
+            vec![mode(DLed2, Static), set("reset", Value::Trigger)],
+        );
+        let saved = load_in(SETTINGS, &id);
+        assert_eq!(
+            saved.into_keys().collect::<Vec<_>>(),
+            [crate::restore::TOGGLE]
+        );
+        save_in(SETTINGS, &id, &Default::default()).unwrap();
+    }
+
+    #[test]
+    fn writing_back_a_capped_pulse_keeps_the_brighter_value_under_it() {
+        let (mut d, log) = logged_driver();
+        let mode = |k| mode_index(Zone::ChipsetAccent, Mode::Effect(k));
+        d.set("accent.mode", &mode(EffectKind::Pulse)).unwrap();
+        d.set("accent.brightness", &Value::Number(100.0)).unwrap();
+        d.set("accent.mode", &mode(EffectKind::Static)).unwrap();
+        assert_eq!(last_effects(&log)[&0x22][12], 0xff);
+        d.set("accent.mode", &mode(EffectKind::Pulse)).unwrap();
+        d.set("accent.brightness", &Value::Number(40.0)).unwrap();
+        d.set("accent.mode", &mode(EffectKind::Static)).unwrap();
+        assert_eq!(last_effects(&log)[&0x22][12], 40);
+    }
+
     #[test]
     fn a_failed_send_in_a_batch_shows_only_what_one_set_at_a_time_would() {
         let (mut d, _) = logged_driver();
+        d.freed = Some((d.asleep)()); // no reset due
         d.dev = Some(Box::new(FailAfter {
             log: Log::default(),
             ok: 1,
@@ -3955,6 +5129,7 @@ mod tests {
     #[test]
     fn a_failed_send_in_a_batch_names_the_first_change_that_didnt_reach_the_board() {
         let (mut d, _) = logged_driver();
+        d.freed = Some((d.asleep)()); // no reset due
         let log = Log::default();
         d.dev = Some(Box::new(FailAfter {
             log: log.clone(),
@@ -4063,7 +5238,8 @@ mod tests {
     #[ignore]
     fn fusion2_session() {
         // FUSION2_DRY=1 prints the packets the steps would send and opens nothing (no opt-in
-        // needed); it plans against the live 0x60 block recorded above.
+        // needed): what `set` sends to a board with the live 0x60 block recorded above, whose
+        // accent isn't freed yet.
         let dry = std::env::var_os("FUSION2_DRY").is_some();
         if !dry
             && !crate::devices::live_write_opt_in(
@@ -4072,21 +5248,18 @@ mod tests {
         {
             return;
         }
-        let mut d = if dry {
-            let mut d = Fusion2::new(None);
-            d.calibration_loaded = true;
-            d.set_info(Info::decode(&hex(LIVE_INFO)).unwrap());
-            d
+        let (mut d, log) = if dry {
+            logged_driver()
         } else {
             let node = hidraw::find(VENDOR_ID, PRODUCT_ID)
                 .into_iter()
                 .next()
                 .expect("no 048d:5702");
-            let mut d = Fusion2::new(Some(node));
+            let mut d = Fusion2::real(node);
             d.open().unwrap();
-            d
+            (d, Log::default())
         };
-        let show = |p: &Packet| {
+        let show = |p: &[u8]| {
             let n = PACKET_LEN - p.iter().rev().take_while(|&&b| b == 0).count();
             let bytes: Vec<String> = p[..n.max(2)].iter().map(|b| format!("{b:02x}")).collect();
             println!("dry: {} (rest zero)", bytes.join(" "));
@@ -4097,14 +5270,7 @@ mod tests {
             .filter(|s| !s.is_empty())
         {
             let (id, v) = step.split_once('=').unwrap();
-            // Raw steps go through send_all too, so they keep the effect pacing and 0x32 wait.
-            let send = |d: &mut Fusion2, packets: &[Packet]| {
-                if dry {
-                    packets.iter().for_each(show);
-                } else {
-                    d.send_all(packets).unwrap();
-                }
-            };
+            // Raw steps go through send_all, so they keep the effect pacing and 0x32 wait.
             if id == "raw_slot" {
                 // `<slot>:on` lights an unmapped slot (0, 3, 7) white; `<slot>:off` clears any slot (type 0).
                 let (slot, on) = v.split_once(':').unwrap();
@@ -4120,7 +5286,7 @@ mod tests {
                     p[12] = MAX_BRIGHTNESS;
                     p[14..17].copy_from_slice(&[255, 255, 255]);
                 }
-                send(&mut d, &[p, apply(1 << slot)]);
+                d.send_all(&[p, apply(1 << slot)]).unwrap();
             } else if id == "raw_static" {
                 // `<zone key>:<rrggbb>:<brightness byte>`: static colour with a raw brightness byte, for the
                 // brightness-scale check and restoring OpenRGB's 255.
@@ -4139,7 +5305,7 @@ mod tests {
                     },
                 );
                 p[12] = b.parse().unwrap();
-                send(&mut d, &[p, apply(zone.mask())]);
+                d.send_all(&[p, apply(zone.mask())]).unwrap();
             } else if id == "cal_dled2" {
                 // `0x33` field-order check: change only D_LED2's word, then compare `0x60` bytes 40..64.
                 let dump = |d: &Fusion2| {
@@ -4164,12 +5330,9 @@ mod tests {
                     dump(&d);
                 }
             } else {
-                if dry {
-                    d.plan(id, &parse_value(v)).unwrap().iter().for_each(show);
-                } else {
-                    d.set(id, &parse_value(v)).unwrap();
-                }
+                d.set(id, &parse_value(v)).unwrap();
             }
+            log.0.lock().unwrap().drain(..).for_each(|p| show(&p));
             println!("{} {step}", if dry { "dry" } else { "sent" });
         }
     }
