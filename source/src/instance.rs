@@ -368,6 +368,12 @@ pub fn send(dir: &Path, name: &str, line: &str) -> Result<(), String> {
             Err(format!("rgbgui has no saved scene {name:?}"))
         }
         Ok(other) => Err(format!("rgbgui answered {other:#04x}")),
+        // a read that ran into its time limit
+        Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => Err(format!(
+            "the running rgbgui didn't answer within {} seconds (it may still do it later); quit \
+             it, or end it if it hangs, and start it again",
+            ACK_TIMEOUT.as_secs()
+        )),
         Err(e) => Err(format!("rgbgui didn't answer: {e}")),
     }
 }
@@ -929,6 +935,15 @@ mod tests {
         guard.on_request(drop).unwrap();
         assert!(send(&dir, "t", line).unwrap_err().contains("didn't answer"));
         drop(guard);
+        // one that hangs: in words, without the system's own (#885)
+        let _ = fs::remove_file(dir.join("t.sock"));
+        let hangs = UnixListener::bind(dir.join("t.sock")).unwrap();
+        let e = send(&dir, "t", line).unwrap_err();
+        assert!(
+            e.contains("within 2 seconds") && !e.contains("os error"),
+            "{e}"
+        );
+        drop(hangs);
         // a socket this user may not open
         use std::os::unix::fs::PermissionsExt;
         let socket = dir.join("t.sock");
