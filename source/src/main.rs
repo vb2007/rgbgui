@@ -242,8 +242,8 @@ fn queue(send: &impl Fn(Command) -> bool, command: Command, ack: instance::Ack) 
     }
 }
 
-/// `rgbgui --apply` (#82): restores the saved settings of each device whose "Restore on
-/// reconnect" is on, and returns the exit code. A running instance is asked to, so no second
+/// `rgbgui --apply` (#82): restores the saved settings of each device whose restore switch
+/// is on, and returns the exit code. A running instance is asked to, so no second
 /// worker starts beside it; with none, `here` restores them in this process, holding the
 /// instance lock meanwhile. Mock runs drive no hardware and skip the lock, as the window does.
 /// A second `--apply` meanwhile, as from an autostart entry beside the systemd user unit
@@ -319,8 +319,8 @@ Without an option, rgbgui opens the app.
   --scene <scene>  show a scene on every device through the running app:
                    {},
                    or {}
-  --apply          write back the saved settings of each device whose \"Restore on
-                   reconnect\" switch is on
+  --apply          write back the saved settings of each device whose restore switch
+                   is on
   --version        print the version
   --help           print this text",
         rgbgui::scene::FORMS,
