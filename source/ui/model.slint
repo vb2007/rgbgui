@@ -68,6 +68,9 @@ export struct MacroEdit {
         problem: string,
         dirty: bool,
         saving: bool,
+        recording: bool,
+        // how the last recording ended, until the next one or another slot
+        record-note: string,
     }
 
 // One flat struct for every kind; each kind reads only its own fields:
@@ -247,6 +250,8 @@ export global Backend {
     callback macro-repeat(int);
         callback macro-save();
         callback macro-discard();
+    // Record the keys pressed in the window, with the pauses between them, or stop (#550).
+    callback macro-record(bool, bool); // (on, pauses)
     // a key step picks from keyboard-names (Key) or consumer-names (Consumer) below
         // A macro key step lists only its own page: keyboard keys (Key) or media keys (Consumer).
     in property <[string]> keyboard-names;

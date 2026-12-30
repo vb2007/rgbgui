@@ -20,6 +20,7 @@ mod grid;
 mod keymap;
 mod macros;
 mod picture;
+mod record;
 
 slint::include_modules!();
 

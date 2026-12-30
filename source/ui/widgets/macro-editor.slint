@@ -1,4 +1,4 @@
-import { Button } from "std-widgets.slint";
+import { Button, Switch } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
 import { ConfirmBody } from "../confirm-popup.slint";
 import { Backend, MacroStep } from "../model.slint";
@@ -337,7 +337,8 @@ export component MacroEditor inherits VerticalLayout {
     private property <bool> dirty: editing && Backend.macro-edit.dirty;
     // keeps ↑ ↓ ✕ near the steps, and in view at the 960 px minimum window
     max-width: 640px;
-    private property <bool> can-edit: enabled && !Backend.macro-edit.saving;
+    private property <bool> recording: editing && Backend.macro-edit.recording;
+    private property <bool> can-edit: enabled && !Backend.macro-edit.saving && !recording;
     spacing: Theme.gap;
 
     HorizontalLayout {
@@ -358,7 +359,7 @@ export component MacroEditor inherits VerticalLayout {
             description: self.current-index < 0 ? "none picked" : self.current-value;
             model: root.slots;
             // opening a slot, here or on another device, would drop staged edits
-            enabled: !Backend.macro-edit.dirty;
+            enabled: !Backend.macro-edit.dirty && !Backend.macro-edit.recording;
             property <int> current: root.editing ? Backend.macro-edit.slot : -1;
             changed current => {
                 self.current-index = current;
@@ -409,12 +410,51 @@ export component MacroEditor inherits VerticalLayout {
             color: Theme.warn;
         }
 
-        if Backend.macro-edit.steps.length == 0: Text {
-            text: "No steps.";
+        // Above the steps, which hide meanwhile, so that "Stop recording" stays where it is.
+        VerticalLayout {
+            HorizontalLayout {
+                spacing: Theme.gap;
+                alignment: start;
+
+                record := Button {
+                    text: root.recording ? "Stop recording" : "Record keys";
+                    accessible-label: root.recording ? "Stop recording " + Backend.macro-edit.name : "Record keys into " + Backend.macro-edit.name;
+                    accessible-id: root.aid + "/record";
+                    enabled: root.can-edit || root.recording;
+                    clicked => {
+                        record.focus(); // out of a number field, where an input method takes keys
+                        Backend.macro-record(!root.recording, pauses.checked);
+                    }
+                }
+
+                pauses := Switch {
+                    text: "With pauses";
+                    accessible-id: root.aid + "/pauses";
+                    enabled: root.can-edit;
+                    checked: true;
+                }
+            }
+
+            // Always there, so a screen reader announces the change; no height when empty.
+            Text {
+                text: root.recording ? "Recording the keys you press in this window. To stop, click the button or hold Escape for 2 seconds." : Backend.macro-edit.record-note;
+                height: self.text == "" ? 0px : self.preferred-height + Theme.gap;
+                vertical-alignment: bottom;
+                wrap: word-wrap;
+                color: root.recording ? Theme.text : Theme.muted;
+                accessible-role: text;
+                accessible-id: root.aid + "/record-note";
+                accessible-label: self.text;
+                accessible-live-region: polite;
+            }
+        }
+
+        if Backend.macro-edit.steps.length == 0 || root.recording: Text {
+            text: root.recording ? "Steps so far: " + Backend.macro-edit.steps.length : "No steps.";
             color: Theme.muted;
         }
 
-        for st[i] in Backend.macro-edit.steps: StepRow {
+        for st[i] in root.recording ? [] : Backend.macro-edit.steps: StepRow {
             step: st;
             index: i;
             aid: root.aid + "/step/" + i;

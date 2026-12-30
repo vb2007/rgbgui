@@ -1,11 +1,14 @@
 //! Macro editing for the glue: the macro being edited, its checks, and conversions between the
 //! model's steps and the UI's.
 
+use crate::record::{self, Recorder};
 use crate::{MacroEdit, MacroStep};
 use rgbgui::model::{self, Kind, Macro, MacroSize, Step, StepKind, Value};
 use rgbgui::worker::{self, Status, Update};
+use slint::winit_030::winit::keyboard::PhysicalKey;
 use slint::{ModelRc, SharedString, VecModel};
 use std::collections::HashMap;
+use std::time::Instant;
 
 /// Step kinds in the order the UI numbers them (`MacroStep::kind`).
 pub const KINDS: [StepKind; 6] = [
@@ -273,7 +276,31 @@ impl Editor {
             problem: SharedString::from(problem.unwrap_or_default()),
             dirty: self.dirty,
             saving: self.saving.is_some(),
+            // the state fills these in
+            recording: false,
+            record_note: SharedString::default(),
         }
+    }
+
+    /// Whether `steps` fit in this slot, as the model checks it.
+    fn fits(&self, kind: &Kind, steps: &[Step]) -> bool {
+        let Kind::Macros {
+            macros,
+            size,
+            max_bytes,
+            max_total,
+            ..
+        } = kind
+        else {
+            return false;
+        };
+        let bytes = size.0(steps);
+        let slots = macros.iter().enumerate().filter(|(i, _)| *i != self.slot);
+        let total = slots
+            .filter_map(|(_, m)| m.steps.as_deref().map(size.0))
+            .fold(bytes, usize::saturating_add);
+        // 0: nothing can be saved now, which the page says already
+        bytes <= *max_bytes && (*max_total == 0 || total <= *max_total)
     }
 
     pub fn set(&mut self, i: usize, step: Step) {
@@ -317,6 +344,19 @@ impl Editor {
 pub struct MacroState {
     kinds: HashMap<(String, String), Kind>,
     pub editor: Option<Editor>,
+    recording: Option<Recording>,
+    /// Keys whose press the app didn't get. It doesn't get their repeats and their release
+    /// either, also when the recording has ended meanwhile.
+    withheld: Vec<PhysicalKey>,
+    /// How the last recording ended.
+    note: String,
+}
+
+struct Recording {
+    recorder: Recorder,
+    /// The editor when it started: how many steps, and whether they were edited.
+    start: usize,
+    dirty: bool,
 }
 
 impl MacroState {
@@ -330,6 +370,13 @@ impl MacroState {
             // a scene's device changes come as Device updates of their own
             Update::Scene { .. } => vec![],
         };
+        let gone = |e: &Editor, d: &worker::DeviceState| {
+            d.id == e.device && !matches!(d.status, Status::Ok | Status::Refused(_))
+        };
+        let editor = self.editor.as_ref();
+        if editor.is_some_and(|e| states.iter().any(|d| gone(e, d))) {
+            self.stop(" because the device doesn't answer");
+        }
         for d in &states {
             for c in &d.controls {
                 if matches!(c.kind, Kind::Macros { .. }) {
@@ -363,7 +410,10 @@ impl MacroState {
     /// Drops the staged edits and starts again from what the device holds. Not through
     /// `open`, which refuses while there are unsaved edits.
     pub fn discard(&mut self) {
-        let Some(e) = self.editor.take_if(|e| e.saving.is_none()) else {
+        if self.editable().is_none() {
+            return;
+        }
+        let Some(e) = self.editor.take() else {
             return;
         };
         self.open(&e.device, &e.control, e.slot);
@@ -375,6 +425,7 @@ impl MacroState {
         if self.editor.as_ref().is_some_and(|e| e.dirty) {
             return;
         }
+        self.note.clear();
         let key = (device.to_string(), control.to_string());
         self.editor = self
             .kinds
@@ -391,7 +442,7 @@ impl MacroState {
     pub fn save_value(&self) -> Option<(String, String, Value)> {
         let (e, kind) = (self.editor.as_ref()?, self.kind()?);
         let view = e.view(kind);
-        (view.problem.is_empty() && e.saving.is_none())
+        (view.problem.is_empty() && e.saving.is_none() && self.recording.is_none())
             .then(|| {
                 e.value(kind)
                     .map(|v| (e.device.clone(), e.control.clone(), v))
@@ -401,8 +452,105 @@ impl MacroState {
 
     pub fn view(&self) -> MacroEdit {
         match (self.editor.as_ref(), self.kind()) {
-            (Some(e), Some(k)) => e.view(k),
+            (Some(e), Some(k)) => MacroEdit {
+                recording: self.recording.is_some(),
+                // as before the recording, or "Stop recording" would move at the start: the
+                // page has a line above it while there are edits
+                dirty: self.recording.as_ref().map_or(e.dirty, |r| r.dirty),
+                record_note: self.note.as_str().into(),
+                ..e.view(k)
+            },
             _ => MacroEdit::default(),
+        }
+    }
+
+    /// The editor, unless its steps can't be edited just now.
+    pub fn editable(&mut self) -> Option<&mut Editor> {
+        let free = self.recording.is_none();
+        self.editor.as_mut().filter(|e| free && e.saving.is_none())
+    }
+
+    /// Starts recording keys at the end of the steps (#550).
+    pub fn record(&mut self, pauses: bool) {
+        let Some(e) = self.editable() else { return };
+        let (start, dirty) = (e.steps.len(), e.dirty);
+        // from the start: an update must not replace the editor meanwhile (`observe`)
+        e.dirty = true;
+        self.recording = Some(Recording {
+            recorder: Recorder::new(pauses),
+            start,
+            dirty,
+        });
+        self.note.clear();
+    }
+
+    /// Ends the recording. Whether there was one; `why` goes on after "Recording stopped".
+    pub fn stop(&mut self, why: &str) -> bool {
+        let (Some(r), Some(e)) = (self.recording.take(), self.editor.as_mut()) else {
+            return false;
+        };
+        r.recorder.finish(&mut e.steps);
+        let added = e.steps.len().saturating_sub(r.start);
+        e.dirty = r.dirty || added > 0;
+        let steps = match added {
+            0 => "Nothing was added".into(),
+            1 => "1 step was added".into(),
+            n => format!("{n} steps were added"),
+        };
+        self.note = format!("Recording stopped{why}. {steps}.");
+        true
+    }
+
+    /// The window lost the keyboard: it won't hear when a held key is released. Whether that
+    /// ended a recording.
+    pub fn unfocused(&mut self) -> bool {
+        self.withheld.clear();
+        self.stop(" because this window lost the keyboard")
+    }
+
+    /// A key of the window's went down (or repeats) or up. Whether to keep that from the app:
+    /// while recording, and until the keys pressed meanwhile are released.
+    pub fn key(&mut self, key: PhysicalKey, down: bool, repeat: bool, at: Instant) -> bool {
+        let known = self.withheld.contains(&key);
+        if !down {
+            self.withheld.retain(|k| *k != key);
+        }
+        if self.recording.is_none() || !known && !down {
+            return known;
+        }
+        if repeat {
+            return true;
+        }
+        if down && !known {
+            self.withheld.push(key);
+        }
+        let editor = self.editor.as_mut();
+        let kind = editor.as_ref().and_then(|e| {
+            let id = (e.device.clone(), e.control.clone());
+            self.kinds.get(&id)
+        });
+        let (Some(r), Some(e), Some(kind)) = (&mut self.recording, editor, kind) else {
+            return true;
+        };
+        if let Some(usage) = record::usage(key) {
+            let mut steps = std::mem::take(&mut e.steps);
+            let fits = |s: &[Step]| e.fits(kind, s);
+            let fitted = r.recorder.key(&mut steps, usage, down, at, fits);
+            e.steps = steps;
+            if !fitted {
+                self.stop(" because the macro is full");
+            }
+        }
+        true
+    }
+
+    /// Ends the recording if Escape, pressed at `since`, is still held and nothing came after
+    /// it. Asked `record::STOP_HOLD` later.
+    pub fn held_escape(&mut self, since: Instant) {
+        if let (Some(r), Some(e)) = (&mut self.recording, &mut self.editor)
+            && r.recorder.held_escape(&mut e.steps, since)
+        {
+            self.stop("");
         }
     }
 }
@@ -600,6 +748,62 @@ mod tests {
         s.observe(&reply(8, Status::Ok, after));
         let e = s.editor.as_ref().unwrap();
         assert!(!e.dirty && e.saving.is_none() && e.steps.len() == 3);
+    }
+
+    #[test]
+    fn a_recording_keeps_its_keys_from_the_app_until_they_are_released() {
+        use slint::winit_030::winit::keyboard::KeyCode::{AudioVolumeUp, Enter, KeyA, KeyB};
+        let mut s = state_with(kind());
+        s.open("d", "macros", 0);
+        let key = |s: &mut MacroState, code, down, repeat| {
+            s.key(PhysicalKey::Code(code), down, repeat, Instant::now())
+        };
+        assert!(!key(&mut s, Enter, true, false), "nothing records");
+        s.record(false);
+        // an update doesn't replace the editor, and nothing else edits or saves the steps
+        s.observe(&reply(1, Status::Ok, kind()));
+        s.discard();
+        assert!(s.view().recording && !s.view().dirty);
+        assert!(s.editable().is_none() && s.save_value().is_none());
+        // the Enter that pressed "Record keys", held a little long, doesn't press it again
+        assert!(key(&mut s, Enter, true, true));
+        assert!(!key(&mut s, Enter, false, false), "the app saw its press");
+        // a key no step can hold
+        assert!(key(&mut s, AudioVolumeUp, true, false));
+        assert!(key(&mut s, KeyA, true, false));
+        assert!(s.stop(""));
+        assert!(!s.stop(""), "ended already");
+        let steps = |s: &MacroState| s.editor.as_ref().unwrap().steps.clone();
+        assert_eq!(
+            steps(&s)[2..],
+            steps(&s)[..2],
+            "A goes down and up after the A there"
+        );
+        assert!(s.view().dirty && s.view().record_note.ends_with("2 steps were added."));
+        // still down: the app hears of A's next press only
+        assert!(key(&mut s, KeyA, true, true) && key(&mut s, KeyA, false, false));
+        assert!(!key(&mut s, KeyA, true, false));
+        // one more step and its release would be 28 bytes of 24
+        s.record(false);
+        assert!(key(&mut s, KeyB, true, false));
+        assert!(!s.view().recording && steps(&s).len() == 4);
+        assert!(s.view().record_note.contains("the macro is full"));
+        assert!(s.view().dirty, "the edits from before");
+    }
+
+    #[test]
+    fn a_recording_ends_with_the_device_or_the_keyboard() {
+        let mut s = state_with(kind());
+        s.open("d", "macros", 0);
+        s.record(true);
+        s.observe(&reply(1, Status::Refused("no".into()), kind()));
+        assert!(s.view().recording, "the device is there");
+        s.observe(&reply(2, Status::Disconnected, kind()));
+        assert!(!s.view().recording && !s.view().dirty);
+        s.record(true);
+        assert!(s.unfocused() && !s.view().recording);
+        assert!(s.view().record_note.contains("Nothing was added"));
+        assert!(!s.unfocused(), "nothing to end");
     }
 
     /// From the #141 review: a device that can't encode a step (the AK820's moves past

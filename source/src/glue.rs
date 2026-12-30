@@ -5,6 +5,7 @@ use crate::grid::GridState;
 use crate::keymap;
 use crate::macros::{self, MacroState};
 use crate::picture::{self, PictureState};
+use crate::record;
 use crate::{
     AppWindow, Backend, Binding, Control, ControlKind, Device, DeviceState, Key, SavedScene,
     SceneRow, Tray,
@@ -14,7 +15,9 @@ use rgbgui::model::Fit;
 use rgbgui::model::{self, Kind, Rgb, Scene, Value};
 use rgbgui::scene::SceneResult;
 use rgbgui::worker::{self, Command, Status, Update};
-use slint::winit_030::{WinitWindowAccessor, winit::window::UserAttentionType};
+use slint::winit_030::winit::event::WindowEvent;
+use slint::winit_030::winit::keyboard::{KeyCode, PhysicalKey};
+use slint::winit_030::{EventResult, WinitWindowAccessor, winit::window::UserAttentionType};
 use slint::{
     Color, ComponentHandle, Model, ModelExt, ModelRc, SharedString, Timer, TimerMode, VecModel,
 };
@@ -37,6 +40,8 @@ pub struct Connection {
     worker: Arc<Mutex<Option<worker::Worker>>>,
     /// What the tray shows; Arc/Mutex because the worker's reply closure updates it.
     tray: Arc<Mutex<TrayState>>,
+    #[cfg(test)]
+    macros: Arc<Mutex<MacroState>>,
 }
 
 type AtExit = (
@@ -108,6 +113,13 @@ impl Connection {
     #[cfg(test)]
     pub(crate) fn stop_refresh(&self) {
         self._refresh.stop();
+    }
+
+    /// A key event as the window hands it to `record_key`: tests have no real window.
+    #[cfg(test)]
+    pub(crate) fn key(&self, ui: &AppWindow, key: KeyCode, down: bool, repeat: bool) -> bool {
+        let key = PhysicalKey::Code(key);
+        record_key(&ui.as_weak(), &self.macros, key, down, repeat)
     }
 
     /// Sends a command through the Link, numbered like every other command, so its replies
@@ -355,7 +367,7 @@ fn unsaved(ui: &AppWindow, drivers: &HashMap<String, String>) -> String {
     let edits = |d: &Device| Some(on(&d.id, drivers.get(d.id.as_str())?));
     let mut lost: Vec<String> = devices.iter().filter_map(edits).collect();
     let edit = backend.get_macro_edit();
-    if edit.dirty {
+    if edit.dirty || edit.recording {
         lost.push(on(&edit.device, &format!("changes to {}", edit.name)));
     }
     let edit = backend.get_grid_edit();
@@ -912,6 +924,7 @@ pub fn connect(ui: &AppWindow) -> Connection {
         )
     });
     macro_callbacks(ui, &link, &macro_state);
+    record_callbacks(ui, &macro_state);
     backend.on_selected_count(|keys| {
         let selected = |i: &usize| keys.row_data_tracked(*i).is_some_and(|k| k.selected);
         (0..keys.row_count()).filter(selected).count() as i32
@@ -1019,6 +1032,8 @@ pub fn connect(ui: &AppWindow) -> Connection {
         _refresh: refresh,
         worker: Arc::new(Mutex::new(Some(worker))),
         tray: tray_state,
+        #[cfg(test)]
+        macros: macro_state,
     }
 }
 
@@ -1054,7 +1069,7 @@ fn macro_callbacks(ui: &AppWindow, link: &Arc<Mutex<Link>>, state: &Arc<Mutex<Ma
         let (weak, state) = (ui.as_weak(), state.clone());
         move |a: i32, b: i32| {
             let mut s = state.lock().unwrap();
-            if let Some(e) = s.editor.as_mut().filter(|e| e.saving.is_none()) {
+            if let Some(e) = s.editable() {
                 f(e, a, b);
             }
             if let Some(ui) = weak.upgrade() {
@@ -1077,7 +1092,7 @@ fn macro_callbacks(ui: &AppWindow, link: &Arc<Mutex<Link>>, state: &Arc<Mutex<Ma
     let (weak, s) = (ui.as_weak(), state.clone());
     backend.on_macro_set_step(move |i, step| {
         let mut s = s.lock().unwrap();
-        if let Some(e) = s.editor.as_mut().filter(|e| e.saving.is_none()) {
+        if let Some(e) = s.editable() {
             e.set(index(i), macros::from_ui(&step));
         }
         if let Some(ui) = weak.upgrade() {
@@ -1115,6 +1130,77 @@ fn macro_callbacks(ui: &AppWindow, link: &Arc<Mutex<Link>>, state: &Arc<Mutex<Ma
             publish_macro(&ui, s.view());
         }
     });
+}
+
+/// Recording a macro (#550). The window's own events have a key's place on the keyboard, which
+/// Slint's leave out, and come before Slint reacts to them.
+fn record_callbacks(ui: &AppWindow, state: &Arc<Mutex<MacroState>>) {
+    let (weak, s) = (ui.as_weak(), state.clone());
+    ui.global::<Backend>().on_macro_record(move |on, pauses| {
+        let mut s = s.lock().unwrap();
+        if on {
+            s.record(pauses);
+        } else {
+            s.stop("");
+        }
+        if let Some(ui) = weak.upgrade() {
+            publish_macro(&ui, s.view());
+        }
+    });
+    let (weak, s) = (ui.as_weak(), state.clone());
+    ui.window().on_winit_window_event(move |_, event| {
+        match event {
+            WindowEvent::KeyboardInput {
+                event,
+                is_synthetic: false,
+                ..
+            } => {
+                let down = event.state.is_pressed();
+                if record_key(&weak, &s, event.physical_key, down, event.repeat) {
+                    return EventResult::PreventDefault;
+                }
+            }
+            WindowEvent::Focused(false) | WindowEvent::CloseRequested => {
+                let mut s = s.lock().unwrap();
+                if s.unfocused()
+                    && let Some(ui) = weak.upgrade()
+                {
+                    publish_macro(&ui, s.view());
+                }
+            }
+            _ => {}
+        }
+        EventResult::Propagate
+    });
+}
+
+/// A key event of the window's: whether to keep it from Slint.
+fn record_key(
+    weak: &slint::Weak<AppWindow>,
+    state: &Arc<Mutex<MacroState>>,
+    key: PhysicalKey,
+    down: bool,
+    repeat: bool,
+) -> bool {
+    let at = Instant::now();
+    let mut s = state.lock().unwrap();
+    if !s.key(key, down, repeat, at) {
+        return false;
+    }
+    if !repeat && let Some(ui) = weak.upgrade() {
+        publish_macro(&ui, s.view());
+    }
+    if key == PhysicalKey::Code(KeyCode::Escape) && down && !repeat {
+        let (weak, state) = (weak.clone(), state.clone());
+        Timer::single_shot(record::STOP_HOLD, move || {
+            let mut s = state.lock().unwrap();
+            s.held_escape(at);
+            if let Some(ui) = weak.upgrade() {
+                publish_macro(&ui, s.view());
+            }
+        });
+    }
+    true
 }
 
 fn find(devices: &ModelRc<Device>, device: &str, control: &str) -> Option<Control> {
@@ -2268,6 +2354,7 @@ mod tests {
             _refresh: Timer::default(),
             worker: Default::default(),
             tray: Default::default(),
+            macros: Default::default(),
         };
         let send = connection.sender();
         assert!(send(Command::Scene(Scene::Off)), "queued");
