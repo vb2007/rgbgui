@@ -25,12 +25,12 @@ Each name leads to the details: every setting, the limits and what's still plann
 
 ## Install from a release
 
-Each [release](https://github.com/vb2007/rgbgui/releases) has a prebuilt package for x86_64 Linux with glibc 2.35 or newer (Ubuntu 22.04, Debian 12, Fedora 36, Arch and later). It needs fontconfig and the usual desktop libraries (Wayland or X11, xkbcommon, OpenGL), which any desktop already has. In an X11 session it also needs libxkbcommon-x11, which Xfce and MATE desktops don't always have: install `libxkbcommon-x11-0` on Debian and Ubuntu, or `libxkbcommon-x11` on Fedora and Arch. The installer says so if it's missing. The latest release is [v1.2.0](https://github.com/vb2007/rgbgui/releases/tag/v1.2.0). On GitHub, this page follows the `main` branch and can describe things the latest release doesn't have yet; the README of the version you installed is in `/usr/local/share/doc/rgbgui/README.md`.
+Each [release](https://github.com/vb2007/rgbgui/releases) has a prebuilt package for x86_64 Linux with glibc 2.35 or newer (Ubuntu 22.04, Debian 12, Fedora 36, Arch and later). It needs fontconfig and the usual desktop libraries (Wayland or X11, xkbcommon, OpenGL), which any desktop already has. In an X11 session it also needs libxkbcommon-x11, which Xfce and MATE desktops don't always have: install `libxkbcommon-x11-0` on Debian and Ubuntu, or `libxkbcommon-x11` on Fedora and Arch. The installer says so if it's missing. The latest release is [v1.3.0](https://github.com/vb2007/rgbgui/releases/tag/v1.3.0). On GitHub, this page follows the `main` branch and can describe things the latest release doesn't have yet; the README of the version you installed is in `/usr/local/share/doc/rgbgui/README.md`.
 
 To download, check and install it, run the commands below. They need curl (Debian and Ubuntu: `sudo apt install curl`).
 
 ```sh
-v=1.2.0
+v=1.3.0
 curl -LO "https://github.com/vb2007/rgbgui/releases/download/v$v/rgbgui-$v-x86_64-linux.tar.gz"
 curl -LO "https://github.com/vb2007/rgbgui/releases/download/v$v/SHA256SUMS"
 sha256sum -c SHA256SUMS
@@ -41,7 +41,7 @@ sudo ./install.sh
 
 The installer puts the app in `/usr/local/bin`, its menu entry and icon in `/usr/local/share`, and the [device rules](#device-permissions) in `/usr/local/lib/udev/rules.d` and `/usr/local/lib/modules-load.d`, leaving `/etc` to you. Then it loads `i2c-dev` and reloads the udev rules. After that, reboot, or log out and back in, so your user can open the devices. A reboot is surest: permissions set by other tools' rules, such as OpenRGB's, stay until the device node is recreated. `--prefix /usr` installs under `/usr` instead; any other prefix works for the app, but udev, modules-load.d and systemd read only `/usr` and `/usr/local`. Running it again upgrades in place, and restarts the [fan helper](#fan-helper) if it's running. After an NVIDIA driver update it leaves the old helper running instead, until you reboot.
 
-From v1.3.0 on, it also installs the [fan helper](#fan-helper), turned off.
+It also installs the [fan helper](#fan-helper), turned off.
 
 Run in a terminal, the installer also asks whether to restore your saved device settings at login. Yes puts `rgbgui-apply.desktop`, which runs `rgbgui --apply`, in `~/.config/autostart` of the user who ran `sudo` (or in `$XDG_CONFIG_HOME/autostart`, if you pass that variable through `sudo`). The file is written as that user. GNOME, KDE and Xfce run it, and so does Hyprland when started with uwsm; otherwise add it to Hyprland's config yourself ([Restoring settings at login](#restoring-settings-at-login)). `--autostart` or `--no-autostart` answers without asking. Without a terminal or either option, it's off on a first install, and a reinstall keeps your choice, including an entry you turned off in your desktop's settings.
 
@@ -105,12 +105,12 @@ Before 0.55, `hyprland.conf` takes the same binds as `bind = SUPER, F9, exec, rg
 
 ## Restoring settings at login
 
-`rgbgui --apply` writes back the saved settings of each device whose "Restore on reconnect" switch is on, then exits. So far that's the G733's lighting. Run it at login to get your settings back after a cold boot without opening the window.
+`rgbgui --apply` writes back the saved settings of each device whose "Restore on reconnect" switch is on ("Restore at start and after sleep" for the RAM and the motherboard), then exits. So far that's the lighting of the G733, the RAM and the motherboard. Run it at login to get your settings back after a cold boot without opening the window.
 
 - If the app runs, it asks the app to do it. Otherwise it does it itself, with no window.
 - A device that is off when asked is left alone. While the app runs, its settings come back when it comes back on.
-- The app also writes them back when it starts, and after a suspend. It learns of the wake-up from logind, or, without logind, from the clocks within 30 s.
-- Its exit code is 0 once it has tried or the app has queued it, even if a device couldn't be restored; 1 if the running app didn't take it or `--apply` couldn't start; and 2 for any other arguments.
+- The app also writes them back when it starts, and after a suspend. It learns of the wake-up from logind, or, without logind, from the clocks within 30 s. The write-back after a suspend hasn't been tried on the real devices yet.
+- Its exit code is 0 once it has tried or the app has queued it, even if a device couldn't be restored; 1 if the running app didn't take it or `--apply` couldn't start; and 2 for any other arguments. With no app running, stderr says which device couldn't be restored and why, or that it wasn't found.
 
 On a desktop that runs XDG autostart, `sudo ./install.sh --autostart` sets it up for you ([Install from a release](#install-from-a-release)). In Hyprland 0.55 and later, add this to `~/.config/hypr/hyprland.lua`:
 
@@ -123,6 +123,20 @@ end)
 Before 0.55, add `exec-once = rgbgui --apply` to `hyprland.conf`.
 
 `rgbgui --version` prints the version and `rgbgui --help` lists the options. Any other option is refused with exit code 2, without opening the app.
+
+### Restoring the RAM and the motherboard
+
+The RAM and the motherboard can't report their lighting or a power loss. Their switch is called "Restore at start and after sleep" and works a little differently from "Restore on reconnect":
+
+- The app writes your last look once each time it starts, after a suspend and on `rgbgui --apply`, even if another program changed the lighting meanwhile. A refresh writes nothing, except a restore that is still due because the first try failed, or because the app couldn't open the device at its start or right after a suspend.
+- The last look is what you last set in the app, by hand or with a scene, per-LED colours included. Resetting the motherboard's lighting leaves nothing to restore.
+- Lighting you set before the app last started, with the switch off, is unknown to the app ("—") and isn't saved. Set it once with the switch on. With the switch off, the RAM's page also shows "—" after a suspend, as its lighting may be gone.
+- The app can't check that a restore took. It only notices a failed write, and a failed write never changes what is saved.
+- If a saved value can't be read (say, after an edit by hand), that motherboard zone, or the RAM, is left alone until you set a new look, and stderr names the value. Two things don't stop a restore: with an effect speed the app doesn't know, or a number out of range, the rest is restored and that setting stays at its default. The board is only left alone while the chipset accent has no saved look: the accent's first restore after the PC started or slept resets the board's lights, so a zone without a saved look can go dark too.
+
+| RAM | Motherboard |
+|---|---|
+| ![RAM page with the restore switch on](docs/screenshots/restore-ram.png) | ![Motherboard page with the restore switch on](docs/screenshots/restore-motherboard.png) |
 
 ## Tray and notifications
 
@@ -230,7 +244,7 @@ HyperX Fury and FURY Beast DDR4 RGB sticks (SMBus address `0x27`), on a board wi
 
 **Good to know**
 
-- The sticks don't keep their lighting: after a full power-off they start in the factory rainbow ([#43](https://github.com/vb2007/rgbgui/issues/43)). Restoring it is planned ([#287](https://github.com/vb2007/rgbgui/issues/287)).
+- The sticks don't keep their lighting: after a full power-off they start in the factory rainbow ([#43](https://github.com/vb2007/rgbgui/issues/43)). Turn on "Restore at start and after sleep" to get your last look back ([details](#restoring-the-ram-and-the-motherboard)).
 - Each change is sent twice, because one stick sometimes misses part of a write ([#64](https://github.com/vb2007/rgbgui/issues/64)).
 - FURY Beast DDR4 without lights looks the same to the PC, so it's listed too; its page then says that no lights were found. Other Kingston models, such as Predator, aren't listed, as they were never tried.
 
@@ -247,9 +261,10 @@ Its RGB Fusion 2 lighting (USB `048d:5702`).
 
 **Good to know**
 
-- With the effect per LED, an LED that shows "—" is off. The colours you paint aren't kept when the app quits.
+- With the effect per LED, an LED that shows "—" is off. The colours you paint aren't kept when the app quits, unless "Restore at start and after sleep" is on.
 - White balance doesn't correct colours the board picks itself, in the cycle, random and palette effects.
-- The two zones that could be checked don't keep their lighting: after a full power-off, the D_LED2 header came back white and the chipset accent orange-ish ([#74](https://github.com/vb2007/rgbgui/issues/74)). Restoring it is planned ([#287](https://github.com/vb2007/rgbgui/issues/287)).
+- The two zones that could be checked don't keep their lighting: after a full power-off, the D_LED2 header came back white and the chipset accent orange-ish ([#74](https://github.com/vb2007/rgbgui/issues/74)). Turn on "Restore at start and after sleep" to get the last look of every zone back ([details](#restoring-the-ram-and-the-motherboard)).
+- The first change to the chipset accent after the PC started or slept resets all of the board's lights once, as the accent stays stuck otherwise ([#292](https://github.com/vb2007/rgbgui/issues/292)). The app then sets what it knows again; a zone that shows "—" stays as the reset left it until you set it.
 
 ### Graphics card: Gigabyte GeForce RTX 4060 Ti Gaming OC 16G
 
@@ -354,11 +369,12 @@ Each save of a `.conf` file first copies the old one to `<file>.bak`. If a file 
 The app reads `calibration.conf`, `settings.conf` and `sound.conf` only when it starts. Quit it before you edit or restore one of them, or the next change of such a setting in the app replaces that device's section.
 
 - `$XDG_CONFIG_HOME/rgbgui/calibration.conf` (default `~/.config/rgbgui/calibration.conf`): settings the hardware can't detect or store (the LED count of each motherboard ARGB header and each motherboard zone's white balance), and each header's colour order.
-- `$XDG_CONFIG_HOME/rgbgui/settings.conf`: for each device whose "Restore on reconnect" switch is on, the settings it forgets when it powers off (so far the G733's lighting), as you last set them in the app while the switch was on, or before that in the same run. They're written back when the app starts, when the device comes back on, after a suspend and by `rgbgui --apply`, never on a timer. While the app runs, a write-back that didn't take is tried once more 3 s later. `rgbgui --apply` with no app running tries once. Its `[app]` section keeps app settings, so far `keep_running=off` once you switch off the tray's "Keep running when the window closes".
+- `$XDG_CONFIG_HOME/rgbgui/settings.conf`: for each device whose restore switch is on, the settings it forgets when it powers off (so far the lighting of the G733, the RAM and the motherboard), as you last set them in the app, by hand or with a scene, while the switch was on, or before that in the same run. They're written back when the app starts, when the device comes back on (the RAM and the motherboard can't report that), after a suspend and by `rgbgui --apply`, never on a timer. While the app runs, a write-back that didn't take is tried once more 3 s later. `rgbgui --apply` with no app running tries once. Its `[app]` section keeps app settings, so far `keep_running=off` once you switch off the tray's "Keep running when the window closes".
 - `$XDG_CONFIG_HOME/rgbgui/sound.conf`: the [headset equalizer](#headset-equalizer)'s switch, preset and bass boost. While the equalizer is on, its filter's configuration and log are in `$XDG_RUNTIME_DIR/rgbgui/`.
 - `$XDG_CONFIG_HOME/rgbgui/scenes.conf`: the scenes saved on the Scenes page, one `name=scene` line each under a `[scenes]` header (such as `[scenes]` then `evening=static:ff8000`). A scene the app can't use (an invalid name or scene, or more than 20) is named in a notice at the start and stays in the file; a line without `=` makes the whole file count as damaged. If two lines have the same name, the last one counts and the next save removes the other. A scene deleted there by hand while the app runs comes back at the next save: delete it on the page, or quit the app first.
 - `$XDG_CONFIG_HOME/rgbgui/key-modes.conf`: the AK820 MAX keys this app put in a toggle, mod-tap or DKS mode, and the switch values it last set for each key. The keyboard can't report either back. If it can't be read, the app refuses toggle, mod-tap and DKS, Fn remaps, and key-mode or switch changes on keys whose mode it can't tell or that it put in those modes; fix it or restore `key-modes.conf.bak` (removing it forgets which keys are in those modes). A fixed file counts without a restart.
 - `$XDG_DATA_HOME/rgbgui/backup/` (default `~/.local/share/rgbgui/backup/`): before the first flash write of a session, the G502 driver saves all the mouse's profile sectors here, and later in the session whatever is about to be replaced (a profile, the profile list or a macro) if that backup doesn't hold it. Its page then shows the folder under "Macros". The AK820 MAX driver saves each key layer before its first change on each connection and again if something else changed it since or before a restore replaces keys in it, and a macro or a per-key picture each time before it is replaced. Before a factory reset it saves the keymaps, macros, current lighting and the settings it can restore in `ak820max-reset-<time>/`; a restore that runs to the end leaves a `restored` mark there, and lists what it left out in `not-restored.txt`. Until the newest of these folders has that mark, a new reset is refused, as its backup of the factory state would hide yours: restore it, or move the folder elsewhere to reset anyway.
+- `$XDG_RUNTIME_DIR/rgbgui/accent-freed`: a note that the motherboard's accent was freed since the PC last started or slept ([#292](https://github.com/vb2007/rgbgui/issues/292)). It's gone after a restart or when you've logged out; the accent's next change then resets the board's lights once more.
 
 ## How it works
 
@@ -375,7 +391,7 @@ The app reads `calibration.conf`, `settings.conf` and `sound.conf` only when it 
 
 ## Screenshots
 
-All screenshots are of demo mode.
+All screenshots are of demo mode. For the two with the restore switch, it had a simulated motherboard and RAM added.
 
 | | |
 |---|---|

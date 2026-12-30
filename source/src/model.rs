@@ -852,8 +852,9 @@ pub trait Device: Send {
     }
     /// Shows a scene's planned changes (#198). Default: one `set` per change, in order, stopping
     /// at the first failure. A driver that can write a whole look at once overrides it, with the
-    /// same contract: on `Err((i, e))`, exactly `changes[..i]` reached the device, and `e` is the
-    /// device's own error. Presses never reach it (`scene::run` refuses them first).
+    /// same contract: on `Err((i, e))`, `changes[..i]` reached the device, a later one that did
+    /// too is sent again when it's set again, and `e` is the device's own error. Presses never
+    /// reach it (`scene::run` refuses them first).
     fn apply_scene(&mut self, changes: &[(String, Value)]) -> Result<(), (usize, io::Error)> {
         for (i, (control, value)) in changes.iter().enumerate() {
             self.set(control, value).map_err(|e| (i, e))?;
@@ -876,6 +877,16 @@ pub trait Device: Send {
     fn volatile_controls(&self) -> &'static [&'static str] {
         &[]
     }
+    /// Whether `controls` shows what the app last wrote, because the device can't be read back
+    /// (#287). After each write its saved settings are then taken from what `controls` shows, so
+    /// they follow what a write changed besides its own control: a new mode's timers, a reset.
+    fn write_only(&self) -> bool {
+        false
+    }
+    /// Called right before a restore, and after a suspend on a write-only device: it may have
+    /// lost power, so forget what the driver assumes it still shows, or it would skip writes as
+    /// already done (#287). Sends no writes.
+    fn forget_shown(&mut self) {}
     /// Whether the device came back, or lost what was written, since the last call, and how.
     /// The worker asks after each read and may then restore the saved settings.
     fn take_reconnected(&mut self) -> Option<Reconnect> {
