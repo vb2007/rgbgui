@@ -449,8 +449,12 @@ impl Device for Gpu {
             written?;
             self.slept = Some(slept);
             if mode_of(&next) == Some(OFF) {
-                // Off is Static + black: that is now the card's colour.
-                apply_value(&mut next, "color", &Value::Color([0, 0, 0])).map_err(after_write)?;
+                // Off is Static + black: the card's colour now, but one the user chose is kept
+                // for the next effect, which sends it again.
+                if is_unknown(kind(&next, "color")) {
+                    let black = Value::Color([0, 0, 0]);
+                    apply_value(&mut next, "color", &black).map_err(after_write)?;
+                }
             } else {
                 fill_defaults(&mut next);
             }
@@ -897,12 +901,22 @@ mod tests {
     }
 
     #[test]
-    fn off_sends_black_and_a_later_colour_mode_stays_black_until_set() {
+    fn the_colour_comes_back_after_off() {
         let mut g = gpu();
         g.set("color", &Value::Color([0xFF, 0, 0])).unwrap();
         g.set("mode", &Value::Index(OFF)).unwrap();
         let shown: Vec<_> = g.controls().unwrap().into_iter().map(|c| c.id).collect();
         assert_eq!(shown, ["mode", "save", "firmware"]);
+        assert_eq!(take_log().last().unwrap(), &vec![0x40, 0x00, 0x00, 0x00]);
+        assert_eq!(kind(&g.state, "color"), &Kind::Color(Some([0xFF, 0, 0])));
+        g.set("mode", &Value::Index(0)).unwrap();
+        assert_eq!(take_log().last().unwrap(), &vec![0x40, 0x99, 0x00, 0x00]);
+    }
+
+    #[test]
+    fn without_a_known_colour_off_leaves_black() {
+        let mut g = gpu();
+        g.set("mode", &Value::Index(OFF)).unwrap();
         assert_eq!(kind(&g.state, "color"), &Kind::Color(Some([0, 0, 0])));
         take_log();
         g.set("mode", &Value::Index(0)).unwrap();
