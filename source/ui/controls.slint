@@ -1,4 +1,4 @@
-import { Slider, Switch, Button } from "std-widgets.slint";
+import { Slider, Switch, Button, Palette } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { Backend, Control, ControlKind } from "model.slint";
 import { ColorSwatch } from "color-picker.slint";
@@ -316,7 +316,41 @@ init => {
                 color: Theme.muted;
             }
         }
-        if control.kind == ControlKind.readout: Text {
+        // a command to run: the same look, but it can be selected and copied
+        if control.kind == ControlKind.readout && control.copyable: Rectangle {
+            horizontal-stretch: 1;
+            min-width: 0;
+
+            FocusRing {
+                visible: commands.has-focus;
+                x: -6px;
+                y: -4px;
+                width: parent.width + 12px;
+                height: parent.height + 8px;
+                border-radius: 6px;
+            }
+
+            VerticalLayout {
+                alignment: center;
+
+                commands := TextInput {
+                    accessible-id: root.aid;
+                    accessible-label: control.spoken + ": " + control.text;
+                    accessible-description: control.help;
+                    accessible-read-only: true;
+                    text: control.text;
+                    read-only: true;
+                    single-line: false;
+                    color: Theme.text;
+                    font-weight: 600;
+                    selection-background-color: Palette.selection-background;
+                    selection-foreground-color: Palette.selection-foreground;
+                    wrap: word-wrap;
+                    min-width: 0;
+                }
+            }
+        }
+        if control.kind == ControlKind.readout && !control.copyable: Text {
             accessible-id: root.aid;
             // The name says which value this is: AT-SPI drops string values and names a Text by
             // its value or text, which would be only "85 %".

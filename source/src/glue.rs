@@ -2319,6 +2319,7 @@ fn control(c: model::Control) -> Control {
         }
         Kind::Readout(text) => {
             out.kind = ControlKind::Readout;
+            out.copyable = text.contains("sudo ");
             out.text = text.into();
         }
         Kind::PerKey { keys, colors } => {
@@ -3027,6 +3028,16 @@ mod tests {
         }
         let off: Vec<_> = rows.iter().map(|r| r.disabled).collect();
         assert_eq!(off, [false, true, true, true, true, false]);
+    }
+
+    #[test]
+    fn a_readout_with_a_command_can_be_copied() {
+        let copyable = |text: &str| {
+            let c = model::Control::new("a", "A", Kind::Readout(text.into()));
+            control(c).copyable
+        };
+        assert!(copyable("Now:\necho N | sudo tee /sys/x"));
+        assert!(!copyable("1.0.4"));
     }
 
     #[test]
