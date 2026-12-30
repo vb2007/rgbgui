@@ -25,8 +25,10 @@ export enum ControlKind {
 // selected: UI-only selection for editing values; the glue keeps it across updates.
 // text: in a key-map, the key's action ("—" when unknown); pending: its write hasn't run yet.
 // In a key-map, led is the key's position: the model indexes key maps by position.
+// name: the label, with the side where two keys share one ("Left Shift").
 export struct Key {
         label: string,
+        name: string,
         led: int,
         x: float,
         y: float,
@@ -69,6 +71,9 @@ export struct MacroEdit {
         problem: string,
         dirty: bool,
         saving: bool,
+        recording: bool,
+        // how the last recording ended, until the next one or another slot
+        record-note: string,
     }
 
 // One flat struct for every kind; each kind reads only its own fields:
@@ -80,6 +85,8 @@ export struct MacroEdit {
 export struct Control {
         id: string,
         label: string,
+    // the label for a screen reader: with its group where the page has the label more than once
+        spoken: string,
         group: string,
         kind: ControlKind,
         disabled: bool,
@@ -204,6 +211,8 @@ export global Backend {
     // Set once the worker has sent its first device list: until then the app is still looking.
     in property <bool> devices-listed;
         in-out property <int> selected;
+    // Closed to the tray or minimised: what only moves for the eye rests.
+    in-out property <bool> out-of-sight;
     // Every callback takes (device id, control id, ...).
     callback set-color(string, string, color);
         callback set-value(string, string, float);
@@ -269,6 +278,8 @@ export global Backend {
     callback macro-repeat(int);
         callback macro-save();
         callback macro-discard();
+    // Record the keys pressed in the window, with the pauses between them, or stop (#550).
+    callback macro-record(bool, bool); // (on, pauses)
     // a key step picks from keyboard-names (Key) or consumer-names (Consumer) below
         // A macro key step lists only its own page: keyboard keys (Key) or media keys (Consumer).
     in property <[string]> keyboard-names;
@@ -303,6 +314,9 @@ export global Backend {
         in-out property <color> scene-a: #ff0000;
         in-out property <color> scene-b: #0000ff;
         in-out property <string> scene-name; // typed under "Save as"; outlives the page
+        // The brushes of the per-key colours and the LED strips: a page's rows are rebuilt (#652).
+        in-out property <color> key-brush: #00c8ff;
+        in-out property <color> strip-brush: #ff0000;
         callback apply-scene(); // the scene above, on every device
         callback scene-kind-text(string); // accessibility: a kind by its name
         callback scene-color-text(int, string); // accessibility: colour 0 or 1 as "#rrggbb"

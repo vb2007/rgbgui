@@ -167,6 +167,8 @@ pub enum Action {
     Set(String, u8),
     /// Back to the firmware's control, by the saved state (§4).
     Release(String, String),
+    /// As `Release`, but the reason can pass, and then the fan may be taken again (#561).
+    Pause(String, String),
     /// Someone else took the fan: stop without writing, and keep no restore for it (§3.5).
     Forget(String, String),
 }
@@ -196,6 +198,7 @@ pub struct Fan {
     pub duty: Option<u8>,
     pub speed: Option<u32>,
     last_write: f64,
+    last_step: f64,
     /// The curve's input after hysteresis.
     used: Option<f32>,
     spun: bool,
@@ -265,6 +268,7 @@ impl Controller {
             duty: None,
             speed: None,
             last_write: f64::NEG_INFINITY,
+            last_step: f64::INFINITY,
             used: None,
             spun: false,
             zero_since: None,
@@ -292,6 +296,16 @@ impl Controller {
 
     pub fn fans(&self) -> &BTreeMap<String, Fan> {
         &self.fans
+    }
+
+    /// Whether everything the fan `id` heeds can be read and is as cool as the end of the failsafe
+    /// asks for (§3.2): a fan taken again no longer knows that it was in one.
+    pub fn cool_enough(&self, id: &str, kind: FanKind, sensors: &[Sensor]) -> bool {
+        let mut heeded = (self.limited.iter()).filter(|(s, _)| kind.heeds(id, s));
+        heeded.all(|(s, limit)| {
+            let t = sensors.iter().find(|x| x.id == *s).and_then(|x| x.celsius);
+            t.is_some_and(|t| t <= *limit - COOL_MARGIN)
+        })
     }
 
     /// Whether the failsafe holds any fan at 100 %.
@@ -337,6 +351,10 @@ impl Controller {
                     self.fans.remove(&id);
                     out.push(Action::Release(id, why));
                 }
+                Err(Stop::Pause(why)) => {
+                    self.fans.remove(&id);
+                    out.push(Action::Pause(id, why));
+                }
                 Err(Stop::Forget(why)) => {
                     self.fans.remove(&id);
                     out.push(Action::Forget(id, why));
@@ -349,6 +367,7 @@ impl Controller {
 
 enum Stop {
     Release(String),
+    Pause(String),
     Forget(String),
 }
 
@@ -359,7 +378,7 @@ fn step(
     reading: Option<FanReading>,
     input: Option<f32>,
 ) -> Result<Option<u8>, Stop> {
-    let reading = reading.ok_or_else(|| Stop::Release("can't read the fan back".into()))?;
+    let reading = reading.ok_or_else(|| Stop::Pause("can't read the fan back".into()))?;
     match (reading.foreign, fan.confirmed) {
         // our own write didn't show up: hand the fan back rather than leave it half-set
         (true, false) => {
@@ -383,11 +402,11 @@ fn step(
     }
     let speed = reading
         .speed
-        .ok_or_else(|| Stop::Release("can't read the fan's speed".into()))?;
+        .ok_or_else(|| Stop::Pause("can't read the fan's speed".into()))?;
     fan.speed = Some(speed);
-    // §3.3 as amended on #75: unreadable input releases; a merely unchanged one doesn't, as
+    // §3.3 as amended on #75: unreadable input hands it back; a merely unchanged one doesn't, as
     // whole-degree sensors can't tell a steady idle temperature from a frozen one
-    let t = input.ok_or_else(|| Stop::Release("its temperature can't be read".into()))?;
+    let t = input.ok_or_else(|| Stop::Pause("its temperature can't be read".into()))?;
     // §3.4
     if speed > 0 {
         fan.spun = true;
@@ -408,6 +427,12 @@ fn step(
     };
     fan.used = Some(used);
     let curve = fan.setting.curve.duty(used).max(fan.floor()).min(100);
+    // time the helper was held up doesn't count for the check: the fan wasn't slowed meanwhile
+    let late = (now - fan.last_step - WRITE_EVERY).max(0.0);
+    fan.last_step = now;
+    if let Phase::ProveFollow { since, .. } = &mut fan.phase {
+        *since += late;
+    }
     let target = match fan.phase {
         Phase::ProveFull { baseline, since } => {
             if baseline.is_none() {
@@ -437,16 +462,16 @@ fn step(
                 if !(rose || followed) {
                     // so near the top (a high minimum, the failsafe) even a good fan hardly slows
                     let near_top = fan.duty.is_some_and(|d| d > 80);
-                    return Err(Stop::Release(
-                        match near_top {
-                            true => "couldn't be checked: it had to stay near full speed",
-                            false => {
-                                "writes have no effect on its speed (best effort: NVML may report \
-                                 intended speed)"
-                            }
-                        }
-                        .into(),
-                    ));
+                    let unknown = "couldn't be checked: it had to stay near full speed";
+                    return Err(match near_top {
+                        true if fan.failsafe.is_some() => Stop::Pause(unknown.into()),
+                        true => Stop::Release(unknown.into()),
+                        false => Stop::Release(
+                            "writes have no effect on its speed (best effort: NVML may report \
+                             intended speed)"
+                                .into(),
+                        ),
+                    });
                 }
                 fan.phase = Phase::Running;
             }
@@ -567,7 +592,7 @@ mod tests {
 
     fn released(actions: &[Action]) -> Option<&str> {
         match actions {
-            [Action::Release(id, why)] if id == F => Some(why),
+            [Action::Release(id, why) | Action::Pause(id, why)] if id == F => Some(why),
             _ => None,
         }
     }
@@ -823,6 +848,28 @@ mod tests {
         }
     }
 
+    /// #561: rounds that come late during the check don't make a healthy fan look stuck.
+    #[test]
+    fn a_check_that_was_held_up_takes_longer() {
+        for (follows, stays) in [(0.15, true), (0.0, false)] {
+            for held in 5..=10 {
+                let mut c = Controller::default();
+                c.enable(F, FanKind::Gpu { card_min: 30 }, setting());
+                let (mut rpm, mut duty, mut why) = (3379.0, 100, None);
+                for t in 0..=16 {
+                    let now = if t > held { t + 3 } else { t };
+                    let out = c.tick(now.into(), &gpu(Some(45.0)), &fan(Some(rpm as u32)));
+                    why = why.or(released(&out).map(String::from));
+                    if let [Action::Set(_, d)] = out[..] {
+                        duty = d;
+                    }
+                    rpm += (3379.0 * duty as f32 / 100.0 - rpm) * follows;
+                }
+                assert_eq!(why.is_none(), stays, "{held}: {why:?}");
+            }
+        }
+    }
+
     /// The RTX 4060 Ti's fan 0 from standstill, as read in #195's live step. The speed after
     /// 5 s is held, so the slow rise alone has to prove the writes.
     #[test]
@@ -1005,9 +1052,12 @@ mod tests {
             for i in 1..=8 {
                 all.extend(c.tick(now + i as f64, &gpu(t), &readings));
             }
-            let ended = all
-                .iter()
-                .any(|a| matches!(a, Action::Release(..) | Action::Forget(..)) || *a == set(100));
+            let ended = all.iter().any(|a| {
+                matches!(
+                    a,
+                    Action::Release(..) | Action::Pause(..) | Action::Forget(..)
+                ) || *a == set(100)
+            });
             assert!(ended, "{name}: {all:?}");
             if c.fans().contains_key(F) {
                 assert_eq!(c.fans()[F].duty, Some(100), "{name}");

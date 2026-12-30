@@ -119,7 +119,7 @@ fn slices_send_every_page_with_the_gap_and_nothing_between() {
     let e = again.unwrap_err();
     assert_eq!(e.kind(), io::ErrorKind::WouldBlock);
     assert!(is_refusal(&e));
-    assert_eq!(dev.animation_note, "Sent 2 frames.");
+    assert_eq!(dev.animation_note, "Sent 2 frames in the last upload.");
 }
 
 #[test]
