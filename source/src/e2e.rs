@@ -1661,7 +1661,7 @@ async fn popups_mouse_and_closing_steps() {
     assert_eq!(logo(), rgb(255, 0, 0), "sent for a control that is off");
     select(&ui, "mock:keyboard").await;
     load_gif(&ui, 25).await; // its preview plays below
-    closing(ui, connection, fn_led).await;
+    closing(ui, connection).await;
 }
 
 async fn uploads_and_large_font_steps() {
@@ -2149,7 +2149,7 @@ async fn scenes_and_scrolling_steps() {
     scrolling(ui, connection).await;
 }
 
-async fn closing(ui: AppWindow, connection: crate::glue::Connection, fn_led: i32) {
+async fn closing(ui: AppWindow, connection: crate::glue::Connection) {
     // Closing hides the window only once the icon has been shown (#750). This one never is: it's
     // hidden before the event loop's next turn, and so never registers on the real session bus.
     let tray = crate::Tray::new().unwrap();
