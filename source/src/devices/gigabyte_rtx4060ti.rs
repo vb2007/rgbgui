@@ -253,7 +253,9 @@ fn initial_state() -> Vec<Control> {
         Control::new("raw_color", "Raw colour", Kind::Toggle(Some(false))).help(
             "Sends the colour exactly as chosen. Off, it's dimmed as Gigabyte Control Center does.",
         ),
-        Control::new("save", "Save to card", Kind::Action).group(CARD),
+        Control::new("save", "Save to card", Kind::Action)
+            .group(CARD)
+            .help("Keeps the lighting through a power-off."),
     ]
 }
 
@@ -404,16 +406,17 @@ impl Device for Gpu {
             .firmware
             .map_or("Unknown until first change".into(), firmware);
         let mut list: Vec<_> = self.state.iter().filter(shown).cloned().collect();
-        let save = list.iter_mut().find(|c| c.id == "save");
-        if let Some(save) = save {
+        if let Some(at) = list.iter().position(|c| c.id == "save") {
             let off = self.save_off();
-            // about equally long, so that the page doesn't move
-            let help = match self.saved.filter(|_| off.is_none()) {
-                None => "Keeps the lighting through a power-off.",
-                Some(false) => "Not saved: this look is lost at power-off.",
-                Some(true) => "Saved: this look stays after a power-off.",
+            list[at] = list[at].clone().unavailable(off);
+            // above the button, so that it's in sight with it (#914)
+            let status = match self.saved.filter(|_| off.is_none()) {
+                None => "Not known",
+                Some(false) => "Not saved",
+                Some(true) => "Saved",
             };
-            *save = save.clone().help(help).unavailable(off);
+            let status = Control::new("status", "Status", Kind::Readout(status.into()));
+            list.insert(at, status.group(CARD));
         }
         list.push(Control::new("firmware", "Controller firmware", Kind::Readout(fw)).group(CARD));
         Ok(list)
@@ -791,24 +794,28 @@ mod tests {
     }
 
     #[test]
-    fn the_save_button_says_whether_the_look_is_saved() {
-        let help = |g: &mut Gpu| {
-            let mut list = g.controls().unwrap().into_iter();
-            list.find(|c| c.id == "save").unwrap().help.unwrap()
+    fn a_line_above_save_says_whether_the_look_is_saved() {
+        let status = |g: &mut Gpu| {
+            let list = g.controls().unwrap();
+            let save = list.iter().position(|c| c.id == "save").unwrap();
+            assert_eq!(list[save - 1].id, "status", "in sight with the button");
+            match &list[save - 1].kind {
+                Kind::Readout(s) => s.clone(),
+                k => panic!("{k:?}"),
+            }
         };
         let mut g = gpu();
-        const FOR: &str = "Keeps the lighting through a power-off.";
-        assert_eq!(help(&mut g), FOR);
+        assert_eq!(status(&mut g), "Not known", "the card can't be read");
         g.set("color", &Value::Color([0xFF, 0, 0])).unwrap();
-        assert!(help(&mut g).starts_with("Not saved"));
+        assert_eq!(status(&mut g), "Not saved");
         g.set("save", &Value::Trigger).unwrap();
-        assert!(help(&mut g).starts_with("Saved"));
+        assert_eq!(status(&mut g), "Saved");
         take_log();
         FAKE.with_borrow_mut(|f| f.fail_at = Some(1));
         g.set("mode", &Value::Index(1)).unwrap_err();
-        assert_eq!(help(&mut g), FOR, "off: its reason is beside it");
+        assert_eq!(status(&mut g), "Not known", "the change may be half there");
         g.set("mode", &Value::Index(1)).unwrap();
-        assert!(help(&mut g).starts_with("Not saved"));
+        assert_eq!(status(&mut g), "Not saved");
     }
 
     #[test]
@@ -936,7 +943,7 @@ mod tests {
         g.set("color", &Value::Color([0xFF, 0, 0])).unwrap();
         g.set("mode", &Value::Index(OFF)).unwrap();
         let shown: Vec<_> = g.controls().unwrap().into_iter().map(|c| c.id).collect();
-        assert_eq!(shown, ["mode", "save", "firmware"]);
+        assert_eq!(shown, ["mode", "status", "save", "firmware"]);
         assert_eq!(take_log().last().unwrap(), &vec![0x40, 0x00, 0x00, 0x00]);
         assert_eq!(kind(&g.state, "color"), &Kind::Color(Some([0xFF, 0, 0])));
         g.set("mode", &Value::Index(0)).unwrap();
@@ -968,6 +975,7 @@ mod tests {
             "color",
             "brightness",
             "raw_color",
+            "status",
             "save",
             "firmware",
         ];
@@ -977,10 +985,21 @@ mod tests {
         set(&mut g.state, "mode", &Value::Index(1)).unwrap();
         assert_eq!(
             ids(&mut g),
-            ["mode", "color", "speed", "raw_color", "save", "firmware"]
+            [
+                "mode",
+                "color",
+                "speed",
+                "raw_color",
+                "status",
+                "save",
+                "firmware"
+            ]
         );
         set(&mut g.state, "mode", &Value::Index(4)).unwrap();
-        assert_eq!(ids(&mut g), ["mode", "brightness", "save", "firmware"]);
+        assert_eq!(
+            ids(&mut g),
+            ["mode", "brightness", "status", "save", "firmware"]
+        );
         assert_eq!(MODE_VALUES[4], Mode::ColorCycle);
         let fw = g.controls().unwrap().pop().unwrap().kind;
         assert_eq!(fw, Kind::Readout("Unknown until first change".into()));

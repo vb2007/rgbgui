@@ -281,7 +281,7 @@ Its RGB Fusion 2 lighting (USB `048d:5702`).
 Its RGB Fusion logo (I2C `0x71` on the NVIDIA adapter; PCI `10de:2805`, subsystem `1458:4112`).
 
 - Effect (static, pulse, flash, double flash, cycle or off), colour, brightness and speed, all tried on the card
-- "Save to card", which keeps the lighting through a full power-off
+- "Save to card", which keeps the lighting through a full power-off; the Status line above it says whether the current look is saved
 - A raw-colour switch: without it, colours are scaled the way Gigabyte's own app does it
 - Read-only: controller firmware
 
