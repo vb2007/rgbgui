@@ -209,7 +209,7 @@ export component KeyboardEditor inherits VerticalLayout {
                 spacing: Theme.gap;
 
                 // The std Slider shows focus only as a slightly smaller thumb dot; ring it.
-            framed := Rectangle {
+            Rectangle {
                     width: 260px;
                     min-height: value-slider.min-height;
                     preferred-height: value-slider.preferred-height;
@@ -240,13 +240,14 @@ export component KeyboardEditor inherits VerticalLayout {
                         // see controls.slint: Slint scrolls to the slider's top left corner only
                         changed has-focus => {
                                 if self.has-focus && !press.has-hover {
-                                    framed.ensure-visible(ScrollBehavior.instant);
+                                    ring.ensure-visible(ScrollBehavior.instant);
                                 }
                             }
                         }
                     }
 
-                    if value-slider.has-focus: FocusRing {
+                    ring := FocusRing {
+                        visible: value-slider.has-focus;
                         x: -2px;
                         y: -2px;
                         width: parent.width + 4px;

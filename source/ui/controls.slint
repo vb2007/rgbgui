@@ -145,7 +145,7 @@ export component ControlRow inherits VerticalLayout {
             }
 
             // The std Slider shows focus only as a slightly smaller thumb dot; ring it.
-            framed := Rectangle {
+            Rectangle {
                 min-height: slider.min-height;
                 preferred-height: slider.preferred-height;
                 horizontal-stretch: 1;
@@ -211,7 +211,7 @@ export component ControlRow inherits VerticalLayout {
                                 // Slint scrolls to the slider's top left corner only (#664); a
                                 // press must not move the page under the pointer
                                 if self.has-focus && !pointer.has-hover {
-                                    framed.ensure-visible(ScrollBehavior.instant);
+                                    ring.ensure-visible(ScrollBehavior.instant);
                                 }
                                 if !self.has-focus && by-key {
                                     send();
@@ -225,7 +225,8 @@ export component ControlRow inherits VerticalLayout {
                     }
                 }
 
-                if slider.has-focus: FocusRing {
+                ring := FocusRing {
+                    visible: slider.has-focus;
                     x: -2px;
                     y: -2px;
                     width: parent.width + 4px;
