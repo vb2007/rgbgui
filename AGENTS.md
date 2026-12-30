@@ -43,6 +43,8 @@ These rules apply to every agent and every task, with no exceptions.
    If the work needs several PRs, or a live check stays open after the merge, give each PR its own sub-issue (section 1).
    The `linked-issue` check fails without one, and `main` accepts only PRs that pass it and CI.
    Assign it to `vb2007` and give it at least one label, usually the issue's label. Add more labels if they fit.
+   If users won't notice the change (CI, tests, agent instructions, version bumps), add `internal` too: it keeps the PR out of the release notes.
+   The issue still needs its template's label, because `internal` alone fails the `linked-issue` check.
    Don't merge it yourself.
 
 ### 1. Create the issue from a template
