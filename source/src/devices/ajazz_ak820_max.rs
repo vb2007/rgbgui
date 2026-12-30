@@ -3181,6 +3181,7 @@ pub fn keymap_controls(stored: &Stored, actions: &mut Actions) -> Vec<Control> {
                 buttons: 5,
                 max_bytes: MACRO_MAX_BYTES,
                 max_total: usize::from(MACRO_SLOTS) * MACRO_MAX_BYTES,
+                keeps_unread: false, // a second save replaces it, with a backup
                 size: MacroSize(macro_size),
             },
         )

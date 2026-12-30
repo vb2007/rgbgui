@@ -222,6 +222,7 @@ impl Editor {
             macros,
             size,
             steps: kinds,
+            keeps_unread,
             ..
         } = kind
         else {
@@ -264,6 +265,7 @@ impl Editor {
             name: m.name.as_str().into(),
             bound: m.bound,
             unread: m.steps.is_none(),
+            kept: m.steps.is_none() && *keeps_unread,
             changed: self.dirty
                 && m.steps.is_some()
                 && (&m.steps, m.repeat) != (&self.base.0, self.base.1)
@@ -634,6 +636,7 @@ mod tests {
             buttons: 5,
             max_bytes: 24,
             max_total: 40,
+            keeps_unread: false,
             size: MacroSize(size),
         }
     }
@@ -714,6 +717,15 @@ mod tests {
         let k = kind();
         let mut e = Editor::open("d", "macros", &k, 1).unwrap();
         assert!(e.steps.is_empty() && e.view(&k).unread);
+        // only a driver that never replaces such a slot closes the editor for it (#761)
+        assert!(!e.view(&k).kept);
+        let mut stays = kind();
+        if let Kind::Macros { keeps_unread, .. } = &mut stays {
+            *keeps_unread = true;
+        }
+        assert!(e.view(&stays).kept);
+        let readable = Editor::open("d", "macros", &stays, 0).unwrap();
+        assert!(!readable.view(&stays).kept);
         e.insert(0, Step::Delay(1));
         e.insert(1, Step::Delay(2));
         e.shift(1, -1);

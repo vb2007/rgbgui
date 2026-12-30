@@ -128,9 +128,9 @@ component StepRow inherits Rectangle {
 
                 key-button := Button {
                     enabled: root.enabled;
-                    text: (at >= 0 ? names[at] : "Pick a key") + "  ▾";
+                    text: Backend.chord-text([root.step.usage]) + "  ▾";
                     accessible-label: root.label + " " + root.name + " key";
-                    accessible-description: at >= 0 ? names[at] : "none picked"; // its text isn't read (#576)
+                    accessible-description: Backend.chord-text([root.step.usage]); // its text isn't read (#576)
                     accessible-id: root.aid + "/key";
                     clicked => {
                         key-button.focus(); // see fit-combobox.slint, show-list
@@ -358,7 +358,7 @@ export component MacroEditor inherits VerticalLayout {
     max-width: 640px;
     private property <bool> recording: editing && Backend.macro-edit.recording;
     private property <string> how-to-stop: "Recording the keys you press in this window. To stop, click the button or hold Escape for 2 seconds.";
-    private property <bool> can-edit: enabled && !Backend.macro-edit.saving && !recording;
+    private property <bool> can-edit: enabled && !Backend.macro-edit.saving && !recording && !Backend.macro-edit.kept;
     spacing: Theme.gap;
 
     HorizontalLayout {
@@ -432,7 +432,7 @@ export component MacroEditor inherits VerticalLayout {
         }
 
         if Backend.macro-edit.unread: Text {
-            text: "This slot isn't loaded yet, or couldn't be read. Saving replaces whatever it holds, if the device allows it.";
+            text: Backend.macro-edit.kept ? "This slot holds a macro the app can't show, so it stays as it is. Pick another slot." : "This slot isn't loaded yet, or couldn't be read. Saving replaces whatever it holds, if the device allows it.";
             wrap: word-wrap;
             color: Theme.muted;
         }
@@ -495,7 +495,7 @@ export component MacroEditor inherits VerticalLayout {
             }
         }
 
-        if Backend.macro-edit.steps.length == 0: Text {
+        if Backend.macro-edit.steps.length == 0 && !Backend.macro-edit.kept: Text {
             text: "No steps.";
             color: Theme.muted;
         }

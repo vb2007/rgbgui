@@ -662,6 +662,7 @@ fn macros() -> Kind {
         buttons: 5,
         max_bytes: 64,
         max_total: 96,
+        keeps_unread: false,
         size: MacroSize(mock_macro_size),
     }
 }

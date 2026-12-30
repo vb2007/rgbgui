@@ -3692,10 +3692,18 @@ async fn macro_keyboard(ui: &AppWindow) {
     pause.usage = 0x0007_0048;
     backend.invoke_macro_set_step(0, pause);
     press(ui, &id("step/0/key"));
+    let said = || element(ui, &id("step/0/key")).accessible_description();
+    assert_eq!(said().as_deref(), Some("Pause"));
     let marked = list_item(ui, "Pause").accessible_item_selected();
     assert_eq!(marked, Some(true));
     key(ui, "\u{1b}");
     until("the list closed", || !list()).await;
+
+    // a key without a name, from another program, is told by its number
+    let mut other = steps().row_data(0).unwrap();
+    other.usage = 0x0007_0087;
+    backend.invoke_macro_set_step(0, other);
+    until("the number", || said().as_deref() == Some("0x00070087")).await;
 
     // the device takes no changes now, as during an upload: Discard still works
     let control = control(ui, "mock:keyboard", "macros");
