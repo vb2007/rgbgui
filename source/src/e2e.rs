@@ -746,6 +746,26 @@ async fn scenario() {
         })
         .await;
     }
+    // a key isn't an action: the list says where keys are (#781)
+    let hint = "No match. Keys and media keys are under \"A key combination\".";
+    set_by_label(&ui, "Search Layer 1 actions", "f13");
+    until("the hint", || {
+        let search = by_label(&ui, "Search Layer 1 actions");
+        search.accessible_description().as_deref() == Some(hint)
+    })
+    .await;
+    assert!(
+        ElementHandle::find_by_accessible_label(&ui, hint)
+            .next()
+            .is_some()
+    );
+    set_by_label(&ui, "Search Layer 1 actions", "");
+    until("the whole list", || {
+        ElementHandle::find_by_accessible_label(&ui, hint)
+            .next()
+            .is_none()
+    })
+    .await;
     list_item(&ui, "Vol -").invoke_accessible_default_action();
     by_label(&ui, "A key combination").invoke_accessible_default_action();
     by_label(&ui, "An action").invoke_accessible_default_action();
