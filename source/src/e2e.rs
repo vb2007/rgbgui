@@ -2601,7 +2601,7 @@ async fn click_keeps_the_page(ui: &AppWindow) {
             set(ui, "mock:motherboard/dled1/count", "120");
             until("120 LEDs", || control(ui, device, picture).value == 120.0).await;
         }
-        (ui.window()).set_size(slint::LogicalSize::new(960.0, 520.0));
+        (ui.window()).set_size(slint::LogicalSize::new(960.0, 460.0));
         let y = |led: i32| {
             find(ui, &format!("{device}/{picture}/{led}")).map(|e| e.absolute_position().y)
         };
@@ -2614,7 +2614,7 @@ async fn click_keeps_the_page(ui: &AppWindow) {
             };
             ui.window().dispatch_event(event);
         };
-        // only what is in view is found; the page ends at 496
+        // only what is in view is found; the page ends at 436
         until("the last row", || {
             y(last).is_some() || {
                 scroll(-20.0);
@@ -2622,9 +2622,9 @@ async fn click_keeps_the_page(ui: &AppWindow) {
             }
         })
         .await;
-        scroll(490.0 - y(last).unwrap());
+        scroll(430.0 - y(last).unwrap());
         until("the last row cut", || {
-            y(last).is_some_and(|y| (y - 490.0).abs() < 0.5)
+            y(last).is_some_and(|y| (y - 430.0).abs() < 0.5)
         })
         .await;
         let at = y(first).expect("the first row in view");
