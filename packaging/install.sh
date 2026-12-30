@@ -203,7 +203,7 @@ beside="It doesn't start while CoolerControl or fancontrol runs."
 real=$(realpath -m -- "$prefix")
 if [ "$real" = "$(realpath -m /usr)" ] || [ "$real" = "$(realpath -m /usr/local)" ]; then
     read_here=1
-    fand="The fan helper is installed but off; to turn it on, now and at every boot:
+    fand="The fan helper (for NVIDIA graphics cards only) is installed but off; to turn it on, now and at every boot:
 sudo systemctl enable --now $units
 $beside"
 else
