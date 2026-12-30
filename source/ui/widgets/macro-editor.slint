@@ -116,6 +116,7 @@ component StepRow inherits Rectangle {
                     enabled: root.enabled;
                     text: (at >= 0 ? names[at] : "Pick a key") + "  ▾";
                     accessible-label: root.label + " " + root.name + " key";
+                    accessible-description: at >= 0 ? names[at] : "none picked"; // its text isn't read (#576)
                     accessible-id: root.aid + "/key";
                     clicked => {
                         key-button.focus(); // see fit-combobox.slint, show-list

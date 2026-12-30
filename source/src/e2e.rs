@@ -2994,6 +2994,8 @@ async fn recording(ui: &AppWindow, connection: &crate::glue::Connection) {
         .collect();
     assert_eq!(added, [(0x0007_002B, true), (0x0007_002B, false)]);
     assert!(note().contains("2 steps were added"), "{}", note());
+    let key_of = element(ui, &id(&format!("step/{before}/key")));
+    assert_eq!(key_of.accessible_description().as_deref(), Some("Tab"));
     assert_eq!(delete(), Some(true));
     // held Escape stops it and isn't recorded
     press(ui, &id("record"));
