@@ -784,13 +784,21 @@ fn show_scene(
                     // the report names the control as the app shows it, not by its id
                     Ok(Err((i, e))) => {
                         let id = &plan.changes[i].0;
-                        let label = planned(&before, id).map(|c| &c.label);
-                        let error = match label {
-                            Some(l) => format!("{l} failed: {e}"),
+                        let mut error = match planned(&before, id) {
+                            Some(c) => match &c.group {
+                                Some(group) => format!("{group}: {}: {e}", c.label),
+                                None => format!("{}: {e}", c.label),
+                            },
                             None => e.to_string(),
                         };
                         // the changes before this one reached the device
-                        let e = if i > 0 { model::after_write(e) } else { e };
+                        let e = match applied {
+                            0 => e,
+                            _ => {
+                                error += "; part of the scene is shown";
+                                model::after_write(e)
+                            }
+                        };
                         (Err(e), Some(error))
                     }
                     Err(e) => {
@@ -807,6 +815,15 @@ fn show_scene(
             let t = Instant::now();
             let state = slot.state(written, clock);
             read = t.elapsed();
+            // plain words for the system's own errors: the device's page says the rest
+            error = error.map(|e| match &state.status {
+                Status::Disconnected => "disconnected".into(),
+                Status::PermissionDenied(m) if m.contains("(os error") => {
+                    "no permission, see its page".into()
+                }
+                Status::Error(m) if m == BACK => m.clone(),
+                _ => e,
+            });
             // backwards: a colour records the effect shown before the scene, then the scene's
             // own effect, which comes first in a plan, replaces it (#551)
             for (control, value) in accepted.iter().rev() {
@@ -1583,12 +1600,67 @@ mod tests {
             .iter()
             .find(|r| r.device == "test:gone")
             .unwrap();
-        assert!(
-            r.error
-                .as_deref()
-                .is_some_and(|e| e.starts_with("Colour failed: ")),
-            "{r:?}"
-        );
+        assert_eq!(r.error.as_deref(), Some("disconnected"));
+    }
+
+    /// Two zones with an effect each. A change to `fails` ends with `error`.
+    struct Zones {
+        fails: &'static str,
+        error: Fail,
+    }
+
+    type Fail = fn() -> io::Error;
+
+    impl Device for Zones {
+        fn id(&self) -> String {
+            "test:zones".into()
+        }
+        fn name(&self) -> String {
+            "Zones".into()
+        }
+        fn kind(&self) -> DeviceKind {
+            DeviceKind::Headset
+        }
+        fn controls(&mut self) -> io::Result<Vec<Control>> {
+            let zone = |id, group| Control::new(id, "Effect", Kind::Toggle(None)).group(group);
+            Ok(vec![zone("a", "Bottom LEDs"), zone("b", "Top LEDs")])
+        }
+        fn set(&mut self, control: &str, _: &Value) -> io::Result<()> {
+            match control == self.fails {
+                true => Err((self.error)()),
+                false => Ok(()),
+            }
+        }
+        fn scene(&self, _: &Scene) -> ScenePlan {
+            ScenePlan::exact(["a", "b"].map(|c| (c.into(), Value::Bool(true))).into())
+        }
+    }
+
+    /// #744: which control, whether part of the scene shows, and no raw system errors.
+    #[test]
+    fn a_failed_scene_says_where_and_what_is_shown() {
+        let refused = || model::refusal(io::ErrorKind::Other, "it's off");
+        let denied = || io::Error::from_raw_os_error(libc::EACCES);
+        let guard = || io::Error::new(io::ErrorKind::PermissionDenied, "not by this app");
+        let no_node = || io::Error::from_raw_os_error(libc::ENODEV);
+        let cases: [(&str, Fail, &str); 6] = [
+            ("a", refused, "Bottom LEDs: Effect: it's off"),
+            (
+                "b",
+                refused,
+                "Top LEDs: Effect: it's off; part of the scene is shown",
+            ),
+            ("a", denied, "no permission, see its page"),
+            ("a", guard, "Bottom LEDs: Effect: not by this app"),
+            ("b", no_node, BACK),
+            ("", refused, ""),
+        ];
+        for (fails, error, expected) in cases {
+            let updates = scene_updates(vec![Box::new(Zones { fails, error })]);
+            let results = report(&updates);
+            let r = results.iter().find(|r| r.device == "test:zones").unwrap();
+            assert_eq!(r.error.as_deref().unwrap_or_default(), expected);
+        }
     }
 
     #[test]

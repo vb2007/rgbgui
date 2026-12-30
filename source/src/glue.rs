@@ -2620,13 +2620,13 @@ mod tests {
             r("kb", Fit::Exact, None),
             r("hs", Fit::Close("cycles together".into()), None),
             r("ram", Fit::Unsupported("no scene support yet".into()), None),
-            r("mouse", Fit::Exact, Some("led0_effect failed: gone")),
+            r("mouse", Fit::Exact, Some("disconnected")),
         ];
         let name = |id: &str| id.to_uppercase();
         assert_eq!(
             scene_summary(&results, name),
             "Last scene: shown on 2 of 4 devices (details on the Scenes page for HS). \
-             Not shown: RAM (no scene support yet); MOUSE (led0_effect failed: gone)"
+             Not shown: RAM (no scene support yet); MOUSE (disconnected)"
         );
         assert_eq!(
             scene_summary(&[r("kb", Fit::Exact, None)], name),
