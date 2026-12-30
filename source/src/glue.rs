@@ -1764,19 +1764,21 @@ fn hold_batch_errors(devices: &VecModel<Device>, link: &Link) {
     for (row, mut d) in devices.iter().enumerate() {
         let held = link.batches.get(d.id.as_str()).and_then(|b| {
             let (state, mut message, _) = b.error.clone()?;
+            let mut partial = false;
             // once it has run, not at each reply: a screen reader reads the banner at each change
             if b.last <= link.answered && b.writes.len() > 1 {
                 let all = b.writes.len();
                 message += &format!(" ({} of {all} changes made)", b.done);
+                partial = b.done > 0;
             }
-            Some((state, message))
+            Some((state, message, partial))
         });
         // a refusal doesn't hide what a read found meanwhile
-        if let Some((state, message)) = held
+        if let Some((state, message, partial)) = held
             && (state != DeviceState::Refused || fine(d.state))
             && (d.state != state || d.message != message.as_str())
         {
-            (d.state, d.message) = (state, message.into());
+            (d.state, d.message, d.partial) = (state, message.into(), partial);
             devices.set_row_data(row, d);
         }
     }
@@ -2132,6 +2134,7 @@ fn device(d: worker::DeviceState) -> Device {
         name: d.name.into(),
         state,
         message: message.into(),
+        partial: false,
         controls: model(controls),
         reading: false,
     }
@@ -4119,6 +4122,7 @@ mod tests {
         let running = banner(&h.link);
         assert_eq!(running.state, DeviceState::Refused);
         assert!(!running.message.contains("changes made"), "{running:?}");
+        assert!(!running.partial);
         h.reply();
         let held = h.link.batches.get(KB).and_then(|b| b.error.clone());
         let Some((DeviceState::Refused, first, _)) = held else {
@@ -4133,6 +4137,7 @@ mod tests {
         let mut row = banner(&h.link);
         assert_eq!(row.state, DeviceState::Refused);
         assert_eq!(row.message, format!("{first} (3 of 5 changes made)"));
+        assert!(row.partial);
         row.state = DeviceState::Disconnected;
         devices.set_row_data(0, row);
         assert_eq!(banner(&h.link).state, DeviceState::Disconnected);

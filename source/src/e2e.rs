@@ -788,7 +788,7 @@ async fn scenario() {
     // The banner says so to screen readers too; the sidebar's item stays as it was (#511).
     let label = |id| element(&ui, id).accessible_label().unwrap();
     let banner = label("status:mock:keyboard");
-    assert_eq!(banner, format!("Not changed: {}", kb.message));
+    assert_eq!(banner, format!("Partly changed: {}", kb.message));
     let item = element(&ui, "device:mock:keyboard").accessible_description();
     assert_eq!(item.unwrap(), "Ready, mock:keyboard");
     assert_eq!(action(fn_key), fn_before);
@@ -1226,6 +1226,11 @@ async fn scenario() {
     by_label(&ui, "Apply Key mode to selected keys").invoke_accessible_default_action();
     until("the key after Fn applied", || {
         value(&ui, &format!("mock:keyboard/key-mode/{after}")) == "Normal"
+    })
+    .await;
+    let title = || find(&ui, "status:mock:keyboard").and_then(|e| e.accessible_label());
+    until("Partly changed", || {
+        title().is_some_and(|t| t.starts_with("Partly changed: "))
     })
     .await;
     let kb = devices(&ui)
@@ -2991,6 +2996,22 @@ async fn large_font(ui: &AppWindow) {
     assert!(end("Close") < 520.0, "Close ends at {}", end("Close"));
     assert!(end("Open repository") < end("Close"));
     by_label(ui, "Close").invoke_accessible_default_action();
+    // a long message in the banner scrolls there, with its last line above the window's edge (#665)
+    resize(960.0, 2000.0); // so that the list shows the device's row, whatever the font
+    select(ui, "mock:ram").await;
+    resize(960.0, 520.0);
+    sleep(PAUSE).await;
+    let banner = || {
+        let e = element(ui, "status:mock:ram");
+        (e.absolute_position().y + e.size().height, e.size().height)
+    };
+    let (small_end, small) = banner();
+    assert!(small_end <= 520.0, "the banner ends at {small_end}");
+    resize(960.0, 2000.0);
+    sleep(PAUSE).await;
+    let (_, whole) = banner();
+    assert!(whole > small, "all of it shows in {small} px already");
+    assert!(whole < 500.0, "the banner fills the page: {whole} px");
     desktop_font(None);
     resize(1400.0, 6000.0);
 }
