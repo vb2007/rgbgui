@@ -386,7 +386,12 @@ fn send_curve(socket: &Path, fan: &str, change: Change) -> io::Result<()> {
     // shortcut: a minimum speed written into fans.conf by hand isn't kept, as the helper doesn't
     // report it; add it to the helper's status if somebody uses one
     let points = match (change, own) {
-        (Change::Pick(CUSTOM), Some(_)) if now["controlled"] == true => return Ok(()),
+        // unless fans.conf is behind: then it's sent once more, so that the helper saves it
+        (Change::Pick(CUSTOM), Some(_))
+            if now["controlled"] == true && status["unsaved"] != true =>
+        {
+            return Ok(());
+        }
         // picked again for a fan the helper handed back
         (Change::Pick(CUSTOM), Some(own)) => own.points().to_vec(),
         (Change::Pick(CUSTOM), None) => {
@@ -1943,6 +1948,25 @@ mod tests {
             .unwrap_err();
         assert!(is_refusal(&e), "{e}");
         shows("Automatic", &[], "after the late slider");
+    }
+
+    /// #836: "Custom" picked again saves a curve that couldn't be saved, or says so again.
+    #[test]
+    fn custom_picked_again_saves_a_curve_that_couldnt_be_saved() {
+        let sock = real_helper("unsaved", false, 1.0);
+        let mut f = fans_at(sock.path());
+        let mut set = |end, v| f.set(&format!("fand:nvml@0000:01:00.0/fan0.curve{end}"), &v);
+        set("", Value::Index(CUSTOM)).unwrap();
+        let (conf, tmp) = (sock.dir.join("fans.conf"), sock.dir.join("fans.tmp"));
+        fs::create_dir(&tmp).unwrap(); // in the way of every save, also for root
+        for (end, v) in [(".80", Value::Number(95.0)), ("", Value::Index(CUSTOM))] {
+            let e = set(end, v).unwrap_err().to_string();
+            assert!(e.contains("isn't kept"), "{end}: {e}");
+        }
+        fs::remove_dir(&tmp).unwrap();
+        assert!(!fs::read_to_string(&conf).unwrap().contains("80:95"));
+        set("", Value::Index(CUSTOM)).unwrap();
+        assert!(fs::read_to_string(&conf).unwrap().contains("80:95"));
     }
 
     #[test]

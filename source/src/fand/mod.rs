@@ -663,6 +663,7 @@ impl Helper {
             .collect();
         json!({
             "failsafe": self.ctl.in_failsafe(),
+            "unsaved": self.unsaved,
             "fans": fans,
             "sensors": sensors,
             "note": BEST_EFFORT,
