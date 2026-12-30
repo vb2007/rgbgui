@@ -249,6 +249,8 @@ fn queue(send: &impl Fn(Command) -> bool, command: Command, ack: instance::Ack) 
 /// reconnect" is on, and returns the exit code. A running instance is asked to, so no second
 /// worker starts beside it; with none, `here` restores them in this process, holding the
 /// instance lock meanwhile. Mock runs drive no hardware and skip the lock, as the window does.
+/// A second `--apply` meanwhile, as from an autostart entry beside the systemd user unit
+/// (#756), leaves the work to this one.
 fn apply_command(
     args: &[std::ffi::OsString],
     mock: bool,
@@ -270,30 +272,41 @@ fn apply_command(
             return 1;
         }
     };
-    match instance::try_start(&dir, "rgbgui") {
-        Ok(Some(guard)) => {
-            // a launch meanwhile hears that rgbgui is closing, and waits for the lock
-            guard.closing();
-            if let Err(e) = guard.on_request(drop) {
-                eprintln!("rgbgui: {e}");
+    let mut tries = 0;
+    loop {
+        tries += 1;
+        match instance::try_start(&dir, "rgbgui") {
+            Ok(Some(guard)) => {
+                // a launch meanwhile hears that rgbgui is closing, and waits for the lock
+                let answer = |request| match request {
+                    Request::Apply(ack) => ack.queued(),
+                    Request::Show(ack) | Request::Scene(_, ack) => ack.closing(),
+                };
+                if let Err(e) = guard.on_request(answer) {
+                    eprintln!("rgbgui: {e}");
+                }
+                here();
+                // too late to leave it to this one
+                guard.closing();
+                return 0;
             }
-            here();
-            0
-        }
-        Ok(None) => match instance::send(&dir, "rgbgui", "apply\n") {
-            Ok(()) => {
-                eprintln!("rgbgui: asked the running rgbgui to restore the saved settings");
-                0
-            }
-            // these messages already name rgbgui
+            Ok(None) => match instance::send(&dir, "rgbgui", "apply\n") {
+                Ok(()) => {
+                    eprintln!("rgbgui: asked the running rgbgui to restore the saved settings");
+                    return 0;
+                }
+                // one that only just took the lock isn't listening yet, or it has just ended
+                Err(_) if tries < 5 => std::thread::sleep(std::time::Duration::from_millis(50)),
+                // these messages already name rgbgui
+                Err(e) => {
+                    eprintln!("{e}");
+                    return 1;
+                }
+            },
             Err(e) => {
-                eprintln!("{e}");
-                1
+                eprintln!("rgbgui: {e}");
+                return 1;
             }
-        },
-        Err(e) => {
-            eprintln!("rgbgui: {e}");
-            1
         }
     }
 }
@@ -476,6 +489,10 @@ mod tests {
         let dir = temp_dir("apply");
         let here = || {
             assert!(instance::try_start(&dir, "rgbgui").unwrap().is_none());
+            // a second one meanwhile leaves it to this one (#756); a scene hears it's closing
+            let second = || panic!("restored twice at once");
+            assert_eq!(apply_command(&apply, false, || Ok(dir.clone()), second), 0);
+            assert!(instance::send(&dir, "rgbgui", "scene white\n").is_err());
             ran.set(true);
         };
         assert_eq!(apply_command(&apply, false, || Ok(dir.clone()), here), 0);
