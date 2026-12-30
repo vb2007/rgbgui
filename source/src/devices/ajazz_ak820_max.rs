@@ -2589,7 +2589,10 @@ pub struct Actions {
 type Source = (Layer, u8);
 
 impl Actions {
-    pub fn options(&self) -> Vec<String> {
+    /// The options as `layer`'s map lists them: the same ones in the same order everywhere, but a
+    /// key's name only where its function can go back. In the other maps a search for that key
+    /// would find it, not say where keys are (#781).
+    pub fn options(&self, layer: Layer) -> Vec<String> {
         let mut options: Vec<String> = NAMED.iter().map(|(n, _)| n.to_string()).collect();
         for slot in 0..MACRO_SLOTS {
             for mode in MACRO_MODES {
@@ -2601,7 +2604,7 @@ impl Actions {
             let code = format!("{:02X} {:02X} {:02X} {:02X}", c[0], c[1], c[2], c[3]);
             // what it does isn't known: named by the one key it belongs to
             let key = match from[..] {
-                [(Layer::Fn, slot)] => key_label(slot.into()),
+                [(Layer::Fn, slot)] if layer == Layer::Fn => key_label(slot.into()),
                 _ => None,
             };
             options.push(match (known, key) {
@@ -2690,7 +2693,10 @@ impl Actions {
                 if from.contains(&(layer, slot)) {
                     Ok(*code)
                 } else {
-                    Err(bad("this action can only go back to the key it came from"))
+                    Err(bad(
+                        "this action can only go back to the key it came from; keys and media \
+                         keys are under \"A key combination\"",
+                    ))
                 }
             }
             Action::Keys(usages) => {
@@ -3188,7 +3194,7 @@ pub fn keymap_controls(stored: &Stored, actions: &mut Actions) -> Vec<Control> {
         };
         decoded.push((layer, acts));
     }
-    let options = actions.options(); // after decoding, so new unnamed codes are in it
+    // after all the decoding, so new unnamed codes are in every list
     for (layer, acts) in decoded {
         let help = match layer {
             Layer::Tap1 => "Used by mod-tap and DKS keys only. Disabled means no extra action.",
@@ -3202,7 +3208,7 @@ pub fn keymap_controls(stored: &Stored, actions: &mut Actions) -> Vec<Control> {
                 Kind::KeyMap {
                     keys: keys.iter().map(|(k, _)| k.clone()).collect(),
                     actions: acts,
-                    options: options.clone(),
+                    options: actions.options(layer),
                     max_keys: 3,
                 },
             )
@@ -4569,7 +4575,10 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
     fn assemble(&mut self, revision: &str, state: &State) -> Vec<Control> {
         self.host.upload_ready = self.upload_ready();
         self.host.layers_same = layers_same(&self.stored);
-        self.reload_marks();
+        // a missing file may be one that is just being replaced: only a change takes it as empty
+        if crate::config::file_path(KEY_MODES).is_ok_and(|p| p.exists()) {
+            self.reload_marks();
+        }
         self.recall_hall();
         let mut controls = controls_for(revision, state, &self.host);
         if self.marks.is_none()
@@ -12536,7 +12545,7 @@ mod tests {
         );
         assert_eq!(a.decode(fn_map[0], Layer::Fn, 0), Action::Named(BASE_LAYER));
         assert_eq!(a, actions, "nothing new appended on a second decode");
-        let options = actions.options();
+        let options = actions.options(Layer::Fn);
         assert!(
             options
                 .iter()
@@ -12930,9 +12939,12 @@ mod tests {
             "not onto a base layer"
         );
         // #786: named by what it does; one nobody has tried keeps its code
-        assert_eq!(a.options().last().unwrap(), "Factory reset (hold)");
+        assert_eq!(a.options(Layer::Fn).last().unwrap(), "Factory reset (hold)");
         a.decode([0x0A, 0x22, 0, 0], Layer::Fn, 46);
-        assert_eq!(a.options().last().unwrap(), "Fn + N function (0A 22 00 00)");
+        assert_eq!(
+            a.options(Layer::Fn).last().unwrap(),
+            "Fn + N function (0A 22 00 00)"
+        );
         let bt = a.decode([0x0E, 0, 0, 0], Layer::Fn, 8);
         assert!(a.encode(&bt, Layer::Base2, 8).is_err());
         // the same code read from a second slot may go back to either
@@ -12940,9 +12952,50 @@ mod tests {
         assert_eq!(again, bt);
         assert!(a.encode(&bt, Layer::Fn, 14).is_ok() && a.encode(&bt, Layer::Fn, 8).is_ok());
         // so it's no single key's, and neither is one from a base layer
-        assert_eq!(a.options().last().unwrap(), "System 0E 00 00 00");
+        assert_eq!(a.options(Layer::Fn).last().unwrap(), "System 0E 00 00 00");
         a.decode([0x0A, 0x20, 0, 0], Layer::Base1, 34);
-        assert_eq!(a.options().last().unwrap(), "System 0A 20 00 00");
+        assert_eq!(a.options(Layer::Fn).last().unwrap(), "System 0A 20 00 00");
+    }
+
+    /// #913: a damaged file that is deleted, and its .bak put in its place a moment later. In a
+    /// process of its own, as the tests share the file.
+    #[test]
+    fn a_refresh_doesnt_take_a_missing_file_for_an_empty_one() {
+        const CHILD: &str = "RGBGUI_TEST_MISSING_KEY_MODES";
+        if std::env::var_os(CHILD).is_none() {
+            let name = "a_refresh_doesnt_take_a_missing_file_for_an_empty_one";
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    &format!("devices::ajazz_ak820_max::tests::{name}"),
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && said.contains("1 passed"), "{said}");
+            return;
+        }
+        let tapped = Mark {
+            mode: MOD_TAP,
+            landed: true,
+        };
+        let mut dev = sim(&[]);
+        dev.mark(60, tapped).unwrap();
+        dev.marks = None; // the file was damaged
+        let path = crate::config::file_path(KEY_MODES).unwrap();
+        let away = path.with_extension("away");
+        std::fs::rename(&path, &away).unwrap();
+        dev.assemble("1.13", &captured_state());
+        assert_eq!(dev.marks, None);
+        std::fs::rename(&away, &path).unwrap();
+        dev.assemble("1.13", &captured_state());
+        assert_eq!(dev.marks.unwrap()[60], tapped);
+        // removed on purpose: the next change goes on without it
+        dev.marks = None;
+        std::fs::remove_file(&path).unwrap();
+        dev.reload_marks();
+        assert_eq!(dev.marks, Some([Mark::default(); 128]));
     }
 
     /// #852: the Fn layer's own functions can be put back after a restart, though the keyboard no
@@ -12958,7 +13011,19 @@ mod tests {
         dev.link().unwrap();
         assert_eq!(dev.actions, read);
 
-        let options = dev.actions.options();
+        // only the Fn layer's map names them by their key: elsewhere a search for the key must
+        // find nothing, so that the page says where keys are (#781)
+        let (on_fn, on_1) = (
+            dev.actions.options(Layer::Fn),
+            dev.actions.options(Layer::Base1),
+        );
+        assert_eq!(on_fn.len(), on_1.len(), "an action is a position in both");
+        for key in ["space", "backspace", "q", "v", "-", "=", "`", "\\"] {
+            let found = on_1.iter().find(|o| o.to_lowercase().contains(key));
+            assert_eq!(found, None, "{key}");
+        }
+        assert!(on_fn.iter().any(|o| o == "Fn + Q function (0E 00 00 00)"));
+        let options = on_fn;
         for (name, code, slot) in [
             ("Win key lock", [0x0A, 0x03, 0, 0], 17),
             ("Fn + W function (0E 00 01 00)", [0x0E, 0, 1, 0], 14),
@@ -12966,7 +13031,8 @@ mod tests {
             let action = Action::Named(options.iter().position(|o| o == name).expect(name));
             let on = |layer, slot| dev.actions.encode(&action, layer, slot);
             assert_eq!(on(Layer::Fn, slot).unwrap(), code);
-            assert!(on(Layer::Fn, slot + 1).is_err(), "another key");
+            let e = on(Layer::Fn, slot + 1).unwrap_err().to_string(); // another key
+            assert!(e.contains("A key combination"), "{e}");
             assert!(on(Layer::Base1, slot).is_err(), "Layer 1");
         }
         // read from the keyboard as well: still there once
