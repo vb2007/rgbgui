@@ -407,7 +407,8 @@ pub const USERPIC_BYTES: usize = 128 * 3;
 const USERPIC_PAGE: usize = 56;
 
 /// Per-key colours (RGB per slot, slot = LED index) as 7 SET_USERPIC pages; mode 13 shows them.
-/// shortcut: writes flash and stalls the endpoint if repeated fast; rate-limit in the driver.
+/// They write flash, and stall the endpoint if repeated fast: `Link::write_pages` keeps
+/// `UPLOAD_INTERVAL` between uploads.
 pub fn encode_userpic(colors: &[[u8; 3]; 128]) -> Vec<Report> {
     let blob: Vec<u8> = colors.iter().flatten().copied().collect();
     let len = (USERPIC_BYTES as u16).to_le_bytes();
@@ -2982,17 +2983,7 @@ fn not_loaded(layer: Layer, why: Option<&str>) -> io::Error {
 /// Writes one keymap slot: re-reads its page first (refusing if the board changed since it was
 /// loaded), writes, then re-reads the page and fills `stored` from that read only, failing if
 /// the slot doesn't hold the new code. A write the firmware drops is an error, never a success.
-pub fn write_key_slot<T: Transport, C: Clock>(
-    link: &mut Link<T, C>,
-    stored: &mut Stored,
-    layer: Layer,
-    slot: u8,
-    code: [u8; 4],
-) -> io::Result<()> {
-    write_key_slot_then(link, stored, layer, slot, code, || {})
-}
-
-/// `write_key_slot`, calling `before_set` once every check has passed, just before the SET.
+/// `before_set` is called once every check has passed, just before the SET.
 pub fn write_key_slot_then<T: Transport, C: Clock>(
     link: &mut Link<T, C>,
     stored: &mut Stored,
@@ -3580,9 +3571,9 @@ enum RestoreWrite {
 /// since the reset) back to `backup`, and what it can't put back. Settings first, in
 /// `SETTINGS` order, then the keymaps, macros and picture. The switch preset goes only when
 /// the backup's layer is 0 (`layer_guard`), after the layer frame has put the board there.
-/// shortcut: the rows of mod-tap and DKS keys (layers 1..3, 5..7) aren't restored, and whether
-/// a reset clears the key modes is unverified until #183's sitting; set the modes again, then
-/// the rows. Restore them once the sitting shows what the reset keeps.
+/// shortcut: the rows of mod-tap and DKS keys (layers 1..3, 5..7) aren't restored: the reset
+/// clears the key modes too (seen 2026-12-30), and rows without their mode do nothing. Restore
+/// both together if someone needs it.
 fn plan_restore(
     backup: &ResetBackup,
     now: &State,
@@ -4586,7 +4577,7 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
 
     /// Writes one keymap slot unless it already holds `code`: Fn onto a layer-1 key that may
     /// latch is refused, the layer is backed up first unless it is as our last write on this link
-    /// left it, and the write is verified by `write_key_slot`.
+    /// left it, and the write is verified by `write_key_slot_then`.
     /// `forget`: a key whose Hall values become unknown just before the SET goes out.
     fn write_slot(
         &mut self,
@@ -5456,6 +5447,16 @@ mod tests {
         fn asleep(&self) -> Duration {
             ASLEEP.with(|a| a.get())
         }
+    }
+
+    fn write_key_slot<T: Transport, C: Clock>(
+        link: &mut Link<T, C>,
+        stored: &mut Stored,
+        layer: Layer,
+        slot: u8,
+        code: [u8; 4],
+    ) -> io::Result<()> {
+        write_key_slot_then(link, stored, layer, slot, code, || {})
     }
 
     fn link(replies: &[&str]) -> Link<Fake, FakeClock> {
