@@ -2651,51 +2651,24 @@ async fn page_keys(ui: &AppWindow) {
 /// A refused change gives the focus back to the control that had it, though its row is new; not
 /// when the user has gone on to something else (#655).
 async fn refusal_keeps_focus(ui: &AppWindow, fn_led: i32) {
-    use slint::platform::{Key, WindowEvent};
+    use slint::platform::Key;
     let press_key = |k: Key| key(ui, &slint::SharedString::from(k));
-    let refused = || {
-        let all = devices(ui);
-        let keyboard = all.iter().find(|d| d.id == "mock:keyboard").unwrap();
-        keyboard.state == crate::DeviceState::Refused
-    };
-    // builds the new rows, as a frame would
-    let frame = || {
-        let position = slint::LogicalPosition::new(1.0, 1.0);
-        (ui.window()).dispatch_event(WindowEvent::PointerMoved { position });
-    };
-    let accepted = async || {
-        barrier(ui).await; // a change it takes ends the last one's refusal
-        until("no refusal", || !refused()).await;
-        frame();
-        sleep(Duration::from_millis(600)).await; // the pause after the banner went
-    };
-    let refuse = async || {
-        ui.global::<Backend>().invoke_set_text(
-            "mock:keyboard".into(),
-            "key-mode".into(),
-            fn_led,
-            "Normal".into(),
-        );
-        until("refused", &refused).await;
-        frame();
-        sleep(Duration::from_millis(50)).await; // `changed` handlers run on the next turn
-    };
-    accepted().await;
+    accepted(ui).await;
     let box_ = element(ui, "mock:keyboard/mode");
     box_.single_click(PointerEventButton::Left).await;
     press_key(Key::Escape); // the list goes, the focus stays on the box
     sleep(Duration::from_millis(50)).await;
-    refuse().await;
+    refuse(ui).await;
     let listed = || ElementHandle::find_by_accessible_label(ui, "Starlight").count() > 0;
     assert!(!listed());
     press_key(Key::Return);
     assert!(listed(), "the box doesn't have the focus after a refusal");
     press_key(Key::Escape);
     // a refusal while the focus is in the device list leaves it there
-    accepted().await;
+    accepted(ui).await;
     press(ui, "device:mock:keyboard");
     sleep(Duration::from_millis(50)).await;
-    refuse().await;
+    refuse(ui).await;
     press_key(Key::Return);
     assert!(!listed(), "the box took the focus from the device list");
     let selected = || ui.global::<Backend>().get_selected();
@@ -2704,7 +2677,7 @@ async fn refusal_keeps_focus(ui: &AppWindow, fn_led: i32) {
     assert_eq!(selected(), keyboard + 1);
     press_key(Key::UpArrow);
     // "Apply" is off in the new row, so the keys take over from it
-    accepted().await;
+    accepted(ui).await;
     let marked = || {
         let keys = control(ui, "mock:keyboard", "key-mode").keys;
         keys.iter().filter(|k| k.selected).count()
@@ -2717,8 +2690,8 @@ async fn refusal_keeps_focus(ui: &AppWindow, fn_led: i32) {
     press_key(Key::Tab);
     sleep(Duration::from_millis(50)).await; // `changed` handlers run on the next turn
     press_key(Key::Return);
-    until("refused", &refused).await;
-    frame();
+    until("refused", || keyboard_refused(ui)).await;
+    frame(ui);
     sleep(Duration::from_millis(50)).await;
     assert_eq!(marked(), 0);
     key(ui, " ");
@@ -3679,11 +3652,48 @@ async fn recording(ui: &AppWindow, connection: &crate::glue::Connection) {
     press(ui, &id("record"));
     sleep(Duration::from_millis(100)).await; // the button's focus is noticed in the next turn
     assert!(edit().recording);
+    // and also after a refused change, which builds the button anew (#829)
+    refuse(ui).await;
+    assert!(edit().recording);
     by_label(ui, "About RGB GUI").invoke_accessible_default_action();
     until("About to stop it", || !edit().recording).await;
     assert!(!key(Escape, true) && !key(Escape, false));
     assert!(!edit().dirty, "nothing was added");
     crate::glue::close_popups(ui);
+    accepted(ui).await;
+}
+
+/// Builds the new rows, as a frame would.
+fn frame(ui: &AppWindow) {
+    let position = slint::LogicalPosition::new(1.0, 1.0);
+    ui.window()
+        .dispatch_event(slint::platform::WindowEvent::PointerMoved { position });
+}
+
+fn keyboard_refused(ui: &AppWindow) -> bool {
+    let all = devices(ui);
+    let keyboard = all.iter().find(|d| d.id == "mock:keyboard").unwrap();
+    keyboard.state == crate::DeviceState::Refused
+}
+
+/// A change the mock keyboard refuses (a key mode for Fn): its page is built anew.
+async fn refuse(ui: &AppWindow) {
+    let modes = control(ui, "mock:keyboard", "key-mode").keys;
+    let fn_led = modes.iter().find(|k| k.label == "Fn").unwrap().led;
+    let (keyboard, mode) = ("mock:keyboard".into(), "key-mode".into());
+    ui.global::<Backend>()
+        .invoke_set_text(keyboard, mode, fn_led, "Normal".into());
+    until("refused", || keyboard_refused(ui)).await;
+    frame(ui);
+    sleep(Duration::from_millis(50)).await; // `changed` handlers run on the next turn
+}
+
+/// A change it takes, which ends the last one's refusal.
+async fn accepted(ui: &AppWindow) {
+    barrier(ui).await;
+    until("no refusal", || !keyboard_refused(ui)).await;
+    frame(ui);
+    sleep(PAUSE).await; // the page moved as the banner went
 }
 
 /// The macro editor without a mouse (#702): the focus stays in it, and looking changes nothing.
@@ -3793,7 +3803,56 @@ async fn macro_keyboard(ui: &AppWindow) {
     backend.invoke_macro_set_step(0, other);
     until("the number", || said().as_deref() == Some("0x00070087")).await;
 
+    // Enter after a search takes the first match
+    press(ui, &id("step/0/key"));
+    set_by_label(ui, search, "f5");
+    list_item(ui, "F5");
+    key(ui, "\n");
+    until("F5", || said().as_deref() == Some("F5") && !list()).await;
+    let what = element(ui, &id("step/0/delete")).accessible_description();
+    assert_eq!(what.as_deref(), Some("Key F5, Press"));
+
+    // the page follows "Add step", whose button moves down with each step
+    let add = || element(ui, &id("add"));
+    click("add-kind").await;
+    key(ui, "\u{1b}");
+    let tall = ui.window().size();
+    (ui.window()).set_size(slint::LogicalSize::new(1400.0, 720.0));
+    sleep(PAUSE).await;
+    tabs(1);
+    for _ in 0..12 {
+        key(ui, "\n");
+        sleep(Duration::from_millis(50)).await;
+    }
+    let (top, height) = (add().absolute_position().y, add().size().height);
+    assert_eq!(steps().row_count(), count + 12);
+    assert!(top > 0.0 && top + height <= 720.0, "at {top}");
+    ui.window().set_size(tall);
+    sleep(PAUSE).await;
+    discard();
+
+    // a refused change builds the page anew, and Save keeps the focus
+    backend.invoke_macro_insert(0, 3);
+    click("add-kind").await;
+    key(ui, "\u{1b}");
+    tabs(3); // Add step, Repeat, Save
+    refuse(ui).await;
+    key(ui, "\n");
+    until("saved", || {
+        !backend.get_macro_edit().dirty && !backend.get_macro_edit().saving
+    })
+    .await;
+    backend.invoke_macro_remove(0);
+    press(ui, &id("save"));
+    until("saved again", || {
+        !backend.get_macro_edit().dirty && kinds() == was
+    })
+    .await;
+    accepted(ui).await;
+    backend.invoke_macro_insert(0, 3);
+
     // the device takes no changes now, as during an upload: Discard still works
+    backend.invoke_macro_insert(0, 3);
     let control = control(ui, "mock:keyboard", "macros");
     let off = Control {
         disabled: true,

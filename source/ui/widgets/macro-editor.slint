@@ -48,6 +48,8 @@ component StepRow inherits Rectangle {
     in-out property <bool> focus-up;
     callback last-deleted(); // before the last row goes, with the focus
     private property <string> name: "step " + (index + 1);
+    // the step in words
+    private property <string> what: kind-box.current-value + (root.step.kind <= 1 ? " " + Backend.chord-text([root.step.usage]) : root.step.kind == 2 ? " " + root.step.button : root.step.kind == 3 ? " " + root.step.ms + " ms" : " " + root.step.dx + " right, " + root.step.dy + (root.step.kind == 4 ? " down" : " up")) + (!root.has-press ? "" : root.step.down ? ", Press" : ", Release");
     // ↑ ↓ ✕ are placed by hand: in a layout, the row's min width would depend on where they
     // go, and so on its own width, a binding loop
     // Press/Release (key and button steps) is placed by hand too: beside the fields when it
@@ -325,6 +327,8 @@ component StepRow inherits Rectangle {
             text: "✕";
             accessible-label: "Delete " + root.label + " " + root.name;
             accessible-id: root.aid + "/delete";
+            // the focus stays here for the next step, whose number is the same then
+            accessible-description: root.what;
             enabled: root.enabled;
             clicked => {
                 if root.index + 1 == root.count {
@@ -432,7 +436,7 @@ export component MacroEditor inherits VerticalLayout {
         }
 
         if Backend.macro-edit.unread: Text {
-            text: Backend.macro-edit.kept != "" ? Backend.macro-edit.kept : "This slot isn't loaded yet, or couldn't be read. Saving replaces whatever it holds, if the device allows it.";
+            text: Backend.macro-edit.kept != "" ? Backend.macro-edit.kept : "This slot isn't loaded yet, or holds a macro the app can't show. Saving replaces whatever it holds, if the device allows it.";
             wrap: word-wrap;
             color: Theme.muted;
         }
@@ -465,6 +469,12 @@ export component MacroEditor inherits VerticalLayout {
                     clicked => {
                         record.focus(); // out of a number field, where an input method takes keys
                         Backend.macro-record(!root.recording, pauses.checked);
+                    }
+                    // a refused change builds the page anew, and the recording goes on (#829)
+                    init => {
+                        if root.recording {
+                            self.focus();
+                        }
                     }
                     // the keys are for whatever has the focus now: About, a field, a list
                     changed has-focus => {
@@ -537,6 +547,13 @@ export component MacroEditor inherits VerticalLayout {
             }
 
             Button {
+                // in view with the step it added above it
+                property <int> count: Backend.macro-edit.steps.length;
+                changed count => {
+                    if self.has-focus {
+                        self.ensure-visible(ScrollBehavior.instant);
+                    }
+                }
                 text: "Add step";
                 accessible-label: "Add a step to " + Backend.macro-edit.name;
                 accessible-id: root.aid + "/add";
@@ -571,7 +588,8 @@ export component MacroEditor inherits VerticalLayout {
             }
         }
 
-        Text {
+        // not of a macro that stays as it is: its size isn't known
+        if Backend.macro-edit.kept == "": Text {
             // i32::MAX: a step the device can't encode at all
             text: Backend.macro-edit.bytes == 2147483647 ? "A step is too large for the device to store" : Backend.macro-edit.bytes + " of " + root.max-bytes + " bytes" + (root.max-total > 0 ? " · all macros " + Backend.macro-edit.total + " of " + root.max-total : "");
             wrap: word-wrap;
@@ -596,6 +614,14 @@ export component MacroEditor inherits VerticalLayout {
                 accessible-label: "Save " + Backend.macro-edit.name + " to the device";
                 accessible-id: root.aid + "/save";
                 enabled: root.can-edit && Backend.macro-edit.dirty && Backend.macro-edit.problem == "";
+                init => {
+                    if Backend.take-focus(root.aid + "/save") {
+                        self.focus();
+                    }
+                }
+                changed has-focus => {
+                    Backend.note-focus(root.aid + "/save", self.has-focus);
+                }
                 clicked => {
                     if Backend.macro-edit.bound && Backend.macro-edit.steps.length == 0 {
                         save.focus(); // see fit-combobox.slint, show-list
