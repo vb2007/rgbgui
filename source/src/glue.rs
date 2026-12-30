@@ -1509,9 +1509,6 @@ impl Link {
             said.push_str(". "); // the batch before, still running
         }
         *said += &format!("{}: applied to {n} {noun}{plural}", control.spoken);
-        if control.of_buttons {
-            said.push_str("; Save to mouse stores it"); // until then the mouse has none of it
-        }
     }
 
     /// Writes every LED of a strip or of the keys, as one batch: one LED's error stays on the
@@ -1625,7 +1622,19 @@ impl Link {
                 if let Some(b) = self.batches.get_mut(&d.id).filter(|b| d.seq == b.last) {
                     match &mut b.error {
                         Some((_, _, at)) => *at = Instant::now(),
-                        None => self.applied = std::mem::take(&mut b.applied),
+                        None => {
+                            self.applied = std::mem::take(&mut b.applied);
+                            let save = |c: &model::Control| {
+                                c.enabled && c.id.split('@').next() == Some("save")
+                            };
+                            // until then the mouse has none of it
+                            if !self.applied.is_empty()
+                                && d.kind == model::DeviceKind::Mouse
+                                && d.controls.iter().any(save)
+                            {
+                                self.applied.push_str("; Save to mouse stores it");
+                            }
+                        }
                     }
                 }
             }
@@ -4668,6 +4677,52 @@ mod tests {
         h.gate = None;
         h.link.tx = None;
         h.worker.join().unwrap();
+    }
+
+    /// The words about Save to mouse are true only while it can be pressed (#933).
+    #[test]
+    fn save_to_mouse_is_named_only_while_it_can_be_pressed() {
+        let buttons = |label: &str| Control {
+            id: "buttons".into(),
+            spoken: label.into(),
+            of_buttons: true,
+            keys: model([Key {
+                selected: true,
+                ..Default::default()
+            }]),
+            ..Default::default()
+        };
+        let said = |off: Option<&str>| {
+            let (tx, _commands) = std::sync::mpsc::channel();
+            let mut link = Link {
+                tx: Some(tx),
+                ..Default::default()
+            };
+            // two at once: the words come once, at the end
+            for label in ["Buttons", "G-Shift buttons"] {
+                let action = |key| Value::Action(key, model::Action::Named(1));
+                link.apply("m", &buttons(label), action);
+            }
+            for seq in [1, 2] {
+                link.replied(&Update::Device(worker::DeviceState {
+                    id: "m".into(),
+                    name: "M".into(),
+                    kind: model::DeviceKind::Mouse,
+                    status: worker::Status::Ok,
+                    unsaved: None,
+                    controls: vec![
+                        model::Control::new("save@1", "Save to mouse", Kind::Action)
+                            .unavailable(off),
+                    ],
+                    seq,
+                    version: 0,
+                }));
+            }
+            link.applied
+        };
+        let applied = "Buttons: applied to 1 button. G-Shift buttons: applied to 1 button";
+        assert_eq!(said(Some("read-only")), applied);
+        assert_eq!(said(None), format!("{applied}; Save to mouse stores it"));
     }
 
     /// #525: "Apply to selected keys" with a refused key before one that's taken. The worker's
