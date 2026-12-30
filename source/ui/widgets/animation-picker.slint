@@ -110,7 +110,7 @@ export component AnimationPicker inherits VerticalLayout {
 
                     Timer {
                         interval: Backend.animation.delay;
-                        running: root.count > 0;
+                        running: root.count > 0 && !Backend.out-of-sight;
                         triggered => {
                             parent.frame = mod(parent.frame + 1, max(1, root.count));
                         }
