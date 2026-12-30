@@ -23,8 +23,8 @@ pub mod op {
     pub const SET_CLOCK: u8 = 0x28;
     /// Factory reset (PROTOCOL.md §5.2): on no list, only `Link::factory_reset` sends it.
     pub const FACTORY_RESET: u8 = 0x02;
-    /// Screen picture announce and data: on no allowlist; only `Link::upload_screen` sends
-    /// them, after `screen_upload_ok`.
+    /// Screen picture announce and data: on no allowlist; only `Link::upload_screen` (after
+    /// `screen_upload_ok`) and `Link::send_animation` (after `Animation::whole`) send them.
     pub const SCREEN_START: u8 = 0xA5;
     pub const SCREEN_DATA: u8 = 0x25;
 
@@ -422,11 +422,32 @@ const FRAME_BYTES: usize = SCREEN_SIDE * SCREEN_SIDE * 2;
 const SCREEN_PAGE: usize = 56;
 
 /// A still picture for stored slot 0..=4: the `0xA5` announce and its `0x25` pages. `pixels`
-/// is row-major (`y * 128 + x`); the stream goes column by column, RGB565 high byte first.
+/// is row-major (`y * 128 + x`).
+pub fn encode_still(slot: u8, pixels: &[Rgb]) -> Option<(Report, Vec<Report>)> {
+    if slot >= SCREEN_SLOTS {
+        return None;
+    }
+    Some((
+        screen_announce(slot, 1, 0),
+        screen_pages(slot, 1, 0, pixels)?,
+    ))
+}
+
+/// The `0xA5` announce. For a still, `index` is its slot, with 1 frame and no delay.
 /// shortcut: always the full 128×128 box, not the vendor's box around non-black pixels; trim it
 /// if uploads get slow or GIFs run short of flash.
-pub fn encode_still(slot: u8, pixels: &[Rgb]) -> Option<(Report, Vec<Report>)> {
-    if slot >= SCREEN_SLOTS || pixels.len() != SCREEN_SIDE * SCREEN_SIDE {
+fn screen_announce(index: u8, frames: u8, delay: u8) -> Report {
+    let len = (FRAME_BYTES as u32).to_le_bytes();
+    let mut start = packet(op::SCREEN_START, &[index, frames, delay, len[0], len[1], 0]);
+    start[8..16].copy_from_slice(&[0, 0, 128, 128, 0, 0, 0, 0]); // box low bytes, then high
+    start[16..18].copy_from_slice(&len[2..4]);
+    start
+}
+
+/// One frame's `0x25` pages, numbered from 0: the stream goes column by column, RGB565 high
+/// byte first. `None` unless `pixels` fill the screen.
+fn screen_pages(index: u8, frames: u8, delay: u8, pixels: &[Rgb]) -> Option<Vec<Report>> {
+    if pixels.len() != SCREEN_SIDE * SCREEN_SIDE {
         return None;
     }
     let stream: Vec<u8> = (0..SCREEN_SIDE)
@@ -435,23 +456,18 @@ pub fn encode_still(slot: u8, pixels: &[Rgb]) -> Option<(Report, Vec<Report>)> {
             (u16::from(r >> 3) << 11 | u16::from(g >> 2) << 5 | u16::from(b >> 3)).to_be_bytes()
         })
         .collect();
-    let len = (FRAME_BYTES as u32).to_le_bytes();
-    let (frames, delay) = (1, 0);
-    let mut start = packet(op::SCREEN_START, &[slot, frames, delay, len[0], len[1], 0]);
-    start[8..16].copy_from_slice(&[0, 0, 128, 128, 0, 0, 0, 0]); // box low bytes, then high
-    start[16..18].copy_from_slice(&len[2..4]);
     let pages = stream
         .chunks(SCREEN_PAGE)
         .enumerate()
         .map(|(i, data)| {
             let i = (i as u16).to_le_bytes();
             let n = data.len() as u8;
-            let mut r = packet(op::SCREEN_DATA, &[slot, frames, delay, i[0], i[1], n]);
+            let mut r = packet(op::SCREEN_DATA, &[index, frames, delay, i[0], i[1], n]);
             r[8..8 + data.len()].copy_from_slice(data);
             r
         })
         .collect();
-    Some((start, pages))
+    Some(pages)
 }
 
 /// The data length an announce gives: bytes 4..6 and 16..18, little-endian.
@@ -625,6 +641,8 @@ use std::collections::BTreeMap;
 use std::io;
 use std::time::{Duration, Instant};
 
+mod animation;
+
 /// The reply is ready about 100 ms after the request.
 const REPLY_DELAY: Duration = Duration::from_millis(100);
 const GAP: Duration = Duration::from_millis(20);
@@ -744,6 +762,8 @@ impl Transport for Hidraw {
 pub trait Clock {
     fn now(&self) -> Duration;
     fn sleep(&mut self, d: Duration);
+    /// How long the computer has been suspended since it started; `now` doesn't count it.
+    fn asleep(&self) -> Duration;
 }
 
 #[derive(Clone, Copy)]
@@ -755,6 +775,9 @@ impl Clock for SystemClock {
     }
     fn sleep(&mut self, d: Duration) {
         std::thread::sleep(d)
+    }
+    fn asleep(&self) -> Duration {
+        crate::resume::asleep()
     }
 }
 
@@ -893,9 +916,8 @@ impl<T: Transport, C: Clock> Link<T, C> {
     }
 
     /// A screen picture: the `0xA5` announce until the board answers ready, then the `0x25`
-    /// pages. The only path for either opcode, and only for an upload `screen_upload_ok`
-    /// accepts. Shares the upload cooldown, counted from its end (the pages outlast
-    /// `UPLOAD_INTERVAL`), and ends with `POST_SET` of silence.
+    /// pages, only for an upload `screen_upload_ok` accepts. Shares the upload cooldown, counted
+    /// from its end (the pages outlast `UPLOAD_INTERVAL`), and ends with `POST_SET` of silence.
     pub fn upload_screen(&mut self, start: &Report, pages: &[Report]) -> io::Result<()> {
         if !screen_upload_ok(start, pages) {
             return Err(io::Error::new(
@@ -915,7 +937,8 @@ impl<T: Transport, C: Clock> Link<T, C> {
         sent
     }
 
-    fn send_screen(&mut self, start: &Report, pages: &[Report]) -> io::Result<()> {
+    /// The `0xA5` announce until the board answers ready, and the pause after it.
+    fn announce_screen(&mut self, start: &Report) -> io::Result<()> {
         let mut ready = false;
         for attempt in 0..SCREEN_READY_TRIES {
             if attempt > 0 {
@@ -933,6 +956,11 @@ impl<T: Transport, C: Clock> Link<T, C> {
             return Err(io::Error::other("the screen never answered ready"));
         }
         self.clock.sleep(SCREEN_READY_DELAY);
+        Ok(())
+    }
+
+    fn send_screen(&mut self, start: &Report, pages: &[Report]) -> io::Result<()> {
+        self.announce_screen(start)?;
         for (i, page) in pages.iter().enumerate() {
             if i > 0 {
                 self.clock.sleep(SCREEN_GAP);
@@ -1494,7 +1522,10 @@ fn all_controls(revision: &str, state: &State, host: &Host) -> Vec<Control> {
                 },
             )
         }
-        .group("Screen"),
+        .group("Screen")
+        .help(
+            "Each picture is a page of its own on the keyboard (Fn + knob). An empty slot has no page.",
+        ),
         readout(
             "screen_state",
             "Picture upload",
@@ -3179,7 +3210,8 @@ fn reset_controls(
              \"Restore from backup\". That takes about a minute, and closing RGB GUI doesn't stop \
              the reset. Not backed up: key modes, Custom preset switch values, other effects' \
              colours and per-key pictures not shown now. The report rate and OS detection may be \
-             reset, and aren't restored. The screen's pictures probably stay.",
+             reset, and aren't restored. The screen's pictures probably stay, the animation \
+             may not.",
         ),
         readout(
             "reset_backup",
@@ -3716,6 +3748,8 @@ struct Ak820Max<T: Transport, C: Clock> {
     clock: C,
     /// The open link and the firmware revision it identified.
     link: Option<(Link<T, C>, String)>,
+    /// The last link's firmware revision, for a cached state shown after it dropped.
+    revision: String,
     state: Option<State>,
     host: Host,
     /// Pacing kept across links (see `Pacing`).
@@ -3734,7 +3768,7 @@ struct Ak820Max<T: Transport, C: Clock> {
     backed_up: Vec<String>,
     /// A `background` slice loaded something, ran to its end (no command cut it short), and
     /// nothing was written since: the next `controls()` serves the cached state, with no
-    /// transfer (#255).
+    /// transfer (#255). Also after an animation ended, however it did, so its outcome shows.
     cached: bool,
     /// Why the last `background` slice stopped with an error, until a slice loads again.
     load_error: Option<String>,
@@ -3752,8 +3786,23 @@ struct Ak820Max<T: Transport, C: Clock> {
     restore_note: String,
     /// What the last restore left out (`left_readout`).
     restore_left: String,
+    /// The animation being uploaded (`background` sends it), and how the last one ended.
+    animation: Option<animation::Animation>,
+    animation_note: String,
     /// Each key's last landed switch record, of this run or an earlier one (`load_values`).
     values: Vec<Option<HallKey>>,
+}
+
+/// Waits out the silence after the last write, as the next start knows nothing of it: its first
+/// read, too soon, could stall the endpoint until a replug (#11).
+impl<T: Transport, C: Clock> Drop for Ak820Max<T, C> {
+    fn drop(&mut self) {
+        let pacing = self.link.as_ref().map_or(self.pacing, |(l, _)| l.pacing());
+        let left = pacing.quiet_until.saturating_sub(self.clock.now());
+        if !left.is_zero() {
+            self.clock.sleep(left);
+        }
+    }
 }
 
 impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
@@ -3764,6 +3813,7 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
             open,
             clock,
             link: None,
+            revision: String::new(),
             state: None,
             host: Host {
                 hall2_last: load_values(KEY_MODES_ID, 4),
@@ -3785,6 +3835,8 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
             reset_until: None,
             restore_note: String::new(),
             restore_left: String::new(),
+            animation: None,
+            animation_note: String::new(),
             values: load_values(KEY_MODES_ID, 0),
         }
     }
@@ -4205,6 +4257,7 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
             let mut link = Link::resume((self.open)()?, self.clock.clone(), self.pacing);
             let revision = identify(&mut link)?;
             self.name = "AJAZZ AK820 MAX".into();
+            self.revision = revision.clone();
             self.link = Some((link, revision));
             self.picture_read = false;
             // the board may have changed while the link was down (another tool, a replug)
@@ -4374,6 +4427,7 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
             &self.restore_note,
             &self.restore_left,
         ));
+        self.animation_control(&mut controls);
         controls
     }
 
@@ -4659,6 +4713,9 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
         true
     }
     fn scene(&self, scene: &Scene) -> ScenePlan {
+        if self.animation.is_some() {
+            return ScenePlan::unsupported(animation::BUSY);
+        }
         scene_plan(scene)
     }
     fn unsaved(&self) -> Option<String> {
@@ -4680,11 +4737,12 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
     }
 
     fn controls(&mut self) -> io::Result<Vec<Control>> {
-        // right after a slice that only loaded keymaps or macros, the state read before holds
-        if std::mem::take(&mut self.cached)
-            && let (Some(state), Some((_, revision))) = (self.state.clone(), &self.link)
+        // right after a slice that only loaded keymaps or macros, the state read before holds;
+        // and no read goes between an animation's pages
+        if (std::mem::take(&mut self.cached) || self.animation.is_some())
+            && let Some(state) = self.state.clone()
         {
-            let revision = revision.clone();
+            let revision = self.revision.clone();
             return Ok(self.assemble(&revision, &state));
         }
         let detection = !std::mem::replace(&mut self.detected, true);
@@ -4727,7 +4785,12 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
     /// Loads keymaps and macros in idle time (#239), one layer or macro at a time: at least one
     /// a call, then none started once `budget` is used. `stop()` is checked before every
     /// transfer, and a unit it cuts short is dropped. A closed link waits for the next command.
+    /// An animation being uploaded goes first.
     fn background(&mut self, budget: Duration, stop: &dyn Fn() -> bool) -> io::Result<bool> {
+        if self.animation.is_some() {
+            self.animation_slice(budget, stop);
+            return Ok(true);
+        }
         let Some((link, _)) = self.link.as_mut() else {
             return Ok(false);
         };
@@ -4757,6 +4820,11 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
     }
 
     fn set(&mut self, control: &str, value: &Value) -> io::Result<()> {
+        // or it broke off with this command already waiting: how it ended isn't shown yet, and a
+        // read that fails now would leave the page with a running upload
+        if self.animation.is_some() || self.cached && self.link.is_none() {
+            return self.set_during_animation(control, value);
+        }
         self.cached = false; // the read-back after a write reads the board
         if self.marks.is_none() {
             // a fixed or restored file counts without a restart
@@ -4868,6 +4936,10 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
             }
             ("factory_reset", Value::Trigger) => self.factory_reset(),
             ("factory_restore", Value::Trigger) => self.restore(),
+            (animation::ID, Value::Animation(frames, delay)) => {
+                self.start_animation(frames, *delay)
+            }
+            (animation::ID, Value::Trigger) => Ok(()), // a cancel that came after the last page
             ("screen_clock", Value::Trigger) => {
                 let (year, rest) = local_time()?;
                 let report = encode_clock(year, rest).ok_or_else(invalid)?;
@@ -5133,6 +5205,7 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
 
 #[cfg(test)]
 mod tests {
+    mod animation;
     mod macros;
     mod pictures;
 
@@ -5282,6 +5355,8 @@ mod tests {
     thread_local! {
         /// An opcode whose SETs fail after going out, as an unplugged cable would.
         static FAIL_SET: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+        /// The fake clock's `asleep`.
+        static ASLEEP: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) };
     }
 
     impl Transport for Fake {
@@ -5340,6 +5415,9 @@ mod tests {
         }
         fn sleep(&mut self, d: Duration) {
             self.0.set(self.0.get() + d)
+        }
+        fn asleep(&self) -> Duration {
+            ASLEEP.with(|a| a.get())
         }
     }
 
@@ -7296,7 +7374,7 @@ mod tests {
             assert!(e.to_string().contains(why), "{e}");
         }
         assert!(sim_sets(&dev).is_empty() && page_requests(&dev).is_empty());
-        assert!(!dev.backup_dir.unwrap().exists());
+        assert!(!dev.backup_dir.as_ref().unwrap().exists());
     }
 
     /// #355: what another program put in a layer after our first change is backed up as well;
