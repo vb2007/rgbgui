@@ -89,36 +89,135 @@ pub fn chord_pop(chord: &[i32]) -> Vec<i32> {
     chord[..chord.len().saturating_sub(1)].to_vec()
 }
 
-/// The full names of keys whose name is cut short to fit on a key cap.
-const LONG_NAMES: &[(&str, &str)] = &[
-    ("Bksp", "backspace"),
-    ("Esc", "escape"),
-    ("Caps", "caps lock"),
-    ("PrtSc", "print screen"),
-    ("ScrLk", "scroll lock"),
-    ("NumLk", "num lock"),
-    ("Ins", "insert"),
-    ("Del", "delete"),
-    ("PgUp", "page up"),
-    ("PgDn", "page down"),
+/// What else somebody types to find an item: the full name where it's cut short to fit on a key
+/// cap (#858), and other usual words (#968). Items of the chord picker, then of the key maps and
+/// the mouse's buttons; one that both have stands here once.
+///
+/// The key maps don't list keys, and say where those are when a search finds nothing (#781): no
+/// word of theirs may be one that somebody types to find a key.
+#[rustfmt::skip]
+const WORDS: &[(&str, &[&str])] = &[
+    ("Bksp", &["backspace"]),
+    ("Esc", &["escape"]),
+    ("Enter", &["return"]),
+    ("Space", &["spacebar"]),
+    ("Caps", &["caps lock"]),
+    ("PrtSc", &["print screen", "screenshot"]),
+    ("ScrLk", &["scroll lock"]),
+    ("NumLk", &["num lock"]),
+    ("Pause", &["break"]),
+    ("Ins", &["insert"]),
+    ("Del", &["delete"]),
+    ("PgUp", &["page up"]),
+    ("PgDn", &["page down"]),
+    ("Up", &["up arrow", "arrow up"]),
+    ("Down", &["down arrow", "arrow down"]),
+    ("Left", &["left arrow", "arrow left"]),
+    ("Right", &["right arrow", "arrow right"]),
+    ("Menu", &["context menu"]),
+    ("-", &["minus", "hyphen", "dash"]),
+    ("=", &["equals"]),
+    ("[", &["open bracket"]),
+    ("]", &["close bracket"]),
+    ("\\", &["backslash"]),
+    ("Non-US #", &["hash"]),
+    (";", &["semicolon"]),
+    ("'", &["apostrophe", "quote"]),
+    ("`", &["backtick", "grave"]),
+    (",", &["comma"]),
+    (".", &["period", "dot", "full stop"]),
+    ("/", &["slash"]),
+    ("Non-US \\", &["backslash"]),
+    ("KP /", &["numpad slash", "divide"]),
+    ("KP *", &["numpad asterisk", "multiply"]),
+    ("KP -", &["numpad minus", "subtract"]),
+    ("KP +", &["numpad plus", "add"]),
+    ("KP .", &["numpad dot", "decimal"]),
+    ("L Ctrl", &["left control"]),
+    ("R Ctrl", &["right control"]),
+    ("L Win", &["left windows", "left super", "left meta"]),
+    ("R Win", &["right windows", "right super", "right meta"]),
+    ("R Alt", &["alt gr", "altgr"]),
+    ("Bright +", &["brightness up", "brighter"]),
+    ("Bright -", &["brightness down", "darker"]),
+    ("Next", &["next track", "next song"]),
+    ("Prev", &["previous track", "previous song"]),
+    ("Stop", &["stop media"]),
+    ("Play", &["play/pause", "play pause"]),
+    ("Vol +", &["volume up", "louder"]),
+    ("Vol -", &["volume down", "quieter"]),
+    ("Media", &["media player", "music"]),
+    ("Mail", &["email", "e-mail"]),
+    ("Calc", &["calculator"]),
+    ("Files", &["file manager", "explorer"]),
+    ("Search", &["find"]),
+    ("Web", &["browser", "web browser", "home page", "internet"]),
+    ("Back", &["browser back"]),
+    ("Forward", &["browser forward"]),
+    // key maps
+    ("Disabled", &["nothing", "no action"]),
+    ("Base layer", &["default"]),
+    ("The key's own function", &["default", "normal"]),
+    ("Mouse left", &["left click", "left button"]),
+    ("Mouse right", &["right click", "right button"]),
+    ("Mouse middle", &["middle click", "middle button", "wheel click"]),
+    ("Mouse back", &["back button", "browser back"]),
+    ("Mouse forward", &["forward button", "browser forward"]),
+    ("Wheel up", &["scroll up"]),
+    ("Wheel down", &["scroll down"]),
+    ("Power", &["shut down", "shutdown", "turn off"]),
+    ("Sleep", &["suspend", "standby"]),
+    ("Screen: time or animation", &["display", "clock"]),
+    ("Backlight on/off", &["lighting", "light on"]),
+    // the mouse's buttons
+    ("Left click", &["mouse left", "left button"]),
+    ("Right click", &["mouse right", "right button"]),
+    ("Middle click", &["mouse middle", "middle button", "wheel click"]),
+    ("Wheel tilt left", &["scroll left"]),
+    ("Wheel tilt right", &["scroll right"]),
+    ("Scroll up", &["wheel up"]),
+    ("Scroll down", &["wheel down"]),
+    ("DPI up", &["sensitivity up", "faster"]),
+    ("DPI down", &["sensitivity down", "slower"]),
+    ("DPI cycle", &["cycle dpi", "sensitivity cycle"]),
+    ("DPI default", &["default dpi"]),
+    ("DPI shift", &["sniper"]),
+    ("Cycle profile", &["switch profile"]),
+    ("G-Shift", &["gshift", "g shift"]),
+    ("Volume up", &["louder"]),
+    ("Volume down", &["quieter"]),
+    ("Play/pause", &["play pause"]),
+    ("Next track", &["next song"]),
+    ("Previous track", &["previous song"]),
+    ("Escape", &["esc"]),
+    ("Browser home", &["home page"]),
+    ("Browser refresh", &["reload"]),
+    ("Stop media", &["stop music"]),
+    ("Web browser", &["internet"]),
+    ("File manager", &["explorer", "files"]),
+    ("Email", &["e-mail"]),
+    ("Brightness up", &["brighter"]),
+    ("Brightness down", &["darker"]),
+    ("Alt+Tab", &["alt tab", "switch window"]),
+    ("Print Screen", &["screenshot"]),
 ];
 
 /// The start of a name, and what it's short for.
 const LONG_STARTS: &[(&str, &str)] = &[("L ", "left "), ("R ", "right "), ("KP ", "numpad ")];
 
-/// The full name, in lower case, of an item whose name is cut short (#858).
-fn long_name(item: &str) -> Option<String> {
-    let whole = LONG_NAMES.iter().find(|(short, _)| *short == item);
+/// What an item is found by besides its name, in lower case.
+fn words(item: &str) -> impl Iterator<Item = String> {
     let start = |(short, long): &(&str, &str)| Some(format!("{long}{}", item.strip_prefix(short)?));
-    whole
-        .map(|(_, long)| long.to_string())
-        .or_else(|| LONG_STARTS.iter().find_map(start))
+    let own = WORDS.iter().filter(move |(name, _)| *name == item);
+    own.flat_map(|(_, words)| words.iter().map(|w| w.to_string()))
+        .chain(LONG_STARTS.iter().find_map(start))
         .map(|name| name.to_lowercase())
 }
 
-/// The indices of `items` that contain `query` in their name or full name, ignoring case; all
-/// of them for an empty query. An exact name comes first, then those that start with the query:
-/// Enter takes the first one, and "space" is also in "backspace" (#888).
+/// The indices of `items` that contain `query` in their name or `words`, ignoring case; all
+/// of them for an empty query. An exact match comes first, then those that start with the query:
+/// Enter takes the first one, and "space" is also in "backspace" (#888). Of two equal ones the
+/// name goes before the word: the mouse has "Browser back" and "Back".
 pub fn filter(items: &[SharedString], query: &str) -> Vec<i32> {
     let query = query.trim().to_lowercase();
     let rank = |name: String| match name.find(&query)? {
@@ -127,10 +226,11 @@ pub fn filter(items: &[SharedString], query: &str) -> Vec<i32> {
         _ => Some(2),
     };
     let best = |item: &SharedString| {
-        let long = long_name(item).and_then(rank);
-        rank(item.to_lowercase()).into_iter().chain(long).min()
+        let name = rank(item.to_lowercase()).map(|r| (r, false));
+        let word = words(item).filter_map(rank).min().map(|r| (r, true));
+        name.into_iter().chain(word).min()
     };
-    let mut found: Vec<(i32, i32)> = (items.iter().zip(0..))
+    let mut found: Vec<((i32, bool), i32)> = (items.iter().zip(0..))
         .filter_map(|(item, i)| Some((best(item)?, i)))
         .collect();
     found.sort();
@@ -243,18 +343,104 @@ mod tests {
         // the name as typed comes first, also where it's part of another key's name (#888)
         for name in &names {
             assert_eq!(found(name)[0], name.as_str());
-            if let Some(long) = long_name(name) {
-                assert_eq!(found(&long)[0], name.as_str(), "{long}");
+            for word in words(name).filter(|w| w != "backslash") {
+                assert_eq!(found(&word)[0], name.as_str(), "{word}");
             }
         }
         assert_eq!(found("space"), ["Space", "Bksp"]);
         assert_eq!(found("cap")[0], "Caps", "not Esc, from \"escape\"");
-        // a renamed key would lose its full name
-        for (short, _) in LONG_NAMES {
-            assert!(names.iter().any(|n| n == short), "{short}");
-        }
         for (start, _) in LONG_STARTS {
             assert!(names.iter().any(|n| n.starts_with(start)), "{start}");
+        }
+    }
+
+    /// The lists somebody searches: the chord picker's, the key maps' of the AK820 (with the
+    /// board's own functions) and the mouse buttons'.
+    fn searched() -> [Vec<SharedString>; 3] {
+        use rgbgui::devices::{ajazz_ak820_max as ak820, g502};
+        let mut actions = ak820::Actions::default();
+        actions.decode([0x0A, 0x09, 0x00, 0x00], ak820::Layer::Fn, 22);
+        actions.decode([0x0A, 0x21, 0x00, 0x00], ak820::Layer::Fn, 40);
+        let layers = [ak820::Layer::Base1, ak820::Layer::Fn];
+        [
+            usages().into_iter().map(|u| u.name).collect(),
+            layers
+                .iter()
+                .flat_map(|l| actions.options(*l))
+                .map(Into::into)
+                .collect(),
+            (g502::actions().into_iter().map(|(name, _)| name.into())).collect(),
+        ]
+    }
+
+    /// #968: what somebody types who hasn't seen the list.
+    #[test]
+    fn filter_finds_items_by_the_words_one_types() {
+        let [keys, map, buttons] = searched();
+        let found = |items: &[SharedString], query: &str| -> Vec<String> {
+            let found = filter(items, query);
+            found
+                .iter()
+                .map(|&i| items[i as usize].to_string())
+                .collect()
+        };
+        for (query, names) in [
+            ("volume", &["Vol +", "Vol -"][..]),
+            ("super", &["L Win", "R Win"]),
+            ("windows", &["L Win", "R Win"]),
+            ("control", &["L Ctrl", "R Ctrl"]),
+            ("arrow", &["Right", "Left", "Down", "Up"]),
+            ("browser", &["Web", "Back", "Forward"]),
+            ("calculator", &["Calc"]),
+            ("previous track", &["Prev"]),
+            ("screenshot", &["PrtSc"]),
+            ("bracket", &["[", "]"]),
+            ("pause", &["Pause", "Play"]),
+        ] {
+            assert_eq!(found(&keys, query), names, "{query}");
+        }
+        for (query, first) in [
+            ("left click", "Mouse left"),
+            ("scroll up", "Wheel up"),
+            ("suspend", "Sleep"),
+        ] {
+            assert_eq!(found(&map, query)[0], first, "{query}");
+        }
+        // keys aren't in the key maps: only an empty list says where they are (#781)
+        for key in [
+            "super",
+            "windows",
+            "volume",
+            "mute",
+            "backspace",
+            "browser home",
+            "arrow",
+        ] {
+            assert_eq!(found(&map, key), [""; 0], "{key}");
+        }
+        for (query, first) in [
+            ("wheel up", "Scroll up"),
+            ("sensitivity", "DPI up"),
+            ("sniper", "DPI shift"),
+            ("louder", "Volume up"),
+            ("screenshot", "Print Screen"),
+            ("mouse left", "Left click"),
+        ] {
+            assert_eq!(found(&buttons, query)[0], first, "{query}");
+        }
+        // a name as typed still comes first, whatever words the others have
+        for items in [&keys, &map, &buttons] {
+            for name in items {
+                assert_eq!(found(items, name)[0], name.as_str());
+            }
+        }
+        // a renamed item would lose its words
+        let mut seen = std::collections::HashSet::new();
+        for (name, words) in WORDS {
+            assert!(seen.insert(name), "{name} stands there twice");
+            let lists = [&keys, &map, &buttons];
+            assert!(lists.iter().any(|l| l.iter().any(|n| n == name)), "{name}");
+            assert!(words.iter().all(|w| *w == w.to_lowercase()), "{name}");
         }
     }
 
