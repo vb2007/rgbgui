@@ -1088,6 +1088,10 @@ fn to_io(e: hidpp::Error) -> io::Error {
         hidpp::Error::BadParams => {
             refusal(io::ErrorKind::InvalidInput, "invalid G733 control value")
         }
+        // not `refusal`: the other zone may have been written before it (`write`)
+        hidpp::Error::Hidpp10(_) | hidpp::Error::Hidpp20(_) => io::Error::other(format!(
+            "the headset refused it ({e}): check the setting and try again"
+        )),
         e => io::Error::other(e.to_string()),
     }
 }
@@ -2572,6 +2576,13 @@ mod driver_tests {
         assert_eq!(sim.lock().unwrap().effects[1], 1);
         let c = d.controls().unwrap();
         assert_eq!((effect(&c, "logo"), effect(&c, "primary")), (None, Some(1)));
+
+        let e = d.set("logo.effect", &Value::Index(1)).unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            "the headset refused it (HID++ 2.0 error 0x02): check the setting and try again"
+        );
+        assert!(!is_refusal(&e) && !crate::restore::keep_going(&e));
     }
 
     #[test]
