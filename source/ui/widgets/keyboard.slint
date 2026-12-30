@@ -217,24 +217,36 @@ export component KeyboardEditor inherits VerticalLayout {
                         enabled: root.enabled;
                     }
 
-                    value-slider := Slider {
-                        width: parent.width;
-                        height: parent.height;
+                    // hovered while the pointer holds the slider, as in controls.slint
+                    press := TouchArea {
                         enabled: root.enabled;
-                        minimum: root.min;
-                        maximum: root.max;
-                        step: root.step;
-                        value <=> root.pending;
-                        accessible-label: root.label + " for selected keys";
+
+                        value-slider := Slider {
+                            width: parent.width;
+                            height: parent.height;
+                            enabled: root.enabled;
+                            minimum: root.min;
+                            maximum: root.max;
+                            step: root.step;
+                            value <=> root.pending;
+                            accessible-label: root.label + " for selected keys";
                     // a bare number: AT-SPI drops a non-numeric value, so the unit is described
                     accessible-value: root.fixed(self.value);
-                        accessible-description: root.unit;
-                        released(v) => {
-                            root.pending = root.snap(v);
+                            accessible-description: root.unit;
+                            released(v) => {
+                                root.pending = root.snap(v);
+                            }
+                        // see controls.slint: Slint scrolls to the slider's top left corner only
+                        changed has-focus => {
+                                if self.has-focus && !press.has-hover {
+                                    ring.ensure-visible(ScrollBehavior.instant);
+                                }
+                            }
                         }
                     }
 
-                    if value-slider.has-focus: FocusRing {
+                    ring := FocusRing {
+                        visible: value-slider.has-focus;
                         x: -2px;
                         y: -2px;
                         width: parent.width + 4px;

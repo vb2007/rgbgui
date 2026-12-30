@@ -118,8 +118,11 @@ export component ControlRow inherits VerticalLayout {
                     drop();
                     return;
                 }
+                // an unknown one stands at its lowest value, so Home and Left there move nothing (#664)
+                let lowest = by-key && control.unknown && !touched;
                 by-key = false;
-                if moved {
+                if moved || lowest {
+                    touched = true;
                     moved = false;
                     slider.value = root.snap(slider.value);
                     Backend.set-value(device, control.id, slider.value);
@@ -193,8 +196,23 @@ export component ControlRow inherits VerticalLayout {
                                     self.focus();
                                 }
                             }
+                            // the std Slider's own drops a value it has already: here the lowest
+                            // one of an unknown control (#664)
+                            accessible-action-set-value(v) => {
+                                let to = clamp(v.to-float(), control.min, control.max);
+                                if v.is-float() && root.enabled && (self.value != to || (control.unknown && !touched)) {
+                                    self.value = to;
+                                    moved = true;
+                                    send();
+                                }
+                            }
                             changed has-focus => {
                                 Backend.note-focus(root.aid, self.has-focus);
+                                // Slint scrolls to the slider's top left corner only (#664); a
+                                // press must not move the page under the pointer
+                                if self.has-focus && !pointer.has-hover {
+                                    ring.ensure-visible(ScrollBehavior.instant);
+                                }
                                 if !self.has-focus && by-key {
                                     send();
                                 } else if !self.has-focus && !pointer.has-hover {
@@ -207,7 +225,8 @@ export component ControlRow inherits VerticalLayout {
                     }
                 }
 
-                if slider.has-focus: FocusRing {
+                ring := FocusRing {
+                    visible: slider.has-focus;
                     x: -2px;
                     y: -2px;
                     width: parent.width + 4px;

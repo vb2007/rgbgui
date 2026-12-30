@@ -2866,11 +2866,11 @@ async fn sliders(ui: &AppWindow) {
         .set_size(slint::LogicalSize::new(tall.width, 400.0));
     sleep(PAUSE).await;
     // a little down, so that the finger can pull the page back with the slider in sight
-    let down = |ui: &AppWindow| {
+    let wheel = |delta_y: f32| {
         ui.window().dispatch_event(WindowEvent::PointerScrolled {
             position: slider()(1.0),
             delta_x: 0.0,
-            delta_y: -50.0,
+            delta_y,
         });
     };
     let rest = async || {
@@ -2882,7 +2882,7 @@ async fn sliders(ui: &AppWindow) {
     let mut tries = 0..20;
     loop {
         assert!(tries.next().is_some(), "the page never scrolled");
-        down(ui);
+        wheel(-50.0);
         rest().await;
         let mut at = slider()(4.0);
         let y = at.y;
@@ -2896,6 +2896,7 @@ async fn sliders(ui: &AppWindow) {
             break;
         }
         assert_eq!(sent().await, speed(4.0));
+        wheel(50.0); // back, or many tries push the slider out of the window
         reply(4.0).await;
         reply(2.0).await;
     }
@@ -2929,6 +2930,53 @@ async fn sliders(ui: &AppWindow) {
     assert!(reads_unknown(ui, id));
     click(1.0);
     assert_eq!(sent().await, vec![]);
+    // the keys and a screen reader can set the lowest value there (#664)
+    for k in [Key::Home, Key::LeftArrow] {
+        send(k, true);
+        send(k, false);
+        assert_eq!((sent().await, shown()), (speed(1.0), "1".into()));
+        reply(1.0).await;
+        reply(f32::NAN).await;
+        assert!(reads_unknown(ui, id));
+    }
+    set(ui, id, "1");
+    assert_eq!((sent().await, shown()), (speed(1.0), "1".into()));
+    set(ui, id, "1");
+    assert_eq!(sent().await, vec![]);
+    reply(2.0).await;
+
+    // reached with Tab, the whole slider is in sight (#664)
+    click(2.0);
+    let e = element(ui, id);
+    // the window's edge cuts it in half while the page is at its top
+    let edge = e.absolute_position().y + e.size().height / 2.0;
+    let small = slint::LogicalSize::new(tall.width, edge);
+    ui.window().set_size(small);
+    let away = slint::LogicalPosition::new(1.0, 1.0);
+    ui.window()
+        .dispatch_event(WindowEvent::PointerMoved { position: away });
+    let tab = |back: bool| {
+        let k = if back { Key::Backtab } else { Key::Tab };
+        send(k, true);
+        send(k, false);
+    };
+    for back in [false, true] {
+        tab(!back); // off the slider, and the page to its top
+        (0..9).for_each(|_| key(ui, &slint::SharedString::from(Key::PageUp)));
+        sleep(PAUSE).await;
+        let below = |e: ElementHandle| e.absolute_position().y + e.size().height > small.height;
+        assert!(find(ui, id).is_none_or(below), "the slider is in sight");
+        tab(back);
+        sleep(PAUSE).await;
+        let e = element(ui, id);
+        let (y, h) = (e.absolute_position().y, e.size().height);
+        assert!(
+            y >= 0.0 && y + h <= small.height,
+            "the slider is at {y}, {h} high"
+        );
+    }
+    ui.window().set_size(tall);
+    sleep(PAUSE).await;
 }
 
 /// Every page fits the narrowest window at twice the usual desktop font (#376): nothing runs
