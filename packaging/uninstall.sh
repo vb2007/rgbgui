@@ -182,12 +182,17 @@ remove_entry() {
     fi
 }
 # What systemctl --user enable made: with it, a later install would be on by itself (#756). Another
-# copy's unit is started by the same link.
+# copy's unit is started by the same link, whichever of our folders it names: with no copy left, it
+# goes too (#850). A unit of the user's own stays.
 remove_link() {
     wants=$1/systemd/user/graphical-session.target.wants
     link=$wants/rgbgui-apply.service
     if [ "$user" = root ] || [ -n "$other" ] || ! as_user test -L "$link"; then return 0; fi
-    [ "$(as_user realpath -m -- "$link")" = "$real/lib/systemd/user/rgbgui-apply.service" ] || return 0
+    unit=lib/systemd/user/rgbgui-apply.service
+    case $(as_user realpath -m -- "$link") in
+        "$real/$unit" | "$(realpath -m /usr/$unit)" | "$(realpath -m /usr/local/$unit)") ;;
+        *) return 0 ;;
+    esac
     if as_user rm -f "$link"; then
         as_user rmdir "$wants" 2>/dev/null || true
         echo "Turned off rgbgui-apply.service, which restored your settings at login."

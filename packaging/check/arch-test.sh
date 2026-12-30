@@ -48,7 +48,11 @@ is "left by the script" "$(snap | comm -3 /tmp/before -)" ""
 
 echo "== install, an older pkgrel"
 : >/tmp/systemctl.log
-pacman -U --noconfirm /tmp/old/*.pkg.tar.zst 2>&1 || bad "INSTALL FAILED"
+pacman -U --noconfirm /tmp/old/*.pkg.tar.zst >/tmp/out 2>&1 || bad "INSTALL FAILED"
+cat /tmp/out
+# "$1" comes before "$2" in what it said, also where a line ends inside one of them (#871)
+order() { if tr '\n' ' ' </tmp/out | grep -qi "$1.*$2"; then echo "$1, then $2"; else bad "NOT IN THIS ORDER: $1, $2"; fi; }
+order usermod "log out"; is "times it says to log out" "$(tr '\n' ' ' </tmp/out | grep -oi "log out" | wc -l)" 1
 if grep -q enable /tmp/systemctl.log; then bad "ENABLED A UNIT BY ITSELF"; else echo "no unit enabled by itself"; fi
 snap >/tmp/package
 echo "-- against install.sh --prefix /usr: only the group's file, and the licences in Arch's folder"
@@ -106,16 +110,30 @@ if test -L $link; then bad "THE LINK IS STILL THERE"; fi; rm -rf /home/tester/.c
 is "left behind" "$(snap | comm -3 /tmp/before -)" ""
 getent group rgbgui >/dev/null && echo "rgbgui group kept, as it says"
 
+echo "== with the rules in /etc, copied there by hand (#850)"
+rules=/etc/udev/rules.d/70-rgbgui.rules; touch $rules
+for step in "-U $pkg" "-U $pkg" "-R rgbgui"; do # the second one runs post_upgrade
+    # shellcheck disable=SC2086 # two words
+    pacman --noconfirm $step >/tmp/out 2>&1 || bad "FAILED: $step"
+    grep "^$rules " /tmp/out || bad "DOESN'T NAME THE FILE: $step"
+done
+rm $rules
+if grep "modules-load.d" /tmp/out; then bad "NAMES A FILE THAT ISN'T THERE"; fi
+
 echo "== next to a copy from install.sh in /usr/local"
 SUDO_USER=tester ./install.sh --autostart >/dev/null 2>&1; snap >/tmp/local
 pacman -U --noconfirm "$pkg" >/tmp/out 2>&1 || bad "INSTALL FAILED"
 grep -A 4 "^warning: another copy" /tmp/out || bad "NO WORD ABOUT THE OTHER COPY"
+order uninstall.sh "systemctl enable"
 is "starts" "$(command -v rgbgui)" /usr/local/bin/rgbgui
+printf '#!/bin/sh\n' >/usr/local/bin/pgrep; chmod +x /usr/local/bin/pgrep # "it runs"
 pacman -U --noconfirm "$pkg" >/tmp/out 2>&1 || bad "INSTALL AGAIN FAILED" # runs post_upgrade
+rm /usr/local/bin/pgrep; if grep "running as the old version" /tmp/out; then bad "TAKES THE OTHER COPY FOR ITS OWN"; fi
 if grep "fan helper keeps running" /tmp/out; then bad "SPOKE FOR THE OTHER COPY'S HELPER"; fi
 : >/tmp/systemctl.log
 pacman -R --noconfirm rgbgui >/tmp/out 2>&1; grep "fan helper" /tmp/out || bad "NO WORD ABOUT ITS HELPER"
 if grep -q "fand" /tmp/systemctl.log; then bad "TOUCHED THE OTHER COPY'S HELPER"; fi
+if grep "^yourself: rm" /tmp/out; then bad "TURNS OFF THE OTHER COPY'S RESTORE"; fi
 is "the other copy" "$(snap | comm -3 /tmp/local -)" ""
 echo "-- the other copy goes, as the message says: the package stays whole"
 pacman -U --noconfirm "$pkg" >/dev/null 2>&1; SUDO_USER=tester ./uninstall.sh 2>&1

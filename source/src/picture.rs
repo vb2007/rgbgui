@@ -134,6 +134,9 @@ pub struct PictureState {
     /// (device, control, slot) → the picture sent there this session, as (pixels, w, h):
     /// plain data, since this state is shared with the worker's callback.
     sent: HashMap<(String, String, usize), Pixels>,
+    /// (device, control, slot) → the warning about an upload there that broke off, until one goes
+    /// through: the device can't say that a picture is incomplete.
+    broken: HashMap<(String, String, usize), String>,
     /// (device, control) → the slot chosen for uploads. Kept here, not in the widget, which
     /// is rebuilt with its device's rows (after a refused write, say).
     chosen: HashMap<(String, String), usize>,
@@ -234,7 +237,6 @@ impl PictureState {
         };
         if let Some(s) = &mut self.staged {
             (s.uploading, s.done) = (Some((slot, seq)), None);
-            s.error.clear();
         }
     }
 
@@ -275,6 +277,7 @@ impl PictureState {
         match d.status {
             Status::Ok => {
                 s.done = Some(slot);
+                self.broken.remove(&key);
                 if let Some((pixels, w, h)) = &s.picture {
                     self.sent.insert(key, (pixels.clone(), *w, *h));
                     self.generation += 1;
@@ -288,10 +291,11 @@ impl PictureState {
                     Kind::Picture { slots, .. } if c.id == s.control => slots.get(slot),
                     _ => None,
                 });
-                s.error = format!(
+                let told = format!(
                     "The upload to {} broke off, so that picture may be incomplete. Upload again to replace it.",
                     name.map_or("the screen", String::as_str)
                 );
+                self.broken.insert(key, told);
             }
         }
     }
@@ -300,6 +304,10 @@ impl PictureState {
         let Some(s) = &self.staged else {
             return PictureEdit::default();
         };
+        let chosen = self.chosen(&s.device, &s.control);
+        let broken = (self.broken)
+            .get(&(s.device.clone(), s.control.clone(), chosen))
+            .filter(|_| s.error.is_empty() && s.uploading.is_none());
         PictureEdit {
             device: s.device.as_str().into(),
             control: s.control.as_str().into(),
@@ -311,7 +319,7 @@ impl PictureState {
                 .unwrap_or_default(),
             loaded: s.picture.is_some(),
             loading: s.loading.is_some(),
-            error: s.error.as_str().into(),
+            error: broken.unwrap_or(&s.error).as_str().into(),
             uploading: s.uploading.is_some(),
             slot: s
                 .uploading
@@ -565,7 +573,24 @@ mod tests {
         let told = "The upload to Picture 2 broke off";
         assert!(v.error.starts_with(told), "{}", v.error);
         assert_eq!(s.sent("d", "screen", 1).size().width, 0);
+        // the warning belongs to its slot, until an upload there has gone through (#847)
+        let n = s.begin_load("d", "screen", "q.png").unwrap();
+        s.loaded(n, Ok(vec![[1, 2, 3], [4, 5, 6]]), 2, 1);
+        assert!(s.view().error.starts_with(told), "after a load");
+        s.choose("d", "screen", 0);
+        assert_eq!(s.view().error, "", "another slot");
         s.sending(8);
-        assert_eq!(s.view().error, "", "the next upload clears it");
+        s.observe(&reply(8, Status::Ok));
+        assert_eq!(s.view().error, "");
+        s.choose("d", "screen", 1);
+        assert!(s.view().error.starts_with(told), "after another slot's");
+        s.sending(9);
+        assert_eq!(s.view().error, "", "while it's sent again");
+        s.observe(&reply(9, Status::Refused("cooling down".into())));
+        assert!(s.view().error.starts_with(told), "after a refusal");
+        s.sending(10);
+        s.observe(&reply(10, Status::Ok));
+        assert_eq!(s.view().error, "");
+        assert!(s.view().done);
     }
 }

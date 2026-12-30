@@ -6,44 +6,58 @@ other_copy() {
     [ -e /usr/local/bin/rgbgui ] || return 0
     cat <<MSG
 warning: another copy of RGB GUI is in /usr/local, from its install script, and it's the one that
-starts, with its own device rules and fan helper. To use this package instead, run in the folder of
-that release: sudo ./uninstall.sh
+starts, with its own device rules and fan helper. To use this package instead, first run in the
+folder of that release: sudo ./uninstall.sh
 That keeps your settings, removes its login autostart and turns the fan helper off.
 MSG
 }
 
+# Says $1 about each of our files that somebody copied to /etc by hand, where it counts instead of
+# the package's (#850).
+in_etc() {
+    for f in /etc/udev/rules.d/70-rgbgui.rules /etc/modules-load.d/rgbgui-i2c.conf; do
+        if [ -e "$f" ]; then echo "$f $1"; fi
+    done
+}
+overrides="overrides the package's copy. If you put it there because devices showed
+\"No permission\", copy the new one from /usr/lib over it; otherwise delete it."
+
+# In the order to do it: what is in the way, what is optional, then the one logout (#871).
 post_install() {
+    other_copy
+    in_etc "$overrides"
     cat <<MSG
-Log out and back in, or reboot, so your user can open the devices.
-Note: the I2C rule gives the logged-in user the whole chipset SMBus, including the RAM sticks' SPD
-EEPROMs, as the README explains.
-The fan helper (for NVIDIA graphics cards only) is installed but off. To use it, run this, then log
-out and back in:
+The fan helper (for NVIDIA graphics cards only) is installed but off. To use it, run this:
   sudo usermod -aG rgbgui <your user name>
   sudo systemctl enable --now $units
 To restore your saved device settings at login, run this as yourself, without sudo:
   systemctl --user enable rgbgui-apply.service
+In any case, log out and back in afterwards, or reboot, so your user can open the devices.
+Note: the I2C rule gives the logged-in user the whole chipset SMBus, including the RAM sticks' SPD
+EEPROMs, as the README explains.
 MSG
-    other_copy
 }
 
 # systemd takes the units in /usr/local before the package's.
 others_helper() { [ -e /usr/local/lib/systemd/system/rgbgui-fand.service ]; }
 
 post_upgrade() {
-    if pgrep -x rgbgui >/dev/null 2>&1; then
+    # beside another copy, it's that one that runs
+    if [ ! -e /usr/local/bin/rgbgui ] && pgrep -x rgbgui >/dev/null 2>&1; then
         echo "RGB GUI is still running as the old version: quit it, then start it again."
     fi
     if ! others_helper && systemctl is-active --quiet rgbgui-fand.service 2>/dev/null; then
         echo "The fan helper keeps running as the old version until you reboot."
     fi
+    in_etc "$overrides"
     other_copy
 }
 
 # While the program is still there: stopping the helper hands its fans back.
 pre_remove() {
     if others_helper; then
-        echo "The fan helper belongs to the copy in /usr/local and was left alone."
+        echo "The fan helper was left alone, as its unit is now the one of the copy in /usr/local. If it was"
+        echo "started from this package, the old program runs until you reboot."
         return 0
     fi
     systemctl disable $units 2>/dev/null || true
@@ -54,6 +68,9 @@ pre_remove() {
 
 post_remove() {
     echo "Kept: your settings in ~/.config/rgbgui, fan curves in /etc/rgbgui and the rgbgui group."
+    in_etc "is still there and counts at every boot. If you put it there for RGB GUI, delete it."
+    # the same link starts the unit of a copy in /usr/local
+    if [ -e /usr/local/lib/systemd/user/rgbgui-apply.service ]; then return 0; fi
     # systemctl --user disable would do it too, but with an error, as the unit is gone by now
     echo "If you turned on restoring at login, a later install turns it on again, unless you run this as"
     echo "yourself: rm ~/.config/systemd/user/graphical-session.target.wants/rgbgui-apply.service"

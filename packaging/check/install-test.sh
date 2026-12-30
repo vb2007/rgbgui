@@ -86,6 +86,11 @@ if test -x /usr/bin/systemd-analyze; then
     is "a unit of the user's own, link" "$(readlink $link)" /home/tester/mine.service
     runuser -u tester -- ln -sf $unit $link; SUDO_USER=tester ./install.sh >/dev/null 2>&1; SUDO_USER=tester ./uninstall.sh 2>&1 | grep "^Turned off rgbgui-apply" || bad "NO WORD THAT IT'S OFF"
     is "links after an uninstall" "$(find /home/tester -name 'rgbgui-apply*' -o -name '*.wants')" ""
+    for other in $unit /usr/lib/systemd/user/rgbgui-apply.service; do # turned on with a copy that is gone (#850)
+        runuser -u tester -- mkdir -p "${link%/*}"; runuser -u tester -- ln -s $other $link
+        SUDO_USER=tester ./uninstall.sh --prefix /usr/local 2>&1 | grep "^Turned off rgbgui-apply" || bad "NOT TURNED OFF: $other"
+        if test -L $link; then bad "STILL THERE: $other"; rm $link; fi
+    done
     rm -rf /home/tester/.config/systemd /home/tester/.config/autostart; SUDO_USER=tester ./install.sh >/dev/null 2>&1
     # made by these tools, not by the install
     rm -rf /tmp/run /run/systemd/systemd-units-load; rmdir /run/systemd 2>/dev/null || true

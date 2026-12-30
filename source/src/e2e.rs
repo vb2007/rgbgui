@@ -1822,6 +1822,18 @@ async fn scenario() {
         summary()
     );
     until("the same result", || summary() == first).await;
+    // another scene, and this one while that runs: the other's result isn't shown (#844). The
+    // slow saves (100 ms each) keep the two results apart.
+    set(&ui, "scenes/kind", "Off");
+    press(&ui, "scenes/apply");
+    for _ in 0..3 {
+        ui.global::<Backend>()
+            .invoke_trigger("mock:keyboard".into(), "save".into());
+    }
+    set(&ui, "scenes/kind", "One colour");
+    press(&ui, "scenes/apply");
+    until("a result", || summary().contains("shown on")).await;
+    assert_eq!(summary(), first);
     let description = |id: &str| {
         find(&ui, id)
             .and_then(|e| e.accessible_description())

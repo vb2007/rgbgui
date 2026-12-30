@@ -188,8 +188,14 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
         match link.send_animation(up, budget, stop) {
             // the next command identifies the board again
             Err(e) => {
+                let unplugged = link.transport.gone() || e.raw_os_error() == Some(libc::ENODEV);
                 self.drop_link();
-                self.end_animation(Some(&e.to_string()));
+                let why = e.to_string();
+                self.end_animation(Some(if unplugged {
+                    "the keyboard was unplugged"
+                } else {
+                    &why
+                }));
             }
             Ok(()) if up.sent == up.pages.len() => {
                 self.animation = None;

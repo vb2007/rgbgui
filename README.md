@@ -39,30 +39,30 @@ cd "rgbgui-$v-x86_64-linux"
 sudo ./install.sh
 ```
 
-The installer puts the app in `/usr/local/bin`, its menu entry and icon in `/usr/local/share`, and the [device rules](#device-permissions) in `/usr/local/lib/udev/rules.d` and `/usr/local/lib/modules-load.d`, leaving `/etc` to you. Then it loads `i2c-dev` and reloads the udev rules. After that, reboot, or log out and back in, so your user can open the devices. A reboot is surest: permissions set by other tools' rules, such as OpenRGB's, stay until the device node is recreated. `--prefix /usr` installs under `/usr` instead; any other prefix works for the app, but udev, modules-load.d and systemd read only `/usr` and `/usr/local`. Use a prefix that belongs to root or to you: in another account's folder, that account can redirect or replace what gets installed. Running it again upgrades in place, and restarts the [fan helper](#fan-helper) if it's running. After an NVIDIA driver update it leaves the old helper running instead, until you reboot.
+The installer puts the app in `/usr/local/bin`, its menu entry and icon in `/usr/local/share`, and the [device rules](#device-permissions) in `/usr/local/lib/udev/rules.d` and `/usr/local/lib/modules-load.d`, leaving `/etc` to you. Then it loads `i2c-dev` and reloads the udev rules. After that, reboot, or log out and back in, so your user can open the devices. A reboot is surest: permissions set by other tools' rules, such as OpenRGB's, stay until the device node is recreated. `--prefix /usr` installs under `/usr` instead; any other prefix works for the app, but udev, modules-load.d and systemd read only `/usr` and `/usr/local`. Use a prefix that belongs to root or to you: in another account's folder, that account can redirect or replace what gets installed. To upgrade, quit the app and run the new release's installer: it replaces the files in place, and restarts the [fan helper](#fan-helper) if it's running. After an NVIDIA driver update it leaves the old helper running instead, until you reboot.
 
 If devices show "No permission" after a reboot on a system where `/usr/local` is a link into `/var` (Fedora Silverblue, Kinoite), or without systemd (Void), copy the two rule files to `/etc` as well ([Device permissions](#device-permissions)). Keep them there, and copy the new ones over them after each upgrade. The app and the fan helper weren't tried on those systems.
 
 From v1.3.0 on, it also installs the [fan helper](#fan-helper), turned off.
 
-Run in a terminal through `sudo` or `doas`, the installer also asks whether to restore your saved device settings at login. Yes puts `rgbgui-apply.desktop`, which runs `rgbgui --apply`, in `~/.config/autostart` of the user who ran `sudo` (or in `$XDG_CONFIG_HOME/autostart`, if you pass that variable through `sudo`). The file is written as that user. GNOME, KDE and Xfce run it, and so does Hyprland when started with uwsm; for other desktops there is a systemd unit ([Restoring settings at login](#restoring-settings-at-login)). `--autostart` or `--no-autostart` answers without asking. Without a terminal or either option, it's off on a first install, and a reinstall keeps your choice, including an entry you turned off in your desktop's settings. An entry you edited by hand stays as it is, unless it starts a copy in another folder or you give `--autostart`, which writes it anew.
+Run in a terminal through `sudo` or `doas`, the installer also asks whether to restore your saved device settings at login, unless `rgbgui-apply.service` already does it. Yes puts `rgbgui-apply.desktop`, which runs `rgbgui --apply`, in `~/.config/autostart` of the user who ran `sudo` (or in `$XDG_CONFIG_HOME/autostart`, if you pass that variable through `sudo`). The file is written as that user. GNOME, KDE and Xfce run it, and so does Hyprland when started with uwsm; for other desktops there is a systemd unit ([Restoring settings at login](#restoring-settings-at-login)). `--autostart` or `--no-autostart` answers without asking. Without a terminal or either option, it's off on a first install, and a reinstall keeps your choice, including an entry you turned off in your desktop's settings. An entry you edited by hand stays as it is, unless it starts a copy in another folder or you give `--autostart`, which writes it anew.
 
 RGB GUI runs once per user, so your own copies never drive the same devices at the same time. It doesn't notice another user's copy: quit it from the tray before you switch users, or both copies can write to the same devices. Starting it again, from the app menu or a terminal, brings the running window forward instead of opening a second one. On Wayland the compositor decides whether that focuses the window or only marks it as wanting attention; on Hyprland, `misc:focus_on_activate` makes it focus. Demo mode (`RGBGUI_MOCK=1`) doesn't take part.
 
 RGB GUI looks for devices only when it starts, so quit it and start it again after you plug in a new device or move one to another USB port. A device plugged back into the same port is found again by itself.
 
-To remove it, run `sudo ./uninstall.sh` from the same folder, with the same `--prefix` if you gave one. If you no longer have the folder, download and extract the same or a newer release; its `uninstall.sh` does the same. It stops the fan helper first, which hands its fans back, and removes the login autostart, unless that starts another copy that is still installed in `/usr/local` or `/usr`. It keeps your settings in `~/.config/rgbgui` unless you add `--purge`, which also deletes the fan helper's curves in `/etc/rgbgui` and the `rgbgui` group. If another copy is still installed in `/usr/local` or `/usr`, `--purge` keeps all of these for it. The backups of the keyboard's and the mouse's memory in `~/.local/share/rgbgui/backup` stay even then; delete that folder yourself if you don't need them. If you copied the two rule files to `/etc`, delete them yourself too.
+To remove it, run `sudo ./uninstall.sh` from the same folder, with the same `--prefix` if you gave one. If you no longer have the folder, download and extract the same or a newer release; its `uninstall.sh` does the same. It stops the fan helper first, which hands its fans back, and removes the login autostart, unless that starts another copy that is still installed in `/usr/local` or `/usr`. If no copy is left there, it also turns off `rgbgui-apply.service`. It keeps your settings in `~/.config/rgbgui` unless you add `--purge`, which also deletes the fan helper's curves in `/etc/rgbgui` and the `rgbgui` group. If another copy is still installed in `/usr/local` or `/usr`, `--purge` keeps all of these for it. The backups of the keyboard's and the mouse's memory in `~/.local/share/rgbgui/backup` stay even then; delete that folder yourself if you don't need them. If you copied the two rule files to `/etc`, delete them yourself too.
 
 ### Arch Linux package
 
-Releases after v1.3.0 also have a package for pacman. Download `rgbgui-<version>-1-x86_64.pkg.tar.zst` and `SHA256SUMS-arch` from the [release](https://github.com/vb2007/rgbgui/releases), then run this in the download folder:
+Releases after v1.3.0 also have a package for pacman. If you used the install script before, first run its `sudo ./uninstall.sh`: a copy in `/usr/local` would still be the one that starts, and pacman refuses to write over one in `/usr`. Download `rgbgui-<version>-1-x86_64.pkg.tar.zst` and `SHA256SUMS-arch` from the [release](https://github.com/vb2007/rgbgui/releases), then run this in the download folder:
 
 ```sh
 sha256sum -c SHA256SUMS-arch
 sudo pacman -U ./rgbgui-*-x86_64.pkg.tar.zst
 ```
 
-pacman doesn't take it straight from a link, because it isn't signed. Then log out and back in, or reboot. The package doesn't know your user, so the [fan helper](#fan-helper) also needs `sudo usermod -aG rgbgui <your user name>`, and [restoring settings at login](#restoring-settings-at-login) needs `systemctl --user enable rgbgui-apply.service`. If you used the install script before, first run its `sudo ./uninstall.sh`: a copy in `/usr/local` would still be the one that starts, and pacman refuses to write over one in `/usr`. To update, quit the app and do the same in an empty folder: pacman stops if the old package lies beside the new one. `sudo pacman -R rgbgui` removes the package and keeps your settings.
+pacman doesn't take it straight from a link, because it isn't signed. The package doesn't know your user, so the [fan helper](#fan-helper) also needs `sudo usermod -aG rgbgui <your user name>`, and [restoring settings at login](#restoring-settings-at-login) needs `systemctl --user enable rgbgui-apply.service`. Then log out and back in, or reboot. To update, quit the app and do the same in an empty folder: pacman stops if the old package lies beside the new one. `sudo pacman -R rgbgui` removes the package and keeps your settings and fan curves. It names what else is left.
 
 ### Fan helper
 
@@ -79,8 +79,9 @@ The app itself never controls a fan. A small service that runs as root, `rgbgui-
 
 Good to know:
 
-- It leaves every fan alone until you pick a curve. A curve never goes below a minimum speed, and if the graphics card gets too hot, its fan runs at full speed.
+- It leaves every fan alone until you pick a curve. If another program set a GPU fan to a fixed speed, its "State" says so, and picking "Automatic" hands that fan back to the card. A curve never goes below a minimum speed, and if the graphics card gets too hot, its fan runs at full speed.
 - Your curves are saved and run from boot, without the app. After a boot, and when you pick a curve for a fan on Automatic, the fan runs at full speed for about 5 s, as the helper checks that it obeys.
+- They are in `/etc/rgbgui/fans.conf`. After you change a line there by hand, run `sudo systemctl restart rgbgui-fand.service`. If the helper can't read or use a fan's line, that fan stays on automatic and its "State" in the app says so. The next curve you pick for any fan writes the file anew, without the lines that can't be read.
 - If the card can't be read for a moment, it controls its fan itself meanwhile. The helper takes the fan back once the card can be read again and has been at 75 °C or less for 30 s, three times at most (each time with the 5 s at full speed again); after that, pick the curve again.
 - When the helper stops, it hands every fan back to its firmware. After an NVIDIA driver update, reboot before the helper starts again: until then it can't hand the GPU's fans back.
 - It reads the GPU's temperature every second, which can keep a laptop's NVIDIA GPU from going to sleep.
@@ -222,6 +223,7 @@ On its cable (USB `046d:c08d`).
 
 - Changes to the profile, scenes included, wait until you press "Save to mouse"; "Discard changes" drops them.
 - They stay on the page if the mouse is unplugged and plugged back in, but until you save, its lights may be the saved ones again.
+- After a restart of the app the mouse may still show an unsaved look, such as a scene. "Discard changes" shows the saved lighting again.
 - If the connection is lost in the middle of a Save, press "Save to mouse" again to repair the profile. This was tried on a simulated mouse only.
 - Picking a profile marked "(off)" turns it on in the mouse's memory at once. The app can't turn it off again.
 - The current DPI level and the macros don't wait: each is written to the mouse as soon as you apply it. If another program changed the macro meanwhile, the app says so before it replaces it.
@@ -315,7 +317,7 @@ Valve's Steam Controller, through its wireless puck (USB `28de:1304`).
 **Good to know**
 
 - **Only NVIDIA GPU fans can be controlled.** CPU and case fans on the motherboard's headers are read-only; controlling them is still open ([#75](https://github.com/vb2007/rgbgui/issues/75)).
-- Every fan stays on Automatic until you pick a curve.
+- RGB GUI changes no fan until you pick something for it.
 - The presets were tried on one card, the Gigabyte RTX 4060 Ti Gaming OC: Quiet and Full speed on both of its fan controls, and Balanced during a game. A Custom curve goes to the card the same way, but wasn't tried on one yet. Automatic and stopping the helper hand the fans back to the card.
 - A card can have fewer fan controls than fans. On the Gigabyte RTX 4060 Ti Gaming OC, GPU fan 1 is the right fan, and GPU fan 2 is the middle and left ones together.
 - A blocked GPU fan may go unnoticed: NVIDIA documents the speed it reports as the intended one, not a measurement.

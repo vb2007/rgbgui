@@ -404,6 +404,21 @@ impl Profile {
             self.0[alt..alt + 11].copy_from_slice(&b);
         }
     }
+    /// `set_led` for a pick on the page. What the page doesn't show (the waveform, the ramp) comes
+    /// back with the effect that the zone has in `saved`, and a look it has already is no change.
+    fn pick_led(&mut self, zone: usize, led: Led, saved: &Profile) {
+        let bytes = saved.led_bytes(zone);
+        if led.id() != self.led(zone).id() && led.id() == bytes[0] {
+            self.set_led(zone, Led::Other(bytes));
+        }
+        if self.led(zone) != led {
+            self.set_led(zone, led);
+        }
+    }
+    /// Whether both store the same; the CRC bytes don't count.
+    fn same(&self, other: &Profile) -> bool {
+        self.0[..SECTOR_SIZE - 2] == other.0[..SECTOR_SIZE - 2]
+    }
     /// The sector, ready to write, with a fresh CRC.
     pub fn sealed(&self) -> [u8; SECTOR_SIZE] {
         let mut b = self.0;
@@ -1129,8 +1144,9 @@ pub struct Session<T: Read + Write> {
     /// The active profile as it is in flash, and with the user's unsaved edits.
     flash: Profile,
     staged: Profile,
-    /// Zones whose unsaved look a lost connection may have ended on the mouse: the page keeps
-    /// it (`resume`), but nothing sends it again before the next edit of the zone or Save.
+    /// Zones whose unsaved look the mouse may not show: the connection was lost (`resume`), or
+    /// the mouse was on another profile or in host mode. The page keeps the look, but nothing
+    /// sends it again before the next edit of the zone or Save.
     unlit: [bool; ZONES],
     /// Each zone's last colour, period (ms) and brightness in the shown profile: another effect
     /// starts with them, as not every effect holds all three.
@@ -1283,6 +1299,15 @@ impl<T: Read + Write> Session<T> {
             });
         }
         self.unlit = self.unsaved_lights();
+    }
+
+    fn scene(&self, scene: &Scene) -> ScenePlan {
+        let mut after = Profile(self.staged.0);
+        for z in 0..ZONES {
+            after.pick_led(z, scene_led(scene, z), &self.flash);
+        }
+        let saved = self.cut.is_none() && after.same(&self.flash);
+        scene_plan(scene, self.read_only.as_deref(), saved)
     }
 
     /// The zones whose lighting has unsaved edits.
@@ -1515,7 +1540,7 @@ impl<T: Read + Write> Session<T> {
 
     /// Unsaved edits; the CRC bytes don't count. A profile left half written isn't saved.
     pub fn dirty(&self) -> bool {
-        self.cut.is_some() || self.staged.0[..SECTOR_SIZE - 2] != self.flash.0[..SECTOR_SIZE - 2]
+        self.cut.is_some() || !self.staged.same(&self.flash)
     }
 
     /// One with a wrong checksum is read again until two readings in a row agree: a memory
@@ -2043,9 +2068,12 @@ impl<T: Read + Write> Session<T> {
             ));
         }
         let c = Control {
-            // also the way out of a read-only state ("discard to try again")
-            enabled: self.dirty() || self.read_only.is_some() || !self.waiting.is_empty(),
-            ..control("discard")
+            // always on: with nothing unsaved it's the way back to the saved lighting (#866), and
+            // out of a read-only state ("discard to try again")
+            ..control("discard").help(
+                "Also shows the saved lighting again if the mouse still shows an unsaved look, for \
+                 example after a restart of the app.",
+            )
         };
         match &self.cut {
             Some(cut) if cut.stuck => c.confirm(&format!(
@@ -2737,6 +2765,10 @@ impl<T: Read + Write> Session<T> {
             // no-profile reason clears; save() rechecks fn2, fn4 and the sector itself.
             self.read_only = None;
         }
+        if !onboard || current != self.active {
+            // the mouse shows something else now, and nothing sends these again by itself
+            self.unlit = self.unsaved_lights();
+        }
         let dpi_index = self.call(F_ONBOARD_PROFILES, 0xB, &[])?[0] as usize;
         let (mv, charge) = decode_battery(&self.call(F_BATTERY_VOLTAGE, 0, &[])?);
         let p = &self.staged;
@@ -2784,9 +2816,7 @@ impl<T: Read + Write> Session<T> {
                 format!("Unsaved changes; the mouse is on profile {current}{lights}")
             }
             (None, true) if self.unlit.contains(&true) => {
-                "Unsaved changes; the connection was lost, so the lights may not show them until \
-                 you save"
-                    .into()
+                "Unsaved changes; the lights may not show them until you save".into()
             }
             (None, true) => "Unsaved changes".into(),
             (None, false) if !self.waiting.is_empty() => format!("Saved; {KEPT_FOR_OTHER}"),
@@ -2803,8 +2833,8 @@ impl<T: Read + Write> Session<T> {
                 .confirm(
                     "This replaces the shown profile's settings (report rate, DPI levels, \
                      buttons, G-Shift buttons, lighting and name) with the factory settings. \
-                     Nothing is written to the mouse until Save to mouse; Discard changes \
-                     goes back to the saved settings.",
+                     The lights can change at once, but nothing is stored on the mouse until \
+                     Save to mouse; Discard changes goes back to the saved settings.",
                 )
                 .group("Profile"),
         );
@@ -3225,7 +3255,7 @@ impl<T: Read + Write> Session<T> {
                     }
                     _ => return Err(bad()),
                 };
-                self.staged.set_led(zone, new);
+                self.staged.pick_led(zone, new, &self.flash);
                 self.preview_led(zone);
                 Ok(())
             }
@@ -3396,40 +3426,43 @@ impl Device for G502 {
         // Not open yet, or dropped after an error: whether the mouse can show changes is
         // unknown, and a read-only mouse would stage the edit without showing it.
         let Some(session) = &self.session else {
-            return ScenePlan::unsupported(
-                "the mouse isn't connected yet; try again once its settings show",
-            );
+            return ScenePlan::unsupported("the mouse can't be reached; see its page");
         };
-        scene_plan(scene, session.read_only.as_deref())
+        session.scene(scene)
     }
 }
 
 /// A scene on both zones (DPI lights, then logo), each zone's effect before its values. Period and
 /// brightness are fixed, so a zone set dim or slow doesn't keep the scene dark.
-/// LED edits only preview and stage: a scene never saves to the mouse's flash, so the staged
-/// profile shows unsaved changes and the plan says so, whatever the look. While the mouse is
+/// LED edits only preview and stage: a scene never saves to the mouse's flash. So the plan says
+/// that it's unsaved, unless the profile holds just this already (`saved`). While the mouse is
 /// read-only (`read_only`: host mode, a bad CRC, no user profile) an edit is staged but not
 /// shown, so the scene is unsupported then instead of applying invisibly.
-fn scene_plan(scene: &Scene, read_only: Option<&str>) -> ScenePlan {
+fn scene_plan(scene: &Scene, read_only: Option<&str>, saved: bool) -> ScenePlan {
     if let Some(why) = read_only {
         return ScenePlan::unsupported(&format!("the mouse can't show changes now: {why}"));
     }
     const UNSAVED: &str = "not saved to the mouse: Save or Discard before switching profiles; after a replug the change is still unsaved, but the lights may be the saved ones again";
     let mut changes = Vec::new();
     for z in 0..ZONES {
-        let (effect, color) = match *scene {
-            Scene::Off => (0, None),
-            Scene::Static(c) => (1, Some(c)),
-            Scene::Rainbow => (2, None),
-            Scene::TwoColour(a, b) => (3, Some(if z == 0 { a } else { b })),
+        let (effect, color, moving) = match scene_led(scene, z) {
+            Led::Fixed(c) => (1, Some(c), None),
+            Led::Cycle {
+                period_ms,
+                brightness,
+            } => (2, None, Some((period_ms, brightness))),
+            Led::Breathing {
+                color,
+                period_ms,
+                brightness,
+            } => (3, Some(color), Some((period_ms, brightness))),
+            _ => (0, None, None),
         };
         changes.push((format!("led{z}_effect"), Value::Index(effect)));
         if let Some(c) = color {
             changes.push((format!("led{z}_color"), Value::Color(c)));
         }
-        // after the effect, as Off and Fixed have neither
-        if effect >= 2 {
-            let (_, period, brightness) = FIRST_LED;
+        if let Some((period, brightness)) = moving {
             changes.push((format!("led{z}_period"), Value::Number(period.into())));
             changes.push((
                 format!("led{z}_brightness"),
@@ -3437,14 +3470,39 @@ fn scene_plan(scene: &Scene, read_only: Option<&str>) -> ScenePlan {
             ));
         }
     }
-    let why = match scene {
-        Scene::Off | Scene::Static(_) => UNSAVED.to_string(),
-        Scene::Rainbow => format!("each zone cycles through the colours; {UNSAVED}"),
+    let look = match scene {
+        Scene::Off | Scene::Static(_) => None,
+        Scene::Rainbow => Some("each zone cycles through the colours"),
         Scene::TwoColour(..) => {
-            format!("the DPI lights breathe in the first colour, the logo in the second; {UNSAVED}")
+            Some("the DPI lights breathe in the first colour, the logo in the second")
         }
     };
-    ScenePlan::close(changes, &why)
+    let why: Vec<_> = look
+        .into_iter()
+        .chain((!saved).then_some(UNSAVED))
+        .collect();
+    match why.is_empty() {
+        true => ScenePlan::exact(changes),
+        false => ScenePlan::close(changes, &why.join("; ")),
+    }
+}
+
+/// What a zone shows in a scene.
+fn scene_led(scene: &Scene, zone: usize) -> Led {
+    let (_, period_ms, brightness) = FIRST_LED;
+    match *scene {
+        Scene::Off => Led::Off,
+        Scene::Static(c) => Led::Fixed(c),
+        Scene::Rainbow => Led::Cycle {
+            period_ms,
+            brightness,
+        },
+        Scene::TwoColour(a, b) => Led::Breathing {
+            color: if zone == 0 { a } else { b },
+            period_ms,
+            brightness,
+        },
+    }
 }
 
 #[cfg(test)]
@@ -3560,7 +3618,7 @@ mod tests {
         let (mut s, st, _tmp) = session("scene-profile");
         s.page().unwrap();
         st.borrow_mut().current = 2;
-        let plan = scene_plan(&Scene::Off, None);
+        let plan = scene_plan(&Scene::Off, None, false);
         let (id, value) = &plan.changes[0];
         let e = s.command(id, value).unwrap_err();
         assert!(e.to_string().contains("changed to profile 2"), "{e}");
@@ -3582,7 +3640,7 @@ mod tests {
         ];
         // the mouse shows these two exactly: only the missing save is remarked on (#666)
         for sc in &scenes[..2] {
-            let crate::model::Fit::Close(why) = scene_plan(sc, None).fit else {
+            let crate::model::Fit::Close(why) = scene_plan(sc, None, false).fit else {
                 panic!("{sc:?}")
             };
             assert!(why.starts_with("not saved to the mouse: "), "{why}");
@@ -3590,7 +3648,7 @@ mod tests {
         for sc in &scenes {
             let (mut s, st, _tmp) = session("scene");
             let before = st.borrow().log.len();
-            for (id, v) in &scene_plan(sc, None).changes {
+            for (id, v) in &scene_plan(sc, None, false).changes {
                 s.set(id, v)
                     .unwrap_or_else(|e| panic!("{sc:?} {id}: {e:?}"));
             }
@@ -3612,7 +3670,7 @@ mod tests {
             );
         }
         let (mut s, _st, _tmp) = session("scene2");
-        for (id, v) in &scene_plan(&Scene::TwoColour([1, 1, 1], [2, 2, 2]), None).changes {
+        for (id, v) in &scene_plan(&Scene::TwoColour([1, 1, 1], [2, 2, 2]), None, false).changes {
             s.set(id, v).unwrap();
         }
         // #815: a dim, slow zone doesn't stay so
@@ -3625,7 +3683,7 @@ mod tests {
             ] {
                 s.set(id, &v).unwrap();
             }
-            for (id, v) in &scene_plan(sc, None).changes {
+            for (id, v) in &scene_plan(sc, None, false).changes {
                 s.set(id, v).unwrap();
             }
             for z in 0..ZONES {
@@ -3662,7 +3720,7 @@ mod tests {
             EFFECTS,
             ["Off", "Fixed colour", "Colour cycle", "Breathing"]
         );
-        let ro = scene_plan(&Scene::Static([1, 1, 1]), Some(HOST_MODE));
+        let ro = scene_plan(&Scene::Static([1, 1, 1]), Some(HOST_MODE), false);
         assert!(ro.changes.is_empty() && matches!(ro.fit, crate::model::Fit::Unsupported(_)));
     }
 
@@ -4560,6 +4618,128 @@ mod tests {
         assert_eq!(pick(&mut s, 1), Led::Fixed([0xFF; 3]));
     }
 
+    /// Profile 1 with a look of its own: neither the factory's nor a scene's.
+    fn red_lights(f: &mut State) {
+        let mut p = Profile(f.sectors[&1]);
+        for z in 0..ZONES {
+            p.set_led(z, Led::Fixed([0xFF, 0, 0]));
+        }
+        f.sectors.insert(1, p.sealed());
+    }
+
+    /// #866: the bytes the page doesn't show come back too, and then nothing is unsaved.
+    #[test]
+    fn an_effect_picked_again_has_its_old_bytes() {
+        let wave = [0x0A, 1, 2, 3, 0x0B, 0xB8, 2, 0x32, 0, 0, 7];
+        let ramp = [0x01, 1, 2, 3, 5, 0, 0, 0, 0, 0, 0];
+        // the profile's own colour cycle has brightness byte 0, which means 100 %
+        let own = Profile(P1.try_into().unwrap()).led_bytes(0);
+        assert_eq!((own[0], own[8]), (0x03, 0));
+        for (name, bytes, effect) in [("wave", wave, 3), ("ramp", ramp, 1), ("own", own, 2)] {
+            let (mut s, _st, _tmp) = session_with(name, |f| {
+                let mut p = Profile(f.sectors[&1]);
+                p.set_led(0, Led::Other(bytes));
+                f.sectors.insert(1, p.sealed());
+            });
+            s.set("led0_effect", &Value::Index(0)).unwrap();
+            assert!(s.dirty());
+            s.set("led0_effect", &Value::Index(effect)).unwrap();
+            assert_eq!(s.staged.led_bytes(0), bytes, "{name}");
+            assert!(!s.dirty(), "{name}");
+        }
+    }
+
+    /// #866: a look the mouse can't have shown is told, also after another profile or program.
+    #[test]
+    fn lights_changed_while_the_mouse_was_away_are_told() {
+        let told = Kind::Readout(UNSAVED_LIGHTS.into());
+        for (id, value, before) in [
+            ("led1_effect", Value::Index(0), false),
+            ("led1_effect", Value::Index(0), true),
+            ("factory", Value::Trigger, false),
+        ] {
+            for host in [false, true] {
+                let (mut s, st, _tmp) = session_with("away-lights", red_lights);
+                s.set("dpi1", &Value::Number(500.0)).unwrap();
+                if before {
+                    s.set(id, &value).unwrap();
+                }
+                match host {
+                    true => st.borrow_mut().onboard_mode = 2,
+                    false => st.borrow_mut().current = 2,
+                }
+                s.controls().unwrap();
+                if !before {
+                    s.set(id, &value).unwrap();
+                    s.controls().unwrap();
+                }
+                let sent = led_frames(&st);
+                st.borrow_mut().onboard_mode = 1;
+                st.borrow_mut().current = 1;
+                assert_eq!(
+                    status(&s.controls().unwrap()),
+                    &told,
+                    "{id} {before} {host}"
+                );
+                assert_eq!(led_frames(&st), sent, "nothing sent by itself");
+                s.save().unwrap();
+                let page = s.controls().unwrap();
+                assert_eq!(status(&page), &Kind::Readout("Saved".into()));
+            }
+        }
+    }
+
+    /// #866: a scene the profile holds already is no unsaved change.
+    #[test]
+    fn a_saved_scene_isnt_called_unsaved() {
+        let unsaved = |s: &Session<Fake>, scene: &Scene| match s.scene(scene).fit {
+            crate::model::Fit::Exact => false,
+            crate::model::Fit::Close(why) => why.contains("not saved to the mouse"),
+            fit => panic!("{fit:?}"),
+        };
+        for scene in [
+            Scene::Off,
+            Scene::Static([1, 2, 3]),
+            Scene::Rainbow,
+            Scene::TwoColour([255, 0, 0], [0, 0, 255]),
+        ] {
+            let (mut s, _st, _tmp) = session_with("saved-scene", red_lights);
+            let show = |s: &mut Session<Fake>| {
+                for (id, v) in s.scene(&scene).changes {
+                    s.set(&id, &v).unwrap();
+                }
+            };
+            // before the first one is staged, too: it says what the changes leave
+            assert!(unsaved(&s, &scene), "{scene:?}");
+            show(&mut s);
+            assert!(s.dirty() && unsaved(&s, &scene));
+            s.save().unwrap();
+            assert!(!unsaved(&s, &scene), "{scene:?}");
+            show(&mut s);
+            assert!(!s.dirty(), "{scene:?}");
+            // another look, not saved, and then the saved scene again
+            s.set("led0_effect", &Value::Index(0)).unwrap();
+            s.set("led0_effect", &Value::Index(3)).unwrap();
+            assert!(!unsaved(&s, &scene), "{scene:?}");
+            // something else is unsaved
+            s.set("dpi1", &Value::Number(500.0)).unwrap();
+            assert!(unsaved(&s, &scene));
+        }
+    }
+
+    /// #866: after a restart the mouse may still show a scene: Discard shows the saved lighting.
+    #[test]
+    fn discard_shows_the_saved_lights_with_nothing_unsaved() {
+        let (mut s, st, _tmp) = session("discard-saved");
+        let page = s.controls().unwrap();
+        let discard = page.iter().find(|c| c.id == "discard").unwrap();
+        assert!(discard.enabled && !s.dirty());
+        assert_eq!(led_frames(&st), 0);
+        s.set("discard", &Value::Trigger).unwrap();
+        assert_eq!(led_frames(&st), ZONES);
+        assert!(no_writes(&st));
+    }
+
     #[test]
     fn factory_settings_stage_the_rom_profile() {
         let (mut s, st, _tmp) = session("factory");
@@ -4582,10 +4762,9 @@ mod tests {
         ] {
             assert!(ask.contains(what), "{what}: {ask}");
         }
-        assert!(
-            ask.contains("Save to mouse") && ask.contains("Discard"),
-            "{ask}"
-        );
+        for what in ["lights can change at once", "Save to mouse", "Discard"] {
+            assert!(ask.contains(what), "{what}: {ask}");
+        }
         s.set("factory", &Value::Trigger).unwrap();
         assert_eq!(s.staged.0[..253], P2[..253]);
         // both zones show it at once (#735), and nothing is stored
@@ -4857,7 +5036,7 @@ mod tests {
             Scene::Rainbow,
             Scene::TwoColour([1, 2, 3], [4, 5, 6]),
         ] {
-            for (control, value) in scene_plan(&scene, None).changes {
+            for (control, value) in scene_plan(&scene, None, false).changes {
                 m.press(&control, value).unwrap();
             }
             assert!(
@@ -4932,12 +5111,12 @@ mod tests {
         assert_eq!(status(&m.page()), &Kind::Readout("Unsaved changes".into()));
         m.drop_out(|_| {});
         let sent = led_frames(&m.mouse.0);
-        says(&mut m, "connection was lost");
+        says(&mut m, "may not show them");
         assert_eq!(led_frames(&m.mouse.0), sent, "nothing sent by itself");
         // each zone shows again with its next edit; the reason goes with the last one
-        m.press("led0_effect@1", Value::Index(2)).unwrap();
-        says(&mut m, "connection was lost");
-        m.press("led1_effect@1", Value::Index(2)).unwrap();
+        m.press("led0_effect@1", Value::Index(3)).unwrap();
+        says(&mut m, "may not show them");
+        m.press("led1_effect@1", Value::Index(3)).unwrap();
         assert_eq!(status(&m.page()), &Kind::Readout("Unsaved changes".into()));
         m.mouse.0.borrow_mut().current = 2;
         says(&mut m, "on profile 2");
@@ -6703,8 +6882,7 @@ mod tests {
         }
     }
 
-    const UNSAVED_LIGHTS: &str = "Unsaved changes; the connection was lost, so the lights may \
-                                  not show them until you save";
+    const UNSAVED_LIGHTS: &str = "Unsaved changes; the lights may not show them until you save";
 
     /// #581: the page of another mouse says what its Discard would lose.
     #[test]
@@ -7167,7 +7345,7 @@ mod tests {
     #[test]
     fn a_scene_survives_the_apps_own_save() {
         let (mut s, st, _tmp) = session("scene-save");
-        for (c, v) in &scene_plan(&Scene::Static([255, 255, 255]), None).changes {
+        for (c, v) in &scene_plan(&Scene::Static([255, 255, 255]), None, false).changes {
             s.set(c, v).unwrap();
         }
         s.set("dpi1", &Value::Number(500.0)).unwrap();

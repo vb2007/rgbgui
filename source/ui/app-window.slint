@@ -216,7 +216,7 @@ component StateBanner inherits Banner {
 
     // scrolls where the window has no room for all of it: a small one with a very large font
     ScrollPane {
-        height: min(message.preferred-height, DropDowns.window-height * 0.35);
+        height: min(message.preferred-height, max(3rem, DropDowns.window-height * 0.35 - 3rem));
 
         message := VerticalLayout {
             // see the device page: the preferred height keeps every line
@@ -538,7 +538,7 @@ export component AppWindow inherits Window {
 
                             // several files at a large font scroll, so Dismiss stays in the window
                             notice := ScrollPane {
-                                        height: min(notice-text.preferred-height, 160px);
+                                        height: min(notice-text.preferred-height, min(160px, DropDowns.window-height * 0.2));
 
                                         notice-text := VerticalLayout {
                                     // see the device page: the preferred height keeps every line

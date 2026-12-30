@@ -221,6 +221,15 @@ fn a_failed_page_ends_the_upload_and_the_link() {
         note.starts_with("Upload stopped: ") && note.ends_with(INCOMPLETE),
         "{note}"
     );
+    // an unplugged keyboard in words, not as the system's error, whichever that is (#835)
+    for error in [libc::ENODEV, libc::EIO] {
+        let mut dev = started(&["a501"]);
+        GONE.set(Some(error));
+        dev.background(SLICE, &|| false).unwrap();
+        GONE.set(None);
+        let left = "Upload stopped: the keyboard was unplugged. No picture data was sent.";
+        assert_eq!(dev.animation_note, left);
+    }
 }
 
 /// The cable comes out while a click waits: the click isn't sent, and the page hears that the
