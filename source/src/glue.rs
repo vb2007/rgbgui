@@ -830,13 +830,15 @@ pub fn connect(ui: &AppWindow) -> Connection {
                 sync_devices(devices, rows(list, first))
             }
             Update::Device(state) => {
-                if state.status != Status::Ok {
-                    hand_over_focus(&ui, &state);
+                let refused = state.status != Status::Ok;
+                let new = device(state);
+                if refused {
+                    hand_over_focus(&ui, &new);
                 }
-                sync_one(devices, state, true)
+                sync_one(devices, new, true)
             }
             // a pushed event syncs like a refresh: a failed read in it is no refused write
-            Update::Pushed(state) => sync_one(devices, state, false),
+            Update::Pushed(state) => sync_one(devices, device(state), false),
             // The rows go to the Scenes page, the summary to the tray tooltip and stderr; each
             // written device already updated above.
             Update::Scene { scene, results, .. } => {
@@ -2087,8 +2089,7 @@ fn sync_devices(devices: &VecModel<Device>, new: Vec<Device>) {
     }
 }
 
-fn sync_one(devices: &VecModel<Device>, state: worker::DeviceState, after_write: bool) {
-    let new = device(state);
+fn sync_one(devices: &VecModel<Device>, new: Device, after_write: bool) {
     if let Some(i) = devices.iter().position(|d| d.id == new.id) {
         sync_device(devices, i, new, after_write);
     }
@@ -2143,24 +2144,24 @@ fn merged(old: Control, mut c: Control) -> Control {
     c
 }
 
-/// Whether the control only stages what it writes, for the keys selected in it: a refused write
-/// leaves no wrong value in it, and the selection and what was picked serve the next try (#941).
-fn stages(c: &Control) -> bool {
-    matches!(c.kind, ControlKind::KeyMap | ControlKind::PerKeyValue)
+/// Whether `a` keeps its row as it becomes `b`. After a refused write only a control that stages
+/// what it writes, for the keys selected in it: it shows no refused value, and the selection and
+/// what was picked serve the next try (#941).
+fn stays(a: &Control, b: &Control, refused: bool) -> bool {
+    let stages = matches!(a.kind, ControlKind::KeyMap | ControlKind::PerKeyValue);
+    compatible(a, b) && (!refused || stages)
 }
 
 /// Turns `controls` into `fresh` in place (#272): a control that stays keeps its row, updated
 /// through `merged`, so a focused one keeps the focus when others appear or go (a choice that
 /// shows other controls); the rest are removed or inserted. False, with nothing changed, when
 /// the controls that stay changed their order: the caller then replaces the whole list.
-/// `refused`: after a refused write only the controls that stage a change stay (`stages`).
 fn reshape(controls: &VecModel<Control>, fresh: Vec<Control>, refused: bool) -> bool {
-    let same = |a: &Control, b: &Control| compatible(a, b) && (!refused || stages(a));
-    let stays = |c: &Control, among: &[Control]| among.iter().any(|o| same(c, o));
+    let stays_in = |c: &Control, among: &[Control]| among.iter().any(|o| stays(c, o, refused));
     let old: Vec<Control> = controls.iter().collect();
     let kept = |list: &[Control], other: &[Control]| -> Vec<SharedString> {
         list.iter()
-            .filter(|c| stays(c, other))
+            .filter(|c| stays_in(c, other))
             .map(|c| c.id.clone())
             .collect()
     };
@@ -2168,13 +2169,13 @@ fn reshape(controls: &VecModel<Control>, fresh: Vec<Control>, refused: bool) -> 
         return false;
     }
     for i in (0..controls.row_count()).rev() {
-        if !stays(&old[i], &fresh) {
+        if !stays_in(&old[i], &fresh) {
             controls.remove(i);
         }
     }
     for (i, c) in fresh.into_iter().enumerate() {
         match controls.row_data(i) {
-            Some(old) if same(&old, &c) => controls.set_row_data(i, merged(old, c)),
+            Some(old) if stays(&old, &c, refused) => controls.set_row_data(i, merged(old, c)),
             _ => controls.insert(i, c),
         }
     }
@@ -2184,34 +2185,31 @@ fn reshape(controls: &VecModel<Control>, fresh: Vec<Control>, refused: bool) -> 
 /// Before a reply that builds the rows of a device's page anew (`sync_device`, after a refused
 /// write): the control that has the focus now gets it back in its new row (#655). Not one that
 /// the reply no longer has, or that is off now: it would take the focus from elsewhere when it
-/// comes back, so it's forgotten.
-fn hand_over_focus(ui: &AppWindow, state: &worker::DeviceState) {
+/// comes back, so it's forgotten. One whose row stays keeps the focus by itself: a request for it
+/// would wait, and take the focus whenever its row is new one day (#954).
+fn hand_over_focus(ui: &AppWindow, new: &Device) {
     let backend = ui.global::<Backend>();
     let focused = backend.get_focused();
-    let on = state.controls.iter().filter(|c| c.enabled);
-    let keep = has_control(&focused, &state.id, on.map(|c| c.id.as_str()));
-    if !keep && focused.starts_with(&format!("{}/", state.id)) {
+    let mut on = new.controls.iter().filter(|c| !c.disabled);
+    let control = on.find(|c| in_control(&focused, &new.id, &c.id));
+    if control.is_none() && focused.starts_with(&format!("{}/", new.id)) {
         backend.set_focused("".into());
     }
-    backend.set_refocus(if keep { focused } else { "".into() });
+    let new_row = control.is_some_and(|c| {
+        let old = find(&backend.get_devices(), &new.id, &c.id);
+        !old.is_some_and(|old| stays(&old, &c, true))
+    });
+    backend.set_refocus(if new_row { focused } else { "".into() });
 }
 
-/// Whether the accessible id `focused` ("device/control" or "device/control/part") belongs to one
-/// of the device's `controls`.
-fn has_control<'a>(
-    focused: &str,
-    device: &str,
-    mut controls: impl Iterator<Item = &'a str>,
-) -> bool {
+/// Whether the accessible id `focused` ("device/control" or "device/control/part") belongs to the
+/// device's `control`.
+fn in_control(focused: &str, device: &str, control: &str) -> bool {
     let id = focused
         .strip_prefix(device)
         .and_then(|f| f.strip_prefix('/'));
-    id.is_some_and(|id| {
-        controls.any(|c| {
-            id.strip_prefix(c)
-                .is_some_and(|r| r.is_empty() || r.starts_with('/'))
-        })
-    })
+    id.and_then(|id| id.strip_prefix(control))
+        .is_some_and(|r| r.is_empty() || r.starts_with('/'))
 }
 
 /// `after_write`: this is the worker's reply to a Set, not a periodic refresh.
@@ -4899,10 +4897,31 @@ mod tests {
 
     #[test]
     fn the_focus_is_kept_only_for_a_control_that_is_still_there() {
-        let kept = |id: &str| has_control(id, "mock:kb", ["mode", "key-mode"].into_iter());
+        let kept = |id: &str| {
+            let mut controls = ["mode", "key-mode"].into_iter();
+            controls.any(|c| in_control(id, "mock:kb", c))
+        };
         assert!(kept("mock:kb/mode") && kept("mock:kb/key-mode/apply"));
         assert!(!kept("mock:kb/speed") && !kept("mock:kb/mode2"));
         assert!(!kept("mock:kb2/mode") && !kept("mock:kb") && !kept(""));
+    }
+
+    /// The rest get new rows, and `hand_over_focus` asks for the focus only for those (#954).
+    #[test]
+    fn after_a_refusal_only_unchanged_key_maps_and_values_stay() {
+        let c = |kind, option: &str| Control {
+            id: "c".into(),
+            kind,
+            options: model([option.into()]),
+            ..Default::default()
+        };
+        use ControlKind::{Choice, KeyMap, PerKey, PerKeyValue};
+        for kind in [KeyMap, PerKeyValue, Choice, PerKey] {
+            let stages = matches!(kind, KeyMap | PerKeyValue);
+            assert_eq!(stays(&c(kind, "a"), &c(kind, "a"), true), stages);
+            assert!(!stays(&c(kind, "a"), &c(kind, "b"), true));
+            assert!(stays(&c(kind, "a"), &c(kind, "a"), false));
+        }
     }
 
     #[test]
