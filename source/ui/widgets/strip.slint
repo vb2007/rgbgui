@@ -196,6 +196,8 @@ export component StripEditor inherits VerticalLayout {
         height: ((root.count + root.per-row - 1) / root.per-row).floor() * (root.dot + 6px);
         accessible-role: list;
         accessible-label: root.label;
+        // screen readers get the focus on the cursor's LED
+        accessible-delegate-focus: root.cursor;
         key-pressed(e) => {
             if e.text == Key.LeftArrow {
                 root.cursor = max(0, root.cursor - 1);

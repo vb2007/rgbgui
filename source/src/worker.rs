@@ -799,7 +799,9 @@ fn show_scene(
             let t = Instant::now();
             let state = slot.state(written, clock);
             read = t.elapsed();
-            for (control, value) in &accepted {
+            // backwards: a colour records the effect shown before the scene, then the scene's
+            // own effect, which comes first in a plan, replaces it (#551)
+            for (control, value) in accepted.iter().rev() {
                 slot.record(control, value, &before);
             }
             send(Update::Device(DeviceState { seq, ..state }));
@@ -851,8 +853,9 @@ fn at_once(value: &Value) -> bool {
 /// One device and what the worker knows about it.
 struct Slot {
     device: Box<dyn Device>,
-    // read once, so a driver that panicked is never called again, not even for these
+    // kept, so a driver that panicked is never called again, not even for these
     id: String,
+    /// Taken again after each read that worked: the AK820 learns it from the board (#554).
     name: String,
     kind: DeviceKind,
     /// `Device::has_lighting`: a scene leaves the device out when false.
@@ -987,6 +990,9 @@ impl Slot {
         }
         if back {
             self.shown = self.version;
+            if let Ok(name) = self.call(|d| Ok(d.name())) {
+                self.name = name;
+            }
         }
         if !self.volatile.is_empty() {
             let seen = self.call(|d| Ok(d.take_reconnected())).ok().flatten();
@@ -1644,6 +1650,53 @@ mod tests {
             Fit::Unsupported("the driver stopped after an earlier failure".into())
         );
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1); // not called again
+    }
+
+    /// Named after its number of reads, of which only the second works.
+    struct Renamed(usize);
+
+    impl Device for Renamed {
+        fn id(&self) -> String {
+            "test:renamed".into()
+        }
+        fn name(&self) -> String {
+            format!("name {}", self.0)
+        }
+        fn kind(&self) -> DeviceKind {
+            DeviceKind::Keyboard
+        }
+        fn controls(&mut self) -> io::Result<Vec<Control>> {
+            self.0 += 1;
+            match self.0 {
+                2 => Ok(Vec::new()),
+                _ => Err(io::Error::other("no answer")),
+            }
+        }
+        fn set(&mut self, _: &str, _: &Value) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_name_learned_by_a_read_that_worked_is_shown() {
+        let (tx, rx) = mpsc::channel();
+        let (utx, urx) = mpsc::channel();
+        // each reads once, and they don't merge
+        tx.send(Command::Refresh).unwrap();
+        tx.send(set_on("test:renamed", "c", Value::Bool(true)))
+            .unwrap();
+        drop(tx);
+        run(vec![Box::new(Renamed(0))], rx, |u| utx.send(u).unwrap());
+        let names: Vec<_> = urx
+            .try_iter()
+            .map(|u| match u {
+                Update::Devices(mut all) => all.remove(0).name,
+                Update::Device(d) => d.name,
+                u => panic!("not asked for: {u:?}"),
+            })
+            .collect();
+        // listed, a read that failed, one that worked, another that failed
+        assert_eq!(names, ["name 0", "name 0", "name 2", "name 2"]);
     }
 
     /// A device with no lights, for the scene tests.
