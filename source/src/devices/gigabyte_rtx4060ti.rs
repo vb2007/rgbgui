@@ -212,6 +212,11 @@ struct Gpu {
     slept: Option<Duration>,
     /// Whether the last look sent is the saved one; None before the first change or save.
     saved: Option<bool>,
+    /// The last look written in full, as its frames; empty before the first.
+    sent: Vec<[u8; 4]>,
+    /// The look in the card's memory, as `sent` had it at the last Save. Empty when unknown: also
+    /// after a failed change, which may have left a colour that equal frames don't send again.
+    stored: Vec<[u8; 4]>,
     /// `resume::asleep`, except in tests.
     asleep: fn() -> Duration,
 }
@@ -270,6 +275,8 @@ impl Gpu {
             change_failed: false,
             slept: None,
             saved: None,
+            sent: vec![],
+            stored: vec![],
             asleep: resume::asleep,
         }
     }
@@ -433,7 +440,13 @@ impl Device for Gpu {
             // a press can already be queued when the change before it fails
             return match self.save_off() {
                 Some(why) => Err(refusal(io::ErrorKind::Other, why)),
-                None => self.write_all(&[SAVE]).map(|()| self.saved = Some(true)),
+                None => {
+                    self.stored.clear();
+                    self.write_all(&[SAVE])?;
+                    self.stored.clone_from(&self.sent);
+                    self.saved = Some(true);
+                    Ok(())
+                }
             };
         }
         // Raw colour is host-only: resend only when it changes what the card shows.
@@ -445,10 +458,14 @@ impl Device for Gpu {
             let slept = (self.asleep)();
             self.bus()?; // a failure here sent no frame, so Save stays as it was
             self.saved = Some(false);
+            let stored = std::mem::take(&mut self.stored);
             let written = self.write_all(&frames);
             self.change_failed = written.is_err();
             written?;
             self.slept = Some(slept);
+            self.saved = Some(frames == stored);
+            self.stored = stored;
+            self.sent = frames;
             if mode_of(&next) == Some(OFF) {
                 // Off is Static + black: the card's colour now, but one the user chose is kept
                 // for the next effect, which sends it again.
@@ -816,6 +833,44 @@ mod tests {
         assert_eq!(status(&mut g), "Not known", "the change may be half there");
         g.set("mode", &Value::Index(1)).unwrap();
         assert_eq!(status(&mut g), "Not saved");
+    }
+
+    #[test]
+    fn the_saved_look_chosen_again_is_saved() {
+        const RAINBOW: Value = Value::Index(4);
+        const BREATHING: Value = Value::Index(1);
+        let status = |g: &mut Gpu| {
+            let list = g.controls().unwrap();
+            let status = list.into_iter().find(|c| c.id == "status").unwrap();
+            match status.kind {
+                Kind::Readout(s) => s,
+                k => panic!("{k:?}"),
+            }
+        };
+        let after = |g: &mut Gpu, control: &str, value: Value| {
+            g.set(control, &value).unwrap();
+            status(g)
+        };
+        let mut g = gpu();
+        // a Save before any change stores a look the app doesn't know
+        assert_eq!(after(&mut g, "save", Value::Trigger), "Saved");
+        assert_eq!(after(&mut g, "mode", Value::Index(0)), "Not saved");
+        assert_eq!(after(&mut g, "mode", RAINBOW), "Not saved");
+        assert_eq!(after(&mut g, "save", Value::Trigger), "Saved");
+        assert_eq!(after(&mut g, "mode", RAINBOW), "Saved");
+        assert_eq!(after(&mut g, "mode", Value::Index(OFF)), "Not saved");
+        assert_eq!(after(&mut g, "mode", RAINBOW), "Saved");
+        // a change that failed on the way may have left something else on the card
+        take_log();
+        FAKE.with_borrow_mut(|f| f.fail_at = Some(1));
+        g.set("mode", &BREATHING).unwrap_err();
+        assert_eq!(after(&mut g, "mode", RAINBOW), "Not saved");
+        assert_eq!(after(&mut g, "save", Value::Trigger), "Saved");
+        // nor is the card's memory known after a Save that failed
+        take_log();
+        FAKE.with_borrow_mut(|f| f.fail_at = Some(0));
+        g.set("save", &Value::Trigger).unwrap_err();
+        assert_eq!(after(&mut g, "mode", RAINBOW), "Not saved");
     }
 
     #[test]

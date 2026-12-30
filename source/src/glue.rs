@@ -1509,9 +1509,6 @@ impl Link {
             said.push_str(". "); // the batch before, still running
         }
         *said += &format!("{}: applied to {n} {noun}{plural}", control.spoken);
-        if control.of_buttons {
-            said.push_str("; Save to mouse stores it"); // until then the mouse has none of it
-        }
     }
 
     /// Writes every LED of a strip or of the keys, as one batch: one LED's error stays on the
@@ -1625,7 +1622,19 @@ impl Link {
                 if let Some(b) = self.batches.get_mut(&d.id).filter(|b| d.seq == b.last) {
                     match &mut b.error {
                         Some((_, _, at)) => *at = Instant::now(),
-                        None => self.applied = std::mem::take(&mut b.applied),
+                        None => {
+                            self.applied = std::mem::take(&mut b.applied);
+                            let save = |c: &model::Control| {
+                                c.enabled && c.id.split('@').next() == Some("save")
+                            };
+                            // until then the mouse has none of it
+                            if !self.applied.is_empty()
+                                && d.kind == model::DeviceKind::Mouse
+                                && d.controls.iter().any(save)
+                            {
+                                self.applied.push_str("; Save to mouse stores it");
+                            }
+                        }
                     }
                 }
             }
@@ -1866,19 +1875,19 @@ fn hold_batch_errors(devices: &VecModel<Device>, link: &Link) {
     for (row, mut d) in devices.iter().enumerate() {
         let held = link.batches.get(d.id.as_str()).and_then(|b| {
             let (state, mut message, _) = b.error.clone()?;
-            let mut partial = false;
+            // at once: a long batch runs for minutes, and "Not changed" would be untrue (#933)
+            let partial = b.done > 0;
             // once it has run, not at each reply: a screen reader reads the banner at each change
             if b.last <= link.answered && b.writes.len() > 1 {
                 let all = b.writes.len();
                 message += &format!(" ({} of {all} changes made)", b.done);
-                partial = b.done > 0;
             }
             Some((state, message, partial))
         });
         // a refusal doesn't hide what a read found meanwhile
         if let Some((state, message, partial)) = held
             && (state != DeviceState::Refused || fine(d.state))
-            && (d.state != state || d.message != message.as_str())
+            && (d.state != state || d.message != message.as_str() || d.partial != partial)
         {
             (d.state, d.message, d.partial) = (state, message.into(), partial);
             devices.set_row_data(row, d);
@@ -4444,7 +4453,7 @@ mod tests {
         let running = banner(&h.link);
         assert_eq!(running.state, DeviceState::Refused);
         assert!(!running.message.contains("changes made"), "{running:?}");
-        assert!(!running.partial);
+        assert!(running.partial, "some of it is on the keyboard already");
         h.reply();
         let held = h.link.batches.get(KB).and_then(|b| b.error.clone());
         let Some((DeviceState::Refused, first, _)) = held else {
@@ -4454,6 +4463,20 @@ mod tests {
             !first.contains("Fn"),
             "a later refusal replaced the first: {first}"
         );
+
+        // refused first: "Not changed" is true until the next one is made
+        let mut link = Link::default();
+        let batch = Batch {
+            first: 1,
+            last: 3,
+            writes: [1, 2, 3].into(),
+            error: Some((DeviceState::Refused, first.clone(), Instant::now())),
+            ..Default::default()
+        };
+        link.batches.insert(KB.into(), batch);
+        assert!(!banner(&link).partial);
+        link.batches.get_mut(KB).unwrap().done = 1;
+        assert!(banner(&link).partial, "only the title changes");
 
         // the banner shows it, though most replies were Ok, and now says how much was changed
         let mut row = banner(&h.link);
@@ -4668,6 +4691,52 @@ mod tests {
         h.gate = None;
         h.link.tx = None;
         h.worker.join().unwrap();
+    }
+
+    /// The words about Save to mouse are true only while it can be pressed (#933).
+    #[test]
+    fn save_to_mouse_is_named_only_while_it_can_be_pressed() {
+        let buttons = |label: &str| Control {
+            id: "buttons".into(),
+            spoken: label.into(),
+            of_buttons: true,
+            keys: model([Key {
+                selected: true,
+                ..Default::default()
+            }]),
+            ..Default::default()
+        };
+        let said = |off: Option<&str>| {
+            let (tx, _commands) = std::sync::mpsc::channel();
+            let mut link = Link {
+                tx: Some(tx),
+                ..Default::default()
+            };
+            // two at once: the words come once, at the end
+            for label in ["Buttons", "G-Shift buttons"] {
+                let action = |key| Value::Action(key, model::Action::Named(1));
+                link.apply("m", &buttons(label), action);
+            }
+            for seq in [1, 2] {
+                link.replied(&Update::Device(worker::DeviceState {
+                    id: "m".into(),
+                    name: "M".into(),
+                    kind: model::DeviceKind::Mouse,
+                    status: worker::Status::Ok,
+                    unsaved: None,
+                    controls: vec![
+                        model::Control::new("save@1", "Save to mouse", Kind::Action)
+                            .unavailable(off),
+                    ],
+                    seq,
+                    version: 0,
+                }));
+            }
+            link.applied
+        };
+        let applied = "Buttons: applied to 1 button. G-Shift buttons: applied to 1 button";
+        assert_eq!(said(Some("read-only")), applied);
+        assert_eq!(said(None), format!("{applied}; Save to mouse stores it"));
     }
 
     /// #525: "Apply to selected keys" with a refused key before one that's taken. The worker's

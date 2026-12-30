@@ -3571,6 +3571,76 @@ async fn scenes_page_stays(ui: &AppWindow) {
     let name = backend.get_saved_scenes().row_data(last - 1).unwrap().name;
     assert_eq!(asks, Some(format!("Delete the scene \"{name}\"?").into()));
     key(ui, "\u{1b}");
+    // the name field has the focus after its own right-click menu, and gets what is typed (#933)
+    let name = || element(ui, "scenes/save-name");
+    backend.set_page_y(0.0);
+    settled().await;
+    set(ui, "scenes/save-name", "");
+    sleep(PAUSE).await;
+    single_click(ui, "scenes/kind").await;
+    sleep(PAUSE).await;
+    key(ui, "\u{1b}");
+    sleep(PAUSE).await;
+    name().single_click(PointerEventButton::Right).await;
+    let menu = || (ElementHandle::find_by_accessible_label(ui, "Select All").next()).is_some();
+    until("the field's menu", menu).await;
+    key(ui, "\u{1b}");
+    until("no menu", || !menu()).await;
+    key(ui, "q");
+    assert_eq!(backend.get_scene_name(), "q", "typed after the menu");
+    // Enter there, scrolled out of sight, brings the field back before it asks
+    let saved = backend.get_saved_scenes().row_data(0).unwrap().name;
+    for button in ["", "scenes/cancel", "scenes/confirm"] {
+        set(ui, "scenes/save-name", &saved);
+        sleep(PAUSE).await;
+        name().single_click(PointerEventButton::Left).await;
+        ui.window()
+            .dispatch_event(slint::platform::WindowEvent::PointerScrolled {
+                position: slint::LogicalPosition::new(1000.0, 400.0),
+                delta_x: 0.0,
+                delta_y: -5000.0,
+            });
+        until("the field out of sight", || {
+            find(ui, "scenes/save-name").is_none()
+        })
+        .await;
+        sleep(PAUSE).await;
+        key(ui, "\n");
+        until("the question", || find(ui, "scenes/cancel").is_some()).await;
+        name(); // in sight
+        let at = backend.get_page_y();
+        if button.is_empty() {
+            key(ui, "\u{1b}");
+        } else {
+            press(ui, button);
+        }
+        settled().await;
+        sleep(Duration::from_millis(600)).await; // Slint scrolls smoothly
+        assert_eq!(backend.get_page_y(), at, "the page moved after {button:?}");
+        if button.is_empty() {
+            key(ui, "\u{8}");
+            assert_ne!(backend.get_scene_name(), saved, "the field lost the focus");
+        }
+    }
+    // why a name can't be saved comes into sight under a field at the window's lower edge
+    set(ui, "scenes/save-name", "");
+    settled().await;
+    let bottom = |e: ElementHandle| e.absolute_position().y + e.size().height;
+    backend.set_page_y(0.0);
+    settled().await;
+    let edge = bottom(name()) + 2.0;
+    (ui.window()).set_size(slint::LogicalSize::new(1100.0, edge));
+    settled().await;
+    sleep(PAUSE).await;
+    name().single_click(PointerEventButton::Left).await;
+    assert_eq!(backend.get_page_y(), 0.0);
+    key(ui, "E");
+    settled().await;
+    let why = backend.invoke_scene_name_check("E".into(), 0);
+    let reason = bottom(by_label(ui, &why));
+    assert!(reason <= edge, "the reason ends at {reason}, below {edge}");
+    name(); // in sight, too
+    set(ui, "scenes/save-name", "");
     // the longest description, in the narrowest window at twice the font
     let rows = backend.get_saved_scenes();
     let mut two = rows.row_data(0).unwrap();
