@@ -805,8 +805,16 @@ pub fn connect(ui: &AppWindow) -> Connection {
         ps.lock().unwrap().observe(&update);
         gs.lock().unwrap().observe(&update);
         let started = an.lock().unwrap().observe(&update);
-        ms.lock().unwrap().observe(&update);
+        let saved = {
+            let mut macros = ms.lock().unwrap();
+            let before = macros.view();
+            macros.observe(&update);
+            macro_saved(&before, &macros.view(), &update)
+        };
         let Some(ui) = weak.upgrade() else { return };
+        if let Some(said) = saved {
+            ui.global::<Backend>().set_applied(said);
+        }
         // also one from the tray or `--scene`, which the page didn't send itself (#844, #915)
         if let Some((_, scene)) = under_way {
             ui.global::<Backend>().set_scene_summary(sent(&scene));
@@ -1142,6 +1150,21 @@ fn close_when_drained(ui: &AppWindow, link: &Arc<Mutex<Link>>) {
     }
 }
 
+/// What a screen reader hears once the device has a saved macro: nothing after a refusal, which
+/// the banner says, nor on the mouse, whose Status line says that it isn't saved yet.
+fn macro_saved(
+    before: &crate::MacroEdit,
+    after: &crate::MacroEdit,
+    update: &Update,
+) -> Option<SharedString> {
+    let Update::Device(d) = update else {
+        return None;
+    };
+    let taken = before.saving && !after.saving && !after.dirty;
+    let theirs = before.device == d.id.as_str() && d.kind != model::DeviceKind::Mouse;
+    (taken && theirs).then(|| format!("{}: saved", before.name).into())
+}
+
 /// Shows the macro editor's state, writing its step rows into the model already shown, so a
 /// row being edited (a number being typed) isn't rebuilt and keeps its focus.
 fn publish_macro(ui: &AppWindow, mut view: crate::MacroEdit) {
@@ -1233,6 +1256,10 @@ fn macro_callbacks(ui: &AppWindow, link: &Arc<Mutex<Link>>, state: &Arc<Mutex<Ma
             let seq = link.sent;
             if let Some(e) = s.editor.as_mut() {
                 e.saving = Some(seq);
+            }
+            if let Some(ui) = weak.upgrade() {
+                // or the same words a second time would stay silent
+                ui.global::<Backend>().set_applied("".into());
             }
         }
         if let Some(ui) = weak.upgrade() {
@@ -2388,7 +2415,16 @@ fn name_repeats(controls: &mut [Control]) {
 /// Whether a screen reader speaks the changes of the readout `id`: those that say how something
 /// ended or what went wrong. Not the values a refresh changes (temperatures, speeds, batteries).
 fn announced(id: &str) -> bool {
-    matches!(id, "status" | "macro_note" | "fand:failsafe" | "keys_state") || id.ends_with(".state")
+    matches!(
+        id,
+        "status"
+            | "macro_note"
+            | "fand:failsafe"
+            | "keys_state"
+            | "reset_unrestored"
+            | "restore_note"
+            | "restore_left"
+    ) || id.ends_with(".state")
 }
 
 fn control(c: model::Control) -> Control {
@@ -2650,6 +2686,10 @@ mod tests {
             (g502, "macro_note", true),
             (card, "status", true),
             (ak820, "keys_state", true),
+            (ak820, "reset_unrestored", true),
+            (ak820, "restore_note", true),
+            (ak820, "restore_left", true),
+            (ak820, "reset_backup", false),
             (ak820, "screen_state", false), // the upload's own lines are spoken
             (ak820, "keymap_state", false), // counts while the keymap loads
             (fans, "{FAN}{id}.duty", false),
@@ -2669,6 +2709,42 @@ mod tests {
             let c = control(model::Control::new(id, "A", Kind::Readout("b".into())));
             assert_eq!(c.announced, spoken, "{id}");
         }
+    }
+
+    #[test]
+    fn a_macro_is_said_to_be_saved_once_the_device_has_it() {
+        let shown = |saving, dirty| crate::MacroEdit {
+            device: "d".into(),
+            name: "Macro 2".into(),
+            saving,
+            dirty,
+            ..Default::default()
+        };
+        let reply = |id: &str, kind| {
+            Update::Device(worker::DeviceState {
+                id: id.into(),
+                name: "D".into(),
+                kind,
+                status: worker::Status::Ok,
+                unsaved: None,
+                controls: vec![],
+                seq: 1,
+                version: 0,
+            })
+        };
+        use model::DeviceKind::{Keyboard, Mouse};
+        let (sent, done) = (shown(true, true), shown(false, false));
+        let said = |before, after, update| macro_saved(before, after, &update);
+        let saved = said(&sent, &done, reply("d", Keyboard));
+        assert_eq!(saved.as_deref(), Some("Macro 2: saved"));
+        // still on its way; refused, where the banner speaks; nothing was sent
+        assert_eq!(said(&sent, &sent, reply("d", Keyboard)), None);
+        let refused = shown(false, true);
+        assert_eq!(said(&sent, &refused, reply("d", Keyboard)), None);
+        assert_eq!(said(&done, &done, reply("d", Keyboard)), None);
+        // the mouse's Status line says "Unsaved changes"
+        assert_eq!(said(&sent, &done, reply("d", Mouse)), None);
+        assert_eq!(said(&sent, &done, reply("other", Keyboard)), None);
     }
 
     #[test]
