@@ -13,6 +13,7 @@ export component QuitQuestion inherits Rectangle {
     TouchArea { } // swallows clicks on the page behind
 
     FocusScope {
+        focus-on-click: false; // a click beside the buttons leaves the focus on them
         // Tab stays between the two buttons: the page behind is out of use
         capture-key-pressed(e) => {
             if e.text == Key.Escape {
