@@ -185,7 +185,7 @@ touch /etc/udev/rules.d/70-rgbgui.rules
 ./install.sh --prefix /opt/rgbgui >/tmp/out 2>&1; grep -A1 "systemd reads only\|udev doesn't read\|^Start it" /tmp/out
 if grep "can open the devices\|app menu\|delete it" /tmp/out; then bad "PROMISES TOO MUCH"; else echo "promises no access and no menu entry, and leaves the rules in /etc alone"; fi
 SUDO_USER=tester ./install.sh >/tmp/out 2>&1; is "the same rules, installed in /usr/local, warnings" "$(grep -c "delete it" /tmp/out || true)" 1
-SUDO_USER=tester ./uninstall.sh >/tmp/out 2>&1; is "says that they stay" "$(grep "^If you put them" /tmp/out || true)" "If you put them there for RGB GUI: sudo rm /etc/udev/rules.d/70-rgbgui.rules"
+SUDO_USER=tester SUDO_COMMAND=./uninstall.sh ./uninstall.sh >/tmp/out 2>&1; is "says that they stay" "$(grep "^If you put them" /tmp/out || true)" "If you put them there for RGB GUI: sudo rm /etc/udev/rules.d/70-rgbgui.rules"
 if grep "lasts until a reboot" /tmp/out; then bad "SAYS THE ACCESS ENDS"; fi; rm /etc/udev/rules.d/70-rgbgui.rules
 ./uninstall.sh --prefix /opt/rgbgui >/dev/null 2>&1; snap >/tmp/after5
 is "left behind, less the prefix itself" "$(comm -3 /tmp/before5 /tmp/after5 | grep -v '/home/tester/.config\|^	/opt/rgbgui$')" ""
@@ -453,6 +453,12 @@ printf 'y\n' | script -qec ./install.sh /dev/null | tr -d '\r' >/tmp/out; is "as
 grep -A3 "<your user name>\|doesn't know" /tmp/out
 grep "^No login autostart for root" /tmp/out || bad "SAYS THERE IS NONE AT ALL"
 grep "^SUDO_USER=.* --autostart$" /tmp/out || bad "THE COMMAND ISN'T ALONE ON ITS LINE" # (#820)
+if grep "sudo \|doas " /tmp/out; then bad "SUDO IN A ROOT SHELL"; fi # (#932)
+is "in the text of every case" "$(grep -n "sudo [a-z./]" install.sh uninstall.sh | grep -v ":[0-9]*: *#\|Usage: \|pass it on: \|through sudo or doas" || true)" ""
+for how in "sudo SUDO_USER=tester SUDO_COMMAND=./install.sh" "doas DOAS_USER=tester"; do
+    # shellcheck disable=SC2086 # one word each
+    env ${how#* } ./install.sh >/tmp/out 2>&1; is "commands with ${how%% *}" "$(grep -c "^${how%% *} systemctl enable\| run ${how%% *} ./install.sh --autostart" /tmp/out || true)" 2
+done
 test -e /root/.config/autostart/rgbgui-apply.desktop && bad "SET UP FOR ROOT" || echo "nothing set up for root"
 runuser -u tester -- mkdir -p /home/tester/.config/rgbgui
 ./uninstall.sh --purge >/tmp/out 2>&1; grep -A1 "doesn't know\|No settings" /tmp/out
@@ -464,9 +470,19 @@ SUDO_USER=tester ./install.sh --autostart >/dev/null 2>&1; ./install.sh --prefix
 grep -q "^If yours, ~/.config/autostart/rgbgui-apply.desktop" /tmp/out || bad "DOESN'T NAME THE USER'S ENTRY"
 is "how to restore with the other copy, times said" "$(grep -c "^To restore your settings at login with the other install, /usr/bin/rgbgui" /tmp/out || true)" 1
 if grep "wants/rgbgui-apply.service" /tmp/out; then bad "NAMES A LINK THE OTHER COPY CAN USE"; fi
-rm -f "$a"; run=$(sed -n "s/^SUDO_USER=<your user name> \(.* --autostart\)$/SUDO_USER=tester \1 --prefix \/usr/p" /tmp/out)
+rm -f "$a"; run=$(sed -n "s/^SUDO_USER=<your user name> \(.* --autostart\)$/SUDO_USER=tester \1/p" /tmp/out)
 eval "${run:-false}" >/dev/null 2>&1 || bad "NO COMMAND FOR A PLAIN SU, OR IT FAILED: $run"
 is "that command's entry" "$(stat -c %U "$a" 2>&1) $(entry)" "tester Exec=/usr/bin/rgbgui --apply"
+if test -e /usr/local/bin/rgbgui; then bad "THE COMMAND BROUGHT THE REMOVED COPY BACK"; fi # (#932)
+echo "-- the same by sudo, from its root shell, and by doas; and with the other copy from pacman (#932)"
+for how in "sudo SUDO_USER=tester SUDO_COMMAND=./uninstall.sh" "SUDO_USER=tester SUDO_USER=tester SUDO_COMMAND=/bin/bash" "doas DOAS_USER=tester"; do
+    SUDO_USER=tester ./install.sh --autostart >/dev/null 2>&1
+    # shellcheck disable=SC2086 # one word each
+    env ${how#* } ./uninstall.sh >/tmp/out 2>&1; run=$(grep -- "--autostart$" /tmp/out || true); is "its command" "$run" "${how%% *} ./install.sh --prefix /usr --autostart"
+done
+SUDO_USER=tester ./install.sh --autostart >/dev/null 2>&1; printf '#!/bin/sh\n[ "$*" = "-Qqo /usr/bin/rgbgui" ]\n' >/tmp/stub/pacman; chmod +x /tmp/stub/pacman
+SUDO_USER=tester ./uninstall.sh >/tmp/out 2>&1; rm /tmp/stub/pacman; grep "^run this as yourself: systemctl --user enable rgbgui-apply.service" /tmp/out || bad "NO COMMAND FOR THE PACKAGE"
+if grep "install.sh --" /tmp/out; then bad "INSTALLS OVER PACMAN'S FILES"; fi
 if test -e /root/.config/autostart/rgbgui-apply.desktop; then bad "SET UP FOR ROOT"; fi
 ./install.sh --autostart >/dev/null 2>&1; ./uninstall.sh >/tmp/out 2>&1
 is "root's own entry went too, times said" "$(grep -c "^To restore your settings at login with the other" /tmp/out || true)" 1

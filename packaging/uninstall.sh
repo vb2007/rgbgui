@@ -42,6 +42,11 @@ if [ "$(id -u)" -ne 0 ]; then
     echo "Run it as root: sudo $0" >&2
     exit 1
 fi
+# As in install.sh: the commands printed below run as they stand, also in a root shell (#932).
+case ${SUDO_COMMAND:-} in
+    *install.sh*) sudo="sudo " ;;
+    *) sudo=${DOAS_USER:+doas } ;;
+esac
 
 # The fan helper first: stopping it hands every fan back (ExecStopPost runs --restore); the
 # explicit --restore covers a helper that was started by hand. But the units can be those of
@@ -129,7 +134,7 @@ if [ -z "$other" ]; then
     other=$(unit_program)
     if [ -n "$other" ]; then
         echo "The fan helper of another install, $other, is off now. To turn it on:"
-        echo "sudo systemctl enable --now $units"
+        echo "${sudo}systemctl enable --now $units"
     fi
 fi
 
@@ -218,13 +223,20 @@ if [ -n "$home" ]; then
     fi
 fi
 login_with_other() {
-    run="./install.sh --autostart"
-    # after a plain su, install.sh would set it up for root (#910)
-    if [ "$user" = root ]; then run="SUDO_USER=<your user name> $run"; fi
     echo "To restore your settings at login with the other install, $other,"
-    echo "run its install.sh like this, with the --prefix you gave it:"
+    # never install.sh over pacman's files
+    if pacman -Qqo "$other" >/dev/null 2>&1; then
+        echo "run this as yourself: systemctl --user enable rgbgui-apply.service"
+        return 0
+    fi
+    # the program's path, or its fan helper's
+    dir=${other%/bin/rgbgui}
+    run="./install.sh --prefix ${dir%/lib/rgbgui/rgbgui-fand} --autostart"
+    # after a plain su, install.sh would set it up for root (#910)
+    if [ "$user" = root ]; then run="SUDO_USER=<your user name> $run"; else run="${sudo:-SUDO_USER=$user }$run"; fi
+    echo "if it came as a package, run this as yourself: systemctl --user enable rgbgui-apply.service"
+    echo "If you installed it with install.sh, run this in the folder of its release:"
     echo "$run"
-    echo "If it came as a package, run this as yourself instead: systemctl --user enable rgbgui-apply.service"
 }
 if [ -n "$removed" ] && [ -n "$other" ]; then
     echo "It started this copy."
@@ -240,7 +252,7 @@ settings() {
         if as_user rm -rf -- "$config"; then
             echo "Deleted your settings in $config."
         else
-            echo "warning: couldn't delete $config as $user; if it's really yours, run: sudo rm -rf $config" >&2
+            echo "warning: couldn't delete $config as $user; if it's really yours, run: ${sudo}rm -rf $config" >&2
         fi
     elif [ -n "$other" ]; then
         echo "Kept your settings in $config."
@@ -286,7 +298,7 @@ else
     done
     if [ -n "$left" ]; then
         echo "RGB GUI is uninstalled, but these are still there and count at every boot:$left"
-        echo "If you put them there for RGB GUI: sudo rm$left"
+        echo "If you put them there for RGB GUI: ${sudo}rm$left"
     else
         echo "RGB GUI is uninstalled. The device access it gave lasts until a reboot (or a replug, for USB"
         echo "devices), and i2c-dev stays loaded until the next reboot."
