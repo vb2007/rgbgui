@@ -144,7 +144,7 @@ While it's on, RGB GUI runs PipeWire's own filter as a child process, and WirePl
 
 ### Keyboard: AJAZZ AK820 MAX
 
-The version with magnetic switches, on its cable (USB `3151:4015`).
+The version with magnetic switches, on its cable (USB `3151:4015`). Other keyboards use the same USB number; the app says that they aren't supported and changes nothing on them.
 
 **Lighting**
 
