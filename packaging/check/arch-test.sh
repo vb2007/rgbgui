@@ -64,6 +64,12 @@ desktop-file-validate /usr/share/applications/io.github.vb2007.rgbgui.desktop ||
 units="rgbgui-fand.socket rgbgui-fand.service"
 out=$(cd /usr/lib/systemd/system && systemd-analyze verify $units 2>&1) || out="$out rc=$?"
 is "systemd-analyze verify" "$out" ""
+echo "-- the user unit for the login (#756)"
+is "starts" "$(grep ^ExecStart= /usr/lib/systemd/user/rgbgui-apply.service)" "ExecStart=/usr/bin/rgbgui --apply"
+mkdir -p -m 700 /tmp/run; out=$(XDG_RUNTIME_DIR=/tmp/run systemd-analyze --user verify /usr/lib/systemd/user/rgbgui-apply.service 2>&1) || out="$out rc=$?"
+is "verify" "$out" ""
+is "links" "$(find /etc/systemd /home -name 'rgbgui-apply*')" ""
+runuser -u tester -- env HOME=/home/tester SYSTEMD_OFFLINE=1 /usr/bin/systemctl --user enable rgbgui-apply.service 2>&1 || bad "THE COMMAND FAILS"
 
 echo "== libraries: those it's linked with, and those it loads itself"
 if ldd /usr/bin/rgbgui /usr/lib/rgbgui/rgbgui-fand | grep "not found"; then bad "A LIBRARY IS MISSING"; fi
@@ -88,9 +94,15 @@ is "altered files" "$(pacman -Qkk rgbgui 2>&1 | grep -v ' 0 altered files')" ""
 
 echo "== remove"
 : >/tmp/systemctl.log
-pacman -R --noconfirm rgbgui 2>&1 || bad "REMOVE FAILED"
+pacman -R --noconfirm rgbgui >/tmp/out 2>&1 || bad "REMOVE FAILED"
+cat /tmp/out
 grep fand /tmp/systemctl.log || true
 grep -q '^stop .*program there: yes' /tmp/systemctl.log || bad "THE HELPER WASN'T STOPPED BEFORE ITS PROGRAM WENT"
+echo "-- the user unit, turned on before: the command it names removes the link"
+link=/home/tester/.config/systemd/user/graphical-session.target.wants/rgbgui-apply.service
+test -L $link || bad "IT WASN'T ON"
+runuser -u tester -- env HOME=/home/tester sh -c "$(sed -n 's/^yourself: //p' /tmp/out)" || bad "THE COMMAND FAILS"
+if test -L $link; then bad "THE LINK IS STILL THERE"; fi; rm -rf /home/tester/.config
 is "left behind" "$(snap | comm -3 /tmp/before -)" ""
 getent group rgbgui >/dev/null && echo "rgbgui group kept, as it says"
 
