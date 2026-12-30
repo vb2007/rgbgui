@@ -529,8 +529,11 @@ fn key_label(slot: usize) -> Option<(&'static str, &'static str)> {
 }
 
 /// A key's name for messages: `The "F10" key`, `The left "Shift" key`; `This key` for a slot
-/// that isn't a key.
+/// that isn't a key. `The knob` for its press and turns.
 fn key_name(slot: usize) -> String {
+    if KNOB.iter().any(|k| usize::from(k.2) == slot) {
+        return "The knob".into();
+    }
     key_label(slot).map_or("This key".into(), |(side, label)| {
         format!("The {side}\"{label}\" key")
     })
@@ -1437,7 +1440,8 @@ fn dks_controls(host: &Host) -> Vec<Control> {
                     .collect(),
             },
         )
-        .group("Switches"),
+        .group("Switches")
+        .help("Set the key to DKS under Key mode first."),
     ]
 }
 
@@ -1474,10 +1478,9 @@ pub fn controls_for(revision: &str, state: &State, host: &Host) -> Vec<Control> 
         } else {
             "Apply in the Custom preset only"
         };
-        let mut note = Control::new("hall_note", "Per-key values", Kind::Readout(text.into()));
-        if custom {
-            note = note.help(HALL_NOTE);
-        }
+        // its help in every preset, so the rows below stay where they are
+        let note =
+            Control::new("hall_note", "Per-key values", Kind::Readout(text.into())).help(HALL_NOTE);
         controls.insert(at + 1, note.group("Switches"));
     }
     if state.profile != 0 {
@@ -1491,9 +1494,6 @@ pub fn controls_for(revision: &str, state: &State, host: &Host) -> Vec<Control> 
                 // Layer 2's own ids: several keys arrive as one command each, with reads between
                 // them that follow the board, so only the id says which layer was shown.
                 c.id = c.id.replacen("hall_", "hall2_", 1);
-                if c.id == "hall2_mode" {
-                    c.help = None; // it explains DKS, which layer 2 doesn't have
-                }
             }
         }
     }
@@ -1685,7 +1685,7 @@ fn all_controls(revision: &str, state: &State, host: &Host) -> Vec<Control> {
         readout(
             "layer_settings",
             "Layer 2 settings",
-            "Preset and key modes: set on Layer 1".into(),
+            "Preset, toggle, mod-tap and DKS: set on Layer 1".into(),
             "Keys",
         ),
         Control::new(
@@ -1710,7 +1710,8 @@ fn all_controls(revision: &str, state: &State, host: &Host) -> Vec<Control> {
             ),
         )
         .group("Switches")
-        .help("DKS (dynamic keystroke) gives a key up to 4 actions along its travel."),
+        // the same on both layers, so the rows below stay where they are
+        .help("DKS (dynamic keystroke, on Layer 1) gives a key up to 4 actions along its travel."),
         Control::new(
             "hall_mt_time",
             "Mod-tap hold time",
@@ -1724,7 +1725,8 @@ fn all_controls(revision: &str, state: &State, host: &Host) -> Vec<Control> {
                 options: vec![],
             },
         )
-        .group("Switches"),
+        .group("Switches")
+        .help("Used by keys in the Mod-tap key mode."),
         // the hold is layer 1's own action, so it stays the key's action (see plan_bindings)
         Control::new(
             "hall_mt_note",
@@ -1749,13 +1751,15 @@ fn all_controls(revision: &str, state: &State, host: &Host) -> Vec<Control> {
             "Rapid trigger, press",
             per_key_value(hall, |k| f32::from(k.rt_press) / 10.0, RT_STEP, &[]),
         )
-        .group("Switches"),
+        .group("Switches")
+        .help("Used by keys in the Rapid trigger key mode."),
         Control::new(
             "hall_rt_release",
             "Rapid trigger, release",
             per_key_value(hall, |k| f32::from(k.rt_release) / 10.0, RT_STEP, &[]),
         )
-        .group("Switches"),
+        .group("Switches")
+        .help("Used by keys in the Rapid trigger key mode."),
         Control::new(
             "debounce",
             "Debounce",
@@ -3019,17 +3023,12 @@ pub fn write_key_slot_then<T: Transport, C: Clock>(
     for (i, c) in after.chunks(4).enumerate() {
         map[usize::from(page) * 16 + i] = [c[0], c[1], c[2], c[3]];
     }
-    let moved: Vec<usize> = (0..16)
-        .map(|i| usize::from(page) * 16 + i)
-        .filter(|&i| {
-            i != usize::from(slot)
-                && after[(i % 16) * 4..(i % 16) * 4 + 4] != fresh[(i % 16) * 4..(i % 16) * 4 + 4]
-        })
-        .collect();
-    if !moved.is_empty() {
+    let moved = (0..16)
+        .any(|i| i != usize::from(slot % 16) && after[i * 4..i * 4 + 4] != fresh[i * 4..i * 4 + 4]);
+    if moved {
         // the page hasn't shown those, so the batch's next key mustn't replace one
         let e = stored.changed(layer);
-        return Err(io::Error::other(format!("{e} (slots {moved:?})")));
+        return Err(after_write(e));
     }
     stored.layers[layer.index()] = Some(map);
     let landed = map[usize::from(slot)];
@@ -3038,7 +3037,9 @@ pub fn write_key_slot_then<T: Transport, C: Clock>(
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!(
-                "the keyboard kept {landed:02x?} in {} slot {slot}, not {code:02x?}",
+                "{} didn't keep its new action on \"{}\"; the key map shows what it has now. \
+                 Try again",
+                key_name(slot.into()),
                 layer.label()
             ),
         ));
@@ -3082,7 +3083,10 @@ pub fn write_macro<T: Transport, C: Clock>(
     if got.as_ref() != Some(&want) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("macro {} read back as {got:?}", slot + 1),
+            format!(
+                "macro {} wasn't stored as it was sent; check its steps, then save it again",
+                slot + 1
+            ),
         ));
     }
     Ok(())
@@ -5189,6 +5193,10 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
                 let layer = Layer::from_id(id).expect("matched");
                 let slot = keymap_keys().get(*i).ok_or_else(invalid)?.1;
                 let code = self.actions.encode(action, layer, slot)?;
+                // before the mode: no mode lets these keys take one
+                if layer.aux() && code != [0; 4] && layer.write(slot, code).is_none() {
+                    return Err(layer.refusal());
+                }
                 let mode = self.known_mode(slot);
                 let uses = match layer {
                     Layer::Tap1 => mode == Some(MOD_TAP) || mode == Some(DKS),
@@ -7667,6 +7675,16 @@ mod tests {
             e.to_string(),
             "this action needs the key in Mod-tap or DKS mode (set with this app)"
         );
+        // Esc, Fn and the knob take none in any mode, so they aren't told to set one (#755)
+        let i = |slot: u8| keymap_keys().iter().position(|(_, s)| *s == slot).unwrap();
+        for slot in [0, 65, 53, 90, 91] {
+            for layer in Layer::AUX {
+                let sleep = Value::Action(i(slot), Action::Keys(vec![0x0007_002C]));
+                let e = dev.set(layer.id(), &sleep).unwrap_err().to_string();
+                assert!(e.contains("take no extra actions"), "{slot}: {e}");
+            }
+        }
+        assert!(sim_sets(&dev).is_empty());
     }
 
     /// A simulated keyboard sharing `key`'s marks, as after a restart.
@@ -10951,8 +10969,29 @@ mod tests {
         let note = &c.iter().find(|c| c.id == "layer_settings").unwrap().kind;
         assert_eq!(
             note,
-            &Kind::Readout("Preset and key modes: set on Layer 1".into())
+            &Kind::Readout("Preset, toggle, mod-tap and DKS: set on Layer 1".into())
         );
+    }
+
+    /// #755: rows appear and go with neither the preset nor the key layer, nor do their help
+    /// texts, or the page would jump under the pointer once the keyboard has answered.
+    #[test]
+    fn the_switch_rows_keep_their_help() {
+        let helps = |hall_preset, profile| {
+            let state = State {
+                hall_preset,
+                profile,
+                ..captured_state()
+            };
+            let c = controls_for("1.13", &state, &Host::default());
+            c.into_iter()
+                .filter(|c| c.group.as_deref() == Some("Switches"))
+                .map(|c| (c.label, c.help))
+                .collect::<Vec<_>>()
+        };
+        let custom = helps(CUSTOM_PRESET, 0);
+        assert_eq!(custom, helps(0, 0));
+        assert_eq!(custom, helps(CUSTOM_PRESET, 4));
     }
 
     #[test]
@@ -12411,7 +12450,14 @@ mod tests {
         let mut stored = Stored::new();
         stored.layers[0] = Some(base);
         let mut l = link(&[rev, &before, &before, rev, &before, &before]);
-        assert!(write_key_slot(&mut l, &mut stored, Layer::Base1, 60, [0, 0, 0x73, 0]).is_err());
+        let e = write_key_slot(&mut l, &mut stored, Layer::Base1, 60, [0, 0, 0x73, 0]);
+        let e = e.unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData, "a restore goes on");
+        assert!(
+            e.to_string()
+                .starts_with("The \"F10\" key didn't keep its new action on \"Layer 1\";"),
+            "{e}"
+        );
         assert_eq!(
             stored.layers[0].unwrap()[60],
             base[60],
@@ -12433,7 +12479,11 @@ mod tests {
         let mut l = link(&[rev, &before, &before, rev, &both, &both]);
         let err =
             write_key_slot(&mut l, &mut stored, Layer::Base1, 60, [0, 0, 0x73, 0]).unwrap_err();
-        assert!(err.to_string().contains("[61]"), "{err}");
+        assert_eq!(
+            err.to_string(),
+            "Layer 1 changed on the keyboard; reloading"
+        );
+        assert!(!is_refusal(&err), "the key itself was written");
         assert_eq!(stored.layers[0], None, "61 isn't replaced unseen (#445)");
     }
 
@@ -12500,7 +12550,12 @@ mod tests {
             replies.extend([rev, p.as_str(), p.as_str()]);
         }
         let mut l = link(&replies);
-        assert!(write_macro(&mut l, &mut Stored::new(), 49, 1, &steps).is_err());
+        // without its steps: they can be something private, and a screen reader reads it out
+        let e = write_macro(&mut l, &mut Stored::new(), 49, 1, &steps).unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            "macro 50 wasn't stored as it was sent; check its steps, then save it again"
+        );
     }
 
     #[test]
