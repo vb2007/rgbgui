@@ -164,7 +164,7 @@ export component PicturePicker inherits VerticalLayout {
         Preview {
             title: "Sent to " + root.slot-name + " this session";
             source: Backend.picture-sent(root.device, root.control, root.slot, Backend.picture-generation);
-            empty: "Nothing sent here this session. The device can't show what it stores.";
+            empty: "No whole picture sent here this session. The device can't show what it stores.";
             side: root.side;
             description: "The picture sent to " + root.slot-name + " this session";
         }
