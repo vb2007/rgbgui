@@ -111,7 +111,7 @@ if [ "$user" != root ]; then
 fi
 home=$(getent passwd "$user" | cut -d: -f6)
 config=$home/.config
-if [ "$user" != root ] && [ -n "${XDG_CONFIG_HOME:-}" ]; then
+if [ "$user" != root ] && [ -n "${XDG_CONFIG_HOME:-}" ] && [ "${XDG_CONFIG_HOME#/}" != "$XDG_CONFIG_HOME" ]; then
     case $(realpath -ms -- "$XDG_CONFIG_HOME") in
         "$home"/*) config=$XDG_CONFIG_HOME ;;
     esac
@@ -157,7 +157,7 @@ if [ "$user" = root ]; then
     at_login="When root logs in, $entry restores root's saved device settings."
     group="
 The installer doesn't know your user name, so it added nobody to the rgbgui group, which the fan
-helper needs. To add yourself: usermod -aG rgbgui <your user name>"
+helper needs. To add yourself: /usr/sbin/usermod -aG rgbgui <your user name>"
 else
     again="sudo $again"
 fi
@@ -165,16 +165,21 @@ at_login="$at_login Desktops that
 follow XDG autostart (GNOME, KDE, Xfce, and Hyprland when started with uwsm) run it; with
 others, run rgbgui --apply from their own config (the README has the lines for Hyprland)."
 off="No login autostart: run $again to restore saved settings at login."
-# The first program of another copy in the entry, also inside another command. Read as the user, and
-# only its start, as in uninstall.sh's starts_ours.
+# The program of another copy in the entry, also inside another command; nothing if it names this one
+# too, as the other path can be a folder or a log then. Read as the user, and only its start, as in
+# uninstall.sh's starts_ours.
 other_copy() {
     ours=$(realpath -m -- "$prefix/bin/rgbgui")
-    as_user head -c 65536 -- "$entry" | grep -aE '^(Try)?Exec[[:space:]]*=' |
-        grep -aoE '[A-Za-z0-9._/-]+' | while read -r word; do
+    first=
+    for word in $(as_user head -c 65536 -- "$entry" | grep -aE '^(Try)?Exec[[:space:]]*=' |
+        grep -aoE '[A-Za-z0-9._/-]+'); do
         case $word in
-            /*/rgbgui) if [ "$(realpath -m -- "$word")" != "$ours" ]; then echo "$word"; break; fi ;;
+            /*/rgbgui)
+                if [ "$(realpath -m -- "$word")" = "$ours" ]; then return 0; fi
+                first=${first:-$word} ;;
         esac
     done
+    echo "$first"
 }
 # Without an option, an entry that's on stays as it is, with what the user changed in it, unless it
 # starts another copy (#649). One turned off in the desktop is left alone too.
