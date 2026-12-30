@@ -2428,8 +2428,13 @@ async fn refusal_keeps_focus(ui: &AppWindow, fn_led: i32) {
         keys.iter().filter(|k| k.selected).count()
     };
     press(ui, &format!("mock:keyboard/key-mode/{fn_led}"));
-    let apply = by_label(ui, "Apply Key mode to selected keys");
-    apply.single_click(PointerEventButton::Left).await;
+    // reached with Tab from the box before it: a click doesn't give a button the focus
+    let value_box = by_label(ui, "Key mode for selected keys");
+    value_box.single_click(PointerEventButton::Left).await;
+    press_key(Key::Escape);
+    press_key(Key::Tab);
+    sleep(Duration::from_millis(50)).await; // `changed` handlers run on the next turn
+    press_key(Key::Return);
     until("refused", &refused).await;
     frame();
     sleep(Duration::from_millis(50)).await;
