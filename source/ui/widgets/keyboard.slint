@@ -354,7 +354,7 @@ export component KeyboardEditor inherits VerticalLayout {
                     border-width: 1px;
                     border-color: Theme.border;
                     accessible-role: button;
-                    accessible-label: (root.noun == "key" ? "Key " : "Button ") + k.label;
+                    accessible-label: (root.noun == "key" ? "Key " : "Button ") + k.name;
                     accessible-id: root.aid + "/" + k.led;
                     accessible-value: root.value-of(k);
                     // AT-SPI drops string values (#151), so the description says the value too.
@@ -430,7 +430,7 @@ export component KeyboardEditor inherits VerticalLayout {
     // Small keys cut their name and value short: the key under the pointer, else the one
     // under the keyboard cursor, shows here in full.
     if root.keys.length > 0: Text {
-        text: root.unavailable != "" ? "Unavailable: " + root.unavailable : root.keys[root.shown].label + ": " + root.value-of(root.keys[root.shown]) + (root.keys[root.shown].pending ? " (being written)" : "");
+        text: root.unavailable != "" ? "Unavailable: " + root.unavailable : root.keys[root.shown].name + ": " + root.value-of(root.keys[root.shown]) + (root.keys[root.shown].pending ? " (being written)" : "");
         color: Theme.muted;
         wrap: word-wrap;
     }

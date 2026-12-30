@@ -377,7 +377,7 @@ fn unsaved(ui: &AppWindow, drivers: &HashMap<String, String>) -> String {
         && let Some(grid) = find(&backend.get_devices(), &edit.device, &edit.control)
     {
         let key = grid.keys.row_data(index(edit.key)).unwrap_or_default();
-        let what = format!("changes to {}, key {}", grid.label, key.label);
+        let what = format!("changes to {}, key {}", grid.label, key.name);
         lost.push(on(&edit.device, &what));
     }
     lost.join("\n")
@@ -2118,7 +2118,7 @@ fn control(c: model::Control) -> Control {
         Kind::PerKey { keys, colors } => {
             out.kind = ControlKind::PerKey;
             (out.cols, out.rows) = extent(&keys);
-            out.keys = model(keys.into_iter().map(|k| Key {
+            out.keys = named(keys.into_iter().map(|k| Key {
                 color: maybe(colors.get(k.led_index).copied().flatten()),
                 ..key(k)
             }));
@@ -2137,7 +2137,7 @@ fn control(c: model::Control) -> Control {
             (out.min, out.max, out.step) = (min, max, step);
             out.unit = unit.into();
             out.options = model(options.into_iter().map(SharedString::from));
-            out.keys = model(keys.into_iter().map(|k| {
+            out.keys = named(keys.into_iter().map(|k| {
                 // NaN (or no entry) means the device can't report this key's value.
                 let value = values.get(k.led_index).copied().unwrap_or(f32::NAN);
                 Key {
@@ -2175,7 +2175,7 @@ fn control(c: model::Control) -> Control {
             out.kind = ControlKind::KeyMap;
             (out.cols, out.rows) = extent(&keys);
             out.max = max_keys as f32;
-            out.keys = model(keys.into_iter().enumerate().map(|(i, k)| Key {
+            out.keys = named(keys.into_iter().enumerate().map(|(i, k)| Key {
                 text: keymap::action_text(actions.get(i).and_then(Option::as_ref), &options).into(),
                 // key maps are indexed by position; led_index may repeat (the knob)
                 led: i as i32,
@@ -2238,7 +2238,7 @@ fn control(c: model::Control) -> Control {
             out.kind = ControlKind::KeyGrid;
             (out.cols, out.rows) = extent(&keys);
             let n = rows.len() * cols.len();
-            out.keys = model(keys.into_iter().enumerate().map(|(i, k)| {
+            out.keys = named(keys.into_iter().enumerate().map(|(i, k)| {
                 Key {
                     text: match values.get(i) {
                         Some(Some(_)) => "set",
@@ -2266,6 +2266,23 @@ fn control(c: model::Control) -> Control {
         }
     }
     out
+}
+
+/// The keys with their names: the label, with the side where two keys share one (Shift, Ctrl).
+fn named(keys: impl Iterator<Item = Key>) -> ModelRc<Key> {
+    let mut keys: Vec<Key> = keys.collect();
+    let places: Vec<_> = keys.iter().map(|k| (k.label.clone(), k.x)).collect();
+    for k in &mut keys {
+        let twins: Vec<f32> = (places.iter().filter(|p| p.0 == k.label))
+            .map(|p| p.1)
+            .collect();
+        k.name = match twins[..] {
+            [a, b] if a != b && k.x == a.min(b) => format!("Left {}", k.label).into(),
+            [a, b] if a != b => format!("Right {}", k.label).into(),
+            _ => k.label.clone(),
+        };
+    }
+    model(keys)
 }
 
 fn key(k: model::Key) -> Key {
@@ -2492,6 +2509,20 @@ mod tests {
         let keys: Vec<Key> = c.keys.iter().collect();
         assert_eq!((keys[0].led, rgb(keys[0].color)), (1, [0, 255, 0]));
         assert_eq!((keys[1].led, rgb(keys[1].color)), (0, [255, 0, 0]));
+    }
+
+    #[test]
+    fn two_keys_with_one_label_are_named_by_their_side() {
+        let key = |label: &str, x| Key {
+            label: label.into(),
+            x,
+            ..Default::default()
+        };
+        let keys = [("Shift", 12.0), ("Z", 2.0), ("Shift", 0.0), ("Fn", 1.0)];
+        let named = named(keys.iter().map(|&(label, x)| key(label, x)));
+        let names: Vec<_> = named.iter().map(|k| k.name).collect();
+        assert_eq!(names, ["Right Shift", "Z", "Left Shift", "Fn"]);
+        assert_eq!(named.row_data(0).unwrap().label, "Shift", "the cap");
     }
 
     #[test]
