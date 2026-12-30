@@ -483,8 +483,9 @@ fn sensors(root: &Path, stuck: &mut Stuck) -> Vec<Control> {
             }
         }
     }
-    // a silent chip may have fans
-    if !silent && !out.iter().any(|c| c.id.contains("/fan")) {
+    // a silent chip may have fans, and so may a sleeping graphics card
+    let fans = |c: &Control| c.id.contains("/fan") || c.id.ends_with("/asleep");
+    if !silent && !out.iter().any(fans) {
         out.push(
             Control::new(
                 "no_fans",
@@ -519,8 +520,17 @@ fn from_load<A: nvml::Api + 'static>(r: io::Result<A>) -> Nvidia {
 
 /// A laptop's runtime-suspended GPU. Reading this sysfs file doesn't wake it; NVML would.
 fn asleep(gpu: &str) -> bool {
-    let power = Path::new("/sys/bus/pci/devices").join(gpu).join("power");
-    read(&power, "runtime_status").as_deref() == Some("suspended")
+    suspended(&Path::new("/sys/bus/pci/devices").join(gpu))
+}
+
+fn suspended(device: &Path) -> bool {
+    read(device, "power/runtime_status").as_deref() == Some("suspended")
+}
+
+/// The same for a sensor chip's `device`, if that's a PCI graphics card (class 03): reading an
+/// AMD card's sensors wakes it, or fails on newer kernels.
+pub(crate) fn gpu_asleep(device: &Path) -> bool {
+    read(device, "class").is_some_and(|c| c.starts_with("0x03")) && suspended(device)
 }
 
 /// Temperature and fans of each NVIDIA GPU in `gpus`, or the note on why there are none.
@@ -678,6 +688,16 @@ fn read_chip(dir: &Path, name: &str, group: &str) -> Vec<Control> {
     let chip = dir
         .file_name()
         .map_or(name.to_string(), |n| n.to_string_lossy().into());
+    if gpu_asleep(&dir.join("device")) {
+        return vec![
+            Control::new(
+                &format!("{chip}/asleep"),
+                "Graphics card",
+                Kind::Readout("GPU asleep".into()),
+            )
+            .group(group),
+        ];
+    }
     channels(dir)
         .into_iter()
         .map(|(kind, n)| {
@@ -880,6 +900,36 @@ mod tests {
         let get = |id: &str| readout(c.iter().find(|c| c.id == id).unwrap()).to_string();
         assert_eq!(get("no_fans"), "no fan sensors in hwmon");
         fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A sleeping graphics card's files wake it when read; here the read would block.
+    #[test]
+    fn a_sleeping_graphics_card_isnt_read() {
+        let chips: [(&str, &[(&str, &str)]); 2] = [
+            ("hwmon1", &[("name", "amdgpu")]),
+            ("hwmon1/device/power", &[("runtime_status", "suspended")]),
+        ];
+        let root = fake("asleep", &chips);
+        let pipe = root.join("hwmon1/temp1_input");
+        let path = std::ffi::CString::new(pipe.to_str().unwrap()).unwrap();
+        // SAFETY: a valid path.
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        let shown = |class: &str| {
+            fs::write(root.join("hwmon1/device/class"), class).unwrap();
+            let c = sensors(&root, &mut Stuck::new());
+            let rows: Vec<String> = c
+                .iter()
+                .map(|c| format!("{}: {}", c.label, readout(c)))
+                .collect();
+            rows
+        };
+        assert_eq!(
+            shown("0x030000\n"),
+            ["Graphics card: GPU asleep"], // and not "no fan sensors": the card may have one
+        );
+        // another kind of device is read as before
+        assert_eq!(shown("0x010802\n"), ["Sensors: not answering"]);
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

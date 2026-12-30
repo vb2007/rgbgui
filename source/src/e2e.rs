@@ -1905,10 +1905,34 @@ async fn scenario() {
     crate::glue::bring_forward(&ui).unwrap();
     close();
     assert_eq!(quits.get(), 4);
+    crate::glue::bring_forward(&ui).unwrap();
+    // that GIF's preview (200 ms a frame) plays only in sight: in the tray and minimised, its
+    // timer would wake the app for nobody (#568)
+    select(&ui, "mock:keyboard").await;
+    let next = i_slint_core::platform::duration_until_next_timer_update;
+    let plays = || next().is_some_and(|t| t <= Duration::from_millis(200));
+    let playing = async || {
+        by_label(
+            &ui,
+            "The animation to upload, cropped and scaled to 128 × 128",
+        );
+        sleep(Duration::from_millis(300)).await; // other short timers are over
+        until("the preview plays", plays).await;
+    };
+    playing().await;
+    keep.set(true);
+    close();
+    until("the preview rests in the tray", || !plays()).await;
+    keep.set(false);
+    crate::glue::bring_forward(&ui).unwrap();
+    playing().await;
+    ui.window().set_minimized(true);
+    until("the preview rests, minimised", || !plays()).await;
+    ui.window().set_minimized(false);
+    playing().await;
     // an animation upload (#319): quitting asks first. A long one, as on a busy PC the steps up to
     // its cancelling take longer than the 3 s of the GIF loaded earlier.
     load_gif(&ui, 25).await;
-    crate::glue::bring_forward(&ui).unwrap();
     let uploading = || control(&ui, "mock:keyboard", "animation").on;
     let upload = || backend.invoke_animation_upload("mock:keyboard".into(), "animation".into());
     let cut_short = || {
