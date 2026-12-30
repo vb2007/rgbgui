@@ -154,12 +154,9 @@ export component KeyGridEditor inherits VerticalLayout {
                 changed has-focus => {
                     Backend.note-focus(root.aid + "/apply-key", self.has-focus);
                 }
-                // on while it applies (it does nothing then): off, it would lose the focus
-                enabled: root.enabled;
+                enabled: root.enabled && !Backend.grid-edit.applying;
                 clicked => {
-                    if !Backend.grid-edit.applying {
-                        Backend.grid-apply();
-                    }
+                    Backend.grid-apply();
                 }
             }
 

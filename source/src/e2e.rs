@@ -2826,14 +2826,15 @@ async fn refusal_keeps_cursor(ui: &AppWindow) {
         frame(ui);
         turn().await;
         key(ui, " ");
-        let colors = control(ui, "mock:motherboard", "dled1").colors;
-        let painted: Vec<_> = (0..)
-            .zip(colors.iter())
-            .filter(|(_, c)| *c == red)
-            .collect();
+        let painted = || -> Vec<usize> {
+            let colors = control(ui, "mock:motherboard", "dled1").colors;
+            (0..colors.row_count())
+                .filter(|i| colors.row_data(*i) == Some(red))
+                .collect()
+        };
         match fill {
-            false => assert_eq!(painted, [(3, red)], "the strip lost its cursor"),
-            true => assert_eq!(painted.len(), colors.row_count(), "Fill all lost the focus"),
+            false => assert_eq!(painted(), [3], "the strip lost its cursor"),
+            true => until("Fill all", || painted().len() == count as usize).await,
         }
         backend.invoke_keep_strip_brush("mock:motherboard/dled1".into(), brush);
     }
@@ -2854,14 +2855,14 @@ async fn refusal_keeps_cursor(ui: &AppWindow) {
         refuse(ui).await;
         backend.set_key_brush(red);
         key(ui, " ");
-        let keys = control(ui, "mock:keyboard", "keys").keys;
-        let painted: Vec<_> = keys.iter().filter(|k| k.color == red).collect();
+        let keys = || control(ui, "mock:keyboard", "keys").keys;
+        let painted = || -> Vec<i32> {
+            let red = |k: &crate::Key| k.color == red;
+            keys().iter().filter(red).map(|k| k.led).collect()
+        };
         match fill {
-            false => assert!(
-                painted.len() == 1 && painted[0].led == q,
-                "the keys lost their cursor"
-            ),
-            true => assert_eq!(painted.len(), keys.row_count(), "Fill all lost the focus"),
+            false => assert_eq!(painted(), [q], "the keys lost their cursor"),
+            true => until("Fill all", || painted().len() == keys().row_count()).await,
         }
         backend.set_key_brush(brush);
     }
@@ -2875,6 +2876,8 @@ async fn refusal_keeps_cursor(ui: &AppWindow) {
     press_key(Key::Escape);
     press_key(Key::Tab);
     turn().await;
+    // 100 ms first, so the button is seen while it applies
+    backend.invoke_trigger("mock:keyboard".into(), "save".into());
     press_key(Key::Return);
     until("refused", || keyboard_refused(ui)).await;
     frame(ui);
@@ -2893,8 +2896,9 @@ async fn long_banner_scrolls(ui: &AppWindow) {
     const STOP: &str = "status:mock:keyboard/message";
     let press_key = |k: Key| key(ui, &slint::SharedString::from(k));
     let size = ui.window().size();
-    (ui.window()).set_size(slint::LogicalSize::new(960.0, 520.0));
     select(ui, "mock:keyboard").await;
+    ui.global::<Backend>().set_page_y(0.0);
+    (ui.window()).set_size(slint::LogicalSize::new(960.0, 520.0));
     barrier(ui).await;
     let list = ui.global::<Backend>().get_devices();
     let row = devices(ui)
@@ -2912,11 +2916,17 @@ async fn long_banner_scrolls(ui: &AppWindow) {
             },
         );
     };
+    let long = "A long message that says what to do. ".repeat(40);
+    // only the banner's: nothing else on the page has the focus here
+    let ring = || {
+        let mut found = ElementHandle::find_by_element_type_name(ui, "FocusRing");
+        found.any(|e| e.size().width > 400.0)
+    };
     say("Short.");
     frame(ui);
     sleep(PAUSE).await;
     assert!(find(ui, STOP).is_none(), "a stop for a short message");
-    say(&"A long message that says what to do. ".repeat(40));
+    say(&long);
     frame(ui);
     sleep(PAUSE).await;
     press(ui, "device:mock:keyboard");
@@ -2926,14 +2936,27 @@ async fn long_banner_scrolls(ui: &AppWindow) {
     };
     let top = text();
     let page_y = ui.global::<Backend>().get_page_y();
+    press_key(Key::Tab); // About
     press_key(Key::Tab);
     sleep(PAUSE).await;
+    assert!(ring(), "Tab doesn't stop at the message");
     assert_eq!(text(), top, "the focus scrolled the message");
     press_key(Key::PageDown);
     until("the message scrolled", || text() < top).await;
     press_key(Key::PageUp);
     until("the message at its top", || text() == top).await;
     assert_eq!(ui.global::<Backend>().get_page_y(), page_y);
+    // the ring goes with the stop, and doesn't come back with the next long message
+    for message in ["Short.", &long] {
+        say(message);
+        frame(ui);
+        sleep(PAUSE).await;
+        assert!(
+            !ring(),
+            "a ring without the focus: {} letters",
+            message.len()
+        );
+    }
     list.set_row_data(row, device);
     ui.window().set_size(size);
 }
