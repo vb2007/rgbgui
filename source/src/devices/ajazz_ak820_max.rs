@@ -1568,7 +1568,7 @@ fn all_controls(revision: &str, state: &State, host: &Host) -> Vec<Control> {
         )
         .help(
             "Speed, colours and Direction are greyed out for effects without them. After a \
-             restart of RGB GUI, an effect you switch to may not get its old colours back.",
+             restart of RGB GUI, an effect you switch to may not get its old settings back.",
         )
         .group("Lighting"),
         Control::new(
@@ -2445,9 +2445,13 @@ impl Layer {
                 "on the Fn layer, the Fn key and the knob's turns keep their actions, no key can \
                  be Fn, and the knob can't run a macro while held"
             }
-            Layer::Tap1 | Layer::Dks3 | Layer::Dks4 => {
+            Layer::Tap1 => {
                 "Esc, Fn and the knob take no extra actions, and an extra action can't be Fn; \
                  other keys need the Mod-tap or DKS key mode"
+            }
+            Layer::Dks3 | Layer::Dks4 => {
+                "Esc, Fn and the knob take no extra actions, and an extra action can't be Fn; \
+                 other keys need the DKS key mode"
             }
         };
         refusal(io::ErrorKind::Unsupported, why)
@@ -2592,12 +2596,19 @@ impl Actions {
                 options.push(format!("Macro {} ({mode})", slot + 1));
             }
         }
-        for (c, _) in &self.unnamed {
+        for (c, from) in &self.unnamed {
             let known = SYSTEM.iter().find(|(_, code)| code == c);
-            options.push(known.map_or_else(
-                || format!("System {:02X} {:02X} {:02X} {:02X}", c[0], c[1], c[2], c[3]),
-                |(name, _)| name.to_string(),
-            ));
+            let code = format!("{:02X} {:02X} {:02X} {:02X}", c[0], c[1], c[2], c[3]);
+            // what it does isn't known: named by the one key it belongs to
+            let key = match from[..] {
+                [(Layer::Fn, slot)] => key_label(slot.into()),
+                _ => None,
+            };
+            options.push(match (known, key) {
+                (Some((name, _)), _) => name.to_string(),
+                (None, Some((side, key))) => format!("Fn + {side}{key} function ({code})"),
+                (None, None) => format!("System {code}"),
+            });
         }
         options
     }
@@ -3179,9 +3190,10 @@ pub fn keymap_controls(stored: &Stored, actions: &mut Actions) -> Vec<Control> {
     }
     let options = actions.options(); // after decoding, so new unnamed codes are in it
     for (layer, acts) in decoded {
-        let help = match Layer::AUX.contains(&layer) {
-            true => "Used by mod-tap and DKS keys only. Disabled means no extra action.",
-            false => "",
+        let help = match layer {
+            Layer::Tap1 => "Used by mod-tap and DKS keys only. Disabled means no extra action.",
+            Layer::Dks3 | Layer::Dks4 => "Used by DKS keys only. Disabled means no extra action.",
+            Layer::Base1 | Layer::Base2 | Layer::Fn => "",
         };
         controls.push(
             Control::new(
@@ -4540,10 +4552,20 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
         }
     }
 
+    /// After `KEY_MODES` couldn't be read: a fixed or restored file counts without a restart.
+    fn reload_marks(&mut self) {
+        if self.marks.is_none() {
+            self.marks = load_marks(&self.modes_key);
+            self.values = load_values(&self.modes_key, 0);
+            self.host.hall2_last = load_values(&self.modes_key, 4);
+        }
+    }
+
     /// The controls for `state`, from what's cached: no transfer.
     fn assemble(&mut self, revision: &str, state: &State) -> Vec<Control> {
         self.host.upload_ready = self.upload_ready();
         self.host.layers_same = layers_same(&self.stored);
+        self.reload_marks();
         self.recall_hall();
         let mut controls = controls_for(revision, state, &self.host);
         if self.marks.is_none()
@@ -4992,12 +5014,7 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
         }
         self.cached = false; // the read-back after a write reads the board
         let current = std::mem::take(&mut self.current);
-        if self.marks.is_none() {
-            // a fixed or restored file counts without a restart
-            self.marks = load_marks(&self.modes_key);
-            self.values = load_values(&self.modes_key, 0);
-            self.host.hall2_last = load_values(&self.modes_key, 4);
-        }
+        self.reload_marks();
         self.recall_hall();
         if self.state.is_none() {
             // after a factory reset; while the board is still busy, the read says so
@@ -5103,6 +5120,13 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
                     return Err(refusal(io::ErrorKind::WouldBlock, "one upload per 10 s"));
                 }
                 let (link, _) = self.link()?;
+                // a refusal, so the page doesn't call the stored picture incomplete
+                if link.transport.gone() {
+                    return Err(refusal(
+                        io::ErrorKind::NotConnected,
+                        "the keyboard was disconnected, so nothing was sent: try again",
+                    ));
+                }
                 link.upload_screen(&start, &pages)
                     .inspect_err(|_| self.drop_link())
             }
@@ -7505,6 +7529,45 @@ mod tests {
         assert!(dev.link.is_none());
     }
 
+    /// Unplugged before the first byte, the stored picture is whole: a refusal. After a page it
+    /// isn't known.
+    #[test]
+    fn a_picture_upload_to_an_unplugged_keyboard_is_refused_before_it_starts() {
+        let picture = Value::Picture(0, vec![[9u8; 3]; SCREEN_SIDE * SCREEN_SIDE]);
+        let mut dev = sim(&["a501"]);
+        dev.link().unwrap();
+        let sets = sent(&dev.link.as_ref().unwrap().0).len();
+        GONE.set(Some(libc::ENODEV));
+        let e = dev.set("screen_picture", &picture).unwrap_err();
+        GONE.set(None);
+        assert!(is_refusal(&e), "{e}");
+        assert_eq!(sent(&dev.link.as_ref().unwrap().0).len(), sets);
+        // nothing was sent, so no wait before the next try; this one is cut short
+        FAIL_SET.set(Some(op::SCREEN_DATA));
+        let e = dev.set("screen_picture", &picture).unwrap_err();
+        FAIL_SET.set(None);
+        assert!(!is_refusal(&e), "{e}");
+        assert!(dev.link.is_none());
+    }
+
+    /// Mod-tap keys use the taps map only, DKS keys all three.
+    #[test]
+    fn the_extra_maps_name_the_key_modes_that_use_them() {
+        let controls = keymap_controls(&Stored::new(), &mut Actions::default());
+        for (layer, mod_tap) in [
+            (Layer::Tap1, true),
+            (Layer::Dks3, false),
+            (Layer::Dks4, false),
+        ] {
+            let help = &controls.iter().find(|c| c.id == layer.id()).unwrap().help;
+            let refused = layer.refusal().to_string();
+            for text in [help.clone().unwrap(), refused] {
+                assert!(text.contains("DKS key"), "{text}");
+                assert_eq!(text.to_lowercase().contains("mod-tap"), mod_tap, "{text}");
+            }
+        }
+    }
+
     #[test]
     fn toggle_modes_encode_the_reviewed_records() {
         let toggle = |mode| {
@@ -8450,8 +8513,11 @@ mod tests {
         };
         let unknown = "Unknown: fix key-modes.conf or restore its .bak";
         assert_eq!(note(&mut dev), unknown);
-        // fixed: the next set() reads it again, no restart needed
+        // fixed: the next refresh reads it again, no change needed
         crate::config::save_in(KEY_MODES, &key, &Default::default()).unwrap();
+        assert_eq!(note(&mut dev), "As last set here");
+        assert_eq!(dev.marks, Some([Mark::default(); 128]));
+        // and so does the next set()
         let mut dev = restarted(&key, &["8500", "9d03"]);
         dev.marks = None;
         dev.set("hall_actuation", &Value::KeyValue(60, 1.5))
@@ -12466,7 +12532,9 @@ mod tests {
         assert_eq!(a, actions, "nothing new appended on a second decode");
         let options = actions.options();
         assert!(
-            options.iter().any(|o| o == "System 0D 02 01 00"),
+            options
+                .iter()
+                .any(|o| o == "Fn + Up function (0D 02 01 00)"),
             "brightness up keeps its code"
         );
         assert_eq!(
@@ -12858,13 +12926,17 @@ mod tests {
         // #786: named by what it does; one nobody has tried keeps its code
         assert_eq!(a.options().last().unwrap(), "Factory reset (hold)");
         a.decode([0x0A, 0x22, 0, 0], Layer::Fn, 46);
-        assert_eq!(a.options().last().unwrap(), "System 0A 22 00 00");
+        assert_eq!(a.options().last().unwrap(), "Fn + N function (0A 22 00 00)");
         let bt = a.decode([0x0E, 0, 0, 0], Layer::Fn, 8);
         assert!(a.encode(&bt, Layer::Base2, 8).is_err());
         // the same code read from a second slot may go back to either
         let again = a.decode([0x0E, 0, 0, 0], Layer::Fn, 14);
         assert_eq!(again, bt);
         assert!(a.encode(&bt, Layer::Fn, 14).is_ok() && a.encode(&bt, Layer::Fn, 8).is_ok());
+        // so it's no single key's, and neither is one from a base layer
+        assert_eq!(a.options().last().unwrap(), "System 0E 00 00 00");
+        a.decode([0x0A, 0x20, 0, 0], Layer::Base1, 34);
+        assert_eq!(a.options().last().unwrap(), "System 0A 20 00 00");
     }
 
     /// #852: the Fn layer's own functions can be put back after a restart, though the keyboard no
@@ -12883,7 +12955,7 @@ mod tests {
         let options = dev.actions.options();
         for (name, code, slot) in [
             ("Win key lock", [0x0A, 0x03, 0, 0], 17),
-            ("System 0E 00 01 00", [0x0E, 0, 1, 0], 14),
+            ("Fn + W function (0E 00 01 00)", [0x0E, 0, 1, 0], 14),
         ] {
             let action = Action::Named(options.iter().position(|o| o == name).expect(name));
             let on = |layer, slot| dev.actions.encode(&action, layer, slot);
