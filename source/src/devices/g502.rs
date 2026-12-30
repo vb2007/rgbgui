@@ -1148,10 +1148,8 @@ pub struct Session<T: Read + Write> {
     /// What the page says about a macro slot whose CRC is wrong, from the last scan, and
     /// whether our own save left it so.
     macro_note: Option<(String, bool)>,
-    /// Edits kept for another G502, which this one took the place of.
-    /// shortcut: one mouse's only, so unsaved edits here replace them when this one goes too;
-    /// keep them by unit if anyone swaps two mice with unsaved changes.
-    waiting: Option<Unsaved>,
+    /// Edits kept for other G502s, which this one took the place of: one for each mouse.
+    waiting: Vec<Unsaved>,
     /// Bindings read from the mouse that have no name, in the order first seen: the KeyMap
     /// options after the named actions and macro slots (append-only, as the model requires).
     customs: Vec<[u8; 4]>,
@@ -1201,8 +1199,8 @@ fn differ_beyond_lights(a: &Profile, b: &Profile) -> bool {
 fn unsaved<T: Read + Write>(session: &Option<Session<T>>, kept: &Kept) -> Option<String> {
     let kept = match session {
         Some(s) if s.cut.is_some() || differ_beyond_lights(&s.flash, &s.staged) => true,
-        Some(s) => s.waiting.as_ref().is_some_and(Unsaved::more_than_lights),
-        None => kept.unsaved.as_ref().is_some_and(Unsaved::more_than_lights),
+        Some(s) => s.waiting.iter().any(Unsaved::more_than_lights),
+        None => kept.unsaved.iter().any(Unsaved::more_than_lights),
     };
     kept.then(|| "changes not saved to the mouse".into())
 }
@@ -1214,7 +1212,7 @@ type CutSectors = HashMap<([u8; 4], u16), Vec<[u8; SECTOR_SIZE]>>;
 /// What outlives a session while the mouse can't be reached.
 #[derive(Default)]
 struct Kept {
-    unsaved: Option<Unsaved>,
+    unsaved: Vec<Unsaved>,
     cut_sectors: CutSectors,
     /// The last mouse, with its `on_page` and `changed`.
     unit: Option<[u8; 4]>,
@@ -1230,31 +1228,25 @@ const KEPT_FOR_OTHER: &str = "the unsaved changes are for the G502 that was conn
 
 impl<T: Read + Write> Session<T> {
     /// The unsaved edits, if there are any, to `resume` in the next session.
-    fn unsaved(self) -> Option<Unsaved> {
-        if !self.dirty() {
-            return self.waiting;
+    fn unsaved(mut self) -> Vec<Unsaved> {
+        if self.dirty() {
+            self.waiting.push(Unsaved {
+                unit: self.unit,
+                active: self.active,
+                flash: self.flash,
+                staged: self.staged,
+                customs: self.customs,
+                cut: self.cut,
+            });
         }
-        let ours = Unsaved {
-            unit: self.unit,
-            active: self.active,
-            flash: self.flash,
-            staged: self.staged,
-            customs: self.customs,
-            cut: self.cut,
-        };
-        // lights alone, from a scene for example, replace nothing (#581)
-        let waiting = self.waiting.filter(Unsaved::more_than_lights);
-        match waiting {
-            Some(w) if !ours.more_than_lights() => Some(w),
-            _ => Some(ours),
-        }
+        self.waiting
     }
 
     /// Shows the profile and the edits of the session before, whatever the mouse runs now. The
     /// old `flash` comes along, so Save refuses if that profile was changed meanwhile.
     fn resume(&mut self, u: Unsaved) {
         if u.unit != self.unit {
-            self.waiting = Some(u);
+            self.waiting.push(u);
             return;
         }
         // another profile's damage doesn't keep this one from being saved
@@ -1335,7 +1327,7 @@ impl<T: Read + Write> Session<T> {
             cut: None,
             cut_sectors: HashMap::new(),
             macro_note: None,
-            waiting: None,
+            waiting: Vec::new(),
             customs: Vec::new(),
             on_page: HashMap::new(),
             changed: None,
@@ -2011,11 +2003,33 @@ impl<T: Read + Write> Session<T> {
         ))
     }
 
+    /// The kept changes of another G502 that Discard would drop next, if only they can repair
+    /// its profile. This mouse's own edits go first, and alone.
+    fn next_repair(&self) -> Option<usize> {
+        match self.dirty() {
+            true => None,
+            false => self.waiting.iter().position(|w| w.cut.is_some()),
+        }
+    }
+
     fn discard_control(&self) -> Control {
+        let control = |id| Control::new(id, "Discard changes", Kind::Action).group("Profile");
+        // An id of its own, so a second press of Discard doesn't stand for the answer (#581).
+        if let Some(w) = self.next_repair().map(|i| &self.waiting[i])
+            && let Some(cut) = &w.cut
+        {
+            return control("discard_other").confirm(&format!(
+                "This drops the unsaved changes for the G502 that was connected before. Profile \
+                 {} is incomplete on that mouse, and only these changes can repair it. A backup \
+                 from before is in {}",
+                w.active,
+                cut.backup.display()
+            ));
+        }
         let c = Control {
             // also the way out of a read-only state ("discard to try again")
-            enabled: self.dirty() || self.read_only.is_some() || self.waiting.is_some(),
-            ..Control::new("discard", "Discard changes", Kind::Action).group("Profile")
+            enabled: self.dirty() || self.read_only.is_some() || !self.waiting.is_empty(),
+            ..control("discard")
         };
         match &self.cut {
             Some(cut) if cut.stuck => c.confirm(&format!(
@@ -2024,19 +2038,6 @@ impl<T: Read + Write> Session<T> {
                 self.active,
                 cut.backup.display()
             )),
-            // this mouse's own edits go first, and alone
-            None if !self.dirty()
-                && let Some(w) = &self.waiting
-                && let Some(cut) = &w.cut =>
-            {
-                c.confirm(&format!(
-                    "This drops the unsaved changes for the G502 that was connected before. \
-                     Profile {} is incomplete on that mouse, and only these changes can repair \
-                     it. A backup from before is in {}",
-                    w.active,
-                    cut.backup.display()
-                ))
-            }
             _ => c.unavailable(self.save_first().as_deref()),
         }
     }
@@ -2048,7 +2049,7 @@ impl<T: Read + Write> Session<T> {
             // whatever stopped it, Discard opens: nobody is trapped
             return self.repair().inspect_err(|_| self.stuck());
         }
-        if self.waiting.is_some() && !self.dirty() {
+        if !self.waiting.is_empty() && !self.dirty() {
             return Err(refuse(KEPT_FOR_OTHER));
         }
         if !self.dirty() {
@@ -2728,7 +2729,7 @@ impl<T: Read + Write> Session<T> {
                     .into()
             }
             (None, true) => "Unsaved changes".into(),
-            (None, false) if self.waiting.is_some() => format!("Saved; {KEPT_FOR_OTHER}"),
+            (None, false) if !self.waiting.is_empty() => format!("Saved; {KEPT_FOR_OTHER}"),
             (None, false) => "Saved".into(),
         };
         v.push(Control::new("status", "Status", Kind::Readout(status)).group("Profile"));
@@ -3000,11 +3001,21 @@ impl<T: Read + Write> Session<T> {
                 self.show_staged_leds();
                 Ok(())
             }
+            ("discard_other", Value::Trigger) => {
+                if let Some(i) = self.next_repair() {
+                    self.waiting.remove(i);
+                }
+                Ok(())
+            }
+            ("discard", Value::Trigger) if self.next_repair().is_some() => Err(refuse(
+                "the changes for the G502 that was connected before are still kept: only they can \
+                 repair its profile",
+            )),
             ("discard", Value::Trigger) => {
                 let ours = self.dirty();
                 self.reload()?;
                 if !ours {
-                    self.waiting = None;
+                    self.waiting.clear();
                 }
                 self.show_staged_leds(); // skipped while read-only, see preview_led
                 Ok(())
@@ -3257,7 +3268,7 @@ fn with_session<T: Read + Write, R>(
         if new.cut_sectors.contains_key(&(new.unit, 0)) {
             let _ = new.reload(); // `open` didn't know that the directory is ours to repair
         }
-        if let Some(u) = kept.unsaved.take() {
+        for u in std::mem::take(&mut kept.unsaved) {
             new.resume(u);
         }
         *session = Some(new);
@@ -5761,7 +5772,12 @@ mod tests {
             m.press("save@1", Value::Trigger).unwrap_err();
             assert_eq!(writes(&m, from), [], "{what}");
             assert!(m.mouse.0.borrow().sectors == before, "{what}");
-            m.press("discard", Value::Trigger).unwrap(); // no dead end
+            // no dead end
+            let id = match what {
+                "another mouse" => "discard_other",
+                _ => "discard",
+            };
+            m.press(id, Value::Trigger).unwrap();
         }
         // and one that changes while the repair makes its backup
         let mut m = cut_off_save("cut-late", half);
@@ -6472,6 +6488,9 @@ mod tests {
         }
     }
 
+    const UNSAVED_LIGHTS: &str = "Unsaved changes; the connection was lost, so the lights may \
+                                  not show them until you save";
+
     /// #581: the page of another mouse says what its Discard would lose.
     #[test]
     fn discard_on_another_mouse_asks_before_it_drops_a_repair() {
@@ -6484,8 +6503,10 @@ mod tests {
         });
         let asks = |m: &mut Cabled| {
             let page = m.page();
-            let c = page.into_iter().find(|c| c.id == "discard").unwrap();
+            let c = page.into_iter().find(|c| c.id.starts_with("discard"));
+            let c = c.unwrap();
             assert!(c.enabled);
+            assert_eq!(c.id == "discard_other", c.confirm.is_some());
             c.confirm
         };
         let text = asks(&mut m).expect("asks first");
@@ -6495,15 +6516,47 @@ mod tests {
         m.press("dpi1@1", Value::Number(800.0)).unwrap();
         assert_eq!(asks(&mut m), None);
         m.press("discard", Value::Trigger).unwrap();
-        // nor does lighting alone, when this mouse goes too
+        // a second press before the page asked
+        let e = m.press("discard", Value::Trigger).unwrap_err().to_string();
+        assert!(e.contains("still kept"), "{e}");
+        assert!(asks(&mut m).is_some());
+
+        // this mouse's own edits, lighting too, survive its own dropout beside the other one's
         m.press("led0_effect@1", Value::Index(0)).unwrap();
+        m.press("dpi1@1", Value::Number(800.0)).unwrap();
+        m.drop_out(|_| {});
+        assert_eq!(says(&mut m), UNSAVED_LIGHTS);
+        let (unit, broken) = ours.get();
+        let mut whole = [0; SECTOR_SIZE];
         m.drop_out(|f| {
-            f.unit = ours.get().0;
-            f.sectors.insert(1, ours.get().1);
+            f.unit = unit;
+            whole = f.sectors.insert(1, broken).unwrap();
         });
+        // the first mouse again: it can still be repaired
         assert!(says(&mut m).contains("Save to mouse again to repair it"));
         m.press("save@1", Value::Trigger).unwrap();
         assert_eq!(m.dpi1(1), 1200);
+        // and the second one has its edits
+        m.drop_out(|f| {
+            f.unit = [9; 4];
+            f.sectors.insert(1, whole);
+        });
+        assert_eq!(says(&mut m), UNSAVED_LIGHTS);
+        m.press("save@1", Value::Trigger).unwrap();
+        assert_eq!(m.dpi1(1), 800);
+        assert_eq!(says(&mut m), "Saved");
+    }
+
+    /// #581: once it's answered, the kept changes are gone.
+    #[test]
+    fn a_confirmed_discard_drops_another_mouses_repair() {
+        let mut m = cut_off_save("cut-two-mice-yes", |f, new| {
+            half(f, new);
+            f.sectors.insert(1, P1.try_into().unwrap());
+            f.unit = [9; 4];
+        });
+        m.press("discard_other", Value::Trigger).unwrap();
+        assert_eq!(says(&mut m), "Saved");
     }
 
     /// #581
