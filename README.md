@@ -25,7 +25,9 @@ Each name leads to the details: every setting, the limits and what's still plann
 
 ## Install from a release
 
-Each [release](https://github.com/vb2007/rgbgui/releases) has a prebuilt package for x86_64 Linux with glibc 2.35 or newer (Ubuntu 22.04, Debian 12, Fedora 36, Arch and later). It needs fontconfig and the usual desktop libraries (Wayland or X11, xkbcommon, OpenGL), which any desktop already has. In an X11 session it also needs libxkbcommon-x11, which Xfce and MATE desktops don't always have: install `libxkbcommon-x11-0` on Debian and Ubuntu, or `libxkbcommon-x11` on Fedora and Arch. The installer says so if it's missing. The latest release is [v1.2.0](https://github.com/vb2007/rgbgui/releases/tag/v1.2.0). To download, check and install it, run:
+Each [release](https://github.com/vb2007/rgbgui/releases) has a prebuilt package for x86_64 Linux with glibc 2.35 or newer (Ubuntu 22.04, Debian 12, Fedora 36, Arch and later). It needs fontconfig and the usual desktop libraries (Wayland or X11, xkbcommon, OpenGL), which any desktop already has. In an X11 session it also needs libxkbcommon-x11, which Xfce and MATE desktops don't always have: install `libxkbcommon-x11-0` on Debian and Ubuntu, or `libxkbcommon-x11` on Fedora and Arch. The installer says so if it's missing. The latest release is [v1.2.0](https://github.com/vb2007/rgbgui/releases/tag/v1.2.0). On GitHub, this page follows the `main` branch and can describe things the latest release doesn't have yet; the README of the version you installed is in `/usr/local/share/doc/rgbgui/README.md`.
+
+To download, check and install it, run the commands below. They need curl (Debian and Ubuntu: `sudo apt install curl`).
 
 ```sh
 v=1.2.0
@@ -47,7 +49,7 @@ RGB GUI runs once per user, so two copies never drive the same devices at the sa
 
 RGB GUI looks for devices only when it starts, so quit it and start it again after you plug in a new device or move one to another USB port. A device plugged back into the same port is found again by itself.
 
-To remove it, run `sudo ./uninstall.sh` from the same folder, with the same `--prefix` if you gave one. It stops the fan helper first, which hands its fans back, and removes the login autostart, unless that starts another copy that is still installed in `/usr/local` or `/usr`. It keeps your settings in `~/.config/rgbgui` unless you add `--purge`, which also deletes the fan helper's curves in `/etc/rgbgui` and the `rgbgui` group. If another copy is still installed in `/usr/local` or `/usr`, `--purge` keeps all of these for it. The backups of the keyboard's and the mouse's memory in `~/.local/share/rgbgui/backup` stay even then; delete that folder yourself if you don't need them.
+To remove it, run `sudo ./uninstall.sh` from the same folder, with the same `--prefix` if you gave one. If you no longer have the folder, download and extract the same or a newer release; its `uninstall.sh` does the same. It stops the fan helper first, which hands its fans back, and removes the login autostart, unless that starts another copy that is still installed in `/usr/local` or `/usr`. It keeps your settings in `~/.config/rgbgui` unless you add `--purge`, which also deletes the fan helper's curves in `/etc/rgbgui` and the `rgbgui` group. If another copy is still installed in `/usr/local` or `/usr`, `--purge` keeps all of these for it. The backups of the keyboard's and the mouse's memory in `~/.local/share/rgbgui/backup` stay even then; delete that folder yourself if you don't need them.
 
 ### Fan helper
 
@@ -59,7 +61,7 @@ The app itself never controls a fan. A small service that runs as root, `rgbgui-
    sudo systemctl enable --now rgbgui-fand.socket rgbgui-fand.service
    ```
 
-2. Log out and back in. The installer added your user to the `rgbgui` group, which may use the helper, and that counts from your next login.
+2. Log out and back in. The installer added your user to the `rgbgui` group, which may use the helper, and that counts from your next login. If the app still asks you to join the group, reboot.
 3. In the app, open "Fans and temperatures" and pick a curve under "GPU fan 1" (each fan has its own heading).
 
 Good to know:
@@ -306,6 +308,7 @@ The window follows the desktop's light or dark scheme and its font size. It work
 You need Linux, a current stable [Rust](https://www.rust-lang.org/learn/get-started) toolchain, Git, a C compiler, `pkg-config` and the fontconfig development files:
 
 - Debian and Ubuntu: `sudo apt install git gcc pkg-config libfontconfig-dev`
+- Fedora: `sudo dnf install git gcc pkgconf-pkg-config fontconfig-devel`
 - Arch: `sudo pacman -S --needed git gcc pkgconf fontconfig`
 
 ```sh
@@ -313,6 +316,8 @@ git clone https://github.com/vb2007/rgbgui.git
 cd rgbgui/source
 cargo run --release
 ```
+
+This doesn't set up the [fan helper](#fan-helper), which fan curves need: it comes with the release package, or with one you build yourself ([Releases](#releases)).
 
 ### Demo mode
 
