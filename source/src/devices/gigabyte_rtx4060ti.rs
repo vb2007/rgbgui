@@ -188,8 +188,8 @@ pub fn identify(bus: &dyn Bus) -> io::Result<Identity> {
     bus.read(&mut reply)?;
     let id = parse_identify(reply).map_err(|e| io::Error::other(format!("{e:?}")))?;
     if id != REFERENCE {
-        // shortcut: exact match until the first live identify passes; then match GCC
-        // (byte 0 AB, byte 3 in {03, 06, 0F}, firmware 1.0 only).
+        // An exact match on purpose. This card gave this reply (2026-12-22, #7), and the commands
+        // were only ever tried on it. GCC takes more: byte 3 in {03, 06, 0F}, firmware 1.0 only.
         return Err(io::Error::other(format!(
             "unrecognised controller firmware {id:?}, not writing"
         )));
