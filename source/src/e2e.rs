@@ -2864,12 +2864,16 @@ async fn recording(ui: &AppWindow, connection: &crate::glue::Connection) {
     press(ui, &id("record"));
     assert!(edit().recording);
     assert!(note().contains("hold Escape for 2 seconds"), "{}", note());
-    assert!(find(ui, &id("step/0/up")).is_none(), "the steps still show");
+    // the steps stay where they are, but nothing edits them
+    let delete = || element(ui, &id("step/0/delete")).accessible_enabled();
+    assert_eq!(delete(), Some(false));
+    let shown = edit().steps;
     assert!(!key(KeyA, false), "the app saw its press");
     assert!(key(Tab, true) && key(Tab, false));
     press(ui, &id("record")); // stop
     assert!(!edit().recording && edit().dirty);
     let steps = edit().steps;
+    assert!(steps == shown, "a new model: every row was rebuilt");
     let added: Vec<_> = steps
         .iter()
         .skip(before)
@@ -2877,7 +2881,7 @@ async fn recording(ui: &AppWindow, connection: &crate::glue::Connection) {
         .collect();
     assert_eq!(added, [(0x0007_002B, true), (0x0007_002B, false)]);
     assert!(note().contains("2 steps were added"), "{}", note());
-    assert!(find(ui, &id("step/0/up")).is_some());
+    assert_eq!(delete(), Some(true));
     // held Escape stops it and isn't recorded
     press(ui, &id("record"));
     assert!(key(Escape, true));

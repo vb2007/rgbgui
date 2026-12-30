@@ -1058,7 +1058,20 @@ fn close_when_drained(ui: &AppWindow, link: &Arc<Mutex<Link>>) {
 /// row being edited (a number being typed) isn't rebuilt and keeps its focus.
 fn publish_macro(ui: &AppWindow, mut view: crate::MacroEdit) {
     let backend = ui.global::<Backend>();
-    view.steps = update_rows(&backend.get_macro_edit().steps, view.steps, |_, _| {});
+    let old = backend.get_macro_edit().steps;
+    let rows = old.as_any().downcast_ref::<VecModel<crate::MacroStep>>();
+    view.steps = match rows {
+        // Only the end differs, as while recording: a new model would rebuild every row at
+        // each key.
+        Some(rows) if old.iter().zip(view.steps.iter()).all(|(a, b)| a == b) => {
+            rows.extend(view.steps.iter().skip(rows.row_count()));
+            while rows.row_count() > view.steps.row_count() {
+                rows.remove(rows.row_count() - 1);
+            }
+            old.clone()
+        }
+        _ => update_rows(&old, view.steps, |_, _| {}),
+    };
     backend.set_macro_edit(view);
 }
 

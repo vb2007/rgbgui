@@ -454,8 +454,8 @@ impl MacroState {
         match (self.editor.as_ref(), self.kind()) {
             (Some(e), Some(k)) => MacroEdit {
                 recording: self.recording.is_some(),
-                // as before the recording, or "Stop recording" would move at the start: the
-                // page has a line above it while there are edits
+                // as before the recording: the page says "Save or discard the changes" while there
+                // are edits, and neither works until it ends
                 dirty: self.recording.as_ref().map_or(e.dirty, |r| r.dirty),
                 record_note: self.note.as_str().into(),
                 ..e.view(k)
