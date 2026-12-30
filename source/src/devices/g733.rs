@@ -925,13 +925,21 @@ impl<T: Read + Write + Send> Device for G733<T> {
 /// A scene on both zones, bottom then top: a write to one zone can take the other off its
 /// effect (#38), so a scene never writes only one. Each zone's effect goes first, then its
 /// colour: a colour needs a known effect, which after a reconnect only the effect write gives
-/// (the zone flashes briefly in between). RAM-intent, like every write here.
+/// (the zone flashes briefly in between). The moving effects also get the default period and full
+/// brightness: a scene is meant to be seen, and both zones to keep time. RAM-intent, like every
+/// write here.
 fn scene_plan(scene: &Scene) -> ScenePlan {
     let mut changes = Vec::new();
     let mut zone = |id: &str, effect: usize, color: Option<Rgb>| {
         changes.push((format!("{id}.effect"), Value::Index(effect)));
         if let Some(c) = color {
             changes.push((format!("{id}.color"), Value::Color(c)));
+        }
+        if matches!(effect, 2 | 3) {
+            let period = f32::from(DEFAULT_PERIOD_MS) / 1000.0;
+            changes.push((format!("{id}.period"), Value::Number(period)));
+            let full = Value::Number(DEFAULT_INTENSITY.into());
+            changes.push((format!("{id}.intensity"), full));
         }
     };
     let [(_, bottom, _), (_, top, _)] = ZONES;
@@ -1104,8 +1112,12 @@ mod tests {
             [
                 ("logo.effect".into(), Value::Index(2)),
                 ("logo.color".into(), Value::Color([1, 1, 1])),
+                ("logo.period".into(), Value::Number(5.0)),
+                ("logo.intensity".into(), Value::Number(100.0)),
                 ("primary.effect".into(), Value::Index(2)),
                 ("primary.color".into(), Value::Color([2, 2, 2])),
+                ("primary.period".into(), Value::Number(5.0)),
+                ("primary.intensity".into(), Value::Number(100.0)),
             ]
         );
         let one = scene_plan(&Scene::Static([3, 3, 3])).changes;
@@ -1961,15 +1973,16 @@ mod driver_tests {
 
         // the headset off at the start, or later, and an effect chosen before the app has read
         // that it's back on
+        // (a scene brings its own period, #716)
         let rainbow = Command::Scene(Scene::Rainbow);
-        for command in [set("logo.effect", cycle.clone()), rainbow] {
+        for (command, shown) in [(set("logo.effect", cycle.clone()), 3.0), (rainbow, 5.0)] {
             for off_at_start in [true, false] {
                 save(&blue_fixed);
                 let sim = g733(baseline()).1;
                 sim.lock().unwrap().off = off_at_start;
                 let steps = vec![(off, Command::Refresh), (on, command.clone())];
-                assert_eq!(period(&app_run(&sim, steps)), 3.0);
-                assert_eq!(saved("logo.period"), "number:3");
+                assert_eq!(period(&app_run(&sim, steps)), shown);
+                assert_eq!(saved("logo.period"), format!("number:{shown}"));
             }
         }
 
