@@ -174,6 +174,12 @@ touch -d '1 hour ago' $hicolor; touch -d '1 minute ago' $hicolor/icon-theme.cach
 if test $hicolor -nt $hicolor/icon-theme.cache; then echo "outdated"; else bad "GTK STILL TRUSTS THE OLD INDEX"; fi
 rm $hicolor/icon-theme.cache; ./uninstall.sh --prefix /usr >/dev/null 2>&1
 echo "== bad args"; ./install.sh --prefix relative || echo "rc=$?"
+echo "== without root: no command that leaves out the options (#956)"
+for s in "install --prefix /opt/rgbgui" "uninstall --prefix /opt/rgbgui --purge"; do
+    # shellcheck disable=SC2086 # one word each
+    runuser -u tester -- ./${s%% *}.sh ${s#* } >/tmp/out 2>&1 && rc=0 || rc=$?
+    is "$s" "$rc $(cat /tmp/out)" "1 Run the same command again as root, for example with sudo."
+done
 echo "== refused prefixes"
 for p in / /. /usr/..; do
     for s in install uninstall; do
@@ -501,6 +507,10 @@ SUDO_USER=tester XDG_CONFIG_HOME="/home/tester/my config" ./install.sh --autosta
 is "owner" "$(stat -c %U "/home/tester/my config/autostart/rgbgui-apply.desktop")" tester
 SUDO_USER=tester XDG_CONFIG_HOME="/home/tester/my config" ./uninstall.sh 2>&1 | grep autostart
 test -e "/home/tester/my config/autostart/rgbgui-apply.desktop" && bad "LEFT WITH A SPACE" || echo "removed with a space"
+mkdir -p "/home/tester/my config/rgbgui/root's"
+SUDO_USER=tester SUDO_COMMAND=./uninstall.sh XDG_CONFIG_HOME="/home/tester/my config" ./uninstall.sh --purge >/tmp/out 2>&1
+grep "^warning: couldn't delete /home/tester/my config/rgbgui as tester" /tmp/out || bad "DOESN'T NAME THE FOLDER IT COULDN'T DELETE" # (#956)
+if grep "rm -" /tmp/out; then bad "A COMMAND THAT DELETES ANOTHER FOLDER"; fi; rm -r "/home/tester/my config/rgbgui"
 echo "-- other spellings of off"
 for off in 'Hidden = true' "$(printf 'Hidden=true\r')" 'X-MATE-Autostart-enabled=false' ' X-GNOME-Autostart-enabled = false'; do
     SUDO_USER=tester ./install.sh --autostart >/dev/null 2>&1
