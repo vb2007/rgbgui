@@ -2914,6 +2914,7 @@ mod tests {
             _refresh: Timer::default(),
             worker: Arc::new(Mutex::new(Some(worker::Worker { handle, stop }))),
             tray: Default::default(),
+            macros: Default::default(),
         };
         (connection, link, counts, ended)
     }
@@ -3138,6 +3139,7 @@ mod tests {
                 _refresh: Timer::default(),
                 worker: Arc::new(Mutex::new(Some(worker::Worker { handle, stop }))),
                 tray: Default::default(),
+                macros: Default::default(),
             };
             first.recv_timeout(Duration::from_secs(30)).unwrap();
             end(connection);
