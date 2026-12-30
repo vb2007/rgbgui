@@ -542,40 +542,49 @@ export component AppWindow inherits Window {
 
         TouchArea { } // swallows clicks on the page behind
 
-        Rectangle {
-            width: 360px;
-            height: finishing-body.preferred-height;
-            background: Theme.page;
-            border-radius: Theme.radius;
-            border-width: 1px;
-            border-color: Theme.border;
+        FocusScope {
+            // Tab stays on the only button: the page behind is out of use
+            capture-key-pressed(e) => {
+                e.text == Key.Tab || e.text == Key.Backtab ? accept : reject
+            }
 
-            finishing-body := VerticalLayout {
-                padding: 20px;
-                spacing: Theme.gap;
+            Rectangle {
+                width: 360px;
+                height: finishing-body.preferred-height;
+                background: Theme.page;
+                border-radius: Theme.radius;
+                border-width: 1px;
+                border-color: Theme.border;
 
-                Text {
-                    text: "Finishing device writes…";
-                    font-size: 1.25rem;
-                    font-weight: 700;
-                    color: Theme.text;
-                    wrap: word-wrap;
-                }
+                finishing-body := VerticalLayout {
+                    padding: 20px;
+                    spacing: Theme.gap;
 
-                Text {
-                    text: "RGB GUI closes when the changes you made have reached the devices.";
-                    wrap: word-wrap;
-                    color: Theme.text;
-                }
+                    heading := Text {
+                        text: "Finishing device writes…";
+                        font-size: 1.25rem;
+                        font-weight: 700;
+                        color: Theme.text;
+                        wrap: word-wrap;
+                    }
 
-                HorizontalLayout {
-                    alignment: end;
+                    explanation := Text {
+                        text: "RGB GUI closes when the changes you made have reached the devices.";
+                        wrap: word-wrap;
+                        color: Theme.text;
+                    }
 
-                    close-anyway := Button {
-                        text: "Close anyway";
-                        accessible-label: "Close anyway, dropping the device writes still queued";
-                        clicked => {
-                            Backend.close-now();
+                    HorizontalLayout {
+                        alignment: end;
+
+                        close-anyway := Button {
+                            text: "Close anyway";
+                            accessible-label: "Close anyway, dropping the device writes still queued";
+                            // the texts above, so a screen reader says them with the focus
+                            accessible-description: heading.text + " " + explanation.text;
+                            clicked => {
+                                Backend.close-now();
+                            }
                         }
                     }
                 }
