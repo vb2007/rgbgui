@@ -516,4 +516,21 @@ mod tests {
         drop(guard);
         std::fs::remove_dir_all(dir).unwrap();
     }
+
+    /// #841: each try waits 2 s for an answer. The connections are counted, not the time, so a
+    /// slow machine changes nothing.
+    #[test]
+    fn apply_command_asks_an_app_that_hangs_once() {
+        let dir = temp_dir("apply-hangs");
+        let lock = std::fs::File::create(dir.join("rgbgui.lock")).unwrap();
+        lock.lock().unwrap();
+        // never accepted while it runs: the connections wait in the listener, as with a hung app
+        let app = std::os::unix::net::UnixListener::bind(dir.join("rgbgui.sock")).unwrap();
+        let here = || panic!("restored beside a running instance");
+        let code = apply_command(&args(&["--apply"]), false, || Ok(dir.clone()), here);
+        app.set_nonblocking(true).unwrap();
+        let asked = std::iter::from_fn(|| app.accept().ok()).count();
+        assert_eq!((asked, code), (1, 1));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }
