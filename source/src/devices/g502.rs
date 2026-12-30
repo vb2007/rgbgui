@@ -3378,7 +3378,8 @@ impl Device for G502 {
     }
 }
 
-/// A scene on both zones (DPI lights, then logo), each zone's effect before its colour.
+/// A scene on both zones (DPI lights, then logo), each zone's effect before its values. Period and
+/// brightness are fixed, so a zone set dim or slow doesn't keep the scene dark.
 /// LED edits only preview and stage: a scene never saves to the mouse's flash, so the staged
 /// profile shows unsaved changes and the plan says so, whatever the look. While the mouse is
 /// read-only (`read_only`: host mode, a bad CRC, no user profile) an edit is staged but not
@@ -3399,6 +3400,15 @@ fn scene_plan(scene: &Scene, read_only: Option<&str>) -> ScenePlan {
         changes.push((format!("led{z}_effect"), Value::Index(effect)));
         if let Some(c) = color {
             changes.push((format!("led{z}_color"), Value::Color(c)));
+        }
+        // after the effect, as Off and Fixed have neither
+        if effect >= 2 {
+            let (_, period, brightness) = FIRST_LED;
+            changes.push((format!("led{z}_period"), Value::Number(period.into())));
+            changes.push((
+                format!("led{z}_brightness"),
+                Value::Number(brightness.into()),
+            ));
         }
     }
     let why = match scene {
@@ -3578,6 +3588,35 @@ mod tests {
         let (mut s, _st, _tmp) = session("scene2");
         for (id, v) in &scene_plan(&Scene::TwoColour([1, 1, 1], [2, 2, 2]), None).changes {
             s.set(id, v).unwrap();
+        }
+        // #815: a dim, slow zone doesn't stay so
+        for sc in &scenes[2..] {
+            let (mut s, _st, _tmp) = session("scene-dim");
+            for (id, v) in [
+                ("led1_effect", Value::Index(3)),
+                ("led1_brightness", Value::Number(2.0)),
+                ("led1_period", Value::Number(20000.0)),
+            ] {
+                s.set(id, &v).unwrap();
+            }
+            for (id, v) in &scene_plan(sc, None).changes {
+                s.set(id, v).unwrap();
+            }
+            for z in 0..ZONES {
+                let (Led::Cycle {
+                    period_ms,
+                    brightness,
+                }
+                | Led::Breathing {
+                    period_ms,
+                    brightness,
+                    ..
+                }) = s.staged.led(z)
+                else {
+                    panic!("{sc:?}")
+                };
+                assert_eq!((period_ms, brightness), (8000, 100), "{sc:?}, zone {z}");
+            }
         }
         assert!(matches!(
             s.staged.led(0),
