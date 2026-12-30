@@ -6,8 +6,8 @@ other_copy() {
     [ -e /usr/local/bin/rgbgui ] || return 0
     cat <<MSG
 warning: another copy of RGB GUI is in /usr/local, from its install script, and it's the one that
-starts, with its own device rules and fan helper. To use this package instead, run in the folder of
-that release: sudo ./uninstall.sh
+starts, with its own device rules and fan helper. To use this package instead, first run in the
+folder of that release: sudo ./uninstall.sh
 That keeps your settings, removes its login autostart and turns the fan helper off.
 MSG
 }
@@ -22,27 +22,28 @@ in_etc() {
 overrides="overrides the package's copy. If you put it there because devices showed
 \"No permission\", copy the new one from /usr/lib over it; otherwise delete it."
 
+# In the order to do it: what is in the way, what is optional, then the one logout (#871).
 post_install() {
+    other_copy
+    in_etc "$overrides"
     cat <<MSG
-Log out and back in, or reboot, so your user can open the devices.
-Note: the I2C rule gives the logged-in user the whole chipset SMBus, including the RAM sticks' SPD
-EEPROMs, as the README explains.
-The fan helper (for NVIDIA graphics cards only) is installed but off. To use it, run this, then log
-out and back in:
+The fan helper (for NVIDIA graphics cards only) is installed but off. To use it, run this:
   sudo usermod -aG rgbgui <your user name>
   sudo systemctl enable --now $units
 To restore your saved device settings at login, run this as yourself, without sudo:
   systemctl --user enable rgbgui-apply.service
+In any case, log out and back in afterwards, or reboot, so your user can open the devices.
+Note: the I2C rule gives the logged-in user the whole chipset SMBus, including the RAM sticks' SPD
+EEPROMs, as the README explains.
 MSG
-    in_etc "$overrides"
-    other_copy
 }
 
 # systemd takes the units in /usr/local before the package's.
 others_helper() { [ -e /usr/local/lib/systemd/system/rgbgui-fand.service ]; }
 
 post_upgrade() {
-    if pgrep -x rgbgui >/dev/null 2>&1; then
+    # beside another copy, it's that one that runs
+    if [ ! -e /usr/local/bin/rgbgui ] && pgrep -x rgbgui >/dev/null 2>&1; then
         echo "RGB GUI is still running as the old version: quit it, then start it again."
     fi
     if ! others_helper && systemctl is-active --quiet rgbgui-fand.service 2>/dev/null; then

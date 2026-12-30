@@ -11,7 +11,8 @@ usage() {
     echo "helper's units to work. The fan helper (rgbgui-fand) is installed but not enabled."
     echo "--autostart restores your saved device settings at login (rgbgui --apply), through"
     echo "your autostart folder; --no-autostart removes that. Without either it asks in a"
-    echo "terminal, if run through sudo or doas, and otherwise leaves it as it was (off on a first install)."
+    echo "terminal, if run through sudo or doas, unless rgbgui-apply.service already does it, and"
+    echo "otherwise leaves it as it was (off on a first install)."
     echo "--destdir DIR is for making packages: it only puts the files, under DIR, and stops."
 }
 
@@ -184,7 +185,8 @@ if [ "$user" = root ]; then
     at_login="When root logs in, $entry restores root's saved device settings."
     group="
 The installer doesn't know your user name, so it added nobody to the rgbgui group, which the fan
-helper needs. To add yourself: /usr/sbin/usermod -aG rgbgui <your user name>"
+helper needs. To add yourself, run this before you log out:
+/usr/sbin/usermod -aG rgbgui <your user name>"
 else
     again="sudo $again"
 fi
