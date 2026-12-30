@@ -41,7 +41,7 @@ sudo ./install.sh
 
 Then reboot, or log out and back in, so your user can open the devices, and open RGB GUI from your app menu. A reboot is surest: permissions set by other tools' rules, such as OpenRGB's, stay until the device node is recreated.
 
-The installer puts the app in `/usr/local/bin`, its menu entry and icon in `/usr/local/share`, and the [device rules](#device-permissions) in `/usr/local/lib/udev/rules.d` and `/usr/local/lib/modules-load.d`, leaving `/etc` to you. Then it loads `i2c-dev` and reloads the udev rules. `--prefix /usr` installs under `/usr` instead; any other prefix works for the app, but udev, modules-load.d and systemd read only `/usr` and `/usr/local`. Use a prefix that belongs to root or to you: in another account's folder, that account can redirect or replace what gets installed. To upgrade, quit the app and run the new release's installer: it replaces the files in place, and restarts the [fan helper](#fan-helper) if it's running. After an NVIDIA driver update it leaves the old helper running instead, until you reboot.
+The installer puts the app in `/usr/local/bin`, its menu entry and icon in `/usr/local/share`, and the [device rules](#device-permissions) in `/usr/local/lib/udev/rules.d` and `/usr/local/lib/modules-load.d`, leaving `/etc` to you. Then it loads `i2c-dev` and reloads the udev rules. `--prefix /usr` installs under `/usr` instead; any other prefix works for the app, but udev, modules-load.d and systemd read only `/usr` and `/usr/local`. Use a prefix that belongs to root or to you: in another account's folder, that account can redirect or replace what gets installed. To upgrade, quit the app and run the new release's installer, with the same `--prefix` if you gave one: it replaces the files in place, and restarts the [fan helper](#fan-helper) if it's running. After an NVIDIA driver update it leaves the old helper running instead, until you reboot.
 
 If devices show "No permission" after a reboot on a system where `/usr/local` is a link into `/var` (Fedora Silverblue, Kinoite), or without systemd (Void), copy the two rule files to `/etc` as well ([Device permissions](#device-permissions)). Keep them there, and copy the new ones over them after each upgrade. The app and the fan helper weren't tried on those systems.
 
@@ -59,7 +59,7 @@ To go back to an older version, first run the newer one's `sudo ./uninstall.sh`;
 
 ### Arch Linux package
 
-From v1.4.0 on, releases also have a package for pacman. If you used the install script before, first run its `sudo ./uninstall.sh`: a copy in `/usr/local` would still be the one that starts, and pacman refuses to write over one in `/usr`. Download `rgbgui-<version>-1-x86_64.pkg.tar.zst` and `SHA256SUMS-arch` from the [release](https://github.com/vb2007/rgbgui/releases), then run this in the download folder:
+From v1.4.0 on, releases also have a package for pacman. If you used the install script before, first run its `sudo ./uninstall.sh`: a copy in `/usr/local` would still be the one that starts, and pacman refuses to write over one in `/usr`. That keeps your settings and fan curves, but turns off the fan helper and restoring at login: if you used them, set them up again after installing the package. Download `rgbgui-<version>-1-x86_64.pkg.tar.zst` and `SHA256SUMS-arch` from the [release](https://github.com/vb2007/rgbgui/releases), then run this in the download folder:
 
 ```sh
 sha256sum -c SHA256SUMS-arch
