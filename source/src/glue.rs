@@ -3605,7 +3605,7 @@ mod tests {
                     // #1 ran before the scene: settled; #3 runs after it: still pending
                     assert_eq!(pending(&h), [3]);
                 }
-                Update::Scene { seq, results } => {
+                Update::Scene { seq, results, .. } => {
                     assert_eq!(Some(*seq), scene);
                     assert_eq!(results.len(), 4);
                     break;
@@ -3765,6 +3765,7 @@ mod tests {
         );
         link.replied(&Update::Scene {
             seq: 2,
+            scene: model::Scene::Off,
             results: vec![],
         });
         assert_eq!(
