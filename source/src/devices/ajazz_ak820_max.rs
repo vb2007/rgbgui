@@ -1992,7 +1992,7 @@ const KEY_MODES: &str = "key-modes.conf";
 /// The section in `KEY_MODES`: the model, not the port, so a cable moved to another port keeps
 /// its marks.
 /// shortcut: two AK820 MAX boards share it per key (each save re-reads the file, so the last
-/// write per key wins); key it by a board id if anyone has two.
+/// write per key wins, and a factory reset clears both's); key it by a board id if anyone has two.
 const KEY_MODES_ID: &str = "ajazz_ak820_max:3151:4015";
 
 /// The section with each key's last landed switch record, for the marks' section `id`: one of its
@@ -3875,9 +3875,10 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
     /// The keyboard's factory reset (#183), after a backup of everything it loses that this
     /// driver can read; a backup that can't be read or written refuses it. From the SET on the
     /// board may have reset, whatever the result, so every cache goes and the link stays shut
-    /// for `RESET_QUIET`. The key-mode marks stay: whether the reset clears the per-key modes
-    /// isn't known, and a kept mark only blocks Fn and refuses non-mode changes on that key
-    /// until its Key mode is picked again.
+    /// for `RESET_QUIET`. The key-mode marks go once the SET went through: the reset cleared
+    /// F10's toggle (2026-12-30), and every mode is a byte of that same record. After a failed
+    /// SET they stay: a wrong one only blocks Fn and refuses non-mode changes on that key until
+    /// its Key mode is picked again.
     fn factory_reset(&mut self) -> io::Result<()> {
         if let Some(dir) =
             latest_reset_backup(&self.reset_root).filter(|d| !d.join(RESTORED).exists())
@@ -3988,6 +3989,12 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
         };
         self.host.picture = self.host.edited(self.host.picture_number);
         self.forget_hall();
+        // a failed save keeps them too, and `forget_hall` has told about the same file
+        if sent.is_ok()
+            && crate::config::save_in(KEY_MODES, &self.modes_key, &Default::default()).is_ok()
+        {
+            self.marks = Some([Mark::default(); 128]);
+        }
         self.picture_read = false;
         self.backup_dir = None;
         self.backed_up.clear();
@@ -7722,6 +7729,11 @@ mod tests {
         let mut dev = sim_loaded(&replies);
         dev.modes_key = format!("reset-values-{}", std::process::id());
         dev.keep_hall(60, HALL_DEFAULT);
+        let tapped = Mark {
+            mode: MOD_TAP,
+            landed: true,
+        };
+        dev.mark(60, tapped).unwrap();
         for id in ["keys", "keys@2"] {
             dev.set(id, &Value::LedColor(5, [255, 0, 0])).unwrap();
         }
@@ -7735,6 +7747,8 @@ mod tests {
         };
         assert_eq!(known(&dev), [false; 3], "the old switch values (#429)");
         assert_eq!(dev.host.hall_last[60], None);
+        let none = Some([Mark::default(); 128]);
+        assert_eq!([dev.marks, load_marks(&dev.modes_key)], [none; 2]);
         // only the reset's own path leaves this quiet, after the backup was saved
         assert_eq!(
             dev.pacing.quiet_until,
@@ -7762,12 +7776,15 @@ mod tests {
         let mut dev = sim_loaded(&replies);
         dev.modes_key = format!("reset-values-{}", std::process::id());
         dev.keep_hall(60, HALL_DEFAULT);
+        dev.mark(60, tapped).unwrap();
         FAIL_SET.set(Some(op::FACTORY_RESET));
         let e = dev.set("factory_reset", &Value::Trigger).unwrap_err();
         FAIL_SET.set(None);
         assert!(e.to_string().contains("may have reset anyway"), "{e}");
         assert!(!is_refusal(&e));
         assert_eq!(known(&dev), [false; 3]);
+        let kept = [dev.marks, load_marks(&dev.modes_key)];
+        assert_eq!(kept.map(|m| m.unwrap()[60]), [tapped; 2], "maybe no reset");
         let _ = std::fs::remove_dir_all(&dev.reset_root);
         // a backup that can't be written refuses the reset: nothing sent
         let mut dev = sim_loaded(&replies);
@@ -7785,6 +7802,7 @@ mod tests {
         assert!(sim_sets(&dev).is_empty() && dev.link.is_some());
         assert_eq!(known(&dev), [true; 3], "no reset went out");
         dev.forget_hall();
+        let _ = dev.mark(60, Mark::default());
         let _ = std::fs::remove_file(blocker);
         let _ = std::fs::remove_dir_all(dir.parent().unwrap());
     }
