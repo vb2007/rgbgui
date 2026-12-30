@@ -120,6 +120,12 @@ done
 rm $rules
 if grep "modules-load.d" /tmp/out; then bad "NAMES A FILE THAT ISN'T THERE"; fi
 
+echo "== with a login unit in /usr/local whose program is gone (#890)"
+unit=/usr/local/lib/systemd/user/rgbgui-apply.service; mkdir -p "${unit%/*}"; touch $unit
+pacman -U --noconfirm "$pkg" >/dev/null 2>&1; pacman -R --noconfirm rgbgui >/tmp/out 2>&1
+grep "^yourself: rm" /tmp/out || bad "TAKES A LEFTOVER UNIT FOR ANOTHER COPY"
+rm $unit; rmdir -p --ignore-fail-on-non-empty "${unit%/*}"
+
 echo "== next to a copy from install.sh in /usr/local"
 SUDO_USER=tester ./install.sh --autostart >/dev/null 2>&1; snap >/tmp/local
 pacman -U --noconfirm "$pkg" >/tmp/out 2>&1 || bad "INSTALL FAILED"
