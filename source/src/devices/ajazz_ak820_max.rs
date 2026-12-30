@@ -353,11 +353,16 @@ pub fn encode_clock(year: u16, [month, day, hour, minute, second]: [u8; 5]) -> O
 
 /// The local wall-clock time, as the screen clock wants it.
 fn local_time() -> io::Result<(u16, [u8; 5])> {
-    // SAFETY: time(NULL) only returns; localtime_r writes into the zeroed tm we own
+    // SAFETY: time(NULL) only returns
+    local_time_at(unsafe { libc::time(std::ptr::null_mut()) })
+}
+
+/// `local_time` at `secs` since 1970.
+fn local_time_at(secs: libc::time_t) -> io::Result<(u16, [u8; 5])> {
+    // SAFETY: localtime_r writes into the zeroed tm we own
     let tm = unsafe {
-        let now = libc::time(std::ptr::null_mut());
         let mut tm: libc::tm = std::mem::zeroed();
-        if libc::localtime_r(&now, &mut tm).is_null() {
+        if libc::localtime_r(&secs, &mut tm).is_null() {
             return Err(io::Error::other("local time unavailable"));
         }
         tm
@@ -3133,29 +3138,24 @@ fn reset_controls(
         readout(
             "reset_lost",
             "Lost for good",
-            "Pairings, switch values, maybe screen contents".into(),
-        ),
-        readout(
-            "reset_not_backed_up",
-            "Not backed up",
-            "Other per-key pictures, other effects' colours".into(),
+            "Pairings, switch values, key modes, other per-key pictures and effect colours".into(),
         ),
         action("factory_reset", "Factory reset", loaded && !unrestored).confirm(
             // no longer than this: at a 29 px font, one line more fills the smallest window
             "This erases the keyboard's Bluetooth and 2.4 GHz pairings, and it can't be undone. \
              Keymaps, macros, settings and the current lighting are backed up first, for \
              \"Restore from backup\". That takes about a minute, and closing RGB GUI doesn't stop \
-             the reset. Not backed up: Custom preset switch values, other effects' colours, \
-             per-key pictures not shown now, and the screen's pictures and animation, which may be \
-             erased. The report rate, OS detection and key modes may be reset, and aren't restored.",
+             the reset. Not backed up: key modes, Custom preset switch values, other effects' \
+             colours and per-key pictures not shown now. The report rate and OS detection may be \
+             reset, and aren't restored. The screen's pictures stay on the keyboard.",
         ),
         readout(
             "reset_backup",
             "Last backup",
             match (backup, unrestored) {
                 (None, _) => "None yet".into(),
-                (Some(secs), false) => format!("{RESET_DIR}{secs}"),
-                (Some(secs), true) => format!("{RESET_DIR}{secs} (not restored)"),
+                (Some(secs), false) => backup_time(secs),
+                (Some(secs), true) => format!("{} (not restored)", backup_time(secs)),
             },
         ),
         action(
@@ -3177,7 +3177,7 @@ fn reset_controls(
     }
     if unrestored {
         let why = "Restore the last backup first".into();
-        v.insert(2, readout("reset_unrestored", "Factory reset", why));
+        v.insert(2, readout("reset_unrestored", "Reset is off", why));
     }
     if !note.is_empty() {
         v.push(readout("restore_note", "Restore", note.into()));
@@ -3474,6 +3474,15 @@ fn reset_secs(dir: &std::path::Path) -> Option<u64> {
         .strip_prefix(RESET_DIR)?
         .parse()
         .ok()
+}
+
+/// When a reset's backup was made, for "Last backup": local time, else its folder's name.
+fn backup_time(secs: u64) -> String {
+    let at = libc::time_t::try_from(secs).ok();
+    match at.and_then(|s| local_time_at(s).ok()) {
+        Some((y, [mo, d, h, mi, _])) => format!("{y}-{mo:02}-{d:02} {h:02}:{mi:02}"),
+        None => format!("{RESET_DIR}{secs}"),
+    }
 }
 
 /// One write of a restore, each through the path that guards it.
@@ -8229,7 +8238,7 @@ mod tests {
         assert!(!after("factory_reset").unwrap().enabled);
         assert!(!after("factory_restore").unwrap().enabled);
         assert!(after("reset_wait").is_some() && after("reset_unrestored").is_some());
-        let last = format!("{RESET_DIR}100 (not restored)");
+        let last = format!("{} (not restored)", backup_time(100));
         assert_eq!(find("reset_backup").kind, Kind::Readout(last));
         // restored: the reset goes ahead to its reads (none scripted here)
         std::fs::write(dir.join(RESTORED), b"").unwrap();
@@ -8563,7 +8572,9 @@ mod tests {
         let root = std::env::temp_dir().join(format!("rgbgui-test-rc-{}", std::process::id()));
         let dir = root.join(format!("{RESET_DIR}1797960000"));
         std::fs::create_dir_all(&dir).unwrap();
-        // unrestored, then restored: every readout fits its 52 characters
+        let made = backup_time(1_797_960_000); // 2026-12-22 17:20 UTC
+        assert!(made.starts_with("2026-12-2") && made.len() == 16, "{made}");
+        // unrestored, then restored: every readout but the wrapping list fits its 52 characters
         let left = left_readout(&vec!["key-mode rows".to_string(); 9]);
         let unrestored = reset_controls(true, Some(&dir), "Restored 3 writes", &left);
         std::fs::write(dir.join(RESTORED), b"").unwrap();
@@ -8572,7 +8583,7 @@ mod tests {
         assert!(!c.iter().any(|c| c.id == "reset_wait"));
         for c in c.iter().chain(&unrestored) {
             if let Kind::Readout(t) = &c.kind {
-                assert!(t.len() <= 52, "{}: {t}", c.id);
+                assert!(c.id == "reset_lost" || t.len() <= 52, "{}: {t}", c.id);
             }
         }
         let _ = std::fs::remove_dir_all(root);
