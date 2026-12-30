@@ -170,7 +170,7 @@ The version with magnetic switches, on its cable (USB `3151:4015`). Other keyboa
 **Keys and macros**
 
 - Key maps for key layers 1 and 2, the Fn layer and the extra actions that mod-tap and DKS use. A key can be a key or a combination of up to 3 keys, a mouse button, Fn, power or sleep, a macro (repeat, toggle or while held) and more. Esc and Fn keep their own actions on key layers 1 and 2, as Fn and the knob's turns do on the Fn layer.
-- 50 macros of key presses, mouse buttons, delays and mouse moves, up to 248 bytes each, with a repeat count
+- 50 macros of key presses, mouse buttons, delays and mouse moves, up to 248 bytes each, with a repeat count. "Record keys" adds the keys you press to a macro, with or without the pauses between them. It only sees keys pressed in the app's window, and no shortcuts your desktop keeps to itself.
 
 **Other settings**
 
@@ -194,7 +194,7 @@ On its cable (USB `046d:c08d`).
 - The active onboard profile: 5 DPI levels, the default and sniper level, report rate, the lighting of the DPI lights and the logo (effect, colour, period, brightness) and the 11 buttons (left click stays left click; only its G-Shift action can change)
 - "G-Shift buttons": what each button does while a button set to G-Shift is held, where the mouse reports them
 - Button actions: mouse buttons, DPI and profile functions, G-Shift, media, browser and system keys (such as browser back, calculator and lock screen), shortcuts (such as copy, Alt+Tab and new tab), a key with modifiers, or one of the macros 1–10
-- Macros of keys, media keys, mouse buttons, delays, scrolling (also sideways) and pointer moves. All were tried on the mouse; of the mouse buttons, only the left one.
+- Macros of keys, media keys, mouse buttons, delays, scrolling (also sideways) and pointer moves. Keys can be recorded, as in the keyboard's macros. All were tried on the mouse; of the mouse buttons, only the left one.
 - The current DPI level, switching profiles and loading the factory settings
 - Read-only: battery and firmware
 

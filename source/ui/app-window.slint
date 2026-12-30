@@ -349,6 +349,12 @@ export component AppWindow inherits Window {
         pause.restart(); // a second move while it runs
     }
 
+    // a macro is recorded only while its page shows (#550)
+    property <string> page: Backend.scenes-page || Backend.devices.length == 0 ? "" : Backend.devices[Backend.selected].id;
+    changed page => {
+        Backend.macro-record(false, false);
+    }
+
     changed minimized => {
         Backend.out-of-sight = self.minimized;
     }

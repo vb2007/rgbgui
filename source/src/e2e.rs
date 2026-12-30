@@ -973,6 +973,7 @@ async fn scenario() {
     .await;
 
     number_boxes(&ui).await;
+    recording(&ui, &connection).await;
 
     // A write-only controller: everything reads "unknown" until the user sets it, and one
     // write never makes up values for the others.
@@ -3195,6 +3196,56 @@ fn set(ui: &AppWindow, id: &str, value: &str) {
 
 fn press(ui: &AppWindow, id: &str) {
     element(ui, id).invoke_accessible_default_action();
+}
+
+/// #550: the keys pressed while recording become steps of the open macro.
+async fn recording(ui: &AppWindow, connection: &crate::glue::Connection) {
+    use slint::winit_030::winit::keyboard::KeyCode::{Escape, KeyA, Tab};
+    let edit = || ui.global::<Backend>().get_macro_edit();
+    let key = |key, down| connection.key(ui, key, down, false);
+    let id = |part: &str| format!("mock:keyboard/macros/{part}");
+    let note = || element(ui, &id("record-note")).accessible_label().unwrap();
+    ui.global::<Backend>()
+        .invoke_macro_open("mock:keyboard".into(), "macros".into(), 0);
+    let before = edit().steps.row_count();
+    assert!(!key(KeyA, true), "taken with no recording");
+    press(ui, &id("pauses")); // off
+    press(ui, &id("record"));
+    assert!(edit().recording);
+    assert!(note().contains("hold Escape for 2 seconds"), "{}", note());
+    // the steps stay where they are, but nothing edits them
+    let delete = || element(ui, &id("step/0/delete")).accessible_enabled();
+    assert_eq!(delete(), Some(false));
+    let shown = edit().steps;
+    assert!(!key(KeyA, false), "the app saw its press");
+    assert!(key(Tab, true) && key(Tab, false));
+    press(ui, &id("record")); // stop
+    assert!(!edit().recording && edit().dirty);
+    let steps = edit().steps;
+    assert!(steps == shown, "a new model: every row was rebuilt");
+    let added: Vec<_> = steps
+        .iter()
+        .skip(before)
+        .map(|s| (s.usage, s.down))
+        .collect();
+    assert_eq!(added, [(0x0007_002B, true), (0x0007_002B, false)]);
+    assert!(note().contains("2 steps were added"), "{}", note());
+    let key_of = element(ui, &id(&format!("step/{before}/key")));
+    assert_eq!(key_of.accessible_description().as_deref(), Some("Tab"));
+    assert_eq!(delete(), Some(true));
+    // held Escape stops it and isn't recorded
+    press(ui, &id("record"));
+    assert!(key(Escape, true));
+    until("a held Escape to stop it", || !edit().recording).await;
+    assert_eq!(edit().steps.row_count(), before + 2);
+    assert!(key(Escape, false), "its press was kept from the app");
+    // another page does, too
+    press(ui, &id("record"));
+    select(ui, "mock:mouse").await;
+    until("another page to stop it", || !edit().recording).await;
+    select(ui, "mock:keyboard").await;
+    by_label(ui, "Discard the changes to Macro 1").invoke_accessible_default_action();
+    assert!(!edit().dirty && edit().record_note.is_empty());
 }
 
 async fn select(ui: &AppWindow, device: &str) {
