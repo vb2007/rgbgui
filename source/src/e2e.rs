@@ -1897,7 +1897,9 @@ async fn scenario() {
     crate::glue::bring_forward(&ui).unwrap();
     close();
     assert_eq!(quits.get(), 4);
-    // an animation upload (#319, the GIF loaded earlier): quitting asks first
+    // an animation upload (#319): quitting asks first. A long one, as on a busy PC the steps up to
+    // its cancelling take longer than the 3 s of the GIF loaded earlier.
+    load_gif(&ui, 25).await;
     crate::glue::bring_forward(&ui).unwrap();
     let uploading = || control(&ui, "mock:keyboard", "animation").on;
     let upload = || backend.invoke_animation_upload("mock:keyboard".into(), "animation".into());
@@ -1949,6 +1951,7 @@ async fn scenario() {
     assert!(backend.get_unsaved().is_empty() && ui.window().is_visible());
     assert_eq!(quits.get(), 7, "quit over a failed upload");
     // sent whole, with something else unsaved: the question stays, with that alone
+    load_gif(&ui, 3).await;
     upload();
     until("an upload", uploading).await;
     backend.invoke_set_value("mock:mouse".into(), "dpi".into(), 1200.0);
@@ -2972,36 +2975,47 @@ async fn select(ui: &AppWindow, device: &str) {
     }
 }
 
+/// Loads a GIF with that many frames for the keyboard. Its upload takes a second a frame.
+async fn load_gif(ui: &AppWindow, frames: i32) {
+    use image::{Delay, Frame, Rgba, RgbaImage, codecs::gif::GifEncoder};
+    let gif = std::env::temp_dir().join(format!("rgbgui-e2e-{}.gif", std::process::id()));
+    let mut encoder = GifEncoder::new(std::fs::File::create(&gif).unwrap());
+    let colours = [[255, 0, 0, 255], [0, 0, 255, 255], [0, 255, 0, 255]];
+    for c in colours.into_iter().cycle().take(frames as usize) {
+        let picture = RgbaImage::from_pixel(8, 8, Rgba(c));
+        let delay = Delay::from_numer_denom_ms(200, 1);
+        let frame = Frame::from_parts(picture, 0, 0, delay);
+        encoder.encode_frame(frame).unwrap();
+    }
+    drop(encoder); // writes the file's end
+    let backend = ui.global::<Backend>();
+    let path = gif.to_str().unwrap().into();
+    backend.invoke_animation_load("mock:keyboard".into(), "animation".into(), path);
+    until("animation loaded", || {
+        backend.get_animation().count == frames
+    })
+    .await;
+    std::fs::remove_file(&gif).unwrap();
+}
+
 /// The animation picker (#319): nothing is sent unasked, an upload shows its progress and can be
 /// cancelled, and other devices take changes meanwhile.
 async fn animation(ui: &AppWindow) {
     const ID: &str = "mock:keyboard/animation";
     let backend = ui.global::<Backend>();
     let now = || control(ui, "mock:keyboard", "animation");
-    let gif = std::env::temp_dir().join(format!("rgbgui-e2e-{}.gif", std::process::id()));
-    {
-        use image::{Delay, Frame, Rgba, RgbaImage, codecs::gif::GifEncoder};
-        let mut encoder = GifEncoder::new(std::fs::File::create(&gif).unwrap());
-        for c in [[255, 0, 0, 255], [0, 0, 255, 255], [0, 255, 0, 255]] {
-            let picture = RgbaImage::from_pixel(8, 8, Rgba(c));
-            let delay = Delay::from_numer_denom_ms(200, 1);
-            let frame = Frame::from_parts(picture, 0, 0, delay);
-            encoder.encode_frame(frame).unwrap();
-        }
-    }
-    let load = |path: &str| {
-        backend.invoke_animation_load("mock:keyboard".into(), "animation".into(), path.into())
-    };
-    load("/no/such.gif");
+    backend.invoke_animation_load(
+        "mock:keyboard".into(),
+        "animation".into(),
+        "/no/such.gif".into(),
+    );
     until("a load error", || !backend.get_animation().error.is_empty()).await;
     assert!(
         !element(ui, &format!("{ID}/upload"))
             .accessible_enabled()
             .unwrap()
     );
-    load(gif.to_str().unwrap());
-    until("animation loaded", || backend.get_animation().count == 3).await;
-    std::fs::remove_file(&gif).unwrap();
+    load_gif(ui, 3).await;
     let edit = backend.get_animation();
     assert_eq!(
         (&*edit.facts, &*edit.time),
