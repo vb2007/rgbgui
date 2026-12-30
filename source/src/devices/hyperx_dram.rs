@@ -2786,6 +2786,21 @@ mod tests {
     }
 
     #[test]
+    fn a_start_counts_only_once_the_sticks_have_answered() {
+        let mute = FakeBus {
+            mute: true,
+            ..FakeBus::default()
+        };
+        let mut d = dram_on(&mute);
+        assert_eq!(d.controls().unwrap()[0].id, "lights");
+        assert_eq!(d.take_reconnected(), None);
+        d.bus = Some(Box::new(FakeBus::default()));
+        d.controls().unwrap();
+        assert_eq!(d.take_reconnected(), Some(Reconnect::PoweredOn));
+        assert_eq!(d.take_reconnected(), None);
+    }
+
+    #[test]
     fn a_mute_controller_gets_no_restore() {
         let name = "restore mute";
         let id = format!("hyperx_dram:{name}");
