@@ -3804,14 +3804,19 @@ async fn macro_keyboard(ui: &AppWindow) {
     let add = || element(ui, &id("add"));
     click("add-kind").await;
     key(ui, "\u{1b}");
+    let tall = ui.window().size();
+    (ui.window()).set_size(slint::LogicalSize::new(1400.0, 720.0));
+    sleep(PAUSE).await;
     tabs(1);
     for _ in 0..12 {
         key(ui, "\n");
         sleep(Duration::from_millis(50)).await;
     }
-    let bottom = add().absolute_position().y + add().size().height;
-    let window = ui.window().size().to_logical(ui.window().scale_factor());
-    assert!(bottom <= window.height, "{bottom} of {}", window.height);
+    let (top, height) = (add().absolute_position().y, add().size().height);
+    assert_eq!(steps().row_count(), count + 12);
+    assert!(top > 0.0 && top + height <= 720.0, "at {top}");
+    ui.window().set_size(tall);
+    sleep(PAUSE).await;
     discard();
 
     // a refused change builds the page anew, and Save keeps the focus
