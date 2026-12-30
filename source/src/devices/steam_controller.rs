@@ -1158,8 +1158,9 @@ impl SteamController {
                 .help(
                     "While held, the controller isn't a gamepad outside Steam, only a desktop \
                      mouse. Turning this off normally resets the LED to 50\u{a0}% and the \
-                     settings below to their defaults. The hold also ends by itself when Steam \
-                     starts, at the next refresh.",
+                     settings below to their defaults. Your values are also lost when the \
+                     controller powers off, when you quit RGB GUI, and at the next refresh \
+                     after Steam starts.",
                 )
                 .unavailable(self.hold_blocked()),
             );

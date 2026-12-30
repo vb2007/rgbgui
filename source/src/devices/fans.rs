@@ -191,7 +191,8 @@ const NO_FANS: &str = "the fan helper found no fan it can control. After an upda
 const FAN: &str = "fand:";
 const CURVE: &str = ".curve";
 const OWN_HELP: &str = "From 85 °C on, the fan always runs at full speed. A slider moves the \
-     others along where needed, so that the fan never slows down as it gets hotter.";
+     others along where needed, so that the fan never slows down as it gets hotter. Picking \
+     another curve replaces these speeds.";
 
 /// The slider of the control id's end `.40`, by its place in `OWN`.
 fn own_at(id: &str) -> Option<usize> {
