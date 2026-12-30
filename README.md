@@ -177,7 +177,7 @@ The version with magnetic switches, on its cable (USB `3151:4015`). Other keyboa
 **Lighting**
 
 - 19 effects, with brightness, speed, direction and colour (7 presets, custom or rainbow)
-- A colour for each key, saved to the keyboard with "Apply key colours", and the choice of per-key picture 1, 2 or 3. Unsaved colours are kept for each picture. If another program changed the picture, the app says so before it replaces it.
+- A colour for each key, saved to the keyboard with "Apply key colours", and the choice of per-key picture 1, 2 or 3. Unsaved colours are kept for each picture until you apply them or press "Discard key colours". If another program changed the picture, the app says so before it replaces it.
 - Backlight on or off
 
 **Screen**
