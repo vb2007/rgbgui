@@ -3320,6 +3320,32 @@ mod tests {
         assert!(ended.unwrap_err().to_string().contains("compositor"));
     }
 
+    /// #733: a copy started now would talk to the devices during the last writes.
+    #[test]
+    fn the_end_keeps_the_instance_lock_until_the_queue_is_done() {
+        use rgbgui::instance::{Start, start, try_start};
+        use std::sync::atomic::AtomicBool;
+        let dir = std::env::temp_dir().join(format!("rgbgui-end-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let Start::First(guard) = start(&dir, "end").unwrap() else {
+            unreachable!()
+        };
+        let free = Arc::new(AtomicBool::new(false));
+        let (seen, at) = (free.clone(), dir.clone());
+        // noted, not asserted here: `finish` ignores a worker that panics
+        let work = move |stop: &AtomicBool| {
+            quick(stop);
+            if !matches!(try_start(&at, "end"), Ok(None)) {
+                seen.store(true, Ordering::SeqCst);
+            }
+        };
+        let (connection, _slot, counts, _) = stand_in(20, work);
+        crate::end(Ok(()), connection, Some(guard)).unwrap();
+        assert_eq!(counts.1.load(Ordering::SeqCst), 20, "queue cut off");
+        assert!(!free.load(Ordering::SeqCst), "the lock was released early");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn finish_at_the_deadline_completes_the_command_in_flight_and_drops_the_rest() {
         use std::sync::atomic::AtomicBool;

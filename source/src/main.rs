@@ -489,11 +489,7 @@ mod tests {
         let (window_closer, closer) = (guard.closer(), guard.closer());
         let send = move |c| tx.send(c).is_ok();
         guard
-            .on_request(move |request| match request {
-                Request::Apply(ack) if closer.is_closing() => ack.closing(),
-                Request::Apply(ack) => queue(&send, Command::Restore, ack),
-                _ => panic!("not the apply expected"),
-            })
+            .on_request(request_handler(slint::Weak::default(), closer, send))
             .unwrap();
         let here = || panic!("restored beside a running instance");
         assert_eq!(apply_command(&apply, false, || Ok(dir.clone()), here), 0);
