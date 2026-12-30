@@ -195,7 +195,7 @@ The version with magnetic switches, on its cable (USB `3151:4015`). Other keyboa
 **Keys and macros**
 
 - Key maps for key layers 1 and 2, the Fn layer and the extra actions that mod-tap and DKS use. A key can be a key or a combination of up to 3 keys, a mouse button, Fn, power or sleep, a macro (repeat, toggle or while held) and more. Esc and Fn keep their own actions on key layers 1 and 2, as Fn and the knob's turns do on the Fn layer. "The key's own function" undoes a change on layers 1 and 2, for one key or many. A key's own function on the Fn layer can be put back later (with firmware 1.13; tried on a simulated keyboard only).
-- A search in the app's lists of keys and actions. It also finds keys by their full names, such as "backspace" or "left ctrl", and Enter takes the first match.
+- A search in the app's lists of keys and actions. It also knows other words for them, such as "backspace", "super" or "volume", and Enter takes the first match.
 - 50 macros of key presses, mouse buttons, delays and mouse moves, up to 248 bytes each, with a repeat count. "Record keys" adds the keys you press to a macro, with or without the pauses between them. It only sees keys pressed in the app's window, and no shortcuts your desktop keeps to itself. These macros can't hold media keys.
 
 **Other settings**

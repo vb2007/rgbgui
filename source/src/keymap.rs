@@ -215,8 +215,9 @@ fn words(item: &str) -> impl Iterator<Item = String> {
 }
 
 /// The indices of `items` that contain `query` in their name or `words`, ignoring case; all
-/// of them for an empty query. An exact name comes first, then those that start with the query:
-/// Enter takes the first one, and "space" is also in "backspace" (#888).
+/// of them for an empty query. An exact match comes first, then those that start with the query:
+/// Enter takes the first one, and "space" is also in "backspace" (#888). Of two equal ones the
+/// name goes before the word: the mouse has "Browser back" and "Back".
 pub fn filter(items: &[SharedString], query: &str) -> Vec<i32> {
     let query = query.trim().to_lowercase();
     let rank = |name: String| match name.find(&query)? {
@@ -225,10 +226,11 @@ pub fn filter(items: &[SharedString], query: &str) -> Vec<i32> {
         _ => Some(2),
     };
     let best = |item: &SharedString| {
-        let names = std::iter::once(item.to_lowercase()).chain(words(item));
-        names.filter_map(rank).min()
+        let name = rank(item.to_lowercase()).map(|r| (r, false));
+        let word = words(item).filter_map(rank).min().map(|r| (r, true));
+        name.into_iter().chain(word).min()
     };
-    let mut found: Vec<(i32, i32)> = (items.iter().zip(0..))
+    let mut found: Vec<((i32, bool), i32)> = (items.iter().zip(0..))
         .filter_map(|(item, i)| Some((best(item)?, i)))
         .collect();
     found.sort();
