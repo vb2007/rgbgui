@@ -56,7 +56,7 @@ component CountRow inherits FlexboxLayout {
             text: root.count;
             enabled: root.enabled;
             accessible-id: root.aid + "/count";
-            accessible-label: root.label + " LED count";
+            accessible-label: root.label + ": LED count";
             accessible-description: root.pending-count ? "Press Enter to apply" : "";
             accessible-action-set-value(v) => {
                 if v.is-float() {
@@ -128,11 +128,16 @@ export component StripEditor inherits VerticalLayout {
     private property <length> dot: 1.5rem;
     private property <int> per-row: max(1, (self.width / (dot + 6px)).floor());
     private property <int> cursor; // the LED the keyboard cursor is on
+    // each strip's own, kept by the glue: a page's rows are rebuilt (#740)
+    private property <color> brush;
+    init => {
+        root.brush = Backend.strip-brush(root.aid);
+    }
 
     function paint(i: int) {
         if root.enabled && i >= 0 && i < root.usable {
-            root.colors[i] = Backend.strip-brush;
-            root.led-edited(i, Backend.strip-brush);
+            root.colors[i] = root.brush;
+            root.led-edited(i, root.brush);
         }
     }
     // room under the controls for the hint below the LED count field
@@ -176,16 +181,23 @@ export component StripEditor inherits VerticalLayout {
         ColorSwatch {
             label: root.label + " brush colour";
             enabled: root.enabled;
-            value <=> Backend.strip-brush;
+            value <=> root.brush;
+            picked(c) => {
+                Backend.keep-strip-brush(root.aid, c);
+            }
+            text-edited(t) => {
+                self.value = Backend.color-of(t, self.value);
+                Backend.keep-strip-brush(root.aid, self.value);
+            }
         }
 
         Button {
             accessible-id: root.aid + "/fill";
             text: "Fill all";
-            accessible-label: "Fill all " + root.label + " LEDs";
+            accessible-label: "Fill all " + root.label;
             enabled: root.enabled && root.count > 0;
             clicked => {
-                root.fill(Backend.strip-brush);
+                root.fill(root.brush);
             }
         }
     }

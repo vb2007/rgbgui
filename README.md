@@ -286,7 +286,7 @@ Its temperature and fans are under [Fans and temperatures](#fans-and-temperature
 Valve's Steam Controller, through its wireless puck (USB `28de:1304`).
 
 - Brightness of the light in the Steam button
-- Auto power-off after a time without use, in seconds
+- Auto power-off after a time without use, in minutes
 - The trackpads' haptic ticks, on or off
 - A test buzz on the right trackpad
 - Turning the controller off, after a confirmation
@@ -297,19 +297,19 @@ Valve's Steam Controller, through its wireless puck (USB `28de:1304`).
 - It needs Linux 7.3 or newer: the `hid-steam` driver of older kernels doesn't know this controller, so the page shows it as not connected unless Steam runs.
 - Nothing is sent to the controller while Steam runs or another program has it open.
 - To change the light, the auto power-off or the haptic ticks, turn on "Hold the controller". They last while it's on, until the controller powers off. Meanwhile the controller isn't a gamepad outside Steam, only a desktop mouse.
-- To keep them until then without holding, the page's "Advanced" section has commands that turn off the controller's mouse mode (`lizard_mode`). You run those yourself; the app never asks for root.
+- To keep them until then without holding, the page's "Advanced" section has commands that turn off the controller's mouse mode (`lizard_mode`), and then the ones that turn it on again. You run those yourself; the app never asks for root.
 
 ### Fans and temperatures
 
 - Temperatures of the CPU, motherboard, NVMe drives and network adapter, fan speeds, and PWM channels with their mode, wherever the kernel has a driver for them
 - The temperature and fan speeds of an NVIDIA graphics card, through NVIDIA's driver
-- A curve for each NVIDIA GPU fan: Automatic, Quiet, Balanced, Performance or Full speed. It needs the optional [fan helper](#fan-helper).
+- A curve for each NVIDIA GPU fan: Automatic, Quiet, Balanced, Performance, Full speed or Custom. Custom starts from the curve that was on before, and has a slider for the speed at 40, 50, 60, 70 and 80 °C; from 85 °C on it's always full speed. It needs the optional [fan helper](#fan-helper).
 
 **Good to know**
 
 - **Only NVIDIA GPU fans can be controlled.** CPU and case fans on the motherboard's headers are read-only; controlling them is still open ([#75](https://github.com/vb2007/rgbgui/issues/75)).
 - Every fan stays on Automatic until you pick a curve.
-- The presets were tried on one card, the Gigabyte RTX 4060 Ti Gaming OC: Quiet and Full speed on both of its fan controls, and Balanced during a game. Automatic and stopping the helper hand the fans back to the card.
+- The presets were tried on one card, the Gigabyte RTX 4060 Ti Gaming OC: Quiet and Full speed on both of its fan controls, and Balanced during a game. A Custom curve goes to the card the same way, but wasn't tried on one yet. Automatic and stopping the helper hand the fans back to the card.
 - A card can have fewer fan controls than fans. On the Gigabyte RTX 4060 Ti Gaming OC, GPU fan 1 is the right fan, and GPU fan 2 is the middle and left ones together.
 - A blocked GPU fan may go unnoticed: NVIDIA documents the speed it reports as the intended one, not a measurement.
 

@@ -23,6 +23,7 @@ use slint::winit_030::{EventResult, WinitWindowAccessor, winit::window::UserAtte
 use slint::{
     Color, ComponentHandle, Model, ModelExt, ModelRc, SharedString, Timer, TimerMode, VecModel,
 };
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
@@ -943,6 +944,18 @@ pub fn connect(ui: &AppWindow) -> Connection {
     backend.on_color_hex(|c| hex(c).into());
     backend.set_version(env!("CARGO_PKG_VERSION").into());
     backend.on_ink(|c| ink(rgb(c)));
+    backend.on_color_of(|text, or| {
+        parse_hex(&text).map_or(or, |[r, g, b]| Color::from_rgb_u8(r, g, b))
+    });
+    let brushes = Rc::new(RefCell::new(HashMap::new()));
+    let kept = brushes.clone();
+    backend.on_strip_brush(move |strip| {
+        let red = Color::from_rgb_u8(0xFF, 0, 0);
+        kept.borrow().get(&strip).copied().unwrap_or(red)
+    });
+    backend.on_keep_strip_brush(move |strip, c| {
+        brushes.borrow_mut().insert(strip, c);
+    });
     let usages = keymap::usages();
     backend.set_usage_names(model(usages.iter().map(|u| u.name.clone())));
     let page = |p: i32| usages.iter().filter(move |u| u.code >> 16 == p);

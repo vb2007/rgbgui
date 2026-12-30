@@ -82,6 +82,8 @@ pub struct SettingSpec {
     pub max: u16,
     pub step: u16,
     pub unit: &'static str,
+    /// How many of the controller's units one of `unit` is.
+    pub scale: u16,
 }
 
 /// Values written and read back live, and each effect confirmed by the user, on 2026-12-22
@@ -92,15 +94,16 @@ pub struct SettingSpec {
 pub const SETTINGS: [SettingSpec; 2] = [
     SettingSpec {
         id: "sleep_timeout",
-        // The unit is seconds: 60 switched the controller off after exactly 60 s idle (#77).
+        // The controller's unit is seconds: 60 switched it off after exactly 60 s idle (#77).
         label: "Auto power-off",
         help: "How long the controller waits, unused, before it switches itself off.",
         setting: 0x32,
         toggle: false,
-        min: 60,
-        max: 3600,
-        step: 60,
-        unit: "s",
+        min: 1,
+        max: 60,
+        step: 1,
+        unit: "min",
+        scale: 60,
     },
     SettingSpec {
         id: "haptics",
@@ -113,11 +116,12 @@ pub const SETTINGS: [SettingSpec; 2] = [
         max: 1,
         step: 1,
         unit: "",
+        scale: 1,
     },
 ];
 
 impl SettingSpec {
-    /// The value a UI change maps to: 0/1 for a toggle; clamped and rounded to the nearest step,
+    /// The controller's value for a UI change: 0/1 for a toggle; clamped and rounded to the nearest step,
     /// like `model::snap`.
     fn value_of(&self, v: &Value) -> Option<u16> {
         match (self.toggle, v) {
@@ -125,7 +129,7 @@ impl SettingSpec {
             (false, Value::Number(n)) => {
                 let n = (n.round() as i64).clamp(self.min as i64, self.max as i64) as u16;
                 let k = (n - self.min + self.step / 2) / self.step;
-                Some((self.min + k * self.step).min(self.max))
+                Some((self.min + k * self.step).min(self.max) * self.scale)
             }
             _ => None,
         }
@@ -715,6 +719,9 @@ struct Status {
 /// What the user can run themselves to turn hid-steam's mouse mode off.
 pub const LIZARD_OFF_COMMANDS: &str = "Now: echo N | sudo tee /sys/module/hid_steam/parameters/lizard_mode\n\
      For every boot: echo 'options hid_steam lizard_mode=N' | sudo tee /etc/modprobe.d/hid-steam.conf";
+/// And the way back.
+const LIZARD_ON_COMMANDS: &str = "echo Y | sudo tee /sys/module/hid_steam/parameters/lizard_mode\n\
+     If you turned it off for every boot, also: sudo rm /etc/modprobe.d/hid-steam.conf";
 
 /// hid-steam's `lizard_mode` module parameter (`Y`/`N`); root changes it, we only read it.
 fn lizard_mode(sys: &Path) -> Option<bool> {
@@ -1178,7 +1185,7 @@ impl SteamController {
                 Kind::Toggle(known.map(|v| v != 0))
             } else {
                 Kind::Slider {
-                    value: known.map_or(f32::NAN, f32::from),
+                    value: known.map_or(f32::NAN, |v| f32::from(v) / f32::from(spec.scale)),
                     min: spec.min as f32,
                     max: spec.max as f32,
                     step: spec.step as f32,
@@ -1193,8 +1200,8 @@ impl SteamController {
             );
         }
         const ADVANCED: &str = "Advanced: keep the settings without holding";
-        out.push(if kept {
-            Control::new(
+        if kept {
+            out.push(Control::new(
                 "led_note",
                 "Mouse mode",
                 Kind::Readout("Off (hid_steam lizard_mode=N)".into()),
@@ -1203,10 +1210,19 @@ impl SteamController {
             .help(
                 "The LED and settings stay until the controller powers off, with no need to hold \
                  it. Outside Steam the controller works as a gamepad, but not as a mouse.",
-            )
+            ));
+            out.push(
+                Control::new(
+                    "lizard_on",
+                    "Turn on mouse mode",
+                    Kind::Readout(LIZARD_ON_COMMANDS.into()),
+                )
+                .group(ADVANCED)
+                .help("Run these yourself in a terminal; this app never asks for root."),
+            );
         } else {
             // This app never asks for root: it shows the commands for the user to run.
-            Control::new(
+            out.push(Control::new(
                 "lizard_how",
                 "Turn off mouse mode",
                 Kind::Readout(LIZARD_OFF_COMMANDS.into()),
@@ -1217,8 +1233,8 @@ impl SteamController {
                  (lizard_mode) of hid-steam, the kernel's driver. The LED and settings then stay \
                  until the controller powers off, and outside Steam it works as a gamepad, but not \
                  as a mouse. The commands need root, so run them yourself in a terminal; this app never asks for root.",
-            )
-        });
+            ));
+        }
         out
     }
 
@@ -1261,10 +1277,10 @@ impl SteamController {
         what: &str,
         mut send: impl FnMut(&dyn SlotIo) -> io::Result<()>,
     ) -> io::Result<()> {
-        if self.status.steam || self.status.connected != Some(true) {
+        if let Some(why) = self.blocked() {
             return Err(refusal(
                 io::ErrorKind::Other,
-                format!("{what} unavailable: Steam runs or the controller isn't connected"),
+                format!("{what} unavailable: {why}"),
             ));
         }
         if self.held.is_some() {
@@ -2841,7 +2857,11 @@ mod tests {
         r.steam();
         r.d.poll().unwrap();
         assert!(!r.control("buzz").unwrap().enabled);
-        assert!(r.d.set("buzz", &Value::Trigger).is_err());
+        let e = r.d.set("buzz", &Value::Trigger).unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            "test buzz unavailable: Steam or another program is using the controller"
+        );
         assert_eq!(r.outputs().len(), 1, "nothing while Steam runs");
         assert_eq!(
             r.opens(),
@@ -2936,7 +2956,7 @@ mod tests {
         r.d.poll().unwrap();
         r.d.set("hold", &Value::Bool(true)).unwrap();
         r.steam_at_check(2);
-        assert!(r.d.set("sleep_timeout", &Value::Number(120.0)).is_err());
+        assert!(r.d.set("sleep_timeout", &Value::Number(2.0)).is_err());
         assert_eq!(r.led_sent(), 0, "no 0x87 frame went out");
         assert!(r.d.held.is_none());
     }
@@ -2945,7 +2965,7 @@ mod tests {
     fn a_setting_without_the_hold_needs_lizard_off_and_opens_writes_reads_closes() {
         let mut r = Rig::new("rig-set-n", "N");
         r.d.poll().unwrap();
-        r.d.set("sleep_timeout", &Value::Number(120.0)).unwrap();
+        r.d.set("sleep_timeout", &Value::Number(2.0)).unwrap();
         assert_eq!(r.opens(), 1);
         let sent = r.fake.0.lock().unwrap().sent.clone();
         assert_eq!(
@@ -2965,7 +2985,7 @@ mod tests {
         let mut r = Rig::new("rig-set-postopen", "N");
         r.d.poll().unwrap();
         r.steam_at_check(2);
-        assert!(r.d.set("sleep_timeout", &Value::Number(120.0)).is_err());
+        assert!(r.d.set("sleep_timeout", &Value::Number(2.0)).is_err());
         assert_eq!(
             (r.opens(), r.sent()),
             (1, 0),
@@ -2998,18 +3018,20 @@ mod tests {
                 "{id}: needs the hold"
             );
         }
-        assert!(r.d.set("sleep_timeout", &Value::Number(1800.0)).is_err());
+        assert!(r.d.set("sleep_timeout", &Value::Number(30.0)).is_err());
         r.d.set("hold", &Value::Bool(true)).unwrap();
         // held: nothing is off any more
         for id in ["hold", "led_brightness", "sleep_timeout", "haptics"] {
             let c = r.control(id).unwrap();
             assert!(c.enabled && c.unavailable.is_none(), "{id}");
         }
-        // 125 rounds to the step: 120 = 0x78.
-        r.d.set("sleep_timeout", &Value::Number(125.0)).unwrap();
+        // 2.1 min rounds to the step, and is sent as 120 s = 0x78.
+        r.d.set("sleep_timeout", &Value::Number(2.1)).unwrap();
         let sent = r.fake.0.lock().unwrap().sent.clone();
         assert!(sent.contains(&feature_frame(0x87, 0x32, 120).to_vec()));
         assert_eq!(r.d.values.get(&0x32), Some(&120));
+        let shown = r.control("sleep_timeout").unwrap().kind;
+        assert!(matches!(shown, Kind::Slider { value: 2.0, ref unit, .. } if unit == "min"));
         r.d.set("haptics", &Value::Bool(false)).unwrap();
         assert_eq!(
             r.control("haptics").unwrap().kind,
@@ -3017,7 +3039,7 @@ mod tests {
         );
         // The firmware clamps 3600 to 1800: shown as 1800, not an error.
         r.fake.0.lock().unwrap().clamp = Some((0x32, 1800));
-        r.d.set("sleep_timeout", &Value::Number(3600.0)).unwrap();
+        r.d.set("sleep_timeout", &Value::Number(60.0)).unwrap();
         assert_eq!(r.d.values.get(&0x32), Some(&1800));
         // A poll reads them all back through the held slot.
         {
@@ -3041,15 +3063,14 @@ mod tests {
     #[test]
     fn setting_values_are_stepped_and_clamped() {
         let timeout = &SETTINGS[0];
-        assert_eq!(timeout.value_of(&Value::Number(10.0)), Some(60));
+        assert_eq!(timeout.value_of(&Value::Number(0.2)), Some(60));
         assert_eq!(timeout.value_of(&Value::Number(9999.0)), Some(3600));
         assert_eq!(
-            timeout.value_of(&Value::Number(179.0)),
+            timeout.value_of(&Value::Number(2.6)),
             Some(180),
             "nearest, like model::snap"
         );
-        assert_eq!(timeout.value_of(&Value::Number(149.0)), Some(120));
-        assert_eq!(timeout.value_of(&Value::Number(3599.0)), Some(3600));
+        assert_eq!(timeout.value_of(&Value::Number(2.4)), Some(120));
         assert_eq!(SETTINGS[1].value_of(&Value::Bool(true)), Some(1));
         assert_eq!(
             SETTINGS[1].value_of(&Value::Number(1.0)),
@@ -3279,6 +3300,10 @@ mod tests {
         let c = device(st(false, Some(true), Some(false))).build_controls();
         assert!(find(&c, "led_brightness").unwrap().enabled);
         assert!(find(&c, "hold").is_none() && find(&c, "led_note").is_some());
+        let back = find(&c, "lizard_on").unwrap();
+        assert!(
+            matches!(back.kind, Kind::Readout(t) if t.contains("echo Y") && t.contains("modprobe.d"))
+        );
     }
 
     /// The page's layout in each state (#295): short labels, the hold above what it unlocks,
@@ -3307,9 +3332,9 @@ mod tests {
                 want.push("hold");
             }
             want.extend(["led_brightness", "sleep_timeout", "haptics"]);
-            want.push(match lizard {
-                Some(false) => "led_note",
-                _ => "lizard_how",
+            want.extend_from_slice(match lizard {
+                Some(false) => &["led_note", "lizard_on"],
+                _ => &["lizard_how"],
             });
             assert_eq!(ids, want, "{state}");
             for c in &c {
