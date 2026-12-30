@@ -2176,7 +2176,11 @@ async fn scenario() {
     save();
     quit();
     assert_eq!(quits.get(), 9);
-    backend.invoke_close_now();
+    // a click beside the button leaves the keyboard on it (#772)
+    let beside = middle(&by_label(&ui, "Finishing device writes…"));
+    mouse(&ui, beside, true);
+    mouse(&ui, beside, false);
+    key(&ui, " ");
     assert_eq!(quits.get(), 10);
     // (the app would be gone now) nothing queued: at once, without showing the window
     crate::glue::bring_forward(&ui).unwrap();
@@ -2723,6 +2727,30 @@ async fn device_list_follows(ui: &AppWindow) {
     until("the last device again", || whole("device:more:7")).await;
     key(ui, &slint::SharedString::from(slint::platform::Key::Home));
     until("Scenes again", || whole("scenes")).await;
+    // the same with the pointer resting where Scenes was clicked (#772)
+    let at = middle(&element(ui, "scenes"));
+    mouse(ui, at, true);
+    mouse(ui, at, false);
+    key(ui, &slint::SharedString::from(slint::platform::Key::End));
+    until("the last device, clicked", || whole("device:more:7")).await;
+    key(ui, &slint::SharedString::from(slint::platform::Key::Home));
+    until("Scenes, clicked", || whole("scenes")).await;
+    // scrolled elsewhere, the list stays there when the window is left and comes back
+    use slint::platform::WindowEvent;
+    ui.window().dispatch_event(WindowEvent::PointerScrolled {
+        position: at,
+        delta_x: 0.0,
+        delta_y: -2000.0,
+    });
+    until("scrolled by the wheel", || whole("device:more:7")).await;
+    for active in [false, true] {
+        ui.window()
+            .dispatch_event(WindowEvent::WindowActiveChanged(active));
+        sleep(Duration::from_millis(100)).await;
+    }
+    assert!(whole("device:more:7"), "the list jumped back");
+    key(ui, &slint::SharedString::from(slint::platform::Key::Home));
+    until("Scenes for the next step", || whole("scenes")).await;
     ui.global::<Backend>().set_devices(all);
     select(ui, "mock:keyboard").await;
     ui.window().set_size(size);
