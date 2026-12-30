@@ -39,11 +39,13 @@ cd "rgbgui-$v-x86_64-linux"
 sudo ./install.sh
 ```
 
-The installer puts the app in `/usr/local/bin`, its menu entry and icon in `/usr/local/share`, and the [device rules](#device-permissions) in `/usr/local/lib/udev/rules.d` and `/usr/local/lib/modules-load.d`, leaving `/etc` to you. Then it loads `i2c-dev` and reloads the udev rules. After that, reboot, or log out and back in, so your user can open the devices. A reboot is surest: permissions set by other tools' rules, such as OpenRGB's, stay until the device node is recreated. `--prefix /usr` installs under `/usr` instead; any other prefix works for the app, but udev, modules-load.d and systemd read only `/usr` and `/usr/local`. Use a prefix that belongs to root or to you: in another account's folder, that account can redirect or replace what gets installed. To upgrade, quit the app and run the new release's installer: it replaces the files in place, and restarts the [fan helper](#fan-helper) if it's running. After an NVIDIA driver update it leaves the old helper running instead, until you reboot.
+Then reboot, or log out and back in, so your user can open the devices, and open RGB GUI from your app menu. A reboot is surest: permissions set by other tools' rules, such as OpenRGB's, stay until the device node is recreated.
+
+The installer puts the app in `/usr/local/bin`, its menu entry and icon in `/usr/local/share`, and the [device rules](#device-permissions) in `/usr/local/lib/udev/rules.d` and `/usr/local/lib/modules-load.d`, leaving `/etc` to you. Then it loads `i2c-dev` and reloads the udev rules. `--prefix /usr` installs under `/usr` instead; any other prefix works for the app, but udev, modules-load.d and systemd read only `/usr` and `/usr/local`. Use a prefix that belongs to root or to you: in another account's folder, that account can redirect or replace what gets installed. To upgrade, quit the app and run the new release's installer: it replaces the files in place, and restarts the [fan helper](#fan-helper) if it's running. After an NVIDIA driver update it leaves the old helper running instead, until you reboot.
 
 If devices show "No permission" after a reboot on a system where `/usr/local` is a link into `/var` (Fedora Silverblue, Kinoite), or without systemd (Void), copy the two rule files to `/etc` as well ([Device permissions](#device-permissions)). Keep them there, and copy the new ones over them after each upgrade. The app and the fan helper weren't tried on those systems.
 
-From v1.3.0 on, it also installs the [fan helper](#fan-helper), turned off.
+It also installs the [fan helper](#fan-helper), turned off.
 
 Run in a terminal through `sudo` or `doas`, the installer also asks whether to restore your saved device settings at login, unless `rgbgui-apply.service` already does it. Yes puts `rgbgui-apply.desktop`, which runs `rgbgui --apply`, in `~/.config/autostart` of the user who ran `sudo` (or in `$XDG_CONFIG_HOME/autostart`, if you pass that variable through `sudo`). The file is written as that user. GNOME, KDE and Xfce run it, and so does Hyprland when started with uwsm; for other desktops there is a systemd unit ([Restoring settings at login](#restoring-settings-at-login)). `--autostart` or `--no-autostart` answers without asking. Without a terminal or either option, it's off on a first install, and a reinstall keeps your choice, including an entry you turned off in your desktop's settings. An entry you edited by hand stays as it is, unless it starts a copy in another folder or you give `--autostart`, which writes it anew.
 
@@ -57,7 +59,7 @@ To go back to an older version, first run the newer one's `sudo ./uninstall.sh`;
 
 ### Arch Linux package
 
-Releases after v1.3.0 also have a package for pacman. If you used the install script before, first run its `sudo ./uninstall.sh`: a copy in `/usr/local` would still be the one that starts, and pacman refuses to write over one in `/usr`. Download `rgbgui-<version>-1-x86_64.pkg.tar.zst` and `SHA256SUMS-arch` from the [release](https://github.com/vb2007/rgbgui/releases), then run this in the download folder:
+From v1.4.0 on, releases also have a package for pacman. If you used the install script before, first run its `sudo ./uninstall.sh`: a copy in `/usr/local` would still be the one that starts, and pacman refuses to write over one in `/usr`. Download `rgbgui-<version>-1-x86_64.pkg.tar.zst` and `SHA256SUMS-arch` from the [release](https://github.com/vb2007/rgbgui/releases), then run this in the download folder:
 
 ```sh
 sha256sum -c SHA256SUMS-arch
@@ -81,19 +83,19 @@ The app itself never controls a fan. A small service that runs as root, `rgbgui-
 
 Good to know:
 
-- It leaves every fan alone until you pick a curve. If another program set a GPU fan to a fixed speed, its "State" says so, and picking "Automatic" hands that fan back to the card. A curve never goes below a minimum speed, and if the graphics card gets too hot, its fan runs at full speed.
+- It leaves every fan alone until you pick a curve. Each fan's "State" in the app says if another program has set it, or why it isn't following its curve and what you can do. Picking "Automatic" hands the fan back to the card. A curve never goes below a minimum speed, and if the graphics card gets too hot, its fan runs at full speed.
 - Your curves are saved and run from boot, without the app. After a boot, and when you pick a curve for a fan on Automatic, the fan runs at full speed for about 5 s, as the helper checks that it obeys.
-- They are in `/etc/rgbgui/fans.conf`. After you change a line there by hand, run `sudo systemctl restart rgbgui-fand.service` before you pick anything for a fan in the app: until then, the next pick writes the old curves back over your change. If the helper can't read or use a fan's line, that fan stays on automatic and its "State" in the app says so. The next curve you pick for any fan writes the file anew, without the lines that can't be read.
+- They are in `/etc/rgbgui/fans.conf`. After you change a line there by hand, run `sudo systemctl restart rgbgui-fand.service` before you pick anything for a fan in the app: until then, the next pick writes the old curves back over your change. If the helper can't read or use a fan's line, that fan stays on automatic. The next curve you pick for any fan writes the file anew, without the lines that can't be read.
 - If the card can't be read for a moment, it controls its fan itself meanwhile. The helper takes the fan back once the card can be read again and has been at 75 °C or less for 30 s, three times at most (each time with the 5 s at full speed again); after that, pick the curve again.
 - When the helper stops, it hands every fan back to its firmware. After an NVIDIA driver update, reboot before the helper starts again: until then it can't hand the GPU's fans back.
-- It reads the GPU's temperature every second, which can keep a laptop's NVIDIA GPU from going to sleep.
+- It reads the GPU's temperature every second, which can keep a laptop's NVIDIA GPU awake.
 - It doesn't start while CoolerControl's service or `fancontrol` runs, so that two programs never drive the same fan. To use it, turn the other one off, for example with `sudo systemctl disable --now coolercontrold` (or `fancontrol`), then repeat step 1.
 - On Fedora, `install.sh` gives the helper an SELinux label that lets it open the NVIDIA card. If you relabel the whole system, install RGB GUI again.
 - With only `rgbgui-fand.socket` enabled, it starts when you first open the app, not at boot, and then runs until you shut down.
 
 ## Scenes
 
-The **Scenes** page, at the top of the device list, shows one lighting look on every device at once: off, one colour, a rainbow or two colours. Each device shows it the closest way it can, and the page lists what each one did. On the G502 a scene is an [unsaved change](#mouse-logitech-g502-lightspeed). The Steam Controller doesn't take part: its light has only a brightness, no colour. Up to 20 scenes can be saved under a name; saved scenes also show in the tray menu (the first 10) and work from the command line.
+The **Scenes** page, at the top of the device list, shows one lighting look on every device at once: off, one colour, a rainbow or two colours. Each device shows it the closest way it can, and the page lists what each one did. On the G502 a scene is an [unsaved change](#mouse-logitech-g502-lightspeed). The Steam Controller doesn't take part: its light has only a brightness, no colour. Up to 20 scenes can be saved under a name; saved scenes also show in the tray menu and work from the command line.
 
 ## Scenes from the command line
 
@@ -102,7 +104,7 @@ The **Scenes** page, at the top of the device list, shows one lighting look on e
 - `off`, `white` or `rainbow`
 - `static:RRGGBB`: one colour in hex, such as `static:ff0000`
 - `two:RRGGBB,RRGGBB`: two colours
-- the name of a scene saved on the Scenes page (lower-case letters, digits and dashes, such as `evening`). After an upgrade, restart the app before using saved names: an older one refuses them.
+- the name of a scene saved on the Scenes page (lower-case letters, digits and dashes, such as `evening`).
 
 Its exit code is:
 
@@ -150,7 +152,7 @@ Before 0.55, add `exec-once = rgbgui --apply` to `hyprland.conf`.
 
 ## Tray and notifications
 
-On a desktop with a tray (a StatusNotifierItem host, such as KDE's or waybar's), RGB GUI shows an icon. Its tooltip counts the devices and those that need attention, and says what the last scene did. Its menu has three quick scenes (Rainbow, All white and All off), the first 10 saved scenes, Show window, "Keep running when the window closes: on" (or off) and Quit. A click on the icon also shows the window. Closing the window leaves the app running in the tray; choose that menu item to switch it off, and closing the window then quits. The choice is kept in `settings.conf` for the next launch. If the tray starts after the app, the icon appears then. With no tray, the app runs as usual.
+On a desktop with a tray (a StatusNotifierItem host, such as KDE's or waybar's), RGB GUI shows an icon. Its tooltip counts the devices and those that need attention, and says what the last scene did. Its menu has three quick scenes (Rainbow, All white and All off), the first 10 saved scenes, Show window, "Keep running when the window closes: on" (or off) and Quit. A click on the icon also shows the window. Closing the window leaves the app running in the tray; choose that menu item to switch it off, and closing the window then quits. The choice is kept for the next launch. If the tray starts after the app, the icon appears then. With no tray, the app runs as usual.
 
 When closing quits the app while device writes are still queued, the window stays open with "Finishing device writes…" until they're sent; "Close anyway" drops them. The tray's Quit does the same. When the display goes away, the app has up to 15 seconds for them, after a shutdown or Ctrl+C up to 3 seconds; then it finishes only the one in progress. A scene stops after the device it's at, and the devices after it stay as they were. A second Ctrl+C ends it at once.
 
@@ -192,7 +194,8 @@ The version with magnetic switches, on its cable (USB `3151:4015`). Other keyboa
 
 **Keys and macros**
 
-- Key maps for key layers 1 and 2, the Fn layer and the extra actions that mod-tap and DKS use. A key can be a key or a combination of up to 3 keys, a mouse button, Fn, power or sleep, a macro (repeat, toggle or while held) and more. Esc and Fn keep their own actions on key layers 1 and 2, as Fn and the knob's turns do on the Fn layer.
+- Key maps for key layers 1 and 2, the Fn layer and the extra actions that mod-tap and DKS use. A key can be a key or a combination of up to 3 keys, a mouse button, Fn, power or sleep, a macro (repeat, toggle or while held) and more. Esc and Fn keep their own actions on key layers 1 and 2, as Fn and the knob's turns do on the Fn layer. A key's own function on the Fn layer can be put back later (with firmware 1.13; tried on a simulated keyboard only).
+- A search in the app's lists of keys and actions. It also finds keys by their full names, such as "backspace" or "left ctrl", and Enter takes the first match.
 - 50 macros of key presses, mouse buttons, delays and mouse moves, up to 248 bytes each, with a repeat count. "Record keys" adds the keys you press to a macro, with or without the pauses between them. It only sees keys pressed in the app's window, and no shortcuts your desktop keeps to itself. These macros can't hold media keys.
 
 **Other settings**
@@ -326,7 +329,7 @@ Valve's Steam Controller, through its wireless puck (USB `28de:1304`).
 
 ## Accessibility
 
-The window follows the desktop's light or dark scheme and its font size. It works from the keyboard: Tab goes through the device list, the About button and then the page from top to bottom, a focus ring shows where you are, and popups close with Escape. Controls have names for screen readers, and a readout's name says what it shows, such as "Battery: 85 %". Known gaps: Linux screen readers get colours, key actions and choices in each control's description rather than as its value, since AccessKit doesn't pass text values yet; and the device list keeps its width at large fonts, though names wrap rather than being cut.
+The window follows the desktop's light or dark scheme and its font size. It works from the keyboard: Tab goes through the device list, the About button and then the page from top to bottom, Page Up and Page Down scroll the page, a focus ring shows where you are, and popups close with Escape. Controls have names for screen readers, and a readout's name says what it shows, such as "Battery: 85 %". A "State" or "Status" line in view is spoken when it changes, and so are a scene's result and what "Apply" did to the selected keys or buttons. Known gaps: these spoken lines weren't tried with a real screen reader yet; Linux screen readers get colours, key actions and choices in each control's description rather than as its value, since AccessKit doesn't pass text values yet; and the device list keeps its width at large fonts, though names wrap rather than being cut.
 
 ## Build from source
 
@@ -341,6 +344,8 @@ git clone https://github.com/vb2007/rgbgui.git
 cd rgbgui/source
 cargo run --release
 ```
+
+The app can open the devices only after you set up the [device permissions](#device-permissions), once. [Demo mode](#demo-mode) works without them.
 
 This doesn't set up the [fan helper](#fan-helper), which fan curves need: it comes with the release package, or with one you build yourself ([Releases](#releases)).
 
@@ -368,7 +373,7 @@ sudo udevadm control --reload
 sudo udevadm trigger --subsystem-match=hidraw --subsystem-match=i2c-dev
 ```
 
-Then reboot, or log out and back in. A reboot is surest: permissions set by other tools' rules stay until the device node is recreated, and replugging does that only for USB devices. To check, run `getfacl /dev/hidrawN /dev/i2c-N`: your user should be listed. A device the app can't open shows "No permission", with the reason and what to do; the graphics card's lighting shows it only at your first change. If you later install a release, delete the two files from `/etc` first, because files there override the installer's copies, unless you need them there ([Install from a release](#install-from-a-release)).
+Then reboot, or log out and back in. A reboot is [surest](#install-from-a-release); replugging helps only with USB devices. To check, run `getfacl /dev/hidrawN /dev/i2c-N`: your user should be listed. A device the app can't open shows "No permission", with the reason and what to do; the graphics card's lighting shows it only at your first change. If you later install a release, delete the two files from `/etc` first, because files there override the installer's copies, unless you need them there ([Install from a release](#install-from-a-release)).
 
 ![A device without permission](docs/screenshots/permission.png)
 
@@ -388,7 +393,7 @@ The app reads `calibration.conf`, `settings.conf` and `sound.conf` only when it 
 ## How it works
 
 - The drivers reach the devices through the kernel's `hidraw` and `i2c-dev` interfaces, and read sensors from its hwmon files.
-- An NVIDIA GPU's temperature and fans are read through NVML (`libnvidia-ml.so.1`), the library that ships with NVIDIA's driver; on Arch it's in `nvidia-utils`, which every NVIDIA driver package pulls in. Without it the app still runs and says what to install; restart the app after that. On a laptop, a sleeping GPU isn't woken for readings: the page says "GPU asleep". Once it's awake, the readings every 30 s, which go on while the window is hidden in the tray, can keep it from going back to sleep.
+- An NVIDIA GPU's temperature and fans are read through NVML (`libnvidia-ml.so.1`), the library that ships with NVIDIA's driver; on Arch it's in `nvidia-utils`, which every NVIDIA driver package pulls in. Without it the app still runs and says what to install; restart the app after that. On a laptop, a sleeping GPU isn't woken for readings: the page says "GPU asleep". Once it's awake, the app's readings every 30 s, also from the tray, can keep it awake.
 - Protocol facts come from the devices themselves, from public projects, and for the keyboard from a static analysis of the vendor's Windows app, which was never run. All of these were read for facts only, never copied.
 - Each driver describes its device as a list of typed controls: choices, sliders, colours, toggles, readouts, LED strips, per-key colours, values and grids, button and key maps, macros, screen pictures, animations and actions. One generic page renders them all, so a new device needs no UI code.
 - Device I/O runs on a worker thread, so a slow or unplugged device never blocks the window.
