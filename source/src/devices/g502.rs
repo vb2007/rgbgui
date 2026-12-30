@@ -761,7 +761,7 @@ pub fn steps_to_ops(steps: &[Step]) -> Option<Vec<MacroOp>> {
 
 /// Macro ops as model steps. A key op with modifiers becomes modifier steps around the key
 /// (pressed first, released last); a multi-button op one step per button. `None` for loop
-/// markers, no-ops and jumps, which the model can't show: such a macro is kept as it is.
+/// markers, no-ops, jumps and unknown keys, which the model can't show: such a macro is kept.
 pub fn ops_to_steps(ops: &[MacroOp]) -> Option<Vec<Step>> {
     let mut steps = Vec::new();
     for &op in ops {
@@ -771,6 +771,10 @@ pub fn ops_to_steps(ops: &[MacroOp]) -> Option<Vec<Step>> {
                 modifiers,
                 key,
             } => {
+                // as in `binding_usages`: the model has no such key
+                if key != 0 && !(0x04..=0xE7).contains(&key) {
+                    return None;
+                }
                 let mods = (0..8u32)
                     .filter(|n| modifiers & (1 << n) != 0)
                     .map(|n| Step::Key {
@@ -1230,14 +1234,20 @@ impl<T: Read + Write> Session<T> {
         if !self.dirty() {
             return self.waiting;
         }
-        Some(Unsaved {
+        let ours = Unsaved {
             unit: self.unit,
             active: self.active,
             flash: self.flash,
             staged: self.staged,
             customs: self.customs,
             cut: self.cut,
-        })
+        };
+        // lights alone, from a scene for example, replace nothing (#581)
+        let waiting = self.waiting.filter(Unsaved::more_than_lights);
+        match waiting {
+            Some(w) if !ours.more_than_lights() => Some(w),
+            _ => Some(ours),
+        }
     }
 
     /// Shows the profile and the edits of the session before, whatever the mouse runs now. The
@@ -1258,7 +1268,15 @@ impl<T: Read + Write> Session<T> {
         self.cut = u.cut;
         // edits on a damaged profile: Save would seal the damage as valid
         if self.cut.is_none() && !crc_ok(&self.flash.0) {
-            self.read_only = Some(self.damaged(self.active));
+            let whole = self.read_sector(self.active).is_ok_and(|d| crc_ok(&d));
+            self.read_only = Some(match whole {
+                true => format!(
+                    "profile {} was damaged and has changed on the mouse since; discard your \
+                     changes to see it",
+                    self.active
+                ),
+                false => self.damaged(self.active),
+            });
         }
         self.unlit = self.unsaved_lights();
     }
@@ -1768,12 +1786,19 @@ impl<T: Read + Write> Session<T> {
         })
     }
 
+    /// Only what changed is checked, so whatever another tool left in a profile (an all-zero
+    /// button, a macro pointer of its own, an odd report rate) never blocks saving other edits.
     fn validate(&self, p: &Profile) -> io::Result<()> {
-        if p.binding(0) != Binding::Mouse(0x01) {
+        let old = &self.flash;
+        let left = Binding::Mouse(0x01);
+        if p.binding(0) != left && p.binding(0) != old.binding(0) {
             return Err(refuse("left click must stay bound to left click"));
         }
-        // Only changed slots are checked, so whatever another tool left in a slot (an
-        // all-zero word, a macro pointer of its own) never blocks saving other edits.
+        // another tool may have put it on another button (#579)
+        let has_left = |p: &Profile| (0..BUTTONS).any(|i| p.binding(i) == left);
+        if has_left(old) && !has_left(p) {
+            return Err(refuse("one button must stay bound to left click"));
+        }
         for i in 0..16 {
             for (now, saved) in [
                 (p.binding(i), self.flash.binding(i)),
@@ -1800,19 +1825,29 @@ impl<T: Read + Write> Session<T> {
         let (min, max, step) = self.dpi_range;
         for i in 0..DPI_LEVELS {
             let d = p.dpi(i);
-            if d != 0 && (d < min || d > max || !(d - min).is_multiple_of(step)) {
+            if d != old.dpi(i) && d != 0 && (d < min || d > max || !(d - min).is_multiple_of(step))
+            {
                 return Err(refuse(format!("DPI level {} is out of range: {d}", i + 1)));
             }
         }
-        for i in [p.default_dpi_index(), p.shift_dpi_index()] {
-            if i as usize >= DPI_LEVELS || p.dpi(i as usize) == 0 {
+        let level = |p: &Profile, i: u8| {
+            let i = i as usize;
+            (i, if i < DPI_LEVELS { p.dpi(i) } else { 0 })
+        };
+        for (now, saved) in [
+            (p.default_dpi_index(), old.default_dpi_index()),
+            (p.shift_dpi_index(), old.shift_dpi_index()),
+        ] {
+            let (i, dpi) = level(p, now);
+            if dpi == 0 && (i, dpi) != level(old, saved) {
                 return Err(refuse(format!(
                     "DPI level {} is off, so it can't be the default or sniper level",
                     i + 1
                 )));
             }
         }
-        if !self.rates.contains(&p.report_interval_ms()) {
+        let rate = p.report_interval_ms();
+        if rate != old.report_interval_ms() && !self.rates.contains(&rate) {
             return Err(refuse("unsupported report rate"));
         }
         Ok(())
@@ -1989,6 +2024,19 @@ impl<T: Read + Write> Session<T> {
                 self.active,
                 cut.backup.display()
             )),
+            // this mouse's own edits go first, and alone
+            None if !self.dirty()
+                && let Some(w) = &self.waiting
+                && let Some(cut) = &w.cut =>
+            {
+                c.confirm(&format!(
+                    "This drops the unsaved changes for the G502 that was connected before. \
+                     Profile {} is incomplete on that mouse, and only these changes can repair \
+                     it. A backup from before is in {}",
+                    w.active,
+                    cut.backup.display()
+                ))
+            }
             _ => c.unavailable(self.save_first().as_deref()),
         }
     }
@@ -2258,7 +2306,8 @@ impl<T: Read + Write> Session<T> {
                         return Ok(());
                     }
                     let n = (sector as u16 - self.macro_slot_sectors().start) as usize;
-                    Self::check_macro_slot(&self.macro_slots()?[n])?;
+                    let macros = self.macro_slots()?;
+                    self.check_macro_slot(&macros, n)?;
                     b
                 }
                 Some(Ok(b)) => b,
@@ -2419,14 +2468,14 @@ impl<T: Read + Write> Session<T> {
                 }
             })
             .collect();
-        let readable = macros.iter().filter(|m| m.steps.is_some()).count();
+        let readable = macros.iter().any(|m| m.steps.is_some());
         Ok(Kind::Macros {
             macros,
             steps: MACRO_STEPS.to_vec(),
             buttons: 5,
             max_bytes: body,
-            // Sectors that aren't readable slots keep their bytes.
-            max_total: body * readable,
+            // a sector for each slot, so none takes room from another (#580)
+            max_total: if readable { usize::MAX } else { 0 },
             size: MacroSize(macro_size),
         })
     }
@@ -2463,8 +2512,15 @@ impl<T: Read + Write> Session<T> {
 
     /// A button may run only a slot that holds a macro the app can read and that isn't empty:
     /// an erased slot has no CRC, and an empty one does nothing (#222 review).
-    fn check_macro_slot(m: &Macro) -> io::Result<()> {
+    fn check_macro_slot(&self, macros: &[Macro], n: usize) -> io::Result<()> {
+        let m = &macros[n];
         match m.steps.as_deref() {
+            // someone else's damage stops every slot, whole or not (#580)
+            None if let Some((note, false)) = &self.macro_note => Err(refuse(note.clone())),
+            None if macros.iter().all(|m| m.steps.is_none()) => Err(refuse(
+                "at least one macro on the mouse has bytes the app can't read, so it can't tell \
+                 which macros are whole; no button can be set to one",
+            )),
             None => Err(refuse(format!(
                 "{} holds bytes the app can't read; pick another",
                 m.name
@@ -2484,7 +2540,7 @@ impl<T: Read + Write> Session<T> {
         if !new.is_empty() {
             let macros = self.macro_slots()?;
             for n in new {
-                Self::check_macro_slot(&macros[n])?;
+                self.check_macro_slot(&macros, n)?;
             }
         }
         Ok(())
@@ -2659,10 +2715,12 @@ impl<T: Read + Write> Session<T> {
             }
             (Some(why), _) => format!("Read-only: {why}"),
             // why the lights differ from the page, when they do
-            (None, true) if in_range && current != self.active && lights.contains(&true) => {
-                format!(
-                    "Unsaved changes; the mouse is on profile {current}, so its lights don't show them"
-                )
+            (None, true) if in_range && current != self.active => {
+                let lights = match lights.contains(&true) {
+                    true => ", so its lights don't show them",
+                    false => "",
+                };
+                format!("Unsaved changes; the mouse is on profile {current}{lights}")
             }
             (None, true) if self.unlit.contains(&true) => {
                 "Unsaved changes; the connection was lost, so the lights may not show them until \
@@ -2701,14 +2759,16 @@ impl<T: Read + Write> Session<T> {
         };
         let levels = labels(p);
         for i in 0..DPI_LEVELS {
-            let off = p.dpi(i) == 0;
+            let dpi = p.dpi(i);
+            let known = (min..=max).contains(&dpi);
+            let note = match dpi {
+                0 => " (off)".into(),
+                _ if !known => format!(" ({dpi} DPI)"),
+                _ => String::new(),
+            };
             let kind = Kind::Slider {
                 // no value, so nothing sends the lowest DPI unless the slider is moved (#485)
-                value: if off {
-                    f32::NAN
-                } else {
-                    p.dpi(i).clamp(min, max) as f32
-                },
+                value: if known { dpi as f32 } else { f32::NAN },
                 min: min as f32,
                 max: max as f32,
                 step: step as f32,
@@ -2717,12 +2777,16 @@ impl<T: Read + Write> Session<T> {
             v.push(
                 Control::new(
                     &format!("dpi{}", i + 1),
-                    &format!("DPI level {}{}", i + 1, if off { " (off)" } else { "" }),
+                    &format!("DPI level {}{note}", i + 1),
                     kind,
                 )
                 .group("Sensitivity"),
             );
         }
+        // what the page can't name is shown as unknown (#579)
+        let level = |i: usize| (i < DPI_LEVELS).then_some(i);
+        // the levels here are the shown profile's
+        let running = level(dpi_index).filter(|_| current == self.active);
         v.push(
             // The mouse runs the saved levels, so this one is labelled from flash.
             Control {
@@ -2730,7 +2794,7 @@ impl<T: Read + Write> Session<T> {
                 ..Control::new(
                     "dpi_active",
                     "Current level",
-                    choice(labels(&self.flash), dpi_index.min(DPI_LEVELS - 1)),
+                    choice(labels(&self.flash), running),
                 )
                 .group("Sensitivity")
             },
@@ -2739,7 +2803,7 @@ impl<T: Read + Write> Session<T> {
             Control::new(
                 "dpi_default",
                 "Default level",
-                choice(levels.clone(), p.default_dpi_index() as usize),
+                choice(levels.clone(), level(p.default_dpi_index() as usize)),
             )
             .group("Sensitivity"),
         );
@@ -2747,7 +2811,7 @@ impl<T: Read + Write> Session<T> {
             Control::new(
                 "dpi_shift",
                 "Sniper (DPI shift) level",
-                choice(levels, p.shift_dpi_index() as usize),
+                choice(levels, level(p.shift_dpi_index() as usize)),
             )
             .group("Sensitivity"),
         );
@@ -2759,8 +2823,7 @@ impl<T: Read + Write> Session<T> {
         let rate = self
             .rates
             .iter()
-            .position(|&ms| ms == p.report_interval_ms())
-            .unwrap_or(0);
+            .position(|&ms| ms == p.report_interval_ms());
         v.push(Control::new("rate", "Report rate", choice(rates, rate)).group("Sensitivity"));
 
         for (z, zone) in ZONE_NAMES.iter().enumerate() {
@@ -2995,6 +3058,11 @@ impl<T: Read + Write> Session<T> {
                     .filter(|z| *z < ZONES)
                     .ok_or_else(bad)?;
                 let led = self.staged.led(zone);
+                // "Other", which stays as it is
+                if (&c[4..], v, matches!(led, Led::Other(_))) == ("_effect", &Value::Index(4), true)
+                {
+                    return Ok(());
+                }
                 let (color, period, bright) = match led {
                     Led::Fixed(c) => (c, 8000, 100),
                     Led::Cycle {
@@ -3091,10 +3159,10 @@ fn of_profile(id: &str) -> bool {
         )
 }
 
-fn choice(options: Vec<String>, index: usize) -> Kind {
+fn choice(options: Vec<String>, index: impl Into<Option<usize>>) -> Kind {
     Kind::Choice {
         options,
-        index: Some(index),
+        index: index.into(),
     }
 }
 
@@ -4519,7 +4587,7 @@ mod tests {
         m.press("dpi1@1", Value::Number(1200.0)).unwrap();
         m.drop_out(|f| f.current = 2);
         let two = m.mouse.0.borrow().sectors[&2];
-        assert_eq!(status(&m.page()), &Kind::Readout("Unsaved changes".into()));
+        assert_eq!(says(&mut m), "Unsaved changes; the mouse is on profile 2");
         m.press("save@1", Value::Trigger).unwrap();
         assert_eq!(m.dpi1(1), 1200);
         assert_eq!(m.mouse.0.borrow().sectors[&2], two);
@@ -4534,7 +4602,7 @@ mod tests {
             f.sectors.get_mut(&2).unwrap()[100] ^= 1;
         });
         let two = m.mouse.0.borrow().sectors[&2];
-        assert_eq!(status(&m.page()), &Kind::Readout("Unsaved changes".into()));
+        assert_eq!(says(&mut m), "Unsaved changes; the mouse is on profile 2");
         m.press("save@1", Value::Trigger).unwrap();
         assert_eq!(m.dpi1(1), 1200);
         // the page follows the mouse again, and that profile stays read-only
@@ -6238,6 +6306,223 @@ mod tests {
                 assert_eq!(says(&mut m), "Saved");
             }
         }
+    }
+
+    /// #579: a value another program stored, and the app doesn't offer, is shown as unknown and
+    /// blocks no Save of something else.
+    #[test]
+    fn values_from_another_program_block_no_save() {
+        type Change = fn(&mut Profile);
+        let cases: [(&str, Change); 5] = [
+            ("swapped", |p| {
+                p.set_binding(0, Binding::Mouse(0x02));
+                p.set_binding(1, Binding::Mouse(0x01));
+            }),
+            ("rate", |p| p.set_report_interval_ms(3)),
+            ("dpi-step", |p| p.set_dpi(1, 825)),
+            ("dpi-max", |p| p.set_dpi(1, 30_000)),
+            ("level", |p| {
+                p.set_default_dpi_index(5);
+                p.set_shift_dpi_index(0xFF);
+            }),
+        ];
+        for (name, change) in cases {
+            let (mut s, st, _tmp) = session_with(name, |f| {
+                let mut p = Profile(f.sectors[&1]);
+                change(&mut p);
+                f.sectors.insert(1, p.sealed());
+            });
+            let c = s.controls().unwrap();
+            let unknown = |id| matches!(find(&c, id), Kind::Choice { index: None, .. });
+            assert_eq!(unknown("rate"), name == "rate", "{name}");
+            for id in ["dpi_default", "dpi_shift"] {
+                assert_eq!(unknown(id), name == "level", "{name}: {id}");
+            }
+            let level2 = c.iter().find(|c| c.id == "dpi2").unwrap();
+            let Kind::Slider { value, .. } = level2.kind else {
+                panic!()
+            };
+            assert_eq!(value.is_nan(), name == "dpi-max", "{name}: {value}");
+            if name == "dpi-max" {
+                assert_eq!(level2.label, "DPI level 2 (30000 DPI)");
+            }
+
+            s.set("dpi1", &Value::Number(500.0)).unwrap();
+            s.save().unwrap_or_else(|e| panic!("{name}: {e}"));
+            let mut want = Profile(P1.try_into().unwrap());
+            change(&mut want);
+            want.set_dpi(0, 500);
+            assert_eq!(st.borrow().sectors[&1], want.sealed(), "{name}");
+        }
+        // with the buttons swapped, the one that holds the left click has to keep it
+        let (mut s, st, _tmp) = session_with("swapped-kept", |f| {
+            let mut p = Profile(f.sectors[&1]);
+            cases[0].1(&mut p);
+            f.sectors.insert(1, p.sealed());
+        });
+        s.staged.set_binding(1, Binding::Mouse(0x04));
+        let e = s.save().unwrap_err().to_string();
+        assert!(e.contains("left click"), "{e}");
+        assert!(no_writes(&st));
+    }
+
+    /// #579
+    #[test]
+    fn an_unknown_effect_can_be_picked_again() {
+        let (mut s, _st, _tmp) = session_with("effect-again", |f| {
+            f.sectors.get_mut(&1).unwrap()[P_LEDS] = 0x0B;
+            let p = Profile(f.sectors[&1]).sealed();
+            f.sectors.insert(1, p);
+        });
+        let c = s.controls().unwrap();
+        assert!(matches!(
+            find(&c, "led0_effect"),
+            Kind::Choice { index: Some(4), .. }
+        ));
+        s.set("led0_effect", &Value::Index(4)).unwrap();
+        assert!(!s.dirty());
+    }
+
+    /// #579: the page keeps profile 1 with its edits, so profile 2's level isn't on it.
+    #[test]
+    fn unsaved_edits_say_when_the_mouse_is_on_another_profile() {
+        let (mut s, st, _tmp) = session("other-profile");
+        s.set("dpi1", &Value::Number(500.0)).unwrap();
+        st.borrow_mut().current = 2;
+        let c = s.controls().unwrap();
+        assert!(matches!(
+            find(&c, "dpi_active"),
+            Kind::Choice { index: None, .. }
+        ));
+        assert_eq!(
+            find(&c, "status"),
+            &Kind::Readout("Unsaved changes; the mouse is on profile 2".into())
+        );
+    }
+
+    /// #580: each macro has a sector of its own, so none takes room from another.
+    #[test]
+    fn a_macro_of_another_program_takes_no_room_from_the_others() {
+        type Sectors = std::collections::HashMap<u16, [u8; SECTOR_SIZE]>;
+        let long = |f: &mut Sectors| {
+            for sector in 6..=11u16 {
+                let mut m = vec![];
+                (0..82).for_each(|_| TYPE_A[0].encode(&mut m));
+                if sector < 11 {
+                    let next = MacroOp::Jump {
+                        sector: sector as u8 + 1,
+                        offset: 0,
+                    };
+                    next.encode(&mut m);
+                }
+                let mut d = [0xFF; SECTOR_SIZE];
+                d[..m.len()].copy_from_slice(&m);
+                seal(&mut d);
+                f.insert(sector, d);
+            }
+        };
+        let unknown_key = |f: &mut Sectors| {
+            let mut d = [0xFF; SECTOR_SIZE];
+            d[..3].copy_from_slice(&[0x43, 0x00, 0xE8]);
+            seal(&mut d);
+            f.insert(6, d);
+        };
+        type Change = fn(&mut Sectors);
+        let cases: [(&str, Change); 2] = [("long", long), ("unknown-key", unknown_key)];
+        for (name, change) in cases {
+            let (mut s, _st, _tmp) = session_with(name, |f| change(&mut f.sectors));
+            s.page().unwrap();
+            let kind = s.macros_kind().unwrap();
+            let Kind::Macros { macros, .. } = &kind else {
+                panic!()
+            };
+            assert_eq!(macros[0].steps.is_some(), name == "long", "{name}");
+            let m = Macro {
+                name: "Macro 7".into(),
+                repeat: None,
+                steps: ops_to_steps(&TYPE_A),
+                bound: false,
+            };
+            Control::new("macros", "Macros", kind)
+                .apply(&Value::Macro(6, m.clone()))
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+            s.set_macro(6, &m).unwrap();
+        }
+    }
+
+    /// #580: Macro 3 is whole; what stops it is said instead.
+    #[test]
+    fn a_button_isnt_told_that_a_whole_macro_is_unreadable() {
+        let mut broken = sealed_macro(&TYPE_A);
+        broken[0] ^= 1;
+        let mut odd = [0xFF; SECTOR_SIZE];
+        odd[..4].copy_from_slice(&[0x43, 0x00, 0x04, 0x70]);
+        seal(&mut odd);
+        for (name, bytes, says) in [
+            ("bind-broken", broken, "Macro 1 on the mouse is damaged"),
+            ("bind-odd", odd, "at least one macro"),
+        ] {
+            let (mut s, _st, _tmp) = session_with(name, |f| {
+                f.sectors.insert(6, bytes);
+                f.sectors.insert(8, sealed_macro(&TYPE_A));
+            });
+            let macro3 = Action::Named(actions_names().len() + 2);
+            let e = s.set_action(false, 8, &macro3).unwrap_err().to_string();
+            assert!(e.contains(says) && !e.contains("Macro 3"), "{name}: {e}");
+        }
+    }
+
+    /// #581: the page of another mouse says what its Discard would lose.
+    #[test]
+    fn discard_on_another_mouse_asks_before_it_drops_a_repair() {
+        let ours = std::cell::Cell::new(([0; 4], [0; SECTOR_SIZE]));
+        let mut m = cut_off_save("cut-two-mice", |f, new| {
+            half(f, new);
+            ours.set((f.unit, f.sectors[&1]));
+            f.sectors.insert(1, P1.try_into().unwrap());
+            f.unit = [9; 4];
+        });
+        let asks = |m: &mut Cabled| {
+            let page = m.page();
+            let c = page.into_iter().find(|c| c.id == "discard").unwrap();
+            assert!(c.enabled);
+            c.confirm
+        };
+        let text = asks(&mut m).expect("asks first");
+        assert!(text.contains("Profile 1"), "{text}");
+        assert!(text.contains("A backup from before is in"), "{text}");
+        // this mouse's own edits go first, and lose nothing of the other one's
+        m.press("dpi1@1", Value::Number(800.0)).unwrap();
+        assert_eq!(asks(&mut m), None);
+        m.press("discard", Value::Trigger).unwrap();
+        // nor does lighting alone, when this mouse goes too
+        m.press("led0_effect@1", Value::Index(0)).unwrap();
+        m.drop_out(|f| {
+            f.unit = ours.get().0;
+            f.sectors.insert(1, ours.get().1);
+        });
+        assert!(says(&mut m).contains("Save to mouse again to repair it"));
+        m.press("save@1", Value::Trigger).unwrap();
+        assert_eq!(m.dpi1(1), 1200);
+    }
+
+    /// #581
+    #[test]
+    fn a_profile_repaired_elsewhere_isnt_called_damaged() {
+        let mut m = Cabled::new("repaired-elsewhere");
+        m.mouse.0.borrow_mut().sectors.get_mut(&1).unwrap()[100] ^= 1;
+        m.press("dpi1@1", Value::Number(1200.0)).unwrap();
+        m.drop_out(|f| {
+            f.sectors.insert(1, P1.try_into().unwrap());
+        });
+        let text = says(&mut m);
+        assert!(!text.contains("is damaged"), "{text}");
+        assert!(text.contains("changed on the mouse"), "{text}");
+        let from = sent(&m);
+        m.press("save@1", Value::Trigger).unwrap_err();
+        assert_eq!(writes(&m, from), []);
+        m.press("discard", Value::Trigger).unwrap();
+        assert_eq!(says(&mut m), "Saved");
     }
 
     /// #425
@@ -7966,11 +8251,7 @@ mod tests {
             panic!()
         };
         assert_eq!((macros.len(), buttons, max_bytes), (10, 5, 253));
-        assert_eq!(
-            max_total,
-            253 * 9,
-            "the loop's sector is kept, so it doesn't count"
-        );
+        assert_eq!(max_total, usize::MAX, "no limit for all together (#580)");
         assert_eq!(steps, MACRO_STEPS, "the kinds run live (#24)");
         assert_eq!(macros[0].steps, Some(vec![]), "erased = empty");
         assert!(!macros[0].bound);
@@ -8097,10 +8378,7 @@ mod tests {
             );
             f.sectors.insert(4, p4.sealed());
         });
-        let Kind::Macros {
-            macros, max_total, ..
-        } = s.macros_kind().unwrap()
-        else {
+        let Kind::Macros { macros, .. } = s.macros_kind().unwrap() else {
             panic!()
         };
         assert_eq!(
@@ -8116,7 +8394,6 @@ mod tests {
         );
         assert_eq!(macros[3].steps, None, "9 is pointed into past offset 0");
         assert_eq!(macros[4].steps, Some(vec![]), "10 is erased");
-        assert_eq!(max_total, 253 * 8, "slots 6, 8 and 10-15: eight readable");
         // Cached until a write or a reload.
         let before = st.borrow().log.len();
         s.macros_kind().unwrap();
