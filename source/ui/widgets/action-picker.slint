@@ -17,6 +17,9 @@ export component ActionPicker inherits VerticalLayout {
     private property <bool> chord-mode;
     private property <int> picked: -1;
     private property <int> usage: -1; // index into Backend.usages
+    private property <bool> full: root.chord.length >= root.max-keys;
+    // whether the picked key is in the combination already
+    private property <bool> added: root.usage >= 0 && Backend.position(root.chord, Backend.usages[root.usage].code) >= 0;
     spacing: Theme.gap;
 
     VerticalLayout {
@@ -69,7 +72,7 @@ export component ActionPicker inherits VerticalLayout {
 
         Text {
             // 9 is one key with the eight modifiers, so no limit that ordinary keys can reach
-            text: root.chord.length > 0 ? Backend.chord-text(root.chord) : root.max-keys > 8 ? "No keys yet: pick a key and add it." : "No keys yet: pick a key and add it (up to " + root.max-keys + ").";
+            text: root.chord.length > 0 ? Backend.chord-text(root.chord) + (root.full ? " (full)" : "") : root.max-keys > 8 ? "No keys yet: pick a key and add it." : "No keys yet: pick a key and add it (up to " + root.max-keys + ").";
             color: root.chord.length == 0 ? Theme.muted : Theme.text;
             wrap: word-wrap;
             // the buttons below change it, and their names stay the same
@@ -94,7 +97,9 @@ export component ActionPicker inherits VerticalLayout {
             Button {
                 text: "Add key";
                 accessible-label: "Add the picked key to the " + root.label + " key combination";
-                enabled: root.enabled && root.usage >= 0 && root.chord.length < root.max-keys;
+                // the combination stands above the list; a line that comes and goes would move the page
+                accessible-description: root.full ? "The combination is full" : root.added ? Backend.usages[root.usage].name + " is in the combination already" : "";
+                enabled: root.enabled && root.usage >= 0 && !root.full && !root.added;
                 clicked => {
                     root.chord = Backend.chord-add(root.chord, Backend.usages[root.usage].code, root.max-keys);
                 }
