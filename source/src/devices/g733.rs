@@ -1303,7 +1303,7 @@ mod tests {
 #[cfg(test)]
 mod driver_tests {
     use super::*;
-    use crate::worker::{Command, Update};
+    use crate::worker::{Command, Status, Update};
     use std::collections::{BTreeMap, VecDeque};
     use std::sync::{Arc, Mutex};
 
@@ -1333,6 +1333,10 @@ mod driver_tests {
         ext_caps: u16,
         /// Every write to the node fails with an I/O error, like an unplugged dongle.
         io_error: bool,
+        /// Unplugged while the app waits for its next answer.
+        unplugged: bool,
+        /// Plugged in again right away.
+        replugged: bool,
         /// setZoneEffect (fn3) answers but changes nothing: an effect that won't stick.
         ignore_effect_writes: bool,
         /// Requests after this many are never answered, so the HID++ core times out.
@@ -1448,6 +1452,7 @@ mod driver_tests {
     struct Link {
         sim: Arc<Mutex<Sim>>,
         queue: VecDeque<Vec<u8>>,
+        removed: bool,
     }
 
     impl Write for Link {
@@ -1461,6 +1466,11 @@ mod driver_tests {
                 "long reports to index 0xFF only"
             );
             let mut sim = self.sim.lock().unwrap();
+            if sim.unplugged {
+                self.removed = true;
+                sim.unplugged = !sim.replugged;
+                return Ok(r.len());
+            }
             if sim.mute_after.is_some_and(|n| sim.log.len() >= n) {
                 return Ok(r.len());
             }
@@ -1486,6 +1496,10 @@ mod driver_tests {
 
     impl Read for Link {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.removed {
+                // as hidraw's read reports it
+                return Err(io::Error::from_raw_os_error(libc::EIO));
+            }
             let r = self.queue.pop_front().ok_or(io::ErrorKind::WouldBlock)?;
             buf[..r.len()].copy_from_slice(&r);
             Ok(r.len())
@@ -1499,6 +1513,7 @@ mod driver_tests {
             Ok(Link {
                 sim: shared.clone(),
                 queue: VecDeque::new(),
+                removed: false,
             })
         };
         (G733::new(open), sim)
@@ -1800,6 +1815,7 @@ mod driver_tests {
             Ok(Link {
                 sim: shared.clone(),
                 queue: VecDeque::new(),
+                removed: false,
             })
         });
         let (tx, rx) = std::sync::mpsc::channel();
@@ -2100,6 +2116,56 @@ mod driver_tests {
             sim.lock().unwrap().writes()
         );
         crate::config::save_in(crate::config::SETTINGS, &id, &Default::default()).unwrap();
+    }
+
+    /// #604: hidraw's read ends with EIO then, which the page showed as a device error.
+    #[test]
+    fn unplugged_during_a_request_reads_as_disconnected() {
+        for (replugged, change) in [(false, false), (false, true), (true, true)] {
+            let (d, sim) = g733(baseline());
+            let (tx, rx) = std::sync::mpsc::channel();
+            let (utx, urx) = std::sync::mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                crate::worker::run(vec![Box::new(d)], rx, move |u| utx.send(u).unwrap())
+            });
+            let send = |c: Command, seq| {
+                tx.send(c).unwrap();
+                loop {
+                    let state = match urx.recv_timeout(Duration::from_secs(5)).unwrap() {
+                        Update::Devices(mut all) => all.remove(0),
+                        Update::Device(d) | Update::Pushed(d) => d,
+                        Update::Scene { .. } => continue,
+                    };
+                    if state.seq == seq {
+                        return state.status;
+                    }
+                }
+            };
+            assert_eq!(send(Command::Refresh, 1), Status::Ok);
+            {
+                let mut s = sim.lock().unwrap();
+                (s.unplugged, s.replugged) = (true, replugged);
+            }
+            let command = match change {
+                true => Command::Set {
+                    device: ID.into(),
+                    control: "sidetone".into(),
+                    value: Value::Number(50.0),
+                    seen: 0,
+                },
+                false => Command::Refresh,
+            };
+            let status = send(command, 2);
+            match replugged {
+                false => assert_eq!(status, Status::Disconnected, "change: {change}"),
+                true => assert!(
+                    matches!(&status, Status::Error(e) if e.contains("is back")),
+                    "{status:?}"
+                ),
+            }
+            drop(tx);
+            worker.join().unwrap();
+        }
     }
 
     #[test]

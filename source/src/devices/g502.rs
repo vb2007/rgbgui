@@ -2904,7 +2904,7 @@ impl<T: Read + Write> Session<T> {
     }
 
     pub fn set(&mut self, control: &str, value: &Value) -> io::Result<()> {
-        let bad = || refuse(format!("{value:?} is not valid for {control}"));
+        let bad = || refuse(format!("{control} can't take this value"));
         let give_up = control == "discard" && self.cut.as_ref().is_some_and(|c| c.stuck);
         if !give_up
             && !["save", "buttons", "gshift_buttons"].contains(&control)
@@ -6246,7 +6246,7 @@ mod tests {
         for n in 0..450 {
             let mut m = cut_off_save("repair-check", half);
             m.page();
-            m.mouse.0.borrow_mut().fail_after_reads = Some((n, BUSY));
+            m.mouse.0.borrow_mut().fail_after_reads = Some((n, HW_ERROR));
             let _ = m.press("save@1", Value::Trigger);
             m.mouse.0.borrow_mut().fail_after_reads = None;
             if m.dpi1(1) == 1200 && crc_ok(&m.mouse.0.borrow().sectors[&1]) {
@@ -6374,13 +6374,13 @@ mod tests {
         let _ = std::fs::remove_file(&blocker.0);
     }
 
-    const BUSY: u8 = 0x08;
+    const HW_ERROR: u8 = 0x04;
 
     #[test]
     fn failed_reload_keeps_a_corrupt_profile_read_only() {
         let (mut s, st, _tmp) = session_with("brk1", |f| f.sectors.get_mut(&1).unwrap()[100] ^= 1);
         assert!(s.read_only.is_some());
-        st.borrow_mut().fail_next = Some((F_ONBOARD_PROFILES, 5, BUSY));
+        st.borrow_mut().fail_next = Some((F_ONBOARD_PROFILES, 5, HW_ERROR));
         assert!(s.set("discard", &Value::Trigger).is_err());
         s.set("dpi1", &Value::Number(500.0)).unwrap();
         assert!(s.save().is_err());
@@ -6392,7 +6392,7 @@ mod tests {
     #[test]
     fn failed_reload_keeps_host_mode_read_only() {
         let (mut s, st, _tmp) = session_with("brk2", |f| f.onboard_mode = 2);
-        st.borrow_mut().fail_next = Some((F_ONBOARD_PROFILES, 5, BUSY));
+        st.borrow_mut().fail_next = Some((F_ONBOARD_PROFILES, 5, HW_ERROR));
         assert!(s.set("discard", &Value::Trigger).is_err());
         s.set("dpi1", &Value::Number(500.0)).unwrap();
         assert!(s.save().is_err());
@@ -6479,7 +6479,7 @@ mod tests {
         for n in 16..32 {
             let (mut s, st, _tmp) = session(&format!("switch-{n}"));
             st.borrow_mut().current = 2; // the profile button switched profiles
-            st.borrow_mut().fail_after_reads = Some((n, BUSY));
+            st.borrow_mut().fail_after_reads = Some((n, HW_ERROR));
             assert!(s.controls().is_err(), "n={n}");
             assert_eq!((s.active, &s.flash.0[..]), (1, P1), "n={n}");
             assert!(s.read_only.is_some());
@@ -6496,7 +6496,7 @@ mod tests {
     #[test]
     fn a_failed_reload_can_be_retried() {
         let (mut s, st, _tmp) = session("retry");
-        st.borrow_mut().fail_next = Some((F_ONBOARD_PROFILES, 5, BUSY));
+        st.borrow_mut().fail_next = Some((F_ONBOARD_PROFILES, 5, HW_ERROR));
         assert!(s.set("discard", &Value::Trigger).is_err());
         assert_eq!(s.read_only.as_deref(), Some(READ_FAILED));
         // No staged edits: the next poll retries, and Discard is offered meanwhile.
@@ -6910,7 +6910,7 @@ mod tests {
             f.onboard_mode = 2;
             f.current = 0;
         });
-        st.borrow_mut().fail_next = Some((F_ONBOARD_PROFILES, 5, BUSY));
+        st.borrow_mut().fail_next = Some((F_ONBOARD_PROFILES, 5, HW_ERROR));
         assert!(s.set("discard", &Value::Trigger).is_err());
         assert_eq!(s.read_only.as_deref(), Some(READ_FAILED));
         s.controls().unwrap();
@@ -6959,7 +6959,7 @@ mod tests {
     fn keeping_staged_edits_leaves_a_failed_read_alone() {
         let (mut s, st, _tmp) = session("dirty-read-failed");
         s.set("dpi1", &Value::Number(500.0)).unwrap();
-        st.borrow_mut().fail_next = Some((F_ONBOARD_PROFILES, 5, BUSY));
+        st.borrow_mut().fail_next = Some((F_ONBOARD_PROFILES, 5, HW_ERROR));
         assert!(s.set("discard", &Value::Trigger).is_err()); // the reload fails, edits stay
         assert!(s.dirty());
         assert_eq!(s.read_only.as_deref(), Some(READ_FAILED));
@@ -7042,19 +7042,19 @@ mod tests {
         for (function, what) in [(2u8, "fn2"), (4, "fn4")] {
             let (mut s, st, _tmp) = session(&format!("modefail-save-{function}"));
             s.set("dpi1", &Value::Number(500.0)).unwrap();
-            st.borrow_mut().fail_next = Some((F_ONBOARD_PROFILES, function, BUSY));
+            st.borrow_mut().fail_next = Some((F_ONBOARD_PROFILES, function, HW_ERROR));
             assert!(s.save().is_err(), "Save, {what}");
             let (mut s, st2, _tmp2) = session(&format!("modefail-select-{function}"));
-            st2.borrow_mut().fail_next = Some((F_ONBOARD_PROFILES, function, BUSY));
+            st2.borrow_mut().fail_next = Some((F_ONBOARD_PROFILES, function, HW_ERROR));
             assert!(s.select_profile(2).is_err(), "select, {what}");
             let (mut s, st3, _tmp3) = session(&format!("modefail-level-{function}"));
-            st3.borrow_mut().fail_next = Some((F_ONBOARD_PROFILES, function, BUSY));
+            st3.borrow_mut().fail_next = Some((F_ONBOARD_PROFILES, function, HW_ERROR));
             assert!(
                 s.set("dpi_active", &Value::Index(0)).is_err(),
                 "level, {what}"
             );
             let (mut s, st4, _tmp4) = session(&format!("modefail-led-{function}"));
-            st4.borrow_mut().fail_next = Some((F_ONBOARD_PROFILES, function, BUSY));
+            st4.borrow_mut().fail_next = Some((F_ONBOARD_PROFILES, function, HW_ERROR));
             s.set("led1_effect", &Value::Index(1)).unwrap(); // staged; preview skipped
             assert_eq!(led_frames(&st4), 0, "preview, {what}");
             for st in [&st, &st2, &st3, &st4] {
