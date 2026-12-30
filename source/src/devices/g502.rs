@@ -2937,6 +2937,7 @@ impl<T: Read + Write> Session<T> {
                     "Current level",
                     choice(labels(&self.flash), running),
                 )
+                .help("Switches the mouse at once. Save to mouse and Discard changes leave it as it is.")
                 .group("Sensitivity")
             },
         );
