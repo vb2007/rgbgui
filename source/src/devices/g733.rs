@@ -701,7 +701,11 @@ impl<T: Read + Write> G733<T> {
                     if !uses {
                         // not sent, but kept for when an effect that uses it is chosen (#380)
                         self.own[zone] = next;
-                        return Err(hidpp::Error::BadParams);
+                        // done, if the app chose the effect: a restore has nothing to report (#569)
+                        return match self.lights[zone].effect {
+                            Some(_) => Ok(()),
+                            None => Err(hidpp::Error::BadParams),
+                        };
                     }
                     effect
                 }
@@ -2158,14 +2162,50 @@ mod driver_tests {
         assert!(d.set("logo.effect", &Value::Index(4)).is_err());
         assert!(d.set("eq.10", &Value::Number(1.0)).is_err());
         assert!(d.set("firmware", &Value::Trigger).is_err());
-        // the colour cycle uses no colour, Static no period: refused, not a cycle re-sent
+        // the factory cycle uses no colour: refused, not a cycle re-sent
         let refused = d.set("logo.color", &Value::Color([0, 0, 255])).unwrap_err();
         assert_eq!(refused.kind(), io::ErrorKind::InvalidInput);
         assert!(sim.lock().unwrap().writes().is_empty());
-        d.set("logo.effect", &Value::Index(1)).unwrap();
-        let before = sim.lock().unwrap().writes().len();
-        assert!(d.set("logo.period", &Value::Number(4.0)).is_err());
-        assert_eq!(sim.lock().unwrap().writes().len(), before);
+    }
+
+    /// #569: the worker prints every failed change of a restore as "not restored".
+    #[test]
+    fn a_restore_fails_only_for_what_the_headset_misses() {
+        let failed = |sim: Sim, changes: &[(&str, Value)]| {
+            let (mut d, sim) = g733(sim);
+            d.controls().unwrap();
+            let changes: Vec<_> = changes
+                .iter()
+                .map(|(id, v)| (id.to_string(), v.clone()))
+                .collect();
+            let r = crate::scene::replay(&mut d, &changes, crate::restore::keep_going);
+            let failed: Vec<_> = r
+                .failed
+                .iter()
+                .map(|(i, _)| changes[*i].0.clone())
+                .collect();
+            (failed, sim.lock().unwrap().writes().len())
+        };
+        let fixed = ("logo.effect", Value::Index(1));
+        let blue = ("logo.color", Value::Color([0, 0, 255]));
+        let period = ("logo.period", Value::Number(4.0));
+        // Static uses no period: neither sent nor missing (the third write is the other zone's)
+        let all = [fixed.clone(), blue.clone(), period.clone()];
+        assert_eq!(failed(baseline(), &all), (vec![], 3));
+        // a colour whose effect wasn't saved, on the factory cycle
+        assert_eq!(
+            failed(baseline(), std::slice::from_ref(&blue)).0,
+            ["logo.color"]
+        );
+        // one that no effect can take
+        let bad = [fixed.clone(), ("logo.color", Value::Number(1.0))];
+        assert_eq!(failed(baseline(), &bad).0, ["logo.color"]);
+        // the effect itself refused: the restore ends there
+        let refusing = Sim {
+            set_effect_error: Some(0x02),
+            ..baseline()
+        };
+        assert_eq!(failed(refusing, &[fixed, period]).0, ["logo.effect"]);
     }
 
     #[test]
@@ -2498,8 +2538,11 @@ mod driver_tests {
         d.set("logo.period", &Value::Number(3.0)).unwrap();
         d.set("primary.color", &Value::Color([1, 2, 3])).unwrap();
         assert_eq!(sim.lock().unwrap().effects, [3, 1]);
-        assert!(
-            d.set("logo.color", &Value::Color([1, 2, 3])).is_err(),
+        let writes = sim.lock().unwrap().writes().len();
+        d.set("logo.color", &Value::Color([1, 2, 3])).unwrap();
+        assert_eq!(
+            sim.lock().unwrap().writes().len(),
+            writes,
             "no colour under the cycle"
         );
         d.set("primary.effect", &Value::Index(0)).unwrap();
