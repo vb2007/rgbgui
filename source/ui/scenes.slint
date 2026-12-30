@@ -66,6 +66,12 @@ export component ScenesPage inherits Rectangle {
 
     pane := ScrollPane {
         turns: root.turns;
+        // Bound to a global, so that Slint leaves a position beyond the end to the pane (see
+        // edge.slint): at the page's end both moved the list when the results became shorter.
+        content-y <=> Backend.page-y;
+        init => {
+            self.content-y = 0; // the last page's, through page-y
+        }
 
         VerticalLayout {
             // as on the device page: the preferred height keeps every wrapped line

@@ -220,7 +220,7 @@ export global Backend {
     // yet in its `init`.
     in-out property <string> focused;
         in-out property <string> refocus;
-        in-out property <length> page-y; // the device page's content-y
+        in-out property <length> page-y; // the open page's content-y
         out property <length> kept-y; // the same at the last keep-page
         out property <int> kept; // counts them
         public function note-focus(id: string, has: bool) {

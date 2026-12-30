@@ -3537,6 +3537,15 @@ async fn scenes_page_stays(ui: &AppWindow) {
     );
     let announced = find(ui, "scenes/summary").and_then(|e| e.accessible_label());
     assert_eq!(announced, Some(backend.get_scene_summary()));
+    // at the end of the page, too, the list stays when the results above it become shorter
+    let summary = backend.get_scene_summary();
+    let place = || y(last, "apply");
+    backend.set_scene_summary(format!("{summary}\n{summary}").into());
+    settled().await;
+    let before = place();
+    backend.set_scene_summary(summary);
+    settled().await;
+    assert_eq!(place(), before, "shorter results moved the list");
     press(ui, &format!("scenes/saved/{last}/delete"));
     press(ui, "scenes/confirm");
     until("deleted", || row(last, "delete").is_none()).await;
