@@ -2580,13 +2580,14 @@ impl Actions {
     /// The code for an action in `layer` at `slot`, or `InvalidInput` for one this keyboard
     /// can't store there.
     pub fn encode(&self, action: &Action, layer: Layer, slot: u8) -> io::Result<[u8; 4]> {
-        let bad = |why: &str| refusal(io::ErrorKind::InvalidInput, format!("{action:?}: {why}"));
+        let bad = |why: &str| refusal(io::ErrorKind::InvalidInput, why);
         match action {
             Action::Named(DISABLED) if layer == Layer::Fn => Err(bad(
-                "an empty Fn-layer slot falls through to the base layer; pick \"Base layer\"",
+                "a key can't be disabled on the Fn layer; \"Base layer\" lets it do what it does \
+                 without Fn",
             )),
             Action::Named(BASE_LAYER) if layer != Layer::Fn => {
-                Err(bad("only the Fn layer falls through"))
+                Err(bad("\"Base layer\" works on the Fn layer only"))
             }
             Action::Named(n) if *n < NAMED.len() => Ok(NAMED[*n].1),
             Action::Named(n) if *n < NAMED.len() + MACRO_OPTIONS => {
@@ -2607,7 +2608,7 @@ impl Actions {
                     Ok(*code)
                 } else {
                     Err(bad(
-                        "a system code can only go back to the key it was read from",
+                        "a \"System\" action can only go back to the key it came from",
                     ))
                 }
             }
@@ -2627,7 +2628,7 @@ impl Actions {
                         let [lo, hi] = ((u & 0xFFFF) as u16).to_le_bytes();
                         Ok([0x03, 0, lo, hi])
                     }
-                    _ => Err(bad("up to 3 keyboard keys together, or one consumer key")),
+                    _ => Err(bad("up to 3 keyboard keys together, or one media key")),
                 }
             }
         }
@@ -3048,7 +3049,8 @@ pub fn write_key_slot_then<T: Transport, C: Clock>(
 /// Writes one macro slot, then reads it back and fills `stored` from that read, failing unless
 /// it decodes to the same repeat count and steps. Every page the encoding covers is sent, the
 /// end marker included; pages past it keep their old bytes, so only the part up to the end
-/// marker counts. Blob bytes 126 and 127 are written by the firmware itself (seen live, #67).
+/// marker counts. Blob bytes 126 and 127 are written by the firmware itself (seen live, #67),
+/// though not in a macro that reaches past them (166 bytes read back whole, 2026-12-30).
 pub fn write_macro<T: Transport, C: Clock>(
     link: &mut Link<T, C>,
     stored: &mut Stored,
@@ -4139,7 +4141,7 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
         let read = load_all(link).and_then(|stored| Ok((stored, read_state(link)?)));
         let (stored, now) = read.inspect_err(|_| {
             self.drop_link();
-            self.restore_note = "Stopped after 0 writes".into();
+            self.restore_note = "Stopped; changes restored: 0".into();
         })?;
         self.stored = stored;
         let (writes, mut left) = plan_restore(&backup, &now, &self.stored);
@@ -4170,15 +4172,15 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
                     if e.raw_os_error().is_some() {
                         self.drop_link();
                     }
-                    self.restore_note = format!("Stopped after {done} writes");
+                    self.restore_note = format!("Stopped; changes restored: {done}");
                     return Err(if done > 0 { after_write(e) } else { e });
                 }
             }
         }
         self.restore_note = match (done, refused) {
             (0, 0) if left.is_empty() => "Nothing differs from the backup".into(),
-            (done, 0) => format!("Restored {done} writes"),
-            (done, refused) => format!("Restored {done} writes, {refused} refused"),
+            (done, 0) => format!("Changes restored: {done}"),
+            (done, refused) => format!("Changes restored: {done}, refused: {refused}"),
         };
         let list = dir.join(NOT_RESTORED);
         let _ = if left.is_empty() {
@@ -4418,13 +4420,14 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
         let mut controls = controls_for(revision, state, &self.host);
         controls.extend(keymap_controls(&self.stored, &mut self.actions));
         self.shown_macros.clone_from(&self.stored.macros);
-        if let Some(why) = &self.load_error {
-            let stopped = format!("stopped: {why}; tries again after the next command");
+        if let Some(why) = self.load_error.as_ref().filter(|_| !self.all_loaded()) {
+            // the refresh every 30 s starts it again
+            let again = "RGB GUI tries again within 30 seconds";
             for c in controls.iter_mut() {
                 if c.id == "keymap_state" {
-                    c.kind = Kind::Readout(format!("Loading {stopped}"));
+                    c.kind = Kind::Readout(format!("Loading stopped: {why}. {again}"));
                 } else if c.unavailable.as_deref() == Some(LOADING) {
-                    c.unavailable = Some(format!("loading {stopped}"));
+                    c.unavailable = Some(format!("loading stopped; {again}"));
                 }
             }
         }
@@ -8466,14 +8469,14 @@ mod tests {
         backup.save(&dir).unwrap();
         dev.set("factory_restore", &Value::Trigger).unwrap();
         assert_eq!(sim_sets(&dev), [op::SET_KEY_SLOT, op::SET_MACRO]);
-        assert_eq!(dev.restore_note, "Restored 2 writes");
+        assert_eq!(dev.restore_note, "Changes restored: 2");
         // the read breaks off: nothing written, no mark
         std::fs::remove_file(dir.join(RESTORED)).unwrap();
         let mut dev2 = sim_loaded(&replies[..50]);
         dev2.reset_root = dev.reset_root.clone();
         assert!(dev2.set("factory_restore", &Value::Trigger).is_err());
         assert!(dev2.link.is_none() && !dir.join(RESTORED).exists());
-        assert_eq!(dev2.restore_note, "Stopped after 0 writes");
+        assert_eq!(dev2.restore_note, "Stopped; changes restored: 0");
         let _ = std::fs::remove_dir_all(&dev.reset_root);
     }
 
@@ -8494,7 +8497,7 @@ mod tests {
             .save(&dev.reset_root.join(format!("{RESET_DIR}100")))
             .unwrap();
         dev.set("factory_restore", &Value::Trigger).unwrap();
-        assert_eq!(dev.restore_note, "Restored 0 writes, 1 refused");
+        assert_eq!(dev.restore_note, "Changes restored: 0, refused: 1");
         assert!(sim_sets(&dev).is_empty());
         let _ = dev.mark(60, Mark::default());
         let _ = std::fs::remove_dir_all(&dev.reset_root);
@@ -8536,7 +8539,7 @@ mod tests {
         backup.save(&dir).unwrap();
         dev.set("factory_restore", &Value::Trigger).unwrap();
         assert!(dir.join(RESTORED).exists(), "ran to the end");
-        assert_eq!(dev.restore_note, "Restored 1 writes, 1 refused");
+        assert_eq!(dev.restore_note, "Changes restored: 1, refused: 1");
         assert_eq!(sim_sets(&dev), [op::SET_DEBOUNCE]);
         let left = "key-mode rows, macro 4, F10 (Layer 1)";
         assert_eq!(dev.restore_left, left);
@@ -8560,7 +8563,7 @@ mod tests {
         std::fs::create_dir_all(dev2.backup_dir.as_ref().unwrap()).unwrap();
         let e = dev2.set("factory_restore", &Value::Trigger).unwrap_err();
         assert!(e.to_string().contains("no more replies"), "{e}");
-        assert_eq!(dev2.restore_note, "Stopped after 1 writes");
+        assert_eq!(dev2.restore_note, "Stopped; changes restored: 1");
         assert!(dev2.restore_left.is_empty());
         assert!(!dir.join(RESTORED).exists(), "stopped: not marked");
         // the key's page isn't as loaded: refused, but after the debounce, so not "Not changed"
@@ -8571,7 +8574,7 @@ mod tests {
         changed.reset_root = dev.reset_root.clone();
         let e = changed.set("factory_restore", &Value::Trigger).unwrap_err();
         assert!(e.to_string().contains("changed on the keyboard"), "{e}");
-        assert_eq!(changed.restore_note, "Stopped after 1 writes");
+        assert_eq!(changed.restore_note, "Stopped; changes restored: 1");
         assert!(!is_refusal(&e));
         // only rows it can't put back: no write, and never "Nothing differs"
         let mut rows = backup_of(&state);
@@ -8582,7 +8585,7 @@ mod tests {
         let mut dev3 = sim_loaded(&restore_reads());
         dev3.reset_root = dev.reset_root.clone();
         dev3.set("factory_restore", &Value::Trigger).unwrap();
-        assert_eq!(dev3.restore_note, "Restored 0 writes");
+        assert_eq!(dev3.restore_note, "Changes restored: 0");
         assert_eq!(dev3.restore_left, "key-mode rows");
         // only the mark can't be written: not the system's error alone
         std::fs::remove_file(dir.join(RESTORED)).unwrap();
@@ -8591,7 +8594,7 @@ mod tests {
         dev4.reset_root = dev.reset_root.clone();
         let e = dev4.set("factory_restore", &Value::Trigger).unwrap_err();
         assert!(e.to_string().contains("the restore is done, but"), "{e}");
-        assert_eq!(dev4.restore_note, "Restored 0 writes");
+        assert_eq!(dev4.restore_note, "Changes restored: 0");
         let _ = std::fs::remove_dir_all(&dev.reset_root);
     }
 
@@ -8629,11 +8632,11 @@ mod tests {
         let (ok, restored, dev) = run(&["", &good]);
         assert!(ok && restored);
         assert_eq!(sim_sets(&dev), [op::SET_MACRO; 2]);
-        assert_eq!(dev.restore_note, "Restored 1 writes, 1 refused");
+        assert_eq!(dev.restore_note, "Changes restored: 1, refused: 1");
         assert_eq!(dev.restore_left, "macro 4 (reads back different)");
         let (ok, restored, dev) = run(&[]); // no reply
         assert!(!ok && !restored);
-        assert_eq!(dev.restore_note, "Stopped after 0 writes");
+        assert_eq!(dev.restore_note, "Stopped; changes restored: 0");
     }
 
     /// #588: so is a key the board doesn't keep.
@@ -8661,7 +8664,7 @@ mod tests {
         done.unwrap();
         assert!(restored);
         assert_eq!(sim_sets(&dev), [op::SET_KEY_SLOT, op::SET_MACRO]);
-        assert_eq!(dev.restore_note, "Restored 1 writes, 1 refused");
+        assert_eq!(dev.restore_note, "Changes restored: 1, refused: 1");
         assert_eq!(dev.restore_left, "F10 (Layer 1) (reads back different)");
     }
 
@@ -8710,7 +8713,7 @@ mod tests {
         r.unwrap();
         assert_eq!(saved, None);
         assert_eq!(sim_sets(&dev), [op::SET_LEDPARAM], "the same picture stays");
-        assert_eq!(dev.restore_note, "Restored 1 writes");
+        assert_eq!(dev.restore_note, "Changes restored: 1");
         let (r, dev, saved) = run(&other, &[PICTURE_1; 2]);
         r.unwrap();
         let replaced = ("picture-1.bin".to_string(), [7; USERPIC_BYTES].to_vec());
@@ -8722,24 +8725,24 @@ mod tests {
         page[5] = Some([255, 0, 0]);
         assert_eq!(dev.host.picture, page);
         assert!(dev.host.unsaved() && dev.picture_read);
-        assert_eq!(dev.restore_note, "Restored 2 writes");
+        assert_eq!(dev.restore_note, "Changes restored: 2");
         // #327: the board went to picture 2 before the upload, then during it
         let mut sets = vec![op::SET_LEDPARAM];
         let (r, dev, _) = run(&other, &[PICTURE_2]);
         r.unwrap();
         assert_eq!(sim_sets(&dev), sets, "not onto picture 2");
-        assert_eq!(dev.restore_note, "Restored 1 writes, 1 refused");
+        assert_eq!(dev.restore_note, "Changes restored: 1, refused: 1");
         assert!(dev.host.unsaved());
         let (r, dev, _) = run(&other, &[PICTURE_1, PICTURE_2]);
         assert!(r.unwrap_err().to_string().contains("during the upload"));
         sets.extend([op::SET_USERPIC; 7]);
         assert_eq!(sim_sets(&dev), sets);
-        assert_eq!(dev.restore_note, "Stopped after 1 writes");
+        assert_eq!(dev.restore_note, "Stopped; changes restored: 1");
         assert!(dev.host.unsaved());
         let (r, dev, _) = run(&[], &[]); // no reply: unread, so nothing uploaded
         assert!(r.is_err());
         assert_eq!(sim_sets(&dev), [op::SET_LEDPARAM]);
-        assert_eq!(dev.restore_note, "Stopped after 1 writes");
+        assert_eq!(dev.restore_note, "Stopped; changes restored: 1");
     }
 
     /// A restore replaces many keys at once, so it saves a layer first, also one that is as our
@@ -9149,9 +9152,9 @@ mod tests {
         assert!(made.starts_with("2026-12-2") && made.len() == 16, "{made}");
         // unrestored, then restored: every readout but the wrapping list fits its 52 characters
         let left = left_readout(&vec!["key-mode rows".to_string(); 9]);
-        let unrestored = reset_controls(true, Some(&dir), "Restored 3 writes", &left);
+        let unrestored = reset_controls(true, Some(&dir), "Changes restored: 3", &left);
         std::fs::write(dir.join(RESTORED), b"").unwrap();
-        let c = reset_controls(true, Some(&dir), "Restored 3 writes", &left);
+        let c = reset_controls(true, Some(&dir), "Changes restored: 3", &left);
         assert!(enabled(&c, "factory_reset") && enabled(&c, "factory_restore"));
         assert!(!c.iter().any(|c| c.id == "reset_wait"));
         for c in c.iter().chain(&unrestored) {
@@ -10112,7 +10115,7 @@ mod tests {
         };
         assert!(text.starts_with("Loading stopped: "), "{text}");
         assert!(
-            text.ends_with("tries again after the next command"),
+            text.ends_with(". RGB GUI tries again within 30 seconds"),
             "{text}"
         );
         // and so does each layer that is off (#469)
@@ -10120,7 +10123,12 @@ mod tests {
         let off: Vec<_> = c.iter().filter(|c| c.id.starts_with("keymap_")).collect();
         for c in off.iter().filter(|c| c.id != "keymap_state") {
             let why = c.unavailable.as_deref().unwrap_or_default();
-            assert!(!c.enabled && why.starts_with("loading stopped: "), "{c:?}");
+            // the reason stands once, on the line above
+            assert_eq!(
+                why,
+                "loading stopped; RGB GUI tries again within 30 seconds"
+            );
+            assert!(!c.enabled);
         }
         // a change to a layer behind the one that failed says so too
         let e = dev.load_layer(Layer::Base2).unwrap_err().to_string();
@@ -10460,6 +10468,29 @@ mod tests {
         }
         dev.stored.macros = vec![Some(vec![0; MACRO_BYTES]); usize::from(MACRO_SLOTS)];
         dev.shown_macros = dev.stored.macros.clone();
+    }
+
+    /// #574: what the last slice missed may have been read by a save since.
+    #[test]
+    fn a_load_error_goes_once_nothing_is_missing() {
+        let mut dev = sim(&[]);
+        load_everything(&mut dev);
+        dev.load_error = Some("no reliable reply".into());
+        let state = dev.state.clone().unwrap();
+        let mut shown = |missing: bool| {
+            if missing {
+                dev.stored.macros[3] = None;
+            }
+            let controls = dev.assemble("1.13", &state);
+            let row = controls.into_iter().find(|c| c.id == "keymap_state");
+            match row.map(|c| c.kind) {
+                Some(Kind::Readout(text)) => text,
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(shown(false), "Loaded");
+        let text = shown(true);
+        assert!(text.starts_with("Loading stopped"), "{text}");
     }
 
     /// #243: the mark step reads the file fresh, and with the file unreadable a key this run
@@ -11945,10 +11976,8 @@ mod tests {
             (Action::Keys(vec![0x0007_00F0]), Layer::Base1),
             (Action::Named(NAMED.len() + MACRO_OPTIONS), Layer::Base1),
         ] {
-            assert!(
-                a.encode(&action, layer, 60).is_err(),
-                "{action:?} on {layer:?}"
-            );
+            let e = a.encode(&action, layer, 60).unwrap_err().to_string();
+            assert!(!e.contains("Named(") && !e.contains("Keys("), "{e}");
         }
     }
 
