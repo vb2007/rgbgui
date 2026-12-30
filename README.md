@@ -396,7 +396,7 @@ The app reads `calibration.conf`, `settings.conf` and `sound.conf` only when it 
 
 ## Screenshots
 
-All screenshots are of demo mode.
+All screenshots are of demo mode, except the last one: demo mode has no fans page, so that one is of a test build with simulated devices.
 
 | | |
 |---|---|
@@ -410,8 +410,8 @@ All screenshots are of demo mode.
 | A macro: key presses, delays and mouse steps, with the device's byte limits | A screen picture: the file as it will be sent, and what was sent this session |
 | ![DKS actions](docs/screenshots/dks.png) | ![Scenes page](docs/screenshots/scenes-page.png) |
 | DKS (dynamic keystroke): pick a key, then what it does at each stage of travel | The Scenes page: one look on every device, what each device did, and saved scenes |
-| ![Screen animation](docs/screenshots/screen-animation.png) | |
-| A screen animation uploading: the frames it uses, how far it is, and a cancel | |
+| ![Screen animation](docs/screenshots/screen-animation.png) | ![Fans and temperatures page](docs/screenshots/fans.png) |
+| A screen animation uploading: the frames it uses, how far it is, and a cancel | Fans and temperatures: a Custom curve for one GPU fan, with the other on Automatic |
 
 ## Development
 
