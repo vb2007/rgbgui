@@ -2904,7 +2904,7 @@ impl<T: Read + Write> Session<T> {
     }
 
     pub fn set(&mut self, control: &str, value: &Value) -> io::Result<()> {
-        let bad = || refuse(format!("{value:?} is not valid for {control}"));
+        let bad = || refuse(format!("{control} can't take this value"));
         let give_up = control == "discard" && self.cut.as_ref().is_some_and(|c| c.stuck);
         if !give_up
             && !["save", "buttons", "gshift_buttons"].contains(&control)
