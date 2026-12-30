@@ -17,7 +17,7 @@ use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -331,8 +331,10 @@ impl Tools {
         self.dir.join("g733-sound.log")
     }
 
-    /// Writes the child's configuration and returns its command.
+    /// Writes the child's configuration and returns its command. `NotConnected` while PipeWire
+    /// doesn't answer: the child would only fail.
     fn command(&self, eq: &Eq) -> io::Result<Command> {
+        (self.run)("pw-dump", &[]).map_err(|e| io::Error::new(io::ErrorKind::NotConnected, e))?;
         match fs::DirBuilder::new().mode(0o700).create(&self.dir) {
             Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
             _ => {}
@@ -445,6 +447,8 @@ struct Checker {
     filter: Filter,
     status: Arc<Mutex<Status>>,
     busy: Arc<AtomicBool>,
+    /// The last process whose node was there.
+    known: Arc<AtomicU32>,
 }
 
 impl Checker {
@@ -455,10 +459,13 @@ impl Checker {
 
     /// Whether the filter works, and a new one in its place if it doesn't:
     /// - its main thread has to take the parameters (a hung one never answers `pw-cli`);
-    /// - its node has to exist (after a PipeWire restart the old process lives on, useless);
+    /// - its node has to exist (after a PipeWire restart the old process lives on, useless, which
+    ///   isn't its fault);
     /// - its sound thread has to use some CPU while sound plays (a hung one uses none).
     fn check(&self) -> Option<Status> {
-        let pid = self.filter.pid()?;
+        let Some(pid) = self.filter.pid() else {
+            return self.filter.away().then_some(Status::NoPipeWire);
+        };
         if let Err(e) = self.send_params()
             && e.kind() == io::ErrorKind::TimedOut
         {
@@ -477,9 +484,13 @@ impl Checker {
                 return Some(Status::NoPipeWire);
             };
             if !look.found {
-                self.filter.replace(pid, "PipeWire no longer knows it");
+                match self.known.load(Ordering::Relaxed) == pid {
+                    true => self.filter.renew(pid),
+                    false => self.filter.replace(pid, "PipeWire doesn't know it"),
+                }
                 return Some(Status::Starting);
             }
+            self.known.store(pid, Ordering::Relaxed);
             let before = sound_time(pid);
             if look.running {
                 // longer than PipeWire's longest cycle (8192 samples)
@@ -513,7 +524,8 @@ impl Checker {
                 {
                     me.filter.tell();
                 }
-                let settled = !matches!(status, None | Some(Status::Starting));
+                let settled =
+                    me.filter.pid().is_some() && !matches!(status, None | Some(Status::Starting));
                 if settled || !me.filter.running() {
                     break;
                 }
@@ -543,6 +555,7 @@ impl Sound {
                 filter: Filter::default(),
                 status: Arc::new(Mutex::new(Status::Starting)),
                 busy: Arc::default(),
+                known: Arc::default(),
             },
             missing: None,
             checked: None,
@@ -955,6 +968,44 @@ mod tests {
         let replaced = checker.filter.pid() != pid;
         checker.filter.stop();
         (status, replaced)
+    }
+
+    /// #706: a node that was there and is gone means that PipeWire restarted.
+    #[test]
+    fn a_pipewire_restart_isnt_a_failure() {
+        let nodes = Arc::new(Mutex::new(FILTER));
+        let shown = nodes.clone();
+        let tools = tools(move |_| Ok(format!("[{}]", shown.lock().unwrap())));
+        let checker = Sound::new(eq(0, 0.0), tools).checker.clone();
+        let command = || {
+            let mut c = Command::new("sleep");
+            c.arg("60");
+            Ok(c)
+        };
+        checker.filter.start(command, || None).unwrap();
+        let running = |old| {
+            while checker.filter.pid().is_none_or(|p| Some(p) == old) {
+                assert_eq!(checker.filter.error(), None);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            checker.filter.pid()
+        };
+        let mut pid = running(None);
+        for _ in 0..TRIES {
+            *nodes.lock().unwrap() = FILTER;
+            assert_eq!(checker.check(), Some(Status::Waiting));
+            *nodes.lock().unwrap() = HEADSET;
+            assert_eq!(checker.check(), Some(Status::Starting));
+            pid = running(pid);
+        }
+        checker.filter.stop();
+    }
+
+    #[test]
+    fn a_start_waits_for_pipewire() {
+        let tools = tools(|_| Err(io::ErrorKind::TimedOut.into()));
+        let error = tools.command(&eq(0, 0.0)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotConnected);
     }
 
     #[test]

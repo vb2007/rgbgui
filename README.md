@@ -138,7 +138,7 @@ When a wireless device's battery stays below 15 % for a minute, RGB GUI shows a 
 
 The entry "G733 sound (on this PC)" is there if the G733's receiver was plugged in when the app started, or if the equalizer is on. It has an equalizer (off by default) with four presets, Flat, Warm, Bright and Voice, and a bass boost of 0 to 6 dB. It needs PipeWire and WirePlumber 0.5 or newer; otherwise the page says what's missing.
 
-While it's on, RGB GUI runs PipeWire's own filter as a child process, and WirePlumber puts it in front of the headset's output only. The default output and your volume settings stay as they are. The sound gets up to 10 dB quieter, so that nothing distorts. If you turned the volume up, turn it down before you switch the equalizer off. It works while RGB GUI runs, also in the tray. When RGB GUI ends, even by a crash, the headset plays as usual again. A filter that ends, freezes or hangs is replaced, and after three failures within 10 minutes it stays off and the page says why.
+While it's on, RGB GUI runs PipeWire's own filter as a child process, and WirePlumber puts it in front of the headset's output only. The default output and your volume settings stay as they are. The sound gets up to 10 dB quieter, so that nothing distorts. If you turned the volume up, turn it down before you switch the equalizer off. It works while RGB GUI runs, also in the tray. When RGB GUI ends, even by a crash, the headset plays as usual again. A filter that ends, freezes or hangs is replaced, and after three failures within 10 minutes it stays off and the page says why. If PipeWire itself restarts, the equalizer comes back with it, within about half a minute.
 
 ![The headset equalizer's page in demo mode](docs/screenshots/headset-equalizer.png)
 
