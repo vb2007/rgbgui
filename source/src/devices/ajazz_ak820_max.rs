@@ -190,7 +190,8 @@ pub fn encode_binding(layer: u8, slot: u8, action: [u8; 4]) -> Option<Report> {
 
 /// The only auxiliary keymap writes: layers 1..3 (UI layer 1's mod-tap taps and DKS actions),
 /// a real key that is neither Esc, Fn nor the knob, nothing outside the action. Layers 5..7
-/// (UI layer 2) wait for a live check of a layer-4 record (#137).
+/// (UI layer 2) are left out: a layer-4 switch record works (2026-12-30, #285), but no key mode
+/// and no row of 5..7 was ever tried there (#137).
 fn binding_ok(r: &Report) -> bool {
     r[0] == op::SET_KEY_SLOT
         && (1..=3).contains(&r[1])
@@ -275,7 +276,7 @@ pub struct HallKey {
     pub dead_zone: u8,
     /// DKS start point, tenths of a mm − 2 (3..=23), sent in DKS mode only.
     /// shortcut: the vendor writes tenths − 2 but reads it back raw (PROTOCOL.md open item 6);
-    /// this follows the write until a live check settles it.
+    /// this follows the write until a live check settles it. Only the default (5) was tried.
     pub dks_start: u8,
     /// DKS trigger maps, one byte per action row: stages s0 | s1<<2 | s2<<4 | s3<<6.
     pub dks_maps: [u8; 4],
@@ -1985,14 +1986,15 @@ const HALL_PER_KEY: &[&str] = &[
     "hall_rt_release",
 ];
 
-/// Controls written for key layer 0 only: the preset (0x1D has no layer byte: which layer it
-/// lands on is unverified) and what only the key modes use (their rows are layer 1's). The other
-/// per-key values go to the active layer (#285); the options are global.
+/// Controls written for key layer 0 only: the preset (0x1D has no layer byte; set on layer 0, it
+/// was also read on layer 4, 2026-12-30, but it was never sent there) and what only the key modes
+/// use (their rows are layer 1's). The other per-key values go to the active layer (#285); the
+/// options are global.
 const LAYER0_CONTROLS: &[&str] = &["hall_preset", "hall_mt_time", "hall_dks_start", "hall_dks"];
 
 /// Refuses a layer-0 write while the keyboard is on another layer.
-/// shortcut: these writes target layer 0 only; the preset can follow once #285's live check
-/// shows what 0x1D does on layer 4.
+/// shortcut: these writes target layer 0 only; the preset can follow once 0x1D was tried on
+/// layer 4.
 pub fn layer_guard(state: &State, what: &str) -> io::Result<()> {
     if state.profile == 0 {
         return Ok(());
@@ -2339,8 +2341,8 @@ pub fn read_picture<T: Transport, C: Clock>(link: &mut Link<T, C>) -> io::Result
 // ---- Keymap and macros --------------------------------------------------------------------
 
 /// The keymap layers this driver edits. Device layers 1–3 and 5–7 hold the DKS and mod-tap
-/// bindings (#137); layers 1–3 (UI layer 1's taps and DKS actions) are edited, 5–7 wait for a
-/// live check of a layer-4 record.
+/// bindings (#137); layers 1–3 (UI layer 1's taps and DKS actions) are edited, 5–7 were never
+/// tried (`binding_ok`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Layer {
     /// UI layer 1, device layer 0.
