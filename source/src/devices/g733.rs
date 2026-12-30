@@ -540,9 +540,17 @@ impl<T: Read + Write> G733<T> {
         )];
         if info.lighting {
             self.check_lights(&info)?;
+            // why it shows "—", once
+            let unknown = (0..ZONES.len()).find(|&i| self.effect(i).is_none());
             for (i, &(_, id, label)) in ZONES.iter().enumerate() {
                 let effect = self.effect(i);
-                out.extend(light_controls(id, label, effect, &self.lights[i]));
+                let mut zone = light_controls(id, label, effect, &self.lights[i]);
+                if unknown == Some(i) {
+                    let why =
+                        "The headset can't report which effect it shows. Pick one to change it.";
+                    zone[0] = zone[0].clone().help(why);
+                }
+                out.extend(zone);
             }
         }
         let s = self.session.as_mut().expect("open session");
@@ -2625,6 +2633,12 @@ mod driver_tests {
         );
     }
 
+    /// The controls that say why the effect isn't known.
+    fn helps(controls: &[Control]) -> Vec<&str> {
+        let why = |c: &&Control| c.help.as_ref().is_some_and(|h| h.contains("can't report"));
+        controls.iter().filter(why).map(|c| &*c.id).collect()
+    }
+
     #[test]
     fn lights_something_else_wrote_are_unknown() {
         // written before the app started
@@ -2639,6 +2653,7 @@ mod driver_tests {
         });
         let c = d.controls().unwrap();
         assert_eq!((effect(&c, "logo"), effect(&c, "primary")), (None, None));
+        assert_eq!(helps(&c), ["logo.effect"], "once is enough");
         assert!(d.set("logo.color", &Value::Color([1, 2, 3])).is_err());
         // and by another program while it runs
         d.set("logo.effect", &Value::Index(3)).unwrap();
@@ -2714,6 +2729,9 @@ mod driver_tests {
         drop(s);
         let c = d.controls().unwrap();
         assert_eq!((effect(&c, "logo"), effect(&c, "primary")), (Some(0), None));
+        assert_eq!(helps(&c), ["primary.effect"]);
+        d.set("primary.effect", &Value::Index(0)).unwrap();
+        assert!(helps(&d.controls().unwrap()).is_empty());
         assert_eq!(d.take_reconnected(), None);
     }
 
