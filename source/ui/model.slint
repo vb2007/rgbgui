@@ -338,10 +338,14 @@ export global Backend {
         in-out property <color> scene-a: #ff0000;
         in-out property <color> scene-b: #0000ff;
         in-out property <string> scene-name; // typed under "Save as"; outlives the page
-        // The brushes of the per-key colours and the LED strips: a page's rows are rebuilt (#652).
+        // The brush of the per-key colours: a page's rows are rebuilt (#652).
         in-out property <color> key-brush: #00c8ff;
-        in-out property <color> strip-brush: #ff0000;
-        in-out property <bool> macro-pauses: true; // "With pauses" beside "Record keys"; as the brushes
+        in-out property <bool> macro-pauses: true; // "With pauses" beside "Record keys"; as the brush
+        // An LED strip's brush, by the strip's accessible-id prefix.
+        pure callback strip-brush(string) -> color;
+        callback keep-strip-brush(string, color);
+        // "#rrggbb" as a colour, or the one given with it.
+        pure callback color-of(string, color) -> color;
         callback apply-scene(); // the scene above, on every device
         callback scene-kind-text(string); // accessibility: a kind by its name
         callback scene-color-text(int, string); // accessibility: colour 0 or 1 as "#rrggbb"

@@ -286,7 +286,7 @@ Its temperature and fans are under [Fans and temperatures](#fans-and-temperature
 Valve's Steam Controller, through its wireless puck (USB `28de:1304`).
 
 - Brightness of the light in the Steam button
-- Auto power-off after a time without use, in seconds
+- Auto power-off after a time without use, in minutes
 - The trackpads' haptic ticks, on or off
 - A test buzz on the right trackpad
 - Turning the controller off, after a confirmation
@@ -297,7 +297,7 @@ Valve's Steam Controller, through its wireless puck (USB `28de:1304`).
 - It needs Linux 7.3 or newer: the `hid-steam` driver of older kernels doesn't know this controller, so the page shows it as not connected unless Steam runs.
 - Nothing is sent to the controller while Steam runs or another program has it open.
 - To change the light, the auto power-off or the haptic ticks, turn on "Hold the controller". They last while it's on, until the controller powers off. Meanwhile the controller isn't a gamepad outside Steam, only a desktop mouse.
-- To keep them until then without holding, the page's "Advanced" section has commands that turn off the controller's mouse mode (`lizard_mode`). You run those yourself; the app never asks for root.
+- To keep them until then without holding, the page's "Advanced" section has commands that turn off the controller's mouse mode (`lizard_mode`), and then the ones that turn it on again. You run those yourself; the app never asks for root.
 
 ### Fans and temperatures
 
