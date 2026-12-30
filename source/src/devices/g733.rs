@@ -841,13 +841,19 @@ impl<T: Read + Write + Send> Device for G733<T> {
                 .split_once('.')
                 .and_then(|(z, _)| ZONES.iter().position(|&(_, id, _)| id == z));
             match zone {
-                Some(z) if is_refusal(&e) && self.effect(z).is_none() => refusal(
-                    io::ErrorKind::InvalidInput,
-                    format!(
-                        "pick the {} effect first: the headset can't report it",
-                        ZONES[z].2
-                    ),
-                ),
+                Some(z)
+                    if is_refusal(&e)
+                        && e.kind() == io::ErrorKind::InvalidInput
+                        && self.effect(z).is_none() =>
+                {
+                    refusal(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "pick the {} effect first: the headset can't report it",
+                            ZONES[z].2
+                        ),
+                    )
+                }
                 _ => e,
             }
         })
@@ -1060,7 +1066,8 @@ fn to_io(e: hidpp::Error) -> io::Error {
         hidpp::Error::Io(e) => e,
         hidpp::Error::Timeout => io::Error::new(io::ErrorKind::TimedOut, "G733 did not answer"),
         hidpp::Error::Hidpp20(ERR_NOT_ALLOWED) => {
-            io::Error::other("the headset is off or out of range")
+            // nothing was written; Other, so that a restore stops here
+            refusal(io::ErrorKind::Other, "the headset is off or out of range")
         }
         hidpp::Error::BadParams => {
             refusal(io::ErrorKind::InvalidInput, "invalid G733 control value")
@@ -2711,6 +2718,26 @@ mod driver_tests {
         assert!(e.to_string().starts_with("pick the Top LEDs effect"), "{e}");
         assert!(is_refusal(&e), "nothing was sent for it");
         assert!(sim.lock().unwrap().writes().is_empty());
+    }
+
+    /// #715: a headset that is switched off is no device error.
+    #[test]
+    fn a_change_while_the_headset_is_off_is_refused() {
+        let (mut d, sim) = g733(baseline());
+        d.controls().unwrap();
+        sim.lock().unwrap().off = true;
+        let refused = |d: &mut G733<Link>, control: &str, value| {
+            let e = d.set(control, &value).unwrap_err();
+            assert!(is_refusal(&e), "{control}: {e}");
+            assert_eq!(e.kind(), io::ErrorKind::Other, "a restore stops");
+            assert_eq!(e.to_string(), "the headset is off or out of range");
+        };
+        refused(&mut d, "logo.period", Value::Number(3.0));
+        refused(&mut d, "sidetone", Value::Number(10.0));
+        refused(&mut d, "logo.effect", Value::Index(1));
+        d.controls().unwrap(); // the page knows by now
+        refused(&mut d, "logo.effect", Value::Index(1));
+        assert_eq!(sim.lock().unwrap().echo, baseline().echo, "nothing landed");
     }
 
     #[test]
