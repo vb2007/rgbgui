@@ -3338,6 +3338,15 @@ async fn macro_keyboard(ui: &AppWindow) {
     key(ui, &down);
     key(ui, "\n");
     until("B", || usage() == a + 1 && !list()).await;
+    // a key further down is in view, and marked, as soon as the list opens
+    let mut pause = steps().row_data(0).unwrap();
+    pause.usage = 0x0007_0048;
+    backend.invoke_macro_set_step(0, pause);
+    press(ui, &id("step/0/key"));
+    let marked = list_item(ui, "Pause").accessible_item_selected();
+    assert_eq!(marked, Some(true));
+    key(ui, "\u{1b}");
+    until("the list closed", || !list()).await;
 
     // the device takes no changes now, as during an upload: Discard still works
     let control = control(ui, "mock:keyboard", "macros");
