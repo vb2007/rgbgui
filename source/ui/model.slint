@@ -80,6 +80,8 @@ export struct MacroEdit {
 export struct Control {
         id: string,
         label: string,
+    // the label for a screen reader: with its group where the page has the label more than once
+        spoken: string,
         group: string,
         kind: ControlKind,
         disabled: bool,
