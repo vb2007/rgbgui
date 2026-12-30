@@ -451,6 +451,7 @@ export component MacroEditor inherits VerticalLayout {
 
         if Backend.macro-edit.steps.length == 0 || root.recording: Text {
             text: root.recording ? "Steps so far: " + Backend.macro-edit.steps.length : "No steps.";
+            wrap: word-wrap;
             color: Theme.muted;
         }
 
