@@ -3845,6 +3845,8 @@ mod tests {
         pending: Option<(u16, Vec<u8>)>,
         corrupt_next_write: bool,
         unit: [u8; 4],
+        /// The answer to getDescription: format 3 with 255-byte sectors.
+        layout: Vec<u8>,
         /// A `Cable` is lost at the next memoryWrite frame, so a Save is cut off.
         cut_writes: bool,
         /// Refuses every memoryAddrWrite (error 5), so nothing gets written.
@@ -3884,6 +3886,7 @@ mod tests {
             pending: None,
             corrupt_next_write: false,
             unit: [1, 2, 3, 4],
+            layout: vec![1, 3, 1, 5, 1, 11, 16, 0x00, 0xFF, 0x0A, 0x04],
             cut_writes: false,
             fail_writes: false,
             log: vec![],
@@ -3941,7 +3944,7 @@ mod tests {
                 (F_COLOR_LED_EFFECTS, 3) => p[..1].to_vec(),
                 (F_ADJUSTABLE_DPI, 1) => vec![0x00, 0x00, 0x64, 0xE0, 0x32, 0x64, 0x00],
                 (F_REPORT_RATE, 0) => vec![0x8B],
-                (F_ONBOARD_PROFILES, 0) => vec![1, 3, 1, 5, 1, 11, 16, 0x00, 0xFF, 0x0A, 0x04],
+                (F_ONBOARD_PROFILES, 0) => self.layout.clone(),
                 (F_ONBOARD_PROFILES, 3) => {
                     self.current = u16::from_be_bytes([p[0], p[1]]);
                     vec![]
@@ -4077,6 +4080,30 @@ mod tests {
             .find(|c| c.id == id)
             .unwrap_or_else(|| panic!("no {id}"))
             .kind
+    }
+
+    /// #700: a Save would write 255-byte sectors into a memory of another kind.
+    #[test]
+    fn another_memory_layout_is_refused_untouched() {
+        for (at, bytes) in [(0, &[2][..]), (1, &[2]), (7, &[0x01, 0x00])] {
+            let f = fake();
+            f.0.borrow_mut().layout[at..at + bytes.len()].copy_from_slice(bytes);
+            let dir = tmp("layout");
+            let e = Session::open(f.clone(), dir.0.clone())
+                .err()
+                .expect("refused");
+            assert!(
+                e.to_string().contains("unsupported onboard-profile layout"),
+                "{at}: {e}"
+            );
+            // 6 to 8: the memory writes
+            let st = f.0.borrow();
+            assert!(
+                !st.log
+                    .iter()
+                    .any(|(f, n, _)| *f == F_ONBOARD_PROFILES && *n >= 6)
+            );
+        }
     }
 
     #[test]
