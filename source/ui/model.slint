@@ -280,6 +280,8 @@ export global Backend {
         pure callback color-hex(color) -> string;
     // The app's version, for the About dialog.
     in property <string> version;
+    // The last "Apply to selected keys" that the device took whole, for a screen reader (#897).
+    in property <string> applied;
     // Keyboard navigation on a key layout: the key nearest to key `index` in direction
     // (dx, dy), or `index` itself if there is none.
     pure callback neighbour([Key], int, int, int) -> int;
