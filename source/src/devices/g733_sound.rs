@@ -720,7 +720,16 @@ impl Device for Sound {
                 Ok(())
             }
         };
-        config::save_in(config::SOUND, ID, &eq.settings())?;
+        match config::save_in(config::SOUND, ID, &eq.settings()) {
+            Ok(()) => config::dismiss_unsaved(ID),
+            // the change itself worked, or `done` says why not
+            Err(e) => config::note_unsaved(
+                ID,
+                format!(
+                    "Your latest equalizer changes work until RGB GUI closes, but aren't kept: {e}"
+                ),
+            ),
+        }
         done
     }
 
@@ -745,6 +754,9 @@ mod sandbox;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Held by the tests that save an equalizer: they share one file.
+    static FILE: Mutex<()> = Mutex::new(());
 
     fn eq(preset: usize, bass: f32) -> Eq {
         Eq {
@@ -926,6 +938,7 @@ mod tests {
 
     #[test]
     fn a_start_that_fails_says_so_and_off_clears_it() {
+        let _file = FILE.lock().unwrap_or_else(|e| e.into_inner());
         let version = "Linked with libwireplumber 0.5.21";
         let mut sound = Sound::new(Eq::default(), tools(move |_| Ok(version.into())));
         sound.controls().unwrap();
@@ -949,6 +962,19 @@ mod tests {
         sound.set("equalizer", &Value::Bool(false)).unwrap();
         assert_eq!(status(&mut sound), "Off: the headset plays as usual");
         assert_eq!(config::load_in(config::SOUND, ID)["equalizer"], "off");
+
+        // #831: a save that fails is told in a notice, not as the device's error
+        let told = || config::notices().contains("latest equalizer changes");
+        let file = config::file_path(config::SOUND).unwrap();
+        assert!(file.starts_with(std::env::temp_dir()), "{file:?}");
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap(); // can't be read or replaced
+        sound.set("bass", &Value::Number(2.0)).unwrap();
+        assert!(told(), "{}", config::notices());
+        std::fs::remove_dir(&file).unwrap();
+        sound.set("bass", &Value::Number(3.0)).unwrap();
+        assert!(!told(), "{}", config::notices());
+        assert_eq!(config::load_in(config::SOUND, ID)["bass"], "3");
     }
 
     const FILTER: &str = r#"{"id":1,"type":"PipeWire:Interface:Node","info":{"state":"idle","props":{"node.name":"rgbgui_g733_eq"}}},{"id":2,"type":"PipeWire:Interface:Node","info":{"props":{"node.name":"rgbgui_g733_eq_out"}}}"#;
@@ -1014,6 +1040,7 @@ mod tests {
 
     #[test]
     fn a_start_waits_for_pipewire_and_the_page_doesnt() {
+        let _file = FILE.lock().unwrap_or_else(|e| e.into_inner());
         let mut sound = Sound::new(
             eq(0, 0.0),
             tools(|program| match program {
