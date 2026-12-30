@@ -9,5 +9,5 @@ cd rgbgui-@VERSION@-x86_64-linux
 sudo ./install.sh
 ```
 
-Then log out and back in, or reboot, so your user can open the devices. To remove it, run `sudo ./uninstall.sh` from the same folder; add `--purge` to delete your settings too.
+Then log out and back in, or reboot, so your user can open the devices. To remove it, run `sudo ./uninstall.sh` from the same folder; add `--purge` to delete your settings too. If you no longer have the folder, download and extract the same or a newer release; its `uninstall.sh` does the same.
 

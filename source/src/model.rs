@@ -338,7 +338,7 @@ impl Control {
                 } else {
                     (*v >= 0.0 && v.fract() == 0.0 && (*v as usize) < options.len()).then_some(*v)
                 }
-                .ok_or_else(|| invalid(format!("{value:?} is not valid for control {}", self.id)))?
+                .ok_or_else(|| invalid(bad_value(&self.label)))?
             }
             (Kind::Toggle(b), Value::Bool(v)) => *b = Some(*v),
             (Kind::Action, Value::Trigger) => {}
@@ -513,10 +513,7 @@ impl Control {
                 values[*i] = Some(cells.clone())
             }
             _ => {
-                return Err(invalid(format!(
-                    "{value:?} is not valid for control {}",
-                    self.id
-                )));
+                return Err(invalid(bad_value(&self.label)));
             }
         }
         Ok(())
@@ -718,6 +715,11 @@ pub fn apply(controls: &mut [Control], id: &str, value: &Value) -> io::Result<()
         .find(|c| c.id == id)
         .ok_or_else(|| invalid(format!("no control {id}")))?
         .apply(value)
+}
+
+/// Without the value: a macro's has every key in it, a picture's every pixel (#572).
+fn bad_value(label: &str) -> String {
+    format!("{label} can't take this value")
 }
 
 fn invalid(msg: String) -> io::Error {
@@ -1011,6 +1013,34 @@ mod tests {
         assert!(apply(&mut controls, "dpi", &Value::Bool(true)).is_err());
         assert!(apply(&mut controls, "fw", &Value::Trigger).is_err());
         assert!(apply(&mut controls, "nope", &Value::Trigger).is_err());
+    }
+
+    #[test]
+    fn a_refusal_doesnt_repeat_the_value() {
+        let macros = Kind::Macros {
+            macros: vec![],
+            steps: vec![StepKind::Key],
+            buttons: 5,
+            max_bytes: 64,
+            max_total: 0,
+            size: MacroSize(|s| s.len()),
+        };
+        let mut controls = vec![Control::new("macros", "Macros", macros), slider()];
+        let typed = Macro {
+            name: "Macro 1".into(),
+            repeat: None,
+            steps: Some(vec![Step::Key {
+                usage: 0x0007_0004,
+                down: true,
+            }]),
+            bound: false,
+        };
+        // a slot that isn't there any more
+        let e = apply(&mut controls, "macros", &Value::Macro(0, typed)).unwrap_err();
+        assert_eq!(e.to_string(), "Macros can't take this value");
+        let picture = Value::Picture(0, vec![[1, 2, 3]; 128 * 128]);
+        let e = apply(&mut controls, "dpi", &picture).unwrap_err();
+        assert!(e.to_string().len() < 100);
     }
 
     #[test]

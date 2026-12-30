@@ -259,6 +259,11 @@ component DevicePage inherits VerticalLayout {
     }
 
     ScrollPane {
+        // one page serves every device: another one starts at its top (a refresh keeps the id)
+        property <string> shown: device.id;
+        changed shown => {
+            self.content-y = 0;
+        }
         changed y => {
             root.moved();
         }
@@ -328,6 +333,10 @@ export component AppWindow inherits Window {
     function moved() {
         pause.start();
         pause.restart(); // a second move while it runs
+    }
+
+    changed minimized => {
+        Backend.out-of-sight = self.minimized;
     }
 
     // where a drop-down's list has room (#232)

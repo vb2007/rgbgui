@@ -51,6 +51,8 @@ pub fn battery(controls: &[Control]) -> Option<Battery> {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Notification {
+    /// A name from the freedesktop icon naming specification.
+    pub icon: &'static str,
     pub summary: String,
     pub body: String,
 }
@@ -85,6 +87,7 @@ impl BatteryWatch {
                     // after a low warning, say that it's charging now
                     if w.notified {
                         out.push(Notification {
+                            icon: "battery",
                             summary: format!("{}: charging", d.name),
                             body: match b.percent {
                                 Some(p) => format!("Charging from {p} %."),
@@ -100,6 +103,7 @@ impl BatteryWatch {
                     if !w.notified && now.duration_since(since) >= HOLD {
                         w.notified = true;
                         out.push(Notification {
+                            icon: "battery-low",
                             summary: format!("{}: battery low", d.name),
                             body: format!("{p} % left. Charge it soon."),
                         });
@@ -149,7 +153,7 @@ fn show_dbus(n: &Notification) -> zbus::Result<()> {
         &(
             "RGB GUI",
             0u32,
-            "battery-low",
+            n.icon,
             &n.summary,
             &n.body,
             Vec::<&str>::new(),
@@ -350,6 +354,7 @@ mod tests {
         assert_eq!(
             at(120, "11% (estimate, 3600 mV), charging"),
             [Notification {
+                icon: "battery",
                 summary: "Device a: charging".into(),
                 body: "Charging from 11 %.".into()
             }]
@@ -405,6 +410,7 @@ mod tests {
         assert_eq!(
             n,
             [Notification {
+                icon: "battery-low",
                 summary: "Device a: battery low".into(),
                 body: "10 % left. Charge it soon.".into()
             }]
@@ -427,6 +433,7 @@ mod tests {
             return;
         }
         let n = Notification {
+            icon: "battery-low",
             summary: "RGB GUI: battery low".into(),
             body: "A test notification (#83). 12 % left. Charge it soon.".into(),
         };
