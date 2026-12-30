@@ -194,7 +194,7 @@ component StepRow inherits Rectangle {
                     label: root.label + " " + root.name + " delay in milliseconds";
                     aid: root.aid + "/delay";
                     minimum: 0;
-                    maximum: 60000;
+                    maximum: 65535; // the longest one stored step holds
                     step: 10;
                     value: root.step.ms;
                     edited(v) => {
