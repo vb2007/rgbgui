@@ -68,7 +68,9 @@ impl Restore {
     }
 
     /// Records a value `set` accepted, if `control` is one the device forgets. `controls` is
-    /// the list the value was chosen from, for a choice's label.
+    /// the list the value was chosen from, for a choice's label. A zone's parameter
+    /// ("primary.period") also records the effect shown for its zone ("primary.effect"), which
+    /// it belongs to: after a power-on that isn't the saved one (#290, #551).
     pub fn record(
         &mut self,
         volatile: &[&str],
@@ -83,6 +85,18 @@ impl Restore {
             return;
         };
         self.saved.insert(control.to_string(), text);
+        if let Some((zone, _)) = control.split_once('.') {
+            let id = format!("{zone}.effect");
+            // a chosen effect isn't replaced by the one shown before it
+            if control != id
+                && volatile.contains(&&*id)
+                && let Some(c) = controls.iter().find(|c| c.id == id)
+                && let Kind::Choice { index: Some(i), .. } = c.kind
+                && let Some(text) = encode(&Value::Index(i), Some(c))
+            {
+                self.saved.insert(id, text);
+            }
+        }
         self.dirty |= self.on;
         self.told = false;
         self.arm();
@@ -503,6 +517,52 @@ mod tests {
         for text in bad {
             assert_eq!(decode(text, None), None, "{text}");
         }
+    }
+
+    #[test]
+    fn a_zones_parameter_records_the_effect_shown() {
+        let volatile = ["top.effect", "top.period", "speed"];
+        let controls = |shown| {
+            [
+                Control::new(
+                    "top.effect",
+                    "Effect",
+                    Kind::Choice {
+                        options: ["Static", "Cycle"].map(String::from).to_vec(),
+                        index: shown,
+                    },
+                ),
+                Control::new("top.period", "Period", slider().kind),
+            ]
+        };
+        let saved = |shown| {
+            let mut r = Restore::default();
+            r.record(
+                &volatile,
+                "top.period",
+                &Value::Number(1.0),
+                &controls(shown),
+            );
+            r
+        };
+        let mut r = saved(Some(1));
+        assert_eq!(r.saved["top.effect"], "choice:Cycle");
+        r.record(
+            &volatile,
+            "top.period",
+            &Value::Number(2.0),
+            &controls(Some(0)),
+        );
+        assert_eq!(r.saved["top.effect"], "choice:Static", "not the saved one");
+        // an effect the user chose stays, whatever was shown before
+        r.record(
+            &volatile,
+            "top.effect",
+            &Value::Index(1),
+            &controls(Some(0)),
+        );
+        assert_eq!(r.saved["top.effect"], "choice:Cycle");
+        assert!(!saved(None).saved.contains_key("top.effect"), "not known");
     }
 
     #[test]

@@ -311,6 +311,8 @@ export component KeyboardEditor inherits VerticalLayout {
                 height: root.rows * root.unit-size;
                 accessible-role: list;
                 accessible-label: root.label;
+                // screen readers get the focus on the cursor's key
+                accessible-delegate-focus: root.cursor;
                 accessible-description: root.unavailable == "" ? "" : "Unavailable: " + root.unavailable;
                 key-pressed(e) => {
                     if e.text == Key.LeftArrow {

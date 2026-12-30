@@ -118,6 +118,19 @@ pub enum Kind {
         /// One name per stored slot ("Picture 1").
         slots: Vec<String>,
     },
+    /// A screen's one animation. Like `Picture` it can't be read back. An upload runs for
+    /// minutes in the background; `Value::Trigger` cancels it.
+    Animation {
+        width: u16,
+        height: u16,
+        /// Most frames one upload may have, and about how long each takes.
+        max_frames: usize,
+        frame_time: Duration,
+        /// While an upload runs: how much is sent, of how much, and how many frames that is.
+        progress: Option<(usize, usize, usize)>,
+        /// How the last upload ended; empty before the first.
+        note: String,
+    },
     /// A grid of choices per key, such as a DKS trigger map (rows: actions, columns: stages).
     /// Indexed by position in `keys`; `led_index` is ignored here.
     KeyGrid {
@@ -456,6 +469,27 @@ impl Control {
                 Value::Picture(slot, pixels),
             ) if *slot < slots.len() && pixels.len() == *width as usize * *height as usize => {}
             (
+                Kind::Animation {
+                    width,
+                    height,
+                    max_frames,
+                    ..
+                },
+                Value::Animation(frames, delay),
+            ) => {
+                let size = usize::from(*width) * usize::from(*height);
+                if !(2..=*max_frames).contains(&frames.len())
+                    || *delay == 0
+                    || frames.iter().any(|f| f.len() != size)
+                {
+                    return Err(invalid(format!(
+                        "control {} takes 2 to {max_frames} frames of {width} × {height}",
+                        self.id
+                    )));
+                }
+            }
+            (Kind::Animation { .. }, Value::Trigger) => {}
+            (
                 Kind::KeyGrid {
                     keys,
                     rows,
@@ -508,6 +542,8 @@ pub enum Value {
     Macro(usize, Macro),
     /// (slot, width × height pixels, row-major `y * width + x`, already scaled) for `Picture`.
     Picture(usize, Vec<Rgb>),
+    /// (frames, each like `Picture`'s pixels; ms from one to the next) for `Animation`.
+    Animation(Vec<Vec<Rgb>>, u8),
     /// (key index in `KeyGrid::keys`, `rows × cols` option indices, row-major)
     KeyGrid(usize, Vec<u8>),
 }
