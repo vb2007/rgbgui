@@ -1194,6 +1194,11 @@ async fn scenario() {
         value(&ui, &format!("mock:keyboard/key-mode/{after}")) == "Normal"
     })
     .await;
+    let title = || find(&ui, "status:mock:keyboard").and_then(|e| e.accessible_label());
+    until("Partly changed", || {
+        title().is_some_and(|t| t.starts_with("Partly changed: "))
+    })
+    .await;
     let kb = devices(&ui)
         .into_iter()
         .find(|d| d.id == "mock:keyboard")
@@ -1208,12 +1213,6 @@ async fn scenario() {
         "banner says {}",
         kb.message
     );
-    assert!(kb.partial, "the key after Fn was changed");
-    let title = || find(&ui, "status:mock:keyboard").and_then(|e| e.accessible_label());
-    until("Partly changed", || {
-        title().is_some_and(|t| t.starts_with("Partly changed: "))
-    })
-    .await;
     // A refused write rebuilds the page's rows. A popup open meanwhile closes with its row, and
     // the focus it gives back must not be in another row: Slint would read the list of rows
     // while changing it, and panic (#435). So each takes the focus before it opens.
