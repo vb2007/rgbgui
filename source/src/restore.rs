@@ -82,7 +82,9 @@ impl Restore {
         self.saved.insert(control.to_string(), text);
         if let Some((zone, _)) = control.split_once('.') {
             let id = format!("{zone}.effect");
-            if volatile.contains(&&*id)
+            // a chosen effect isn't replaced by the one shown before it
+            if control != id
+                && volatile.contains(&&*id)
                 && let Some(c) = controls.iter().find(|c| c.id == id)
                 && let Kind::Choice { index: Some(i), .. } = c.kind
                 && let Some(text) = encode(&Value::Index(i), Some(c))
@@ -390,6 +392,14 @@ mod tests {
             &controls(Some(0)),
         );
         assert_eq!(r.saved["top.effect"], "choice:Static", "not the saved one");
+        // an effect the user chose stays, whatever was shown before
+        r.record(
+            &volatile,
+            "top.effect",
+            &Value::Index(1),
+            &controls(Some(0)),
+        );
+        assert_eq!(r.saved["top.effect"], "choice:Cycle");
         assert!(!saved(None).saved.contains_key("top.effect"), "not known");
     }
 
