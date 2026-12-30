@@ -51,6 +51,17 @@ RGB GUI looks for devices only when it starts, so quit it and start it again aft
 
 To remove it, run `sudo ./uninstall.sh` from the same folder, with the same `--prefix` if you gave one. It stops the fan helper first, which hands its fans back, and removes the login autostart, unless that starts another copy that is still installed in `/usr/local` or `/usr`. It keeps your settings in `~/.config/rgbgui` unless you add `--purge`, which also deletes the fan helper's curves in `/etc/rgbgui` and the `rgbgui` group. If another copy is still installed in `/usr/local` or `/usr`, `--purge` keeps all of these for it. The backups of the keyboard's and the mouse's memory in `~/.local/share/rgbgui/backup` stay even then; delete that folder yourself if you don't need them.
 
+### Arch Linux package
+
+Releases after v1.3.0 also have a package for pacman. Download `rgbgui-<version>-1-x86_64.pkg.tar.zst` and `SHA256SUMS-arch` from the [release](https://github.com/vb2007/rgbgui/releases), then run this in the download folder:
+
+```sh
+sha256sum -c SHA256SUMS-arch
+sudo pacman -U ./rgbgui-*-x86_64.pkg.tar.zst
+```
+
+pacman doesn't take it straight from a link, because it isn't signed. Then log out and back in, or reboot. The package doesn't know your user, so the [fan helper](#fan-helper) also needs `sudo usermod -aG rgbgui <your user name>`, and [restoring settings at login](#restoring-settings-at-login) is yours to set up. If you used the install script before, first run its `sudo ./uninstall.sh`: a copy in `/usr/local` would still be the one that starts, and pacman refuses to write over one in `/usr`. `sudo pacman -R rgbgui` removes the package and keeps your settings.
+
 ### Fan helper
 
 The app itself never controls a fan. A small service that runs as root, `rgbgui-fand`, does it, so your curves keep running when the app is closed. To use it:
@@ -61,7 +72,7 @@ The app itself never controls a fan. A small service that runs as root, `rgbgui-
    sudo systemctl enable --now rgbgui-fand.socket rgbgui-fand.service
    ```
 
-2. Log out and back in. The installer added your user to the `rgbgui` group, which may use the helper, and that counts from your next login.
+2. Log out and back in. The installer added your user to the `rgbgui` group, which may use the helper (with the [Arch package](#arch-linux-package) you do that yourself), and that counts from your next login.
 3. In the app, open "Fans and temperatures" and pick a curve under "GPU fan 1" (each fan has its own heading).
 
 Good to know:
@@ -424,6 +435,15 @@ docker run --rm -e PREP='apt-get update && apt-get install -y libfontconfig1 des
 ```
 
 The last command installs, reinstalls, uninstalls and purges inside a throwaway container, lists the files each step adds or leaves behind, and ends with an error if anything is wrong. The workflow runs it too, on Ubuntu 22.04 and 26.04, before it releases anything. For Arch, whose base image lacks `cmp` and `diff`, use `-e PREP='pacman -Sy --noconfirm fontconfig desktop-file-utils diffutils'` and `archlinux:latest`. Run it with `ubuntu:26.04` too: since 25.10, Ubuntu's basic tools are the Rust versions (uutils), and `install` works differently there.
+
+The Arch package is made from that tar.gz and tested the same way, which the workflow does too:
+
+```sh
+docker run --rm -v "$PWD/dist:/dist" -v "$PWD/packaging/arch:/arch:ro" \
+  archlinux:base-devel sh /arch/build-package.sh
+docker run --rm -v "$PWD/dist:/dist:ro" -v "$PWD/packaging/arch:/arch:ro" \
+  -v "$PWD/packaging/check/arch-test.sh:/t.sh:ro" archlinux:base-devel sh /t.sh
+```
 
 Each driver's research, protocol notes and live test results are in its device issue. The development workflow (issues, branches, pull requests) is in [AGENTS.md](AGENTS.md).
 
