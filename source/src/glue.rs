@@ -2584,6 +2584,7 @@ mod tests {
         let sound = include_str!("devices/g733_sound.rs");
         let g502 = include_str!("devices/g502.rs");
         let steam = include_str!("devices/steam_controller.rs");
+        let card = include_str!("devices/gigabyte_rtx4060ti.rs");
         let ak820 = include_str!("devices/ajazz_ak820_max.rs");
         for (driver, id, spoken) in [
             (fans, "{FAN}{id}.state", true),
@@ -2592,6 +2593,7 @@ mod tests {
             (sound, "status", true),
             (g502, "status", true),
             (g502, "macro_note", true),
+            (card, "status", true),
             (ak820, "keys_state", true),
             (ak820, "screen_state", false), // the upload's own lines are spoken
             (ak820, "keymap_state", false), // counts while the keymap loads
