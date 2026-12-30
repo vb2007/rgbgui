@@ -201,7 +201,32 @@ export struct Device {
     }
 
 export global Backend {
-    // Set once the worker has sent its first device list: until then the app is still looking.
+    // The accessible id of the page's control with the focus, or "". A refused change builds the
+    // page's rows anew (glue.rs, sync_device): the glue then copies it to `refocus`, and the new
+    // control with that id takes the focus back (#655). Every control that can be refused calls
+    // note-focus in `changed has-focus` and asks take-focus in `init`.
+    in-out property <string> focused;
+        in-out property <string> refocus;
+        public function note-focus(id: string, has: bool) {
+            if has {
+                self.focused = id;
+            } else if self.focused == id {
+                self.focused = "";
+            }
+        }
+        public function take-focus(id: string) -> bool {
+            if self.refocus != id || id == "" {
+                return false;
+            }
+            self.refocus = "";
+            true
+        }
+        public function forget-focus() {
+            self.focused = "";
+            self.refocus = "";
+        }
+
+        // Set once the worker has sent its first device list: until then the app is still looking.
     in property <bool> devices-listed;
         in-out property <int> selected;
     // Every callback takes (device id, control id, ...).

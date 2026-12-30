@@ -142,6 +142,9 @@ export component KeyboardEditor inherits VerticalLayout {
             Button {
                 text: "Apply to selected " + root.noun + "s";
                 accessible-label: "Apply the picked action to the " + root.noun + "s selected in " + root.label;
+                changed has-focus => {
+                    Backend.note-focus(root.aid + "/apply", self.has-focus);
+                }
                 enabled: root.enabled && picker.ready && root.selected > 0;
                 clicked => {
                     root.apply-action(picker.named, picker.chord);
@@ -258,6 +261,9 @@ export component KeyboardEditor inherits VerticalLayout {
             Button {
                 text: "Apply to selected " + root.noun + "s";
                 accessible-label: "Apply " + root.label + " to selected " + root.noun + "s";
+                changed has-focus => {
+                    Backend.note-focus(root.aid + "/apply", self.has-focus);
+                }
                 enabled: root.enabled && root.selected > 0;
                 clicked => {
                     root.set-selected(root.options.length > 0 ? root.pending : root.snap(root.pending));
@@ -306,6 +312,12 @@ export component KeyboardEditor inherits VerticalLayout {
             content-height: self.height;
 
             grid := FocusScope {
+                // from "Apply", which is off in the new row: the selection is gone
+                init => {
+                    if Backend.take-focus(root.aid + "/apply") {
+                        self.focus();
+                    }
+                }
                 y: 0; // at the top: the bar goes under the keys
                 width: root.cols * root.unit-size;
                 height: root.rows * root.unit-size;

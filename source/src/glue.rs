@@ -805,7 +805,12 @@ pub fn connect(ui: &AppWindow) -> Connection {
                 ui.global::<Backend>().set_devices_listed(true);
                 sync_devices(devices, rows(list, first))
             }
-            Update::Device(state) => sync_one(devices, state, true),
+            Update::Device(state) => {
+                if state.status != Status::Ok {
+                    hand_over_focus(&ui, &state.id);
+                }
+                sync_one(devices, state, true)
+            }
             // a pushed event syncs like a refresh: a failed read in it is no refused write
             Update::Pushed(state) => sync_one(devices, state, false),
             // The rows go to the Scenes page, the summary to the tray tooltip and stderr; each
@@ -1948,6 +1953,19 @@ fn reshape(controls: &VecModel<Control>, fresh: Vec<Control>) -> bool {
         }
     }
     true
+}
+
+/// Before a reply that builds the rows of `device`'s page anew (`sync_device`, after a refused
+/// write): the control that has the focus now gets it back in its new row (#655).
+fn hand_over_focus(ui: &AppWindow, device: &str) {
+    let backend = ui.global::<Backend>();
+    let focused = backend.get_focused();
+    let here = focused
+        .strip_prefix(device)
+        .is_some_and(|id| id.starts_with('/'));
+    if here {
+        backend.set_refocus(focused);
+    }
 }
 
 /// `after_write`: this is the worker's reply to a Set, not a periodic refresh.
