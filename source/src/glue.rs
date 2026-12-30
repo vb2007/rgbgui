@@ -1509,6 +1509,9 @@ impl Link {
             said.push_str(". "); // the batch before, still running
         }
         *said += &format!("{}: applied to {n} {noun}{plural}", control.spoken);
+        if control.of_buttons {
+            said.push_str("; Save to mouse stores it"); // until then the mouse has none of it
+        }
     }
 
     /// Writes every LED of a strip or of the keys, as one batch: one LED's error stays on the
@@ -1601,7 +1604,7 @@ impl Link {
             Update::Scene { seq, .. } => self.batches.retain(|_, b| !after(b, *seq)),
             Update::Device(d) => {
                 if let Some(b) = self.batches.get_mut(&d.id) {
-                    let (state, message) = status(&d.status);
+                    let (state, message) = status(&d.status, d.kind);
                     if after(b, d.seq) {
                         self.batches.remove(&d.id);
                     } else if state == DeviceState::Ok {
@@ -2236,15 +2239,17 @@ const NO_PERMISSION: &str = "If you have just installed RGB GUI, reboot, or log 
      If that doesn't help, the device rules are missing: see \"Device permissions\" in the README \
      (\"Open repository\" under About RGB GUI).";
 
-/// Also said of parts that nobody plugs in, such as the motherboard's controller.
 const NOT_FOUND: &str = "RGB GUI looks for it again every 30 seconds, on the same USB port. \
      If you plugged it into another port, restart RGB GUI.";
+
+/// Of a part that nobody plugs into another port.
+const PART_NOT_FOUND: &str = "RGB GUI looks for it again every 30 seconds.";
 
 const TRY_AGAIN: &str = "If you just changed something, check it and try again.";
 
 /// The banner's state and message. Drivers write messages in lowercase ("set the key's mode
 /// to DKS first"), and the banner shows them as a sentence.
-fn status(s: &Status) -> (DeviceState, String) {
+fn status(s: &Status, kind: model::DeviceKind) -> (DeviceState, String) {
     let sentence = |m: &str| {
         let mut c = m.chars();
         c.next()
@@ -2265,7 +2270,12 @@ fn status(s: &Status) -> (DeviceState, String) {
             format!("{}.\n{NO_PERMISSION}", sentence(m)),
         ),
         Status::PermissionDenied(m) => (DeviceState::Permission, sentence(m)),
-        Status::Disconnected => (DeviceState::Disconnected, NOT_FOUND.into()),
+        Status::Disconnected => {
+            use model::DeviceKind::{Gpu, Motherboard, Ram};
+            let part = matches!(kind, Gpu | Motherboard | Ram);
+            let message = if part { PART_NOT_FOUND } else { NOT_FOUND };
+            (DeviceState::Disconnected, message.into())
+        }
     }
 }
 
@@ -2280,7 +2290,7 @@ fn rows(list: Vec<worker::DeviceState>, first: bool) -> Vec<Device> {
 }
 
 fn device(d: worker::DeviceState) -> Device {
-    let (state, message) = status(&d.status);
+    let (state, message) = status(&d.status, d.kind);
     let mut controls: Vec<Control> = d.controls.into_iter().map(control).collect();
     note_unavailable(&mut controls);
     name_repeats(&mut controls);
@@ -2318,14 +2328,19 @@ fn note_unavailable(controls: &mut [Control]) {
     }
 }
 
-/// Puts the group in front of the spoken label where a page has the same one in several groups,
-/// such as "Effect" for each zone: with Tab, nobody hears the headings between them (#642).
+/// Puts the group in front of the spoken labels of groups that share one, such as "Effect" of
+/// each zone: with Tab, nobody hears the headings between them (#642). All of such a group's
+/// labels, or a zone's "Colour" would have no zone while the others show none (#914).
 fn name_repeats(controls: &mut [Control]) {
-    let labels: Vec<_> = controls.iter().map(|c| c.label.clone()).collect();
-    let repeats = |c: &Control| labels.iter().filter(|l| **l == c.label).count() > 1;
+    let labels: Vec<_> = controls
+        .iter()
+        .map(|c| (c.group.clone(), c.label.clone()))
+        .collect();
+    let repeats = |l: &SharedString| labels.iter().filter(|(_, o)| o == l).count() > 1;
+    let shares = |g: &SharedString| labels.iter().any(|(o, l)| o == g && repeats(l));
     for c in controls
         .iter_mut()
-        .filter(|c| repeats(c) && !c.group.is_empty())
+        .filter(|c| !c.group.is_empty() && shares(&c.group))
     {
         c.spoken = format!("{}, {}", c.group, c.label).into();
     }
@@ -2585,6 +2600,7 @@ mod tests {
         let sound = include_str!("devices/g733_sound.rs");
         let g502 = include_str!("devices/g502.rs");
         let steam = include_str!("devices/steam_controller.rs");
+        let card = include_str!("devices/gigabyte_rtx4060ti.rs");
         let ak820 = include_str!("devices/ajazz_ak820_max.rs");
         for (driver, id, spoken) in [
             (fans, "{FAN}{id}.state", true),
@@ -2593,6 +2609,7 @@ mod tests {
             (sound, "status", true),
             (g502, "status", true),
             (g502, "macro_note", true),
+            (card, "status", true),
             (ak820, "keys_state", true),
             (ak820, "screen_state", false), // the upload's own lines are spoken
             (ak820, "keymap_state", false), // counts while the keymap loads
@@ -3072,7 +3089,7 @@ mod tests {
         }
     }
 
-    /// Labels that a page has more than once are spoken with their group, the others as they are.
+    /// Groups that share a label are spoken with every label, the others as they are.
     #[test]
     fn repeated_labels_are_spoken_with_their_group() {
         let c = |label: &str, group: &str| {
@@ -3083,6 +3100,7 @@ mod tests {
                 c("Curve", "GPU fan 1"),
                 c("Curve", "GPU fan 2"),
                 c("Speed", "GPU fan 2"),
+                c("Driver", "Card"),
                 model::Control::new("e", "Curve", Kind::Action),
             ],
             id: "fans".into(),
@@ -3095,7 +3113,13 @@ mod tests {
         });
         let rows: Vec<_> = shown.controls.iter().collect();
         let spoken: Vec<_> = rows.iter().map(|c| c.spoken.as_str()).collect();
-        let want = ["GPU fan 1, Curve", "GPU fan 2, Curve", "Speed", "Curve"];
+        let want = [
+            "GPU fan 1, Curve",
+            "GPU fan 2, Curve",
+            "GPU fan 2, Speed",
+            "Driver",
+            "Curve",
+        ];
         assert_eq!(spoken, want);
         assert_eq!(rows[1].label, "Curve", "what is shown stays");
     }
@@ -4773,6 +4797,8 @@ mod tests {
 
     #[test]
     fn banner_messages_read_as_sentences() {
+        let of_part = |kind| status(&Status::Disconnected, kind).1;
+        let status = |s: &Status| status(s, model::DeviceKind::Other);
         let (_, m) = status(&Status::Error("set the key's mode to DKS first".into()));
         assert_eq!(m, "Set the key's mode to DKS first");
         assert_eq!(status(&Status::Error(String::new())).1, "");
@@ -4783,6 +4809,15 @@ mod tests {
         assert_eq!(status(&Status::Error(advice.into())).1, advice);
         let (_, m) = status(&Status::Disconnected);
         assert!(m.contains("restart RGB GUI"), "{m}");
+        {
+            use model::DeviceKind::{Gpu, Motherboard, Ram};
+            for kind in [Gpu, Motherboard, Ram] {
+                assert!(
+                    !of_part(kind).contains("USB"),
+                    "{kind:?}: nobody plugs it in"
+                );
+            }
+        }
         let denied = Status::PermissionDenied("Permission denied (os error 13)".into());
         let (state, m) = status(&denied);
         assert_eq!(state, DeviceState::Permission);

@@ -1505,7 +1505,10 @@ async fn scenario() {
     .invoke_accessible_default_action();
     let left = || value(&ui, "mock:mouse/buttons/0");
     until("left button set", || left() == "Right click").await;
-    assert_eq!(applied(), "Buttons: applied to 1 button");
+    assert_eq!(
+        applied(),
+        "Buttons: applied to 1 button; Save to mouse stores it"
+    );
     // the key also changes locally at once; check it survives the device's next reply
     roundtrip(&ui, "mock:mouse", "dpi", "800").await;
     assert_eq!(left(), "Right click");
