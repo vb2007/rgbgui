@@ -45,7 +45,7 @@ If devices show "No permission" after a reboot on a system where `/usr/local` is
 
 From v1.3.0 on, it also installs the [fan helper](#fan-helper), turned off.
 
-Run in a terminal through `sudo` or `doas`, the installer also asks whether to restore your saved device settings at login. Yes puts `rgbgui-apply.desktop`, which runs `rgbgui --apply`, in `~/.config/autostart` of the user who ran `sudo` (or in `$XDG_CONFIG_HOME/autostart`, if you pass that variable through `sudo`). The file is written as that user. GNOME, KDE and Xfce run it, and so does Hyprland when started with uwsm; for other desktops there is a systemd unit ([Restoring settings at login](#restoring-settings-at-login)). `--autostart` or `--no-autostart` answers without asking. Without a terminal or either option, it's off on a first install, and a reinstall keeps your choice, including an entry you turned off in your desktop's settings. An entry you edited by hand stays as it is, unless it starts a copy in another folder or you give `--autostart`, which writes it anew.
+Run in a terminal through `sudo` or `doas`, the installer also asks whether to restore your saved device settings at login, unless `rgbgui-apply.service` already does it. Yes puts `rgbgui-apply.desktop`, which runs `rgbgui --apply`, in `~/.config/autostart` of the user who ran `sudo` (or in `$XDG_CONFIG_HOME/autostart`, if you pass that variable through `sudo`). The file is written as that user. GNOME, KDE and Xfce run it, and so does Hyprland when started with uwsm; for other desktops there is a systemd unit ([Restoring settings at login](#restoring-settings-at-login)). `--autostart` or `--no-autostart` answers without asking. Without a terminal or either option, it's off on a first install, and a reinstall keeps your choice, including an entry you turned off in your desktop's settings. An entry you edited by hand stays as it is, unless it starts a copy in another folder or you give `--autostart`, which writes it anew.
 
 RGB GUI runs once per user, so your own copies never drive the same devices at the same time. It doesn't notice another user's copy: quit it from the tray before you switch users, or both copies can write to the same devices. Starting it again, from the app menu or a terminal, brings the running window forward instead of opening a second one. On Wayland the compositor decides whether that focuses the window or only marks it as wanting attention; on Hyprland, `misc:focus_on_activate` makes it focus. Demo mode (`RGBGUI_MOCK=1`) doesn't take part.
 
@@ -55,14 +55,14 @@ To remove it, run `sudo ./uninstall.sh` from the same folder, with the same `--p
 
 ### Arch Linux package
 
-Releases after v1.3.0 also have a package for pacman. Download `rgbgui-<version>-1-x86_64.pkg.tar.zst` and `SHA256SUMS-arch` from the [release](https://github.com/vb2007/rgbgui/releases), then run this in the download folder:
+Releases after v1.3.0 also have a package for pacman. If you used the install script before, first run its `sudo ./uninstall.sh`: a copy in `/usr/local` would still be the one that starts, and pacman refuses to write over one in `/usr`. Download `rgbgui-<version>-1-x86_64.pkg.tar.zst` and `SHA256SUMS-arch` from the [release](https://github.com/vb2007/rgbgui/releases), then run this in the download folder:
 
 ```sh
 sha256sum -c SHA256SUMS-arch
 sudo pacman -U ./rgbgui-*-x86_64.pkg.tar.zst
 ```
 
-pacman doesn't take it straight from a link, because it isn't signed. Then log out and back in, or reboot. The package doesn't know your user, so the [fan helper](#fan-helper) also needs `sudo usermod -aG rgbgui <your user name>`, and [restoring settings at login](#restoring-settings-at-login) needs `systemctl --user enable rgbgui-apply.service`. If you used the install script before, first run its `sudo ./uninstall.sh`: a copy in `/usr/local` would still be the one that starts, and pacman refuses to write over one in `/usr`. To update, quit the app and do the same in an empty folder: pacman stops if the old package lies beside the new one. `sudo pacman -R rgbgui` removes the package and keeps your settings.
+pacman doesn't take it straight from a link, because it isn't signed. The package doesn't know your user, so the [fan helper](#fan-helper) also needs `sudo usermod -aG rgbgui <your user name>`, and [restoring settings at login](#restoring-settings-at-login) needs `systemctl --user enable rgbgui-apply.service`. Then log out and back in, or reboot. To update, quit the app and do the same in an empty folder: pacman stops if the old package lies beside the new one. `sudo pacman -R rgbgui` removes the package and keeps your settings.
 
 ### Fan helper
 
