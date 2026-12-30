@@ -2635,6 +2635,23 @@ impl<T: Read + Write> Session<T> {
                 (true, _) => "unbind it before emptying the macro",
                 (false, true) => "save the unbinding first",
                 (false, false) => {
+                    for n in 1..=self.profiles {
+                        let p = Profile(self.cached_sector(n)?); // read by the scan just now
+                        for (b, button) in BUTTON_NAMES.iter().enumerate() {
+                            let held = if p.binding(b) == target {
+                                ""
+                            } else if self.gshift && p.gshift_binding(b) == target {
+                                " while G-Shift is held"
+                            } else {
+                                continue;
+                            };
+                            return Err(refuse(format!(
+                                "profile {n} still runs {} with {button}{held}; give that button \
+                                 another action there and save it to the mouse first",
+                                now.name
+                            )));
+                        }
+                    }
                     "it's in another onboard profile, so unbind it there before emptying the macro"
                 }
             };
@@ -9183,7 +9200,8 @@ mod tests {
 
     /// A macro that encodes to End only (a zero scroll writes no op) empties the slot just as
     /// no steps do, so a bound slot refuses it too; after an unsaved unbind, the refusal says
-    /// to save it first (#222 fix check).
+    /// to save it first (#222 fix check). One that only another profile runs names that profile
+    /// and the button (#736).
     #[test]
     fn a_bound_macro_refuses_anything_that_encodes_empty() {
         let (mut s, st, _tmp) = session("bound-empty");
@@ -9221,7 +9239,19 @@ mod tests {
         s.set("save", &Value::Trigger).unwrap();
         s.controls().unwrap();
         let e = s.set_macro(0, &m(vec![])).unwrap_err().to_string();
-        assert!(e.contains("in another onboard profile"), "{e}");
+        assert!(e.contains("profile 2 still runs Macro 1 with G9;"), "{e}");
+        // the same button of profile 3, but only while G-Shift is held
+        let mut held = Profile(P1.try_into().unwrap());
+        held.set_gshift_binding(8, Profile(bound).binding(8));
+        st.borrow_mut().sectors.insert(2, P1.try_into().unwrap());
+        st.borrow_mut().sectors.insert(3, held.sealed());
+        s.reload().unwrap();
+        s.controls().unwrap();
+        let e = s.set_macro(0, &m(vec![])).unwrap_err().to_string();
+        assert!(
+            e.contains("profile 3 still runs Macro 1 with G9 while G-Shift is held;"),
+            "{e}"
+        );
         assert_eq!(st.borrow().sectors[&6], written, "nothing written");
     }
 
