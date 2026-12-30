@@ -1429,6 +1429,14 @@ async fn scenario() {
             .next()
             .is_some()
     };
+    // no upload while the box names another file than the one loaded (#621)
+    let can_upload = || by_label(&ui, "Upload the picture to Picture 1").accessible_enabled();
+    assert_eq!(can_upload(), Some(true));
+    let file = by_label(&ui, "Screen picture file path");
+    file.set_accessible_value("/another.png");
+    assert_eq!(can_upload(), Some(false), "it would send {png}");
+    file.set_accessible_value(png);
+    assert_eq!(can_upload(), Some(true));
     // "Upload…" only asks; Return there presses Cancel, which has the focus, and Escape
     // closes it too. Nothing is sent.
     for close in ["\n", "\u{1b}"] {
@@ -3021,6 +3029,19 @@ async fn animation(ui: &AppWindow) {
         untouched,
         "a new frame of the preview touches the page's layout"
     );
+
+    // no upload while the box names another file than the one loaded (#621)
+    let can_upload = || element(ui, &format!("{ID}/upload")).accessible_enabled();
+    assert_eq!(can_upload(), Some(true));
+    let file = element(ui, &format!("{ID}/path"));
+    file.set_accessible_value("/another.gif");
+    assert_eq!(
+        can_upload(),
+        Some(false),
+        "it would send the GIF loaded before"
+    );
+    file.set_accessible_value(edit.path.clone());
+    assert_eq!(can_upload(), Some(true));
 
     // the time and what it costs are named before anything is sent; Return cancels
     let ask = || press(ui, &format!("{ID}/upload"));
