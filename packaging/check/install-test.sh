@@ -437,6 +437,7 @@ echo "-- as root without sudo, in a terminal: no question, and it says what is l
 printf 'y\n' | script -qec ./install.sh /dev/null | tr -d '\r' >/tmp/out; is "asked" "$(prompt </tmp/out)" "(no question)"
 grep -A3 "<your user name>\|doesn't know" /tmp/out
 grep "^No login autostart for root" /tmp/out || bad "SAYS THERE IS NONE AT ALL"
+grep "^SUDO_USER=.* --autostart$" /tmp/out || bad "THE COMMAND ISN'T ALONE ON ITS LINE" # (#820)
 test -e /root/.config/autostart/rgbgui-apply.desktop && bad "SET UP FOR ROOT" || echo "nothing set up for root"
 runuser -u tester -- mkdir -p /home/tester/.config/rgbgui
 ./uninstall.sh --purge 2>&1 | grep -A1 "doesn't know\|No settings"
