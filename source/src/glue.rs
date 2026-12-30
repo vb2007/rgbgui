@@ -1508,6 +1508,9 @@ impl Link {
             said.push_str(". "); // the batch before, still running
         }
         *said += &format!("{}: applied to {n} {noun}{plural}", control.spoken);
+        if control.of_buttons {
+            said.push_str("; Save to mouse stores it"); // until then the mouse has none of it
+        }
     }
 
     /// Writes every LED of a strip or of the keys, as one batch: one LED's error stays on the
