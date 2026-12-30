@@ -207,17 +207,30 @@ component Banner inherits Rectangle {
 component StateBanner inherits Banner {
     in property <Device> device;
     tint: Theme.state-color(device.state);
-    title: Theme.state-text(device.state);
+    title: device.partial && device.state == DeviceState.refused ? "Partly changed" : Theme.state-text(device.state);
+    vertical-stretch: 0; // the pane's would make the banner fill the page
     accessible-role: text;
     accessible-id: "status:" + device.id;
     accessible-label: device.message == "" ? self.title : self.title + ": " + device.message;
     accessible-live-region: polite;
 
-    Text {
-        accessible-role: none;
-        text: device.message;
-        color: Theme.text;
-        wrap: word-wrap;
+    // scrolls where the window has no room for all of it: a small one with a very large font
+    ScrollPane {
+        height: min(message.preferred-height, DropDowns.window-height * 0.35);
+
+        message := VerticalLayout {
+            // see the device page: the preferred height keeps every line
+            min-height: self.preferred-height;
+            padding-right: Theme.pad;
+
+            Text {
+                accessible-role: none;
+                text: device.message;
+                color: Theme.text;
+                wrap: word-wrap;
+                min-width: 0;
+            }
+        }
     }
 }
 
@@ -272,8 +285,12 @@ component DevicePage inherits VerticalLayout {
         turns: root.turns;
         // one page serves every device: another one starts at its top (a refresh keeps the id)
         property <string> shown: device.id;
+        init => {
+            Backend.forget-focus();
+        }
         changed shown => {
             self.content-y = 0;
+            Backend.forget-focus();
         }
         changed y => {
             root.moved();
@@ -548,6 +565,9 @@ export component AppWindow inherits Window {
 
                 if Backend.scenes-page: ScenesPage {
                     turns: root.page-turns;
+                    moved => {
+                        root.moved();
+                    }
                 }
                 if !Backend.scenes-page && Backend.devices.length == 0: Text {
                     text: Backend.devices-listed ? "No devices found." : "Looking for devices…";

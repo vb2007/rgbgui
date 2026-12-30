@@ -1090,6 +1090,8 @@ pub const EFFECTS: [&str; 4] = ["Off", "Fixed colour", "Colour cycle", "Breathin
 /// both confirmed by eye on the mouse.
 const ZONE_NAMES: [&str; ZONES] = ["DPI lights", "Logo"];
 const PERIOD_MIN: u16 = 1000;
+/// What an effect starts with when nothing is known from the profile, see `last_led`.
+const FIRST_LED: ([u8; 3], u16, u8) = ([0xFF; 3], 8000, 100);
 const READ_FAILED: &str = "reading the mouse's state failed; discard to try again";
 const LIST_CUT: &str = "turning a profile on was cut off, so the list of profiles on the mouse is incomplete. \
      To repair it, discard any changes and pick a profile under Active profile";
@@ -1129,6 +1131,9 @@ pub struct Session<T: Read + Write> {
     /// Zones whose unsaved look a lost connection may have ended on the mouse: the page keeps
     /// it (`resume`), but nothing sends it again before the next edit of the zone or Save.
     unlit: [bool; ZONES],
+    /// Each zone's last colour, period (ms) and brightness in the shown profile: another effect
+    /// starts with them, as not every effect holds all three.
+    last_led: [([u8; 3], u16, u8); ZONES],
     /// Why the mouse is read-only right now, if it is: a bad CRC, a failed read, host mode,
     /// or no current user profile.
     read_only: Option<String>,
@@ -1322,6 +1327,7 @@ impl<T: Read + Write> Session<T> {
             flash: blank.clone(),
             staged: blank,
             unlit: [false; ZONES],
+            last_led: [FIRST_LED; ZONES],
             read_only: None,
             reload_pending: false,
             backup_root,
@@ -1387,6 +1393,7 @@ impl<T: Read + Write> Session<T> {
         self.staged = flash.clone();
         self.flash = flash;
         self.unlit = [false; ZONES];
+        self.last_led = [FIRST_LED; ZONES];
         self.cut = None;
         self.reload_pending = matches!(self.read_only.as_deref(), Some(HOST_MODE | NO_PROFILE));
         self.sector_cache.clear();
@@ -2150,6 +2157,7 @@ impl<T: Read + Write> Session<T> {
             )));
         }
         self.staged = Profile(self.read_sector(sector)?);
+        self.last_led = [FIRST_LED; ZONES];
         Ok(())
     }
 
@@ -2303,7 +2311,7 @@ impl<T: Read + Write> Session<T> {
         }
         let binding = match action {
             Action::Keys(usages) => usages_binding(usages).ok_or_else(|| {
-                refuse("this mouse binds one key with modifiers, or one consumer key")
+                refuse("this mouse binds one key with modifiers, or one media key")
             })?,
             Action::Named(n) => match self.option_target(*n) {
                 Some(Ok(b @ Binding::Macro { sector, .. })) => {
@@ -2707,6 +2715,11 @@ impl<T: Read + Write> Session<T> {
                 "Active profile",
                 choice(profiles, self.active as usize - 1),
             )
+            // always there, so the page doesn't move once every profile is on
+            .help(
+                "Picking a profile marked (off) also turns it on in the mouse's memory at once, \
+                 and RGB GUI can't turn it off again.",
+            )
             .group("Profile"),
         );
         let status = match (&self.read_only, dirty) {
@@ -2909,7 +2922,7 @@ impl<T: Read + Write> Session<T> {
         // the Status that says so is at the top, out of view here
         v.push(buttons.help(
             "Changes wait until you press Save to mouse at the top of the page. A key combination \
-             is one key with any of Ctrl, Shift, Alt and Super, or a single media key.",
+             is one key with any of Ctrl, Shift, Alt and Win, or a single media key.",
         ));
         if self.gshift {
             let bank = self.key_map(true);
@@ -3087,19 +3100,21 @@ impl<T: Read + Write> Session<T> {
                 {
                     return Ok(());
                 }
-                let (color, period, bright) = match led {
-                    Led::Fixed(c) => (c, 8000, 100),
+                let last = &mut self.last_led[zone];
+                match led {
+                    Led::Fixed(c) => last.0 = c,
                     Led::Cycle {
                         period_ms,
                         brightness,
-                    } => ([0xFF; 3], period_ms, brightness),
+                    } => (last.1, last.2) = (period_ms, brightness),
                     Led::Breathing {
                         color,
                         period_ms,
                         brightness,
-                    } => (color, period_ms, brightness),
-                    _ => ([0xFF; 3], 8000, 100),
-                };
+                    } => *last = (color, period_ms, brightness),
+                    _ => {}
+                }
+                let (color, period, bright) = *last;
                 let new = match (&c[4..], v) {
                     ("_effect", Value::Index(0)) => Led::Off,
                     ("_effect", Value::Index(1)) => Led::Fixed(color),
@@ -3351,7 +3366,7 @@ fn scene_plan(scene: &Scene, read_only: Option<&str>) -> ScenePlan {
     if let Some(why) = read_only {
         return ScenePlan::unsupported(&format!("the mouse can't show changes now: {why}"));
     }
-    const UNSAVED: &str = "shown, not saved to the mouse: Save or Discard before switching profiles; after a replug the change is still unsaved, but the lights may be the saved ones again";
+    const UNSAVED: &str = "not saved to the mouse: Save or Discard before switching profiles; after a replug the change is still unsaved, but the lights may be the saved ones again";
     let mut changes = Vec::new();
     for z in 0..ZONES {
         let (effect, color) = match *scene {
@@ -3508,6 +3523,13 @@ mod tests {
             Scene::Rainbow,
             Scene::TwoColour([255, 0, 0], [0, 0, 255]),
         ];
+        // the mouse shows these two exactly: only the missing save is remarked on (#666)
+        for sc in &scenes[..2] {
+            let crate::model::Fit::Close(why) = scene_plan(sc, None).fit else {
+                panic!("{sc:?}")
+            };
+            assert!(why.starts_with("not saved to the mouse: "), "{why}");
+        }
         for sc in &scenes {
             let (mut s, st, _tmp) = session("scene");
             let before = st.borrow().log.len();
@@ -3850,6 +3872,8 @@ mod tests {
         pending: Option<(u16, Vec<u8>)>,
         corrupt_next_write: bool,
         unit: [u8; 4],
+        /// The answer to getDescription: format 3 with 255-byte sectors.
+        layout: Vec<u8>,
         /// A `Cable` is lost at the next memoryWrite frame, so a Save is cut off.
         cut_writes: bool,
         /// Refuses every memoryAddrWrite (error 5), so nothing gets written.
@@ -3889,6 +3913,7 @@ mod tests {
             pending: None,
             corrupt_next_write: false,
             unit: [1, 2, 3, 4],
+            layout: vec![1, 3, 1, 5, 1, 11, 16, 0x00, 0xFF, 0x0A, 0x04],
             cut_writes: false,
             fail_writes: false,
             log: vec![],
@@ -3946,7 +3971,7 @@ mod tests {
                 (F_COLOR_LED_EFFECTS, 3) => p[..1].to_vec(),
                 (F_ADJUSTABLE_DPI, 1) => vec![0x00, 0x00, 0x64, 0xE0, 0x32, 0x64, 0x00],
                 (F_REPORT_RATE, 0) => vec![0x8B],
-                (F_ONBOARD_PROFILES, 0) => vec![1, 3, 1, 5, 1, 11, 16, 0x00, 0xFF, 0x0A, 0x04],
+                (F_ONBOARD_PROFILES, 0) => self.layout.clone(),
                 (F_ONBOARD_PROFILES, 3) => {
                     self.current = u16::from_be_bytes([p[0], p[1]]);
                     vec![]
@@ -4084,6 +4109,30 @@ mod tests {
             .kind
     }
 
+    /// #700: a Save would write 255-byte sectors into a memory of another kind.
+    #[test]
+    fn another_memory_layout_is_refused_untouched() {
+        for (at, bytes) in [(0, &[2][..]), (1, &[2]), (7, &[0x01, 0x00])] {
+            let f = fake();
+            f.0.borrow_mut().layout[at..at + bytes.len()].copy_from_slice(bytes);
+            let dir = tmp("layout");
+            let e = Session::open(f.clone(), dir.0.clone())
+                .err()
+                .expect("refused");
+            assert!(
+                e.to_string().contains("unsupported onboard-profile layout"),
+                "{at}: {e}"
+            );
+            // 6 to 8: the memory writes
+            let st = f.0.borrow();
+            assert!(
+                !st.log
+                    .iter()
+                    .any(|(f, n, _)| *f == F_ONBOARD_PROFILES && *n >= 6)
+            );
+        }
+    }
+
     #[test]
     fn session_reads_the_mouse() {
         let (mut s, st, _tmp) = session("read");
@@ -4110,6 +4159,14 @@ mod tests {
         );
         assert!(
             matches!(find(&c, "profile"), Kind::Choice { index: Some(0), options } if options[1] == "Profile 2 (off)")
+        );
+        let help = |id: &str| c.iter().find(|c| c.id == id).unwrap().help.clone().unwrap();
+        assert!(help("profile").contains("can't turn it off again"));
+        // as the key list calls it
+        assert!(
+            help("buttons").contains("Alt and Win"),
+            "{}",
+            help("buttons")
         );
         let Kind::KeyMap {
             actions, options, ..
@@ -4371,6 +4428,50 @@ mod tests {
         let c = s.controls().unwrap();
         assert!(c.iter().any(|c| c.id == "led1_color"));
         assert!(!c.iter().any(|c| c.id == "led0_color"));
+    }
+
+    /// #698: trying another effect doesn't cost a zone its colour, period and brightness.
+    #[test]
+    fn an_effect_picked_again_looks_as_before() {
+        let (mut s, st, _tmp) = session("led-again");
+        let red = Led::Fixed([0xFF, 0, 0]);
+        let slow = Led::Breathing {
+            color: [0, 0xFF, 0],
+            period_ms: 3000,
+            brightness: 50,
+        };
+        let pick = |s: &mut Session<Fake>, effect| {
+            s.set("led1_effect", &Value::Index(effect)).unwrap();
+            s.staged.led(1)
+        };
+        // off, fixed, colour cycle, breathing
+        for (led, effect, others) in [(red, 1, [0, 2, 3]), (slow, 3, [0, 1, 2])] {
+            for other in others {
+                s.staged.set_led(1, led);
+                assert_ne!(pick(&mut s, other), led);
+                assert_eq!(pick(&mut s, effect), led, "after effect {other}");
+            }
+        }
+        // the other zone has its own
+        s.set("led0_effect", &Value::Index(0)).unwrap();
+        s.set("led0_effect", &Value::Index(1)).unwrap();
+        assert_eq!(s.staged.led(0), Led::Fixed([0xFF; 3]));
+        // and so has another profile
+        s.set("discard", &Value::Trigger).unwrap();
+        s.staged.set_led(1, red);
+        pick(&mut s, 0);
+        s.set("discard", &Value::Trigger).unwrap();
+        let mut two = Profile(st.borrow().sectors[&2]);
+        two.set_led(1, Led::Off);
+        st.borrow_mut().sectors.insert(2, two.sealed());
+        s.set("profile", &Value::Index(1)).unwrap();
+        assert_eq!(pick(&mut s, 1), Led::Fixed([0xFF; 3]));
+        // the factory profile, too
+        s.staged.set_led(1, slow);
+        pick(&mut s, 0);
+        s.stage_factory().unwrap();
+        s.staged.set_led(1, Led::Off);
+        assert_eq!(pick(&mut s, 1), Led::Fixed([0xFF; 3]));
     }
 
     #[test]

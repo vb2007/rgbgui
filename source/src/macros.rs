@@ -92,7 +92,7 @@ pub fn from_ui(s: &MacroStep) -> Step {
 pub fn kind_name(kind: i32) -> &'static str {
     [
         "Key",
-        "Consumer key",
+        "Media key",
         "Mouse button",
         "Delay",
         "Move",
@@ -148,7 +148,7 @@ pub fn new_step(kind: StepKind) -> Step {
     }
 }
 
-/// Each slot as the slot picker lists it: "Macro 1 — 3 steps · bound to a key".
+/// Each slot as the slot picker lists it: "Macro 1 — 3 steps · in use".
 pub fn summaries(macros: &[Macro]) -> Vec<SharedString> {
     macros
         .iter()
@@ -159,7 +159,7 @@ pub fn summaries(macros: &[Macro]) -> Vec<SharedString> {
                 Some([_]) => "1 step".into(),
                 Some(s) => format!("{} steps", s.len()),
             };
-            let bound = if m.bound { " · bound to a key" } else { "" };
+            let bound = if m.bound { " · in use" } else { "" };
             format!("{} — {steps}{bound}", m.name).into()
         })
         .collect()
@@ -559,6 +559,16 @@ impl MacroState {
 mod tests {
     use super::*;
     use model::MacroSize;
+
+    /// The slot list serves keyboards and mice, and the README speaks of media keys.
+    #[test]
+    fn names_fit_every_device() {
+        let Kind::Macros { macros, .. } = kind() else {
+            panic!()
+        };
+        assert_eq!(summaries(&macros)[0], "Macro 1 — 2 steps · in use");
+        assert_eq!(kind_name(kind_index(StepKind::Consumer)), "Media key");
+    }
 
     fn kind() -> Kind {
         fn size(steps: &[Step]) -> usize {

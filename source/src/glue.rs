@@ -506,7 +506,7 @@ fn scene_summary(results: &[SceneResult], name: impl Fn(&str) -> String) -> Stri
         .map(|r| name(&r.device))
         .collect();
     if !close.is_empty() {
-        line += &format!(" (approximately on {})", close.join(", "));
+        line += &format!(" (details on the Scenes page for {})", close.join(", "));
     }
     let missed: Vec<String> = results
         .iter()
@@ -546,7 +546,8 @@ fn tray_status(
         s += &format!(" · {reading} being read");
     }
     if attention > 0 {
-        s += &format!(" · {attention} need attention");
+        let need = if attention == 1 { "needs" } else { "need" };
+        s += &format!(" · {attention} {need} attention");
     }
     if let Some(scene) = scene {
         s += &format!("\n{scene}");
@@ -570,23 +571,28 @@ fn scene_from(kind: i32, a: Rgb, b: Rgb) -> Option<Scene> {
 
 /// A saved scene as the page shows it: kind, colours for its solid chips, and a description.
 fn saved_row(name: &str, scene: &Scene) -> SavedScene {
-    let (kind, a, b, text) = match *scene {
-        Scene::Off => (0, [0; 3], [0; 3], "Off".to_string()),
-        Scene::Static(c) => (1, c, c, format!("One colour {}", hex(color(c)))),
-        Scene::Rainbow => (2, [0; 3], [0; 3], "Rainbow".to_string()),
-        Scene::TwoColour(a, b) => (
-            3,
-            a,
-            b,
-            format!("Two colours {}, {}", hex(color(a)), hex(color(b))),
-        ),
+    let (kind, a, b) = match *scene {
+        Scene::Off => (0, [0; 3], [0; 3]),
+        Scene::Static(c) => (1, c, c),
+        Scene::Rainbow => (2, [0; 3], [0; 3]),
+        Scene::TwoColour(a, b) => (3, a, b),
     };
     SavedScene {
         name: name.into(),
         kind,
         a: color(a),
         b: color(b),
-        text: text.into(),
+        text: scene_words(scene).into(),
+    }
+}
+
+/// A scene in the page's words, with its colours.
+fn scene_words(scene: &Scene) -> String {
+    match *scene {
+        Scene::Off => "Off".into(),
+        Scene::Static(c) => format!("One colour {}", hex(color(c))),
+        Scene::Rainbow => "Rainbow".into(),
+        Scene::TwoColour(a, b) => format!("Two colours {}, {}", hex(color(a)), hex(color(b))),
     }
 }
 
@@ -597,12 +603,16 @@ fn tray_names(saved: &[(String, Scene)]) -> Vec<SharedString> {
 }
 
 /// The page's one-line summary of a scene's result, announced to a screen reader.
-fn results_summary(results: &[SceneResult]) -> String {
+fn results_summary(scene: &Scene, results: &[SceneResult]) -> String {
     let shown = results
         .iter()
         .filter(|r| r.error.is_none() && !matches!(r.fit, Fit::Unsupported(_)))
         .count();
-    format!("Shown on {shown} of {}", devices(results.len()))
+    format!(
+        "{}: shown on {shown} of {}",
+        scene_words(scene),
+        devices(results.len())
+    )
 }
 
 /// One device's line in a scene's result: the dot (see `SceneRow`) and what happened, in the
@@ -611,7 +621,7 @@ fn result_row(r: &SceneResult) -> (DeviceState, String) {
     match (&r.error, &r.fit) {
         (Some(e), _) => (DeviceState::Error, format!("Failed: {e}")),
         (None, Fit::Unsupported(why)) => (DeviceState::Disconnected, format!("Not shown: {why}")),
-        (None, Fit::Close(why)) => (DeviceState::Permission, format!("Approximately: {why}")),
+        (None, Fit::Close(why)) => (DeviceState::Permission, format!("Shown, but {why}")),
         (None, Fit::Exact) => (DeviceState::Ok, "Shown".into()),
     }
 }
@@ -642,9 +652,15 @@ fn scenes_page(ui: &AppWindow, link: &Arc<Mutex<Link>>, state: &Arc<Mutex<TraySt
         weak.upgrade().inspect(show_file_notices);
     });
     let send = {
-        let link = link.clone();
+        let (weak, link) = (ui.as_weak(), link.clone());
         move |scene: Scene| {
-            link.lock().unwrap().send(Command::Scene(scene));
+            // until the result comes: the last scene's would pass for this one's, and one that
+            // reads the same wouldn't be announced (#666)
+            let sent = format!("{}: sent to the devices…", scene_words(&scene));
+            let done = link.lock().unwrap().send(Command::Scene(scene));
+            if let (Some(_), Some(ui)) = (done, weak.upgrade()) {
+                ui.global::<Backend>().set_scene_summary(sent.into());
+            }
         }
     };
 
@@ -804,12 +820,17 @@ pub fn connect(ui: &AppWindow) -> Connection {
                 ui.global::<Backend>().set_devices_listed(true);
                 sync_devices(devices, rows(list, first))
             }
-            Update::Device(state) => sync_one(devices, state, true),
+            Update::Device(state) => {
+                if state.status != Status::Ok {
+                    hand_over_focus(&ui, &state);
+                }
+                sync_one(devices, state, true)
+            }
             // a pushed event syncs like a refresh: a failed read in it is no refused write
             Update::Pushed(state) => sync_one(devices, state, false),
             // The rows go to the Scenes page, the summary to the tray tooltip and stderr; each
             // written device already updated above.
-            Update::Scene { results, .. } => {
+            Update::Scene { scene, results, .. } => {
                 let name = |id: &str| {
                     devices
                         .iter()
@@ -830,7 +851,7 @@ pub fn connect(ui: &AppWindow) -> Connection {
                     .collect();
                 let b = ui.global::<Backend>();
                 b.set_scene_results(ModelRc::new(VecModel::from(rows)));
-                b.set_scene_summary(results_summary(&results).into());
+                b.set_scene_summary(results_summary(&scene, &results).into());
                 let line = scene_summary(&results, name);
                 eprintln!("rgbgui: {line}");
                 t.lock().unwrap().scene = Some(line);
@@ -1764,19 +1785,21 @@ fn hold_batch_errors(devices: &VecModel<Device>, link: &Link) {
     for (row, mut d) in devices.iter().enumerate() {
         let held = link.batches.get(d.id.as_str()).and_then(|b| {
             let (state, mut message, _) = b.error.clone()?;
+            let mut partial = false;
             // once it has run, not at each reply: a screen reader reads the banner at each change
             if b.last <= link.answered && b.writes.len() > 1 {
                 let all = b.writes.len();
                 message += &format!(" ({} of {all} changes made)", b.done);
+                partial = b.done > 0;
             }
-            Some((state, message))
+            Some((state, message, partial))
         });
         // a refusal doesn't hide what a read found meanwhile
-        if let Some((state, message)) = held
+        if let Some((state, message, partial)) = held
             && (state != DeviceState::Refused || fine(d.state))
             && (d.state != state || d.message != message.as_str())
         {
-            (d.state, d.message) = (state, message.into());
+            (d.state, d.message, d.partial) = (state, message.into(), partial);
             devices.set_row_data(row, d);
         }
     }
@@ -2036,6 +2059,35 @@ fn reshape(controls: &VecModel<Control>, fresh: Vec<Control>) -> bool {
     true
 }
 
+/// Before a reply that builds the rows of a device's page anew (`sync_device`, after a refused
+/// write): the control that has the focus now gets it back in its new row (#655). Not one that
+/// the reply no longer has: it would take the focus from elsewhere when it comes back.
+fn hand_over_focus(ui: &AppWindow, state: &worker::DeviceState) {
+    let backend = ui.global::<Backend>();
+    let focused = backend.get_focused();
+    let ids = state.controls.iter().map(|c| c.id.as_str());
+    let keep = has_control(&focused, &state.id, ids);
+    backend.set_refocus(if keep { focused } else { "".into() });
+}
+
+/// Whether the accessible id `focused` ("device/control" or "device/control/part") belongs to one
+/// of the device's `controls`.
+fn has_control<'a>(
+    focused: &str,
+    device: &str,
+    mut controls: impl Iterator<Item = &'a str>,
+) -> bool {
+    let id = focused
+        .strip_prefix(device)
+        .and_then(|f| f.strip_prefix('/'));
+    id.is_some_and(|id| {
+        controls.any(|c| {
+            id.strip_prefix(c)
+                .is_some_and(|r| r.is_empty() || r.starts_with('/'))
+        })
+    })
+}
+
 /// `after_write`: this is the worker's reply to a Set, not a periodic refresh.
 fn sync_device(devices: &VecModel<Device>, row: usize, mut new: Device, after_write: bool) {
     let Some(old) = devices.row_data(row) else {
@@ -2087,6 +2139,10 @@ const NO_PERMISSION: &str = "If you have just installed RGB GUI, reboot, or log 
      If that doesn't help, the device rules are missing: see \"Device permissions\" in the README \
      (\"Open repository\" under About RGB GUI).";
 
+/// Also said of parts that nobody plugs in, such as the motherboard's controller.
+const NOT_FOUND: &str = "RGB GUI looks for it again every 30 seconds, on the same USB port. \
+     If you plugged it into another port, restart RGB GUI.";
+
 /// The banner's state and message. Drivers write messages in lowercase ("set the key's mode
 /// to DKS first"), and the banner shows them as a sentence.
 fn status(s: &Status) -> (DeviceState, String) {
@@ -2105,7 +2161,7 @@ fn status(s: &Status) -> (DeviceState, String) {
             format!("{}.\n{NO_PERMISSION}", sentence(m)),
         ),
         Status::PermissionDenied(m) => (DeviceState::Permission, sentence(m)),
-        Status::Disconnected => (DeviceState::Disconnected, String::new()),
+        Status::Disconnected => (DeviceState::Disconnected, NOT_FOUND.into()),
     }
 }
 
@@ -2132,6 +2188,7 @@ fn device(d: worker::DeviceState) -> Device {
         name: d.name.into(),
         state,
         message: message.into(),
+        partial: false,
         controls: model(controls),
         reading: false,
     }
@@ -2450,7 +2507,7 @@ mod tests {
         );
         assert_eq!(
             result_row(&r(Fit::Close("zones".into()), None)),
-            (DeviceState::Permission, "Approximately: zones".into())
+            (DeviceState::Permission, "Shown, but zones".into())
         );
         assert_eq!(
             result_row(&r(Fit::Unsupported("no plan".into()), None)),
@@ -2475,8 +2532,15 @@ mod tests {
             r(Fit::Unsupported("no plan".into()), None),
             r(Fit::Exact, Some("gone")),
         ];
-        assert_eq!(results_summary(&all), "Shown on 2 of 4 devices");
-        assert_eq!(results_summary(&all[..1]), "Shown on 1 of 1 device");
+        let two = Scene::TwoColour([16, 32, 48], [64, 80, 96]);
+        assert_eq!(
+            results_summary(&two, &all),
+            "Two colours #102030, #405060: shown on 2 of 4 devices"
+        );
+        assert_eq!(
+            results_summary(&Scene::Off, &all[..1]),
+            "Off: shown on 1 of 1 device"
+        );
     }
 
     #[test]
@@ -2558,7 +2622,7 @@ mod tests {
         let name = |id: &str| id.to_uppercase();
         assert_eq!(
             scene_summary(&results, name),
-            "Last scene: shown on 2 of 4 devices (approximately on HS). \
+            "Last scene: shown on 2 of 4 devices (details on the Scenes page for HS). \
              Not shown: RAM (no scene support yet); MOUSE (led0_effect failed: gone)"
         );
         assert_eq!(
@@ -2579,6 +2643,10 @@ mod tests {
         assert_eq!(
             tray_status(&all, 0, None),
             "RGB GUI · 4 devices · 2 need attention"
+        );
+        assert_eq!(
+            tray_status(&all[..2], 0, None),
+            "RGB GUI · 2 devices · 1 needs attention"
         );
         assert_eq!(
             tray_status(&all, 1, None),
@@ -3757,7 +3825,7 @@ mod tests {
                     // #1 ran before the scene: settled; #3 runs after it: still pending
                     assert_eq!(pending(&h), [3]);
                 }
-                Update::Scene { seq, results } => {
+                Update::Scene { seq, results, .. } => {
                     assert_eq!(Some(*seq), scene);
                     assert_eq!(results.len(), 4);
                     break;
@@ -3917,6 +3985,7 @@ mod tests {
         );
         link.replied(&Update::Scene {
             seq: 2,
+            scene: model::Scene::Off,
             results: vec![],
         });
         assert_eq!(
@@ -4119,6 +4188,7 @@ mod tests {
         let running = banner(&h.link);
         assert_eq!(running.state, DeviceState::Refused);
         assert!(!running.message.contains("changes made"), "{running:?}");
+        assert!(!running.partial);
         h.reply();
         let held = h.link.batches.get(KB).and_then(|b| b.error.clone());
         let Some((DeviceState::Refused, first, _)) = held else {
@@ -4133,6 +4203,7 @@ mod tests {
         let mut row = banner(&h.link);
         assert_eq!(row.state, DeviceState::Refused);
         assert_eq!(row.message, format!("{first} (3 of 5 changes made)"));
+        assert!(row.partial);
         row.state = DeviceState::Disconnected;
         devices.set_row_data(0, row);
         assert_eq!(banner(&h.link).state, DeviceState::Disconnected);
@@ -4423,10 +4494,20 @@ mod tests {
     }
 
     #[test]
+    fn the_focus_is_kept_only_for_a_control_that_is_still_there() {
+        let kept = |id: &str| has_control(id, "mock:kb", ["mode", "key-mode"].into_iter());
+        assert!(kept("mock:kb/mode") && kept("mock:kb/key-mode/apply"));
+        assert!(!kept("mock:kb/speed") && !kept("mock:kb/mode2"));
+        assert!(!kept("mock:kb2/mode") && !kept("mock:kb") && !kept(""));
+    }
+
+    #[test]
     fn banner_messages_read_as_sentences() {
         let (_, m) = status(&Status::Error("set the key's mode to DKS first".into()));
         assert_eq!(m, "Set the key's mode to DKS first");
         assert_eq!(status(&Status::Error(String::new())).1, "");
+        let (_, m) = status(&Status::Disconnected);
+        assert!(m.contains("restart RGB GUI"), "{m}");
         let denied = Status::PermissionDenied("Permission denied (os error 13)".into());
         let (state, m) = status(&denied);
         assert_eq!(state, DeviceState::Permission);
