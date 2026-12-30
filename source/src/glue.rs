@@ -2294,6 +2294,12 @@ fn name_repeats(controls: &mut [Control]) {
     }
 }
 
+/// Whether a screen reader speaks the changes of the readout `id`: those that say how something
+/// ended or what went wrong. Not the values a refresh changes (temperatures, speeds, batteries).
+fn announced(id: &str) -> bool {
+    matches!(id, "status" | "macro_note" | "fand:failsafe") || id.ends_with(".state")
+}
+
 fn control(c: model::Control) -> Control {
     let mut out = Control {
         id: c.id.into(),
@@ -2340,6 +2346,7 @@ fn control(c: model::Control) -> Control {
         }
         Kind::Readout(text) => {
             out.kind = ControlKind::Readout;
+            out.announced = announced(&out.id);
             out.copyable = text.contains("sudo ");
             out.text = text.into();
         }
@@ -2532,6 +2539,39 @@ fn extent(keys: &[model::Key]) -> (f32, f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The ids stand in the drivers' own code: one that is renamed there fails here.
+    #[test]
+    fn outcomes_are_announced_and_values_are_not() {
+        let fans = include_str!("devices/fans.rs");
+        let g733 = include_str!("devices/g733.rs");
+        let sound = include_str!("devices/g733_sound.rs");
+        let g502 = include_str!("devices/g502.rs");
+        let steam = include_str!("devices/steam_controller.rs");
+        for (driver, id, spoken) in [
+            (fans, "{FAN}{id}.state", true),
+            (fans, "fand:failsafe", true),
+            (g733, "status", true),
+            (sound, "status", true),
+            (g502, "status", true),
+            (g502, "macro_note", true),
+            (fans, "{FAN}{id}.duty", false),
+            (fans, "{FAN}{id}.custom", false),
+            (g733, "battery", false),
+            (g502, "battery", false),
+            (steam, "battery", false),
+        ] {
+            let code: String = driver.split_whitespace().collect();
+            let made = [
+                format!("Control::new(\"{id}\","),
+                format!("Control::new(&format!(\"{id}\"),"),
+                format!("letid=format!(\"{id}\");"),
+            ];
+            assert!(made.iter().any(|m| code.contains(m)), "{id}: renamed?");
+            let c = control(model::Control::new(id, "A", Kind::Readout("b".into())));
+            assert_eq!(c.announced, spoken, "{id}");
+        }
+    }
 
     #[test]
     fn action_captions_drop_the_note_in_brackets() {
