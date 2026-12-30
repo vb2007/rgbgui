@@ -431,9 +431,9 @@ impl Helper {
         self.settings.remove(id);
         self.paused.remove(id);
         self.pending.remove(id);
-        let saved = self.save_conf();
+        // the fan first: the save waits for the disk
         self.run(vec![Action::Release(id.into(), "released".into())]);
-        saved
+        self.save_conf()
     }
 
     pub fn release_all(&mut self) -> Result<(), String> {
@@ -441,9 +441,8 @@ impl Helper {
         self.pending.clear();
         self.paused.clear();
         self.notes.clear();
-        let saved = self.save_conf();
-        self.shutdown("released");
-        saved
+        self.shutdown("released"); // the fans first, as in `release`
+        self.save_conf()
     }
 
     /// Hands every fan back but keeps the curves for the next start.
@@ -1195,6 +1194,35 @@ mod tests {
         assert_eq!((21..60).find(|t| blamed(*t)), Some(24));
         assert!(!run_for(&mut h, 25..90));
         assert_eq!(g.s.borrow().writes, [""; 0], "left alone");
+    }
+
+    /// #929: a save waits for the disk, so the fan has to be handed back before it. Here the save
+    /// hangs until the state file shows the hand-back, and then fails: a pipe can't be synced.
+    #[test]
+    fn automatic_hands_the_fan_back_before_it_saves() {
+        for cmd in ["release", "release-all"] {
+            let (g, p) = (FakeGpu::new(50), Paths::new(&format!("before-{cmd}")));
+            let mut h = helper(&g, &p);
+            h.handle(&curve_req());
+            run_for(&mut h, 0..20);
+            let pipe = p.conf().with_extension("tmp");
+            let name = std::ffi::CString::new(pipe.to_str().unwrap()).unwrap();
+            // SAFETY: a valid path that outlives the call.
+            assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+            let state = p.state();
+            let disk = std::thread::spawn(move || {
+                let back = (0..200).any(|_| {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    fs::read_to_string(&state).unwrap().is_empty()
+                });
+                let end = fs::File::options().read(true).write(true).open(pipe);
+                (back, end.unwrap()) // the save goes on
+            });
+            let r = h.handle(&json!({"cmd": cmd, "channel": fan0()}).to_string());
+            assert!(disk.join().unwrap().0, "{cmd}: still held during the save");
+            assert_eq!(g.s.borrow().fans[0], (0, 40), "{cmd}");
+            assert!(r.contains("isn't kept"), "{cmd}: {r}");
+        }
     }
 
     /// #848: another program left the fan at a fixed speed. The helper lets it be, until the user
