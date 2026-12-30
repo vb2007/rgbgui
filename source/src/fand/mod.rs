@@ -321,11 +321,17 @@ impl Helper {
         }
         // each stays in `pending` (and so in fans.conf) until its enable succeeds
         for (id, s) in self.pending.clone() {
-            if let Err(e) = self.enable(&id, s)
-                && log
-            {
-                self.log
-                    .push(format!("{id}: not taken back yet, retrying: {e}"));
+            if let Err(e) = self.enable(&id, s) {
+                if log {
+                    let id = quoted(&id);
+                    self.log
+                        .push(format!("{id}: not taken back yet, retrying: {e}"));
+                }
+                // shown once its fan is there
+                self.notes.insert(
+                    id,
+                    format!("its curve in fans.conf can't be used, so it's on automatic: {e}"),
+                );
             }
         }
     }
@@ -353,7 +359,7 @@ impl Helper {
             .map(|(_, k)| k)
             .ok_or("not a fan this helper can control")?;
         if !self.all_sensors().iter().any(|s| s.id == setting.sensor) {
-            return Err(format!("no sensor {}", setting.sensor));
+            return Err(format!("no sensor {}", quoted(&setting.sensor)));
         }
         // an entry left by a failed restore holds the real original: never overwrite it
         if !self.ctl.update(id, setting.clone()) && !self.state.saved.contains_key(id) {
@@ -1393,6 +1399,23 @@ mod tests {
             line(1, "70:80"),
             "for good"
         );
+    }
+
+    #[test]
+    fn a_curve_that_follows_an_unknown_sensor_says_so_and_stays_in_the_file() {
+        let (g, p) = (FakeGpu::new(50), Paths::new("bad-sensor"));
+        let line = format!("{}\tnvml@{PCI}/tmep\x1b\t0\t40:30 70:80\n", fan0());
+        fs::write(p.conf(), &line).unwrap();
+        let mut h = helper(&g, &p);
+        let shown = note(&mut h);
+        assert!(
+            shown.contains(r#"no sensor "nvml@"#) && shown.contains("tmep"),
+            "{shown}"
+        );
+        assert!(!shown.contains('\x1b') && !h.take_log().join("").contains('\x1b'));
+        assert_eq!(fs::read_to_string(p.conf()).unwrap(), line);
+        assert!(h.handle(&curve_req()).contains(r#""ok":true"#));
+        assert_eq!(note(&mut h), "");
     }
 
     /// #409: a curves file that can't be read isn't one without curves.
