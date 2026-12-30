@@ -2,8 +2,8 @@
 //! value the user set (or a scene applied) on a control the driver lists in
 //! `Device::volatile_controls`, saves them in `config::SETTINGS` while the device's toggle is
 //! on, and replays them through `set` when the driver reports a `Reconnect`, or when asked
-//! (`rgbgui --apply`, a resume from suspend). Never on a timer, but for the one retry of a
-//! restore that didn't stick.
+//! (`rgbgui --apply`, a resume from suspend). Never on a timer, but for a reconnect that came
+//! too soon after the last restore and for the one retry of a restore that didn't stick.
 
 use crate::config::{self, Settings};
 use crate::model::{Control, Kind, Reconnect, Value};
@@ -253,9 +253,16 @@ impl Restore {
         self.asked |= std::mem::take(&mut self.missed);
     }
 
-    /// When the worker must check again for the retry of a restore that didn't stick.
+    /// When the retry of a restore that didn't stick is due.
     pub fn second_try(&self) -> Option<Instant> {
         self.second_try
+    }
+
+    /// When the worker must check again by itself: for that retry, or for a reconnect held back
+    /// by the gap (#676).
+    pub fn next_check(&self) -> Option<Instant> {
+        let held = self.pending.and(self.last).map(|t| t + MIN_GAP);
+        self.second_try.into_iter().chain(held).min()
     }
 
     /// Whether to restore now, for a device that reported `why` (or nothing) at `now`. The
@@ -813,11 +820,24 @@ mod tests {
         r.set_on(true);
         assert!(r.due(Some(PoweredOn), s(0)));
         r.restored(None, s(0));
+        assert_eq!(r.next_check(), None);
         assert!(!r.due(Some(PoweredOn), s(5)), "within 10 s");
         assert!(!r.due(None, s(8)));
-        assert!(r.due(None, s(11)), "retried once the gap has passed");
-        r.restored(None, s(11));
+        assert_eq!(r.next_check(), Some(s(10)));
+        assert!(r.due(None, s(10)), "retried once the gap has passed");
+        // a power-on during that restore waits for the next gap
+        r.restored(Some(PoweredOn), s(10));
+        assert_eq!(r.next_check(), Some(s(20)));
+        assert!(r.due(None, s(20)));
+        r.restored(None, s(20));
+        assert_eq!(r.next_check(), None);
         assert!(!r.due(None, s(30)), "and only once");
+        // switched off while one waits: the check drops it, so the worker doesn't spin
+        assert!(r.due(Some(PoweredOn), s(40)));
+        assert!(!r.due(Some(PoweredOn), s(45)));
+        r.set_on(false);
+        assert!(!r.due(None, s(50)));
+        assert_eq!(r.next_check(), None);
     }
 
     #[test]

@@ -406,7 +406,7 @@ pub(crate) fn serve(
     let (mut quiet_since, mut turn) = (Instant::now(), 0);
     'run: loop {
         let save = slots.iter().any(|s| s.restore.wants_save());
-        let retry = slots.iter().filter_map(|s| s.restore.second_try()).min();
+        let retry = slots.iter().filter_map(|s| s.restore.next_check()).min();
         let retry = retry.map(|t| t.saturating_duration_since(clock()));
         let idle = !stop.load(Ordering::Acquire) && slots.iter().any(|s| s.idle || s.unsent);
         let idle =
@@ -429,7 +429,7 @@ pub(crate) fn serve(
                     }));
                 }
             }
-            // a retry that came due; numbered like the last command, as after it
+            // a restore that came due; numbered like the last command, as after it
             restore(&mut slots, received);
             if idle.is_some_and(|w| w.is_zero()) {
                 turn = idle_slice(
@@ -3069,6 +3069,57 @@ mod tests {
         let reads = [Some(PoweredOn), None, None, Some(PoweredOn)];
         let (writes, _) = run_refusing(id, &reads, commands, timed_out);
         assert_eq!(writes.len(), 2, "never a third try: {writes:?}");
+        saved_keys(id);
+    }
+
+    /// #676: nothing else wakes the worker once the 10 s are over.
+    #[test]
+    fn a_power_on_within_the_gap_is_restored_when_it_ends() {
+        use crate::model::Reconnect::PoweredOn;
+        let id = "test:restore-after-the-gap";
+        save_forgetful(id);
+        let writes = Arc::default();
+        let device = Forgetful {
+            id,
+            reads: [Some(PoweredOn), None, Some(PoweredOn)].into(),
+            reconnected: None,
+            writes: Arc::clone(&writes),
+            refuse: None,
+            off_reads: 0,
+            ok_reads: usize::MAX,
+        };
+        let (tx, rx) = mpsc::channel();
+        // the refresh comes 8 s after the first restore, so 2 s stay: more than the idle check
+        // after a command takes
+        let ahead = Arc::new(std::sync::Mutex::new(Duration::ZERO));
+        let (clock, (utx, updates)) = (Arc::clone(&ahead), mpsc::channel());
+        let worker = thread::spawn(move || {
+            serve(
+                vec![Box::new(device)],
+                rx,
+                |u| utx.send(u).unwrap(),
+                &AtomicBool::new(false),
+                || Instant::now() + *clock.lock().unwrap(),
+                || false,
+            )
+        });
+        let written = || writes.lock().unwrap().len();
+        let until = |n| {
+            let start = Instant::now();
+            while written() < n && start.elapsed() < Duration::from_secs(6) {
+                thread::sleep(Duration::from_millis(10));
+            }
+            written()
+        };
+        assert_eq!(until(2), 2, "restored at the start");
+        // its own read is done, so the next one is the refresh's
+        let read = |n| (0..n).for_each(|_| drop(updates.recv_timeout(Duration::from_secs(5))));
+        read(3);
+        *ahead.lock().unwrap() = Duration::from_secs(8);
+        tx.send(Command::Refresh).unwrap();
+        assert_eq!(until(4), 4, "and again without another command");
+        drop(tx);
+        worker.join().unwrap();
         saved_keys(id);
     }
 
