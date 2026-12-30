@@ -3147,7 +3147,7 @@ fn reset_controls(
              \"Restore from backup\". That takes about a minute, and closing RGB GUI doesn't stop \
              the reset. Not backed up: key modes, Custom preset switch values, other effects' \
              colours and per-key pictures not shown now. The report rate and OS detection may be \
-             reset, and aren't restored. The screen's pictures stay on the keyboard.",
+             reset, and aren't restored. The screen's pictures probably stay.",
         ),
         readout(
             "reset_backup",
@@ -3170,14 +3170,14 @@ fn reset_controls(
              few seconds: leave it plugged in.",
         ),
     ];
-    // whenever a button is greyed, a readout says why
+    // whenever a button is greyed, a readout above both says why
     if !loaded {
         let why = "Waits until keymaps and macros have loaded".into();
-        v.insert(2, readout("reset_wait", "Reset and restore", why));
+        v.insert(1, readout("reset_wait", "Reset and restore", why));
     }
     if unrestored {
         let why = "Restore the last backup first".into();
-        v.insert(2, readout("reset_unrestored", "Reset is off", why));
+        v.insert(1, readout("reset_unrestored", "Reset is off", why));
     }
     if !note.is_empty() {
         v.push(readout("restore_note", "Restore", note.into()));
@@ -8250,12 +8250,16 @@ mod tests {
             Kind::Readout("Restore the last backup first".into())
         );
         assert!(!c.iter().any(|c| c.id == "reset_wait"), "loaded");
+        let at = |c: &[Control], id: &str| c.iter().position(|c| c.id == id).unwrap();
+        assert!(at(&c, "reset_unrestored") < at(&c, "factory_reset"));
         // right after a reset: unrestored and still loading, so both greyed, both say why
         let fresh = reset_controls(false, Some(&dir), "", "");
         let after = |id: &str| fresh.iter().find(|c| c.id == id);
         assert!(!after("factory_reset").unwrap().enabled);
         assert!(!after("factory_restore").unwrap().enabled);
-        assert!(after("reset_wait").is_some() && after("reset_unrestored").is_some());
+        for why in ["reset_wait", "reset_unrestored"] {
+            assert!(at(&fresh, why) < at(&fresh, "factory_reset"), "{why}");
+        }
         let last = format!("{} (not restored)", backup_time(100));
         assert_eq!(find("reset_backup").kind, Kind::Readout(last));
         // restored: the reset goes ahead to its reads (none scripted here)
