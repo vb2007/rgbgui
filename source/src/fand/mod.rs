@@ -40,6 +40,8 @@ pub trait Backend {
     fn automatic(&mut self, _id: &str) -> io::Result<bool> {
         Ok(false)
     }
+    /// Whether no fan needs the temperatures now, so they may be read less often.
+    fn idle(&mut self, _idle: bool) {}
 }
 
 /// Programs that write fans themselves: one talker per fan (§3.5).
@@ -377,6 +379,7 @@ impl Helper {
         self.stranded.remove(id);
         self.pending.remove(id);
         self.settings.insert(id.into(), setting);
+        self.pace(); // now, not in the round of its first step
         Ok(())
     }
 
@@ -510,6 +513,17 @@ impl Helper {
         for id in stranded {
             self.retry_restore(&id);
         }
+        self.pace();
+    }
+
+    /// Without a curve that runs, or waits to start or to be taken back, the temperatures are
+    /// read less often (#902).
+    fn pace(&mut self) {
+        let waits = |p: &Paused| p.waiting && p.taken < TAKE_BACKS;
+        let idle = self.ctl.fans().is_empty()
+            && self.pending.is_empty()
+            && !self.paused.values().any(waits);
+        self.backends.iter_mut().for_each(|b| b.idle(idle));
     }
 
     /// Takes the paused fans under control again once their reason has passed.
@@ -821,6 +835,8 @@ mod tests {
     use super::gpu::{Nvidia, POLICY_MANUAL};
     use super::hwmon::Hwmon;
     use super::*;
+    use std::cell::Cell;
+    use std::rc::Rc;
 
     struct Paths {
         dir: PathBuf,
@@ -858,6 +874,69 @@ mod tests {
             &p.state(),
             &p.conf(),
         )
+    }
+
+    /// Has no fans; notes whether the helper is idle.
+    struct Pace(Rc<Cell<bool>>);
+    impl Backend for Pace {
+        fn owns(&self, _: &str) -> bool {
+            false
+        }
+        fn fans(&mut self) -> Vec<(String, FanKind)> {
+            Vec::new()
+        }
+        fn sensors(&mut self) -> Vec<Sensor> {
+            Vec::new()
+        }
+        fn read(&mut self, id: &str, _: Option<u8>) -> io::Result<FanReading> {
+            Err(io::Error::other(id))
+        }
+        fn save(&mut self, id: &str) -> io::Result<String> {
+            Err(io::Error::other(id))
+        }
+        fn set(&mut self, id: &str, _: u8) -> io::Result<()> {
+            Err(io::Error::other(id))
+        }
+        fn restore(&mut self, id: &str, _: &str) -> io::Result<()> {
+            Err(io::Error::other(id))
+        }
+        fn idle(&mut self, idle: bool) {
+            self.0.set(idle);
+        }
+    }
+
+    /// #902: idle only without a curve that runs or waits, and no longer from the pick on.
+    #[test]
+    fn the_helper_is_idle_only_while_no_curve_runs_or_waits() {
+        let (g, p) = (FakeGpu::new(50), Paths::new("idle"));
+        let idle = Rc::new(Cell::new(false));
+        let start = || {
+            let pace = Pace(idle.clone());
+            let gpu = Nvidia::new(g.clone());
+            Helper::start(vec![Box::new(gpu), Box::new(pace)], &p.state(), &p.conf())
+        };
+        let mut h = start();
+        h.tick(0.0);
+        assert!(idle.get(), "nothing picked yet");
+        assert!(h.handle(&curve_req()).contains(r#""ok":true"#));
+        assert!(!idle.get(), "before its first step");
+        run_for(&mut h, 1..20);
+        assert!(!idle.get(), "running");
+        // unreadable for a moment: handed back, but it waits to be taken again
+        g.s.borrow_mut().fail = true;
+        h.tick(20.0);
+        g.s.borrow_mut().fail = false;
+        assert!(!run_for(&mut h, 21..23) && !idle.get(), "paused");
+        h.release(&fan0()).unwrap();
+        h.tick(23.0);
+        assert!(idle.get(), "on Automatic");
+        drop(h);
+        // a curve whose sensor isn't there (yet)
+        let line = format!("{}\tnvml@{PCI}/gone\t0\t40:30 70:80\n", fan0());
+        fs::write(p.conf(), line).unwrap();
+        let mut h = start();
+        h.tick(0.0);
+        assert!(!idle.get(), "waits for its sensor");
     }
 
     /// What the page shows for the first fan.

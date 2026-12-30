@@ -570,7 +570,7 @@ fn fan_control(socket: &Path) -> Vec<Control> {
 /// Each chip is read on a thread of its own (#368): a read can block (an NVMe temperature for up
 /// to 60 s, see `fand::hwmon`), and this runs on the thread that serves every device. A chip that
 /// doesn't answer in time says so, and isn't read again until its read has come back. Not the
-/// helper's `Sampler`: its threads read four times a second for as long as they live.
+/// helper's `Sampler`: its threads read for as long as they live.
 /// shortcut: a chip that always takes longer than `CHIP_WAIT` never shows a value; keep the
 /// late one if such a chip turns up.
 fn sensors(root: &Path, stuck: &mut Stuck) -> Vec<Control> {
