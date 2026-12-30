@@ -222,6 +222,11 @@ impl<G: Gpu> Backend for Nvidia<G> {
         }
         self.gpu.set_default(pci, fan)
     }
+
+    fn automatic(&mut self, id: &str) -> io::Result<bool> {
+        let (pci, fan) = parse(id)?;
+        Ok(self.gpu.policy_and_target(pci, fan)?.0 != POLICY_MANUAL)
+    }
 }
 
 #[cfg(test)]
