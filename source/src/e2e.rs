@@ -597,7 +597,13 @@ async fn scenario() {
     press(&ui, "mock:keyboard/reset");
     press(&ui, "mock:keyboard/reset/confirm");
     assert!(!asking(), "an immediate confirm left it open");
+    // until it has run the button says so, and doesn't ask again (#766)
+    let says = || element(&ui, "mock:keyboard/reset").accessible_description();
+    assert_eq!(says().as_deref(), Some("Working…"));
+    press(&ui, "mock:keyboard/reset");
+    assert!(!asking(), "it asks again while it works");
     barrier(&ui).await;
+    assert_ne!(says().as_deref(), Some("Working…"));
     assert_eq!(presses(), "4", "an immediate confirm sent no reset");
     // The popup opens over its button, so a quick second click (of a double-click) may land
     // on Confirm: the pointer does nothing there until 500 ms have passed.
@@ -644,7 +650,7 @@ async fn scenario() {
     let pending = |pos: usize| {
         element(&ui, &format!("mock:keyboard/layer1/{pos}"))
             .accessible_description()
-            .is_some_and(|d| d.ends_with(", being written"))
+            .is_some_and(|d| d.ends_with(", change being written"))
     };
     let before: Vec<String> = (0..6).map(action).collect();
     press(&ui, "mock:keyboard/layer1/2");
@@ -1226,7 +1232,10 @@ async fn scenario() {
     press(&ui, "mock:keyboard/key-mode/2");
     assert_eq!((apply(), says("1 key selected")), (Some(true), 1));
     assert_eq!(says("No keys selected"), none - 1);
+    press(&ui, "mock:keyboard/save"); // slow, so the key waits behind it
     by_label(&ui, "Apply Key mode to selected keys").invoke_accessible_default_action();
+    let waits = element(&ui, "mock:keyboard/key-mode/2").accessible_description();
+    assert!(waits.is_some_and(|d| d.ends_with(", change being written")));
     until("key mode applied", || {
         let key = control(&ui, "mock:keyboard", "key-mode")
             .keys

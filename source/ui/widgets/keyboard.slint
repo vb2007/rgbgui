@@ -90,7 +90,7 @@ export component KeyboardEditor inherits VerticalLayout {
     }
     // A key cap's second line, which a small key cuts short.
     pure function cap(k: Key) -> string {
-        root.action-mode || root.pick-mode ? (k.pending ? "… " : "") + k.text : root.show(k)
+        (k.pending ? "… " : "") + (root.action-mode || root.pick-mode ? k.text : root.show(k))
     }
     // A key's value in full, for the line under the keyboard and for screen readers.
     pure function value-of(k: Key) -> string {
@@ -393,7 +393,7 @@ export component KeyboardEditor inherits VerticalLayout {
                     accessible-id: root.aid + "/" + k.led;
                     accessible-value: root.value-of(k);
                     // AT-SPI drops string values (#151), so the description says the value too.
-                    accessible-description: root.value-of(k) + (k.pending ? ", being written" : "") + (root.unavailable == "" ? "" : ". Unavailable: " + root.unavailable);
+                    accessible-description: root.value-of(k) + (k.pending ? ", change being written" : "") + (root.unavailable == "" ? "" : ". Unavailable: " + root.unavailable);
                     accessible-item-selectable: root.selecting; // while painting nothing is selected
                     accessible-item-selected: on;
                     accessible-enabled: root.enabled;
@@ -466,7 +466,7 @@ export component KeyboardEditor inherits VerticalLayout {
     // Small keys cut their name and value short: the key under the pointer, else the one
     // under the keyboard cursor, shows here in full.
     if root.keys.length > 0: Text {
-        text: root.unavailable != "" ? "Unavailable: " + root.unavailable : root.keys[root.shown].name + ": " + root.value-of(root.keys[root.shown]) + (root.keys[root.shown].pending ? " (being written)" : "");
+        text: root.unavailable != "" ? "Unavailable: " + root.unavailable : root.keys[root.shown].name + ": " + root.value-of(root.keys[root.shown]) + (root.keys[root.shown].pending ? " (change being written)" : "");
         color: Theme.muted;
         wrap: word-wrap;
     }
