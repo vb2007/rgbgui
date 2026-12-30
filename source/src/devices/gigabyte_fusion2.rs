@@ -1293,11 +1293,10 @@ impl Fusion2 {
                 max_leds: MAX_ARGB_LEDS,
                 colors: hs.leds.clone(),
             };
-            out.push(
-                Control::new(&id("leds"), "LEDs", strip)
-                    .group(group)
-                    .help("These colours show only with the effect Per LED."),
-            );
+            out.push(Control::new(&id("leds"), "LEDs", strip).group(group).help(
+                "These colours show only with the effect Per LED. Set the LED count first: \
+                         at 0, nothing lights up, the ruler included.",
+            ));
             out.push(
                 Control::new(
                     &id("ruler"),
@@ -1358,6 +1357,13 @@ impl Fusion2 {
                 Kind::Action,
             );
             write.enabled = CALIBRATION_FIELD_ORDER_VERIFIED;
+            if let Some(info) = &self.info {
+                let c = info.calibration;
+                let word = [c.d_led1, c.d_led2][h as usize];
+                let order = ColorOrder::from_calibration(word).ok().flatten();
+                let name = order.map_or("no set order".into(), |o| format!("{o:?}").to_uppercase());
+                write = write.help(&format!("The board's own effects use {name} now."));
+            }
             out.push(write.group(group));
         }
         out
@@ -2984,6 +2990,26 @@ mod tests {
                 .unwrap(),
         );
         assert!(packets.iter().all(|p| p[1] != 0x33));
+    }
+
+    #[test]
+    fn the_page_names_the_order_the_boards_own_effects_use() {
+        let mut d = driver();
+        for (word, name) in [
+            (ColorOrder::Rgb.to_calibration(), "RGB"),
+            (0, "no set order"),
+            (0x05, "no set order"),
+        ] {
+            // as write_order_unchecked leaves it after its last read
+            d.info.as_mut().unwrap().calibration.d_led1 = word;
+            let help = |id: &str| {
+                let c = d.build_controls().into_iter().find(|c| c.id == id);
+                c.unwrap().help.unwrap()
+            };
+            let want = |name: &str| format!("The board's own effects use {name} now.");
+            assert_eq!(help("d_led1.order_write"), want(name));
+            assert_eq!(help("d_led2.order_write"), want("GRB"), "its own word");
+        }
     }
 
     #[test]
