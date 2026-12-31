@@ -5259,9 +5259,17 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
             // uploaded by "keys_apply", never per change (flash)
             ("keys", Value::LedColor(i, c)) if *i < self.host.picture.len() => {
                 let edits = self.host.edits.entry(picture);
-                edits.or_insert_with(|| vec![None; 128])[*i] = Some(*c);
+                let edits = edits.or_insert_with(|| vec![None; 128]);
+                edits[*i] = Some(*c);
                 if picture == self.host.picture_number {
                     self.host.picture[*i] = Some(*c);
+                    // painted back: nothing to apply any more (#1197)
+                    let stored = self.host.picture_stored.as_ref();
+                    if stored.is_some_and(|s| {
+                        edits.iter().zip(s).all(|(e, s)| e.is_none_or(|e| e == *s))
+                    }) {
+                        self.host.edits.remove(&picture);
+                    }
                 }
                 // nothing was sent for it
                 (self.cached, self.current) = (current, current);
@@ -7264,6 +7272,40 @@ mod tests {
         let pages: Vec<_> = frames.iter().filter(|f| f[0] == op::SET_USERPIC).collect();
         assert_eq!(pages, encode_userpic(&colors).iter().collect::<Vec<_>>());
         assert!(!dev.host.unsaved() && dev.unsaved().is_none());
+        backups(dev.backup_dir.take().unwrap());
+    }
+
+    /// A key painted with the colour the keyboard has, or painted back to it, is no unsaved
+    /// change (#1197). After an upload that broke off nobody knows what the keyboard has.
+    #[test]
+    fn a_key_painted_back_is_no_unsaved_change() {
+        let old = [1, 2, 3];
+        let paint = |dev: &mut Ak820Max<Fake, FakeClock>, key, color| {
+            dev.set("keys", &Value::LedColor(key, color)).unwrap();
+            assert_eq!(dev.host.picture[key], Some(color));
+            dev.unsaved().is_some()
+        };
+        let mut dev = sim_picture();
+        assert!(
+            paint(&mut dev, 5, old),
+            "the keyboard's colours aren't known"
+        );
+        dev.host.edits.clear();
+        dev.host.picture_stored = Some(vec![old; 128]);
+        assert!(!paint(&mut dev, 5, old));
+        assert!(paint(&mut dev, 5, [255, 0, 0]));
+        assert!(paint(&mut dev, 6, [255, 0, 0]));
+        assert!(paint(&mut dev, 5, old), "key 6 still differs");
+        assert!(!paint(&mut dev, 6, old));
+        // another picture than the one shown: its colours on the keyboard aren't known
+        dev.set("keys@2", &Value::LedColor(5, old)).unwrap();
+        assert!(dev.unsaved().is_some());
+        dev.host.edits.clear();
+        // the picture changed during the upload
+        assert!(paint(&mut dev, 5, [255, 0, 0]));
+        apply_answers(&mut dev, old, PICTURE_2);
+        dev.set("keys_apply", &Value::Trigger).unwrap_err();
+        assert!(paint(&mut dev, 5, old));
         backups(dev.backup_dir.take().unwrap());
     }
 
