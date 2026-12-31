@@ -224,9 +224,11 @@ fn present(ui: &AppWindow) -> Result<(), slint::PlatformError> {
         .filter(|_| window.is_maximized() || window.is_fullscreen() || MAXIMIZE.get());
     let size = usual.unwrap_or_else(|| window.size().to_logical(window.scale_factor()));
     let maximize = usual.is_some() && (window.is_maximized() || MAXIMIZE.get());
-    // X11 keeps the window, but some window managers forget that it was maximized (#1037)
+    // X11 keeps the window, but it's the same if the window manager forgot this (#1037)
     let hidden = window.with_winit_window(|_| ()).is_none() && size.width > 0.0
-        || usual.is_some() && !window.is_visible();
+        || usual.is_some()
+            && !window.is_visible()
+            && window.with_winit_window(|w| w.is_maximized()) == Some(false);
     if hidden && usual.is_some() {
         close_popups(ui); // before the size changes, see `before_resize`
     }
@@ -310,11 +312,19 @@ pub fn insist(ui: &AppWindow, may_hide: impl Fn() -> bool + 'static) {
 
 /// Not `bring_forward`, which takes an open question back: this only moves the window.
 pub fn show_again(ui: &AppWindow) {
+    note_maximized(ui);
     let _ = ui.hide();
     if let Err(e) = withdraw(ui) {
         eprintln!("rgbgui: the window may stay on its workspace: {e}");
     }
     let _ = present(ui);
+}
+
+/// Before the window is hidden: marco and openbox then forget that it was maximized (#1037).
+/// Slint only looks when the size changes, which it doesn't always on Xfce.
+fn note_maximized(ui: &AppWindow) {
+    let maximized = ui.window().with_winit_window(|w| w.is_maximized());
+    MAXIMIZE.set(SIZE.get().is_some() && maximized == Some(true));
 }
 
 /// On X11, tells the window manager that the window was hidden. Some (marco, openbox) unmap the
@@ -634,8 +644,7 @@ pub fn on_close(
                 ui.global::<Backend>().set_finishing(false);
                 ui.global::<Backend>().set_unsaved("".into());
                 ui.global::<Backend>().set_out_of_sight(true);
-                // now, as marco and openbox un-maximize a window that gets hidden (#1037)
-                MAXIMIZE.set(SIZE.get().is_some() && ui.window().is_maximized());
+                note_maximized(&ui);
             }
             return slint::CloseRequestResponse::HideWindow;
         }
@@ -1623,12 +1632,27 @@ fn record_callbacks(ui: &AppWindow, state: &Arc<Mutex<MacroState>>) {
                         // (and on X11 a hidden window may still get frames)
                         let known = focused && w.has_focus() && ui.window().is_visible();
                         focused = w.has_focus();
-                        if known && !w.is_maximized() && w.fullscreen().is_none() {
+                        if known && MAXIMIZE.take() {
+                            // on X11 it may have been forgotten only after `present` (#1037)
+                            if w.is_visible().is_some()
+                                && !w.is_maximized()
+                                && let Some(size) = SIZE.get()
+                            {
+                                // the page keeps its place over both steps, as in `present`
+                                let place = place(&ui).map(|p| Place {
+                                    window: [size.width, size.height],
+                                    ..p
+                                });
+                                PLACE.set(place.map(|p| (p, 3)));
+                                let size = size.to_physical(ui.window().scale_factor());
+                                let size = winit::dpi::PhysicalSize::new(size.width, size.height);
+                                let _ = w.request_inner_size(size);
+                                focused = false; // no size counts before that is done
+                            }
+                            w.set_maximized(true);
+                        } else if known && !w.is_maximized() && w.fullscreen().is_none() {
                             let size = w.inner_size().to_logical(ui.window().scale_factor().into());
                             SIZE.set(Some(slint::LogicalSize::new(size.width, size.height)));
-                        }
-                        if known && MAXIMIZE.take() {
-                            w.set_maximized(true);
                         }
                         if focused && !known || FRAMES.get() > 0 {
                             FRAMES.set(FRAMES.get().saturating_sub(1));
