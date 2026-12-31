@@ -43,6 +43,8 @@ export component ScenesPage inherits Rectangle {
     }
     // a saved scene was shown last: the list keeps its place when the results above it change
     property <bool> hold-list;
+    // the page's place since then: scrolled up from it to the results, it stays with them
+    property <length> held-from;
     // the results came, went or changed their height and moved what is below
     callback moved();
 
@@ -201,8 +203,9 @@ export component ScenesPage inherits Rectangle {
                 property <length> before;
                 spacing: Theme.gap;
                 changed height => {
-                    if root.hold-list {
+                    if root.hold-list && !(pane.content-y > root.held-from && pane.content-y > -self.y) {
                         pane.shift(self.before - self.height);
+                        root.held-from = pane.content-y;
                     }
                     self.before = self.height;
                     root.moved();
@@ -448,6 +451,7 @@ export component ScenesPage inherits Rectangle {
                                 show.ensure-visible(ScrollBehavior.instant);
                                 show.focus();
                                 root.hold-list = true;
+                                root.held-from = pane.content-y;
                                 results.before = results.height;
                                 Backend.apply-saved(i);
                             }
