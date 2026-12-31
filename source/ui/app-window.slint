@@ -393,6 +393,7 @@ component DevicePage inherits VerticalLayout {
 
 export component AppWindow inherits Window {
     title: "RGB GUI";
+    icon: @image-url("../../packaging/rgbgui-48.png"); // X11 only: Wayland takes it from the menu entry
     preferred-width: 1100px;
     preferred-height: 720px;
     min-width: 960px;
