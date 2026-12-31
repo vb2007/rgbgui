@@ -2205,14 +2205,13 @@ impl<T: Read + Write> Session<T> {
                 }
                 let written = self.write_or_restore(0, &dir, &whole, "Enabling the profile");
                 if let Err(e) = written {
-                    let old = self.read_sector(0).is_ok_and(|now| now == whole);
                     let _ = self.reload(); // shows what the mouse holds now
-                    return Err(match old {
+                    return Err(match self.read_only {
                         // first, as in `save`
-                        true => io::Error::other(format!(
-                            "The profile wasn't switched: pick it again.\n{e}"
+                        None => io::Error::other(format!(
+                            "The list of profiles on the mouse is whole: pick the profile again.\n{e}"
                         )),
-                        false => e, // the Status says what to do
+                        Some(_) => e, // the Status says what to do
                     });
                 }
             }
@@ -6623,7 +6622,7 @@ mod tests {
         m.mouse.0.borrow_mut().cut_writes = true;
         let e = m.press("profile", Value::Index(1)).unwrap_err().to_string();
         assert!(e.contains("A backup is in"), "{e}");
-        assert!(!e.contains("pick it again"), "the list wasn't seen: {e}");
+        assert!(!e.contains("is whole"), "the list wasn't seen: {e}");
         m.mouse.0.borrow_mut().cut_writes = false;
         m.drop_out(|f| after(f, new));
         m
@@ -6752,8 +6751,9 @@ mod tests {
         let mut m = Cabled::new("list-here");
         m.page();
         let before = list(&m);
-        // the next step first while the list is the old one: both writes refused, or written back
-        let next = "The profile wasn't switched: pick it again.\nEnabling the profile failed: ";
+        // the next step first while the list is whole: both writes refused, or written back
+        let next = "The list of profiles on the mouse is whole: pick the profile again.\nEnabling \
+                    the profile failed: ";
         for refused in [true, false] {
             let mut f = m.mouse.0.borrow_mut();
             (f.fail_writes, f.corrupt_next_write) = (refused, !refused);
@@ -6765,6 +6765,32 @@ mod tests {
             assert_eq!(says(&mut m), "Saved", "the old list is intact");
             assert_eq!(list(&m), before);
         }
+        // a broken one doesn't get it: the last of a pick's reads is the reload's
+        fn at_read(n: usize) -> Option<(u16, Trigger)> {
+            Some(match n {
+                1 => (0, Box::new(|f| f.sectors.get_mut(&0).unwrap()[3] ^= 0xFF)),
+                _ => (0, Box::new(move |f| f.trigger = at_read(n - 1))),
+            })
+        }
+        let starts = |l: &&(u16, u8, Vec<u8>)| {
+            (l.0, l.1) == (F_ONBOARD_PROFILES, 5) && l.2[..4] == [0, 0, 0, 0]
+        };
+        let old = m.mouse.0.borrow().sectors[&0];
+        let mut reads = 0;
+        for broken in [false, true] {
+            let from = sent(&m);
+            m.mouse.0.borrow_mut().fail_writes = true;
+            m.mouse.0.borrow_mut().trigger = if broken { at_read(reads) } else { None };
+            let e = m.press("profile", Value::Index(1)).unwrap_err().to_string();
+            assert!(m.mouse.0.borrow().trigger.is_none(), "never fired");
+            assert_eq!(e.starts_with(next), !broken, "{e}");
+            assert!(e.contains("Enabling the profile failed: "), "{e}");
+            let f = m.mouse.0.borrow();
+            reads = f.log[from..].iter().filter(starts).count();
+        }
+        m.mouse.0.borrow_mut().sectors.insert(0, old);
+        m.mouse.0.borrow_mut().fail_writes = false;
+        m.page();
         m.press("profile", Value::Index(1)).unwrap(); // and it's true
         assert_eq!(m.mouse.0.borrow().current, 2);
 
