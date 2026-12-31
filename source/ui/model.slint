@@ -396,8 +396,9 @@ export global Backend {
         // The name field's description for a screen reader: the rule before a name is typed, then
         // the error of the name (from scene-name-check).
         pure callback scene-name-spoken(string, string) -> string;
-        // The saved scene with this name, or -1.
-        pure callback scene-saved-index(string) -> int;
+        // Whether saving under this name would change a saved scene; the same one again, as by a
+        // double click, doesn't ask (#1128).
+        pure callback scene-replaces(string) -> bool;
         callback save-scene(string); // saves the scene above under a name (replacing one)
         // Why the last save or delete failed (too many scenes, the file), or "". The page clears it.
         in-out property <string> scene-save-error;
