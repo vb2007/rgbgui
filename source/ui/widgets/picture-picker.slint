@@ -239,7 +239,11 @@ export component PicturePicker inherits VerticalLayout {
                 Button {
                     text: "Upload";
                     accessible-label: "Upload and replace " + root.slot-name;
+                    enabled: root.enabled; // the wait after an earlier upload can begin meanwhile
                     clicked => {
+                        if !self.enabled {
+                            return; // see `upload`
+                        }
                         Backend.picture-upload(root.device, root.control);
                         confirm.close();
                         upload.focus();

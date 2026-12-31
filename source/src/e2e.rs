@@ -1888,7 +1888,21 @@ async fn uploads_and_large_font_steps() {
         "the slot choice was lost"
     );
     by_label(&ui, "Upload the picture to Picture 3").invoke_accessible_default_action();
-    by_label(&ui, "Upload and replace Picture 3").invoke_accessible_default_action();
+    // The wait after an earlier upload begins while the question is open: its button is off
+    // until the wait is over, and the question stays (#1120).
+    let confirm = || by_label(&ui, "Upload and replace Picture 3");
+    backend.invoke_picture_upload("mock:keyboard".into(), "screen".into());
+    until("the question's button off", || {
+        confirm().accessible_enabled() == Some(false)
+    })
+    .await;
+    confirm().invoke_accessible_default_action();
+    assert!(!backend.get_picture().uploading, "sent in the wait");
+    until("the question's button on", || {
+        confirm().accessible_enabled() == Some(true)
+    })
+    .await;
+    confirm().invoke_accessible_default_action();
     until("picture sent", || {
         let p = backend.get_picture();
         p.done && !p.uploading

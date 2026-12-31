@@ -234,7 +234,11 @@ export component AnimationPicker inherits VerticalLayout {
                 Button {
                     text: "Upload";
                     accessible-label: "Upload and replace the animation";
+                    enabled: root.enabled && root.free; // the wait after an earlier upload can begin meanwhile
                     clicked => {
+                        if !self.enabled {
+                            return; // see `upload`
+                        }
                         Backend.animation-upload(root.device, root.control);
                         confirm.close();
                         upload.focus();
