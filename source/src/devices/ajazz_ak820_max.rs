@@ -5263,8 +5263,10 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
                 edits[*i] = Some(*c);
                 if picture == self.host.picture_number {
                     self.host.picture[*i] = Some(*c);
-                    // painted back: nothing to apply any more (#1197)
-                    let stored = self.host.picture_stored.as_ref();
+                    // painted back: nothing to apply any more (#1197), if the colours are from
+                    // this connection (#1213)
+                    let fresh = self.link.is_some() && self.picture_read && !self.picture_failed;
+                    let stored = self.host.picture_stored.as_ref().filter(|_| fresh);
                     if stored.is_some_and(|s| {
                         edits.iter().zip(s).all(|(e, s)| e.is_none_or(|e| e == *s))
                     }) {
@@ -7292,6 +7294,17 @@ mod tests {
         );
         dev.host.edits.clear();
         dev.host.picture_stored = Some(vec![old; 128]);
+        // read before a replug, or the read after it failed (#1213)
+        for (read, failed) in [(false, false), (true, true)] {
+            (dev.picture_read, dev.picture_failed) = (read, failed);
+            assert!(paint(&mut dev, 5, old), "read {read}, failed {failed}");
+            dev.host.edits.clear();
+        }
+        (dev.picture_read, dev.picture_failed) = (true, false);
+        let link = dev.link.take();
+        assert!(paint(&mut dev, 5, old), "unplugged");
+        dev.host.edits.clear();
+        dev.link = link;
         assert!(!paint(&mut dev, 5, old));
         assert!(paint(&mut dev, 5, [255, 0, 0]));
         assert!(paint(&mut dev, 6, [255, 0, 0]));
