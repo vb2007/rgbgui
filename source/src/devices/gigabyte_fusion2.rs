@@ -893,7 +893,8 @@ fn read_info(dev: &dyn FeatureIo) -> io::Result<Info> {
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "the controller gave two different answers",
+            "the motherboard gave two different answers: close other lighting programs. If you just \
+             changed something, check it and try again",
         ));
     }
     Ok(second)
@@ -1208,12 +1209,21 @@ impl Fusion2 {
             };
             out.push(
                 Control::new("saving", "Saving to the board", Kind::Readout(save.into()))
-                    .group("Controller"),
+                    .group("Controller")
+                    .help(
+                        "The board's lighting is lost at a full power-off. The board can't report \
+                         it either: \"\u{2014}\" at an effect means not set since RGB GUI started \
+                         or since a reset.",
+                    ),
             );
             out.push(
                 Control::new("reset", "Reset lighting", Kind::Action)
                     .group("Controller")
-                    .help("Turns every zone's effect off, Per LED too."),
+                    .help(
+                        "Removes every zone's effect, Per LED too: a zone goes dark or, after a \
+                         full power-off, may show the board's own lighting. To switch a zone off, \
+                         choose Off.",
+                    ),
             );
         }
         for (zi, zone) in Zone::ALL.into_iter().enumerate() {
@@ -1222,6 +1232,11 @@ impl Fusion2 {
             let options = modes(zone);
             let index = options.iter().position(|m| *m == z.mode);
             let labels = options.iter().map(|m| m.label().to_string()).collect();
+            let what = match zone {
+                Zone::LedC1 | Zone::LedC2 => "A connector on the board, for a 12 V RGB strip.",
+                Zone::DLed1 | Zone::DLed2 => "A connector on the board, for an addressable strip.",
+                Zone::ChipsetAccent => "LEDs on the board itself.",
+            };
             out.push(
                 Control::new(
                     &id("mode"),
@@ -1231,7 +1246,8 @@ impl Fusion2 {
                         index,
                     },
                 )
-                .group(group),
+                .group(group)
+                .help(what),
             );
             let options = WhiteBalance::ALL.map(|w| w.label().to_string()).to_vec();
             let index = WhiteBalance::ALL.iter().position(|w| *w == z.wb);
@@ -1241,7 +1257,8 @@ impl Fusion2 {
                     "White balance",
                     Kind::Choice { options, index },
                 )
-                .group(group),
+                .group(group)
+                .help("For white that looks orange: lowers red and green."),
             );
             if let Mode::Effect(k) = z.mode {
                 use EffectKind::*;
@@ -1264,7 +1281,11 @@ impl Fusion2 {
                         step: 1.0,
                         unit: String::new(),
                     };
-                    out.push(Control::new(&id("brightness"), "Brightness", kind).group(group));
+                    let mut c = Control::new(&id("brightness"), "Brightness", kind).group(group);
+                    if k == Random {
+                        c = c.help("With Random, the board picks the colours and the pace.");
+                    }
+                    out.push(c);
                 }
                 if matches!(k, Pulse | Flash | DoubleFlash | ColorCycle) {
                     let options = SPEEDS.iter().map(|s| s.1.to_string()).collect();
@@ -1283,12 +1304,20 @@ impl Fusion2 {
                 };
                 if matches!(k, Pulse | Flash | DoubleFlash) {
                     let c = Control::new(&id("colors"), "Palette colours", slider(z.e.colors, 0.0));
-                    out.push(c.group(group).help("At 0, only the colour above is used."));
+                    out.push(c.group(group).help(
+                        "How many colours of its own the board goes through. At 0, only the colour \
+                         above is used.",
+                    ));
                 }
                 if k == ColorCycle {
                     let n = if z.e.colors == 0 { 7 } else { z.e.colors };
                     out.push(
-                        Control::new(&id("colors"), "Palette colours", slider(n, 1.0)).group(group),
+                        Control::new(&id("colors"), "Palette colours", slider(n, 1.0))
+                            .group(group)
+                            .help(
+                                "How many colours the board goes through. It picks them itself, so \
+                                 white balance doesn't change them.",
+                            ),
                     );
                     out.push(
                         Control::new(
@@ -1381,8 +1410,10 @@ impl Fusion2 {
                 let c = info.calibration;
                 let word = [c.d_led1, c.d_led2][h as usize];
                 let order = ColorOrder::from_calibration(word).ok().flatten();
-                let name = order.map_or("no set order".into(), |o| format!("{o:?}").to_uppercase());
-                write = write.help(&format!("The board's own effects use {name} now."));
+                let name = order.map_or("none set".into(), |o| format!("{o:?}").to_uppercase());
+                write = write.help(&format!(
+                    "Every effect except Per LED uses the order stored on the board: {name}."
+                ));
             }
             out.push(write.group(group));
         }
@@ -3017,8 +3048,8 @@ mod tests {
         let mut d = driver();
         for (word, name) in [
             (ColorOrder::Rgb.to_calibration(), "RGB"),
-            (0, "no set order"),
-            (0x05, "no set order"),
+            (0, "none set"),
+            (0x05, "none set"),
         ] {
             // as write_order_unchecked leaves it after its last read
             d.info.as_mut().unwrap().calibration.d_led1 = word;
@@ -3026,7 +3057,9 @@ mod tests {
                 let c = d.build_controls().into_iter().find(|c| c.id == id);
                 c.unwrap().help.unwrap()
             };
-            let want = |name: &str| format!("The board's own effects use {name} now.");
+            let want = |name: &str| {
+                format!("Every effect except Per LED uses the order stored on the board: {name}.")
+            };
             assert_eq!(help("d_led1.order_write"), want(name));
             assert_eq!(help("d_led2.order_write"), want("GRB"), "its own word");
         }
