@@ -5207,6 +5207,10 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
             }
             ("keys_apply", Value::Trigger) => {
                 if !self.upload_ready() {
+                    // a double-click: the first press has applied them all (#1121)
+                    if !self.host.edits.contains_key(&picture) && self.picture_selected(picture)? {
+                        return Ok(());
+                    }
                     return Err(refusal(io::ErrorKind::WouldBlock, "one upload per 10 s"));
                 }
                 // the pages carry no picture number: they land on the selected one, so it's read
@@ -7244,6 +7248,30 @@ mod tests {
         let e = dev.set("keys_apply", &Value::Trigger).unwrap_err();
         assert!(sim_sets(&dev).is_empty() && is_refusal(&e));
         assert_eq!(dev.host.picture[7], None);
+    }
+
+    /// A second press right after the first has nothing left to do: no refusal, no upload
+    /// (#1121). With new colours, or with another effect or picture on the board, it's refused.
+    #[test]
+    fn key_colours_applied_twice_are_not_refused() {
+        let mut dev = sim_picture();
+        dev.set("keys", &Value::LedColor(5, [255, 0, 0])).unwrap();
+        apply_answers(&mut dev, [1, 2, 3], PICTURE_1);
+        dev.set("keys_apply", &Value::Trigger).unwrap();
+        answers(&mut dev, &[PICTURE_1]);
+        dev.set("keys_apply", &Value::Trigger).unwrap();
+        for shown in [PICTURE_2, WAVE] {
+            answers(&mut dev, &[shown]);
+            let e = dev.set("keys_apply", &Value::Trigger).unwrap_err();
+            assert_eq!(e.to_string(), "one upload per 10 s");
+        }
+        dev.set("keys", &Value::LedColor(6, [255, 0, 0])).unwrap();
+        answers(&mut dev, &[PICTURE_1]);
+        let e = dev.set("keys_apply", &Value::Trigger).unwrap_err();
+        assert_eq!(e.to_string(), "one upload per 10 s");
+        assert!(dev.host.unsaved());
+        assert_eq!(sim_sets(&dev), [op::SET_USERPIC; 7], "one upload");
+        backups(dev.backup_dir.take().unwrap());
     }
 
     #[test]
