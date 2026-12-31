@@ -2640,10 +2640,9 @@ fn own_code(slot: u8) -> Option<[u8; 4]> {
 type Source = (Layer, u8);
 
 impl Actions {
-    /// The options as `layer`'s map lists them: the same ones in the same order everywhere, but a
-    /// key's name only where its function can go back. In the other maps a search for that key
-    /// would find it, not say where keys are (#781). What `encode` always refuses in `layer` has no
-    /// name there, so the list leaves it out (#1059).
+    /// The options as `layer`'s map lists them: the same ones in the same order everywhere. What
+    /// `encode` always refuses in `layer` has no name there, so the list leaves it out (#1059), and
+    /// a search for a key finds its Fn function only on the Fn layer (#781).
     pub fn options(&self, layer: Layer) -> Vec<String> {
         let mut options: Vec<String> = NAMED.iter().map(|(n, _)| n.to_string()).collect();
         match layer {
@@ -2660,8 +2659,13 @@ impl Actions {
             let known = SYSTEM.iter().find(|(_, code)| code == c);
             let code = format!("{:02X} {:02X} {:02X} {:02X}", c[0], c[1], c[2], c[3]);
             // what it does isn't known: named by the one key it belongs to
+            // refused where it wasn't read from
+            if !from.iter().any(|(l, _)| *l == layer) {
+                options.push(String::new());
+                continue;
+            }
             let key = match from[..] {
-                [(Layer::Fn, slot)] if layer == Layer::Fn => key_label(slot.into()),
+                [(Layer::Fn, slot)] => key_label(slot.into()),
                 _ => None,
             };
             options.push(match (known, key) {
@@ -12907,7 +12911,11 @@ mod tests {
     /// #1059: an action without a name isn't listed. Those are the ones a layer never takes.
     #[test]
     fn only_what_a_layer_always_refuses_has_no_name() {
-        let a = Actions::default();
+        let mut a = Actions::default();
+        // as `link` does: the Fn layer's own functions belong to that layer only (#1154)
+        for (slot, code) in FN_FACTORY {
+            a.decode(code, Layer::Fn, slot);
+        }
         for layer in [
             Layer::Base1,
             Layer::Base2,
@@ -12917,7 +12925,8 @@ mod tests {
             Layer::Dks4,
         ] {
             for (i, name) in a.options(layer).iter().enumerate() {
-                let refused = a.encode(&Action::Named(i), layer, 8).is_err();
+                let no = |(_, slot): &(_, u8)| a.encode(&Action::Named(i), layer, *slot).is_err();
+                let refused = keymap_keys().iter().all(no);
                 assert_eq!(name.is_empty(), refused, "{layer:?} {i} {name}");
             }
         }
@@ -13354,7 +13363,11 @@ mod tests {
         // so it's no single key's, and neither is one from a base layer
         assert_eq!(a.options(Layer::Fn).last().unwrap(), "System 0E 00 00 00");
         a.decode([0x0A, 0x20, 0, 0], Layer::Base1, 34);
-        assert_eq!(a.options(Layer::Fn).last().unwrap(), "System 0A 20 00 00");
+        assert_eq!(
+            a.options(Layer::Base1).last().unwrap(),
+            "System 0A 20 00 00"
+        );
+        assert_eq!(a.options(Layer::Fn).last().unwrap(), "", "not this layer's");
     }
 
     /// #913: a damaged file that is deleted, and its .bak put in its place a moment later. In a
