@@ -30,6 +30,9 @@ export component ScenesPage inherits Rectangle {
     property <bool> confirm-delete;
     property <int> confirm-index;
     property <string> confirm-name;
+    // where it opens: over the button that asks, so that PressGuard takes a double click's second
+    property <length> confirm-x;
+    property <length> confirm-y;
     // the row that takes the focus as it's made anew: the one after a deleted scene
     property <int> refocus-new: -1;
     // it leaves the list where it was
@@ -47,11 +50,17 @@ export component ScenesPage inherits Rectangle {
         Backend.scene-save-error = "";
     }
 
-    function ask-delete(i: int) {
+    function ask(at: Point) {
+        root.confirm-x = at.x - root.absolute-position.x;
+        root.confirm-y = at.y - root.absolute-position.y;
+        confirm.show();
+    }
+
+    function ask-delete(i: int, at: Point) {
         root.confirm-delete = true;
         root.confirm-index = i;
         root.confirm-name = Backend.saved-scenes[i].name;
-        confirm.show();
+        root.ask(at);
     }
 
     function save() {
@@ -60,7 +69,7 @@ export component ScenesPage inherits Rectangle {
             root.confirm-name = name.text;
             // Enter may come while the field is scrolled away; Save fills the row's height
             save.ensure-visible(ScrollBehavior.instant);
-            confirm.show();
+            root.ask(save.absolute-position);
         } else {
             Backend.save-scene(name.text);
         }
@@ -179,6 +188,8 @@ export component ScenesPage inherits Rectangle {
                     text: "Show on all devices";
                     accessible-id: "scenes/apply";
                     clicked => {
+                        apply.ensure-visible(ScrollBehavior.instant);
+                        apply.focus(); // see fit-combobox.slint, show-list
                         root.hold-list = false;
                         Backend.apply-scene();
                     }
@@ -325,7 +336,7 @@ export component ScenesPage inherits Rectangle {
                     // The list below may be out of sight (#1164). It keeps its room while it's
                     // hidden, so nothing moves; the save itself is announced.
                     Text {
-                        visible: Backend.scene-is-saved(name.text, Backend.saved-scenes.length);
+                        visible: Backend.scene-save-error == "" && Backend.scene-is-saved(name.text, Backend.saved-scenes.length);
                         text: "Saved";
                         color: Theme.text;
                         vertical-alignment: center;
@@ -427,11 +438,13 @@ export component ScenesPage inherits Rectangle {
                     HorizontalLayout {
                         spacing: Theme.gap;
 
-                        Button {
+                        show := Button {
                             text: "Show";
                             accessible-id: "scenes/saved/" + i + "/apply";
                             accessible-label: "Show " + s.name;
                             clicked => {
+                                show.ensure-visible(ScrollBehavior.instant);
+                                show.focus();
                                 root.hold-list = true;
                                 results.before = results.height;
                                 Backend.apply-saved(i);
@@ -445,7 +458,7 @@ export component ScenesPage inherits Rectangle {
                             clicked => {
                                 delete.ensure-visible(ScrollBehavior.instant);
                                 delete.focus(); // see fit-combobox.slint, show-list
-                                root.ask-delete(i);
+                                root.ask-delete(i, delete.absolute-position);
                             }
                         }
                     }
@@ -468,8 +481,8 @@ export component ScenesPage inherits Rectangle {
     }
 
     confirm := PopupWindow {
-        x: (root.width - self.width) / 2;
-        y: (root.height - self.height) / 3;
+        x: root.confirm-x;
+        y: root.confirm-y;
         width: min(DropDowns.room-x, max(26rem, confirm-body.min-width));
         height: confirm-body.preferred-height;
         close-policy: close-on-click-outside;

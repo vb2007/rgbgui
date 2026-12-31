@@ -522,9 +522,14 @@ pub fn keep_place(ui: &AppWindow, was: Place) {
 /// What stands above the open page's controls and changes its height with a reply.
 fn above(ui: &AppWindow) -> Option<(SharedString, DeviceState, SharedString, bool)> {
     let backend = ui.global::<Backend>();
+    if backend.get_scenes_page() {
+        // the results come with a new summary
+        let summary = backend.get_scene_summary();
+        return Some((SharedString::new(), DeviceState::Ok, summary, false));
+    }
     let shown = usize::try_from(backend.get_selected()).ok()?;
     let d = backend.get_devices().row_data(shown)?;
-    (!backend.get_scenes_page()).then_some((d.id, d.state, d.message, d.reading))
+    Some((d.id, d.state, d.message, d.reading))
 }
 
 fn focus(ui: &AppWindow) -> Option<()> {
@@ -1110,7 +1115,7 @@ fn scenes_page(ui: &AppWindow, link: &Arc<Mutex<Link>>, state: &Arc<Mutex<TraySt
             }
             Err(e) => ui
                 .global::<Backend>()
-                .set_scene_save_error(format!("Couldn't delete it: {e}").into()),
+                .set_scene_save_error(format!("Couldn't delete {name:?}: {e}").into()),
         }
     });
     let st = state.clone();
@@ -1163,6 +1168,7 @@ pub fn connect(ui: &AppWindow) -> Connection {
             macro_saved(&before, &macros.view(), &update)
         };
         let Some(ui) = weak.upgrade() else { return };
+        let (was_above, at) = (above(&ui), place(&ui));
         // also one from the tray or `--scene`, which the page didn't send itself (#844, #915)
         if let Some((_, scene)) = under_way {
             ui.global::<Backend>().set_scene_summary(sent(&scene));
@@ -1191,7 +1197,6 @@ pub fn connect(ui: &AppWindow) -> Connection {
         let banner = message_shown(&ui);
         let away = shown_device(&ui).and_then(|d| away(&d));
         let running: Vec<SharedString> = devices.iter().filter(uploading).map(|d| d.id).collect();
-        let (was_above, at) = (above(&ui), place(&ui));
         match update {
             Update::Devices(list) => {
                 // any list, an empty one too, ends "Looking for devices…"

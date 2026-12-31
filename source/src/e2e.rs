@@ -2356,6 +2356,19 @@ async fn scenes_and_scrolling_steps() {
     until("asked", asks).await;
     press(&ui, "scenes/confirm");
     until("replaced again", says_saved).await;
+    // "Saved" doesn't stand beside a refusal (#1186)
+    let conf = rgbgui::config::file_path(rgbgui::config::SCENES).unwrap();
+    let as_saved = std::fs::read_to_string(&conf).unwrap();
+    let by_hand = as_saved.replace("0a0b0c", "0a0b0d");
+    assert_ne!(by_hand, as_saved);
+    std::fs::write(&conf, by_hand).unwrap();
+    press(&ui, "scenes/save");
+    let refusal = || ui.global::<Backend>().get_scene_save_error();
+    until("refused", || !refusal().is_empty()).await;
+    until("no Saved", || !says_saved()).await;
+    std::fs::write(&conf, as_saved).unwrap();
+    press(&ui, "scenes/save");
+    until("saved after all", says_saved).await;
     set(&ui, "scenes/save-name", "e2e-dar");
     until("another name", || !says_saved()).await;
     // a save under the name of a scene the app can't read is refused, and changes nothing (#405)
@@ -2456,6 +2469,8 @@ async fn scenes_and_scrolling_steps() {
     })
     .await;
     scenes_page_stays(&ui).await;
+    scenes_page_clicks(&ui).await;
+    results_keep_focus_in_sight(&ui).await;
     show_under_a_name_error(&ui).await;
     rgbgui::config::save_in(rgbgui::config::SCENES, "scenes", &Default::default()).unwrap();
     press(&ui, "device:mock:keyboard");
@@ -5244,6 +5259,103 @@ async fn show_under_a_name_error(ui: &AppWindow) {
     ui.window().set_size(size);
 }
 
+/// #1186: a double click on a button that asks leaves its question open, also at the window's lower
+/// edge, and a click on "Show" gives it the focus.
+async fn scenes_page_clicks(ui: &AppWindow) {
+    let backend = ui.global::<Backend>();
+    let size = ui.window().size();
+    let height = |h: f32| ui.window().set_size(slint::LogicalSize::new(1100.0, h));
+    let saved = rgbgui::scene::load_saved();
+    let name = backend.get_saved_scenes().row_data(0).unwrap().name;
+    backend.set_scene_kind(1);
+    backend.set_scene_a(slint::Color::from_rgb_u8(1, 2, 3)); // or there's nothing to replace
+    for id in ["scenes/save", "scenes/saved/0/delete"] {
+        for low in [false, true] {
+            height(6000.0);
+            backend.set_page_y(0.0);
+            set(ui, "scenes/save-name", &name);
+            sleep(PAUSE).await;
+            if low {
+                let e = element(ui, id);
+                height(e.absolute_position().y + e.size().height + 2.0);
+                sleep(PAUSE).await;
+            }
+            let at = middle(&element(ui, id));
+            for _ in 0..2 {
+                mouse(ui, at, true);
+                mouse(ui, at, false);
+            }
+            settled(ui).await;
+            assert!(find(ui, "scenes/confirm").is_some(), "{id}, {low}: closed");
+            key(ui, "\u{1b}");
+            assert!(find(ui, "scenes/confirm").is_none());
+        }
+    }
+    assert_eq!(rgbgui::scene::load_saved(), saved);
+    height(6000.0);
+    for id in ["scenes/apply", "scenes/saved/0/apply"] {
+        sleep(PAUSE).await;
+        single_click(ui, "scenes/save-name").await;
+        sleep(PAUSE).await;
+        single_click(ui, id).await;
+        let shown = || backend.get_scene_summary().contains("shown on");
+        until("shown", shown).await;
+        backend.set_scene_summary("".into());
+        key(ui, "\n");
+        until("shown again", shown).await;
+        assert!(find(ui, "scenes/confirm").is_none(), "{id}: Enter asks");
+    }
+    set(ui, "scenes/save-name", "");
+    ui.window().set_size(size);
+}
+
+/// #1186: the results of a scene come in above a control that has the focus: it stays in sight, and
+/// after a saved scene's own "Show" the list stays where it is.
+async fn results_keep_focus_in_sight(ui: &AppWindow) {
+    let backend = ui.global::<Backend>();
+    let size = ui.window().size();
+    for id in ["scenes/save-name", "scenes/saved/1/apply"] {
+        ui.window()
+            .set_size(slint::LogicalSize::new(1100.0, 6000.0));
+        backend.set_page_y(0.0);
+        backend.set_scene_results(Default::default());
+        backend.set_scene_summary("".into());
+        settled(ui).await;
+        sleep(PAUSE).await;
+        let end = || {
+            let e = element(ui, id);
+            e.absolute_position().y + e.size().height
+        };
+        let low = end() + 40.0; // room for "sent to the devices…"
+        ui.window().set_size(slint::LogicalSize::new(1100.0, low));
+        settled(ui).await;
+        crate::glue::PLACE.take(); // an earlier step's
+        let before = end();
+        single_click(ui, id).await;
+        if id == "scenes/save-name" {
+            backend.invoke_apply_scene();
+        }
+        until("the results", || {
+            backend.get_scene_results().row_count() > 0
+        })
+        .await;
+        // as the redraws do
+        let (was, times) = crate::glue::PLACE.take().expect("no redraw was asked for");
+        for _ in 0..times {
+            crate::glue::keep_place(ui, was);
+            frame(ui);
+            sleep(PAUSE).await;
+        }
+        assert!(end() <= low, "{id} ends at {}, below {low}", end());
+        if id != "scenes/save-name" {
+            assert_eq!(end(), before, "Show moved the list");
+        }
+    }
+    crate::glue::PLACE.take();
+    backend.set_page_y(0.0);
+    ui.window().set_size(size);
+}
+
 /// The Scenes page with a long list of saved scenes (#626): Show and Delete leave the list where it
 /// is, and its rows fit the narrowest window at twice the usual font.
 async fn scenes_page_stays(ui: &AppWindow) {
@@ -5256,6 +5368,11 @@ async fn scenes_page_stays(ui: &AppWindow) {
     // the first results come in above the list
     backend.set_scene_results(Default::default());
     backend.set_scene_summary("".into());
+    settled().await;
+    // wholly in sight with any font, or the click would bring it there
+    let shown = row(8, "apply").expect("row 8");
+    let end = shown.absolute_position().y + shown.size().height;
+    (ui.window()).set_size(slint::LogicalSize::new(1100.0, end + 10.0));
     settled().await;
     let before = y(8, "apply");
     assert!(before.is_some());
