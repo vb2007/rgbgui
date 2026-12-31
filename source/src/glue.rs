@@ -376,7 +376,8 @@ fn out_of_sight(ui: &AppWindow) -> Option<([f32; 2], LogicalRect)> {
         next = parent.parent_item(STOP);
     }
     if let Some(clip) = clip {
-        pane = pane.intersection(&clip)?;
+        // in a window too low for any of the page, its place in the page's pane counts
+        pane = pane.intersection(&clip).unwrap_or(clip);
     }
     let way = |start: f32, end: f32, from: f32, to: f32| {
         if end - start > to - from || start < from - 0.5 {
