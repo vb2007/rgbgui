@@ -795,12 +795,13 @@ pub fn connect(ui: &AppWindow) -> Connection {
         grid.clone(),
     );
     let (tx, worker) = worker::spawn(move |mut update| {
-        let (refused, under_way) = {
+        let (target, refused, under_way) = {
             let mut link = l.lock().unwrap();
+            let target = link.target(&update);
             let refused = link.refused(&update);
             link.replied(&update);
             link.keep_open_values(&mut update);
-            (refused, link.scene)
+            (target, refused, link.scene)
         };
         ps.lock().unwrap().observe(&update);
         gs.lock().unwrap().observe(&update);
@@ -830,6 +831,9 @@ pub fn connect(ui: &AppWindow) -> Connection {
         let Some(devices) = model.as_any().downcast_ref::<VecModel<Device>>() else {
             return;
         };
+        if let Some(said) = restored_again(&model, target.as_deref(), &update) {
+            ui.global::<Backend>().set_applied(said);
+        }
         let running: Vec<SharedString> = devices.iter().filter(uploading).map(|d| d.id).collect();
         match update {
             Update::Devices(list) => {
@@ -967,7 +971,9 @@ pub fn connect(ui: &AppWindow) -> Connection {
     backend.on_trigger(move |d, c| {
         s(d, c, Value::Trigger);
         if let Some(ui) = weak.upgrade() {
-            mark_pending(&ui.global::<Backend>().get_devices(), &l.lock().unwrap());
+            let backend = ui.global::<Backend>();
+            backend.set_applied("".into()); // or a second `restored_again` would stay silent
+            mark_pending(&backend.get_devices(), &l.lock().unwrap());
         }
     });
     scenes_page(ui, &link, &tray_state);
@@ -1168,6 +1174,28 @@ fn macro_saved(
     let taken = before.saving && !after.saving && !after.dirty;
     let theirs = before.device == d.id.as_str() && d.kind != model::DeviceKind::Mouse;
     (taken && theirs).then(|| format!("{}: saved", before.name).into())
+}
+
+/// What a screen reader hears when a restore ends with the result already on the page: its row
+/// stays as it is, so it isn't spoken by itself. Nothing after a refusal, which may have left the
+/// result of the one before. Call it before the update reaches `shown`.
+fn restored_again(
+    shown: &ModelRc<Device>,
+    target: Option<&str>,
+    update: &Update,
+) -> Option<SharedString> {
+    let Update::Device(d) = update else {
+        return None;
+    };
+    if target != Some("factory_restore") || d.status != Status::Ok {
+        return None;
+    }
+    let note = d.controls.iter().find(|c| c.id == "restore_note")?;
+    let Kind::Readout(text) = &note.kind else {
+        return None;
+    };
+    let old = find(shown, &d.id, "restore_note")?;
+    (old.text == text.as_str()).then(|| format!("{}: {text}", note.label).into())
 }
 
 /// Shows the macro editor's state, writing its step rows into the model already shown, so a
@@ -1503,15 +1531,22 @@ impl Link {
         }
     }
 
-    /// The control whose change this reply refuses, or "" where that isn't known: a scene's or a
-    /// restore's writes, a read that failed. `None` when it refuses nothing. Writes merge only
-    /// into a later one to the same control, whose number the reply has. Call it before `replied`.
-    fn refused(&self, update: &Update) -> Option<String> {
+    /// The control whose change this reply answers, where that's known: not a scene's or a
+    /// restore's writes. Writes merge only into a later one to the same control, whose number the
+    /// reply has. Call it before `replied`.
+    fn target(&self, update: &Update) -> Option<String> {
         let Update::Device(d) = update else {
             return None;
         };
         let target = self.targets.get(&d.seq).filter(|(id, _)| *id == d.id);
-        (d.status != Status::Ok).then(|| target.map_or(String::new(), |(_, c)| c.clone()))
+        target.map(|(_, control)| control.clone())
+    }
+
+    /// The control whose change this reply refuses, or "" where that isn't known (see `target`),
+    /// as for a read that failed. `None` when it refuses nothing.
+    fn refused(&self, update: &Update) -> Option<String> {
+        let refused = matches!(update, Update::Device(d) if d.status != Status::Ok);
+        refused.then(|| self.target(update).unwrap_or_default())
     }
 
     /// An update from before the last value sent to a control still has the old one. On the
@@ -2759,6 +2794,44 @@ mod tests {
         // the mouse's Status line says "Unsaved changes"
         assert_eq!(said(&sent, &done, reply("d", Mouse)), None);
         assert_eq!(said(&sent, &done, reply("other", Keyboard)), None);
+    }
+
+    #[test]
+    fn a_restore_with_the_same_result_is_said_again() {
+        let reply = |id: &str, status, note: &str| worker::DeviceState {
+            id: id.into(),
+            name: "D".into(),
+            kind: model::DeviceKind::Keyboard,
+            status,
+            unsaved: None,
+            controls: vec![model::Control::new(
+                "restore_note",
+                "Restore",
+                Kind::Readout(note.into()),
+            )],
+            seq: 1,
+            version: 0,
+        };
+        let same = "Nothing differs from the backup";
+        let shown = super::model([device(reply("d", Status::Ok, same))]);
+        let said = |target, state| restored_again(&shown, target, &Update::Device(state));
+        let restore = Some("factory_restore");
+        let again = said(restore, reply("d", Status::Ok, same));
+        assert_eq!(
+            again.as_deref(),
+            Some("Restore: Nothing differs from the backup")
+        );
+        // a new result is spoken by its row, a refusal by the banner
+        assert_eq!(
+            said(restore, reply("d", Status::Ok, "Changes restored: 1")),
+            None
+        );
+        let refused = Status::Refused("still loading".into());
+        assert_eq!(said(restore, reply("d", refused, same)), None);
+        // another control's reply, one that isn't known, a device that shows no result yet
+        assert_eq!(said(Some("brightness"), reply("d", Status::Ok, same)), None);
+        assert_eq!(said(None, reply("d", Status::Ok, same)), None);
+        assert_eq!(said(restore, reply("other", Status::Ok, same)), None);
     }
 
     #[test]
