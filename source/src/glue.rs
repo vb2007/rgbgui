@@ -2032,6 +2032,9 @@ struct Link {
     abandon: bool,
 }
 
+/// Said after a "Fill all" of the keys while its colours are only on the page.
+const NOT_SENT: &str = "; Apply key colours sends them";
+
 /// One "Apply to selected keys": a run of per-key writes to one device (key-map actions, or
 /// one value for several keys). A refusal in it stays on the banner while the rest of the batch
 /// runs, so the next key's success doesn't hide it, and after that until a later command
@@ -2219,7 +2222,7 @@ impl Link {
         let plural = if n == 1 { "" } else { "s" };
         // the AK820, the one real device with such keys, has none of it until then
         let then = match control.kind {
-            ControlKind::PerKey => "; Apply key colours sends them",
+            ControlKind::PerKey => NOT_SENT,
             _ => "",
         };
         self.batch_says(
@@ -2340,6 +2343,14 @@ impl Link {
                                 && d.controls.iter().any(save)
                             {
                                 self.applied.push_str("; Save to mouse stores it");
+                            }
+                            // The colours the keys had already leave nothing to apply. Not asked
+                            // of Apply: it's also off for 10 s after an upload.
+                            let discard = |c: &model::Control| {
+                                c.enabled && c.id.split('@').next() == Some("keys_discard")
+                            };
+                            if !d.controls.iter().any(discard) {
+                                self.applied = self.applied.replace(NOT_SENT, "");
                             }
                         }
                     }
@@ -5671,6 +5682,34 @@ mod tests {
             link.batches["keyboard"].applied,
             "Key colours: filled 2 keys; Apply key colours sends them"
         );
+        // what is said once it has run: nothing to apply if the keys had that colour already
+        for (id, enabled, said) in [
+            ("keys_discard", false, "Key colours: filled 2 keys"),
+            (
+                "keys_discard@2",
+                true,
+                "Key colours: filled 2 keys; Apply key colours sends them",
+            ),
+        ] {
+            link.batches.clear();
+            link.fill("keyboard", &keys, rgb(Color::from_rgb_u8(0, 0, 255)));
+            let discard = model::Control {
+                enabled,
+                ..model::Control::new(id, "Discard key colours", Kind::Action)
+            };
+            link.replied(&Update::Device(worker::DeviceState {
+                id: "keyboard".into(),
+                name: String::new(),
+                kind: model::DeviceKind::Keyboard,
+                status: Status::Ok,
+                unsent: false,
+                unsaved: None,
+                controls: vec![discard],
+                seq: link.sent,
+                version: 0,
+            }));
+            assert_eq!(std::mem::take(&mut link.applied), said);
+        }
     }
 
     /// From rgbgui-92: a refusal in the middle of an "Apply to selected keys" stays on the
