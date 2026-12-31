@@ -1562,7 +1562,8 @@ fn record_callbacks(ui: &AppWindow, state: &Arc<Mutex<MacroState>>) {
                     let place = match event {
                         WindowEvent::Resized(size) => before_resize(&ui, size.width, size.height),
                         _ => {
-                            close_popups(&ui); // the resize would, but the place needs the opener
+                            // a maximized window gets smaller by that without a new size in pixels
+                            close_popups(&ui);
                             place(&ui)
                         }
                     };
