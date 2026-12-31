@@ -58,6 +58,9 @@ component StepRow inherits Rectangle {
     private property <bool> stack-press: root.has-press && self.width < fields.preferred-width + 6px + press-ruler.min-width;
     private property <length> first-line: fields.preferred-width + (root.has-press && !root.stack-press ? 6px + press-ruler.min-width : 0px);
     private property <bool> one-line: self.width >= root.first-line + 6px + moves.preferred-width;
+    // ↑ ↓ ✕ go under Press/Release where they'd lie on it (a narrow window as well, #1053)
+    private property <length> press-x: number.width + kind-box.width + 2 * 6px;
+    private property <bool> stack-moves: root.stack-press && !root.one-line && self.width < root.press-x + press-ruler.min-width + 6px + moves.preferred-width;
 
     function set(s: MacroStep) {
         Backend.macro-set-step(root.index, s);
@@ -82,7 +85,7 @@ component StepRow inherits Rectangle {
 
     VerticalLayout {
         // room under the fields for Press/Release and ↑ ↓ ✕, when they go there
-        padding-bottom: root.stack-press || !root.one-line ? 6px + max(root.stack-press ? press-ruler.preferred-height : 0px, root.one-line ? 0px : moves.preferred-height) : 0px;
+        padding-bottom: root.stack-press || !root.one-line ? 6px + max(root.stack-press ? press-ruler.preferred-height : 0px, root.one-line ? 0px : moves.preferred-height) + (root.stack-moves ? 6px + press-ruler.preferred-height : 0px) : 0px;
 
         fields := HorizontalLayout {
             spacing: 6px;
@@ -275,9 +278,10 @@ component StepRow inherits Rectangle {
     }
 
     // beside the fields, centred on their line; or under the key or button, on the bottom line
+    // or the one above it
     if root.has-press: PressBox {
-        x: root.stack-press ? number.width + kind-box.width + 2 * 6px : fields.preferred-width + 6px;
-        y: root.stack-press ? root.height - self.height : (fields.height - self.height) / 2;
+        x: root.stack-press ? root.press-x : fields.preferred-width + 6px;
+        y: root.stack-press ? root.height - self.height - (root.stack-moves ? moves.height + 6px : 0px) : (fields.height - self.height) / 2;
         width: self.min-width;
         height: self.preferred-height;
         enabled: root.enabled;
