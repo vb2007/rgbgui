@@ -125,6 +125,9 @@ pub const MAX_SAVED: usize = 20;
 /// At most this many saved scenes in the tray menu; the rest are on the page.
 pub const TRAY_SAVED: usize = 10;
 
+/// What a saved scene's name has to be, in words (see `valid_name`).
+pub const NAME_SHAPE: &str = "1–24 lower-case letters, digits or dashes, starting with a letter";
+
 /// Whether `name` may name a saved scene: 1–24 characters from `a-z`, `0-9` and `-`,
 /// starting with a letter, and not a scene of its own (`off`, `white`, `rainbow`). So a name
 /// is a safe settings key, socket word and shell argument, and never reads as a scene.
@@ -134,9 +137,7 @@ pub fn valid_name(name: &str) -> Result<(), String> {
         .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
     let starts = name.bytes().next().is_some_and(|b| b.is_ascii_lowercase());
     if !(1..=24).contains(&name.len()) || !ok_chars || !starts {
-        return Err(format!(
-            "{name:?} isn't a scene name: 1–24 lower-case letters, digits or dashes, starting with a letter"
-        ));
+        return Err(format!("{name:?} isn't a scene name: {NAME_SHAPE}"));
     }
     if parse(name).is_ok() {
         return Err(format!("{name:?} is a built-in scene"));

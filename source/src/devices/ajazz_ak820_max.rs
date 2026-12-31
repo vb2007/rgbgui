@@ -1469,9 +1469,7 @@ pub fn controls_for(revision: &str, state: &State, host: &Host) -> Vec<Control> 
             .filter(|c| HALL_PER_KEY.contains(&c.id.as_str()))
         {
             c.enabled = false;
-            if c.id == "hall_dks" {
-                c.unavailable = Some("pick the Custom switch preset first".into());
-            }
+            c.unavailable = Some("pick the Custom preset on Layer 1 first".into());
         }
     }
     // always present, so the row keeps its controls (and open popups) across preset changes
@@ -1491,7 +1489,7 @@ pub fn controls_for(revision: &str, state: &State, host: &Host) -> Vec<Control> 
         for c in &mut controls {
             if LAYER0_CONTROLS.contains(&c.id.as_str()) {
                 c.enabled = false;
-                if c.id == "hall_dks" {
+                if HALL_PER_KEY.contains(&c.id.as_str()) {
                     c.unavailable = Some("pick Layer 1 under \"Active key layer\" first".into());
                 }
             } else if HALL_PER_KEY.contains(&c.id.as_str()) {
@@ -6644,6 +6642,13 @@ mod tests {
                 .iter()
                 .all(|id| !c.iter().find(|c| c.id == *id).expect(id).enabled)
         );
+        // a screen reader hears why at each key; the preset itself would show it on the page
+        let on = |state: &State| {
+            let c = controls_for("1.13", state, &Host::default());
+            let why = |id: &str| c.iter().find(|c| c.id == id).unwrap().unavailable.clone();
+            HALL_PER_KEY.iter().all(|id| why(id).is_some()) && why("hall_preset").is_none()
+        };
+        assert!(on(&state));
         let state = State {
             hall_preset: CUSTOM_PRESET,
             ..state
@@ -6768,7 +6773,7 @@ mod tests {
             ..state.clone()
         };
         let c = controls_for("1.13", &preset, &Host::default());
-        assert!(why(&c).contains("Custom switch preset"), "{}", why(&c));
+        assert!(why(&c).contains("Custom preset on Layer 1"), "{}", why(&c));
         assert!(
             enabled("brightness") && enabled("effect"),
             "lighting has no layer"

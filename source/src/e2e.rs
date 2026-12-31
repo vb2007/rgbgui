@@ -822,7 +822,14 @@ async fn controls_and_macros_steps() {
     press(&ui, "mock:keyboard/layer1/7");
     by_label(&ui, "A key combination").invoke_accessible_default_action();
     by_label(&ui, "1 key selected, the combination is empty"); // there's no action to pick (#1057)
+    // the line above the list may be out of sight, so what it says is spoken from elsewhere (#1091)
+    let heard = |line: &'static str| {
+        let backend = ui.global::<Backend>();
+        until(line, move || backend.get_applied() == line)
+    };
+    heard("No keys yet: pick a key and add it (up to 3).").await;
     pick_key("l shift", "L Shift");
+    heard("L Shift").await;
     // a key that's in it can't be added again, nor any key once it's full (#906)
     let add_off = |why: &str| {
         let add = by_label(&ui, "Add the picked key to the Layer 1 key combination");
@@ -844,6 +851,7 @@ async fn controls_and_macros_steps() {
     by_label(&ui, "L Shift + Z + X (full)");
     by_label(&ui, "Remove the last key from the Layer 1 key combination")
         .invoke_accessible_default_action();
+    heard("L Shift + Z").await;
     by_label(
         &ui,
         "Apply the picked action to the keys selected in Layer 1",
@@ -1676,6 +1684,22 @@ async fn popups_mouse_and_closing_steps() {
         assert_eq!(heard(), "", "or it stays silent the second time");
         until("none selected, said", || heard() == "No buttons selected").await;
     }
+    // it also hears how something ended, wherever that line is, but not of a page that isn't
+    // shown, nor the line of a page that opens (#1091)
+    let trigger = |id: &str| {
+        let backend = ui.global::<Backend>();
+        backend.invoke_trigger("mock:mouse".into(), id.into());
+    };
+    let status = || control(&ui, "mock:mouse", "status").text;
+    trigger("save");
+    until("saved, said", || heard() == "Status: Saved").await;
+    roundtrip(&ui, "mock:mouse", "dpi", "900").await;
+    until("unsaved, said", || heard() == "Status: Unsaved changes").await;
+    select(&ui, "mock:keyboard").await;
+    trigger("save");
+    until("saved unseen", || status() == "Saved").await;
+    select(&ui, "mock:mouse").await;
+    assert_eq!(heard(), "");
     // the key also changes locally at once; check it survives the device's next reply
     roundtrip(&ui, "mock:mouse", "dpi", "800").await;
     assert_eq!(left(), "Right click");
@@ -2130,11 +2154,20 @@ async fn scenes_and_scrolling_steps() {
         "{tall:?}"
     );
     font(None);
-    set(&ui, "scenes/save-name", "Bad Name");
-    until("name refused", || {
-        description("scenes/save-name").is_some_and(|d| d.contains("isn't a scene name"))
+    // the rule is heard before a name is typed, and once when the name breaks it (#1091)
+    let rule = rgbgui::scene::NAME_SHAPE;
+    set(&ui, "scenes/save-name", "");
+    until("the rule", || {
+        description("scenes/save-name").as_deref() == Some(rule)
     })
     .await;
+    for name in ["Bad", "Bad Name"] {
+        set(&ui, "scenes/save-name", name);
+        until("name refused", || {
+            description("scenes/save-name") == Some(format!("This isn't a scene name: {rule}"))
+        })
+        .await;
+    }
     set(&ui, "scenes/save-name", "e2e-dark");
     until("name accepted", || {
         description("scenes/save-name").as_deref() == Some("")
@@ -2219,6 +2252,8 @@ async fn scenes_and_scrolling_steps() {
     press(&ui, "scenes/confirm");
     until("deleted", || find(&ui, "scenes/saved/0/apply").is_none()).await;
     assert!(rgbgui::scene::load_saved().is_empty());
+    let heard = || ui.global::<Backend>().get_applied();
+    until("deleted, said", || heard() == "e2e-dark: deleted").await;
     // at the cap a new name is refused; a delete frees a place, and the message goes away
     for i in 0..rgbgui::scene::MAX_SAVED {
         set(&ui, "scenes/save-name", &format!("s{i:02}"));
@@ -2232,6 +2267,8 @@ async fn scenes_and_scrolling_steps() {
         })
         .await;
     }
+    let last = format!("s{:02}: saved", rgbgui::scene::MAX_SAVED - 1);
+    until("saved, said", || heard() == last.as_str()).await;
     set(&ui, "scenes/save-name", "one-more");
     until("cap refused", || {
         description("scenes/save-name").is_some_and(|d| d.contains("saved already"))

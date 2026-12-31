@@ -14,7 +14,8 @@ export component KeyboardEditor inherits VerticalLayout {
     // in-out so a paint or selection shows at once: index writes go into the shared model.
     in-out property <[Key]> keys;
     in property <bool> enabled: true;
-    // Why it's off: shown in the line under the keys, so nothing moves when it comes or goes.
+    // Why it's off, for a screen reader at each key. A key map shows it in the line under the keys
+    // too, so nothing moves when it comes or goes.
     in property <string> unavailable;
     in property <string> aid; // accessible-id prefix: <device>/<control>
     in property <string> label; // the control's label, for accessible names
@@ -486,7 +487,7 @@ export component KeyboardEditor inherits VerticalLayout {
     // Small keys cut their name and value short: the key under the pointer, else the one
     // under the keyboard cursor, shows here in full.
     if root.keys.length > 0: Text {
-        text: root.unavailable != "" ? "Unavailable: " + root.unavailable : root.keys[root.shown].name + ": " + root.value-of(root.keys[root.shown]) + (root.keys[root.shown].pending ? " (change being written)" : "");
+        text: root.unavailable != "" && root.action-mode ? "Unavailable: " + root.unavailable : root.keys[root.shown].name + ": " + root.value-of(root.keys[root.shown]) + (root.keys[root.shown].pending ? " (change being written)" : "");
         color: Theme.muted;
         wrap: word-wrap;
     }

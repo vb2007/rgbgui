@@ -93,11 +93,10 @@ export struct Control {
         disabled: bool,
     // why it's disabled: spoken with its name, and shown once per group, through the
     // group-note on the first of them that is (glue.rs note_unavailable); a key-map and a
-    // key-grid show it under their keys instead
+    // key-grid show it under their keys instead, and a per-key-value only speaks it
         unavailable: string,
         group-note: string,
         copyable: bool, // a readout with a command to run: its text can be selected
-        announced: bool, // a readout whose changes a screen reader speaks
     // what it does or costs, shown under its row
         help: string,
         unknown: bool,
@@ -394,6 +393,9 @@ export global Backend {
         // Why a name can't be saved, or "" when it can. Pass the saved count, so a binding is
         // evaluated again when the list changes (a delete frees a place).
         pure callback scene-name-check(string, int) -> string;
+        // The name field's description for a screen reader: the rule before a name is typed, then
+        // the error of the name (from scene-name-check).
+        pure callback scene-name-spoken(string, string) -> string;
         // The saved scene with this name, or -1.
         pure callback scene-saved-index(string) -> int;
         callback save-scene(string); // saves the scene above under a name (replacing one)

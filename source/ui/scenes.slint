@@ -291,7 +291,7 @@ export component ScenesPage inherits Rectangle {
                             placeholder-text: "Name, for example evening";
                             accessible-id: "scenes/save-name";
                             accessible-label: "Scene name";
-                            accessible-description: root.name-error;
+                            accessible-description: Backend.scene-name-spoken(name.text, root.name-error);
                             // an old refusal is about another name
                             edited => {
                                 Backend.scene-save-error = "";
