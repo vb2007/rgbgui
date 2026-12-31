@@ -1231,7 +1231,8 @@ impl SteamController {
             .group(ADVANCED)
             .help(
                 "The LED and settings stay until the controller powers off, with no need to hold \
-                 it. Outside Steam the controller works as a gamepad, but not as a mouse.",
+                 it. \"—\" means not known, as after a start of RGB GUI or once the controller was \
+                 off: set a value to see it. Outside Steam the controller works as a gamepad, but not as a mouse.",
             ));
             out.push(
                 Control::new(

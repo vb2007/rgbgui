@@ -210,6 +210,10 @@ const BALANCED: usize = 2;
 
 const NO_FANS: &str = "the fan helper found no fan it can control. After an update of the NVIDIA \
      driver, restart the PC; otherwise see: journalctl -u rgbgui-fand";
+/// Also after a line of fans.conf that can't be read. A readout starts with a capital here, which a
+/// file's name mustn't.
+const UNSAVED: &str = "a restart may change what is set here, as fans.conf couldn't be read or \
+     saved. Picking a fan's curve again tries to save it";
 /// The same words at every try, so that a screen reader isn't told again.
 const SILENT: &str = "the fan helper isn't answering";
 const FAN: &str = "fand:";
@@ -619,7 +623,11 @@ fn fan_control(socket: &Path, heard: &mut Heard) -> Vec<Control> {
             Control::new(&format!("{FAN}{id}.state"), "State", Kind::Readout(state)).group(&group),
         );
     }
-    // last, so that it moves no fan's sliders when it comes and goes
+    // last, so that they move no fan's sliders when they come and go
+    if status["unsaved"] == true && out.iter().any(|c| c.id.ends_with(CURVE)) {
+        let kind = Kind::Readout(UNSAVED.into());
+        out.push(Control::new("fand:unsaved", "Saved curves", kind).group(GROUP));
+    }
     if silent {
         let e = io::Error::new(
             io::ErrorKind::TimedOut,
@@ -2220,17 +2228,24 @@ mod tests {
         let sock = real_helper("unsaved", false, 1.0);
         let mut f = fans_at(sock.path());
         let mut set = |end, v| f.set(&format!("fand:nvml@0000:01:00.0/fan0.curve{end}"), &v);
+        let told = || {
+            let page = shown_fans(&fan_control(&sock.path()));
+            page.contains(&row("Fan control", "Saved curves", UNSAVED))
+        };
         set("", Value::Index(CUSTOM)).unwrap();
+        assert!(!told());
         let (conf, tmp) = (sock.dir.join("fans.conf"), sock.dir.join("fans.tmp"));
         fs::create_dir(&tmp).unwrap(); // in the way of every save, also for root
         for (end, v) in [(".80", Value::Number(95.0)), ("", Value::Index(CUSTOM))] {
             let e = set(end, v).unwrap_err().to_string();
             assert!(e.contains("isn't kept"), "{end}: {e}");
+            assert!(told(), "{end}");
         }
         fs::remove_dir(&tmp).unwrap();
         assert!(!fs::read_to_string(&conf).unwrap().contains("80:95"));
         set("", Value::Index(CUSTOM)).unwrap();
         assert!(fs::read_to_string(&conf).unwrap().contains("80:95"));
+        assert!(!told());
     }
 
     /// #840: Custom picked for it tries the same curve again, not Balanced's.
