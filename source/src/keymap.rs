@@ -137,6 +137,8 @@ const WORDS: &[(&str, &[&str])] = &[
     ("R Ctrl", &["right control"]),
     ("L Win", &["left windows", "left super", "left meta"]),
     ("R Win", &["right windows", "right super", "right meta"]),
+    // "alt" is L Alt's too, or R Alt would come first: Enter takes the left key
+    ("L Alt", &["alt"]),
     ("R Alt", &["alt gr", "altgr"]),
     ("Bright +", &["brightness up", "brighter"]),
     ("Bright -", &["brightness down", "darker"]),
@@ -161,8 +163,8 @@ const WORDS: &[(&str, &[&str])] = &[
     ("Mouse left", &["left click", "left button"]),
     ("Mouse right", &["right click", "right button"]),
     ("Mouse middle", &["middle click", "middle button", "wheel click"]),
-    ("Mouse back", &["back button", "browser back"]),
-    ("Mouse forward", &["forward button", "browser forward"]),
+    ("Mouse back", &["back button"]),
+    ("Mouse forward", &["forward button"]),
     ("Wheel up", &["scroll up"]),
     ("Wheel down", &["scroll down"]),
     ("Power", &["shut down", "shutdown", "turn off"]),
@@ -214,10 +216,11 @@ fn words(item: &str) -> impl Iterator<Item = String> {
         .map(|name| name.to_lowercase())
 }
 
-/// The indices of `items` that contain `query` in their name or `words`, ignoring case; all
-/// of them for an empty query. An exact match comes first, then those that start with the query:
-/// Enter takes the first one, and "space" is also in "backspace" (#888). Of two equal ones the
-/// name goes before the word: the mouse has "Browser back" and "Back".
+/// The indices of `items` that contain `query` in their name, or in `words` from the start of a
+/// word ("end" isn't "suspend", #976), ignoring case; all of them for an empty query. An exact
+/// match comes first, then those that start with the query: Enter takes the first one, and "up"
+/// is also in "PgUp" (#888). Of two equal ones the name goes before the word: the mouse has
+/// "Browser back" and "Back".
 pub fn filter(items: &[SharedString], query: &str) -> Vec<i32> {
     let query = query.trim().to_lowercase();
     let rank = |name: String| match name.find(&query)? {
@@ -227,7 +230,11 @@ pub fn filter(items: &[SharedString], query: &str) -> Vec<i32> {
     };
     let best = |item: &SharedString| {
         let name = rank(item.to_lowercase()).map(|r| (r, false));
-        let word = words(item).filter_map(rank).min().map(|r| (r, true));
+        let word = words(item)
+            .filter(|w| w.starts_with(&query) || w.contains(&format!(" {query}")))
+            .filter_map(rank)
+            .min()
+            .map(|r| (r, true));
         name.into_iter().chain(word).min()
     };
     let mut found: Vec<((i32, bool), i32)> = (items.iter().zip(0..))
@@ -347,7 +354,7 @@ mod tests {
                 assert_eq!(found(&word)[0], name.as_str(), "{word}");
             }
         }
-        assert_eq!(found("space"), ["Space", "Bksp"]);
+        assert_eq!(found("space"), ["Space"]);
         assert_eq!(found("cap")[0], "Caps", "not Esc, from \"escape\"");
         for (start, _) in LONG_STARTS {
             assert!(names.iter().any(|n| n.starts_with(start)), "{start}");
@@ -389,6 +396,7 @@ mod tests {
             ("super", &["L Win", "R Win"]),
             ("windows", &["L Win", "R Win"]),
             ("control", &["L Ctrl", "R Ctrl"]),
+            ("alt", &["L Alt", "R Alt"]),
             ("arrow", &["Right", "Left", "Down", "Up"]),
             ("browser", &["Web", "Back", "Forward"]),
             ("calculator", &["Calc"]),
@@ -413,10 +421,20 @@ mod tests {
             "volume",
             "mute",
             "backspace",
-            "browser home",
+            "browser",
             "arrow",
         ] {
             assert_eq!(found(&map, key), [""; 0], "{key}");
+        }
+        // nor is any other name or word of a key, but for those that the mouse's buttons and wheel
+        // have in their names, and single characters
+        let by_name = ["left", "right", "up", "down", "back", "forward"];
+        for key in &keys {
+            for query in words(key).chain([key.to_lowercase()]) {
+                if query.len() > 1 && !by_name.contains(&query.as_str()) {
+                    assert_eq!(found(&map, &query), [""; 0], "{query}");
+                }
+            }
         }
         for (query, first) in [
             ("wheel up", "Scroll up"),
