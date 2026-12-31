@@ -620,9 +620,9 @@ pub fn page(eq: &Eq, status: Status, error: Option<&str>, missing: Option<&str>)
         Control::new("status", "Status", Kind::Readout(text)),
         Control::new("equalizer", "Equalizer", Kind::Toggle(Some(eq.on)))
             .help(
-                "Makes everything up to 10 dB quieter, so that nothing distorts. If you turned the \
-                 volume up, turn it down before you switch this off. Works while RGB GUI runs, \
-                 also in the tray.",
+                "Turns on the preset and the bass boost below. Makes everything up to 10 dB quieter, \
+                 so that nothing distorts. If you turned the volume up, turn it down before you \
+                 switch this off. Works while RGB GUI runs, also in the tray.",
             )
             .unavailable(missing),
         Control::new(
@@ -633,7 +633,7 @@ pub fn page(eq: &Eq, status: Status, error: Option<&str>, missing: Option<&str>)
                 index: Some(eq.preset),
             },
         )
-        .help("Warm softens the treble, Bright lifts it, and Voice brings speech forward.")
+        .help("Warm softens the treble, Bright lifts it, and Voice brings speech forward and lowers the bass.")
         .unavailable(missing),
         Control::new(
             "bass",

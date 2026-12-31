@@ -65,6 +65,8 @@ struct Unread {
 pub type Settings = BTreeMap<String, String>;
 type Sections = BTreeMap<String, Settings>;
 
+/// The first line of every file a save writes (#1061). Each release's `parse` skips it.
+const HEADER: &str = "# Written by RGB GUI. Comments you add here aren't kept.\n";
 const CALIBRATION: &str = "calibration.conf";
 /// The settings restored on reconnect (#82).
 pub const SETTINGS: &str = "settings.conf";
@@ -325,7 +327,11 @@ fn write_section(path: &Path, device_id: &str, settings: &Settings) -> io::Resul
     remove_leftovers(file);
     // The new file is whole on the disk before anything is replaced, and the old one stays
     // until the last rename: a crash or a full disk loses neither it nor its .bak.
-    let new = write_temp(file, path, format(&sections).as_bytes())?;
+    let new = write_temp(
+        file,
+        path,
+        (HEADER.to_owned() + &format(&sections)).as_bytes(),
+    )?;
     let copy = copy.filter(|_| path.exists());
     let copied = match &copy {
         Some(copy) => fs::read(path).and_then(|old| {
@@ -690,6 +696,21 @@ mod tests {
             saved > 100 && refused > 100 && read > 100,
             "{saved} {refused} {read}"
         );
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn each_save_says_once_that_comments_arent_kept() {
+        let path = dir("header").join(SCENES);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "# mine\n[scenes]\nday=rainbow\n").unwrap();
+        let bak = || fs::read_to_string(backup_path(&path)).unwrap();
+        for (n, was) in [("1", "# mine\n"), ("2", HEADER), ("3", HEADER)] {
+            save_to(&path, "scenes", &settings(&[("n", n)])).unwrap();
+            let text = fs::read_to_string(&path).unwrap();
+            assert_eq!(text, format!("{HEADER}[scenes]\nn={n}\n\n"));
+            assert!(bak().starts_with(was) && bak().matches('#').count() == 1);
+        }
         fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
@@ -1157,7 +1178,7 @@ mod tests {
         let good = settings(&[("logo.effect", "choice:Static")]);
         save_to(&path, "dev", &good).unwrap();
         save_to(&path, "dev", &Settings::new()).unwrap();
-        assert_eq!(fs::read_to_string(&path).unwrap(), "");
+        assert_eq!(fs::read_to_string(&path).unwrap(), HEADER);
         assert_eq!(load_from(&path, "dev"), Settings::new());
         save_to(&path, "app", &settings(&[("a", "1")])).unwrap();
         assert_eq!(load_from(&path, "dev"), Settings::new());

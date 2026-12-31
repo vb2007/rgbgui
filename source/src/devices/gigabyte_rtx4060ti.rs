@@ -251,16 +251,22 @@ fn initial_state() -> Vec<Control> {
                 options: MODES.iter().map(|m| m.to_string()).collect(),
                 index: None,
             },
+        )
+        .help(
+            "The card can't report its lighting: \"\u{2014}\" means not known. Your first change also \
+             sets Static and full brightness, unless you choose those yourself.",
         ),
         Control::new("color", "Colour", Kind::Color(None)),
         Control::new("speed", "Speed", slider(SPEED_MAX as f32)),
         Control::new("brightness", "Brightness", slider(BRIGHTNESS_MAX as f32)),
         Control::new("raw_color", "Raw colour", Kind::Toggle(Some(false))).help(
-            "Sends the colour exactly as chosen. Off, it's dimmed as Gigabyte Control Center does.",
+            "Off, colours are dimmed to 60\u{a0}% or less, as in Gigabyte Control Center. On, they're \
+             sent exactly as chosen, so they're brighter.",
         ),
         Control::new("save", "Save to card", Kind::Action)
             .group(CARD)
-            .help("Keeps the lighting through a power-off."),
+            .help("Keeps the lighting through a power-off. Changes you don't save are gone after one, and \
+                 the card shows what was saved last."),
     ]
 }
 

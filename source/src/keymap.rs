@@ -29,6 +29,9 @@ pub fn chord_text(usages: &[u32]) -> String {
 /// same thing on the devices that have both.
 pub fn parse_action(text: &str, options: &[String], max_keys: usize) -> Option<Action> {
     let text = text.trim();
+    if text.is_empty() {
+        return None; // not an option without a name
+    }
     if let Some(i) = options.iter().position(|o| o == text) {
         return Some(Action::Named(i));
     }
@@ -160,6 +163,7 @@ const WORDS: &[(&str, &[&str])] = &[
     ("Disabled", &["nothing", "no action"]),
     ("Base layer", &["default"]),
     ("The key's own function", &["default", "normal"]),
+    ("The button's own function", &["default", "normal", "factory"]),
     ("Mouse left", &["left click", "left button"]),
     ("Mouse right", &["right click", "right button"]),
     ("Mouse middle", &["middle click", "middle button", "wheel click"]),
@@ -220,7 +224,7 @@ fn words(item: &str) -> impl Iterator<Item = String> {
 /// word ("end" isn't "suspend", #976), ignoring case; all of them for an empty query. An exact
 /// match comes first, then those that start with the query: Enter takes the first one, and "up"
 /// is also in "PgUp" (#888). Of two equal ones the name goes before the word: the mouse has
-/// "Browser back" and "Back".
+/// "Browser back" and "Back". An item without a name can't be picked here, and is left out.
 pub fn filter(items: &[SharedString], query: &str) -> Vec<i32> {
     let query = query.trim().to_lowercase();
     let rank = |name: String| match name.find(&query)? {
@@ -238,6 +242,7 @@ pub fn filter(items: &[SharedString], query: &str) -> Vec<i32> {
         name.into_iter().chain(word).min()
     };
     let mut found: Vec<((i32, bool), i32)> = (items.iter().zip(0..))
+        .filter(|(item, _)| !item.is_empty())
         .filter_map(|(item, i)| Some((best(item)?, i)))
         .collect();
     found.sort();
@@ -324,6 +329,7 @@ mod tests {
             .to_vec();
         assert_eq!(filter(&items, "vol"), vec![1, 2]);
         assert_eq!(filter(&items, ""), vec![0, 1, 2, 3]);
+        assert_eq!(filter(&["A", "", "B"].map(Into::into), ""), vec![0, 2]);
     }
 
     /// #858: the page's key picture says "Backspace" and "Left Ctrl".
@@ -376,7 +382,7 @@ mod tests {
                 .flat_map(|l| actions.options(*l))
                 .map(Into::into)
                 .collect(),
-            (g502::actions().into_iter().map(|(name, _)| name.into())).collect(),
+            g502::actions_names().into_iter().map(Into::into).collect(),
         ]
     }
 
@@ -448,7 +454,7 @@ mod tests {
         }
         // a name as typed still comes first, whatever words the others have
         for items in [&keys, &map, &buttons] {
-            for name in items {
+            for name in items.iter().filter(|n| !n.is_empty()) {
                 assert_eq!(found(items, name)[0], name.as_str());
             }
         }

@@ -13,6 +13,7 @@ use i_slint_backend_testing::{AccessibleRole, ElementHandle, ElementQuery};
 use slint::platform::PointerEventButton;
 use slint::{Color, ComponentHandle, Model, ModelRc, VecModel};
 use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 use std::task::{Poll, Waker};
 use std::time::{Duration, Instant};
@@ -820,6 +821,7 @@ async fn controls_and_macros_steps() {
     by_label(&ui, "Clear the key selection for Layer 1").invoke_accessible_default_action();
     press(&ui, "mock:keyboard/layer1/7");
     by_label(&ui, "A key combination").invoke_accessible_default_action();
+    by_label(&ui, "1 key selected, the combination is empty"); // there's no action to pick (#1057)
     pick_key("l shift", "L Shift");
     // a key that's in it can't be added again, nor any key once it's full (#906)
     let add_off = |why: &str| {
@@ -2127,6 +2129,12 @@ async fn scenes_and_scrolling_steps() {
     .await;
     press(&ui, "scenes/save");
     until("saved row", || find(&ui, "scenes/saved/0/apply").is_some()).await;
+    // the command stays when it's of use (#1060)
+    by_label(
+        &ui,
+        "The first 10 also show in the tray menu. For a keyboard shortcut, let your desktop run this \
+         command:\nrgbgui --scene <name>",
+    );
     assert_eq!(
         rgbgui::scene::load_saved(),
         [(
@@ -3001,13 +3009,54 @@ async fn popups_keep_the_page(ui: &AppWindow) {
     let low = e.absolute_position().y + e.size().height - 10.0;
     let slints = resize(1100.0, low);
     assert!(slints < 0.0, "Slint didn't scroll to the drop-down");
-    assert_eq!(page_y(), slints, "it went out of sight");
+    assert_eq!(page_y(), -10.0, "it isn't wholly in sight");
     resize(1100.0, 600.0);
     let at = away().await;
     for (width, height) in [(1100.0, 500.0), (960.0, 500.0), (1100.0, 600.0)] {
         assert_ne!(resize(width, height), at, "Slint left the page alone");
         assert_eq!(page_y(), at, "{width}x{height} scrolled the page");
     }
+    // a slider has its focus in a corner without a size: the whole of it stays in sight (#1052),
+    // also where the lines above it wrap anew, but not in a window lower than itself
+    ui.global::<Backend>().set_page_y(0.0);
+    resize(1100.0, 900.0);
+    let brightness = "mock:keyboard/brightness";
+    single_click(ui, brightness).await;
+    let end = || {
+        let e = element(ui, brightness);
+        e.absolute_position().y + e.size().height
+    };
+    let pane = 24.0 + 2.0; // under the page, and the ring around the slider
+    let from = end() + pane + 2.0;
+    resize(1100.0, from);
+    assert_eq!(page_y(), 0.0, "in sight, it scrolled the page");
+    // at once, and in small steps as an edge is dragged
+    for step in [40.0, 3.0] {
+        resize(1100.0, from);
+        ui.global::<Backend>().set_page_y(0.0);
+        for n in 1..=(40.0 / step) as i32 {
+            resize(1100.0, from - n as f32 * step);
+            let low = ui.window().size().height as f32;
+            assert!(end() <= low - pane + 1.0, "{} of {low}: cut off", end());
+        }
+        assert!(page_y() > -45.0, "{} is further than it needs", page_y());
+    }
+    // in a window without room for all of it, its top
+    resize(1100.0, from);
+    let e = element(ui, brightness);
+    let top = e.absolute_position().y;
+    ui.global::<Backend>().set_page_y(0.0);
+    let first = element(ui, MODE).absolute_position().y;
+    resize(1100.0, first + pane + e.size().height / 2.0);
+    let now = element(ui, brightness).absolute_position().y;
+    assert!(now < top && now >= first - pane, "its top is at {now}");
+    resize(1100.0, 600.0);
+    ui.global::<Backend>().set_page_y(0.0);
+    single_click(ui, MODE).await;
+    until("the list", || list().is_some()).await;
+    key(ui, "\u{1b}");
+    until("no list", || list().is_none()).await;
+    let at = away().await;
     // nor does showing the window, also when a second click comes before the first frame
     let shown = || {
         let (was, _) = crate::glue::PLACE.take().unwrap();
@@ -3041,6 +3090,28 @@ async fn popups_keep_the_page(ui: &AppWindow) {
     assert_eq!(page_y(), 0.0, "maximized again, the page moved");
     ui.window().set_maximized(false);
     crate::glue::SIZE.set(None);
+    ui.global::<Backend>().set_page_y(0.0);
+    // a text field clips its text: out of the page's sight, that isn't where the page ends
+    resize(1100.0, 6000.0);
+    sleep(PAUSE).await;
+    let field = || by_label(ui, "Search Layer 1 actions");
+    field().single_click(PointerEventButton::Left).await;
+    let low = field().absolute_position().y - 10.0;
+    resize(1100.0, low);
+    let (top, height) = (field().absolute_position().y, field().size().height);
+    assert!(page_y() < 0.0, "the field is out of sight");
+    assert!(
+        top > low - 100.0 && top + height <= low - 23.0,
+        "{top} of {low}"
+    );
+    // too low for any of the page: it waits in the page's pane, under the window's edge
+    resize(1100.0, 60.0);
+    let (top, height) = (field().absolute_position().y, field().size().height);
+    assert!(
+        top > 80.0 && top + height <= 136.0,
+        "{top} isn't in the pane"
+    );
+    resize(1100.0, 700.0);
     ui.global::<Backend>().set_page_y(0.0);
     ui.window().set_size(size);
 }
@@ -4536,7 +4607,7 @@ async fn show_under_a_name_error(ui: &AppWindow) {
 async fn scenes_page_stays(ui: &AppWindow) {
     let backend = ui.global::<Backend>();
     let size = ui.window().size();
-    (ui.window()).set_size(slint::LogicalSize::new(1100.0, 720.0));
+    (ui.window()).set_size(slint::LogicalSize::new(1100.0, 750.0));
     let row = |i: usize, button: &str| find(ui, &format!("scenes/saved/{i}/{button}"));
     let y = |i, button| row(i, button).map(|e| e.absolute_position().y);
     let settled = || settled(ui);
@@ -4765,6 +4836,10 @@ async fn large_font(ui: &AppWindow) {
     fits(ui, "mock:keyboard, built anew");
     barrier(ui).await;
     fits(ui, "mock:keyboard, after a reply");
+    macro_steps_apart(ui).await;
+    desktop_font(Some(29.33));
+    resize(960.0, 40000.0);
+    sleep(PAUSE).await; // the page takes no click right after it moved
     // every key of a picture wider than its box can be reached: the arrow keys, a sideways
     // wheel and a drag on its bar scroll it, and the wheel over it still scrolls the page
     let first = || {
@@ -4893,6 +4968,109 @@ async fn large_font(ui: &AppWindow) {
     assert!(whole < 500.0, "the banner fills the page: {whole} px");
     desktop_font(None);
     resize(1400.0, 6000.0);
+}
+
+/// The parts of a macro step never lie on each other or outside the step (#1053): every kind with
+/// its longest contents, also in a tile narrower than the page. With Macro 1 open.
+async fn macro_steps_apart(ui: &AppWindow) {
+    let backend = ui.global::<Backend>();
+    let was = backend.get_macro_edit();
+    let longest = |names: ModelRc<slint::SharedString>, codes: ModelRc<i32>| {
+        let all = names.iter().zip(codes.iter());
+        all.max_by_key(|(name, _)| name.chars().count()).unwrap().1
+    };
+    let key = longest(backend.get_keyboard_names(), backend.get_keyboard_codes());
+    let media = longest(backend.get_consumer_names(), backend.get_consumer_codes());
+    let step = |kind: i32, usage: i32| crate::MacroStep {
+        kind,
+        usage,
+        button: 5,
+        ms: 65535,
+        dx: -32768,
+        dy: -32768,
+        ..Default::default()
+    };
+    let steps: Vec<_> = [(0, 4), (0, key), (1, media), (2, 0), (3, 0), (4, 0), (5, 0)]
+        .map(|(kind, usage)| step(kind, usage))
+        .into();
+    let count = steps.len();
+    backend.set_macro_edit(crate::MacroEdit {
+        steps: ModelRc::new(VecModel::from(steps)),
+        ..was.clone()
+    });
+    // left, top, right, bottom
+    let place = |e: &ElementHandle| {
+        let (at, size) = (e.absolute_position(), e.size());
+        [at.x, at.y, at.x + size.width, at.y + size.height]
+    };
+    // each step's place, and its controls' by their names
+    let rows = || {
+        let mut rows = BTreeMap::new();
+        let found = ElementQuery::from_root(ui)
+            .match_descendants()
+            .match_inherits("StepRow")
+            .find_all();
+        for row in found {
+            // the search finds a row more than once
+            rows.entry(place(&row)[1] as i32).or_insert(row);
+        }
+        rows.into_values().map(|row| {
+            let mut parts = BTreeMap::new();
+            for e in row.query_descendants().match_descendants().find_all() {
+                let name = e.accessible_label().filter(|name| name.contains(" step "));
+                if let Some(name) = name {
+                    parts.entry(name.to_string()).or_insert_with(|| place(&e));
+                }
+            }
+            (place(&row), parts)
+        })
+    };
+    for (font, widths) in [
+        (30.0, &[600.0, 700.0, 800.0, 900.0, 960.0][..]),
+        (14.67, &[600.0, 960.0]),
+    ] {
+        desktop_font(Some(font));
+        for &width in widths {
+            ui.window()
+                .set_size(slint::LogicalSize::new(width, 40000.0));
+            backend.set_page_x(0.0);
+            settled(ui).await;
+            let right = rows().next().unwrap().0[2];
+            let mut seen = BTreeSet::new();
+            // what is past the page's edge isn't found: the page's left end, then its right one
+            for end in [0.0, (width - 24.0 - right).min(0.0)] {
+                backend.set_page_x(end);
+                settled(ui).await;
+                let at = format!("{font} px, {width} wide, page at {end}");
+                let mut above = 0.0;
+                let rows: Vec<_> = rows().collect();
+                assert_eq!(rows.len(), count, "{at}");
+                for (row, parts) in rows {
+                    assert!(row[1] >= above, "{at}: a step on the one above");
+                    above = row[3];
+                    for (i, (a, p)) in parts.iter().enumerate() {
+                        assert!(
+                            p[1] >= row[1] && p[3] <= row[3],
+                            "{at}: {a} not in its step"
+                        );
+                        for (b, q) in parts.iter().skip(i + 1) {
+                            let apart =
+                                p[2] <= q[0] || q[2] <= p[0] || p[3] <= q[1] || q[3] <= p[1];
+                            assert!(apart, "{at}: {a} {p:?} on {b} {q:?}");
+                        }
+                    }
+                    seen.extend(parts.into_keys());
+                }
+            }
+            // kind, ↑ ↓ ✕ of each; the fields of two keys, a media key, a button, a delay, a move
+            // and a wheel step
+            let all = 4 * count + 3 * 2 + 2 + 1 + 2 * 2;
+            assert_eq!(seen.len(), all, "{font} px, {width} wide: {seen:?}");
+        }
+    }
+    desktop_font(None);
+    backend.set_page_x(0.0);
+    backend.set_macro_edit(was);
 }
 
 /// Turns the mock's key layer off as the AK820 does with one that isn't loaded yet, or on again.

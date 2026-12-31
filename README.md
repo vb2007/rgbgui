@@ -229,7 +229,7 @@ On its cable (USB `046d:c08d`).
 
 - The active onboard profile: 5 DPI levels, the default and sniper level, report rate, the lighting of the DPI lights and the logo (effect, colour, period, brightness) and the 11 buttons (left click stays left click; only its G-Shift action can change)
 - "G-Shift buttons": what each button does while a button set to G-Shift is held, where the mouse reports them
-- Button actions: mouse buttons, DPI and profile functions, G-Shift, media, browser and system keys (such as browser back, calculator and lock screen), shortcuts (such as copy, Alt+Tab and new tab), a key with modifiers, or one of the macros 1–10
+- Button actions: mouse buttons, DPI and profile functions, G-Shift, media, browser and system keys (such as browser back, calculator and lock screen), shortcuts (such as copy, Alt+Tab and new tab), a key with modifiers, or one of the macros 1–10. "The button's own function" puts a button back to what the mouse's factory settings have for it.
 - Macros of keys, media keys, mouse buttons, delays, scrolling (also sideways) and pointer moves. Keys can be recorded, as in the keyboard's macros; media keys aren't recorded, so add them by hand. All were tried on the mouse; of the mouse buttons, only the left one.
 - The current DPI level, switching profiles and loading the factory settings
 - Read-only: battery and firmware
@@ -320,8 +320,9 @@ Valve's Steam Controller from 2026, through its wireless puck (USB `28de:1304`).
 
 - It needs Linux 7.3 or newer: the `hid-steam` driver of older kernels doesn't know this controller, so the page shows it as not connected unless Steam runs.
 - Nothing is sent to the controller while Steam runs or another program has it open.
-- To change the light, the auto power-off or the haptic ticks, turn on "Hold the controller". They last while it's on and RGB GUI runs, until the controller powers off or Steam starts. Meanwhile the controller isn't a gamepad outside Steam, only a desktop mouse.
-- To keep them until then without holding, the page's "Advanced" section has commands that turn off the controller's mouse mode (`lizard_mode`), and then the ones that turn it on again. You run those yourself; the app never asks for root.
+- Outside Steam the controller is also a mouse: the right trackpad moves the pointer. That needs no switch in the app.
+- To change the light, the auto power-off or the haptic ticks, turn on "Hold the controller". They last while it's on and RGB GUI runs, until the controller powers off or Steam starts. Meanwhile the controller isn't a gamepad outside Steam, only a mouse.
+- To keep them until then without holding, the page's "Advanced: mouse mode" section has commands that turn off the controller's mouse mode (`lizard_mode`), and then the ones that turn it on again. You run those yourself; the app never asks for root.
 
 ### Fans and temperatures
 
@@ -391,7 +392,7 @@ Then reboot, or log out and back in. A reboot is [surest](#install-from-a-releas
 
 ### Files the app writes
 
-Each save of a `.conf` file first copies the old one to `<file>.bak`. If a file is damaged or can't be read, the app uses its `.bak` instead (`key-modes.conf` is different, see below), and the window says so and where the file is. The next save keeps a damaged file as `<file>.bad.<number>`. An empty file is not damaged: it means nothing is saved. A file can be a link, into a dotfiles folder for example: a save then replaces the link's target, and `.bak` stays beside the link. If the target is missing or can't be written, nothing is saved, and the app says why. If `settings.conf` can't be saved, the window says why, and the switch goes back to what the next start will use.
+Each save of a `.conf` file first copies the old one to `<file>.bak`, and doesn't keep comments you added. If a file is damaged or can't be read, the app uses its `.bak` instead (`key-modes.conf` is different, see below), and the window says so and where the file is. The next save keeps a damaged file as `<file>.bad.<number>`. An empty file, or one with only comments, is not damaged: it means nothing is saved. A file can be a link, into a dotfiles folder for example: a save then replaces the link's target, and `.bak` stays beside the link. If the target is missing or can't be written, nothing is saved, and the app says why. If `settings.conf` can't be saved, the window says why, and the switch goes back to what the next start will use.
 
 The app reads `calibration.conf`, `settings.conf` and `sound.conf` only when it starts. Quit it before you edit or restore one of them, or the next change of such a setting in the app replaces that device's section.
 

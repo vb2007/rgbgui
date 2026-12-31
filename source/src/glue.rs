@@ -10,6 +10,8 @@ use crate::record;
 use crate::{
     AppWindow, Backend, Control, ControlKind, Device, DeviceState, Key, SavedScene, SceneRow, Tray,
 };
+use i_slint_core::item_tree::{ItemRc, ParentItemTraversalMode};
+use i_slint_core::lengths::{LogicalRect, LogicalSize};
 use rgbgui::config;
 use rgbgui::model::Fit;
 use rgbgui::model::{self, Kind, Rgb, Scene, Value};
@@ -235,11 +237,19 @@ fn present(ui: &AppWindow) -> Result<(), slint::PlatformError> {
     // a place still waiting is the right one: Slint has moved the page since
     let mut was = PLACE.take().map(|(p, _)| p).or_else(|| place(ui));
     if let Some(p) = was.as_mut().filter(|_| maximize) {
-        p.window = [size.width, size.height]; // only a step: the window becomes no lower
+        p.whole = false; // only a step: what's out of sight in it stays there
     }
     // two redraws: on X11 the resize comes only inside the first
     PLACE.set(was.map(|p| (p, 2)));
     if hidden {
+        // on Wayland hiding makes Slint 1.19.1 forget which layouts a text belongs to, and a text
+        // that changes later keeps its old room (#1050). A new scale has them all measured again.
+        // Not needed once Slint has its commit 984bee0a9 (#15414 there).
+        let scale_factor = window.scale_factor();
+        for scale_factor in [scale_factor * 2.0, scale_factor] {
+            window
+                .dispatch_event(slint::platform::WindowEvent::ScaleFactorChanged { scale_factor });
+        }
         window.set_size(size);
         MAXIMIZE.set(maximize);
     }
@@ -358,27 +368,75 @@ fn withdraw(ui: &AppWindow) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// Where the page and its focused control stand.
+/// Where the page stands.
 #[derive(Clone, Copy)]
 pub struct Place {
     page: [f32; 2],
-    window: [f32; 2],
-    /// the control's top left corner, in the window
-    control: [f32; 2],
+    /// the focused control was wholly in sight
+    whole: bool,
 }
 
 /// `None` without a control that has the focus.
 pub fn place(ui: &AppWindow) -> Option<Place> {
     let window = slint::private_unstable_api::re_exports::WindowInner::from_pub(ui.window());
-    let item = window.focus_item.borrow().upgrade()?;
-    let size = ui.window().size().to_logical(ui.window().scale_factor());
-    let control = item.map_to_window(item.geometry().origin);
+    window.focus_item.borrow().upgrade()?;
     let backend = ui.global::<Backend>();
     Some(Place {
         page: [backend.get_page_x(), backend.get_page_y()],
-        window: [size.width, size.height],
-        control: [control.x, control.y],
+        whole: out_of_sight(ui).is_some_and(|(way, _)| way == [0.0; 2]),
     })
+}
+
+/// How far the focused control has to move to be wholly in sight, right and down, and where it
+/// stands. One that has no room comes to the pane's top or left edge.
+fn out_of_sight(ui: &AppWindow) -> Option<([f32; 2], LogicalRect)> {
+    const STOP: ParentItemTraversalMode = ParentItemTraversalMode::StopAtPopups;
+    const RING: f32 = 2.0; // the sliders' FocusRing stands out by it
+    let in_window = |i: &ItemRc| {
+        let geometry = i.geometry();
+        LogicalRect::new(i.map_to_window(geometry.origin), geometry.size)
+    };
+    let window = slint::private_unstable_api::re_exports::WindowInner::from_pub(ui.window());
+    let item = window.focus_item.borrow().upgrade()?;
+    // Slint 1.19 has the focus on an item in the control's top left corner: without a width in a
+    // button, without any size in a slider
+    let at = item.geometry().size;
+    let mut own = if at.is_empty() {
+        let ring = if at.height > 0.0 { 0.0 } else { RING };
+        in_window(&item.parent_item(STOP)?).inflate(ring, ring)
+    } else {
+        in_window(&item)
+    };
+    let size = ui.window().size().to_logical(ui.window().scale_factor());
+    let mut pane = LogicalRect::from_size(LogicalSize::new(size.width, size.height));
+    // the outermost that clips is the page's or the list's pane; one in it, as a text field's, goes
+    // with the page and only cuts the control
+    let mut clip = None;
+    let mut next = item.parent_item(STOP);
+    while let Some(parent) = next {
+        if parent.borrow().as_ref().clips_children()
+            && let Some(inner) = clip.replace(in_window(&parent))
+        {
+            own = own.intersection(&inner).unwrap_or(own);
+        }
+        next = parent.parent_item(STOP);
+    }
+    if let Some(clip) = clip {
+        // in a window too low for any of the page, its place in the page's pane counts
+        pane = pane.intersection(&clip).unwrap_or(clip);
+    }
+    let way = |start: f32, end: f32, from: f32, to: f32| {
+        if end - start > to - from || start < from - 0.5 {
+            from - start
+        } else if end > to + 0.5 {
+            to - end
+        } else {
+            0.0 // half a pixel is rounding
+        }
+    };
+    let x = way(own.min_x(), own.max_x(), pane.min_x(), pane.max_x());
+    let y = way(own.min_y(), own.max_y(), pane.min_y(), pane.max_y());
+    Some(([x, y], own))
 }
 
 /// Before Slint takes a new size (in physical pixels): closes every open pop-up and says where the
@@ -393,21 +451,23 @@ pub fn before_resize(ui: &AppWindow, width: u32, height: u32) -> Option<Place> {
 }
 
 /// Slint 1.19 scrolls to the focused control at every resize, also when a window is shown again
-/// (#1022). That's right for one that was wholly in sight: it stays so. That moves the page no
-/// further than the window became smaller and the control moved within the page. Any other goes
-/// back out of sight, and the page to where it was, also sideways (a tile can be narrower than the
-/// page).
+/// (#1022): to one that was out of sight too, before the lines of the page wrap anew, and only to
+/// the corner of a slider or button. So the page goes back to where it was, also sideways (a tile
+/// can be narrower than the page), and then only as far as a control that was wholly in sight
+/// needs to stay so (#1052).
 pub fn keep_place(ui: &AppWindow, was: Place) {
-    let Some(now) = place(ui) else { return };
-    let too_far = |i: usize| {
-        let on = was.page[i] - now.page[i];
-        let shifted = (now.control[i] - now.page[i]) - (was.control[i] - was.page[i]);
-        let most = (was.window[i] - now.window[i]).max(0.0) + shifted.max(0.0);
-        on > most + 1.0 || on < shifted.min(0.0) - 1.0
+    let to = |page: [f32; 2]| {
+        ui.global::<Backend>().set_page_x(page[0]);
+        ui.global::<Backend>().set_page_y(page[1]);
     };
-    if too_far(0) || too_far(1) {
-        ui.global::<Backend>().set_page_x(was.page[0]);
-        ui.global::<Backend>().set_page_y(was.page[1]);
+    to(was.page);
+    let Some(([x, y], at)) = out_of_sight(ui).filter(|(way, _)| was.whole && *way != [0.0; 2])
+    else {
+        return;
+    };
+    to([was.page[0] + x, was.page[1] + y]);
+    if out_of_sight(ui).is_some_and(|(_, now)| now == at) {
+        to(was.page); // it isn't on the page
     }
 }
 
@@ -1639,10 +1699,7 @@ fn record_callbacks(ui: &AppWindow, state: &Arc<Mutex<MacroState>>) {
                                 && let Some(size) = SIZE.get()
                             {
                                 // the page keeps its place over both steps, as in `present`
-                                let place = place(&ui).map(|p| Place {
-                                    window: [size.width, size.height],
-                                    ..p
-                                });
+                                let place = place(&ui).map(|p| Place { whole: false, ..p });
                                 PLACE.set(place.map(|p| (p, 3)));
                                 let size = size.to_physical(ui.window().scale_factor());
                                 let size = winit::dpi::PhysicalSize::new(size.width, size.height);
@@ -2526,11 +2583,13 @@ fn sync_one(devices: &VecModel<Device>, new: Device, refused: Option<&str>) {
 /// Whether `a` can become `b` in place, as one row: the same control, and nothing a widget
 /// would need a fresh instance for. A choice whose option list changed counts as a new control:
 /// a ComboBox keeps its index across a model change, so only a fresh one shows the device's
-/// selection. A key grid's shape is kept in place, so a change makes a new control too.
+/// selection. A key grid's shape is kept in place, so a change makes a new control too. A key map's
+/// actions may change their names, not their number: a macro is empty or not (#1059).
 fn compatible(a: &Control, b: &Control) -> bool {
     a.id == b.id
         && a.kind == b.kind
-        && a.options.iter().eq(b.options.iter())
+        && (a.options.iter().eq(b.options.iter())
+            || a.kind == ControlKind::KeyMap && a.options.row_count() == b.options.row_count())
         && a.grid_rows.iter().eq(b.grid_rows.iter())
         && a.grid_cols.iter().eq(b.grid_cols.iter())
         && a.grid_allowed
@@ -2545,7 +2604,7 @@ fn compatible(a: &Control, b: &Control) -> bool {
 /// and its cells and keys are kept (the last two updated in place); step kinds and
 /// slot names are kept only while unchanged, and a change gets a new model (#245, #276).
 fn merged(old: Control, mut c: Control) -> Control {
-    c.options = old.options;
+    c.options = update_rows(&old.options, c.options, |_, _| {});
     c.running = old.running; // until mark_pending
     // A macro's step kinds feed every step row's kind drop-down: a new list made a ComboBox
     // reassign its index, which broke the row's binding, so after a move it showed the old
@@ -2750,8 +2809,9 @@ fn rows(list: Vec<worker::DeviceState>, first: bool) -> Vec<Device> {
     list.into_iter().map(row).collect()
 }
 
-fn device(d: worker::DeviceState) -> Device {
+fn device(mut d: worker::DeviceState) -> Device {
     let (state, message) = status(&d.status, d.kind);
+    mark_empty_macros(&mut d.controls);
     let mut controls: Vec<Control> = d.controls.into_iter().map(control).collect();
     note_unavailable(&mut controls);
     name_repeats(&mut controls);
@@ -2766,6 +2826,30 @@ fn device(d: worker::DeviceState) -> Device {
         partial: false,
         controls: model(controls),
         reading: false,
+    }
+}
+
+/// Says in the lists of actions which macros are empty, as the macros' own slots do (#1059). A
+/// macro is there under its name, alone or with how it plays: "Macro 4 (repeat)".
+fn mark_empty_macros(controls: &mut [model::Control]) {
+    let empty: Vec<String> = controls
+        .iter()
+        .filter_map(|c| match &c.kind {
+            Kind::Macros { macros, .. } => Some(macros),
+            _ => None,
+        })
+        .flatten()
+        .filter(|m| m.steps.as_ref().is_some_and(Vec::is_empty))
+        .map(|m| m.name.clone())
+        .collect();
+    for c in controls {
+        if let Kind::KeyMap { options, .. } = &mut c.kind {
+            for o in options {
+                if empty.iter().any(|m| m == o.split(" (").next().unwrap()) {
+                    o.push_str(" — empty");
+                }
+            }
+        }
     }
 }
 
@@ -3827,6 +3911,78 @@ mod tests {
         let after = devices.row_data(0).unwrap().controls.row_data(0).unwrap();
         assert!(before == after.options, "options model was replaced");
         assert_eq!(after.index, 1);
+    }
+
+    /// The key maps' lists say which macros are empty, and a macro that gets its first step
+    /// changes its name there without a new row: the selected keys stay (#1059).
+    #[test]
+    fn empty_macros_are_marked_in_the_action_lists_in_place() {
+        let dev = |steps: Option<Vec<model::Step>>| {
+            let slot = |n: u8, steps| model::Macro {
+                name: format!("Macro {n}"),
+                repeat: None,
+                steps,
+                bound: false,
+            };
+            let names = ["Off", "Macro 1 (repeat)", "Macro 10 (repeat)", "Macro 2"];
+            let map = Kind::KeyMap {
+                keys: vec![model::Key {
+                    label: "A".into(),
+                    x: 0.0,
+                    y: 0.0,
+                    w: 1.0,
+                    h: 1.0,
+                    led_index: 0,
+                }],
+                actions: vec![Some(model::Action::Named(1))],
+                options: names.map(String::from).to_vec(),
+                max_keys: 3,
+            };
+            let macros = Kind::Macros {
+                macros: vec![slot(1, steps), slot(2, None)],
+                steps: vec![],
+                buttons: 0,
+                max_bytes: 9,
+                max_total: 9,
+                size: model::MacroSize(|_| 0),
+                keeps_bound: false,
+                keeps_unread: false,
+            };
+            device(worker::DeviceState {
+                controls: vec![
+                    model::Control::new("keys", "Keys", map),
+                    model::Control::new("macros", "Macros", macros),
+                ],
+                id: "d".into(),
+                name: "D".into(),
+                kind: model::DeviceKind::Keyboard,
+                status: worker::Status::Ok,
+                unsaved: None,
+                seq: 1,
+                version: 0,
+            })
+        };
+        let devices = VecModel::from(vec![dev(Some(vec![]))]);
+        let map = || {
+            let controls = devices.row_data(0).unwrap().controls;
+            controls.row_data(0).unwrap()
+        };
+        let names = || map().options.iter().map(String::from).collect::<Vec<_>>();
+        let marked = "Macro 1 (repeat) — empty";
+        assert_eq!(names(), ["Off", marked, "Macro 10 (repeat)", "Macro 2"]);
+        let before = map();
+        let mut key = before.keys.row_data(0).unwrap();
+        assert_eq!(key.text, marked);
+        key.selected = true;
+        before.keys.set_row_data(0, key);
+        sync_devices(&devices, vec![dev(Some(vec![model::Step::Delay(5)]))]);
+        assert_eq!(names()[1], "Macro 1 (repeat)");
+        assert!(before.options == map().options, "a new row");
+        let key = map().keys.row_data(0).unwrap();
+        assert_eq!(
+            (key.text.as_str(), key.selected),
+            ("Macro 1 (repeat)", true)
+        );
     }
 
     /// Slot names keep their model while unchanged, and get a new one when a save changes them,
@@ -5494,7 +5650,14 @@ mod tests {
             for refused in ["c", ""] {
                 assert_eq!(stays(&c(kind, "a"), &c(kind, "a"), Some(refused)), stages);
             }
-            assert!(!stays(&c(kind, "a"), &c(kind, "b"), Some("other")));
+            // a key map's actions may get other names (#1059), but not another number
+            let renamed = stays(&c(kind, "a"), &c(kind, "b"), Some("other"));
+            assert_eq!(renamed, kind == KeyMap);
+            let more = Control {
+                options: model(["a".into(), "b".into()]),
+                ..c(kind, "a")
+            };
+            assert!(!stays(&c(kind, "a"), &more, Some("other")));
             assert!(stays(&c(kind, "a"), &c(kind, "a"), Some("other")));
             assert!(stays(&c(kind, "a"), &c(kind, "a"), None));
         }
