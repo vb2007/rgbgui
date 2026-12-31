@@ -3579,6 +3579,16 @@ async fn refusal_keeps_focus(ui: &AppWindow, fn_led: i32) {
     press_key(Key::Return);
     assert!(listed(), "the second refusal dropped the box's focus");
     press_key(Key::Escape);
+    // also when another device refuses the second one (#991)
+    accepted(ui).await;
+    send_wrong(ui, "mode");
+    ui.global::<Backend>()
+        .invoke_set_toggle("mock:mouse".into(), "dpi".into(), true);
+    barrier(ui).await;
+    frame(ui);
+    press_key(Key::Return);
+    assert!(listed(), "another device's refusal dropped the box's focus");
+    press_key(Key::Escape);
     // a refusal while the focus is in the device list leaves it there
     accepted(ui).await;
     press(ui, "device:mock:keyboard");
