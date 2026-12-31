@@ -3395,15 +3395,15 @@ fn reset_controls(
         readout(
             "reset_lost",
             "Lost for good",
-            "Pairings, switch values, key modes, other per-key pictures and effect colours".into(),
+            "Pairings, switch values, key modes and their extra actions, other per-key pictures and effect colours".into(),
         ),
         action("factory_reset", "Factory reset", loaded && !unrestored).confirm(
             // no longer than this: at a 29 px font it already scrolls in the smallest window
             "This erases the keyboard's Bluetooth and 2.4 GHz pairings, and it can't be undone. \
              Keymaps, macros, settings and the current lighting are backed up first, for \
              \"Restore from backup\". That takes about a minute, and closing RGB GUI doesn't stop \
-             the reset. Not backed up: key modes, Custom preset switch values, other effects' \
-             colours and per-key pictures not shown now. The report rate and OS detection may be \
+             the reset. Not restored: key modes and their extra actions (tap, DKS actions 2 to 4), \
+             Custom preset switch values, other effects' colours and per-key pictures not shown now. The report rate and OS detection may be \
              reset, and aren't restored. The screen's pictures probably stay, the animation \
              may not.",
         ),
