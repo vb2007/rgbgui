@@ -7,7 +7,7 @@ use rgbgui::model::{self, Kind, Macro, MacroSize, Step, StepKind, Value};
 use rgbgui::worker::{self, Status, Update};
 use slint::winit_030::winit::keyboard::PhysicalKey;
 use slint::{ModelRc, SharedString, VecModel};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 /// Step kinds in the order the UI numbers them (`MacroStep::kind`).
@@ -372,6 +372,9 @@ impl Editor {
 pub struct MacroState {
     kinds: HashMap<(String, String), Kind>,
     pub editor: Option<Editor>,
+    /// Slots (device, control, slot) whose last Save failed. The device may hold half of a macro
+    /// there, which the mouse reports as an empty one.
+    failed: HashSet<(String, String, usize)>,
     recording: Option<Recording>,
     /// Keys whose press the app didn't get. It doesn't get their repeats and their release
     /// either, also when the recording has ended meanwhile.
@@ -426,6 +429,12 @@ impl MacroState {
             && e.saving.is_some_and(|n| d.seq >= n)
         {
             e.saving = None;
+            let slot = (e.device.clone(), e.control.clone(), e.slot);
+            match d.status {
+                Status::Ok => self.failed.remove(&slot),
+                Status::Refused(_) => false, // nothing was written
+                _ => self.failed.insert(slot),
+            };
             if d.status != Status::Ok {
                 return; // keep the staged edits: the banner says why
             }
@@ -514,7 +523,8 @@ impl MacroState {
     }
 
     /// Runs an edit. Steps changed back to what the device holds are no edit any more (#1119);
-    /// a slot that isn't read has none to compare with, so its edits stay.
+    /// a slot that isn't read has none to compare with, so its edits stay. An empty macro stays
+    /// one after a failed Save: saving it is a repair (#1169).
     pub fn edit(&mut self, f: impl FnOnce(&mut Editor)) {
         let Some(e) = self.editable() else { return };
         f(e);
@@ -525,7 +535,8 @@ impl MacroState {
             _ => false,
         };
         if as_held && let Some(e) = &mut self.editor {
-            e.dirty = false;
+            let slot = (e.device.clone(), e.control.clone(), e.slot);
+            e.dirty = e.steps.is_empty() && self.failed.contains(&slot);
         }
     }
 
@@ -914,6 +925,44 @@ mod tests {
         s.edit(|e| e.insert(0, Step::Delay(5)));
         s.edit(|e| e.remove(0));
         assert!(s.view().unread && dirty(&s));
+    }
+
+    /// The mouse shows a macro that a save left incomplete as an empty one: saving it empty is a
+    /// repair, so that stays an edit (#1169).
+    #[test]
+    fn an_empty_macro_stays_an_edit_after_a_failed_save() {
+        let mut k = kind();
+        if let Kind::Macros { macros, .. } = &mut k {
+            macros[1].steps = Some(vec![]);
+        }
+        let mut s = state_with(k.clone());
+        s.open("d", "macros", 1);
+        // saves one step, takes it out again after the reply, and says whether that's an edit
+        let mut emptied = |status: Status| {
+            s.edit(|e| e.insert(0, Step::Delay(5)));
+            s.editor.as_mut().unwrap().saving = Some(7);
+            s.observe(&reply(7, status, k.clone()));
+            s.edit(|e| e.insert(0, Step::Delay(5)));
+            s.edit(|e| e.steps.clear());
+            let dirty = s.view().dirty;
+            assert!(s.save_value().is_some());
+            s.discard();
+            dirty
+        };
+        assert!(
+            !emptied(Status::Refused("no".into())),
+            "nothing was written"
+        );
+        for failed in [
+            Status::Error("cut off".into()),
+            Status::PermissionDenied("no".into()),
+            Status::Disconnected,
+        ] {
+            assert!(emptied(failed));
+            // still so after Discard, and a refusal repairs nothing
+            assert!(emptied(Status::Refused("no".into())));
+            assert!(!emptied(Status::Ok), "saved since");
+        }
     }
 
     #[test]
