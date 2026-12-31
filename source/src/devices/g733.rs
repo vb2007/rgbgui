@@ -461,10 +461,9 @@ impl<T: Read + Write> G733<T> {
             self.session = None;
             self.lost = true;
             // A lost node, not a lone timeout: a flaky link mustn't count as a power cycle.
-            // After a timeout the next read's echo tells whether the lights still hold.
+            // After either the next read's echo tells whether the lights still hold.
             if matches!(result, Err(hidpp::Error::Io(_))) {
                 self.on = false;
-                self.forget_lights();
             }
         }
         if let (Some(_), Some(reached)) = (&self.session, &self.reached) {
@@ -491,7 +490,8 @@ impl<T: Read + Write> G733<T> {
             return Ok(());
         };
         if self.echo != Some(now) {
-            if now == FACTORY && self.echo.is_some() {
+            // after a lost node the full read reports it, as a power-on
+            if now == FACTORY && self.echo.is_some() && self.on {
                 // logged, so an echo that fades instead would be noticed
                 eprintln!("G733: reads back its factory lighting, so it restarted");
                 self.reconnected.get_or_insert(Reconnect::Diverged);
@@ -649,7 +649,7 @@ impl<T: Read + Write> G733<T> {
             func::LED_SET_ZONE_EFFECT,
             &params,
         );
-        if matches!(written, Err(hidpp::Error::Timeout)) {
+        if matches!(written, Err(hidpp::Error::Timeout | hidpp::Error::Io(_))) {
             // it may have landed, and the echo can't tell when the other zone was just
             // written the same effect
             self.lights[zone] = Light::default();
@@ -871,18 +871,18 @@ impl<T: Read + Write + Send> Device for G733<T> {
                 .split_once('.')
                 .and_then(|(z, _)| ZONES.iter().position(|&(_, id, _)| id == z));
             match zone {
-                Some(z)
-                    if is_refusal(&e)
-                        && e.kind() == io::ErrorKind::InvalidInput
-                        && self.effect(z).is_none() =>
-                {
-                    refusal(
-                        io::ErrorKind::InvalidInput,
-                        format!(
+                Some(z) if is_refusal(&e) && e.kind() == io::ErrorKind::InvalidInput => {
+                    let why = match self.effect(z) {
+                        None => format!(
                             "pick the {} effect first: the headset can't report it",
                             ZONES[z].2
                         ),
-                    )
+                        // a change for the effect the page showed before a restart
+                        Some(_) => {
+                            "the headset's effect has changed: check the page and try again".into()
+                        }
+                    };
+                    refusal(io::ErrorKind::InvalidInput, why)
                 }
                 _ => e,
             }
@@ -1378,6 +1378,8 @@ mod driver_tests {
         io_error: bool,
         /// Unplugged while the app waits for its next answer.
         unplugged: bool,
+        /// Unplugged, and plugged in again, before the next setZoneEffect (fn3) is answered.
+        cut_write: bool,
         /// Plugged in again right away.
         replugged: bool,
         /// setZoneEffect (fn3) answers but changes nothing: an effect that won't stick.
@@ -1514,6 +1516,13 @@ mod driver_tests {
                 "long reports to index 0xFF only"
             );
             let mut sim = self.sim.lock().unwrap();
+            if TABLE[r[2] as usize] == 0x8070
+                && r[3] >> 4 == 3
+                && std::mem::take(&mut sim.cut_write)
+            {
+                self.removed = true;
+                return Ok(r.len());
+            }
             if sim.unplugged {
                 self.removed = true;
                 sim.unplugged = !sim.replugged;
@@ -1831,19 +1840,113 @@ mod driver_tests {
         assert_eq!(*value, 3.0);
     }
 
+    /// The headset stays on while its receiver is out (#1145).
     #[test]
-    fn a_dropped_node_forgets_lighting_parameters() {
+    fn a_dropped_node_keeps_the_lights_only_while_the_headset_shows_them() {
+        let blue = Value::Color([0, 0, 255]);
+        let other = echo(&set_zone_effect(ZONE_PRIMARY, &Effect::Off, false));
+        // the echo found then, if another one, and the effect shown
+        let meanwhile = [
+            (None, Some(1)),
+            (Some(FACTORY), Some(3)),
+            (Some(other), None),
+        ];
+        // the change comes first, or a read that finds the receiver back
+        for ((found, shown), read) in meanwhile.into_iter().flat_map(|m| [(m, false), (m, true)]) {
+            let (mut d, sim) = g733(baseline());
+            d.controls().unwrap();
+            d.set("primary.effect", &Value::Index(1)).unwrap();
+            d.take_reconnected();
+            sim.lock().unwrap().io_error = true;
+            let e = d.controls().unwrap_err();
+            assert_eq!(e.raw_os_error(), Some(libc::ENODEV));
+            sim.lock().unwrap().io_error = false;
+            if let Some(found) = found {
+                sim.lock().unwrap().echo = [found; 2];
+            }
+            if read {
+                assert_eq!(effect(&d.controls().unwrap(), "primary"), shown);
+                assert_eq!(d.take_reconnected(), Some(Reconnect::PoweredOn));
+            }
+            let writes = sim.lock().unwrap().writes().len();
+            let set = d.set("primary.color", &blue).map_err(|e| e.to_string());
+            match shown {
+                Some(1) => assert_eq!(set, Ok(())),
+                Some(_) => assert!(set.unwrap_err().contains("check the page")),
+                None => assert!(set.unwrap_err().starts_with("pick the Top LEDs effect")),
+            }
+            let sent = sim.lock().unwrap().writes().split_off(writes);
+            if shown != Some(1) {
+                assert!(sent.is_empty(), "{sent:?}");
+                continue;
+            }
+            let rgb = [0, 0, 255];
+            let frame = set_zone_effect(ZONE_PRIMARY, &Effect::Static { rgb }, false);
+            assert_eq!(sent.len(), 1);
+            assert_eq!(sent[0].2[..frame.len()], frame);
+            let c = d.controls().unwrap();
+            assert_eq!(find(&c, "primary.color"), &Kind::Color(Some(rgb)));
+            assert_eq!(
+                d.take_reconnected(),
+                (!read).then_some(Reconnect::PoweredOn)
+            );
+        }
+    }
+
+    /// #1145: the change goes out, and the restore after it brings the new value, not the old one.
+    #[test]
+    fn the_first_change_after_a_replug_is_made_and_kept() {
+        let _config = CONFIG.lock().unwrap_or_else(|e| e.into_inner());
+        crate::config::save_in(crate::config::SETTINGS, ID, &Default::default()).unwrap();
+        let set = |control: &str, value| Command::Set {
+            device: ID.into(),
+            control: control.into(),
+            value,
+            seen: 0,
+        };
+        let sim = g733(baseline()).1;
+        let page = app_run(
+            &sim,
+            vec![
+                (|_| {}, set("primary.effect", Value::Index(1))),
+                (|_| {}, set(crate::restore::TOGGLE, Value::Bool(true))),
+                (|s| s.io_error = true, Command::Refresh),
+                (
+                    |s| {
+                        s.io_error = false;
+                        s.log.clear();
+                    },
+                    set("primary.color", Value::Color([0, 0, 255])),
+                ),
+            ],
+        );
+        let saved = crate::config::load_in(crate::config::SETTINGS, ID);
+        crate::config::save_in(crate::config::SETTINGS, ID, &Default::default()).unwrap();
+        assert_eq!(saved["primary.color"], "color:0000ff");
+        assert_eq!(
+            find(&page, "primary.color"),
+            &Kind::Color(Some([0, 0, 255]))
+        );
+        // the change, then the restore's effect and colour
+        let rgb = [0, 0, 255];
+        let frame = set_zone_effect(ZONE_PRIMARY, &Effect::Static { rgb }, false);
+        let sent = sim.lock().unwrap().writes();
+        let sent: Vec<_> = sent.iter().map(|w| &w.2[..frame.len()]).collect();
+        assert_eq!(sent, [frame; 3]);
+    }
+
+    /// Nobody knows whether it landed.
+    #[test]
+    fn a_write_cut_off_by_the_unplug_leaves_its_zone_unknown() {
         let (mut d, sim) = g733(baseline());
         d.controls().unwrap();
-        d.set("primary.effect", &Value::Index(1)).unwrap();
-        sim.lock().unwrap().io_error = true;
-        let e = d.controls().unwrap_err();
-        assert_eq!(e.raw_os_error(), Some(libc::ENODEV));
-        sim.lock().unwrap().io_error = false;
-        // reopened: what the app wrote may no longer be what the headset shows
+        for zone in ["logo", "primary"] {
+            d.set(&format!("{zone}.effect"), &Value::Index(1)).unwrap();
+        }
+        sim.lock().unwrap().cut_write = true;
+        assert!(d.set("primary.color", &Value::Color([1, 2, 3])).is_err());
         let c = d.controls().unwrap();
         assert_eq!(effect(&c, "primary"), None);
-        assert!(!c.iter().any(|c| c.id == "primary.color"));
     }
 
     #[test]
