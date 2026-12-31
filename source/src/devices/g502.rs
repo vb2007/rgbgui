@@ -1681,21 +1681,25 @@ impl<T: Read + Write> Session<T> {
                 let mut known = vec![*original, back, *data];
                 known.extend(left.as_ref().ok());
                 self.cut_sectors.insert(ours, known);
-                let now = match left {
-                    Ok(d) if d == *original => "its old contents",
-                    Ok(d) if d == back => "an empty macro",
-                    Ok(_) => "something else",
-                    Err(_) => "something unreadable",
+                let failed = |now| {
+                    format!(
+                        "writing the old contents back failed too ({r}); it holds {now} now; a \
+                         backup is in {}",
+                        self.backup_root.display()
+                    )
                 };
-                format!(
-                    "writing the old contents back failed too ({r}); it holds {now} now; a \
-                     backup is in {}",
-                    self.backup_root.display()
-                )
+                match left {
+                    Ok(d) if d == *original => "it holds its old contents".to_string(),
+                    Ok(d) if d == back => failed("an empty macro"),
+                    Ok(_) => failed("something else"),
+                    Err(_) => failed("something unreadable"),
+                }
             }
         };
+        // first: the banner of a small window cuts a long text at its end
         Err(io::Error::other(format!(
-            "writing Macro {n} failed: {e}; {restore}"
+            "Your changes are still on this page: press Save macro again.\nWriting Macro {n} \
+             failed: {e}; {restore}"
         )))
     }
 
@@ -8450,28 +8454,39 @@ mod tests {
     #[test]
     fn a_failed_macro_write_leaves_a_sealed_sector() {
         // An erased sector goes back as the sealed empty macro, never as raw FF (caution 5).
+        // The next step comes first each time (#1136).
+        let again = |n| {
+            format!(
+                "Your changes are still on this page: press Save macro again.\nWriting Macro {n} \
+                 failed: "
+            )
+        };
         let (mut s, st, _tmp) = session("macro-restore");
         st.borrow_mut().corrupt_next_write = true;
         let e = s.write_macro_sector(6, &sealed_macro(&TYPE_A), &[0xFF; SECTOR_SIZE]);
-        assert!(e.unwrap_err().to_string().contains("empty macro again"));
+        let e = e.unwrap_err().to_string();
+        assert!(e.starts_with(&again(1)), "{e}");
+        assert!(e.ends_with("it holds an empty macro again"), "{e}");
         assert_eq!(st.borrow().sectors[&6], sealed_macro(&[]));
         // A sealed sector goes back byte for byte.
         let old = sealed_macro(&TYPE_A[..1]);
         st.borrow_mut().sectors.insert(7, old);
         st.borrow_mut().corrupt_next_write = true;
         let e = s.write_macro_sector(7, &sealed_macro(&TYPE_A), &old);
-        assert!(
-            e.unwrap_err()
-                .to_string()
-                .contains("old contents were written back")
-        );
+        let e = e.unwrap_err().to_string();
+        assert!(e.starts_with(&again(2)), "{e}");
+        assert!(e.ends_with("the old contents were written back"), "{e}");
         assert_eq!(st.borrow().sectors[&7], old);
         // Both writes failing: the error says what the sector holds now.
         st.borrow_mut().fail_writes = true;
-        let e = s
-            .write_macro_sector(7, &sealed_macro(&TYPE_A), &old)
-            .unwrap_err();
-        assert!(e.to_string().contains("holds its old contents now"), "{e}");
+        let e = s.write_macro_sector(7, &sealed_macro(&TYPE_A), &old);
+        let e = e.unwrap_err().to_string();
+        assert!(e.starts_with(&again(2)), "{e}");
+        assert!(e.ends_with("; it holds its old contents"), "{e}");
+        assert!(!e.contains("back failed"), "{e}");
+        let e = s.write_macro_sector(8, &sealed_macro(&TYPE_A), &[0xFF; SECTOR_SIZE]);
+        let e = e.unwrap_err().to_string();
+        assert!(e.ends_with("; it holds its old contents"), "{e}");
     }
 
     /// The fake mouse, like the real one (#202's sitting), stores a sector without a CRC but
