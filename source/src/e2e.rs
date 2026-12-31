@@ -1539,6 +1539,7 @@ async fn popups_mouse_and_closing_steps() {
         count: 2,
         ..none.clone()
     });
+    a_list_stays_with_a_screen_keyboard(&ui).await;
     a_resize_closes_popups(&ui).await;
     let send = connection.sender();
     for (opener, inside) in popups {
@@ -4165,7 +4166,10 @@ async fn a_resize_closes_popups(ui: &AppWindow) {
         for (width, height) in [(1100, 640), (1000, 640), (1000, 440)] {
             let (page, before, low) = (backend.get_page_y(), end(), height as f32);
             resize(width, height);
-            assert!(!open(), "{opener}: open at {width}x{height}");
+            // only lower, the list with a search field stays (#1047)
+            let stays = opener.ends_with("/key") && (width, height) != (1000, 640);
+            assert_eq!(open(), stays, "{opener}: at {width}x{height}");
+            crate::glue::close_popups(ui);
             settled(ui).await;
             assert!(end() <= low, "{opener} ends at {} of {low}", end());
             if before <= low {
@@ -4254,6 +4258,74 @@ async fn a_resize_closes_popups(ui: &AppWindow) {
     replace(ui, "mock:keyboard", was);
     select(ui, "mock:keyboard").await;
     by_label(ui, "Discard the changes to Macro 1").invoke_accessible_default_action();
+}
+
+/// A touch screen's keyboard comes up for a search field and makes the window lower: the list of
+/// keys stays open, whole and at its button, with what was typed, and the button stays in sight.
+/// The same as the keyboard goes again (#1047). With the macro editor open.
+async fn a_list_stays_with_a_screen_keyboard(ui: &AppWindow) {
+    let backend = ui.global::<Backend>();
+    let tall = ui.window().size();
+    let window = i_slint_core::window::WindowInner::from_pub(ui.window());
+    let opener = || find(ui, "mock:keyboard/macros/step/0/key");
+    // the list's top and lower end in the window; its own elements measure from it
+    let list = || {
+        let popups = window.active_popups();
+        let i_slint_core::window::PopupWindowLocation::ChildWindow(at) = popups.last()?.location
+        else {
+            panic!("a window of its own");
+        };
+        let component = i_slint_core::item_tree::ItemTreeRc::borrow_pin(&popups.last()?.component);
+        Some((at.y, at.y + component.as_ref().item_geometry(0).size.height))
+    };
+    let search = || by_label(ui, "Search Macro 1 step 1 keys").accessible_value();
+    resize(ui, 1100, 6000);
+    settled(ui).await;
+    let y = opener().unwrap().absolute_position().y;
+    // the button at the window's middle, at its lower edge and near its top
+    for at in [350.0, 640.0, 130.0] {
+        resize(ui, 1100, 700);
+        settled(ui).await;
+        backend.set_page_y(at - y);
+        settled(ui).await;
+        let page = backend.get_page_y();
+        let left = slint::platform::PointerEventButton::Left;
+        opener().unwrap().single_click(left).await;
+        until("the list of keys", || list().is_some()).await;
+        key(ui, "e");
+        for height in [600, 440, 700] {
+            // as in the app: the page goes to its place only at the next redraw
+            let was = crate::glue::before_resize(ui, 1100, height).unwrap();
+            (ui.window()).set_size(slint::PhysicalSize::new(1100, height));
+            settled(ui).await;
+            crate::glue::keep_place(ui, was);
+            settled(ui).await;
+            let low = height as f32;
+            let (top, end) = list().unwrap_or_else(|| panic!("{at}: closed at {height}"));
+            assert!(top >= 0.0 && end <= low, "{at}: {top} to {end} of {low}");
+            assert_eq!(search().as_deref(), Some("e"), "{at}: at {height}");
+            let button = opener().expect("the button is out of sight");
+            let from = button.absolute_position().y;
+            let to = from + button.size().height;
+            assert!(to <= low, "{at}: the button ends at {to} of {low}");
+            assert!(
+                (top - to - 4.0).abs() < 1.5 || (end - from + 4.0).abs() < 1.5 || height == 440,
+                "{at}: the list, {top} to {end}, isn't at its button, {from} to {to}"
+            );
+        }
+        if at < 400.0 {
+            assert_eq!(backend.get_page_y(), page, "{at}: the page moved");
+        }
+        key(ui, "\u{1b}");
+        until("no list", || list().is_none()).await;
+        key(ui, " ");
+        assert!(list().is_some(), "{at}: the focus isn't on the button");
+        // another width closes it, as every pop-up
+        resize(ui, 1000, 700);
+        assert!(list().is_none(), "{at}: open in a narrower window");
+    }
+    ui.window().set_size(tall);
+    settled(ui).await;
 }
 
 /// The arrow keys keep the selected device in sight in a list longer than the window (#632).

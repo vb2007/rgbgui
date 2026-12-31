@@ -10,7 +10,8 @@ use crate::record;
 use crate::{
     AppWindow, Backend, Control, ControlKind, Device, DeviceState, Key, SavedScene, SceneRow, Tray,
 };
-use i_slint_core::item_tree::{ItemRc, ParentItemTraversalMode};
+use i_slint_core::item_tree::{ItemRc, ItemTreeRc, ParentItemTraversalMode};
+use i_slint_core::items::TextInput;
 use i_slint_core::lengths::{LogicalRect, LogicalSize};
 use rgbgui::config;
 use rgbgui::model::Fit;
@@ -402,11 +403,13 @@ fn out_of_sight(ui: &AppWindow) -> Option<([f32; 2], LogicalRect, LogicalRect)> 
         LogicalRect::new(i.map_to_window(geometry.origin), geometry.size)
     };
     let window = slint::private_unstable_api::re_exports::WindowInner::from_pub(ui.window());
-    let item = window.focus_item.borrow().upgrade()?;
+    let opener = opener_of_field(ui);
+    let popup = opener.is_some();
+    let item = opener.or_else(|| window.focus_item.borrow().upgrade())?;
     // Slint 1.19 has the focus on an item in the control's top left corner: without a width in a
     // button, without any size in a slider
     let at = item.geometry().size;
-    let mut own = if at.is_empty() {
+    let mut own = if at.is_empty() && !popup {
         let ring = if at.height > 0.0 { 0.0 } else { RING };
         in_window(&item.parent_item(STOP)?).inflate(ring, ring)
     } else {
@@ -448,12 +451,27 @@ fn out_of_sight(ui: &AppWindow) -> Option<([f32; 2], LogicalRect, LogicalRect)> 
     Some(([x, y], own, pane))
 }
 
+/// The item that an open pop-up belongs to, while a text field in the pop-up has the focus.
+fn opener_of_field(ui: &AppWindow) -> Option<ItemRc> {
+    let window = slint::private_unstable_api::re_exports::WindowInner::from_pub(ui.window());
+    let field = window.focus_item.borrow().upgrade()?;
+    field.downcast::<TextInput>()?;
+    let popups = window.active_popups();
+    let popup = popups.last()?;
+    ItemTreeRc::ptr_eq(&popup.component, field.item_tree())
+        .then(|| popup.parent_item.upgrade())
+        .flatten()
+}
+
 /// Before Slint takes a new size (in physical pixels): closes every open pop-up and says where the
 /// page is. Slint 1.19 leaves most pop-ups where they are, so one could be out of sight and still
 /// have the keyboard (#1039). Later than here, one whose opener is then out of sight would give
 /// the focus to the device list.
+/// One with a text field stays if only the height changes: a touch screen's keyboard comes up for
+/// that field and makes the window lower (#1047). Such a pop-up has to follow its opener.
 pub fn before_resize(ui: &AppWindow, width: u32, height: u32) -> Option<Place> {
-    if ui.window().size() != slint::PhysicalSize::new(width, height) {
+    let was = ui.window().size();
+    if was.width != width || was.height != height && opener_of_field(ui).is_none() {
         close_popups(ui);
     }
     place(ui)

@@ -165,7 +165,10 @@ component StepRow inherits Rectangle {
                     }
 
                     list-box := VerticalLayout {
-                        padding: 8px;
+                        // Slint 1.19 finds an open pop-up's place anew only when something its
+                        // size reads has changed: this reads what the place depends on, so the list
+                        // stays at its button as a touch screen's keyboard comes up (#1047)
+                        padding: 8px + 0 * (DropDowns.window-height + key-button.absolute-position.y);
 
                         search := SearchList {
                             items: names;
