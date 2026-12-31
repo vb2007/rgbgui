@@ -691,12 +691,7 @@ export component AppWindow inherits Window {
         accessible-live-region: polite;
     }
 
-    // It's centred when opened; close it on a resize rather than leave Close off-screen.
-    changed width => {
-        about.close();
-    }
     changed height => {
-        about.close();
         DropDowns.window-height = self.height;
     }
 

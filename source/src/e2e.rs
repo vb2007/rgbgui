@@ -3916,6 +3916,7 @@ async fn a_resize_closes_popups(ui: &AppWindow) {
         "mock:keyboard/animation/upload",
         "Upload the picture to Picture 1",
         "scenes/saved/0/delete",
+        "About RGB GUI",
     ] {
         if opener.ends_with("/save") {
             // emptied, so saving it asks
@@ -4756,7 +4757,7 @@ async fn large_font(ui: &AppWindow) {
     assert_eq!(at.width, first().size().width);
     // About fits the smallest window: what it can't show at once scrolls, Close stays in view
     resize(960.0, 440.0);
-    sleep(PAUSE).await; // a new size closes it, a turn later
+    sleep(PAUSE).await; // the room for pop-ups follows the window a turn later
     by_label(ui, "About RGB GUI").invoke_accessible_default_action();
     let end = |label: &str| {
         let e = by_label(ui, label);
