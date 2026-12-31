@@ -422,6 +422,7 @@ export component AppWindow inherits Window {
         running: false;
         triggered => {
             self.running = false;
+            DropDowns.paused = false;
         }
     }
 
@@ -438,6 +439,7 @@ export component AppWindow inherits Window {
     function moved() {
         pause.start();
         pause.restart(); // a second move while it runs
+        DropDowns.paused = true;
     }
 
     // a macro is recorded only while its page shows (#550)
@@ -728,12 +730,20 @@ export component AppWindow inherits Window {
     // press what lay underneath. So the mouse does nothing until it has moved away, or for half a
     // second. Keys, assistive tech and the wheel work at once.
     if DropDowns.clicked: TouchArea {
+        // off, it passes the press on that has just switched it off
+        enabled: DropDowns.clicked;
         property <bool> seen;
         property <length> from-x;
         property <length> from-y;
         pointer-event(e) => {
             if e.kind == PointerEventKind.down {
-                root.ignored-presses += 1;
+                // A tap under Wayland comes without a move before it (#1170). A finger's second
+                // tap at the same place can be further off than a mouse's click.
+                if seen && (abs(self.mouse-x - from-x) > 40px || abs(self.mouse-y - from-y) > 40px) {
+                    DropDowns.clicked = false;
+                } else {
+                    root.ignored-presses += 1;
+                }
             } else if !seen {
                 seen = true;
                 from-x = self.mouse-x;

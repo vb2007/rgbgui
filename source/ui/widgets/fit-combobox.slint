@@ -12,6 +12,9 @@ export global DropDowns {
     out property <length> room-x: root.window-width > 0 ? root.window-width - 40px : 1000000px;
     // A click in a list or a question has just closed it (#1118). Set right before it closes; see AppWindow.
     in-out property <bool> clicked;
+    // The page has just moved (AppWindow, `moved`): its pause doesn't reach into a pop-up, so an open
+    // list that moves along keeps the mouse off by itself (#1175).
+    in-out property <bool> paused;
 }
 
 // A drop-down's open list (#232): every option, as tall as the room allows, scrolling past
@@ -137,6 +140,8 @@ export component OptionList inherits Rectangle {
             content-y: entries.content-y;
         }
     }
+
+    if DropDowns.paused: TouchArea { }
 }
 
 // The house drop-down (#201), used in place of the std ComboBox. Fluent sizes its box to the
@@ -263,8 +268,10 @@ export component FitComboBox inherits Rectangle {
                     self.focus();
                 }
             }
-            changed has-focus => {
-                Backend.note-focus(root.aid, self.has-focus);
+            // also while the list has it: a new row gets it back all the same (#1176)
+            property <bool> here: self.has-focus || root.open;
+            changed here => {
+                Backend.note-focus(root.aid, self.here);
             }
             accessible-id: root.aid;
             accessible-expanded: root.open;

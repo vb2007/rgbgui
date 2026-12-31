@@ -1073,6 +1073,7 @@ async fn controls_and_macros_steps() {
             .is_some_and(|v| v == summary())
     })
     .await;
+    sleep(PAUSE).await; // the reply took the message box away, and the page moved
     // A click on a key in a step's list takes that key, though the popup closes at once.
     by_label(&ui, "Macro 1 step 1 key").invoke_accessible_default_action();
     // the list item, not the "B" keycap's text
@@ -2977,6 +2978,7 @@ async fn cursor_and_sliders_steps() {
     assert_eq!(field().0, "300");
     until("the refusal", || field() == shows(3.0)).await;
     second_click_does_nothing(&ui).await;
+    open_list_waits(&ui).await;
     // the end of the app with About open over a text field: no panic (#470). About gives the focus
     // back when it goes with the window. To a field in the page, which goes later, Slint 1.19
     // panics over the size in rem; so About takes it to its button first (app-window.slint).
@@ -4160,7 +4162,32 @@ async fn refusal_keeps_focus(ui: &AppWindow, fn_led: i32) {
     assert!(!listed());
     press_key(Key::Return);
     assert!(listed(), "the box doesn't have the focus after a refusal");
+    // with its list open too, whether the mouse or a key opened it (#1176)
+    for by_key in [false, true] {
+        press_key(Key::Escape);
+        accepted(ui).await;
+        let box_ = element(ui, "mock:keyboard/mode");
+        box_.single_click(PointerEventButton::Left).await;
+        if by_key {
+            press_key(Key::Escape);
+            press_key(Key::Return);
+        }
+        assert!(listed());
+        sleep(Duration::from_millis(50)).await;
+        refuse_own(ui, "mode").await;
+        assert!(!listed(), "the old list still stands");
+        press_key(Key::Return);
+        assert!(
+            listed(),
+            "the focus went with the open list, by key: {by_key}"
+        );
+    }
     press_key(Key::Escape);
+    // and it's forgotten as the focus goes on
+    press_key(Key::Tab);
+    sleep(Duration::from_millis(50)).await;
+    assert_ne!(ui.global::<Backend>().get_focused(), "mock:keyboard/mode");
+    press_key(Key::Backtab);
     // and after another control's refusal before the next frame
     accepted(ui).await;
     send_wrong(ui, "mode");
@@ -4222,34 +4249,53 @@ async fn refusal_keeps_focus(ui: &AppWindow, fn_led: i32) {
     element(ui, "mock:keyboard/mode")
         .single_click(PointerEventButton::Left)
         .await;
-    press_key(Key::Escape);
-    sleep(Duration::from_millis(50)).await;
     let model = ui.global::<Backend>().get_devices();
     let devices = model.as_any().downcast_ref::<VecModel<Device>>().unwrap();
-    let mut new = devices.iter().find(|d| d.id == "mock:keyboard").unwrap();
-    let mut controls: Vec<_> = new.controls.iter().collect();
-    let c = controls.iter_mut().find(|c| c.id == "mode").unwrap();
-    let options: Vec<_> = c.options.iter().chain(["Another".into()]).collect();
-    c.options = ModelRc::new(VecModel::from(options));
-    new.controls = ModelRc::new(VecModel::from(controls));
-    crate::glue::sync_one(ui, devices, new, None);
-    frame(ui);
-    sleep(Duration::from_millis(50)).await;
-    press_key(Key::Return);
-    assert!(listed(), "the box lost the focus with its old options");
-    press_key(Key::Escape);
+    // with its list closed and open (#1176)
+    for open in [false, true] {
+        if !open {
+            press_key(Key::Escape);
+        }
+        sleep(Duration::from_millis(50)).await;
+        assert_eq!(listed(), open);
+        let mut new = devices.iter().find(|d| d.id == "mock:keyboard").unwrap();
+        let mut controls: Vec<_> = new.controls.iter().collect();
+        let c = controls.iter_mut().find(|c| c.id == "mode").unwrap();
+        let options: Vec<_> = c.options.iter().chain(["Another".into()]).collect();
+        c.options = ModelRc::new(VecModel::from(options));
+        new.controls = ModelRc::new(VecModel::from(controls));
+        crate::glue::sync_one(ui, devices, new, None);
+        frame(ui);
+        sleep(Duration::from_millis(50)).await;
+        assert!(!listed(), "the old list still stands");
+        press_key(Key::Return);
+        assert!(
+            listed(),
+            "the box lost the focus with its old options, open: {open}"
+        );
+    }
     // also when all rows are new, as the controls' order changed
-    let mut new = devices.iter().find(|d| d.id == "mock:keyboard").unwrap();
-    let mut controls: Vec<_> = new.controls.iter().collect();
-    let at = controls.iter().position(|c| c.id == "brightness").unwrap();
-    let moved = controls.remove(at);
-    controls.insert(0, moved);
-    new.controls = ModelRc::new(VecModel::from(controls));
-    crate::glue::sync_one(ui, devices, new, None);
-    frame(ui);
-    sleep(Duration::from_millis(50)).await;
-    press_key(Key::Return);
-    assert!(listed(), "the box lost the focus with the old order");
+    for open in [false, true] {
+        if !open {
+            press_key(Key::Escape);
+        }
+        sleep(Duration::from_millis(50)).await;
+        assert_eq!(listed(), open);
+        let mut new = devices.iter().find(|d| d.id == "mock:keyboard").unwrap();
+        let mut controls: Vec<_> = new.controls.iter().collect();
+        let last = controls.pop().unwrap();
+        controls.insert(0, last);
+        new.controls = ModelRc::new(VecModel::from(controls));
+        crate::glue::sync_one(ui, devices, new, None);
+        frame(ui);
+        sleep(Duration::from_millis(50)).await;
+        assert!(!listed(), "the old list still stands");
+        press_key(Key::Return);
+        assert!(
+            listed(),
+            "the box lost the focus with the old order, open: {open}"
+        );
+    }
     press_key(Key::Escape);
     // another device in the list: every page is new, and no old name waits
     let list: Vec<Device> = devices.iter().collect();
@@ -5937,6 +5983,41 @@ async fn second_click_does_nothing(ui: &AppWindow) {
     assert!(rows().is_some(), "deaf after a key");
     key(ui, "\u{1b}");
 
+    // a finger's taps come without a move: elsewhere they work at once too (#1170)
+    sleep(PAUSE).await;
+    let tap = |at: slint::LogicalPosition| {
+        use i_slint_core::input::TouchPhase::{Ended, Started};
+        for phase in [Started, Ended] {
+            let touch = i_slint_core::platform::InternalEvent::Touch {
+                id: 0,
+                position: i_slint_core::lengths::LogicalPoint::new(at.x, at.y),
+                phase,
+                event_time: None,
+                history: Default::default(),
+            };
+            ui.window().dispatch_event(WindowEvent::internal(touch));
+        }
+    };
+    set(ui, SLIDER, &bright);
+    barrier(ui).await;
+    let before = ignored();
+    click(box_);
+    tap(over);
+    assert!(rows().is_none(), "the tap picked nothing");
+    let beside = slint::LogicalPosition::new(over.x + 20.0, over.y);
+    tap(beside);
+    assert_eq!(value(ui, SLIDER), bright, "the second tap moved the slider");
+    assert_eq!(ignored(), before + 1);
+    sleep(PAUSE).await;
+    click(box_);
+    tap(over);
+    assert!(rows().is_none(), "the tap picked nothing");
+    let far = slint::LogicalPosition::new(at.x + size.width * 0.6, over.y);
+    assert!(far.x - over.x > 40.0);
+    tap(far);
+    until("the slider under the tap", || value(ui, SLIDER) != bright).await;
+    assert_eq!(ignored(), before + 1, "deaf to a tap elsewhere");
+
     // a question's buttons, and About's
     sleep(PAUSE).await;
     for (opener, button) in [
@@ -5947,11 +6028,11 @@ async fn second_click_does_nothing(ui: &AppWindow) {
         click(middle(&opener));
         sleep(PAUSE).await; // the question is deaf at first itself
         let e = by_label(ui, button);
-        e.single_click(PointerEventButton::Left).await;
+        let (position, left) = (in_popup(ui, &e), PointerEventButton::Left);
+        e.single_click(left).await;
         let gone = ElementHandle::find_by_accessible_label(ui, button).next();
         assert!(gone.is_none(), "{button}");
         // where the pointer is, so without a move
-        let (position, left) = (middle(&opener), PointerEventButton::Left);
         for event in [
             WindowEvent::PointerPressed {
                 position,
@@ -5969,6 +6050,57 @@ async fn second_click_does_nothing(ui: &AppWindow) {
     }
     set(ui, SLIDER, &bright);
     barrier(ui).await;
+}
+
+/// Where the middle of an element of the open pop-up is in the window: its own place counts from
+/// the pop-up's corner.
+fn in_popup(ui: &AppWindow, e: &ElementHandle) -> slint::LogicalPosition {
+    use i_slint_core::window::{PopupWindowLocation, WindowInner};
+    let mut at = middle(e);
+    let popups = WindowInner::from_pub(ui.window()).active_popups();
+    if let Some(PopupWindowLocation::ChildWindow(corner)) = popups.last().map(|p| &p.location) {
+        at.x += corner.x;
+        at.y += corner.y;
+    }
+    at
+}
+
+/// #1175: the message box goes while a list is open, and the list moves with its button. For half a
+/// second a click in it does nothing, as on the page.
+async fn open_list_waits(ui: &AppWindow) {
+    let click = |at| {
+        mouse(ui, at, true);
+        mouse(ui, at, false);
+    };
+    let backend = ui.global::<Backend>();
+    backend.invoke_macro_open("mock:keyboard".into(), "macros".into(), 0);
+    let usage = || backend.get_macro_edit().steps.row_data(0).unwrap().usage;
+    let mode = || value(ui, "mock:keyboard/mode");
+    let was = mode();
+    let other = if was == "Wave" { "Static" } else { "Wave" };
+    for (opener, entry) in [("macros/step/0/key", "B"), ("mode", other)] {
+        accepted(ui).await;
+        refuse(ui).await;
+        sleep(PAUSE).await;
+        let before = (usage(), mode());
+        click(middle(&element(ui, &format!("mock:keyboard/{opener}"))));
+        let old = in_popup(ui, &list_item(ui, entry));
+        barrier(ui).await;
+        until("no refusal", || !keyboard_refused(ui)).await;
+        frame(ui);
+        sleep(Duration::from_millis(50)).await; // `changed` handlers run on the next turn
+        let new = in_popup(ui, &list_item(ui, entry));
+        assert!(new.y < old.y - 20.0, "{opener}: from {old:?} to {new:?}");
+        click(new);
+        assert_eq!((usage(), mode()), before, "{opener}: a click as it moved");
+        list_item(ui, entry); // still open
+        sleep(PAUSE).await;
+        click(new);
+        until("picked", || (usage(), mode()) != before).await;
+    }
+    press(ui, "mock:keyboard/macros/discard");
+    set(ui, "mock:keyboard/mode", &was);
+    accepted(ui).await;
 }
 
 /// Longer than the mouse's pause after the page moved (app-window.slint, `pause`).
