@@ -3838,6 +3838,32 @@ async fn pressed_button_stays(ui: &AppWindow) {
     assert_eq!(y(), Some(at), "rows that went moved the pressed button");
     assert_eq!(backend.get_page_y(), page);
 
+    // the same with a device's replies (#1107)
+    let model = backend.get_devices();
+    let list = model.as_any().downcast_ref::<VecModel<Device>>().unwrap();
+    let reply = |change: &dyn Fn(&mut Vec<Control>)| {
+        let mut new = list.iter().find(|d| d.id == "mock:keyboard").unwrap();
+        let mut controls = new.controls.iter().collect();
+        change(&mut controls);
+        new.controls = ModelRc::new(VecModel::from(controls));
+        crate::glue::sync_one(ui, list, new, None);
+        frame(ui);
+    };
+    let nkro = rows().iter().position(|c| c.id == "nkro").unwrap();
+    reply(&|c| {
+        let id = "nkro@2".into();
+        c.insert(
+            nkro,
+            Control {
+                id,
+                ..c[nkro].clone()
+            },
+        );
+    });
+    assert_eq!(y(), Some(at), "a reply's new row moved the pressed button");
+    reply(&|c| drop(c.remove(nkro)));
+    assert_eq!((y(), backend.get_page_y()), (Some(at), page));
+
     // out of sight
     backend.set_page_y(page - 1500.0);
     frame(ui);
@@ -4052,6 +4078,75 @@ async fn refusal_keeps_focus(ui: &AppWindow, fn_led: i32) {
     press_key(Key::DownArrow);
     assert_eq!(selected(), keyboard + 1);
     press_key(Key::UpArrow);
+    // nor does a control whose row went without a refusal, when it's refused later (#1107)
+    let mode = value(ui, "mock:keyboard/mode");
+    set(ui, "mock:keyboard/mode", "Wave");
+    until("the speed", || find(ui, "mock:keyboard/speed").is_some()).await;
+    accepted(ui).await;
+    element(ui, "mock:keyboard/speed")
+        .single_click(PointerEventButton::Left)
+        .await;
+    sleep(Duration::from_millis(50)).await;
+    let focused = || ui.global::<Backend>().get_focused();
+    assert_eq!(focused(), "mock:keyboard/speed");
+    set(ui, "mock:keyboard/mode", "Static");
+    until("no speed", || find(ui, "mock:keyboard/speed").is_none()).await;
+    press(ui, "device:mock:keyboard");
+    set(ui, "mock:keyboard/mode", "Wave");
+    until("the speed again", || {
+        find(ui, "mock:keyboard/speed").is_some()
+    })
+    .await;
+    accepted(ui).await;
+    refuse_own(ui, "speed").await;
+    press_key(Key::DownArrow);
+    assert_eq!(selected(), keyboard + 1, "the speed took the focus");
+    press_key(Key::UpArrow);
+    set(ui, "mock:keyboard/mode", &mode);
+    // a row built anew without a refusal, as its options changed, keeps the focus
+    accepted(ui).await;
+    element(ui, "mock:keyboard/mode")
+        .single_click(PointerEventButton::Left)
+        .await;
+    press_key(Key::Escape);
+    sleep(Duration::from_millis(50)).await;
+    let model = ui.global::<Backend>().get_devices();
+    let devices = model.as_any().downcast_ref::<VecModel<Device>>().unwrap();
+    let mut new = devices.iter().find(|d| d.id == "mock:keyboard").unwrap();
+    let mut controls: Vec<_> = new.controls.iter().collect();
+    let c = controls.iter_mut().find(|c| c.id == "mode").unwrap();
+    let options: Vec<_> = c.options.iter().chain(["Another".into()]).collect();
+    c.options = ModelRc::new(VecModel::from(options));
+    new.controls = ModelRc::new(VecModel::from(controls));
+    crate::glue::sync_one(ui, devices, new, None);
+    frame(ui);
+    sleep(Duration::from_millis(50)).await;
+    press_key(Key::Return);
+    assert!(listed(), "the box lost the focus with its old options");
+    press_key(Key::Escape);
+    // also when all rows are new, as the controls' order changed
+    let mut new = devices.iter().find(|d| d.id == "mock:keyboard").unwrap();
+    let mut controls: Vec<_> = new.controls.iter().collect();
+    let at = controls.iter().position(|c| c.id == "brightness").unwrap();
+    let moved = controls.remove(at);
+    controls.insert(0, moved);
+    new.controls = ModelRc::new(VecModel::from(controls));
+    crate::glue::sync_one(ui, devices, new, None);
+    frame(ui);
+    sleep(Duration::from_millis(50)).await;
+    press_key(Key::Return);
+    assert!(listed(), "the box lost the focus with the old order");
+    press_key(Key::Escape);
+    // another device in the list: every page is new, and no old name waits
+    let list: Vec<Device> = devices.iter().collect();
+    let more = Device {
+        id: "mock:more".into(),
+        ..list[0].clone()
+    };
+    let longer = list.iter().cloned().chain([more]).collect();
+    crate::glue::sync_all(ui, devices, longer);
+    assert_eq!(focused(), "");
+    crate::glue::sync_all(ui, devices, list);
     // "Apply" keeps the focus, and the keys stay selected for the next try
     accepted(ui).await;
     let marked = || {
