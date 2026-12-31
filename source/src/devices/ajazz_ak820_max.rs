@@ -11422,7 +11422,10 @@ mod tests {
         ] {
             let (_, help) = custom.iter().find(|(l, _)| l == label).unwrap();
             let default = format!("Default: {:.1} mm.", f32::from(mm) / 10.0);
-            assert!(help.as_ref().unwrap().ends_with(&default), "{label}: {help:?}");
+            assert!(
+                help.as_ref().unwrap().ends_with(&default),
+                "{label}: {help:?}"
+            );
         }
     }
 
