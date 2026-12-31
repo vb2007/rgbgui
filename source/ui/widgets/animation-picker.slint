@@ -168,7 +168,7 @@ export component AnimationPicker inherits VerticalLayout {
         }
     }
 
-    HorizontalLayout {
+    buttons := HorizontalLayout {
         alignment: start;
 
         // one button for both, so the focus stays when an upload starts or ends
@@ -191,6 +191,8 @@ export component AnimationPicker inherits VerticalLayout {
     }
 
     confirm := PopupWindow {
+        // over its button, where the second click of a double-click stays in it (#1184)
+        y: buttons.y;
         width: min(DropDowns.room-x, max(26rem, confirm-body.min-width));
         height: confirm-body.preferred-height;
         close-policy: close-on-click-outside;
