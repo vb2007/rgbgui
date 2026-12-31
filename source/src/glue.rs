@@ -3169,7 +3169,13 @@ fn name_repeats(controls: &mut [Control]) {
 fn announced(id: &str) -> bool {
     matches!(
         id,
-        "status" | "macro_note" | "fand:failsafe" | "keys_state" | "reset_unrestored"
+        "status"
+            | "steam"
+            | "connection"
+            | "macro_note"
+            | "fand:failsafe"
+            | "keys_state"
+            | "reset_unrestored"
     ) || id.ends_with(".state")
 }
 
@@ -3442,6 +3448,8 @@ mod tests {
             (g733, "battery", false),
             (g502, "battery", false),
             (steam, "battery", false),
+            (steam, "steam", true),
+            (steam, "connection", true),
         ] {
             let code: String = driver.split_whitespace().collect();
             let made = [
