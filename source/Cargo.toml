@@ -12,8 +12,9 @@ libc = "0.2"
 # unstable-winit-030 brings a running window forward on Wayland (#105); its API may change in
 # a minor release, hence the ~1.19 pin
 slint = { version = "~1.19", features = ["unstable-winit-030"] }
-# internal crate, already in the graph through Slint, and must match its version exactly: the box
-# of the focused control (#1052). The tests set the desktop's font size with it.
+# internal crate, already in the graph through Slint: the box of the focused control (#1052). Its
+# version must be slint's exactly, so both go up together. The tests set the desktop's font size
+# with it.
 i-slint-core = "=1.19.1"
 # Already in the graph through Slint (same version and features): picture files for screens,
 # decoded with size limits and EXIF orientation.

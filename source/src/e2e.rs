@@ -3003,7 +3003,7 @@ async fn popups_keep_the_page(ui: &AppWindow) {
     let low = e.absolute_position().y + e.size().height - 10.0;
     let slints = resize(1100.0, low);
     assert!(slints < 0.0, "Slint didn't scroll to the drop-down");
-    assert_eq!(page_y(), slints, "it went out of sight");
+    assert_eq!(page_y(), -10.0, "it isn't wholly in sight");
     resize(1100.0, 600.0);
     let at = away().await;
     for (width, height) in [(1100.0, 500.0), (960.0, 500.0), (1100.0, 600.0)] {
@@ -3020,16 +3020,30 @@ async fn popups_keep_the_page(ui: &AppWindow) {
         let e = element(ui, brightness);
         e.absolute_position().y + e.size().height
     };
-    let pane = 24.0; // under the page
-    resize(1100.0, end() + pane + 2.0);
+    let pane = 24.0 + 2.0; // under the page, and the ring around the slider
+    let from = end() + pane + 2.0;
+    resize(1100.0, from);
     assert_eq!(page_y(), 0.0, "in sight, it scrolled the page");
-    resize(1100.0, end() + pane - 30.0);
-    let low = ui.window().size().height as f32;
-    assert!(
-        end() <= low - pane + 0.5,
-        "{} of {low}: the slider is cut off",
-        end()
-    );
+    // at once, and in small steps as an edge is dragged
+    for step in [40.0, 3.0] {
+        resize(1100.0, from);
+        ui.global::<Backend>().set_page_y(0.0);
+        for n in 1..=(40.0 / step) as i32 {
+            resize(1100.0, from - n as f32 * step);
+            let low = ui.window().size().height as f32;
+            assert!(end() <= low - pane + 1.0, "{} of {low}: cut off", end());
+        }
+        assert!(page_y() > -45.0, "{} is further than it needs", page_y());
+    }
+    // in a window without room for all of it, its top
+    resize(1100.0, from);
+    let e = element(ui, brightness);
+    let top = e.absolute_position().y;
+    ui.global::<Backend>().set_page_y(0.0);
+    let first = element(ui, MODE).absolute_position().y;
+    resize(1100.0, first + pane + e.size().height / 2.0);
+    let now = element(ui, brightness).absolute_position().y;
+    assert!(now < top && now >= first - pane, "its top is at {now}");
     resize(1100.0, 600.0);
     ui.global::<Backend>().set_page_y(0.0);
     single_click(ui, MODE).await;
