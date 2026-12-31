@@ -3085,6 +3085,27 @@ fn load_all<T: Transport, C: Clock>(link: &mut Link<T, C>) -> io::Result<Stored>
     Ok(stored)
 }
 
+/// Device layers 5..7, which the page doesn't show.
+fn read_extra<T: Transport, C: Clock>(link: &mut Link<T, C>) -> io::Result<[Keymap; 3]> {
+    let mut extra = [[[0; 4]; 128]; 3];
+    for (i, m) in (5u8..).zip(extra.iter_mut()) {
+        let pages = read_pages(link, op::GET_KEYMATRIX, i, 0..KEYMAP_PAGES)?;
+        *m = decode_keymap(&pages).ok_or_else(|| io::Error::other("a short layer"))?;
+    }
+    Ok(extra)
+}
+
+/// Why a factory reset stops when `what` read differently than before.
+fn backup_unsure(what: &str) -> io::Error {
+    refusal(
+        io::ErrorKind::Other,
+        format!(
+            "{what} read differently than before, so no reset was sent: close other programs \
+             that use the keyboard, then try again"
+        ),
+    )
+}
+
 /// The slot's page, read now. Refused if it isn't as loaded.
 fn read_unchanged<T: Transport, C: Clock>(
     link: &mut Link<T, C>,
@@ -4207,14 +4228,18 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
             // erased without a copy
             let stored = load_all(link)?;
             let state = read_state(link)?;
-            let mut extra = [[[0; 4]; 128]; 3];
-            for (i, m) in (5u8..).zip(extra.iter_mut()) {
-                let pages = read_pages(link, op::GET_KEYMATRIX, i, 0..KEYMAP_PAGES)?;
-                *m = decode_keymap(&pages).ok_or_else(|| io::Error::other("a short layer"))?;
+            // the page never loaded these to compare with, so they're read twice
+            let extra = read_extra(link)?;
+            if read_extra(link)? != extra {
+                return Err(backup_unsure("the extra key layers"));
             }
             let picture = match state.led.mode {
                 13 => {
-                    let colors = read_picture(link)?
+                    let colors = read_picture(link)?;
+                    if read_picture(link)? != colors {
+                        return Err(backup_unsure("the picture"));
+                    }
+                    let colors = colors
                         .try_into()
                         .map_err(|_| io::Error::other("the per-key picture read back short"))?;
                     // the pages don't say whose they are (#327)
@@ -4239,6 +4264,21 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
                 false => io::Error::new(e.kind(), format!("{e}, so no reset was sent")),
             }
         })?;
+        // raw pages don't say whose they are: another program's empty ones, read at the same time,
+        // would stand in the backup for what the reset erases (#1063)
+        let same = stored.layers == self.stored.layers
+            && stored
+                .macros
+                .iter()
+                .zip(&self.stored.macros)
+                .all(|m| match m {
+                    (Some(a), Some(b)) => same_macro(a, b),
+                    _ => false,
+                });
+        if !same {
+            self.stored = stored; // the page shows them, and the next try compares with them
+            return Err(backup_unsure("the keymap or a macro"));
+        }
         let mut layers = [[[0; 4]; 128]; 6];
         for layer in Layer::ALL {
             layers[layer.index()] = stored.layers[layer.index()].ok_or_else(loading)?;
@@ -4417,9 +4457,11 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
             }
             RestoreWrite::Slot(layer, slot, code) => self.write_slot(layer, slot, code, None)?,
             RestoreWrite::Macro(slot, repeat, steps) => {
+                let loaded = self.stored.macros[usize::from(slot)].clone();
                 let now = self.read_macro_now(slot)?;
-                if !macro_is_empty(&now) {
-                    self.backup_again(&format!("macro-{:02}", slot + 1), &now)?;
+                // an empty answer may be another program's, so what was loaded is saved too
+                for old in loaded.iter().chain([&now]).filter(|m| !macro_is_empty(m)) {
+                    self.backup_again(&format!("macro-{:02}", slot + 1), old)?;
                 }
                 let (link, _) = self.link.as_mut().expect("just read");
                 write_macro(link, &mut self.stored, slot, repeat, &steps)?;
@@ -4725,7 +4767,6 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
         let now = self.read_macro_now(slot)?;
         let why = match &self.shown_macros[usize::from(slot)] {
             _ if same_macro(new, &now) => return Ok(None),
-            _ if macro_is_empty(&now) => return Ok(Some(now)), // nothing to lose
             Some(shown) if same_macro(shown, &now) => return Ok(Some(now)),
             Some(_) => "has changed on the keyboard",
             None => "wasn't loaded yet",
@@ -8765,6 +8806,54 @@ mod tests {
         r
     }
 
+    /// The replies to one read of layers 5..7, each with its first page.
+    fn extra_layers(firsts: [&str; 3]) -> Vec<&str> {
+        let layer = |first| {
+            let mut r = vec!["80010d", first, first]; // one sentinel, then each page twice
+            r.extend(["", ""].repeat(usize::from(KEYMAP_PAGES) - 1));
+            r
+        };
+        firsts.into_iter().flat_map(layer).collect()
+    }
+
+    /// #1063: raw pages don't say whose they are. Another program's empty ones, read at the same
+    /// time, must not stand in the backup for what the reset erases.
+    #[test]
+    fn a_reset_refuses_a_backup_that_reads_empty_all_at_once() {
+        let mut empty = fresh_load("", ""); // F10 is loaded on layer 1
+        empty.extend(PASS);
+        empty.extend(extra_layers([""; 3]).repeat(2));
+        let mut extra = restore_reads();
+        extra.extend(extra_layers(["", "", "00000600"]));
+        extra.extend(extra_layers([""; 3]));
+        let picture = |colors: [Rgb; 2]| {
+            let mut r = fresh_load(F10_PAGE, "");
+            r.push("870d020402b4b4b4");
+            r.extend(&PASS[1..]);
+            r.extend(extra_layers([""; 3]).repeat(2));
+            let mut r: Vec<Report> = r.into_iter().map(hex).collect();
+            r.extend(colors.into_iter().flat_map(stored_picture));
+            r
+        };
+        for (what, replies) in [
+            (
+                "the keymap or a macro",
+                empty.into_iter().map(hex).collect(),
+            ),
+            ("the extra key layers", extra.into_iter().map(hex).collect()),
+            ("the picture", picture([[7; 3], [0; 3]])),
+        ] {
+            let mut dev = sim_loaded(&[]);
+            dev.link.as_mut().unwrap().0.transport.replies = replies;
+            let e = dev.set("factory_reset", &Value::Trigger).unwrap_err();
+            assert!(e.to_string().starts_with(what), "{e}");
+            assert!(is_refusal(&e));
+            let after = dev.pacing.last_transfer + RESET_QUIET;
+            assert_ne!(dev.pacing.quiet_until, after, "no reset went out");
+            assert!(latest_reset_backup(&dev.reset_root).is_none());
+        }
+    }
+
     #[test]
     fn a_factory_reset_backs_up_first_and_waits_for_a_full_load() {
         // still loading: refused before anything is read or sent
@@ -8773,17 +8862,15 @@ mod tests {
         assert!(e.to_string().contains("still loading"), "{e}");
         assert!(is_refusal(&e));
         assert!(sim_sets(&dev).is_empty());
-        // loaded: every layer and macro again, as another program changed F11 and macro 1 since,
-        // the state, layers 5..7, the backup, then the reset; every cache goes
+        // loaded: every layer and macro again, the state, layers 5..7 twice, the backup, then the
+        // reset; every cache goes. Another program changed F11 and macro 1 since the page loaded
+        // them, so the first try only shows them (#1063)
         let f11 = format!("{}0000430000004400", "0".repeat(96));
         let mut replies = fresh_load(&f11, "01000400");
         replies.extend(PASS);
-        for layer in 5..=7 {
-            replies.push("80010d"); // one sentinel per layer, then each page twice
-            let first = ["00000400", "00000500", "00000600"][layer - 5]; // A, B, C at slot 0
-            replies.extend([first, first]);
-            replies.extend(["", ""].repeat(usize::from(KEYMAP_PAGES) - 1));
-        }
+        replies.extend(extra_layers(["00000400", "00000500", "00000600"])); // A, B, C at slot 0
+        replies.extend(extra_layers(["00000400", "00000500", "00000600"]));
+        replies.extend(replies.clone());
         let mut dev = sim_loaded(&replies);
         dev.modes_key = format!("reset-values-{}", std::process::id());
         dev.keep_hall(0, 60, HALL_DEFAULT);
@@ -8796,6 +8883,12 @@ mod tests {
         for id in ["keys", "keys@2"] {
             dev.set(id, &Value::LedColor(5, [255, 0, 0])).unwrap();
         }
+        let e = dev.set("factory_reset", &Value::Trigger).unwrap_err();
+        assert!(e.to_string().contains("read differently"), "{e}");
+        assert!(is_refusal(&e) && sim_sets(&dev).is_empty());
+        assert!(latest_reset_backup(&dev.reset_root).is_none());
+        let shown = dev.stored.layers[Layer::Base1.index()].unwrap();
+        assert_eq!(shown[61], [0, 0, 0x44, 0], "the page shows it");
         dev.set("factory_reset", &Value::Trigger).unwrap();
         assert!(dev.link.is_none() && dev.state.is_none());
         assert_eq!(dev.host.edits.len(), 2, "painted, not applied: kept");
@@ -8842,6 +8935,7 @@ mod tests {
         dev.keep_hall(0, 60, HALL_DEFAULT);
         dev.keep_hall(4, 60, HALL_DEFAULT);
         dev.mark(60, tapped).unwrap();
+        dev.set("factory_reset", &Value::Trigger).unwrap_err(); // shows what changed
         FAIL_SET.set(Some(op::FACTORY_RESET));
         let e = dev.set("factory_reset", &Value::Trigger).unwrap_err();
         FAIL_SET.set(None);
@@ -8864,6 +8958,7 @@ mod tests {
         dev.keep_hall(4, 60, HALL_DEFAULT);
         let blocker = std::env::temp_dir().join(format!("rgbgui-test-rb-{}", std::process::id()));
         std::fs::write(&blocker, b"").unwrap();
+        dev.set("factory_reset", &Value::Trigger).unwrap_err(); // shows what changed
         dev.reset_root = blocker.join("inside-a-file");
         let e = dev.set("factory_reset", &Value::Trigger).unwrap_err();
         assert!(
@@ -8883,19 +8978,11 @@ mod tests {
     /// encode (a music effect, 20), and in picture mode a picture that can't be read.
     #[test]
     fn a_reset_refuses_a_backup_with_a_part_missing() {
-        let extra_layers = || {
-            let mut r = vec![];
-            for _ in 5..=7 {
-                r.push("80010d");
-                r.extend(["", ""].repeat(usize::from(KEYMAP_PAGES)));
-            }
-            r
-        };
         let reads = |led| {
-            let mut r = fresh_load("", "");
+            let mut r = fresh_load(F10_PAGE, "");
             r.push(led);
             r.extend(&PASS[1..]);
-            r.extend(extra_layers());
+            r.extend(extra_layers([""; 3]).repeat(2));
             r
         };
         let music = reads("8714020402b4b4b4");
@@ -8939,7 +9026,7 @@ mod tests {
         // #327: the board went to picture 2 while picture 1 was read
         let mut dev = sim_loaded(&picture);
         let replies = &mut dev.link.as_mut().unwrap().0.transport.replies;
-        replies.extend(stored_picture([7; 3]));
+        replies.extend(stored_picture([7; 3]).repeat(2));
         replies.extend([hex(PICTURE_2)]);
         let e = dev.set("factory_reset", &Value::Trigger).unwrap_err();
         assert!(e.to_string().contains("changed during the backup"), "{e}");
@@ -9428,12 +9515,8 @@ mod tests {
     /// A clock set back can't file a new backup below the newest, which a restore picks.
     #[test]
     fn a_reset_backup_is_filed_above_the_newest() {
-        let mut replies = fresh_load("", "");
-        replies.extend(PASS);
-        for _ in 5..=7 {
-            replies.push("80010d");
-            replies.extend(["", ""].repeat(usize::from(KEYMAP_PAGES)));
-        }
+        let mut replies = restore_reads();
+        replies.extend(extra_layers([""; 3]).repeat(2));
         let mut dev = sim_loaded(&replies);
         let future = dev.reset_root.join(format!("{RESET_DIR}99999999999"));
         backup_of(&captured_state()).save(&future).unwrap();
