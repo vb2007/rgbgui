@@ -213,7 +213,8 @@ const NO_FANS: &str = "the fan helper found no fan it can control. After an upda
 /// Also after a line of fans.conf that can't be read. A readout starts with a capital here, which a
 /// file's name mustn't.
 const UNSAVED: &str = "a restart may change what is set here, as fans.conf couldn't be read or \
-     saved. Picking a fan's curve again tries to save it";
+     saved. Picking a fan's curve again may save it. If this line stays, see: journalctl -u \
+     rgbgui-fand. Once the file can be read, restart the helper and pick the curves again";
 /// The same words at every try, so that a screen reader isn't told again.
 const SILENT: &str = "the fan helper isn't answering";
 const FAN: &str = "fand:";
