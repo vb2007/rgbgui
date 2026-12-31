@@ -3,7 +3,7 @@ import { Theme } from "../theme.slint";
 import { ConfirmBody } from "../confirm-popup.slint";
 import { Edged } from "../edge.slint";
 import { Backend } from "../model.slint";
-import { FitComboBox } from "fit-combobox.slint";
+import { DropDowns, FitComboBox } from "fit-combobox.slint";
 
 // A preview frame: the picture at a whole-pixel scale, or a note when there is none.
 component Preview inherits VerticalLayout {
@@ -56,6 +56,7 @@ export component PicturePicker inherits VerticalLayout {
     in property <[string]> slots;
     in property <int> pic-width;
     in property <int> pic-height;
+    // whether the device takes an upload now; the slot and the file are chosen without it (#1120)
     in property <bool> enabled: true;
     in property <string> aid;
     private property <bool> mine: Backend.picture.device == root.device && Backend.picture.control == root.control;
@@ -86,7 +87,7 @@ export component PicturePicker inherits VerticalLayout {
             // AT-SPI drops a ComboBox's value on Linux (Slint 1.19), so the choice goes in the description
             label: root.label + " slot";
             description: self.current-value;
-            enabled: root.enabled && !root.uploading;
+            enabled: !root.uploading;
             model: root.slots;
             current-index: root.slot;
             // a user pick replaces the binding: follow the glue's choice again
@@ -111,7 +112,7 @@ export component PicturePicker inherits VerticalLayout {
         spacing: Theme.gap;
 
         Edged {
-            takes-press: root.enabled && !root.uploading && !path.has-focus;
+            takes-press: !root.uploading && !path.has-focus;
             focus-field => {
                 path.focus();
             }
@@ -119,11 +120,11 @@ export component PicturePicker inherits VerticalLayout {
             path := LineEdit {
                 placeholder-text: "Path to a PNG, JPEG or GIF file";
                 accessible-label: root.label + " file path";
-                enabled: root.enabled && !root.uploading;
+                enabled: !root.uploading;
                 text: root.mine ? Backend.picture.path : "";
                 accepted(t) => {
                     // like the Load button: one decode at a time
-                    if !root.loading && !root.uploading {
+                    if t != "" && !root.loading && !root.uploading {
                         Backend.picture-load(root.device, root.control, t);
                     }
                 }
@@ -133,8 +134,9 @@ export component PicturePicker inherits VerticalLayout {
         Button {
             text: "Load";
             accessible-label: "Load the file for " + root.label;
-            enabled: root.enabled && !root.uploading && !root.loading && path.text != "";
+            enabled: !root.uploading && !root.loading && path.text != "";
             clicked => {
+                Backend.pressed = ""; // a click here takes no focus, and an error comes below
                 Backend.picture-load(root.device, root.control, path.text);
             }
         }
@@ -143,10 +145,8 @@ export component PicturePicker inherits VerticalLayout {
     if root.mine && Backend.picture.error != "": Text {
         text: Backend.picture.error;
         wrap: word-wrap;
+        min-width: 0px; // a long word breaks, and doesn't widen the page
         color: Theme.danger;
-        accessible-role: text;
-        accessible-label: self.text;
-        accessible-live-region: polite;
     }
 
     HorizontalLayout {
@@ -170,7 +170,7 @@ export component PicturePicker inherits VerticalLayout {
         }
     }
 
-    HorizontalLayout {
+    buttons := HorizontalLayout {
         spacing: Theme.gap;
         alignment: start;
 
@@ -179,10 +179,12 @@ export component PicturePicker inherits VerticalLayout {
         upload := Button {
             text: root.uploading ? "Uploading…" : "Upload…";
             accessible-label: root.uploading ? "Uploading to " + root.slots[Backend.picture.slot] : "Upload the picture to " + root.slot-name;
-            // not while the box names another file than the one loaded
-            enabled: root.enabled && root.loaded && path.text == Backend.picture.path;
+            // not while the box names another file than the one loaded; but behind its question, or
+            // the focus would go to the next control when that closes
+            enabled: confirm.is-open || (root.enabled && root.loaded && path.text == Backend.picture.path);
             clicked => {
-                if !root.uploading {
+                // Slint 1.19 passes Enter on to a greyed button that has the focus still
+                if self.enabled && !root.uploading {
                     upload.ensure-visible(ScrollBehavior.instant);
                     upload.focus(); // see fit-combobox.slint, show-list
                     confirm.show();
@@ -196,15 +198,14 @@ export component PicturePicker inherits VerticalLayout {
             vertical-alignment: center;
             color: Theme.muted;
             wrap: word-wrap;
-            accessible-role: text;
-            accessible-label: self.text;
-            accessible-live-region: polite;
         }
     }
 
     // Cancel has the focus: an upload replaces what the slot holds, for good.
     confirm := PopupWindow {
-        width: max(26rem, confirm-body.min-width);
+        // over its button, where the second click of a double-click stays in it (#1184)
+        y: buttons.y;
+        width: min(DropDowns.room-x, max(26rem, confirm-body.min-width));
         height: confirm-body.preferred-height;
         close-policy: close-on-click-outside;
         forward-focus: cancel;
@@ -233,6 +234,7 @@ export component PicturePicker inherits VerticalLayout {
                     accessible-id: root.aid + "/cancel";
                     accessible-description: question.text + " " + consequence.text;
                     clicked => {
+                        DropDowns.clicked = true;
                         confirm.close();
                         upload.focus();
                     }
@@ -241,8 +243,13 @@ export component PicturePicker inherits VerticalLayout {
                 Button {
                     text: "Upload";
                     accessible-label: "Upload and replace " + root.slot-name;
+                    enabled: root.enabled; // the wait after an earlier upload can begin meanwhile
                     clicked => {
+                        if !self.enabled {
+                            return; // see `upload`
+                        }
                         Backend.picture-upload(root.device, root.control);
+                        DropDowns.clicked = true;
                         confirm.close();
                         upload.focus();
                     }

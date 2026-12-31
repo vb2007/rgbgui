@@ -93,11 +93,10 @@ export struct Control {
         disabled: bool,
     // why it's disabled: spoken with its name, and shown once per group, through the
     // group-note on the first of them that is (glue.rs note_unavailable); a key-map and a
-    // key-grid show it under their keys instead
+    // key-grid show it under their keys instead, and a per-key-value only speaks it
         unavailable: string,
         group-note: string,
         copyable: bool, // a readout with a command to run: its text can be selected
-        announced: bool, // a readout whose changes a screen reader speaks
     // what it does or costs, shown under its row
         help: string,
         unknown: bool,
@@ -225,6 +224,10 @@ export global Backend {
         // takes it over with the focus, as Enter there would paint another one.
         in-out property <int> cursor;
         in-out property <length> page-y; // the open page's content-y
+        in-out property <length> page-x; // and its content-x, in a window under the least width
+        // The accessible id of the action pressed last, or "" once something else was changed or it
+        // was refused: it stays in its place while the rows above it change height (app-window.slint).
+        in-out property <string> pressed;
         out property <length> kept-y; // the same at the last keep-page
         out property <int> kept; // counts them
         public function note-focus(id: string, has: bool) {
@@ -284,8 +287,11 @@ export global Backend {
         pure callback color-hex(color) -> string;
     // The app's version, for the About dialog.
     in property <string> version;
-    // The last "Apply to selected keys" that the device took whole, for a screen reader (#897).
+    // What a screen reader hears beside what's on the page, such as the last "Apply to selected
+    // keys" that the device took whole (#897).
     in property <string> applied;
+    // Puts a text into `applied`, spoken also when it's the same as the last one.
+    callback say(string);
     // Keyboard navigation on a key layout: the key nearest to key `index` in direction
     // (dx, dy), or `index` itself if there is none.
     pure callback neighbour([Key], int, int, int) -> int;
@@ -387,8 +393,15 @@ export global Backend {
         // Why a name can't be saved, or "" when it can. Pass the saved count, so a binding is
         // evaluated again when the list changes (a delete frees a place).
         pure callback scene-name-check(string, int) -> string;
-        // The saved scene with this name, or -1.
-        pure callback scene-saved-index(string) -> int;
+        // The name field's description for a screen reader: the rule before a name is typed, then
+        // the error of the name (from scene-name-check).
+        pure callback scene-name-spoken(string, string) -> string;
+        // Whether saving under this name would change a saved scene; the same one again, as by a
+        // double click, doesn't ask (#1128).
+        pure callback scene-replaces(string) -> bool;
+        // Whether the scene saved under this name is the one picked above (#1164). Pass the saved
+        // count, as for scene-name-check.
+        pure callback scene-is-saved(string, int) -> bool;
         callback save-scene(string); // saves the scene above under a name (replacing one)
         // Why the last save or delete failed (too many scenes, the file), or "". The page clears it.
         in-out property <string> scene-save-error;

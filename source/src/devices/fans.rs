@@ -10,7 +10,7 @@
 //! loaded on the first read while no GPU is asleep (runtime-suspended, which NVML would wake);
 //! without it the GPU gets a readout saying what to install.
 
-use crate::fand::client::{request as fand, socket as fand_socket};
+use crate::fand::client::{exchange, request as fand, socket as fand_socket};
 use crate::fand::control::{Curve, FLOOR};
 use crate::fand::other_talkers;
 use crate::model::{Control, Device, DeviceKind, Kind, Value, Watcher, is_refusal, refusal};
@@ -44,6 +44,7 @@ pub fn probe() -> io::Result<Vec<Box<dyn Device>>> {
         nvidia,
         stuck: Stuck::new(),
         fand: fand_socket(),
+        heard: Heard::default(),
         picked: None,
     })])
 }
@@ -53,12 +54,28 @@ pub struct Fans {
     stuck: Stuck,
     /// rgbgui-fand's socket.
     fand: PathBuf,
+    heard: Heard,
     /// Tells the watcher that a curve was picked.
     picked: Option<Sender<()>>,
 }
 
+/// What the last requests to the helper brought.
+#[derive(Default)]
+struct Heard {
+    /// Its last status.
+    status: Option<Json>,
+    /// It didn't answer the last request in time.
+    silent: bool,
+}
+
+/// How long a read of the page waits for a helper that didn't answer the last time (#1108): this
+/// runs on the thread that serves every device. A change by the user always gets the whole time.
+/// shortcut: a helper that always takes longer than this counts as silent until the next change;
+/// ask it on a thread of its own, as the chips are, if one turns up.
+const SILENT_WAIT: Duration = Duration::from_millis(500);
+
 /// After a pick the page is read this often, until the helper is done with its check of the fan
-/// (about 10 s): the timed refresh alone would show "proving" for up to 30 s.
+/// (about 10 s): the timed refresh alone would show "testing" for up to 30 s.
 const READS: u32 = 4;
 const READ_EVERY: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 4000 });
 
@@ -71,7 +88,7 @@ enum Nvidia {
 }
 
 const NO_NVML: &str =
-    "install the NVIDIA driver's NVML (nvidia-utils) for readings, then restart RGB GUI";
+    "install the rest of NVIDIA's driver (nvidia-utils) for readings, then restart RGB GUI";
 
 /// Also without NVIDIA's own driver, so it doesn't say that there's no NVIDIA card.
 const NVIDIA_ONLY: &str = "RGB GUI can only control the fans of NVIDIA graphics cards, with \
@@ -102,7 +119,7 @@ impl Device for Fans {
         }
         let mut out = sensors(Path::new(HWMON), &mut self.stuck);
         out.extend(nvidia(&self.nvidia, &gpus, &asleep));
-        let mut fans = fan_control(&self.fand);
+        let mut fans = fan_control(&self.fand, &mut self.heard);
         // the helper would have no fan to control here, so don't tell the user to set it up
         if matches!(self.nvidia, Nvidia::Absent)
             && let [only] = &mut fans[..]
@@ -129,9 +146,11 @@ impl Device for Fans {
             .unwrap_or_default();
         let done = match (row, own_at(row), value) {
             ("", _, Value::Index(i)) if !fan.is_empty() => {
-                set_curve(&self.fand, fan, Change::Pick(*i))
+                set_curve(&self.fand, fan, Change::Pick(*i), &mut self.heard)
             }
-            (_, Some(i), Value::Number(duty)) => set_curve(&self.fand, fan, Change::Move(i, *duty)),
+            (_, Some(i), Value::Number(duty)) => {
+                set_curve(&self.fand, fan, Change::Move(i, *duty), &mut self.heard)
+            }
             _ => Err(refusal(
                 io::ErrorKind::Unsupported,
                 "only the fan curves can be set",
@@ -191,11 +210,23 @@ const BALANCED: usize = 2;
 
 const NO_FANS: &str = "the fan helper found no fan it can control. After an update of the NVIDIA \
      driver, restart the PC; otherwise see: journalctl -u rgbgui-fand";
+/// Also after a line of fans.conf that can't be read. A readout starts with a capital here, which a
+/// file's name mustn't.
+const UNSAVED: &str = "a restart may change what is set here, as fans.conf couldn't be read or \
+     saved. Picking a fan's curve again may save it. If this line stays, see: journalctl -u \
+     rgbgui-fand. Once the file can be read, restart the helper and pick the curves again";
+/// The same words at every try, so that a screen reader isn't told again.
+const SILENT: &str = "the fan helper isn't answering";
 const FAN: &str = "fand:";
 const CURVE: &str = ".curve";
 const OWN_HELP: &str = "From 85 °C on, the fan always runs at full speed. A slider moves the \
      others along where needed, so that the fan never slows down as it gets hotter. Picking \
      another curve replaces these speeds.";
+
+/// On the first fan's "Curve" only: it's the same for all of them.
+const CURVE_HELP: &str = "Automatic leaves the fan to the PC, as without RGB GUI. A curve works \
+     without the app too, and gives full speed when it gets hot. Switched from Automatic, the fan \
+     first runs loud for about 5 s, as a test.";
 
 /// The slider of the control id's end `.40`, by its place in `OWN`.
 fn own_at(id: &str) -> Option<usize> {
@@ -360,11 +391,17 @@ enum Change {
 
 /// Errors carry the same words as the section, as `Other`: a missing helper isn't a
 /// disconnected device, nor a missing device permission.
-fn set_curve(socket: &Path, fan: &str, change: Change) -> io::Result<()> {
-    send_curve(socket, fan, change).map_err(|e| match is_refusal(&e) {
+fn set_curve(socket: &Path, fan: &str, change: Change, heard: &mut Heard) -> io::Result<()> {
+    let done = send_curve(socket, fan, change);
+    heard.silent = is_timeout(&done);
+    done.map_err(|e| match is_refusal(&e) {
         true => e,
         false => io::Error::other(why(&e)),
     })
+}
+
+fn is_timeout<T>(r: &io::Result<T>) -> bool {
+    matches!(r, Err(e) if e.kind() == io::ErrorKind::TimedOut)
 }
 
 fn send_curve(socket: &Path, fan: &str, change: Change) -> io::Result<()> {
@@ -375,7 +412,13 @@ fn send_curve(socket: &Path, fan: &str, change: Change) -> io::Result<()> {
             r => r.map(drop),
         };
     }
-    let status = fand(socket, &json!({"cmd": "status"}))?;
+    let status = fand(socket, &json!({"cmd": "status"})).map_err(|e| match e.kind() {
+        // the change itself wasn't sent yet; the same kind, as `set_curve` looks at it
+        io::ErrorKind::TimedOut => {
+            io::Error::new(e.kind(), format!("{SILENT}. Nothing was changed"))
+        }
+        _ => e,
+    })?;
     let mut fans = status["fans"].as_array().into_iter().flatten();
     let now = fans.find(|f| f["id"] == fan).unwrap_or(&Json::Null);
     let floor = own_floor(now);
@@ -437,13 +480,27 @@ fn send_curve(socket: &Path, fan: &str, change: Change) -> io::Result<()> {
 }
 
 /// The "Fan control" section: each fan the helper offers (GPU fans first) with its curve, or
-/// one line saying why there's no fan control.
-fn fan_control(socket: &Path) -> Vec<Control> {
+/// one line saying why there's no fan control. While the helper doesn't answer, its last status
+/// stays, without what may have changed since, and with a line saying so.
+fn fan_control(socket: &Path, heard: &mut Heard) -> Vec<Control> {
     const GROUP: &str = "Fan control";
-    let status = match fand(socket, &json!({"cmd": "status"})) {
-        Ok(s) => s,
+    let line = |t: String| Control::new("fand", "Fan control", Kind::Readout(t)).group(GROUP);
+    let req = json!({"cmd": "status"});
+    let answer = match heard.silent {
+        true => exchange(socket, &req, SILENT_WAIT),
+        false => fand(socket, &req),
+    };
+    heard.silent = is_timeout(&answer);
+    let silent = heard.silent;
+    let status = match answer {
+        Ok(s) => heard.status.insert(s),
+        Err(e) if silent => match &heard.status {
+            Some(s) if s["fans"].as_array().is_some_and(|f| !f.is_empty()) => s,
+            _ => return vec![line(why(&io::Error::new(e.kind(), SILENT)))],
+        },
         Err(e) => {
-            return vec![Control::new("fand", "Fan control", Kind::Readout(why(&e))).group(GROUP)];
+            heard.status = None;
+            return vec![line(why(&e))];
         }
     };
     let mut out = Vec::new();
@@ -457,7 +514,7 @@ fn fan_control(socket: &Path) -> Vec<Control> {
     cards.sort();
     cards.dedup();
     if fans.is_empty() {
-        out.push(Control::new("fand", "Fan control", Kind::Readout(NO_FANS.into())).group(GROUP));
+        out.push(line(NO_FANS.into()));
     }
     fans.sort_by_key(|f| f["kind"] != "gpu"); // stable: the helper's order within each kind
     for fan in fans {
@@ -467,17 +524,20 @@ fn fan_control(socket: &Path) -> Vec<Control> {
         let group = fan_label(id, cards.len());
         let choice = choice_of(fan);
         let names = PRESETS.iter().map(|(name, _)| *name).chain(["Custom"]);
-        out.push(
-            Control::new(
-                &format!("{FAN}{id}{CURVE}"),
-                "Curve",
-                Kind::Choice {
-                    options: names.map(String::from).collect(),
-                    index: Some(choice),
-                },
-            )
-            .group(&group),
-        );
+        let curve = Control::new(
+            &format!("{FAN}{id}{CURVE}"),
+            "Curve",
+            Kind::Choice {
+                options: names.map(String::from).collect(),
+                index: Some(choice),
+            },
+        )
+        .group(&group);
+        let first = !out.iter().any(|c| c.id.ends_with(CURVE));
+        out.push(match first {
+            true => curve.help(CURVE_HELP),
+            false => curve,
+        });
         let own = curve_of(fan).filter(|_| choice == CUSTOM);
         let duties = own.as_ref().map(|c| own_duties(c, own_floor(fan)));
         for (t, duty) in OWN.iter().zip(duties.into_iter().flatten()) {
@@ -514,9 +574,10 @@ fn fan_control(socket: &Path) -> Vec<Control> {
         // the same rows always, so that a picked curve or a refresh moves no other fan's
         if fan["kind"] != "gpu" {
             // (a GPU's own section above shows its fans' duty)
-            let duty = (fan["duty"].as_u64()).map_or("—".into(), |duty| format!("{duty} %"));
+            let duty = fan["duty"].as_u64().filter(|_| !silent);
+            let duty = duty.map_or("—".into(), |duty| format!("{duty} %"));
             let id = format!("{FAN}{id}.duty");
-            out.push(Control::new(&id, "Duty", Kind::Readout(duty)).group(&group));
+            out.push(Control::new(&id, "Speed", Kind::Readout(duty)).group(&group));
         }
         let mut note = fan["note"].as_str().map(String::from);
         // two of the helper's notes say this without knowing it (`AGAIN` and `BAD_NOTE` there)
@@ -525,6 +586,7 @@ fn fan_control(socket: &Path) -> Vec<Control> {
                 note.map(|n| n.replace("it's on automatic now", "another program has set it now"));
         }
         let state = match (note.as_deref(), fan["phase"].as_str()) {
+            _ if silent => "helper not answering".into(),
             // its curve is kept, but the helper doesn't run it (handed back, left to another
             // program, or a restore that failed): the note says which
             (note, _) if fan["controlled"] != true && !fan["curve"].is_null() => match note {
@@ -546,6 +608,7 @@ fn fan_control(socket: &Path) -> Vec<Control> {
             (None | Some("released" | "handed back on a retry"), None) => "automatic".into(),
             // a new curve first proves its writes: about 5 s loud, then about 5 s down to the curve
             (Some(state), _) | (None, Some(state)) if state.starts_with("proving") => {
+                let state = state.replace("proving", "testing");
                 // short: a second line, in a narrow window with a large font, would move the next
                 // fan's sliders when it comes and goes
                 let follows = match fan["duty"] == 100 {
@@ -561,8 +624,18 @@ fn fan_control(socket: &Path) -> Vec<Control> {
             Control::new(&format!("{FAN}{id}.state"), "State", Kind::Readout(state)).group(&group),
         );
     }
-    // last, so that it moves no fan's sliders when it comes and goes
-    if failsafe {
+    // last, so that they move no fan's sliders when they come and go
+    if status["unsaved"] == true && out.iter().any(|c| c.id.ends_with(CURVE)) {
+        let kind = Kind::Readout(UNSAVED.into());
+        out.push(Control::new("fand:unsaved", "Saved curves", kind).group(GROUP));
+    }
+    if silent {
+        let e = io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("{SILENT}. The curves are from its last answer"),
+        );
+        out.push(line(why(&e)));
+    } else if failsafe {
         out.push(
             Control::new(
                 "fand:failsafe",
@@ -652,7 +725,7 @@ fn sensors(root: &Path, stuck: &mut Stuck) -> Vec<Control> {
             Control::new(
                 "no_fans",
                 "Fan headers",
-                Kind::Readout("no fan sensors in hwmon".into()),
+                Kind::Readout("no fan sensors found".into()),
             )
             .group("Motherboard fans"),
         );
@@ -676,7 +749,7 @@ fn from_load<A: nvml::Api + 'static>(r: io::Result<A>) -> Nvidia {
     match r {
         Ok(n) => Nvidia::Loaded(Box::new(n)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Nvidia::Failed(NO_NVML.into()),
-        Err(e) => Nvidia::Failed(format!("NVML failed: {e}")),
+        Err(e) => Nvidia::Failed(format!("couldn't read from NVIDIA's driver: {e}")),
     }
 }
 
@@ -735,7 +808,7 @@ fn nvidia(state: &Nvidia, gpus: &[String], asleep: &dyn Fn(&str) -> bool) -> Vec
             )];
             match api.num_fans(gpu) {
                 Ok(n) => v.extend((0..n).map(|fan| {
-                    let duty = api.fan_duty(gpu, fan).map(|d| format!("duty {d} %"));
+                    let duty = api.fan_duty(gpu, fan).map(|d| format!("{d} %"));
                     let value = match (api.fan_rpm(gpu, fan), duty) {
                         (Ok(rpm), Ok(d)) => format!("{rpm} RPM, {d}"),
                         (_, d) => shown(d),
@@ -823,13 +896,15 @@ pub(crate) fn read(dir: &Path, file: &str) -> Option<String> {
 /// `it87952`, `nct6798`), so they're matched by prefix.
 fn chip_label(name: &str) -> String {
     match name {
-        "coretemp" | "k10temp" => format!("CPU ({name})"),
+        "coretemp" | "k10temp" => "CPU".into(),
         "gigabyte_wmi" => "Motherboard (Gigabyte WMI)".into(),
         n if ["it8", "nct6", "nct5"].iter().any(|p| n.starts_with(p)) => {
-            format!("Motherboard Super I/O ({name})")
+            format!("Motherboard ({name})")
         }
         "nvme" => "NVMe SSD".into(),
-        "acpitz" => "ACPI thermal zone".into(),
+        "acpitz" => "System (from the BIOS)".into(),
+        "amdgpu" => "AMD graphics card".into(),
+        "jc42" | "spd5118" => "RAM".into(),
         n if n.starts_with("r8169") => "Network adapter".into(),
         n => n.into(),
     }
@@ -838,10 +913,10 @@ fn chip_label(name: &str) -> String {
 /// The meaning of a `pwmN_enable` value, by the kernel's hwmon ABI.
 fn pwm_mode(enable: Option<&str>) -> String {
     match enable {
-        Some("0") => "0, no control (full speed)".into(),
-        Some("1") => "1, manual".into(),
-        Some(v) => format!("{v}, automatic (chip or BIOS curve)"),
-        None => "unknown".into(),
+        Some("0") => "no control (full speed)".into(),
+        Some("1") => "manual".into(),
+        Some(_) => "automatic (chip or BIOS curve)".into(),
+        None => "mode unknown".into(),
     }
 }
 
@@ -880,10 +955,10 @@ fn read_chip(dir: &Path, name: &str, group: &str) -> Vec<Control> {
                         .map_or("unreadable".into(), |v| format!("{v} RPM")),
                 ),
                 _ => (
-                    format!("PWM {n}"),
+                    format!("Fan output {n}"),
                     match read(dir, &format!("pwm{n}")).and_then(|v| v.parse::<u32>().ok()) {
                         Some(d) => format!(
-                            "{d}/255 ({} %), mode {}",
+                            "{} %, {}",
                             u64::from(d) * 100 / 255,
                             pwm_mode(read(dir, &format!("pwm{n}_enable")).as_deref())
                         ),
@@ -1016,15 +1091,15 @@ mod tests {
                 ("hwmon7/fan1_input", "Fan 1", "1234 RPM"),
                 (
                     "hwmon7/pwm1",
-                    "PWM 1",
-                    "128/255 (50 %), mode 2, automatic (chip or BIOS curve)"
+                    "Fan output 1",
+                    "50 %, automatic (chip or BIOS curve)"
                 ),
-                ("hwmon7/pwm2", "PWM 2", "255/255 (100 %), mode 1, manual"),
+                ("hwmon7/pwm2", "Fan output 2", "100 %, manual"),
             ]
         );
         assert!(
             c.iter()
-                .all(|c| c.group.as_deref() == Some("Motherboard Super I/O (it8689)"))
+                .all(|c| c.group.as_deref() == Some("Motherboard (it8689)"))
         );
         fs::remove_dir_all(root).unwrap();
     }
@@ -1061,7 +1136,7 @@ mod tests {
         );
         let c = sensors(&root, &mut Stuck::new());
         let get = |id: &str| readout(c.iter().find(|c| c.id == id).unwrap()).to_string();
-        assert_eq!(get("no_fans"), "no fan sensors in hwmon");
+        assert_eq!(get("no_fans"), "no fan sensors found");
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -1120,7 +1195,7 @@ mod tests {
             [
                 "NVMe SSD (nvme0)",
                 "NVMe SSD (nvme1)",
-                "ACPI thermal zone",
+                "System (from the BIOS)",
                 "Motherboard fans"
             ]
         );
@@ -1178,16 +1253,16 @@ mod tests {
         );
         let c = read_chip(&root.join("hwmon9"), "x", "x");
         assert_eq!(readout(&c[0]), "0.0 °C");
-        assert!(readout(&c[1]).starts_with("4294967295/255"));
+        assert!(readout(&c[1]).starts_with("1684300900 %"));
         fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn super_io_chips_are_known_by_their_model_prefix() {
         for n in ["it8689", "it87952", "it87", "nct6798", "nct5585"] {
-            assert_eq!(chip_label(n), format!("Motherboard Super I/O ({n})"));
+            assert_eq!(chip_label(n), format!("Motherboard ({n})"));
         }
-        assert_eq!(chip_label("amdgpu"), "amdgpu");
+        assert_eq!(chip_label("nouveau"), "nouveau");
     }
 
     #[test]
@@ -1265,8 +1340,8 @@ mod tests {
             shown(&Nvidia::Loaded(Box::new(fake))),
             [
                 (g.into(), "GPU temperature".into(), "39 °C".into()),
-                (g.into(), "Fan 1".into(), "0 RPM, duty 0 %".into()),
-                (g.into(), "Fan 2".into(), "duty 30 %".into()),
+                (g.into(), "Fan 1".into(), "0 RPM, 0 %".into()),
+                (g.into(), "Fan 2".into(), "30 %".into()),
             ]
         );
     }
@@ -1314,7 +1389,7 @@ mod tests {
             [(
                 "GPU".into(),
                 "NVIDIA GPU".into(),
-                "NVML failed: NVML too old: nvmlDeviceGetName missing; update the NVIDIA driver"
+                "couldn't read from NVIDIA's driver: NVML too old: nvmlDeviceGetName missing; update the NVIDIA driver"
                     .into()
             )]
         );
@@ -1348,6 +1423,14 @@ mod tests {
         let shown = f.controls().unwrap();
         let fand = shown.iter().find(|c| c.id == "fand").unwrap();
         assert!(readout(fand).contains("systemctl"), "{fand:?}");
+    }
+
+    /// The page, and a change, of an app that has just started.
+    fn fan_control(socket: &Path) -> Vec<Control> {
+        super::fan_control(socket, &mut Heard::default())
+    }
+    fn set_curve(socket: &Path, fan: &str, change: Change) -> io::Result<()> {
+        super::set_curve(socket, fan, change, &mut Heard::default())
     }
 
     /// A temp dir for one test's socket, removed when the test ends.
@@ -1580,7 +1663,7 @@ mod tests {
                 row("GPU fan 2", "Curve", "Balanced"),
                 row("GPU fan 2", "State", "running"),
                 row("Fan header 2 (it8689)", "Curve", "Automatic"),
-                row("Fan header 2 (it8689)", "Duty", "—"),
+                row("Fan header 2 (it8689)", "Speed", "—"),
                 row("Fan header 2 (it8689)", "State", "automatic"),
             ]
         );
@@ -1641,14 +1724,18 @@ mod tests {
             fan(3, follows, 95)
         ]);
         let (sock, _) = canned("two-cards", status(fans, true));
-        let shown = shown_fans(&fan_control(&sock.path()));
+        let controls = fan_control(&sock.path());
+        let curves = controls.iter().filter(|c| c.label == "Curve");
+        let helped: Vec<_> = curves.map(|c| c.help.is_some()).collect();
+        assert_eq!(helped, [true, false, false]); // once, not beside every fan (#1060)
+        let shown = shown_fans(&controls);
         let states: Vec<_> = shown
             .iter()
             .filter(|r| r.1 != "Curve")
             .map(|r| &*r.2)
             .collect();
         let hot = "too hot: the hot card's fans run at full speed";
-        let (loud, slowing) = ("proving: full speed, 5 s", "proving: slowing, 5 s");
+        let (loud, slowing) = ("testing: full speed, 5 s", "testing: slowing, 5 s");
         assert_eq!(states, ["running", loud, slowing, hot]);
     }
 
@@ -1852,6 +1939,131 @@ mod tests {
         assert_eq!(e.to_string(), "the fan helper's reply is too long");
     }
 
+    /// #1108: it takes every request, and answers none while `still`.
+    #[test]
+    fn a_helper_that_stands_still_holds_the_app_up_once_and_keeps_its_page() {
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        use std::sync::{Arc, Mutex};
+        const PICK: &str = "fand:nvml@0000:01:00.0/fan0.curve";
+        let still = Arc::new(AtomicBool::new(true));
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let (quiet, log) = (still.clone(), asked.clone());
+        let answer = status(
+            json!([
+                {"id": "nvml@0000:01:00.0/fan0", "kind": "gpu", "controlled": true, "floor": 30,
+                 "duty": 40, "phase": "following the curve", "curve": PRESETS[1].1},
+                {"id": "it8689@isa/pwm2", "kind": "header", "controlled": false, "duty": 60},
+            ]),
+            true,
+        );
+        let held = Mutex::new(Vec::new());
+        let sock = listen("still", move |mut stream| {
+            let mut line = String::new();
+            let _ = BufReader::new(&stream).read_line(&mut line);
+            let req: Json = serde_json::from_str(&line).unwrap();
+            log.lock()
+                .unwrap()
+                .push(req["cmd"].as_str().unwrap().to_string());
+            match quiet.load(SeqCst) {
+                true => held.lock().unwrap().push(stream), // open, or it would be another error
+                false => drop(writeln!(stream, "{}", answer(&req))),
+            }
+        });
+        let mut f = fans_at(sock.path());
+        let page = |f: &mut Fans| {
+            let start = Instant::now();
+            let page = super::fan_control(&f.fand, &mut f.heard);
+            (page, start.elapsed())
+        };
+        let ids = |page: &[Control]| page.iter().map(|c| c.id.clone()).collect::<Vec<_>>();
+        let whole = Duration::from_secs(3);
+        // a busy PC can be late: one of a few tries has to do
+        let brief = |f: &mut Fans| {
+            let mut tries = std::iter::repeat_with(|| page(f)).take(5);
+            tries
+                .find(|(_, took)| *took < whole)
+                .expect("a brief wait")
+                .0
+        };
+        let back = |f: &mut Fans| {
+            let mut tries = std::iter::repeat_with(|| (page(f).0, f.heard.silent)).take(20);
+            tries.find(|(_, silent)| !silent).expect("an answer").0
+        };
+
+        // never answered yet: one line, the same at every try, and only the first one waits long
+        let (first, took) = page(&mut f);
+        assert_eq!(
+            shown_fans(&first),
+            [row("Fan control", "Fan control", SILENT)]
+        );
+        assert!(took >= whole, "{took:?}");
+        assert_eq!(shown_fans(&brief(&mut f)), shown_fans(&first));
+
+        // back as soon as it answers
+        still.store(false, SeqCst);
+        let good = back(&mut f);
+        assert_eq!(good.last().unwrap().id, "fand:failsafe");
+
+        // silent again: a change isn't reported as done, and gets the whole time every time
+        still.store(true, SeqCst);
+        for (i, cmd, says) in [
+            (
+                3,
+                "status",
+                "the fan helper isn't answering. Nothing was changed",
+            ),
+            (
+                0,
+                "release",
+                "the fan helper didn't answer within 3 s (a change may still apply)",
+            ),
+        ] {
+            let start = Instant::now();
+            let e = f.set(PICK, &Value::Index(i)).unwrap_err();
+            assert!(start.elapsed() >= whole, "{:?}", start.elapsed());
+            assert!(!is_refusal(&e)); // or the page wouldn't be read again soon
+            assert_eq!(e.to_string(), says);
+            assert_eq!(asked.lock().unwrap().last().unwrap(), cmd);
+        }
+        // the page after it waits only briefly, and keeps its rows without the old values
+        assert!(f.heard.silent);
+        let kept = brief(&mut f);
+        let rows = good.len() - 1;
+        assert_eq!(ids(&kept)[..rows], ids(&good)[..rows]);
+        assert_eq!(
+            shown_fans(&kept),
+            [
+                row("GPU fan 1", "Curve", "Quiet"),
+                row("GPU fan 1", "State", "helper not answering"),
+                row("Fan header 2 (it8689)", "Curve", "Automatic"),
+                row("Fan header 2 (it8689)", "Speed", "—"),
+                row("Fan header 2 (it8689)", "State", "helper not answering"),
+                row(
+                    "Fan control",
+                    "Fan control",
+                    "the fan helper isn't answering. The curves are from its last answer"
+                ),
+            ]
+        );
+
+        still.store(false, SeqCst);
+        assert_eq!(shown_fans(&back(&mut f)), shown_fans(&good));
+        // its last answer had no fan: then there's no curve to speak of
+        f.heard.status = Some(json!({"fans": []}));
+        still.store(true, SeqCst);
+        assert_eq!(
+            shown_fans(&page(&mut f).0),
+            [row("Fan control", "Fan control", SILENT)]
+        );
+        // one that isn't there any more is no silent one: its old page goes
+        drop(sock);
+        let gone = page(&mut f).0;
+        assert_eq!(
+            shown_fans(&gone),
+            [row("Fan control", "Fan control", NOT_RUNNING)]
+        );
+    }
+
     #[test]
     fn a_preset_round_trips_through_the_real_helper() {
         let sock = real_helper("helper", false, 1.0);
@@ -1879,7 +2091,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             [
                 row("GPU fan 1", "Curve", "Quiet"),
-                row("GPU fan 1", "State", "proving: full speed, 5 s"),
+                row("GPU fan 1", "State", "testing: full speed, 5 s"),
             ]
         );
         // every preset is a curve the helper takes, and reads back as itself
@@ -1903,6 +2115,7 @@ mod tests {
             stuck: Stuck::new(),
             nvidia: Nvidia::Absent,
             fand,
+            heard: Heard::default(),
             picked: None,
         }
     }
@@ -2016,17 +2229,24 @@ mod tests {
         let sock = real_helper("unsaved", false, 1.0);
         let mut f = fans_at(sock.path());
         let mut set = |end, v| f.set(&format!("fand:nvml@0000:01:00.0/fan0.curve{end}"), &v);
+        let told = || {
+            let page = shown_fans(&fan_control(&sock.path()));
+            page.contains(&row("Fan control", "Saved curves", UNSAVED))
+        };
         set("", Value::Index(CUSTOM)).unwrap();
+        assert!(!told());
         let (conf, tmp) = (sock.dir.join("fans.conf"), sock.dir.join("fans.tmp"));
         fs::create_dir(&tmp).unwrap(); // in the way of every save, also for root
         for (end, v) in [(".80", Value::Number(95.0)), ("", Value::Index(CUSTOM))] {
             let e = set(end, v).unwrap_err().to_string();
             assert!(e.contains("isn't kept"), "{end}: {e}");
+            assert!(told(), "{end}");
         }
         fs::remove_dir(&tmp).unwrap();
         assert!(!fs::read_to_string(&conf).unwrap().contains("80:95"));
         set("", Value::Index(CUSTOM)).unwrap();
         assert!(fs::read_to_string(&conf).unwrap().contains("80:95"));
+        assert!(!told());
     }
 
     /// #840: Custom picked for it tries the same curve again, not Balanced's.
@@ -2168,6 +2388,7 @@ mod tests {
                 Nvidia::Absent
             },
             fand: PathBuf::new(),
+            heard: Heard::default(),
             picked: None,
         };
         for c in f.controls().unwrap() {

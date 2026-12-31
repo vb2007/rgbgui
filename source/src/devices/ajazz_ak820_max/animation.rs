@@ -5,7 +5,7 @@
 
 use super::{
     Ak820Max, Clock, FRAME_BYTES, Link, POST_SET, PRE_SET, Report, SCREEN_GAP, SCREEN_PAGE,
-    SCREEN_SIDE, Transport, op, packet, screen_announce, screen_pages,
+    SCREEN_SIDE, TOO_SOON, Transport, op, packet, screen_announce, screen_pages,
 };
 use crate::model::{Control, Kind, Rgb, Value, refusal};
 use std::io;
@@ -152,7 +152,7 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
             )
         })?;
         if !self.upload_ready() {
-            return Err(refusal(io::ErrorKind::WouldBlock, "one upload per 10 s"));
+            return Err(refusal(io::ErrorKind::WouldBlock, TOO_SOON));
         }
         self.link()?;
         // during the upload `controls` serves this instead of reading the board
@@ -199,6 +199,7 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
             }
             Ok(()) if up.sent == up.pages.len() => {
                 self.animation = None;
+                self.animation_cut = false;
                 self.animation_note = format!("Sent {frames} frames in the last upload.");
             }
             Ok(()) => {}
@@ -211,11 +212,19 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
             return;
         };
         let why = why.map(|w| format!(": {w}")).unwrap_or_default();
-        self.animation_note = if up.announced {
-            format!("Upload stopped{why}. {INCOMPLETE}")
+        let sent = if up.announced {
+            ""
         } else {
-            format!("Upload stopped{why}. No picture data was sent.")
+            " No picture data was sent."
         };
+        // also after one that sent nothing: an earlier one may have left it so (#1130)
+        self.animation_cut |= up.announced;
+        let left = match (self.animation_cut, up.announced) {
+            (false, _) => String::new(),
+            (true, true) => format!(" {INCOMPLETE}"),
+            (true, false) => format!(" {STILL_INCOMPLETE}"),
+        };
+        self.animation_note = format!("Upload stopped{why}.{sent}{left}");
         // the outcome shows at once; the refresh after it reads the board
         self.cached = true;
     }
@@ -265,3 +274,6 @@ const REPLACES: &str = "It replaces the animation on the keyboard, which can't b
 pub(super) const BUSY: &str = "an animation is uploading; wait for it or cancel it";
 pub(super) const INCOMPLETE: &str =
     "The animation on the keyboard is incomplete. Upload again to replace it.";
+/// After an upload that sent nothing: an earlier one left it so.
+pub(super) const STILL_INCOMPLETE: &str =
+    "The animation on the keyboard is still incomplete. Upload again to replace it.";

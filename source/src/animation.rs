@@ -420,6 +420,7 @@ mod tests {
                 name: "D".into(),
                 kind: rgbgui::model::DeviceKind::Keyboard,
                 status: rgbgui::worker::Status::Ok,
+                unsent: false,
                 controls: vec![],
                 seq,
                 unsaved: None,

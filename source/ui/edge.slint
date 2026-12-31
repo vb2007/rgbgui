@@ -132,6 +132,7 @@ export component SideThumb inherits Rectangle {
 // A ScrollView with the thumb above. Page Up and Page Down scroll it from anywhere inside.
 export component ScrollPane inherits Rectangle {
     in-out property <length> content-y <=> view.content-y;
+    in-out property <length> content-x <=> view.content-x;
     // Pages turned from outside, for a pane that isn't in reach of a call: a change scrolls it by
     // as many, down when it grows.
     in property <int> turns;
@@ -142,6 +143,24 @@ export component ScrollPane inherits Rectangle {
     private property <length> end: min(0px, view.visible-height - view.content-height);
     changed end => {
         settle.running = true;
+    }
+    // Fluent's own test for its horizontal bar
+    private property <bool> wide: view.content-width > view.visible-width;
+    private property <length> right-end: min(0px, view.visible-width - view.content-width);
+    changed right-end => {
+        settle.running = true;
+    }
+
+    // The app puts the page back after a resize (glue.rs, keep_place), also beyond its new end.
+    changed content-y => {
+        if root.content-y < root.end - 0.5px {
+            settle.running = true;
+        }
+    }
+    changed content-x => {
+        if root.content-x < root.right-end - 0.5px {
+            settle.running = true;
+        }
     }
 
     settle := Timer {
@@ -167,6 +186,12 @@ export component ScrollPane inherits Rectangle {
     // Moves the content down by `by`, no further than it goes.
     public function shift(by: length) {
         view.content-y = clamp(view.content-y + by, root.end, 0px);
+        view.content-x = clamp(view.content-x, root.right-end, 0px);
+    }
+
+    // Whether any of what stands at `y` in the content is in sight.
+    public pure function shows(y: length, height: length) -> bool {
+        y + height > -view.content-y && y < view.visible-height - view.content-y
     }
 
     // Right after a focus() in here: puts the content back to `at`, where it was before. Slint
@@ -207,31 +232,55 @@ export component ScrollPane inherits Rectangle {
             root.page-key(e.text)
         }
 
-        view := ScrollView {
-            @children
+        // (a layout, as it passes the view's smallest size on)
+        VerticalLayout {
+            padding-bottom: root.wide ? 14px : 0px;
 
-            // a pixel out of sight, for back-to
-            above := Rectangle {
-                x: -view.content-x;
-                y: -view.content-y - 1px;
-                width: 0;
-                height: 0;
-            }
+            view := ScrollView {
+                horizontal-scrollbar-policy: always-off;
+                @children
 
-            below := Rectangle {
-                x: -view.content-x;
-                y: view.visible-height - view.content-y + 1px;
-                width: 0;
-                height: 0;
+                // a pixel out of sight, for back-to
+                above := Rectangle {
+                    x: -view.content-x;
+                    y: -view.content-y - 1px;
+                    width: 0;
+                    height: 0;
+                }
+
+                below := Rectangle {
+                    x: -view.content-x;
+                    y: view.visible-height - view.content-y + 1px;
+                    width: 0;
+                    height: 0;
+                }
             }
         }
+    }
+
+    // The std bar lies over the end of the page, so also over the control that has the focus
+    // (#1094): this empty view under the page has the bar instead.
+    if root.wide: ScrollView {
+        x: 0;
+        y: parent.height - self.height;
+        width: 100%;
+        height: 14px;
+        content-width: view.content-width;
+        content-height: self.height;
+        content-x <=> view.content-x;
     }
 
     ScrollThumb {
         visible-height: view.visible-height;
         content-height: view.content-height;
         content-y: view.content-y;
-        // Fluent's own test for its horizontal bar
-        h-bar: view.content-width > view.visible-width;
+        h-bar: root.wide;
+    }
+
+    SideThumb {
+        y: parent.height - self.height;
+        visible-width: view.visible-width;
+        content-width: view.content-width;
+        content-x: view.content-x;
     }
 }

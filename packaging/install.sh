@@ -199,16 +199,19 @@ else
 fi
 if [ -n "$unit_on" ]; then
     others="rgbgui-apply.service restores your saved device settings at login. To turn it off, run this as
-yourself: systemctl --user disable rgbgui-apply.service"
+yourself: systemctl --user disable rgbgui-apply.service
+Xfce, MATE and LXQt don't start that unit: there, only the autostart entry restores them."
 elif [ -n "$read_here" ]; then
     others="On desktops that don't run XDG autostart, such as Hyprland without uwsm, run this as yourself:
-systemctl --user enable rgbgui-apply.service"
+systemctl --user enable rgbgui-apply.service
+Hyprland before 0.57 doesn't start that unit: there, use its own config (the README has the lines)."
 else
     others="On desktops that don't run XDG autostart, such as Hyprland without uwsm, let your desktop's
 config run this (the README has the lines for Hyprland): $prefix/bin/rgbgui --apply"
 fi
 at_login="$at_login Desktops that
-follow XDG autostart (GNOME, KDE, Xfce, and Hyprland when started with uwsm) run it.
+follow XDG autostart (GNOME, KDE, Xfce, Cinnamon, MATE, LXQt, COSMIC, and Hyprland when started
+with uwsm) run it.
 $others"
 off="No login autostart: run $again to restore saved settings at login."
 if [ "$user" = root ]; then
@@ -217,7 +220,8 @@ $again"
 fi
 off="$off
 $others"
-if [ -n "$unit_on" ]; then off=$others; fi
+if [ -n "$unit_on" ]; then off="$others To set that up, run:
+$again"; fi
 # The program of another copy in the entry, also inside another command; nothing if it names this one
 # too, as the other path can be a folder or a log then. Read as the user, and only its start, as in
 # uninstall.sh's starts_ours.
@@ -292,7 +296,13 @@ esac
 unit() { systemctl show -p "$1" --value "rgbgui-fand.$2" 2>/dev/null || true; }
 units="rgbgui-fand.socket rgbgui-fand.service"
 beside="It doesn't start while CoolerControl or fancontrol runs."
-if [ -n "$read_here" ]; then
+# openSUSE mounts /usr/local by itself, after systemd and udev have read their folders at boot (#1031).
+# Not where it's a link into /var: /usr is read-only there, and the README has another way.
+late=
+if [ "$real" = /usr/local ] && [ "$(stat -c %d /usr/local)" != "$(stat -c %d /usr)" ]; then late=1; fi
+if [ -n "$late" ]; then
+    fand="The fan helper (for NVIDIA graphics cards only) is installed but off."
+elif [ -n "$read_here" ]; then
     fand="The fan helper (for NVIDIA graphics cards only) is installed but off; to turn it on, now and at every boot:
 ${sudo}systemctl enable --now $units
 $beside"
@@ -328,7 +338,7 @@ ${sudo}journalctl -b -u rgbgui-fand.service"
     elif [ "$(unit ActiveState socket)" = active ]; then
         fand="The fan helper isn't running; the new version starts when the app next asks for it."
     elif [ "$(unit UnitFileState service)" = enabled ] || [ "$(unit UnitFileState socket)" = enabled ]; then
-        fand="The fan helper is stopped, but turned on for the next boot. To start it now:
+        fand="The fan helper is stopped$([ -n "$late" ] || echo ", but turned on for the next boot"). To start it now:
 ${sudo}systemctl start $units
 $beside"
     fi ;;
@@ -343,7 +353,9 @@ if [ -n "$read_here" ]; then
     done
     next="Next: log out and back in, or reboot, so your user can open the devices. Access goes
 to the user logged in at the seat (logind's uaccess), and access set by other software,
-such as OpenRGB's rules, stays until the device node is recreated: a reboot is surest.
+such as OpenRGB's rules, stays until the device node is recreated: a reboot is surest."
+    if [ -n "$late" ]; then next="Next: do what the warning below says."; fi
+    next="$next
 Note: the I2C rule gives the logged-in user the whole chipset SMBus, including the
 RAM sticks' SPD EEPROMs, as the README explains."
     run="from your app menu, or run: rgbgui"
@@ -379,5 +391,35 @@ on Wayland it isn't needed. To install it:
   Debian, Ubuntu: ${sudo}apt install libxkbcommon-x11-0
   Fedora:         ${sudo}dnf install libxkbcommon-x11
   Arch:           ${sudo}pacman -S libxkbcommon-x11
+  openSUSE:       ${sudo}zypper install libxkbcommon-x11-0
 MSG
 esac
+as="${sudo:-SUDO_USER=$user }"
+if [ "$user" = root ]; then as="SUDO_USER=<your user name> "; fi
+if [ -n "$late" ]; then
+    # In this order uninstall.sh sees the other copy, and keeps what restores the settings at login (#1046).
+    # `&&`: pasted together, the first one's question would take the second line as its answer (#1079).
+    way="Install RGB GUI in /usr as well, then remove this copy:
+${as}./install.sh --prefix /usr &&
+${as}./uninstall.sh"
+    # openSUSE MicroOS and Kalpa: root can't write there either
+    if [ ! -w /usr ]; then
+        way="For the devices, copy the two rule files to /etc, then reboot: see \"Device permissions\" in the
+README."
+    fi
+    cat >&2 <<MSG
+
+warning: this system (openSUSE, for example) mounts /usr/local too late at boot. After a reboot,
+devices can be missing and the fan helper doesn't run.
+$way
+MSG
+fi
+if [ "$real" = /usr ] && [ -e /usr/local/bin/rgbgui ] &&
+    [ "$(realpath /usr/local/bin/rgbgui)" != "$(realpath /usr/bin/rgbgui)" ]; then
+    cat >&2 <<MSG
+
+warning: another copy of RGB GUI is in /usr/local, and it's the one that starts, with its own
+device rules and fan helper. To use the one in /usr, remove the other:
+${as}./uninstall.sh
+MSG
+fi

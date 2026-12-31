@@ -4,7 +4,7 @@ import { Theme } from "theme.slint";
 import { ConfirmBody } from "confirm-popup.slint";
 import { Backend, SavedScene, SceneRow } from "model.slint";
 import { ColorSwatch } from "color-picker.slint";
-import { FitComboBox } from "widgets/fit-combobox.slint";
+import { DropDowns, FitComboBox } from "widgets/fit-combobox.slint";
 
 // A solid swatch for a saved scene's colour: no gradients or animation (the user's eyesight).
 component Chip inherits Rectangle {
@@ -30,6 +30,9 @@ export component ScenesPage inherits Rectangle {
     property <bool> confirm-delete;
     property <int> confirm-index;
     property <string> confirm-name;
+    // where it opens: over the button that asks, so that PressGuard takes a double click's second
+    property <length> confirm-x;
+    property <length> confirm-y;
     // the row that takes the focus as it's made anew: the one after a deleted scene
     property <int> refocus-new: -1;
     // it leaves the list where it was
@@ -47,20 +50,26 @@ export component ScenesPage inherits Rectangle {
         Backend.scene-save-error = "";
     }
 
-    function ask-delete(i: int) {
-        root.confirm-delete = true;
-        root.confirm-index = i;
-        root.confirm-name = Backend.saved-scenes[i].name;
+    function ask(at: Point) {
+        root.confirm-x = at.x - root.absolute-position.x;
+        root.confirm-y = at.y - root.absolute-position.y;
         confirm.show();
     }
 
+    function ask-delete(i: int, at: Point) {
+        root.confirm-delete = true;
+        root.confirm-index = i;
+        root.confirm-name = Backend.saved-scenes[i].name;
+        root.ask(at);
+    }
+
     function save() {
-        if Backend.scene-saved-index(name.text) >= 0 {
+        if Backend.scene-replaces(name.text) {
             root.confirm-delete = false;
             root.confirm-name = name.text;
             // Enter may come while the field is scrolled away; Save fills the row's height
             save.ensure-visible(ScrollBehavior.instant);
-            confirm.show();
+            root.ask(save.absolute-position);
         } else {
             Backend.save-scene(name.text);
         }
@@ -71,8 +80,10 @@ export component ScenesPage inherits Rectangle {
         // Bound to a global, so that Slint leaves a position beyond the end to the pane (see
         // edge.slint): at the page's end both moved the list when the results became shorter.
         content-y <=> Backend.page-y;
+        content-x <=> Backend.page-x;
         init => {
             self.content-y = 0; // the last page's, through page-y
+            self.content-x = 0;
         }
 
         VerticalLayout {
@@ -177,6 +188,8 @@ export component ScenesPage inherits Rectangle {
                     text: "Show on all devices";
                     accessible-id: "scenes/apply";
                     clicked => {
+                        apply.ensure-visible(ScrollBehavior.instant);
+                        apply.focus(); // see fit-combobox.slint, show-list
                         root.hold-list = false;
                         Backend.apply-scene();
                     }
@@ -252,89 +265,113 @@ export component ScenesPage inherits Rectangle {
                 color: Theme.text;
             }
 
-            HorizontalLayout {
+            Text {
+                text: "Saves the scene picked above, not how your devices look now.";
+                wrap: word-wrap;
+                color: Theme.muted;
+            }
+
+            // Always there, so that an error text changes its height: only that brings the heading below
+            // into sight, which with the field at the window's lower edge is out of it. Results that
+            // come in above only move this. The text itself can't do it: it has no `changed` as it's made.
+            VerticalLayout {
                 spacing: Theme.gap;
                 alignment: start;
-
-                // In rem, so it grows with the font and the placeholder fits. A name wider than
-                // the field, such as 24 w's, scrolls inside it; the saved list shows it whole.
-                Edged {
-                    // 17rem, rounded to whole pixels so the ring's right side stays sharp
-                    width: ceil(17rem / 1px) * 1px + 2px;
-                    takes-press: !name.has-focus;
-                    focus-field => {
-                        name.focus();
+                changed height => {
+                    if name.has-focus && (root.name-error != "" || Backend.scene-save-error != "") {
+                        saved-heading.ensure-visible(ScrollBehavior.instant);
                     }
+                }
 
-                    name := LineEdit {
-                        text <=> Backend.scene-name;
-                        placeholder-text: "Name, for example evening";
-                        accessible-id: "scenes/save-name";
-                        accessible-label: "Scene name";
-                        accessible-description: root.name-error;
-                        // an old refusal is about another name
-                        edited => {
-                            Backend.scene-save-error = "";
+                HorizontalLayout {
+                    spacing: Theme.gap;
+                    alignment: start;
+
+                    // In rem, so it grows with the font and the placeholder fits. A name wider than
+                    // the field, such as 24 w's, scrolls inside it; the saved list shows it whole.
+                    Edged {
+                        // 17rem, rounded to whole pixels so the ring's right side stays sharp
+                        preferred-width: ceil(17rem / 1px) * 1px + 2px;
+                        max-width: self.preferred-width;
+                        min-width: 13rem; // in a narrow window, for the word behind the button
+                        takes-press: !name.has-focus;
+                        focus-field => {
+                            name.focus();
                         }
-                        accepted => {
-                            if self.text != "" && root.name-error == "" {
-                                root.save();
+
+                        name := LineEdit {
+                            text <=> Backend.scene-name;
+                            placeholder-text: "Name, for example evening";
+                            accessible-id: "scenes/save-name";
+                            accessible-label: "Scene name";
+                            accessible-description: Backend.scene-name-spoken(name.text, root.name-error);
+                            // an old refusal is about another name
+                            edited => {
+                                Backend.scene-save-error = "";
+                            }
+                            accepted => {
+                                if self.text != "" && root.name-error == "" {
+                                    root.save();
+                                }
                             }
                         }
                     }
-                }
 
-                // Off while the name can't be saved, rather than refusing after the click.
-                save := Button {
-                    text: "Save";
-                    accessible-id: "scenes/save";
-                    // why it's off, for a screen reader (the error text shows it too)
-                    accessible-description: name.text == "" ? "Type a name first" : root.name-error;
-                    enabled: name.text != "" && root.name-error == "";
-                    clicked => {
-                        if Backend.scene-saved-index(name.text) >= 0 {
-                            save.ensure-visible(ScrollBehavior.instant);
-                            save.focus(); // see fit-combobox.slint, show-list
+                    // Off while the name can't be saved, rather than refusing after the click.
+                    save := Button {
+                        text: "Save";
+                        accessible-id: "scenes/save";
+                        // why it's off, for a screen reader (the error text shows it too)
+                        accessible-description: name.text == "" ? "Type a name first" : root.name-error;
+                        enabled: name.text != "" && root.name-error == "";
+                        clicked => {
+                            if Backend.scene-replaces(name.text) {
+                                save.ensure-visible(ScrollBehavior.instant);
+                                save.focus(); // see fit-combobox.slint, show-list
+                            }
+                            root.save();
                         }
-                        root.save();
                     }
+
+                    // The list below may be out of sight (#1164). It keeps its room while it's
+                    // hidden, so nothing moves; the save itself is announced.
+                    Text {
+                        visible: Backend.scene-save-error == "" && Backend.scene-is-saved(name.text, Backend.saved-scenes.length);
+                        text: "Saved";
+                        color: Theme.text;
+                        vertical-alignment: center;
+                    }
+                }
+
+                if root.name-error != "": Text {
+                    text: root.name-error;
+                    wrap: word-wrap;
+                    min-width: 0px; // a long word breaks, and doesn't widen the page
+                    color: Theme.danger;
+                }
+                if Backend.scene-save-error != "": Text {
+                    text: Backend.scene-save-error;
+                    wrap: word-wrap;
+                    min-width: 0px; // a long word breaks, and doesn't widen the page
+                    color: Theme.danger;
+                    accessible-role: text;
+                    accessible-label: self.text;
+                    accessible-live-region: polite;
                 }
             }
 
-            if root.name-error != "": Text {
-                text: root.name-error;
-                wrap: word-wrap;
-                min-width: 0px; // a long word breaks, and doesn't widen the page
-                color: Theme.danger;
-            }
-            if Backend.scene-save-error != "": Text {
-                text: Backend.scene-save-error;
-                wrap: word-wrap;
-                min-width: 0px; // a long word breaks, and doesn't widen the page
-                color: Theme.danger;
-                accessible-role: text;
-                accessible-label: self.text;
-                accessible-live-region: polite;
-            }
-
-            Text {
-                // Moved down by an error text above it, which with the field at the window's lower
-                // edge is out of sight. The text itself can't do it: it has no `changed` as it's made.
-                changed y => {
-                    if name.has-focus && (root.name-error != "" || Backend.scene-save-error != "") {
-                        self.ensure-visible(ScrollBehavior.instant);
-                    }
-                }
+            saved-heading := Text {
                 text: "Saved scenes";
                 font-weight: 700;
                 color: Theme.text;
             }
 
-            if Backend.saved-scenes.length == 0: Text {
-                text: "None yet. Saved scenes also show in the tray menu and work with rgbgui --scene <name>.";
+            Text {
+                text: (Backend.saved-scenes.length == 0 ? "None yet. " : "") + "The first 10 also show in the tray menu. For a keyboard shortcut, let your desktop run this command:\nrgbgui --scene <name>";
                 wrap: word-wrap;
                 color: Theme.muted;
             }
+
             for s[i] in Backend.saved-scenes: HorizontalLayout {
                 spacing: Theme.gap;
                 alignment: start;
@@ -401,11 +438,13 @@ export component ScenesPage inherits Rectangle {
                     HorizontalLayout {
                         spacing: Theme.gap;
 
-                        Button {
+                        show := Button {
                             text: "Show";
                             accessible-id: "scenes/saved/" + i + "/apply";
                             accessible-label: "Show " + s.name;
                             clicked => {
+                                show.ensure-visible(ScrollBehavior.instant);
+                                show.focus();
                                 root.hold-list = true;
                                 results.before = results.height;
                                 Backend.apply-saved(i);
@@ -419,7 +458,7 @@ export component ScenesPage inherits Rectangle {
                             clicked => {
                                 delete.ensure-visible(ScrollBehavior.instant);
                                 delete.focus(); // see fit-combobox.slint, show-list
-                                root.ask-delete(i);
+                                root.ask-delete(i, delete.absolute-position);
                             }
                         }
                     }
@@ -442,9 +481,9 @@ export component ScenesPage inherits Rectangle {
     }
 
     confirm := PopupWindow {
-        x: (root.width - self.width) / 2;
-        y: (root.height - self.height) / 3;
-        width: max(26rem, confirm-body.min-width);
+        x: root.confirm-x;
+        y: root.confirm-y;
+        width: min(DropDowns.room-x, max(26rem, confirm-body.min-width));
         height: confirm-body.preferred-height;
         close-policy: close-on-click-outside;
         forward-focus: cancel;
@@ -471,6 +510,7 @@ export component ScenesPage inherits Rectangle {
                     // the question again, so a screen reader says it with the focus
                     accessible-description: question.text;
                     clicked => {
+                        DropDowns.clicked = true;
                         confirm.close();
                         if root.confirm-delete {
                             root.refocus-index = root.confirm-index;
@@ -485,6 +525,7 @@ export component ScenesPage inherits Rectangle {
                     text: root.confirm-delete ? "Delete" : "Replace";
                     accessible-id: "scenes/confirm";
                     clicked => {
+                        DropDowns.clicked = true;
                         confirm.close();
                         if root.confirm-delete {
                             // the rows are made anew: the next one takes the focus, or the new last
@@ -494,7 +535,7 @@ export component ScenesPage inherits Rectangle {
                                 root.refocus-new = -1;
                                 name.focus(); // why it's still there stands below the name
                             } else if Backend.saved-scenes.length == 0 {
-                                apply.focus();
+                                name.focus(); // right above the list
                             }
                         } else {
                             Backend.save-scene(root.confirm-name);

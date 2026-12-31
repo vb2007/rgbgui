@@ -14,7 +14,8 @@ export component KeyboardEditor inherits VerticalLayout {
     // in-out so a paint or selection shows at once: index writes go into the shared model.
     in-out property <[Key]> keys;
     in property <bool> enabled: true;
-    // Why it's off: shown in the line under the keys, so nothing moves when it comes or goes.
+    // Why it's off, for a screen reader at each key. A key map shows it in the line under the keys
+    // too, so nothing moves when it comes or goes.
     in property <string> unavailable;
     in property <string> aid; // accessible-id prefix: <device>/<control>
     in property <string> label; // the control's label, for accessible names
@@ -82,6 +83,12 @@ export component KeyboardEditor inherits VerticalLayout {
             root.keys[i].color = Backend.key-brush;
             root.key-edited(root.keys[i].led, Backend.key-brush);
         }
+    }
+
+    // "Select all" and "Clear selection": the line below them isn't spoken by itself
+    function select(on: bool) {
+        root.select-all(on);
+        Backend.say(root.selected-text);
     }
 
     pure function snap(v: float) -> float {
@@ -169,7 +176,7 @@ export component KeyboardEditor inherits VerticalLayout {
                 accessible-label: "Select all " + root.noun + "s for " + root.label;
                 enabled: root.enabled;
                 clicked => {
-                    root.select-all(true);
+                    root.select(true);
                 }
             }
 
@@ -178,14 +185,14 @@ export component KeyboardEditor inherits VerticalLayout {
                 accessible-label: "Clear the " + root.noun + " selection for " + root.label;
                 enabled: root.enabled;
                 clicked => {
-                    root.select-all(false);
+                    root.select(false);
                 }
             }
         }
 
         // why Apply is off; a line of its own, so the keys below stay put as it changes
         Text {
-            text: root.selected-text + (picker.ready ? "" : ", no action picked");
+            text: root.selected-text + (picker.ready ? "" : picker.chord-mode ? ", the combination is empty" : ", no action picked");
             color: Theme.muted;
             wrap: word-wrap;
         }
@@ -297,7 +304,7 @@ export component KeyboardEditor inherits VerticalLayout {
                 accessible-label: "Select all " + root.noun + "s for " + root.label;
                 enabled: root.enabled;
                 clicked => {
-                    root.select-all(true);
+                    root.select(true);
                 }
             }
 
@@ -306,7 +313,7 @@ export component KeyboardEditor inherits VerticalLayout {
                 accessible-label: "Clear the " + root.noun + " selection for " + root.label;
                 enabled: root.enabled;
                 clicked => {
-                    root.select-all(false);
+                    root.select(false);
                 }
             }
         }
@@ -480,7 +487,7 @@ export component KeyboardEditor inherits VerticalLayout {
     // Small keys cut their name and value short: the key under the pointer, else the one
     // under the keyboard cursor, shows here in full.
     if root.keys.length > 0: Text {
-        text: root.unavailable != "" ? "Unavailable: " + root.unavailable : root.keys[root.shown].name + ": " + root.value-of(root.keys[root.shown]) + (root.keys[root.shown].pending ? " (change being written)" : "");
+        text: root.unavailable != "" && root.action-mode ? "Unavailable: " + root.unavailable : root.keys[root.shown].name + ": " + root.value-of(root.keys[root.shown]) + (root.keys[root.shown].pending ? " (change being written)" : "");
         color: Theme.muted;
         wrap: word-wrap;
     }

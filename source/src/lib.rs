@@ -26,6 +26,7 @@ pub mod restore;
 pub mod resume;
 pub mod scene;
 pub mod signals;
+pub mod text_size;
 pub mod transport;
 pub mod tray_host;
 pub mod worker;

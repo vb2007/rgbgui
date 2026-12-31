@@ -80,6 +80,9 @@ struct Mock {
     unsaved: bool,
 }
 
+/// The mock mouse is unplugged: the window tests set it.
+pub static MOUSE_GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 const ANIMATION_FRAME: std::time::Duration = std::time::Duration::from_secs(1);
 
 const COOLDOWN: std::time::Duration = std::time::Duration::from_secs(1);
@@ -107,6 +110,9 @@ impl Mock {
     }
 
     fn check(&self) -> io::Result<()> {
+        if self.id == "mock:mouse" && MOUSE_GONE.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(io::Error::from_raw_os_error(libc::ENODEV));
+        }
         if self.denied {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -145,7 +151,7 @@ impl Device for Mock {
         let mut controls: Vec<Control> = self.state.iter().filter(shown).cloned().collect();
         for c in controls
             .iter_mut()
-            .filter(|c| matches!(c.kind, Kind::Picture { .. }))
+            .filter(|c| matches!(c.kind, Kind::Picture { .. } | Kind::Animation { .. }))
         {
             c.enabled = !cooling;
         }
@@ -232,6 +238,10 @@ impl Device for Mock {
             ("mock:keyboard", _, Value::LedColor(..)) => true,
             _ => self.unsaved,
         };
+        let status = if self.unsaved { UNSAVED } else { SAVED };
+        for c in self.state.iter_mut().filter(|c| c.id == "status") {
+            c.kind = Kind::Readout(status.into());
+        }
         // Count presses in a readout, so tests can see that no press was lost.
         if *value == Value::Trigger {
             // as slow as a real save to flash, so later commands queue up behind it
@@ -500,6 +510,10 @@ fn keyboard() -> Vec<Control> {
     ]
 }
 
+/// The mouse's Status line, as on the G502.
+const SAVED: &str = "Saved";
+const UNSAVED: &str = "Unsaved changes";
+
 fn mouse() -> Vec<Control> {
     let names = ["Left", "Right", "Middle", "Back", "Forward", "DPI shift"];
     let actions = [
@@ -546,6 +560,7 @@ fn mouse() -> Vec<Control> {
         )
         .group("Buttons"),
         Control::new("battery", "Battery", Kind::Readout("85 %".into())).group("Info"),
+        Control::new("status", "Status", Kind::Readout(SAVED.into())).group("Info"),
         // last, so the e2e focus walks above it keep their Tab order
         Control::new("save", "Save to mouse", Kind::Action),
     ]
@@ -620,8 +635,9 @@ fn keymap() -> Kind {
     let mut actions = vec![Some(Action::Named(0)); keys.len()];
     actions[0] = Some(Action::Named(2));
     *actions.last_mut().unwrap() = None;
+    // the last one isn't listed, as what the AK820 always refuses on a layer (#1059)
     let options = [
-        "Default", "Disabled", "Macro 1", "Macro 2", "Vol +", "Vol -",
+        "Default", "Disabled", "Macro 1", "Macro 2", "Vol +", "Vol -", "",
     ];
     Kind::KeyMap {
         keys,

@@ -8,8 +8,12 @@ use crate::macros::{self, MacroState};
 use crate::picture::{self, PictureState};
 use crate::record;
 use crate::{
-    AppWindow, Backend, Control, ControlKind, Device, DeviceState, Key, SavedScene, SceneRow, Tray,
+    AppWindow, Backend, Control, ControlKind, Device, DeviceState, Key, SavedScene, SceneRow,
+    Theme, Tray,
 };
+use i_slint_core::item_tree::{ItemRc, ItemTreeRc, ParentItemTraversalMode};
+use i_slint_core::items::TextInput;
+use i_slint_core::lengths::{LogicalRect, LogicalSize};
 use rgbgui::config;
 use rgbgui::model::Fit;
 use rgbgui::model::{self, Kind, Rgb, Scene, Value};
@@ -22,8 +26,8 @@ use slint::winit_030::{EventResult, WinitWindowAccessor, winit::window::UserAtte
 use slint::{
     Color, ComponentHandle, Model, ModelExt, ModelRc, SharedString, Timer, TimerMode, VecModel,
 };
-use std::cell::RefCell;
-use std::collections::HashMap;
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::Sender;
@@ -132,6 +136,16 @@ impl Connection {
         move |c| link.lock().unwrap().send(c).is_some()
     }
 
+    /// Whether the tray's icon can be seen now, for `insist`: call it in the event loop.
+    pub fn icon_there(&self) -> impl Fn() -> bool + Clone + Send + Sync + 'static {
+        let state = self.tray.clone();
+        move || {
+            let tray = state.lock().unwrap().tray.clone();
+            tray.and_then(|t| t.upgrade())
+                .is_some_and(|t| t.get_shown() && tray_host::ready(tray_host::TIMEOUT))
+        }
+    }
+
     /// Makes the worker drop what is still queued, from any thread: for a signal, whose sender
     /// doesn't wait long. The command in progress still finishes.
     pub fn hurry(&self) -> impl FnOnce() + Send + 'static {
@@ -146,6 +160,12 @@ impl Connection {
         let _ = AT_EXIT.set((self.link.clone(), self.worker.clone(), closer));
         // SAFETY: a plain function, which doesn't unwind.
         unsafe { libc::atexit(on_exit) };
+        // When the display goes away, Slint 1.19 frees its connection while its clipboard thread
+        // still uses it, and that crash would cut off `finish` (#978). A reference that is never
+        // given back keeps the connection until the process ends. The testing backend has none.
+        let _ = slint::winit_030::invoke_from_active_event_loop(|event_loop| {
+            std::mem::forget(event_loop.owned_display_handle());
+        });
     }
 
     /// Closes the command channel and lets the worker drain it. After `limit`, the worker
@@ -187,15 +207,53 @@ fn quick_scene(i: i32) -> Option<Scene> {
 
 /// Brings the window forward from minimized, hidden or another workspace: un-minimize, show,
 /// then ask the compositor for focus (on Wayland only that works: xdg-activation focuses the
-/// window or marks it urgent; Hyprland: misc:focus_on_activate). A window shown from hidden
+/// window or, as on Hyprland, only marks it urgent). A window shown from hidden
 /// has no platform window until the loop has run, so the focus request then waits a moment.
 /// For a second launch (#107) and the tray.
 pub fn bring_forward(ui: &AppWindow) -> Result<(), slint::PlatformError> {
     // asked for while closing waits on device writes: stay (see `on_close`)
     ui.global::<Backend>().set_finishing(false);
     ui.global::<Backend>().set_unsaved("".into());
-    ui.window().set_minimized(false);
+    present(ui)
+}
+
+fn present(ui: &AppWindow) -> Result<(), slint::PlatformError> {
+    let window = ui.window();
+    window.set_minimized(false);
     ui.global::<Backend>().set_out_of_sight(false);
+    // on Wayland a hidden window is made anew, and Slint 1.19 then leaves out its limits, that
+    // it was maximized, and a size the app didn't set itself (#984)
+    let usual = SIZE
+        .get()
+        .filter(|_| window.is_maximized() || window.is_fullscreen() || MAXIMIZE.get());
+    let size = usual.unwrap_or_else(|| window.size().to_logical(window.scale_factor()));
+    let maximize = usual.is_some() && (window.is_maximized() || MAXIMIZE.get());
+    // X11 keeps the window, but it's the same if the window manager forgot this (#1037)
+    let hidden = window.with_winit_window(|_| ()).is_none() && size.width > 0.0
+        || usual.is_some()
+            && !window.is_visible()
+            && window.with_winit_window(|w| w.is_maximized()) == Some(false);
+    if hidden && usual.is_some() {
+        close_popups(ui); // before the size changes, see `before_resize`
+    }
+    let mut was = waiting(ui).map(|(p, _)| p).or_else(|| place(ui));
+    if let Some(p) = was.as_mut().filter(|_| maximize) {
+        p.whole = [false; 2]; // only a step: what's out of sight in it stays there
+    }
+    // two redraws: on X11 the resize comes only inside the first
+    PLACE.set(was.map(|p| (p, 2)));
+    if hidden {
+        // on Wayland hiding makes Slint 1.19.1 forget which layouts a text belongs to, and a text
+        // that changes later keeps its old room (#1050). A new scale has them all measured again.
+        // Not needed once Slint has its commit 984bee0a9 (#15414 there).
+        let scale_factor = window.scale_factor();
+        for scale_factor in [scale_factor * 2.0, scale_factor] {
+            window
+                .dispatch_event(slint::platform::WindowEvent::ScaleFactorChanged { scale_factor });
+        }
+        window.set_size(size);
+        MAXIMIZE.set(maximize);
+    }
     ui.show()?;
     // showing a visible window again makes Slint 1.19 forget a pending redraw: it froze on X11 (#540)
     ui.window().request_redraw();
@@ -203,11 +261,275 @@ pub fn bring_forward(ui: &AppWindow) -> Result<(), slint::PlatformError> {
         let weak = ui.as_weak();
         Timer::single_shot(Duration::from_millis(50), move || {
             if let Some(ui) = weak.upgrade() {
+                ui.window().with_winit_window(|w| {
+                    let (width, height) = (ui.get_least_width(), ui.get_least_height());
+                    let least = slint::LogicalSize::new(width, height)
+                        .to_physical(ui.window().scale_factor());
+                    w.set_min_inner_size(Some(winit::dpi::PhysicalSize::new(
+                        least.width,
+                        least.height,
+                    )));
+                });
                 focus(&ui);
             }
         });
     }
     Ok(())
+}
+
+thread_local! {
+    /// The window's last size while it was neither maximized nor full screen, to go back to
+    /// (#1006). None on Hyprland, which calls every window maximized: there it must not be asked
+    /// for.
+    pub static SIZE: Cell<Option<slint::LogicalSize>> = const { Cell::new(None) };
+    /// The window made anew was maximized. It is again only once the desktop has placed it: GNOME
+    /// would else go back to a place under its top bar.
+    static MAXIMIZE: Cell<bool> = const { Cell::new(false) };
+    /// The page's place before a resize, and at how many redraws to go back to it.
+    pub static PLACE: Cell<Option<(Place, u8)>> = const { Cell::new(None) };
+    /// Frames `insist` still waits for, and its timer: a second click starts both again.
+    static FRAMES: Cell<u8> = const { Cell::new(0) };
+    static INSIST: Timer = Timer::default();
+}
+
+/// For the tray, whose click no toolkit hands on as the user's wish to the compositor: many then
+/// only mark a window that asks for the focus. They do show one that was hidden, so a window
+/// that has neither the focus after a moment nor is in sight is hidden and shown (#986). In
+/// sight it stays: a tiling compositor would give it another place. Only with the tray's icon
+/// there: without it, hiding the window ends the app. A second launch (#1016) asks `may_hide`.
+pub fn insist(ui: &AppWindow, may_hide: impl Fn() -> bool + 'static) {
+    // Wayland tells only by asking for no frames that a window is out of sight. The first redraw
+    // comes in any case, each further one once the compositor has shown the one before. Some
+    // (niri) ask unseen windows for one a second, so one alone proves nothing.
+    FRAMES.set(3);
+    ui.window().with_winit_window(|w| w.request_redraw());
+    let weak = ui.as_weak();
+    let decide = move || {
+        let unseen = FRAMES.take() > 0;
+        if let Some(ui) = weak.upgrade()
+            && ui.window().is_visible()
+            // (only on Wayland winit can't tell whether a window is visible; the window test has
+            // no winit window)
+            && ui.window().with_winit_window(|w| {
+                !w.has_focus() && (unseen || w.is_visible().is_some())
+            }) != Some(false)
+            && may_hide()
+        {
+            show_again(&ui);
+        }
+    };
+    INSIST.with(|t| t.start(TimerMode::SingleShot, Duration::from_millis(300), decide));
+}
+
+/// Not `bring_forward`, which takes an open question back: this only moves the window.
+pub fn show_again(ui: &AppWindow) {
+    hide(ui);
+    let _ = present(ui);
+}
+
+/// Hides the window so that the next show brings it to the current workspace, as it was.
+fn hide(ui: &AppWindow) {
+    note_maximized(ui);
+    let _ = ui.hide();
+    if let Err(e) = withdraw(ui) {
+        eprintln!("rgbgui: the window may stay on its workspace: {e}");
+    }
+}
+
+/// Before the window is hidden: marco and openbox then forget that it was maximized (#1037).
+/// Slint only looks when the size changes, which it doesn't always on Xfce.
+fn note_maximized(ui: &AppWindow) {
+    let maximized = ui.window().with_winit_window(|w| w.is_maximized());
+    // (one that is still to be maximized stays so)
+    MAXIMIZE.set(SIZE.get().is_some() && (MAXIMIZE.get() || maximized == Some(true)));
+}
+
+/// On X11, tells the window manager that the window was hidden. Some (marco, openbox) unmap the
+/// windows of other workspaces themselves, so hiding one there causes no event, and they take the
+/// next show as a request for attention only. ICCCM 4.1.4 asks for this message; winit 0.30 sends
+/// none (#1037).
+fn withdraw(ui: &AppWindow) -> Result<(), Box<dyn std::error::Error>> {
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use x11rb::connection::Connection as _;
+    use x11rb::protocol::xproto::{ConnectionExt, EventMask, UNMAP_NOTIFY_EVENT, UnmapNotifyEvent};
+    let id = |w: &winit::window::Window| match w.window_handle().ok()?.as_raw() {
+        RawWindowHandle::Xlib(h) => u32::try_from(h.window).ok(),
+        RawWindowHandle::Xcb(h) => Some(h.window.get()),
+        _ => None,
+    };
+    let Some(window) = ui.window().with_winit_window(id).flatten() else {
+        return Ok(()); // Wayland
+    };
+    let (x11, screen) = x11rb::connect(None)?;
+    let root = x11.setup().roots[screen].root;
+    let event = UnmapNotifyEvent {
+        response_type: UNMAP_NOTIFY_EVENT,
+        sequence: 0,
+        event: root,
+        window,
+        from_configure: false,
+    };
+    let mask = EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY;
+    // waits for the answer: the show that follows goes over winit's own connection
+    x11.send_event(false, root, mask, event)?.check()?;
+    Ok(())
+}
+
+/// Where the page stands.
+#[derive(Clone, Copy)]
+pub struct Place {
+    /// `None`: where it is by then.
+    page: Option<[f32; 2]>,
+    /// Whether a resize may move the page for the focused control, sideways and down: it was
+    /// wholly in sight, or for down only cut off at a side (#1082).
+    whole: [bool; 2],
+}
+
+fn page(ui: &AppWindow) -> [f32; 2] {
+    let backend = ui.global::<Backend>();
+    [backend.get_page_x(), backend.get_page_y()]
+}
+
+/// A place still waiting for its redraw, before Slint moves the page: it's the right one.
+fn waiting(ui: &AppWindow) -> Option<(Place, u8)> {
+    let (mut place, times) = PLACE.take()?;
+    place.page = place.page.or(Some(page(ui)));
+    Some((place, times))
+}
+
+/// `None` without a control that has the focus.
+pub fn place(ui: &AppWindow) -> Option<Place> {
+    let window = slint::private_unstable_api::re_exports::WindowInner::from_pub(ui.window());
+    window.focus_item.borrow().upgrade()?;
+    Some(Place {
+        page: Some(page(ui)),
+        whole: out_of_sight(ui).map_or([false; 2], |(way, own, pane)| {
+            [way == [0.0; 2], way[1] == 0.0 && own.intersects(&pane)]
+        }),
+    })
+}
+
+/// How far the focused control has to move to be wholly in sight, right and down, where it stands
+/// and the pane it's in. One that has no room comes to the pane's top or left edge; sideways only
+/// if its start isn't in sight, as the page would cut off the start of every line (#1082).
+fn out_of_sight(ui: &AppWindow) -> Option<([f32; 2], LogicalRect, LogicalRect)> {
+    const STOP: ParentItemTraversalMode = ParentItemTraversalMode::StopAtPopups;
+    const RING: f32 = 2.0; // the sliders' FocusRing stands out by it
+    let in_window = |i: &ItemRc| {
+        let geometry = i.geometry();
+        LogicalRect::new(i.map_to_window(geometry.origin), geometry.size)
+    };
+    let window = slint::private_unstable_api::re_exports::WindowInner::from_pub(ui.window());
+    let opener = opener_of_field(ui);
+    let popup = opener.is_some();
+    let item = opener.or_else(|| window.focus_item.borrow().upgrade())?;
+    // Slint 1.19 has the focus on an item in the control's top left corner: without a width in a
+    // button, without any size in a slider
+    let at = item.geometry().size;
+    let mut own = if at.is_empty() && !popup {
+        let ring = if at.height > 0.0 { 0.0 } else { RING };
+        in_window(&item.parent_item(STOP)?).inflate(ring, ring)
+    } else {
+        in_window(&item)
+    };
+    let size = ui.window().size().to_logical(ui.window().scale_factor());
+    let mut pane = LogicalRect::from_size(LogicalSize::new(size.width, size.height));
+    // the outermost that clips is the page's or the list's pane; one in it, as a text field's, goes
+    // with the page and only cuts the control
+    let mut clip = None;
+    let mut next = item.parent_item(STOP);
+    while let Some(parent) = next {
+        if parent.borrow().as_ref().clips_children()
+            && let Some(inner) = clip.replace(in_window(&parent))
+        {
+            own = own.intersection(&inner).unwrap_or(own);
+        }
+        next = parent.parent_item(STOP);
+    }
+    if let Some(clip) = clip {
+        // in a window too low for any of the page, its place in the page's pane counts
+        pane = pane.intersection(&clip).unwrap_or(clip);
+    }
+    let way = |start: f32, end: f32, from: f32, to: f32| {
+        if end - start > to - from || start < from - 0.5 {
+            from - start
+        } else if end > to + 0.5 {
+            to - end
+        } else {
+            0.0 // half a pixel is rounding
+        }
+    };
+    let starts = own.min_x() >= pane.min_x() - 0.5 && own.min_x() < pane.max_x();
+    let x = match own.width() > pane.width() && starts {
+        true => 0.0,
+        false => way(own.min_x(), own.max_x(), pane.min_x(), pane.max_x()),
+    };
+    let y = way(own.min_y(), own.max_y(), pane.min_y(), pane.max_y());
+    Some(([x, y], own, pane))
+}
+
+/// The item that an open pop-up belongs to, while a text field in the pop-up has the focus.
+fn opener_of_field(ui: &AppWindow) -> Option<ItemRc> {
+    let window = slint::private_unstable_api::re_exports::WindowInner::from_pub(ui.window());
+    let field = window.focus_item.borrow().upgrade()?;
+    field.downcast::<TextInput>()?;
+    let popups = window.active_popups();
+    let popup = popups.last()?;
+    ItemTreeRc::ptr_eq(&popup.component, field.item_tree())
+        .then(|| popup.parent_item.upgrade())
+        .flatten()
+}
+
+/// Before Slint takes a new size (in physical pixels): closes every open pop-up and says where the
+/// page is. Slint 1.19 leaves most pop-ups where they are, so one could be out of sight and still
+/// have the keyboard (#1039). Later than here, one whose opener is then out of sight would give
+/// the focus to the device list.
+/// One with a text field stays if only the height changes: a touch screen's keyboard comes up for
+/// that field and makes the window lower (#1047). Such a pop-up has to follow its opener.
+pub fn before_resize(ui: &AppWindow, width: u32, height: u32) -> Option<Place> {
+    let was = ui.window().size();
+    if was.width != width || was.height != height && opener_of_field(ui).is_none() {
+        close_popups(ui);
+    }
+    place(ui)
+}
+
+/// Slint 1.19 scrolls to the focused control at every resize, also when a window is shown again
+/// (#1022): to one that was out of sight too, before the lines of the page wrap anew, and only to
+/// the corner of a slider or button. So the page goes back to where it was, also sideways (a tile
+/// can be narrower than the page), and then only as far as a control that was wholly in sight
+/// needs to stay so (#1052).
+pub fn keep_place(ui: &AppWindow, was: Place) {
+    let to = |page: [f32; 2]| {
+        ui.global::<Backend>().set_page_x(page[0]);
+        ui.global::<Backend>().set_page_y(page[1]);
+    };
+    let page = was.page.unwrap_or_else(|| page(ui));
+    to(page);
+    let Some((way, at, _)) = out_of_sight(ui) else {
+        return;
+    };
+    let [x, y] = [0, 1].map(|i| if was.whole[i] { way[i] } else { 0.0 });
+    if [x, y] == [0.0; 2] {
+        return;
+    }
+    to([page[0] + x, page[1] + y]);
+    if out_of_sight(ui).is_some_and(|(_, now, _)| now == at) {
+        to(page); // it isn't on the page
+    }
+}
+
+/// What stands above the open page's controls and changes its height with a reply.
+fn above(ui: &AppWindow) -> Option<(SharedString, DeviceState, SharedString, bool)> {
+    let backend = ui.global::<Backend>();
+    if backend.get_scenes_page() {
+        // the results come with a new summary
+        let summary = backend.get_scene_summary();
+        return Some((SharedString::new(), DeviceState::Ok, summary, false));
+    }
+    let shown = usize::try_from(backend.get_selected()).ok()?;
+    let d = backend.get_devices().row_data(shown)?;
+    Some((d.id, d.state, d.message, d.reading))
 }
 
 fn focus(ui: &AppWindow) -> Option<()> {
@@ -278,10 +600,26 @@ pub fn tray(ui: &AppWindow, connection: &Connection) -> Option<Tray> {
     let window = ui.as_weak();
     tray.on_show_window(move || {
         if let Some(ui) = window.upgrade() {
+            let shown = ui.window().is_visible();
             let _ = bring_forward(&ui);
+            if shown {
+                insist(&ui, || true);
+            }
         }
     });
-    tray.on_quit(ask_to_quit(ui, connection, false));
+    let window = ui.as_weak();
+    let ask = ask_to_quit(ui, connection, false);
+    tray.on_quit(move || {
+        let shown = window.upgrade().is_some_and(|ui| ui.window().is_visible());
+        ask();
+        if shown
+            && let Some(ui) = window.upgrade()
+            && (ui.global::<Backend>().get_finishing()
+                || !ui.global::<Backend>().get_unsaved().is_empty())
+        {
+            insist(&ui, || true);
+        }
+    });
     let mut state = connection.tray.lock().unwrap();
     state.tray = Some(tray.as_weak());
     tray.set_saved(ModelRc::new(VecModel::from(tray_names(&state.saved))));
@@ -427,6 +765,7 @@ pub fn on_close(
                 ui.global::<Backend>().set_finishing(false);
                 ui.global::<Backend>().set_unsaved("".into());
                 ui.global::<Backend>().set_out_of_sight(true);
+                hide(&ui); // the answer below would do only a part of it (#1103)
             }
             return slint::CloseRequestResponse::HideWindow;
         }
@@ -578,6 +917,13 @@ fn scene_from(kind: i32, a: Rgb, b: Rgb) -> Option<Scene> {
     })
 }
 
+/// The scene that is picked on the Scenes page.
+fn picked_scene(ui: &AppWindow) -> Option<Scene> {
+    let b = ui.global::<Backend>();
+    let (first, second) = (rgb(b.get_scene_a()), rgb(b.get_scene_b()));
+    scene_from(b.get_scene_kind(), first, second)
+}
+
 /// A saved scene as the page shows it: kind, colours for its solid chips, and a description.
 fn saved_row(name: &str, scene: &Scene) -> SavedScene {
     let (kind, a, b) = match *scene {
@@ -680,12 +1026,7 @@ fn scenes_page(ui: &AppWindow, link: &Arc<Mutex<Link>>, state: &Arc<Mutex<TraySt
     let (weak, s) = (ui.as_weak(), send.clone());
     backend.on_apply_scene(move || {
         let Some(ui) = weak.upgrade() else { return };
-        let b = ui.global::<Backend>();
-        if let Some(scene) = scene_from(
-            b.get_scene_kind(),
-            rgb(b.get_scene_a()),
-            rgb(b.get_scene_b()),
-        ) {
+        if let Some(scene) = picked_scene(&ui) {
             s(scene);
         }
     });
@@ -711,12 +1052,28 @@ fn scenes_page(ui: &AppWindow, link: &Arc<Mutex<Link>>, state: &Arc<Mutex<TraySt
         let checked = rgbgui::scene::can_save(&st.lock().unwrap().saved, &name);
         checked.err().unwrap_or_default().into()
     });
-    let st = state.clone();
-    backend.on_scene_saved_index(move |name| {
-        let state = st.lock().unwrap();
-        let at = state.saved.iter().position(|(n, _)| *n == name.as_str());
-        at.map_or(-1, |i| i as i32)
+    backend.on_scene_name_spoken(|name, error| {
+        if name.is_empty() {
+            return rgbgui::scene::NAME_SHAPE.into();
+        }
+        // without the name, or each letter typed would have the whole rule read again (#1091)
+        error
+            .replacen(&format!("{:?} isn't", name.as_str()), "This isn't", 1)
+            .into()
     });
+    let st = state.clone();
+    let weak = ui.as_weak();
+    // whether the scene saved under a name, if there is one, is the picked one
+    let saved_as_picked = move |name: &str| {
+        let picked = picked_scene(&weak.upgrade()?);
+        let state = st.lock().unwrap();
+        let (_, scene) = state.saved.iter().find(|(n, _)| n == name)?;
+        Some(Some(*scene) == picked)
+    };
+    let as_picked = saved_as_picked.clone();
+    backend.on_scene_replaces(move |name| as_picked(&name) == Some(false));
+    // (in a binding, reading the picked scene makes it follow the kind and the colours)
+    backend.on_scene_is_saved(move |name, _count| saved_as_picked(&name) == Some(true));
     // Saving writes scenes.conf (and fsyncs): only on a click, never per keystroke.
     // shortcut: the write runs on the UI thread and can wait on config's SAVING lock while
     // the worker saves settings.conf; move it off the UI thread if that ever shows as a stall.
@@ -724,11 +1081,7 @@ fn scenes_page(ui: &AppWindow, link: &Arc<Mutex<Link>>, state: &Arc<Mutex<TraySt
     backend.on_save_scene(move |name| {
         let Some(ui) = weak.upgrade() else { return };
         let b = ui.global::<Backend>();
-        let Some(scene) = scene_from(
-            b.get_scene_kind(),
-            rgb(b.get_scene_a()),
-            rgb(b.get_scene_b()),
-        ) else {
+        let Some(scene) = picked_scene(&ui) else {
             return;
         };
         let page = st.lock().unwrap().saved.clone();
@@ -740,6 +1093,7 @@ fn scenes_page(ui: &AppWindow, link: &Arc<Mutex<Link>>, state: &Arc<Mutex<TraySt
                 st.lock().unwrap().saved = list;
                 b.set_scene_save_error(SharedString::new());
                 r();
+                b.invoke_say(format!("{name}: saved").into());
             }
             Err(e) => b.set_scene_save_error(e.into()),
         }
@@ -754,13 +1108,14 @@ fn scenes_page(ui: &AppWindow, link: &Arc<Mutex<Link>>, state: &Arc<Mutex<TraySt
         match rgbgui::scene::store_saved(&page, name, None) {
             Ok(list) => {
                 st.lock().unwrap().saved = list;
-                ui.global::<Backend>()
-                    .set_scene_save_error(SharedString::new());
+                let b = ui.global::<Backend>();
+                b.set_scene_save_error(SharedString::new());
                 r();
+                b.invoke_say(format!("{name}: deleted").into());
             }
             Err(e) => ui
                 .global::<Backend>()
-                .set_scene_save_error(format!("Couldn't delete it: {e}").into()),
+                .set_scene_save_error(format!("Couldn't delete {name:?}: {e}").into()),
         }
     });
     let st = state.clone();
@@ -795,11 +1150,13 @@ pub fn connect(ui: &AppWindow) -> Connection {
         grid.clone(),
     );
     let (tx, worker) = worker::spawn(move |mut update| {
-        let under_way = {
+        let (target, refused, under_way) = {
             let mut link = l.lock().unwrap();
+            let target = link.target(&update);
+            let refused = link.refused(&update);
             link.replied(&update);
             link.keep_open_values(&mut update);
-            link.scene
+            (target, refused, link.scene)
         };
         ps.lock().unwrap().observe(&update);
         gs.lock().unwrap().observe(&update);
@@ -811,9 +1168,7 @@ pub fn connect(ui: &AppWindow) -> Connection {
             macro_saved(&before, &macros.view(), &update)
         };
         let Some(ui) = weak.upgrade() else { return };
-        if let Some(said) = saved {
-            ui.global::<Backend>().set_applied(said);
-        }
+        let (was_above, at) = (above(&ui), place(&ui));
         // also one from the tray or `--scene`, which the page didn't send itself (#844, #915)
         if let Some((_, scene)) = under_way {
             ui.global::<Backend>().set_scene_summary(sent(&scene));
@@ -829,24 +1184,29 @@ pub fn connect(ui: &AppWindow) -> Connection {
         let Some(devices) = model.as_any().downcast_ref::<VecModel<Device>>() else {
             return;
         };
+        let ended = restore_ended(&model, target.as_deref(), &update);
+        let done = action_done(target.as_deref(), &update);
+        let before = outcomes(&ui);
+        // the device whose change this reply refuses, and the banner it has
+        let refused_by = match &update {
+            Update::Device(d) if refused.as_ref().is_some_and(|c| !c.is_empty()) => {
+                Some(d.id.clone())
+            }
+            _ => None,
+        };
+        let banner = message_shown(&ui);
+        let away = shown_device(&ui).and_then(|d| away(&d));
         let running: Vec<SharedString> = devices.iter().filter(uploading).map(|d| d.id).collect();
         match update {
             Update::Devices(list) => {
                 // any list, an empty one too, ends "Looking for devices…"
                 let first = !ui.global::<Backend>().get_devices_listed();
                 ui.global::<Backend>().set_devices_listed(true);
-                sync_devices(devices, rows(list, first))
+                sync_all(&ui, devices, rows(list, first))
             }
-            Update::Device(state) => {
-                let refused = state.status != Status::Ok;
-                let new = device(state);
-                if refused {
-                    hand_over_focus(&ui, &new);
-                }
-                sync_one(devices, new, true)
-            }
+            Update::Device(state) => sync_one(&ui, devices, device(state), refused.as_deref()),
             // a pushed event syncs like a refresh: a failed read in it is no refused write
-            Update::Pushed(state) => sync_one(devices, device(state), false),
+            Update::Pushed(state) => sync_one(&ui, devices, device(state), None),
             // The rows go to the Scenes page, the summary to the tray tooltip and stderr; each
             // written device already updated above.
             Update::Scene { scene, results, .. } => {
@@ -883,9 +1243,53 @@ pub fn connect(ui: &AppWindow) -> Connection {
         let mut link = l.lock().unwrap();
         mark_pending(&model, &link);
         hold_batch_errors(devices, &link);
-        if !link.applied.is_empty() {
-            let said = std::mem::take(&mut link.applied);
-            ui.global::<Backend>().set_applied(said.into());
+        // a message that comes would push the focused control out of sight (#1126)
+        if let (Some(was), Some(now), Some(at)) = (was_above, above(&ui), at)
+            && was != now
+            && was.0 == now.0
+        {
+            // two redraws: a refused control has its new row only after the first
+            let new = Place { page: None, ..at };
+            let (place, times) = PLACE.get().unwrap_or((new, 0));
+            PLACE.set(Some((place, times.max(2))));
+            ui.window().request_redraw();
+        }
+        let batch = Some(std::mem::take(&mut link.applied)).filter(|s| !s.is_empty());
+        // one sentence for each reply: what the user did last says more than the lines it changed
+        let said = batch.map(SharedString::from).or(ended).or(saved);
+        // an animation's upload can end while another page is open (#1147)
+        let said = said.or_else(|| {
+            let mut ended = devices
+                .iter()
+                .filter(|d| running.contains(&d.id) && !uploading(d));
+            let kind = |c: &Control| c.kind == ControlKind::Animation;
+            let text = ended.next()?.controls.iter().find(kind)?.text;
+            (!text.is_empty()).then_some(text)
+        });
+        let said = said.or_else(|| {
+            let after = outcomes(&ui)?;
+            let done = done.filter(|(device, _)| *device == after.0.as_str());
+            new_outcomes(before?, after).or(done.map(|(_, said)| said))
+        });
+        // The banner is silent when it stays the same: the same refusal once more is said here. Not
+        // each in a batch of several, whose banner says at the end how many there were.
+        let said = said.or_else(|| {
+            let id =
+                refused_by.filter(|id| link.batches.get(id).is_none_or(|b| b.writes.len() < 2))?;
+            let shown = message_shown(&ui).filter(|b| Some(b) == banner.as_ref())?;
+            let (device, state, message) = shown;
+            let title = ui.global::<Theme>().invoke_state_text(state);
+            (device == id.as_str() && !message.is_empty())
+                .then(|| format!("{title}: {message}").into())
+        });
+        let said = said.or_else(|| back(away?, &shown_device(&ui)?));
+        if let Some(said) = said {
+            let backend = ui.global::<Backend>();
+            if backend.get_applied() == said {
+                backend.invoke_say(said); // or the same words again would stay silent
+            } else {
+                backend.set_applied(said);
+            }
         }
         // an open quit question: an upload that ends meanwhile can't be cut short any more
         let backend = ui.global::<Backend>();
@@ -945,8 +1349,13 @@ pub fn connect(ui: &AppWindow) -> Connection {
         l.lock().unwrap().send(Command::Refresh);
     });
 
-    let l = link.clone();
+    let (l, weak) = (link.clone(), ui.as_weak());
     let send = move |device: SharedString, control: SharedString, value: Value| {
+        if let Some(ui) = weak.upgrade() {
+            let action = matches!(value, Value::Trigger).then(|| format!("{device}/{control}"));
+            let backend = ui.global::<Backend>();
+            backend.set_pressed(action.unwrap_or_default().into());
+        }
         l.lock().unwrap().set(&device, &control, value)
     };
     let s = send.clone();
@@ -962,7 +1371,9 @@ pub fn connect(ui: &AppWindow) -> Connection {
     backend.on_trigger(move |d, c| {
         s(d, c, Value::Trigger);
         if let Some(ui) = weak.upgrade() {
-            mark_pending(&ui.global::<Backend>().get_devices(), &l.lock().unwrap());
+            let backend = ui.global::<Backend>();
+            backend.set_applied("".into()); // or the same result again would stay silent
+            mark_pending(&backend.get_devices(), &l.lock().unwrap());
         }
     });
     scenes_page(ui, &link, &tray_state);
@@ -1032,6 +1443,23 @@ pub fn connect(ui: &AppWindow) -> Connection {
         let selected = |i: &usize| keys.row_data_tracked(*i).is_some_and(|k| k.selected);
         (0..keys.row_count()).filter(selected).count() as i32
     });
+    let weak = ui.as_weak();
+    let pause = Timer::default(); // one for all: a text put there meanwhile takes this one's place
+    backend.on_say(move |text| {
+        let Some(ui) = weak.upgrade() else { return };
+        // empty for a moment, or the same words again would stay silent
+        ui.global::<Backend>().set_applied("".into());
+        let weak = weak.clone();
+        pause.start(
+            TimerMode::SingleShot,
+            Duration::from_millis(50),
+            move || {
+                if let Some(ui) = weak.upgrade() {
+                    ui.global::<Backend>().set_applied(text.clone());
+                }
+            },
+        );
+    });
     backend.on_neighbour(|keys, i, dx, dy| neighbour(&keys.iter().collect::<Vec<_>>(), i, dx, dy));
 
     // The callbacks below act on what the UI currently shows, so they look the control up.
@@ -1063,9 +1491,10 @@ pub fn connect(ui: &AppWindow) -> Connection {
                 .led(&d, &c, index(i), rgb(v), shown_leds(&control));
         }
     });
-    let (f, l) = (found.clone(), link.clone());
+    let (f, l, weak) = (found.clone(), link.clone(), ui.as_weak());
     backend.on_fill_leds(move |d, c, v| {
-        if let Some(control) = f(&d, &c) {
+        if let (Some(control), Some(ui)) = (f(&d, &c), weak.upgrade()) {
+            ui.global::<Backend>().set_applied("".into()); // see on_set_selected_keys
             l.lock().unwrap().fill(&d, &control, rgb(v));
         }
     });
@@ -1150,8 +1579,56 @@ fn close_when_drained(ui: &AppWindow, link: &Arc<Mutex<Link>>) {
     }
 }
 
+/// The device on the page.
+fn shown_device(ui: &AppWindow) -> Option<Device> {
+    let backend = ui.global::<Backend>();
+    let selected = index(backend.get_selected());
+    let d = backend.get_devices().row_data(selected)?;
+    (!backend.get_scenes_page()).then_some(d)
+}
+
+/// The device on the page and its banner's state and message.
+fn message_shown(ui: &AppWindow) -> Option<(SharedString, DeviceState, SharedString)> {
+    shown_device(ui).map(|d| (d.id, d.state, d.message))
+}
+
+/// The device, if the user may be waiting for it: its id, and whether it's unplugged. The other
+/// kind has a "Status" line, which the headset has only while it's off.
+fn away(d: &Device) -> Option<(SharedString, bool)> {
+    let unplugged = d.state == DeviceState::Disconnected && !d.reading;
+    (unplugged || has_status(d)).then(|| (d.id.clone(), unplugged))
+}
+
+fn has_status(d: &Device) -> bool {
+    d.controls.iter().any(|c| c.id == "status")
+}
+
+/// What a screen reader hears once a device that was `away` can be used again. Nothing while only
+/// its receiver is back and the device itself is still off: then nothing of its own can be set.
+fn back((id, unplugged): (SharedString, bool), now: &Device) -> Option<SharedString> {
+    let own = |c: &Control| c.kind != ControlKind::Readout && c.id != rgbgui::restore::TOGGLE;
+    (now.id == id
+        && now.state == DeviceState::Ok
+        && !now.reading
+        && (unplugged || !has_status(now))
+        && now.controls.iter().any(|c| own(&c) && !c.disabled))
+    .then(|| format!("{}: ready again", now.name).into())
+}
+
+/// The device whose action this reply answers, and what a screen reader hears if the reply shows
+/// no other result: nothing after a refusal, which the banner says. An action's reply comes when
+/// it has ended; uploads, whose reply only says that they started, aren't of this kind.
+fn action_done(target: Option<&str>, update: &Update) -> Option<(String, SharedString)> {
+    let Update::Device(d) = update else {
+        return None;
+    };
+    let mut controls = d.controls.iter();
+    let c = controls.find(|c| Some(c.id.as_str()) == target && c.kind == Kind::Action)?;
+    (d.status == Status::Ok).then(|| (d.id.clone(), format!("{}: done", c.label).into()))
+}
+
 /// What a screen reader hears once the device has a saved macro: nothing after a refusal, which
-/// the banner says, nor on the mouse, whose Status line says that it isn't saved yet.
+/// the banner says.
 fn macro_saved(
     before: &crate::MacroEdit,
     after: &crate::MacroEdit,
@@ -1161,8 +1638,68 @@ fn macro_saved(
         return None;
     };
     let taken = before.saving && !after.saving && !after.dirty;
-    let theirs = before.device == d.id.as_str() && d.kind != model::DeviceKind::Mouse;
-    (taken && theirs).then(|| format!("{}: saved", before.name).into())
+    (taken && before.device == d.id.as_str()).then(|| format!("{}: saved", before.name).into())
+}
+
+/// What a screen reader hears when a restore has ended: its result, also the same one as before,
+/// and also where the row with it is out of sight, below the button at the page's end. Nothing
+/// when it was refused before it began: the banner says why, and the row still has the result of
+/// the one before. Call it before the update reaches `shown`.
+fn restore_ended(
+    shown: &ModelRc<Device>,
+    target: Option<&str>,
+    update: &Update,
+) -> Option<SharedString> {
+    let Update::Device(d) = update else {
+        return None;
+    };
+    let line = |id: &str| {
+        let c = d.controls.iter().find(|c| c.id == id)?;
+        match &c.kind {
+            Kind::Readout(text) => Some((&c.label, text)),
+            _ => None,
+        }
+    };
+    let (label, note) = line("restore_note").filter(|_| target == Some("factory_restore"))?;
+    let old = find(shown, &d.id, "restore_note");
+    if d.status != Status::Ok && old.is_some_and(|old| old.text == note.as_str()) {
+        return None;
+    }
+    let left = line("restore_left").map_or(String::new(), |(l, text)| format!(". {l}: {text}"));
+    Some(format!("{label}: {note}{left}").into())
+}
+
+/// The device on the page and its lines that a screen reader hears when they change (see
+/// `announced`).
+fn outcomes(ui: &AppWindow) -> Option<(SharedString, Vec<String>)> {
+    let backend = ui.global::<Backend>();
+    if backend.get_scenes_page() {
+        return None;
+    }
+    let devices = backend.get_devices();
+    outcome_lines(devices.row_data(index(backend.get_selected()))?)
+}
+
+/// `None` before the device's first values, which are no news. While it's gone it keeps its last
+/// lines, so one that comes back changed is (#1099).
+fn outcome_lines(d: Device) -> Option<(SharedString, Vec<String>)> {
+    if d.reading || d.controls.row_count() == 0 {
+        return None;
+    }
+    let lines = d.controls.iter().filter(|c| announced(&c.id));
+    let lines = lines.map(|c| format!("{}: {}", c.spoken, c.text)).collect();
+    Some((d.id, lines))
+}
+
+/// What to say once an update is on the page: its new or changed `outcomes`. They are spoken
+/// from here because Slint is silent about a line that is scrolled out of sight (#1091).
+fn new_outcomes(
+    before: (SharedString, Vec<String>),
+    after: (SharedString, Vec<String>),
+) -> Option<SharedString> {
+    let (device, mut lines) = after;
+    lines.retain(|l| !before.1.contains(l));
+    (device == before.0 && !lines.is_empty()).then(|| lines.join(". ").into())
 }
 
 /// Shows the macro editor's state, writing its step rows into the model already shown, so a
@@ -1196,9 +1733,7 @@ fn macro_callbacks(ui: &AppWindow, link: &Arc<Mutex<Link>>, state: &Arc<Mutex<Ma
         let (weak, state) = (ui.as_weak(), state.clone());
         move |a: i32, b: i32| {
             let mut s = state.lock().unwrap();
-            if let Some(e) = s.editable() {
-                f(e, a, b);
-            }
+            s.edit(|e| f(e, a, b));
             if let Some(ui) = weak.upgrade() {
                 publish_macro(&ui, s.view());
             }
@@ -1224,9 +1759,7 @@ fn macro_callbacks(ui: &AppWindow, link: &Arc<Mutex<Link>>, state: &Arc<Mutex<Ma
     let (weak, s) = (ui.as_weak(), state.clone());
     backend.on_macro_set_step(move |i, step| {
         let mut s = s.lock().unwrap();
-        if let Some(e) = s.editable() {
-            e.set(index(i), macros::from_ui(&step));
-        }
+        s.edit(|e| e.set(index(i), macros::from_ui(&step)));
         if let Some(ui) = weak.upgrade() {
             publish_macro(&ui, s.view());
         }
@@ -1268,6 +1801,26 @@ fn macro_callbacks(ui: &AppWindow, link: &Arc<Mutex<Link>>, state: &Arc<Mutex<Ma
     });
 }
 
+/// Maximizes a window that a small or scaled screen has no room for (#987). `None` while the
+/// window doesn't know its screen. Call it once, when it's known whether the window is maximized
+/// already: later the size is the user's.
+fn fit_screen(ui: &AppWindow) -> Option<()> {
+    const TITLE_AND_PANEL: f32 = 90.0;
+    // not its size now: a tiling compositor makes it as high as the screen
+    let (width, height) = (
+        ui.get_usual_width(),
+        ui.get_usual_height() + TITLE_AND_PANEL,
+    );
+    let scale = ui.window().scale_factor().into();
+    ui.window().with_winit_window(|w| {
+        let screen = w.current_monitor()?.size().to_logical::<f32>(scale);
+        if (screen.width < width || screen.height < height) && !w.is_maximized() {
+            w.set_maximized(true);
+        }
+        Some(())
+    })?
+}
+
 /// Recording a macro (#550). The window's own events have a key's place on the keyboard, which
 /// Slint's leave out, and come before Slint reacts to them.
 fn record_callbacks(ui: &AppWindow, state: &Arc<Mutex<MacroState>>) {
@@ -1284,6 +1837,7 @@ fn record_callbacks(ui: &AppWindow, state: &Arc<Mutex<MacroState>>) {
         }
     });
     let (weak, s) = (ui.as_weak(), state.clone());
+    let (mut fitted, mut focused) = (false, false);
     ui.window().on_winit_window_event(move |_, event| {
         match event {
             WindowEvent::KeyboardInput {
@@ -1304,6 +1858,75 @@ fn record_callbacks(ui: &AppWindow, state: &Arc<Mutex<MacroState>>) {
                     && let Some(ui) = weak.upgrade()
                 {
                     publish_macro(&ui, s.view());
+                }
+            }
+            WindowEvent::Focused(true) => {
+                focused = false;
+                if let Some(ui) = weak.upgrade() {
+                    ui.window().with_winit_window(|w| w.request_redraw());
+                }
+            }
+            // this comes before Slint sees it; the first of several has the place. A new scale comes
+            // first: at the resize after it Slint has the new scale, but the old size in pixels.
+            WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
+                if let Some(ui) = weak.upgrade() {
+                    let place = match event {
+                        WindowEvent::Resized(size) => before_resize(&ui, size.width, size.height),
+                        _ => {
+                            // a maximized window gets smaller by that without a new size in pixels
+                            close_popups(&ui);
+                            place(&ui)
+                        }
+                    };
+                    PLACE.set(waiting(&ui).or(place.map(|p| (p, 1))));
+                }
+            }
+            WindowEvent::RedrawRequested => {
+                if let Some(ui) = weak.upgrade() {
+                    if let Some((was, times)) = PLACE.take() {
+                        keep_place(&ui, was);
+                        if times > 1 {
+                            PLACE.set(Some((was, times - 1)));
+                            ui.window().with_winit_window(|w| w.request_redraw());
+                        }
+                    }
+                    let known = ui.window().with_winit_window(|w| {
+                        // Hyprland says that it's maximized only just after giving the focus:
+                        // surely known once it has shown a frame drawn with the focus
+                        // (and on X11 a hidden window may still get frames)
+                        let known = focused && w.has_focus() && ui.window().is_visible();
+                        focused = w.has_focus();
+                        if known && MAXIMIZE.take() {
+                            // on X11 it may have been forgotten only after `present` (#1037)
+                            if w.is_visible().is_some()
+                                && !w.is_maximized()
+                                && let Some(size) = SIZE.get()
+                            {
+                                // the page keeps its place over both steps, as in `present`
+                                let place = place(&ui).map(|p| Place {
+                                    whole: [false; 2],
+                                    ..p
+                                });
+                                PLACE.set(place.map(|p| (p, 3)));
+                                let size = size.to_physical(ui.window().scale_factor());
+                                let size = winit::dpi::PhysicalSize::new(size.width, size.height);
+                                let _ = w.request_inner_size(size);
+                                focused = false; // no size counts before that is done
+                            }
+                            w.set_maximized(true);
+                        } else if known && !w.is_maximized() && w.fullscreen().is_none() {
+                            let size = w.inner_size().to_logical(ui.window().scale_factor().into());
+                            SIZE.set(Some(slint::LogicalSize::new(size.width, size.height)));
+                        }
+                        if focused && !known || FRAMES.get() > 0 {
+                            FRAMES.set(FRAMES.get().saturating_sub(1));
+                            w.request_redraw();
+                        }
+                        known
+                    });
+                    if known == Some(true) && !fitted {
+                        fitted = fit_screen(&ui).is_some();
+                    }
                 }
             }
             _ => {}
@@ -1378,6 +2001,8 @@ struct Link {
     /// (device, control) → the last value sent to a slider, a switch, a drop-down or a colour,
     /// with its number, until it has run: see `keep_open_values`.
     values: HashMap<(String, String), (u64, Value)>,
+    /// A change's number → its device and control, until it has run: see `refused`.
+    targets: BTreeMap<u64, (String, String)>,
     /// (device, control, key) → the number of the last action or value sent to that key (its
     /// position in a key map, its LED index otherwise), until it has run: the key shows as
     /// pending meanwhile.
@@ -1479,6 +2104,7 @@ impl Link {
         let Some(seq) = self.send(command) else {
             return;
         };
+        self.targets.insert(seq, (device.into(), control.into()));
         if let Some(n) = count {
             let key = (device.into(), control.into());
             self.counts.entry(key).or_default().push((seq, n));
@@ -1493,6 +2119,24 @@ impl Link {
             let key = (device.into(), control.into());
             self.values.insert(key, (seq, value));
         }
+    }
+
+    /// The control whose change this reply answers, where that's known: not a scene's or a
+    /// restore's writes. Writes merge only into a later one to the same control, whose number the
+    /// reply has. Call it before `replied`.
+    fn target(&self, update: &Update) -> Option<String> {
+        let Update::Device(d) = update else {
+            return None;
+        };
+        let target = self.targets.get(&d.seq).filter(|(id, _)| *id == d.id);
+        target.map(|(_, control)| control.clone())
+    }
+
+    /// The control whose change this reply refuses, or "" where that isn't known (see `target`),
+    /// as for a read that failed. `None` when it refuses nothing.
+    fn refused(&self, update: &Update) -> Option<String> {
+        let refused = matches!(update, Update::Device(d) if d.status != Status::Ok);
+        refused.then(|| self.target(update).unwrap_or_default())
     }
 
     /// An update from before the last value sent to a control still has the old one. On the
@@ -1542,11 +2186,17 @@ impl Link {
         let n = self.sent + 1 - first;
         let noun = if control.of_buttons { "button" } else { "key" };
         let plural = if n == 1 { "" } else { "s" };
+        let text = format!("{}: applied to {n} {noun}{plural}", control.spoken);
+        self.batch_says(device, text);
+    }
+
+    /// What is said once the batch just started on `device` has run (see `Batch::applied`).
+    fn batch_says(&mut self, device: &str, text: String) {
         let said = &mut self.batches.get_mut(device).unwrap().applied;
         if !said.is_empty() {
             said.push_str(". "); // the batch before, still running
         }
-        *said += &format!("{}: applied to {n} {noun}{plural}", control.spoken);
+        *said += &text;
     }
 
     /// Writes every LED of a strip or of the keys, as one batch: one LED's error stays on the
@@ -1557,6 +2207,25 @@ impl Link {
             self.led(device, &control.id, led, rgb, shown_leds(control));
         }
         self.batch(device, first);
+        let n = self.sent + 1 - first;
+        if n == 0 {
+            return; // no LED left once the count on its way has run
+        }
+        let noun = if shown_leds(control).is_some() {
+            "LED"
+        } else {
+            "key"
+        };
+        let plural = if n == 1 { "" } else { "s" };
+        // the AK820, the one real device with such keys, has none of it until then
+        let then = match control.kind {
+            ControlKind::PerKey => "; Apply key colours sends them",
+            _ => "",
+        };
+        self.batch_says(
+            device,
+            format!("{}: filled {n} {noun}{plural}{then}", control.spoken),
+        );
     }
 
     fn action_pending(&self, device: &str, control: &str, key: usize) -> bool {
@@ -1690,6 +2359,7 @@ impl Link {
         self.actions.retain(|_, &mut seq| seq > ran);
         self.triggers.retain(|_, &mut seq| seq > ran);
         self.values.retain(|_, (seq, _)| *seq > ran);
+        self.targets.retain(|&seq, _| seq > ran);
     }
 }
 
@@ -1701,7 +2371,19 @@ fn follow_grid(ui: &AppWindow, state: &mut GridState) {
     if let Some(control) = find(&backend.get_devices(), &view.device, &view.control) {
         state.follow(&control);
     }
-    backend.set_grid_edit(state.view());
+    publish_grid(ui, state);
+}
+
+/// Shows the key-grid editor's state. Cells that stay as they are keep their model: a new one
+/// at each reply would lay the page out anew, and rebuild a screen reader's tree of it (#928).
+fn publish_grid(ui: &AppWindow, state: &GridState) {
+    let backend = ui.global::<Backend>();
+    let mut view = state.view();
+    let shown = backend.get_grid_edit().cells;
+    if shown.iter().eq(view.cells.iter()) {
+        view.cells = shown;
+    }
+    backend.set_grid_edit(view);
 }
 
 /// The key-grid editor's callbacks. A disabled control (outside the AK820's Custom preset)
@@ -1717,7 +2399,7 @@ fn grid_callbacks(
         let weak = ui.as_weak();
         move |s: &GridState| {
             if let Some(ui) = weak.upgrade() {
-                ui.global::<Backend>().set_grid_edit(s.view());
+                publish_grid(&ui, s);
             }
         }
     };
@@ -1730,10 +2412,13 @@ fn grid_callbacks(
         s.pick(&d, &control, index(key));
         p(&s);
     });
-    let (s, p) = (state.clone(), publish.clone());
+    let (s, f, p) = (state.clone(), found.clone(), publish.clone());
     backend.on_grid_set(move |cell, option| {
         let mut s = s.lock().unwrap();
-        s.set(index(cell), option);
+        let view = s.view();
+        if let Some(control) = f(&view.device, &view.control) {
+            s.set(&control, index(cell), option);
+        }
         p(&s);
     });
     let (s, l, f, p, weak) = (
@@ -1788,13 +2473,52 @@ fn reported<T>(path: &str, load: impl FnOnce() -> Result<T, String>) -> Result<T
 /// Shows the staged picture and asks the UI to fetch sent previews again.
 fn publish_picture(ui: &AppWindow, state: &PictureState) {
     let backend = ui.global::<Backend>();
-    backend.set_picture(state.view());
+    let mut view = state.view();
+    // The same pixels keep their image: a new one at each reply would lay the page out anew, and
+    // rebuild a screen reader's tree of it (#1017).
+    let shown = backend.get_picture().preview;
+    let both = shown.to_rgb8().zip(view.preview.to_rgb8());
+    if both.is_some_and(|(a, b)| a.size() == b.size() && a.as_bytes() == b.as_bytes()) {
+        view.preview = shown;
+    }
+    let said = picture_news(&backend.get_picture(), &view, |slot| {
+        find(&backend.get_devices(), &view.device, &view.control)
+            .and_then(|c| c.options.row_data(slot))
+            .unwrap_or_default()
+    });
+    backend.set_picture(view);
     backend.set_picture_generation(state.generation);
+    if !said.is_empty() {
+        backend.invoke_say(said.into());
+    }
+}
+
+/// What a screen reader hears as the picture picker goes from `old` to `new`: a line on the page
+/// would be silent out of sight, and speak each time it's scrolled to (#1106).
+fn picture_news(
+    old: &crate::PictureEdit,
+    new: &crate::PictureEdit,
+    slot: impl Fn(usize) -> SharedString,
+) -> String {
+    let loaded = old.loading && !new.loading;
+    let starts = new.loading && !old.loading; // its own error gives way to the slot's warning
+    // the same one is the warning about a slot's broken picture: a load starts without its own error
+    if !new.error.is_empty() && new.error != old.error && !starts {
+        new.error.to_string()
+    } else if loaded {
+        "Picture loaded".into()
+    } else if new.uploading && !old.uploading {
+        format!("Uploading to {}…", slot(index(new.slot)))
+    } else if old.uploading && !new.uploading && new.done {
+        format!("Sent to {}.", slot(index(new.slot)))
+    } else {
+        String::new()
+    }
 }
 
 /// The picture picker's callbacks: loading scales to the control's size; an upload is one
 /// `Value::Picture`, refused by the model if the slot or size is wrong. A disabled control
-/// (a screen cooling down after an upload) takes neither.
+/// (a screen cooling down after an upload) takes no upload; a load stays on this PC (#1120).
 fn picture_callbacks(
     ui: &AppWindow,
     link: &Arc<Mutex<Link>>,
@@ -1804,9 +2528,7 @@ fn picture_callbacks(
     let backend = ui.global::<Backend>();
     let (weak, s, f) = (ui.as_weak(), state.clone(), found.clone());
     backend.on_picture_load(move |d, c, path| {
-        let Some(control) = f(&d, &c).filter(|c| !c.disabled) else {
-            return;
-        };
+        let Some(control) = f(&d, &c) else { return };
         let Some(load) = s.lock().unwrap().begin_load(&d, &c, &path) else {
             return;
         };
@@ -1863,8 +2585,8 @@ fn animation_callbacks(
     found: impl Fn(&str, &str) -> Option<Control> + Clone + 'static,
 ) {
     let backend = ui.global::<Backend>();
-    let usable = move |d: &str, c: &str| found(d, c).filter(|c| !c.disabled && !c.on);
-    let (weak, s, f) = (ui.as_weak(), state.clone(), usable.clone());
+    let idle = move |d: &str, c: &str| found(d, c).filter(|c| !c.on);
+    let (weak, s, f) = (ui.as_weak(), state.clone(), idle.clone());
     backend.on_animation_load(move |d, c, path| {
         let Some(control) = f(&d, &c) else { return };
         let Some(load) = s.lock().unwrap().begin_load(&d, &c, &path) else {
@@ -1885,13 +2607,23 @@ fn animation_callbacks(
             let _ = weak.upgrade_in_event_loop(move |ui| {
                 let mut s = s.lock().unwrap();
                 s.loaded(load, result, frame_time);
-                ui.global::<Backend>().set_animation(s.view());
+                let view = s.view();
+                let said = match view.error.as_str() {
+                    "" => format!("Animation loaded. {}", view.facts),
+                    error => error.into(),
+                };
+                let backend = ui.global::<Backend>();
+                let ended = backend.get_animation().loading && !view.loading;
+                backend.set_animation(view);
+                if ended {
+                    backend.invoke_say(said.into());
+                }
             });
         });
     });
     let (weak, s, l) = (ui.as_weak(), state.clone(), link.clone());
     backend.on_animation_upload(move |d, c| {
-        if usable(&d, &c).is_none() {
+        if idle(&d, &c).is_none_or(|c| c.disabled) {
             return;
         }
         let mut s = s.lock().unwrap();
@@ -2104,32 +2836,47 @@ fn model<T: Clone + 'static>(items: impl IntoIterator<Item = T>) -> ModelRc<T> {
 
 /// Updates rows in place when the same devices come back, so open popups, scroll positions
 /// and widget state survive a refresh; replaces the list only when devices come or go.
-fn sync_devices(devices: &VecModel<Device>, new: Vec<Device>) {
+/// False when other devices came or went: every row is new then.
+fn sync_devices(devices: &VecModel<Device>, new: Vec<Device>) -> bool {
     let same =
         devices.row_count() == new.len() && devices.iter().zip(&new).all(|(a, b)| a.id == b.id);
     if !same {
         devices.set_vec(new);
-        return;
+        return false;
     }
     for (i, d) in new.into_iter().enumerate() {
-        sync_device(devices, i, d, false);
+        sync_device(devices, i, d, None);
+    }
+    true
+}
+
+pub fn sync_all(ui: &AppWindow, devices: &VecModel<Device>, new: Vec<Device>) {
+    for d in &new {
+        hand_over_focus(ui, d, None);
+    }
+    if !sync_devices(devices, new) {
+        // nothing on the new page has the focus (#1107)
+        ui.global::<Backend>().invoke_forget_focus();
     }
 }
 
-fn sync_one(devices: &VecModel<Device>, new: Device, after_write: bool) {
+pub fn sync_one(ui: &AppWindow, devices: &VecModel<Device>, new: Device, refused: Option<&str>) {
+    hand_over_focus(ui, &new, refused);
     if let Some(i) = devices.iter().position(|d| d.id == new.id) {
-        sync_device(devices, i, new, after_write);
+        sync_device(devices, i, new, refused);
     }
 }
 
 /// Whether `a` can become `b` in place, as one row: the same control, and nothing a widget
 /// would need a fresh instance for. A choice whose option list changed counts as a new control:
 /// a ComboBox keeps its index across a model change, so only a fresh one shows the device's
-/// selection. A key grid's shape is kept in place, so a change makes a new control too.
+/// selection. A key grid's shape is kept in place, so a change makes a new control too. A key map's
+/// actions may change their names, not their number: a macro is empty or not (#1059).
 fn compatible(a: &Control, b: &Control) -> bool {
     a.id == b.id
         && a.kind == b.kind
-        && a.options.iter().eq(b.options.iter())
+        && (a.options.iter().eq(b.options.iter())
+            || a.kind == ControlKind::KeyMap && a.options.row_count() == b.options.row_count())
         && a.grid_rows.iter().eq(b.grid_rows.iter())
         && a.grid_cols.iter().eq(b.grid_cols.iter())
         && a.grid_allowed
@@ -2144,7 +2891,7 @@ fn compatible(a: &Control, b: &Control) -> bool {
 /// and its cells and keys are kept (the last two updated in place); step kinds and
 /// slot names are kept only while unchanged, and a change gets a new model (#245, #276).
 fn merged(old: Control, mut c: Control) -> Control {
-    c.options = old.options;
+    c.options = update_rows(&old.options, c.options, |_, _| {});
     c.running = old.running; // until mark_pending
     // A macro's step kinds feed every step row's kind drop-down: a new list made a ComboBox
     // reassign its index, which broke the row's binding, so after a move it showed the old
@@ -2171,32 +2918,43 @@ fn merged(old: Control, mut c: Control) -> Control {
     c
 }
 
-/// Whether `a` keeps its row as it becomes `b`. After a refused write only a control that stages
-/// what it writes, for the keys selected in it: it shows no refused value, and the selection and
-/// what was picked serve the next try (#941).
-fn stays(a: &Control, b: &Control, refused: bool) -> bool {
-    let stages = matches!(a.kind, ControlKind::KeyMap | ControlKind::PerKeyValue);
-    compatible(a, b) && (!refused || stages)
+/// Whether `a` keeps its row as it becomes `b`. The control whose change was refused (`refused`,
+/// see `Link::refused`; any control for "") gets a new one, as its widget shows the refused value,
+/// and the others keep what the user is doing in them (#964). Not one that stages what it writes,
+/// for the keys selected in it: it shows no refused value, and the selection and what was picked
+/// serve the next try (#941). Nor a strip or a key picture: they paint into the model, which gets
+/// the device's colours back, and a refused "Fill all" is one refusal for each LED (#1106). Nor the
+/// macros: their editor is in macros.rs, and a new row is too short for the page's place until it
+/// has the steps (#1131).
+fn stays(a: &Control, b: &Control, refused: Option<&str>) -> bool {
+    use ControlKind::{KeyMap, Macros, PerKey, PerKeyValue, Strip};
+    let keeps = matches!(a.kind, KeyMap | PerKeyValue | Strip | PerKey | Macros);
+    let stale = refused.is_some_and(|c| c.is_empty() || a.id == c);
+    compatible(a, b) && (!stale || keeps)
+}
+
+/// Whether the controls that stay keep their order; if not, every row is built anew.
+fn in_order(old: &[Control], fresh: &[Control], refused: Option<&str>) -> bool {
+    let kept = |list: &[Control], other: &[Control]| -> Vec<SharedString> {
+        list.iter()
+            .filter(|c| other.iter().any(|o| stays(c, o, refused)))
+            .map(|c| c.id.clone())
+            .collect()
+    };
+    kept(old, fresh) == kept(fresh, old)
 }
 
 /// Turns `controls` into `fresh` in place (#272): a control that stays keeps its row, updated
 /// through `merged`, so a focused one keeps the focus when others appear or go (a choice that
 /// shows other controls); the rest are removed or inserted. False, with nothing changed, when
 /// the controls that stay changed their order: the caller then replaces the whole list.
-fn reshape(controls: &VecModel<Control>, fresh: Vec<Control>, refused: bool) -> bool {
-    let stays_in = |c: &Control, among: &[Control]| among.iter().any(|o| stays(c, o, refused));
+fn reshape(controls: &VecModel<Control>, fresh: Vec<Control>, refused: Option<&str>) -> bool {
     let old: Vec<Control> = controls.iter().collect();
-    let kept = |list: &[Control], other: &[Control]| -> Vec<SharedString> {
-        list.iter()
-            .filter(|c| stays_in(c, other))
-            .map(|c| c.id.clone())
-            .collect()
-    };
-    if kept(&old, &fresh) != kept(&fresh, &old) {
+    if !in_order(&old, &fresh, refused) {
         return false;
     }
     for i in (0..controls.row_count()).rev() {
-        if !stays_in(&old[i], &fresh) {
+        if !fresh.iter().any(|o| stays(&old[i], o, refused)) {
             controls.remove(i);
         }
     }
@@ -2209,24 +2967,40 @@ fn reshape(controls: &VecModel<Control>, fresh: Vec<Control>, refused: bool) -> 
     true
 }
 
-/// Before a reply that builds the rows of a device's page anew (`sync_device`, after a refused
-/// write): the control that has the focus now gets it back in its new row (#655). Not one that
-/// the reply no longer has, or that is off now: it would take the focus from elsewhere when it
-/// comes back, so it's forgotten. One whose row stays keeps the focus by itself: a request for it
-/// would wait, and take the focus whenever its row is new one day (#954).
-fn hand_over_focus(ui: &AppWindow, new: &Device) {
+/// Before a reply that may build rows of a device's page anew (`sync_device`): the control that
+/// has the focus now gets it back in its new row (#655). Not one that the reply no longer has, or
+/// that is off now: it would take the focus from elsewhere when it comes back, so it's forgotten.
+/// Without a refusal too, or its name would wait for the next one (#1107). One whose row stays
+/// keeps the focus by itself: a request for it would wait, and take the focus whenever its row is
+/// new one day (#954).
+fn hand_over_focus(ui: &AppWindow, new: &Device, refused: Option<&str>) {
     let backend = ui.global::<Backend>();
     let focused = backend.get_focused();
-    let mut on = new.controls.iter().filter(|c| !c.disabled);
-    let control = on.find(|c| in_control(&focused, &new.id, &c.id));
-    if control.is_none() && focused.starts_with(&format!("{}/", new.id)) {
+    let here = focused.starts_with(&format!("{}/", new.id));
+    let gone = |c: &Control| {
+        let shown = backend.get_devices().iter().find(|d| d.id == new.id);
+        let old: Vec<_> = shown.iter().flat_map(|d| d.controls.iter()).collect();
+        let fresh: Vec<_> = new.controls.iter().collect();
+        !old.iter().any(|o| stays(o, c, refused)) || !in_order(&old, &fresh, refused)
+    };
+    let mut all = new.controls.iter();
+    let control = all.find(|c| in_control(&focused, &new.id, &c.id));
+    if refused.is_none() && (!here || control.as_ref().is_some_and(|c| !gone(c))) {
+        return;
+    }
+    let control = control.filter(|c| !c.disabled);
+    if control.is_none() && here {
         backend.set_focused("".into());
     }
-    let new_row = control.is_some_and(|c| {
-        let old = find(&backend.get_devices(), &new.id, &c.id);
-        !old.is_some_and(|old| stays(&old, &c, true))
-    });
+    // A refusal just before may have asked already, also another device's (#991): its new row
+    // doesn't exist until the next frame.
+    let waits = backend.get_refocus() == focused;
+    let new_row = match control {
+        Some(c) => waits || gone(&c),
+        None => waits && !here,
+    };
     backend.set_refocus(if new_row { focused } else { "".into() });
+    backend.set_pressed("".into()); // its new row stands where the page was kept
 }
 
 /// Whether the accessible id `focused` ("device/control" or "device/control/part") belongs to the
@@ -2239,14 +3013,14 @@ fn in_control(focused: &str, device: &str, control: &str) -> bool {
         .is_some_and(|r| r.is_empty() || r.starts_with('/'))
 }
 
-/// `after_write`: this is the worker's reply to a Set, not a periodic refresh.
-fn sync_device(devices: &VecModel<Device>, row: usize, mut new: Device, after_write: bool) {
+/// `refused`: this is the worker's reply to a change that failed (`Link::refused`), not a
+/// periodic refresh.
+fn sync_device(devices: &VecModel<Device>, row: usize, mut new: Device, refused: Option<&str>) {
     let Some(old) = devices.row_data(row) else {
         return;
     };
-    // After a failed write, rebuild the rows so widgets drop the value the device refused.
-    // Not on refresh: that would close popups on a device in error every 30 s.
-    let refused = after_write && new.state != DeviceState::Ok;
+    // A failed write rebuilds the row, so the widget drops the value the device refused. A refresh
+    // doesn't: that would close popups on a device in error every 30 s.
     if let Some(controls) = old.controls.as_any().downcast_ref::<VecModel<Control>>()
         && reshape(controls, new.controls.iter().collect(), refused)
     {
@@ -2337,8 +3111,9 @@ fn rows(list: Vec<worker::DeviceState>, first: bool) -> Vec<Device> {
     list.into_iter().map(row).collect()
 }
 
-fn device(d: worker::DeviceState) -> Device {
+fn device(mut d: worker::DeviceState) -> Device {
     let (state, message) = status(&d.status, d.kind);
+    mark_empty_macros(&mut d.controls);
     let mut controls: Vec<Control> = d.controls.into_iter().map(control).collect();
     note_unavailable(&mut controls);
     name_repeats(&mut controls);
@@ -2356,13 +3131,42 @@ fn device(d: worker::DeviceState) -> Device {
     }
 }
 
+/// Says in the lists of actions which macros are empty, as the macros' own slots do (#1059). A
+/// macro is there under its name, alone or with how it plays: "Macro 4 (repeat)".
+fn mark_empty_macros(controls: &mut [model::Control]) {
+    let empty: Vec<String> = controls
+        .iter()
+        .filter_map(|c| match &c.kind {
+            Kind::Macros { macros, .. } => Some(macros),
+            _ => None,
+        })
+        .flatten()
+        .filter(|m| m.steps.as_ref().is_some_and(Vec::is_empty))
+        .map(|m| m.name.clone())
+        .collect();
+    for c in controls {
+        if let Kind::KeyMap { options, .. } = &mut c.kind {
+            for o in options {
+                if empty.iter().any(|m| m == o.split(" (").next().unwrap()) {
+                    o.push_str(" — empty");
+                }
+            }
+        }
+    }
+}
+
 /// Puts why a group's controls are off on the first one that is, each reason once: the page shows
-/// it above that row, so it never moves a switch before it that turns them on (#782). A key map and a key grid say it under their own keys, where there's always a
-/// line: a note that comes and goes while the layers load would move the page (#469).
+/// it above that row, so it never moves a switch before it that turns them on (#782). A key map
+/// and a key grid say it under their own keys, where there's always a line: a note that comes and
+/// goes while the layers load would move the page (#469). For values per key only a screen reader
+/// hears it, at each key.
 fn note_unavailable(controls: &mut [Control]) {
     for group in controls.chunk_by_mut(|a, b| a.group == b.group) {
         let mut notes: Vec<String> = Vec::new();
-        let own_line = |c: &Control| matches!(c.kind, ControlKind::KeyMap | ControlKind::KeyGrid);
+        let own_line = |c: &Control| {
+            use ControlKind::{KeyGrid, KeyMap, PerKeyValue};
+            matches!(c.kind, KeyMap | KeyGrid | PerKeyValue)
+        };
         let noted = |c: &&Control| !c.unavailable.is_empty() && !own_line(c);
         for c in group.iter().filter(noted) {
             let note = format!("Unavailable: {}", c.unavailable);
@@ -2395,17 +3199,18 @@ fn name_repeats(controls: &mut [Control]) {
 }
 
 /// Whether a screen reader speaks the changes of the readout `id`: those that say how something
-/// ended or what went wrong. Not the values a refresh changes (temperatures, speeds, batteries).
+/// ended or what went wrong. Not the values a refresh changes (temperatures, speeds, batteries),
+/// nor how a restore ended: `restore_ended` says that.
 fn announced(id: &str) -> bool {
     matches!(
         id,
         "status"
+            | "steam"
+            | "connection"
             | "macro_note"
             | "fand:failsafe"
             | "keys_state"
             | "reset_unrestored"
-            | "restore_note"
-            | "restore_left"
     ) || id.ends_with(".state")
 }
 
@@ -2455,7 +3260,6 @@ fn control(c: model::Control) -> Control {
         }
         Kind::Readout(text) => {
             out.kind = ControlKind::Readout;
-            out.announced = announced(&out.id);
             out.copyable = text.contains("sudo ");
             out.text = text.into();
         }
@@ -2669,8 +3473,8 @@ mod tests {
             (card, "status", true),
             (ak820, "keys_state", true),
             (ak820, "reset_unrestored", true),
-            (ak820, "restore_note", true),
-            (ak820, "restore_left", true),
+            (ak820, "restore_note", false), // see `restore_ended`
+            (ak820, "restore_left", false),
             (ak820, "reset_backup", false),
             (ak820, "screen_state", false), // the upload's own lines are spoken
             (ak820, "keymap_state", false), // counts while the keymap loads
@@ -2679,6 +3483,8 @@ mod tests {
             (g733, "battery", false),
             (g502, "battery", false),
             (steam, "battery", false),
+            (steam, "steam", true),
+            (steam, "connection", true),
         ] {
             let code: String = driver.split_whitespace().collect();
             let made = [
@@ -2688,8 +3494,7 @@ mod tests {
                 format!("readout(\"{id}\","),
             ];
             assert!(made.iter().any(|m| code.contains(m)), "{id}: renamed?");
-            let c = control(model::Control::new(id, "A", Kind::Readout("b".into())));
-            assert_eq!(c.announced, spoken, "{id}");
+            assert_eq!(announced(id), spoken, "{id}");
         }
     }
 
@@ -2708,6 +3513,7 @@ mod tests {
                 name: "D".into(),
                 kind,
                 status: worker::Status::Ok,
+                unsent: false,
                 unsaved: None,
                 controls: vec![],
                 seq: 1,
@@ -2724,9 +3530,165 @@ mod tests {
         let refused = shown(false, true);
         assert_eq!(said(&sent, &refused, reply("d", Keyboard)), None);
         assert_eq!(said(&done, &done, reply("d", Keyboard)), None);
-        // the mouse's Status line says "Unsaved changes"
-        assert_eq!(said(&sent, &done, reply("d", Mouse)), None);
+        // the mouse has it at once, and its Status line says nothing about it (#1104)
+        let saved = said(&sent, &done, reply("d", Mouse));
+        assert_eq!(saved.as_deref(), Some("Macro 2: saved"));
         assert_eq!(said(&sent, &done, reply("other", Keyboard)), None);
+    }
+
+    #[test]
+    fn a_status_that_changed_while_the_device_was_gone_is_said() {
+        let state = |state, reading, text: &str| Device {
+            id: "d".into(),
+            state,
+            reading,
+            controls: super::model([control(model::Control::new(
+                "status",
+                "Status",
+                Kind::Readout(text.into()),
+            ))]),
+            ..Default::default()
+        };
+        let said = |before, after| {
+            new_outcomes(outcome_lines(before)?, outcome_lines(after)?).map(String::from)
+        };
+        use DeviceState::{Disconnected, Ok};
+        let gone = |reading| state(Disconnected, reading, "Unsaved changes");
+        let lights = "Unsaved changes; the lights may not show them until you save";
+        assert_eq!(
+            said(gone(false), state(Ok, false, lights)),
+            Some(format!("Status: {lights}"))
+        );
+        assert_eq!(said(gone(false), state(Ok, false, "Unsaved changes")), None);
+        assert_eq!(said(gone(true), state(Ok, false, lights)), None, "first");
+    }
+
+    #[test]
+    fn a_device_that_is_back_is_said() {
+        let state = |state, reading, ids: &[&str]| Device {
+            id: "d".into(),
+            name: "D".into(),
+            state,
+            reading,
+            controls: super::model(
+                (ids.iter())
+                    .map(|&id| {
+                        let kind = match id {
+                            "status" => Kind::Readout("Headset off".into()),
+                            _ => Kind::Toggle(None),
+                        };
+                        let c = model::Control::new(id, id, kind);
+                        control(if id == "greyed" {
+                            c.unavailable(Some("off"))
+                        } else {
+                            c
+                        })
+                    })
+                    .collect::<Vec<_>>(),
+            ),
+            ..Default::default()
+        };
+        let said = |before: Device, after: Device| back(away(&before)?, &after).map(String::from);
+        use DeviceState::{Disconnected, Error, Ok, Refused};
+        let ready = Some("D: ready again".to_string());
+        let on = || state(Ok, false, &["light"]);
+        let off = || state(Ok, false, &["status", rgbgui::restore::TOGGLE]);
+        let unplugged = |reading| state(Disconnected, reading, &["light"]);
+        assert_eq!(said(unplugged(false), on()), ready);
+        assert_eq!(said(off(), on()), ready, "the headset is on again");
+        assert_eq!(said(unplugged(false), off()), None, "its receiver alone");
+        assert_eq!(said(unplugged(false), state(Ok, false, &["greyed"])), None);
+        assert_eq!(said(unplugged(true), on()), None, "the app's start");
+        assert_eq!(said(unplugged(false), unplugged(false)), None);
+        assert_eq!(said(on(), on()), None);
+        for ended in [Refused, Error] {
+            assert_eq!(said(state(ended, false, &["light"]), on()), None);
+        }
+        let saved = || state(Ok, false, &["status", "light"]);
+        assert_eq!(said(saved(), saved()), None, "a mouse always has one");
+        let other = Device {
+            id: "e".into(),
+            ..on()
+        };
+        assert_eq!(said(unplugged(false), other), None, "another page");
+    }
+
+    #[test]
+    fn each_restore_that_ends_is_said() {
+        let reply = |id: &str, status, rows: &[(&str, &str, &str)]| worker::DeviceState {
+            id: id.into(),
+            name: "D".into(),
+            kind: model::DeviceKind::Keyboard,
+            status,
+            unsent: false,
+            unsaved: None,
+            controls: (rows.iter())
+                .map(|&(id, label, text)| {
+                    model::Control::new(id, label, Kind::Readout(text.into()))
+                })
+                .collect(),
+            seq: 1,
+            version: 0,
+        };
+        let ok = || Status::Ok;
+        let same = [("restore_note", "Restore", "Changes restored: 0")];
+        let left = ("restore_left", "Not restored", "macro 4");
+        let shown = super::model([
+            device(reply("d", ok(), &same)),
+            device(reply("new", ok(), &[])),
+        ]);
+        let said = |target, state| {
+            let said = restore_ended(&shown, target, &Update::Device(state));
+            said.map(String::from)
+        };
+        let restore = Some("factory_restore");
+        let line = Some("Restore: Changes restored: 0".to_string());
+        assert_eq!(said(restore, reply("new", ok(), &same)), line, "the first");
+        assert_eq!(
+            said(restore, reply("d", ok(), &same)),
+            line,
+            "the same again"
+        );
+        assert_eq!(
+            said(restore, reply("d", ok(), &[same[0], left])).unwrap(),
+            "Restore: Changes restored: 0. Not restored: macro 4"
+        );
+        // refused before it began, with the old result and with none; stopped on the way
+        let error = || Status::Error("no answer".into());
+        assert_eq!(said(restore, reply("d", error(), &same)), None);
+        assert_eq!(said(restore, reply("d", error(), &[])), None);
+        let stopped = [("restore_note", "Restore", "Stopped; changes restored: 3")];
+        assert!(said(restore, reply("d", error(), &stopped)).is_some());
+        let ak820 = include_str!("devices/ajazz_ak820_max.rs");
+        assert!(ak820.contains("\"factory_restore\""), "renamed?");
+        // the reply to another control, or to none that's known
+        assert_eq!(said(Some("effect"), reply("d", ok(), &same)), None);
+        assert_eq!(said(None, reply("d", ok(), &same)), None);
+    }
+
+    #[test]
+    fn an_action_that_ended_is_said_unless_it_was_refused() {
+        let reply = |status| worker::DeviceState {
+            id: "d".into(),
+            name: "D".into(),
+            kind: model::DeviceKind::Ram,
+            status,
+            unsent: false,
+            unsaved: None,
+            controls: vec![
+                model::Control::new("reset", "Reset", Kind::Action),
+                model::Control::new("on", "On", Kind::Toggle(None)),
+            ],
+            seq: 1,
+            version: 0,
+        };
+        let said = |target, status| action_done(target, &Update::Device(reply(status)));
+        let done = Some(("d".to_string(), "Reset: done".into()));
+        assert_eq!(said(Some("reset"), Status::Ok), done);
+        assert_eq!(said(Some("on"), Status::Ok), None, "no action");
+        assert_eq!(said(None, Status::Ok), None, "a refresh");
+        assert_eq!(said(Some("reset"), Status::Refused("no".into())), None);
+        assert_eq!(said(Some("reset"), Status::Disconnected), None);
     }
 
     #[test]
@@ -3008,8 +3970,13 @@ mod tests {
         sync_devices(&devices, vec![dev(DeviceState::Error)]);
         assert!(before == options(), "a refresh rebuilt the rows");
         assert_eq!(devices.row_data(0).unwrap().state, DeviceState::Error);
-        sync_device(&devices, 0, dev(DeviceState::Error), true);
-        assert!(before != options());
+        sync_device(&devices, 0, dev(DeviceState::Error), Some("other"));
+        assert!(before == options(), "another control was refused");
+        for refused in ["t", ""] {
+            let before = options();
+            sync_device(&devices, 0, dev(DeviceState::Error), Some(refused));
+            assert!(before != options(), "{refused:?}");
+        }
     }
 
     #[test]
@@ -3119,12 +4086,12 @@ mod tests {
         let ids = |m: &VecModel<Control>| m.iter().map(|c| c.id.to_string()).collect::<Vec<_>>();
         let rows = VecModel::from(vec![c("mode"), c("color"), c("speed")]);
         // Colour goes, then Speed goes and Colour comes back
-        assert!(reshape(&rows, vec![c("mode"), c("speed")], false));
+        assert!(reshape(&rows, vec![c("mode"), c("speed")], None));
         assert_eq!(ids(&rows), ["mode", "speed"]);
-        assert!(reshape(&rows, vec![c("mode"), c("color")], false));
+        assert!(reshape(&rows, vec![c("mode"), c("color")], None));
         assert_eq!(ids(&rows), ["mode", "color"]);
         // the ones that stay swapped places: left for a full rebuild, untouched
-        assert!(!reshape(&rows, vec![c("color"), c("mode")], false));
+        assert!(!reshape(&rows, vec![c("color"), c("mode")], None));
         assert_eq!(ids(&rows), ["mode", "color"]);
         // a choice whose options changed is a new row, not an update
         let choice = |opts: &[&str]| {
@@ -3139,7 +4106,7 @@ mod tests {
             ))
         };
         let rows = VecModel::from(vec![choice(&["a", "b"])]);
-        assert!(reshape(&rows, vec![choice(&["a", "b", "c"])], false));
+        assert!(reshape(&rows, vec![choice(&["a", "b", "c"])], None));
         assert_eq!(rows.row_data(0).unwrap().options.row_count(), 3);
         // a staying row is kept, not rebuilt: its nested model is the same one after another
         // control was inserted before it
@@ -3147,7 +4114,7 @@ mod tests {
         assert!(reshape(
             &rows,
             vec![c("speed"), choice(&["a", "b", "c"])],
-            false
+            None
         ));
         assert!(
             rows.row_data(1).unwrap().options == kept,
@@ -3176,6 +4143,7 @@ mod tests {
             name: id.into(),
             kind: model::DeviceKind::Other,
             status: worker::Status::Ok,
+            unsent: false,
             unsaved: None,
             controls: Vec::new(),
             seq: 0,
@@ -3195,6 +4163,7 @@ mod tests {
             name: "D".into(),
             kind: model::DeviceKind::Other,
             status,
+            unsent: false,
             unsaved: None,
             controls: Vec::new(),
             seq: 0,
@@ -3206,7 +4175,7 @@ mod tests {
                 ..device(state(worker::Status::Ok))
             };
             let devices = VecModel::from(vec![listed]);
-            sync_device(&devices, 0, device(state(read.clone())), true);
+            sync_device(&devices, 0, device(state(read.clone())), Some(""));
             assert!(!devices.row_data(0).unwrap().reading, "{read:?}");
         }
     }
@@ -3229,6 +4198,7 @@ mod tests {
             name: "Fans".into(),
             kind: model::DeviceKind::Other,
             status: worker::Status::Ok,
+            unsent: false,
             unsaved: None,
             seq: 0,
             version: 0,
@@ -3362,6 +4332,79 @@ mod tests {
         let after = devices.row_data(0).unwrap().controls.row_data(0).unwrap();
         assert!(before == after.options, "options model was replaced");
         assert_eq!(after.index, 1);
+    }
+
+    /// The key maps' lists say which macros are empty, and a macro that gets its first step
+    /// changes its name there without a new row: the selected keys stay (#1059).
+    #[test]
+    fn empty_macros_are_marked_in_the_action_lists_in_place() {
+        let dev = |steps: Option<Vec<model::Step>>| {
+            let slot = |n: u8, steps| model::Macro {
+                name: format!("Macro {n}"),
+                repeat: None,
+                steps,
+                bound: false,
+            };
+            let names = ["Off", "Macro 1 (repeat)", "Macro 10 (repeat)", "Macro 2"];
+            let map = Kind::KeyMap {
+                keys: vec![model::Key {
+                    label: "A".into(),
+                    x: 0.0,
+                    y: 0.0,
+                    w: 1.0,
+                    h: 1.0,
+                    led_index: 0,
+                }],
+                actions: vec![Some(model::Action::Named(1))],
+                options: names.map(String::from).to_vec(),
+                max_keys: 3,
+            };
+            let macros = Kind::Macros {
+                macros: vec![slot(1, steps), slot(2, None)],
+                steps: vec![],
+                buttons: 0,
+                max_bytes: 9,
+                max_total: 9,
+                size: model::MacroSize(|_| 0),
+                keeps_bound: false,
+                keeps_unread: false,
+            };
+            device(worker::DeviceState {
+                controls: vec![
+                    model::Control::new("keys", "Keys", map),
+                    model::Control::new("macros", "Macros", macros),
+                ],
+                id: "d".into(),
+                name: "D".into(),
+                kind: model::DeviceKind::Keyboard,
+                status: worker::Status::Ok,
+                unsent: false,
+                unsaved: None,
+                seq: 1,
+                version: 0,
+            })
+        };
+        let devices = VecModel::from(vec![dev(Some(vec![]))]);
+        let map = || {
+            let controls = devices.row_data(0).unwrap().controls;
+            controls.row_data(0).unwrap()
+        };
+        let names = || map().options.iter().map(String::from).collect::<Vec<_>>();
+        let marked = "Macro 1 (repeat) — empty";
+        assert_eq!(names(), ["Off", marked, "Macro 10 (repeat)", "Macro 2"]);
+        let before = map();
+        let mut key = before.keys.row_data(0).unwrap();
+        assert_eq!(key.text, marked);
+        key.selected = true;
+        before.keys.set_row_data(0, key);
+        sync_devices(&devices, vec![dev(Some(vec![model::Step::Delay(5)]))]);
+        assert_eq!(names()[1], "Macro 1 (repeat)");
+        assert!(before.options == map().options, "a new row");
+        let key = map().keys.row_data(0).unwrap();
+        assert_eq!(
+            (key.text.as_str(), key.selected),
+            ("Macro 1 (repeat)", true)
+        );
     }
 
     /// Slot names keep their model while unchanged, and get a new one when a save changes them,
@@ -4055,6 +5098,38 @@ mod tests {
         assert_eq!(h.finish(), 0);
     }
 
+    /// #964: a refusal names the control that was changed, also after merged writes and with the
+    /// next change on its way; a scene's names none.
+    #[test]
+    fn a_refusal_names_its_control() {
+        let mut h = Harness::new();
+        h.paint(5); // #1
+        h.busy();
+        h.count(400); // #2, merged into #3
+        h.count(500); // #3, refused (over 120)
+        h.link.set(MB, "effect", Value::Bool(true)); // #4, refused (wrong kind)
+        h.link.set(MB, "dled1", Value::LedColor(1, [1, 1, 1])); // #5
+        h.link.set("mock:mouse", "dpi", Value::Bool(true)); // #6, refused, on another device
+        h.gate = None;
+        h.link.tx = None;
+        h.worker.join().unwrap();
+        let mut refused = Vec::new();
+        for u in h.updates.try_iter() {
+            if let (Some(c), Update::Device(d)) = (h.link.refused(&u), &u) {
+                refused.push((d.seq, c));
+                let scene = Update::Device(worker::DeviceState {
+                    seq: 99,
+                    ..d.clone()
+                });
+                assert_eq!(h.link.refused(&scene).as_deref(), Some(""));
+            }
+            h.link.replied(&u);
+        }
+        let of = |n, c: &str| (n, c.to_string());
+        assert_eq!(refused, [of(3, "dled1"), of(4, "effect"), of(6, "dpi")]);
+        assert!(h.link.targets.is_empty());
+    }
+
     /// Merged writes, Refreshes, failing writes and a command for no device, over two batches:
     /// replies carry exactly the numbers the Link counted, and the last is the Link's own count.
     #[test]
@@ -4118,6 +5193,7 @@ mod tests {
             name: "Restored".into(),
             kind: model::DeviceKind::Headset,
             status: Status::Ok,
+            unsent: false,
             unsaved: None,
             controls: Vec::new(),
             seq: 1,
@@ -4268,6 +5344,7 @@ mod tests {
             name: String::new(),
             kind: rgbgui::model::DeviceKind::Mouse,
             status: Status::Ok,
+            unsent: false,
             unsaved: None,
             controls: vec![],
             seq: 0,
@@ -4520,9 +5597,54 @@ mod tests {
     }
 
     #[test]
+    fn a_picture_says_each_result_once() {
+        use crate::PictureEdit;
+        let idle = PictureEdit::default();
+        let loading = PictureEdit {
+            loading: true,
+            ..idle.clone()
+        };
+        let failed = PictureEdit {
+            error: "Couldn't open x".into(),
+            ..idle.clone()
+        };
+        let uploading = PictureEdit {
+            uploading: true,
+            slot: 1,
+            ..idle.clone()
+        };
+        let done = PictureEdit {
+            done: true,
+            slot: 1,
+            ..idle.clone()
+        };
+        let says = |old, new| picture_news(old, new, |i| format!("Picture {}", i + 1).into());
+        assert_eq!(says(&idle, &loading), "");
+        assert_eq!(says(&loading, &idle), "Picture loaded");
+        assert_eq!(says(&loading, &failed), "Couldn't open x");
+        assert_eq!(says(&uploading, &failed), "Couldn't open x", "broken off");
+        assert_eq!(says(&idle, &uploading), "Uploading to Picture 2…");
+        assert_eq!(says(&uploading, &done), "Sent to Picture 2.");
+        assert_eq!(says(&uploading, &idle), "", "refused: the banner says it");
+        for same in [&idle, &loading, &failed, &uploading, &done] {
+            assert_eq!(says(same, same), "", "at every reply");
+        }
+        // the warning about a slot's broken picture stands there also while a file loads (#1147)
+        let warned = |p: &PictureEdit| PictureEdit {
+            error: "The upload to Picture 2 broke off".into(),
+            ..p.clone()
+        };
+        let (loading, loaded) = (warned(&loading), warned(&idle));
+        assert_eq!(says(&failed, &loading), "", "it isn't the answer to Load");
+        assert_eq!(says(&loading, &loaded), "Picture loaded");
+        assert_eq!(says(&loading, &failed), "Couldn't open x");
+    }
+
+    #[test]
     fn a_fill_is_one_batch() {
         let strip = Control {
             id: "dled1".into(),
+            spoken: "D_LED1".into(),
             kind: ControlKind::Strip,
             value: 3.0,
             ..Default::default()
@@ -4535,6 +5657,20 @@ mod tests {
         link.fill("board", &strip, rgb(Color::from_rgb_u8(0, 0, 255)));
         let batch = &link.batches["board"];
         assert_eq!((batch.first, batch.last, batch.writes.len()), (1, 3, 3));
+        assert_eq!(batch.applied, "D_LED1: filled 3 LEDs");
+        let keys = control(model::Control::new(
+            "keys",
+            "Key colours",
+            Kind::PerKey {
+                keys: vec![mk("A", 0), mk("B", 1)],
+                colors: vec![None; 2],
+            },
+        ));
+        link.fill("keyboard", &keys, rgb(Color::from_rgb_u8(0, 0, 255)));
+        assert_eq!(
+            link.batches["keyboard"].applied,
+            "Key colours: filled 2 keys; Apply key colours sends them"
+        );
     }
 
     /// From rgbgui-92: a refusal in the middle of an "Apply to selected keys" stays on the
@@ -4620,6 +5756,7 @@ mod tests {
                 name: KB.into(),
                 kind: model::DeviceKind::Keyboard,
                 status,
+                unsent: false,
                 controls: vec![],
                 unsaved: None,
                 seq: 5,
@@ -4635,6 +5772,7 @@ mod tests {
             name: KB.into(),
             kind: model::DeviceKind::Keyboard,
             status: Status::Ok,
+            unsent: false,
             controls: vec![],
             unsaved: None,
             seq: 6,
@@ -4838,6 +5976,7 @@ mod tests {
                     name: "M".into(),
                     kind: model::DeviceKind::Mouse,
                     status: worker::Status::Ok,
+                    unsent: false,
                     unsaved: None,
                     controls: vec![
                         model::Control::new("save@1", "Save to mouse", Kind::Action)
@@ -4913,6 +6052,7 @@ mod tests {
             name: KB.into(),
             kind: model::DeviceKind::Keyboard,
             status: Status::Disconnected,
+            unsent: false,
             controls: vec![],
             unsaved: None,
             seq,
@@ -4984,19 +6124,29 @@ mod tests {
 
     /// The rest get new rows, and `hand_over_focus` asks for the focus only for those (#954).
     #[test]
-    fn after_a_refusal_only_unchanged_key_maps_and_values_stay() {
+    fn after_a_refusal_only_controls_without_a_value_of_their_own_stay() {
         let c = |kind, option: &str| Control {
             id: "c".into(),
             kind,
             options: model([option.into()]),
             ..Default::default()
         };
-        use ControlKind::{Choice, KeyMap, PerKey, PerKeyValue};
-        for kind in [KeyMap, PerKeyValue, Choice, PerKey] {
-            let stages = matches!(kind, KeyMap | PerKeyValue);
-            assert_eq!(stays(&c(kind, "a"), &c(kind, "a"), true), stages);
-            assert!(!stays(&c(kind, "a"), &c(kind, "b"), true));
-            assert!(stays(&c(kind, "a"), &c(kind, "a"), false));
+        use ControlKind::{Choice, KeyMap, Macros, PerKey, PerKeyValue, Slider, Strip};
+        for kind in [KeyMap, PerKeyValue, Strip, PerKey, Macros, Choice, Slider] {
+            let keeps = !matches!(kind, Choice | Slider);
+            for refused in ["c", ""] {
+                assert_eq!(stays(&c(kind, "a"), &c(kind, "a"), Some(refused)), keeps);
+            }
+            // a key map's actions may get other names (#1059), but not another number
+            let renamed = stays(&c(kind, "a"), &c(kind, "b"), Some("other"));
+            assert_eq!(renamed, kind == KeyMap);
+            let more = Control {
+                options: model(["a".into(), "b".into()]),
+                ..c(kind, "a")
+            };
+            assert!(!stays(&c(kind, "a"), &more, Some("other")));
+            assert!(stays(&c(kind, "a"), &c(kind, "a"), Some("other")));
+            assert!(stays(&c(kind, "a"), &c(kind, "a"), None));
         }
     }
 
@@ -5041,6 +6191,7 @@ mod tests {
                 name: "D".into(),
                 kind,
                 status: Status::Ok,
+                unsent: false,
                 controls: vec![model::Control::new("map", "Map", Kind::Action)],
                 unsaved: None,
                 seq: 0,

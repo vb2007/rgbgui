@@ -1,6 +1,7 @@
 import { Button, LineEdit, ProgressIndicator } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
 import { ConfirmBody } from "../confirm-popup.slint";
+import { DropDowns } from "fit-combobox.slint";
 import { Edged } from "../edge.slint";
 import { Backend } from "../model.slint";
 
@@ -13,7 +14,7 @@ export component AnimationPicker inherits VerticalLayout {
     in property <int> pic-width;
     in property <int> pic-height;
     in property <int> max-frames;
-    in property <bool> enabled: true;
+    in property <bool> enabled: true; // see picture-picker.slint
     in property <string> aid;
     // the device's: an upload runs, how much of it is sent (0 to 1), and how it goes or ended
     in property <bool> running;
@@ -26,10 +27,17 @@ export component AnimationPicker inherits VerticalLayout {
     private property <bool> loading: mine && Backend.animation.loading;
     // sent, and not answered by the device yet
     private property <bool> starting: mine && Backend.animation.starting;
-    private property <bool> free: root.enabled && !root.running && !root.starting;
+    private property <bool> free: !root.running && !root.starting;
     private property <length> side: max(root.pic-width, root.pic-height) * 1px;
     spacing: Theme.gap;
     max-width: 640px;
+
+    // For a screen reader: a line out of sight would be silent, and speak when it's scrolled to.
+    changed starting => {
+        if root.starting {
+            Backend.say("Starting…");
+        }
+    }
 
     Text {
         text: root.pic-width + " × " + root.pic-height + " pixels, up to " + root.max-frames + " frames";
@@ -53,7 +61,7 @@ export component AnimationPicker inherits VerticalLayout {
                 enabled: root.free;
                 text: root.mine ? Backend.animation.path : "";
                 accepted(t) => {
-                    if root.free && !root.loading {
+                    if t != "" && root.free && !root.loading {
                         Backend.animation-load(root.device, root.control, t);
                     }
                 }
@@ -65,6 +73,7 @@ export component AnimationPicker inherits VerticalLayout {
             accessible-label: "Load the file for " + root.label;
             enabled: root.free && !root.loading && path.text != "";
             clicked => {
+                Backend.pressed = ""; // a click here takes no focus, and an error comes below
                 Backend.animation-load(root.device, root.control, path.text);
             }
         }
@@ -73,10 +82,8 @@ export component AnimationPicker inherits VerticalLayout {
     if root.mine && Backend.animation.error != "": Text {
         text: Backend.animation.error;
         wrap: word-wrap;
+        min-width: 0px; // a long word breaks, and doesn't widen the page
         color: Theme.danger;
-        accessible-role: text;
-        accessible-label: self.text;
-        accessible-live-region: polite;
     }
 
     HorizontalLayout {
@@ -157,15 +164,11 @@ export component AnimationPicker inherits VerticalLayout {
                 text: root.starting ? "Starting…" : root.status;
                 wrap: word-wrap;
                 color: Theme.text;
-                accessible-role: text;
-                accessible-label: self.text;
-                // the result, not every frame
-                accessible-live-region: root.running ? off : polite;
             }
         }
     }
 
-    HorizontalLayout {
+    buttons := HorizontalLayout {
         alignment: start;
 
         // one button for both, so the focus stays when an upload starts or ends
@@ -173,12 +176,12 @@ export component AnimationPicker inherits VerticalLayout {
             text: root.running ? "Cancel upload" : "Upload…";
             accessible-label: root.running ? "Cancel the animation upload" : "Upload the animation";
             accessible-id: root.aid + "/upload";
-            // not while the box names another file than the one loaded
-            enabled: root.running || (root.enabled && root.count > 0 && path.text == Backend.animation.path);
+            // not while the box names another file than the one loaded; see picture-picker.slint
+            enabled: root.running || confirm.is-open || (root.enabled && root.count > 0 && path.text == Backend.animation.path);
             clicked => {
                 if root.running {
                     Backend.trigger(root.device, root.control);
-                } else if !root.starting {
+                } else if self.enabled && !root.starting { // see picture-picker.slint
                     upload.ensure-visible(ScrollBehavior.instant);
                     upload.focus(); // see fit-combobox.slint, show-list
                     confirm.show();
@@ -188,7 +191,9 @@ export component AnimationPicker inherits VerticalLayout {
     }
 
     confirm := PopupWindow {
-        width: max(26rem, confirm-body.min-width);
+        // over its button, where the second click of a double-click stays in it (#1184)
+        y: buttons.y;
+        width: min(DropDowns.room-x, max(26rem, confirm-body.min-width));
         height: confirm-body.preferred-height;
         close-policy: close-on-click-outside;
         forward-focus: cancel;
@@ -217,6 +222,7 @@ export component AnimationPicker inherits VerticalLayout {
                     accessible-id: root.aid + "/cancel";
                     accessible-description: question.text + " " + cost.text;
                     clicked => {
+                        DropDowns.clicked = true;
                         confirm.close();
                         upload.focus();
                     }
@@ -225,8 +231,13 @@ export component AnimationPicker inherits VerticalLayout {
                 Button {
                     text: "Upload";
                     accessible-label: "Upload and replace the animation";
+                    enabled: root.enabled && root.free; // the wait after an earlier upload can begin meanwhile
                     clicked => {
+                        if !self.enabled {
+                            return; // see `upload`
+                        }
                         Backend.animation-upload(root.device, root.control);
+                        DropDowns.clicked = true;
                         confirm.close();
                         upload.focus();
                     }

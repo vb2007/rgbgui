@@ -4,14 +4,14 @@ import { Backend, Control, ControlKind } from "model.slint";
 import { ColorSwatch } from "color-picker.slint";
 import { FocusRing } from "focus-ring.slint";
 import { ConfirmBody } from "confirm-popup.slint";
-import { Rail } from "edge.slint";
+import { Rail, ScrollPane } from "edge.slint";
 import { KeyboardEditor } from "widgets/keyboard.slint";
 import { StripEditor } from "widgets/strip.slint";
 import { PicturePicker } from "widgets/picture-picker.slint";
 import { AnimationPicker } from "widgets/animation-picker.slint";
 import { MacroEditor } from "widgets/macro-editor.slint";
 import { KeyGridEditor } from "widgets/key-grid.slint";
-import { FitComboBox } from "widgets/fit-combobox.slint";
+import { FitComboBox, DropDowns } from "widgets/fit-combobox.slint";
 
 // Renders any driver control: a label on the left, the matching widget on the right.
 // The large widgets (per-key, strip, button map) take the full width under their label.
@@ -34,8 +34,9 @@ export component ControlRow inherits VerticalLayout {
     pure function snap(v: float) -> float {
         control.step > 0 ? min(control.max, control.min + round((v - control.min) / control.step) * control.step) : v
     }
+    // A device's value above max is shown as it is, not as max (#1095).
     pure function fixed(v: float) -> string {
-        snap(v).to-fixed(control.step >= 1 || control.step <= 0 ? 0 : control.step >= 0.1 ? 1 : 2)
+        (v > control.max ? v : snap(v)).to-fixed(control.step >= 1 || control.step <= 0 ? 0 : control.step >= 0.1 ? 1 : 2)
     }
 
     // A widget's accessible description: its value, where it has one to tell, and the help.
@@ -145,6 +146,7 @@ export component ControlRow inherits VerticalLayout {
 
             // The std Slider shows focus only as a slightly smaller thumb dot; ring it.
             Rectangle {
+                min-width: 4rem; // else a narrow tile leaves only the thumb (#1115)
                 min-height: slider.min-height;
                 preferred-height: slider.preferred-height;
                 horizontal-stretch: 1;
@@ -322,7 +324,7 @@ init => {
             horizontal-stretch: 1;
             min-width: 0;
 
-            FocusRing {
+            command-ring := FocusRing {
                 visible: commands.has-focus;
                 x: -6px;
                 y: -4px;
@@ -348,6 +350,13 @@ init => {
                     selection-foreground-color: Palette.selection-foreground;
                     wrap: word-wrap;
                     min-width: 0;
+                    // only by Tab: a click to select text must not move the page
+                    key-released(e) => {
+                        if Backend.tabbed(e) {
+                            command-ring.ensure-visible(ScrollBehavior.instant);
+                        }
+                        reject
+                    }
                 }
             }
         }
@@ -357,7 +366,6 @@ init => {
             // its value or text, which would be only "85 %".
             accessible-label: control.spoken + ": " + control.text;
             accessible-description: control.help;
-            accessible-live-region: control.announced ? polite : off;
             text: control.text;
             vertical-alignment: center;
             color: Theme.text;
@@ -451,50 +459,79 @@ init => {
                 // An action that can't be undone asks first. Cancel has the focus, so Return or a
                 // stray Space cancels, and so does Escape or a click outside.
                 ask := PopupWindow {
-                    width: max(26rem, ask-body.min-width);
-                    height: ask-body.preferred-height;
+                    width: min(DropDowns.room-x, max(26rem, ask-body.min-width));
+                    height: min(ask-body.preferred-height, DropDowns.window-height > 0 ? DropDowns.window-height - 20px : 1000000px);
                     close-policy: close-on-click-outside;
                     forward-focus: cancel;
 
-                    ask-body := ConfirmBody {
-                        Text {
-                            text: action.text + "?";
-                            font-weight: 700;
-                            wrap: word-wrap;
-                            color: Theme.text;
+                    // the page keys pressed on a button scroll the text
+                    FocusScope {
+                        focus-on-click: false;
+                        focus-on-tab-navigation: false;
+                        capture-key-pressed(e) => {
+                            why.page-key(e.text)
                         }
 
-                        Text {
-                            text: control.confirm;
-                            wrap: word-wrap;
-                            color: Theme.text;
-                        }
+                        ask-body := ConfirmBody {
+                            Text {
+                                text: action.text + "?";
+                                font-weight: 700;
+                                wrap: word-wrap;
+                                color: Theme.text;
+                            }
 
-                        HorizontalLayout {
-                            spacing: Theme.gap;
-                            alignment: end;
+                            // Too long for a low window with a large font, it scrolls: Slint moves a
+                            // popup that is higher than the window to its top and cuts off the buttons.
+                            Rectangle {
+                                min-height: 0;
+                                preferred-height: why-text.preferred-height;
 
-                            // the question and the consequence again, so a screen reader says them
-                            // with the focus
-                            cancel := Button {
-                                text: "Cancel";
-                                accessible-id: root.aid + "/cancel";
-                                accessible-description: action.text + "? " + control.confirm;
-                                clicked => {
-                                    ask.close();
-                                    action.focus();
+                                why := ScrollPane {
+                                    x: 0;
+                                    // its thumb stands in the padding
+                                    width: parent.width + 14px;
+
+                                    why-text := VerticalLayout {
+                                        min-height: self.preferred-height;
+                                        padding-right: 14px;
+
+                                        Text {
+                                            text: control.confirm;
+                                            wrap: word-wrap;
+                                            color: Theme.text;
+                                        }
+                                    }
                                 }
                             }
 
-                            Button {
-                                text: action.text;
-                                accessible-id: root.aid + "/confirm";
-                                accessible-label: "Confirm: " + action.text;
-                                enabled: root.enabled;
-                                clicked => {
-                                    Backend.trigger(device, control.id);
-                                    ask.close();
-                                    action.focus();
+                            HorizontalLayout {
+                                spacing: Theme.gap;
+                                alignment: end;
+
+                                // the question and the consequence again, so a screen reader says them
+                                // with the focus
+                                cancel := Button {
+                                    text: "Cancel";
+                                    accessible-id: root.aid + "/cancel";
+                                    accessible-description: action.text + "? " + control.confirm;
+                                    clicked => {
+                                        DropDowns.clicked = true;
+                                        ask.close();
+                                        action.focus();
+                                    }
+                                }
+
+                                Button {
+                                    text: action.text;
+                                    accessible-id: root.aid + "/confirm";
+                                    accessible-label: "Confirm: " + action.text;
+                                    enabled: root.enabled;
+                                    clicked => {
+                                        Backend.trigger(device, control.id);
+                                        DropDowns.clicked = true;
+                                        ask.close();
+                                        action.focus();
+                                    }
                                 }
                             }
                         }
@@ -512,7 +549,7 @@ init => {
         rows: control.rows;
         value-mode: control.kind == ControlKind.per-key-value;
         action-mode: control.kind == ControlKind.key-map;
-        unavailable: control.kind == ControlKind.key-map && control.disabled ? control.unavailable : "";
+        unavailable: control.kind != ControlKind.per-key && control.disabled ? control.unavailable : "";
         noun: control.of-buttons ? "button" : "key";
         max-keys: control.kind == ControlKind.key-map ? control.max : 0;
         apply-action(named, chord) => {

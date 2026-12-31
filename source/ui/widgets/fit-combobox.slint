@@ -7,6 +7,14 @@ import { Edge, ScrollThumb } from "../edge.slint";
 // 0 (unset, as in a render of one widget) means unknown, and the list then opens below.
 export global DropDowns {
     in-out property <length> window-height;
+    // The window's width in the same way, and the most a question or a list of keys may take of it (#1048).
+    in-out property <length> window-width;
+    out property <length> room-x: root.window-width > 0 ? root.window-width - 40px : 1000000px;
+    // A click in a list or a question has just closed it (#1118). Set right before it closes; see AppWindow.
+    in-out property <bool> clicked;
+    // The page has just moved (AppWindow, `moved`): its pause doesn't reach into a pop-up, so an open
+    // list that moves along keeps the mouse off by itself (#1175).
+    in-out property <bool> paused;
 }
 
 // A drop-down's open list (#232): every option, as tall as the room allows, scrolling past
@@ -119,6 +127,7 @@ export component OptionList inherits Rectangle {
 
                 row := TouchArea {
                     clicked => {
+                        DropDowns.clicked = true;
                         root.activated(i);
                     }
                 }
@@ -131,6 +140,8 @@ export component OptionList inherits Rectangle {
             content-y: entries.content-y;
         }
     }
+
+    if DropDowns.paused: TouchArea { }
 }
 
 // The house drop-down (#201), used in place of the std ComboBox. Fluent sizes its box to the
@@ -177,6 +188,13 @@ export component FitComboBox inherits Rectangle {
     // at least a few rows even where there's no room: the window's own clamp keeps it inside
     private property <length> list-height: min(root.full, max(3 * root.row-height + 2px, root.below ? root.room-below : root.room-above));
     private property <bool> open: list.is-open;
+    // A row above it that goes takes the box along, maybe out of sight, and Slint then gives the
+    // focus to something else as the list closes (#1076).
+    changed box-top => {
+        if root.open {
+            root.ensure-visible(ScrollBehavior.instant);
+        }
+    }
     // The wheel scrolls the page and never changes the box (#296): Fluent's steps through its
     // options while it has the focus. Set by the TouchArea over the box and cleared by the one
     // under it, all within one wheel event, so nothing outside sees the box disabled.
@@ -250,8 +268,10 @@ export component FitComboBox inherits Rectangle {
                     self.focus();
                 }
             }
-            changed has-focus => {
-                Backend.note-focus(root.aid, self.has-focus);
+            // also while the list has it: a new row gets it back all the same (#1176)
+            property <bool> here: self.has-focus || root.open;
+            changed here => {
+                Backend.note-focus(root.aid, self.here);
             }
             accessible-id: root.aid;
             accessible-expanded: root.open;

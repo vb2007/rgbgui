@@ -140,7 +140,7 @@ fn find_adapter() -> io::Result<Option<Adapter>> {
     let mut found: Vec<_> = i2c::adapters().into_iter().filter(is_our_adapter).collect();
     if found.len() > 1 {
         return Err(io::Error::other(
-            "more than one matching adapter, refusing to guess",
+            "this PC has more than one of this graphics card, so RGB GUI controls none of them",
         ));
     }
     Ok(found.pop())
@@ -176,7 +176,7 @@ fn open_i2c(adapter: &Adapter) -> io::Result<Box<dyn Bus>> {
     match find_adapter()? {
         Some(now) if now.dev == adapter.dev => Ok(Box::new(I2c::open(&now, ADDRESS)?)),
         _ => Err(io::Error::other(
-            "the GPU's adapter changed since detection",
+            "the graphics card has moved since RGB GUI started; restart RGB GUI",
         )),
     }
 }
@@ -186,12 +186,17 @@ pub fn identify(bus: &dyn Bus) -> io::Result<Identity> {
     bus.write(&IDENTIFY)?;
     let mut reply = [0; 4];
     bus.read(&mut reply)?;
-    let id = parse_identify(reply).map_err(|e| io::Error::other(format!("{e:?}")))?;
+    let id = parse_identify(reply).map_err(|_| {
+        io::Error::other(format!(
+            "the card's light controller gave an unexpected answer ({reply:02x?})"
+        ))
+    })?;
     if id != REFERENCE {
         // An exact match on purpose. This card gave this reply (2026-12-22, #7), and the commands
         // were only ever tried on it. GCC takes more: byte 3 in {03, 06, 0F}, firmware 1.0 only.
         return Err(io::Error::other(format!(
-            "unrecognised controller firmware {id:?}, not writing"
+            "RGB GUI doesn't know the firmware of this card's light controller ({:02x?}), so it changes nothing",
+            id.0
         )));
     }
     Ok(id)
@@ -251,16 +256,23 @@ fn initial_state() -> Vec<Control> {
                 options: MODES.iter().map(|m| m.to_string()).collect(),
                 index: None,
             },
+        )
+        .help(
+            "The card can't report its lighting: \"\u{2014}\" means not known. Your first change also \
+             sets Static and full brightness, unless you choose those yourself. If the logo stays \
+             dark, choose a colour.",
         ),
         Control::new("color", "Colour", Kind::Color(None)),
         Control::new("speed", "Speed", slider(SPEED_MAX as f32)),
         Control::new("brightness", "Brightness", slider(BRIGHTNESS_MAX as f32)),
         Control::new("raw_color", "Raw colour", Kind::Toggle(Some(false))).help(
-            "Sends the colour exactly as chosen. Off, it's dimmed as Gigabyte Control Center does.",
+            "Off, colours are dimmed to 60\u{a0}% or less, as in Gigabyte Control Center. On, they're \
+             sent exactly as chosen, so they're brighter.",
         ),
         Control::new("save", "Save to card", Kind::Action)
             .group(CARD)
-            .help("Keeps the lighting through a power-off."),
+            .help("Keeps the lighting through a power-off. Changes you don't save are gone after one, and \
+                 the card shows what was saved last."),
     ]
 }
 
@@ -453,7 +465,10 @@ impl Device for Gpu {
                 None => {
                     self.stored.clear();
                     self.write_all(&[SAVE])?;
-                    self.stored.clone_from(&self.sent);
+                    // after a sleep just before the write, the card stored what it woke up with
+                    if self.save_off().is_none() {
+                        self.stored.clone_from(&self.sent);
+                    }
                     self.saved = Some(true);
                     Ok(())
                 }
@@ -924,6 +939,26 @@ mod tests {
         assert!(save(&mut g).enabled);
         g.set("save", &Value::Trigger).unwrap();
         assert_eq!(take_log().last(), Some(&SAVE.to_vec()));
+    }
+
+    /// #1095: the PC slept between Save's check and its write.
+    #[test]
+    fn a_sleep_inside_a_save_leaves_the_saved_look_unknown() {
+        thread_local!(static READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) });
+        let mut g = gpu();
+        let red = Value::Color([0xFF, 0, 0]);
+        g.set("color", &red).unwrap();
+        g.slept = Some(Duration::ZERO);
+        g.asleep = || {
+            READS.set(READS.get() + 1);
+            Duration::from_secs(if READS.get() == 1 { 0 } else { 60 })
+        };
+        g.set("save", &Value::Trigger).unwrap();
+        g.set("color", &red).unwrap();
+        assert_eq!(g.saved, Some(false), "not known to be the saved one");
+        g.set("save", &Value::Trigger).unwrap();
+        g.set("color", &red).unwrap();
+        assert_eq!(g.saved, Some(true));
     }
 
     #[test]

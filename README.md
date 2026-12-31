@@ -1,8 +1,8 @@
 # RGB GUI
 
-A Linux desktop app that controls the lighting and settings of the devices in this PC: keyboard, mouse, headset, RAM, the motherboard's RGB Fusion 2 lighting, the graphics card's logo lighting and the Steam Controller. It also shows temperatures and fan speeds, and can run an NVIDIA graphics card's fans on a curve.
+A Linux desktop app that controls the lighting and settings of the devices [listed below](#what-it-can-do): keyboard, mouse, headset, RAM, the motherboard's RGB Fusion 2 lighting, the graphics card's logo lighting and the Steam Controller. It also shows temperatures and fan speeds, and can run an NVIDIA graphics card's fans on a curve.
 
-It talks to each device directly, through its own drivers. It needs no OpenRGB or vendor software; only an NVIDIA card's temperature and fans go through NVIDIA's own driver ([How it works](#how-it-works)).
+It talks to each device directly, through its own drivers. It needs no OpenRGB or vendor software, only NVIDIA's own driver for an NVIDIA card's temperature, fans and logo lighting ([How it works](#how-it-works)).
 
 ![The keyboard page in demo mode, with the colour picker open](docs/screenshots/keyboard-and-picker.png)
 
@@ -25,17 +25,17 @@ Each name leads to the details: every setting, the limits and what's still plann
 
 ## Install from a release
 
-Each [release](https://github.com/vb2007/rgbgui/releases) has a prebuilt package for x86_64 Linux with glibc 2.35 or newer (Ubuntu 22.04, Debian 12, Fedora 36, Arch and later). It needs fontconfig and the usual desktop libraries (Wayland or X11, xkbcommon, OpenGL), which any desktop already has. In an X11 session it also needs libxkbcommon-x11, which Xfce and MATE desktops don't always have: install `libxkbcommon-x11-0` on Debian and Ubuntu, or `libxkbcommon-x11` on Fedora and Arch. The installer says so if it's missing. The latest release is [v1.2.0](https://github.com/vb2007/rgbgui/releases/tag/v1.2.0). On GitHub, this page follows the `main` branch and can describe things the latest release doesn't have yet; the README of the version you installed is in `/usr/local/share/doc/rgbgui/README.md` (with the Arch package: `/usr/share/doc/rgbgui/README.md`).
+Each [release](https://github.com/vb2007/rgbgui/releases) has a prebuilt package for x86_64 Linux with glibc 2.35 or newer (Ubuntu 22.04, Debian 12, Fedora 36, Arch and later). It needs fontconfig and the usual desktop libraries (Wayland or X11, xkbcommon, OpenGL), which any desktop already has. In an X11 session it also needs libxkbcommon-x11, which Xfce and MATE desktops don't always have: install `libxkbcommon-x11-0` on Debian, Ubuntu and openSUSE, or `libxkbcommon-x11` on Fedora and Arch. The installer says so if it's missing. The latest release is [v1.2.0](https://github.com/vb2007/rgbgui/releases/tag/v1.2.0). On GitHub, this page follows the `main` branch and can describe things the latest release doesn't have yet; the README of the version you installed is in `/usr/local/share/doc/rgbgui/README.md` (with the Arch package: `/usr/share/doc/rgbgui/README.md`).
 
-To download, check and install it, run the commands below. They need curl (Debian and Ubuntu: `sudo apt install curl`).
+To download, check and install it, run the commands below in a new, empty folder of your own, not in a shared one such as `/tmp`. They need curl (Debian and Ubuntu: `sudo apt install curl`). If one fails, the ones after it don't run.
 
 ```sh
 v=1.2.0
-curl -LO "https://github.com/vb2007/rgbgui/releases/download/v$v/rgbgui-$v-x86_64-linux.tar.gz"
-curl -LO "https://github.com/vb2007/rgbgui/releases/download/v$v/SHA256SUMS"
-sha256sum -c SHA256SUMS
-tar xzf "rgbgui-$v-x86_64-linux.tar.gz"
-cd "rgbgui-$v-x86_64-linux"
+curl -LO "https://github.com/vb2007/rgbgui/releases/download/v$v/rgbgui-$v-x86_64-linux.tar.gz" &&
+curl -LO "https://github.com/vb2007/rgbgui/releases/download/v$v/SHA256SUMS" &&
+sha256sum -c SHA256SUMS &&
+tar xzf "rgbgui-$v-x86_64-linux.tar.gz" &&
+cd "rgbgui-$v-x86_64-linux" &&
 sudo ./install.sh
 ```
 
@@ -43,13 +43,17 @@ Then reboot, or log out and back in, so your user can open the devices, and open
 
 The installer puts the app in `/usr/local/bin`, its menu entry and icon in `/usr/local/share`, and the [device rules](#device-permissions) in `/usr/local/lib/udev/rules.d` and `/usr/local/lib/modules-load.d`, leaving `/etc` to you. Then it loads `i2c-dev` and reloads the udev rules. `--prefix /usr` installs under `/usr` instead; any other prefix works for the app, but udev, modules-load.d and systemd read only `/usr` and `/usr/local`. Use a prefix that belongs to root or to you: in another account's folder, that account can redirect or replace what gets installed. To upgrade, quit the app and run the new release's installer, with the same `--prefix` if you gave one: it replaces the files in place, and restarts the [fan helper](#fan-helper) if it's running. After an NVIDIA driver update it leaves the old helper running instead, until you reboot.
 
-If devices show "No permission" after a reboot on a system where `/usr/local` is a link into `/var` (Fedora Silverblue, Kinoite), or without systemd (Void), copy the two rule files to `/etc` as well ([Device permissions](#device-permissions)). Keep them there, and copy the new ones over them after each upgrade. The app and the fan helper weren't tried on those systems.
+If devices are missing or show "No permission" after a reboot on a system where `/usr/local` is a link into `/var` (Fedora Silverblue, Kinoite), on openSUSE MicroOS and Kalpa, or without systemd (Void), copy the two rule files to `/etc` as well ([Device permissions](#device-permissions)). Keep them there, and copy the new ones over them after each upgrade. The app and the fan helper weren't tried on those systems.
+
+On openSUSE Tumbleweed and Leap, install with `sudo ./install.sh --prefix /usr`: `/usr/local` is a separate mount there by default, and at boot it comes too late for the device rules and the fan helper in it. If you already installed it without that, do the same, then run `sudo ./uninstall.sh`, which removes the copy in `/usr/local`. In that order your settings stay, and restoring them at login stays on. If you use the [fan helper](#fan-helper), turn it on again afterwards.
 
 It also installs the [fan helper](#fan-helper), turned off.
 
-Run in a terminal through `sudo` or `doas`, the installer also asks whether to restore your saved device settings at login, unless `rgbgui-apply.service` already does it. Yes puts `rgbgui-apply.desktop`, which runs `rgbgui --apply`, in `~/.config/autostart` of the user who ran `sudo` (or in `$XDG_CONFIG_HOME/autostart`, if you pass that variable through `sudo`). The file is written as that user. GNOME, KDE and Xfce run it, and so does Hyprland when started with uwsm; for other desktops there is a systemd unit ([Restoring settings at login](#restoring-settings-at-login)). `--autostart` or `--no-autostart` answers without asking. Without a terminal or either option, it's off on a first install, and a reinstall keeps your choice, including an entry you turned off in your desktop's settings. An entry you edited by hand stays as it is, unless it starts a copy in another folder or you give `--autostart`, which writes it anew.
+Run in a terminal through `sudo` or `doas`, the installer also asks whether to restore your saved device settings at login, unless `rgbgui-apply.service` already does it. Yes puts `rgbgui-apply.desktop`, which runs `rgbgui --apply`, in `~/.config/autostart` of the user who ran `sudo` (or in `$XDG_CONFIG_HOME/autostart`, if you pass that variable through `sudo`). The file is written as that user. GNOME, KDE, Xfce, Cinnamon, MATE, LXQt and COSMIC run it, and so does Hyprland when started with uwsm; for other desktops there is a systemd unit ([Restoring settings at login](#restoring-settings-at-login)). `--autostart` or `--no-autostart` answers without asking. Without a terminal or either option, it's off on a first install, and a reinstall keeps your choice, including an entry you turned off in your desktop's settings. An entry you edited by hand stays as it is, unless it starts a copy in another folder or you give `--autostart`, which writes it anew.
 
-RGB GUI runs once per user, so your own copies never drive the same devices at the same time. It doesn't notice another user's copy: quit it from the tray before you switch users, or both copies can write to the same devices. Starting it again, from the app menu or a terminal, brings the running window forward instead of opening a second one. On Wayland the compositor decides whether that focuses the window or only marks it as wanting attention; on Hyprland, `misc:focus_on_activate` makes it focus. Demo mode (`RGBGUI_MOCK=1`) doesn't take part.
+RGB GUI runs once per user, so your own copies never drive the same devices at the same time. It doesn't notice another user's copy: quit it from the tray before you switch users, or both copies can write to the same devices. Starting it again, from the app menu or a terminal, brings the running window forward instead of opening a second one. On Wayland the compositor decides whether that focuses the window or only marks it as wanting attention. If a marked window is out of sight, on another workspace for example, RGB GUI hides and shows it once to bring it to you. It does that only while its tray icon is there. Hyprland 0.57 only marks a window that is in sight, even with `misc:focus_on_activate` on. On GNOME without a tray extension, starting it again from a terminal or a script only shows the notification "RGB GUI is ready"; a click on it brings the window forward. Demo mode (`RGBGUI_MOCK=1`) doesn't take part.
+
+Close other programs that control the same devices, such as OpenRGB, Solaar or Piper, and take them out of your autostart: each can overwrite what the other set.
 
 RGB GUI looks for devices only when it starts, so quit it and start it again after you plug in a new device or move one to another USB port. A device plugged back into the same port is found again by itself.
 
@@ -59,14 +63,14 @@ To go back to an older version, first run the newer one's `sudo ./uninstall.sh`;
 
 ### Arch Linux package
 
-From v1.4.0 on, releases also have a package for pacman. If you used the install script before, first run its `sudo ./uninstall.sh`: a copy in `/usr/local` would still be the one that starts, and pacman refuses to write over one in `/usr`. That keeps your settings and fan curves, but turns off the fan helper and restoring at login: if you used them, set them up again after installing the package. Download `rgbgui-<version>-1-x86_64.pkg.tar.zst` and `SHA256SUMS-arch` from the [release](https://github.com/vb2007/rgbgui/releases), then run this in the download folder:
+From v1.4.0 on, releases also have a package for pacman. If you used the install script before, first run its `sudo ./uninstall.sh`: a copy in `/usr/local` would still be the one that starts, and pacman refuses to write over one in `/usr`. That keeps your settings and fan curves, but turns off the fan helper and restoring at login: if you used them, set them up again after installing the package. Download `rgbgui-<version>-1-x86_64.pkg.tar.zst` and `SHA256SUMS-arch` from the [release](https://github.com/vb2007/rgbgui/releases) into a new, empty folder of your own, not a shared one such as `/tmp`. Then run this in it:
 
 ```sh
-sha256sum -c SHA256SUMS-arch
-sudo pacman -U ./rgbgui-*-x86_64.pkg.tar.zst
+sha256sum -c SHA256SUMS-arch &&
+sudo pacman -U "./$(cut -c67- SHA256SUMS-arch)"
 ```
 
-pacman doesn't take it straight from a link, because it isn't signed. The package doesn't know your user, so the [fan helper](#fan-helper) also needs `sudo usermod -aG rgbgui <your user name>`, and [restoring settings at login](#restoring-settings-at-login) needs `systemctl --user enable rgbgui-apply.service`. Then log out and back in, or reboot. To update, quit the app and do the same in an empty folder: pacman stops if the old package lies beside the new one. `sudo pacman -R rgbgui` removes the package and keeps your settings and fan curves. It names what else is left.
+pacman doesn't take it straight from a link, because it isn't signed. The package doesn't know your user, so the [fan helper](#fan-helper) also needs `sudo usermod -aG rgbgui <your user name>`, and [restoring settings at login](#restoring-settings-at-login) needs `systemctl --user enable rgbgui-apply.service` (on Xfce, MATE and LXQt, an entry in the desktop's own autostart settings instead). Then log out and back in, or reboot. To update, quit the app and do the same, again in a new folder. `sudo pacman -R rgbgui` removes the package and keeps your settings and fan curves. It names what else is left.
 
 ### Fan helper
 
@@ -86,16 +90,16 @@ Good to know:
 - It leaves every fan alone until you pick a curve. Each fan's "State" in the app says if another program has set it, or why it isn't following its curve and what you can do. Picking "Automatic" hands the fan back to the card. A curve never goes below a minimum speed, and if the graphics card gets too hot, its fan runs at full speed.
 - Your curves are saved and run from boot, without the app. After a boot, and when you pick a curve for a fan on Automatic, the fan runs at full speed for about 5 s, as the helper checks that it obeys.
 - They are in `/etc/rgbgui/fans.conf`. After you change a line there by hand, run `sudo systemctl restart rgbgui-fand.service` before you pick anything for a fan in the app: until then, the next pick writes the old curves back over your change. If the helper can't read or use a fan's line, that fan stays on automatic. The next curve you pick for any fan writes the file anew, without the lines that can't be read.
-- If the card can't be read for a moment, it controls its fan itself meanwhile. The helper takes the fan back once the card can be read again and has been at 75 °C or less for 30 s, three times at most (each time with the 5 s at full speed again); after that, pick the curve again.
+- If the card can't be read for a moment, it controls its fan itself meanwhile. The helper takes the fan back once the card can be read again and has been at 75 °C or less for 30 s, three times at most (each time with the 5 s at full speed again); after that, pick the curve again. Once a fan has kept its curve for an hour, the count starts anew.
 - When the helper stops, it hands every fan back to its firmware. After an NVIDIA driver update, reboot before the helper starts again: until then it can't hand the GPU's fans back.
-- It reads the GPU's temperature every second, which can keep a laptop's NVIDIA GPU awake.
+- It reads the GPU's temperature every second, which can keep a laptop's NVIDIA GPU awake. To turn the helper off, run `sudo systemctl disable --now rgbgui-fand.socket rgbgui-fand.service`. Your curves stay saved.
 - It doesn't start while CoolerControl's service or `fancontrol` runs, so that two programs never drive the same fan. To use it, turn the other one off, for example with `sudo systemctl disable --now coolercontrold` (or `fancontrol`), then repeat step 1.
 - On Fedora, `install.sh` gives the helper an SELinux label that lets it open the NVIDIA card. If you relabel the whole system, install RGB GUI again.
 - With only `rgbgui-fand.socket` enabled, it starts when you first open the app, not at boot, and then runs until you shut down.
 
 ## Scenes
 
-The **Scenes** page, at the top of the device list, shows one lighting look on every device at once: off, one colour, a rainbow or two colours. Each device shows it the closest way it can, and the page lists what each one did. On the G502 a scene is an [unsaved change](#mouse-logitech-g502-lightspeed). The Steam Controller doesn't take part: its light has only a brightness, no colour. Up to 20 scenes can be saved under a name; saved scenes also show in the tray menu and work from the command line.
+The **Scenes** page, at the top of the device list, shows one lighting look on every device at once: off, one colour, a rainbow or two colours. Each device shows it the closest way it can, and the page lists what each one did. On the G502 a scene is an [unsaved change](#mouse-logitech-g502-lightspeed). The Steam Controller doesn't take part: its light has only a brightness, no colour. Up to 20 scenes can be saved under a name; saved scenes also show in the tray menu (the first 10) and work from the command line.
 
 ## Scenes from the command line
 
@@ -104,7 +108,7 @@ The **Scenes** page, at the top of the device list, shows one lighting look on e
 - `off`, `white` or `rainbow`
 - `static:RRGGBB`: one colour in hex, such as `static:ff0000`
 - `two:RRGGBB,RRGGBB`: two colours
-- the name of a scene saved on the Scenes page (lower-case letters, digits and dashes, such as `evening`).
+- the name of a scene saved on the Scenes page (lower-case letters from a to z, digits and dashes, such as `evening`).
 
 Its exit code is:
 
@@ -112,15 +116,16 @@ Its exit code is:
 - 1 if the app isn't running, didn't take it or has no saved scene of that name, and always in [demo mode](#demo-mode)
 - 2 for something that is neither a scene nor a name
 
-To bind it to keys in Hyprland 0.55 and later, add this to `~/.config/hypr/hyprland.lua`, for example:
+To bind it to keys in Hyprland, use the config file you already have in `~/.config/hypr`:
+
+- `hyprland.conf` (up to Hyprland 0.56): add `bind = SUPER, F9, exec, rgbgui --scene off`, for example. Don't create a `hyprland.lua` beside it: from 0.55 on, Hyprland then ignores `hyprland.conf`, and all your key binds are gone at the next login.
+- `hyprland.lua` (Hyprland 0.55 and later): add this, for example:
 
 ```lua
 hl.bind("SUPER + F9", hl.dsp.exec_cmd("rgbgui --scene off"))
 hl.bind("SUPER + F10", hl.dsp.exec_cmd("rgbgui --scene static:ff0000"))
 hl.bind("SUPER + F11", hl.dsp.exec_cmd("rgbgui --scene rainbow"))
 ```
-
-Before 0.55, `hyprland.conf` takes the same binds as `bind = SUPER, F9, exec, rgbgui --scene off`.
 
 ## Restoring settings at login
 
@@ -133,12 +138,21 @@ Before 0.55, `hyprland.conf` takes the same binds as `bind = SUPER, F9, exec, rg
 
 There are two ways to set it up, and you need only one:
 
-- **An autostart entry**, for desktops that run XDG autostart (GNOME, KDE, Xfce, and Hyprland when started with uwsm): `sudo ./install.sh --autostart` ([Install from a release](#install-from-a-release)).
-- **A systemd user unit**, from v1.4.0 on, for other desktops, such as Hyprland without uwsm, and for the Arch package on any desktop. Run `systemctl --user enable rgbgui-apply.service` as yourself, without `sudo`; nothing else is needed, unless you set `XDG_CONFIG_HOME` in your shell's profile or your desktop's config: systemd doesn't read those, so set it in `~/.config/environment.d/rgbgui.conf` as well (`XDG_CONFIG_HOME=/path/to/folder`), then log in again. It works if your session starts `graphical-session.target`: `systemctl --user is-active graphical-session.target` says "active" while you're logged in. `systemctl --user disable rgbgui-apply.service` turns it off.
+- **An autostart entry**, for desktops that run XDG autostart (GNOME, KDE, Xfce, Cinnamon, MATE, LXQt, COSMIC, and Hyprland when started with uwsm): `sudo ./install.sh --autostart`, with the same `--prefix` if you gave one ([Install from a release](#install-from-a-release)).
+- **A systemd user unit**, from v1.4.0 on, for other desktops, such as Hyprland 0.57 and later without uwsm, and for the Arch package on any desktop but Xfce, MATE and LXQt. Run `systemctl --user enable rgbgui-apply.service` as yourself, without `sudo`; nothing else is needed, unless you set `XDG_CONFIG_HOME` in your shell's profile or your desktop's config: systemd doesn't read those, so set it in `~/.config/environment.d/rgbgui.conf` as well (`XDG_CONFIG_HOME=/path/to/folder`), then log in again. It works if your session starts `graphical-session.target`: `systemctl --user is-active graphical-session.target` says "active" while you're logged in. `systemctl --user disable rgbgui-apply.service` turns it off.
 
 If both are on, nothing breaks: the later one leaves the work to the first, or writes the same settings once more.
 
-If your session doesn't start that target, let your desktop's config run the command. In Hyprland 0.55 and later, add this to `~/.config/hypr/hyprland.lua`:
+If your session doesn't start that target, let your desktop's config run the command. Xfce 4.20, MATE 1.28 and LXQt 2.5 don't start it: use the autostart entry there or, with the Arch package, add `rgbgui --apply` in the desktop's own settings:
+
+- Xfce: Session and Startup > Application Autostart.
+- MATE: System > Preferences > Personal > Startup Applications, with "Custom Add".
+- LXQt: LXQt Settings > Session Settings > Autostart, with "Add". Then click "Close", which saves it.
+
+In Hyprland, use the config file you already have in `~/.config/hypr`:
+
+- `hyprland.conf` (up to Hyprland 0.56): add `exec-once = rgbgui --apply`. Don't create a `hyprland.lua` beside it: from 0.55 on, Hyprland then ignores `hyprland.conf`, and all your key binds are gone at the next login.
+- `hyprland.lua` (Hyprland 0.55 and later): add this:
 
 ```lua
 hl.on("hyprland.start", function()
@@ -146,13 +160,11 @@ hl.on("hyprland.start", function()
 end)
 ```
 
-Before 0.55, add `exec-once = rgbgui --apply` to `hyprland.conf`.
-
 `rgbgui --version` prints the version and `rgbgui --help` lists the options. Any other option is refused with exit code 2, without opening the app.
 
 ## Tray and notifications
 
-On a desktop with a tray (a StatusNotifierItem host, such as KDE's or waybar's), RGB GUI shows an icon. Its tooltip counts the devices and those that need attention, and says what the last scene did. Its menu has three quick scenes (Rainbow, All white and All off), the first 10 saved scenes, Show window, "Keep running when the window closes: on" (or off) and Quit. A click on the icon also shows the window. Closing the window leaves the app running in the tray; choose that menu item to switch it off, and closing the window then quits. The choice is kept for the next launch. If the tray starts after the app, the icon appears then. With no tray, the app runs as usual.
+On a desktop with a tray (a StatusNotifierItem host, such as KDE's, Xfce's, Cinnamon's, MATE's, LXQt's, COSMIC's or waybar's), RGB GUI shows an icon. Its tooltip counts the devices and those that need attention, and says what the last scene did. Its menu has three quick scenes (Rainbow, All white and All off), the first 10 saved scenes, Show window, "Keep running when the window closes: on" (or off) and Quit. A click on the icon also shows the window; if the window is open and another one covers it, the desktop may only mark it. Closing the window leaves the app running in the tray; choose that menu item to switch it off, and closing the window then quits. The choice is kept for the next launch. If the tray starts after the app, the icon appears then. With no tray, the app runs as usual. GNOME has no tray of its own: there, closing the window quits the app, unless an extension such as AppIndicator and KStatusNotifierItem Support adds a tray. With that extension, a click on the icon opens the menu and a double click shows the window.
 
 When closing quits the app while device writes are still queued, the window stays open with "Finishing device writes…" until they're sent; "Close anyway" drops them. The tray's Quit does the same. When the display goes away, the app has up to 15 seconds for them, after a shutdown or Ctrl+C up to 3 seconds; then it finishes only the one in progress. A scene stops after the device it's at, and the devices after it stay as they were. A second Ctrl+C ends it at once.
 
@@ -190,12 +202,12 @@ The version with magnetic switches, on its cable (USB `3151:4015`). Other keyboa
 
 - A preset: comfort, sensitive, gaming or custom
 - In the Custom preset, for each key: actuation point, release point and rapid trigger
-- In the Custom preset, a key mode for each key: toggle (hold or connect the dots), mod-tap (hold and tap actions, hold time) or DKS, dynamic keystroke (start point and a 4×4 trigger grid). Switching a key to another mode clears the extra actions (mod-tap's tap, DKS actions 2 to 4) that the new mode doesn't use.
+- In the Custom preset, a key mode for each key but Esc and Fn: toggle ("hold" keeps the key pressed until you press it again, "connect the dots" taps it over and over until then), mod-tap (one action when held, another when tapped, and the hold time) or DKS, dynamic keystroke (up to 4 actions along the key's travel, and its start point). Switching a key to another mode clears the extra actions (mod-tap's tap, DKS actions 2 to 4) that the new mode doesn't use.
 
 **Keys and macros**
 
-- Key maps for key layers 1 and 2, the Fn layer and the extra actions that mod-tap and DKS use. A key can be a key or a combination of up to 3 keys, a mouse button, Fn, power or sleep, a macro (repeat, toggle or while held) and more. Esc and Fn keep their own actions on key layers 1 and 2, as Fn and the knob's turns do on the Fn layer. "The key's own function" undoes a change on layers 1 and 2, for one key or many. A key's own function on the Fn layer can be put back later (with firmware 1.13; tried on a simulated keyboard only).
-- A search in the app's lists of keys and actions. It also finds keys by their full names, such as "backspace" or "left ctrl", and Enter takes the first match.
+- Key maps for key layers 1 and 2, the Fn layer and the extra actions that mod-tap and DKS use. A key can be a key or a combination of up to 3 keys, a mouse button, Fn, power or sleep, a macro (repeat, toggle or while held) and more. Esc and Fn keep their own actions on key layers 1 and 2, as Fn and the knob's turns do on the Fn layer. "The key's own function" undoes a change on layers 1 and 2, for one key or many. The Fn layer has no such entry: there, look for "Fn + Q function" (with your key's name), or for "Win key lock" (Win), "Backlight on/off" (X), "Screen: time or animation" (B) or "Factory reset (hold)" (Space); ordinary and media keys, as on F1 to F12, are under "A key combination" (with firmware 1.13; tried on a simulated keyboard only).
+- A search in the app's lists of keys and actions. It also knows other words for them, such as "backspace", "super" or "volume", and Enter takes the first match.
 - 50 macros of key presses, mouse buttons, delays and mouse moves, up to 248 bytes each, with a repeat count. "Record keys" adds the keys you press to a macro, with or without the pauses between them. It only sees keys pressed in the app's window, and no shortcuts your desktop keeps to itself. These macros can't hold media keys.
 
 **Other settings**
@@ -206,11 +218,11 @@ The version with magnetic switches, on its cable (USB `3151:4015`). Other keyboa
 
 **Good to know**
 
-- The keyboard can't report the switch values of single keys, so the app shows the ones it last set. A key it never set shows "—", and changing one of its values sets the others to the defaults. If they were changed in any other way (a factory reset on the keyboard itself, another program, another PC, or RGB GUI 1.2.0), quit the app and delete the sections ending in `/values` and `/values2` (key layer 2) from `key-modes.conf`. Until then it shows the old values, and changing one value of a key writes that key's other old values back. With two AK820 MAX on one PC, the app can't tell them apart and shows the values it last set on either: before you use the other keyboard, quit the app and delete those sections too.
+- The keyboard can't report the switch values of single keys, so the app shows the ones it last set. A key it never set shows "—", and changing one of its values sets the others to the defaults. If they were changed in any other way (a factory reset on the keyboard itself, another program, another PC, or RGB GUI 1.2.0), quit the app and delete the sections ending in `/values` and `/values2` (key layer 2) from [`key-modes.conf`](#files-the-app-writes). Until then it shows the old values, and changing one value of a key writes that key's other old values back. With two AK820 MAX on one PC, the app can't tell them apart and shows the values it last set on either: before you use the other keyboard, quit the app and delete those sections too.
 - The per-key switch values are set for the active key layer. On layer 2 only Normal and rapid trigger can be chosen; the actuation point was tried there on the keyboard, rapid trigger wasn't yet.
 - The preset and the key modes toggle, mod-tap and DKS are set on key layer 1. The backlight and the Windows-key lock are one setting for both key layers.
 - The four presets, the actuation point, rapid trigger (by feel, on one key) and the three key modes were tried on the keyboard's key layer 1 and work.
-- A factory reset loses the pairings, the key modes, the Custom preset's switch values, the other effects' colours and the per-key pictures that aren't shown. It may also reset the report rate and automatic OS detection, and those two aren't restored. The one screen picture that was checked stayed on the keyboard; an animation may be erased. "Restore from backup" was tried with a changed lighting only, not yet with changed keys or macros ([#183](https://github.com/vb2007/rgbgui/issues/183)).
+- A factory reset loses the pairings, the key modes with their extra actions (mod-tap's tap, DKS actions 2 to 4), the Custom preset's switch values, the other effects' colours and the per-key pictures that aren't shown. It may also reset the report rate and automatic OS detection, and those two aren't restored. The one screen picture that was checked stayed on the keyboard; an animation may be erased. "Restore from backup" was tried with a changed lighting only, not yet with changed keys or macros ([#183](https://github.com/vb2007/rgbgui/issues/183)).
 - A second reset waits until the last backup is restored.
 
 ### Mouse: Logitech G502 LIGHTSPEED
@@ -219,7 +231,7 @@ On its cable (USB `046d:c08d`).
 
 - The active onboard profile: 5 DPI levels, the default and sniper level, report rate, the lighting of the DPI lights and the logo (effect, colour, period, brightness) and the 11 buttons (left click stays left click; only its G-Shift action can change)
 - "G-Shift buttons": what each button does while a button set to G-Shift is held, where the mouse reports them
-- Button actions: mouse buttons, DPI and profile functions, G-Shift, media, browser and system keys (such as browser back, calculator and lock screen), shortcuts (such as copy, Alt+Tab and new tab), a key with modifiers, or one of the macros 1–10
+- Button actions: mouse buttons, DPI and profile functions, G-Shift, media, browser and system keys (such as browser back, calculator and lock screen), shortcuts (such as copy, Alt+Tab and new tab), a key with modifiers, or one of the macros 1–10. "The button's own function" puts a button back to what the mouse's factory settings have for it.
 - Macros of keys, media keys, mouse buttons, delays, scrolling (also sideways) and pointer moves. Keys can be recorded, as in the keyboard's macros; media keys aren't recorded, so add them by hand. All were tried on the mouse; of the mouse buttons, only the left one.
 - The current DPI level, switching profiles and loading the factory settings
 - Read-only: battery and firmware
@@ -244,7 +256,7 @@ Through its receiver (USB `046d:0afe`).
 
 **Good to know**
 
-- With "Restore on reconnect" on, the lighting comes back as soon as the headset reports that it's on again. Turning it on saves only what you set since the app started, so if your lighting is older, set it once more. After the receiver was unplugged, the app looks for it every 30 s and at each change you make, and hears the headset again from then on.
+- With "Restore on reconnect" on, the lighting comes back as soon as the headset reports that it's on again. Turning it on saves only what you set since the app started, scenes included, so if your lighting is older, set it once more. After the receiver was unplugged, the app looks for it every 30 s and at each change you make, and hears the headset again from then on.
 - The headset can't report what each zone shows, so a zone shows "—" while the app doesn't know its effect, until you pick one ([#290](https://github.com/vb2007/rgbgui/issues/290)).
 - The headset's own equalizer can't be changed: it refuses every known write format ([#37](https://github.com/vb2007/rgbgui/issues/37)).
 
@@ -276,12 +288,12 @@ Its RGB Fusion 2 lighting (USB `048d:5702`).
 **Good to know**
 
 - With the effect per LED, an LED that shows "—" is off. The colours you paint aren't kept when the app quits.
-- White balance doesn't correct colours the board picks itself, in the cycle, random and palette effects.
+- White balance doesn't correct colours the board picks itself: in colour cycle and random, and in other effects with "Palette colours" above 0.
 - The two zones that could be checked don't keep their lighting: after a full power-off, the D_LED2 header came back white and the chipset accent orange-ish ([#74](https://github.com/vb2007/rgbgui/issues/74)). Restoring it is planned ([#287](https://github.com/vb2007/rgbgui/issues/287)).
 
 ### Graphics card: Gigabyte GeForce RTX 4060 Ti Gaming OC 16G
 
-Its RGB Fusion logo (I2C `0x71` on the NVIDIA adapter; PCI `10de:2805`, subsystem `1458:4112`).
+Its RGB Fusion logo (I2C `0x71` on the NVIDIA adapter; PCI `10de:2805`, subsystem `1458:4112`). It needs NVIDIA's own driver: with the kernel's nouveau driver the card isn't listed.
 
 - Effect (static, pulse, flash, double flash, cycle or off), colour, brightness and speed, all tried on the card
 - "Save to card", which keeps the lighting through a full power-off; the Status line above it says whether the current look is saved
@@ -297,7 +309,7 @@ Its temperature and fans are under [Fans and temperatures](#fans-and-temperature
 
 ### Steam Controller
 
-Valve's Steam Controller, through its wireless puck (USB `28de:1304`).
+Valve's Steam Controller from 2026, through its wireless puck (USB `28de:1304`). The first one, from 2015, isn't supported.
 
 - Brightness of the light in the Steam button
 - Auto power-off after a time without use, in minutes
@@ -310,12 +322,13 @@ Valve's Steam Controller, through its wireless puck (USB `28de:1304`).
 
 - It needs Linux 7.3 or newer: the `hid-steam` driver of older kernels doesn't know this controller, so the page shows it as not connected unless Steam runs.
 - Nothing is sent to the controller while Steam runs or another program has it open.
-- To change the light, the auto power-off or the haptic ticks, turn on "Hold the controller". They last while it's on, until the controller powers off. Meanwhile the controller isn't a gamepad outside Steam, only a desktop mouse.
-- To keep them until then without holding, the page's "Advanced" section has commands that turn off the controller's mouse mode (`lizard_mode`), and then the ones that turn it on again. You run those yourself; the app never asks for root.
+- Outside Steam the controller is also a mouse: the right trackpad moves the pointer. That needs no switch in the app.
+- To change the light, the auto power-off or the haptic ticks, turn on "Hold the controller". They last while it's on and RGB GUI runs, until the controller powers off or Steam starts. Meanwhile the controller isn't a gamepad outside Steam, only a mouse.
+- To keep them until then without holding, the page's "Advanced: mouse mode" section has commands that turn off the controller's mouse mode (`lizard_mode`), and then the ones that turn it on again. You run those yourself; the app never asks for root.
 
 ### Fans and temperatures
 
-- Temperatures of the CPU, motherboard, NVMe drives and network adapter, fan speeds, and PWM channels with their mode, wherever the kernel has a driver for them
+- Temperatures of the CPU, motherboard, NVMe drives and network adapter, fan speeds, and fan outputs with their mode, wherever the kernel has a driver for them
 - The temperature and fan speeds of an NVIDIA graphics card, through NVIDIA's driver
 - A curve for each NVIDIA GPU fan: Automatic, Quiet, Balanced, Performance, Full speed or Custom. Custom starts from the curve that was on before (from Automatic: Balanced), and has a slider for the speed at 40, 50, 60, 70 and 80 °C; from 85 °C on it's always full speed. Picking another curve replaces your own speeds. It needs the optional [fan helper](#fan-helper).
 
@@ -329,7 +342,7 @@ Valve's Steam Controller, through its wireless puck (USB `28de:1304`).
 
 ## Accessibility
 
-The window follows the desktop's light or dark scheme and its font size. It works from the keyboard: Tab goes through the device list, the About button and then the page from top to bottom, Page Up and Page Down scroll the page, a focus ring shows where you are, and popups close with Escape. Controls have names for screen readers, and a readout's name says what it shows, such as "Battery: 85 %". A "State" or "Status" line in view is spoken when it changes, and so are a scene's result and what "Apply" did to the selected keys or buttons. Known gaps: these spoken lines weren't tried with a real screen reader yet; Linux screen readers get colours, key actions and choices in each control's description rather than as its value, since AccessKit doesn't pass text values yet; and the device list keeps its width at large fonts, though names wrap rather than being cut.
+The window follows the desktop's light or dark scheme, its font size and GNOME's Large Text where the desktop offers them through `xdg-desktop-portal`. Xfce 4.20, MATE 1.28 and LXQt 2.5 don't, so the window stays light there and keeps its own font size. It doesn't follow Xfce's 2x window scaling either: for that, quit RGB GUI and run `SLINT_SCALE_FACTOR=2 rgbgui` in a terminal. It works from the keyboard: Tab goes to the device list, the About button and then through the page from top to bottom. The arrow keys pick a device, and move in a key layout or an LED strip, where Space or Enter selects or paints. Page Up and Page Down scroll the page, a focus ring shows where you are, and popups close with Escape. Controls have names for screen readers, and a readout's name says what it shows, such as "Battery: 85 %". A "State" or "Status" line on the open page, and the Steam Controller's "Steam client" and "Controller", are spoken when they change, also when they are scrolled out of sight, and so are a refused or failed change, a scene's result, a saved or deleted scene, a changed key combination, what "Apply" did to the selected keys or buttons, a saved or recorded macro, a new LED count and how a restore or another action ended. Known gaps: Linux screen readers get colours, key actions and choices in each control's description rather than as its value, since AccessKit, the library that talks to them, doesn't pass text values yet; and the device list keeps its width at large fonts, though names wrap rather than being cut.
 
 ## Build from source
 
@@ -338,6 +351,8 @@ You need Linux, a current stable [Rust](https://www.rust-lang.org/learn/get-star
 - Debian and Ubuntu: `sudo apt install git gcc pkg-config libfontconfig-dev`
 - Fedora: `sudo dnf install git gcc pkgconf-pkg-config fontconfig-devel`
 - Arch: `sudo pacman -S --needed git gcc pkgconf fontconfig`
+
+In an X11 session the app also needs libxkbcommon-x11, which Xfce and MATE desktops don't always have ([package names](#install-from-a-release)).
 
 ```sh
 git clone https://github.com/vb2007/rgbgui.git
@@ -363,7 +378,7 @@ RGBGUI_MOCK=1 cargo run
 
 By default only root can open the device nodes. The release installer sets this up; for a build from source, do it by hand. The rules in [`udev/`](udev/) give the logged-in user access to the devices the app drives. For the keyboard and the mouse, that's only their configuration interface, so the interfaces that carry keystrokes and pointer movement stay root-only. The I2C rule is broader: it opens the whole chipset SMBus, including the RAM sticks' SPD EEPROMs, to any program you run. The NVIDIA I2C line is for the graphics card's logo lighting. The Steam Controller has no line here: Steam's own rules (the `steam-devices` package on most distributions) already open it to the logged-in user. `i2c-dev` is loaded at boot so that the RAM and GPU buses get device nodes.
 
-Run these in the repository's top folder:
+Run these in the repository's top folder, or in the folder of the release you extracted:
 
 ```sh
 sudo install -m 644 udev/70-rgbgui.rules /etc/udev/rules.d/
@@ -373,13 +388,13 @@ sudo udevadm control --reload
 sudo udevadm trigger --subsystem-match=hidraw --subsystem-match=i2c-dev
 ```
 
-Then reboot, or log out and back in. A reboot is [surest](#install-from-a-release); replugging helps only with USB devices. To check, run `getfacl /dev/hidrawN /dev/i2c-N`: your user should be listed. A device the app can't open shows "No permission", with the reason and what to do; the graphics card's lighting shows it only at your first change. If you later install a release, delete the two files from `/etc` first, because files there override the installer's copies, unless you need them there ([Install from a release](#install-from-a-release)).
+Then reboot, or log out and back in. A reboot is [surest](#install-from-a-release); replugging helps only with USB devices. To check, run `getfacl /dev/hidraw* /dev/i2c-*`: your user should be listed for some of them, the devices the app drives. A device the app can't open shows "No permission", with the reason and what to do; the graphics card's lighting shows it only at your first change. If you later install a release, delete the two files from `/etc` first, because files there override the installer's copies, unless you need them there ([Install from a release](#install-from-a-release)).
 
 ![A device without permission](docs/screenshots/permission.png)
 
 ### Files the app writes
 
-Each save of a `.conf` file first copies the old one to `<file>.bak`. If a file is damaged or can't be read, the app uses its `.bak` instead (`key-modes.conf` is different, see below), and the window says so and where the file is. The next save keeps a damaged file as `<file>.bad.<number>`. An empty file is not damaged: it means nothing is saved. A file can be a link, into a dotfiles folder for example: a save then replaces the link's target, and `.bak` stays beside the link. If the target is missing or can't be written, nothing is saved, and the app says why. If `settings.conf` can't be saved, the window says why, and the switch goes back to what the next start will use.
+Each save of a `.conf` file first copies the old one to `<file>.bak`, and doesn't keep comments you added. If a file is damaged or can't be read, the app uses its `.bak` instead (`key-modes.conf` is different, see below), and the window says so and where the file is. The next save keeps a damaged file as `<file>.bad.<number>`. An empty file, or one with only comments, is not damaged: it means nothing is saved. A file can be a link, into a dotfiles folder for example: a save then replaces the link's target, and `.bak` stays beside the link. If the target is missing or can't be written, nothing is saved, and the app says why. If `settings.conf` can't be saved, the window says why, and the switch goes back to what the next start will use.
 
 The app reads `calibration.conf`, `settings.conf` and `sound.conf` only when it starts. Quit it before you edit or restore one of them, or the next change of such a setting in the app replaces that device's section.
 
@@ -388,13 +403,13 @@ The app reads `calibration.conf`, `settings.conf` and `sound.conf` only when it 
 - `$XDG_CONFIG_HOME/rgbgui/sound.conf`: the [headset equalizer](#headset-equalizer)'s switch, preset and bass boost. While the equalizer is on, its filter's configuration and log are in `$XDG_RUNTIME_DIR/rgbgui/`.
 - `$XDG_CONFIG_HOME/rgbgui/scenes.conf`: the scenes saved on the Scenes page, one `name=scene` line each under a `[scenes]` header (such as `[scenes]` then `evening=static:ff8000`). A scene the app can't use (an invalid name or scene, or more than 20) is named in a notice at the start and stays in the file; a line without `=` makes the whole file count as damaged. If two lines have the same name, the last one counts and the next save removes the other. A scene deleted there by hand while the app runs comes back at the next save: delete it on the page, or quit the app first.
 - `$XDG_CONFIG_HOME/rgbgui/key-modes.conf`: the AK820 MAX keys this app put in a toggle, mod-tap or DKS mode, and the switch values it last set for each key. The keyboard can't report either back. If it can't be read, the app refuses toggle, mod-tap and DKS, Fn remaps, and key-mode or switch changes on keys whose mode it can't tell or that it put in those modes; fix it or restore `key-modes.conf.bak` (removing it forgets which keys are in those modes). A fixed file counts without a restart.
-- `$XDG_DATA_HOME/rgbgui/backup/` (default `~/.local/share/rgbgui/backup/`): before the first flash write of a session, the G502 driver saves all the mouse's profile sectors here, and later in the session whatever is about to be replaced (a profile, the profile list or a macro) if that backup doesn't hold it. Its page then shows the folder under "Macros". The AK820 MAX driver saves each key layer before its first change on each connection and again if something else changed it since or before a restore replaces keys in it, and a macro or a per-key picture each time before it is replaced. Before a factory reset it saves the keymaps, macros, current lighting and the settings it can restore in `ak820max-reset-<time>/`; a restore that runs to the end leaves a `restored` mark there, and lists what it left out in `not-restored.txt`. Until the newest of these folders has that mark, a new reset is refused, as its backup of the factory state would hide yours: restore it, or move the folder elsewhere to reset anyway.
+- `$XDG_DATA_HOME/rgbgui/backup/` (default `~/.local/share/rgbgui/backup/`): before the first flash write of a session, the G502 driver saves all the mouse's profile sectors here, and later in the session whatever is about to be replaced (a profile, the profile list or a macro) if that backup doesn't hold it. Its page then shows the folder under "Macros". The AK820 MAX driver saves each key layer before its first change on each connection and again if something else changed it since or before a restore replaces keys in it, and a macro or a per-key picture each time before it is replaced. Before a factory reset it saves the keymaps, macros, current lighting and the settings it can restore in `ak820max-reset-<time>/`; a restore that runs to the end leaves a `restored` mark there, and lists what it left out in `not-restored.txt`. Until the newest of these folders has that mark, a new reset is refused, as its backup of the factory state would hide yours: restore it, or move the folder elsewhere to reset anyway. The app can load back only a factory reset's backup, with "Restore from backup"; the other files are raw copies of the device's memory.
 
 ## How it works
 
 - The drivers reach the devices through the kernel's `hidraw` and `i2c-dev` interfaces, and read sensors from its hwmon files.
 - An NVIDIA GPU's temperature and fans are read through NVML (`libnvidia-ml.so.1`), the library that ships with NVIDIA's driver; on Arch it's in `nvidia-utils`, which every NVIDIA driver package pulls in. Without it the app still runs and says what to install; restart the app after that. On a laptop, a sleeping GPU isn't woken for readings: the page says "GPU asleep". Once it's awake, the app's readings every 30 s, also from the tray, can keep it awake.
-- Protocol facts come from the devices themselves, from public projects, and for the keyboard from a static analysis of the vendor's Windows app, which was never run. All of these were read for facts only, never copied.
+- Protocol facts come from the devices themselves, from public projects, and for the keyboard and the graphics card's lighting from a static analysis of the vendors' Windows apps, which were never run. All of these were read for facts only, never copied.
 - Each driver describes its device as a list of typed controls: choices, sliders, colours, toggles, readouts, LED strips, per-key colours, values and grids, button and key maps, macros, screen pictures, animations and actions. One generic page renders them all, so a new device needs no UI code.
 - Device I/O runs on a worker thread, so a slow or unplugged device never blocks the window.
 - **Guards:**
@@ -432,7 +447,7 @@ cargo clippy --all-targets --locked -- -D warnings
 cargo test --locked
 ```
 
-A second check, `linked-issue`, passes only if the pull request closes an open issue: put `Closes #12` in its description, with your issue's number.
+A second check, `linked-issue`, passes only if the pull request closes an open issue with a template's label, so make the issue from a template. Put `Closes #12` in the pull request's description, with your issue's number.
 
 Tests that need real hardware are `#[ignore]`d. A read-only hardware test runs with `--ignored`. **A test that writes to a device also needs `RGBGUI_LIVE_WRITE` set to that test's full path, as `cargo test` prints it**, so a plain `cargo test -- --ignored` can never write anything. While it runs, it holds `rgbgui-live.lock` in `$XDG_RUNTIME_DIR`, and the app restores no settings meanwhile. For example:
 
@@ -441,7 +456,7 @@ RGBGUI_LIVE_WRITE=devices::g733::live::sidetone_and_auto_off_round_trip \
   cargo test devices::g733::live::sidetone_and_auto_off_round_trip -- --ignored --exact --nocapture
 ```
 
-`source/tests/sound-sandbox.sh` tests the headset equalizer with real PipeWire and WirePlumber processes and fake outputs, in a `bwrap` sandbox that can't reach your own sound session. It takes about a minute. CI doesn't run it.
+`source/tests/sound-sandbox.sh` tests the headset equalizer with real PipeWire and WirePlumber processes and fake outputs, in a `bwrap` sandbox that can't reach your own sound session. It takes about two minutes. CI doesn't run it.
 
 ### Releases
 

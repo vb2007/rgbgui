@@ -60,6 +60,9 @@ fn an_apply_queued_over_a_replug_is_checked_too() {
         let mut replies: Vec<Report> = IDENTIFY.iter().map(|r| hex(r)).collect();
         replies.push(hex(PICTURE_1));
         replies.extend(stored_picture(now));
+        if !taken {
+            replies.extend(stored_picture(now)); // not what the page showed: read again
+        }
         replies.extend([hex(PICTURE_1), hex(PICTURE_1)]);
         let mut fake = Some(Fake {
             replies,
@@ -191,7 +194,7 @@ fn a_picture_is_never_compared_with_another_ones_colours() {
 #[test]
 fn a_restored_picture_counts_as_shown() {
     let mut dev = showing([1; 3]);
-    let mut replies = stored_picture([1; 3]);
+    let mut replies = stored_picture([1; 3]).repeat(2); // it differs: read again
     replies.extend([hex(PICTURE_1); 2]); // before the first page and after the last
     dev.link.as_mut().unwrap().0.transport.replies = replies;
     let restored = RestoreWrite::Picture(0, Box::new([[7; 3]; 128]));
@@ -235,4 +238,34 @@ fn discard_reads_colours_it_does_not_know() {
     assert_eq!(dev.host.picture, vec![Some([9; 3]); 128]);
     assert!(!dev.host.unsaved());
     backups(dev.backup_dir.take().unwrap());
+}
+
+/// #1083: a picture that isn't the one shown may be another program's answer. One that reads
+/// differently the second time fills no keys and replaces nothing.
+#[test]
+fn a_picture_that_reads_differently_twice_is_not_replaced() {
+    for shown in [None, Some(vec![[1; 3]; 128])] {
+        let mut dev = sim_picture();
+        dev.host.picture = vec![None; 128];
+        dev.host.picture_stored = shown.clone();
+        dev.set("keys", &Value::LedColor(5, RED)).unwrap();
+        let page = dev.host.picture.clone();
+        dev.clock.sleep(UPLOAD_INTERVAL);
+        apply_answers(&mut dev, [0; 3], PICTURE_1);
+        let replies = &mut dev.link.as_mut().unwrap().0.transport.replies;
+        let one = stored_picture([0; 3]).len();
+        replies.splice(1 + one..1 + 2 * one, stored_picture([7; 3]));
+        let e = dev.set("keys_apply", &Value::Trigger).unwrap_err();
+        assert!(e.to_string().contains("Picture 1 read differently"), "{e}");
+        assert!(uploaded(&dev).is_empty());
+        assert_eq!(
+            (&dev.host.picture, &dev.host.picture_stored),
+            (&page, &shown)
+        );
+        assert!(
+            dev.host.unsaved() && !dev.picture_read,
+            "read by the next refresh"
+        );
+        assert!(backups(dev.backup_dir.take().unwrap()).is_empty());
+    }
 }

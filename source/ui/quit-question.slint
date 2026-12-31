@@ -2,6 +2,8 @@ import { Button } from "std-widgets.slint";
 import { ConfirmBody } from "confirm-popup.slint";
 import { Backend } from "model.slint";
 import { Theme } from "theme.slint";
+import { ScrollPane } from "edge.slint";
+import { DropDowns } from "widgets/fit-combobox.slint";
 
 // Asks before quitting drops edits or cuts an upload short (see glue::on_close). Part of the
 // window rather than a popup, so it stays centred when the window appears from the tray and
@@ -28,12 +30,12 @@ export component QuitQuestion inherits Rectangle {
                 }
                 return accept;
             }
-            reject
+            why.page-key(e.text)
         }
 
         panel := ConfirmBody {
             width: min(root.width - 40px, max(26rem, panel.min-width));
-            height: panel.preferred-height;
+            height: min(panel.preferred-height, root.height - 20px);
 
             title := Text {
                 text: "Quit now?";
@@ -43,11 +45,28 @@ export component QuitQuestion inherits Rectangle {
                 wrap: word-wrap;
             }
 
-            consequence := Text {
-                text: "You would lose:\n" + Backend.unsaved;
-                color: Theme.text;
-                wrap: word-wrap;
-                min-width: 0; // a long name breaks anywhere
+            // scrolls where the window has no room for all of it, as an action's question (#1128)
+            Rectangle {
+                min-height: 0;
+                preferred-height: why-text.preferred-height;
+
+                why := ScrollPane {
+                    x: 0;
+                    // its thumb stands in the padding
+                    width: parent.width + 14px;
+
+                    why-text := VerticalLayout {
+                        min-height: self.preferred-height;
+                        padding-right: 14px;
+
+                        consequence := Text {
+                            text: "You would lose:\n" + Backend.unsaved;
+                            color: Theme.text;
+                            wrap: word-wrap;
+                            min-width: 0; // a long name breaks anywhere
+                        }
+                    }
+                }
             }
 
             FlexboxLayout {
@@ -59,6 +78,7 @@ export component QuitQuestion inherits Rectangle {
                     text: "Keep open";
                     accessible-description: title.text + " " + consequence.text;
                     clicked => {
+                        DropDowns.clicked = true;
                         root.keep-open();
                     }
                 }

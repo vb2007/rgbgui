@@ -58,6 +58,9 @@ component StepRow inherits Rectangle {
     private property <bool> stack-press: root.has-press && self.width < fields.preferred-width + 6px + press-ruler.min-width;
     private property <length> first-line: fields.preferred-width + (root.has-press && !root.stack-press ? 6px + press-ruler.min-width : 0px);
     private property <bool> one-line: self.width >= root.first-line + 6px + moves.preferred-width;
+    // ↑ ↓ ✕ go under Press/Release where they'd lie on it (a narrow window as well, #1053)
+    private property <length> press-x: number.width + kind-box.width + 2 * 6px;
+    private property <bool> stack-moves: root.stack-press && !root.one-line && self.width < root.press-x + press-ruler.min-width + 6px + moves.preferred-width;
 
     function set(s: MacroStep) {
         Backend.macro-set-step(root.index, s);
@@ -82,7 +85,7 @@ component StepRow inherits Rectangle {
 
     VerticalLayout {
         // room under the fields for Press/Release and ↑ ↓ ✕, when they go there
-        padding-bottom: root.stack-press || !root.one-line ? 6px + max(root.stack-press ? press-ruler.preferred-height : 0px, root.one-line ? 0px : moves.preferred-height) : 0px;
+        padding-bottom: root.stack-press || !root.one-line ? 6px + max(root.stack-press ? press-ruler.preferred-height : 0px, root.one-line ? 0px : moves.preferred-height) + (root.stack-moves ? 6px + press-ruler.preferred-height : 0px) : 0px;
 
         fields := HorizontalLayout {
             spacing: 6px;
@@ -149,7 +152,7 @@ component StepRow inherits Rectangle {
                     // button, a double-click would pick a key (#875)
                     y: below || !above ? key-button.height + 4px : -room;
                     // the longest key name fits at any font size
-                    width: max(300px, 20.4rem);
+                    width: min(DropDowns.room-x, max(300px, 20.4rem));
                     height: list-box.preferred-height;
                     close-policy: close-on-click-outside;
                     forward-focus: search;
@@ -162,12 +165,18 @@ component StepRow inherits Rectangle {
                     }
 
                     list-box := VerticalLayout {
-                        padding: 8px;
+                        // Slint 1.19 finds an open pop-up's place anew only when something its
+                        // size reads has changed: this reads what the place depends on, so the list
+                        // stays at its button as a touch screen's keyboard comes up (#1047)
+                        padding: 8px + 0 * (DropDowns.window-height + key-button.absolute-position.y);
 
                         search := SearchList {
                             items: names;
                             label: root.label + " " + root.name + " keys";
                             picked: at;
+                            clicked => {
+                                DropDowns.clicked = true;
+                            }
                             activated(item) => {
                                 if item != at {
                                     root.set({
@@ -183,6 +192,8 @@ component StepRow inherits Rectangle {
 
                     // over the button, where neither side has room
                     if !below && !above: PressGuard { }
+                    // the page has just moved, and the list with it
+                    if DropDowns.paused: TouchArea { }
                 }
             }
 
@@ -275,9 +286,10 @@ component StepRow inherits Rectangle {
     }
 
     // beside the fields, centred on their line; or under the key or button, on the bottom line
+    // or the one above it
     if root.has-press: PressBox {
-        x: root.stack-press ? number.width + kind-box.width + 2 * 6px : fields.preferred-width + 6px;
-        y: root.stack-press ? root.height - self.height : (fields.height - self.height) / 2;
+        x: root.stack-press ? root.press-x : fields.preferred-width + 6px;
+        y: root.stack-press ? root.height - self.height - (root.stack-moves ? moves.height + 6px : 0px) : (fields.height - self.height) / 2;
         width: self.min-width;
         height: self.preferred-height;
         enabled: root.enabled;
@@ -370,6 +382,14 @@ export component MacroEditor inherits VerticalLayout {
     // keeps ↑ ↓ ✕ near the steps, and in view at the 960 px minimum window
     max-width: 640px;
     private property <bool> recording: editing && Backend.macro-edit.recording;
+    // From here because a live region that is scrolled out of sight stays silent (#1104). Without
+    // a note the slot was left, not the recording ended.
+    changed recording => {
+        if root.recording || Backend.macro-edit.record-note != "" {
+            Backend.say(root.recording ? root.how-to-stop : Backend.macro-edit.record-note);
+        }
+    }
+    private property <string> what-it-records: "Adds the keys you press to the end of the steps.";
     private property <string> how-to-stop: "Recording the keys you press in this window. To stop, click the button or hold Escape for 2 seconds.";
     private property <bool> can-edit: enabled && !Backend.macro-edit.saving && !recording && Backend.macro-edit.kept == "";
     spacing: Theme.gap;
@@ -474,6 +494,7 @@ export component MacroEditor inherits VerticalLayout {
                     text: root.recording ? "Stop recording" : "Record keys";
                     accessible-label: root.recording ? "Stop recording " + Backend.macro-edit.name : "Record keys into " + Backend.macro-edit.name;
                     accessible-id: root.aid + "/record";
+                    accessible-description: root.what-it-records;
                     enabled: root.can-edit || root.recording;
                     clicked => {
                         record.focus(); // out of a number field, where an input method takes keys
@@ -506,17 +527,15 @@ export component MacroEditor inherits VerticalLayout {
                     wrap: word-wrap;
                 }
 
-                // always there, so a screen reader announces the change
                 note := Text {
                     y: Theme.gap;
                     width: parent.width;
-                    text: root.recording ? root.how-to-stop : Backend.macro-edit.record-note != "" ? Backend.macro-edit.record-note : "Adds the keys you press to the end of the steps.";
+                    text: root.recording ? root.how-to-stop : Backend.macro-edit.record-note != "" ? Backend.macro-edit.record-note : root.what-it-records;
                     wrap: word-wrap;
                     color: root.recording ? Theme.text : Theme.muted;
                     accessible-role: text;
                     accessible-id: root.aid + "/record-note";
                     accessible-label: self.text;
-                    accessible-live-region: polite;
                 }
             }
         }
@@ -561,8 +580,11 @@ export component MacroEditor inherits VerticalLayout {
                 property <bool> added;
                 property <int> count: Backend.macro-edit.steps.length;
                 changed count => {
-                    if self.added && self.has-focus {
-                        self.ensure-visible(ScrollBehavior.instant);
+                    if self.added {
+                        Backend.say("Step " + self.count + " added");
+                        if self.has-focus {
+                            self.ensure-visible(ScrollBehavior.instant);
+                        }
                     }
                     self.added = false;
                 }
@@ -646,6 +668,49 @@ export component MacroEditor inherits VerticalLayout {
                 }
             }
 
+            // Emptying a macro a key is bound to asks first. The question opens over Save, so that a
+            // double click's second press lands on it, not outside, which would close it (PressGuard).
+            confirm := PopupWindow {
+                width: min(DropDowns.room-x, max(26rem, confirm-body.min-width));
+                height: confirm-body.preferred-height;
+                close-policy: close-on-click-outside;
+                forward-focus: keep;
+
+                confirm-body := ConfirmBody {
+                    consequence := Text {
+                        text: Backend.macro-edit.name + " is bound to a key or button. Saving it empty leaves that key doing nothing.";
+                        wrap: word-wrap;
+                        color: Theme.text;
+                    }
+
+                    // wraps at a large font rather than run past the popup's edge
+                    FlexboxLayout {
+                        spacing: Theme.gap;
+                        alignment: end;
+
+                        // the consequence again, so a screen reader says it with the focus
+                        keep := Button {
+                            text: "Keep the macro";
+                            accessible-id: root.aid + "/keep";
+                            accessible-description: consequence.text;
+                            clicked => {
+                                DropDowns.clicked = true;
+                                confirm.close();
+                            }
+                        }
+
+                        Button {
+                            text: "Save it empty";
+                            clicked => {
+                                DropDowns.clicked = true;
+                                confirm.close();
+                                Backend.macro-save();
+                            }
+                        }
+                    }
+                }
+            }
+
             Button {
                 text: "Discard changes";
                 accessible-label: "Discard the changes to " + Backend.macro-edit.name;
@@ -654,46 +719,7 @@ export component MacroEditor inherits VerticalLayout {
                 enabled: Backend.macro-edit.dirty && !Backend.macro-edit.saving && !root.recording;
                 clicked => {
                     Backend.macro-discard();
-                }
-            }
-        }
-
-        // Emptying a macro a key is bound to asks first.
-        confirm := PopupWindow {
-            width: max(26rem, confirm-body.min-width);
-            height: confirm-body.preferred-height;
-            close-policy: close-on-click-outside;
-            forward-focus: keep;
-
-            confirm-body := ConfirmBody {
-                consequence := Text {
-                    text: Backend.macro-edit.name + " is bound to a key or button. Saving it empty leaves that key doing nothing.";
-                    wrap: word-wrap;
-                    color: Theme.text;
-                }
-
-                // wraps at a large font rather than run past the popup's edge
-                FlexboxLayout {
-                    spacing: Theme.gap;
-                    alignment: end;
-
-                    // the consequence again, so a screen reader says it with the focus
-                    keep := Button {
-                        text: "Keep the macro";
-                        accessible-id: root.aid + "/keep";
-                        accessible-description: consequence.text;
-                        clicked => {
-                            confirm.close();
-                        }
-                    }
-
-                    Button {
-                        text: "Save it empty";
-                        clicked => {
-                            confirm.close();
-                            Backend.macro-save();
-                        }
-                    }
+                    Backend.say("Changes discarded");
                 }
             }
         }

@@ -283,6 +283,7 @@ impl PictureState {
                     self.generation += 1;
                 }
             }
+            _ if d.unsent => {} // the slot holds what it did
             Status::Refused(_) | Status::PermissionDenied(_) => {} // nothing was written
             Status::Error(_) | Status::Disconnected => {
                 self.sent.remove(&key);
@@ -451,6 +452,7 @@ mod tests {
             name: "D".into(),
             kind: DeviceKind::Keyboard,
             status,
+            unsent: false,
             unsaved: None,
             controls: vec![Control::new(
                 "screen",
@@ -563,6 +565,16 @@ mod tests {
         s.observe(&reply(6, Status::Ok));
         let v = s.view();
         assert!(v.done && v.slot == 1);
+        assert_eq!(s.sent("d", "screen", 1).size().width, 2);
+
+        // unplugged before it: the read fails too, but the slot holds what it did (#1177)
+        s.sending(7);
+        let mut lost = reply(7, Status::Disconnected);
+        if let Update::Device(d) = &mut lost {
+            d.unsent = true;
+        }
+        s.observe(&lost);
+        assert!(!s.view().uploading && s.view().error.is_empty());
         assert_eq!(s.sent("d", "screen", 1).size().width, 2);
 
         // one that breaks off may have overwritten a part of it (#796)

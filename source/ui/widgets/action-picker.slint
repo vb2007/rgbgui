@@ -14,13 +14,21 @@ export component ActionPicker inherits VerticalLayout {
     out property <bool> ready: chord-mode ? chord.length > 0 : picked >= 0;
     out property <int> named: chord-mode ? -1 : picked; // an option index, or -1 for the chord
     out property <[int]> chord;
-    private property <bool> chord-mode;
+    out property <bool> chord-mode;
     private property <int> picked: -1;
     private property <int> usage: -1; // index into Backend.usages
     private property <bool> full: root.chord.length >= root.max-keys;
     // whether the picked key is in the combination already
     private property <bool> added: root.usage >= 0 && Backend.position(root.chord, Backend.usages[root.usage].code) >= 0;
+    // 9 is one key with the eight modifiers, so no limit that ordinary keys can reach
+    private property <string> chord-line: root.chord.length > 0 ? Backend.chord-text(root.chord) + (root.full ? " (full)" : "") : root.max-keys > 8 ? "No keys yet: pick a key and add it." : "No keys yet: pick a key and add it (up to " + root.max-keys + ").";
     spacing: Theme.gap;
+
+    // For a screen reader: the line is above the list, often out of sight, and then silent.
+    function change-chord(chord: [int]) {
+        root.chord = chord;
+        Backend.say(root.chord-line);
+    }
 
     VerticalLayout {
         spacing: 8px;
@@ -50,10 +58,14 @@ export component ActionPicker inherits VerticalLayout {
             }
 
             selected(value) => {
+                Backend.pressed = ""; // a click here takes no focus, and the rows below change height
                 root.chord-mode = value == "A key combination";
                 // the other list starts at its top, where the pick may not show (#438)
                 root.picked = -1;
                 root.usage = -1;
+                if root.chord-mode {
+                    Backend.say(root.chord-line);
+                }
             }
         }
     }
@@ -71,14 +83,9 @@ export component ActionPicker inherits VerticalLayout {
         spacing: Theme.gap;
 
         Text {
-            // 9 is one key with the eight modifiers, so no limit that ordinary keys can reach
-            text: root.chord.length > 0 ? Backend.chord-text(root.chord) + (root.full ? " (full)" : "") : root.max-keys > 8 ? "No keys yet: pick a key and add it." : "No keys yet: pick a key and add it (up to " + root.max-keys + ").";
+            text: root.chord-line;
             color: root.chord.length == 0 ? Theme.muted : Theme.text;
             wrap: word-wrap;
-            // the buttons below change it, and their names stay the same
-            accessible-role: text;
-            accessible-label: self.text;
-            accessible-live-region: polite;
         }
 
         SearchList {
@@ -101,7 +108,7 @@ export component ActionPicker inherits VerticalLayout {
                 accessible-description: root.full ? "The combination is full" : root.added ? Backend.usages[root.usage].name + " is in the combination already" : "";
                 enabled: root.enabled && root.usage >= 0 && !root.full && !root.added;
                 clicked => {
-                    root.chord = Backend.chord-add(root.chord, Backend.usages[root.usage].code, root.max-keys);
+                    root.change-chord(Backend.chord-add(root.chord, Backend.usages[root.usage].code, root.max-keys));
                 }
             }
 
@@ -110,7 +117,7 @@ export component ActionPicker inherits VerticalLayout {
                 accessible-label: "Remove the last key from the " + root.label + " key combination";
                 enabled: root.enabled && root.chord.length > 0;
                 clicked => {
-                    root.chord = Backend.chord-pop(root.chord);
+                    root.change-chord(Backend.chord-pop(root.chord));
                 }
             }
 
@@ -119,7 +126,7 @@ export component ActionPicker inherits VerticalLayout {
                 accessible-label: "Clear the " + root.label + " key combination";
                 enabled: root.enabled && root.chord.length > 0;
                 clicked => {
-                    root.chord = [];
+                    root.change-chord([]);
                 }
             }
         }

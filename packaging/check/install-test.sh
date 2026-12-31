@@ -72,8 +72,10 @@ if test -x /usr/bin/systemd-analyze; then
     turn_on; is "link" "$(readlink $link)" $unit
     echo "-- the installer sees that it's on, asks nothing and leaves it (#842)"
     said() { grep -c "^No login autostart\|^systemctl --user enable\|^Restore your saved" /tmp/out || true; }
-    on_text() { grep -A1 "^rgbgui-apply.service restores" /tmp/out | grep "^yourself: systemctl --user disable rgbgui-apply" || bad "DOESN'T SAY IT'S ON"; }
+    on_text() { grep -A1 "^rgbgui-apply.service restores" /tmp/out | grep "^yourself: systemctl --user disable rgbgui-apply" || bad "DOESN'T SAY IT'S ON"
+        grep "^Xfce, MATE and LXQt don't start that unit" /tmp/out || bad "NOT A WORD ABOUT XFCE, MATE AND LXQT"; }
     SUDO_USER=tester ./install.sh >/tmp/out 2>&1; on_text; is "wrong words" "$(said)" 0
+    is "the command for Xfce" "$(grep -A1 "To set that up, run:$" /tmp/out | tail -n 1)" "SUDO_USER=tester ./install.sh --autostart"
     SUDO_USER=tester ./install.sh --no-autostart >/tmp/out 2>&1; on_text; is "wrong words, --no-autostart" "$(said)" 0
     SUDO_USER=tester script -qec ./install.sh /dev/null </dev/null | tr -d '\r' >/tmp/out; on_text; is "wrong words, in a terminal" "$(said)" 0
     SUDO_USER=tester XDG_CONFIG_HOME=/home/tester/xdg ./install.sh >/tmp/out 2>&1; on_text
@@ -142,11 +144,33 @@ xkb() { # with the stand-in's script, and how many warnings to expect
 }
 libc='libc.so.6 (libc6,x86-64) => /lib/libc.so.6'; x11='libxkbcommon-x11.so.0 (libc6'
 xkb "it's there" "echo '$libc'; echo '$x11,x86-64) => /lib/libxkbcommon-x11.so.0'" 0
-xkb "it's missing" "echo '$libc'" 1; grep -A5 "libxkbcommon-x11 isn't" /tmp/out
+xkb "it's missing" "echo '$libc'" 1; grep -A6 "libxkbcommon-x11 isn't" /tmp/out
 xkb "only for 32 bits" "echo '$libc'; echo '$x11) => /lib32/libxkbcommon-x11.so.0'" 1
 xkb "an empty list" "echo '0 libs found in cache'" 0
 xkb "ldconfig fails" "echo 'no cache' >&2; exit 1" 0
 rm /tmp/stub/ldconfig; ./uninstall.sh >/dev/null 2>&1
+echo "== /usr/local on a mount of its own, as on openSUSE: read too late at boot (#1031)"
+boot() { is "$1: every boot, too late" "$(grep -c "at every boot:$" /tmp/out || true) $(grep -c "too late at boot" /tmp/out || true)" "$2"; }
+./install.sh >/tmp/out 2>&1; boot "as it is here" "1 0"
+printf '#!/bin/sh\nif [ "$*" = "-c %%d /usr/local" ]; then echo 99999; else exec %s "$@"; fi\n' "$(command -v stat)" >/tmp/stat
+chmod +x /tmp/stat; mv /tmp/stat /tmp/stub/stat
+./install.sh >/tmp/out 2>&1; boot "another device number" "0 1"
+way() { is "$1" "$(tail -n 2 /tmp/out | tr '\n' ';')" "$2"; }
+way "root" "SUDO_USER=<your user name> ./install.sh --prefix /usr &&;SUDO_USER=<your user name> ./uninstall.sh;"
+is "still sends into a reboot" "$(grep -c "a reboot is surest" /tmp/out || true)" 0
+SUDO_USER=tester SUDO_COMMAND=./install.sh ./install.sh >/tmp/out 2>&1; way "sudo" "sudo ./install.sh --prefix /usr &&;sudo ./uninstall.sh;"
+echo "-- the printed commands, typed: what restores the settings at login stays (#1046)"
+wants=/home/tester/.config/systemd/user/graphical-session.target.wants
+runuser -u tester -- mkdir -p $wants; runuser -u tester -- ln -s /usr/local/lib/systemd/user/rgbgui-apply.service $wants/
+SUDO_USER=tester ./install.sh --autostart >/tmp/out 2>&1; tail -n 2 /tmp/out >/tmp/typed; cat /tmp/typed; sh -e /tmp/typed >/tmp/out 2>&1 || bad "THEY FAILED"
+is "told of the copy in /usr/local" "$(grep -c "it's the one that starts" /tmp/out || true)" 1
+is "programs" "$(ls /usr/bin/rgbgui /usr/local/bin/rgbgui 2>/dev/null)" /usr/bin/rgbgui
+is "entry" "$(grep ^Exec= /home/tester/.config/autostart/rgbgui-apply.desktop)" "Exec=/usr/bin/rgbgui --apply"
+if test -L $wants/rgbgui-apply.service; then echo "the unit is still on"; else bad "THE UNIT IS OFF"; fi
+./install.sh --prefix /usr >/tmp/out 2>&1; boot "in /usr" "1 0"; is "alone there, told of another copy" "$(grep -c "it's the one that starts" /tmp/out || true)" 0
+SUDO_USER=tester ./uninstall.sh --prefix /usr >/dev/null 2>&1; is "links left" "$(find /home/tester/.config/systemd -name 'rgbgui*' 2>/dev/null)" ""
+mv /usr/local /var/usrlocal; ln -s /var/usrlocal /usr/local; ./install.sh >/tmp/out 2>&1; boot "a link into /var" "1 0"
+./uninstall.sh >/dev/null 2>&1; rm /usr/local /tmp/stub/stat; mv /var/usrlocal /usr/local
 echo "== an app that is still running is the old version (#538)"
 app() { # with the stand-in's script, and how often it should say so
     printf '#!/bin/sh\n%s\n' "$2" >/tmp/stub/pgrep; chmod +x /tmp/stub/pgrep
@@ -488,6 +512,7 @@ for how in "sudo SUDO_USER=tester SUDO_COMMAND=./uninstall.sh" "SUDO_USER=tester
 done
 SUDO_USER=tester ./install.sh --autostart >/dev/null 2>&1; printf '#!/bin/sh\n[ "$*" = "-Qqo /usr/bin/rgbgui" ]\n' >/tmp/stub/pacman; chmod +x /tmp/stub/pacman
 SUDO_USER=tester ./uninstall.sh >/tmp/out 2>&1; rm /tmp/stub/pacman; grep "^run this as yourself: systemctl --user enable rgbgui-apply.service" /tmp/out || bad "NO COMMAND FOR THE PACKAGE"
+grep "^On Xfce, MATE and LXQt" /tmp/out || bad "NOT A WORD ABOUT XFCE, MATE AND LXQT"
 if grep "install.sh --" /tmp/out; then bad "INSTALLS OVER PACMAN'S FILES"; fi
 if test -e /root/.config/autostart/rgbgui-apply.desktop; then bad "SET UP FOR ROOT"; fi
 ./install.sh --autostart >/dev/null 2>&1; ./uninstall.sh >/tmp/out 2>&1

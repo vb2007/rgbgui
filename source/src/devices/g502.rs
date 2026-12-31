@@ -1106,8 +1106,13 @@ const MACRO_STEPS: [StepKind; 6] = [
     StepKind::Scroll,
 ];
 
-fn actions_names() -> Vec<String> {
-    actions().into_iter().map(|(n, _)| n).collect()
+/// The last named option: what the button does in the factory profile (#1071).
+const OWN_FUNCTION: &str = "The button's own function";
+
+/// The options before the macros: `actions`, then `OWN_FUNCTION`.
+pub fn actions_names() -> Vec<String> {
+    let names = actions().into_iter().map(|(n, _)| n);
+    names.chain([OWN_FUNCTION.to_string()]).collect()
 }
 
 pub const EFFECTS: [&str; 4] = ["Off", "Fixed colour", "Colour cycle", "Breathing"];
@@ -1676,21 +1681,25 @@ impl<T: Read + Write> Session<T> {
                 let mut known = vec![*original, back, *data];
                 known.extend(left.as_ref().ok());
                 self.cut_sectors.insert(ours, known);
-                let now = match left {
-                    Ok(d) if d == *original => "its old contents",
-                    Ok(d) if d == back => "an empty macro",
-                    Ok(_) => "something else",
-                    Err(_) => "something unreadable",
+                let failed = |now| {
+                    format!(
+                        "writing the old contents back failed too ({r}); it holds {now} now; a \
+                         backup is in {}",
+                        self.backup_root.display()
+                    )
                 };
-                format!(
-                    "writing the old contents back failed too ({r}); it holds {now} now; a \
-                     backup is in {}",
-                    self.backup_root.display()
-                )
+                match left {
+                    Ok(d) if d == *original => "it holds its old contents".to_string(),
+                    Ok(d) if d == back => failed("an empty macro"),
+                    Ok(_) => failed("something else"),
+                    Err(_) => failed("something unreadable"),
+                }
             }
         };
+        // first: the banner of a small window cuts a long text at its end
         Err(io::Error::other(format!(
-            "writing Macro {n} failed: {e}; {restore}"
+            "Your changes are still on this page: press Save macro again.\nWriting Macro {n} \
+             failed: {e}; {restore}"
         )))
     }
 
@@ -2126,6 +2135,12 @@ impl<T: Read + Write> Session<T> {
         // writing (the backup and the rescan take ~290 and ~256 reads), to keep the window
         // for another tool small.
         self.check_new_macro_bindings()?;
+        // If this Save breaks off, `settle` knows the mouse by its list, which another tool may
+        // have changed since (#1137). A damaged list stops no Save.
+        let dir = self.read_sector(0)?;
+        if crc_ok(&dir) {
+            self.dir = parse_directory(&dir);
+        }
         self.check_writable()?;
         self.check_unchanged()?;
         let data = self.staged.sealed();
@@ -2194,10 +2209,16 @@ impl<T: Read + Write> Session<T> {
                          written; pick again",
                     ));
                 }
-                let written = self.write_or_restore(0, &dir, &whole, "enabling the profile");
-                if written.is_err() {
+                let written = self.write_or_restore(0, &dir, &whole, "Turning the profile on");
+                if let Err(e) = written {
                     let _ = self.reload(); // shows what the mouse holds now
-                    return written;
+                    return Err(match self.read_only {
+                        // first, as in `save`
+                        None => io::Error::other(format!(
+                            "Nothing on the mouse was damaged: pick the profile again.\n{e}"
+                        )),
+                        Some(_) => e, // the Status says what to do
+                    });
                 }
             }
         }
@@ -2208,18 +2229,22 @@ impl<T: Read + Write> Session<T> {
         switched.and(shown)
     }
 
+    /// The factory profile in the mouse's ROM.
+    fn factory_profile(&mut self) -> io::Result<Profile> {
+        let rom = parse_directory(&self.cached_sector(ROM_BASE)?);
+        match rom.first() {
+            Some(&(sector, _)) if (ROM_BASE..=ROM_BASE + self.roms).contains(&sector) => {
+                Ok(Profile(self.cached_sector(sector)?))
+            }
+            _ => Err(refuse(
+                "the mouse shows no factory settings the app can read",
+            )),
+        }
+    }
+
     /// Stages the ROM factory profile into the active profile; Save writes it.
     pub fn stage_factory(&mut self) -> io::Result<()> {
-        let rom = parse_directory(&self.read_sector(ROM_BASE)?);
-        let &(sector, _) = rom
-            .first()
-            .ok_or_else(|| io::Error::other("no ROM profile"))?;
-        if !(ROM_BASE..=ROM_BASE + self.roms).contains(&sector) {
-            return Err(io::Error::other(format!(
-                "odd ROM directory entry {sector:#06X}"
-            )));
-        }
-        self.staged = Profile(self.read_sector(sector)?);
+        self.staged = self.factory_profile()?;
         self.last_led = [FIRST_LED; ZONES];
         Ok(())
     }
@@ -2275,14 +2300,14 @@ impl<T: Read + Write> Session<T> {
     }
 
     /// What KeyMap option `n` stands for: a binding to write, or a custom word read from the
-    /// mouse (which can only stay where it is).
+    /// mouse (which can only stay where it is). Not `OWN_FUNCTION`, which each button has its own.
     fn option_target(&self, n: usize) -> Option<Result<Binding, [u8; 4]>> {
         let named = actions();
         let slots = self.macro_slot_sectors();
         if let Some((_, b)) = named.get(n) {
             return Some(Ok(*b));
         }
-        let n = n - named.len();
+        let n = n.checked_sub(actions_names().len())?;
         if n < slots.len() {
             let sector = (slots.start as usize + n) as u8;
             return Some(Ok(Binding::Macro { sector, address: 0 }));
@@ -2293,15 +2318,15 @@ impl<T: Read + Write> Session<T> {
     /// The KeyMap action of a binding word, appending it to the customs if it has no name.
     fn binding_action(&mut self, word: [u8; 4]) -> Action {
         let b = Binding::decode(&word);
-        let named = actions();
         let slots = self.macro_slot_sectors();
-        if let Some(i) = named.iter().position(|(_, x)| *x == b) {
+        if let Some(i) = actions().iter().position(|(_, x)| *x == b) {
             return Action::Named(i);
         }
+        let named = actions_names().len();
         if let Binding::Macro { sector, address: 0 } = b
             && slots.contains(&(sector as u16))
         {
-            return Action::Named(named.len() + (sector as u16 - slots.start) as usize);
+            return Action::Named(named + (sector as u16 - slots.start) as usize);
         }
         if let Some(u) = binding_usages(b) {
             return Action::Keys(u);
@@ -2313,7 +2338,7 @@ impl<T: Read + Write> Session<T> {
                 self.customs.len() - 1
             }
         };
-        Action::Named(named.len() + slots.len() + i)
+        Action::Named(named + slots.len() + i)
     }
 
     /// The KeyMap of one bank (`gshift`: the G-Shift bank) from the staged profile.
@@ -2384,6 +2409,9 @@ impl<T: Read + Write> Session<T> {
                 refuse("this mouse binds one key with modifiers, or one media key")
             })?,
             Action::Named(n) => match self.option_target(*n) {
+                None if *n == actions().len() => {
+                    Binding::decode(&self.factory_profile()?.binding_word(i, gshift))
+                }
                 Some(Ok(b @ Binding::Macro { sector, .. })) => {
                     // Re-applying the binding a button has is a no-op (#24 caution 2).
                     if b == current {
@@ -3048,8 +3076,9 @@ impl<T: Read + Write> Session<T> {
         let buttons = Control::new("buttons", "Buttons", self.key_map(false)).group("Buttons");
         // the Status that says so is at the top, out of view here
         v.push(buttons.help(
-            "Changes wait until you press Save to mouse at the top of the page. A key combination \
-             is one key with any of Ctrl, Shift, Alt and Win, or a single media key.",
+            "Changes wait until you press Save to mouse at the top of the page. \"The button's own \
+             function\" puts a button back. A key combination is one key with any of Ctrl, Shift, \
+             Alt and Win, or a single media key.",
         ));
         if self.gshift {
             let bank = self.key_map(true);
@@ -3070,7 +3099,9 @@ impl<T: Read + Write> Session<T> {
         }
         let macros = Control::new("macros", "Macros", macros).group("Macros");
         v.push(macros.help(
-            "Mouse buttons: 1 is left, 2 right, 3 middle, 4 back and 5 forward. A key or \
+            "A saved macro is on the mouse at once. To use it, put it on a button under Buttons, \
+             then press Save to mouse. \
+             Mouse buttons: 1 is left, 2 right, 3 middle, 4 back and 5 forward. A key or \
              button that is pressed needs a release after it.",
         ));
         if let Some(dir) = &self.shown_backup {
@@ -4892,6 +4923,65 @@ mod tests {
         assert_eq!(st.borrow_mut().sectors[&1][..], P2[..]);
     }
 
+    /// #1071: each button gets what the ROM's profile has for it, in its own bank, and Save alone
+    /// writes it.
+    #[test]
+    fn a_buttons_own_function_is_the_factory_profiles() {
+        let own = Action::Named(actions().len());
+        // the factory's G-Shift bank has nothing on G7; here it has, to tell the banks apart
+        let (mut s, st, _tmp) = session_with("own", |f| {
+            let rom = f.sectors.get_mut(&0x0101).unwrap();
+            rom[P_GSHIFT + 6 * 4..][..4].copy_from_slice(&Binding::Mouse(0x04).encode());
+        });
+        let Kind::KeyMap { options, .. } = s.key_map(false) else {
+            panic!()
+        };
+        assert_eq!(options[actions().len()], OWN_FUNCTION);
+        let rom = Profile(st.borrow().sectors[&0x0101]);
+        for (map, gshift) in [("buttons", false), ("gshift_buttons", true)] {
+            for i in 0..BUTTONS {
+                if gshift || i > 0 {
+                    let other = Action::Keys(vec![0x0007_0004]);
+                    s.set(map, &Value::Action(i, other)).unwrap();
+                    assert_ne!(
+                        s.staged.binding_word(i, gshift),
+                        rom.binding_word(i, gshift)
+                    );
+                }
+                s.set(map, &Value::Action(i, own.clone())).unwrap();
+                let (now, want) = (
+                    s.staged.binding_word(i, gshift),
+                    rom.binding_word(i, gshift),
+                );
+                assert_eq!(Binding::decode(&now), Binding::decode(&want), "{map} {i}");
+            }
+        }
+        let Kind::KeyMap { actions: shown, .. } = s.key_map(false) else {
+            panic!()
+        };
+        assert!(!shown.contains(&Some(own)), "each shows what it does");
+        assert!(no_writes(&st));
+        s.save().unwrap();
+        assert!(crc_ok(&st.borrow().sectors[&1]));
+        assert_eq!(st.borrow().sectors[&0x0101], rom.0, "only read");
+    }
+
+    #[test]
+    fn without_a_factory_profile_a_button_stays_as_it_is() {
+        for dir in [[0xFF; 4], [0x00, 0x02, 0x01, 0xFF]] {
+            let (mut s, st, _tmp) = session_with("no-own", |f| {
+                f.sectors.get_mut(&ROM_BASE).unwrap()[..4].copy_from_slice(&dir);
+            });
+            let before = s.staged.clone();
+            let own = Value::Action(6, Action::Named(actions().len()));
+            let e = s.set("buttons", &own).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
+            assert!(e.to_string().contains("no factory settings"), "{e}");
+            assert!(s.set("factory", &Value::Trigger).is_err());
+            assert!(s.staged == before && no_writes(&st));
+        }
+    }
+
     fn no_writes(st: &Rc<RefCell<State>>) -> bool {
         !st.borrow()
             .log
@@ -6416,6 +6506,43 @@ mod tests {
         assert_eq!(m.dpi1(1), 1200);
     }
 
+    /// Another tool turned a profile on after the app had read the list: a Save that breaks off is
+    /// repaired all the same (#1137).
+    #[test]
+    fn a_cut_off_save_is_repaired_after_another_tool_changed_the_list() {
+        let mut m = Cabled::new("cut-new-list");
+        m.press("dpi1@1", Value::Number(1200.0)).unwrap();
+        let before = list(&m);
+        enable_in_directory(m.mouse.0.borrow_mut().sectors.get_mut(&0).unwrap(), 2).unwrap();
+        assert_ne!(list(&m), before);
+        m.mouse.0.borrow_mut().fail_writes = true;
+        m.press("save@1", Value::Trigger).unwrap_err();
+        m.mouse.0.borrow_mut().fail_writes = false;
+        let new = m.session.as_ref().unwrap().staged.sealed();
+        half(&mut m.mouse.0.borrow_mut(), new);
+        assert!(says(&mut m).contains("cut off"));
+        m.press("save@1", Value::Trigger).unwrap();
+        assert_eq!((says(&mut m).as_str(), m.dpi1(1)), ("Saved", 1200));
+    }
+
+    /// The list only serves a repair: a damaged one stops no Save, one that can't be read does,
+    /// before anything is written (#1137).
+    #[test]
+    fn a_save_with_a_damaged_or_unreadable_list() {
+        let mut m = Cabled::new("save-bad-list");
+        m.press("dpi1@1", Value::Number(1200.0)).unwrap();
+        m.page();
+        let unread: Trigger = Box::new(|f| f.fail_after_reads = Some((0, HW_ERROR)));
+        m.mouse.0.borrow_mut().trigger = Some((0, unread));
+        let from = sent(&m);
+        m.press("save@1", Value::Trigger).unwrap_err();
+        assert!(m.mouse.0.borrow().trigger.is_none(), "never fired");
+        assert_eq!(writes(&m, from), []);
+        m.mouse.0.borrow_mut().sectors.get_mut(&0).unwrap()[3] ^= 0xFF;
+        m.press("save@1", Value::Trigger).unwrap();
+        assert_eq!(m.dpi1(1), 1200);
+    }
+
     // both the Save and the write-back refused, with the connection still up
     #[test]
     fn a_failed_write_back_is_repaired_without_a_dropout() {
@@ -6538,6 +6665,10 @@ mod tests {
         m.mouse.0.borrow_mut().cut_writes = true;
         let e = m.press("profile", Value::Index(1)).unwrap_err().to_string();
         assert!(e.contains("A backup is in"), "{e}");
+        assert!(
+            !e.contains("Nothing on the mouse was damaged"),
+            "the list wasn't seen: {e}"
+        );
         m.mouse.0.borrow_mut().cut_writes = false;
         m.drop_out(|f| after(f, new));
         m
@@ -6665,22 +6796,61 @@ mod tests {
     fn damage_shows_at_once_when_the_connection_stays() {
         let mut m = Cabled::new("list-here");
         m.page();
-        m.mouse.0.borrow_mut().fail_writes = true;
-        m.press("profile", Value::Index(1)).unwrap_err();
+        let before = list(&m);
+        // the next step first while the list is whole: both writes refused, or written back
+        let next = "Nothing on the mouse was damaged: pick the profile again.\nTurning the profile on \
+                    failed: ";
+        for refused in [true, false] {
+            let mut f = m.mouse.0.borrow_mut();
+            (f.fail_writes, f.corrupt_next_write) = (refused, !refused);
+            drop(f);
+            let e = m.press("profile", Value::Index(1)).unwrap_err().to_string();
+            assert!(e.starts_with(next), "{e}");
+            assert_eq!(e.contains("back failed too"), refused, "{e}");
+            m.mouse.0.borrow_mut().fail_writes = false;
+            assert_eq!(says(&mut m), "Saved", "the old list is intact");
+            assert_eq!(list(&m), before);
+        }
+        // a broken one doesn't get it: the last of a pick's reads is the reload's
+        fn at_read(n: usize) -> Option<(u16, Trigger)> {
+            Some(match n {
+                1 => (0, Box::new(|f| f.sectors.get_mut(&0).unwrap()[3] ^= 0xFF)),
+                _ => (0, Box::new(move |f| f.trigger = at_read(n - 1))),
+            })
+        }
+        let starts = |l: &&(u16, u8, Vec<u8>)| {
+            (l.0, l.1) == (F_ONBOARD_PROFILES, 5) && l.2[..4] == [0, 0, 0, 0]
+        };
+        let old = m.mouse.0.borrow().sectors[&0];
+        let mut reads = 0;
+        for broken in [false, true] {
+            let from = sent(&m);
+            m.mouse.0.borrow_mut().fail_writes = true;
+            m.mouse.0.borrow_mut().trigger = if broken { at_read(reads) } else { None };
+            let e = m.press("profile", Value::Index(1)).unwrap_err().to_string();
+            assert!(m.mouse.0.borrow().trigger.is_none(), "never fired");
+            assert_eq!(e.starts_with(next), !broken, "{e}");
+            assert!(e.contains("Turning the profile on failed: "), "{e}");
+            let f = m.mouse.0.borrow();
+            reads = f.log[from..].iter().filter(starts).count();
+        }
+        m.mouse.0.borrow_mut().sectors.insert(0, old);
         m.mouse.0.borrow_mut().fail_writes = false;
-        assert_eq!(says(&mut m), "Saved", "the old list is intact");
+        m.page();
+        m.press("profile", Value::Index(1)).unwrap(); // and it's true
+        assert_eq!(m.mouse.0.borrow().current, 2);
 
-        // a Save's damage, after another program changed the list of profiles
+        // a Save's damage, and another program changes the list of profiles after it
         let mut m = Cabled::new("cut-list-changed");
         m.press("dpi1@1", Value::Number(1200.0)).unwrap();
         let old = m.session.as_ref().unwrap().flash.dpi(0) as f32;
+        m.mouse.0.borrow_mut().fail_writes = true;
+        m.press("save@1", Value::Trigger).unwrap_err();
         {
             let mut f = m.mouse.0.borrow_mut();
             enable_in_directory(f.sectors.get_mut(&0).unwrap(), 5).unwrap();
-            f.fail_writes = true;
+            f.fail_writes = false;
         }
-        m.press("save@1", Value::Trigger).unwrap_err();
-        m.mouse.0.borrow_mut().fail_writes = false;
         let new = m.session.as_ref().unwrap().staged.sealed();
         half(&mut m.mouse.0.borrow_mut(), new);
         for _ in 0..2 {
@@ -8376,28 +8546,39 @@ mod tests {
     #[test]
     fn a_failed_macro_write_leaves_a_sealed_sector() {
         // An erased sector goes back as the sealed empty macro, never as raw FF (caution 5).
+        // The next step comes first each time (#1136).
+        let again = |n| {
+            format!(
+                "Your changes are still on this page: press Save macro again.\nWriting Macro {n} \
+                 failed: "
+            )
+        };
         let (mut s, st, _tmp) = session("macro-restore");
         st.borrow_mut().corrupt_next_write = true;
         let e = s.write_macro_sector(6, &sealed_macro(&TYPE_A), &[0xFF; SECTOR_SIZE]);
-        assert!(e.unwrap_err().to_string().contains("empty macro again"));
+        let e = e.unwrap_err().to_string();
+        assert!(e.starts_with(&again(1)), "{e}");
+        assert!(e.ends_with("it holds an empty macro again"), "{e}");
         assert_eq!(st.borrow().sectors[&6], sealed_macro(&[]));
         // A sealed sector goes back byte for byte.
         let old = sealed_macro(&TYPE_A[..1]);
         st.borrow_mut().sectors.insert(7, old);
         st.borrow_mut().corrupt_next_write = true;
         let e = s.write_macro_sector(7, &sealed_macro(&TYPE_A), &old);
-        assert!(
-            e.unwrap_err()
-                .to_string()
-                .contains("old contents were written back")
-        );
+        let e = e.unwrap_err().to_string();
+        assert!(e.starts_with(&again(2)), "{e}");
+        assert!(e.ends_with("the old contents were written back"), "{e}");
         assert_eq!(st.borrow().sectors[&7], old);
         // Both writes failing: the error says what the sector holds now.
         st.borrow_mut().fail_writes = true;
-        let e = s
-            .write_macro_sector(7, &sealed_macro(&TYPE_A), &old)
-            .unwrap_err();
-        assert!(e.to_string().contains("holds its old contents now"), "{e}");
+        let e = s.write_macro_sector(7, &sealed_macro(&TYPE_A), &old);
+        let e = e.unwrap_err().to_string();
+        assert!(e.starts_with(&again(2)), "{e}");
+        assert!(e.ends_with("; it holds its old contents"), "{e}");
+        assert!(!e.contains("back failed"), "{e}");
+        let e = s.write_macro_sector(8, &sealed_macro(&TYPE_A), &[0xFF; SECTOR_SIZE]);
+        let e = e.unwrap_err().to_string();
+        assert!(e.ends_with("; it holds its old contents"), "{e}");
     }
 
     /// The fake mouse, like the real one (#202's sitting), stores a sector without a CRC but

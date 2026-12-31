@@ -14,6 +14,7 @@ export {
     Backend,
     Tray,
     DropDowns,
+    Theme,
 }
 // The "Scenes" entry at the top of the device list (#76), styled like a device item.
 component ScenesItem inherits Rectangle {
@@ -223,6 +224,12 @@ component StateBanner inherits Banner {
         property <bool> scrolls: message.preferred-height > pane.height;
 
         pane := ScrollPane {
+            // one banner serves every device: each message starts at its first line (#1128)
+            property <string> shown: device.id + device.message;
+            changed shown => {
+                self.back-to(0px);
+            }
+
             message := VerticalLayout {
                 // see the device page: the preferred height keeps every line
                 min-height: self.preferred-height;
@@ -315,21 +322,24 @@ component DevicePage inherits VerticalLayout {
         device: root.device;
     }
 
-    ScrollPane {
+    pane := ScrollPane {
         turns: root.turns;
         // one page serves every device: another one starts at its top (a refresh keeps the id)
         property <string> shown: device.id;
         content-y <=> Backend.page-y;
+        content-x <=> Backend.page-x;
         property <int> kept: Backend.kept;
         changed kept => {
             self.back-to(Backend.kept-y);
         }
         init => {
             self.content-y = 0; // the last page's, through page-y
+            self.content-x = 0;
             Backend.forget-focus();
         }
         changed shown => {
             self.back-to(0px); // the last page may still glide from a touchpad
+            self.content-x = 0;
             Backend.forget-focus();
         }
         changed y => {
@@ -343,8 +353,23 @@ component DevicePage inherits VerticalLayout {
             alignment: start;
             spacing: 6px;
             padding-right: Theme.pad;
-            for c[i] in device.controls: VerticalLayout {
+            for c[i] in device.controls: row := VerticalLayout {
                 spacing: 6px;
+                // The action pressed last stays in its place when rows above it change height, as
+                // a macro does that is read again after a reset. Only while it has the focus; not
+                // when the user edits the macro, as those buttons would move away from the pointer.
+                property <bool> held: Backend.pressed == root.device.id + "/" + c.id && Backend.focused == Backend.pressed && !Backend.macro-edit.dirty;
+                property <length> at: row.y + control-row.y;
+                property <length> was: -1px; // `at` before, once it's held
+                changed held => {
+                    was = held ? at : -1px;
+                }
+                changed at => {
+                    if held && was >= 0px && pane.shows(was, control-row.height) {
+                        pane.shift(was - at);
+                    }
+                    was = held ? at : -1px;
+                }
                 if c.group != "" && (i == 0 || device.controls[i - 1].group != c.group): Text {
                     text: c.group;
                     font-size: 1.25rem;
@@ -358,7 +383,7 @@ component DevicePage inherits VerticalLayout {
                     color: Theme.text;
                     wrap: word-wrap;
                 }
-                ControlRow {
+                control-row := ControlRow {
                     device: root.device.id;
                     control: c;
                 }
@@ -378,12 +403,18 @@ component DevicePage inherits VerticalLayout {
 
 export component AppWindow inherits Window {
     title: "RGB GUI";
+    icon: @image-url("../../packaging/rgbgui-48.png"); // X11 only: Wayland takes it from the menu entry
     preferred-width: 1100px;
-    preferred-height: 720px;
+    preferred-height: 670px; // with a title bar and a panel it fits a screen of 1366x768
+    // for `fit_screen`
+    out property <length> usual-width: self.preferred-width;
+    out property <length> usual-height: self.preferred-height;
     min-width: 960px;
-    min-height: 520px;
+    min-height: 440px;
     background: Theme.page;
     private property <string> notice-title: "Problem with your saved settings";
+    in property <length> text-size; // GNOME's text size (#989), 0 for the desktop font's own
+    default-font-size: root.text-size;
     // Something above the page's controls came or went and moved them (#436): the mouse does
     // nothing there for half a second, or the second click of two would press what moved under
     // it. Keys, assistive tech and the wheel work at once.
@@ -392,6 +423,7 @@ export component AppWindow inherits Window {
         running: false;
         triggered => {
             self.running = false;
+            DropDowns.paused = false;
         }
     }
 
@@ -401,9 +433,14 @@ export component AppWindow inherits Window {
     // for the e2e test: a press it loses by accident would leave a check empty
     out property <int> ignored-presses;
 
+    // for `bring_forward`
+    out property <length> least-width: self.min-width;
+    out property <length> least-height: self.min-height;
+
     function moved() {
         pause.start();
         pause.restart(); // a second move while it runs
+        DropDowns.paused = true;
     }
 
     // a macro is recorded only while its page shows (#550)
@@ -419,6 +456,7 @@ export component AppWindow inherits Window {
     // where a drop-down's list has room (#232)
     init => {
         DropDowns.window-height = self.height;
+        DropDowns.window-width = self.width;
     }
 
     HorizontalLayout {
@@ -538,7 +576,7 @@ export component AppWindow inherits Window {
                 about-button := Button {
                     text: "About RGB GUI";
                     clicked => {
-                        about-button.focus(); // see fit-combobox.slint, show-list
+                        about-button.focus(); // see fit-combobox.slint, show-list, and #470
                         about.show();
                     }
                 }
@@ -664,13 +702,12 @@ export component AppWindow inherits Window {
         accessible-live-region: polite;
     }
 
-    // It's centred when opened; close it on a resize rather than leave Close off-screen.
-    changed width => {
-        about.close();
-    }
     changed height => {
-        about.close();
         DropDowns.window-height = self.height;
+    }
+
+    changed width => {
+        DropDowns.window-width = self.width;
     }
 
     about := PopupWindow {
@@ -687,6 +724,43 @@ export component AppWindow inherits Window {
             close => {
                 about.close();
             }
+        }
+    }
+
+    // A click in a list or a question has closed it (#1118): a double click's second one would
+    // press what lay underneath. So the mouse does nothing until it has moved away, or for half a
+    // second. Keys, assistive tech and the wheel work at once.
+    if DropDowns.clicked: TouchArea {
+        // off, it passes the press on that has just switched it off
+        enabled: DropDowns.clicked;
+        property <bool> seen;
+        property <length> from-x;
+        property <length> from-y;
+        pointer-event(e) => {
+            if e.kind == PointerEventKind.down {
+                // A tap under Wayland comes without a move before it (#1170). A finger's second
+                // tap at the same place can be further off than a mouse's click.
+                if seen && (abs(self.mouse-x - from-x) > 40px || abs(self.mouse-y - from-y) > 40px) {
+                    DropDowns.clicked = false;
+                } else {
+                    root.ignored-presses += 1;
+                }
+            } else if !seen {
+                seen = true;
+                from-x = self.mouse-x;
+                from-y = self.mouse-y;
+            } else if abs(self.mouse-x - from-x) > 8px || abs(self.mouse-y - from-y) > 8px {
+                DropDowns.clicked = false;
+            }
+        }
+    }
+
+    // not in the guard, which starts to exist only with the next frame or event
+    Timer {
+        interval: 500ms;
+        running: DropDowns.clicked;
+        triggered => {
+            DropDowns.clicked = false;
         }
     }
 
