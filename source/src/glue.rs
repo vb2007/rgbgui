@@ -1189,6 +1189,7 @@ pub fn connect(ui: &AppWindow) -> Connection {
             _ => None,
         };
         let banner = message_shown(&ui);
+        let away = shown_device(&ui).and_then(|d| away(&d));
         let running: Vec<SharedString> = devices.iter().filter(uploading).map(|d| d.id).collect();
         let (was_above, at) = (above(&ui), place(&ui));
         match update {
@@ -1276,6 +1277,7 @@ pub fn connect(ui: &AppWindow) -> Connection {
             (device == id.as_str() && !message.is_empty())
                 .then(|| format!("{title}: {message}").into())
         });
+        let said = said.or_else(|| back(away?, &shown_device(&ui)?));
         if let Some(said) = said {
             let backend = ui.global::<Backend>();
             if backend.get_applied() == said {
@@ -1572,12 +1574,40 @@ fn close_when_drained(ui: &AppWindow, link: &Arc<Mutex<Link>>) {
     }
 }
 
-/// The device on the page and its banner's state and message.
-fn message_shown(ui: &AppWindow) -> Option<(SharedString, DeviceState, SharedString)> {
+/// The device on the page.
+fn shown_device(ui: &AppWindow) -> Option<Device> {
     let backend = ui.global::<Backend>();
     let selected = index(backend.get_selected());
     let d = backend.get_devices().row_data(selected)?;
-    (!backend.get_scenes_page()).then_some((d.id, d.state, d.message))
+    (!backend.get_scenes_page()).then_some(d)
+}
+
+/// The device on the page and its banner's state and message.
+fn message_shown(ui: &AppWindow) -> Option<(SharedString, DeviceState, SharedString)> {
+    shown_device(ui).map(|d| (d.id, d.state, d.message))
+}
+
+/// The device, if the user may be waiting for it: its id, and whether it's unplugged. The other
+/// kind has a "Status" line, which the headset has only while it's off.
+fn away(d: &Device) -> Option<(SharedString, bool)> {
+    let unplugged = d.state == DeviceState::Disconnected && !d.reading;
+    (unplugged || has_status(d)).then(|| (d.id.clone(), unplugged))
+}
+
+fn has_status(d: &Device) -> bool {
+    d.controls.iter().any(|c| c.id == "status")
+}
+
+/// What a screen reader hears once a device that was `away` can be used again. Nothing while only
+/// its receiver is back and the device itself is still off: then nothing of its own can be set.
+fn back((id, unplugged): (SharedString, bool), now: &Device) -> Option<SharedString> {
+    let own = |c: &Control| c.kind != ControlKind::Readout && c.id != rgbgui::restore::TOGGLE;
+    (now.id == id
+        && now.state == DeviceState::Ok
+        && !now.reading
+        && (unplugged || !has_status(now))
+        && now.controls.iter().any(|c| own(&c) && !c.disabled))
+    .then(|| format!("{}: ready again", now.name).into())
 }
 
 /// The device whose action this reply answers, and what a screen reader hears if the reply shows
@@ -3526,6 +3556,56 @@ mod tests {
         );
         assert_eq!(said(gone(false), state(Ok, false, "Unsaved changes")), None);
         assert_eq!(said(gone(true), state(Ok, false, lights)), None, "first");
+    }
+
+    #[test]
+    fn a_device_that_is_back_is_said() {
+        let state = |state, reading, ids: &[&str]| Device {
+            id: "d".into(),
+            name: "D".into(),
+            state,
+            reading,
+            controls: super::model(
+                (ids.iter())
+                    .map(|&id| {
+                        let kind = match id {
+                            "status" => Kind::Readout("Headset off".into()),
+                            _ => Kind::Toggle(None),
+                        };
+                        let c = model::Control::new(id, id, kind);
+                        control(if id == "greyed" {
+                            c.unavailable(Some("off"))
+                        } else {
+                            c
+                        })
+                    })
+                    .collect::<Vec<_>>(),
+            ),
+            ..Default::default()
+        };
+        let said = |before: Device, after: Device| back(away(&before)?, &after).map(String::from);
+        use DeviceState::{Disconnected, Error, Ok, Refused};
+        let ready = Some("D: ready again".to_string());
+        let on = || state(Ok, false, &["light"]);
+        let off = || state(Ok, false, &["status", rgbgui::restore::TOGGLE]);
+        let unplugged = |reading| state(Disconnected, reading, &["light"]);
+        assert_eq!(said(unplugged(false), on()), ready);
+        assert_eq!(said(off(), on()), ready, "the headset is on again");
+        assert_eq!(said(unplugged(false), off()), None, "its receiver alone");
+        assert_eq!(said(unplugged(false), state(Ok, false, &["greyed"])), None);
+        assert_eq!(said(unplugged(true), on()), None, "the app's start");
+        assert_eq!(said(unplugged(false), unplugged(false)), None);
+        assert_eq!(said(on(), on()), None);
+        for ended in [Refused, Error] {
+            assert_eq!(said(state(ended, false, &["light"]), on()), None);
+        }
+        let saved = || state(Ok, false, &["status", "light"]);
+        assert_eq!(said(saved(), saved()), None, "a mouse always has one");
+        let other = Device {
+            id: "e".into(),
+            ..on()
+        };
+        assert_eq!(said(unplugged(false), other), None, "another page");
     }
 
     #[test]

@@ -6358,7 +6358,15 @@ async fn gone(ui: &AppWindow, connection: &crate::glue::Connection) {
         })
         .await;
     }
+    // back again: said once
     unplugged.store(false, Relaxed);
+    refresh();
+    let heard = || backend.get_applied();
+    until("back, said", || heard() == "Mock Mouse: ready again").await;
+    backend.set_applied("".into());
+    refresh();
+    barrier(ui).await;
+    assert_eq!(heard(), "");
 }
 
 /// A value of another kind for this control of the mock keyboard, which refuses it.
