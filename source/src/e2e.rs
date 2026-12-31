@@ -2050,6 +2050,7 @@ async fn uploads_and_large_font_steps() {
     })
     .await;
     assert_eq!(q().text, "set");
+    assert_eq!(backend.get_applied(), "DKS actions: applied to 1 key");
     let shown = backend.get_grid_edit();
     assert!(!shown.dirty);
     // Another control's reply leaves the cells' model alone: a new one lays the whole page out
@@ -2067,6 +2068,10 @@ async fn uploads_and_large_font_steps() {
         !e.dirty && e.cells.row_data(0) == Some(1),
         "Discard kept the edit"
     );
+    until("Discard, said", || {
+        backend.get_applied() == "Changes discarded"
+    })
+    .await;
     // The last column offers only None and Tap: three Downs through its list stop at Tap
     // (through all four options they'd reach Keep holding).
     element(&ui, "mock:keyboard/dks/15/0/3")
@@ -2366,6 +2371,11 @@ async fn scenes_and_scrolling_steps() {
     let refusal = || ui.global::<Backend>().get_scene_save_error();
     until("refused", || !refusal().is_empty()).await;
     until("no Saved", || !says_saved()).await;
+    // the same refusal once more is said again (#1210)
+    let said = || ui.global::<Backend>().get_applied();
+    assert_ne!(said(), refusal());
+    press(&ui, "scenes/save");
+    until("refused again, said", || said() == refusal()).await;
     std::fs::write(&conf, as_saved).unwrap();
     press(&ui, "scenes/save");
     until("saved after all", says_saved).await;

@@ -1095,7 +1095,7 @@ fn scenes_page(ui: &AppWindow, link: &Arc<Mutex<Link>>, state: &Arc<Mutex<TraySt
                 r();
                 b.invoke_say(format!("{name}: saved").into());
             }
-            Err(e) => b.set_scene_save_error(e.into()),
+            Err(e) => scene_refused(&b, e.into()),
         }
     });
     let (weak, st, r) = (ui.as_weak(), state.clone(), refresh.clone());
@@ -1113,9 +1113,10 @@ fn scenes_page(ui: &AppWindow, link: &Arc<Mutex<Link>>, state: &Arc<Mutex<TraySt
                 r();
                 b.invoke_say(format!("{name}: deleted").into());
             }
-            Err(e) => ui
-                .global::<Backend>()
-                .set_scene_save_error(format!("Couldn't delete {name:?}: {e}").into()),
+            Err(e) => scene_refused(
+                &ui.global::<Backend>(),
+                format!("Couldn't delete {name:?}: {e}").into(),
+            ),
         }
     });
     let st = state.clone();
@@ -1615,6 +1616,16 @@ fn back((id, unplugged): (SharedString, bool), now: &Device) -> Option<SharedStr
     .then(|| format!("{}: ready again", now.name).into())
 }
 
+/// Shows why a scene wasn't saved or deleted. The text is spoken when it changes; the same one once
+/// more is said here.
+fn scene_refused(backend: &Backend, why: SharedString) {
+    if backend.get_scene_save_error() == why {
+        backend.invoke_say(why);
+    } else {
+        backend.set_scene_save_error(why);
+    }
+}
+
 /// The device whose action this reply answers, and what a screen reader hears if the reply shows
 /// no other result: nothing after a refusal, which the banner says. An action's reply comes when
 /// it has ended; uploads, whose reply only says that they started, aren't of this kind.
@@ -1645,6 +1656,8 @@ fn macro_saved(
 /// and also where the row with it is out of sight, below the button at the page's end. Nothing
 /// when it was refused before it began: the banner says why, and the row still has the result of
 /// the one before. Call it before the update reaches `shown`.
+/// A factory reset that worked is said here too: it takes a minute, so another page may be open,
+/// and the line that changes with it, "Reset is off", sounds as if it hadn't.
 fn restore_ended(
     shown: &ModelRc<Device>,
     target: Option<&str>,
@@ -1653,6 +1666,9 @@ fn restore_ended(
     let Update::Device(d) = update else {
         return None;
     };
+    if target == Some("factory_reset") {
+        return action_done(target, update).map(|(_, said)| said);
+    }
     let line = |id: &str| {
         let c = d.controls.iter().find(|c| c.id == id)?;
         match &c.kind {
@@ -2032,6 +2048,9 @@ struct Link {
     abandon: bool,
 }
 
+/// Said after a "Fill all" of the keys while its colours are only on the page.
+const NOT_SENT: &str = "; Apply key colours sends them";
+
 /// One "Apply to selected keys": a run of per-key writes to one device (key-map actions, or
 /// one value for several keys). A refusal in it stays on the banner while the rest of the batch
 /// runs, so the next key's success doesn't hide it, and after that until a later command
@@ -2219,7 +2238,7 @@ impl Link {
         let plural = if n == 1 { "" } else { "s" };
         // the AK820, the one real device with such keys, has none of it until then
         let then = match control.kind {
-            ControlKind::PerKey => "; Apply key colours sends them",
+            ControlKind::PerKey => NOT_SENT,
             _ => "",
         };
         self.batch_says(
@@ -2341,6 +2360,14 @@ impl Link {
                             {
                                 self.applied.push_str("; Save to mouse stores it");
                             }
+                            // The colours the keys had already leave nothing to apply. Not asked
+                            // of Apply: it's also off for 10 s after an upload.
+                            let discard = |c: &model::Control| {
+                                c.enabled && c.id.split('@').next() == Some("keys_discard")
+                            };
+                            if !d.controls.iter().any(discard) {
+                                self.applied = self.applied.replace(NOT_SENT, "");
+                            }
                         }
                     }
                 }
@@ -2434,18 +2461,20 @@ fn grid_callbacks(
         let Some(control) = f(&view.device, &view.control).filter(|c| !c.disabled) else {
             return;
         };
-        if let Some((d, c, value)) = s.apply(&control) {
+        if let (Some((d, c, value)), Some(ui)) = (s.apply(&control), weak.upgrade()) {
+            let backend = ui.global::<Backend>();
+            backend.set_applied("".into()); // see on_set_selected_keys
             let mut link = l.lock().unwrap();
             link.set(&d, &c, value);
             let seq = link.sent;
+            link.batch(&d, seq);
+            link.batch_says(&d, format!("{}: applied to 1 key", control.spoken));
             s.sending(seq);
-            if let Some(ui) = weak.upgrade() {
-                mark_pending(&ui.global::<Backend>().get_devices(), &link);
-            }
+            mark_pending(&backend.get_devices(), &link);
         }
         p(&s);
     });
-    let (s, p) = (state.clone(), publish);
+    let (s, p, weak) = (state.clone(), publish, ui.as_weak());
     backend.on_grid_discard(move || {
         let mut s = s.lock().unwrap();
         let view = s.view();
@@ -2453,6 +2482,11 @@ fn grid_callbacks(
             s.discard(&control);
         }
         p(&s);
+        // not while an Apply runs: then nothing was dropped
+        if let (true, false, Some(ui)) = (view.dirty, s.view().dirty, weak.upgrade()) {
+            ui.global::<Backend>()
+                .invoke_say("Changes discarded".into());
+        }
     });
     backend.on_grid_names(|options, indices| {
         model(
@@ -3661,6 +3695,20 @@ mod tests {
         assert!(said(restore, reply("d", error(), &stopped)).is_some());
         let ak820 = include_str!("devices/ajazz_ak820_max.rs");
         assert!(ak820.contains("\"factory_restore\""), "renamed?");
+        // a factory reset, on any page and before the line that changes with it (#1210)
+        let reset = |status| {
+            let mut state = reply(
+                "elsewhere",
+                status,
+                &[("reset_unrestored", "Reset is off", "x")],
+            );
+            let action = model::Control::new("factory_reset", "Factory reset", Kind::Action);
+            state.controls.push(action);
+            said(Some("factory_reset"), state)
+        };
+        assert_eq!(reset(ok()).unwrap(), "Factory reset: done");
+        assert_eq!(reset(error()), None);
+        assert!(ak820.contains("\"factory_reset\""), "renamed?");
         // the reply to another control, or to none that's known
         assert_eq!(said(Some("effect"), reply("d", ok(), &same)), None);
         assert_eq!(said(None, reply("d", ok(), &same)), None);
@@ -5671,6 +5719,34 @@ mod tests {
             link.batches["keyboard"].applied,
             "Key colours: filled 2 keys; Apply key colours sends them"
         );
+        // what is said once it has run: nothing to apply if the keys had that colour already
+        for (id, enabled, said) in [
+            ("keys_discard", false, "Key colours: filled 2 keys"),
+            (
+                "keys_discard@2",
+                true,
+                "Key colours: filled 2 keys; Apply key colours sends them",
+            ),
+        ] {
+            link.batches.clear();
+            link.fill("keyboard", &keys, rgb(Color::from_rgb_u8(0, 0, 255)));
+            let discard = model::Control {
+                enabled,
+                ..model::Control::new(id, "Discard key colours", Kind::Action)
+            };
+            link.replied(&Update::Device(worker::DeviceState {
+                id: "keyboard".into(),
+                name: String::new(),
+                kind: model::DeviceKind::Keyboard,
+                status: Status::Ok,
+                unsent: false,
+                unsaved: None,
+                controls: vec![discard],
+                seq: link.sent,
+                version: 0,
+            }));
+            assert_eq!(std::mem::take(&mut link.applied), said);
+        }
     }
 
     /// From rgbgui-92: a refusal in the middle of an "Apply to selected keys" stays on the
