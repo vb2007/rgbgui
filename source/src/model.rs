@@ -852,8 +852,9 @@ pub trait Device: Send {
     }
     /// Shows a scene's planned changes (#198). Default: one `set` per change, in order, stopping
     /// at the first failure. A driver that can write a whole look at once overrides it, with the
-    /// same contract: on `Err((i, e))`, exactly `changes[..i]` reached the device, and `e` is the
-    /// device's own error. Presses never reach it (`scene::run` refuses them first).
+    /// same contract: on `Err((i, e))`, `changes[..i]` reached the device, a later one that did
+    /// too is sent again when it's set again, and `e` is the device's own error. Presses never
+    /// reach it (`scene::run` refuses them first).
     fn apply_scene(&mut self, changes: &[(String, Value)]) -> Result<(), (usize, io::Error)> {
         for (i, (control, value)) in changes.iter().enumerate() {
             self.set(control, value).map_err(|e| (i, e))?;
