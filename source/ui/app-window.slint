@@ -446,6 +446,7 @@ export component AppWindow inherits Window {
     // where a drop-down's list has room (#232)
     init => {
         DropDowns.window-height = self.height;
+        DropDowns.window-width = self.width;
     }
 
     HorizontalLayout {
@@ -693,6 +694,10 @@ export component AppWindow inherits Window {
 
     changed height => {
         DropDowns.window-height = self.height;
+    }
+
+    changed width => {
+        DropDowns.window-width = self.width;
     }
 
     about := PopupWindow {

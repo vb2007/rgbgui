@@ -3,7 +3,7 @@ import { Theme } from "../theme.slint";
 import { ConfirmBody } from "../confirm-popup.slint";
 import { Edged } from "../edge.slint";
 import { Backend } from "../model.slint";
-import { FitComboBox } from "fit-combobox.slint";
+import { DropDowns, FitComboBox } from "fit-combobox.slint";
 
 // A preview frame: the picture at a whole-pixel scale, or a note when there is none.
 component Preview inherits VerticalLayout {
@@ -205,7 +205,7 @@ export component PicturePicker inherits VerticalLayout {
 
     // Cancel has the focus: an upload replaces what the slot holds, for good.
     confirm := PopupWindow {
-        width: max(26rem, confirm-body.min-width);
+        width: min(DropDowns.room-x, max(26rem, confirm-body.min-width));
         height: confirm-body.preferred-height;
         close-policy: close-on-click-outside;
         forward-focus: cancel;

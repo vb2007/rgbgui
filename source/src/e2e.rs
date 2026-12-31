@@ -3884,9 +3884,15 @@ fn resize(ui: &AppWindow, width: u32, height: u32) {
     crate::glue::keep_place(ui, was);
 }
 
+fn desktop_font(px: Option<f32>) {
+    let size = px.map(i_slint_core::lengths::LogicalLength::new);
+    i_slint_core::with_existing_context(|c| c.set_platform_default_font_size(size)).unwrap();
+}
+
 /// A resize closes whatever pop-up is open (#1039): Slint leaves most where they were, so below the
 /// window's new edge one would still have the keyboard. The focus goes back to what opened it, which
 /// stays in sight, and the page moves only for that. With the macro editor open and a GIF loaded.
+/// The questions and the list of keys also fit a narrow tile with a large font (#1048).
 async fn a_resize_closes_popups(ui: &AppWindow) {
     let backend = ui.global::<Backend>();
     let tall = ui.window().size();
@@ -3907,6 +3913,13 @@ async fn a_resize_closes_popups(ui: &AppWindow) {
     };
     let scenes = backend.get_saved_scenes();
     backend.set_saved_scenes(ModelRc::new(VecModel::from(vec![saved])));
+    // as long as the AK820's factory reset
+    let was = control(ui, "mock:keyboard", "reset");
+    let mut reset = was.clone();
+    let long = "It can't be undone, and it takes about a minute. ".repeat(10);
+    reset.confirm = long.as_str().into();
+    replace(ui, "mock:keyboard", reset);
+    let mut asked = 0;
     for opener in [
         "mock:keyboard/color",
         "mock:keyboard/mode",
@@ -3983,11 +3996,63 @@ async fn a_resize_closes_popups(ui: &AppWindow) {
         assert!(open(), "{opener}: the focus isn't on it after the tray");
         key(ui, "\u{1b}");
         until("no pop-up", || !open()).await;
+        // a narrow tile with a large font: nothing is past the window's edge (#1048)
+        desktop_font(Some(30.0));
+        resize(600, 440);
+        settled(ui).await;
+        key(ui, "\n");
+        assert!(open(), "{opener}: the focus isn't on it in a tile");
+        // a pop-up's elements measure from the pop-up, which Slint keeps in the window if it fits
+        let end = |e: &ElementHandle| {
+            let (at, size) = (e.absolute_position(), e.size());
+            (at.x + size.width, at.y + size.height)
+        };
+        let find_all = |inherits: &str| {
+            ElementQuery::from_root(ui)
+                .match_descendants()
+                .match_inherits(inherits)
+                .find_all()
+        };
+        if let Some(body) = find_all("ConfirmBody").first() {
+            asked += 1;
+            let room = end(body);
+            assert!(room.0 <= 560.0 && room.1 <= 440.0, "{opener}: {room:?}");
+            let inside = body.query_descendants().match_descendants();
+            let buttons = inside.match_inherits("Button").find_all();
+            assert!(buttons.len() >= 2, "{opener}: {} buttons", buttons.len());
+            for button in buttons {
+                let (x, y) = end(&button);
+                let name = button.accessible_label().unwrap_or_default();
+                assert!(
+                    x < room.0 && y < room.1,
+                    "{opener}: {name} ends at {x}, {y}"
+                );
+            }
+        }
+        if opener.ends_with("/reset") {
+            let text = || by_label(ui, &long);
+            let top = text().absolute_position().y;
+            assert!(text().size().height > 440.0, "the text needn't scroll");
+            key(
+                ui,
+                &slint::SharedString::from(slint::platform::Key::PageDown),
+            );
+            assert!(text().absolute_position().y < top, "it doesn't scroll");
+        }
+        if opener.ends_with("/key") {
+            let list = find_all("SearchList");
+            assert!(list.iter().any(|l| end(l).0 <= 560.0), "{opener}: too wide");
+        }
+        key(ui, "\u{1b}");
+        until("no pop-up in the tile", || !open()).await;
+        desktop_font(None);
         ui.window().set_size(tall);
         sleep(PAUSE).await;
     }
+    assert_eq!(asked, 5, "questions seen in the tile");
     backend.set_picture(none);
     backend.set_saved_scenes(scenes);
+    replace(ui, "mock:keyboard", was);
     select(ui, "mock:keyboard").await;
     by_label(ui, "Discard the changes to Macro 1").invoke_accessible_default_action();
 }
@@ -4627,10 +4692,6 @@ async fn scenes_page_stays(ui: &AppWindow) {
 /// which scrolls in a box of its own.
 async fn large_font(ui: &AppWindow) {
     use slint::platform::WindowEvent;
-    let desktop_font = |px: Option<f32>| {
-        let size = px.map(i_slint_core::lengths::LogicalLength::new);
-        i_slint_core::with_existing_context(|c| c.set_platform_default_font_size(size)).unwrap();
-    };
     let resize = |w: f32, h: f32| ui.window().set_size(slint::LogicalSize::new(w, h));
     for device in ["mock:keyboard", "mock:mouse", "mock:motherboard"] {
         // from the second device on, the page is built at the last of these sizes

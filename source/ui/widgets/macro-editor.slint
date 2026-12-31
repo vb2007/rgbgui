@@ -149,7 +149,7 @@ component StepRow inherits Rectangle {
                     // button, a double-click would pick a key (#875)
                     y: below || !above ? key-button.height + 4px : -room;
                     // the longest key name fits at any font size
-                    width: max(300px, 20.4rem);
+                    width: min(DropDowns.room-x, max(300px, 20.4rem));
                     height: list-box.preferred-height;
                     close-policy: close-on-click-outside;
                     forward-focus: search;
@@ -660,7 +660,7 @@ export component MacroEditor inherits VerticalLayout {
 
         // Emptying a macro a key is bound to asks first.
         confirm := PopupWindow {
-            width: max(26rem, confirm-body.min-width);
+            width: min(DropDowns.room-x, max(26rem, confirm-body.min-width));
             height: confirm-body.preferred-height;
             close-policy: close-on-click-outside;
             forward-focus: keep;

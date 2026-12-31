@@ -4,7 +4,7 @@ import { Theme } from "theme.slint";
 import { ConfirmBody } from "confirm-popup.slint";
 import { Backend, SavedScene, SceneRow } from "model.slint";
 import { ColorSwatch } from "color-picker.slint";
-import { FitComboBox } from "widgets/fit-combobox.slint";
+import { DropDowns, FitComboBox } from "widgets/fit-combobox.slint";
 
 // A solid swatch for a saved scene's colour: no gradients or animation (the user's eyesight).
 component Chip inherits Rectangle {
@@ -452,7 +452,7 @@ export component ScenesPage inherits Rectangle {
     confirm := PopupWindow {
         x: (root.width - self.width) / 2;
         y: (root.height - self.height) / 3;
-        width: max(26rem, confirm-body.min-width);
+        width: min(DropDowns.room-x, max(26rem, confirm-body.min-width));
         height: confirm-body.preferred-height;
         close-policy: close-on-click-outside;
         forward-focus: cancel;

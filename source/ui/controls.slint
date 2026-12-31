@@ -451,7 +451,7 @@ init => {
                 // An action that can't be undone asks first. Cancel has the focus, so Return or a
                 // stray Space cancels, and so does Escape or a click outside.
                 ask := PopupWindow {
-                    width: max(26rem, ask-body.min-width);
+                    width: min(DropDowns.room-x, max(26rem, ask-body.min-width));
                     height: min(ask-body.preferred-height, DropDowns.window-height > 0 ? DropDowns.window-height - 20px : 1000000px);
                     close-policy: close-on-click-outside;
                     forward-focus: cancel;

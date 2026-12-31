@@ -23,7 +23,7 @@ export component PressGuard inherits Rectangle {
 // that inherits PopupWindow inside an `if`):
 //
 //     ask := PopupWindow {
-//         width: max(26rem, ask-body.min-width); // grows with the text
+//         width: min(DropDowns.room-x, max(26rem, ask-body.min-width)); // grows with the text, in the window
 //         height: ask-body.preferred-height;
 //         close-policy: close-on-click-outside;
 //         forward-focus: cancel; // Return or a stray Space cancels; so do Escape and a click outside

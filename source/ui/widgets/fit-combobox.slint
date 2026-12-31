@@ -7,6 +7,9 @@ import { Edge, ScrollThumb } from "../edge.slint";
 // 0 (unset, as in a render of one widget) means unknown, and the list then opens below.
 export global DropDowns {
     in-out property <length> window-height;
+    // The window's width in the same way, and the most a question or a list of keys may take of it (#1048).
+    in-out property <length> window-width;
+    out property <length> room-x: root.window-width > 0 ? root.window-width - 40px : 1000000px;
 }
 
 // A drop-down's open list (#232): every option, as tall as the room allows, scrolling past
