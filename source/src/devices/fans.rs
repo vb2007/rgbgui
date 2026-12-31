@@ -199,8 +199,8 @@ const OWN_HELP: &str = "From 85 °C on, the fan always runs at full speed. A sli
 
 /// On the first fan's "Curve" only: it's the same for all of them.
 const CURVE_HELP: &str = "Automatic leaves the fan to the PC, as without RGB GUI. A curve works \
-     without the app too, and gives full speed when it gets hot. After Automatic, the fan is loud \
-     for about 5 s first, as a test.";
+     without the app too, and gives full speed when it gets hot. Switched from Automatic, the fan \
+     first runs loud for about 5 s, as a test.";
 
 /// The slider of the control id's end `.40`, by its place in `OWN`.
 fn own_at(id: &str) -> Option<usize> {

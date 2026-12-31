@@ -345,7 +345,7 @@ export component ScenesPage inherits Rectangle {
             }
 
             Text {
-                text: (Backend.saved-scenes.length == 0 ? "None yet. " : "") + "The tray menu shows the first 10 too. For a keyboard shortcut, let your desktop run this command: rgbgui --scene <name>";
+                text: (Backend.saved-scenes.length == 0 ? "None yet. " : "") + "The first 10 also show in the tray menu. For a keyboard shortcut, let your desktop run this command:\nrgbgui --scene <name>";
                 wrap: word-wrap;
                 color: Theme.muted;
             }
