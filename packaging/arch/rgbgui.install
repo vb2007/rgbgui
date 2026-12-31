@@ -37,6 +37,8 @@ The fan helper (for NVIDIA graphics cards only) is installed but off. To use it,
   ${sudo}systemctl enable --now $units
 To restore your saved device settings at login, run this as yourself, not as root:
   systemctl --user enable rgbgui-apply.service
+On Xfce, which doesn't start that unit, add this under Session and Startup > Application Autostart
+instead: rgbgui --apply
 In any case, log out and back in afterwards, or reboot, so your user can open the devices.
 Note: the I2C rule gives the logged-in user the whole chipset SMBus, including the RAM sticks' SPD
 EEPROMs, as the README explains.
