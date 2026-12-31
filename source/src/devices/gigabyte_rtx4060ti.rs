@@ -464,7 +464,10 @@ impl Device for Gpu {
                 None => {
                     self.stored.clear();
                     self.write_all(&[SAVE])?;
-                    self.stored.clone_from(&self.sent);
+                    // after a sleep just before the write, the card stored what it woke up with
+                    if self.save_off().is_none() {
+                        self.stored.clone_from(&self.sent);
+                    }
                     self.saved = Some(true);
                     Ok(())
                 }
@@ -935,6 +938,26 @@ mod tests {
         assert!(save(&mut g).enabled);
         g.set("save", &Value::Trigger).unwrap();
         assert_eq!(take_log().last(), Some(&SAVE.to_vec()));
+    }
+
+    /// #1095: the PC slept between Save's check and its write.
+    #[test]
+    fn a_sleep_inside_a_save_leaves_the_saved_look_unknown() {
+        thread_local!(static READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) });
+        let mut g = gpu();
+        let red = Value::Color([0xFF, 0, 0]);
+        g.set("color", &red).unwrap();
+        g.slept = Some(Duration::ZERO);
+        g.asleep = || {
+            READS.set(READS.get() + 1);
+            Duration::from_secs(if READS.get() == 1 { 0 } else { 60 })
+        };
+        g.set("save", &Value::Trigger).unwrap();
+        g.set("color", &red).unwrap();
+        assert_eq!(g.saved, Some(false), "not known to be the saved one");
+        g.set("save", &Value::Trigger).unwrap();
+        g.set("color", &red).unwrap();
+        assert_eq!(g.saved, Some(true));
     }
 
     #[test]
