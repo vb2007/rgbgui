@@ -1237,7 +1237,9 @@ pub fn connect(ui: &AppWindow) -> Connection {
             && was.0 == now.0
         {
             // two redraws: a refused control has its new row only after the first
-            PLACE.set(PLACE.get().or(Some((Place { page: None, ..at }, 2))));
+            let new = Place { page: None, ..at };
+            let (place, times) = PLACE.get().unwrap_or((new, 0));
+            PLACE.set(Some((place, times.max(2))));
             ui.window().request_redraw();
         }
         let batch = Some(std::mem::take(&mut link.applied)).filter(|s| !s.is_empty());

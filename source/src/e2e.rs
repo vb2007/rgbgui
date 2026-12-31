@@ -3888,13 +3888,16 @@ async fn message_keeps_focus_in_sight(ui: &AppWindow) {
             sleep(PAUSE).await;
             backend.set_page_y(page);
             frame(ui);
-            crate::glue::PLACE.take(); // an earlier step's
+            // an earlier step's; for the last, a resize's with one redraw to come
+            let waiting = crate::glue::place(ui).filter(|_| control.is_empty());
+            crate::glue::PLACE.set(waiting.map(|p| (p, 1)));
             match control {
                 "" => refuse(ui).await, // another control's: this row stays
                 own => refuse_own(ui, own).await,
             }
             // as the redraws do
             let (was, times) = crate::glue::PLACE.take().expect("no redraw was asked for");
+            assert_eq!(times, 2, "{id}");
             for _ in 0..times {
                 crate::glue::keep_place(ui, was);
                 frame(ui);
