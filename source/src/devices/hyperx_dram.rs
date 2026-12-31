@@ -696,7 +696,7 @@ impl HyperxDram {
             ms("off_time", "Off time"),
             ms("delay", "Delay")
                 .help("The pauses between beats take turns: one is Off time, the next is Delay."),
-            ms("change", "Change time").help("How long the change to the next colour takes."),
+            ms("change", "Change time"),
         ];
         for &b in blocks {
             let kind = Kind::Strip {
