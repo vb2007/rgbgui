@@ -144,7 +144,7 @@ xkb() { # with the stand-in's script, and how many warnings to expect
 }
 libc='libc.so.6 (libc6,x86-64) => /lib/libc.so.6'; x11='libxkbcommon-x11.so.0 (libc6'
 xkb "it's there" "echo '$libc'; echo '$x11,x86-64) => /lib/libxkbcommon-x11.so.0'" 0
-xkb "it's missing" "echo '$libc'" 1; grep -A5 "libxkbcommon-x11 isn't" /tmp/out
+xkb "it's missing" "echo '$libc'" 1; grep -A6 "libxkbcommon-x11 isn't" /tmp/out
 xkb "only for 32 bits" "echo '$libc'; echo '$x11) => /lib32/libxkbcommon-x11.so.0'" 1
 xkb "an empty list" "echo '0 libs found in cache'" 0
 xkb "ldconfig fails" "echo 'no cache' >&2; exit 1" 0

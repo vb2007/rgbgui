@@ -389,6 +389,7 @@ on Wayland it isn't needed. To install it:
   Debian, Ubuntu: ${sudo}apt install libxkbcommon-x11-0
   Fedora:         ${sudo}dnf install libxkbcommon-x11
   Arch:           ${sudo}pacman -S libxkbcommon-x11
+  openSUSE:       ${sudo}zypper install libxkbcommon-x11-0
 MSG
 esac
 if [ -n "$late" ]; then
