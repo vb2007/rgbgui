@@ -4886,7 +4886,6 @@ async fn large_font(ui: &AppWindow) {
     resize(1400.0, 6000.0);
 }
 
-/// Turns the mock's key layer off as the AK820 does with one that isn't loaded yet, or on again.
 /// The parts of a macro step never lie on each other or outside the step (#1053): every kind with
 /// its longest contents, also in a tile narrower than the page. With Macro 1 open.
 async fn macro_steps_apart(ui: &AppWindow) {
@@ -4990,6 +4989,7 @@ async fn macro_steps_apart(ui: &AppWindow) {
     backend.set_macro_edit(was);
 }
 
+/// Turns the mock's key layer off as the AK820 does with one that isn't loaded yet, or on again.
 fn layer_off(ui: &AppWindow, off: bool) {
     let rows = devices(ui).into_iter().find(|d| d.id == "mock:keyboard");
     let rows = rows.unwrap().controls;
