@@ -294,7 +294,13 @@ esac
 unit() { systemctl show -p "$1" --value "rgbgui-fand.$2" 2>/dev/null || true; }
 units="rgbgui-fand.socket rgbgui-fand.service"
 beside="It doesn't start while CoolerControl or fancontrol runs."
-if [ -n "$read_here" ]; then
+# openSUSE mounts /usr/local by itself, after systemd and udev have read their folders at boot (#1031).
+# Not where it's a link into /var: /usr is read-only there, and the README has another way.
+late=
+if [ "$real" = /usr/local ] && [ "$(stat -c %d /usr/local)" != "$(stat -c %d /usr)" ]; then late=1; fi
+if [ -n "$late" ]; then
+    fand="The fan helper (for NVIDIA graphics cards only) is installed but off."
+elif [ -n "$read_here" ]; then
     fand="The fan helper (for NVIDIA graphics cards only) is installed but off; to turn it on, now and at every boot:
 ${sudo}systemctl enable --now $units
 $beside"
@@ -330,7 +336,7 @@ ${sudo}journalctl -b -u rgbgui-fand.service"
     elif [ "$(unit ActiveState socket)" = active ]; then
         fand="The fan helper isn't running; the new version starts when the app next asks for it."
     elif [ "$(unit UnitFileState service)" = enabled ] || [ "$(unit UnitFileState socket)" = enabled ]; then
-        fand="The fan helper is stopped, but turned on for the next boot. To start it now:
+        fand="The fan helper is stopped$([ -n "$late" ] || echo ", but turned on for the next boot"). To start it now:
 ${sudo}systemctl start $units
 $beside"
     fi ;;
@@ -383,3 +389,16 @@ on Wayland it isn't needed. To install it:
   Arch:           ${sudo}pacman -S libxkbcommon-x11
 MSG
 esac
+if [ -n "$late" ]; then
+    as="${sudo:-SUDO_USER=$user }"
+    if [ "$user" = root ]; then as="SUDO_USER=<your user name> "; fi
+    # uninstall.sh removes the login autostart
+    case $autostart in yes | keep) option=" --autostart" ;; *) option= ;; esac
+    cat >&2 <<MSG
+
+warning: this system (openSUSE, for example) mounts /usr/local too late at boot. After a reboot,
+devices can be missing and the fan helper doesn't run. Install RGB GUI in /usr instead:
+${as}./uninstall.sh
+${as}./install.sh --prefix /usr$option
+MSG
+fi

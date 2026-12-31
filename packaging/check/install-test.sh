@@ -149,6 +149,20 @@ xkb "only for 32 bits" "echo '$libc'; echo '$x11) => /lib32/libxkbcommon-x11.so.
 xkb "an empty list" "echo '0 libs found in cache'" 0
 xkb "ldconfig fails" "echo 'no cache' >&2; exit 1" 0
 rm /tmp/stub/ldconfig; ./uninstall.sh >/dev/null 2>&1
+echo "== /usr/local on a mount of its own, as on openSUSE: read too late at boot (#1031)"
+boot() { is "$1: every boot, too late" "$(grep -c "at every boot:$" /tmp/out || true) $(grep -c "too late at boot" /tmp/out || true)" "$2"; }
+./install.sh >/tmp/out 2>&1; boot "as it is here" "1 0"
+printf '#!/bin/sh\nif [ "$*" = "-c %%d /usr/local" ]; then echo 99999; else exec %s "$@"; fi\n' "$(command -v stat)" >/tmp/stat
+chmod +x /tmp/stat; mv /tmp/stat /tmp/stub/stat
+./install.sh >/tmp/out 2>&1; boot "another device number" "0 1"
+way() { is "$1" "$(tail -n 2 /tmp/out | tr '\n' ';')" "$2"; }
+way "root" "SUDO_USER=<your user name> ./uninstall.sh;SUDO_USER=<your user name> ./install.sh --prefix /usr;"
+SUDO_USER=tester SUDO_COMMAND=./install.sh ./install.sh --autostart >/tmp/out 2>&1; way "sudo, --autostart" "sudo ./uninstall.sh;sudo ./install.sh --prefix /usr --autostart;"
+SUDO_USER=tester SUDO_COMMAND=./install.sh ./install.sh >/tmp/out 2>&1; way "sudo, the autostart is on" "sudo ./uninstall.sh;sudo ./install.sh --prefix /usr --autostart;"
+SUDO_USER=tester SUDO_COMMAND=./install.sh ./install.sh --no-autostart >/tmp/out 2>&1; way "sudo, --no-autostart" "sudo ./uninstall.sh;sudo ./install.sh --prefix /usr;"
+SUDO_USER=tester ./uninstall.sh >/dev/null 2>&1; ./install.sh --prefix /usr >/tmp/out 2>&1; boot "in /usr" "1 0"; ./uninstall.sh --prefix /usr >/dev/null 2>&1
+mv /usr/local /var/usrlocal; ln -s /var/usrlocal /usr/local; ./install.sh >/tmp/out 2>&1; boot "a link into /var" "1 0"
+./uninstall.sh >/dev/null 2>&1; rm /usr/local /tmp/stub/stat; mv /var/usrlocal /usr/local
 echo "== an app that is still running is the old version (#538)"
 app() { # with the stand-in's script, and how often it should say so
     printf '#!/bin/sh\n%s\n' "$2" >/tmp/stub/pgrep; chmod +x /tmp/stub/pgrep
