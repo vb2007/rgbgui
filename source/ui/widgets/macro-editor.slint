@@ -165,12 +165,18 @@ component StepRow inherits Rectangle {
                     }
 
                     list-box := VerticalLayout {
-                        padding: 8px;
+                        // Slint 1.19 finds an open pop-up's place anew only when something its
+                        // size reads has changed: this reads what the place depends on, so the list
+                        // stays at its button as a touch screen's keyboard comes up (#1047)
+                        padding: 8px + 0 * (DropDowns.window-height + key-button.absolute-position.y);
 
                         search := SearchList {
                             items: names;
                             label: root.label + " " + root.name + " keys";
                             picked: at;
+                            clicked => {
+                                DropDowns.clicked = true;
+                            }
                             activated(item) => {
                                 if item != at {
                                     root.set({
@@ -698,6 +704,7 @@ export component MacroEditor inherits VerticalLayout {
                         accessible-id: root.aid + "/keep";
                         accessible-description: consequence.text;
                         clicked => {
+                            DropDowns.clicked = true;
                             confirm.close();
                         }
                     }
@@ -705,6 +712,7 @@ export component MacroEditor inherits VerticalLayout {
                     Button {
                         text: "Save it empty";
                         clicked => {
+                            DropDowns.clicked = true;
                             confirm.close();
                             Backend.macro-save();
                         }

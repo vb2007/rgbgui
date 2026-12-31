@@ -17,6 +17,7 @@ export component SearchList inherits VerticalLayout {
     // queued `changed picked` (Slint runs change callbacks later), so the pick must be taken
     // from here.
     callback activated(int);
+    callback clicked(); // a mouse click on an item, right before its `activated`
     private property <string> query;
     private property <[int]> shown: Backend.filter(root.items, root.query);
     private property <int> cursor: -1; // index into shown; -1 before the first pick
@@ -145,6 +146,7 @@ export component SearchList inherits VerticalLayout {
                     enabled: root.enabled;
                     clicked => {
                         root.pick(i);
+                        root.clicked();
                         root.activated(idx);
                     }
                 }

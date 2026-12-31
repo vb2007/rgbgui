@@ -190,6 +190,38 @@ fn a_cancel_says_what_is_left_on_the_keyboard() {
     dev.set(ID, &Value::Trigger).unwrap();
 }
 
+/// An incomplete animation stays named until one has gone through, also after an upload that ended
+/// before it sent anything (#1130).
+#[test]
+fn an_incomplete_animation_stays_named() {
+    let value = Value::Animation(plain(&[RED, BLUE]), 250);
+    let mut dev = started(&["a501"]);
+    dev.background(SLICE, &|| false).unwrap();
+    dev.set(ID, &Value::Trigger).unwrap();
+    // refused, then ended before the announce, twice
+    let e = dev.set(ID, &value).unwrap_err();
+    assert_eq!(e.to_string(), TOO_SOON);
+    for _ in 0..2 {
+        assert_eq!(dev.animation_note.matches(INCOMPLETE).count(), 1);
+        dev.clock.sleep(UPLOAD_INTERVAL);
+        dev.set(ID, &value).unwrap();
+        dev.set(ID, &Value::Trigger).unwrap();
+        let note = format!("Upload stopped. No picture data was sent. {INCOMPLETE}");
+        assert_eq!(shown(&mut dev), (None, note));
+    }
+    let link = &mut dev.link.as_mut().unwrap().0;
+    link.transport.replies = [hex("a501")].into();
+    dev.set(ID, &value).unwrap();
+    while dev.animation.is_some() {
+        dev.background(SLICE, &|| false).unwrap();
+    }
+    dev.clock.sleep(UPLOAD_INTERVAL);
+    dev.set(ID, &value).unwrap();
+    dev.set(ID, &Value::Trigger).unwrap();
+    let note = "Upload stopped. No picture data was sent.";
+    assert_eq!(shown(&mut dev), (None, note.into()));
+}
+
 /// A failed page, then the keyboard back as a new USB node: nothing more goes to the old one,
 /// and the new one is identified first, after the silence.
 #[test]

@@ -210,6 +210,10 @@ const BALANCED: usize = 2;
 
 const NO_FANS: &str = "the fan helper found no fan it can control. After an update of the NVIDIA \
      driver, restart the PC; otherwise see: journalctl -u rgbgui-fand";
+/// Also after a line of fans.conf that can't be read. A readout starts with a capital here, which a
+/// file's name mustn't.
+const UNSAVED: &str = "a restart may change what is set here, as fans.conf couldn't be read or \
+     saved. Picking a fan's curve again tries to save it";
 /// The same words at every try, so that a screen reader isn't told again.
 const SILENT: &str = "the fan helper isn't answering";
 const FAN: &str = "fand:";
@@ -407,7 +411,13 @@ fn send_curve(socket: &Path, fan: &str, change: Change) -> io::Result<()> {
             r => r.map(drop),
         };
     }
-    let status = fand(socket, &json!({"cmd": "status"}))?;
+    let status = fand(socket, &json!({"cmd": "status"})).map_err(|e| match e.kind() {
+        // the change itself wasn't sent yet; the same kind, as `set_curve` looks at it
+        io::ErrorKind::TimedOut => {
+            io::Error::new(e.kind(), format!("{SILENT}. Nothing was changed"))
+        }
+        _ => e,
+    })?;
     let mut fans = status["fans"].as_array().into_iter().flatten();
     let now = fans.find(|f| f["id"] == fan).unwrap_or(&Json::Null);
     let floor = own_floor(now);
@@ -484,8 +494,8 @@ fn fan_control(socket: &Path, heard: &mut Heard) -> Vec<Control> {
     let status = match answer {
         Ok(s) => heard.status.insert(s),
         Err(e) if silent => match &heard.status {
-            Some(s) => s,
-            None => return vec![line(why(&io::Error::new(e.kind(), SILENT)))],
+            Some(s) if s["fans"].as_array().is_some_and(|f| !f.is_empty()) => s,
+            _ => return vec![line(why(&io::Error::new(e.kind(), SILENT)))],
         },
         Err(e) => {
             heard.status = None;
@@ -502,7 +512,7 @@ fn fan_control(socket: &Path, heard: &mut Heard) -> Vec<Control> {
         .collect();
     cards.sort();
     cards.dedup();
-    if fans.is_empty() && !silent {
+    if fans.is_empty() {
         out.push(line(NO_FANS.into()));
     }
     fans.sort_by_key(|f| f["kind"] != "gpu"); // stable: the helper's order within each kind
@@ -613,11 +623,15 @@ fn fan_control(socket: &Path, heard: &mut Heard) -> Vec<Control> {
             Control::new(&format!("{FAN}{id}.state"), "State", Kind::Readout(state)).group(&group),
         );
     }
-    // last, so that it moves no fan's sliders when it comes and goes
+    // last, so that they move no fan's sliders when they come and go
+    if status["unsaved"] == true && out.iter().any(|c| c.id.ends_with(CURVE)) {
+        let kind = Kind::Readout(UNSAVED.into());
+        out.push(Control::new("fand:unsaved", "Saved curves", kind).group(GROUP));
+    }
     if silent {
         let e = io::Error::new(
             io::ErrorKind::TimedOut,
-            format!("{SILENT}. The curves are from its last answer (a change may still apply)"),
+            format!("{SILENT}. The curves are from its last answer"),
         );
         out.push(line(why(&e)));
     } else if failsafe {
@@ -1991,14 +2005,23 @@ mod tests {
 
         // silent again: a change isn't reported as done, and gets the whole time every time
         still.store(true, SeqCst);
-        for (i, cmd) in [(3, "status"), (0, "release")] {
+        for (i, cmd, says) in [
+            (
+                3,
+                "status",
+                "the fan helper isn't answering. Nothing was changed",
+            ),
+            (
+                0,
+                "release",
+                "the fan helper didn't answer within 3 s (a change may still apply)",
+            ),
+        ] {
             let start = Instant::now();
             let e = f.set(PICK, &Value::Index(i)).unwrap_err();
             assert!(start.elapsed() >= whole, "{:?}", start.elapsed());
-            assert!(
-                !is_refusal(&e) && e.to_string().contains("may still apply"),
-                "{e}"
-            );
+            assert!(!is_refusal(&e)); // or the page wouldn't be read again soon
+            assert_eq!(e.to_string(), says);
             assert_eq!(asked.lock().unwrap().last().unwrap(), cmd);
         }
         // the page after it waits only briefly, and keeps its rows without the old values
@@ -2017,14 +2040,20 @@ mod tests {
                 row(
                     "Fan control",
                     "Fan control",
-                    "the fan helper isn't answering. The curves are from its last answer (a \
-                     change may still apply)"
+                    "the fan helper isn't answering. The curves are from its last answer"
                 ),
             ]
         );
 
         still.store(false, SeqCst);
         assert_eq!(shown_fans(&back(&mut f)), shown_fans(&good));
+        // its last answer had no fan: then there's no curve to speak of
+        f.heard.status = Some(json!({"fans": []}));
+        still.store(true, SeqCst);
+        assert_eq!(
+            shown_fans(&page(&mut f).0),
+            [row("Fan control", "Fan control", SILENT)]
+        );
         // one that isn't there any more is no silent one: its old page goes
         drop(sock);
         let gone = page(&mut f).0;
@@ -2199,17 +2228,24 @@ mod tests {
         let sock = real_helper("unsaved", false, 1.0);
         let mut f = fans_at(sock.path());
         let mut set = |end, v| f.set(&format!("fand:nvml@0000:01:00.0/fan0.curve{end}"), &v);
+        let told = || {
+            let page = shown_fans(&fan_control(&sock.path()));
+            page.contains(&row("Fan control", "Saved curves", UNSAVED))
+        };
         set("", Value::Index(CUSTOM)).unwrap();
+        assert!(!told());
         let (conf, tmp) = (sock.dir.join("fans.conf"), sock.dir.join("fans.tmp"));
         fs::create_dir(&tmp).unwrap(); // in the way of every save, also for root
         for (end, v) in [(".80", Value::Number(95.0)), ("", Value::Index(CUSTOM))] {
             let e = set(end, v).unwrap_err().to_string();
             assert!(e.contains("isn't kept"), "{end}: {e}");
+            assert!(told(), "{end}");
         }
         fs::remove_dir(&tmp).unwrap();
         assert!(!fs::read_to_string(&conf).unwrap().contains("80:95"));
         set("", Value::Index(CUSTOM)).unwrap();
         assert!(fs::read_to_string(&conf).unwrap().contains("80:95"));
+        assert!(!told());
     }
 
     /// #840: Custom picked for it tries the same curve again, not Balanced's.

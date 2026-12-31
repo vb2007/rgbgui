@@ -3,6 +3,7 @@ import { ConfirmBody } from "confirm-popup.slint";
 import { Backend } from "model.slint";
 import { Theme } from "theme.slint";
 import { ScrollPane } from "edge.slint";
+import { DropDowns } from "widgets/fit-combobox.slint";
 
 // Asks before quitting drops edits or cuts an upload short (see glue::on_close). Part of the
 // window rather than a popup, so it stays centred when the window appears from the tray and
@@ -77,6 +78,7 @@ export component QuitQuestion inherits Rectangle {
                     text: "Keep open";
                     accessible-description: title.text + " " + consequence.text;
                     clicked => {
+                        DropDowns.clicked = true;
                         root.keep-open();
                     }
                 }

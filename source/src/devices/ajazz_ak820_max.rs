@@ -666,6 +666,7 @@ const POST_SET: Duration = Duration::from_secs(2);
 /// Faster cadences stalled the endpoint on other boards of this family.
 const PAGE_GAP: Duration = Duration::from_millis(100);
 const UPLOAD_INTERVAL: Duration = Duration::from_secs(10);
+const TOO_SOON: &str = "wait 10 s after an upload, then try again";
 /// Silence after a factory reset: its ~4 s with room to spare (the board may re-enumerate).
 const RESET_QUIET: Duration = Duration::from_secs(8);
 /// A screen announce is answered 100 ms later. It goes out at most 10 times in all (the vendor
@@ -1641,7 +1642,10 @@ fn all_controls(revision: &str, state: &State, host: &Host) -> Vec<Control> {
                 Kind::Action,
             )
         }
-        .help("Also switches the effect to Per-key picture, which has its own brightness.")
+        .help(
+            "Also switches the effect to Per-key picture, which has its own brightness. Greyed for \
+             10 s after each upload.",
+        )
         .group("Per-key colour"),
         Control {
             enabled: host.unsaved(),
@@ -3997,6 +4001,9 @@ struct Ak820Max<T: Transport, C: Clock> {
     /// The animation being uploaded (`background` sends it), and how the last one ended.
     animation: Option<animation::Animation>,
     animation_note: String,
+    /// An upload was cut off after the announce, and none has gone through since: the keyboard
+    /// holds an incomplete animation.
+    animation_cut: bool,
     /// Each key's last landed switch record, of this run or an earlier one (`load_values`).
     values: Vec<Option<HallKey>>,
     /// The landed switch records no save has kept yet, by key layer (0x85) and slot.
@@ -4050,6 +4057,7 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
             restore_left: String::new(),
             animation: None,
             animation_note: String::new(),
+            animation_cut: false,
             values: load_values(KEY_MODES_ID, 0),
             unsaved_hall: BTreeMap::new(),
         }
@@ -4700,6 +4708,17 @@ impl<T: Transport, C: Clock + Clone> Ak820Max<T, C> {
         {
             note.kind = Kind::Readout(format!("Unknown: fix {KEY_MODES} or restore its .bak"));
         }
+        // a mode known only by its mark, as 1.1.0 and 1.2.0 left it: the key's other values stay
+        // unknown (#1122)
+        let modes = controls.iter_mut().find(|c| c.id == "hall_mode");
+        if let Some(Kind::PerKeyValue { values, .. }) = modes.map(|c| &mut c.kind) {
+            for (slot, shown) in (0..).zip(values).filter(|(_, v)| v.is_nan()) {
+                let mode = self.known_mode(slot).filter(|m| *m != 0);
+                if let Some(i) = MODE_BYTES.iter().position(|m| Some(*m) == mode) {
+                    *shown = i as f32;
+                }
+            }
+        }
         controls.extend(keymap_controls(&self.stored, &mut self.actions));
         self.shown_macros.clone_from(&self.stored.macros);
         if let Some(why) = self.load_error.as_ref().filter(|_| !self.all_loaded()) {
@@ -5207,7 +5226,11 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
             }
             ("keys_apply", Value::Trigger) => {
                 if !self.upload_ready() {
-                    return Err(refusal(io::ErrorKind::WouldBlock, "one upload per 10 s"));
+                    // a double-click: the first press has applied them all (#1121)
+                    if !self.host.edits.contains_key(&picture) && self.picture_selected(picture)? {
+                        return Ok(());
+                    }
+                    return Err(refusal(io::ErrorKind::WouldBlock, TOO_SOON));
                 }
                 // the pages carry no picture number: they land on the selected one, so it's read
                 // before the first write, right before the first page and after the last
@@ -5297,7 +5320,7 @@ impl<T: Transport + Send, C: Clock + Clone + Send> Device for Ak820Max<T, C> {
                 let slot = u8::try_from(*slot).ok().ok_or_else(invalid)?;
                 let (start, pages) = encode_still(slot, pixels).ok_or_else(invalid)?;
                 if !self.upload_ready() {
-                    return Err(refusal(io::ErrorKind::WouldBlock, "one upload per 10 s"));
+                    return Err(refusal(io::ErrorKind::WouldBlock, TOO_SOON));
                 }
                 let (link, _) = self.link()?;
                 // a refusal, so the page doesn't call the stored picture incomplete
@@ -7246,6 +7269,30 @@ mod tests {
         assert_eq!(dev.host.picture[7], None);
     }
 
+    /// A second press right after the first has nothing left to do: no refusal, no upload
+    /// (#1121). With new colours, or with another effect or picture on the board, it's refused.
+    #[test]
+    fn key_colours_applied_twice_are_not_refused() {
+        let mut dev = sim_picture();
+        dev.set("keys", &Value::LedColor(5, [255, 0, 0])).unwrap();
+        apply_answers(&mut dev, [1, 2, 3], PICTURE_1);
+        dev.set("keys_apply", &Value::Trigger).unwrap();
+        answers(&mut dev, &[PICTURE_1]);
+        dev.set("keys_apply", &Value::Trigger).unwrap();
+        for shown in [PICTURE_2, WAVE] {
+            answers(&mut dev, &[shown]);
+            let e = dev.set("keys_apply", &Value::Trigger).unwrap_err();
+            assert_eq!(e.to_string(), TOO_SOON);
+        }
+        dev.set("keys", &Value::LedColor(6, [255, 0, 0])).unwrap();
+        answers(&mut dev, &[PICTURE_1]);
+        let e = dev.set("keys_apply", &Value::Trigger).unwrap_err();
+        assert_eq!(e.to_string(), TOO_SOON);
+        assert!(dev.host.unsaved());
+        assert_eq!(sim_sets(&dev), [op::SET_USERPIC; 7], "one upload");
+        backups(dev.backup_dir.take().unwrap());
+    }
+
     #[test]
     fn a_picture_change_during_the_upload_is_reported() {
         let mut dev = sim_picture();
@@ -8509,6 +8556,35 @@ mod tests {
             shown,
             want.map(|(id, v)| (id.to_string(), v.map(String::from)))
         );
+    }
+
+    /// The marks that 1.1.0 and 1.2.0 left name a key's mode, without its other values: Key mode
+    /// shows it, those stay unknown, and changing one is still refused (#1122).
+    #[test]
+    fn a_mode_known_only_by_its_mark_is_shown() {
+        let key = format!("marks-{}", std::process::id());
+        let mut old = restarted(&key, &[]);
+        for (slot, mode, landed) in [(8, MOD_TAP, true), (9, DKS, true), (10, DKS, false)] {
+            old.mark(slot, Mark { mode, landed }).unwrap();
+        }
+        let mut dev = restarted(&key, &[]);
+        let state = dev.state.clone().unwrap();
+        let shown = |dev: &mut Ak820Max<Fake, FakeClock>, state: &State, id: &str| {
+            let controls = dev.assemble("", state);
+            let kind = &controls.iter().find(|c| c.id == id).unwrap().kind;
+            let Kind::PerKeyValue { values, .. } = kind else {
+                unreachable!()
+            };
+            [8, 9, 10, 11].map(|slot| Some(values[slot]).filter(|v| !v.is_nan()))
+        };
+        let modes = [Some(4.0), Some(5.0), None, None];
+        assert_eq!(shown(&mut dev, &state, "hall_mode"), modes);
+        assert_eq!(shown(&mut dev, &state, "hall_actuation"), [None; 4]);
+        let e = dev.set("hall_actuation", &Value::KeyValue(8, 1.5));
+        assert!(e.unwrap_err().to_string().contains("was set to Mod-tap"));
+        let mut two = state.clone();
+        two.profile = 4;
+        assert_eq!(shown(&mut dev, &two, "hall2_mode"), [None; 4], "layer 2");
     }
 
     /// #429: the DKS grid can be changed after a restart, from the one set before.

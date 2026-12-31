@@ -146,6 +146,7 @@ export component ControlRow inherits VerticalLayout {
 
             // The std Slider shows focus only as a slightly smaller thumb dot; ring it.
             Rectangle {
+                min-width: 4rem; // else a narrow tile leaves only the thumb (#1115)
                 min-height: slider.min-height;
                 preferred-height: slider.preferred-height;
                 horizontal-stretch: 1;
@@ -507,6 +508,7 @@ init => {
                                     accessible-id: root.aid + "/cancel";
                                     accessible-description: action.text + "? " + control.confirm;
                                     clicked => {
+                                        DropDowns.clicked = true;
                                         ask.close();
                                         action.focus();
                                     }
@@ -519,6 +521,7 @@ init => {
                                     enabled: root.enabled;
                                     clicked => {
                                         Backend.trigger(device, control.id);
+                                        DropDowns.clicked = true;
                                         ask.close();
                                         action.focus();
                                     }
