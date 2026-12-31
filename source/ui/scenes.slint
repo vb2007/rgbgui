@@ -254,6 +254,12 @@ export component ScenesPage inherits Rectangle {
                 color: Theme.text;
             }
 
+            Text {
+                text: "Saves the scene picked above, not how your devices look now.";
+                wrap: word-wrap;
+                color: Theme.muted;
+            }
+
             // Always there, so that an error text changes its height: only that brings the heading below
             // into sight, which with the field at the window's lower edge is out of it. Results that
             // come in above only move this. The text itself can't do it: it has no `changed` as it's made.
@@ -338,11 +344,12 @@ export component ScenesPage inherits Rectangle {
                 color: Theme.text;
             }
 
-            if Backend.saved-scenes.length == 0: Text {
-                text: "None yet. Saved scenes also show in the tray menu and work with rgbgui --scene <name>.";
+            Text {
+                text: (Backend.saved-scenes.length == 0 ? "None yet. " : "") + "The tray menu shows the first 10 too. For a keyboard shortcut, let your desktop run this command: rgbgui --scene <name>";
                 wrap: word-wrap;
                 color: Theme.muted;
             }
+
             for s[i] in Backend.saved-scenes: HorizontalLayout {
                 spacing: Theme.gap;
                 alignment: start;
