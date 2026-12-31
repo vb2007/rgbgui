@@ -1154,9 +1154,11 @@ impl SteamController {
                 )
                 .group(LEVELS)
                 .help(
-                    "While held, the controller isn't a gamepad outside Steam, only a desktop \
-                     mouse. Turning this off normally resets the LED to 50\u{a0}% and the \
-                     settings below to their defaults. Your values are also lost when the \
+                    "Lets you change the settings below. The mouse doesn't need it: outside \
+                     Steam, the right trackpad moves the pointer either way. While held, the \
+                     controller isn't a gamepad outside Steam. Turning this off normally resets \
+                     the LED to 50\u{a0}% and the settings below to their defaults. Your values \
+                     are also lost when the \
                      controller powers off, when you quit RGB GUI, and at the next refresh \
                      after Steam starts.",
                 )
@@ -1201,7 +1203,7 @@ impl SteamController {
                     .unavailable(blocked),
             );
         }
-        const ADVANCED: &str = "Advanced: keep the settings without holding";
+        const ADVANCED: &str = "Advanced: mouse mode";
         if kept {
             out.push(Control::new(
                 "led_note",
@@ -1235,11 +1237,12 @@ impl SteamController {
                 )
                 .group(ADVANCED)
                 .help(
-                    "Instead of \"Hold the controller\", these commands turn off the mouse mode \
-                     (lizard_mode) of hid-steam, the kernel's driver: the first one now, the second \
-                     for every boot. The LED and settings then stay until the controller powers off, \
-                     and outside Steam it works as a gamepad, but not as a mouse. The commands need \
-                     root, so run them yourself in a terminal; this app never asks for root.",
+                    "These commands stop the controller being a mouse: outside Steam it then works \
+                     as a gamepad only. The LED and settings also stay until the controller powers \
+                     off, without \"Hold the controller\". The first command does it now, the \
+                     second for every boot; this page then shows how to turn the mouse on again. \
+                     They change lizard_mode of hid-steam, the kernel's driver, and need root, so \
+                     run them yourself in a terminal; this app never asks for root.",
                 ),
             );
         }
