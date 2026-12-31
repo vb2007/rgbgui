@@ -195,7 +195,7 @@ async fn controls_and_macros_steps() {
         told.contains("damaged.conf is damaged") && told.ends_with(damaged.to_str().unwrap()),
         "{told}"
     );
-    // many files scroll, so Dismiss stays inside a 520 px window
+    // many files scroll, so Dismiss stays inside a 440 px window
     let short = element(&ui, "file-notice").size().height;
     let backend = ui.global::<Backend>();
     backend.set_file_notice([told.as_str(); 40].join("\n\n").into());
@@ -901,19 +901,19 @@ async fn controls_and_macros_steps() {
     search.single_click(PointerEventButton::Left).await;
     let tall = ui.window().size();
     for typed in ["v", "\u{f701}"] {
-        ui.window().set_size(slint::LogicalSize::new(1400.0, 520.0));
+        ui.window().set_size(slint::LogicalSize::new(1400.0, 440.0));
         sleep(PAUSE).await;
         let search = by_label(&ui, "Search Layer 1 actions");
         let place = search.absolute_position().y + search.size().height;
         assert!(
-            place > 460.0,
+            place > 380.0,
             "at the lower edge, or this shows nothing: {place}"
         );
         key(&ui, typed);
         sleep(Duration::from_millis(50)).await;
         let list = by_label(&ui, "Layer 1 actions");
         let end = list.absolute_position().y + list.size().height;
-        assert!(end <= 520.0, "after {typed:?} the list ends at {end}");
+        assert!(end <= 440.0, "after {typed:?} the list ends at {end}");
         ui.window().set_size(tall);
         sleep(PAUSE).await;
     }
@@ -2783,7 +2783,7 @@ async fn page_follows_the_cursor(ui: &AppWindow) {
     let small = |on: bool| {
         let px = on.then_some(i_slint_core::lengths::LogicalLength::new(29.33));
         i_slint_core::with_existing_context(|c| c.set_platform_default_font_size(px)).unwrap();
-        let (w, h) = if on { (960.0, 520.0) } else { (1400.0, 6000.0) };
+        let (w, h) = if on { (960.0, 440.0) } else { (1400.0, 6000.0) };
         ui.window().set_size(slint::LogicalSize::new(w, h));
     };
     let go = |k: Key, times: usize| {
@@ -3218,7 +3218,7 @@ async fn long_banner_scrolls(ui: &AppWindow) {
     let size = ui.window().size();
     select(ui, "mock:keyboard").await;
     ui.global::<Backend>().set_page_y(0.0);
-    (ui.window()).set_size(slint::LogicalSize::new(960.0, 520.0));
+    (ui.window()).set_size(slint::LogicalSize::new(960.0, 440.0));
     barrier(ui).await;
     let list = ui.global::<Backend>().get_devices();
     let row = devices(ui)
@@ -3286,7 +3286,7 @@ async fn long_banner_scrolls(ui: &AppWindow) {
 async fn page_starts_at_top(ui: &AppWindow, refresh: impl Fn()) {
     const FIRST: &str = "mock:mouse/dpi";
     let size = ui.window().size();
-    (ui.window()).set_size(slint::LogicalSize::new(1100.0, 520.0));
+    (ui.window()).set_size(slint::LogicalSize::new(1100.0, 440.0));
     let y = |id: &str| find(ui, id).map(|e| e.absolute_position().y);
     let scroll = |delta_y| {
         let position = slint::LogicalPosition::new(700.0, 400.0);
@@ -3577,7 +3577,7 @@ async fn pressed_button_stays(ui: &AppWindow) {
 async fn page_keys(ui: &AppWindow) {
     use slint::platform::Key;
     let size = ui.window().size();
-    (ui.window()).set_size(slint::LogicalSize::new(960.0, 520.0));
+    (ui.window()).set_size(slint::LogicalSize::new(960.0, 440.0));
     let press_key = |k: Key| key(ui, &slint::SharedString::from(k));
     let font = |px: Option<f32>| {
         let size = px.map(i_slint_core::lengths::LogicalLength::new);
@@ -3612,7 +3612,7 @@ async fn page_keys(ui: &AppWindow) {
     sleep(Duration::from_millis(50)).await;
     let list = ElementHandle::find_by_element_id(ui, PAGE).next().unwrap();
     let end = list.absolute_position().y + list.size().height;
-    assert!((400.0..=520.0).contains(&end), "the page ends at {end}");
+    assert!((320.0..=440.0).contains(&end), "the page ends at {end}");
     (0..20).for_each(|_| press_key(Key::PageUp));
 
     font(Some(29.33));
@@ -3803,7 +3803,7 @@ async fn refusal_keeps_focus(ui: &AppWindow, fn_led: i32) {
 /// The arrow keys keep the selected device in sight in a list longer than the window (#632).
 async fn device_list_follows(ui: &AppWindow) {
     let size = ui.window().size();
-    (ui.window()).set_size(slint::LogicalSize::new(960.0, 520.0));
+    (ui.window()).set_size(slint::LogicalSize::new(960.0, 440.0));
     let all = ui.global::<Backend>().get_devices();
     let mut rows: Vec<Device> = all.iter().collect();
     let real = rows.len();
@@ -4564,27 +4564,61 @@ async fn large_font(ui: &AppWindow) {
     until("the page scrolled", || (y() - top + 6.0).abs() < 0.5).await;
     assert_eq!(at.width, first().size().width);
     // About fits the smallest window: what it can't show at once scrolls, Close stays in view
-    resize(960.0, 520.0);
+    resize(960.0, 440.0);
+    sleep(PAUSE).await; // a new size closes it, a turn later
     by_label(ui, "About RGB GUI").invoke_accessible_default_action();
     let end = |label: &str| {
         let e = by_label(ui, label);
         e.absolute_position().y + e.size().height
     };
     until("About", || about(ui).is_some()).await;
-    assert!(end("Close") < 520.0, "Close ends at {}", end("Close"));
+    assert!(end("Close") < 440.0, "Close ends at {}", end("Close"));
+    let page_down = slint::SharedString::from(slint::platform::Key::PageDown);
+    until("Open repository in sight", || {
+        key(ui, &page_down);
+        ElementHandle::find_by_accessible_label(ui, "Open repository").count() > 0
+    })
+    .await;
     assert!(end("Open repository") < end("Close"));
     by_label(ui, "Close").invoke_accessible_default_action();
+    // the question of an action too, one as long as the AK820's factory reset (#1007)
+    select(ui, "mock:keyboard").await;
+    let mut reset = control(ui, "mock:keyboard", "reset");
+    let reset_text = "It can't be undone, and it takes about a minute. ".repeat(10);
+    reset.confirm = reset_text.as_str().into();
+    replace(ui, "mock:keyboard", reset);
+    let backend = ui.global::<Backend>();
+    until("Factory reset in sight", || {
+        let y = find(ui, "mock:keyboard/reset").map(|e| e.absolute_position().y);
+        y.is_some_and(|y| y < 340.0) || {
+            backend.set_page_y(backend.get_page_y() - 100.0);
+            false
+        }
+    })
+    .await;
+    press(ui, "mock:keyboard/reset");
+    // a popup's elements measure from the popup, which Slint keeps inside the window if it fits
+    for button in ["Cancel", "Confirm: Factory reset"] {
+        assert!(end(button) <= 420.0, "{button} ends at {}", end(button));
+    }
+    let text = || by_label(ui, &reset_text).absolute_position().y;
+    let top = text();
+    key(ui, &page_down);
+    assert!(text() < top, "Page Down on Cancel doesn't scroll the text");
+    key(ui, &slint::SharedString::from(slint::platform::Key::PageUp));
+    assert_eq!(text(), top, "Page Up on Cancel doesn't scroll it back");
+    key(ui, "\u{1b}");
     // a long message in the banner scrolls there, with its last line above the window's edge (#665)
     resize(960.0, 2000.0); // so that the list shows the device's row, whatever the font
     select(ui, "mock:ram").await;
-    resize(960.0, 520.0);
+    resize(960.0, 440.0);
     sleep(PAUSE).await;
     let banner = || {
         let e = element(ui, "status:mock:ram");
         (e.absolute_position().y + e.size().height, e.size().height)
     };
     let (small_end, small) = banner();
-    assert!(small_end <= 520.0, "the banner ends at {small_end}");
+    assert!(small_end <= 440.0, "the banner ends at {small_end}");
     resize(960.0, 2000.0);
     sleep(PAUSE).await;
     let (_, whole) = banner();
