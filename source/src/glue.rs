@@ -1645,6 +1645,8 @@ fn macro_saved(
 /// and also where the row with it is out of sight, below the button at the page's end. Nothing
 /// when it was refused before it began: the banner says why, and the row still has the result of
 /// the one before. Call it before the update reaches `shown`.
+/// A factory reset that worked is said here too: it takes a minute, so another page may be open,
+/// and the line that changes with it, "Reset is off", sounds as if it hadn't.
 fn restore_ended(
     shown: &ModelRc<Device>,
     target: Option<&str>,
@@ -1653,6 +1655,9 @@ fn restore_ended(
     let Update::Device(d) = update else {
         return None;
     };
+    if target == Some("factory_reset") {
+        return action_done(target, update).map(|(_, said)| said);
+    }
     let line = |id: &str| {
         let c = d.controls.iter().find(|c| c.id == id)?;
         match &c.kind {
@@ -3672,6 +3677,20 @@ mod tests {
         assert!(said(restore, reply("d", error(), &stopped)).is_some());
         let ak820 = include_str!("devices/ajazz_ak820_max.rs");
         assert!(ak820.contains("\"factory_restore\""), "renamed?");
+        // a factory reset, on any page and before the line that changes with it (#1210)
+        let reset = |status| {
+            let mut state = reply(
+                "elsewhere",
+                status,
+                &[("reset_unrestored", "Reset is off", "x")],
+            );
+            let action = model::Control::new("factory_reset", "Factory reset", Kind::Action);
+            state.controls.push(action);
+            said(Some("factory_reset"), state)
+        };
+        assert_eq!(reset(ok()).unwrap(), "Factory reset: done");
+        assert_eq!(reset(error()), None);
+        assert!(ak820.contains("\"factory_reset\""), "renamed?");
         // the reply to another control, or to none that's known
         assert_eq!(said(Some("effect"), reply("d", ok(), &same)), None);
         assert_eq!(said(None, reply("d", ok(), &same)), None);
